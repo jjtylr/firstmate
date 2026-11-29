@@ -1939,6 +1939,17 @@ When the file holds one non-blank line, `bin/fm-brief.sh` puts that line in scou
 An absent or blank file keeps the Lavish line exactly as before, while a present path that is not a readable regular file, or text with more than one non-blank line, stops the scaffold before anything is written.
 The file is inherited into secondmate homes through the primary-authoritative configuration contract.
 
+## Bridge chat (config/bridge-chat)
+
+The optional local, gitignored `config/bridge-chat` puts this home's conversation on its lead chat on the Bridge (the captain's boards app), and sends a reply to a note from the Bridge back to where that note came from.
+It holds one `key=value` per line: `url=` the Bridge's base address, required, and `lead=` this home's roster id on the Bridge (`main`, `dpz`, `ui`, `bliss`), whose chat is the board `lead-<id>`.
+With both, every new dialog-mirror entry is posted to that chat, and a home whose mirror records nothing says so there once; with `url=` alone, only replies to notes from the Bridge are sent.
+Posting never holds up a turn: hooks queue under `state/bridge-chat/` and a detached sender posts and retries, and `bin/fm-bridge-chat.py status` shows the queue and the last error.
+An absent file keeps the mirror exactly as before, and an inbox reply to a note from the Bridge is then recorded but reported unsent.
+A line the file does not take, or a malformed value, turns the sink off and is reported by `status` rather than guessed around.
+The file is home-local and is not inherited by secondmate homes, because each home's chat is its own.
+`bin/fm-bridge-chat.py` owns what is posted where, the queue, and the reply states.
+
 ## Lavish URL domain map (config/lavish-url-domains)
 
 The optional local, gitignored `config/lavish-url-domains` maps captured website hosts to registered projects for `/lavish-url` feedback routing.

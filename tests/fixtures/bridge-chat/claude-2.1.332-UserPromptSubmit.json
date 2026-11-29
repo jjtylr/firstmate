@@ -1,0 +1,9 @@
+{
+  "cwd": "/fixture/primary",
+  "hook_event_name": "UserPromptSubmit",
+  "permission_mode": "auto",
+  "prompt": "Reply with exactly: ok",
+  "prompt_id": "9e3e696d-a4f2-46a8-a2d9-4435c9c67fa5",
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "transcript_path": "/fixture/transcript.jsonl"
+}

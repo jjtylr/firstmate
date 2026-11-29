@@ -1,0 +1,22 @@
+{
+  "id": 1384,
+  "slug": "workshop-demo-app-20261129-101500-0123456789ab",
+  "repo": "demo",
+  "kind": "text",
+  "body": "The map colors look off on the prices page. Can you fix them?",
+  "anchor": {"kind": "place", "quote": "/prices", "url": "/prices"},
+  "revision": 0,
+  "card_key": null,
+  "question": null,
+  "choice": null,
+  "intent": null,
+  "sent_at": "2026-11-29T03:22:32.778895Z",
+  "delivery": 1,
+  "reply_to": null,
+  "project": null,
+  "alert_key": null,
+  "alert_state": null,
+  "alert_title": null,
+  "session": {"screen": "demo-app", "branch": "main", "port": 5100, "slot": 2, "frame_port": 6402},
+  "attachments": []
+}

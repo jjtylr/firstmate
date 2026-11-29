@@ -66,7 +66,11 @@
 # is a strict total order and two replies recorded in the same second are both
 # readable. One reply per note: a second one is refused.
 # A note the Bridge delivered (request id bridge-<message id>) is answered on
-# the Bridge instead; its wake names the board command (bridge_note_summary).
+# the Bridge; its wake names the board command (bridge_note_summary). A `reply`
+# to one is also queued for the Bridge, as a reply to the captain's message, and
+# counts as sent only once the Bridge accepts it: receipts reports its `bridge`
+# state. Acknowledging one with `drain --ack` tells the Bridge sink the current
+# turn answers it. bin/fm-bridge-chat.py owns both.
 # `ready` is the read-only primary-readiness projection (lock, wake-consumer
 # health, away posture, observation time). It never acquires the session lock
 # and never infers liveness from a lock file, a session, or a pane.
@@ -660,7 +664,7 @@ next_reply_seq() {
 }
 
 cmd_reply() {
-  local json=0 id body path staging seq
+  local json=0 id body path staging seq bridge
   if [ "${1:-}" = "--json" ]; then
     json=1
     shift
@@ -705,22 +709,44 @@ cmd_reply() {
   } >"$staging"
   mv "$staging" "$REPLIES/$id"
   fm_lock_release "$REPLY_SEQ_LOCK"
+  bridge=$(reply_to_bridge "$id" "$path")
   if [ "$json" -eq 1 ]; then
     need_python
-    python3 - "$id" "$REPLIES/$id" <<'PY'
+    python3 - "$id" "$REPLIES/$id" "$bridge" <<'PY'
 import json, sys
-note_id, path = sys.argv[1], sys.argv[2]
-json.dump({
+note_id, path, bridge = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {
     "schema": "fm-inbox-reply.v1",
     "outcome": "created",
     "id": note_id,
     "path": path,
-}, sys.stdout, separators=(",", ":"))
+}
+if bridge:
+    out["bridge"] = bridge
+json.dump(out, sys.stdout, separators=(",", ":"))
 sys.stdout.write("\n")
 PY
   else
     printf 'replied %s\n' "$id"
+    [ "$bridge" != queued ] || printf 'queued for the Bridge: it counts as sent once the Bridge accepts it (receipts shows when)\n'
   fi
+}
+
+# A reply to a note from the Bridge is queued for the Bridge too. Prints the
+# reply's Bridge state (queued, or unsent <why>), or nothing for any other note.
+reply_to_bridge() {  # <id> <note-path>
+  case "$(note_request_id "$2")" in
+    bridge-?*) ;;
+    *) return 0 ;;
+  esac
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'fm-inbox: reply recorded but not sent to the Bridge: python3 is missing\n' >&2
+    printf 'unsent python3 is missing\n'
+    return 0
+  fi
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    python3 "$FM_ROOT/bin/fm-bridge-chat.py" inbox-reply "$2" "$REPLIES/$1" || true
+  sed -n 1p "$REPLIES/.bridge/$1" 2>/dev/null || true
 }
 
 cmd_receipts() {
@@ -823,12 +849,19 @@ def reply_record(note_id):
     if not (raw_seq.isascii() and raw_seq.isdigit()):
         malformed_replies.append(note_id)
         return None
-    return {
+    rec = {
         "id": note_id,
         "at": meta.get("at"),
         "body": body,
         "cursor": "%012d" % int(raw_seq),
     }
+    # A reply to a note from the Bridge: queued, sent <message id>, refused
+    # <why>, or unsent <why> (bin/fm-bridge-chat.py owns the states).
+    try:
+        rec["bridge"] = (Path(replies_dir) / ".bridge" / note_id).read_text().strip() or None
+    except OSError:
+        pass
+    return rec
 
 # announced is null - not false - for a note written before this home tracked
 # announcement markers: it appended its own wake at creation and left no record
@@ -1195,6 +1228,10 @@ cmd_drain() {
       if [ -f "$INBOX/$id.note" ]; then
         mv "$INBOX/$id.note" "$INBOX/handled/$id.note"
         printf 'acked %s\n' "$id"
+        if [ -f "$CONFIG/bridge-chat" ] && command -v python3 >/dev/null 2>&1; then
+          FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+            python3 "$FM_ROOT/bin/fm-bridge-chat.py" answered "$INBOX/handled/$id.note" >/dev/null 2>&1 || true
+        fi
       else
         printf 'already-acked %s\n' "$id"
       fi

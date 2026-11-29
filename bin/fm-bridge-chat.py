@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""fm-bridge-chat.py - the dialog mirror's Bridge sink: a home's conversation on its lead chat.
+
+The Bridge (the captain's boards app) gives each lead one chat, a board of kind `lead` at
+the fixed address lead-<id>. A message the captain sends there already reaches the home
+through its board-deliver job, as an inbox note. This sink carries the other side: every new
+dialog-mirror entry (bin/fm-host-mirror.sh) is posted, uncapped, to the home's chat, and a
+reply to a note from the Bridge also goes back to where that note came from.
+
+Hooks never wait on the network. A hook only writes a record into this home's local queue and
+starts a detached sender; the sender posts the queue in order, keeps a record whose post failed
+for a reason that can clear (the Bridge unreachable, a 5xx, a 408 or 429) and retries it, and
+parks a record the Bridge refused for good in failed/ with the reason in last-error. A sender
+that has failed for half an hour without a break exits, leaving the queue as it is; the next
+hook, acknowledgement or inbox reply starts another.
+
+WHAT IS POSTED. The mirror decides what counts as dialog, so this sink adds no filter of its
+own: firstmate's own prompts (watcher wakes, guard follow-ups, launch briefs, a harness's
+<task-notification> rewake) never reach it. Each record is one of:
+  - a captain entry: what the captain typed in the terminal, posted marked as typed there;
+  - a main entry: the turn's final reply, posted to the chat unless the turn already put a
+    note on the chat itself (`board.py note lead-<id> ...`): a note by this home's speaker
+    created on the chat since the turn's prompt (a second early, for clock skew, but never
+    before the previous turn's reply), other than a post this sender made, counts;
+  - the same main entry, for each note from the Bridge the turn acknowledged
+    (`fm-inbox.sh drain --ack`), posted to that note's board as a reply to the captain's
+    message, unless the home already answered it there (a speaker's message on that board,
+    newer than the captain's, replying to the same thread, not posted by this sender) or
+    answered it with `fm-inbox.sh reply`; when that board is the chat itself the reply is
+    posted once;
+  - an inbox reply: `fm-inbox.sh reply <id>` on a note from the Bridge, posted to the note's
+    board as a reply to the captain's message;
+  - a notice: the plain sentence that this home's mirror stopped (or started again) writing,
+    so a chat is never left silently empty.
+A message the captain sent on the Bridge is never posted again: it reaches the home as an
+inbox note, which the mirror does not record as dialog.
+A text longer than the Bridge takes in one note (20000 characters) is posted in numbered parts.
+
+THE TURN. The prompt-submit hook records the turn's start (state/bridge-chat/turn.json) for
+every prompt, mirrored or not, so a turn a notification started still has a start. An
+acknowledged note from the Bridge is added to the current turn; the turn's next mirrored reply
+takes those notes with it.
+
+INBOX REPLIES. A reply to a note from the Bridge counts as sent only once the Bridge accepts it.
+Its state is state/inbox/.replies/.bridge/<note id>, one line: `queued`, `sent <message id>`,
+`refused <reason>`, or `unsent <reason>` when this home names no Bridge address; fm-inbox.sh
+receipts reports it.
+
+CONFIGURATION. The optional, gitignored config/bridge-chat (docs/configuration.md "Bridge
+chat") turns the sink on, with one `key=value` per line: `url=` the Bridge's base address and
+`lead=` this home's roster id on the Bridge (main, dpz, ui, bliss). Without the file the mirror
+behaves exactly as before and an inbox reply to a Bridge note is recorded but reported unsent.
+A line this file does not know, or a malformed value, turns the sink off and is reported by
+`status`.
+
+STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
+sender.lock, last-error, sent (the message ids this sender posted, newest 500), turn.json, and
+writing (the mirror state the chat was last told). Every record is written beside its target
+and renamed into place, so the sender never reads half a record.
+
+Usage:
+  fm-bridge-chat.py record <captain|main> <0|1>   text on stdin; 1 when the mirror recorded it
+  fm-bridge-chat.py writing <writing|host-off|no-lock>
+  fm-bridge-chat.py answered <note-file>
+  fm-bridge-chat.py inbox-reply <note-file> <reply-file>
+  fm-bridge-chat.py send [--once]
+  fm-bridge-chat.py status
+record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
+on stderr when the reply cannot reach the Bridge); send exits 0, or 1 when --once stopped on a
+post that may clear; status prints the sink's configuration, queue and last error.
+
+Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
+FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+NOTE_LIMIT = 20000
+PART_ROOM = NOTE_LIMIT - 40
+SENT_KEEP = 500
+TIMEOUT = 10
+SKEW = 1.0
+BACKOFF_FIRST = 15
+BACKOFF_MAX = 300
+GIVE_UP = 1800
+LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+MID_RE = re.compile(r"^[0-9]{1,18}$")
+KNOWN_KEYS = ("url", "lead")
+
+SCRIPT = Path(__file__).resolve()
+HOME = Path(os.environ.get("FM_HOME") or SCRIPT.parent.parent)
+STATE = Path(os.environ.get("FM_STATE_OVERRIDE") or HOME / "state")
+CONFIG = Path(os.environ.get("FM_CONFIG_OVERRIDE") or HOME / "config")
+SINK = STATE / "bridge-chat"
+QUEUE = SINK / "queue"
+FAILED = SINK / "failed"
+REPLY_STATE = STATE / "inbox" / ".replies" / ".bridge"
+
+
+class Transient(Exception):
+    """A post that may succeed later: keep the record and retry it."""
+
+
+class Refused(Exception):
+    """The Bridge refused the post for good."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+
+
+# ------------------------------------------------------------------ configuration
+
+
+def read_config() -> tuple[dict[str, str], str]:
+    """The sink's settings, and a problem sentence when the file is present but unusable."""
+    path = CONFIG / "bridge-chat"
+    if not path.exists():
+        return {}, ""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as exc:
+        return {}, f"{path} cannot be read: {exc}"
+    settings: dict[str, str] = {}
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or key not in KNOWN_KEYS or key in settings:
+            return {}, f"{path} has a line it does not take: {raw.strip()!r}"
+        settings[key] = value
+    url = settings.get("url", "")
+    if url and not re.match(r"^https?://[^\s/]+(/[^\s]*)?$", url):
+        return {}, f"{path} url= is not an http address: {url!r}"
+    lead = settings.get("lead", "")
+    if lead and not LEAD_RE.match(lead):
+        return {}, f"{path} lead= is not a roster id: {lead!r}"
+    if not url:
+        return {}, f"{path} names no url="
+    settings["url"] = url.rstrip("/")
+    return settings, ""
+
+
+# ------------------------------------------------------------------ local records
+
+
+def store(path: Path, value: object) -> None:
+    """Publish a complete owner-only file beside its target."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as file:
+            if isinstance(value, str):
+                file.write(value)
+            else:
+                json.dump(value, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def load(path: Path) -> object | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def locked(name: str):
+    SINK.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (SINK / name).open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def enqueue(record: dict) -> None:
+    record.setdefault("epoch", time.time())
+    name = f"{time.time_ns():020d}-{secrets.token_hex(4)}.json"
+    store(QUEUE / name, record)
+    if os.environ.get("FM_BRIDGE_CHAT_NO_SPAWN") != "1":
+        start_sender()
+
+
+def start_sender() -> None:
+    with contextlib.suppress(OSError):
+        subprocess.Popen(  # noqa: S603 - this script in sender mode
+            [sys.executable, str(SCRIPT), "send"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
+
+
+def note_fields(path: Path) -> dict | None:
+    """The Bridge message a note from the Bridge carries, or None for any other note."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    head, sep, body = text.partition("\n--\n")
+    if not sep:
+        return None
+    meta = dict(line.split("=", 1) for line in head.splitlines() if "=" in line)
+    request = meta.get("request_id", "")
+    if not request.startswith("bridge-"):
+        return None
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(message, dict):
+        return None
+    slug, mid = message.get("slug"), message.get("id")
+    if not isinstance(slug, str) or not SLUG_RE.match(slug):
+        return None
+    if isinstance(mid, bool) or not MID_RE.match(str(mid)):
+        return None
+    thread = message.get("reply_to")
+    if isinstance(thread, bool) or not MID_RE.match(str(thread or "")):
+        thread = mid
+    return {"note": meta.get("id", path.stem), "slug": slug, "message": int(mid), "thread": int(thread)}
+
+
+# ------------------------------------------------------------------ hook-side commands
+
+
+def cmd_record(tag: str, mirrored: str) -> None:
+    text = sys.stdin.read()
+    settings, _ = read_config()
+    if not settings.get("lead"):
+        return
+    with locked("turn.lock"):
+        turn = load(SINK / "turn.json")
+        turn = turn if isinstance(turn, dict) else {}
+        last_stop = turn.get("last_stop") or 0
+        origins = []
+        if tag == "captain":
+            # A note the previous turn made came before that turn's reply, so the
+            # window opens no earlier than it, however close the turns are.
+            turn = {"epoch": max(time.time() - SKEW, last_stop), "last_stop": last_stop, "origins": []}
+        else:
+            if mirrored == "1":
+                origins = [o for o in turn.get("origins", []) if isinstance(o, dict)]
+                turn["origins"] = []
+            turn["last_stop"] = time.time()
+        store(SINK / "turn.json", turn)
+    announce_writing("writing", settings)
+    if mirrored != "1" or not text.strip():
+        return
+    chat = f"lead-{settings['lead']}"
+    if tag == "captain":
+        targets = [{"slug": chat, "lead": settings["lead"]}]
+        body = f"(Josh, typed in the terminal)\n\n{text}"
+    else:
+        body = text
+        since = turn.get("epoch")
+        lead_target = {"slug": chat, "lead": settings["lead"], "since": since}
+        targets = []
+        for origin in origins:
+            target = {
+                "slug": origin["slug"],
+                "reply_to": origin["thread"],
+                "after": origin["message"],
+                "note": origin["note"],
+            }
+            if origin["slug"] == chat:
+                target.update(lead=settings["lead"], since=since)
+                lead_target = None
+            targets.append(target)
+        if lead_target is not None:
+            targets.insert(0, lead_target)
+    enqueue({"kind": tag, "body": body, "targets": targets})
+
+
+NOTICES = {
+    "host-off": "{lead}'s conversation is not reaching this chat: this home runs without the "
+    "supervision host, so its dialog mirror records nothing. Messages you send here still "
+    "reach {lead}'s inbox.",
+    "no-lock": "{lead}'s conversation is not reaching this chat: the session that is running "
+    "does not hold {lead}'s session lock, so its dialog mirror records nothing. Messages you "
+    "send here still wait in {lead}'s inbox.",
+    "writing": "{lead}'s conversation is reaching this chat again.",
+}
+
+
+def announce_writing(state: str, settings: dict[str, str]) -> None:
+    lead = settings.get("lead")
+    if not lead:
+        return
+    with locked("turn.lock"):
+        try:
+            last = (SINK / "writing").read_text().strip()
+        except OSError:
+            last = "writing"
+        if last == state:
+            return
+        store(SINK / "writing", state + "\n")
+    enqueue(
+        {
+            "kind": "notice",
+            "body": NOTICES[state].format(lead=lead),
+            "targets": [{"slug": f"lead-{lead}", "lead": lead}],
+        }
+    )
+
+
+def cmd_writing(state: str) -> None:
+    if state not in NOTICES:
+        sys.exit(2)
+    settings, _ = read_config()
+    announce_writing(state, settings)
+
+
+def cmd_answered(note: str) -> None:
+    settings, _ = read_config()
+    origin = note_fields(Path(note))
+    if not settings or origin is None:
+        return
+    with locked("turn.lock"):
+        turn = load(SINK / "turn.json")
+        if not isinstance(turn, dict):
+            return
+        origins = [o for o in turn.get("origins", []) if o.get("note") != origin["note"]]
+        store(SINK / "turn.json", {**turn, "origins": [*origins, origin]})
+
+
+def cmd_inbox_reply(note: str, reply: str) -> None:
+    origin = note_fields(Path(note))
+    if origin is None:
+        return
+    try:
+        text = Path(reply).read_text().partition("\n--\n")[2]
+    except OSError:
+        return
+    settings, problem = read_config()
+    state = REPLY_STATE / origin["note"]
+    if not settings:
+        why = problem or "this home names no Bridge address in config/bridge-chat"
+        store(state, f"unsent {why}\n")
+        print(f"fm-inbox: reply recorded but not sent to the Bridge: {why}", file=sys.stderr)
+        return
+    store(state, "queued\n")
+    enqueue(
+        {
+            "kind": "inbox-reply",
+            "body": text.rstrip("\n"),
+            "note": origin["note"],
+            "targets": [
+                {
+                    "slug": origin["slug"],
+                    "reply_to": origin["thread"],
+                    "after": origin["message"],
+                }
+            ],
+        }
+    )
+
+
+# ------------------------------------------------------------------ the sender
+
+
+def request(base: str, method: str, path: str, body: dict | None = None) -> object:
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        base + path, data=data, method=method, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:  # noqa: S310
+            payload = json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        if exc.code in (408, 429) or exc.code >= 500:
+            raise Transient(f"the Bridge answered {exc.code}") from exc
+        raise Refused(exc.code, detail) from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise Transient(f"cannot reach the Bridge: {exc}") from exc
+    if isinstance(payload, dict) and "data" in payload:
+        return payload["data"]
+    return payload
+
+
+def messages(base: str, slug: str) -> list[dict] | None:
+    """A board's messages, or None when it cannot be read (a missing chat has none yet)."""
+    try:
+        detail = request(base, "GET", f"/api/boards/{slug}")
+    except Refused:
+        return None
+    found = detail.get("messages") if isinstance(detail, dict) else None
+    return [m for m in found or [] if isinstance(m, dict)]
+
+
+def created(message: dict) -> float:
+    value = message.get("created_at")
+    if not isinstance(value, str):
+        return 0.0
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
+
+
+def sent_ids() -> set[int]:
+    try:
+        return {int(x) for x in (SINK / "sent").read_text().split() if x.isdigit()}
+    except OSError:
+        return set()
+
+
+def remember_sent(mid: int) -> None:
+    try:
+        ids = (SINK / "sent").read_text().split()
+    except OSError:
+        ids = []
+    ids.append(str(mid))
+    store(SINK / "sent", "\n".join(ids[-SENT_KEEP:]) + "\n")
+
+
+def by_speaker(found: list[dict], own: set[int]) -> list[dict]:
+    return [m for m in found if m.get("author") == "firstmate" and m.get("id") not in own]
+
+
+def already_answered(base: str, target: dict) -> bool:
+    """True when the home already put this reply on the board itself."""
+    if target.get("note") and (STATE / "inbox" / ".replies" / target["note"]).is_file():
+        return True
+    if "since" not in target and "after" not in target:
+        return False
+    found = messages(base, target["slug"])
+    if not found:
+        return False
+    mine = by_speaker(found, sent_ids())
+    since = target.get("since")
+    if since is not None and any(created(m) >= since for m in mine):
+        return True
+    after = target.get("after")
+    if after is not None:
+        thread = {after, target.get("reply_to")}
+        if any((m.get("id") or 0) > after and m.get("reply_to") in thread for m in mine):
+            return True
+    return False
+
+
+def parts(body: str) -> list[str]:
+    if len(body) <= NOTE_LIMIT:
+        return [body]
+    chunks = [body[i : i + PART_ROOM] for i in range(0, len(body), PART_ROOM)]
+    return [f"({n}/{len(chunks)})\n{chunk}" for n, chunk in enumerate(chunks, 1)]
+
+
+def landed(base: str, slug: str, text: str, since: float) -> int | None:
+    """After a post whose answer was lost, the message it may have left on the board."""
+    for message in by_speaker(messages(base, slug) or [], sent_ids()):
+        if message.get("body") == text and created(message) >= since - SKEW:
+            return message.get("id")
+    return None
+
+
+def post(base: str, target: dict, text: str) -> int:
+    slug = target["slug"]
+    body: dict = {"body": text}
+    if target.get("reply_to"):
+        body["reply_to"] = target["reply_to"]
+    for attempt in range(2):
+        try:
+            message = request(base, "POST", f"/api/boards/{slug}/notes", body)
+        except Refused as exc:
+            if exc.status == 404 and target.get("lead") and attempt == 0:
+                request(base, "POST", f"/api/agents/leads/{target['lead']}/chat")
+                continue
+            if exc.status == 422 and "reply_to" in body and attempt == 0:
+                body.pop("reply_to")
+                continue
+            raise
+        return int(message["id"]) if isinstance(message, dict) and "id" in message else 0
+    raise Refused(404, f"no board {slug!r}")
+
+
+def deliver(base: str, path: Path, record: dict) -> None:
+    """Post one record, saving its progress after every message, so a retry never repeats one."""
+    pieces = parts(record["body"])
+    for target in record["targets"]:
+        if target.get("done"):
+            continue
+        if not target.get("posted") and not target.get("tried") and already_answered(base, target):
+            target["done"] = "already answered"
+            store(path, record)
+            continue
+        posted = target.get("posted", 0)
+        while posted < len(pieces):
+            text = pieces[posted]
+            mid = landed(base, target["slug"], text, target["tried"]) if target.get("tried") else None
+            if mid is None:
+                target["tried"] = time.time()
+                store(path, record)
+                mid = post(base, target, text)
+            if mid:
+                remember_sent(mid)
+            posted += 1
+            target.update(posted=posted, tried=None, message=mid)
+            store(path, record)
+        target["done"] = "posted"
+        store(path, record)
+    if record.get("kind") == "inbox-reply":
+        last = record["targets"][-1]
+        store(REPLY_STATE / record["note"], f"sent {last.get('message') or 0}\n")
+
+
+def fail_record(path: Path, record: dict, why: str) -> None:
+    FAILED.mkdir(mode=0o700, parents=True, exist_ok=True)
+    store(SINK / "last-error", f"{path.name}: {why}\n")
+    if record.get("kind") == "inbox-reply":
+        store(REPLY_STATE / record["note"], f"refused {why}\n")
+    os.replace(path, FAILED / path.name)
+
+
+def cmd_send(once: bool) -> int:
+    settings, problem = read_config()
+    if not settings:
+        if problem:
+            SINK.mkdir(mode=0o700, parents=True, exist_ok=True)
+            store(SINK / "last-error", problem + "\n")
+        return 0
+    base = settings["url"]
+    SINK.mkdir(mode=0o700, parents=True, exist_ok=True)
+    while True:
+        with (SINK / "sender.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0  # The running sender drains the queue.
+            wait = BACKOFF_FIRST
+            failing_since = None
+            while pending := sorted(QUEUE.glob("*.json")):
+                path = pending[0]
+                record = load(path)
+                if not isinstance(record, dict) or not isinstance(record.get("targets"), list):
+                    fail_record(path, {}, "not a sink record")
+                    continue
+                try:
+                    deliver(base, path, record)
+                except Transient as exc:
+                    store(SINK / "last-error", f"{path.name}: {exc}\n")
+                    failing_since = failing_since or time.time()
+                    if once or time.time() - failing_since > GIVE_UP:
+                        return 1
+                    time.sleep(wait)
+                    wait = min(wait * 2, BACKOFF_MAX)
+                    continue
+                except (Refused, KeyError, TypeError, ValueError) as exc:
+                    fail_record(path, record, str(exc))
+                    continue
+                path.unlink()
+                wait, failing_since = BACKOFF_FIRST, None
+                with contextlib.suppress(FileNotFoundError):
+                    (SINK / "last-error").unlink()
+        # A record queued while this sender was finishing saw its lock and left; look again.
+        if not any(QUEUE.glob("*.json")):
+            return 0
+
+
+def cmd_status() -> None:
+    settings, problem = read_config()
+    if problem:
+        print(f"off: {problem}")
+    elif not settings:
+        print("off: no config/bridge-chat")
+    else:
+        lead = settings.get("lead")
+        print(f"on: {settings['url']}" + (f", chat lead-{lead}" if lead else ", no lead chat"))
+    queued = len(list(QUEUE.glob("*.json")))
+    failed = len(list(FAILED.glob("*.json")))
+    print(f"queued {queued}, failed {failed}")
+    with contextlib.suppress(OSError):
+        print("last error: " + (SINK / "last-error").read_text().strip())
+
+
+def main(argv: list[str]) -> int:
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    if command == "record" and len(args) == 2 and args[0] in ("captain", "main"):
+        cmd_record(*args)
+    elif command == "writing" and len(args) == 1:
+        cmd_writing(args[0])
+    elif command == "answered" and len(args) == 1:
+        cmd_answered(args[0])
+    elif command == "inbox-reply" and len(args) == 2:
+        cmd_inbox_reply(*args)
+    elif command == "send" and args in ([], ["--once"]):
+        return cmd_send(bool(args))
+    elif command == "status" and not args:
+        cmd_status()
+    elif command in ("-h", "--help"):
+        print(__doc__)
+    else:
+        print(__doc__.split("Usage:", 1)[1].split("record, writing", 1)[0], file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main(sys.argv[1:]))
