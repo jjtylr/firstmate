@@ -15,6 +15,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
+| Running a long spec build one fresh session per Done-when item | [Session-by-session builds](#session-by-session-builds-configsession-runner) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -527,6 +528,8 @@ A worker is compacted when all of these hold:
 - Its context, read by `bin/fm-context-size.sh --compaction`, is at least `min-context-tokens`.
 - It has no declared pause whose `until` time falls before the 60th minute after its turn ended.
 - Its busy record reads idle, the backend does not read it busy, its input box reads provably empty, and its turn and transcript are unchanged since the idle time was read.
+- Claude Code's own idle compaction is not turned on for it: no settings file it loads (user settings under its account root, the worktree's `.claude/settings.json` and `.claude/settings.local.json`, then its per-launch `state/<id>.claude-settings.json`, the last that sets it winning) leaves `"idleCompaction"` at `true`, so the two never both compact one idle worker.
+  An unset value counts as off here, because Claude Code's own pass has not been seen firing for these workers.
 
 The `/compact` line asks the worker to keep its launch brief path, steering inbox, status file, branch, decisions made, and remaining steps.
 A later pass confirms the compaction by a transcript marker newer than the `/compact`, or records a failure after five minutes.
@@ -538,6 +541,42 @@ A steering message whose doorbell lands during the compaction is held by Claude 
 
 This feature changes no Claude Code setting.
 `bin/fm-warm-compact-lib.sh` owns the guards, with coverage in [`tests/fm-idle-worker-compact.test.sh`](../tests/fm-idle-worker-compact.test.sh) and that live guard.
+
+## Session-by-session builds (config/session-runner)
+
+A long spec build can run one fresh session per Done-when item instead of one long conversation.
+The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate closes each session once its item passes and starts the next one fresh on the same branch with the same instructions.
+
+To opt a build in, scaffold its brief with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --session-by-session`.
+The flag adds a `# Session by session` section holding the exact line `This build runs session by session.` and the checklist shape firstmate reads: one line per Done-when item under a `## Done when` heading in `PROGRESS.md`, `- [x] <n>. <name>` when the item passes its check and `- [ ] <n>. <name>` when it does not.
+Only a local ship task whose instructions hold that exact line is run this way; every other build runs exactly as before.
+Pi builds are skipped, because a Pi relaunch keeps its conversation.
+
+The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
+When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, and its steering inbox is empty, the pass reads the committed `PROGRESS.md` at the tip of the task's branch:
+
+- A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
+- Items still failing close the session and start the next one through `bin/fm-control.sh <task-id> relaunch`, with a short note naming the items still failing.
+- Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
+- A cap stops the run before the next session starts.
+
+Caps are checked each time a session ends; a session at work is never interrupted.
+The optional home-local `config/session-runner` file may hold these lines:
+
+- `max-sessions=<n>` is the number of sessions after which the run stops (default 8).
+- `max-hours=<n>` is the wall time since the first session started (default 12).
+- `max-tokens=<n>` is the input, output, and cache-write tokens of all sessions together (default 20000000); cache reads are recorded but not counted, because they grow with every call in a long conversation and would reach any useful cap within one session.
+- `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
+- `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
+- `enabled=0` turns the runner off for the whole home.
+
+Blank lines and unusable values keep their defaults, and the file is read at every pass.
+A stop appends one `check: session-runner <task-id> stopped ...` notification naming the reason, and no further session starts.
+
+Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage` from the Claude logs of its window), the items it passed, the items it reopened, the items passing and failing at its end, and how it ended.
+An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
+`bin/fm-session-runner.sh report <task-id>` prints the run's sessions, hours, tokens, and items passed and reopened, which is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
+`bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 

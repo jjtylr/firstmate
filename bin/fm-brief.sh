@@ -24,7 +24,7 @@
 # charters still use a single `{TASK}` charter fill. Firstmate may adjust other
 # sections when the task genuinely deviates (e.g. working an existing external
 # PR instead of shipping a new one).
-# Usage: fm-brief.sh <task-id> <repo-name> --mode <no-mistakes|direct-PR|local-only> [--branch-prefix <prefix>] [--base-branch <branch>] [--forge <none|gerrit|forgejo|external> [--shape squash]] [--pr <auto|manual>] [--herdr-lab]
+# Usage: fm-brief.sh <task-id> <repo-name> --mode <no-mistakes|direct-PR|local-only> [--branch-prefix <prefix>] [--base-branch <branch>] [--forge <none|gerrit|forgejo|external> [--shape squash]] [--pr <auto|manual>] [--herdr-lab] [--session-by-session]
 #        fm-brief.sh <task-id> <repo-name> --scout [--base-branch <branch>] [--herdr-lab]
 #        fm-brief.sh <task-id> --secondmate {<project>...|--no-projects}
 #   --scout writes the scout contract instead: the deliverable is a report at
@@ -53,6 +53,11 @@
 #   after scaffolding and the caller-supplied repo string cannot reliably
 #   identify this repo. Briefs made without it carry a loud declaration so an
 #   omitted contract cannot be silent.
+#   --session-by-session (ship only) runs a long spec build one fresh session
+#   per Done-when item: it adds a "Session by session" section carrying the
+#   opt-in line bin/fm-session-runner-lib.sh looks for and the PROGRESS.md
+#   checklist shape it reads. docs/configuration.md "Session-by-session builds"
+#   owns what the runner then does.
 # For ship tasks, --mode is REQUIRED and shapes the definition of done. Firstmate
 # resolves it per task at intake (AGENTS.md section 7); data/projects.md holds the
 # captain's standing posture as context, and this script never reads it:
@@ -233,6 +238,7 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 case "$CONFIG" in /*) ;; *) CONFIG="$PWD/$CONFIG" ;; esac
 KIND=ship
 HERDR_LAB=0
+SESSION_BY_SESSION=0
 NO_PROJECTS=0
 MODE=
 MODE_SET=0
@@ -275,6 +281,7 @@ for a in "$@"; do
     --scout) KIND=scout ;;
     --secondmate) KIND=secondmate ;;
     --herdr-lab) HERDR_LAB=1 ;;
+    --session-by-session) SESSION_BY_SESSION=1 ;;
     --no-projects) NO_PROJECTS=1 ;;
     --mode) want_value=mode ;;
     --mode=*) MODE=${a#--mode=}; MODE_SET=1 ;;
@@ -419,6 +426,11 @@ printf -v BRANCH_Q '%q' "$BRANCH"
 
 if [ "$KIND" = secondmate ] && [ "$HERDR_LAB" -eq 1 ]; then
   echo "error: --herdr-lab applies only to crewmate ship or scout briefs" >&2
+  exit 1
+fi
+
+if [ "$SESSION_BY_SESSION" -eq 1 ] && [ "$KIND" != ship ]; then
+  echo "error: --session-by-session applies only to ship briefs" >&2
   exit 1
 fi
 
@@ -811,6 +823,20 @@ case "$MODE" in
 esac
 RULE1=$(fm_ship_rule_one "$MODE" "$ID" "$BRANCH" "$FORGE" "$BASE_BRANCH") || exit 1
 DOD=$(fm_dod_block "$MODE" "$ID" "$BRANCH" "$FORGE" "$BASE_BRANCH" "$UPSTREAM_CONSENT" "$PR_TEXT") || exit 1
+SESSION_SECTION=
+if [ "$SESSION_BY_SESSION" -eq 1 ]; then
+# shellcheck source=bin/fm-session-runner-lib.sh
+. "$SCRIPT_DIR/fm-session-runner-lib.sh"
+SESSION_SECTION="# Session by session
+$FM_SESSION_RUNNER_LINE
+Keep \`PROGRESS.md\` at the root of your branch as the spec's \"How this build keeps its notes\" says, and list the spec's Done-when items in it as a checklist under a \`## Done when\` heading, one line per item: \`- [x] <n>. <short name>\` once the item passes its check and \`- [ ] <n>. <short name>\` while it does not, where <n> is the item's number in the spec.
+Firstmate reads only the committed \`PROGRESS.md\` at the tip of \`$BRANCH\`, never your working copy, so commit it every time it changes.
+Each session takes the next item that is not passing; when that item passes, update \`PROGRESS.md\`, commit the work and the file, and end your turn: firstmate then starts a fresh session on this branch with these same instructions.
+When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
+Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
+
+"
+fi
 
 cat > "$BRIEF" <<EOF
 You are a crewmate: an autonomous worker agent managed by firstmate. Work on your own; do not wait for a human.
@@ -866,7 +892,7 @@ You may correct information there that is factually wrong - including informatio
 Remove entries your work shows are stale, and never add quotes of the captain, delivery posture, or private strategy.
 A correction or addition edits only that text: do not run \`$FM_ROOT/bin/fm-ensure-agents-md.sh\`, create either file, or add pointer sections alongside it.
 
-$DOD
+$SESSION_SECTION$DOD
 EOF
 append_brief_include
 if [ "$PR_TEXT" = manual ]; then

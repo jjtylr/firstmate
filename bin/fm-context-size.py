@@ -13,6 +13,12 @@ compaction_age_seconds, the age of the newest compaction marker in the tail
 or null, and log_signature, an opaque identity of the log that changes
 whenever it is written; bin/fm-warm-compact-lib.sh's idle worker compaction
 reads them.
+With --usage <meta> <start-epoch> <end-epoch> (local Claude tasks only) it
+instead sums the token usage of every model call made in that window by the
+task's conversations in its working directory, subagent logs included, as
+{status, input, output, cache_read, cache_write, requests}; each call counts
+once however many log lines repeat it. bin/fm-session-runner-lib.sh records
+each session of a session-by-session build with it.
 """
 import datetime
 import json
@@ -190,7 +196,82 @@ def local_observation(meta, compaction=False):
     return unknown("no assistant usage in bounded tail")
 
 
+def event_epoch(event):
+    stamp = event.get("timestamp")
+    try:
+        if isinstance(stamp, str):
+            parsed = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                return parsed.timestamp()
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def usage_window(meta, start, end):
+    if meta.get("harness") != "claude":
+        return dict(status="not_read", reason="unsupported harness")
+    if meta.get("remote_host"):
+        return dict(status="unknown", reason="unsupported remote task")
+    cwd = meta.get("worktree")
+    if not cwd or not os.path.isabs(cwd):
+        return dict(status="unknown", reason="missing working directory")
+    account = meta.get("account")
+    if account and account != "ordinary" and not os.path.isabs(account):
+        return dict(status="unknown", reason="invalid recorded account root")
+    root = Path(account) if account and account != "ordinary" else Path.home() / ".claude"
+    directory = root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    keys = (("input", "input_tokens"), ("output", "output_tokens"),
+            ("cache_read", "cache_read_input_tokens"),
+            ("cache_write", "cache_creation_input_tokens"))
+    calls = {}
+    for log in directory.rglob("*.jsonl"):
+        try:
+            if log.stat().st_mtime < start:
+                continue
+            stream = log.open("rb")
+        except OSError:
+            continue
+        with stream:
+            for number, line in enumerate(stream):
+                if b'"usage"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    message = event.get("message")
+                    if not isinstance(message, dict) or message.get("role") != "assistant":
+                        continue
+                    usage = message.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    epoch = event_epoch(event)
+                    if epoch is None or epoch < start or epoch > end:
+                        continue
+                    # Claude Code writes one line per content block, each
+                    # repeating the call's usage, so a call counts once.
+                    ident = message.get("id") or event.get("requestId") or "%s:%d" % (log, number)
+                    row = calls.setdefault(ident, dict.fromkeys(name for name, _ in keys))
+                    for name, key in keys:
+                        value = usage.get(key, 0)
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                                or not math.isfinite(value) or value < 0:
+                            continue
+                        row[name] = max(row[name] or 0, int(value))
+                except (ValueError, AttributeError, TypeError):
+                    continue
+    totals = dict(status="read", requests=len(calls))
+    for name, _ in keys:
+        totals[name] = sum(row[name] or 0 for row in calls.values())
+    return totals
+
+
 def observe(args):
+    if len(args) == 4 and args[0] == "--usage":
+        try:
+            start, end = int(args[2]), int(args[3])
+        except ValueError:
+            return dict(status="unknown", reason="invalid usage window")
+        return usage_window(read_meta(args[1]), start, end)
     if len(args) == 2 and args[0] == "--compaction":
         meta = read_meta(args[1])
         if meta.get("harness") != "claude":

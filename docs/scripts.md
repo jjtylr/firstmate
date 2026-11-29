@@ -28,6 +28,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-secondmate-restart.sh` | Persist open conversational work, then restart eligible second mates or report the fallback outcome |
 | `fm-secondmate-restart-lib.sh` | Shared second-mate restart capability and persistence-request contract |
 | `fm-supervisor-clear.sh` | Give main and each second mate a fresh conversation once theirs passes the set size, after it saves its open work |
+| `fm-session-runner.sh` | Run opted-in long builds one fresh session per Done-when item, stopping at the caps, and print a run's summary |
+| `fm-session-runner-lib.sh` | Session-by-session build rules, `PROGRESS.md` reading, and session records |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |
 | `fm-remote-job-worker.sh` | Long-lived remote queue worker for tracked `fm-*.sh` commands in the account runtime |
