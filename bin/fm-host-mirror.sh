@@ -17,7 +17,8 @@
 # the very end of the message trimmed. A prompt the shared operational-input
 # protocol classifies
 # (bin/fm-operational-input.sh: watcher wakes, guard follow-ups, launch briefs)
-# is fleet machinery, not dialog, and is dropped, and so is a prompt that opens
+# is fleet machinery, not dialog, and is dropped, and so is one of firstmate's
+# own doorbell lines (doorbell() below names which), and a prompt that opens
 # with the wrapper a harness puts around a turn it started itself: Claude
 # submits its Stop-hook rewake inside <task-notification>, with no other field
 # to tell it from a typed prompt (tests/fm-host-mirror-live-e2e.test.sh proves
@@ -28,6 +29,13 @@
 # hook runs in a genuine primary checkout, and this session holds the fleet
 # lock, so a home that opted out or never opted in, a crewmate worktree, and a
 # read-only second session write nothing and print nothing.
+#
+# BRIDGE SINK. A home that names a Bridge chat (config/bridge-chat) also hands
+# every new entry, uncapped, to bin/fm-bridge-chat.py, which queues it locally
+# and posts it from a detached sender to the home's lead chat; that script owns
+# what is posted where. Its primary session tells the chat plainly when this
+# mirror records nothing because the home runs without the host or no live
+# session holds the lock.
 #
 # FILE. $STATE/.host-mirror.jsonl, one JSON object per line:
 #   {"seq":N,"epoch":N,"key":"<main session>","id":"<source id>",
@@ -114,8 +122,12 @@ case "${1:-}" in
     ;;
   hook)
     # The home gate runs before anything else is sourced or created, so a
-    # home that does not run the host stays inert.
-    fm_supervision_host_enabled "$CONFIG" "${2:-}" || exit 0
+    # home that does not run the host stays inert, unless it names a Bridge
+    # chat, which is then told plainly that this mirror records nothing.
+    if ! fm_supervision_host_enabled "$CONFIG" "${2:-}"; then
+      [ -f "$CONFIG/bridge-chat" ] || exit 0
+      HOOK_HOST_OFF=1
+    fi
     ;;
   feed|commit|check) ;;
   -h|--help) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -156,13 +168,66 @@ writer_in_scope() {
   fm_primary_scope_matches "$FM_ROOT" "$STATE" && fm_session_lock_owned_by_self "$STATE"
 }
 
+# The Bridge sink (bin/fm-bridge-chat.py), only for a home that names a chat.
+# It writes a local record and starts a detached sender, so a turn never waits
+# on the network; dialog reaches it on stdin, never on an argument list.
+bridge_chat() {  # <record|writing> <args...>  (record text on stdin)
+  [ -f "$CONFIG/bridge-chat" ] && command -v python3 >/dev/null 2>&1 || return 0
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    python3 "$SCRIPT_DIR/fm-bridge-chat.py" "$@" >/dev/null 2>&1 || true
+}
+
+# A primary session whose mirror records nothing tells its chat why, once:
+# the home runs without the host, or no live session holds the fleet lock. A
+# lock another live session holds is that session's to write, so a read-only
+# second session says nothing, and so do a crewmate worktree and a stray hook.
+bridge_chat_not_writing() {  # <host-off|unowned>
+  [ -f "$CONFIG/bridge-chat" ] || return 0
+  # shellcheck source=bin/fm-primary-scope-lib.sh
+  . "$SCRIPT_DIR/fm-primary-scope-lib.sh"
+  fm_primary_scope_matches "$FM_ROOT" "$STATE" || return 0
+  if [ "$1" = host-off ]; then
+    bridge_chat writing host-off </dev/null
+    return 0
+  fi
+  # shellcheck source=bin/fm-session-lock-lib.sh
+  . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+  fm_session_lock_foreign_owner_live "$STATE" && return 0
+  bridge_chat writing no-lock </dev/null
+}
+
 operational() {  # <text>
   printf '%s' "$1" | "$SCRIPT_DIR/fm-operational-input.sh" classify >/dev/null 2>&1
 }
 
+# Firstmate's own doorbell lines, which a harness that strips invisible
+# characters receives in place of an envelope: an operational doorbell whose
+# record sits in this home's operational inbox, and the steering doorbell for
+# this session's own inbox ($FM_TASK_INBOX, which every launch exports). Each
+# library that owns a line is loaded only for a prompt that opens like one.
+doorbell() {  # <text>
+  local line
+  case "$1" in
+    ': Firstmate operational input waiting: '*)
+      # shellcheck source=bin/fm-operational-input.sh
+      (. "$SCRIPT_DIR/fm-operational-input.sh" && fm_operational_doorbell_kind "$1" "$STATE" _kind) >/dev/null 2>&1
+      ;;
+    ': Firstmate instruction waiting: '*)
+      [ -n "${FM_TASK_INBOX:-}" ] || return 1
+      # shellcheck source=bin/fm-task-inbox-lib.sh
+      line=$(. "$SCRIPT_DIR/fm-task-inbox-lib.sh" && fm_task_inbox_doorbell_line "$FM_TASK_INBOX/0.msg") 2>/dev/null \
+        || return 1
+      [ "$1" = "$line" ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # Append one entry. The caller holds nothing; this takes the mirror lock.
 # Returns 1 when the entry could not be recorded; an entry dropped by design
-# (injected, operational, or already recorded) returns 0.
+# (injected, operational, or already recorded) returns 0. APPENDED is 1 only
+# when this call wrote a new entry.
+APPENDED=0
 append_entry() {  # <captain|main> <text> [<id>]
   local tag=$1 text=$2 id=${3:-} key last seq tmp record digest lines=0 recorded=/dev/null
   if [ "$tag" = captain ]; then
@@ -170,6 +235,7 @@ append_entry() {  # <captain|main> <text> [<id>]
       '<task-notification>'*) return 0 ;;
     esac
     ! operational "$text" || return 0
+    ! doorbell "$text" || return 0
   fi
   key=$(fm_supervision_host_main_key "$STATE") || return 1
   # Keep dialog off process argument lists and refuse an unavailable digest
@@ -231,6 +297,7 @@ append_entry() {  # <captain|main> <text> [<id>]
     fm_lock_release "$LOCK"
     return 1
   fi
+  APPENDED=1
   fm_lock_release "$LOCK"
 }
 
@@ -265,8 +332,16 @@ case "$1" in
     TAG=$(printf '%s\n' "$PARSED" | sed -n '1p')
     ID=$(printf '%s\n' "$PARSED" | sed -n '2p')
     TEXT=$(printf '%s\n' "$PARSED" | sed '1,2d')
-    writer_in_scope || exit 0
+    if [ "${HOOK_HOST_OFF:-0}" = 1 ]; then
+      bridge_chat_not_writing host-off
+      exit 0
+    fi
+    if ! writer_in_scope; then
+      bridge_chat_not_writing unowned
+      exit 0
+    fi
     append_entry "$TAG" "$TEXT" "$ID"
+    printf '%s' "$TEXT" | bridge_chat record "$TAG" "$APPENDED"
     exit 0
     ;;
   commit)

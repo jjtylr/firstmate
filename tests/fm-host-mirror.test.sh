@@ -185,6 +185,29 @@ test_operational_foreign_and_unowned_input_is_dropped() {
 # Dialog is recorded as said: a line ending in spaces, blank lines, and
 # indentation inside a message survive, and only the whitespace at the very
 # end of the message is trimmed.
+# Firstmate's own doorbell lines are machinery, not the captain's words: an
+# operational doorbell whose record is in this home's operational inbox, and
+# the steering doorbell for this session's own $FM_TASK_INBOX. The same line
+# naming no record, or another inbox, is dialog like any other prompt.
+test_firstmate_doorbells_are_not_dialog() {
+  local home doorbell steer
+  home=$(make_home doorbells)
+  doorbell=$(printf 'launch' | FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-operational-input.sh" record launch-brief) \
+    || fail "an operational doorbell record should be written"
+  mkdir -p "$TMP_ROOT/parent/mine.inbox"
+  steer=": Firstmate instruction waiting: list \"\$FM_TASK_INBOX\"/*.msg in your 'mine.inbox' steering inbox, read and act on each in numeric order, then mv each into its handled/."
+  DOORBELL=$doorbell STEER=$steer FM_TASK_INBOX="$TMP_ROOT/parent/mine.inbox" as_session "$home" "$SAY"'
+    say captain "$DOORBELL"
+    say captain "$STEER"
+    say captain "${DOORBELL%/*}/missing.msg${DOORBELL##*.msg}"
+    say captain "${STEER/mine.inbox/other.inbox}"
+  ' || fail "a writer failed"
+  assert_equals "captain|${doorbell%/*}/missing.msg${doorbell##*.msg}
+captain|${steer/mine.inbox/other.inbox}" "$(entries "$home")" \
+    "only a doorbell with its record in this home, or for this session's own steering inbox, is machinery"
+  pass "mirror: firstmate's operational and steering doorbells are not mirrored as the captain's words"
+}
+
 test_internal_whitespace_is_recorded_verbatim() {
   local home
   home=$(make_home whitespace)
@@ -521,6 +544,7 @@ test_only_proven_writers_are_verified
 test_home_that_opted_out_is_untouched
 test_home_without_the_file_mirrors_only_claude
 test_operational_foreign_and_unowned_input_is_dropped
+test_firstmate_doorbells_are_not_dialog
 test_internal_whitespace_is_recorded_verbatim
 test_entries_are_deduplicated_and_capped
 test_a_different_reply_under_the_same_id_is_recorded

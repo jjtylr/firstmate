@@ -1,0 +1,15 @@
+{
+  "background_tasks": [],
+  "cwd": "/fixture/primary",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "last_assistant_message": "ok",
+  "permission_mode": "auto",
+  "prompt_id": "9e3e696d-a4f2-46a8-a2d9-4435c9c67fa5",
+  "session_crons": [],
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "stop_hook_active": false,
+  "transcript_path": "/fixture/transcript.jsonl"
+}
