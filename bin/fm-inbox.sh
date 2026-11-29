@@ -65,6 +65,8 @@
 # Each reply is stamped with a durable per-home sequence, so the receipts cursor
 # is a strict total order and two replies recorded in the same second are both
 # readable. One reply per note: a second one is refused.
+# A note the Bridge delivered (request id bridge-<message id>) is answered on
+# the Bridge instead; its wake names the board command (bridge_note_summary).
 # `ready` is the read-only primary-readiness projection (lock, wake-consumer
 # health, away posture, observation time). It never acquires the session lock
 # and never infers liveness from a lock file, a session, or a pane.
@@ -287,6 +289,73 @@ note_summary_from_body() {
   printf '%s' "$1" | tr '\n\t' '  ' | cut -c1-100
 }
 
+# A note delivered by the Bridge (the captain's boards app) carries
+# request_id=bridge-<message id> and a body that is the Bridge message as JSON
+# (id, slug, card_key, kind, body). Its answer belongs on the Bridge, not in this
+# inbox's reply record, so its wake says where it came from and names the board
+# command that answers it: `board.py note <slug> "<answer>" --to <message id>`.
+# The board tool's location is the home's own (config/board-tool), so only the
+# command form is printed. A body that does not parse, or lacks a safe slug,
+# still wakes: it falls back to the plain summary plus the Bridge message id.
+# Every other note keeps the plain summary.
+note_request_id() {  # <path>
+  sed -n '/^--$/q;s/^request_id=//p' "$1" | head -n 1
+}
+
+bridge_note_summary() {  # <message-id> <body>
+  local mid=$1 body=$2 fields slug card text
+  fields=$(printf '%s' "$body" | python3 -c '
+import json, re, sys
+try:
+    msg = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(msg, dict):
+    sys.exit(1)
+safe = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+slug = msg.get("slug")
+card = msg.get("card_key")
+mid = msg.get("id")
+if not isinstance(slug, str) or not safe.match(slug):
+    sys.exit(1)
+if isinstance(mid, bool) or not isinstance(mid, (int, str)) or not safe.match(str(mid)):
+    mid = ""
+if not isinstance(card, str) or not safe.match(card):
+    card = ""
+text = msg.get("body")
+if not isinstance(text, str):
+    text = ""
+print(slug); print(card); print(mid); print(" ".join(text.split()))
+' 2>/dev/null) || fields=""
+  if [ -z "$fields" ]; then
+    printf 'from the Bridge, message %s - %s\n' "$mid" "$(note_summary_from_body "$body")"
+    return 0
+  fi
+  slug=$(printf '%s\n' "$fields" | sed -n 1p)
+  card=$(printf '%s\n' "$fields" | sed -n 2p)
+  [ -z "$(printf '%s\n' "$fields" | sed -n 3p)" ] || mid=$(printf '%s\n' "$fields" | sed -n 3p)
+  text=$(printf '%s\n' "$fields" | sed -n '4,$p')
+  printf 'from the Bridge, board %s, message %s%s - %s - answer it on the Bridge: board.py note %s "<answer>" --to %s\n' \
+    "$slug" "$mid" "${card:+, card $card}" "$(note_summary_from_body "$text")" "$slug" "$mid"
+}
+
+note_wake_summary() {  # <request-id> <body>
+  case "$1" in
+    bridge-?*)
+      if command -v python3 >/dev/null 2>&1; then
+        bridge_note_summary "${1#bridge-}" "$2"
+      else
+        printf 'from the Bridge, message %s - %s\n' "${1#bridge-}" "$(note_summary_from_body "$2")"
+      fi
+      ;;
+    *) note_summary_from_body "$2" ;;
+  esac
+}
+
+note_summary_from_path() {  # <path>
+  note_wake_summary "$(note_request_id "$1")" "$(read_note_body "$1")"
+}
+
 write_note_file() {  # <path> <id> <source> <body> [extra] [request-id]
   local path=$1 id=$2 source=$3 body=$4 extra=${5:-} request_id=${6:-}
   {
@@ -441,7 +510,7 @@ queue_note() {
     if [ -f "$reserved" ]; then
       id=$(publish_from_reservation "$request_id" "$source" "$body" "$extra") \
         || die "request id $request_id is reserved but unreadable; retry the same request id"
-      summary=$(note_summary_from_body "$(read_note_body "$(note_path "$id")")")
+      summary=$(note_summary_from_path "$(note_path "$id")")
       finish_note_result replay "$id" "$request_id" "$json" "$strict" "$summary"
       return $?
     fi
@@ -453,12 +522,12 @@ queue_note() {
       rm -f "$tmp"
       id=$(publish_from_reservation "$request_id" "$source" "$body" "$extra") \
         || die "request id $request_id is reserved but unreadable; retry the same request id"
-      summary=$(note_summary_from_body "$(read_note_body "$(note_path "$id")")")
+      summary=$(note_summary_from_path "$(note_path "$id")")
       finish_note_result replay "$id" "$request_id" "$json" "$strict" "$summary"
       return $?
     fi
     mv "$tmp" "$INBOX/$id.note"
-    summary=$(note_summary_from_body "$body")
+    summary=$(note_wake_summary "$request_id" "$body")
     finish_note_result created "$id" "$request_id" "$json" "$strict" "$summary"
     return $?
   fi
@@ -511,7 +580,7 @@ cmd_announce() {
   [ -n "$id" ] || die "usage: fm-inbox.sh announce [--json] <id>"
   valid_note_id "$id" || die "invalid note id"
   path=$(note_path "$id") || die "no such note: $id"
-  summary=$(note_summary_from_body "$(read_note_body "$path")")
+  summary=$(note_summary_from_path "$path")
   state=$(note_announce_state "$id" "$path")
   if [ "$state" != true ] && [ "$path" = "$INBOX/handled/$id.note" ]; then
     state=acknowledged
