@@ -189,7 +189,11 @@ fm_warm_compact_engine() {
 #     twice, for example after Claude Code's own idle compaction);
 #   - holds at least min-context-tokens (bin/fm-context-size.sh --compaction);
 #   - has no declared pause that ends before FM_IDLE_COMPACT_HORIZON seconds
-#     after the turn ended.
+#     after the turn ended;
+#   - does not have Claude Code's own idle compaction turned on explicitly
+#     ("idleCompaction": true in a settings file it loads; see
+#     fm_idle_compact_native_on), so the two passes never both run. Unset reads
+#     as off here, because Claude Code's own pass has not been seen firing.
 # Before typing, the semantic classifier must still read idle, the
 # fm_warm_compact_type guards must pass (native state not busy, composer
 # provably empty), and the busy record and the transcript must be unchanged
@@ -255,6 +259,26 @@ fm_idle_compact_verdict() {
   printf 'due\n'
 }
 
+# fm_idle_compact_native_on <state-dir> <meta>: succeed when the settings files
+# the worker's Claude Code loads, in precedence order (user settings under its
+# recorded account root, the worktree's .claude/settings.json and
+# settings.local.json, then the per-launch state/<id>.claude-settings.json),
+# leave "idleCompaction" set to true. The last file that sets it wins.
+fm_idle_compact_native_on() {
+  local state=$1 meta=$2 account wt id file value effective=
+  account=$(fm_meta_get "$meta" account)
+  case "$account" in /*) ;; *) account=${CLAUDE_CONFIG_DIR:-$HOME/.claude} ;; esac
+  wt=$(fm_meta_get "$meta" worktree)
+  id=$(basename "$meta" .meta)
+  for file in "$account/settings.json" ${wt:+"$wt/.claude/settings.json" "$wt/.claude/settings.local.json"} \
+    "$state/$id.claude-settings.json"; do
+    [ -f "$file" ] || continue
+    value=$(jq -r 'if type == "object" and has("idleCompaction") then .idleCompaction | tostring else empty end' "$file" 2>/dev/null) || continue
+    [ -z "$value" ] || effective=$value
+  done
+  [ "$effective" = true ]
+}
+
 # fm_idle_compact_text <data-dir> <state-dir> <id> <branch> prints the /compact
 # line, which names what the worker must keep.
 fm_idle_compact_text() {
@@ -301,7 +325,7 @@ fm_idle_compact_record_get() {  # <state-dir> <id> <key>
 }
 
 # fm_idle_compact_worker <config-dir> <state-dir> <data-dir> <meta> <id> <now>
-# prints skip|off|spell|young|late|compacted|small|paused|busy|composer|changed|sent|failed.
+# prints skip|off|spell|young|late|native|compacted|small|paused|busy|composer|changed|sent|failed.
 fm_idle_compact_worker() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local busy ts spell spell_done=0 idle obs tokens age compacted _cage sig until line
@@ -318,6 +342,7 @@ fm_idle_compact_worker() {
   # The cheap timing guards run before the conversation is read.
   verdict=$(fm_idle_compact_verdict "$config" "$idle" 0 "$FM_IDLE_COMPACT_MIN_DEFAULT" 0 "$spell_done" "$ts")
   case "$verdict" in off | spell | young | late) printf '%s\n' "$verdict"; return 0 ;; esac
+  if fm_idle_compact_native_on "$state" "$meta"; then printf 'native\n'; return 0; fi
   obs=$(fm_idle_compact_observe "$meta") || { printf 'small\n'; return 0; }
   read -r tokens age compacted _cage sig <<< "$obs"
   line=$(status_declared_wait_line "$state/$id.status" 2>/dev/null) || line=

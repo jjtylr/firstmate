@@ -143,6 +143,35 @@ assert read(remote_meta, **remote_env, FIXTURE_SSH_FAIL='1')['status'] == 'unkno
 start = time.monotonic()
 assert read(remote_meta, **remote_env, FIXTURE_SSH_SLOW='1')['status'] == 'unknown'
 assert time.monotonic() - start < 6, 'remote read exceeded its deadline'
+
+# --usage sums one window's model calls across the worktree's logs, subagent
+# logs included, counting a call repeated on several lines once.
+usage_cwd = '/workspace/usage.worker'
+usage_dir = claude_root / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', usage_cwd)
+(usage_dir / 'sess-a' / 'subagents').mkdir(parents=True, exist_ok=True)
+
+
+def call(ident, at, i, o, r, w):
+    return json.dumps(dict(type='assistant', timestamp=datetime.datetime.fromtimestamp(
+        at, datetime.timezone.utc).isoformat(), message=dict(
+        id=ident, role='assistant', usage=dict(input_tokens=i, output_tokens=o,
+                                               cache_read_input_tokens=r,
+                                               cache_creation_input_tokens=w)))) + '\n'
+
+
+(usage_dir / 'sess-a.jsonl').write_text(
+    call('m-old', now - 7200, 1000, 1000, 1000, 1000)
+    + call('m1', now - 1800, 10, 1, 100, 20) + call('m1', now - 1799, 10, 5, 100, 20)
+    + call('m2', now - 900, 3, 7, 200, 0) + '{unfinished\n')
+(usage_dir / 'sess-a' / 'subagents' / 'agent-1.jsonl').write_text(call('m3', now - 600, 1, 2, 3, 4))
+usage_meta = meta('usage', harness='claude', kind='ship', worktree=usage_cwd)
+result = subprocess.run([str(reader), '--usage', str(usage_meta), str(int(now - 3600)), str(int(now))],
+                        env=env, text=True, capture_output=True, timeout=40, check=True)
+row = json.loads(result.stdout)
+assert row == dict(status='read', requests=3, input=14, output=14, cache_read=303, cache_write=24), row
+result = subprocess.run([str(reader), '--usage', str(meta('usage-pi', harness='pi', worktree=usage_cwd)), '0', '1'],
+                        env=env, text=True, capture_output=True, timeout=40, check=True)
+assert json.loads(result.stdout)['status'] == 'not_read', result.stdout
 print('PASS: bounded Claude/Pi usage, windows, pins, absence and selected-home remote reads')
 PY
 pass 'fixture-only conversation reader'

@@ -253,6 +253,24 @@ test_confirmation_and_log() {
   pass 'confirmation and log'
 }
 
+test_claude_idle_compaction_turned_on_stands_down() {
+  reset
+  mkdir -p "$WORKTREE/.claude"
+  printf '{"idleCompaction":true}\n' > "$ACCOUNT/settings.json"
+  assert_equals native "$(run_worker)" 'idleCompaction on in user settings stands firstmate down'
+  printf '{"idleCompaction":false}\n' > "$WORKTREE/.claude/settings.local.json"
+  assert_equals sent "$(run_worker)" 'a later settings file turning it off wins'
+  reset
+  printf '{"idleCompaction":true}\n' > "$STATE/w1.claude-settings.json"
+  assert_equals native "$(run_worker)" 'the per-launch settings file counts'
+  rm -f "$STATE/w1.claude-settings.json" "$ACCOUNT/settings.json" "$WORKTREE/.claude/settings.local.json"
+  printf '{"model":"x"}\n' > "$ACCOUNT/settings.json"
+  assert_equals sent "$(run_worker)" 'unset leaves firstmate to compact'
+  rm -f "$ACCOUNT/settings.json"
+  assert_equals 1 "$(submits)" 'one /compact typed in all'
+  pass 'Claude Code idle compaction turned on stands firstmate down'
+}
+
 test_entry_script_runs_a_pass() {
   reset
   rm -f "$STATE/w1.meta"
@@ -275,5 +293,6 @@ test_pause_ending_before_minute_60_is_skipped
 test_busy_worker_is_never_typed_into
 test_only_claude_ship_and_scout_workers
 test_changed_transcript_is_not_typed_into
+test_claude_idle_compaction_turned_on_stands_down
 test_confirmation_and_log
 test_entry_script_runs_a_pass
