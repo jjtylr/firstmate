@@ -544,3 +544,54 @@ run_inbox "$home" drain --ack "$did" >/dev/null || fail "drain --ack failed"
 assert_absent "$home/state/inbox/$did.note" "acked note leaves pending"
 assert_present "$home/state/inbox/handled/$did.note" "acked note is in handled"
 pass "drain --ack still moves the note to handled"
+
+# A note the Bridge delivered (request_id=bridge-<message id>, body the Bridge
+# message as JSON) is answered on the Bridge, so its wake names the board, the
+# message and the board command that answers it. Every other note keeps the
+# plain summary, and a Bridge body that does not parse still wakes.
+wake_text() {
+  awk -F '\t' '$3 == "check" && index($4, "inbox:") == 1 { print $5 }' \
+    "$1/state/.wake-queue"
+}
+
+home=$(make_home bridge-note)
+bridge_body='{"id": 1384, "slug": "workshop-live-previews", "card_key": "ws-replies", "kind": "text", "body": "what about\nthe map colors?"}'
+printf '%s' "$bridge_body" | run_inbox "$home" note --request-id bridge-1384 --json - >/dev/null \
+  || fail "Bridge note should be saved and announced"
+bwake=$(wake_text "$home")
+assert_contains "$bwake" "from the Bridge, board workshop-live-previews, message 1384, card ws-replies" \
+  "Bridge wake names the board, message, and card"
+assert_contains "$bwake" "what about the map colors?" "Bridge wake carries the message text"
+assert_contains "$bwake" 'answer it on the Bridge: board.py note workshop-live-previews "<answer>" --to 1384' \
+  "Bridge wake gives the command that answers on the Bridge"
+assert_not_contains "$bwake" '"slug"' "Bridge wake shows the message, not its raw JSON"
+bid=$(basename "$(find "$home/state/inbox" -maxdepth 1 -name '*.note')" .note)
+rm -f "$home/state/inbox/.announced/$bid" "$home/state/.wake-queue"
+run_inbox "$home" announce "$bid" >/dev/null || fail "announce repair of a Bridge note failed"
+assert_contains "$(wake_text "$home")" 'board.py note workshop-live-previews "<answer>" --to 1384' \
+  "a repaired Bridge wake names the same answer command"
+pass "a Bridge note's wake says where to answer it"
+
+home=$(make_home bridge-plain)
+run_inbox "$home" note --request-id req-plain "plain idea for later" >/dev/null \
+  || fail "plain request-id note failed"
+pwake=$(wake_text "$home")
+assert_contains "$pwake" " - plain idea for later" "plain note keeps its summary"
+assert_not_contains "$pwake" "Bridge" "a note not from the Bridge says nothing about it"
+pass "a note not from the Bridge keeps the plain wake text"
+
+home=$(make_home bridge-malformed)
+printf '%s' '{"id": 77, "body": "half a message' \
+  | run_inbox "$home" note --request-id bridge-77 --json - >/dev/null \
+  || fail "malformed Bridge note should still be saved and announced"
+mwake=$(wake_text "$home")
+assert_contains "$mwake" "from the Bridge, message 77 - " "malformed Bridge body still names the message"
+assert_contains "$mwake" "half a message" "malformed Bridge body falls back to the plain summary"
+home=$(make_home bridge-noslug)
+printf '%s' '{"id": 78, "slug": "bad slug; rm", "body": "x"}' \
+  | run_inbox "$home" note --request-id bridge-78 --json - >/dev/null \
+  || fail "Bridge note with an unsafe slug should still be announced"
+assert_contains "$(wake_text "$home")" "from the Bridge, message 78 - " \
+  "an unsafe slug falls back instead of printing a command"
+assert_not_contains "$(wake_text "$home")" "board.py" "no answer command for an unsafe slug"
+pass "a malformed Bridge note still wakes firstmate"
