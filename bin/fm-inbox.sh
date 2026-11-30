@@ -301,13 +301,16 @@ note_summary_from_body() {
 # The board tool's location is the home's own (config/board-tool), so only the
 # command form is printed. A body that does not parse, or lacks a safe slug,
 # still wakes: it falls back to the plain summary plus the Bridge message id.
+# A Bridge message of kind `reply` (the lead's one answer to a `board.py ask`)
+# or `question` is handed over whole, uncut, with its kind named and no answer
+# command, because it is not the mate's to answer back.
 # Every other note keeps the plain summary.
 note_request_id() {  # <path>
   sed -n '/^--$/q;s/^request_id=//p' "$1" | head -n 1
 }
 
 bridge_note_summary() {  # <message-id> <body>
-  local mid=$1 body=$2 fields slug card text
+  local mid=$1 body=$2 fields slug card kind text
   fields=$(printf '%s' "$body" | python3 -c '
 import json, re, sys
 try:
@@ -326,10 +329,13 @@ if isinstance(mid, bool) or not isinstance(mid, (int, str)) or not safe.match(st
     mid = ""
 if not isinstance(card, str) or not safe.match(card):
     card = ""
+kind = msg.get("kind")
+if kind not in ("reply", "question"):
+    kind = ""
 text = msg.get("body")
 if not isinstance(text, str):
     text = ""
-print(slug); print(card); print(mid); print(" ".join(text.split()))
+print(slug); print(card); print(mid); print(kind); print(" ".join(text.split()))
 ' 2>/dev/null) || fields=""
   if [ -z "$fields" ]; then
     printf 'from the Bridge, message %s - %s\n' "$mid" "$(note_summary_from_body "$body")"
@@ -338,7 +344,13 @@ print(slug); print(card); print(mid); print(" ".join(text.split()))
   slug=$(printf '%s\n' "$fields" | sed -n 1p)
   card=$(printf '%s\n' "$fields" | sed -n 2p)
   [ -z "$(printf '%s\n' "$fields" | sed -n 3p)" ] || mid=$(printf '%s\n' "$fields" | sed -n 3p)
-  text=$(printf '%s\n' "$fields" | sed -n '4,$p')
+  kind=$(printf '%s\n' "$fields" | sed -n 4p)
+  text=$(printf '%s\n' "$fields" | sed -n '5,$p')
+  if [ -n "$kind" ]; then
+    printf 'from the Bridge, board %s, message %s%s, %s - %s\n' \
+      "$slug" "$mid" "${card:+, card $card}" "$kind" "$text"
+    return 0
+  fi
   printf 'from the Bridge, board %s, message %s%s - %s - answer it on the Bridge: board.py note %s "<answer>" --to %s\n' \
     "$slug" "$mid" "${card:+, card $card}" "$(note_summary_from_body "$text")" "$slug" "$mid"
 }
