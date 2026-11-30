@@ -259,7 +259,7 @@ fm_session_runner_spec() {
           rhigh=${value#*$'\t'}
           if [ "$rlow" = "$value" ] || ! _fm_sr_model_ok "$rlow" || ! _fm_sr_model_ok "$rhigh"; then
             err="the range '${part#* }' is not two model ids joined by a dash"
-            rlow= rhigh=
+            rlow='' rhigh=''
           fi
           ;;
         *) err="'$role' is not plan, build, or range" ;;
@@ -771,7 +771,7 @@ _fm_sr_review_profile() {
 # pin; sets FM_SR_CHECK_WHY and fails when it cannot. Call it directly, never
 # in a command substitution, which would lose the array.
 _fm_sr_check_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 pin declared root providers provider
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 pin root providers provider
   FM_SR_CHECK_STDIN=/dev/null
   FM_SR_CHECK_WHY=
   FM_SR_CHECK_ARGV=(env -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION)
@@ -780,14 +780,14 @@ _fm_sr_check_command() {
       pin=$(fm_worker_account_resolve "$harness" "$config" config/pi-account 2>&1) || { FM_SR_CHECK_WHY=$pin; return 1; }
       provider=
       if [ -n "$pin" ]; then
-        IFS=$'\t' read -r declared root providers <<< "$pin"
+        IFS=$'\t' read -r _ root providers <<< "$pin"
         provider=$(fm_worker_account_pi_provider "$model") \
           || { FM_SR_CHECK_WHY="config/pi-account needs a provider-qualified model, not $model"; return 1; }
         case " $providers " in *" $provider "*) ;; *) FM_SR_CHECK_WHY="config/pi-account does not declare provider $provider"; return 1 ;; esac
         FM_SR_CHECK_ARGV+=("PI_CODING_AGENT_DIR=$root")
       fi
       FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files
-        --tools read,grep,find,ls)
+        --tools 'read,grep,find,ls')
       [ -z "$provider" ] || FM_SR_CHECK_ARGV+=(--provider "$provider")
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--thinking "$effort")
@@ -797,13 +797,13 @@ _fm_sr_check_command() {
       [ ! -e "$config/claude-accounts" ] || { FM_SR_CHECK_WHY='config/claude-accounts needs an account chosen per job'; return 1; }
       pin=$(fm_worker_account_resolve claude "$config" config/claude-account 2>&1) || { FM_SR_CHECK_WHY=$pin; return 1; }
       if [ -n "$pin" ]; then
-        IFS=$'\t' read -r declared root providers <<< "$pin"
+        IFS=$'\t' read -r _ root _ <<< "$pin"
         local shed
         for shed in $FM_WORKER_ACCOUNT_CLAUDE_SHED; do FM_SR_CHECK_ARGV+=(-u "$shed"); done
         [ -z "$root" ] || FM_SR_CHECK_ARGV+=("CLAUDE_CONFIG_DIR=$root")
         [ -n "$root" ] || FM_SR_CHECK_ARGV+=(-u CLAUDE_CONFIG_DIR)
       fi
-      FM_SR_CHECK_ARGV+=(claude -p --restricted --tools Read,Grep,Glob --no-session-persistence --strict-mcp-config)
+      FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--effort "$effort")
       FM_SR_CHECK_STDIN=$prompt
@@ -991,7 +991,7 @@ _fm_sr_relaunch() {
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
-  local backend target sessions phase planned plan_lines next model why up stepped streak passed
+  local backend target phase planned plan_lines next model why up stepped streak passed
   local gaps gap_items gap_text round limit hours missing name stuck effort
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -1001,7 +1001,10 @@ fm_session_runner_task() {
     skip) printf 'skip\n'; return 0 ;;
     unscaffolded)
       [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
-      [ ! -f "$(_fm_sr_rec "$state" "$id")" ] && fm_session_runner_config "$config" || { printf 'skip\n'; return 0; }
+      if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
+        printf 'skip\n'
+        return 0
+      fi
       fm_session_runner_set "$state" "$id" session=0 outcome=unscaffolded open=0 || return 1
       fm_wake_append check "session-runner:$id:unscaffolded" \
         "check: session-runner $id: its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation" \
@@ -1044,11 +1047,11 @@ fm_session_runner_task() {
   planned=$(fm_session_runner_get "$state" "$id" planned)
   round=$(fm_session_runner_get "$state" "$id" round)
   if [ "$phase" = review ]; then
-    _fm_sr_done "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" round_mark)" && outcome=done
+    _fm_sr_done "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" round_mark)" && outcome=closing
   elif _fm_sr_done "$state" "$meta" "$id"; then
-    outcome=done
+    outcome=closing
   fi
-  if [ "$outcome" = done ]; then
+  if [ "$outcome" = closing ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
     fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
@@ -1310,6 +1313,7 @@ PR: $pr}"
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
+      # shellcheck disable=SC2016 # the backticks are literal Markdown
       printf 'Fix these in a fresh session, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$round" "$fix"
     else
       printf 'Nothing to fix before merge in this round.\n'
