@@ -24,12 +24,15 @@
 #
 # review hands one review round's findings to a finished run: <findings-file>
 # holds one `- ` line per finding, `- critical: ...` for a correctness,
-# security, or data-loss one, and indented lines continue the finding above.
-# Round one's findings all become the checklist a fresh session fixes; round
-# two's critical findings do, and the rest are filed as `bug` issues with
-# gh-axi on the spec's tracker (--spec, else the brief's `Spec:` line) with
-# the spec's Area (--area, else the brief's `Area:` line). A third round is
-# refused. It prints what it did and exits 1 with the reason when the round
+# security, or data-loss one, in round two `- partial: ...` for one of round
+# one's fixes found only partly done, and indented lines continue the finding
+# above. Round one's findings all become the checklist a fresh session fixes;
+# round two's critical and partial findings do, and the rest are filed as
+# `bug` issues with gh-axi on the spec's tracker (--spec, else the brief's
+# `Spec:` line) with the spec's Area (--area, else the brief's `Area:` line).
+# A planned build's round two holding a partial finding runs its fix sessions
+# one model up from the spec's builder, when the spec names one. A third round
+# is refused. It prints what it did and exits 1 with the reason when the round
 # cannot be taken.
 #
 # check is the detached quick check a pass starts for each item a session
