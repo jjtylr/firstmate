@@ -899,6 +899,7 @@ The reference is the endpoint's own record, never a guess about which session is
 A relaunch that changes harness AWAY from Pi is not repaired by this and keeps the pre-existing behavior; only the adapter the authority belongs to can resume its session.
 
 The session file may not exist any more: Pi creates it at exactly that path, so the identity survives either way.
+That is also how a session-by-session build gives Pi a new conversation in the same window: `bin/fm-control.sh <id> relaunch --fresh-conversation` moves the bound file to `data/<id>/pi-conversations/` before the launch, so Pi starts a new, empty session on the bound path and its reports still land ([Session-by-session builds](configuration.md#pi-sessions)).
 The read grants no send, close, or lifecycle authority of its own - it is a read of Herdr's record.
 The portable halves are pinned by `tests/fm-backend-herdr.test.sh` (the read, against a canned CLI) and `tests/fm-control.test.sh` (the per-adapter rule), and `tests/fm-control-herdr-smoke.test.sh` exercises the relaunch path against the real binary; the versioned live measurement, including the reproduction and the resume that lifts it, is [`verification/runtime-backends.md`](verification/runtime-backends.md) "Pane status authority across a relaunch".
 

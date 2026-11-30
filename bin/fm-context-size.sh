@@ -3,8 +3,8 @@
 # Usage: fm-context-size.sh <meta-file>
 #        fm-context-size.sh --compaction <meta-file>   (local Claude tasks)
 #        fm-context-size.sh --remote-self <secondmate-id>
-#        fm-context-size.sh --usage <meta-file> <start-epoch> <end-epoch>
-#                                                       (local Claude tasks)
+#        fm-context-size.sh --usage <meta-file> <start-epoch> <end-epoch> [<archive-dir>]
+#                                                       (local Claude and Pi tasks)
 # The remote form is invoked only through fm-on.sh in the selected home and
 # reads that secondmate's own parent-route record, never its child inventory.
 # Emits one JSON object under a three-second process-group deadline, including

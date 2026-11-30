@@ -64,7 +64,7 @@
 #   first in the private launch-brief overlay, including the exact task-owned
 #   steering inbox. This never rewrites a project's instruction files or a
 #   secondmate's charter.
-#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>]
+#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>] [--fresh-conversation]
 #   --relaunch launches a replacement agent for an EXISTING task into that
 #   task's own recorded worktree, reusing its recorded endpoint when that
 #   endpoint still exists, instead of creating either from scratch. It is
@@ -76,7 +76,9 @@
 #   validated state/<id>.meta, so --backend, --scout, --secondmate, a project
 #   positional, and batch pairs are all refused alongside it; only harness,
 #   model, effort, and a declared Claude account may change, which is what
-#   makes a harness switch one ordinary relaunch. It refuses unless the
+#   makes a harness switch one ordinary relaunch. --fresh-conversation (relaunch
+#   only) makes a Pi replacement a new conversation that keeps the window's
+#   status binding (relaunch_resume_args below). It refuses unless the
 #   recorded endpoint is positively agent-free on a backend with both a
 #   recovery-grade agent-state classifier and replacement-agent support
 #   (tmux or herdr), and clears the previous harness's per-task wiring
@@ -1039,6 +1041,7 @@ TRACEPARENT_SET=0
 ACCOUNT_ARG=
 ACCOUNT_SET=0
 RELAUNCH=0
+FRESH_CONVERSATION=0
 # Opt-in only: exact-resume presentation-order lock waits instead of refusing.
 # Absent/unset keeps upstream refuse-on-contention. See header.
 HERDR_RESUME_LOCK_WAIT=0
@@ -1121,6 +1124,7 @@ for a in "$@"; do
     KIND_SET=1
     ;;
   --relaunch) RELAUNCH=1 ;;
+  --fresh-conversation) FRESH_CONVERSATION=1 ;;
   --herdr-resume-lock-wait) HERDR_RESUME_LOCK_WAIT=1 ;;
   --harness) want_value=harness ;;
   --harness=*)
@@ -1188,6 +1192,10 @@ for a in "$@"; do
 done
 [ -z "$want_value" ] || {
   echo "error: --$want_value requires a value" >&2
+  exit 1
+}
+[ "$FRESH_CONVERSATION" -eq 0 ] || [ "$RELAUNCH" -eq 1 ] || {
+  echo "error: --fresh-conversation applies only to --relaunch" >&2
   exit 1
 }
 [ "$HARNESS_SET" -eq 0 ] || [ -n "$HARNESS_ARG" ] || {
@@ -3776,8 +3784,17 @@ muse_credential_present() {
 # agent, a stale one, a malformed reference - degrades to that same
 # fresh-session launch rather than refusing, because nothing here is a safety
 # property; it preserves a display and supervision signal.
+#
+# With --fresh-conversation (a session-by-session build,
+# bin/fm-session-runner-lib.sh) the replacement must be a NEW conversation that
+# keeps that same identity. Pi's identity is the session file's path, and Pi
+# opens a missing path as a new, empty session there, so the bound file is
+# moved to data/<id>/pi-conversations/ first and the same path is passed back.
+# A reference that is not an absolute file path cannot be kept that way, so the
+# launch is then an ordinary fresh session, with a warning that the window may
+# stop reporting status.
 relaunch_resume_args() {  # <harness> <backend> <target>
-  local harness=${1-} backend=${2-} target=${3-} identity agent ref flag
+  local harness=${1-} backend=${2-} target=${3-} identity agent ref flag archive
   [ "$backend" = herdr ] || return 0
   [ -n "$target" ] || return 0
   fm_backend_herdr_parse_target "$target" || return 0
@@ -3786,6 +3803,22 @@ relaunch_resume_args() {  # <harness> <backend> <target>
   ref=${identity#*$'\t'}
   flag=$(fm_control_relaunch_resume_flag "$harness" "$agent") || return 0
   [ -n "$flag" ] && [ -n "$ref" ] || return 0
+  if [ "$FRESH_CONVERSATION" -eq 1 ]; then
+    case "$ref" in
+      /*.jsonl) ;;
+      *)
+        echo "warning: $ID's bound $harness session reference '$ref' is not a session file path, so the new conversation starts without it and its window may stop reporting status" >&2
+        return 0
+        ;;
+    esac
+    if [ -e "$ref" ]; then
+      archive="$DATA/$ID/pi-conversations"
+      if ! mkdir -p "$archive" || ! mv "$ref" "$archive/$(date +%s)-$(basename "$ref")"; then
+        echo "warning: could not move $ID's previous $harness conversation $ref aside, so the new conversation starts without it and its window may stop reporting status" >&2
+        return 0
+      fi
+    fi
+  fi
   printf -- ' %s %s' "$flag" "$(shell_quote "$ref")"
 }
 

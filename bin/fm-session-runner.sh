@@ -3,6 +3,8 @@
 #
 # Usage: fm-session-runner.sh tick
 #        fm-session-runner.sh report <task-id>
+#        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
+#        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev>
 #
 # tick is one pass: the watcher (bin/fm-watch.sh) starts one detached pass at
 # most every FM_SESSION_RUNNER_TICK_SECS (default 60) seconds, and a pass that
@@ -11,16 +13,31 @@
 # session and starts the next fresh one through bin/fm-control.sh relaunch, or
 # stops the run at a cap and appends one `check: session-runner` wake.
 # bin/fm-session-runner-lib.sh owns the rules and records;
-# docs/configuration.md "Session-by-session builds" owns the opt-in and caps.
+# docs/configuration.md "Session-by-session builds" owns the opt-in, the spec
+# lines, and the caps.
 # A secondmate's home runs its own builds from its own watcher, because every
 # path here resolves from FM_HOME.
 #
-# report prints a run's summary (sessions, hours, tokens, items passed and
-# reopened, one row per session) from data/<task-id>/sessions.jsonl.
+# report prints a run's summary (sessions, models, hours, tokens, items passed
+# and reopened, quick checks, review rounds, then one row per item and one per
+# session) from data/<task-id>/sessions.jsonl.
+#
+# review hands one review round's findings to a finished run: <findings-file>
+# holds one `- ` line per finding, `- critical: ...` for a correctness,
+# security, or data-loss one, and indented lines continue the finding above.
+# Round one's findings all become the checklist a fresh session fixes; round
+# two's critical findings do, and the rest are filed as `bug` issues with
+# gh-axi on the spec's tracker (--spec, else the brief's `Spec:` line) with
+# the spec's Area (--area, else the brief's `Area:` line). A third round is
+# refused. It prints what it did and exits 1 with the reason when the round
+# cannot be taken.
+#
+# check is the detached quick check a pass starts for each item a session
+# passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE, and
-# FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick prints
-# nothing and exits 0; report exits 0; a usage error exits 2.
+# FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick and
+# check print nothing and exit 0; report exits 0; a usage error exits 2.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,17 +48,22 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
-usage() { echo "usage: fm-session-runner.sh tick | report <task-id>" >&2; exit 2; }
+usage() {
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev>" >&2
+  exit 2
+}
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2)
-    case "$2" in '' | */* | .*) usage ;; esac
-    ;;
+  report:2 | review:[3-7] | check:6) ;;
   *) usage ;;
 esac
-command -v jq >/dev/null 2>&1 || exit 0
-[ -d "$STATE" ] || exit 0
+[ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
+if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
+  [ "$1" = review ] || exit 0
+  echo "error: review needs jq and this home's state directory ($STATE)" >&2
+  exit 1
+fi
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
@@ -54,10 +76,43 @@ command -v jq >/dev/null 2>&1 || exit 0
 # shellcheck source=bin/fm-session-runner-lib.sh
 . "$SCRIPT_DIR/fm-session-runner-lib.sh"
 
-if [ "$1" = report ]; then
-  fm_session_runner_report "$DATA" "$STATE" "$2"
-  exit 0
-fi
+case "$1" in
+  report)
+    fm_session_runner_report "$DATA" "$STATE" "$2"
+    exit 0
+    ;;
+  review)
+    id=$2 file=$3 spec='' area=''
+    shift 3
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --spec) [ "$#" -ge 2 ] || usage; spec=$2; shift 2 ;;
+        --area) [ "$#" -ge 2 ] || usage; area=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    [ -f "$file" ] || { echo "error: no findings file at $file" >&2; exit 1; }
+    [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }
+    LOCK="$STATE/.session-runner.lock"
+    fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }
+    trap 'fm_lock_release "$LOCK" >/dev/null 2>&1 || true' EXIT
+    fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/$id.meta" "$id" "$file" "$spec" "$area" "$(date +%s)"
+    exit $?
+    ;;
+  check)
+    # shellcheck source=bin/fm-timeout-lib.sh
+    . "$SCRIPT_DIR/fm-timeout-lib.sh"
+    # shellcheck source=bin/fm-worker-account-lib.sh
+    . "$SCRIPT_DIR/fm-worker-account-lib.sh"
+    # shellcheck source=bin/fm-quota-axi-lib.sh
+    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+    [ -f "$STATE/$2.meta" ] || exit 0
+    case "$3" in '' | *[!0-9]*) usage ;; esac
+    fm_session_runner_config "$CONFIG" || true
+    fm_session_runner_check "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$3" "$4" "$5" "$6" || true
+    exit 0
+    ;;
+esac
 
 LOCK="$STATE/.session-runner.lock"
 fm_lock_try_acquire "$LOCK" || exit 0

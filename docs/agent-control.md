@@ -97,6 +97,7 @@ A relaunch does take one session reference when the endpoint's own runtime recor
 6. **Preserve runtime-bound status authority where supported.**
    The endpoint's runtime may bind pane status to one session identity; the launch owner preserves it only when that runtime records a reference the replacement adapter can consume, and otherwise launches the ordinary fresh session.
    This reference is a launch input, never authority to send, close, or act on the pane.
+   With `--fresh-conversation` the preserved reference starts a new, empty conversation instead of resuming the old one, whose record is kept under `data/<id>/pi-conversations/`.
    [`docs/herdr-backend.md`](herdr-backend.md#agent-status-authority-and-relaunch) owns the mechanism and measured behavior.
 
 Switching harness is therefore one ordinary relaunch rather than a separate mechanism.
