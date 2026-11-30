@@ -13,12 +13,15 @@ compaction_age_seconds, the age of the newest compaction marker in the tail
 or null, and log_signature, an opaque identity of the log that changes
 whenever it is written; bin/fm-warm-compact-lib.sh's idle worker compaction
 reads them.
-With --usage <meta> <start-epoch> <end-epoch> (local Claude tasks only) it
-instead sums the token usage of every model call made in that window by the
-task's conversations in its working directory, subagent logs included, as
-{status, input, output, cache_read, cache_write, requests}; each call counts
-once however many log lines repeat it. bin/fm-session-runner-lib.sh records
-each session of a session-by-session build with it.
+With --usage <meta> <start-epoch> <end-epoch> [<archive-dir>] (local Claude
+and Pi tasks) it instead sums the token usage of every model call made in that
+window by the task's conversations in its working directory, as {status,
+input, output, cache_read, cache_write, requests}; each call counts once
+however many log lines repeat it. Claude's logs include its subagents'. Pi's
+are its own session records under the recorded account root (or ~/.pi/agent),
+plus the conversations a fresh-conversation relaunch moved to <archive-dir>.
+bin/fm-session-runner-lib.sh records each session of a session-by-session
+build with it.
 """
 import datetime
 import json
@@ -208,7 +211,77 @@ def event_epoch(event):
     return None
 
 
-def usage_window(meta, start, end):
+USAGE_KEYS = (("input", "input_tokens", "input"), ("output", "output_tokens", "output"),
+              ("cache_read", "cache_read_input_tokens", "cacheRead"),
+              ("cache_write", "cache_creation_input_tokens", "cacheWrite"))
+
+
+def usage_totals(calls):
+    totals = dict(status="read", requests=len(calls))
+    for name, _, _ in USAGE_KEYS:
+        totals[name] = sum(row[name] or 0 for row in calls.values())
+    return totals
+
+
+def usage_add(calls, ident, usage, index):
+    row = calls.setdefault(ident, dict.fromkeys(name for name, _, _ in USAGE_KEYS))
+    for keys in USAGE_KEYS:
+        value = usage.get(keys[index], 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value < 0:
+            continue
+        row[keys[0]] = max(row[keys[0]] or 0, int(value))
+
+
+def pi_usage_window(meta, start, end, archive):
+    cwd = meta.get("worktree")
+    if not cwd or not os.path.isabs(cwd):
+        return dict(status="unknown", reason="missing working directory")
+    account = meta.get("account")
+    if account and account != "ordinary" and not os.path.isabs(account):
+        return dict(status="unknown", reason="invalid recorded account root")
+    root = Path(account) if account and account != "ordinary" else Path.home() / ".pi" / "agent"
+    # Pi's own session directory for a working directory.
+    encoded = "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", cwd)) + "--"
+    logs = list((root / "sessions" / encoded).glob("*.jsonl"))
+    if archive and os.path.isabs(archive):
+        logs += list(Path(archive).glob("*.jsonl"))
+    calls = {}
+    for log in logs:
+        try:
+            if log.stat().st_mtime < start:
+                continue
+            stream = log.open("rb")
+        except OSError:
+            continue
+        with stream:
+            for number, line in enumerate(stream):
+                if b'"usage"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    message = event.get("message")
+                    if event.get("type") != "message" or not isinstance(message, dict) \
+                            or message.get("role") != "assistant":
+                        continue
+                    usage = message.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    epoch = event_epoch(event)
+                    if epoch is None or epoch < start or epoch > end:
+                        continue
+                    ident = message.get("responseId") or "%s:%s" % (log.name, event.get("id") or number)
+                    usage_add(calls, ident, usage, 2)
+                except (ValueError, AttributeError, TypeError):
+                    continue
+    return usage_totals(calls)
+
+
+def usage_window(meta, start, end, archive=None):
+    if meta.get("remote_host") and meta.get("harness") in ("pi", "pi-signed"):
+        return dict(status="unknown", reason="unsupported remote task")
+    if meta.get("harness") in ("pi", "pi-signed"):
+        return pi_usage_window(meta, start, end, archive)
     if meta.get("harness") != "claude":
         return dict(status="not_read", reason="unsupported harness")
     if meta.get("remote_host"):
@@ -221,9 +294,6 @@ def usage_window(meta, start, end):
         return dict(status="unknown", reason="invalid recorded account root")
     root = Path(account) if account and account != "ordinary" else Path.home() / ".claude"
     directory = root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-    keys = (("input", "input_tokens"), ("output", "output_tokens"),
-            ("cache_read", "cache_read_input_tokens"),
-            ("cache_write", "cache_creation_input_tokens"))
     calls = {}
     for log in directory.rglob("*.jsonl"):
         try:
@@ -250,28 +320,19 @@ def usage_window(meta, start, end):
                     # Claude Code writes one line per content block, each
                     # repeating the call's usage, so a call counts once.
                     ident = message.get("id") or event.get("requestId") or "%s:%d" % (log, number)
-                    row = calls.setdefault(ident, dict.fromkeys(name for name, _ in keys))
-                    for name, key in keys:
-                        value = usage.get(key, 0)
-                        if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                                or not math.isfinite(value) or value < 0:
-                            continue
-                        row[name] = max(row[name] or 0, int(value))
+                    usage_add(calls, ident, usage, 1)
                 except (ValueError, AttributeError, TypeError):
                     continue
-    totals = dict(status="read", requests=len(calls))
-    for name, _ in keys:
-        totals[name] = sum(row[name] or 0 for row in calls.values())
-    return totals
+    return usage_totals(calls)
 
 
 def observe(args):
-    if len(args) == 4 and args[0] == "--usage":
+    if len(args) in (4, 5) and args[0] == "--usage":
         try:
             start, end = int(args[2]), int(args[3])
         except ValueError:
             return dict(status="unknown", reason="invalid usage window")
-        return usage_window(read_meta(args[1]), start, end)
+        return usage_window(read_meta(args[1]), start, end, args[4] if len(args) == 5 else None)
     if len(args) == 2 and args[0] == "--compaction":
         meta = read_meta(args[1])
         if meta.get("harness") != "claude":

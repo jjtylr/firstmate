@@ -2,64 +2,100 @@
 # fm-session-runner-lib.sh - run a long build one fresh session per Done-when
 # item. Sourced, never executed; bin/fm-session-runner.sh is the entry point
 # the watcher calls, and docs/configuration.md "Session-by-session builds" owns
-# how a build opts in and the stop caps.
+# how a build opts in, the spec lines it reads, and the stop limits.
 #
 # WHY. A long build that keeps one conversation drifts as its context fills.
 # A session-by-session build keeps its memory in PROGRESS.md on its own branch
 # instead, so each item can start from a fresh conversation that reads the spec
 # and that file.
 #
-# OPT-IN. Only a local ship task whose instructions (data/<id>/launch-brief.md,
-# or data/<id>/brief.md before launch) hold the exact line
-# FM_SESSION_RUNNER_LINE is run this way; bin/fm-brief.sh --session-by-session
-# writes that line with the PROGRESS.md checklist shape below. Every other task
-# is skipped before anything else is read. Pi is skipped too, because its
-# relaunch keeps the conversation (bin/fm-control-lib.sh
-# fm_control_relaunch_resume_flag), and so is a task on another host.
+# OPT-IN (fm_session_runner_mode). A local ship task is run this way when its
+# instructions (data/<id>/launch-brief.md, or data/<id>/brief.md before launch)
+# carry the spec build section bin/fm-brief.sh --spec-build writes and the
+# spec's `Build shape:` line starts with "session by session", or when they
+# hold the exact line FM_SESSION_RUNNER_LINE (bin/fm-brief.sh
+# --session-by-session). A spec that asks for it in a brief without either
+# gets one wake asking firstmate to rescaffold, because the builder would not
+# know to stop after each item. A task on another host is skipped. A Pi session
+# is started as a new conversation in the same window (bin/fm-control.sh
+# relaunch --fresh-conversation).
+#
+# SPEC LINES (fm_session_runner_spec, read from the brief, which carries the
+# spec's text). docs/configuration.md "Session-by-session builds" owns them:
+#   Build shape: session by session - <tags>: <why>  | one session - ... | tickets - ...
+#   Models: plan <model> <effort>; build <model> <effort>; range <model>-<model>
+#   Planned: <n> items, <s> sessions, about <h> hours
+# A build with the spec build section is PLANNED: session 1 only plans, later
+# sessions build one item each on the spec's builder (or, with a range, the
+# plan's pick), a stuck item moves one model up before the build stops, and
+# the session limit is <s> and the hour limit twice <h>. A brief with only
+# FM_SESSION_RUNNER_LINE runs as before this existed.
 #
 # PROGRESS.MD. The committed file at the tip of the task's branch, never the
 # working copy. Its items are checklist lines, `- [x] 3. name` passing and
-# `- [ ] 3. name` not, read under a `Done when` heading when the file has one
-# and from the whole file otherwise. An item's key is its leading number when
-# it has one, else its whole text with commas read as semicolons.
+# `- [ ] 3. name` not, read under `Done when` and `Review round <n>` headings
+# when the file has either and from the whole file otherwise. An item's key is
+# R<n>.<k> or its leading number when it has one, else its whole text with
+# commas read as semicolons. A planned build's plan is the `## Plan` section:
+# one `### <n>. name` entry per item with `Test:`, and with a range `Size:`,
+# `Model:`, and `Risk:` lines.
 #
 # A PASS (fm_session_runner_task) acts on a session only when it has stopped:
 # its busy record reads idle with a turn ended in this session at least
 # settle-seconds ago, the live classifier agrees, no status decision, blocker,
 # pause, or failure of the worker's is open, and its steering inbox is empty.
-# Then:
-#   - a `done` status line or a recorded PR closes the session and finishes the
-#     run; review and merge go on exactly as for any build;
-#   - no branch, no PROGRESS.md, or no items in it stops the run;
-#   - every item passing without a PR stops the run (the builder was told to go
-#     straight on to its PR), so firstmate looks;
-#   - otherwise the session is closed and recorded, the caps are checked, and
-#     bin/fm-control.sh relaunch starts a fresh session on the same branch with
-#     the same instructions and a short note naming the items still failing.
+# Then it closes and records the session and either finishes the run (a `done`
+# line or a recorded PR), stops it with one `check: session-runner` wake, or
+# relaunches a fresh session through bin/fm-control.sh relaunch with a note.
 # A relaunch made by someone else (a new spawn_gen) closes the open session
 # and opens the next one without a relaunch of the runner's own.
 #
+# QUICK CHECK (planned builds). Each item a build session passes gets one
+# detached cross-family check (fm_session_runner_check): the review profile
+# config/crew-dispatch.json names for the builder's family, run headless and
+# read-only on the item's Done-when line, its plan's test, and the session's
+# diff. A gap it finds is handed to the next session to fix first.
+#
+# REVIEW ROUNDS (fm_session_runner_review). Firstmate hands each review round's
+# findings to the run; a fresh session fixes them as a checklist. Round two
+# fixes only critical findings and files the rest as `bug` issues; there is no
+# round three.
+#
 # CAPS (config/session-runner, all optional; defaults in parentheses):
-#   max-sessions=<n>        (8)   sessions run before the run stops
-#   max-hours=<n>           (12)  wall time since the first session started
+#   max-sessions=<n>        (8)   sessions before the run stops; a planned
+#                                 build whose spec has a Planned line takes its
+#                                 session count instead
+#   max-hours=<n>           (12)  wall time since the first session started; a
+#                                 planned build whose spec has a Planned line
+#                                 takes twice its hours instead
 #   max-tokens=<n>          (20000000) input + output + cache-write tokens of
 #                                 all sessions; cache reads are recorded but
 #                                 not counted
 #   max-idle-sessions=<n>   (2)   sessions in a row that pass no new item
 #   settle-seconds=<n>      (120) idle time before a stopped session is acted on
+#   check-seconds=<n>       (900) time limit of one quick check
+#   quick-check=0                 turns quick checks off for the home
+#   floor-projects=<a,b>          projects added to the Opus floor (darkpoolz
+#                                 always has it)
 #   enabled=0                     turns the runner off for the whole home
-# A stop appends one `check: session-runner` wake naming the task, the reason,
-# and the report command, and never relaunches again.
+# A run record's max_sessions and max_hours keys, once set, are read at every
+# stop check, so firstmate can raise one run's limit there.
 #
 # RECORDS. state/<id>.session-runner holds the run's current state (key=value).
 # data/<id>/sessions.jsonl gets one JSON object per closed session: number,
-# started, ended, tokens {input, output, cache_read, cache_write} or null,
-# passed and reopened item keys, the items passing and failing at its end, the
-# branch tip, and how it ended. "Reopened" are items some PROGRESS.md commit in
-# the session turned from passing back to failing. data/<id>/session-runner-report.md
-# is rewritten from those records whenever the run stops or finishes.
+# phase, item, model, started, ended, tokens {input, output, cache_read,
+# cache_write} or null, passed and reopened item keys, the items passing and
+# failing at its end, the items whose quick-check gaps it was given to fix
+# first, the branch
+# tip, and how it ended. "Reopened" are items some PROGRESS.md commit in the
+# session turned from passing back to failing. data/<id>/quick-checks/ holds one
+# JSON result per check, data/<id>/review-<n>.md each round's checklist and
+# filed bugs, and data/<id>/session-runner-report.md is rewritten from those
+# records whenever the run stops or finishes.
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
+FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
+FM_SR_FLOOR_PROJECTS_BUILTIN=darkpoolz
 
 # fm_session_runner_config <config-dir>: set the caps; fail when the home
 # turned the runner off.
@@ -70,11 +106,19 @@ fm_session_runner_config() {
   FM_SR_MAX_TOKENS=20000000
   FM_SR_MAX_IDLE=2
   FM_SR_SETTLE=120
+  FM_SR_CHECK_SECS=900
+  FM_SR_QUICK_CHECK=1
+  FM_SR_FLOOR_PROJECTS=$FM_SR_FLOOR_PROJECTS_BUILTIN
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     key=${line%%=*}
     value=${line#*=}
     [ "$key:$value" != enabled:0 ] || return 1
+    [ "$key:$value" != quick-check:0 ] || FM_SR_QUICK_CHECK=0
+    if [ "$key" = floor-projects ]; then
+      FM_SR_FLOOR_PROJECTS="$FM_SR_FLOOR_PROJECTS,$value"
+      continue
+    fi
     case "$value" in '' | 0* | *[!0-9]*) continue ;; esac
     case "$key" in
       max-sessions) FM_SR_MAX_SESSIONS=$value ;;
@@ -82,34 +126,221 @@ fm_session_runner_config() {
       max-tokens) FM_SR_MAX_TOKENS=$value ;;
       max-idle-sessions) FM_SR_MAX_IDLE=$value ;;
       settle-seconds) FM_SR_SETTLE=$value ;;
+      check-seconds) FM_SR_CHECK_SECS=$value ;;
     esac
   done < "$file"
   return 0
 }
 
-# fm_session_runner_opted_in <data-dir> <id>
-fm_session_runner_opted_in() {
+# fm_session_runner_brief <data-dir> <id>: the task's instructions file.
+fm_session_runner_brief() {
   local brief
   for brief in "$1/$2/launch-brief.md" "$1/$2/brief.md"; do
     [ -f "$brief" ] || continue
-    grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null
-    return
+    printf '%s\n' "$brief"
+    return 0
   done
   return 1
 }
 
-# fm_session_runner_items: PROGRESS.md on stdin -> "<key>\t<1|0>" per item,
-# nonzero when it lists none.
+# fm_session_runner_opted_in <data-dir> <id>: the runner runs this task.
+fm_session_runner_opted_in() {
+  local brief
+  brief=$(fm_session_runner_brief "$1" "$2") || return 1
+  case "$(fm_session_runner_mode "$brief" "$(fm_session_runner_spec "$brief")")" in
+    planned | legacy) return 0 ;;
+  esac
+  return 1
+}
+
+# fm_session_runner_mode <brief-file> <spec>: how the runner treats the task:
+#   planned       a spec build (bin/fm-brief.sh --spec-build) whose spec's Build
+#                 shape asks for session by session, or one forced session by
+#                 session with that section: plan first, then one item each
+#   legacy        a brief carrying FM_SESSION_RUNNER_LINE without the spec
+#                 build section: one item each, as before plans and models
+#   unscaffolded  the spec asks for session by session, and the brief has
+#                 neither the section nor the line
+#   skip          anything else
+fm_session_runner_mode() {
+  local brief=$1 spec=$2 marker=0 forced=0
+  grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null && marker=1
+  grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null && forced=1
+  if [ "$(_fm_sr_kv "$spec" shape)" = session-by-session ] || [ "$forced" = 1 ]; then
+    if [ "$marker" = 1 ]; then printf 'planned\n'
+    elif [ "$forced" = 1 ]; then printf 'legacy\n'
+    else printf 'unscaffolded\n'
+    fi
+    return 0
+  fi
+  printf 'skip\n'
+}
+
+# --- the spec's lines -------------------------------------------------------
+
+# _fm_sr_plain: markdown lines on stdin -> the same lines with block quotes,
+# list bullets, checkboxes, bold markers, and backticks taken off.
+_fm_sr_plain() {
+  sed -e 's/^[[:space:]>]*//' -e 's/^[-*+][[:space:]]\{1,\}//' -e 's/^\[[ xX]\][[:space:]]*//' \
+    -e 's/\*\*//g' -e 's/__//g' -e 's/`//g'
+}
+
+_fm_sr_model_ok() {  # <token>: a model id with an optional :effort
+  case "$1" in
+    '' | *[!A-Za-z0-9._/:-]* | :* | *: | *:*:*) return 1 ;;
+  esac
+  return 0
+}
+
+_fm_sr_model() { printf '%s\n' "${1%%:*}"; }
+_fm_sr_effort() { case "$1" in *:*) printf '%s\n' "${1#*:}" ;; esac; }
+_fm_sr_with_effort() { printf '%s%s\n' "$(_fm_sr_model "$1")" "${2:+:$2}"; }  # <model> <effort>
+
+# _fm_sr_claude_names: text on stdin with Claude's spoken model names
+# ("Opus 5.5") written as their ids ("claude-opus-5-5").
+_fm_sr_claude_names() {
+  perl -pe 's/\b(Fable|Opus|Sonnet|Haiku)\s+(\d+)\.(\d+)\b/"claude-" . lc($1) . "-$2-$3"/gie'
+}
+
+# _fm_sr_model_effort <words>: "<model> [<effort>]" -> model:effort, or fail.
+_fm_sr_model_effort() {
+  local model effort extra
+  read -r model effort extra <<< "$(printf '%s' "$1" | _fm_sr_claude_names)"
+  [ -z "$extra" ] && _fm_sr_model_ok "$model" || return 1
+  case "$model" in *:*) return 1 ;; esac
+  case "$effort" in '' | low | medium | high | xhigh | max) ;; *) return 1 ;; esac
+  printf '%s\n' "$model${effort:+:$effort}"
+}
+
+# fm_session_runner_spec <brief-file> prints the spec lines it reads, one
+# key=value each:
+#   shape     session-by-session, one-session, tickets, or the line's own text
+#   models    rules, when the Models line defers to firstmate's rules
+#   plan, build   <model>[:<effort>]
+#   low, high     the range's two ends, lowest first
+#   sessions, hours, items   from the Planned line
+# A Models line that cannot be read prints error=<why> instead of its keys; it
+# must name a build model, and a plan model too when the shape is session by
+# session.
+fm_session_runner_spec() {
+  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape=''
+  line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^build shape:') || line=
+  if [ -n "$line" ]; then
+    low=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//' | tr '[:upper:]' '[:lower:]')
+    case "$low" in
+      'session by session'* | session-by-session*) shape='session-by-session' ;;
+      'one session'*) shape='one-session' ;;
+      tickets*) shape=tickets ;;
+      *) shape=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//') ;;
+    esac
+    printf 'shape=%s\n' "$shape"
+  fi
+  line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^models:') || line=
+  if [ -n "$line" ]; then
+    rest=${line#*:}
+    case "$(printf '%s' "$rest" | tr '[:upper:]' '[:lower:]')" in
+      *firstmate*) rest=; printf 'models=rules\n' ;;
+    esac
+    while [ -n "$rest" ]; do
+      part=${rest%%;*}
+      [ "$part" != "$rest" ] && rest=${rest#*;} || rest=
+      part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      [ -n "$part" ] || continue
+      role=$(printf '%s' "${part%%[[:space:]]*}" | tr '[:upper:]' '[:lower:]')
+      role=${role%:}
+      value=$(printf '%s' "${part#"${part%%[[:space:]]*}"}" | sed 's/^[[:space:]]*//')
+      case "$role" in
+        plan | planning | planner)
+          plan=$(_fm_sr_model_effort "$value") || err="the plan model '$value' is not one model id and an effort"
+          ;;
+        build | builder)
+          build=$(_fm_sr_model_effort "$value") || err="the build model '$value' is not one model id and an effort"
+          ;;
+        range)
+          value=$(printf '%s' "$value" | _fm_sr_claude_names | perl -CSD -pe 's/\s*(\x{2013}|\x{2014}|\s+to\s+|\s+-\s+)\s*/\t/')
+          rlow=${value%%$'\t'*}
+          rhigh=${value#*$'\t'}
+          if [ "$rlow" = "$value" ] || ! _fm_sr_model_ok "$rlow" || ! _fm_sr_model_ok "$rhigh"; then
+            err="the range '${part#* }' is not two model ids joined by a dash"
+            rlow='' rhigh=''
+          fi
+          ;;
+        *) err="'$role' is not plan, build, or range" ;;
+      esac
+    done
+    case "$line" in
+      *[Ff]irstmate*) ;;
+      *)
+        # Only a session-by-session build has a planning session to name.
+        [ -n "$err" ] || [ -n "$plan" ] || [ "$shape" != session-by-session ] || err="it names no plan model"
+        [ -n "$err" ] || [ -n "$build" ] || err="it names no build model"
+        ;;
+    esac
+    if [ -n "$err" ]; then
+      printf 'error=the Models line cannot be read: %s\n' "$err"
+    else
+      [ -z "$plan" ] || printf 'plan=%s\n' "$plan"
+      [ -z "$build" ] || printf 'build=%s\n' "$build"
+      [ -z "$rlow" ] || printf 'low=%s\nhigh=%s\n' "$rlow" "$rhigh"
+    fi
+  fi
+  line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^planned:') || line=
+  if [ -n "$line" ]; then
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*items\{0,1\}' | grep -o '^[0-9]*')
+    [ -z "$n" ] || printf 'items=%s\n' "$n"
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*sessions\{0,1\}' | grep -o '^[0-9]*')
+    [ -z "$n" ] || [ "$n" -lt 1 ] || printf 'sessions=%s\n' "$n"
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9.]*[[:space:]]*h' | grep -o '^[0-9][0-9.]*')
+    # Whole hours, rounded up.
+    [ -z "$n" ] || printf 'hours=%s\n' "$(awk -v h="$n" 'BEGIN { n = int(h); if (n < h) n++; if (n < 1) n = 1; print n }')"
+  fi
+  return 0
+}
+
+_fm_sr_kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }  # <kv-text> <key>
+
+# fm_session_runner_spec_items <brief-file> prints "<n>\t<text>" for each
+# numbered item under the spec's first Done-when heading.
+fm_session_runner_spec_items() {
+  _fm_sr_plain < "$1" | awk '
+    function flush() { if (n != "") { gsub(/[[:space:]]+/, " ", text); sub(/ $/, "", text); print n "\t" text; got = 1 } n = ""; text = "" }
+    /^#+[[:space:]]/ {
+      if (inside) { flush(); if (got) exit; inside = 0 }
+      if (tolower($0) ~ /done[ -]when/) inside = 1
+      next
+    }
+    !inside { next }
+    match($0, /^[0-9]+[.)][[:space:]]+/) {
+      flush()
+      n = substr($0, 1, RLENGTH); sub(/[.)].*$/, "", n)
+      text = substr($0, RLENGTH + 1)
+      next
+    }
+    n != "" && $0 ~ /[^[:space:]]/ { text = text " " $0 }
+    END { flush() }'
+}
+
+# --- PROGRESS.md -------------------------------------------------------------
+
+# fm_session_runner_items: PROGRESS.md on stdin -> "<key>\t<1|0>" per item in
+# file order, nonzero when it lists none.
 fm_session_runner_items() {
+  local out
+  out=$(_fm_sr_item_lines) || return 1
+  printf '%s\n' "$out" | awk -F '\t' '{ print $1 "\t" $2 }'
+}
+
+# _fm_sr_item_lines: PROGRESS.md on stdin -> "<key>\t<1|0>\t<text>".
+_fm_sr_item_lines() {
   awk '
     { lines[NR] = $0 }
-    /^#+[[:space:]]+.*[Dd]one when/ { scoped = 1 }
+    /^#+[[:space:]]+.*([Dd]one when|[Rr]eview round)/ { scoped = 1 }
     END {
       inside = !scoped
       for (i = 1; i <= NR; i++) {
         line = lines[i]
         if (line ~ /^#+[[:space:]]/) {
-          if (scoped) inside = (line ~ /[Dd]one when/)
+          if (scoped) inside = (line ~ /[Dd]one when|[Rr]eview round/)
           continue
         }
         if (!inside) continue
@@ -118,27 +349,56 @@ fm_session_runner_items() {
         text = line; sub(/^[[:space:]]*[-*][[:space:]]+\[[ xX]\][[:space:]]+/, "", text)
         sub(/[[:space:]]+$/, "", text)
         key = text
-        if (match(text, /^(Item[[:space:]]+)?[0-9]+/)) {
+        if (match(text, /^R[0-9]+\.[0-9]+/)) {
+          key = substr(text, RSTART, RLENGTH)
+        } else if (match(text, /^(Item[[:space:]]+)?[0-9]+/)) {
           key = substr(text, RSTART, RLENGTH); sub(/^Item[[:space:]]+/, "", key)
         }
         gsub(/\t/, " ", key); gsub(/,/, ";", key)
         if (key in seen) continue
         seen[key] = 1
-        printf "%s\t%d\n", key, (mark == " " ? 0 : 1)
+        name = text; gsub(/\t/, " ", name)
+        printf "%s\t%d\t%s\n", key, (mark == " " ? 0 : 1), name
         n++
       }
       exit(n ? 0 : 1)
     }'
 }
 
+_fm_sr_progress_at() { git -C "$1" show "$2:PROGRESS.md" 2>/dev/null; }  # <worktree> <rev>
+
 # fm_session_runner_items_at <worktree> <rev>: the items of PROGRESS.md at rev.
 fm_session_runner_items_at() {
-  git -C "$1" show "$2:PROGRESS.md" 2>/dev/null | fm_session_runner_items
+  _fm_sr_progress_at "$1" "$2" | fm_session_runner_items
+}
+
+# fm_session_runner_plan: PROGRESS.md on stdin -> "<key>\t<field>\t<value>"
+# for each test, size, model, and risk line of its `## Plan` entries.
+fm_session_runner_plan() {
+  _fm_sr_plain | awk '
+    /^##[[:space:]]/ && !/^###/ { inplan = (tolower($0) ~ /^##[[:space:]]+plan/); key = ""; next }
+    !inplan { next }
+    /^###[[:space:]]/ {
+      head = $0; sub(/^###[[:space:]]+/, "", head); key = ""
+      if (match(head, /^R[0-9]+\.[0-9]+/)) key = substr(head, RSTART, RLENGTH)
+      else if (match(head, /^(Item[[:space:]]+)?[0-9]+/)) { key = substr(head, RSTART, RLENGTH); sub(/^Item[[:space:]]+/, "", key) }
+      next
+    }
+    key == "" { next }
+    match(tolower($0), /^(test|size|model|risk)[[:space:]]*:/) {
+      field = tolower(substr($0, 1, RLENGTH)); sub(/[[:space:]]*:$/, "", field)
+      value = substr($0, RLENGTH + 1); sub(/^[[:space:]]+/, "", value); sub(/[[:space:]]+$/, "", value)
+      if (value != "" && !((key, field) in seen)) { seen[key, field] = 1; print key "\t" field "\t" value }
+    }'
+}
+
+_fm_sr_plan_field() {  # <plan-lines> <key> <field>
+  printf '%s\n' "$1" | awk -F '\t' -v k="$2" -v f="$3" '$1 == k && $2 == f { print $3; exit }'
 }
 
 # Sorted item keys with the given mark, one per line.
 _fm_sr_keys() {  # <items> <1|0>
-  printf '%s\n' "$1" | awk -F '\t' -v m="$2" 'NF == 2 && $2 == m { print $1 }' | LC_ALL=C sort
+  printf '%s\n' "$1" | awk -F '\t' -v m="$2" 'NF >= 2 && $2 == m { print $1 }' | LC_ALL=C sort
 }
 
 _fm_sr_minus() {  # <list-a> <list-b> -> keys in a and not in b
@@ -213,7 +473,7 @@ _fm_sr_json_keys() {  # <csv> -> JSON array of strings
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
   local state=$1 data=$2 meta=$3 id=$4 ended=$5 how=$6
-  local n started base wt branch tip hist usage fresh=0 total streak passed
+  local n started base wt branch tip hist usage fresh=0 total streak passed gaps
   n=$(fm_session_runner_get "$state" "$id" session)
   started=$(fm_session_runner_get "$state" "$id" started)
   base=$(fm_session_runner_get "$state" "$id" base)
@@ -222,52 +482,87 @@ fm_session_runner_close() {
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   hist=
   [ -z "$tip" ] || hist=$(fm_session_runner_history "$wt" "${base:--}" "$tip") || hist=
-  usage=$("${FM_SESSION_RUNNER_CONTEXT_SIZE:-$FM_SR_BIN/fm-context-size.sh}" --usage "$meta" "$started" "$ended" 2>/dev/null \
+  usage=$("${FM_SESSION_RUNNER_CONTEXT_SIZE:-$FM_SR_BIN/fm-context-size.sh}" --usage "$meta" "$started" "$ended" "$data/$id/pi-conversations" 2>/dev/null \
     | jq -c 'select(.status == "read") | {input, output, cache_read, cache_write}' 2>/dev/null)
   [ -n "$usage" ] || usage=null
   [ "$usage" = null ] || fresh=$(printf '%s' "$usage" | jq '.input + .output + .cache_write')
   passed=$(printf '%s\n' "$hist" | sed -n 's/^passed=//p')
+  gaps=$(fm_session_runner_get "$state" "$id" gaps)
   mkdir -p "$data/$id"
   jq -nc --argjson session "$n" --argjson started "$started" --argjson ended "$ended" \
     --argjson tokens "$usage" --arg tip "$tip" --arg how "$how" \
+    --arg phase "$(fm_session_runner_get "$state" "$id" phase)" \
+    --arg item "$(fm_session_runner_get "$state" "$id" item)" \
+    --arg model "$(fm_meta_get "$meta" model)" \
     --argjson passed "$(_fm_sr_json_keys "$passed")" \
     --argjson reopened "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^reopened=//p')")" \
     --argjson passing "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^passing=//p')")" \
     --argjson failing "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^failing=//p')")" \
-    '{session: $session, started: $started, ended: $ended, tokens: $tokens, passed: $passed,
-      reopened: $reopened, passing: $passing, failing: $failing, tip: $tip, ended_by: $how}' \
+    --argjson gaps "$(_fm_sr_json_keys "$gaps")" \
+    '{session: $session, phase: (if $phase == "" then "build" else $phase end),
+      item: (if $item == "" then null else $item end), model: (if $model == "" then null else $model end),
+      started: $started, ended: $ended, tokens: $tokens, passed: $passed,
+      reopened: $reopened, passing: $passing, failing: $failing, gap_fixes: $gaps, tip: $tip, ended_by: $how}' \
     >> "$data/$id/sessions.jsonl"
   total=$(( $(fm_session_runner_get "$state" "$id" tokens) + fresh ))
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   if [ -n "$passed" ]; then streak=0; else streak=$((streak + 1)); fi
-  fm_session_runner_set "$state" "$id" open=0 "tokens=$total" "idle_streak=$streak" "tip=$tip"
+  fm_session_runner_set "$state" "$id" open=0 "tokens=$total" "idle_streak=$streak" "tip=$tip" gaps=
   printf '%s\n' "$hist"
 }
 
 # fm_session_runner_report <data> <state> <id>: the run's summary in Markdown.
 fm_session_runner_report() {
-  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl
+  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds
   [ -s "$log" ] || { printf 'No session of %s has been recorded.\n' "$id"; return 0; }
+  checks=$(cat "$data/$id"/quick-checks/*.json 2>/dev/null | jq -sc 'sort_by(.started)' 2>/dev/null) || checks='[]'
+  [ -n "$checks" ] || checks='[]'
+  rounds=$(for f in "$data/$id"/review-[0-9]*.md; do
+    [ -f "$f" ] || continue
+    printf '%s\t%s\t%s\n' "$(basename "$f" .md | sed 's/^review-//')" \
+      "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)"
+  done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber)})')
+  [ -n "$rounds" ] || rounds='[]'
   jq -rs --arg id "$id" --arg outcome "$(fm_session_runner_get "$state" "$id" outcome)" \
-    --arg reason "$(fm_session_runner_get "$state" "$id" reason)" '
+    --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
+    --arg limit "$(fm_session_runner_get "$state" "$id" max_sessions)" \
+    --arg hours "$(fm_session_runner_get "$state" "$id" max_hours)" \
+    --argjson checks "$checks" --argjson rounds "$rounds" '
     def tok(f): [.[] | .tokens | select(. != null) | f] | add // 0;
     def keys(f): [.[] | f[]] | unique;
     def list(a): if (a | length) == 0 then "none" else (a | join(", ")) end;
     def hm(s): "\(s / 3600 | floor)h \(s % 3600 / 60 | floor)m";
+    def slot: if .phase == "plan" then "plan" elif (.item // "") != "" then .item elif (.passed | length) > 0 then .passed[0] else "-" end;
     (map(select(.tokens == null)) | length) as $unread
     | (last.passing | length) as $pass | ((last.passing + last.failing) | length) as $all
     | "# Session-by-session build \($id)\n",
       "- Outcome: \(if $outcome == "" then "running" else $outcome end)\(if $reason != "" then " (\($reason))" else "" end)",
-      "- Sessions: \(length)",
-      "- Hours: \(hm(last.ended - first.started)) from the first session start to the last session end",
+      "- Sessions: \(length)\(if $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
+      "- Hours: \(hm(last.ended - first.started)) from the first session start to the last session end\(if $hours != "" then " (limit \($hours)h)" else "" end)",
       "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
+      "- Models: \(list([.[] | .model // empty] | unique))",
       "- Items passing at the end: \($pass) of \($all)",
       "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
       "- Items reopened: \(keys(.reopened) | length) (\(list(keys(.reopened))))",
+      (if ($checks | length) > 0 then
+        "- Quick checks: \($checks | length), \([$checks[] | select(.status == "gaps")] | length) with gaps (\(list([$checks[] | select(.status == "gaps") | .item] | unique))), \([$checks[] | select(.status != "gaps" and .status != "clear")] | length) not run or unreadable"
+       else empty end),
+      (if ($rounds | length) > 0 then
+        "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix, \(.filed) filed as bugs"] | join("; ")))"
+       else empty end),
       "",
-      "| Session | Minutes | Input | Output | Cache read | Cache write | Passed | Reopened | Ended by |",
-      "|---|---|---|---|---|---|---|---|---|",
-      (.[] | "| \(.session) | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(.ended_by) |")
+      "## Per item",
+      "",
+      "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
+      "|---|---|---|---|---|---|---|---|",
+      (group_by(slot) | sort_by(.[0].session) | .[]
+        | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |"),
+      "",
+      "## Per session",
+      "",
+      "| Session | Phase | Item | Model | Minutes | Input | Output | Cache read | Cache write | Passed | Reopened | Gaps fixed first | Ended by |",
+      "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+      (.[] | "| \(.session) | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
   ' "$log"
 }
 
@@ -298,36 +593,472 @@ fm_session_runner_held() {
   return 1
 }
 
-_fm_sr_done() {  # <state> <meta> <id>
-  local verb
+# _fm_sr_done <state> <meta> <id> [mark]: a done line, or a recorded PR; with
+# mark (a review round's start), only a done line appended after the status
+# file's first <mark> lines.
+_fm_sr_done() {
+  local verb line f=$1/$3.status
+  line=$(last_status_line "$f" 2>/dev/null) || line=
+  status_line_verb "$line" verb 2>/dev/null || verb=
+  if [ -n "${4:-}" ]; then
+    [ "$verb" = "done" ] && [ "$(wc -l < "$f" 2>/dev/null | tr -d ' ')" -gt "$4" ]
+    return
+  fi
   [ -z "$(fm_meta_get "$2" pr)" ] || return 0
-  status_line_verb "$(last_status_line "$1/$3.status" 2>/dev/null)" verb 2>/dev/null || verb=
   [ "$verb" = "done" ]
+}
+
+# --- models ----------------------------------------------------------------
+
+_fm_sr_claude_rank() {  # <model> -> 1 haiku, 2 sonnet, 3 opus, 4 fable, 0 unknown
+  case "$1" in
+    *claude*haiku* | *claude*Haiku*) printf 1 ;;
+    *claude*sonnet* | *claude*Sonnet*) printf 2 ;;
+    *claude*opus* | *claude*Opus*) printf 3 ;;
+    *claude*fable* | *claude*Fable*) printf 4 ;;
+    *) printf 0 ;;
+  esac
+}
+
+_fm_sr_is_fable() { case "$1" in *[Ff]able*) return 0 ;; esac; return 1; }
+
+# _fm_sr_named <spec>: the models the Models line names, one per line, without
+# effort; a model the runner moves to is always one of these or a plan's pick
+# inside the range.
+_fm_sr_named() {
+  local key
+  for key in plan build low high; do
+    _fm_sr_model "$(_fm_sr_kv "$1" "$key")"
+  done | grep . | awk '!seen[$0]++'
+}
+
+# _fm_sr_in_range <spec> <model>: the model is one of the range's ends, or a
+# Claude model ranked between them. A Fable model only when the line names one.
+_fm_sr_in_range() {
+  local spec=$1 m=$2 lo hi r
+  lo=$(_fm_sr_kv "$spec" low)
+  hi=$(_fm_sr_kv "$spec" high)
+  [ -n "$lo" ] || return 1
+  if _fm_sr_is_fable "$m" && ! _fm_sr_named "$spec" | grep -q '[Ff]able'; then
+    return 1
+  fi
+  [ "$m" != "$lo" ] && [ "$m" != "$hi" ] || return 0
+  case "$m:$lo:$hi" in claude*:claude*:claude*) ;; *) return 1 ;; esac
+  r=$(_fm_sr_claude_rank "$m")
+  [ "$r" -gt 0 ] && [ "$r" -ge "$(_fm_sr_claude_rank "$lo")" ] && [ "$r" -le "$(_fm_sr_claude_rank "$hi")" ]
+}
+
+# _fm_sr_next_up <spec> <model>: the one model a stuck item moves to, or fail:
+# the lowest-ranked model the line names above it (within the range when there
+# is one). Without a Claude rank to compare, the range's high end, or without a
+# range the planning model.
+_fm_sr_next_up() {
+  local spec=$1 cur=$2 cr c r best='' best_r=99 range=0
+  [ -z "$(_fm_sr_kv "$spec" low)" ] || range=1
+  cr=$(_fm_sr_claude_rank "$cur")
+  while IFS= read -r c; do
+    [ -n "$c" ] && [ "$c" != "$cur" ] || continue
+    if [ "$range" = 1 ]; then
+      _fm_sr_in_range "$spec" "$c" || continue
+    else
+      [ "$c" = "$(_fm_sr_model "$(_fm_sr_kv "$spec" plan)")" ] || continue
+    fi
+    r=$(_fm_sr_claude_rank "$c")
+    if [ "$cr" -gt 0 ] && [ "$r" -gt "$cr" ] && [ "$r" -lt "$best_r" ]; then
+      best=$c best_r=$r
+    fi
+  done < <(_fm_sr_named "$spec")
+  if [ -z "$best" ] && [ "$cr" = 0 ]; then
+    if [ "$range" = 1 ]; then
+      [ "$cur" = "$(_fm_sr_kv "$spec" low)" ] && best=$(_fm_sr_kv "$spec" high)
+    else
+      best=$(_fm_sr_model "$(_fm_sr_kv "$spec" plan)")
+    fi
+    [ "$best" != "$cur" ] || best=
+  fi
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
+}
+
+_fm_sr_floored_project() {  # <meta>
+  local project
+  project=$(basename "$(fm_meta_get "$1" project)" 2>/dev/null) || return 1
+  [ -n "$project" ] || return 1
+  case ",$FM_SR_FLOOR_PROJECTS," in *",$project,"*) return 0 ;; esac
+  return 1
+}
+
+# _fm_sr_item_model <spec> <plan-lines> <meta> <key> prints "<model>\t<why>"
+# for the item's build sessions, without effort: the plan's pick when the
+# spec's range holds it, else the spec's builder. In a floored project an item
+# the plan does not mark `Risk: none` runs on Opus or above. Fails, printing
+# why, when the line names no such model.
+_fm_sr_item_model() {
+  local spec=$1 plan=$2 meta=$3 key=$4 build suggested risk chosen why c best_r=99 r floor=''
+  build=$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")
+  if [ -z "$(_fm_sr_kv "$spec" low)" ]; then
+    printf '%s\t%s\n' "$build" "the spec's builder"
+    return 0
+  fi
+  suggested=$(_fm_sr_plan_field "$plan" "$key" model | _fm_sr_claude_names)
+  suggested=${suggested%%[[:space:]]*}
+  if [ -n "$suggested" ] && _fm_sr_in_range "$spec" "$suggested"; then
+    chosen=$suggested
+    why="the plan's pick"
+  elif [ -n "$suggested" ]; then
+    chosen=$build
+    why="the plan's pick $suggested is outside the spec's range, so the spec's builder"
+  else
+    chosen=$build
+    why="no pick in the plan, so the spec's builder"
+  fi
+  if [ -z "$chosen" ]; then
+    printf '%s\t%s\n' "" "$why"
+    return 0
+  fi
+  if _fm_sr_floored_project "$meta"; then
+    risk=$(_fm_sr_plan_field "$plan" "$key" risk | tr '[:upper:]' '[:lower:]')
+    case "$risk" in
+      none | 'none '* | none[.,-]*) ;;
+      *)
+        if [ "$(_fm_sr_claude_rank "$chosen")" -lt 3 ]; then
+          while IFS= read -r c; do
+            r=$(_fm_sr_claude_rank "$c")
+            if [ "$r" -ge 3 ] && [ "$r" -lt "$best_r" ] && { _fm_sr_in_range "$spec" "$c" || [ "$c" = "$build" ]; }; then
+              floor=$c best_r=$r
+            fi
+          done < <(_fm_sr_named "$spec")
+          if [ -z "$floor" ]; then
+            printf 'item %s must run on Opus or above in %s, and the spec names no such model in its range\n' \
+              "$key" "$(basename "$(fm_meta_get "$meta" project)")"
+            return 1
+          fi
+          chosen=$floor
+          why="raised to the Opus floor, because the plan marks its risk ${risk:-unstated}"
+        fi
+        ;;
+    esac
+  fi
+  printf '%s\t%s\n' "$chosen" "$why"
+}
+
+# --- quick check -------------------------------------------------------------
+
+# _fm_sr_review_profile <config> <harness> <model> prints "<harness>\t<model>\t<effort>"
+# of the cross-family review rule config/crew-dispatch.json names for the
+# builder's provider family (its `review:<family>` fact), or prints why not
+# and fails.
+_fm_sr_review_profile() {
+  local rules=$1/crew-dispatch.json harness=$2 model=$3 family out
+  [ -f "$rules" ] || { printf 'no config/crew-dispatch.json\n'; return 1; }
+  family=$(jq -r --arg h "$harness" --arg m "$model" '
+    def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
+    [((.rules // [])[] | profiles(.use)[]), profiles(.default // null)[], ((.tiers // {})[] | profiles(.use)[])]
+    | map(select(.harness == $h and (.model // "") == $m and (.provider | type) == "string")) | first | .provider // empty' "$rules" 2>/dev/null) || family=
+  [ -n "$family" ] || family=$(fm_quota_single_provider_for_harness "$harness" 2>/dev/null) || family=
+  [ -n "$family" ] || { printf 'the builder %s has no provider family in the rules\n' "$harness${model:+:$model}"; return 1; }
+  out=$(jq -r --arg f "review:$family" '
+    def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
+    [(.rules // [])[] | select(any((.facts // [])[]; . == $f))] | first // empty
+    | if (.approval // "") == "captain" then "approval"
+      else (profiles(.use) | first // empty | "\(.harness)\t\(.model // "")\t\(.effort // "")") end' "$rules" 2>/dev/null) || out=
+  case "$out" in
+    '') printf 'no rule declares the review:%s fact\n' "$family"; return 1 ;;
+    approval) printf 'the review:%s rule waits for the captain per job\n' "$family"; return 1 ;;
+  esac
+  printf '%s\n' "$out"
+}
+
+# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file>
+# fills the array FM_SR_CHECK_ARGV (and FM_SR_CHECK_STDIN) with a headless,
+# read-only, one-shot run of that profile, honoring the home's worker account
+# pin; sets FM_SR_CHECK_WHY and fails when it cannot. Call it directly, never
+# in a command substitution, which would lose the array.
+_fm_sr_check_command() {
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 pin root providers provider
+  FM_SR_CHECK_STDIN=/dev/null
+  FM_SR_CHECK_WHY=
+  FM_SR_CHECK_ARGV=(env -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION)
+  case "$harness" in
+    pi | pi-signed)
+      pin=$(fm_worker_account_resolve "$harness" "$config" config/pi-account 2>&1) || { FM_SR_CHECK_WHY=$pin; return 1; }
+      provider=
+      if [ -n "$pin" ]; then
+        IFS=$'\t' read -r _ root providers <<< "$pin"
+        provider=$(fm_worker_account_pi_provider "$model") \
+          || { FM_SR_CHECK_WHY="config/pi-account needs a provider-qualified model, not $model"; return 1; }
+        case " $providers " in *" $provider "*) ;; *) FM_SR_CHECK_WHY="config/pi-account does not declare provider $provider"; return 1 ;; esac
+        FM_SR_CHECK_ARGV+=("PI_CODING_AGENT_DIR=$root")
+      fi
+      FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files
+        --tools 'read,grep,find,ls')
+      [ -z "$provider" ] || FM_SR_CHECK_ARGV+=(--provider "$provider")
+      [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
+      [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--thinking "$effort")
+      FM_SR_CHECK_ARGV+=("@$prompt")
+      ;;
+    claude)
+      [ ! -e "$config/claude-accounts" ] || { FM_SR_CHECK_WHY='config/claude-accounts needs an account chosen per job'; return 1; }
+      pin=$(fm_worker_account_resolve claude "$config" config/claude-account 2>&1) || { FM_SR_CHECK_WHY=$pin; return 1; }
+      if [ -n "$pin" ]; then
+        IFS=$'\t' read -r _ root _ <<< "$pin"
+        local shed
+        for shed in $FM_WORKER_ACCOUNT_CLAUDE_SHED; do FM_SR_CHECK_ARGV+=(-u "$shed"); done
+        [ -z "$root" ] || FM_SR_CHECK_ARGV+=("CLAUDE_CONFIG_DIR=$root")
+        [ -n "$root" ] || FM_SR_CHECK_ARGV+=(-u CLAUDE_CONFIG_DIR)
+      fi
+      FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
+      [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
+      [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--effort "$effort")
+      FM_SR_CHECK_STDIN=$prompt
+      ;;
+    *)
+      FM_SR_CHECK_WHY="the $harness review profile has no headless check form"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+_fm_sr_check_file() { printf '%s/%s/quick-checks/s%s-%s.json' "$1" "$2" "$3" "$(printf '%s' "$4" | tr -c 'A-Za-z0-9._-' '_')"; }
+
+# fm_session_runner_check <config> <state> <data> <meta> <id> <session> <item> <base> <tip>
+# runs one quick check and writes its JSON result: status clear, gaps,
+# skipped (with a reason), or failed.
+fm_session_runner_check() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 session=$6 item=$7 base=$8 tip=$9
+  local out dir started brief line test wt profile ph pm pe prompt result status gaps reason='' rc
+  out=$(_fm_sr_check_file "$data" "$id" "$session" "$item")
+  dir=$(dirname "$out")
+  mkdir -p "$dir" || return 1
+  started=$(date +%s)
+  _fm_sr_check_write() {  # <status> <gaps> <reason> [model]
+    jq -nc --arg item "$item" --argjson session "$session" --arg status "$1" --arg gaps "$2" --arg reason "$3" \
+      --arg model "${4:-}" --argjson started "$started" --argjson ended "$(date +%s)" --arg base "$base" --arg tip "$tip" \
+      '{item: $item, session: $session, status: $status, gaps: $gaps, reason: $reason, model: $model,
+        started: $started, ended: $ended, base: $base, tip: $tip, handed: false}' > "$out.tmp" && mv -f "$out.tmp" "$out"
+  }
+  brief=$(fm_session_runner_brief "$data" "$id") || brief=
+  line=
+  [ -z "$brief" ] || line=$(fm_session_runner_spec_items "$brief" | awk -F '\t' -v k="$item" '$1 == k { print $2; exit }')
+  if [ -z "$line" ]; then
+    _fm_sr_check_write skipped '' "the brief carries no Done-when line numbered $item"
+    return 0
+  fi
+  wt=$(fm_meta_get "$meta" worktree)
+  test=$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan | awk -F '\t' -v k="$item" '$1 == k && $2 == "test" { print $3; exit }')
+  if ! profile=$(_fm_sr_review_profile "$config" "$(fm_meta_get "$meta" harness)" "$(fm_meta_get "$meta" model)"); then
+    _fm_sr_check_write skipped '' "$profile"
+    return 0
+  fi
+  IFS=$'\t' read -r ph pm pe <<< "$profile"
+  prompt="$dir/s$session-$(printf '%s' "$item" | tr -c 'A-Za-z0-9._-' '_').prompt.md"
+  {
+    printf 'You are making one quick check of one item of a build, in a few minutes.\n'
+    printf 'Answer only this question: does the test the builder wrote really prove what the Done-when line below asks?\n'
+    printf 'Compare what the test asserts with every claim in the Done-when line. Review nothing else, run nothing, and change no files.\n\n'
+    printf 'Done-when item %s: %s\n\n' "$item" "$line"
+    printf "The builder's plan names this test: %s\n\n" "${test:-none recorded}"
+    printf 'The change the item passed with (git diff %s..%s):\n\n```diff\n' "${base:0:12}" "${tip:0:12}"
+    git -C "$wt" diff "$base" "$tip" 2>/dev/null | head -c 200000
+    printf '\n```\n\n'
+    printf 'You may read files under this directory to see the test in full; they may already hold later work, so the diff above is what passed.\n\n'
+    printf 'Answer in exactly one of these shapes, with nothing after it:\n\nGAPS: none\n\nor\n\nGAPS:\n- <what the Done-when line asks that the test does not prove, one per line>\n'
+  } > "$prompt"
+  if ! _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt"; then
+    _fm_sr_check_write skipped '' "$FM_SR_CHECK_WHY" "$pm"
+    return 0
+  fi
+  result=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
+  status=$(printf '%s\n' "$result" | awk '
+    /^[[:space:]]*GAPS:[[:space:]]*[Nn]one[[:space:]]*$/ { print "clear"; exit }
+    /^[[:space:]]*GAPS:/ { print "gaps"; exit }')
+  case "$status" in
+    clear) _fm_sr_check_write clear '' '' "$pm" ;;
+    gaps)
+      gaps=$(printf '%s\n' "$result" | awk '/^[[:space:]]*GAPS:/ { on = 1; next } on && /^[[:space:]]*[-*][[:space:]]/ { sub(/^[[:space:]]*[-*][[:space:]]+/, ""); print }')
+      if [ -n "$gaps" ]; then
+        _fm_sr_check_write gaps "$gaps" '' "$pm"
+      else
+        _fm_sr_check_write failed '' 'the answer said GAPS but listed none' "$pm"
+      fi
+      ;;
+    *) _fm_sr_check_write failed '' "no GAPS line in the answer (exit $rc)" "$pm" ;;
+  esac
+  return 0
+}
+
+# _fm_sr_start_checks <config> <state> <data> <id> <session> <items-csv> <base> <tip>:
+# one detached check per item, so the builder's next session is never held.
+_fm_sr_start_checks() {
+  local config=$1 state=$2 data=$3 id=$4 session=$5 items=$6 base=$7 tip=$8 item
+  [ "$FM_SR_QUICK_CHECK" = 1 ] || return 0
+  [ -n "$items" ] && [ -n "$tip" ] && [ "$base" != - ] && [ -n "$base" ] || return 0
+  mkdir -p "$data/$id/quick-checks"
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
+      nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" check "$id" "$session" "$item" "$base" "$tip" \
+      </dev/null >/dev/null 2>&1 &
+  done < <(printf '%s\n' "$items" | tr , '\n')
+}
+
+# _fm_sr_gaps <data> <id> [mark]: print each finished, not yet handed check's
+# gaps as "<item>\t<gap>" lines; with mark, record those checks as handed.
+_fm_sr_gaps() {
+  local f
+  for f in "$1/$2"/quick-checks/*.json; do
+    [ -f "$f" ] || continue
+    jq -e '.status == "gaps" and (.handed | not)' "$f" >/dev/null 2>&1 || continue
+    if [ "${3:-}" = mark ]; then
+      jq -c '.handed = true' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
+    else
+      jq -r '.item as $i | .gaps | split("\n")[] | select(length > 0) | "\($i)\t\(.)"' "$f"
+    fi
+  done
+}
+
+# --- the brief's builder rules ------------------------------------------------
+
+# fm_session_runner_brief_section <branch> [session-by-session]: the
+# "# Spec build" section bin/fm-brief.sh --spec-build writes into a ship
+# brief: the notes rules every spec build follows, and the session rules that
+# apply when its spec's Build shape asks for session by session. With a second
+# argument (bin/fm-brief.sh --session-by-session) it also carries
+# FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
+# Build shape says.
+fm_session_runner_brief_section() {
+  local branch=$1 forced=
+  [ -z "${2:-}" ] || forced="$FM_SESSION_RUNNER_LINE"$'\n'
+  cat <<EOF
+# Spec build
+$FM_SESSION_RUNNER_SPEC_LINE
+$forced
+## Notes
+Keep your notes in \`PROGRESS.md\` at the root of \`$branch\`, and commit it every time it changes: firstmate reads only the committed file at the tip of the branch, never your working copy.
+First read the spec and the code and write your plan into it, under a \`## Plan\` heading: one \`### <n>. <short name>\` entry per Done-when item, with the approach, each decision and its reason, and a \`Test:\` line naming the test that proves what the item asks.
+Under a \`## Done when\` heading, list the spec's Done-when items as a checklist, one line per item: \`- [x] <n>. <short name>\` once the item passes its check and \`- [ ] <n>. <short name>\` while it does not, where <n> is the item's number in the spec.
+Each time an item passes, commit the work and update the notes: the items passing, each decision with its reason, what you tried that failed, and the last good commit.
+Two items tangled together are done together, and the notes say so.
+Your final report gives your sessions, models, hours, and tokens (input, output, cache read); in a session-by-session build firstmate's record of each session supplies them per item.
+After your PR opens, a review may find problems, and there are two review rounds at most: fix every finding of round one; in round two fix only the critical ones (correctness, security, data loss), because firstmate files the rest as \`bug\` issues, so do not file those yourself.
+
+## Session by session
+This part applies when the spec's \`Build shape:\` line starts with "session by session", or when this brief says this build runs session by session.
+Each session is a fresh conversation: firstmate ends it when you end your turn and starts the next one on this branch with these same instructions and a short note naming what that session does.
+Your first session only plans: write the plan fully enough that a fresh session can build each item from it alone, commit it with every item unchecked, and end your turn without building anything.
+When the spec's \`Models:\` line has a range, give each plan entry three more lines: \`Size:\` (routine, standard, or hard), \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it), and \`Risk:\`: \`data\` when the item could quietly corrupt data, \`concurrency\` when it runs several things at once, otherwise \`none\`.
+Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
+When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
+When a note says a quick check found gaps in an item that had passed, fix those first, record the fix in the notes, and then build your own item.
+When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
+Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
+Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
+
+EOF
+}
+
+# --- one pass ----------------------------------------------------------------
+
+_fm_sr_first() {  # <items> [prefix-filter] -> first failing key in file order
+  printf '%s\n' "$1" | awk -F '\t' -v p="${2:-}" 'NF >= 2 && $2 == 0 && (p == "" || index($1, p) == 1) { print $1; exit }'
+}
+
+_fm_sr_name() {  # <item-lines> <key>
+  printf '%s\n' "$1" | awk -F '\t' -v k="$2" '$1 == k { print $3; exit }'
+}
+
+# _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items]
+_fm_sr_relaunch() {
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} n m e
+  local -a args=("$id" relaunch --note "$note" --fresh-conversation)
+  n=$(fm_session_runner_get "$state" "$id" session)
+  if [ -n "$model" ]; then
+    m=$(_fm_sr_model "$model")
+    e=$(_fm_sr_effort "$model")
+    args+=(--model "$m")
+    [ -z "$e" ] || args+=(--effort "$e")
+  fi
+  if ! FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >/dev/null 2>&1; then
+    _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch)"
+    printf 'relaunch-failed\n'
+    return 0
+  fi
+  fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
+    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps"
+  [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
+  printf 'relaunched\n'
 }
 
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
 # skip|off|finished|stopped|held|busy|settling|relaunched|<stopped reason>.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local gen rgen outcome busy ts started wt branch tip items failing hist n note
-  local backend target newgen sessions
+  local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
+  local backend target phase planned plan_lines next model why up stepped streak passed
+  local gaps gap_items gap_text round limit hours missing name stuck effort
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
-  case "$(fm_meta_get "$meta" harness)" in pi | pi-signed) printf 'skip\n'; return 0 ;; esac
-  fm_session_runner_opted_in "$data" "$id" || { printf 'skip\n'; return 0; }
+  brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
+  spec=$(fm_session_runner_spec "$brief")
+  case "$(fm_session_runner_mode "$brief" "$spec")" in
+    skip) printf 'skip\n'; return 0 ;;
+    unscaffolded)
+      [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
+      if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
+        printf 'skip\n'
+        return 0
+      fi
+      fm_session_runner_set "$state" "$id" session=0 outcome=unscaffolded open=0 || return 1
+      fm_wake_append check "session-runner:$id:unscaffolded" \
+        "check: session-runner $id: its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation" \
+        2>/dev/null || true
+      printf 'unscaffolded\n'
+      return 0
+      ;;
+    planned) planned=1 ;;
+    *) planned=0 ;;
+  esac
+  # A brief rescaffolded after the wake above starts a run of its own.
+  [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || rm -f "$(_fm_sr_rec "$state" "$id")"
   fm_session_runner_config "$config" || { printf 'off\n'; return 0; }
   gen=$(fm_meta_get "$meta" spawn_gen)
   if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
     started=$(_fm_sr_gen_epoch "$gen")
+    phase=build
+    [ "$planned" = 0 ] || phase=plan
     fm_session_runner_set "$state" "$id" session=1 "started=${started:-$now}" base=- "gen=$gen" \
-      "first=${started:-$now}" idle_streak=0 tokens=0 open=1 outcome=running || return 1
+      "first=${started:-$now}" idle_streak=0 tokens=0 open=1 outcome=running "planned=$planned" "phase=$phase" \
+      item= round=0 || return 1
+    if [ "$planned" = 1 ]; then
+      fm_session_runner_set "$state" "$id" "max_sessions=$(_fm_sr_kv "$spec" sessions)" \
+        "max_hours=$(h=$(_fm_sr_kv "$spec" hours); [ -z "$h" ] || printf '%s' $((h * 2)))"
+    fi
+    if [ -n "$(_fm_sr_kv "$spec" error)" ]; then
+      _fm_sr_stop "$state" "$data" "$id" "$(_fm_sr_kv "$spec" error)"
+      printf 'spec-unreadable\n'
+      return 0
+    fi
+    if [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
+      _fm_sr_stop "$state" "$data" "$id" "its brief says this build runs session by session, but the spec's Build shape says one session"
+      printf 'one-session\n'
+      return 0
+    fi
   fi
   outcome=$(fm_session_runner_get "$state" "$id" outcome)
-  [ "$outcome" != finished ] || { printf 'finished\n'; return 0; }
-  if _fm_sr_done "$state" "$meta" "$id"; then
+  case "$outcome" in finished | unscaffolded) printf '%s\n' "$outcome"; return 0 ;; esac
+  phase=$(fm_session_runner_get "$state" "$id" phase)
+  planned=$(fm_session_runner_get "$state" "$id" planned)
+  round=$(fm_session_runner_get "$state" "$id" round)
+  if [ "$phase" = review ]; then
+    _fm_sr_done "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" round_mark)" && outcome=closing
+  elif _fm_sr_done "$state" "$meta" "$id"; then
+    outcome=closing
+  fi
+  if [ "$outcome" = closing ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
-    fm_session_runner_set "$state" "$id" outcome=finished reason=
+    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
     _fm_sr_write_report "$data" "$state" "$id"
     printf 'finished\n'
     return 0
@@ -340,7 +1071,7 @@ fm_session_runner_task() {
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "${started:-$now}" relaunched-by-firstmate >/dev/null
     fm_session_runner_set "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
-      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1
+      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
   fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
   busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || { printf 'busy\n'; return 0; }
@@ -359,10 +1090,22 @@ fm_session_runner_task() {
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
-  items=
-  [ -z "$tip" ] || items=$(fm_session_runner_items_at "$wt" "$tip") || items=
   n=$(fm_session_runner_get "$state" "$id" session)
-  if [ -z "$items" ]; then
+
+  # A review round firstmate handed over starts its fresh session now.
+  if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
+    model=
+    [ "$planned" != 1 ] || model=$(_fm_sr_kv "$spec" build)
+    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line."
+    fm_session_runner_set "$state" "$id" review_pending=0
+    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model"
+    return 0
+  fi
+
+  lines=
+  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
+  items=$(printf '%s\n' "$lines" | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
+  if [ -z "$lines" ]; then
     fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" no-progress-file >/dev/null
     _fm_sr_stop "$state" "$data" "$id" "session $n stopped with no Done-when checklist in a committed PROGRESS.md on $branch"
     printf 'no-progress-file\n'
@@ -371,37 +1114,232 @@ fm_session_runner_task() {
   failing=$(_fm_sr_keys "$items" 0 | _fm_sr_csv)
   if [ -z "$failing" ]; then
     fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" all-passing >/dev/null
-    _fm_sr_stop "$state" "$data" "$id" "every Done-when item passes but session $n stopped without opening its PR"
+    if [ "$phase" = review ]; then
+      _fm_sr_stop "$state" "$data" "$id" "every item and review $round finding passes but session $n stopped without a fresh done line"
+    else
+      _fm_sr_stop "$state" "$data" "$id" "every Done-when item passes but session $n stopped without opening its PR"
+    fi
     printf 'all-passing\n'
     return 0
   fi
   hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" items-failing)
-  sessions=$n
-  if [ "$sessions" -ge "$FM_SR_MAX_SESSIONS" ]; then
-    _fm_sr_stop "$state" "$data" "$id" "the $FM_SR_MAX_SESSIONS-session cap is reached with items $failing still failing"
+  passed=$(printf '%s\n' "$hist" | sed -n 's/^passed=//p')
+  plan_lines=
+  [ "$planned" != 1 ] || plan_lines=$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan)
+  if [ "$phase" = plan ]; then
+    missing=$(printf '%s\n' "$items" | awk -F '\t' 'NF >= 2 { print $1 }' | while IFS= read -r next; do
+      [ -n "$(_fm_sr_plan_field "$plan_lines" "$next" test)" ] || printf '%s\n' "$next"
+    done | _fm_sr_csv)
+    if [ -z "$missing" ]; then
+      phase=build
+      fm_session_runner_set "$state" "$id" phase=build idle_streak=0
+    fi
+  elif [ "$phase" = build ] && [ "$planned" = 1 ] && [ -n "$passed" ]; then
+    _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip"
+  fi
+  limit=$(fm_session_runner_get "$state" "$id" max_sessions)
+  [ -n "$limit" ] || limit=$FM_SR_MAX_SESSIONS
+  hours=$(fm_session_runner_get "$state" "$id" max_hours)
+  [ -n "$hours" ] || hours=$FM_SR_MAX_HOURS
+  if [ "$n" -ge "$limit" ]; then
+    _fm_sr_stop "$state" "$data" "$id" "the $limit-session cap is reached with items $failing still failing"
     printf 'max-sessions\n'; return 0
   fi
-  if [ $((now - $(fm_session_runner_get "$state" "$id" first))) -ge $((FM_SR_MAX_HOURS * 3600)) ]; then
-    _fm_sr_stop "$state" "$data" "$id" "the $FM_SR_MAX_HOURS-hour cap is reached with items $failing still failing"
+  if [ $((now - $(fm_session_runner_get "$state" "$id" first))) -ge $((hours * 3600)) ]; then
+    _fm_sr_stop "$state" "$data" "$id" "the $hours-hour cap is reached with items $failing still failing"
     printf 'max-hours\n'; return 0
   fi
   if [ "$(fm_session_runner_get "$state" "$id" tokens)" -ge "$FM_SR_MAX_TOKENS" ]; then
     _fm_sr_stop "$state" "$data" "$id" "the $FM_SR_MAX_TOKENS-token cap is reached with items $failing still failing"
     printf 'max-tokens\n'; return 0
   fi
-  if [ "$(fm_session_runner_get "$state" "$id" idle_streak)" -ge "$FM_SR_MAX_IDLE" ]; then
-    _fm_sr_stop "$state" "$data" "$id" "$FM_SR_MAX_IDLE sessions in a row passed no new item; items $failing still failing"
-    printf 'no-progress\n'; return 0
+
+  # What the next session does, and on which model.
+  model=
+  why=
+  gaps=
+  gap_items=
+  stepped=$(fm_session_runner_get "$state" "$id" stepped)
+  streak=$(fm_session_runner_get "$state" "$id" idle_streak)
+  note="Session-by-session build: session $n ended with items ${failing//,/, } still failing$(printf '%s\n' "$passed" | sed -n 's/^\(..*\)$/ (it passed \1)/p' | sed 's/,/, /g')."
+  if [ "$phase" = plan ]; then
+    if [ "$streak" -ge "$FM_SR_MAX_IDLE" ]; then
+      _fm_sr_stop "$state" "$data" "$id" "$FM_SR_MAX_IDLE sessions in a row ended without a complete plan; items $missing have no plan entry with a Test line"
+      printf 'no-progress\n'; return 0
+    fi
+    next=plan
+    model=$(_fm_sr_kv "$spec" plan)
+    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in PROGRESS.md is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
+  else
+    if [ "$phase" = review ]; then
+      next=$(_fm_sr_first "$lines" "R$round.")
+      [ -n "$next" ] || next=$(_fm_sr_first "$lines")
+    else
+      next=$(_fm_sr_first "$lines")
+    fi
+    effort=$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")
+    if [ "$planned" = 1 ] && [ "$phase" = build ]; then
+      why=$(_fm_sr_item_model "$spec" "$plan_lines" "$meta" "$next") || {
+        _fm_sr_stop "$state" "$data" "$id" "$why"
+        printf 'floor-unmet\n'; return 0
+      }
+      model=${why%%$'\t'*}
+      why=${why#*$'\t'}
+      [ -z "$model" ] || model=$(_fm_sr_with_effort "$model" "$effort")
+    elif [ "$planned" = 1 ]; then
+      model=$(_fm_sr_kv "$spec" build)
+    fi
+    if [ "$streak" -ge "$FM_SR_MAX_IDLE" ]; then
+      stuck=$(fm_session_runner_get "$state" "$id" item)
+      [ -n "$stuck" ] || stuck=$next
+      up=
+      if [ "$phase" = build ] && [ "$planned" = 1 ] && [ "$stepped" != "$stuck" ]; then
+        up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")") || up=
+      fi
+      if [ -z "$up" ]; then
+        if [ "$planned" = 1 ] && [ "$stepped" = "$stuck" ]; then
+          _fm_sr_stop "$state" "$data" "$id" "item $stuck did not pass on the next model up either; items $failing still failing"
+        elif [ "$phase" = build ] && [ "$planned" = 1 ]; then
+          _fm_sr_stop "$state" "$data" "$id" "$FM_SR_MAX_IDLE sessions in a row passed no new item and the spec's models name none above $(fm_meta_get "$meta" model) for item $stuck; items $failing still failing"
+        else
+          _fm_sr_stop "$state" "$data" "$id" "$FM_SR_MAX_IDLE sessions in a row passed no new item; items $failing still failing"
+        fi
+        printf 'no-progress\n'; return 0
+      fi
+      next=$stuck
+      model=$(_fm_sr_with_effort "$up" "$effort")
+      why="one model up, for item $stuck alone; if it does not pass, the build stops"
+      fm_session_runner_set "$state" "$id" "stepped=$stuck"
+      note="$note Items have not moved for $streak sessions."
+    fi
+    name=$(_fm_sr_name "$lines" "$next")
+    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions."
+    # Gaps a finished quick check found go to this next session, fixed first.
+    gaps=$(_fm_sr_gaps "$data" "$id")
+    gap_items=$(printf '%s\n' "$gaps" | cut -f1 | grep . | LC_ALL=C sort -u | _fm_sr_csv)
+    if [ -n "$gaps" ]; then
+      gap_text=$(printf '%s\n' "$gaps" | awk -F '\t' '{ printf "%s(item %s) %s", (NR > 1 ? "; " : ""), $1, $2 }')
+      note="$note First fix what the quick check found in items ${gap_items//,/, }, which had passed, and record the fix in PROGRESS.md: $gap_text."
+    fi
+    if [ "$phase" = review ]; then
+      note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them."
+    elif [ "$planned" = 1 ]; then
+      note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update PROGRESS.md, commit, and end your turn."
+    else
+      note="$note Read the spec and the committed PROGRESS.md, then take the next item that is not passing."
+    fi
   fi
-  note="Session-by-session build: session $n ended with items ${failing//,/, } still failing$(printf '%s\n' "$hist" | sed -n 's/^passed=\(..*\)/ (it passed \1)/p' | sed 's/,/, /g'). This is session $((n + 1)), a fresh session on the same branch with the same instructions: read the spec and the committed PROGRESS.md, then take the next item that is not passing."
-  if ! FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "$id" relaunch --note "$note" >/dev/null 2>&1; then
-    _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch)"
-    printf 'relaunch-failed\n'
+  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items"
+}
+
+# --- review rounds -------------------------------------------------------------
+
+# fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now>
+# hands one review round's findings to a run. Prints what it did; returns 1
+# with the reason when the round cannot be taken, having changed nothing but
+# finishing a run whose done line the passes had not yet read.
+fm_session_runner_review() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
+  local brief round findings gaps crit k=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
+  local since=
+  [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
+  fm_session_runner_config "$config" || true
+  if [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+    [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] || since=$(fm_session_runner_get "$state" "$id" round_mark)
+    if ! _fm_sr_done "$state" "$meta" "$id" "$since"; then
+      echo "error: $id has not finished its build or its last review round (no done line yet), so a review round cannot start" >&2
+      return 1
+    fi
+    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
+      || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
+  fi
+  round=$(( $(fm_session_runner_get "$state" "$id" round) + 1 ))
+  if [ "$round" -gt 2 ]; then
+    echo "error: $id has had its two review rounds; file what remains as bug issues instead of a third round" >&2
+    return 1
+  fi
+  # Findings: one "- " line each, "critical:" marking a critical one;
+  # indented lines continue the finding above.
+  findings=$(awk '
+    function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
+    /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
+      if (tolower(t) ~ /^(\[critical\]|critical:)/) { c = 1; sub(/^(\[[Cc]ritical\]|[Cc]ritical:)[[:space:]]*/, "", t) }
+      next }
+    /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
+    { flush() }
+    END { flush() }' "$file")
+  gaps=$(_fm_sr_gaps "$data" "$id" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
+  findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
+  [ -n "$findings" ] || { echo "error: $file lists no findings (one '- ' line each)" >&2; return 1; }
+  while IFS=$'\t' read -r crit text; do
+    if [ "$round" = 1 ] || [ "$crit" = 1 ]; then
+      k=$((k + 1))
+      fix="$fix- [ ] R$round.$k. $( [ "$crit" = 1 ] && printf 'critical: ')$text"$'\n'
+    else
+      bugs="$bugs$text"$'\n'
+    fi
+  done <<< "$findings"
+  brief=$(fm_session_runner_brief "$data" "$id") || brief=
+  if [ -n "$bugs" ]; then
+    [ -n "$spec" ] || [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
+    [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
+    case "$spec" in
+      https://github.com/*/*/issues/[0-9]*) ;;
+      *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL> or carry a 'Spec: <issue URL>' line in the brief); nothing changed" >&2; return 1 ;;
+    esac
+    repo=$(printf '%s\n' "$spec" | sed 's#https://github.com/\([^/]*/[^/]*\)/issues/.*#\1#')
+    pr=$(fm_meta_get "$meta" pr)
+    num=${spec##*/}
+    ledger="$data/$id/review-$round-filed.tsv"
+    mkdir -p "$data/$id"
+    touch "$ledger"
+    while IFS= read -r text; do
+      [ -n "$text" ] || continue
+      filed=$(T=$text awk -F '\t' '$1 == ENVIRON["T"] { print $2; exit }' "$ledger")
+      [ -z "$filed" ] || continue
+      title=$(printf '%s' "$text" | cut -c1-90)
+      body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is not critical.
+
+$text
+${area:+
+Area: $area}
+Spec: $spec${pr:+
+PR: $pr}"
+      out=$("${FM_SESSION_RUNNER_GH:-gh-axi}" issue create -R "$repo" --title "$title" --body "$body" --label bug 2>&1) || {
+        echo "error: filing a bug issue on $repo failed: $out; the issues filed so far are in $ledger, and a retry skips them" >&2
+        return 1
+      }
+      url=$(printf '%s\n' "$out" | grep -o 'https://github\.com/[^ ]*/issues/[0-9]*' | head -n 1)
+      printf '%s\t%s\n' "$text" "${url:-filed}" >> "$ledger"
+    done <<< "$bugs"
+  fi
+  {
+    printf '# Review round %s of %s\n\n' "$round" "$id"
+    if [ -n "$fix" ]; then
+      # shellcheck disable=SC2016 # the backticks are literal Markdown
+      printf 'Fix these in a fresh session, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$round" "$fix"
+    else
+      printf 'Nothing to fix before merge in this round.\n'
+    fi
+    if [ -n "$bugs" ]; then
+      printf '\nFiled as bug issues instead of fixed (round 2 fixes only critical findings):\n\n'
+      awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
+    fi
+  } > "$data/$id/review-$round.md"
+  [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
+  if [ -z "$fix" ]; then
+    fm_session_runner_set "$state" "$id" "round=$round"
+    _fm_sr_write_report "$data" "$state" "$id"
+    printf 'round %s: nothing to fix; %s finding(s) filed as bug issues\n' "$round" "$(printf '%s' "$bugs" | grep -c .)"
     return 0
   fi
-  newgen=$(fm_meta_get "$meta" spawn_gen)
-  fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" "gen=$newgen" open=1
-  printf 'relaunched\n'
+  mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
+  fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
+    "round_mark=${mark:-0}" phase=review review_pending=1 \
+    outcome=running reason= idle_streak=0
+  printf 'round %s: %s finding(s) to fix in a fresh session; %s filed as bug issues; see %s\n' "$round" "$k" \
+    "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md"
 }
 
 # fm_session_runner_tick <config> <state> <data> [now]: one pass over the

@@ -924,7 +924,10 @@ test_relaunch_only_flags_are_rejected_on_other_verbs() {
   out=$(run_control "$dir" t1 exit --harness codex); rc=$?
   expect_code 1 "$rc" "--harness should not apply to exit"
   assert_contains "$out" "apply to 'relaunch' only" "the refusal should scope the flags"
-  pass "fm-control: profile and note flags belong to relaunch only"
+  out=$(run_control "$dir" t1 interrupt --fresh-conversation); rc=$?
+  expect_code 1 "$rc" "--fresh-conversation should not apply to interrupt"
+  assert_contains "$out" "--fresh-conversation" "the refusal should name it"
+  pass "fm-control: profile, note, and fresh-conversation flags belong to relaunch only"
 }
 
 # --- 5. lifecycle states ----------------------------------------------------

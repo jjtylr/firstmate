@@ -3045,6 +3045,38 @@ test_herdr_relaunch_resumes_only_the_registered_pi_session() {
   pass "fm-spawn --relaunch: resumes the bound Pi session only for a Pi registration"
 }
 
+# A session-by-session build's Pi session is a NEW conversation that keeps the
+# window's status binding: the bound session file is moved aside and the same
+# path is resumed, which Pi opens as an empty session there.
+test_herdr_fresh_conversation_moves_the_bound_pi_session_aside() {
+  local dir out rc=0 command bound archived
+  herdr_case_or_skip fresh-pi fresh-pi || {
+    echo "skip - herdr relaunch needs jq (the herdr adapter parses JSON with it)"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  rm -f "$dir/fake/herdr-stopped"
+  sed 's/^harness=claude$/harness=pi/' "$dir/home/state/fresh-pi.meta" > "$dir/meta.tmp" \
+    && mv "$dir/meta.tmp" "$dir/home/state/fresh-pi.meta"
+  bound="$dir/pi-sessions/2026-11-30T10-00-00-000Z_bound.jsonl"
+  mkdir -p "$dir/pi-sessions"
+  printf '{"type":"session","id":"old"}\n' > "$bound"
+  printf '{"result":{"agent":{"agent":"pi","agent_status":"idle","agent_session":{"kind":"path","value":"%s"}}}}\n' \
+    "$bound" > "$dir/fake/herdr-agent-registration"
+  out=$(run_spawn "$dir" fresh-pi --relaunch --harness pi --fresh-conversation) || rc=$?
+  expect_code 0 "$rc" "a fresh-conversation Pi relaunch should complete"$'\n'"$out"
+  command=$(cat "$dir/fake/launched-command")
+  assert_contains "$command" "--session '$bound'" \
+    "the replacement must keep the path Herdr's status authority is bound to"
+  [ ! -e "$bound" ] || fail "the previous conversation must be moved off the bound path, so Pi starts a new one there"
+  archived=$(find "$dir/home/data/fresh-pi/pi-conversations" -name '*-2026-11-30T10-00-00-000Z_bound.jsonl' 2>/dev/null | head -n 1)
+  [ -n "$archived" ] || fail "the previous conversation must be kept under data/<id>/pi-conversations"
+  assert_contains "$(cat "$archived")" '"id":"old"' "the kept conversation is the previous one"
+  out=$(run_spawn "$dir" fresh-pi --fresh-conversation) && fail "--fresh-conversation without --relaunch must be refused"
+  assert_contains "$out" "--fresh-conversation applies only to --relaunch" "and say why"
+  pass "fm-spawn --relaunch --fresh-conversation: a new Pi conversation on the bound session path"
+}
+
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server() {
   local dir out rc=0 log stray
   herdr_case_or_skip gone-herdr rl68 || {
@@ -3457,6 +3489,7 @@ test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
 test_herdr_relaunch_resumes_only_the_registered_pi_session
+test_herdr_fresh_conversation_moves_the_bound_pi_session_aside
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server
 test_herdr_rebind_stays_in_the_recorded_session

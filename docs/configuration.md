@@ -547,35 +547,86 @@ This feature changes no Claude Code setting.
 A long spec build can run one fresh session per Done-when item instead of one long conversation.
 The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate closes each session once its item passes and starts the next one fresh on the same branch with the same instructions.
 
-To opt a build in, scaffold its brief with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --session-by-session`.
-The flag adds a `# Session by session` section holding the exact line `This build runs session by session.` and the checklist shape firstmate reads: one line per Done-when item under a `## Done when` heading in `PROGRESS.md`, `- [x] <n>. <name>` when the item passes its check and `- [ ] <n>. <name>` when it does not.
-Only a local ship task whose instructions hold that exact line is run this way; every other build runs exactly as before.
-Pi builds are skipped, because a Pi relaunch keeps its conversation.
+### Spec builds and the opt-in
+
+Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and carry the spec's text in its intent.
+The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist in `PROGRESS.md` (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
+It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session".
+Firstmate reads these spec lines from the brief:
+
+| Line | Meaning |
+| --- | --- |
+| `Build shape: session by session ...` | Run it session by session; `one session ...` and `tickets ...` do not, and the tags and reason after it are for the record |
+| `Models: plan <model> <effort>; build <model> <effort>; range <low> to <high>` | The planning model, the usual builder, and the range the plan may pick from; a one-session or tickets build may name only `build`, and `Models: firstmate's rules` names none |
+| `Planned: <n> items, <s> sessions, about <h> hours` | The session limit is `<s>`, which already counts review rounds, and the hour limit is twice `<h>` |
+| `Done when:` numbered `1.`, `2.`, ... | Each item and what its test must prove |
+
+A model is its id, such as `claude-opus-5-5`; Claude's spoken names (`Opus 5.5`) are read as their ids, and the range's two ends may be joined by an en dash, which is how specs write it, an em dash, `to`, or a spaced hyphen.
+Between its two ends the range holds every Claude model ranked between them (Haiku, Sonnet, Opus, Fable); other models are in it only as one of its ends.
+A Fable model named anywhere on the Models line is the captain's approval to use it, and the runner never moves to one the line does not name.
+Spawn the first session on the planning model.
+
+`--session-by-session` is `--spec-build` plus the line `This build runs session by session.`, which runs the build session by session whatever its Build shape says.
+A brief holding only that line, from before `--spec-build` existed, runs as it always did: no planning session and the home caps below.
+A spec that asks for session by session in a brief with neither gets one `check: session-runner <task-id>: ... was made without bin/fm-brief.sh --spec-build` notification and is not run, because its builder would not stop after each item.
+A brief forced session by session against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
+Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
+
+### What each pass does
 
 The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
 When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, and its steering inbox is empty, the pass reads the committed `PROGRESS.md` at the tip of the task's branch:
 
 - A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
-- Items still failing close the session and start the next one through `bin/fm-control.sh <task-id> relaunch`, with a short note naming the items still failing.
+- Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
+- Otherwise each session builds the one item its note names, on the spec's builder, starting through `bin/fm-control.sh <task-id> relaunch --model <model> --effort <effort> --fresh-conversation` with a short note.
+- With a range, the plan gives each item `Size:`, `Model:`, and `Risk:` lines, and its session starts on the plan's pick when the range holds it, otherwise on the builder.
+  In darkpoolz, and any project `floor-projects` adds, an item the plan does not mark `Risk: none` runs on Opus or above whatever the plan picks, and the run stops if the range names no such model.
+- Two sessions in a row that pass no new item give the stuck item one session on the next model up the Models line names (within the range when there is one, else the planning model), and the run stops if that session fails too or there is none.
 - Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
 - A cap stops the run before the next session starts.
+
+### Quick checks
+
+Each item a build session passes gets one quick check, started detached so the builder's next session is never held (`bin/fm-session-runner.sh check`).
+It runs the cross-family review profile `config/crew-dispatch.json` names for the builder's provider family (the rule whose `facts` hold `review:<family>`, its first profile) headless, read-only, and in the build's worktree, on three things only: the item's Done-when line from the spec, the plan's `Test:` line, and the session's diff.
+Pi and Claude profiles have a headless form; any other, a rule that waits for the captain per job, or a missing rule skips the check with its reason.
+A gap it finds goes to the next session's note, to be fixed first and recorded in the notes; gaps found after the last session join review round one.
+`quick-check=0` turns the checks off.
+
+### Review rounds
+
+After the PR opens, hand each review round's findings to the run with `bin/fm-session-runner.sh review <task-id> <findings-file>`: one `- ` line per finding, `- critical: ...` for a correctness, security, or data-loss finding.
+Round one's findings all become a checklist, written to `data/<task-id>/review-1.md`, that a fresh session fixes under a `## Review round 1` heading; a session that stops with findings still open is followed by another, as in the build, and a fresh `done` line ends the round.
+Round two fixes only its critical findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines); without a spec link it refuses and changes nothing.
+A third round is refused.
+
+### Pi sessions
+
+A Pi build's next session is a new conversation in the same window: on Herdr, where the window's status is bound to the Pi session file's path, `--fresh-conversation` moves that file to `data/<task-id>/pi-conversations/` and starts Pi on the same path, which Pi opens as a new, empty session ([Herdr backend](herdr-backend.md#agent-status-authority-and-relaunch)).
+Its tokens are read from Pi's own session records for the worktree, and from the conversations moved aside.
+
+### Caps and records
 
 Caps are checked each time a session ends; a session at work is never interrupted.
 The optional home-local `config/session-runner` file may hold these lines:
 
-- `max-sessions=<n>` is the number of sessions after which the run stops (default 8).
-- `max-hours=<n>` is the wall time since the first session started (default 12).
+- `max-sessions=<n>` is the number of sessions after which the run stops (default 8), unless the spec's Planned line gives one.
+- `max-hours=<n>` is the wall time since the first session started (default 12), unless the spec's Planned line gives hours.
 - `max-tokens=<n>` is the input, output, and cache-write tokens of all sessions together (default 20000000); cache reads are recorded but not counted, because they grow with every call in a long conversation and would reach any useful cap within one session.
 - `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
 - `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
+- `check-seconds=<n>` is how long one quick check may run (default 900).
+- `quick-check=0` turns quick checks off, and `floor-projects=<a,b>` adds projects to the Opus floor.
 - `enabled=0` turns the runner off for the whole home.
 
 Blank lines and unusable values keep their defaults, and the file is read at every pass.
+A run's `max_sessions` and `max_hours` in `state/<task-id>.session-runner` are read at every stop check, so one run's limit can be raised there.
 A stop appends one `check: session-runner <task-id> stopped ...` notification naming the reason, and no further session starts.
 
-Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage` from the Claude logs of its window), the items it passed, the items it reopened, the items passing and failing at its end, and how it ended.
+Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
 An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
-`bin/fm-session-runner.sh report <task-id>` prints the run's sessions, hours, tokens, and items passed and reopened, which is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
+`bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)

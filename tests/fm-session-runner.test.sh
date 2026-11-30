@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Behavior tests for session-by-session builds (bin/fm-session-runner-lib.sh,
-# bin/fm-session-runner.sh, bin/fm-brief.sh --session-by-session,
-# docs/configuration.md "Session-by-session builds"). Each case drives a real
-# git branch whose PROGRESS.md history is recorded commit by commit, real busy
-# records, status files, and Claude transcripts read by bin/fm-context-size.sh;
-# only the backend pane primitives and the relaunch (a stand-in that records
-# its call and mints a new spawn generation, as bin/fm-control.sh relaunch
-# does) are stubs.
+# bin/fm-session-runner.sh, bin/fm-brief.sh --spec-build and
+# --session-by-session, docs/configuration.md "Session-by-session builds").
+# Each case drives a real git branch whose PROGRESS.md history is recorded
+# commit by commit, real busy records, status files, and Claude and Pi session
+# records read by bin/fm-context-size.sh; only the backend pane primitives, the
+# relaunch (a stand-in that records its call and mints a new spawn generation,
+# rewriting the model as bin/fm-control.sh relaunch does), the quick check's
+# headless worker (a stand-in `pi` on PATH), and the issue tracker (a
+# stand-in gh-axi) are stubs.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -42,13 +44,23 @@ fm_backend_target_exists() { return 0; }
 fm_backend_busy_state() { printf idle; }
 fm_backend_composer_state() { printf empty; }
 
-# The relaunch stand-in: records its arguments and mints a new spawn_gen.
+# The relaunch stand-in: records its arguments, mints a new spawn_gen, and
+# records a new model and effort as the real relaunch does.
 cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
 [ "${FM_TEST_RELAUNCH_FAIL:-0}" = 0 ] || exit 1
 meta=$FM_HOME/state/$1.meta
-sed "s/^spawn_gen=.*/spawn_gen=s${FM_TEST_NEXT_START}.2.$RANDOM/" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
+model= effort=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --model) model=$2; shift ;;
+    --effort) effort=$2; shift ;;
+  esac
+  shift
+done
+sed -e "s/^spawn_gen=.*/spawn_gen=s${FM_TEST_NEXT_START}.2.$RANDOM/" \
+  -e "${model:+s#^model=.*#model=$model#}" -e "${effort:+s#^effort=.*#effort=$effort#}" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
 EOF
 chmod +x "$CONTROL"
 export FM_SESSION_RUNNER_CONTROL=$CONTROL FM_TEST_CALLS=$CALLS
@@ -60,12 +72,13 @@ iso() {  # <epoch>
   python3 -I -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))' "$1"
 }
 
-# progress <message> <item-line>...: commit PROGRESS.md with these checklist lines.
+# progress <message> <item-line>...: commit PROGRESS.md with these checklist
+# lines, and the plan in $PLAN when it is set.
 progress() {
   local msg=$1 line
   shift
   {
-    printf '# Progress\n\n## Plan\n\n- [ ] not an item: the plan is outside Done when\n\n## Done when\n\n'
+    printf '# Progress\n\n## Plan\n\n- [ ] not an item: the plan is outside Done when\n%s\n\n## Done when\n\n' "${PLAN:-}"
     for line in "$@"; do printf '%s\n' "$line"; done
     printf '\n## Decisions\n\n- none yet\n'
   } > "$WORKTREE/PROGRESS.md"
@@ -82,21 +95,24 @@ transcript() {
   printf '%s\n%s\n' "$line" "$line" >> "$TRANSCRIPT_DIR/$1.jsonl"
 }
 
-idle_at() {  # <turn-end-epoch>
-  printf 'v1 gen=g1 seq=4 state=idle source=claude-hook event=stop ts=%s\n' "$1" > "$STATE/w1.busy-state"
+idle_at() {  # <turn-end-epoch>: the turn-end record the task's harness writes
+  local source=claude-hook
+  grep -qx 'harness=pi' "$STATE/w1.meta" 2>/dev/null && source=pi-ext
+  printf 'v1 gen=g1 seq=4 state=idle source=%s event=stop ts=%s\n' "$source" "$1" > "$STATE/w1.busy-state"
 }
 
 reset() {  # [harness]
   rm -rf "$STATE"/w1.* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$DATA/w1" "$WORKTREE" "$CONFIG/session-runner" \
-    "$TRANSCRIPT_DIR"/*.jsonl
+    "$CONFIG/crew-dispatch.json" "$TRANSCRIPT_DIR"/*.jsonl "$TMP_ROOT/pi-agent"
+  PLAN=
   : > "$CALLS"
   mkdir -p "$WORKTREE" "$DATA/w1" "$STATE/w1.inbox/handled"
   git -C "$WORKTREE" init -q -b main
   fm_git_identity
   git -C "$WORKTREE" commit -q --allow-empty -m base
   git -C "$WORKTREE" checkout -q -b fm/w1
-  printf 'window=sess:w1\nbackend=herdr\nharness=%s\nkind=ship\nworktree=%s\naccount=%s\nbranch=fm/w1\nbusy_gen=g1\nspawn_gen=s%s.1.1\n' \
-    "${1:-claude}" "$WORKTREE" "$ACCOUNT" "$T0" > "$STATE/w1.meta"
+  printf 'window=sess:w1\nbackend=herdr\nharness=%s\nkind=ship\nworktree=%s\naccount=%s\nbranch=fm/w1\nbusy_gen=g1\nspawn_gen=s%s.1.1\nmodel=%s\neffort=xhigh\nproject=%s\n' \
+    "${1:-claude}" "$WORKTREE" "$ACCOUNT" "$T0" "${MODEL0:-claude-opus-5-5}" "${PROJECT:-$TMP_ROOT/projects/widgets}" > "$STATE/w1.meta"
   printf 'g1\n' > "$STATE/w1.busy-gen"
   printf '# Task\n\n# Session by session\n%s\n' "$FM_SESSION_RUNNER_LINE" > "$DATA/w1/launch-brief.md"
   printf 'working [at=%s]: building\n' "$((T0 + 60))" > "$STATE/w1.status"
@@ -312,7 +328,8 @@ test_only_opted_in_local_ship_builds() {
   assert_equals skip "$(run_task $((T0 + HOUR + 300)))" 'only the exact line opts in'
   reset pi
   session_one
-  assert_equals skip "$(run_task $((T0 + HOUR + 300)))" 'pi relaunches keep the conversation, so pi is skipped'
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a Pi build is run too'
+  assert_contains "$(cat "$CALLS")" '--fresh-conversation' 'each Pi session starts as a new conversation'
   reset
   session_one
   printf 'remote_host=box\n' >> "$STATE/w1.meta"
@@ -401,7 +418,451 @@ test_brief_flag() {
   assert_equals 0 "$(grep -cxF "$FM_SESSION_RUNNER_LINE" "$home/data/b2/brief.md")" 'a brief without the flag is unchanged'
   FM_HOME=$home bash "$ROOT/bin/fm-brief.sh" b3 demo --scout --session-by-session >/dev/null 2>&1
   assert_equals 1 "$?" 'a scout refuses the flag'
+  FM_HOME=$home bash "$ROOT/bin/fm-brief.sh" b4 demo --mode direct-PR --spec-build >/dev/null
+  assert_equals 0 "$(grep -cxF "$FM_SESSION_RUNNER_LINE" "$home/data/b4/brief.md")" '--spec-build does not force session by session'
+  assert_equals 1 "$(grep -cxF "$FM_SESSION_RUNNER_SPEC_LINE" "$home/data/b4/brief.md")" 'it marks a spec build'
+  # shellcheck disable=SC2016 # the backticks are literal brief text
+  assert_contains "$(cat "$home/data/b4/brief.md")" 'Keep your notes in `PROGRESS.md` at the root of `fm/b4`' 'and carries the notes rules every spec build follows'
+  assert_equals skip "$(fm_session_runner_mode "$home/data/b4/brief.md" '')" 'a spec build without a session-by-session Build shape is not run'
+  assert_equals planned "$(fm_session_runner_mode "$home/data/b4/brief.md" 'shape=session-by-session')" 'with one, it is a planned run'
+  assert_equals planned "$(fm_session_runner_mode "$home/data/b1/brief.md" '')" '--session-by-session forces it'
+  FM_HOME=$home bash "$ROOT/bin/fm-brief.sh" b5 demo --scout --spec-build >/dev/null 2>&1
+  assert_equals 1 "$?" 'a scout refuses --spec-build'
   pass 'brief flag'
+}
+
+# --- planned builds (a spec build whose spec asks for session by session) ---
+
+SPEC_URL=https://github.com/acme/widgets/issues/77
+
+# planned_brief [models-line] [planned-line]: a spec build brief carrying the
+# spec's text, as bin/fm-brief.sh --spec-build and firstmate's intent write it.
+planned_brief() {
+  {
+    printf "# Task\n## Captain's intent\nThe spec, quoted:\n\n"
+    printf '> Area: uploads\n> Build shape: session by session — long, vital: three items that each fit one session\n'
+    printf '> %s\n' "${1:-Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium}"
+    printf '> %s\n' "${2:-Planned: 3 items, 6 sessions, about 5 hours}"
+    printf '> Spec: %s\n>\n> ## Done when\n>\n' "$SPEC_URL"
+    printf '> 1. Uploads go in pieces: a test uploads three pieces\n>    and reads them back whole.\n'
+    printf '> 2. Resume works: a test kills an upload and resumes it.\n'
+    printf '> 3. Sweep: a test sweeps stale pieces.\n>\n> ## Problem Statement\n>\n> 4. not an item\n\n'
+    fm_session_runner_brief_section fm/w1
+  } > "$DATA/w1/launch-brief.md"
+}
+
+# plan_entry <n> <test> [model] [risk]: one ## Plan entry.
+plan_entry() {
+  printf '\n### %s. item %s\n\n- Approach: as the spec says\n- Test: %s\n' "$1" "$1" "$2"
+  [ -z "${3:-}" ] || printf -- '- Size: routine\n- Model: %s - it is plain wiring\n' "$3"
+  [ -z "${4:-}" ] || printf -- '- Risk: %s\n' "$4"
+}
+
+# planned_session_one: session 1 plans all three items and ends its turn.
+planned_session_one() {
+  PLAN="$(plan_entry 1 'tests/test_pieces.py::test_three_pieces' "${1:-}" "${4:-}")$(plan_entry 2 'tests/test_resume.py' "${2:-}" "${5:-}")$(plan_entry 3 'tests/test_sweep.py' "${3:-}" "${6:-}")"
+  progress 'plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  transcript p1 $((T0 + 600)) 10 900 4000 2000
+  idle_at $((T0 + HOUR))
+  FM_TEST_NEXT_START=$((T0 + HOUR + 300))
+  export FM_TEST_NEXT_START
+}
+
+# next_session <hour> <message> <item-line>...: the open session commits and stops.
+next_session() {
+  local h=$1 msg=$2
+  shift 2
+  [ -z "$msg" ] || progress "$msg" "$@"
+  idle_at $((T0 + h * HOUR))
+  FM_TEST_NEXT_START=$((T0 + h * HOUR + 300))
+  export FM_TEST_NEXT_START
+}
+
+last_call() { tail -n 1 "$CALLS"; }
+
+test_spec_lines_are_read() {
+  local spec f=$TMP_ROOT/spec.md
+  printf '%s\n' '**Build shape:** session by session — long, seam: nine items' \
+    '- Models: plan Fable 5.2 xhigh; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-fable-5-2' \
+    'Planned: 9 items, 15 sessions, about 11.5 hours' > "$f"
+  spec=$(fm_session_runner_spec "$f")
+  assert_equals "$(printf 'shape=session-by-session\nplan=claude-fable-5-2:xhigh\nbuild=claude-opus-5-5:medium\nlow=claude-sonnet-5-5\nhigh=claude-fable-5-2\nitems=9\nsessions=15\nhours=12')" "$spec" \
+    'the agreed lines are read, spoken Claude names become ids, and hours round up'
+  printf '%s\n' 'Build shape: one session — small' "Models: firstmate's rules" > "$f"
+  assert_equals "$(printf 'shape=one-session\nmodels=rules')" "$(fm_session_runner_spec "$f")" "one session, and models left to firstmate's rules"
+  printf '%s\n' 'Build shape: tickets — GPT builders only' 'Models: plan opus; build' > "$f"
+  spec=$(fm_session_runner_spec "$f")
+  assert_contains "$spec" 'shape=tickets' 'tickets'
+  assert_contains "$spec" "error=the Models line cannot be read: the build model '' is not one model id and an effort" 'a Models line it cannot read is an error'
+  printf '%s\n' 'Build shape: one session — small' 'Models: build Opus 5.5 high' > "$f"
+  assert_equals "$(printf 'shape=one-session\nbuild=claude-opus-5-5:high')" "$(fm_session_runner_spec "$f")" 'a one-session build may name only its builder'
+  printf '%s\n' 'Build shape: tickets — GPT builders only' 'Models: build claude-opus-5-5 medium' > "$f"
+  assert_equals "$(printf 'shape=tickets\nbuild=claude-opus-5-5:medium')" "$(fm_session_runner_spec "$f")" 'so may a tickets build'
+  printf '%s\n' 'Build shape: session by session — long: x' 'Models: build Opus 5.5 high' > "$f"
+  assert_contains "$(fm_session_runner_spec "$f")" 'error=the Models line cannot be read: it names no plan model' \
+    'a session-by-session build must name its planning model'
+  printf '%s\n' 'Build shape: one model — the old shape' > "$f"
+  assert_equals 'shape=one model — the old shape' "$(fm_session_runner_spec "$f")" 'an older shape is kept as text'
+  reset
+  planned_brief
+  assert_equals "$(printf '1\tUploads go in pieces: a test uploads three pieces and reads them back whole.\n2\tResume works: a test kills an upload and resumes it.\n3\tSweep: a test sweeps stale pieces.')" \
+    "$(fm_session_runner_spec_items "$DATA/w1/launch-brief.md")" "the spec's Done-when items, continuation lines joined, from its section only"
+  pass 'spec lines are read'
+}
+
+test_planning_session_then_build_sessions() {
+  reset
+  planned_brief
+  assert_equals busy "$(run_task $((T0 + 120)))" 'the first pass opens the planning session'
+  assert_equals plan "$(rec phase)" 'session 1 is the planning session'
+  assert_equals 6 "$(rec max_sessions)" "the session limit is the spec's planned sessions"
+  assert_equals 10 "$(rec max_hours)" 'and the hour limit twice its planned hours'
+  planned_session_one
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a complete plan moves the build on'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "session 2 runs on the spec's builder and its effort"
+  assert_contains "$(last_call)" '--fresh-conversation' 'as a new conversation'
+  assert_contains "$(last_call)" "Build item 1 (1. pieces) and nothing else, on claude-opus-5-5 (the spec's builder)" 'naming its one item'
+  assert_equals build "$(rec phase)" 'the build phase begins'
+  assert_equals 1 "$(rec item)" 'on item 1'
+  assert_equals 0 "$(rec idle_streak)" 'the planning session does not count as a session without progress'
+  assert_equals '{"phase":"plan","model":"claude-opus-5-5","item":null}' "$(session_json 1 | jq -c '{phase, model, item}')" \
+    'session 1 is recorded as the planning session on the model it ran on'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'session 2 passed its item'
+  assert_contains "$(last_call)" 'Build item 2 (2. resume)' 'session 3 builds the next item'
+  assert_equals '{"phase":"build","model":"claude-opus-5-5","item":"1","passed":["1"]}' \
+    "$(session_json 2 | jq -c '{phase, model, item, passed}')" 'session 2 is recorded against item 1'
+  printf 'done [at=%s]: PR https://example.test/pr/9\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
+  progress 'items 2 and 3' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  assert_equals finished "$(run_task $((T0 + 3 * HOUR + 60)))" 'the PR finishes the run'
+  local report
+  report=$(cat "$DATA/w1/session-runner-report.md")
+  assert_contains "$report" '- Sessions: 3 of a 6-session limit' 'the report gives sessions against the limit'
+  assert_contains "$report" '| plan | 1 | claude-opus-5-5 |' 'and a row for the plan'
+  assert_contains "$report" '| 1 | 1 | claude-opus-5-5 |' 'and one per item'
+  pass 'a planning session, then one item per session on the builder'
+}
+
+test_incomplete_plan_is_planned_again() {
+  reset
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  PLAN="$(plan_entry 1 'tests/test_pieces.py')"
+  progress 'part of the plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 1 ''
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a plan missing entries is relaunched'
+  assert_contains "$(last_call)" 'items 2, 3 have no plan entry with a Test line. Finish the plan only' 'to finish the plan'
+  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort xhigh' 'on the planning model'
+  assert_equals plan "$(rec phase)" 'still planning'
+  next_session 2 ''
+  assert_equals no-progress "$(run_task $((T0 + 2 * HOUR + 300)))" 'two sessions without a complete plan stop the build'
+  assert_contains "$(wakes)" 'ended without a complete plan; items 2,3 have no plan entry' 'firstmate is told'
+  pass 'an incomplete plan is planned again, then stops'
+}
+
+test_session_limit_comes_from_the_plan() {
+  reset
+  planned_brief '' 'Planned: 3 items, 2 sessions, about 5 hours'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals max-sessions "$(run_task $((T0 + 2 * HOUR + 300)))" "the plan's 2 sessions are the limit, not the home's 8"
+  assert_contains "$(wakes)" 'the 2-session cap is reached with items 2,3 still failing' 'firstmate is told'
+  reset
+  planned_brief '' 'Planned: 3 items, 9 sessions, about 1 hours'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  assert_equals max-hours "$(run_task $((T0 + 2 * HOUR)))" 'twice the planned hours is the hour limit'
+  reset
+  planned_brief '' 'Planned: soon'
+  run_task $((T0 + 120)) >/dev/null
+  assert_equals '' "$(rec max_sessions)" 'without planned sessions the home caps apply'
+  pass 'the session limit comes from the plan'
+}
+
+test_stuck_item_moves_up_one_model_then_stops() {
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-sonnet-5-5 medium'
+  MODEL0=claude-opus-5-5
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'items build on the builder'
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'one session without progress tries again'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5' 'on the same model'
+  next_session 3 ''
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'the second in a row moves the item up'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'to the next model the spec names'
+  assert_contains "$(last_call)" 'Items have not moved for 2 sessions.' 'the note says why'
+  assert_contains "$(last_call)" 'Build item 1 (1. pieces (tried once)) and nothing else, on claude-opus-5-5 (one model up, for item 1 alone' 'for the stuck item alone'
+  assert_equals 1 "$(rec stepped)" 'the step is recorded'
+  next_session 4 ''
+  assert_equals no-progress "$(run_task $((T0 + 4 * HOUR + 300)))" 'failing there too stops the build'
+  assert_contains "$(wakes)" 'item 1 did not pass on the next model up either' 'firstmate is told'
+  # With nothing named above the builder, the build stops at the second session.
+  reset
+  planned_brief 'Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  MODEL0=claude-opus-5-5
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  assert_equals no-progress "$(run_task $((T0 + 3 * HOUR + 300)))" 'no model above the builder in the range'
+  assert_contains "$(wakes)" "the spec's models name none above claude-opus-5-5" 'Fable outside the range is never a step up'
+  MODEL0=
+  pass 'a stuck item moves up one model, then the build stops'
+}
+
+test_plan_picks_models_within_range() {
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one claude-sonnet-5-5 claude-fable-5-2 '' none
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'the build starts'
+  assert_contains "$(last_call)" "--model claude-sonnet-5-5 --effort medium" "the plan's pick inside the range is honoured"
+  assert_contains "$(last_call)" "(the plan's pick)" 'and the note says so'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'a pick outside the range is refused for the builder'
+  assert_contains "$(last_call)" "the plan's pick claude-fable-5-2 is outside the spec's range" 'and the note says why'
+  pass 'plan-suggested models are honoured within the range and refused outside it'
+}
+
+test_floor_keeps_risky_items_on_opus() {
+  reset
+  PROJECT=$TMP_ROOT/projects/darkpoolz
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one claude-sonnet-5-5 claude-sonnet-5-5 claude-sonnet-5-5 data none
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'an item that could corrupt data stays on Opus whatever the plan says'
+  assert_contains "$(last_call)" 'raised to the Opus floor, because the plan marks its risk data' 'and the note says why'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5' 'an item the plan marks risk none takes its pick'
+  next_session 3 'item 2' '- [x] 1. pieces' '- [x] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'an item whose risk the plan leaves out is held at the floor too'
+  # A range with nothing at Opus or above cannot meet the floor.
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-sonnet-5-5 medium; range claude-haiku-5-5–claude-sonnet-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one '' '' '' concurrency
+  assert_equals floor-unmet "$(run_task $((T0 + HOUR + 300)))" 'the build stops rather than run a risky item below Opus'
+  assert_contains "$(wakes)" 'item 1 must run on Opus or above in darkpoolz' 'firstmate is told'
+  PROJECT=$TMP_ROOT/projects/widgets
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one claude-sonnet-5-5 '' '' data
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5' 'another project takes the pick'
+  pass 'the darkpoolz floor keeps risky items on Opus or above'
+}
+
+# A stand-in for the quick check's headless worker: records its arguments and
+# answers with the gaps in $FM_TEST_GAPS.
+STANDIN_BIN=$TMP_ROOT/bin
+mkdir -p "$STANDIN_BIN"
+cat > "$STANDIN_BIN/pi" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_PI_CALLS"
+printf 'cwd=%s\n' "$PWD" >> "$FM_TEST_PI_CALLS"
+for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_PI_CALLS.prompt" ;; esac; done
+printf 'Looking at the test.\n\n%s\n' "$FM_TEST_GAPS"
+EOF
+chmod +x "$STANDIN_BIN/pi"
+export FM_TEST_PI_CALLS=$TMP_ROOT/pi-calls
+
+wait_for() {  # <file>
+  local i=0
+  while [ ! -f "$1" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+}
+
+test_quick_check_gap_goes_to_the_next_session() {
+  reset
+  : > "$FM_TEST_PI_CALLS"
+  printf '%s\n' '{"rules":[{"when":"review","use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"xhigh","provider":"codex"},"facts":["review:claude"]}]}' \
+    > "$CONFIG/crew-dispatch.json"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  printf 'def test_three_pieces(): upload(3)\n' > "$WORKTREE/test_pieces.py"
+  git -C "$WORKTREE" add test_pieces.py
+  progress 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 2 ''
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS=$'GAPS:\n- the test never reads the pieces back whole' \
+    FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) > "$TMP_ROOT/out"
+  assert_equals relaunched "$(cat "$TMP_ROOT/out")" 'the builder moves on without waiting for the check'
+  wait_for "$DATA/w1/quick-checks/s2-1.json"
+  local check
+  check=$(cat "$DATA/w1/quick-checks/s2-1.json")
+  assert_equals gaps "$(printf '%s' "$check" | jq -r .status)" "the check found a gap: $check"
+  assert_equals 'the test never reads the pieces back whole' "$(printf '%s' "$check" | jq -r .gaps)" 'in its own words'
+  assert_equals openai-codex/gpt-6.2-sol "$(printf '%s' "$check" | jq -r .model)" 'on the configured cross-family review profile'
+  assert_contains "$(head -n 1 "$FM_TEST_PI_CALLS")" '-p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --tools read,grep,find,ls --model openai-codex/gpt-6.2-sol --thinking xhigh @' \
+    'run headless and read-only'
+  assert_contains "$(sed -n 2p "$FM_TEST_PI_CALLS")" "cwd=$WORKTREE" 'in the build worktree'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Done-when item 1: Uploads go in pieces: a test uploads three pieces and reads them back whole.' 'reading the Done-when line'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "The builder's plan names this test: tests/test_pieces.py::test_three_pieces" 'the test'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '+def test_three_pieces(): upload(3)' 'and the diff'
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" 'First fix what the quick check found in items 1, which had passed, and record the fix in PROGRESS.md: (item 1) the test never reads the pieces back whole.' \
+    'the gap goes to the next session, fixed first'
+  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/s2-1.json")" 'once'
+  next_session 4 ''
+  FM_TEST_NEXT_START=$((T0 + 4 * HOUR + 300)) run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  assert_not_contains "$(last_call)" 'quick check' 'and only once'
+  assert_equals '["1"]' "$(session_json 4 | jq -c .gap_fixes)" 'the session that fixed it is recorded'
+  # A clear check hands nothing on; a missing review rule skips with a reason.
+  rm -f "$CONFIG/crew-dispatch.json"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$ROOT/bin/fm-session-runner.sh" check w1 9 2 "$(git -C "$WORKTREE" rev-parse HEAD~1)" "$(git -C "$WORKTREE" rev-parse HEAD)"
+  assert_equals 'skipped: no config/crew-dispatch.json' "$(jq -r '"\(.status): \(.reason)"' "$DATA/w1/quick-checks/s9-2.json")" 'no review rule, no check'
+  pass 'a quick-check gap goes to the next session'
+}
+
+test_review_rounds() {
+  local out rc findings=$TMP_ROOT/findings.md gh=$TMP_ROOT/gh-axi
+  reset
+  cat > "$gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_GH_CALLS"
+printf 'x\n' >> "$FM_TEST_GH_CALLS.n"
+printf 'created: https://github.com/acme/widgets/issues/10%s\n' "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')"
+EOF
+  chmod +x "$gh"
+  export FM_SESSION_RUNNER_GH=$gh FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
+  : > "$FM_TEST_GH_CALLS"
+  : > "$FM_TEST_GH_CALLS.n"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  printf '%s\n' '- critical: an interrupted upload can leave a half piece marked whole' '  when the kill lands mid-write' '- the sweep log line names the wrong bucket' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 1 is taken once the build's PR is done"$'\n'"$out"
+  assert_contains "$out" 'round 1: 2 finding(s) to fix in a fresh session; 0 filed as bug issues' 'every round-one finding is fixed'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. critical: an interrupted upload can leave a half piece marked whole when the kill lands mid-write' \
+    'as a checklist, continuation lines joined'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.2. the sweep log line names the wrong bucket' 'every finding'
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR)))" 'a fresh session starts for the round'
+  assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'its note points at the findings'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "on the spec's builder"
+  assert_equals review "$(rec phase)" 'the run is in its review phase'
+  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [ ] R1.2. sweep log'
+  next_session 4 ''
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 300)))" 'a fix session that stops early is split like the build'
+  assert_contains "$(last_call)" "Go on fixing review round 1's findings from R1.2" 'from the next open finding'
+  assert_equals '["R1.1"]' "$(session_json 3 | jq -c .passed)" 'findings are counted as items'
+  progress 'R1.2' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [x] R1.2. sweep log'
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 5 * HOUR)) >> "$STATE/w1.status"
+  assert_equals finished "$(run_task $((T0 + 5 * HOUR + 60)))" "a fresh done line after the round's start finishes it"
+  # Round 2: critical findings are fixed, the rest filed as bugs.
+  printf '%s\n' '- critical: resume can double-count a piece' '- the progress bar flickers' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
+  assert_contains "$out" 'round 2: 1 finding(s) to fix in a fresh session; 1 filed as bug issues' 'only the critical finding is fixed'
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title the progress bar flickers' "the rest is filed on the spec's tracker"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" '--label bug' 'as a bug'
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'Area: uploads' "with the spec's Area"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" "Spec: $SPEC_URL" 'and its link'
+  assert_contains "$(cat "$DATA/w1/review-2.md")" '- Filed: https://github.com/acme/widgets/issues/101 the progress bar flickers' 'the round records what it filed'
+  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.1. critical: resume can double-count a piece' 'and what it fixes'
+  # The round cannot start a third.
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 2 fixed)\n' $((T0 + 7 * HOUR)) >> "$STATE/w1.status"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'a third round is refused'
+  assert_contains "$out" 'has had its two review rounds' 'and says why'
+  assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'filing nothing more'
+  unset FM_SESSION_RUNNER_GH
+  pass 'review rounds: a fresh-session checklist, two rounds, the rest filed as bugs'
+}
+
+test_round_two_needs_the_spec_link() {
+  local out rc findings=$TMP_ROOT/findings.md
+  reset
+  : > "$FM_TEST_GH_CALLS"
+  : > "$FM_TEST_GH_CALLS.n"
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi
+  session_one
+  printf 'done [at=%s]: PR https://example.test/pr/4\n' $((T0 + HOUR)) >> "$STATE/w1.status"
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  out=$(review "$TMP_ROOT/none.md" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'a missing findings file is refused'
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" 'a build without spec lines takes round 1 too'$'\n'"$out"
+  printf 'done [at=%s]: fixed\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
+  printf '%s\n' '- a nit' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'round 2 with nothing to file it on is refused'
+  assert_contains "$out" 'no spec link was found' 'naming the missing link'
+  assert_equals 1 "$(rec round)" 'nothing changed'
+  out=$(review "$findings" --spec "$SPEC_URL" 2>&1); rc=$?
+  assert_equals 0 "$rc" 'a given spec link is used'$'\n'"$out"
+  assert_contains "$out" 'round 2: nothing to fix; 1 finding(s) filed as bug issues' 'and a round with nothing critical starts no session'
+  assert_equals finished "$(rec outcome)" 'the run stays finished'
+  unset FM_SESSION_RUNNER_GH
+  pass 'round 2 files bugs only with a spec link'
+}
+
+test_spec_build_opt_in() {
+  reset
+  session_one
+  { printf "# Task\nBuild shape: session by session — long: x\n"; } > "$DATA/w1/launch-brief.md"
+  assert_equals unscaffolded "$(run_task $((T0 + HOUR + 300)))" 'a spec asking for it in a brief without the section is not run'
+  assert_contains "$(wakes)" 'was made without bin/fm-brief.sh --spec-build' 'firstmate is told'
+  assert_equals unscaffolded "$(run_task $((T0 + HOUR + 400)))" 'once'
+  assert_equals 1 "$(wakes | wc -l | tr -d ' ')" 'with one wake'
+  planned_brief
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 500)))" 'rescaffolded, it runs'
+  reset
+  session_one
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1; } > "$DATA/w1/launch-brief.md"
+  assert_equals skip "$(run_task $((T0 + HOUR + 300)))" 'a one-session spec build is not run session by session'
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
+  assert_equals one-session "$(run_task $((T0 + HOUR + 300)))" 'forcing it against the spec stops at once'
+  reset
+  session_one
+  { printf '# Task\n> Build shape: session by session — x\n> Models: plan opus\n'; fm_session_runner_brief_section fm/w1; } > "$DATA/w1/launch-brief.md"
+  assert_equals spec-unreadable "$(run_task $((T0 + HOUR + 300)))" 'an unreadable Models line stops the run'
+  assert_contains "$(wakes)" 'the Models line cannot be read' 'naming the line'
+  pass 'spec builds opt in by their Build shape'
+}
+
+test_pi_session_reads_pi_usage() {
+  local pidir
+  reset pi
+  sed -i.bak "s#^account=.*#account=$TMP_ROOT/pi-agent#" "$STATE/w1.meta" && rm -f "$STATE/w1.meta.bak"
+  pidir="$TMP_ROOT/pi-agent/sessions/--$(printf '%s' "${WORKTREE#/}" | tr '/' '-')--"
+  mkdir -p "$pidir" "$DATA/w1/pi-conversations"
+  # One call in the live conversation, one in a conversation an earlier
+  # fresh-conversation relaunch moved aside, one outside the window.
+  printf '{"type":"message","id":"a1","timestamp":"%s","message":{"role":"assistant","responseId":"r1","usage":{"input":100,"output":20,"cacheRead":5000,"cacheWrite":300}}}\n' "$(iso $((T0 + 600)))" > "$pidir/s1.jsonl"
+  printf '{"type":"message","id":"b1","timestamp":"%s","message":{"role":"assistant","responseId":"r2","usage":{"input":7,"output":3,"cacheRead":10,"cacheWrite":1}}}\n' "$(iso $((T0 + 900)))" > "$DATA/w1/pi-conversations/1-s0.jsonl"
+  printf '{"type":"message","id":"c1","timestamp":"%s","message":{"role":"assistant","responseId":"r3","usage":{"input":999,"output":999,"cacheRead":999,"cacheWrite":999}}}\n' "$(iso $((T0 - HOUR)))" >> "$pidir/s1.jsonl"
+  progress 'item 1' '- [x] 1. a' '- [ ] 2. b'
+  idle_at $((T0 + HOUR))
+  FM_TEST_NEXT_START=$((T0 + HOUR + 300))
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a Pi session is closed and the next one started'
+  assert_contains "$(last_call)" '--fresh-conversation' 'as a new conversation'
+  assert_equals '{"input":107,"output":23,"cache_read":5010,"cache_write":301}' "$(session_json 1 | jq -c .tokens)" \
+    "its usage is read from Pi's own records, the conversation moved aside included"
+  pass "a Pi session is a new conversation whose usage comes from Pi's records"
 }
 
 test_fresh_session_starts_while_items_fail
@@ -421,3 +882,15 @@ test_failed_relaunch_stops
 test_items_parser
 test_entry_script_and_tick
 test_brief_flag
+test_spec_lines_are_read
+test_planning_session_then_build_sessions
+test_incomplete_plan_is_planned_again
+test_session_limit_comes_from_the_plan
+test_stuck_item_moves_up_one_model_then_stops
+test_plan_picks_models_within_range
+test_floor_keeps_risky_items_on_opus
+test_quick_check_gap_goes_to_the_next_session
+test_review_rounds
+test_round_two_needs_the_spec_link
+test_spec_build_opt_in
+test_pi_session_reads_pi_usage

@@ -2339,6 +2339,36 @@ poll 8: {"agent_status":"working","session":".../2026-09-21T14-10-08-776Z_01a0c4
 
 The read that supplies the reference is `bin/backends/herdr.sh`'s `fm_backend_herdr_pane_agent_session_ref`, the per-harness rule is `bin/fm-control-lib.sh`'s `fm_control_relaunch_resume_flag`, and the launch argument is composed by `relaunch_resume_args` in `bin/fm-spawn.sh`; `docs/herdr-backend.md` "Agent status authority and relaunch" owns the contract. Nothing here changes `resume` as a control verb, and only a relaunch asks for it.
 
+### A new Pi conversation on the bound path
+
+Measured 2026-11-30 on macOS against Herdr 0.9.5 and Pi 1.3.0 (`openai-codex/gpt-6.2-sol`, thinking low), in an isolated `fm-lab-` session (`bin/fm-herdr-lab.sh`), for the session-by-session build's `--fresh-conversation` relaunch.
+The bound session file is moved aside and Pi is started again on the same `--session` path, which Pi opens as a new, empty session; the window's status reports land for it, while a fresh Pi with no `--session` in the same pane stays frozen.
+
+```sh
+# in the lab pane, under a nested zsh, in the worktree:
+pi --tui-mode regular --no-skills --no-context-files --no-tools --model openai-codex/gpt-6.2-sol --thinking low --session "$BOUND" 'Reply with exactly: first'
+/quit
+mv "$BOUND" "$ARCHIVE/"   # what bin/fm-spawn.sh relaunch_resume_args does for --fresh-conversation
+pi ... --session "$BOUND" 'Write the whole numbers from 1 to 400 ...'
+/quit
+pi ... 'Write the whole numbers from 1 to 400 ...'   # control: no --session
+# polled: herdr agent get w1:p1 (through fm-herdr-lab.sh run), every 0.3 s
+```
+
+```text
+one:   {"agent":"pi","status":"working","session":".../fm-proof-pane.jsonl"}
+one:   {"agent":"pi","status":"idle","session":".../fm-proof-pane.jsonl"}
+conversation 1 session id: 01a22ea2-3dfd-7658-afdb-c97d5fb37049
+two:   {"agent":"pi","status":"working","session":".../fm-proof-pane.jsonl"}
+two:   {"agent":"pi","status":"idle","session":".../fm-proof-pane.jsonl"}
+conversation 2: status reported; session id 01a22ea2-56b4-7110-a280-21d4e12953a5; user messages in it: 1
+three: {"agent":"pi","status":"idle","session":".../fm-proof-pane.jsonl"}
+conversation 3 (fresh, unbound): status frozen   # its reply was written 18 s after it started; the pane read idle for 60 s
+```
+
+Pi's own records for that worktree, read by `bin/fm-context-size.sh --usage <meta> <start> <end> <archive-dir>` over a moved-aside conversation and the new one on the same path, summed both calls (`requests: 2, input: 954, output: 10`; 485 and 469 input tokens in the two files).
+`tests/fm-control-relaunch.test.sh` pins the move and the resumed path against a canned Herdr, and `tests/fm-session-runner.test.sh` pins the usage read; this measurement is refreshed by repeating it in a lab session after a Herdr or Pi upgrade.
+
 ### Away-mode transport
 
 The away daemon is no longer launched on Pi; the away posture there is the record `bin/fm-afk-contract.sh` owns.
