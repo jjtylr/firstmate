@@ -572,6 +572,34 @@ assert_contains "$(wake_text "$home")" 'board.py note workshop-live-previews "<a
   "a repaired Bridge wake names the same answer command"
 pass "a Bridge note's wake says where to answer it"
 
+# A Bridge message of kind reply (the lead's answer to board.py ask) or question
+# reaches the mate whole, uncut past the plain summary's 100 characters, with no
+# command telling it to answer back. An ordinary Bridge note keeps its answer
+# command and its cut summary (checked above and below).
+long_text="Received. The lead read your question in full and this answer runs well past one hundred characters so the old cut would have lost its END-OF-REPLY"
+for bkind in reply question; do
+  home=$(make_home "bridge-$bkind")
+  printf '{"id": 2201, "slug": "mail-dpz", "kind": "%s", "body": "%s"}' "$bkind" "$long_text" \
+    | run_inbox "$home" note --request-id bridge-2201 --json - >/dev/null \
+    || fail "Bridge $bkind should be saved and announced"
+  kwake=$(wake_text "$home")
+  assert_contains "$kwake" "from the Bridge, board mail-dpz, message 2201, $bkind - $long_text" \
+    "a Bridge $bkind shows its whole body"
+  assert_not_contains "$kwake" "board.py" "a Bridge $bkind names no answer command"
+  assert_not_contains "$kwake" "answer it" "a Bridge $bkind does not ask to be answered"
+  pass "a Bridge $bkind reaches the mate whole with no answer-back line"
+done
+
+home=$(make_home bridge-long-note)
+printf '{"id": 2202, "slug": "mail-dpz", "kind": "text", "body": "%s"}' "$long_text" \
+  | run_inbox "$home" note --request-id bridge-2202 --json - >/dev/null \
+  || fail "ordinary long Bridge note should be saved and announced"
+nwake=$(wake_text "$home")
+assert_contains "$nwake" "from the Bridge, board mail-dpz, message 2202 - ${long_text:0:100} - answer it on the Bridge: board.py note mail-dpz \"<answer>\" --to 2202" \
+  "an ordinary Bridge note keeps its cut summary and answer command"
+assert_not_contains "$nwake" "END-OF-REPLY" "an ordinary Bridge note is still cut at 100 characters"
+pass "an ordinary Bridge note is unchanged"
+
 home=$(make_home bridge-plain)
 run_inbox "$home" note --request-id req-plain "plain idea for later" >/dev/null \
   || fail "plain request-id note failed"
