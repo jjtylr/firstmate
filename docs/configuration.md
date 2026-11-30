@@ -557,7 +557,7 @@ Firstmate reads these spec lines from the brief:
 | Line | Meaning |
 | --- | --- |
 | `Build shape: session by session ...` | Run it session by session; `one session ...` and `tickets ...` do not, and the tags and reason after it are for the record |
-| `Models: plan <model> <effort>; build <model> <effort>; range <low> to <high>` | The planning model, the usual builder, and the range the plan may pick from; `Models: firstmate's rules` names none |
+| `Models: plan <model> <effort>; build <model> <effort>; range <low> to <high>` | The planning model, the usual builder, and the range the plan may pick from; a one-session or tickets build may name only `build`, and `Models: firstmate's rules` names none |
 | `Planned: <n> items, <s> sessions, about <h> hours` | The session limit is `<s>`, which already counts review rounds, and the hour limit is twice `<h>` |
 | `Done when:` numbered `1.`, `2.`, ... | Each item and what its test must prove |
 

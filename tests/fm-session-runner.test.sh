@@ -494,6 +494,13 @@ test_spec_lines_are_read() {
   spec=$(fm_session_runner_spec "$f")
   assert_contains "$spec" 'shape=tickets' 'tickets'
   assert_contains "$spec" "error=the Models line cannot be read: the build model '' is not one model id and an effort" 'a Models line it cannot read is an error'
+  printf '%s\n' 'Build shape: one session — small' 'Models: build Opus 5.5 high' > "$f"
+  assert_equals "$(printf 'shape=one-session\nbuild=claude-opus-5-5:high')" "$(fm_session_runner_spec "$f")" 'a one-session build may name only its builder'
+  printf '%s\n' 'Build shape: tickets — GPT builders only' 'Models: build claude-opus-5-5 medium' > "$f"
+  assert_equals "$(printf 'shape=tickets\nbuild=claude-opus-5-5:medium')" "$(fm_session_runner_spec "$f")" 'so may a tickets build'
+  printf '%s\n' 'Build shape: session by session — long: x' 'Models: build Opus 5.5 high' > "$f"
+  assert_contains "$(fm_session_runner_spec "$f")" 'error=the Models line cannot be read: it names no plan model' \
+    'a session-by-session build must name its planning model'
   printf '%s\n' 'Build shape: one model — the old shape' > "$f"
   assert_equals 'shape=one model — the old shape' "$(fm_session_runner_spec "$f")" 'an older shape is kept as text'
   reset

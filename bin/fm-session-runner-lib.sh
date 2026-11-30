@@ -219,18 +219,21 @@ _fm_sr_model_effort() {
 #   plan, build   <model>[:<effort>]
 #   low, high     the range's two ends, lowest first
 #   sessions, hours, items   from the Planned line
-# A Models line that cannot be read prints error=<why> instead of its keys.
+# A Models line that cannot be read prints error=<why> instead of its keys; it
+# must name a build model, and a plan model too when the shape is session by
+# session.
 fm_session_runner_spec() {
-  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n
+  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape=''
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^build shape:') || line=
   if [ -n "$line" ]; then
     low=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//' | tr '[:upper:]' '[:lower:]')
     case "$low" in
-      'session by session'* | session-by-session*) printf 'shape=session-by-session\n' ;;
-      'one session'*) printf 'shape=one-session\n' ;;
-      tickets*) printf 'shape=tickets\n' ;;
-      *) printf 'shape=%s\n' "$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//')" ;;
+      'session by session'* | session-by-session*) shape='session-by-session' ;;
+      'one session'*) shape='one-session' ;;
+      tickets*) shape=tickets ;;
+      *) shape=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//') ;;
     esac
+    printf 'shape=%s\n' "$shape"
   fi
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^models:') || line=
   if [ -n "$line" ]; then
@@ -268,7 +271,8 @@ fm_session_runner_spec() {
     case "$line" in
       *[Ff]irstmate*) ;;
       *)
-        [ -n "$err" ] || [ -n "$plan" ] || err="it names no plan model"
+        # Only a session-by-session build has a planning session to name.
+        [ -n "$err" ] || [ -n "$plan" ] || [ "$shape" != session-by-session ] || err="it names no plan model"
         [ -n "$err" ] || [ -n "$build" ] || err="it names no build model"
         ;;
     esac
