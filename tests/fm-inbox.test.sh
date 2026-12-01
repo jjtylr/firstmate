@@ -590,6 +590,47 @@ for bkind in reply question; do
   pass "a Bridge $bkind reaches the mate whole with no answer-back line"
 done
 
+# A Bridge message of kind note (one agent's board.py tell, stored in the
+# receiver's mailbox) reaches the mate whole, names its sender and, when it
+# replies to an earlier note, the note it answers, and is answered with
+# board.py tell, never with the board.py note command a mailbox refuses.
+home=$(make_home bridge-agent-note)
+printf '{"id": 3301, "slug": "mail-main", "kind": "note", "sender": "architect-ripplez", "body": "%s"}' "$long_text" \
+  | run_inbox "$home" note --request-id bridge-3301 --json - >/dev/null \
+  || fail "Bridge agent note should be saved and announced"
+awake=$(wake_text "$home")
+assert_contains "$awake" "from the Bridge, board mail-main, message 3301, note from architect-ripplez - $long_text" \
+  "a Bridge agent note shows its sender and whole body"
+assert_contains "$awake" '- a note, no reply needed; to answer: board.py tell --to architect-ripplez "<answer>" --reply-to 3301' \
+  "a Bridge agent note asks no reply and names the tell command for an answer"
+assert_not_contains "$awake" "answer it on the Bridge" "a Bridge agent note does not demand an answer"
+assert_not_contains "$awake" "board.py note" "a Bridge agent note never offers board.py note"
+assert_not_contains "$awake" "answering" "a Bridge agent note that replies to nothing names no answered note"
+pass "a Bridge agent note reaches the mate whole with its tell answer command"
+
+home=$(make_home bridge-agent-note-reply)
+printf '{"id": 3302, "slug": "mail-main", "kind": "note", "sender": "architect-ripplez", "answers": 3290, "body": "done"}' \
+  | run_inbox "$home" note --request-id bridge-3302 --json - >/dev/null \
+  || fail "Bridge agent note reply should be saved and announced"
+rwake=$(wake_text "$home")
+assert_contains "$rwake" "message 3302, note from architect-ripplez, answering 3290 - done" \
+  "a Bridge agent note that replies names the note it answers"
+assert_contains "$rwake" 'board.py tell --to architect-ripplez "<answer>" --reply-to 3302' \
+  "a Bridge agent note reply is answered with tell"
+pass "a Bridge agent note reply names the note it answers"
+
+for bad_sender in '' ', "sender": "bad sender; rm"' ', "sender": 7'; do
+  home=$(make_home bridge-agent-note-nosender)
+  printf '{"id": 3303, "slug": "mail-main", "kind": "note"%s, "body": "%s"}' "$bad_sender" "$long_text" \
+    | run_inbox "$home" note --request-id bridge-3303 --json - >/dev/null \
+    || fail "Bridge agent note without a sender should be saved and announced"
+  swake=$(wake_text "$home")
+  assert_contains "$swake" "from the Bridge, board mail-main, message 3303, note - $long_text" \
+    "a Bridge agent note without a valid sender is named whole"
+  assert_not_contains "$swake" "board.py" "a Bridge agent note without a valid sender names no answer command"
+done
+pass "a Bridge agent note without a valid sender never offers board.py note"
+
 home=$(make_home bridge-long-note)
 printf '{"id": 2202, "slug": "mail-dpz", "kind": "text", "body": "%s"}' "$long_text" \
   | run_inbox "$home" note --request-id bridge-2202 --json - >/dev/null \

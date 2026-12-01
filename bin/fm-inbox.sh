@@ -66,7 +66,8 @@
 # is a strict total order and two replies recorded in the same second are both
 # readable. One reply per note: a second one is refused.
 # A note the Bridge delivered (request id bridge-<message id>) is answered on
-# the Bridge; its wake names the board command (bridge_note_summary). A `reply`
+# the Bridge; its wake names the board command (bridge_note_summary), which for
+# another agent's `note` is `board.py tell`, not `reply`. A `reply`
 # to one is also queued for the Bridge, as a reply to the captain's message, and
 # counts as sent only once the Bridge accepts it: receipts reports its `bridge`
 # state. Acknowledging one with `drain --ack` tells the Bridge sink the current
@@ -304,13 +305,20 @@ note_summary_from_body() {
 # A Bridge message of kind `reply` (the lead's one answer to a `board.py ask`)
 # or `question` is handed over whole, uncut, with its kind named and no answer
 # command, because it is not the mate's to answer back.
+# A Bridge message of kind `note` (one agent's `board.py tell`, stored in the
+# receiver's mailbox) is handed over whole too, naming its `sender` and, when it
+# replies to an earlier note, the `answers` id. A note asks for no reply, so its
+# line says so and offers `board.py tell --to <sender> "<answer>" --reply-to
+# <message id>` only for when an answer is useful; never `board.py note`, which a
+# mailbox refuses. A note without a safe sender or message id
+# names no answer command at all.
 # Every other note keeps the plain summary.
 note_request_id() {  # <path>
   sed -n '/^--$/q;s/^request_id=//p' "$1" | head -n 1
 }
 
 bridge_note_summary() {  # <message-id> <body>
-  local mid=$1 body=$2 fields slug card kind text
+  local mid=$1 body=$2 fields slug card msgid kind sender answers text
   fields=$(printf '%s' "$body" | python3 -c '
 import json, re, sys
 try:
@@ -330,12 +338,19 @@ if isinstance(mid, bool) or not isinstance(mid, (int, str)) or not safe.match(st
 if not isinstance(card, str) or not safe.match(card):
     card = ""
 kind = msg.get("kind")
-if kind not in ("reply", "question"):
+if kind not in ("reply", "question", "note"):
     kind = ""
+def token(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return ""
+    return str(value) if safe.match(str(value)) else ""
+sender = token(msg.get("sender")) if kind == "note" and isinstance(msg.get("sender"), str) else ""
+answers = token(msg.get("answers")) if kind == "note" else ""
 text = msg.get("body")
 if not isinstance(text, str):
     text = ""
-print(slug); print(card); print(mid); print(kind); print(" ".join(text.split()))
+print(slug); print(card); print(mid); print(kind); print(sender); print(answers)
+print(" ".join(text.split()))
 ' 2>/dev/null) || fields=""
   if [ -z "$fields" ]; then
     printf 'from the Bridge, message %s - %s\n' "$mid" "$(note_summary_from_body "$body")"
@@ -344,8 +359,22 @@ print(slug); print(card); print(mid); print(kind); print(" ".join(text.split()))
   slug=$(printf '%s\n' "$fields" | sed -n 1p)
   card=$(printf '%s\n' "$fields" | sed -n 2p)
   [ -z "$(printf '%s\n' "$fields" | sed -n 3p)" ] || mid=$(printf '%s\n' "$fields" | sed -n 3p)
+  msgid=$(printf '%s\n' "$fields" | sed -n 3p)
   kind=$(printf '%s\n' "$fields" | sed -n 4p)
-  text=$(printf '%s\n' "$fields" | sed -n '5,$p')
+  sender=$(printf '%s\n' "$fields" | sed -n 5p)
+  answers=$(printf '%s\n' "$fields" | sed -n 6p)
+  text=$(printf '%s\n' "$fields" | sed -n '7,$p')
+  if [ "$kind" = note ]; then
+    printf 'from the Bridge, board %s, message %s%s, note%s%s - %s' \
+      "$slug" "$mid" "${card:+, card $card}" "${sender:+ from $sender}" \
+      "${answers:+, answering $answers}" "$text"
+    if [ -n "$sender" ] && [ -n "$msgid" ]; then
+      printf ' - a note, no reply needed; to answer: board.py tell --to %s "<answer>" --reply-to %s' \
+        "$sender" "$mid"
+    fi
+    printf '\n'
+    return 0
+  fi
   if [ -n "$kind" ]; then
     printf 'from the Bridge, board %s, message %s%s, %s - %s\n' \
       "$slug" "$mid" "${card:+, card $card}" "$kind" "$text"
