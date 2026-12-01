@@ -627,6 +627,22 @@ test_climb_scoring_fence() {
   pass 'a scoring may read only the scorer, write only its fresh copy, and reach no network'
 }
 
+test_climb_copies_as_checked_out() {
+  local wt=$TMP_ROOT/wt-w2
+  dry_task w2 good
+  # git archive would leave t.py out, failing the all-run floor, and fill in stamp.txt.
+  printf 'tests/api/t.py export-ignore\nstamp.txt export-subst\n' > "$wt/.gitattributes"
+  printf '$Format:%%H$\n' > "$wt/stamp.txt"
+  git -C "$wt" add -A
+  git -C "$wt" commit -q -m 'export-only attributes'
+  assert_equals scorer-ran "$(step w2)" 'the scorer worker runs'
+  # shellcheck disable=SC2016 # the dollar signs are the file's own text.
+  assert_equals '$Format:%H$' "$(cat "$CLIMB_DIR/start/stamp.txt")" 'its copy of the start has each file as a checkout has it'
+  [ -f "$CLIMB_DIR/start/tests/api/t.py" ] || fail 'export-ignore leaves no file out of it'
+  assert_equals dryrun-passed "$(step w2)" 'and every scoring copy has the files a checkout has, so the floors pass as they do in one'
+  pass 'a climb copies each version as a checkout has it, never as an export would'
+}
+
 test_climb_dryrun_worse_not_worse() {
   local why
   dry_task w2 'flat good'
@@ -1720,7 +1736,7 @@ test_climb_end_to_end_flat() {
 
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
-  test_climb_dryrun_passes test_climb_scoring_fence test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
+  test_climb_dryrun_passes test_climb_scoring_fence test_climb_copies_as_checked_out test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
   test_climb_scores_exact test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_paths_as_written test_climb_round_leak_voids \

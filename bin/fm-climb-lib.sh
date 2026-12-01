@@ -16,7 +16,7 @@
 #   task      the task id that owns the folder; another task is refused
 #   note.md   the architect's private note, filed by firstmate when the
 #             Held-back rule is "private note"; the climb waits for it
-#   start/    the starting commit (git archive), for the scorer worker
+#   start/    the starting commit, checked out, for the scorer worker
 #   scorer/   what the scorer worker delivers: score, worse.patch, and one
 #             broken-<floor>.patch per floor
 #   scorer.failed-<k>/, dryrun-<k>.why
@@ -32,8 +32,8 @@
 # fm_climb_lock_ok checks nothing. The lock catches a changed scorer; the
 # sandbox below keeps a builder from reading it.
 #
-# SCORING (fm_climb_score). Every scoring checks the lock, extracts a fresh
-# clean copy of a commit (git archive) into a temporary folder, applies a
+# SCORING (fm_climb_score). Every scoring checks the lock, checks out a fresh
+# clean copy of a commit (_fm_climb_materialize) into a temporary folder, applies a
 # patch to it when asked, runs `scorer/score <copy> visible|held-back` from
 # the private folder behind the fence below (scorer/ read-only, the copy
 # writable, no network), times it, checks the lock
@@ -193,6 +193,23 @@ fm_climb_dir() {
   printf '%s/climbs/%s/%s\n' "$data" "$repo" "$issue"
 }
 
+# _fm_climb_materialize <wt> <rev> <dest> [seconds]: write commit <rev>'s
+# tracked files into the folder <dest> as a fresh checkout writes them, with
+# the repository's own attributes and filters, never git archive's
+# export-ignore or export-subst, which would leave a file out or rewrite it;
+# within <seconds> when given. Fails when it cannot.
+_fm_climb_materialize() {
+  local idx rc=0
+  local -a timed=()
+  [ -z "${4:-}" ] || timed=(fm_run_timed "$4")
+  idx=$(mktemp "${TMPDIR:-/tmp}/fm-climb-index.XXXXXX") || return 1
+  rm -f "$idx"
+  ${timed[@]+"${timed[@]}"} sh -c 'GIT_INDEX_FILE=$4 git -C "$1" --work-tree="$3" read-tree "$2" &&
+    GIT_INDEX_FILE=$4 git -C "$1" --work-tree="$3" checkout-index -a -f' _ "$1" "$2" "$3" "$idx" >/dev/null 2>&1 || rc=1
+  rm -f "$idx"
+  return "$rc"
+}
+
 # _fm_climb_results <dir> <json>: append one line to the folder's results.
 _fm_climb_results() { printf '%s\n' "$2" >> "$1/results"; }
 
@@ -219,7 +236,7 @@ fm_climb_start() {
   cp "$brief" "$dir/spec.md" || { printf 'the spec cannot be copied to %s\n' "$dir"; return 1; }
   rm -rf "${dir:?}/start"
   mkdir -p "$dir/start"
-  if ! git -C "$wt" archive "$rev" | tar -x -C "$dir/start"; then
+  if ! _fm_climb_materialize "$wt" "$rev" "$(cd "$dir/start" && pwd -P)"; then
     printf 'the starting commit %s cannot be copied to %s/start\n' "$rev" "$dir"
     return 1
   fi
@@ -863,7 +880,7 @@ fm_climb_score() {
   mkdir -p "$tmp/copy"
   if ! left=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$(( deadline - started ))"); then
     why="the climb had no time left under its limit of $hours hours"
-  elif ! fm_run_timed "$left" sh -c 'git -C "$1" archive "$2" | tar -x -C "$3"' _ "$wt" "$rev" "$tmp/copy" >/dev/null 2>&1; then
+  elif ! _fm_climb_materialize "$wt" "$rev" "$tmp/copy" "$left"; then
     why="commit $rev cannot be copied within the time left"
   elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
     why="$(basename "$patch") does not apply to commit $rev"

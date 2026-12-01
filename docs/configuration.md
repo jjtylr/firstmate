@@ -678,6 +678,7 @@ It holds the spec as it stood when the climb started, which is the only copy the
 The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line and exits 0 whenever it prints that line, a failing floor included, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
 A reading counts only when the command exits 0 and its last line names every floor exactly once and nothing else; anything else is a void reading, which never keeps a round or passes the held-back scoring.
 `scorer/` may hold only plain files and folders, since a symbolic link would let the scored command change without its fingerprint changing; anything else fails the dry run.
+Every scoring scores a fresh copy of the version written as a checkout writes it, so attributes that only shape an export (`export-ignore`, `export-subst`) change nothing.
 Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch, or a file it cannot read, stops the climb.
 Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own).
 Every worker and every scoring runs inside a macOS sandbox (`sandbox-exec`) built for it.
