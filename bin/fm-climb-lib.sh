@@ -1123,21 +1123,30 @@ fm_climb_round_prompt() {
 
 # _fm_climb_snapshot <wt> <message>: print a new commit holding the project
 # copy exactly as it is, tracked and untracked files alike (not ignored
-# ones), whose parent is whatever HEAD is; it touches neither the copy, its
-# index, nor any branch. Fails when it cannot.
+# ones), whose parent is whatever HEAD is, with a second parent holding the
+# copy's index, what was staged, whenever that differs from HEAD; it touches
+# neither the copy, its index, nor any branch. Fails when it cannot, an index
+# with an unresolved conflict included.
 _fm_climb_snapshot() {
-  local wt=$1 msg=$2 idx head tree c rc=1
+  local wt=$1 msg=$2 idx real head tree itree c rc=1
+  local -a staged=()
   idx=$(mktemp "${TMPDIR:-/tmp}/fm-climb-index.XXXXXX") || return 1
   rm -f "$idx"
+  real=$(git -C "$wt" rev-parse --git-path index 2>/dev/null) || real=
+  case "$real" in '' | /*) ;; *) real=$wt/$real ;; esac
   if head=$(git -C "$wt" rev-parse --verify -q 'HEAD^{commit}') \
+    && itree=$(if [ -f "$real" ]; then cp "$real" "$idx.real" && GIT_INDEX_FILE=$idx.real git -C "$wt" write-tree; \
+      else git -C "$wt" rev-parse "$head^{tree}"; fi) \
     && GIT_INDEX_FILE=$idx git -C "$wt" read-tree "$head" \
     && GIT_INDEX_FILE=$idx git -C "$wt" add -A >/dev/null 2>&1 \
-    && tree=$(GIT_INDEX_FILE=$idx git -C "$wt" write-tree) \
-    && c=$(git -C "$wt" commit-tree "$tree" -p "$head" -m "$msg"); then
-    printf '%s\n' "$c"
-    rc=0
+    && tree=$(GIT_INDEX_FILE=$idx git -C "$wt" write-tree); then
+    if [ "$itree" = "$(git -C "$wt" rev-parse "$head^{tree}")" ] \
+      || staged=(-p "$(git -C "$wt" commit-tree "$itree" -p "$head" -m "$msg: its index")"); then
+      c=$(git -C "$wt" commit-tree "$tree" -p "$head" "${staged[@]+"${staged[@]}"}" -m "$msg") && rc=0
+    fi
   fi
-  rm -f "$idx"
+  [ "$rc" != 0 ] || printf '%s\n' "$c"
+  rm -f "$idx" "$idx.real"
   return "$rc"
 }
 
@@ -1214,7 +1223,7 @@ fm_climb_round() {
     return 0
   fi
   if [ "$(git -C "$wt" rev-parse "$snap^{tree}")" != "$(git -C "$wt" rev-parse "$best_rev^{tree}")" ] \
-    || [ "$(git -C "$wt" rev-parse "$snap^")" != "$best_rev" ]; then
+    || [ "$(git -C "$wt" rev-parse "$snap^")" != "$best_rev" ] || git -C "$wt" rev-parse -q --verify "$snap^2" >/dev/null; then
     if ! git -C "$wt" update-ref "$ref" "$snap"; then
       _fm_sr_stop "$state" "$data" "$id" "round $r's work cannot be kept under $ref, so the project copy $wt is left as the builder left it"
       printf 'round-stopped\n'
@@ -1300,7 +1309,8 @@ fm_climb_round() {
     kept)
       flat=0 void=0
       fm_session_runner_set "$state" "$id" "best=$score" "best_rev=$tip" "best_line=$line"
-      git -C "$wt" update-ref -d "$ref" >/dev/null 2>&1 || true
+      # The kept commit is the copy; what was staged apart from it stays kept.
+      git -C "$wt" rev-parse -q --verify "$snap^2" >/dev/null || git -C "$wt" update-ref -d "$ref" >/dev/null 2>&1 || true
       ;;
     void)
       void=$((void + 1)) flat=0

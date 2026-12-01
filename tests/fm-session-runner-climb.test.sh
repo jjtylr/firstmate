@@ -1056,10 +1056,16 @@ test_climb_round_keeps_wandering_work() {
   kept=$(git -C "$wt" rev-parse refs/climb/w2/round-2)
   assert_equals "$(printf '11\nside')" "$(git -C "$wt" show "$kept:n.txt" "$kept:side.txt")" 'has both kept'
   assert_equals "$(git -C "$wt" rev-parse side)" "$(git -C "$wt" rev-parse "$kept^")" 'on top of its own commit'
+  assert_equals round-void "$(round w2 "printf '13\n' > n.txt; git add n.txt; printf '30\n' > n.txt")" \
+    'a builder that stages a change and then puts the file back'
+  kept=$(git -C "$wt" rev-parse refs/climb/w2/round-3)
+  assert_equals 13 "$(git -C "$wt" show "$kept^2:n.txt")" 'has what it staged kept before the undo'
+  assert_equals "$(printf 'fm/w2\n%s\n' "$START_REV")" "$(git -C "$wt" symbolic-ref --short HEAD; tip w2; git -C "$wt" status --porcelain)" \
+    'and the copy is back on the best version, clean'
   assert_equals round-stopped "$(round w2 "printf '10\n' > n.txt; : > .git/index.lock")" 'a round whose copy cannot be put back'
-  assert_contains "$(crec w2 reason)" "round 3 was void, but the project copy $wt could not be put back on the best version $START_REV; the round's work is kept under refs/climb/w2/round-3" \
+  assert_contains "$(crec w2 reason)" "round 4 was void, but the project copy $wt could not be put back on the best version $START_REV; the round's work is kept under refs/climb/w2/round-4" \
     'stops the climb at once'
-  assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-3:n.txt)" 'with the work kept'
+  assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-4:n.txt)" 'with the work kept'
   assert_equals stopped "$(crec w2 outcome)" 'and no further round runs'
   rm -f "$wt/.git/index.lock"
   [ "$(uname -s)" != Darwin ] || unset FM_CLIMB_SANDBOX_EXEC
