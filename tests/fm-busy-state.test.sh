@@ -28,6 +28,40 @@ new_state_dir() {  # <name>
 
 # --- writer: arm and apply ---------------------------------------------------
 
+leave() {  # <state> <gen> <payload>
+  printf '%s' "$3" | "$EV" background "$1" t1 --gen "$2"
+}
+
+test_background_record_follows_the_incarnation() {
+  local state gen old one='{"background_tasks":[{"id":"b1"}],"session_crons":[]}'
+  state=$(new_state_dir background)
+  gen=$("$EV" arm "$state" t1)
+  if fm_busy_background_count "$state" t1 >/dev/null; then fail "a fresh launch reported background work"; fi
+  leave "$state" "$gen" "$one" || fail "background record was refused"
+  [ "$(fm_busy_background_count "$state" t1)" = 1 ] || fail "one running task was not counted"
+  leave "$state" "$gen" '{"background_tasks":[],"session_crons":[]}'
+  [ "$(fm_busy_background_count "$state" t1)" = 0 ] || fail "a turn that left nothing did not read 0"
+  leave "$state" "$gen" "$one"
+  leave "$state" "$gen" '{"hook_event_name":"Stop"}' || fail "a payload without the lists was refused"
+  if fm_busy_background_count "$state" t1 >/dev/null; then fail "a payload without the lists kept an old count"; fi
+  leave "$state" "$gen" "$one"
+  leave "$state" "$gen" 'not json' || fail "an unreadable payload was refused"
+  if fm_busy_background_count "$state" t1 >/dev/null; then fail "an unreadable payload kept an old count"; fi
+  leave "$state" "$gen" "$one"
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event session-end
+  if fm_busy_background_count "$state" t1 >/dev/null; then fail "session end kept background work"; fi
+  leave "$state" "$gen" "$one"
+  old=$gen
+  gen=$("$EV" arm "$state" t1)
+  if fm_busy_background_count "$state" t1 >/dev/null; then fail "a relaunch inherited background work"; fi
+  if leave "$state" "$old" "$one" 2>/dev/null; then fail "a superseded launch recorded background work"; fi
+  [ ! -e "$state/t1.background" ] || fail "a refused write left a record"
+  leave "$state" "$gen" "$one"
+  "$EV" retire "$state" t1 --gen "$gen"
+  [ ! -e "$state/t1.background" ] || fail "retire left the background record"
+  pass "the background record is generation bound and cleared with its incarnation"
+}
+
 test_arm_seeds_busy_spawn() {
   local state gen out
   state=$(new_state_dir arm-seed)
@@ -820,6 +854,7 @@ test_model_stream_close_failure_invalidates_observation
 test_model_stream_lifecycle_is_fenced
 test_progress_is_generation_bound_and_not_semantic_state
 test_turn_ended_notification_is_generation_bound
+test_background_record_follows_the_incarnation
 
 test_arm_seeds_busy_spawn
 test_apply_advances_seq_and_source

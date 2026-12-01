@@ -6637,7 +6637,8 @@ BUSY_GEN=
     # never leave a stale busy record. Claude fires no hook for a manual
     # interrupt: fm-control preserves the adapter-owned state, while the
     # legacy fm-send --key Escape path records idle/fm-interrupt. Stop keeps
-    # the turn-ended NOTIFICATION touch for the watcher. A secondmate gets no
+    # the turn-ended NOTIFICATION touch for the watcher, and a crewmate's Stop
+    # also records the turn's leftover background work. A secondmate gets no
     # Stop hook here: its home's tracked Stop guard (bin/fm-turnend-guard.sh)
     # can block a Stop into a continuation that fires no UserPromptSubmit,
     # and Claude runs Stop hooks in parallel, so the guard is that mate's only
@@ -6674,7 +6675,13 @@ BUSY_GEN=
       if [ "$busy_notify_turnend" = true ]; then
         stop_turnend="touch $(shell_quote "$TURNEND"); "
       fi
-      j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
+      # A crewmate's Stop first records what the turn left running, from the
+      # payload on stdin, before anything reports the turn as ended.
+      stop_background=
+      if [ "$KIND" != secondmate ]; then
+        stop_background="$(shell_quote "$FM_ROOT/bin/fm-busy-event.sh") background $(shell_quote "$STATE_REAL") $(shell_quote "$ID") --gen $(shell_quote "$BUSY_GEN") 2>/dev/null || true; "
+      fi
+      j_stop=$(json_escape "${stop_background}${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"}]}],"
     fi
     hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"}]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
