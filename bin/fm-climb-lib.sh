@@ -205,6 +205,7 @@ _fm_climb_materialize() {
   [ -z "${4:-}" ] || timed=(fm_run_timed "$4")
   idx=$(mktemp "${TMPDIR:-/tmp}/fm-climb-index.XXXXXX") || return 1
   rm -f "$idx"
+  # shellcheck disable=SC2016 # expanded by the inner shell.
   ${timed[@]+"${timed[@]}"} sh -c 'GIT_INDEX_FILE=$4 git -C "$1" --work-tree="$3" read-tree "$2" &&
     GIT_INDEX_FILE=$4 git -C "$1" --work-tree="$3" checkout-index -a -f' _ "$1" "$2" "$3" "$idx" >/dev/null 2>&1 || rc=1
   rm -f "$idx"

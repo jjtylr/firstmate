@@ -649,6 +649,7 @@ test_climb_copies_as_checked_out() {
   dry_task w2 good
   # git archive would leave t.py out, failing the all-run floor, and fill in stamp.txt.
   printf 'tests/api/t.py export-ignore\nstamp.txt export-subst\n' > "$wt/.gitattributes"
+  # shellcheck disable=SC2016 # the dollar signs are the file's own text.
   printf '$Format:%%H$\n' > "$wt/stamp.txt"
   git -C "$wt" add -A
   git -C "$wt" commit -q -m 'export-only attributes'
@@ -991,6 +992,7 @@ test_climb_round_paths_as_written() {
   assert_equals round-undone "$(round w3 "printf '10\n' > n.txt")" 'Locked: ./ locks the whole project'
   assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'n.txt is locked' 'with why'
   dry_task w3 good
+  # shellcheck disable=SC2016 # the backticks are markdown in the brief.
   sed -i.bak -e 's|^Locked: tests/api; pyproject.toml|Locked: `__none__`|' -e 's|tests/conftest.py; n.txt|tests/conftest.py; n.txt; ./src//lib/./x/; __none__|' "$DATA/w3/launch-brief.md"
   assert_contains "$(fm_session_runner_climb "$DATA/w3/launch-brief.md")" "$(printf 'may_change=src/lib/x\nmay_change=__none__\nlocked=__none__')" \
     'a path is written as git names it, and a none in backticks or underscores is a path, not the word none'
