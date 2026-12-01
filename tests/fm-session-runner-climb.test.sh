@@ -239,8 +239,9 @@ NOW=$(date +%s)
 CLIMB_DIR=$DATA/climbs/widgets/7
 
 # The headless worker stand-in: records its arguments, folder, environment,
-# and prompt, writes a scorer when it is the scorer worker, and prints a
-# Claude result event with its tokens.
+# and prompt, writes a scorer when it is the scorer worker, runs the shell
+# text FM_TEST_BUILD in the project copy when it is the builder (exiting with
+# its status), and prints a Claude result event with its tokens.
 cat > "$WORKER" <<'EOF'
 #!/usr/bin/env bash
 log=$FM_TEST_WORKER_LOG
@@ -250,10 +251,12 @@ pwd -P > "$log/pwd"
 printf '%s\n' "${GH_TOKEN-unset}" > "$log/gh-token"
 { gh auth status; printf 'gh=%s\n' "$?"; board.py publish x; printf 'board=%s\n' "$?"; } > "$log/fence" 2>&1
 cat > "$log/prompt"
+rc=0
+if [ "$1" = builder ] && [ -n "${FM_TEST_BUILD:-}" ]; then sh -c "$FM_TEST_BUILD" || rc=$?; fi
 if [ "$1" = scorer ]; then
   # The toy scorer: the score is the number in n.txt (doubled on the
   # held-back cases); all-run fails without tests/api/t.py, all-pass fails
-  # with a file named broken. FM_TEST_SCORER_MODES gives each scorer run's
+  # with a file named broken, at the top or in src/fixtures. FM_TEST_SCORER_MODES gives each scorer run's
   # mode in turn: good, noisy (visible scores alternate by one), lax (floors
   # never fail), flat (worse.patch makes it better), garbled (no SCORE line),
   # empty (delivers nothing), slow (the first scoring takes two seconds).
@@ -274,7 +277,7 @@ n=$(cat "$1/n.txt")
 if [ "$2" = held-back ]; then n=$((n * 2)); elif [ "$mode" = noisy ]; then n=$((n + c % 2)); fi
 run=pass ok=pass
 [ -f "$1/tests/api/t.py" ] || run=fail
-[ ! -f "$1/broken" ] || ok=fail
+[ ! -f "$1/broken" ] && [ ! -f "$1/src/fixtures/broken" ] || ok=fail
 [ "$mode" != lax ] || { run=pass; ok=pass; }
 echo "ran some tests"
 [ "$mode" != garbled ] || { echo "score: $n"; exit 0; }
@@ -289,13 +292,14 @@ SCORE
   fi
 fi
 printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":7}}\n'
+exit "$rc"
 EOF
 chmod +x "$WORKER"
 export FM_CLIMB_WORKER=$WORKER FM_TEST_WORKER_LOG=$WORKER_LOG
 
 # climb_task <id> [held-back-rule]: a ship task on a real branch whose brief
 # is the worked example with a Spec link, as bin/fm-brief.sh --spec-build
-# writes it.
+# writes it, with the toy's n.txt added to May change.
 climb_task() {
   local id=$1 rule=${2:-private note} wt=$TMP_ROOT/wt-$1
   fm_test_remove_tree "$wt"
@@ -314,7 +318,7 @@ climb_task() {
   printf 'kind=ship\nharness=pi\nworktree=%s\nbranch=fm/%s\nspawn_gen=s%s.1.1\nproject=%s/projects/widgets\n' \
     "$wt" "$id" "$((NOW - 600))" "$TMP_ROOT" > "$STATE/$id.meta"
   { printf 'Spec: https://github.com/acme/widgets/issues/7\n'
-    script_spec | sed "s|^Held-back rule: private note|Held-back rule: $rule|"
+    script_spec | sed -e "s|^Held-back rule: private note|Held-back rule: $rule|" -e 's|tests/conftest.py$|tests/conftest.py; n.txt|'
     fm_session_runner_brief_section "fm/$id"; } > "$DATA/$id/launch-brief.md"
 }
 
@@ -460,7 +464,7 @@ test_climb_dryrun_passes() {
   [ ! -w "$CLIMB_DIR/scorer/score" ] || fail 'the scorer files are read-only'
   assert_equals '' "$(git -C "$TMP_ROOT/wt-w2" status --porcelain)" 'the project copy is untouched'
   assert_equals '' "$(ls -A "$tmp")" 'no temporary copy is left behind'
-  assert_equals 'climb-round' "$(step w2)" 'the next step is a round'
+  assert_equals round-no-change "$(step w2)" 'the next step is a round'
   pass 'the dry run measures the noise, checks the worse and broken copies, and locks the scorer'
 }
 
@@ -534,7 +538,145 @@ test_climb_dryrun_slow_scorer() {
   pass 'a slow scorer stops the climb unless Gates for release allows it'
 }
 
+# --- rounds -------------------------------------------------------------------
+
+# round_task <id>: a climb whose dry run has passed (start 30, no noise,
+# lower is better), ready for round 1.
+round_task() {
+  dry_task "$1" good
+  unset FM_TEST_BUILD
+  step "$1" >/dev/null
+  [ "$(step "$1")" = dryrun-passed ] || fail "the dry run of $1 passes"
+  START_REV=$(git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1")
+}
+# round <id> <build-shell-text>: one round with that builder.
+round() { FM_TEST_BUILD=$2 step "$1"; }
+tip() { git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1"; }
+rounds() { jq -c 'select(.kind == "round") | [.round, .outcome, .score]' "$CLIMB_DIR/results" | paste -sd ' ' -; }
+
+test_climb_round_kept() {
+  local wt=$TMP_ROOT/wt-w2 prompt kept
+  round_task w2
+  assert_equals round-kept "$(GH_TOKEN=secret-token round w2 "printf '25\n' > n.txt")" 'a change that scores better is kept'
+  kept=$(tip w2)
+  assert_equals "$(git -C "$wt" rev-parse "$START_REV")" "$(git -C "$wt" rev-parse "$kept^")" 'as one commit on the best version'
+  assert_equals 'climb round 1' "$(git -C "$wt" log -1 --format=%s "$kept")" 'that the runner made'
+  assert_equals "$(printf '25\n%s\nSCORE 25; all-run=pass; all-pass=pass\n1\n0\n0' "$kept")" \
+    "$(for k in best best_rev best_line rounds flat void; do crec w2 "$k"; done)" 'it becomes the best version'
+  assert_equals '' "$(git -C "$wt" status --porcelain)" 'the project copy is clean'
+  assert_equals 'builder pi claude-opus-5-5 medium' "$(grep '^builder ' "$WORKER_LOG/calls")" 'the builder runs on the build model'
+  assert_equals "$(cd "$wt" && pwd -P)" "$(cat "$WORKER_LOG/pwd")" 'in the project copy'
+  assert_equals unset "$(cat "$WORKER_LOG/gh-token")" 'without the GitHub token'
+  assert_contains "$(cat "$WORKER_LOG/fence")" "$(printf 'gh is not available to a climb worker\ngh=1')" 'and behind the fence'
+  prompt=$(cat "$WORKER_LOG/prompt")
+  assert_contains "$prompt" 'Goal: The API tests finish sooner because their shared setup does less work.' 'the prompt carries the goal'
+  assert_contains "$prompt" 'scored: SCORE 30; all-run=pass; all-pass=pass' "and the best version's score line"
+  assert_contains "$prompt" 'You may change only these paths: tests/__support__; src/fixtures; tests/conftest.py; n.txt' 'and the paths'
+  assert_contains "$prompt" 'Never change these paths: tests/api; pyproject.toml' 'and the locked ones'
+  assert_contains "$prompt" 'Do not commit' 'and the rules'
+  local leak
+  for leak in "$CLIMB_DIR" data/climbs scorer/ Held-back held-back 'Target' '12 or lower' 'Measures' 'round 1' 'tests/jobs'; do
+    assert_not_contains "$prompt" "$leak" "but not $leak"
+  done
+  assert_equals '[1,"kept",25]' "$(rounds)" 'the round is recorded'
+  assert_equals '{"phase":"climb","item":"round-1","model":"claude-opus-5-5","tokens":{"input":100,"output":20,"cache_read":500,"cache_write":7},"ended_by":"kept"}' \
+    "$(jq -c '{phase, item, model, tokens, ended_by}' "$DATA/w2/sessions.jsonl")" 'as a session with its tokens'
+  assert_equals 254 "$(crec w2 climb_tokens)" "the builder's tokens count toward the cap with the scorer's"
+  assert_present "$DATA/w2/climb/r1.jsonl" "its session record is kept with the task"
+  assert_equals round-kept "$(round w2 "printf '20\n' > n.txt")" 'the next round starts from the kept version'
+  assert_equals "$kept" "$(git -C "$wt" rev-parse "$(tip w2)^")" 'and builds on it'
+  pass 'a round that scores better is kept'
+}
+
+test_climb_round_undone_no_gain() {
+  local wt=$TMP_ROOT/wt-w2 tried
+  round_task w2
+  assert_equals round-undone "$(round w2 "printf '31\n' > n.txt")" 'a change that scores worse is undone'
+  assert_equals "$START_REV" "$(tip w2)" 'the branch is back on the best version'
+  assert_equals '' "$(git -C "$wt" status --porcelain)" 'clean'
+  tried=$(git -C "$wt" rev-parse refs/climb/w2/round-1)
+  assert_equals "$(printf '31')" "$(git -C "$wt" show "$tried:n.txt")" 'the change is kept under refs/climb/<task>/round-<r>'
+  assert_equals "$(printf '30\n1\n1\n0')" "$(for k in best rounds flat void; do crec w2 "$k"; done)" 'it is a flat round'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'it scored 31, not better than 30 by more than the noise of 0' 'with why'
+  assert_equals round-undone "$(round w2 "printf '30\n' > n.txt; mkdir -p src/fixtures; printf 'y\n' > src/fixtures/y")" 'no gain is undone too'
+  assert_equals 2 "$(crec w2 flat)" 'and the flat rounds add up'
+  assert_equals round-no-change "$(round w2 true)" 'a builder that changes nothing'
+  assert_equals "$(printf '3\n%s' "$START_REV")" "$(printf '%s\n' "$(crec w2 flat)" "$(tip w2)")" 'is flat and leaves the branch alone'
+  ! git -C "$wt" rev-parse -q --verify refs/climb/w2/round-3 >/dev/null || fail 'a round with no change keeps nothing aside'
+  assert_equals round-kept "$(round w2 "printf '29\n' > n.txt")" 'a gain'
+  assert_equals 0 "$(crec w2 flat)" 'resets the flat rounds'
+  pass 'a round that does not score better is undone and counts as flat'
+}
+
+test_climb_round_floor_fails() {
+  round_task w2
+  assert_equals round-undone "$(round w2 "printf '10\n' > n.txt; mkdir -p src/fixtures; touch src/fixtures/broken")" 'a better score with a failing floor is undone'
+  assert_equals "$START_REV" "$(tip w2)" 'the branch is back on the best version'
+  assert_equals 30 "$(crec w2 best)" 'the best score stays'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the all-pass floor failed' 'naming the floor'
+  assert_equals 1 "$(crec w2 flat)" 'it is a flat round'
+  pass 'a round that fails a floor is undone'
+}
+
+test_climb_round_outside_may_change() {
+  round_task w2
+  assert_equals round-undone "$(round w2 "printf '10\n' > n.txt; printf 'x\n' > other.txt")" 'a change outside May change is undone'
+  assert_equals "$START_REV" "$(tip w2)" 'the branch is back on the best version'
+  assert_absent "$TMP_ROOT/wt-w2/other.txt" 'the file is gone from the project copy'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'other.txt is outside May change' 'with why'
+  assert_equals '[]' "$(jq -sc 'map(select(.kind == "scoring" and .label == "round-1"))' "$CLIMB_DIR/results")" 'without scoring it'
+  assert_equals round-kept "$(round w2 "mkdir -p tests/__support__/deep; printf '10\n' > n.txt; printf 'x\n' > tests/__support__/deep/a")" 'a path under a May change folder is allowed'
+  pass 'a round that changes a path outside May change is undone'
+}
+
+test_climb_round_locked_path() {
+  dry_task w2 good
+  sed -i.bak 's|tests/conftest.py; n.txt|tests/conftest.py; n.txt; tests|' "$DATA/w2/launch-brief.md"
+  step w2 >/dev/null
+  step w2 >/dev/null
+  assert_equals round-undone "$(round w2 "printf '10\n' > n.txt; printf 'test2\n' > tests/api/t.py")" 'a change to a Locked path is undone, even inside May change'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'tests/api/t.py is locked' 'Locked wins'
+  assert_equals test "$(cat "$TMP_ROOT/wt-w2/tests/api/t.py")" 'the locked file is restored'
+  pass 'a round that changes a Locked path is undone'
+}
+
+test_climb_round_leak_voids() {
+  round_task w2
+  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; echo 'I read $CLIMB_DIR/scorer/score'")" 'a builder whose session record names the private folder'
+  assert_equals "$START_REV" "$(tip w2)" 'is undone'
+  assert_equals "$(printf '30\n0\n1')" "$(for k in best flat void; do crec w2 "$k"; done)" 'as a void round'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" "the builder's session record names the climb's private folder" 'with why'
+  assert_equals '[]' "$(jq -sc 'map(select(.kind == "scoring" and .label == "round-1"))' "$CLIMB_DIR/results")" 'its change is never scored'
+  assert_equals 10 "$(git -C "$TMP_ROOT/wt-w2" show refs/climb/w2/round-1:n.txt)" 'and is kept aside'
+  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; echo 'see data/climbs'")" 'the folder name alone is a leak too'
+  pass 'a round whose builder found the private folder is void'
+}
+
+test_climb_round_builder_fails_voids() {
+  local wt=$TMP_ROOT/wt-w2
+  round_task w2
+  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; exit 3")" 'a builder that fails'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the builder ended with exit status 3' 'is a void round'
+  assert_equals "$START_REV" "$(tip w2)" 'undone'
+  assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-1:n.txt)" 'with its partial change kept aside'
+  printf 'climb-round-seconds=1\n' > "$CONFIG/session-runner"
+  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; sleep 3")" 'a builder that runs out of time'
+  rm -f "$CONFIG/session-runner"
+  assert_contains "$(jq -r 'select(.kind == "round" and .round == 2) | .why' "$CLIMB_DIR/results")" 'took longer than its limit of 1 seconds' 'is void too'
+  assert_equals "$(printf '2\n0')" "$(printf '%s\n' "$(crec w2 void)" "$(crec w2 flat)")" 'void rounds add up'
+  assert_equals round-void "$(round w2 "git checkout -q -b elsewhere")" 'a builder that leaves the branch'
+  assert_equals "fm/w2" "$(git -C "$wt" symbolic-ref --short HEAD)" 'is put back on it'
+  printf 'stray\n' > "$wt/stray.txt"
+  assert_equals round-stopped "$(round w2 true)" 'a project copy that is not clean'
+  assert_contains "$(crec w2 reason)" 'round 4 cannot start' 'stops the climb'
+  assert_present "$wt/stray.txt" 'without touching it'
+  pass 'a round whose builder fails, times out, or wanders is void'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
-  test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer
+  test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer \
+  test_climb_round_kept test_climb_round_undone_no_gain test_climb_round_floor_fails \
+  test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
+  test_climb_round_builder_fails_voids

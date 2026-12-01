@@ -17,7 +17,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 1. Spec reader for climbs
 - [x] 2. Private records and the locked scorer
 - [x] 3. Dry run
-- [ ] 4. Script-scored rounds with keep or undo
+- [x] 4. Script-scored rounds with keep or undo
 - [ ] 5. Stop rules and endings
 - [ ] 6. Climb instructions
 - [ ] 7. Climb board with a score chart
@@ -250,6 +250,26 @@ Decisions made in item 3:
 - Scorings run behind the same fence as the workers (no GitHub tokens, refusing gh, gh-axi and board.py), since the scorer is model-written code.
 - All checks run and every reason is collected, so the retry worker hears every problem at once.
 
+## Item 4 as built (session 5)
+
+What later items read, all in `bin/fm-climb-lib.sh`:
+
+- `fm_climb_round <config> <state> <data> <meta> <id>` runs one round and prints `round-kept`, `round-undone`, `round-no-change`, `round-void`, or `round-stopped` (the climb was stopped: the project copy was not the branch, clean, at `best_rev`; the builder could not start; or the lock broke).
+  It does not check any stop rule; item 5 checks them after each round in `fm_climb_step`'s `climb-round` branch, reading `rounds`, `flat` and `void` (streaks: kept resets both, a flat round resets `void`, a void round resets `flat`), `climb_tokens`, `best`, `best_line`, and the folder's `results`.
+- `results` gets `{kind: "round", round, outcome (kept|undone|no-change|void), why, rev (the round's commit, null when nothing changed), score, line, harness, model, effort, started, ended, exit, tokens}`; its scoring is labelled `round-<r>`.
+- `data/<id>/sessions.jsonl` gets one line per round: `session` (the next line number), `phase: "climb"`, `item: "round-<r>"`, model, started, ended, tokens, empty item lists, `tip` (the best version after it), `ended_by` (the outcome). Item 8 reads these for the report.
+- The prompt and session record are `data/<id>/climb/r<r>.prompt.md` and `r<r>.jsonl`.
+- `fm_climb_round_prompt <climb> <best-line>` is a first form of the builder's instructions (Goal, Score, best score line, May change, Locked, rules); item 6 replaces its body with the `### Builder` subsection verbatim and the earlier rounds' outcomes, keeping the name and what it leaves out.
+- `fm_climb_config` reads `climb-round-seconds` (3600) too; item 9 documents it.
+
+Decisions made in item 4:
+
+- The runner commits whatever the builder left (`git add -A`, `--no-verify`) before judging the round, so a failed or timed-out builder's partial work is kept under `refs/climb/<id>/round-<r>` too. `--no-verify` because the commit is the runner's own record of a round, judged by the scorer; the pull request path runs the project's checks.
+- A builder that leaves the branch is void and the copy is put back on the branch; a commit the builder made itself is judged like the runner's.
+- The leak check looks in the builder's session record for the private folder's path, its physical path, and `data/climbs`.
+- Paths are checked before scoring, so a change outside May change or inside Locked costs no scoring.
+- A broken lock found by the round's scoring stops the climb at once (the round is put aside first), rather than leaving that to item 5.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -265,7 +285,9 @@ Decisions made in item 3:
   Tried and fixed: Pi ignored an attached prompt file until told to follow it (live check above).
 - Session 4: item 3 passes (`test_climb_dryrun_passes`, `test_climb_dryrun_worse_not_worse`, `test_climb_dryrun_floor_never_fails`, `test_climb_dryrun_unreadable`, `test_climb_dryrun_slow_scorer`; 12 of 12 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Tried and fixed: the void reading's reason was blanked by the second lock check reusing its variable.
+- Session 5: item 4 passes (`test_climb_round_kept`, `test_climb_round_undone_no_gain`, `test_climb_round_floor_fails`, `test_climb_round_outside_may_change`, `test_climb_round_locked_path`, `test_climb_round_leak_voids`, `test_climb_round_builder_fails_voids`; 19 of 19 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged; `bin/fm-lint.sh` clean on the changed files.
+  The test stand-in now runs `FM_TEST_BUILD` as the builder, the toy's `n.txt` is in May change, and its all-pass floor also fails on `src/fixtures/broken`.
 
 ## Last good commit
 
-Item 3: the dry run (the commit that ticks item 3).
+Item 4: script-scored rounds (the commit that ticks item 4).

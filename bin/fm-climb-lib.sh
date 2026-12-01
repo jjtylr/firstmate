@@ -61,7 +61,8 @@
 # CONFIG (config/session-runner, optional): climb-scorer-seconds=<n> (3600),
 # the time limit of one scorer worker; climb-score-seconds=<n> (180), the
 # longest one scoring may take without the Gates for release yes;
-# climb-score-limit=<n> (1800), the time limit of one scoring.
+# climb-score-limit=<n> (1800), the time limit of one scoring;
+# climb-round-seconds=<n> (3600), the time limit of one builder worker.
 
 # fm_climb_config <config-dir>: read the climb's keys.
 fm_climb_config() {
@@ -69,6 +70,7 @@ fm_climb_config() {
   FM_CLIMB_SCORER_SECS=3600
   FM_CLIMB_SCORE_SECS=180
   FM_CLIMB_SCORE_LIMIT=1800
+  FM_CLIMB_ROUND_SECS=3600
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     key=${line%%=*}
@@ -78,6 +80,7 @@ fm_climb_config() {
       climb-scorer-seconds) FM_CLIMB_SCORER_SECS=$value ;;
       climb-score-seconds) FM_CLIMB_SCORE_SECS=$value ;;
       climb-score-limit) FM_CLIMB_SCORE_LIMIT=$value ;;
+      climb-round-seconds) FM_CLIMB_ROUND_SECS=$value ;;
     esac
   done < "$file"
   return 0
@@ -568,6 +571,191 @@ fm_climb_dryrun() {
   printf 'dryrun-passed\n'
 }
 
+# _fm_climb_paths <climb> <key>: the path lines of <key> (may_change, locked).
+_fm_climb_paths() { _fm_sr_kv_all "$1" "$2" | grep .; }
+
+# _fm_climb_path_in <file> <paths>: succeed when <file> is one of <paths> or
+# lies under one of them.
+_fm_climb_path_in() {
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    case "$1" in "$p" | "$p"/*) return 0 ;; esac
+  done <<< "$2"
+  return 1
+}
+
+# fm_climb_round_prompt <climb> <best-line>: the builder worker's
+# instructions on stdout: the goal, the score line of the best version so
+# far, the paths it may and may not change, and the rules. Never the round
+# number, the target, the noise, anything held back, or a private path.
+# shellcheck disable=SC2016 # the backticks are markdown in the prompt.
+fm_climb_round_prompt() {
+  local climb=$1 best=$2 locked
+  locked=$(_fm_climb_paths "$climb" locked | paste -sd ';' - | sed 's/;/; /g')
+  printf 'You are improving this project toward one goal by making one focused change. A scorer you cannot see measures each change; a change is kept only when it scores better.\n\n'
+  printf 'Goal: %s\n' "$(_fm_sr_kv "$climb" goal)"
+  [ -z "$(_fm_sr_kv "$climb" score)" ] || printf 'Score: %s\n' "$(_fm_sr_kv "$climb" score)"
+  printf 'The best version so far, which is the project as you find it, scored: %s\n\n' "$best"
+  printf 'You may change only these paths: %s\n' "$(_fm_climb_paths "$climb" may_change | paste -sd ';' - | sed 's/;/; /g')"
+  printf 'Never change these paths: %s\n\n' "${locked:-none}"
+  printf 'Make one focused change toward the goal, then end. A change outside the paths you may change is undone.\n'
+  printf 'Do not commit; the runner commits your change. Do not look for, run, or guess at the scorer.\n'
+  printf 'Do not use gh, GitHub, or any board; push nothing.\n'
+}
+
+# _fm_climb_round_undo <wt> <branch> <best-rev> <tip> <ref>: keep <tip> under
+# <ref> when it is a new commit, then put the branch back on the best version.
+_fm_climb_round_undo() {
+  local wt=$1 branch=$2 best=$3 tip=$4 ref=$5
+  [ -z "$tip" ] || [ "$tip" = "$best" ] || git -C "$wt" update-ref "$ref" "$tip" || return 1
+  git -C "$wt" checkout -q -f "$branch" 2>/dev/null || return 1
+  git -C "$wt" reset -q --hard "$best" && git -C "$wt" clean -fdq
+}
+
+# fm_climb_round <config> <state> <data> <meta> <id>: run one round (header)
+# and record it in the folder's results, data/<id>/sessions.jsonl, and the
+# run record (rounds, flat, void, best, best_rev, best_line, climb_tokens).
+# Prints round-kept, round-undone, round-no-change, round-void, or
+# round-stopped after stopping the climb with the reason.
+fm_climb_round() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5
+  local dir wt branch best best_rev best_line noise r spec climb build model effort harness prompt record fence
+  local started ended rc=0 usage fresh=0 head tip committed phys outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  best=$(fm_session_runner_get "$state" "$id" best)
+  best_rev=$(fm_session_runner_get "$state" "$id" best_rev)
+  best_line=$(fm_session_runner_get "$state" "$id" best_line)
+  noise=$(fm_session_runner_get "$state" "$id" noise)
+  r=$(( $(fm_session_runner_get "$state" "$id" rounds) + 1 ))
+  ref=refs/climb/$id/round-$r
+  head=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || head=
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  if [ "$head" != "$branch" ] || [ "$tip" != "$best_rev" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+    _fm_sr_stop "$state" "$data" "$id" "round $r cannot start: the project copy $wt is not the branch $branch, clean, at the best version $best_rev"
+    printf 'round-stopped\n'
+    return 0
+  fi
+  spec=$(fm_session_runner_spec "$dir/spec.md")
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  build=$(_fm_sr_kv "$spec" build)
+  model=$(_fm_sr_model "$build")
+  effort=$(_fm_sr_effort "$build")
+  harness=$(_fm_climb_harness "$config" "$meta" "$model")
+  mkdir -p "$data/$id/climb"
+  prompt=$data/$id/climb/r$r.prompt.md
+  record=$data/$id/climb/r$r.jsonl
+  fm_climb_round_prompt "$climb" "$best_line" > "$prompt"
+  fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
+  if ! _fm_climb_fence "$fence" || ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" builder "$fence"; then
+    rm -rf "${fence:?}"
+    _fm_sr_stop "$state" "$data" "$id" "the climb's builder worker on $model cannot start: ${FM_CLIMB_WHY:-its worker fence cannot be made}"
+    printf 'round-stopped\n'
+    return 0
+  fi
+  started=$(date +%s)
+  ( cd "$wt" && fm_run_timed "$FM_CLIMB_ROUND_SECS" "${FM_CLIMB_ARGV[@]}" < "$FM_CLIMB_STDIN" > "$record" 2>/dev/null ) || rc=$?
+  ended=$(date +%s)
+  rm -rf "${fence:?}"
+  usage=$(_fm_climb_usage "$record")
+  [ "$usage" = null ] || fresh=$(printf '%s' "$usage" | jq '.input + .output + .cache_write')
+  head=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || head=
+  committed=0
+  if [ "$head" = "$branch" ] && [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+    { git -C "$wt" add -A && git -C "$wt" commit -q --no-verify -m "climb round $r"; } >/dev/null 2>&1 || committed=1
+  fi
+  phys=$(cd "$dir" 2>/dev/null && pwd -P) || phys=$dir
+  if [ "$head" != "$branch" ]; then
+    outcome=void why="the builder left the branch $branch"
+  elif [ "$rc" = 124 ]; then
+    outcome=void why="the builder took longer than its limit of $FM_CLIMB_ROUND_SECS seconds"
+  elif [ "$rc" != 0 ]; then
+    outcome=void why="the builder ended with exit status $rc"
+  elif grep -qF -e "$dir" -e "$phys" -e 'data/climbs' "$record" 2>/dev/null; then
+    outcome=void why="the builder's session record names the climb's private folder"
+  elif [ "$committed" != 0 ]; then
+    outcome=void why="the builder's change cannot be committed"
+  fi
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  if [ -z "$outcome" ] && [ "$tip" = "$best_rev" ]; then
+    outcome=no-change why='the builder changed nothing'
+  elif [ -z "$outcome" ]; then
+    src=$(git -C "$wt" diff --name-only --no-renames "$best_rev" "$tip" 2>/dev/null)
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" locked)"; then
+        bad="$f is locked"
+        break
+      elif ! _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" may_change)"; then
+        bad="$f is outside May change"
+        break
+      fi
+    done <<< "$src"
+    if [ -n "$bad" ]; then
+      outcome=undone why="the builder changed a path it may not: $bad"
+    else
+      n=0
+      out=$(fm_climb_score "$state" "$id" "$wt" "$tip" visible "round-$r") || n=$?
+      if [ "$n" = 2 ]; then
+        _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref"
+        _fm_sr_stop "$state" "$data" "$id" "the climb's scorer lock broke in round $r: $(_fm_sr_kv "$out" why)"
+        printf 'round-stopped\n'
+        return 0
+      fi
+      score=$(_fm_sr_kv "$out" score)
+      line=$(_fm_sr_kv "$out" line)
+      failed=$(_fm_sr_kv "$out" failed)
+      if [ "$n" = 1 ]; then
+        outcome=void why="the scoring was void: $(_fm_sr_kv "$out" why)"
+      elif [ -n "$failed" ]; then
+        outcome=undone why="the $(printf '%s' "$failed" | sed 's/,/, /g') floor failed"
+      elif _fm_climb_better "$score" "$best" "$(_fm_sr_kv "$climb" score_dir)" "$noise"; then
+        outcome=kept why="it scored $score, better than $best by more than the noise of $noise"
+      else
+        outcome=undone why="it scored $score, not better than $best by more than the noise of $noise"
+      fi
+    fi
+  fi
+  flat=$(fm_session_runner_get "$state" "$id" flat)
+  void=$(fm_session_runner_get "$state" "$id" void)
+  case "$outcome" in
+    kept)
+      flat=0 void=0
+      fm_session_runner_set "$state" "$id" "best=$score" "best_rev=$tip" "best_line=$line"
+      ;;
+    void)
+      void=$((void + 1)) flat=0
+      _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref" \
+        || why="$why; the project copy could not be put back on the best version"
+      ;;
+    *)
+      flat=$((flat + 1)) void=0
+      [ "$outcome" = no-change ] || _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref" \
+        || why="$why; the project copy could not be put back on the best version"
+      ;;
+  esac
+  [ "$tip" != "$best_rev" ] || tip=
+  _fm_climb_results "$dir" "$(jq -nc --argjson round "$r" --arg outcome "$outcome" --arg why "$why" --arg rev "$tip" \
+    --arg score "$score" --arg line "$line" --arg harness "$harness" --arg model "$model" --arg effort "$effort" \
+    --argjson started "$started" --argjson ended "$ended" --argjson exit "$rc" --argjson tokens "$usage" '
+    {kind: "round", round: $round, outcome: $outcome, why: $why, rev: (if $rev == "" then null else $rev end),
+     score: (if $score == "" then null else ($score | tonumber) end), line: (if $line == "" then null else $line end),
+     harness: $harness, model: $model, effort: $effort, started: $started, ended: $ended, exit: $exit, tokens: $tokens}')"
+  n=0
+  [ ! -f "$data/$id/sessions.jsonl" ] || n=$(wc -l < "$data/$id/sessions.jsonl")
+  n=$((n + 1))
+  jq -nc --argjson session "$n" --arg item "round-$r" --arg model "$model" --argjson started "$started" \
+    --argjson ended "$ended" --argjson tokens "$usage" --arg tip "$(fm_session_runner_get "$state" "$id" best_rev)" --arg how "$outcome" \
+    '{session: $session, phase: "climb", item: $item, model: $model, model_why: null, started: $started, ended: $ended,
+      tokens: $tokens, passed: [], reopened: [], passing: [], failing: [], gap_fixes: [], tip: $tip, ended_by: $how}' \
+    >> "$data/$id/sessions.jsonl"
+  fm_session_runner_set "$state" "$id" "rounds=$r" "flat=$flat" "void=$void" \
+    "climb_tokens=$(( $(fm_session_runner_get "$state" "$id" climb_tokens) + fresh ))"
+  printf 'round-%s\n' "$outcome"
+}
+
 # fm_climb_step <config> <state> <data> <meta> <id> <now>: one step of the
 # climb's current phase; prints what it did. A climb that cannot start is
 # stopped with one `check: session-runner` wake.
@@ -599,6 +787,7 @@ fm_climb_step() {
       fi
       ;;
     climb-dryrun) fm_climb_dryrun "$state" "$data" "$meta" "$id" ;;
+    climb-round) fm_climb_round "$config" "$state" "$data" "$meta" "$id" ;;
     *) printf '%s\n' "$phase" ;;
   esac
 }
