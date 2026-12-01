@@ -345,6 +345,10 @@ run=pass ok=pass
 [ "$mode" != met ] || [ "$2" = held-back ] || n=$((n - 25))
 echo "ran some tests"
 [ "$mode" != garbled ] || { echo "score: $n"; exit 0; }
+# After the dry run's seven scorings: crashy prints an all-pass line, then
+# fails; twice names a floor twice, fail then pass.
+[ "$mode" != crashy ] || [ "$c" -le 7 ] || { echo "SCORE 1; all-run=pass; all-pass=pass"; exit 3; }
+[ "$mode" != twice ] || [ "$c" -le 7 ] || { echo "SCORE 1; all-run=fail; all-run=pass; all-pass=pass"; exit 0; }
 echo "SCORE $n; all-run=$run; all-pass=$ok"
 SCORE
     chmod +x scorer/score
@@ -774,6 +778,25 @@ test_climb_sandbox() {
   pass 'a climb worker runs in a sandbox that keeps it to its own folder and HTTPS'
 }
 
+test_climb_round_reading_must_be_clean() {
+  local mode
+  for mode in crashy twice; do
+    dry_task w2 "$mode"
+    step w2 >/dev/null
+    [ "$(step w2)" = dryrun-passed ] || fail "the $mode scorer passes its dry run"
+    assert_equals round-void "$(round w2 "printf '10\n' > n.txt")" "a $mode reading that claims every floor passes"
+    assert_equals 30 "$(crec w2 best)" 'is never kept'
+  done
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the scoring was void: its last line names the all-run floor twice' \
+    'a floor named twice, fail then pass, is void'
+  dry_task w3 crashy
+  step w3 >/dev/null
+  step w3 >/dev/null
+  assert_contains "$(round w3 "printf '10\n' > n.txt"; jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" \
+    'the scoring was void: the score command ended with exit status 3' 'and a score command that fails after its line is void'
+  pass 'only a clean, complete, unambiguous reading can keep a round'
+}
+
 test_climb_round_undone_no_gain() {
   local wt=$TMP_ROOT/wt-w2 tried
   round_task w2
@@ -824,6 +847,32 @@ test_climb_round_locked_path() {
   assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'tests/api/t.py is locked' 'Locked wins'
   assert_equals test "$(cat "$TMP_ROOT/wt-w2/tests/api/t.py")" 'the locked file is restored'
   pass 'a round that changes a Locked path is undone'
+}
+
+test_climb_round_paths_as_written() {
+  local bin=$TMP_ROOT/failing-diff
+  dry_task w2 good
+  sed -i.bak 's|tests/conftest.py; n.txt|tests/conftest.py; n.txt; données|' "$DATA/w2/launch-brief.md"
+  step w2 >/dev/null
+  step w2 >/dev/null
+  assert_equals round-kept "$(round w2 "printf '10\n' > n.txt; mkdir -p données; printf 'x\n' > données/a")" \
+    'a change under a May change folder whose name git would quote is kept'
+  dry_task w3 good
+  sed -i.bak 's|^Locked: tests/api; pyproject.toml|Locked: ./|' "$DATA/w3/launch-brief.md"
+  step w3 >/dev/null
+  step w3 >/dev/null
+  assert_equals round-undone "$(round w3 "printf '10\n' > n.txt")" 'Locked: ./ locks the whole project'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'n.txt is locked' 'with why'
+  dry_task w4 good
+  step w4 >/dev/null
+  step w4 >/dev/null
+  mkdir -p "$bin"
+  printf '#!/bin/sh\ncase " $* " in *" diff -z --name-only "*) exit 128 ;; esac\nexec %s "$@"\n' "$(command -v git)" > "$bin/git"
+  chmod +x "$bin/git"
+  assert_equals round-void "$(PATH=$bin:$PATH round w4 "printf '10\n' > n.txt")" 'a changed-path list git cannot give'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the paths the builder changed cannot be read' 'is never scored'
+  assert_equals 30 "$(crec w4 best)" 'nor kept'
+  pass "the scope check reads each changed path as written, and refuses to score when it cannot"
 }
 
 test_climb_round_leak_voids() {
@@ -1153,6 +1202,41 @@ test_climb_delivers_the_scored_version() {
   pass 'a climb delivers only the commit its held-back cases scored'
 }
 
+test_climb_review_round() {
+  local review=$TMP_ROOT/review-1.md later=$((NOW + 600))
+  rv() { fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$review" '' '' "$NOW"; }
+  pass_at() { fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$1"; }
+  printf -- '- critical: the widget breaks on an empty list\n' > "$review"
+  delivered_task >/dev/null
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  rv >/dev/null 2>&1 && fail 'a climb not yet finished takes no review round'
+  assert_equals climb-deliver "$(crec w2 phase)" 'and stays to be finished by its own check'
+  git -C "$TMP_ROOT/wt-w2" push -q origin fm/w2
+  assert_equals finished "$(finish_pass)" 'the climb finishes'
+  rv >/dev/null || fail 'a finished climb takes a review round'
+  : > "$CALLS"
+  idle_since w2 "$((NOW + 100))"
+  assert_equals relaunched "$(pass_at "$later")" 'the next pass starts its fix session, not a climb step'
+  assert_contains "$(cat "$CALLS")" 'Review round 1 of your PR found the problems listed in' 'with the review note'
+  assert_equals "$(printf 'review\nrunning')" "$(crec w2 phase; crec w2 outcome)" 'while the round runs'
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$later" >> "$STATE/w2.status"
+  assert_equals finished "$(pass_at "$((later + 600))")" 'a fresh done line finishes the round'
+  assert_equals finished "$(pass_at "$((later + 900))")" 'and the run stays finished'
+  pass "a delivered climb's review round runs a fix session"
+}
+
+test_climb_routes_by_record() {
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  idle_since w2 "$((NOW - 300))"
+  assert_equals scorer-ran "$(FM_CLIMB_INLINE=1 climb_pass)" 'a started climb'
+  printf 'Spec: https://github.com/acme/widgets/issues/7\nBuild shape: session by session\n' > "$DATA/w2/launch-brief.md"
+  assert_equals dryrun-passed "$(FM_CLIMB_INLINE=1 climb_pass)" 'goes on climbing after its brief changes its Build shape'
+  rm -f "$DATA/w2/launch-brief.md"
+  assert_equals round-kept "$(FM_TEST_BUILD="printf '25\n' > n.txt" FM_CLIMB_INLINE=1 climb_pass)" 'or loses its brief'
+  pass 'a started climb is routed by its run record, not its brief'
+}
+
 test_climb_target_heldback_flat_stops() {
   fm_test_remove_tree "$DATA/climbs"
   climb_task w2 'the tests in tests/jobs'
@@ -1181,6 +1265,12 @@ test_climb_start_refusals() {
   sed -i.bak '/^Measures: /d' "$DATA/w2/launch-brief.md"
   assert_equals start-refused "$(step w2)" 'a spec missing a required line'
   assert_contains "$(crec w2 reason)" 'the climb cannot start: its Climb part has no Measures line' 'is refused with the reader'"'"'s why'
+  climb_task w2 'the tests in tests/jobs'
+  sed -i.bak "s/^- Models: .*/- Models: firstmate's rules/" "$DATA/w2/launch-brief.md"
+  grep -q "^- Models: firstmate's rules$" "$DATA/w2/launch-brief.md" || fail 'the test sets a Models line left to the rules'
+  assert_equals start-refused "$(step w2)" "a Models line left to firstmate's rules"
+  assert_contains "$(crec w2 reason)" "the climb cannot start: its Models line leaves the models to firstmate's rules, which a climb cannot run on yet" \
+    'is refused rather than run on default models'
   climb_task w2 'the tests in tests/jobs'
   sed -i.bak '/^harness=/d' "$STATE/w2.meta"
   assert_equals start-refused "$(step w2)" 'a model no harness runs'
@@ -1295,6 +1385,8 @@ test_climb_board() {
   for n in "$CLIMB_DIR" data/climbs 'tests/jobs' 'Held-back rule'; do
     assert_not_contains "$html" "$n" "and never shows $n"
   done
+  assert_contains "$(tail -n 1 "$log")" "--note Stopped after 4 rounds: the climb's scorer lock broke in round 5: a scorer file in the climb's private folder/scorer changed" 'its publish note names the folder only in words too'
+  assert_not_contains "$(cat "$log")" "$CLIMB_DIR" 'and no publish carries its path'
   round_task w2
   printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
   fm_session_runner_set "$STATE" w2 board_rev=7 board_url=https://bridge.test/boards/climb-widgets-7
@@ -1446,10 +1538,10 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
-  test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
-  test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
+  test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
+  test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_paths_as_written test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \
-  test_climb_delivers_the_scored_version \
+  test_climb_delivers_the_scored_version test_climb_review_round test_climb_routes_by_record \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
   test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat

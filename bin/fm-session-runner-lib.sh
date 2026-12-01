@@ -1319,6 +1319,7 @@ This part applies when the spec's \`Build shape:\` line starts with "climb", and
 In your first session, end your turn at once, without reading the code, planning, building, or writing \`PROGRESS.md\`.
 While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
 When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
+After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in a \`PROGRESS.md\` that holds only the review rounds.
 
 EOF
 }
@@ -1381,15 +1382,26 @@ fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed
-  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy
+  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy mode
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
+  # A climb that has started is routed by its run record, never by the brief,
+  # which may have changed since; once delivered, a review round handed to it
+  # (phase review) runs its fix sessions below like any build's.
+  mode=
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+    [ "$(fm_session_runner_get "$state" "$id" phase)" = review ] \
+      || { fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0; }
+    mode='climb-review'
+  fi
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
   spec=$(fm_session_runner_spec "$brief")
-  case "$(fm_session_runner_mode "$brief" "$spec")" in
+  [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
+  case "$mode" in
     skip) printf 'skip\n'; return 0 ;;
     # A climb never runs item by item: bin/fm-climb-lib.sh runs it.
     climb) fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0 ;;
+    climb-review) planned=0 ;;
     unscaffolded)
       [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
       if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
@@ -1638,6 +1650,12 @@ fm_session_runner_review() {
   local since=
   [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
   fm_session_runner_config "$config" || true
+  # A climb finishes only through its own check of the pushed branch.
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] \
+    && [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+    echo "error: $id is a climb that has not finished, so a review round cannot start" >&2
+    return 1
+  fi
   if [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
     [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] || since=$(fm_session_runner_get "$state" "$id" round_mark)
     if ! _fm_sr_done "$state" "$meta" "$id" "$since"; then

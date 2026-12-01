@@ -660,7 +660,7 @@ Under the spec's `## Climb` heading, with its `### Builder`, `### Scorer`, and (
 
 - `Goal:` is one sentence on what gets better.
 - `Score: <name>, <unit>, <lower|higher> is better` names the number a script-scored climb raises.
-- `May change:` and `Locked:` are file or folder paths separated by `;`; a folder covers everything in it, `Locked` wins, and `Locked: none` locks nothing.
+- `May change:` and `Locked:` are file or folder paths separated by `;`; a folder covers everything in it, `.` is the whole project, `Locked` wins, and `Locked: none` locks nothing; each changed path is matched as git stores it, and a round whose changed paths cannot be listed is void.
   They are read as written, so `__` and `**` in a path survive, and a wildcard, `..`, or an absolute path is an error.
 - `Screen: no`, or `Screen: yes, <app key>` when the change shows on a screen and waits for the captain's look.
 - `Measures:` says how the number is taken, and `Held-back rule:` how the scorer picks cases the builder is not shown.
@@ -675,7 +675,8 @@ The line `Slow scorer: Josh's yes` (or `the captain's yes`) under the spec's `Ga
 Each part of the spec goes only to its own worker: the builder gets its `### Builder` part and the project copy, the scorer worker gets its `### Scorer` part and the private folder.
 The private folder is `data/climbs/<repo>/<issue>/` in the home, from the brief's `Spec:` issue link (else the project's name and the task id), outside every project copy; `bin/fm-climb-lib.sh`'s header lists its files.
 It holds the spec as it stood when the climb started, which is the only copy the climb reads, so editing the issue mid-climb changes nothing.
-The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
+The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line and exits 0 whenever it prints that line, a failing floor included, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
+A reading counts only when the command exits 0 and its last line names every floor exactly once and nothing else; anything else is a void reading, which never keeps a round or passes the held-back scoring.
 `scorer/` may hold only plain files and folders, since a symbolic link would let the scored command change without its fingerprint changing; anything else fails the dry run.
 Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch, or a file it cannot read, stops the climb.
 Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own).
@@ -710,8 +711,10 @@ At the held-back scoring the best version must beat the held-back start by more 
 The branch must sit, clean, at the best version both before and after that scoring, or the climb stops.
 Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, pushing the branch as it is so the pull request's head is exactly the commit the held-back cases scored; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
 Its `done` line or recorded PR finishes the run only when the branch, here and as pushed to its remote, is still at that commit; otherwise the climb stops with one notification saying not to merge the pull request until it carries that version.
+Once finished, a climb takes review rounds like any session-by-session build (`fm-session-runner.sh review`), each fixed in a fresh session of the task's window; a climb not yet finished takes none.
+A climb that has started is run from its run record, so changing or removing its brief cannot stop it or turn it into an item-by-item build.
 Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
-A climb that cannot start (a spec error, a judged climb, a model no headless worker runs, no sandbox on the machine, a private folder another task owns) is stopped the same way.
+A climb that cannot start (a spec error, a judged climb, a `Models: firstmate's rules` line, since no rule names a scorer, a model no headless worker runs, no sandbox on the machine, a private folder another task owns) is stopped the same way.
 Rounds themselves are silent.
 
 ### The climb board

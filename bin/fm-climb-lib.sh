@@ -37,7 +37,9 @@
 # patch to it when asked, runs `scorer/score <copy> visible|held-back` from
 # the private folder behind the worker fence below, times it, checks the lock
 # again, and reads the last line, `SCORE <number>; <floor>=pass|fail; ...`,
-# which must name every Floor of the spec. Anything else is a void reading.
+# which must name every Floor of the spec exactly once and nothing else, from
+# a command that exited 0 (a failing floor is its verdict, not its exit
+# status). Anything else is a void reading.
 #
 # DRY RUN (fm_climb_dryrun). Before round 1: the scorer's deliverables exist
 # and scorer/ holds only plain files and folders (the lock list refuses
@@ -484,7 +486,7 @@ _fm_climb_scorer_prompt() {
   done <<< "$floors"
   printf -- '- Anything else the score command needs, such as the held-back cases, also under scorer/.\n\n'
   printf 'One scoring, setup included, should take under about two minutes. Score the starting copy yourself before you finish to see it works.\n'
-  printf 'The score command must not change the copy it is given in a way that changes a second scoring, and must print no test output or failure text on its last line.\n'
+  printf 'The score command must exit 0 whenever it prints its SCORE line, a failing floor included; any other exit status voids the reading. It names each floor once, must not change the copy it is given in a way that changes a second scoring, and must print no test output or failure text on its last line.\n'
   printf 'Do not use gh, GitHub, or any board; push nothing. End when the files are in scorer/.\n'
   if [ -n "$reasons" ]; then
     printf '\n## A first scorer failed its dry run\n\n%s\n\nWrite a new scorer that does not fail these checks.\n' "$reasons"
@@ -644,6 +646,8 @@ fm_climb_score() {
       why="the climb reached its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours during the scoring"
     elif [ "$rc" = 124 ]; then
       why="the scoring took longer than its limit of $FM_CLIMB_SCORE_LIMIT seconds"
+    elif [ "$rc" != 0 ]; then
+      why="the score command ended with exit status $rc"
     else
       last=$(grep . "$tmp/out" | tail -n 1)
       re='^SCORE (-?[0-9]+(\.[0-9]+)?)(;.*)?$'
@@ -651,17 +655,24 @@ fm_climb_score() {
         score=${BASH_REMATCH[1]}
         rest=${BASH_REMATCH[3]}
         line="SCORE $score"
-        while IFS= read -r name; do
-          [ -n "$name" ] || continue
-          verdict=$(printf '%s\n' "$rest" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-            | grep -E "^$name=(pass|fail)$" | tail -n 1 | cut -d = -f 2)
-          if [ -z "$verdict" ]; then
-            why="its last line names no pass or fail for the $name floor"
-            break
-          fi
-          line="$line; $name=$verdict"
-          [ "$verdict" = pass ] || failed=${failed:+$failed,}$name
-        done < <(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1)
+        # Each floor once, as <floor>=pass or <floor>=fail, and nothing else.
+        why=$(printf '%s\n' "${rest#;}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+          | awk -v floors="$(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1 | paste -sd ' ' -)" '
+            BEGIN { n = split(floors, f, " "); for (i = 1; i <= n; i++) known[f[i]] = 1 }
+            $0 == "" && NR == 1 { next }
+            !/^[a-z][a-z0-9-]*=(pass|fail)$/ { print "its last line has \"" $0 "\", not <floor>=pass|fail"; exit }
+            { split($0, kv, "="); if (!(kv[1] in known)) { print "its last line names " kv[1] ", which is not a floor of the spec"; exit }
+              if (kv[1] in seen) { print "its last line names the " kv[1] " floor twice"; exit }
+              seen[kv[1]] = kv[2] }
+            END { for (i = 1; i <= n; i++) if (!(f[i] in seen)) { print "its last line names no pass or fail for the " f[i] " floor"; exit } }')
+        if [ -z "$why" ]; then
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            verdict=$(printf '%s\n' "${rest#;}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed -n "s/^$name=//p")
+            line="$line; $name=$verdict"
+            [ "$verdict" = pass ] || failed=${failed:+$failed,}$name
+          done < <(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1)
+        fi
       else
         why="its last line is not SCORE <number>; <floor>=pass|fail; ... (exit status $rc)"
       fi
@@ -722,7 +733,7 @@ _fm_climb_dry_slow() {
 # dryrun-failed or dryrun-slow (the climb is stopped).
 fm_climb_dryrun() {
   local state=$1 data=$2 meta=$3 id=$4
-  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs slow=0 noise start hb_noise hb_start w why rc first
+  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs='' slow=0 noise start hb_noise hb_start w why rc first
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   rev=$(fm_session_runner_get "$state" "$id" start_rev)
@@ -834,11 +845,12 @@ fm_climb_dryrun() {
 _fm_climb_paths() { _fm_sr_kv_all "$1" "$2" | grep .; }
 
 # _fm_climb_path_in <file> <paths>: succeed when <file> is one of <paths> or
-# lies under one of them.
+# lies under one of them; the path `.` is the whole project.
 _fm_climb_path_in() {
   local p
   while IFS= read -r p; do
     [ -n "$p" ] || continue
+    [ "$p" != . ] || return 0
     case "$1" in "$p" | "$p"/*) return 0 ;; esac
   done <<< "$2"
   return 1
@@ -1000,18 +1012,26 @@ fm_climb_round() {
   if [ -z "$outcome" ] && [ "$tip" = "$best_rev" ]; then
     outcome=no-change why='the builder changed nothing'
   elif [ -z "$outcome" ]; then
-    src=$(git -C "$wt" diff --name-only --no-renames "$best_rev" "$tip" 2>/dev/null)
-    while IFS= read -r f; do
-      [ -n "$f" ] || continue
-      if _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" locked)"; then
-        bad="$f is locked"
-        break
-      elif ! _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" may_change)"; then
-        bad="$f is outside May change"
-        break
-      fi
-    done <<< "$src"
-    if [ -n "$bad" ]; then
+    # Raw paths, one per NUL, so a name git would quote is matched as written.
+    src=$(mktemp "${TMPDIR:-/tmp}/fm-climb-paths.XXXXXX") || src=
+    if [ -z "$src" ] || ! git -C "$wt" diff -z --name-only --no-renames "$best_rev" "$tip" > "$src" 2>/dev/null; then
+      bad=unread
+    else
+      while IFS= read -r -d '' f; do
+        [ -n "$f" ] || continue
+        if _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" locked)"; then
+          bad="$f is locked"
+          break
+        elif ! _fm_climb_path_in "$f" "$(_fm_climb_paths "$climb" may_change)"; then
+          bad="$f is outside May change"
+          break
+        fi
+      done < "$src"
+    fi
+    [ -z "$src" ] || rm -f "$src"
+    if [ "$bad" = unread ]; then
+      outcome=void why="the paths the builder changed cannot be read"
+    elif [ -n "$bad" ]; then
       outcome=undone why="the builder changed a path it may not: $bad"
     else
       n=0
@@ -1088,7 +1108,8 @@ fm_climb_round() {
 
 # _fm_climb_refusal <config> <data> <meta> <id>: print why the climb cannot
 # start and succeed, or print nothing and fail: a spec it cannot read, a
-# judged climb, or a model no headless worker can run.
+# judged climb, a Models line left to firstmate's rules, or a model no
+# headless worker can run.
 _fm_climb_refusal() {
   local config=$1 data=$2 meta=$3 id=$4 brief spec climb why role model harness
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'the task has no instructions file\n'; return 0; }
@@ -1099,6 +1120,12 @@ _fm_climb_refusal() {
   [ -z "$why" ] || { printf '%s\n' "$why"; return 0; }
   if [ "$(_fm_sr_kv "$spec" climb)" = judged ]; then
     printf 'it is a judged climb, and this runner runs only script-scored climbs so far\n'
+    return 0
+  fi
+  # No firstmate rule names a scorer, and an empty model would launch on
+  # whatever the harness defaults to, so a climb names both of its models.
+  if [ "$(_fm_sr_kv "$spec" models)" = rules ]; then
+    printf "its Models line leaves the models to firstmate's rules, which a climb cannot run on yet; name both, as Models: build <model> <effort>; scorer <model> <effort>\n"
     return 0
   fi
   for role in scorer build; do
@@ -1359,7 +1386,9 @@ fm_climb_board() {
   repo=${dir%/*}
   repo=${repo##*/}
   page=$data/$id/climb-board.html
+  # The page and the publish note both say the folder only by name.
   status=$(_fm_climb_board_status "$state" "$id")
+  status=${status//"$dir"/the climb\'s private folder}
   mkdir -p "$data/$id"
   jq -rs --arg dir "$dir" --arg repo "$repo" --arg issue "$issue" --arg task "$id" --arg status "$status" \
     --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$(_fm_sr_kv "$climb" score_name)" \
