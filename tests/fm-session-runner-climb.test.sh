@@ -759,6 +759,21 @@ round() { fm_climb_config "$CONFIG"; FM_TEST_BUILD=$2 fm_climb_round "$CONFIG" "
 tip() { git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1"; }
 rounds() { jq -c 'select(.kind == "round") | [.round, .outcome, .score]' "$CLIMB_DIR/results" | paste -sd ' ' -; }
 
+test_climb_scores_exact() {
+  assert_equals 1.00000000049 "$(_fm_climb_mid 1.00000000049 1.00000000049)" "the middle of two readings is exact, never rounded"
+  assert_equals 0 "$(_fm_climb_gap 1.00000000049 1.00000000049)" 'and so is their gap'
+  _fm_climb_better 1.00000000010 1.00000000049 higher 0 && fail 'a higher-is-better score below both starting readings is not better'
+  _fm_climb_better 1.0000000009 1.00000000051 lower 0 && fail 'nor is a lower-is-better score above both'
+  _fm_climb_better 1.00000000050 1.00000000049 higher 0 || fail 'a gain in the eleventh decimal place counts'
+  _fm_climb_target_met 'target=seconds 12 lower' 12.0000000001 && fail 'a score a hair over a lower target does not meet it'
+  _fm_climb_target_met 'target=seconds 12 lower' 12 || fail 'a score on the target meets it'
+  assert_equals 0.25 "$(_fm_climb_mid -1.5 2)" 'a negative reading is read as a number'
+  round_task w2
+  fm_session_runner_set "$STATE" w2 best=25.00000000049 noise=0
+  assert_equals round-undone "$(round w2 "printf '25.0000000005\n' > n.txt")" 'a round a hair worse than the best is undone'
+  pass 'every decision on scores is exact'
+}
+
 test_climb_round_kept() {
   local wt=$TMP_ROOT/wt-w2 prompt kept
   round_task w2
@@ -1707,7 +1722,7 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_scoring_fence test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
-  test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
+  test_climb_scores_exact test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_paths_as_written test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \

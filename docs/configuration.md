@@ -695,7 +695,7 @@ As a second check, a round whose session record names the private folder or the 
 
 ### Dry run
 
-Before round 1 the starting version scores twice on visible and twice on held-back cases: each pair's gap is its noise, and its middle is the starting score.
+Before round 1 the starting version scores twice on visible and twice on held-back cases: each pair's gap is its noise, and its middle is the starting score; every comparison of scores is exact, never rounded.
 Every one of those four scorings must pass every floor, the start must not already meet its target, the worse copy must score worse than the start by more than the noise, and each broken copy must fail its floor.
 Every scoring is timed with its setup, and if any visible one (the kind every round runs) takes over `climb-score-seconds`, the climb stops before round 1 unless the Gates for release line above is present.
 A failed dry run starts one fresh scorer worker given every reason, and a second failure stops the climb with both.

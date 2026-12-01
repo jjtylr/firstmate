@@ -825,14 +825,19 @@ fm_climb_lock_ok() {
   return 0
 }
 
+# Scores are decimals as the scorer prints them, and every decision on them
+# is exact (Math::BigFloat), never rounded; only the board rounds, to show.
 # _fm_climb_gap <a> <b>: |a - b|.  _fm_climb_mid <a> <b>: their middle.
-_fm_climb_gap() { awk -v a="$1" -v b="$2" 'BEGIN { d = a - b; if (d < 0) d = -d; printf "%.10g\n", d }'; }
-_fm_climb_mid() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.10g\n", (a + b) / 2 }'; }
+_fm_climb_gap() { perl -MMath::BigFloat -e 'print Math::BigFloat->new($ARGV[0])->bsub($ARGV[1])->babs->bstr, "\n"' -- "$1" "$2"; }
+_fm_climb_mid() { perl -MMath::BigFloat -e 'print Math::BigFloat->new($ARGV[0])->badd($ARGV[1])->bmul("0.5")->bstr, "\n"' -- "$1" "$2"; }
 
 # _fm_climb_better <a> <b> <lower|higher> <margin>: succeed when score <a> is
 # better than <b> by more than <margin> in the Score line's direction.
 _fm_climb_better() {
-  awk -v a="$1" -v b="$2" -v d="$3" -v m="$4" 'BEGIN { g = (d == "lower") ? b - a : a - b; exit !(g > m) }'
+  perl -MMath::BigFloat -e '
+    my ($a, $b, $d, $m) = map { Math::BigFloat->new($_) } @ARGV[0, 1], 0, $ARGV[3];
+    my $g = $ARGV[2] eq "lower" ? $b->copy->bsub($a) : $a->copy->bsub($b);
+    exit($g->bcmp($m) > 0 ? 0 : 1)' -- "$1" "$2" "$3" "$4"
 }
 
 # fm_climb_score <state> <id> <worktree> <rev> <visible|held-back> <label> [patch]:
@@ -1409,7 +1414,8 @@ _fm_climb_target_met() {
   local name num dir
   while read -r name num dir; do
     [ -n "$name" ] || continue
-    awk -v s="$2" -v t="$num" -v d="$dir" 'BEGIN { exit !((d == "lower") ? s <= t : s >= t) }' || return 1
+    perl -MMath::BigFloat -e 'my $c = Math::BigFloat->new($ARGV[0])->bcmp($ARGV[1]); exit(defined $c && ($ARGV[2] eq "lower" ? $c <= 0 : $c >= 0) ? 0 : 1)' \
+      -- "$2" "$num" "$dir" || return 1
   done < <(_fm_sr_kv_all "$1" target)
   [ -n "$(_fm_sr_kv_all "$1" target)" ]
 }
