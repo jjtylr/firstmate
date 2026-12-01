@@ -363,7 +363,7 @@ _fm_sr_limits() {
     my ($r, $h, $k, $got) = (10, 6, 20000000, 0);
     my %unit = (m => 1e6, million => 1e6, k => 1e3, thousand => 1e3);
     if ($t =~ /(\d+)\s*rounds?\b/) { $r = $1; $got++ }
-    if ($t =~ /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/) { my $x = $1; $h = int($x); $h++ if $h < $x; $got++ }
+    if ($t =~ /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/) { $h = $1 + 0; $got++ }
     if ($t =~ /(\d+(?:\.\d+)?)\s*(m|million|k|thousand)?\s*tokens?\b/) { $k = int($1 * ($unit{$2 // ""} // 1) + 0.5); $got++ }
     if ($line ne "" && !$got) { print "error=the Limits line cannot be read: it names no rounds, hours, or tokens\n"; exit }
     if (!$r || !$h || !$k) { print "error=the Limits line cannot be read: a cap of zero stops the climb before it starts\n"; exit }

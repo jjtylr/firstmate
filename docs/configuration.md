@@ -650,7 +650,7 @@ Firstmate reads these lines from the spec:
 | `Build shape: climb - script: <why>` | A script-scored climb; specs write an em dash between `climb` and its kind, and an en dash or a spaced hyphen reads the same; `judged` in place of `script` is a judged climb |
 | `Models: build <model> <effort>; scorer <model> <effort>` | The round builder and the scorer worker; a climb names no plan model and no range, and a judged climb adds `judges other family` |
 | `Planned: <r> rounds, <s> sessions, about <h> hours` | The estimate only, as session builds keep it; a climb never takes its caps from it |
-| `Limits: 10 rounds, 6 hours, 20M tokens` | The caps; a part left out, or the whole line, keeps 10 rounds, 6 hours, and 20000000 tokens, and tokens may be written `20M`, `20 million`, `1.5M`, or a plain number |
+| `Limits: 10 rounds, 6 hours, 20M tokens` | The caps; a part left out, or the whole line, keeps 10 rounds, 6 hours, and 20000000 tokens; hours may have decimals, and tokens may be written `20M`, `20 million`, `1.5M`, or a plain number |
 | Done-when `Target <name>: <number> or lower` (or `higher`) | The score the climb must reach; its name is the Score's name |
 | Done-when `Floor <name>: <what must hold>` | A check every kept round and the delivered version must pass |
 | Done-when `Held back: improves` | The best version must also improve on cases the builder never saw |
@@ -702,8 +702,10 @@ A round that changes nothing, or is undone, is flat; a builder that fails, runs 
 
 ### Stop rules and endings
 
-After every round, in this order: a broken lock stops the climb; the best score meeting every Target moves to the held-back scoring; 3 flat rounds in a row or 2 void rounds in a row stop it; and so does a Limits cap.
-The caps are rounds run, hours since the task started, and the input, output, and cache-write tokens of every worker the climb started; the hours and tokens caps are checked before each round too.
+After every round, in this order: a broken lock stops the climb; so does the hours or tokens cap; the best score meeting every Target moves to the held-back scoring; 3 flat rounds in a row or 2 void rounds in a row stop it; and so does the rounds cap.
+The caps are rounds run, hours since the task started, and the input, output, and cache-write tokens of every worker the climb started.
+The hours and tokens caps are hard: they are checked before every step, every worker and scoring may run only as long as the climb has left, and a worker is stopped while it runs once its session record shows more tokens than the climb has left, which makes its round void and stops the climb.
+A worker whose tokens cannot be read from its session record stops the climb, since its spend could not be counted.
 At the held-back scoring the best version must beat the held-back start by more than its noise with every floor passing.
 The branch must sit, clean, at the best version both before and after that scoring, or the climb stops.
 Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, pushing the branch as it is so the pull request's head is exactly the commit the held-back cases scored; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.

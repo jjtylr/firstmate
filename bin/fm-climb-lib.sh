@@ -51,13 +51,17 @@
 # failure starts one fresh scorer worker given the reasons; a second stops
 # the climb. A pass locks the scorer and starts the rounds from the start.
 #
-# STOP RULES (fm_climb_after_round, fm_climb_caps). After every round, in
-# this order: a broken lock stops the climb; the best score meeting every
-# Target moves to the held-back scoring; 3 flat rounds in a row (undone or
-# unchanged) or 2 void rounds in a row stop it; so does a Limits cap: rounds
-# run, hours since the task started, or tokens (input, output, cache write)
-# of every worker the climb started. The hours and tokens caps are checked
-# before each round too.
+# STOP RULES (fm_climb_after_round, fm_climb_caps, fm_climb_budget). After
+# every round, in this order: a broken lock stops the climb; so does the
+# hours or tokens cap; the best score meeting every Target moves to the
+# held-back scoring; 3 flat rounds in a row (undone or unchanged) or 2 void
+# rounds in a row stop it; so does the rounds cap. Hours run from the task's
+# start; tokens are the input, output, and cache writes of every worker the
+# climb started. Those two caps are hard (_fm_climb_left, _fm_climb_run):
+# checked before every step; every worker and scoring bounded by the time
+# left; a worker stopped, its whole process group, once its record shows
+# more tokens than are left; and a worker whose tokens cannot be read stops
+# the climb.
 #
 # ENDINGS (fm_climb_heldback, fm_climb_deliver, _fm_climb_stop). The best
 # version is scored on the held-back cases; better than their start by more
@@ -367,23 +371,75 @@ _fm_climb_worker_command() {
 
 # _fm_climb_usage <session-record>: the worker's tokens as JSON {input,
 # output, cache_read, cache_write}, or null when the record holds none. Reads
-# Claude's stream-json `result` event and the sum of Pi's json-mode
-# assistant `message_end` events.
+# Claude's stream-json `result` event, else (a run still going, or stopped)
+# the last usage of each of its assistant messages, else the sum of Pi's
+# json-mode assistant `message_end` events; a line cut short is skipped.
 _fm_climb_usage() {
   [ -s "$1" ] || { printf 'null\n'; return 0; }
-  jq -sc '
-    [.[] | objects] as $ev
+  jq -Rsc '
+    [split("\n")[] | fromjson? | objects] as $ev
     | ([$ev[] | select(.type == "result" and (.usage | type) == "object") | .usage] | last) as $c
+    | ([$ev[] | select(.type == "assistant" and (.message.usage | type) == "object") | .message]
+       | group_by(.id // "") | map(last.usage)) as $a
+    | [$ev[] | select(.type == "message_end" and .message.role == "assistant" and (.message.usage | type) == "object") | .message.usage] as $p
     | if $c != null then
         {input: ($c.input_tokens // 0), output: ($c.output_tokens // 0),
          cache_read: ($c.cache_read_input_tokens // 0), cache_write: ($c.cache_creation_input_tokens // 0)}
-      else
-        [$ev[] | select(.type == "message_end" and .message.role == "assistant" and (.message.usage | type) == "object") | .message.usage] as $p
-        | if ($p | length) == 0 then null
-          else {input: ([$p[].input // 0] | add), output: ([$p[].output // 0] | add),
-                cache_read: ([$p[].cacheRead // 0] | add), cache_write: ([$p[].cacheWrite // 0] | add)} end
-      end' "$1" 2>/dev/null || printf 'null\n'
+      elif ($a | length) > 0 then
+        {input: ([$a[].input_tokens // 0] | add), output: ([$a[].output_tokens // 0] | add),
+         cache_read: ([$a[].cache_read_input_tokens // 0] | add), cache_write: ([$a[].cache_creation_input_tokens // 0] | add)}
+      elif ($p | length) > 0 then
+        {input: ([$p[].input // 0] | add), output: ([$p[].output // 0] | add),
+         cache_read: ([$p[].cacheRead // 0] | add), cache_write: ([$p[].cacheWrite // 0] | add)}
+      else null end' "$1" 2>/dev/null || printf 'null\n'
 }
+
+# _fm_climb_spent <usage-json>: the tokens that count toward the cap (input,
+# output, cache write); 0 for null.
+_fm_climb_spent() { printf '%s' "$1" | jq 'if . == null then 0 else .input + .output + .cache_write end' 2>/dev/null || printf '0\n'; }
+
+# _fm_climb_run <seconds> <tokens> <record> <stdin> <cwd> <command>...: run one
+# climb worker in <cwd>, its output into <record>, in a process group of its
+# own, and stop the whole group once <seconds> pass or the record shows more
+# than <tokens> tokens. Status: the worker's own, 124 at the time bound, and
+# 125 when its tokens passed <tokens>, whether it was stopped for that or
+# ended first.
+_fm_climb_run() {
+  local secs=$1 tokens=$2 record=$3 input=$4 cwd=$5 pid start rc=0 bound=0 k
+  shift 5
+  start=$(date +%s)
+  ( cd "$cwd" && exec perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' "$@" ) < "$input" > "$record" 2>/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.2
+    if [ $(( $(date +%s) - start )) -ge "$secs" ]; then bound=124; break; fi
+    if [ "$(_fm_climb_spent "$(_fm_climb_usage "$record")")" -gt "$tokens" ]; then bound=125; break; fi
+  done
+  if [ "$bound" != 0 ]; then
+    kill -TERM -- "-$pid" 2>/dev/null
+    for k in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL -- "-$pid" 2>/dev/null
+  fi
+  wait "$pid" 2>/dev/null || rc=$?
+  [ "$(_fm_climb_spent "$(_fm_climb_usage "$record")")" -le "$tokens" ] || bound=125
+  [ "$bound" = 0 ] || return "$bound"
+  return "$rc"
+}
+
+# _fm_climb_left <state> <id> <now>: print the seconds and the tokens the
+# climb has left under its hours and tokens caps, as "<seconds> <tokens>".
+_fm_climb_left() {
+  local first hours limit used
+  first=$(fm_session_runner_get "$1" "$2" first)
+  hours=$(fm_session_runner_get "$1" "$2" limit_hours)
+  limit=$(fm_session_runner_get "$1" "$2" limit_tokens)
+  used=$(fm_session_runner_get "$1" "$2" climb_tokens)
+  awk -v f="${first:-0}" -v h="${hours:-6}" -v n="$3" -v l="${limit:-20000000}" -v u="${used:-0}" \
+    'BEGIN { printf "%d %d\n", f + int(h * 3600) - n, l - u }'
+}
+
+# _fm_climb_bound <configured-seconds> <seconds-left>: the smaller, at least 1.
+_fm_climb_bound() { local b=$1; [ "$2" -ge "$b" ] || b=$2; [ "$b" -ge 1 ] || b=1; printf '%s\n' "$b"; }
 
 # _fm_climb_scorer_prompt <dir> <climb> [failure-reasons]: the scorer
 # worker's instructions on stdout: the Scorer lines, the Score line, the
@@ -440,7 +496,7 @@ _fm_climb_scorer_prompt() {
 # the reason.
 fm_climb_scorer() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 reasons=${6:-}
-  local dir spec climb scorer model effort harness k prompt record fence started rc usage fresh
+  local dir spec climb scorer model effort harness k prompt record fence started rc usage fresh secs left
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   spec=$(fm_session_runner_spec "$dir/spec.md")
   climb=$(fm_session_runner_climb "$dir/spec.md")
@@ -462,16 +518,22 @@ fm_climb_scorer() {
     return 0
   fi
   started=$(date +%s)
-  ( cd "$dir" && fm_run_timed "$FM_CLIMB_SCORER_SECS" "${FM_CLIMB_ARGV[@]}" < "$FM_CLIMB_STDIN" > "$record" 2>/dev/null ) && rc=0 || rc=$?
+  read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
+  rc=0
+  _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_SCORER_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$dir" "${FM_CLIMB_ARGV[@]}" || rc=$?
   rm -rf "${fence:?}"
   usage=$(_fm_climb_usage "$record")
-  fresh=0
-  [ "$usage" = null ] || fresh=$(printf '%s' "$usage" | jq '.input + .output + .cache_write')
+  fresh=$(_fm_climb_spent "$usage")
   _fm_climb_results "$dir" "$(jq -nc --argjson run "$k" --arg harness "$harness" --arg model "$model" --arg effort "$effort" \
     --argjson started "$started" --argjson ended "$(date +%s)" --argjson exit "$rc" --argjson tokens "$usage" \
     '{kind: "scorer", run: $run, harness: $harness, model: $model, effort: $effort, started: $started, ended: $ended, exit: $exit, tokens: $tokens}')"
   fm_session_runner_set "$state" "$id" "scorer_runs=$k" "scorer_exit=$rc" phase=climb-dryrun \
     "climb_tokens=$(( $(fm_session_runner_get "$state" "$id" climb_tokens) + fresh ))"
+  if [ "$usage" = null ]; then
+    _fm_sr_stop "$state" "$data" "$id" "the tokens the climb's scorer worker used cannot be read from its session record, so the climb cannot keep its token cap"
+    printf 'scorer-unaccounted\n'
+    return 0
+  fi
   printf 'scorer-ran\n'
 }
 
@@ -554,7 +616,7 @@ _fm_climb_better() {
 # one, 2 a lock that no longer holds (stop the climb).
 fm_climb_score() {
   local state=$1 id=$2 wt=$3 rev=$4 set=$5 label=$6 patch=${7:-}
-  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0
+  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     printf 'why=%s\n' "$why"
@@ -570,10 +632,16 @@ fm_climb_score() {
   elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" "$dir" "$tmp/copy" || ! _fm_climb_fenced_env "$tmp/fence"; then
     why='its sandbox cannot be made'
   else
-    ( cd "$dir" && fm_run_timed "$FM_CLIMB_SCORE_LIMIT" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
+    read -r left _ <<< "$(_fm_climb_left "$state" "$id" "$started")"
+    limit=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$left")
+    ( cd "$dir" && fm_run_timed "$limit" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
         < /dev/null > "$tmp/out" 2>/dev/null ) || rc=$?
     why=
-    if [ "$rc" = 124 ]; then
+    if [ "$left" -le 0 ]; then
+      why="the climb had no time left under its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours"
+    elif [ "$rc" = 124 ] && [ "$limit" -lt "$FM_CLIMB_SCORE_LIMIT" ]; then
+      why="the climb reached its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours during the scoring"
+    elif [ "$rc" = 124 ]; then
       why="the scoring took longer than its limit of $FM_CLIMB_SCORE_LIMIT seconds"
     else
       last=$(grep . "$tmp/out" | tail -n 1)
@@ -818,7 +886,7 @@ _fm_climb_round_undo() {
 fm_climb_round() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5
   local dir wt branch best best_rev best_line noise r spec climb build model effort harness prompt record fence
-  local started ended rc=0 usage fresh=0 head tip committed phys rec_dir snap stuck outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
+  local started ended rc=0 usage fresh=0 secs left head tip committed phys rec_dir snap stuck outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
@@ -853,11 +921,12 @@ fm_climb_round() {
     return 0
   fi
   started=$(date +%s)
-  ( cd "$wt" && fm_run_timed "$FM_CLIMB_ROUND_SECS" "${FM_CLIMB_ARGV[@]}" < "$FM_CLIMB_STDIN" > "$record" 2>/dev/null ) || rc=$?
+  read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
+  _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_ROUND_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$wt" "${FM_CLIMB_ARGV[@]}" || rc=$?
   ended=$(date +%s)
   rm -rf "${fence:?}"
   usage=$(_fm_climb_usage "$record")
-  [ "$usage" = null ] || fresh=$(printf '%s' "$usage" | jq '.input + .output + .cache_write')
+  fresh=$(_fm_climb_spent "$usage")
   # The copy as the builder left it is kept before anything is judged or undone.
   if ! snap=$(_fm_climb_snapshot "$wt" "climb round $r, as the builder left it"); then
     _fm_sr_stop "$state" "$data" "$id" "round $r's work cannot be saved before it is judged, so the project copy $wt is left as the builder left it"
@@ -881,10 +950,16 @@ fm_climb_round() {
   rec_dir=$(cd "$data/$id/climb" 2>/dev/null && pwd -P) || rec_dir=$data/$id/climb
   if [ "$head" != "$branch" ]; then
     outcome=void why="the builder left the branch $branch"
+  elif [ "$rc" = 125 ]; then
+    outcome=void why="the builder went past the climb's limit of $(fm_session_runner_get "$state" "$id" limit_tokens) tokens"
+  elif [ "$rc" = 124 ] && [ "$secs" -lt "$FM_CLIMB_ROUND_SECS" ]; then
+    outcome=void why="the builder ran into the climb's limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours"
   elif [ "$rc" = 124 ]; then
     outcome=void why="the builder took longer than its limit of $FM_CLIMB_ROUND_SECS seconds"
   elif [ "$rc" != 0 ]; then
     outcome=void why="the builder ended with exit status $rc"
+  elif [ "$usage" = null ]; then
+    outcome=void why="the tokens the builder used cannot be read from its session record"
   elif grep -qF -e "$dir" -e "$phys" -e 'data/climbs' -e "$data/$id/climb" -e "$rec_dir" "$record" 2>/dev/null; then
     outcome=void why="the builder's session record names the climb's private folder"
   elif [ "$committed" != 0 ]; then
@@ -966,6 +1041,12 @@ fm_climb_round() {
     >> "$data/$id/sessions.jsonl"
   fm_session_runner_set "$state" "$id" "rounds=$r" "flat=$flat" "void=$void" \
     "climb_tokens=$(( $(fm_session_runner_get "$state" "$id" climb_tokens) + fresh ))"
+  if [ "$usage" = null ]; then
+    why=$(fm_climb_budget "$state" "$id" "$(date +%s)")
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "${why:+$why before reaching its target, and }the tokens round $r's builder used cannot be read from its session record, so the climb cannot keep its token cap"
+    printf 'round-stopped\n'
+    return 0
+  fi
   if [ -n "$stuck" ]; then
     _fm_sr_stop "$state" "$data" "$id" "round $r was $outcome, but the project copy $wt could not be put back on the best version $best_rev; the round's work is kept under $ref"
     printf 'round-stopped\n'
@@ -1028,32 +1109,43 @@ _fm_climb_target_met() {
   [ -n "$(_fm_sr_kv_all "$1" target)" ]
 }
 
-# fm_climb_caps <state> <id> <now>: print the Limits cap the climb reached,
-# if any: its rounds, its hours since the task started, or the tokens of
-# every worker it started (input, output, and cache write).
-fm_climb_caps() {
-  local state=$1 id=$2 now=$3 v
-  v=$(fm_session_runner_get "$state" "$id" limit_rounds)
-  [ "$(fm_session_runner_get "$state" "$id" rounds)" -lt "${v:-10}" ] 2>/dev/null \
-    || { printf 'it ran its limit of %s rounds\n' "${v:-10}"; return 0; }
-  v=$(fm_session_runner_get "$state" "$id" limit_hours)
-  [ $((now - $(fm_session_runner_get "$state" "$id" first))) -lt $(( ${v:-6} * 3600 )) ] 2>/dev/null \
-    || { printf 'it reached its limit of %s hours\n' "${v:-6}"; return 0; }
-  v=$(fm_session_runner_get "$state" "$id" limit_tokens)
-  [ "$(fm_session_runner_get "$state" "$id" climb_tokens)" -lt "${v:-20000000}" ] 2>/dev/null \
-    || printf 'it used its limit of %s tokens\n' "${v:-20000000}"
+# fm_climb_budget <state> <id> <now>: print the hours or tokens cap the
+# climb has reached, if any: its hours since the task started, or the tokens
+# (input, output, and cache write) of every worker it started.
+fm_climb_budget() {
+  local secs left
+  read -r secs left <<< "$(_fm_climb_left "$1" "$2" "$3")"
+  if [ "$secs" -le 0 ]; then
+    printf 'it reached its limit of %s hours\n' "$(fm_session_runner_get "$1" "$2" limit_hours)"
+  elif [ "$left" -le 0 ]; then
+    printf 'it used its limit of %s tokens\n' "$(fm_session_runner_get "$1" "$2" limit_tokens)"
+  fi
   return 0
 }
 
+# fm_climb_caps <state> <id> <now>: print the Limits cap the climb reached,
+# if any: its rounds, else fm_climb_budget's hours or tokens.
+fm_climb_caps() {
+  local v
+  v=$(fm_session_runner_get "$1" "$2" limit_rounds)
+  [ "$(fm_session_runner_get "$1" "$2" rounds)" -lt "${v:-10}" ] 2>/dev/null \
+    || { printf 'it ran its limit of %s rounds\n' "${v:-10}"; return 0; }
+  fm_climb_budget "$1" "$2" "$3"
+}
+
 # fm_climb_after_round <state> <data> <meta> <id> <now>: the stop rules,
-# checked after every round in this order: a broken lock; the target met
-# (the held-back cases are scored next); 3 flat rounds in a row; 2 void
-# rounds in a row; a Limits cap. Prints target-met, stopped, or climbing.
+# checked after every round in this order: a broken lock; the hours or
+# tokens cap; the target met (the held-back cases are scored next); 3 flat
+# rounds in a row; 2 void rounds in a row; the rounds cap. Prints
+# target-met, stopped, or climbing.
 fm_climb_after_round() {
   local state=$1 data=$2 meta=$3 id=$4 now=$5 dir why
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     _fm_climb_stop "$state" "$data" "$meta" "$id" "the climb's scorer lock broke: $why"
+    printf 'stopped\n'
+  elif why=$(fm_climb_budget "$state" "$id" "$now") && [ -n "$why" ]; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
     printf 'stopped\n'
   elif _fm_climb_target_met "$(fm_session_runner_climb "$dir/spec.md")" "$(fm_session_runner_get "$state" "$id" best)"; then
     fm_session_runner_set "$state" "$id" phase=climb-heldback
@@ -1395,6 +1487,15 @@ _fm_climb_phase_step() {
   fi
   [ "$(fm_session_runner_get "$state" "$id" outcome)" = running ] || { printf '%s\n' "$(fm_session_runner_get "$state" "$id" outcome)"; return 0; }
   phase=$(fm_session_runner_get "$state" "$id" phase)
+  case "$phase" in
+    climb-scorer | climb-dryrun | climb-heldback)
+      if why=$(fm_climb_budget "$state" "$id" "$(date +%s)") && [ -n "$why" ]; then
+        _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
+        printf 'stopped\n'
+        return 0
+      fi
+      ;;
+  esac
   case "$phase" in
     climb-note)
       [ "$(fm_climb_note "$state" "$id")" = note-filed ] || { printf 'note-waiting\n'; return 0; }

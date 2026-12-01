@@ -107,7 +107,7 @@ test_climb_spec_lines() {
     'the Build shape with an em dash, the scorer word, rounds on Planned, and the default caps without a Limits line'
   script_spec 'Limits: 12 rounds, 2.5 hours, 1.5M tokens' > "$SPEC"
   s=$(spec)
-  assert_contains "$s" "$(printf 'limit_rounds=12\nlimit_hours=3\nlimit_tokens=1500000')" 'the Limits line sets the caps, hours rounded up'
+  assert_contains "$s" "$(printf 'limit_rounds=12\nlimit_hours=2.5\nlimit_tokens=1500000')" 'the Limits line sets the caps, hours as written'
   assert_contains "$s" 'hours=4' 'Planned keeps its meaning as the estimate'
   script_spec 'Limits: 4 hours, 20 million tokens' > "$SPEC"
   assert_contains "$(spec)" "$(printf 'limit_rounds=10\nlimit_hours=4\nlimit_tokens=20000000')" 'a part the Limits line leaves out takes its default'
@@ -340,7 +340,7 @@ SCORE
     printf 'diff --git a/broken b/broken\nnew file mode 100644\n--- /dev/null\n+++ b/broken\n@@ -0,0 +1 @@\n+x\n' > scorer/broken-all-pass.patch
   fi
 fi
-printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":7}}\n'
+[ -n "${FM_TEST_NO_USAGE:-}" ] || printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":7}}\n'
 exit "$rc"
 EOF
 chmod +x "$WORKER"
@@ -847,7 +847,8 @@ test_climb_round_builder_fails_voids() {
   assert_equals "$START_REV" "$(tip w2)" 'undone'
   assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-1:n.txt)" 'with its partial change kept aside'
   printf 'climb-round-seconds=1\n' > "$CONFIG/session-runner"
-  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; sleep 3")" 'a builder that runs out of time'
+  # A real worker's record carries each message's tokens as it goes.
+  assert_equals round-void "$(round w2 "printf '10\n' > n.txt; echo '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":9}}}'; sleep 3")" 'a builder that runs out of time'
   rm -f "$CONFIG/session-runner"
   assert_contains "$(jq -r 'select(.kind == "round" and .round == 2) | .why' "$CLIMB_DIR/results")" 'took longer than its limit of 1 seconds' 'is void too'
   assert_equals "$(printf '2\n0')" "$(printf '%s\n' "$(crec w2 void)" "$(crec w2 flat)")" 'void rounds add up'
@@ -963,9 +964,52 @@ test_climb_caps() {
   assert_contains "$(crec w2 reason)" 'it used its limit of 20000000 tokens' 'at the default token cap'
   round_task w2 'Limits: 500000 tokens'
   fm_session_runner_set "$STATE" w2 climb_tokens=499900
-  assert_equals "$(printf 'round-undone\nstopped')" "$(climb_round w2 "printf '31\n' > n.txt")" "a round's tokens can reach the Limits line's cap"
-  assert_contains "$(crec w2 reason)" 'its limit of 500000 tokens' 'which it names'
+  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '31\n' > n.txt")" "a builder that spends past the Limits line's cap"
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" "the builder went past the climb's limit of 500000 tokens" 'is void, its change never scored'
+  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'and the climb stops at the cap'
   pass 'a climb stops at its Limits caps, or their defaults'
+}
+
+test_climb_caps_are_hard() {
+  local t0 usage rec=$TMP_ROOT/live.jsonl
+  printf '%s\n' '{"type":"assistant","message":{"id":"a","usage":{"input_tokens":5,"output_tokens":1}}}' \
+    '{"type":"assistant","message":{"id":"a","usage":{"input_tokens":5,"output_tokens":3,"cache_creation_input_tokens":2}}}' \
+    '{"type":"assistant","message":{"id":"b","usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":50}}}' > "$rec"
+  printf '{"type":"assistant","message":{"id":"c","usa' >> "$rec"
+  assert_equals '{"input":12,"output":4,"cache_read":50,"cache_write":2}' "$(_fm_climb_usage "$rec")" \
+    "a running Claude record counts each message's last usage once and skips a line cut short"
+  usage='{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":400,"output_tokens":10}}}'
+  round_task w2 'Limits: 500000 tokens'
+  fm_session_runner_set "$STATE" w2 climb_tokens=499900
+  t0=$(date +%s)
+  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '%s\n' '$usage'; sleep 20")" 'a builder whose running record passes the tokens left'
+  [ $(( $(date +%s) - t0 )) -lt 10 ] || fail "is stopped while it runs, not when it ends ($(( $(date +%s) - t0 )) seconds)"
+  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'and the climb stops'
+  round_task w2 'Limits: 500000 tokens'
+  fm_session_runner_set "$STATE" w2 climb_tokens=499873
+  assert_equals "$(printf 'round-kept\nstopped')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a round that meets the target on the last tokens'
+  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'stops at the cap rather than going on to the held-back scoring'
+  round_task w2 'Limits: 1.5 hours'
+  assert_equals 1.5 "$(crec w2 limit_hours)" 'hours are kept as written'
+  fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 5400 + 3 ))"
+  t0=$(date +%s)
+  usage='{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":40,"output_tokens":10}}}'
+  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '25\n' > n.txt; printf '%s\n' '$usage'; sleep 20")" 'a builder that runs into the hours cap'
+  [ $(( $(date +%s) - t0 )) -lt 12 ] || fail 'is stopped when the time left runs out'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" "the builder ran into the climb's limit of 1.5 hours" 'with why'
+  assert_contains "$(crec w2 reason)" 'it reached its limit of 1.5 hours' 'and the climb stops'
+  round_task w2
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 6 * 3600 - 5 ))"
+  assert_equals stopped "$(step w2)" 'the held-back scoring does not start past the hours cap'
+  assert_equals '[]' "$(jq -sc 'map(select(.label == "heldback"))' "$CLIMB_DIR/results")" 'so it never runs'
+  round_task w2
+  assert_equals round-stopped "$(FM_TEST_NO_USAGE=1 climb_round w2 "printf '25\n' > n.txt")" 'a builder whose tokens cannot be read'
+  assert_contains "$(crec w2 reason)" "the tokens round 1's builder used cannot be read from its session record, so the climb cannot keep its token cap" 'stops the climb'
+  dry_task w3 good
+  assert_equals scorer-unaccounted "$(FM_TEST_NO_USAGE=1 step w3)" 'and so does a scorer worker whose tokens cannot be read'
+  assert_equals stopped "$(crec w3 outcome)" 'before its dry run'
+  pass 'the hours and tokens caps bound every worker while it runs, and a worker the climb cannot account for stops it'
 }
 
 test_climb_target_then_heldback_improves_delivers() {
@@ -1360,7 +1404,7 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
-  test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
+  test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \
   test_climb_delivers_the_scored_version \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
   test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat
