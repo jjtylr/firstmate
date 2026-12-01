@@ -18,7 +18,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 2. Private records and the locked scorer
 - [x] 3. Dry run
 - [x] 4. Script-scored rounds with keep or undo
-- [ ] 5. Stop rules and endings
+- [x] 5. Stop rules and endings
 - [ ] 6. Climb instructions
 - [ ] 7. Climb board with a score chart
 - [ ] 8. Report fields
@@ -208,7 +208,7 @@ For item 6: the climb reader takes the first heading whose text is exactly "Clim
 What later items read, all in the new `bin/fm-climb-lib.sh` (sourced after `bin/fm-session-runner-lib.sh`, `bin/fm-timeout-lib.sh` and `bin/fm-worker-account-lib.sh`):
 
 - `fm_climb_step <config> <state> <data> <meta> <id> <now>` does one step: starts the climb when the record has no `climb=1`, then runs the phase (`climb-note`, `climb-scorer`); any other phase is printed back untouched, for items 3 to 5 to add their own branches.
-  It is not yet called from the tick: item 5 wires it in where `fm_session_runner_task` returns `skip` for a climb, with the detached `fm-session-runner.sh climb <id>` command and `FM_CLIMB_INLINE`.
+  Item 5 wired it into the pass (see "Item 5 as built").
 - `fm_climb_start` records `climb=1`, `climb_dir`, `start_rev`, `first` (spawn_gen's epoch), `session=1`, `outcome=running`, `climb_tokens=0`, `scorer_runs=0`, `limit_rounds`, `limit_hours`, `limit_tokens`, and `phase` (`climb-note` or `climb-scorer`).
   Every later step reads the spec from `<climb_dir>/spec.md`, never the brief.
 - `fm_climb_scorer ... [failure-reasons]` runs one scorer worker and sets `phase=climb-dryrun`, `scorer_runs`, `scorer_exit`; item 3 passes the first dry run's failure reasons as the last argument for the one retry.
@@ -270,6 +270,28 @@ Decisions made in item 4:
 - Paths are checked before scoring, so a change outside May change or inside Locked costs no scoring.
 - A broken lock found by the round's scoring stops the climb at once (the round is put aside first), rather than leaving that to item 5.
 
+## Item 5 as built (session 6)
+
+What later items read, all in `bin/fm-climb-lib.sh` unless named:
+
+- `fm_session_runner_task` (runner library) hands every climb to `fm_climb_task <config> <state> <data> <meta> <id> <now>`, which prints `off`, `finished`, `stopped`, `held`, `busy`, `settling`, `delivering`, `climb-started` (a detached `fm-session-runner.sh climb <id>`), or with `FM_CLIMB_INLINE=1` what the step printed.
+  The climb takes its copies only after the window's first turn has ended (`_fm_sr_idle`, extracted from `fm_session_runner_task` so both share it) and an open decision, wait, or unread steer of the window holds it in every phase.
+- `fm_climb_locked_step <config> <state> <data> <id> <now>` runs `fm_climb_step` under `state/<id>.climb.lock`, printing `climb-busy` when it is held; `bin/fm-session-runner.sh climb <id>` calls it and now sources the climb library and its dependencies for every subcommand.
+- `fm_climb_step`'s `climb-round` branch checks the hours and tokens caps before the round, then prints the round's outcome and, unless the climb goes on, a second line from `fm_climb_after_round`: `target-met` (phase `climb-heldback`) or `stopped`.
+- `fm_climb_heldback` (phase `climb-heldback`) scores the best version on the held-back cases, records `hb_final`, and either calls `fm_climb_deliver` or stops.
+- `fm_climb_deliver` relaunches the window through `_fm_sr_relaunch` with phase `climb-deliver`, item `deliver`, and a note: open the pull request with `Closes #<n>` (from the spec copy's Spec link) and the Report fields; a `Screen: yes` climb adds the captain's look to the note and appends one `session-runner:<id>:climb-screen` wake. The window's `done` line or recorded PR then finishes the run (`fm_climb_task` closes the delivery session as `pr` and writes the report).
+- `fm_climb_fields <state> <id>` prints the four Report field lines (rounds run with kept, flat and void counts, best score with its commit and the start's score, held-back score with its gap and noise, tokens of the scorer and round workers). Item 8 reuses it for `fm_session_runner_report` and item 7 for the board.
+- `_fm_climb_stop` is `_fm_sr_stop` plus where the best version stays (or that no round was kept); every stop rule and the held-back ending use it.
+- `_fm_climb_refusal <config> <data> <meta> <id>` runs before `fm_climb_start`: a spec error (`error=` or `fm_session_runner_climb_check`), a judged climb, or a scorer or build model with no harness or no headless form refuses the start with one wake and no private copy.
+
+Decisions made in item 5:
+
+- The caps are the run record's `limit_*` keys taken at the start, so they come from the spec as it was when the climb started, like every other line.
+- A held-back reading that fails a floor stops the climb like one that does not improve, because "Target and floors met" in the proposal's ending table applies to the version delivered.
+- A void held-back reading stops the climb rather than retrying, since a retry has no new scorer to try and the reason goes to firstmate.
+- Rounds stay silent; firstmate is woken only on a stop, a refusal, a private-note wait, or a delivery that waits for the captain's look (card climb-build). A plain delivery wakes no one, because the window's own `done` line does.
+- The round tests (item 4) now call `fm_climb_round` directly, because a step now also applies the stop rules and some of those tests run more than three flat rounds on purpose.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -288,6 +310,10 @@ Decisions made in item 4:
 - Session 5: item 4 passes (`test_climb_round_kept`, `test_climb_round_undone_no_gain`, `test_climb_round_floor_fails`, `test_climb_round_outside_may_change`, `test_climb_round_locked_path`, `test_climb_round_leak_voids`, `test_climb_round_builder_fails_voids`; 19 of 19 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged; `bin/fm-lint.sh` clean on the changed files.
   The test stand-in now runs `FM_TEST_BUILD` as the builder, the toy's `n.txt` is in May change, and its all-pass floor also fails on `src/fixtures/broken`.
 
+- Session 6: item 5 passes (`test_climb_stops_flat`, `test_climb_stops_void`, `test_climb_caps`, `test_climb_target_then_heldback_improves_delivers`, `test_climb_target_heldback_flat_stops`, `test_climb_start_refusals`, `test_climb_tick`; 26 of 26 in the climb file, about two and a half minutes); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  `test_climb_mode` now expects `busy` from a pass, since a pass hands the climb to the climb runner, which waits for the first turn to end.
+  Tried and fixed: a Limits line appended to the spec copy after the start has no effect, so the caps tests put it in the brief before the climb starts.
+
 ## Last good commit
 
-Item 4: script-scored rounds (the commit that ticks item 4).
+Item 5: stop rules and endings (the commit that ticks item 5).

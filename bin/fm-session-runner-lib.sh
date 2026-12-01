@@ -1284,12 +1284,32 @@ _fm_sr_relaunch() {
   printf 'relaunched\n'
 }
 
+# _fm_sr_idle <state> <meta> <id> <since> <now>: succeed when the task's
+# window ended a turn after <since>, at least FM_SR_SETTLE seconds ago, and is
+# still idle; else print busy or settling and fail.
+_fm_sr_idle() {
+  local state=$1 meta=$2 id=$3 since=$4 now=$5 busy ts
+  busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || { printf 'busy\n'; return 1; }
+  case "$busy" in idle\ *) ;; *) printf 'busy\n'; return 1 ;; esac
+  ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
+  case "$ts" in '' | *[!0-9]*) printf 'busy\n'; return 1 ;; esac
+  [ "$ts" -ge "${since:-0}" ] || { printf 'busy\n'; return 1; }
+  [ $((now - ts)) -ge "$FM_SR_SETTLE" ] || { printf 'settling\n'; return 1; }
+  case "$(fm_busy_classify_live "$(fm_backend_of_meta "$meta")" "$(fm_backend_target_of_meta "$meta")" \
+    "$(fm_meta_get "$meta" harness)" "$id" "$state" 2>/dev/null)" in
+    idle\ *) return 0 ;;
+  esac
+  printf 'busy\n'
+  return 1
+}
+
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
-# skip|off|finished|stopped|held|busy|settling|relaunched|<stopped reason>.
+# skip|off|finished|stopped|held|busy|settling|relaunched|<stopped reason>, or for a
+# climb what fm_climb_task prints.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
-  local backend target phase planned plan_lines next model why up stepped streak passed
+  local gen rgen outcome busy started wt branch tip items lines failing hist n note brief spec
+  local phase planned plan_lines next model why up stepped streak passed
   local gaps gap_items gap_text round limit hours missing name stuck effort mwhy
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -1297,8 +1317,8 @@ fm_session_runner_task() {
   spec=$(fm_session_runner_spec "$brief")
   case "$(fm_session_runner_mode "$brief" "$spec")" in
     skip) printf 'skip\n'; return 0 ;;
-    # A climb never runs item by item.
-    climb) printf 'skip\n'; return 0 ;;
+    # A climb never runs item by item: bin/fm-climb-lib.sh runs it.
+    climb) fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0 ;;
     unscaffolded)
       [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
       if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
@@ -1374,19 +1394,8 @@ fm_session_runner_task() {
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
   fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
-  busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || { printf 'busy\n'; return 0; }
-  case "$busy" in idle\ *) ;; *) printf 'busy\n'; return 0 ;; esac
-  ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
-  started=$(fm_session_runner_get "$state" "$id" started)
-  case "$ts" in '' | *[!0-9]*) printf 'busy\n'; return 0 ;; esac
-  [ "$ts" -ge "$started" ] || { printf 'busy\n'; return 0; }
-  [ $((now - ts)) -ge "$FM_SR_SETTLE" ] || { printf 'settling\n'; return 0; }
-  backend=$(fm_backend_of_meta "$meta")
-  target=$(fm_backend_target_of_meta "$meta")
-  case "$(fm_busy_classify_live "$backend" "$target" "$(fm_meta_get "$meta" harness)" "$id" "$state" 2>/dev/null)" in
-    idle\ *) ;;
-    *) printf 'busy\n'; return 0 ;;
-  esac
+  busy=$(_fm_sr_idle "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" started)" "$now") \
+    || { printf '%s\n' "$busy"; return 0; }
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=

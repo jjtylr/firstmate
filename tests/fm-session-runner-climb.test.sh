@@ -3,8 +3,9 @@
 # bin/fm-climb-lib.sh, and docs/configuration.md "Session-by-session builds"):
 # the spec lines a climb adds, read from a real brief file, how a run treats a
 # climb brief, and the climb's private folder, private-note wait, scorer
-# worker, and lock, on a real git branch. Only the headless worker is a
-# stand-in (FM_CLIMB_WORKER), which records how it was called.
+# worker, lock, dry run, rounds, stop rules, and endings, on a real git
+# branch. Only the headless worker (FM_CLIMB_WORKER), the window relaunch
+# (FM_SESSION_RUNNER_CONTROL), and the window's busy state are stand-ins.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -24,6 +25,10 @@ mkdir -p "$CONFIG" "$STATE" "$DATA/w1"
 . "$ROOT/bin/fm-wake-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-backend.sh"
+# shellcheck source=bin/fm-busy-lib.sh
+. "$ROOT/bin/fm-busy-lib.sh"
+# shellcheck source=bin/fm-classify-lib.sh
+. "$ROOT/bin/fm-classify-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$ROOT/bin/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
@@ -32,6 +37,10 @@ mkdir -p "$CONFIG" "$STATE" "$DATA/w1"
 . "$ROOT/bin/fm-session-runner-lib.sh"
 # shellcheck source=bin/fm-climb-lib.sh
 . "$ROOT/bin/fm-climb-lib.sh"
+
+fm_backend_target_exists() { return 0; }
+fm_backend_busy_state() { printf idle; }
+fm_backend_composer_state() { printf empty; }
 
 SPEC=$TMP_ROOT/spec.md
 
@@ -220,7 +229,7 @@ test_climb_mode() {
   assert_equals climb "$(fm_session_runner_mode "$brief" "$(fm_session_runner_spec "$brief")")" 'a climb spec build is a climb'
   assert_equals 1 "$(fm_session_runner_opted_in "$DATA" w1 >/dev/null && echo 0 || echo 1)" 'it is never run item by item'
   printf 'kind=ship\nspawn_gen=s1.1.1\n' > "$STATE/w1.meta"
-  assert_equals skip "$(fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w1.meta" w1 100)" 'a pass leaves a climb to the climb runner'
+  assert_equals busy "$(fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w1.meta" w1 100)" 'a pass hands a climb to the climb runner, which waits for the first turn to end'
   assert_equals '' "$(fm_session_runner_get "$STATE" w1 outcome)" 'and records no session run'
   { script_spec; fm_session_runner_brief_section fm/w1 forced; } > "$brief"
   assert_equals climb "$(fm_session_runner_mode "$brief" "$(fm_session_runner_spec "$brief")")" 'the session-by-session line does not make a climb item by item'
@@ -259,7 +268,8 @@ if [ "$1" = scorer ]; then
   # with a file named broken, at the top or in src/fixtures. FM_TEST_SCORER_MODES gives each scorer run's
   # mode in turn: good, noisy (visible scores alternate by one), lax (floors
   # never fail), flat (worse.patch makes it better), garbled (no SCORE line),
-  # empty (delivers nothing), slow (the first scoring takes two seconds).
+  # empty (delivers nothing), slow (the first scoring takes two seconds),
+  # fitted (the held-back cases always score as the start does).
   run=$(grep -c '^scorer ' "$log/calls")
   mode=$(printf '%s\n' ${FM_TEST_SCORER_MODES:-good} | sed -n "${run}p")
   mode=${mode:-good}
@@ -274,6 +284,7 @@ c=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
 echo "$c" > "$count"
 [ "$mode" != slow ] || [ "$c" != 1 ] || sleep 2
 n=$(cat "$1/n.txt")
+[ "$mode" != fitted ] || [ "$2" != held-back ] || n=30
 if [ "$2" = held-back ]; then n=$((n * 2)); elif [ "$mode" = noisy ]; then n=$((n + c % 2)); fi
 run=pass ok=pass
 [ -f "$1/tests/api/t.py" ] || run=fail
@@ -540,17 +551,22 @@ test_climb_dryrun_slow_scorer() {
 
 # --- rounds -------------------------------------------------------------------
 
-# round_task <id>: a climb whose dry run has passed (start 30, no noise,
-# lower is better), ready for round 1.
+# round_task <id> [Limits-line]: a climb whose dry run has passed (start 30,
+# no noise, lower is better), ready for round 1.
 round_task() {
   dry_task "$1" good
+  if [ -n "${2:-}" ]; then
+    awk -v l="$2" '{ print } /^Planned: / { print l }' "$DATA/$1/launch-brief.md" > "$DATA/$1/brief.tmp"
+    mv "$DATA/$1/brief.tmp" "$DATA/$1/launch-brief.md"
+  fi
   unset FM_TEST_BUILD
   step "$1" >/dev/null
   [ "$(step "$1")" = dryrun-passed ] || fail "the dry run of $1 passes"
   START_REV=$(git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1")
 }
-# round <id> <build-shell-text>: one round with that builder.
-round() { FM_TEST_BUILD=$2 step "$1"; }
+# round <id> <build-shell-text>: one round with that builder, without the
+# stop rules that a step checks after it.
+round() { fm_climb_config "$CONFIG"; FM_TEST_BUILD=$2 fm_climb_round "$CONFIG" "$STATE" "$DATA" "$STATE/$1.meta" "$1"; }
 tip() { git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1"; }
 rounds() { jq -c 'select(.kind == "round") | [.round, .outcome, .score]' "$CLIMB_DIR/results" | paste -sd ' ' -; }
 
@@ -673,10 +689,221 @@ test_climb_round_builder_fails_voids() {
   pass 'a round whose builder fails, times out, or wanders is void'
 }
 
+# --- stop rules and endings -----------------------------------------------------
+
+CONTROL=$TMP_ROOT/fm-control-standin.sh
+CALLS=$TMP_ROOT/relaunch-calls
+# The relaunch stand-in: records its arguments and mints a new spawn_gen.
+cat > "$CONTROL" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_CALLS"
+[ "${FM_TEST_RELAUNCH_FAIL:-0}" = 0 ] || exit 1
+meta=$FM_HOME/state/$1.meta
+sed -e "s/^spawn_gen=.*/spawn_gen=s$(date +%s).2.$RANDOM/" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
+EOF
+chmod +x "$CONTROL"
+export FM_SESSION_RUNNER_CONTROL=$CONTROL FM_TEST_CALLS=$CALLS FM_SESSION_RUNNER_CONTEXT_SIZE=true
+
+# climb_round <id> <build-shell-text>: one step of a climb in its rounds, the
+# stop rules included.
+climb_round() { FM_TEST_BUILD=$2 step "$1"; }
+wakes() { cut -f5 "$STATE/.wake-queue" 2>/dev/null; }
+
+test_climb_stops_flat() {
+  round_task w2
+  assert_equals round-undone "$(climb_round w2 "printf '31\n' > n.txt")" 'one flat round goes on'
+  assert_equals round-no-change "$(climb_round w2 true)" 'two go on'
+  assert_equals "$(printf 'round-undone\nstopped')" "$(climb_round w2 "printf '32\n' > n.txt")" 'the third flat round in a row stops the climb'
+  assert_equals stopped "$(crec w2 outcome)" 'it is stopped'
+  assert_equals '3 rounds in a row brought no real gain; no round was kept, so nothing is opened' "$(crec w2 reason)" 'with why'
+  assert_equals 1 "$(wakes | grep -c 'session-runner w2 stopped')" 'firstmate is told once'
+  assert_equals stopped "$(climb_round w2 "printf '10\n' > n.txt")" 'no further round runs'
+  assert_equals 3 "$(crec w2 rounds)" 'after three rounds'
+  round_task w2
+  climb_round w2 "printf '31\n' > n.txt" >/dev/null
+  climb_round w2 true >/dev/null
+  assert_equals round-kept "$(climb_round w2 "printf '25\n' > n.txt")" 'a kept round breaks the streak'
+  climb_round w2 true >/dev/null
+  climb_round w2 true >/dev/null
+  assert_equals "$(printf 'round-no-change\nstopped')" "$(climb_round w2 true)" 'and three more stop it'
+  assert_contains "$(crec w2 reason)" "the best version (SCORE 25; all-run=pass; all-pass=pass) stays on fm/w2 at $(tip w2), and nothing is opened" 'naming the best version left on the branch'
+  pass 'three flat rounds in a row stop a climb'
+}
+
+test_climb_stops_void() {
+  round_task w2
+  assert_equals round-void "$(climb_round w2 "exit 3")" 'one void round goes on'
+  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '10\n' > n.txt; exit 4")" 'the second void round in a row stops the climb'
+  assert_contains "$(crec w2 reason)" '2 void rounds in a row, the last because the builder ended with exit status 4' 'with why'
+  assert_equals "$START_REV" "$(tip w2)" 'the branch stays on the best version'
+  round_task w2
+  climb_round w2 "exit 3" >/dev/null
+  climb_round w2 true >/dev/null
+  assert_equals round-void "$(climb_round w2 "exit 3")" 'a flat round between breaks the void streak'
+  assert_equals running "$(crec w2 outcome)" 'and the climb goes on'
+  pass 'two void rounds in a row stop a climb'
+}
+
+test_climb_caps() {
+  round_task w2
+  fm_session_runner_set "$STATE" w2 rounds=9
+  assert_equals "$(printf 'round-kept\nstopped')" "$(climb_round w2 "printf '25\n' > n.txt")" 'the tenth round stops a climb with no Limits line'
+  assert_contains "$(crec w2 reason)" 'it ran its limit of 10 rounds before reaching its target; the best version' 'at the default round cap'
+  round_task w2 'Limits: 2 rounds'
+  climb_round w2 "printf '25\n' > n.txt" >/dev/null
+  assert_equals "$(printf 'round-kept\nstopped')" "$(climb_round w2 "printf '24\n' > n.txt")" 'a Limits line sets the round cap'
+  assert_contains "$(crec w2 reason)" 'its limit of 2 rounds' 'which it names'
+  round_task w2
+  fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 6 * 3600 - 5 ))"
+  assert_equals stopped "$(climb_round w2 "printf '25\n' > n.txt")" 'six hours after the task started no round starts'
+  assert_contains "$(crec w2 reason)" 'it reached its limit of 6 hours' 'at the default hours cap'
+  assert_absent "$DATA/w2/climb/r1.jsonl" 'and no builder ran'
+  round_task w2 'Limits: 1 hours'
+  fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 3605 ))"
+  assert_equals stopped "$(climb_round w2 true)" 'a Limits line sets the hours cap'
+  assert_contains "$(crec w2 reason)" 'its limit of 1 hours' 'which it names'
+  round_task w2
+  fm_session_runner_set "$STATE" w2 climb_tokens=20000000
+  assert_equals stopped "$(climb_round w2 true)" 'twenty million tokens stop a climb with no Limits line'
+  assert_contains "$(crec w2 reason)" 'it used its limit of 20000000 tokens' 'at the default token cap'
+  round_task w2 'Limits: 500000 tokens'
+  fm_session_runner_set "$STATE" w2 climb_tokens=499900
+  assert_equals "$(printf 'round-undone\nstopped')" "$(climb_round w2 "printf '31\n' > n.txt")" "a round's tokens can reach the Limits line's cap"
+  assert_contains "$(crec w2 reason)" 'its limit of 500000 tokens' 'which it names'
+  pass 'a climb stops at its Limits caps, or their defaults'
+}
+
+test_climb_target_then_heldback_improves_delivers() {
+  local note
+  round_task w2
+  : > "$CALLS"
+  assert_equals "$(printf 'round-kept\ntarget-met')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a kept round that meets the target'
+  assert_equals climb-heldback "$(crec w2 phase)" 'moves on to the held-back cases'
+  assert_equals "$(printf '10\n%s' "$(tip w2)")" "$(printf '%s\n' "$(crec w2 best)" "$(tip w2)")" 'with the kept version on the branch'
+  assert_equals delivering "$(step w2)" 'held-back cases that improved deliver the climb'
+  assert_equals '["heldback","held-back",20,[]]' "$(jq -c 'select(.kind == "scoring" and .label == "heldback") | [.label, .set, .score, .failed]' "$CLIMB_DIR/results")" \
+    'after scoring the best version on the held-back cases'
+  assert_equals "$(printf '20\nclimb-deliver\n2\n1')" "$(for k in hb_final phase session open; do crec w2 "$k"; done)" 'as a fresh session of the task'
+  assert_contains "$(cat "$CALLS")" 'w2 relaunch --note' 'the task window is relaunched with a note'
+  note=$(cat "$CALLS")
+  assert_contains "$note" '--fresh-conversation' 'in a fresh conversation'
+  # shellcheck disable=SC2016 # the backticks are markdown in the note.
+  assert_contains "$note" 'open the pull request as the Definition of done says, with `Closes #7` and these Report fields' 'to open the pull request that closes the spec'
+  assert_contains "$note" '- Rounds run: 1 (1 kept, 0 flat, 0 void)' 'with the rounds run'
+  assert_contains "$note" '- Best score: SCORE 10; all-run=pass; all-pass=pass' 'the best score'
+  assert_contains "$note" '- Held-back score: 20, from 60 at the start, a gap of 40 against a noise of 0' 'the held-back score and its gap'
+  assert_contains "$note" '- Tokens: input 200, output 40' 'and the tokens'
+  assert_not_contains "$note" "$CLIMB_DIR" 'never the private folder'
+  assert_equals '' "$(wakes | grep 'session-runner w2')" 'firstmate is not woken for a delivery that needs no look'
+  assert_equals delivering "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW")" 'a pass waits for the pull request'
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals finished "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW")" 'the done line finishes the run'
+  assert_equals finished "$(crec w2 outcome)" 'it is finished'
+  assert_equals '{"phase":"climb-deliver","item":"deliver","ended_by":"pr"}' "$(jq -c 'select(.phase == "climb-deliver") | {phase, item, ended_by}' "$DATA/w2/sessions.jsonl")" \
+    'the delivery session is recorded'
+  assert_present "$DATA/w2/session-runner-report.md" 'with the report'
+
+  round_task w2
+  sed -i.bak 's/^Screen: no$/Screen: yes, workshop-widgets/' "$CLIMB_DIR/spec.md"
+  : > "$CALLS"
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  assert_equals delivering "$(step w2)" 'a climb that shows on a screen delivers too'
+  assert_contains "$(cat "$CALLS")" "the pull request waits for the captain's look before it merges" 'its note says it waits for the look'
+  assert_contains "$(wakes)" "check: session-runner w2: its climb reached its target and is opening its pull request; the change shows on a screen" 'and firstmate is told'
+
+  round_task w2
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  assert_equals relaunch-failed "$(FM_TEST_RELAUNCH_FAIL=1 step w2)" 'a relaunch that fails'
+  assert_contains "$(crec w2 reason)" 'the relaunch for session 2 failed' 'stops the climb with why'
+  pass 'a climb that meets its target and improves on the held-back cases opens its pull request'
+}
+
+test_climb_target_heldback_flat_stops() {
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  export FM_TEST_SCORER_MODES=fitted
+  step w2 >/dev/null
+  step w2 >/dev/null
+  : > "$CALLS"
+  assert_equals "$(printf 'round-kept\ntarget-met')" "$(climb_round w2 "printf '10\n' > n.txt")" 'the target is met'
+  assert_equals stopped "$(step w2)" 'held-back cases that did not improve stop the climb'
+  assert_contains "$(crec w2 reason)" 'it reached its target, but the held-back cases did not improve: they scored 60 against 60 at the start' 'with why'
+  assert_contains "$(crec w2 reason)" "the best version (SCORE 10; all-run=pass; all-pass=pass) stays on fm/w2 at $(tip w2), and nothing is opened" 'leaving the best version on the branch'
+  assert_equals '' "$(cat "$CALLS")" 'nothing is relaunched to open a pull request'
+  assert_equals 1 "$(wakes | grep -c 'session-runner w2 stopped')" 'firstmate is told once'
+  pass 'a climb whose held-back cases do not improve stops short'
+}
+
+test_climb_start_refusals() {
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  judged_spec > "$DATA/w2/launch-brief.md"
+  assert_equals start-refused "$(step w2)" 'a judged climb'
+  assert_contains "$(crec w2 reason)" 'the climb cannot start: it is a judged climb, and this runner runs only script-scored climbs so far' 'is refused with why'
+  assert_absent "$WORKER_LOG/calls" 'before any worker runs'
+  assert_absent "$DATA/climbs/widgets" 'or any private copy is taken'
+  climb_task w2 'the tests in tests/jobs'
+  sed -i.bak '/^Measures: /d' "$DATA/w2/launch-brief.md"
+  assert_equals start-refused "$(step w2)" 'a spec missing a required line'
+  assert_contains "$(crec w2 reason)" 'the climb cannot start: its Climb part has no Measures line' 'is refused with the reader'"'"'s why'
+  climb_task w2 'the tests in tests/jobs'
+  sed -i.bak '/^harness=/d' "$STATE/w2.meta"
+  assert_equals start-refused "$(step w2)" 'a model no harness runs'
+  assert_contains "$(crec w2 reason)" 'no worker harness runs its scorer model claude-opus-5-5' 'is refused'
+  climb_task w2 'the tests in tests/jobs'
+  sed -i.bak 's/^harness=.*/harness=cursor/' "$STATE/w2.meta"
+  assert_equals start-refused "$(FM_CLIMB_WORKER='' step w2)" 'a harness with no headless form'
+  assert_contains "$(crec w2 reason)" 'its scorer model claude-opus-5-5 cannot run headless on cursor' 'is refused'
+  assert_equals 1 "$(wakes | grep -c 'session-runner w2 stopped')" 'each refusal tells firstmate once'
+  pass 'a climb that cannot run is refused before it starts'
+}
+
+# idle_since <id> <epoch>: the task window ended a turn at <epoch>.
+idle_since() {
+  grep -q '^busy_gen=' "$STATE/$1.meta" || printf 'window=sess:%s\nbackend=herdr\nbusy_gen=g1\n' "$1" >> "$STATE/$1.meta"
+  printf 'g1\n' > "$STATE/$1.busy-gen"
+  printf 'v1 gen=g1 seq=4 state=idle source=pi-ext event=stop ts=%s\n' "$2" > "$STATE/$1.busy-state"
+}
+
+# climb_pass: one runner pass over the climb task w2.
+climb_pass() { fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW"; }
+
+test_climb_tick() {
+  local entry=$TMP_ROOT/entry-standin.sh
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  assert_equals busy "$(FM_CLIMB_INLINE=1 climb_pass)" 'a climb waits for the task window to end its first turn'
+  idle_since w2 "$((NOW - 30))"
+  assert_equals settling "$(FM_CLIMB_INLINE=1 climb_pass)" 'and to settle'
+  idle_since w2 "$((NOW - 300))"
+  printf 'needs-decision [at=%s]: which way\n' "$NOW" > "$STATE/w2.status"
+  assert_equals held "$(FM_CLIMB_INLINE=1 climb_pass)" 'an open decision of the window holds it'
+  rm -f "$STATE/w2.status"
+  assert_equals scorer-ran "$(FM_CLIMB_INLINE=1 climb_pass)" 'then a pass runs a step'
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s"\n' "$TMP_ROOT/entry-args" > "$entry"
+  chmod +x "$entry"
+  assert_equals climb-started "$(FM_SESSION_RUNNER_ENTRY=$entry climb_pass)" 'without FM_CLIMB_INLINE the step runs detached'
+  local k
+  for k in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP_ROOT/entry-args" ] || sleep 0.2; done
+  assert_equals 'climb w2' "$(cat "$TMP_ROOT/entry-args")" 'as fm-session-runner.sh climb <task>'
+  fm_lock_try_acquire "$STATE/w2.climb.lock" || fail 'the test takes the climb lock'
+  assert_equals climb-busy "$(fm_climb_locked_step "$CONFIG" "$STATE" "$DATA" w2 "$NOW")" 'a step already running holds the next one off'
+  fm_lock_release "$STATE/w2.climb.lock" >/dev/null 2>&1
+  FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-session-runner.sh" climb w2 \
+    || fail 'the climb command exits 0'
+  assert_equals climb-round "$(crec w2 phase)" 'the climb command runs one step: the dry run'
+  printf 'enabled=0\n' > "$CONFIG/session-runner"
+  assert_equals off "$(FM_CLIMB_INLINE=1 climb_pass)" 'a home that turned the runner off runs no climb'
+  rm -f "$CONFIG/session-runner"
+  pass 'a pass runs a climb one detached step at a time'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
-  test_climb_round_builder_fails_voids
+  test_climb_round_builder_fails_voids \
+  test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
+  test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick

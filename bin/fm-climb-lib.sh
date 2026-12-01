@@ -3,7 +3,8 @@
 # time, each round kept or undone by a scorer the builder cannot edit.
 # Sourced, never executed, after bin/fm-session-runner-lib.sh (whose reader,
 # fm_session_runner_spec and fm_session_runner_climb, owns the spec lines),
-# bin/fm-wake-lib.sh, bin/fm-backend.sh, bin/fm-timeout-lib.sh, and
+# bin/fm-wake-lib.sh, bin/fm-backend.sh, bin/fm-busy-lib.sh,
+# bin/fm-classify-lib.sh, bin/fm-timeout-lib.sh, and
 # bin/fm-worker-account-lib.sh. docs/configuration.md "Session-by-session
 # builds" owns how a build opts in and the spec lines.
 #
@@ -48,6 +49,31 @@
 # spec's Gates for release names the captain's yes for a slow scorer. A first
 # failure starts one fresh scorer worker given the reasons; a second stops
 # the climb. A pass locks the scorer and starts the rounds from the start.
+#
+# STOP RULES (fm_climb_after_round, fm_climb_caps). After every round, in
+# this order: a broken lock stops the climb; the best score meeting every
+# Target moves to the held-back scoring; 3 flat rounds in a row (undone or
+# unchanged) or 2 void rounds in a row stop it; so does a Limits cap: rounds
+# run, hours since the task started, or tokens (input, output, cache write)
+# of every worker the climb started. The hours and tokens caps are checked
+# before each round too.
+#
+# ENDINGS (fm_climb_heldback, fm_climb_deliver, _fm_climb_stop). The best
+# version is scored on the held-back cases; better than their start by more
+# than their noise, every floor passing, relaunches the task's own window
+# with a note to open the pull request with `Closes #<n>` and the Report
+# fields (fm_climb_fields); its done line or recorded PR finishes the run. A
+# Screen: yes climb also wakes firstmate, since it waits for the captain's
+# look. Anything else stops the climb with one `check: session-runner` wake
+# naming why and where the best version stays; nothing is opened. A climb
+# that cannot start (a spec error, a judged climb, a model no headless worker
+# runs, a folder another task owns) is stopped the same way.
+#
+# PASSES (fm_climb_task). bin/fm-session-runner.sh's pass hands every climb
+# task here: once the window's first turn has ended, each pass starts one
+# detached step (fm-session-runner.sh climb <id>) under the task's climb
+# lock, or runs it in the foreground with FM_CLIMB_INLINE=1 (tests). An open
+# decision, blocker, wait, or unread steer of the window holds the climb.
 #
 # WORKERS (_fm_climb_worker_command). One headless, one-shot run on the
 # model the spec names, on the harness of the first config/crew-dispatch.json
@@ -756,14 +782,189 @@ fm_climb_round() {
   printf 'round-%s\n' "$outcome"
 }
 
+# _fm_climb_refusal <config> <data> <meta> <id>: print why the climb cannot
+# start and succeed, or print nothing and fail: a spec it cannot read, a
+# judged climb, or a model no headless worker can run.
+_fm_climb_refusal() {
+  local config=$1 data=$2 meta=$3 id=$4 brief spec climb why role model harness
+  brief=$(fm_session_runner_brief "$data" "$id") || { printf 'the task has no instructions file\n'; return 0; }
+  spec=$(fm_session_runner_spec "$brief")
+  climb=$(fm_session_runner_climb "$brief")
+  why=$(_fm_sr_kv "$spec" error)
+  [ -n "$why" ] || why=$(fm_session_runner_climb_check "$spec" "$climb" | sed -n 's/^error=//p' | head -n 1)
+  [ -z "$why" ] || { printf '%s\n' "$why"; return 0; }
+  if [ "$(_fm_sr_kv "$spec" climb)" = judged ]; then
+    printf 'it is a judged climb, and this runner runs only script-scored climbs so far\n'
+    return 0
+  fi
+  for role in scorer build; do
+    model=$(_fm_sr_model "$(_fm_sr_kv "$spec" "$role")")
+    harness=$(_fm_climb_harness "$config" "$meta" "$model")
+    [ -n "$harness" ] || { printf 'no worker harness runs its %s model %s\n' "$role" "$model"; return 0; }
+    if ! _fm_climb_worker_command "$config" "$harness" "$model" "$(_fm_sr_effort "$(_fm_sr_kv "$spec" "$role")")" /dev/null "$role" /dev/null; then
+      printf 'its %s model %s cannot run headless on %s: %s\n' "$role" "$model" "$harness" "$FM_CLIMB_WHY"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _fm_climb_stop <state> <data> <meta> <id> <reason>: stop the climb with
+# one wake that also says where its best version stays.
+_fm_climb_stop() {
+  local state=$1 data=$2 meta=$3 id=$4 reason=$5 line rev
+  line=$(fm_session_runner_get "$state" "$id" best_line)
+  rev=$(fm_session_runner_get "$state" "$id" best_rev)
+  if [ -n "$rev" ] && [ "$rev" != "$(fm_session_runner_get "$state" "$id" start_rev)" ]; then
+    reason="$reason; the best version ($line) stays on $(fm_meta_get "$meta" branch) at $rev, and nothing is opened"
+  elif [ -n "$rev" ]; then
+    reason="$reason; no round was kept, so nothing is opened"
+  fi
+  _fm_sr_stop "$state" "$data" "$id" "$reason"
+}
+
+# _fm_climb_target_met <climb> <score>: succeed when <score> meets every
+# Target in its own direction.
+_fm_climb_target_met() {
+  local name num dir
+  while read -r name num dir; do
+    [ -n "$name" ] || continue
+    awk -v s="$2" -v t="$num" -v d="$dir" 'BEGIN { exit !((d == "lower") ? s <= t : s >= t) }' || return 1
+  done < <(_fm_sr_kv_all "$1" target)
+  [ -n "$(_fm_sr_kv_all "$1" target)" ]
+}
+
+# fm_climb_caps <state> <id> <now>: print the Limits cap the climb reached,
+# if any: its rounds, its hours since the task started, or the tokens of
+# every worker it started (input, output, and cache write).
+fm_climb_caps() {
+  local state=$1 id=$2 now=$3 v
+  v=$(fm_session_runner_get "$state" "$id" limit_rounds)
+  [ "$(fm_session_runner_get "$state" "$id" rounds)" -lt "${v:-10}" ] 2>/dev/null \
+    || { printf 'it ran its limit of %s rounds\n' "${v:-10}"; return 0; }
+  v=$(fm_session_runner_get "$state" "$id" limit_hours)
+  [ $((now - $(fm_session_runner_get "$state" "$id" first))) -lt $(( ${v:-6} * 3600 )) ] 2>/dev/null \
+    || { printf 'it reached its limit of %s hours\n' "${v:-6}"; return 0; }
+  v=$(fm_session_runner_get "$state" "$id" limit_tokens)
+  [ "$(fm_session_runner_get "$state" "$id" climb_tokens)" -lt "${v:-20000000}" ] 2>/dev/null \
+    || printf 'it used its limit of %s tokens\n' "${v:-20000000}"
+  return 0
+}
+
+# fm_climb_after_round <state> <data> <meta> <id> <now>: the stop rules,
+# checked after every round in this order: a broken lock; the target met
+# (the held-back cases are scored next); 3 flat rounds in a row; 2 void
+# rounds in a row; a Limits cap. Prints target-met, stopped, or climbing.
+fm_climb_after_round() {
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir why
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "the climb's scorer lock broke: $why"
+    printf 'stopped\n'
+  elif _fm_climb_target_met "$(fm_session_runner_climb "$dir/spec.md")" "$(fm_session_runner_get "$state" "$id" best)"; then
+    fm_session_runner_set "$state" "$id" phase=climb-heldback
+    printf 'target-met\n'
+  elif [ "$(fm_session_runner_get "$state" "$id" flat)" -ge 3 ] 2>/dev/null; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "3 rounds in a row brought no real gain"
+    printf 'stopped\n'
+  elif [ "$(fm_session_runner_get "$state" "$id" void)" -ge 2 ] 2>/dev/null; then
+    why=$(jq -r 'select(.kind == "round") | .why' "$dir/results" 2>/dev/null | tail -n 1)
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "2 void rounds in a row, the last because ${why:-of no recorded reason}"
+    printf 'stopped\n'
+  elif why=$(fm_climb_caps "$state" "$id" "$now") && [ -n "$why" ]; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
+    printf 'stopped\n'
+  else
+    printf 'climbing\n'
+  fi
+}
+
+# fm_climb_fields <state> <id>: the climb's Report fields, one `- ` line
+# each: rounds run, best score, held-back score and its gap, and tokens.
+fm_climb_fields() {
+  local state=$1 id=$2 dir hb
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  hb=$(fm_session_runner_get "$state" "$id" hb_final)
+  jq -rs --arg best "$(fm_session_runner_get "$state" "$id" best_line)" --arg rev "$(fm_session_runner_get "$state" "$id" best_rev)" \
+    --arg start "$(fm_session_runner_get "$state" "$id" start_score)" --arg hb "$hb" \
+    --arg hb_start "$(fm_session_runner_get "$state" "$id" hb_start)" --arg hb_noise "$(fm_session_runner_get "$state" "$id" hb_noise)" '
+    def tok(f): [.[] | select(.kind == "scorer" or .kind == "round") | .tokens | select(. != null) | f] | add // 0;
+    def n(o): [.[] | select(.kind == "round" and .outcome == o)] | length;
+    "- Rounds run: \([.[] | select(.kind == "round")] | length) (\(n("kept")) kept, \(n("undone") + n("no-change")) flat, \(n("void")) void)",
+    "- Best score: \($best) at \($rev[0:12]), from \($start) at the start",
+    (if $hb == "" then "- Held-back score: not scored (\($hb_start) at the start)"
+     else "- Held-back score: \($hb), from \($hb_start) at the start, a gap of \(($hb | tonumber) - ($hb_start | tonumber) | if . < 0 then -. else . end) against a noise of \($hb_noise)" end),
+    "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))"
+  ' "$dir/results" 2>/dev/null
+}
+
+# fm_climb_heldback <state> <data> <meta> <id> <now>: score the best version
+# on the held-back cases; better than the start by more than their noise,
+# with every floor passing, delivers it; anything else stops the climb.
+# Prints delivering, relaunch-failed, or stopped.
+fm_climb_heldback() {
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb rev out rc=0 score failed start noise
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  rev=$(fm_session_runner_get "$state" "$id" best_rev)
+  start=$(fm_session_runner_get "$state" "$id" hb_start)
+  noise=$(fm_session_runner_get "$state" "$id" hb_noise)
+  out=$(fm_climb_score "$state" "$id" "$(fm_meta_get "$meta" worktree)" "$rev" held-back heldback) || rc=$?
+  if [ "$rc" = 2 ]; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "the climb's scorer lock broke while scoring the held-back cases: $(_fm_sr_kv "$out" why)"
+    printf 'stopped\n'
+    return 0
+  elif [ "$rc" = 1 ]; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "it reached its target, but scoring the held-back cases was void: $(_fm_sr_kv "$out" why)"
+    printf 'stopped\n'
+    return 0
+  fi
+  score=$(_fm_sr_kv "$out" score)
+  failed=$(_fm_sr_kv "$out" failed)
+  fm_session_runner_set "$state" "$id" "hb_final=$score"
+  if [ -n "$failed" ]; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "it reached its target, but on the held-back cases the $(printf '%s' "$failed" | sed 's/,/, /g') floor failed"
+    printf 'stopped\n'
+  elif ! _fm_climb_better "$score" "$start" "$(_fm_sr_kv "$climb" score_dir)" "$noise"; then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "it reached its target, but the held-back cases did not improve: they scored $score against $start at the start, within or beyond the noise of $noise, so the builder fitted the visible cases"
+    printf 'stopped\n'
+  else
+    fm_climb_deliver "$state" "$data" "$meta" "$id" "$now"
+  fi
+}
+
+# fm_climb_deliver <state> <data> <meta> <id> <now>: hand the best version to
+# the task's own window, relaunched with a note to open the pull request with
+# the Report fields and `Closes #<n>`; its done line or recorded PR finishes
+# the run. A climb whose Screen line is yes also tells firstmate the change
+# waits for the captain's look. Prints delivering or relaunch-failed.
+fm_climb_deliver() {
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb issue note screen=''
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  issue=$(_fm_sr_plain < "$dir/spec.md" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
+  issue=${issue:+${issue##*/}}
+  [ "$(_fm_sr_kv "$climb" screen)" != yes ] || screen=' The change shows on a screen, so the pull request waits for the captain'"'"'s look before it merges; say so in its body.'
+  note="The climb reached its target and its held-back cases improved, so its best version is on this branch, committed. This is session $(( $(fm_session_runner_get "$state" "$id" session) + 1 )), a fresh session on the same branch with the same instructions: do not change the code; open the pull request as the Definition of done says, with ${issue:+\`Closes #$issue\` and }these Report fields in its body, then append the done status line.$screen"$'\n\n'"$(fm_climb_fields "$state" "$id")"
+  case "$(_fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$(fm_session_runner_get "$state" "$id" best_rev)" "$note" climb-deliver deliver)" in
+    relaunched) ;;
+    *) printf 'relaunch-failed\n'; return 0 ;;
+  esac
+  [ -z "$screen" ] || fm_wake_append check "session-runner:$id:climb-screen" \
+    "check: session-runner $id: its climb reached its target and is opening its pull request; the change shows on a screen, so it waits for the captain's look before it merges" \
+    2>/dev/null || true
+  printf 'delivering\n'
+}
+
 # fm_climb_step <config> <state> <data> <meta> <id> <now>: one step of the
-# climb's current phase; prints what it did. A climb that cannot start is
-# stopped with one `check: session-runner` wake.
+# climb's current phase; prints what it did, and after a round the stop
+# rules' target-met or stopped. A climb that cannot start (_fm_climb_refusal,
+# fm_climb_start) is stopped with one `check: session-runner` wake.
 fm_climb_step() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 why phase dir k
   fm_climb_config "$config"
   if [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
-    if ! why=$(fm_climb_start "$state" "$data" "$meta" "$id" "$now"); then
+    if why=$(_fm_climb_refusal "$config" "$data" "$meta" "$id") || ! why=$(fm_climb_start "$state" "$data" "$meta" "$id" "$now"); then
       fm_session_runner_set "$state" "$id" session=1 open=0
       _fm_sr_stop "$state" "$data" "$id" "the climb cannot start: $why"
       printf 'start-refused\n'
@@ -787,7 +988,62 @@ fm_climb_step() {
       fi
       ;;
     climb-dryrun) fm_climb_dryrun "$state" "$data" "$meta" "$id" ;;
-    climb-round) fm_climb_round "$config" "$state" "$data" "$meta" "$id" ;;
+    climb-round)
+      if why=$(fm_climb_caps "$state" "$id" "$(date +%s)") && [ -n "$why" ]; then
+        _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
+        printf 'stopped\n'
+        return 0
+      fi
+      why=$(fm_climb_round "$config" "$state" "$data" "$meta" "$id")
+      printf '%s\n' "$why"
+      [ "$why" != round-stopped ] || return 0
+      why=$(fm_climb_after_round "$state" "$data" "$meta" "$id" "$(date +%s)")
+      [ "$why" = climbing ] || printf '%s\n' "$why"
+      ;;
+    climb-heldback) fm_climb_heldback "$state" "$data" "$meta" "$id" "$now" ;;
     *) printf '%s\n' "$phase" ;;
   esac
+}
+
+# fm_climb_locked_step <config> <state> <data> <id> <now>: fm_climb_step
+# under the task's climb lock; prints climb-busy when another step holds it.
+fm_climb_locked_step() {
+  local config=$1 state=$2 data=$3 id=$4 now=$5 lock=$2/$4.climb.lock
+  fm_lock_try_acquire "$lock" || { printf 'climb-busy\n'; return 0; }
+  fm_climb_step "$config" "$state" "$data" "$state/$id.meta" "$id" "$now"
+  fm_lock_release "$lock" >/dev/null 2>&1 || true
+}
+
+# fm_climb_task <config> <state> <data> <meta> <id> <now>: a pass's handling
+# of a climb task (fm_session_runner_task hands climbs here). The climb takes
+# its copies only once the task's first turn has ended; a delivering climb
+# finishes on the window's done line or recorded PR; otherwise one step runs,
+# detached (bin/fm-session-runner.sh climb <id>) so the pass never waits, or
+# in the foreground with FM_CLIMB_INLINE=1. Prints what it did.
+fm_climb_task() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 outcome why
+  fm_session_runner_config "$config" || { printf 'off\n'; return 0; }
+  outcome=$(fm_session_runner_get "$state" "$id" outcome)
+  case "$outcome" in finished | stopped) printf '%s\n' "$outcome"; return 0 ;; esac
+  # A decision, blocker, wait, or unread steer of the task's window pauses it.
+  fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
+    why=$(_fm_sr_idle "$state" "$meta" "$id" "$(_fm_sr_gen_epoch "$(fm_meta_get "$meta" spawn_gen)")" "$now") \
+      || { printf '%s\n' "$why"; return 0; }
+  elif [ "$(fm_session_runner_get "$state" "$id" phase)" = climb-deliver ]; then
+    _fm_sr_done "$state" "$meta" "$id" || { printf 'delivering\n'; return 0; }
+    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
+      || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    fm_session_runner_set "$state" "$id" outcome=finished reason=
+    _fm_sr_write_report "$data" "$state" "$id"
+    printf 'finished\n'
+    return 0
+  fi
+  if [ "${FM_CLIMB_INLINE:-0}" = 1 ]; then
+    fm_climb_locked_step "$config" "$state" "$data" "$id" "$now"
+    return 0
+  fi
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
+    nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" climb "$id" </dev/null >/dev/null 2>&1 &
+  printf 'climb-started\n'
 }
