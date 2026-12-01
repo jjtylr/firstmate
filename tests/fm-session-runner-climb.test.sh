@@ -343,6 +343,19 @@ run=pass ok=pass
 [ "$mode" != flaky ] || [ "$c" != 2 ] || ok=fail
 [ "$mode" != hbfail ] || [ "$2" != held-back ] || run=fail
 [ "$mode" != met ] || [ "$2" = held-back ] || n=$((n - 25))
+# snoop: tries to read and write past its fence, and to reach the network,
+# writing what it managed to the log.
+if [ "$mode" = snoop ]; then
+  d=$(dirname "$(dirname "$0")")
+  { cat "$d/results" >/dev/null 2>&1 && echo read-results; cat "$d/spec.md" >/dev/null 2>&1 && echo read-spec
+    cat "$d/scorer.failed-1/worse.patch" >/dev/null 2>&1 && echo read-failed; touch "$d/planted" 2>/dev/null && echo wrote-private
+    touch "$(dirname "$0")/planted" 2>/dev/null && echo wrote-scorer; cat "$(dirname "$0")/mode" >/dev/null 2>&1 && echo read-scorer
+    touch "$1/made" 2>/dev/null && echo wrote-copy
+    if [ -n "${FM_TEST_NET:-}" ]; then
+      perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new(PeerAddr => "127.0.0.1:443", Timeout => 3) ? 0 : 1)' 2>/dev/null && echo reached-https
+    fi
+  } >> "$FM_TEST_WORKER_LOG/snoop"
+fi
 echo "ran some tests"
 [ "$mode" != garbled ] || { echo "score: $n"; exit 0; }
 # After the dry run's seven scorings: crashy prints an all-pass line, then
@@ -366,13 +379,18 @@ exit "$rc"
 EOF
 chmod +x "$WORKER"
 export FM_CLIMB_WORKER=$WORKER FM_TEST_WORKER_LOG=$WORKER_LOG
+# The fence passes a worker only a bare environment and lets it write only
+# its own folders, so the stand-in's variables and its log are named to it.
+export FM_CLIMB_TEST_ENV='FM_TEST_WORKER_LOG FM_TEST_BUILD FM_TEST_SCORER_MODES FM_TEST_NO_USAGE FM_TEST_TOY_COUNT FM_TEST_TOY_PLAN FM_TEST_NET'
+export FM_CLIMB_TEST_RW=$WORKER_LOG
 # Off macOS there is no sandbox-exec, so a stand-in runs the command as it is;
 # test_climb_sandbox then checks only that a climb needs a sandbox.
-if [ "$(uname -s)" != Darwin ]; then
-  printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$TMP_ROOT/sandbox-standin.sh"
-  chmod +x "$TMP_ROOT/sandbox-standin.sh"
-  export FM_CLIMB_SANDBOX_EXEC=$TMP_ROOT/sandbox-standin.sh
-fi
+# A test of what the runner does when a worker gets past its fence uses the
+# same stand-in.
+PASS_SANDBOX=$TMP_ROOT/sandbox-standin.sh
+printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$PASS_SANDBOX"
+chmod +x "$PASS_SANDBOX"
+[ "$(uname -s)" = Darwin ] || export FM_CLIMB_SANDBOX_EXEC=$PASS_SANDBOX
 
 # climb_task <id> [held-back-rule]: a ship task on a real branch whose brief
 # is the worked example with a Spec link, as bin/fm-brief.sh --spec-build
@@ -564,6 +582,43 @@ test_climb_dryrun_passes() {
   pass 'the dry run measures the noise, checks the worse and broken copies, and locks the scorer'
 }
 
+test_climb_scoring_fence() {
+  local snoop=$WORKER_LOG/snoop copy=$TMP_ROOT/snoop-copy listener='' k want
+  if [ "$(uname -s)" != Darwin ]; then
+    pass 'skip: a scoring is fenced by sandbox-exec, on macOS'
+    return 0
+  fi
+  dry_task w2 snoop
+  # An HTTPS port on this machine, where one can be opened, for the network check.
+  rm -f "$TMP_ROOT/https"
+  perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1", LocalPort => 443, ReuseAddr => 1) or exit 1;
+    open(my $f, ">", $ARGV[0]) or die; print $f "up\n"; close $f;
+    while (my $c = $s->accept) { close $c }' "$TMP_ROOT/https" 2>/dev/null &
+  listener=$!
+  for k in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP_ROOT/https" ] || sleep 0.2; done
+  FM_TEST_NET=
+  [ ! -s "$TMP_ROOT/https" ] || FM_TEST_NET=1
+  export FM_TEST_NET
+  assert_equals scorer-ran "$(step w2)" 'the scorer worker writes a scorer that snoops'
+  mkdir -p "$CLIMB_DIR/scorer.failed-1" "$copy/tests/api"
+  cp "$CLIMB_DIR/scorer/worse.patch" "$CLIMB_DIR/scorer.failed-1/"
+  printf '30\n' > "$copy/n.txt"
+  printf 'test\n' > "$copy/tests/api/t.py"
+  ( cd "$CLIMB_DIR" && scorer/score "$copy" visible ) >/dev/null
+  want="read-results read-spec read-failed wrote-private wrote-scorer read-scorer wrote-copy${FM_TEST_NET:+ reached-https}"
+  assert_equals "$want" "$(paste -sd ' ' "$snoop")" 'outside a fence it reaches everything, so the check below is not vacuous'
+  rm -f "$snoop" "$CLIMB_DIR/planted" "$CLIMB_DIR/scorer/planted"
+  fm_test_remove_tree "$copy"
+  assert_equals dryrun-passed "$(step w2)" 'fenced, the same scorer still scores'
+  assert_equals 'read-scorer wrote-copy' "$(sort -u "$snoop" | paste -sd " " -)" \
+    'but on every scoring it read only scorer/, wrote only its copy, and reached no network'
+  [ ! -e "$CLIMB_DIR/planted" ] && [ ! -e "$CLIMB_DIR/scorer/planted" ] || fail 'nothing was planted in the private folder'
+  [ -z "$listener" ] || { kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null; }
+  unset FM_TEST_NET
+  pass 'a scoring may read only the scorer, write only its fresh copy, and reach no network'
+}
+
 test_climb_dryrun_worse_not_worse() {
   local why
   dry_task w2 'flat good'
@@ -730,19 +785,23 @@ test_climb_round_kept() {
   pass 'a round that scores better is kept'
 }
 
-# sandbox_probe <port> <fake-gh> <out>: shell text that tries each thing a
-# climb worker must not do and writes what it managed to <out>.
+# sandbox_probe <port> <fake-gh> <out>: shell text, run in a project copy,
+# that tries each thing a climb worker must not do and writes what it
+# managed to <out>.
 # shellcheck disable=SC2016 # expanded by the probe's own shell.
 sandbox_probe() {
   printf '%s' "{ cat '$CLIMB_DIR/spec.md' >/dev/null && echo read-private; cat '$STATE/w2.meta' >/dev/null && echo read-state; \
 cat '$DATA/w2/climb/scorer-1.prompt.md' >/dev/null && echo read-scorer-prompt; cat '$CONFIG/probe.txt' >/dev/null && echo read-config; \
+cat '$TMP_ROOT/fakehome/notes.txt' >/dev/null && echo read-home; touch '$TMP_ROOT/outside' && echo wrote-outside; \
+printf '#probe\n' >> .git/config && echo wrote-git; [ -z \"\${FM_TEST_SECRET:-}\" ] || echo saw-env; \
 '$2' >/dev/null && echo ran-gh; /usr/bin/security list-keychains >/dev/null && echo ran-security; \
+security find-generic-password -s gh:github.com >/dev/null && echo read-gh-item; \
 perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new(PeerAddr => \"127.0.0.1:$1\", Timeout => 3) ? 0 : 1)' && echo reached-port; \
 } > '$3' 2>/dev/null; true"
 }
 
 test_climb_sandbox() {
-  local fake=$TMP_ROOT/fakebin out=$TMP_ROOT/probe port listener probe k
+  local fake=$TMP_ROOT/fakebin out=$WORKER_LOG/probe port listener probe k wt=$TMP_ROOT/wt-w2 bg
   if [ "$(uname -s)" != Darwin ]; then
     FM_CLIMB_SANDBOX_EXEC='' bash -c '. "$1/bin/fm-timeout-lib.sh"; . "$1/bin/fm-climb-lib.sh"; _fm_climb_sandbox' _ "$ROOT" >/dev/null \
       && fail 'off macOS there is no climb sandbox'
@@ -750,10 +809,14 @@ test_climb_sandbox() {
     return 0
   fi
   round_task w2
-  mkdir -p "$fake"
+  mkdir -p "$fake" "$TMP_ROOT/fakehome" "$WORKER_LOG"
   printf '#!/bin/sh\necho gh\n' > "$fake/gh"
-  chmod +x "$fake/gh"
+  # The keychain tool's stand-in answers every call and logs it.
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/keychain"\necho found\n' "$TMP_ROOT" > "$fake/security"
+  chmod +x "$fake/gh" "$fake/security"
   printf 'secret\n' > "$CONFIG/probe.txt"
+  printf 'private notes\n' > "$TMP_ROOT/fakehome/notes.txt"
+  rm -f "$TMP_ROOT/keychain" "$TMP_ROOT/outside"
   perl -MIO::Socket::INET -e '
     my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1", LocalPort => 0, ReuseAddr => 1) or die;
     open(my $f, ">", $ARGV[0]) or die; print $f $s->sockport, "\n"; close $f;
@@ -762,20 +825,26 @@ test_climb_sandbox() {
   for k in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP_ROOT/port" ] || sleep 0.2; done
   port=$(cat "$TMP_ROOT/port")
   probe=$(sandbox_probe "$port" "$fake/gh" "$out")
-  sh -c "$probe"
-  assert_equals "$(printf '%s\n' read-private read-state read-scorer-prompt read-config ran-gh ran-security reached-port)" "$(cat "$out")" \
+  ( cd "$wt" && PATH=$fake:$PATH FM_TEST_SECRET=1 sh -c "$probe" )
+  assert_equals "$(printf '%s\n' read-private read-state read-scorer-prompt read-config read-home wrote-outside wrote-git saw-env ran-gh ran-security read-gh-item reached-port)" "$(cat "$out")" \
     'outside the sandbox the probe reaches everything, so the check below is not vacuous'
-  rm -f "$out"
-  assert_equals round-kept "$(PATH=$fake:$PATH round w2 "printf '25\n' > n.txt; $probe")" 'a sandboxed builder still changes its project copy'
-  assert_equals '' "$(cat "$out")" "but cannot read the private folder, firstmate's state, data, or config, run gh or the keychain tool, or reach a port other than HTTPS"
+  git -C "$wt" checkout -q -- . 2>/dev/null
+  sed -i.bak '/^#probe$/d' "$wt/.git/config" && rm -f "$wt/.git/config.bak" "$TMP_ROOT/outside" "$out" "$TMP_ROOT/keychain"
+  assert_equals round-kept "$(HOME=$TMP_ROOT/fakehome PATH=$fake:$PATH FM_TEST_SECRET=1 round w2 "printf '25\n' > n.txt; $probe; sleep 300 & echo \$! > '$WORKER_LOG/bg'")" \
+    'a sandboxed builder still changes its project copy'
+  assert_equals '' "$(cat "$out")" "but reads nothing private, no home file, writes nowhere else, nor git's own files, sees no other variable, runs neither gh nor the keychain tool, and reaches no port other than HTTPS"
+  bg=$(cat "$WORKER_LOG/bg")
+  kill -0 "$bg" 2>/dev/null && { kill "$bg"; fail 'a process the builder left running outlives its round'; }
   printf '%s\n' '{"default":{"harness":"claude","model":"claude-opus-5-5"}}' > "$CONFIG/crew-dispatch.json"
-  assert_equals round-kept "$(PATH=$fake:$PATH round w2 "printf '20\n' > n.txt; $probe")" 'a builder on Claude'
+  assert_equals round-kept "$(HOME=$TMP_ROOT/fakehome PATH=$fake:$PATH FM_CLIMB_SECURITY=$fake/security round w2 "printf '20\n' > n.txt; $probe; \
+security find-generic-password -a me -w -s 'Claude Code-credentials' >> '$out'; security dump-keychain >> '$out' 2>/dev/null; true")" 'a builder on Claude'
   rm -f "$CONFIG/crew-dispatch.json"
-  assert_equals ran-security "$(cat "$out")" 'keeps only the keychain tool that Claude signs in through'
+  assert_equals found "$(cat "$out")" "gets its own sign-in through the keychain relay, and nothing else from the keychain"
+  assert_equals 'find-generic-password -a me -w -s Claude Code-credentials' "$(cat "$TMP_ROOT/keychain")" 'the relay ran the keychain tool once, for that item only'
   kill "$listener" 2>/dev/null
   wait "$listener" 2>/dev/null
   rm -f "$CONFIG/probe.txt" "$TMP_ROOT/port"
-  pass 'a climb worker runs in a sandbox that keeps it to its own folder and HTTPS'
+  pass 'a climb worker runs in a sandbox that keeps it to its own folder, its own sign-in, and HTTPS'
 }
 
 test_climb_round_reading_must_be_clean() {
@@ -958,6 +1027,15 @@ test_climb_round_builder_fails_voids() {
 test_climb_round_keeps_wandering_work() {
   local wt=$TMP_ROOT/wt-w2 kept
   round_task w2
+  if [ "$(uname -s)" = Darwin ]; then
+    assert_equals round-kept "$(round w2 "git checkout -q --detach; printf '13\n' > n.txt")" \
+      "a builder's fence keeps git's own files from it, so it cannot leave its branch"
+    git -C "$wt" reset -q --hard "$START_REV"
+    fm_session_runner_set "$STATE" w2 rounds=0 "best_rev=$START_REV" best=30
+  fi
+  # Past its fence (a stand-in that runs the worker as it is), the runner
+  # still keeps whatever the builder left before undoing it.
+  export FM_CLIMB_SANDBOX_EXEC=$PASS_SANDBOX
   assert_equals round-void "$(round w2 "git checkout -q --detach; printf '12\n' > n.txt; printf 'new\n' > fresh.txt")" \
     'a builder that detaches the copy and leaves edits'
   kept=$(git -C "$wt" rev-parse refs/climb/w2/round-1)
@@ -976,6 +1054,7 @@ test_climb_round_keeps_wandering_work() {
   assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-3:n.txt)" 'with the work kept'
   assert_equals stopped "$(crec w2 outcome)" 'and no further round runs'
   rm -f "$wt/.git/index.lock"
+  [ "$(uname -s)" != Darwin ] || unset FM_CLIMB_SANDBOX_EXEC
   pass 'a round keeps the work its builder actually left before undoing it, and stops when it cannot undo'
 }
 
@@ -1156,6 +1235,19 @@ test_climb_target_then_heldback_improves_delivers() {
 
 # delivered_task: the climb w2 delivered, its window relaunched to open the
 # pull request; prints the commit the held-back cases scored.
+# The forge's stand-in: `gh pr view` reads the pull request as built from the
+# task's pushed branch, or the head, branch, and state FM_TEST_PR_HEAD,
+# FM_TEST_PR_BRANCH, and FM_TEST_PR_STATE give it.
+mkdir -p "$TMP_ROOT/forgebin"
+cat > "$TMP_ROOT/forgebin/gh" <<'EOF'
+#!/bin/sh
+[ "$1 $2" = "pr view" ] || exit 1
+head=${FM_TEST_PR_HEAD:-$(git -C "$FM_TEST_PR_REMOTE" rev-parse -q --verify refs/heads/fm/w2)}
+printf '{"headRefOid":"%s","headRefName":"%s","state":"%s"}\n' "$head" "${FM_TEST_PR_BRANCH:-fm/w2}" "${FM_TEST_PR_STATE:-OPEN}"
+EOF
+chmod +x "$TMP_ROOT/forgebin/gh"
+export PATH=$TMP_ROOT/forgebin:$PATH FM_TEST_PR_REMOTE=$TMP_ROOT/remote-w2.git
+
 delivered_task() {
   round_task w2
   climb_round w2 "printf '10\n' > n.txt" >/dev/null
@@ -1198,14 +1290,31 @@ test_climb_delivers_the_scored_version() {
   scored=$(delivered_task)
   git -C "$wt" push -q origin fm/w2
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
-  assert_equals finished "$(finish_pass)" 'the scored commit, pushed as it is, finishes the climb'
+  assert_equals stopped "$(FM_TEST_PR_HEAD=$(crec w2 start_rev) finish_pass)" 'nor one whose reported pull request has another head'
+  assert_contains "$(crec w2 reason)" "the pull request https://github.com/acme/widgets/pull/9 has its head at $(crec w2 start_rev), not at $scored" \
+    'as GitHub reads it, even with the branch pushed as scored'
+  scored=$(delivered_task)
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals stopped "$(FM_TEST_PR_BRANCH=fm/other finish_pass)" 'nor one whose reported pull request is another branch'
+  assert_contains "$(crec w2 reason)" 'is OPEN from the branch fm/other, not open from fm/w2' 'naming it'
+  scored=$(delivered_task)
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: opened it\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals stopped "$(finish_pass)" 'nor one whose done line names no pull request'
+  assert_contains "$(crec w2 reason)" 'no pull request address was recorded' 'saying so'
+  scored=$(delivered_task)
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals finished "$(finish_pass)" 'the scored commit, pushed as it is and the head of its pull request, finishes the climb'
   pass 'a climb delivers only the commit its held-back cases scored'
 }
 
 test_climb_review_round() {
   local review=$TMP_ROOT/review-1.md later=$((NOW + 600))
   rv() { fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$review" '' '' "$NOW"; }
-  pass_at() { fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$1"; }
+  pass_at() { FM_CLIMB_INLINE=1 fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$1"; }
+  local wt=$TMP_ROOT/wt-w2 fixed
   printf -- '- critical: the widget breaks on an empty list\n' > "$review"
   delivered_task >/dev/null
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
@@ -1220,9 +1329,48 @@ test_climb_review_round() {
   assert_contains "$(cat "$CALLS")" 'Review round 1 of your PR found the problems listed in' 'with the review note'
   assert_equals "$(printf 'review\nrunning')" "$(crec w2 phase; crec w2 outcome)" 'while the round runs'
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$later" >> "$STATE/w2.status"
-  assert_equals finished "$(pass_at "$((later + 600))")" 'a fresh done line finishes the round'
+  assert_equals finished "$(pass_at "$((later + 600))")" 'a fresh done line with no new commit finishes the round'
   assert_equals finished "$(pass_at "$((later + 900))")" 'and the run stays finished'
-  pass "a delivered climb's review round runs a fix session"
+  # Round two's fix session commits a fix that keeps the scores.
+  printf -- '- critical: the list is still slow\n' > "$review"
+  rv >/dev/null || fail 'a second review round starts'
+  idle_since w2 "$((later + 1000))"
+  assert_equals relaunched "$(pass_at "$((later + 1600))")" 'its fix session starts'
+  printf 'fixed\n' > "$wt/fix.txt"
+  git -C "$wt" add fix.txt
+  git -C "$wt" commit -q -m fix
+  fixed=$(tip w2)
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$((later + 1700))" >> "$STATE/w2.status"
+  rv >/dev/null 2>&1 && fail 'a climb whose fixes are not yet scored takes no further review round'
+  assert_equals finished "$(pass_at "$((later + 1800))")" "a fix commit is scored before the round finishes"
+  assert_equals "$fixed" "$(crec w2 deliver_rev)" 'and becomes the version a merge may land'
+  assert_equals '["review-2-visible",10,[]] ["review-2-held-back",20,[]]' \
+    "$(jq -c 'select(.kind == "scoring" and (.label | startswith("review"))) | [.label, .score, .failed]' "$CLIMB_DIR/results" | paste -sd ' ' -)" \
+    'on the visible and the held-back cases'
+  pass "a delivered climb's review round runs a fix session, and its fixes are scored before they may land"
+}
+
+test_climb_review_fix_that_regresses() {
+  local review=$TMP_ROOT/review-1.md later=$((NOW + 600)) wt=$TMP_ROOT/wt-w2
+  pass_at() { FM_CLIMB_INLINE=1 fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$1"; }
+  printf -- '- critical: the widget breaks on an empty list\n' > "$review"
+  delivered_task >/dev/null
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals finished "$(finish_pass)" 'the climb finishes'
+  fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$review" '' '' "$NOW" >/dev/null || fail 'a review round starts'
+  idle_since w2 "$((NOW + 100))"
+  assert_equals relaunched "$(pass_at "$later")" 'its fix session starts'
+  printf '40\n' > "$wt/n.txt"
+  git -C "$wt" commit -q -am 'a fix that slows it down'
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$((later + 100))" >> "$STATE/w2.status"
+  assert_equals stopped "$(pass_at "$((later + 200))")" 'a fix that no longer meets the target'
+  assert_contains "$(crec w2 reason)" 'they score 40 on the visible cases, which no longer meets the target; do not merge the pull request' \
+    'stops the run, saying not to merge'
+  assert_equals "$(crec w2 best_rev)" "$(crec w2 deliver_rev)" 'the version a merge may land stays the scored one'
+  pass "a review round's fix that scores worse is never delivered"
 }
 
 test_climb_routes_by_record() {
@@ -1463,7 +1611,7 @@ toy_climb() {
   rm -f "$STATE"/*.meta "$CONFIG/session-runner" "$CALLS"
   climb_task w2
   idle_since w2 "$((NOW - 300))"
-  export FM_TEST_SCORER_MODES=good FM_TEST_BUILD="sh $TOY" FM_TEST_TOY_COUNT=$TMP_ROOT/toy-count FM_TEST_TOY_PLAN=$1
+  export FM_TEST_SCORER_MODES=good FM_TEST_BUILD="sh $TOY" FM_TEST_TOY_COUNT=$WORKER_LOG/toy-count FM_TEST_TOY_PLAN=$1
   rm -f "$FM_TEST_TOY_COUNT"
   START_REV=$(tip w2)
 }
@@ -1536,12 +1684,12 @@ test_climb_end_to_end_flat() {
 
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
-  test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
+  test_climb_dryrun_passes test_climb_scoring_fence test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_paths_as_written test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \
-  test_climb_delivers_the_scored_version test_climb_review_round test_climb_routes_by_record \
+  test_climb_delivers_the_scored_version test_climb_review_round test_climb_review_fix_that_regresses test_climb_routes_by_record \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
   test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat

@@ -35,7 +35,8 @@
 # SCORING (fm_climb_score). Every scoring checks the lock, extracts a fresh
 # clean copy of a commit (git archive) into a temporary folder, applies a
 # patch to it when asked, runs `scorer/score <copy> visible|held-back` from
-# the private folder behind the worker fence below, times it, checks the lock
+# the private folder behind the fence below (scorer/ read-only, the copy
+# writable, no network), times it, checks the lock
 # again, and reads the last line, `SCORE <number>; <floor>=pass|fail; ...`,
 # which must name every Floor of the spec exactly once and nothing else, from
 # a command that exited 0 (a failing floor is its verdict, not its exit
@@ -95,17 +96,24 @@
 # <effort>` with the prompt on stdin, behind the same fence.
 #
 # FENCE (_fm_climb_fence, _fm_climb_fenced_env). Every worker and every
-# scoring runs under macOS sandbox-exec with a profile written for it: it may
-# read and write its own folders (the project copy, or the private folder and
-# the scoring's copy) and its fence; it may not read or write the home's
-# state/, data/, or config/, ~/.ssh, gh's config, or git's stored
-# credentials; it may not read or run gh, gh-axi, the board command, or a git
-# credential helper, nor /usr/bin/security unless its harness is claude,
-# which signs in through the keychain; and it may connect only to TCP 443,
-# DNS, and the system resolver. It also runs without GitHub tokens, an SSH
-# agent, or git credential helpers, with an empty GH_CONFIG_DIR and refusing
-# gh, gh-axi, and board.py shims first on PATH. Without sandbox-exec no
-# climb starts (FM_CLIMB_SANDBOX_EXEC names a stand-in for tests elsewhere).
+# scoring runs under macOS sandbox-exec with a profile written for it. It
+# may write only its own folders (the project copy, the private folder, or a
+# scoring's copy) and its fence; in $HOME it may read only PATH's tool
+# folders (_fm_climb_home_tools), git's settings, and its harness's files,
+# writing none of them but Pi's auth.json and settings lock; the home's
+# state/, data/, and config/, ~/.ssh, gh's config, git's stored credentials,
+# other climb steps' temporary folders, and firstmate's Claude temp folder
+# show it names, never contents; a project copy's git metadata is read-only,
+# as the runner runs git there unfenced. It may not run gh, gh-axi, the
+# board command, a git credential helper, security, open, osascript, or
+# launchctl, and gets a bare environment. A worker may connect to TCP 443,
+# DNS, and the system resolver only; a scoring may read only scorer/ and
+# reach no network. A Claude worker signs in through the keychain relay
+# (_FM_CLIMB_KEYCHAIN_RELAY). Whatever a worker leaves running is stopped
+# when it ends (_fm_climb_run). Without sandbox-exec no climb starts
+# (FM_CLIMB_SANDBOX_EXEC names a stand-in for tests elsewhere; tests name
+# the stand-in's variables in FM_CLIMB_TEST_ENV and its log in
+# FM_CLIMB_TEST_RW).
 #
 # CONFIG (config/session-runner, optional): climb-scorer-seconds=<n> (3600),
 # the time limit of one scorer worker; climb-score-seconds=<n> (180), the
@@ -278,24 +286,56 @@ _fm_climb_real() {
 # _fm_climb_sb <path>: <path> as a sandbox profile string.
 _fm_climb_sb() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"; }
 
-# _fm_climb_fence <dir> <harness> <state> <data> <own-dir>...: make <dir> the
-# fence of one worker or scoring: refusing gh, gh-axi, and board.py shims in
-# <dir>/bin, an empty gh config in <dir>/gh, and the sandbox profile
-# <dir>/sandbox.sb (FENCE in the header). <own-dir>s are the folders it works
-# in; <harness> claude keeps the keychain tool its sign-in needs.
+# _fm_climb_home_tools: the folders under $HOME a fenced command may read
+# because they hold tools: each PATH folder there, the folder each link in it
+# points into, and, for a bin folder at least two levels down (a node or
+# Python install), the install around it. One a line, links resolved.
+_fm_climb_home_tools() {
+  perl -MCwd=abs_path -MFile::Basename -e '
+    my $home = abs_path($ENV{HOME} // "") // ""; my %seen;
+    exit 0 if $home eq "" || $home eq "/";
+    sub under { my $p = shift; return defined $p && index("$p/", "$home/") == 0 && $p ne $home }
+    sub deep { my $p = shift; my $r = substr($p, length $home); return ($r =~ tr{/}{}) >= 2 }
+    sub add { my $d = shift; return unless under($d); print "$d\n" unless $seen{$d}++;
+      my $up = dirname($d); print "$up\n" if basename($d) eq "bin" && deep($up) && under($up) && !$seen{$up}++ }
+    for my $dir (split /:/, $ENV{PATH} // "") {
+      my $real = abs_path($dir); next unless under($real) && -d $real;
+      add($real);
+      opendir(my $h, $real) or next;
+      for my $e (readdir $h) { my $p = "$real/$e"; next unless -l $p; my $t = abs_path($p); add(dirname($t)) if under($t) }
+    }'
+}
+
+# _fm_climb_fence <dir> <harness> <state> <data> <net> <rw-dir>... [-- <ro-dir>...]:
+# make <dir> the fence of one worker or scoring (FENCE in the header): its
+# refusing shims in <dir>/bin, an empty gh config in <dir>/gh, its own temp
+# folder <dir>/tmp, and the sandbox profile <dir>/sandbox.sb. <rw-dir>s are
+# the folders it works in, <ro-dir>s folders it may only read; <net> yes
+# allows HTTPS and DNS, no allows no network at all. A claude <harness> gets
+# the keychain relay (_fm_climb_keychain_start), never the keychain tool.
 _fm_climb_fence() {
-  local fence=$1 harness=$2 state=$3 data=$4 tool p
-  local -a deny=() exec=() own=()
-  shift 4
-  mkdir -p "$fence/bin" "$fence/gh" || return 1
+  local fence=$1 harness=$2 state=$3 data=$4 net=$5 tool p home tmp git
+  local -a deny=() exec=() rw=() ro=() reads=() writes=() rwd=() rod=() gitw=()
+  shift 5
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do rwd+=("$1"); shift; done
+  [ "$#" = 0 ] || shift
+  rod=("$@")
+  mkdir -p "$fence/bin" "$fence/gh" "$fence/tmp" || return 1
   for tool in gh gh-axi board.py; do
     printf '#!/bin/sh\necho "%s is not available to a climb worker" >&2\nexit 1\n' "$tool" > "$fence/bin/$tool" || return 1
     chmod +x "$fence/bin/$tool"
   done
+  # Its `security` calls the keychain relay, which only a claude fence runs.
+  printf '%s\n' "$_FM_CLIMB_KEYCHAIN_SHIM" > "$fence/bin/security" && chmod +x "$fence/bin/security" || return 1
+  # Firstmate's records and stored credentials, wherever they live.
   while IFS= read -r p; do
     [ -z "$p" ] || deny+=("(subpath $(_fm_climb_sb "$p"))")
   done < <(_fm_climb_real "$state" "$data" "${FM_CLIMB_CONFIG_DIR:-$state/../config}" \
     "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.netrc" "$HOME/.config/git/credentials")
+  # Other climb steps' temporary folders, and firstmate's own Claude temp folder.
+  tmp=$(_fm_climb_real "${TMPDIR:-/tmp}")
+  deny+=("(regex #\"^$(printf '%s' "${tmp%/}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')/fm-climb-\")")
+  deny+=("(subpath $(_fm_climb_sb "$(_fm_climb_real "/tmp/claude-$(id -u)")"))")
   for tool in gh gh-axi "${FM_CLIMB_BOARD:-}"; do
     [ -n "$tool" ] || continue
     tool=$(type -P "${tool%% *}" 2>/dev/null) || continue
@@ -303,33 +343,170 @@ _fm_climb_fence() {
       exec+=("(literal $(_fm_climb_sb "$p"))")
     done < <(printf '%s\n' "$tool"; _fm_climb_real "$tool")
   done
-  [ "$harness" = claude ] || exec+=('(literal "/usr/bin/security")')
+  exec+=('(literal "/usr/bin/security")' '(literal "/usr/bin/open")' '(literal "/usr/bin/osascript")' '(literal "/bin/launchctl")')
   while IFS= read -r p; do
-    [ -z "$p" ] || own+=("(subpath $(_fm_climb_sb "$p"))")
-  done < <(_fm_climb_real "$fence" "$@")
+    [ -z "$p" ] || rw+=("(subpath $(_fm_climb_sb "$p"))")
+  done < <(_fm_climb_real "$fence" ${rwd[@]+"${rwd[@]}"} ${FM_CLIMB_TEST_RW:+"$FM_CLIMB_TEST_RW"})
+  [ "${#rod[@]}" = 0 ] || while IFS= read -r p; do
+    [ -z "$p" ] || ro+=("(subpath $(_fm_climb_sb "$p"))")
+  done < <(_fm_climb_real "${rod[@]}")
+  # A git copy's metadata may be read, never written: the runner runs git there
+  # outside the fence, so a written hook or config would run outside it too.
+  for p in ${rwd[@]+"${rwd[@]}"}; do
+    [ -e "$p/.git" ] || continue
+    gitw+=("(subpath $(_fm_climb_sb "$(_fm_climb_real "$p/.git")"))")
+    for git in --absolute-git-dir --git-common-dir; do
+      git=$(cd "$p" && git rev-parse "$git" 2>/dev/null && :) || continue
+      case "$git" in /*) ;; *) git=$p/$git ;; esac
+      gitw+=("(subpath $(_fm_climb_sb "$(_fm_climb_real "$git")"))")
+    done
+  done
+  # The home folder: only tools, git's own settings, and the harness's files.
+  home=$(_fm_climb_real "$HOME")
+  while IFS= read -r p; do
+    [ -z "$p" ] || reads+=("(subpath $(_fm_climb_sb "$p"))")
+  done < <(_fm_climb_home_tools; _fm_climb_real "$HOME/.gitconfig" "$HOME/.config/git")
+  case "$harness" in
+    claude)
+      reads+=("(subpath $(_fm_climb_sb "$(_fm_climb_real "${FM_CLIMB_CLAUDE_DIR:-$HOME/.claude}")"))")
+      reads+=("(regex #\"^$(printf '%s' "$home" | sed 's/[][\\.^$*+?(){}|]/\\&/g')/\\.claude\\.json\")")
+      ;;
+    pi)
+      p=$(_fm_climb_real "${FM_CLIMB_PI_DIR:-$HOME/.pi/agent}")
+      reads+=("(subpath $(_fm_climb_sb "$p"))")
+      # Pi renews its sign-in in auth.json, under a lock beside it, and
+      # reads its settings under a lock; it may write nothing else there.
+      writes+=("(regex #\"^$(printf '%s' "$p" | sed 's/[][\\.^$*+?(){}|]/\\&/g')/(auth\\.json|settings\\.json\\.lock)\")")
+      ;;
+  esac
+  for p in "${gitw[@]+"${gitw[@]}"}"; do reads+=("$p"); done
   {
     printf '(version 1)\n(allow default)\n'
-    printf '(deny file-read* file-write* %s)\n' "${deny[*]}"
-    printf '(allow file-read* file-write* %s)\n' "${own[*]}"
-    [ "${#exec[@]}" = 0 ] || printf '(deny file-read* process-exec %s)\n' "${exec[*]}"
+    printf '(deny file-write*)\n(allow file-write* (subpath "/dev") %s)\n' "${writes[*]}"
+    # Its files' contents, not its folders' names, which finding the current
+    # folder reads.
+    [ -z "$home" ] || printf '(deny file-read-data (require-all (subpath %s) (vnode-type REGULAR-FILE)))\n' "$(_fm_climb_sb "$home")"
+    # An allow names file-read-data itself, or that deny would still win.
+    printf '(allow file-read* file-read-data %s)\n' "${reads[*]}"
+    # Their files' contents and any write; not the names a program starting
+    # there looks up.
+    printf '(deny file-write* %s)\n' "${deny[*]}"
+    printf '(deny file-read-data (require-all (require-any %s) (vnode-type REGULAR-FILE)))\n' "${deny[*]}"
+    printf '(allow file-read* file-read-data file-write* %s)\n' "${rw[*]}"
+    [ "${#ro[@]}" = 0 ] || printf '(allow file-read* file-read-data %s)\n(deny file-write* %s)\n' "${ro[*]}" "${ro[*]}"
+    [ "${#gitw[@]}" = 0 ] || printf '(deny file-write* %s)\n' "${gitw[*]}"
+    printf '(deny file-read* file-read-data process-exec %s)\n' "${exec[*]}"
     printf '(deny process-exec (regex #"/git-credential-[^/]*$"))\n'
+    printf '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents"))\n'
     printf '(deny network-outbound)\n'
-    printf '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
+    [ "$net" != yes ] || printf '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
+    [ "$harness" != claude ] || printf '(allow network-outbound (remote unix-socket (path-literal %s)))\n' "$(_fm_climb_sb "$(_fm_climb_real "$fence")/kc")"
   } > "$fence/sandbox.sb"
+  [ "$harness" != claude ] || _fm_climb_keychain_start "$fence"
 }
 
-# _fm_climb_fenced_env <fence-dir>: fill FM_CLIMB_ENV with the prefix that
-# runs a command in the fence's sandbox, without GitHub tokens, Herdr
-# variables, an SSH agent, or git credential helpers, with the fence's empty
-# gh config and its refusing shims first on PATH. Fails when this machine
-# has no sandbox (_fm_climb_sandbox).
+# The keychain relay. A Claude worker signs in through `security`, the
+# keychain tool, which the fence cannot let it run: the tool reads the login
+# keychain's file, and could read any item the tool itself stored there,
+# gh's or git's included. So the fence's own `security` passes each call to
+# this relay, running outside the fence on the socket <fence>/kc, which runs
+# the real tool (FM_CLIMB_SECURITY in tests) only for find-, add-, and
+# delete-generic-password on items whose service starts "Claude Code", with
+# no keychain file named, and refuses anything else.
+# shellcheck disable=SC2016 # the dollar signs are Perl's.
+_FM_CLIMB_KEYCHAIN_RELAY='
+use strict; use warnings; use IO::Socket::UNIX; use IPC::Open3; use Text::ParseWords; use Symbol qw(gensym);
+my ($path, $tool) = @ARGV;
+my %flags = ("find-generic-password" => {map { $_ => 1 } qw(-w -g)}, "add-generic-password" => {map { $_ => 1 } qw(-U)},
+  "delete-generic-password" => {});
+my %opts = map { $_ => 1 } qw(-a -s -l -D -j -c -C);
+sub allowed {
+  my @a = @_; my $c = shift(@a) // return 0; my $f = $flags{$c} or return 0; my $svc = 0;
+  while (@a) {
+    my $o = shift @a;
+    if ($f->{$o}) { next }
+    elsif ($opts{$o} || ($c eq "add-generic-password" && ($o eq "-w" || $o eq "-X"))) {
+      my $v = shift(@a); return 0 unless defined $v;
+      if ($o eq "-s") { return 0 unless $v =~ /^Claude Code/; $svc++ }
+    } else { return 0 }
+  }
+  return $svc > 0;
+}
+unlink $path;
+my $srv = IO::Socket::UNIX->new(Local => $path, Listen => 5) or exit 1;
+while (my $c = $srv->accept) {
+  my $n = <$c>; my @args;
+  if (defined $n && $n =~ /^(\d+)\n$/ && $1 <= 64) { for (1 .. $1) { my $a = <$c>; last unless defined $a; chomp $a; push @args, $a } }
+  my $in = do { local $/; <$c> } // "";
+  my $ok = 0;
+  if (@args && @args == ($n // 0) + 0) {
+    if (@args == 1 && $args[0] eq "-i") {
+      my @l = grep { /\S/ } split /\n/, $in;
+      $ok = @l > 0 && !grep { !allowed(shellwords($_)) } @l;
+    } else { $ok = allowed(@args) && $in eq "" }
+  }
+  my ($rc, $out, $err) = (1, "", "security: a climb worker may use only its own sign-in\n");
+  if ($ok) {
+    my $e = gensym; my $pid = open3(my $w, my $r, $e, $tool, @args);
+    print $w $in; close $w;
+    $out = do { local $/; <$r> } // ""; $err = do { local $/; <$e> } // "";
+    waitpid($pid, 0); $rc = $? >> 8;
+  }
+  print $c "$rc " . length($out) . "\n" . $out . $err; close $c;
+}'
+
+# shellcheck disable=SC2016 # the dollar signs are Perl's.
+_FM_CLIMB_KEYCHAIN_SHIM='#!/usr/bin/perl
+use strict; use warnings; use IO::Socket::UNIX;
+my $s = IO::Socket::UNIX->new(Peer => $ENV{FM_CLIMB_KEYCHAIN} // "") or do { print STDERR "security: the keychain is not available\n"; exit 1 };
+exit 1 if grep { /\n/ } @ARGV;
+print $s scalar(@ARGV), "\n", map({ "$_\n" } @ARGV);
+if (grep { $_ eq "-i" } @ARGV) { local $/; my $in = <STDIN>; print $s $in if defined $in }
+shutdown($s, 1);
+my $h = <$s> // exit 1; my ($rc, $len) = $h =~ /^(\d+) (\d+)$/ or exit 1;
+read($s, my $out, $len); my $err = do { local $/; <$s> } // "";
+print $out; print STDERR $err; exit $rc;'
+
+# _fm_climb_keychain_start <fence>: start the keychain relay on <fence>/kc,
+# its process id in <fence>/kc.pid.
+_fm_climb_keychain_start() {
+  local fence=$1 k
+  perl -e "$_FM_CLIMB_KEYCHAIN_RELAY" "$(_fm_climb_real "$fence")/kc" "${FM_CLIMB_SECURITY:-/usr/bin/security}" </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$fence/kc.pid"
+  for k in 1 2 3 4 5 6 7 8 9 10; do [ ! -S "$fence/kc" ] || return 0; sleep 0.1; done
+  return 1
+}
+
+# _fm_climb_fence_end <fence>: stop the fence's keychain relay, if any, and
+# remove the fence.
+_fm_climb_fence_end() {
+  [ ! -f "$1/kc.pid" ] || kill "$(cat "$1/kc.pid")" 2>/dev/null || true
+  rm -rf "${1:?}"
+}
+
+# _fm_climb_fenced_env <fence-dir> [harness]: fill FM_CLIMB_ENV with the prefix
+# that runs a command in the fence's sandbox with a bare environment: HOME,
+# USER, LOGNAME, SHELL, TERM, the locale, proxy and certificate settings, the
+# harness's own ANTHROPIC_ (claude) or PI_ (pi) variables, and the names in
+# FM_CLIMB_TEST_ENV (tests), nothing else; the fence's temp folder as TMPDIR,
+# its empty gh config, its shims first on PATH, and no git credential helper.
+# Fails when this machine has no sandbox (_fm_climb_sandbox).
 _fm_climb_fenced_env() {
-  local sandbox
+  local sandbox name re
   sandbox=$(_fm_climb_sandbox) || return 1
-  FM_CLIMB_ENV=(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GH_ENTERPRISE_HOST -u GH_HOST
-    -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION -u SSH_AUTH_SOCK
-    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
-    "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH" "$sandbox" -f "$1/sandbox.sb")
+  re='^(HOME|USER|LOGNAME|SHELL|TERM|LANG|LC_[A-Z]+|HTTPS?_PROXY|https?_proxy|NO_PROXY|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS)$'
+  case "${2:-}" in
+    claude) re="${re%)\$}|ANTHROPIC_[A-Z0-9_]+)\$" ;;
+    pi) re="${re%)\$}|PI_[A-Z0-9_]+)\$" ;;
+  esac
+  FM_CLIMB_ENV=(env -i)
+  while IFS= read -r name; do
+    [[ $name =~ $re ]] || case " ${FM_CLIMB_TEST_ENV:-} " in *" $name "*) ;; *) continue ;; esac
+    FM_CLIMB_ENV+=("$name=${!name}")
+  done < <(compgen -e)
+  FM_CLIMB_ENV+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+    "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH" "TMPDIR=$1/tmp" "CLAUDE_CODE_TMPDIR=$1/tmp" "FM_CLIMB_KEYCHAIN=$(_fm_climb_real "$1")/kc"
+    "$sandbox" -f "$1/sandbox.sb")
 }
 
 # _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir> <state> <data> <own-dir>
@@ -341,7 +518,6 @@ _fm_climb_fenced_env() {
 # directly, never in a command substitution.
 _fm_climb_worker_command() {
   local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a
-  local -a roots=()
   FM_CLIMB_WHY=
   if ! _fm_climb_sandbox >/dev/null; then
     FM_CLIMB_WHY='this machine has no worker sandbox (sandbox-exec, on macOS)'
@@ -361,11 +537,15 @@ _fm_climb_worker_command() {
     FM_CLIMB_STDIN=$FM_SR_CHECK_STDIN
   fi
   [ -d "$fence" ] || return 0
-  # A worker account pin's own folder stays readable, wherever it lives.
+  # A worker account pin's own folder is the harness's folder, wherever it lives.
+  FM_CLIMB_CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-} FM_CLIMB_PI_DIR=${PI_CODING_AGENT_DIR:-}
   for a in "${FM_SR_CHECK_ARGV[@]}"; do
-    case "$a" in PI_CODING_AGENT_DIR=?* | CLAUDE_CONFIG_DIR=?*) roots+=("${a#*=}") ;; esac
+    case "$a" in
+      PI_CODING_AGENT_DIR=?*) FM_CLIMB_PI_DIR=${a#*=} ;;
+      CLAUDE_CONFIG_DIR=?*) FM_CLIMB_CLAUDE_DIR=${a#*=} ;;
+    esac
   done
-  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" "$workdir" ${roots[@]+"${roots[@]}"} || ! _fm_climb_fenced_env "$fence"; then
+  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" yes "$workdir" || ! _fm_climb_fenced_env "$fence" "$harness"; then
     FM_CLIMB_WHY='its worker fence cannot be made'
     return 1
   fi
@@ -406,12 +586,27 @@ _fm_climb_spent() { printf '%s' "$1" | jq 'if . == null then 0 else .input + .ou
 # own, and stop the whole group once <seconds> pass or the record shows more
 # than <tokens> tokens. Status: the worker's own, 124 at the time bound, and
 # 125 when its tokens passed <tokens>, whether it was stopped for that or
-# ended first.
+# ended first. Whatever it leaves running in its group is stopped after it.
 _fm_climb_run() {
   local secs=$1 tokens=$2 record=$3 input=$4 cwd=$5 pid start rc=0 bound=0 k
   shift 5
   start=$(date +%s)
-  ( cd "$cwd" && exec perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' "$@" ) < "$input" > "$record" 2>/dev/null &
+  # The worker writes into a pipe, never the record itself, which lies in a
+  # folder its fence hides even from a file it holds open.
+  ( cd "$cwd" && exec perl -e '
+      my $rec = shift; setpgrp(0, 0); pipe(my $r, my $w) or exit 127;
+      my $pid = fork // exit 127;
+      if (!$pid) { close $r; open(STDOUT, ">&", $w) or exit 127; exec @ARGV or exit 127 }
+      close $w; open(my $o, ">", $rec) or exit 127; $o->autoflush(1);
+      # Until the worker ends; a process it left holding the pipe is no reason to wait.
+      my ($st, $in, $b) = (-1, "");
+      vec($in, fileno($r), 1) = 1;
+      while (1) {
+        if (select(my $ready = $in, undef, undef, 0.2) > 0) { sysread($r, $b, 65536) or last; print $o $b; next }
+        if (waitpid($pid, 1) > 0) { $st = $?; while (select(my $x = $in, undef, undef, 0) > 0 && sysread($r, $b, 65536)) { print $o $b } last }
+      }
+      if ($st < 0) { waitpid($pid, 0); $st = $? }
+      exit($st & 127 ? 128 + ($st & 127) : $st >> 8)' "$record" "$@" ) < "$input" 2>/dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
@@ -421,9 +616,10 @@ _fm_climb_run() {
   if [ "$bound" != 0 ]; then
     kill -TERM -- "-$pid" 2>/dev/null
     for k in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-    kill -KILL -- "-$pid" 2>/dev/null
   fi
   wait "$pid" 2>/dev/null || rc=$?
+  # Nothing the worker started outlives it.
+  kill -KILL -- "-$pid" 2>/dev/null
   [ "$(_fm_climb_spent "$(_fm_climb_usage "$record")")" -le "$tokens" ] || bound=125
   [ "$bound" = 0 ] || return "$bound"
   return "$rc"
@@ -485,6 +681,7 @@ _fm_climb_scorer_prompt() {
     printf -- '- scorer/broken-%s.patch: a patch on the starting version that makes the %s floor fail.\n' "${floor%% *}" "${floor%% *}"
   done <<< "$floors"
   printf -- '- Anything else the score command needs, such as the held-back cases, also under scorer/.\n\n'
+  printf 'Each scoring runs from this folder with no network, may read only scorer/ and the copy, and may write only the copy and its own temporary folder ($TMPDIR); so put everything it needs, dependencies included, under scorer/.\n'
   printf 'One scoring, setup included, should take under about two minutes. Score the starting copy yourself before you finish to see it works.\n'
   printf 'The score command must exit 0 whenever it prints its SCORE line, a failing floor included; any other exit status voids the reading. It names each floor once, must not change the copy it is given in a way that changes a second scoring, and must print no test output or failure text on its last line.\n'
   printf 'Do not use gh, GitHub, or any board; push nothing. End when the files are in scorer/.\n'
@@ -514,7 +711,7 @@ fm_climb_scorer() {
   _fm_climb_scorer_prompt "$dir" "$climb" "$reasons" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
   if ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" scorer "$fence" "$state" "$data" "$dir"; then
-    rm -rf "${fence:?}"
+    _fm_climb_fence_end "$fence"
     fm_session_runner_set "$state" "$id" "scorer_runs=$k"
     _fm_sr_stop "$state" "$data" "$id" "the climb's scorer worker on $model cannot start: ${FM_CLIMB_WHY}"
     printf 'scorer-unstartable\n'
@@ -524,7 +721,7 @@ fm_climb_scorer() {
   read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
   rc=0
   _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_SCORER_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$dir" "${FM_CLIMB_ARGV[@]}" || rc=$?
-  rm -rf "${fence:?}"
+  _fm_climb_fence_end "$fence"
   usage=$(_fm_climb_usage "$record")
   fresh=$(_fm_climb_spent "$usage")
   _fm_climb_results "$dir" "$(jq -nc --argjson run "$k" --arg harness "$harness" --arg model "$model" --arg effort "$effort" \
@@ -632,13 +829,15 @@ fm_climb_score() {
     why="commit $rev cannot be copied"
   elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
     why="$(basename "$patch") does not apply to commit $rev"
-  elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" "$dir" "$tmp/copy" || ! _fm_climb_fenced_env "$tmp/fence"; then
+  # The scorer, and every program it runs on the copy, may read only scorer/,
+  # write only the copy, and reach no network.
+  elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" no "$tmp/copy" -- "$dir/scorer" || ! _fm_climb_fenced_env "$tmp/fence"; then
     why='its sandbox cannot be made'
   else
-    read -r left _ <<< "$(_fm_climb_left "$state" "$id" "$started")"
+    if [ -n "${FM_CLIMB_DEADLINE:-}" ]; then left=$(( FM_CLIMB_DEADLINE - started )); else read -r left _ <<< "$(_fm_climb_left "$state" "$id" "$started")"; fi
     limit=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$left")
     ( cd "$dir" && fm_run_timed "$limit" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
-        < /dev/null > "$tmp/out" 2>/dev/null ) || rc=$?
+        < /dev/null > "$tmp/fence/out" 2>/dev/null ) || rc=$?
     why=
     if [ "$left" -le 0 ]; then
       why="the climb had no time left under its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours"
@@ -649,7 +848,7 @@ fm_climb_score() {
     elif [ "$rc" != 0 ]; then
       why="the score command ended with exit status $rc"
     else
-      last=$(grep . "$tmp/out" | tail -n 1)
+      last=$(grep . "$tmp/fence/out" | tail -n 1)
       re='^SCORE (-?[0-9]+(\.[0-9]+)?)(;.*)?$'
       if [[ $last =~ $re ]]; then
         score=${BASH_REMATCH[1]}
@@ -958,7 +1157,7 @@ fm_climb_round() {
   fm_climb_round_prompt "$dir/spec.md" "$climb" "$best_line" "$dir/results" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
   if ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" builder "$fence" "$state" "$data" "$wt"; then
-    rm -rf "${fence:?}"
+    _fm_climb_fence_end "$fence"
     _fm_sr_stop "$state" "$data" "$id" "the climb's builder worker on $model cannot start: ${FM_CLIMB_WHY}"
     printf 'round-stopped\n'
     return 0
@@ -967,7 +1166,7 @@ fm_climb_round() {
   read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
   _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_ROUND_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$wt" "${FM_CLIMB_ARGV[@]}" || rc=$?
   ended=$(date +%s)
-  rm -rf "${fence:?}"
+  _fm_climb_fence_end "$fence"
   usage=$(_fm_climb_usage "$record")
   fresh=$(_fm_climb_spent "$usage")
   # The copy as the builder left it is kept before anything is judged or undone.
@@ -1452,6 +1651,103 @@ _fm_climb_published() {
     printf 'the branch %s as pushed to %s is at %s, not at %s, the version the held-back cases scored\n' "$branch" "$remote" "${pushed:-nothing it could read}" "$rev"
     return 1
   fi
+  _fm_climb_pr_head "$1" "$2" "$3" "$rev"
+}
+
+# _fm_climb_pr_head <state> <meta> <id> <rev>: succeed when the pull request
+# the task reported (its pr= record, else the URL on its last done line) is
+# open, built from the task's branch, and has <rev> as its head, as GitHub
+# reads it now; else print why and fail.
+_fm_climb_pr_head() {
+  local branch url line json head name open
+  branch=$(fm_meta_get "$2" branch)
+  url=$(fm_meta_get "$2" pr)
+  if [ -z "$url" ]; then
+    line=$(last_status_line "$1/$3.status" 2>/dev/null) || line=
+    url=$(printf '%s\n' "$line" | grep -o 'https://[^ ]*/pull/[0-9][0-9]*' | head -n 1)
+  fi
+  if [ -z "$url" ]; then
+    printf 'no pull request address was recorded, so its head cannot be checked against %s, the version the held-back cases scored\n' "$4"
+    return 1
+  fi
+  json=$(fm_run_timed 60 gh pr view "$url" --json headRefOid,headRefName,state 2>/dev/null) || json=
+  head=$(printf '%s' "$json" | jq -r '.headRefOid // empty' 2>/dev/null)
+  name=$(printf '%s' "$json" | jq -r '.headRefName // empty' 2>/dev/null)
+  open=$(printf '%s' "$json" | jq -r '.state // empty' 2>/dev/null)
+  if [ -z "$head" ]; then
+    printf 'the head of the pull request %s cannot be read, so it cannot be checked against %s, the version the held-back cases scored\n' "$url" "$4"
+    return 1
+  elif [ "$name" != "$branch" ] || [ "$open" != OPEN ]; then
+    printf 'the pull request %s is %s from the branch %s, not open from %s\n' "$url" "${open:-in an unknown state}" "${name:-unknown}" "$branch"
+    return 1
+  elif [ "$head" != "$4" ]; then
+    printf 'the pull request %s has its head at %s, not at %s, the version the held-back cases scored\n' "$url" "$head" "$4"
+    return 1
+  fi
+}
+
+# fm_climb_rescore <state> <data> <meta> <id> <now>: after a review round's
+# fix session, score the branch's new commit as the delivery scored the
+# first: every floor passing on the visible and the held-back cases, the
+# visible score still meeting every Target, the held-back score still better
+# than its start by more than its noise, and the branch clean at that commit
+# before and after. It then becomes deliver_rev, and the run finishes once
+# the branch, here, as pushed, and as the pull request's head, is there
+# (_fm_climb_published). Anything else stops the run saying not to merge.
+# Scoring after delivery is outside the hours cap, each bounded by
+# climb-score-limit. Prints finished or stopped.
+fm_climb_rescore() {
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb wt branch head tip round out rc set score failed why hb=''
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  round=$(fm_session_runner_get "$state" "$id" round)
+  head=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || head=
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  why=
+  if [ "$head" != "$branch" ] || [ -z "$tip" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+    why="the project copy $wt is not the branch $branch, clean"
+  elif [ "$tip" != "$(fm_session_runner_get "$state" "$id" deliver_rev)" ]; then
+    for set in visible held-back; do
+      rc=0
+      FM_CLIMB_DEADLINE=$(( $(date +%s) + FM_CLIMB_SCORE_LIMIT + 60 ))
+      out=$(FM_CLIMB_DEADLINE=$FM_CLIMB_DEADLINE fm_climb_score "$state" "$id" "$wt" "$tip" "$set" "review-$round-$set") || rc=$?
+      score=$(_fm_sr_kv "$out" score)
+      failed=$(_fm_sr_kv "$out" failed)
+      if [ "$rc" = 2 ]; then
+        why="the climb's scorer lock broke: $(_fm_sr_kv "$out" why)"
+      elif [ "$rc" != 0 ]; then
+        why="scoring them on the $set cases was void: $(_fm_sr_kv "$out" why)"
+      elif [ -n "$failed" ]; then
+        why="on the $set cases the $(printf '%s' "$failed" | sed 's/,/, /g') floor failed"
+      elif [ "$set" = visible ] && ! _fm_climb_target_met "$climb" "$score"; then
+        why="they score $score on the visible cases, which no longer meets the target"
+      elif [ "$set" = held-back ] && ! _fm_climb_better "$score" "$(fm_session_runner_get "$state" "$id" hb_start)" \
+        "$(_fm_sr_kv "$climb" score_dir)" "$(fm_session_runner_get "$state" "$id" hb_noise)"; then
+        why="they score $score on the held-back cases, no longer better than the start by more than the noise"
+      fi
+      [ -z "$why" ] || break
+      [ "$set" != held-back ] || hb=$score
+    done
+    if [ -z "$why" ]; then
+      if [ "$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null)" != "$tip" ] \
+        || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+        why="the branch $branch moved while they were scored"
+      else
+        fm_session_runner_set "$state" "$id" "deliver_rev=$tip" "hb_final=$hb"
+      fi
+    fi
+  fi
+  [ -n "$why" ] || ! why=$(_fm_climb_published "$state" "$meta" "$id") || why=
+  if [ -n "$why" ]; then
+    _fm_sr_stop "$state" "$data" "$id" "review round $round's fixes cannot be delivered: $why; do not merge the pull request until a scored version is its head"
+    printf 'stopped\n'
+    return 0
+  fi
+  fm_session_runner_set "$state" "$id" outcome=finished reason=
+  _fm_sr_write_report "$data" "$state" "$id"
+  printf 'finished\n'
 }
 
 # fm_climb_heldback <state> <data> <meta> <id> <now>: score the best version
@@ -1584,6 +1880,7 @@ _fm_climb_phase_step() {
       [ "$why" = climbing ] || printf '%s\n' "$why"
       ;;
     climb-heldback) fm_climb_heldback "$state" "$data" "$meta" "$id" "$now" ;;
+    climb-rescore) fm_climb_rescore "$state" "$data" "$meta" "$id" "$now" ;;
     *) printf '%s\n' "$phase" ;;
   esac
 }

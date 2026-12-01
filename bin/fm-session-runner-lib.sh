@@ -1461,6 +1461,12 @@ fm_session_runner_task() {
   if [ "$outcome" = closing ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    # A climb's fixes are scored before the run finishes (fm_climb_rescore).
+    if [ "$mode" = climb-review ]; then
+      fm_session_runner_set "$state" "$id" phase=climb-rescore review_pending=0
+      fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"
+      return 0
+    fi
     fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
     _fm_sr_write_report "$data" "$state" "$id"
     printf 'finished\n'
@@ -1650,10 +1656,10 @@ fm_session_runner_review() {
   local since=
   [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
   fm_session_runner_config "$config" || true
-  # A climb finishes only through its own check of the pushed branch.
-  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] \
-    && [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
-    echo "error: $id is a climb that has not finished, so a review round cannot start" >&2
+  # A climb finishes only through its own check that a scored version is
+  # pushed and is its pull request's head, a review round's fixes included.
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+    echo "error: $id is a climb whose latest version has not been scored and delivered, so a review round cannot start" >&2
     return 1
   fi
   if [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then

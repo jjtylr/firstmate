@@ -680,11 +680,17 @@ A reading counts only when the command exits 0 and its last line names every flo
 `scorer/` may hold only plain files and folders, since a symbolic link would let the scored command change without its fingerprint changing; anything else fails the dry run.
 Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch, or a file it cannot read, stops the climb.
 Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own).
-Every worker and every scoring runs inside a macOS sandbox (`sandbox-exec`) that lets it read and write only its own folder among the home's records: the project copy for the builder, the private folder for the scorer.
-It cannot read the home's `state/`, `data/`, or `config/`, so a builder never reaches the private folder, the scorer worker's prompt, or the climb board, and it cannot read `~/.ssh`, gh's config, or git's stored credentials.
-It cannot run `gh`, `gh-axi`, the board command, or a git credential helper, it runs without GitHub tokens or an SSH agent, and it can connect only to HTTPS (port 443) and DNS, so the Bridge's port and SSH are out of reach.
+Every worker and every scoring runs inside a macOS sandbox (`sandbox-exec`) built for it.
+It may write only its own folders (the project copy for the builder, the private folder for the scorer worker, a scoring's fresh copy) and its own temporary folder.
+In the home folder it may read only the tool folders on `PATH`, git's own settings, and its harness's own files, which it may not change apart from Pi's sign-in file and settings lock.
+The home's `state/`, `data/`, and `config/`, `~/.ssh`, gh's config, git's stored credentials, other climb steps' temporary folders, and firstmate's Claude temporary folder show it file names but never contents.
+A project copy's git metadata, a linked copy's shared metadata included, may be read but never written, since the runner runs git there outside the sandbox.
+It cannot run `gh`, `gh-axi`, the board command, a git credential helper, the keychain tool, `open`, `osascript`, or `launchctl`; it gets a bare environment, with no tokens, SSH agent, or other secrets beyond its harness's own `ANTHROPIC_` or `PI_` variables; and whatever it leaves running is stopped when it ends.
+A worker can connect only to HTTPS (port 443) and DNS, so the Bridge's port and SSH are out of reach, and it holds no GitHub credential to use over HTTPS.
+A scoring, and every program it runs on the version being scored, reaches no network at all and may read only `scorer/`, so held-back cases and the private records cannot leave it.
+A worker on Claude signs in through a relay outside the sandbox that runs the keychain tool only for Claude's own sign-in items, so no other keychain item, gh's included, is in reach.
 A machine without `sandbox-exec` cannot start a climb.
-One opening stays: a worker on Claude keeps the macOS keychain tool, because Claude signs in through it, so it could still ask the login keychain for a stored password; a worker on any other harness is refused that tool.
+The sandbox stops a worker's ordinary tools; since it runs as the same user, it is not proof against a deliberate escape through the system's other services.
 As a second check, a round whose session record names the private folder or the climb's records is void and undone.
 
 ### Dry run
