@@ -676,7 +676,8 @@ Each part of the spec goes only to its own worker: the builder gets its `### Bui
 The private folder is `data/climbs/<repo>/<issue>/` in the home, from the brief's `Spec:` issue link (else the project's name and the task id), outside every project copy; `bin/fm-climb-lib.sh`'s header lists its files.
 It holds the spec as it stood when the climb started, which is the only copy the climb reads, so editing the issue mid-climb changes nothing.
 The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
-Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch stops the climb.
+`scorer/` may hold only plain files and folders, since a symbolic link would let the scored command change without its fingerprint changing; anything else fails the dry run.
+Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch, or a file it cannot read, stops the climb.
 Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own).
 Every worker and every scoring runs inside a macOS sandbox (`sandbox-exec`) that lets it read and write only its own folder among the home's records: the project copy for the builder, the private folder for the scorer.
 It cannot read the home's `state/`, `data/`, or `config/`, so a builder never reaches the private folder, the scorer worker's prompt, or the climb board, and it cannot read `~/.ssh`, gh's config, or git's stored credentials.

@@ -304,6 +304,7 @@ if [ "$1" = scorer ]; then
   # mode in turn: good, noisy (visible scores alternate by one), lax (floors
   # never fail), flat (worse.patch makes it better), garbled (no SCORE line),
   # empty (delivers nothing), slow (the first scoring takes two seconds),
+  # linked (scorer/score is a link to a file outside scorer/),
   # fitted (the held-back cases always score as the start does).
   run=$(grep -c '^scorer ' "$log/calls")
   mode=$(printf '%s\n' ${FM_TEST_SCORER_MODES:-good} | sed -n "${run}p")
@@ -330,6 +331,8 @@ echo "ran some tests"
 echo "SCORE $n; all-run=$run; all-pass=$ok"
 SCORE
     chmod +x scorer/score
+    # linked: the score command is a link to a file outside scorer/.
+    if [ "$mode" = linked ]; then mv scorer/score "$log/linked-score"; ln -s "$log/linked-score" scorer/score; fi
     worse=60
     [ "$mode" != flat ] || worse=29
     printf 'diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-30\n+%s\n' "$worse" > scorer/worse.patch
@@ -482,6 +485,22 @@ test_climb_lock() {
   chmod u+w "$dir/lock"
   printf 'x  scorer/new\n' >> "$dir/lock"
   assert_contains "$(fm_climb_lock_ok "$STATE" w6 "$dir")" "the scorer's lock list" 'an edited lock is caught'
+  rm -f "$dir/lock" "$STATE/w6.session-runner"
+  chmod -R u+w "$dir/scorer"
+  printf 'echo SCORE 2\n' > "$dir/outside"
+  ln -s "$dir/outside" "$dir/scorer/link"
+  fm_climb_lock "$STATE" w6 "$dir" && fail 'a scorer folder holding a link cannot be locked'
+  rm -f "$dir/scorer/link"
+  fm_climb_lock "$STATE" w6 "$dir" || fail 'without the link it locks'
+  chmod u+w "$dir/scorer/score"
+  rm -f "$dir/scorer/score"
+  ln -s "$dir/outside" "$dir/scorer/score"
+  assert_contains "$(fm_climb_lock_ok "$STATE" w6 "$dir")" 'is no longer a plain file' 'a locked file swapped for a link is caught'
+  rm -f "$dir/scorer/score"
+  printf 'echo SCORE 1\n' > "$dir/scorer/score"
+  fm_climb_lock_ok "$STATE" w6 "$dir" || fail 'the file put back, it passes'
+  printf 'echo SCORE 3\n' > "$dir/outside"
+  fm_climb_lock_ok "$STATE" w6 "$dir" || fail 'and a file outside scorer/ is no part of the lock'
   fm_test_remove_tree "$dir"
   pass 'the locked scorer catches any change'
 }
@@ -563,13 +582,26 @@ test_climb_dryrun_unreadable() {
   dry_task w2 'empty garbled'
   step w2 >/dev/null
   assert_equals dryrun-retry "$(step w2)" 'a scorer that delivered nothing fails the dry run'
-  assert_equals "$(printf 'scorer/score is missing or not executable\nscorer/worse.patch is missing\nscorer/broken-all-run.patch is missing\nscorer/broken-all-pass.patch is missing')" \
+  assert_equals "$(printf 'scorer/score is missing, not executable, or not a plain file\nscorer/worse.patch is missing\nscorer/broken-all-run.patch is missing\nscorer/broken-all-pass.patch is missing')" \
     "$(cat "$CLIMB_DIR/dryrun-1.why")" 'naming what is missing'
   step w2 >/dev/null
   assert_equals dryrun-failed "$(step w2)" 'a score line it cannot read fails it too'
   assert_contains "$(crec w2 reason)" 'then scoring the starting version: its last line is not SCORE <number>; <floor>=pass|fail; ... (exit status 0)' 'as a void reading'
   assert_equals '"void"' "$(jq -c 'select(.kind == "scoring") | .reading' "$CLIMB_DIR/results" | head -n 1)" 'recorded as void'
   pass 'a missing or unreadable scorer fails the dry run'
+}
+
+test_climb_dryrun_linked_scorer() {
+  dry_task w2 'linked linked'
+  step w2 >/dev/null
+  assert_equals dryrun-retry "$(step w2)" 'a score command delivered as a link fails the dry run'
+  assert_equals "$(printf 'scorer/score is missing, not executable, or not a plain file\nscorer/score is not a plain file or folder, so the lock could not hold it')" \
+    "$(cat "$CLIMB_DIR/dryrun-1.why")" 'saying the lock could not hold it'
+  assert_equals '[]' "$(jq -sc 'map(select(.kind == "scoring"))' "$CLIMB_DIR/results")" 'before it is ever run'
+  step w2 >/dev/null
+  assert_equals dryrun-failed "$(step w2)" 'twice stops the climb'
+  assert_equals '' "$(crec w2 climb_lock)" 'with nothing locked'
+  pass 'a scorer the lock cannot hold whole fails its dry run'
 }
 
 test_climb_dryrun_slow_scorer() {
@@ -1246,7 +1278,7 @@ test_climb_end_to_end_flat() {
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
-  test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer \
+  test_climb_dryrun_unreadable test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \

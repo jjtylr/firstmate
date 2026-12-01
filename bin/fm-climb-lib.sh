@@ -39,7 +39,9 @@
 # again, and reads the last line, `SCORE <number>; <floor>=pass|fail; ...`,
 # which must name every Floor of the spec. Anything else is a void reading.
 #
-# DRY RUN (fm_climb_dryrun). Before round 1: the scorer's deliverables exist;
+# DRY RUN (fm_climb_dryrun). Before round 1: the scorer's deliverables exist
+# and scorer/ holds only plain files and folders (the lock list refuses
+# anything else, a symbolic link above all);
 # the starting version scores twice on visible and twice on held-back cases
 # (the gap of each pair is its noise, the middle its starting score) and
 # passes every floor; worse.patch scores worse than the start by more than
@@ -470,13 +472,27 @@ fm_climb_scorer() {
 }
 
 # _fm_climb_lock_list <dir>: "<sha256>  scorer/<path>" for every scorer file,
-# sorted by path.
+# sorted by path. Fails, printing nothing, when scorer/ holds anything but
+# plain files and folders (a symbolic link, a device), a name with a line
+# break, nothing at all, or a file or folder it cannot read.
 _fm_climb_lock_list() {
-  local f sum
-  ( cd "$1" && find scorer -type f -print 2>/dev/null | LC_ALL=C sort ) | while IFS= read -r f; do
-    sum=$(_fm_climb_sha "$1/$f") || return 1
-    printf '%s  %s\n' "$sum" "$f"
-  done
+  perl -MFile::Find -MDigest::SHA -e '
+    my (@out, $bad);
+    local $SIG{__WARN__} = sub { $bad = 1 };
+    chdir $ARGV[0] or exit 1;
+    lstat "scorer" && -d _ or exit 1;
+    find({ no_chdir => 1, wanted => sub {
+      my $p = $File::Find::name;
+      return if $bad;
+      lstat $p or do { $bad = 1; return };
+      return if -d _;
+      if (!-f _ || $p =~ /\n/) { $bad = 1; return }
+      my $d = Digest::SHA->new(256);
+      eval { $d->addfile($p, "b"); 1 } or do { $bad = 1; return };
+      push @out, $d->hexdigest . "  $p";
+    } }, "scorer");
+    exit 1 if $bad || !@out;
+    print "$_\n" for sort @out;' "$1"
 }
 
 # fm_climb_lock <state> <id> <dir>: make the scorer files read-only, write
@@ -484,8 +500,8 @@ _fm_climb_lock_list() {
 # climb_lock in the run record.
 fm_climb_lock() {
   local state=$1 id=$2 dir=$3 list sum
+  list=$(_fm_climb_lock_list "$dir") || return 1
   find "$dir/scorer" -type f -exec chmod a-w {} + 2>/dev/null || return 1
-  list=$(_fm_climb_lock_list "$dir") && [ -n "$list" ] || return 1
   rm -f "$dir/lock"
   printf '%s\n' "$list" > "$dir/lock" || return 1
   chmod a-w "$dir/lock"
@@ -496,7 +512,7 @@ fm_climb_lock() {
 # fm_climb_lock_ok <state> <id> <dir>: succeed while the scorer is as locked
 # (or not yet locked); else print what changed and fail.
 fm_climb_lock_ok() {
-  local state=$1 id=$2 dir=$3 want sum
+  local state=$1 id=$2 dir=$3 want sum list
   want=$(fm_session_runner_get "$state" "$id" climb_lock)
   [ -n "$want" ] || return 0
   sum=$(_fm_climb_sha "$dir/lock" 2>/dev/null) || sum=
@@ -504,7 +520,11 @@ fm_climb_lock_ok() {
     printf "the scorer's lock list %s/lock changed or is gone\n" "$dir"
     return 1
   fi
-  if [ "$(_fm_climb_lock_list "$dir")" != "$(cat "$dir/lock")" ]; then
+  if ! list=$(_fm_climb_lock_list "$dir"); then
+    printf 'a scorer file in %s/scorer cannot be read or is no longer a plain file\n' "$dir"
+    return 1
+  fi
+  if [ "$list" != "$(cat "$dir/lock")" ]; then
     printf 'a scorer file in %s/scorer changed, appeared, or went missing since the lock\n' "$dir"
     return 1
   fi
@@ -615,7 +635,11 @@ fm_climb_dryrun() {
   climb=$(fm_session_runner_climb "$dir/spec.md")
   sdir=$(_fm_sr_kv "$climb" score_dir)
   names=$(_fm_sr_kv_all "$climb" floor | cut -d ' ' -f 1)
-  [ -x "$dir/scorer/score" ] || reasons+=("scorer/score is missing or not executable")
+  [ -f "$dir/scorer/score" ] && [ ! -L "$dir/scorer/score" ] && [ -x "$dir/scorer/score" ] \
+    || reasons+=("scorer/score is missing, not executable, or not a plain file")
+  while IFS= read -r f; do
+    reasons+=("$f is not a plain file or folder, so the lock could not hold it")
+  done < <(cd "$dir" 2>/dev/null && find scorer ! -type f ! -type d -print 2>/dev/null)
   [ -f "$dir/scorer/worse.patch" ] || reasons+=("scorer/worse.patch is missing")
   for f in $names; do
     [ -f "$dir/scorer/broken-$f.patch" ] || reasons+=("scorer/broken-$f.patch is missing")
