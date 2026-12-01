@@ -88,7 +88,19 @@
 # the time limit of one scorer worker; climb-score-seconds=<n> (180), the
 # longest one scoring may take without the Gates for release yes;
 # climb-score-limit=<n> (1800), the time limit of one scoring;
-# climb-round-seconds=<n> (3600), the time limit of one builder worker.
+# climb-round-seconds=<n> (3600), the time limit of one builder worker;
+# climb-board=<board command> and climb-board-as=<speaker>, both needed to
+# publish the climb board (below).
+#
+# THE CLIMB BOARD (fm_climb_board). Once the dry run passes, every step
+# rewrites data/<task>/climb-board.html: the goal, where the climb stands, a
+# chart of the score per round (shapes and words, never colour alone), the
+# Report fields, and a table of rounds. Firstmate's runner publishes it, never
+# a worker: with both board keys set, `<board command> publish
+# climb-<repo>-<issue> <page> --as <speaker> --json`, --new with --repo the
+# first time and --expect-revision after, whenever the page changed. A failed
+# publish is kept as board_error in the run record and never stops the climb.
+# The private folder's path never reaches the page.
 
 # fm_climb_config <config-dir>: read the climb's keys.
 fm_climb_config() {
@@ -97,10 +109,16 @@ fm_climb_config() {
   FM_CLIMB_SCORE_SECS=180
   FM_CLIMB_SCORE_LIMIT=1800
   FM_CLIMB_ROUND_SECS=3600
+  FM_CLIMB_BOARD=''
+  FM_CLIMB_BOARD_AS=''
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     key=${line%%=*}
     value=${line#*=}
+    case "$key" in
+      climb-board) FM_CLIMB_BOARD=$value; continue ;;
+      climb-board-as) FM_CLIMB_BOARD_AS=$value; continue ;;
+    esac
     case "$value" in '' | 0* | *[!0-9]*) continue ;; esac
     case "$key" in
       climb-scorer-seconds) FM_CLIMB_SCORER_SECS=$value ;;
@@ -836,6 +854,8 @@ _fm_climb_stop() {
   elif [ -n "$rev" ]; then
     reason="$reason; no round was kept, so nothing is opened"
   fi
+  [ -z "$(fm_session_runner_get "$state" "$id" best)" ] \
+    || reason="$reason; the climb board is $(fm_climb_board_place "$state" "$data" "$id")"
   _fm_sr_stop "$state" "$data" "$id" "$reason"
 }
 
@@ -914,6 +934,181 @@ fm_climb_fields() {
   ' "$dir/results" 2>/dev/null
 }
 
+# fm_climb_board_place <state> <data> <id>: where the climb board is: its
+# Bridge address once published, else the page on disk.
+fm_climb_board_place() {
+  local url
+  url=$(fm_session_runner_get "$1" "$3" board_url)
+  printf '%s\n' "${url:-$2/$3/climb-board.html}"
+}
+
+# _fm_climb_board_status <state> <id>: one plain sentence on where the climb
+# stands, for the board's summary and its publish note.
+_fm_climb_board_status() {
+  local state=$1 id=$2 reason n
+  reason=$(fm_session_runner_get "$state" "$id" reason)
+  n=$(fm_session_runner_get "$state" "$id" rounds)
+  case "$(fm_session_runner_get "$state" "$id" outcome)" in
+    stopped) printf 'Stopped after %s rounds: %s.\n' "${n:-0}" "${reason%%; the climb board is*}"; return 0 ;;
+    finished) printf 'Finished after %s rounds: its pull request is open.\n' "${n:-0}"; return 0 ;;
+  esac
+  case "$(fm_session_runner_get "$state" "$id" phase)" in
+    climb-heldback) printf 'Reached its target after %s rounds; the held-back cases are scored next.\n' "${n:-0}" ;;
+    climb-deliver) printf 'Reached its target after %s rounds and improved on the held-back cases; its pull request is being opened.\n' "${n:-0}" ;;
+    *) printf 'Climbing: %s rounds run so far, round %s next.\n' "${n:-0}" "$(( ${n:-0} + 1 ))" ;;
+  esac
+}
+
+# _fm_climb_board_page: the board's HTML from the folder's results on stdin
+# (slurped) and the --arg values fm_climb_board passes.
+# shellcheck disable=SC2016 # the dollar signs are jq variables.
+_FM_CLIMB_BOARD_JQ='
+def r1: (. * 10 | round) / 10;
+def shown: if . == null then "" else (. * 1000 | round / 1000 | tostring) end;
+def esc: tostring | split($dir) | join("the climb'"'"'s private folder") | @html;
+def unit: if $score_unit == "" or $score_unit == $score_name then "" else " (\($score_unit))" end;
+def word: {kept: "kept", undone: "undone", "no-change": "changed nothing", void: "void"}[.] // .;
+($start | tonumber) as $s | ($noise | tonumber) as $nz
+| ($targets | fromjson) as $tg
+| [.[] | select(.kind == "round")] | sort_by(.round) as $rounds
+| ($rounds | length) as $n
+| (reduce $rounds[] as $r ([$s]; . + [if $r.outcome == "kept" and $r.score != null then $r.score else .[-1] end])) as $best
+| ([$s] + [$rounds[] | .score | select(. != null)] + [$tg[] | .num] + [$best[] | (. + $nz), (. - $nz)]) as $vals
+| ($vals | min) as $lo0 | ($vals | max) as $hi0
+| (if $hi0 == $lo0 then 1 else ($hi0 - $lo0) * 0.08 end) as $pad
+| ($lo0 - $pad) as $lo | ($hi0 + $pad) as $hi
+| 640 as $W | 336 as $H | 64 as $L | 24 as $R | 28 as $T | 76 as $B
+| (($W - $L - $R) / ([$n, 1] | max)) as $dx
+| def x(i): ($L + i * $dx) | r1;
+  def y(v): ($T + ($hi - v) / ($hi - $lo) * ($H - $T - $B)) | r1;
+  def pts(f): map("\(.[0]),\(.[1] | f | y(.))") | join(" ");
+  ($H - 36) as $strip
+| (if $n == 0 then [[x(0), $s], [x(1), $s]]
+   else [range(0; $n) as $i | [x($i), $best[$i]], [x($i + 1), $best[$i]]] + [[x($n), $best[$n]]] end) as $step
+| (if $nz > 0 then "<polygon class=\"band\" points=\"\($step | pts(. + $nz)) \($step | reverse | pts(. - $nz))\"><title>The noise band: a round counts only beyond it</title></polygon>" else "" end) as $band
+| ([$lo0, $hi0] + (if $hi0 - $lo0 > 0 then [($lo0 + $hi0) / 2] else [] end) | unique) as $ticks
+| ($rounds | map(
+    (x(.round)) as $px
+    | "\("Round \(.round): \(.outcome | word)\(if .line then ", \(.line)" else "" end)" | esc)" as $tip
+    | if .score != null and .outcome == "kept" then "<circle cx=\"\($px)\" cy=\"\(y(.score))\" r=\"5.5\" class=\"mark\"><title>\($tip)</title></circle>"
+      elif .score != null then "<circle cx=\"\($px)\" cy=\"\(y(.score))\" r=\"5.5\" class=\"mark hollow\"><title>\($tip)</title></circle>"
+      elif .outcome == "void" then "<path d=\"M\($px - 5) \($strip - 5) L\($px + 5) \($strip + 5) M\($px - 5) \($strip + 5) L\($px + 5) \($strip - 5)\" class=\"line\"><title>\($tip)</title></path>"
+      else "<rect x=\"\($px - 5)\" y=\"\($strip - 5)\" width=\"10\" height=\"10\" class=\"mark hollow\"><title>\($tip)</title></rect>" end) | join("")) as $marks
+| "<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta name=\"ripplez-kit\" content=\"report\">
+<title>\("Climb for \($repo) issue \($issue)" | esc)</title>
+<style>
+.climb-chart { width: 100%; max-width: 760px; height: auto; color: inherit; }
+.climb-chart text { fill: currentColor; font-size: 12px; }
+.climb-chart .line { fill: none; stroke: currentColor; stroke-width: 2; }
+.climb-chart .axis { fill: none; stroke: currentColor; stroke-width: 1; }
+.climb-chart .target { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 7 5; }
+.climb-chart .band { fill: currentColor; fill-opacity: 0.14; stroke: none; }
+.climb-chart .mark { fill: currentColor; stroke: currentColor; stroke-width: 2; }
+.climb-chart .hollow { fill: none; }
+</style>
+</head>
+<body>
+<main class=\"rz-page\">
+<p class=\"rz-meta\">\("Climb · \($repo) issue \($issue) · task \($task)" | esc)</p>
+<h1>\($goal | gsub("\\*\\*"; "") | esc)</h1>
+<p class=\"rz-lede\">\($status | esc)</p>
+<h2>Score per round</h2>
+<p>\("The score is \($score_name)\(unit), and \($score_dir) is better." | esc)\(if ($tg | length) > 0 then " " + ("The target is \($tg | map("\(.num) or \(.dir)") | join(" and "))." | esc) else "" end)</p>
+<figure>
+<svg class=\"climb-chart\" viewBox=\"0 0 \($W) \($H)\" role=\"img\" aria-labelledby=\"climb-chart-title climb-chart-desc\">
+<title id=\"climb-chart-title\">\("\($score_name) per round" | esc)</title>
+<desc id=\"climb-chart-desc\">\("The start scored \($s | shown); after \($n) rounds the best is \($best[-1] | shown)\(if ($tg | length) > 0 then "; the target is \($tg | map("\(.num) or \(.dir)") | join(" and "))" else "" end)." | esc)</desc>
+\($band)
+<polyline class=\"axis\" points=\"\($L),\($T - 8) \($L),\($H - $B) \($W - $R),\($H - $B)\"/>
+\($ticks | map("<text x=\"\($L - 8)\" y=\"\(y(.) + 4)\" text-anchor=\"end\">\(shown)</text>") | join(""))
+\([range(0; $n + 1)] | map("<text x=\"\(x(.))\" y=\"\($H - $B + 18)\" text-anchor=\"middle\">\(if . == 0 then "start" else tostring end)</text>") | join(""))
+<text x=\"\($L)\" y=\"\($T - 14)\">\("\($score_name)\(unit), \($score_dir) is better" | esc)</text>
+<text x=\"\($L - 8)\" y=\"\($strip + 4)\" text-anchor=\"end\">not scored</text>
+<text x=\"\(($L + $W - $R) / 2)\" y=\"\($H - 4)\" text-anchor=\"middle\">round</text>
+\($tg | map("<line class=\"target\" x1=\"\($L)\" x2=\"\($W - $R)\" y1=\"\(y(.num))\" y2=\"\(y(.num))\"><title>\("Target: \(.num) or \(.dir)" | esc)</title></line><text x=\"\($W - $R)\" y=\"\(y(.num) - 6)\" text-anchor=\"end\">\("target \(.num)" | esc)</text>") | join(""))
+<polyline class=\"line\" points=\"\($step | pts(.))\"><title>The best score so far</title></polyline>
+<rect x=\"\(x(0) - 5)\" y=\"\(y($s) - 5)\" width=\"10\" height=\"10\" class=\"mark\"><title>\("The start: \($s | shown)" | esc)</title></rect>
+\($marks)
+</svg>
+<figcaption>
+<ul>
+<li>Filled square: the starting version.</li>
+<li>Filled circle: a round that was kept.</li>
+<li>Hollow circle: a round that was scored and undone, for no real gain or a failed floor.</li>
+<li>Hollow square on the bottom row: a round that changed nothing or changed a path it may not, so it was not scored.</li>
+<li>Cross on the bottom row: a void round (the builder failed, or the scoring could not be read).</li>
+<li>Solid line: the best score so far.</li>
+<li>Dashed line: the target.</li>
+\(if $nz > 0 then "<li>" + ("Shaded band: the noise (\($nz | shown)) around the best score; a round counts only beyond it." | esc) + "</li>" else "<li>No shaded band: the starting version scored the same twice, so the noise is 0.</li>" end)
+</ul>
+</figcaption>
+</figure>
+<h2>Report</h2>
+<ul>
+\($fields | split("\n") | map(select(startswith("- ")) | "<li>\(.[2:] | esc)</li>") | join("\n"))
+</ul>
+<h2>Rounds</h2>
+\(if $n == 0 then "<p>No round has run yet.</p>" else
+"<table>
+<thead><tr><th>Round</th><th>Result</th><th>Score</th><th>Why</th><th>Minutes</th><th>Tokens</th></tr></thead>
+<tbody>
+\($rounds | map("<tr data-rz-card><td>\(.round)</td><td>\(.outcome | word | esc)</td><td>\(if .line then "<code>\(.line | esc)</code>" else "not scored" end)</td><td>\(.why // "" | esc)</td><td>\(((.ended - .started) / 60) | r1)</td><td>\(if .tokens then (.tokens.input + .tokens.output + .tokens.cache_write) else "unknown" end)</td></tr>") | join("\n"))
+</tbody>
+</table>" end)
+</main>
+</body>
+</html>"
+'
+
+# fm_climb_board <state> <data> <id>: rewrite the climb board and, when both
+# board keys are set (fm_climb_config) and the page changed, publish it. Does
+# nothing before the dry run passes, prints nothing, and never fails.
+fm_climb_board() {
+  local state=$1 data=$2 id=$3 dir climb page sum repo issue slug status out err rc=0 rev url
+  local -a how
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  [ -n "$(fm_session_runner_get "$state" "$id" best)" ] && [ -f "$dir/spec.md" ] || return 0
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  issue=${dir##*/}
+  repo=${dir%/*}
+  repo=${repo##*/}
+  page=$data/$id/climb-board.html
+  status=$(_fm_climb_board_status "$state" "$id")
+  mkdir -p "$data/$id"
+  jq -rs --arg dir "$dir" --arg repo "$repo" --arg issue "$issue" --arg task "$id" --arg status "$status" \
+    --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$(_fm_sr_kv "$climb" score_name)" \
+    --arg score_unit "$(_fm_sr_kv "$climb" score_unit)" --arg score_dir "$(_fm_sr_kv "$climb" score_dir)" \
+    --arg targets "$(_fm_sr_kv_all "$climb" target | jq -Rsc 'split("\n") | map(select(. != "") | split(" ") | {name: .[0], num: (.[1] | tonumber), dir: .[2]})')" \
+    --arg start "$(fm_session_runner_get "$state" "$id" start_score)" --arg noise "$(fm_session_runner_get "$state" "$id" noise)" \
+    --arg fields "$(fm_climb_fields "$state" "$id")" "$_FM_CLIMB_BOARD_JQ" "$dir/results" > "$page.tmp" 2>/dev/null \
+    || { rm -f "$page.tmp"; return 0; }
+  mv -f "$page.tmp" "$page" || return 0
+  [ -n "${FM_CLIMB_BOARD:-}" ] && [ -n "${FM_CLIMB_BOARD_AS:-}" ] || return 0
+  sum=$(_fm_climb_sha "$page") || return 0
+  [ "$sum" != "$(fm_session_runner_get "$state" "$id" board_sha)" ] || return 0
+  slug=$(printf 'climb-%s-%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-')
+  slug=${slug%-}
+  rev=$(fm_session_runner_get "$state" "$id" board_rev)
+  if [ -n "$rev" ]; then how=(--expect-revision "$rev"); else how=(--new --repo "$repo"); fi
+  err=$(mktemp "${TMPDIR:-/tmp}/fm-climb-board.XXXXXX") || return 0
+  out=$(fm_run_timed 120 "$FM_CLIMB_BOARD" publish "$slug" "$page" --as "$FM_CLIMB_BOARD_AS" \
+    --note "$(printf '%s' "$status" | cut -c 1-300)" --json "${how[@]}" < /dev/null 2> "$err") || rc=$?
+  if [ "$rc" = 0 ] && rev=$(printf '%s' "$out" | jq -er '.revision' 2>/dev/null); then
+    url=$(printf '%s' "$out" | jq -r '.url // empty' 2>/dev/null)
+    fm_session_runner_set "$state" "$id" "board_rev=$rev" "board_url=$url" "board_sha=$sum" board_error=
+  else
+    out=$(grep . "$err" | tail -n 1 | tr -d '\r' | cut -c 1-200)
+    fm_session_runner_set "$state" "$id" "board_error=publishing the climb board as $slug failed (exit status $rc)${out:+: $out}"
+  fi
+  rm -f "$err"
+  return 0
+}
+
 # fm_climb_heldback <state> <data> <meta> <id> <now>: score the best version
 # on the held-back cases; better than the start by more than their noise,
 # with every floor passing, delivers it; anything else stops the climb.
@@ -975,8 +1170,15 @@ fm_climb_deliver() {
 # fm_climb_step <config> <state> <data> <meta> <id> <now>: one step of the
 # climb's current phase; prints what it did, and after a round the stop
 # rules' target-met or stopped. A climb that cannot start (_fm_climb_refusal,
-# fm_climb_start) is stopped with one `check: session-runner` wake.
+# fm_climb_start) is stopped with one `check: session-runner` wake. Every
+# step after the dry run passes rewrites the climb board (fm_climb_board).
 fm_climb_step() {
+  _fm_climb_phase_step "$@"
+  fm_climb_board "$2" "$3" "$5"
+}
+
+# _fm_climb_phase_step: fm_climb_step without the board.
+_fm_climb_phase_step() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 why phase dir k
   fm_climb_config "$config"
   if [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
@@ -1052,6 +1254,8 @@ fm_climb_task() {
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
     fm_session_runner_set "$state" "$id" outcome=finished reason=
     _fm_sr_write_report "$data" "$state" "$id"
+    fm_climb_config "$config"
+    fm_climb_board "$state" "$data" "$id"
     printf 'finished\n'
     return 0
   fi

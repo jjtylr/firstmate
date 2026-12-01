@@ -796,7 +796,7 @@ test_climb_stops_flat() {
   assert_equals round-no-change "$(climb_round w2 true)" 'two go on'
   assert_equals "$(printf 'round-undone\nstopped')" "$(climb_round w2 "printf '32\n' > n.txt")" 'the third flat round in a row stops the climb'
   assert_equals stopped "$(crec w2 outcome)" 'it is stopped'
-  assert_equals '3 rounds in a row brought no real gain; no round was kept, so nothing is opened' "$(crec w2 reason)" 'with why'
+  assert_equals "3 rounds in a row brought no real gain; no round was kept, so nothing is opened; the climb board is $DATA/w2/climb-board.html" "$(crec w2 reason)" 'with why, naming the climb board on disk'
   assert_equals 1 "$(wakes | grep -c 'session-runner w2 stopped')" 'firstmate is told once'
   assert_equals stopped "$(climb_round w2 "printf '10\n' > n.txt")" 'no further round runs'
   assert_equals 3 "$(crec w2 rounds)" 'after three rounds'
@@ -883,6 +883,7 @@ test_climb_target_then_heldback_improves_delivers() {
   assert_equals '{"phase":"climb-deliver","item":"deliver","ended_by":"pr"}' "$(jq -c 'select(.phase == "climb-deliver") | {phase, item, ended_by}' "$DATA/w2/sessions.jsonl")" \
     'the delivery session is recorded'
   assert_present "$DATA/w2/session-runner-report.md" 'with the report'
+  assert_contains "$(cat "$DATA/w2/climb-board.html")" 'Finished after 1 rounds: its pull request is open.' 'and the climb board says so'
 
   round_task w2
   sed -i.bak 's/^Screen: no$/Screen: yes, workshop-widgets/' "$CLIMB_DIR/spec.md"
@@ -979,6 +980,83 @@ test_climb_tick() {
   pass 'a pass runs a climb one detached step at a time'
 }
 
+# The board command stand-in: records each call, prints the Bridge's --json
+# answer with the next revision, or fails with FM_TEST_BOARD_FAIL=1.
+BOARD=$TMP_ROOT/board-standin.sh
+cat > "$BOARD" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FM_TEST_BOARD_LOG"
+[ "${FM_TEST_BOARD_FAIL:-0}" != 1 ] || { echo "board.py: the Bridge is not answering" >&2; exit 3; }
+n=$(grep -c . "$FM_TEST_BOARD_LOG")
+printf '{"created": true, "changed": true, "revision": %s, "url": "https://bridge.test/boards/%s"}\n' "$n" "$2"
+EOF
+chmod +x "$BOARD"
+
+test_climb_board() {
+  local page=$DATA/w2/climb-board.html log=$TMP_ROOT/board-calls n
+  export FM_TEST_BOARD_LOG=$log
+  rm -f "$log" "$CONFIG/session-runner"
+  round_task w2
+  assert_present "$page" 'the dry run that passes writes the climb board'
+  assert_contains "$(cat "$page")" '<meta name="ripplez-kit" content="report">' 'in the report kit'
+  assert_contains "$(cat "$page")" 'Climbing: 0 rounds run so far, round 1 next.' 'saying where the climb stands'
+  assert_contains "$(cat "$page")" 'No round has run yet.' 'before any round'
+  assert_absent "$log" 'nothing is published without the board keys'
+  printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
+  assert_equals round-kept "$(climb_round w2 "printf '25\n' > n.txt")" 'a kept round'
+  assert_equals "publish climb-widgets-7 $page --as main --note Climbing: 1 rounds run so far, round 2 next. --json --new --repo widgets" \
+    "$(cat "$log")" 'is published by the runner, new the first time, under the spec issue'
+  assert_equals "$(printf '1\nhttps://bridge.test/boards/climb-widgets-7')" \
+    "$(printf '%s\n' "$(crec w2 board_rev)" "$(crec w2 board_url)")" 'and its revision and address are kept'
+  assert_equals round-undone "$(climb_round w2 "printf '31\n' > n.txt")" 'an undone round'
+  assert_contains "$(sed -n 2p "$log")" '--json --expect-revision 1' 'updates the board at the revision it last saw'
+  fm_climb_config "$CONFIG"
+  fm_climb_board "$STATE" "$DATA" w2
+  assert_equals 2 "$(grep -c . "$log")" 'a page that did not change is not published again'
+  assert_equals round-void "$(FM_TEST_BOARD_FAIL=1 climb_round w2 "exit 3")" 'a void round'
+  assert_contains "$(crec w2 board_error)" 'publishing the climb board as climb-widgets-7 failed (exit status 3): board.py: the Bridge is not answering' \
+    'whose publish fails keeps why'
+  assert_equals running "$(crec w2 outcome)" 'and the climb goes on'
+  assert_equals round-no-change "$(climb_round w2 true)" 'a round that changed nothing'
+  assert_contains "$(sed -n 4p "$log")" '--expect-revision 2' 'is published at the last revision that went through'
+  assert_equals '' "$(crec w2 board_error)" 'which clears the failure'
+  local html
+  html=$(cat "$page")
+  assert_equals 1 "$(grep -c '<circle [^>]*class="mark"><title>Round 1: kept, SCORE 25' "$page")" 'a kept round is a filled circle at its score'
+  assert_equals 1 "$(grep -c '<circle [^>]*class="mark hollow"><title>Round 2: undone, SCORE 31' "$page")" 'an undone round a hollow circle'
+  assert_contains "$html" 'class="line"><title>Round 3: void</title></path>' 'a void round a cross'
+  assert_contains "$html" 'class="mark hollow"><title>Round 4: changed nothing</title></rect>' 'a round that changed nothing a hollow square'
+  assert_contains "$html" '<title>The best score so far</title>' 'with the best score so far'
+  assert_contains "$html" '<title>Target: 12 or lower</title>' 'the target'
+  assert_contains "$html" 'No shaded band: the starting version scored the same twice, so the noise is 0.' 'and the noise'
+  assert_contains "$html" 'Hollow circle: a round that was scored and undone' 'with a legend in words'
+  assert_contains "$html" '<li>Rounds run: 4 (1 kept, 2 flat, 1 void)</li>' 'the Report fields'
+  assert_contains "$html" '<tr data-rz-card><td>3</td><td>void</td><td>not scored</td><td>the builder ended with exit status 3</td>' 'and a table of rounds'
+  chmod u+w "$CLIMB_DIR/scorer/score"
+  printf '# changed\n' >> "$CLIMB_DIR/scorer/score"
+  assert_equals round-stopped "$(climb_round w2 "printf '20\n' > n.txt")" 'a broken lock stops the climb'
+  html=$(cat "$page")
+  assert_contains "$html" 'Stopped after 4 rounds: the climb' 'the board says it stopped'
+  assert_contains "$html" 'scorer lock broke in round 5: a scorer file in the climb' 'and why'
+  assert_contains "$html" 's private folder/scorer changed' 'naming the private folder only in words'
+  for n in "$CLIMB_DIR" data/climbs 'tests/jobs' 'Held-back rule'; do
+    assert_not_contains "$html" "$n" "and never shows $n"
+  done
+  round_task w2
+  printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
+  fm_session_runner_set "$STATE" w2 board_rev=7 board_url=https://bridge.test/boards/climb-widgets-7
+  climb_round w2 "exit 3" >/dev/null
+  climb_round w2 "exit 3" >/dev/null
+  assert_contains "$(crec w2 reason)" '2 void rounds in a row' 'a climb that stops'
+  assert_contains "$(crec w2 reason)" '; the climb board is https://bridge.test/boards/climb-widgets-7' 'names its board in the stop'
+  assert_contains "$(wakes | tail -n 1)" 'the climb board is https://bridge.test/boards/climb-widgets-7' 'so firstmate can open it'
+  assert_contains "$(cat "$page")" 'Stopped after 2 rounds: 2 void rounds in a row' 'and the board says it stopped'
+  assert_not_contains "$(cat "$page")" 'the climb board is' 'without pointing at itself'
+  rm -f "$CONFIG/session-runner"
+  unset FM_TEST_BOARD_LOG
+  pass 'the runner writes the climb board after every step and publishes it when the board keys are set'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
@@ -987,4 +1065,5 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
-  test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick
+  test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
+  test_climb_board

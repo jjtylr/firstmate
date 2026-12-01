@@ -20,7 +20,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 4. Script-scored rounds with keep or undo
 - [x] 5. Stop rules and endings
 - [x] 6. Climb instructions
-- [ ] 7. Climb board with a score chart
+- [x] 7. Climb board with a score chart
 - [ ] 8. Report fields
 - [ ] 9. Documentation
 - [ ] 10. End-to-end dry climb on a toy scorer
@@ -310,6 +310,27 @@ Decisions made in item 6:
 - The best score line stays in the prompt although proposal line 132 says the work order carries no scores, because line 151 of the same proposal says the score line comes back to the builder, and a fresh builder each round has no other way to hear it; the PR body names this choice.
 - The explicit path lines stay after the Builder part, because they are what the runner enforces, normalized, even when the spec puts May change or Locked outside the Builder part.
 
+## Item 7 as built (session 8)
+
+What later items read, all in `bin/fm-climb-lib.sh`:
+
+- `fm_climb_board <state> <data> <id>` rewrites `data/<id>/climb-board.html` once the run record has `best` (the dry run passed), and publishes it when `fm_climb_config` read both `climb-board=<board command>` and `climb-board-as=<speaker>` and the page's SHA-256 differs from `board_sha`.
+  It prints nothing and never fails the climb.
+- `fm_climb_step` is now `_fm_climb_phase_step` (the old body) followed by `fm_climb_board`, so the board follows the dry run, every round, the held-back scoring, a delivery, and every stop; `fm_climb_task`'s finished path refreshes it once more.
+- Publishing: `<board command> publish climb-<repo>-<issue> <page> --as <speaker> --note <status> --json`, plus `--new --repo <repo>` the first time and `--expect-revision <board_rev>` after; the run record keeps `board_rev`, `board_url`, `board_sha`, or `board_error=<why>` on a failed publish (cleared by the next one that goes through).
+  Item 8 puts `board_error` (and the board's address) in the report.
+- `fm_climb_board_place <state> <data> <id>` prints `board_url`, else the page's path; `_fm_climb_stop` appends `; the climb board is <place>` to every stop reason after the dry run, so the stop wake names it.
+- `_fm_climb_board_status` is the page's one-sentence summary and publish note (climbing, target reached, delivering, finished, stopped with the reason minus the board pointer).
+
+Decisions made in item 7:
+
+- The chart is drawn in `currentColor` only, so it follows the report kit's light and dark themes; meaning is carried by shapes (filled square start, filled circle kept, hollow circle undone, hollow square on a bottom row for not scored, cross for void), a solid best-so-far step line, a dashed target line, and a translucent noise band around the best line, each named in a word legend.
+  Reason: AGENTS.md's quality rule (never colour alone, no red and green pair).
+- The page has no timestamp, so an unchanged climb produces the same bytes and is not published again.
+- Every text on the page has the private folder's path replaced by "the climb's private folder" (stop reasons such as a broken lock name it); the page never reads the private note, the Held-back rule, or the scorer.
+- The publish runs outside the worker fence with a 120-second limit, since firstmate, not a worker, publishes.
+- The board is not shown to the builder: it lives in the task's data folder like the session records, and its target and noise lines are firstmate's and the captain's view.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -335,6 +356,10 @@ Decisions made in item 6:
 - Session 7: item 6 passes (`test_climb_brief_part`, `test_climb_part_reader`, `test_climb_round_prompt`, `test_climb_round_prompt_without_builder_part`, and `test_climb_round_kept` now expecting the Goal line word for word; 30 of 30 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Tried and fixed: the quoting case first used BSD `sed` with `\n` in a replacement, which macOS does not support; it uses `perl` now.
 
+- Session 8: item 7 passes (`test_climb_board`, plus `test_climb_stops_flat` now expecting the board's path in the stop reason and `test_climb_target_then_heldback_improves_delivers` checking the finished board; 31 of 31 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  A sample page was rendered in headless Chromium to check the chart's layout.
+  Tried and fixed: a test first matched jq's escaped apostrophe, which differs between jq builds; it now matches text without one.
+
 ## Last good commit
 
-Item 6: climb instructions (the commit that ticks item 6).
+Item 7: climb board with a score chart (the commit that ticks item 7).
