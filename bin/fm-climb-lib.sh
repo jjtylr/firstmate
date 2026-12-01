@@ -18,6 +18,8 @@
 #   start/    the starting commit (git archive), for the scorer worker
 #   scorer/   what the scorer worker delivers: score, worse.patch, and one
 #             broken-<floor>.patch per floor
+#   scorer.failed-<k>/, dryrun-<k>.why
+#             a scorer that failed its dry run, and the reasons, one a line
 #   lock      "<sha256>  scorer/<path>" per scorer file, sorted by path
 #   results   one JSON line per worker run and per scoring
 # Prompts and session records of the climb's workers are kept in
@@ -30,6 +32,23 @@
 # lock catches a changed scorer, not one that was read; the builder is never
 # given the folder's path.
 #
+# SCORING (fm_climb_score). Every scoring checks the lock, extracts a fresh
+# clean copy of a commit (git archive) into a temporary folder, applies a
+# patch to it when asked, runs `scorer/score <copy> visible|held-back` from
+# the private folder behind the worker fence below, times it, checks the lock
+# again, and reads the last line, `SCORE <number>; <floor>=pass|fail; ...`,
+# which must name every Floor of the spec. Anything else is a void reading.
+#
+# DRY RUN (fm_climb_dryrun). Before round 1: the scorer's deliverables exist;
+# the starting version scores twice on visible and twice on held-back cases
+# (the gap of each pair is its noise, the middle its starting score) and
+# passes every floor; worse.patch scores worse than the start by more than
+# the noise; each broken-<floor>.patch fails its floor. The first scoring's
+# time, setup included, over climb-score-seconds stops the climb unless the
+# spec's Gates for release names the captain's yes for a slow scorer. A first
+# failure starts one fresh scorer worker given the reasons; a second stops
+# the climb. A pass locks the scorer and starts the rounds from the start.
+#
 # WORKERS (_fm_climb_worker_command). One headless, one-shot run on the
 # model the spec names, on the harness of the first config/crew-dispatch.json
 # profile with that model, else the task's own harness, honoring the home's
@@ -40,12 +59,16 @@
 # prompt on stdin, in the same environment.
 #
 # CONFIG (config/session-runner, optional): climb-scorer-seconds=<n> (3600),
-# the time limit of one scorer worker.
+# the time limit of one scorer worker; climb-score-seconds=<n> (180), the
+# longest one scoring may take without the Gates for release yes;
+# climb-score-limit=<n> (1800), the time limit of one scoring.
 
 # fm_climb_config <config-dir>: read the climb's keys.
 fm_climb_config() {
   local file=$1/session-runner line key value
   FM_CLIMB_SCORER_SECS=3600
+  FM_CLIMB_SCORE_SECS=180
+  FM_CLIMB_SCORE_LIMIT=1800
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     key=${line%%=*}
@@ -53,6 +76,8 @@ fm_climb_config() {
     case "$value" in '' | 0* | *[!0-9]*) continue ;; esac
     case "$key" in
       climb-scorer-seconds) FM_CLIMB_SCORER_SECS=$value ;;
+      climb-score-seconds) FM_CLIMB_SCORE_SECS=$value ;;
+      climb-score-limit) FM_CLIMB_SCORE_LIMIT=$value ;;
     esac
   done < "$file"
   return 0
@@ -167,6 +192,15 @@ _fm_climb_fence() {
   done
 }
 
+# _fm_climb_fenced_env <fence-dir>: fill FM_CLIMB_ENV with the env prefix
+# that runs a command without GitHub tokens or Herdr variables, with the
+# fence's empty gh config and its refusing shims first on PATH.
+_fm_climb_fenced_env() {
+  FM_CLIMB_ENV=(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GH_ENTERPRISE_HOST -u GH_HOST
+    -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION
+    "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH")
+}
+
 # _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir>
 # fills FM_CLIMB_ARGV and FM_CLIMB_STDIN with one headless worker run that
 # may read, write, and run commands in its working folder; sets FM_CLIMB_WHY
@@ -175,9 +209,8 @@ _fm_climb_worker_command() {
   local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7
   FM_CLIMB_WHY=
   FM_CLIMB_STDIN=$prompt
-  FM_CLIMB_ARGV=(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GH_ENTERPRISE_HOST -u GH_HOST
-    -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION
-    "GH_CONFIG_DIR=$fence/gh" "PATH=$fence/bin:$PATH")
+  _fm_climb_fenced_env "$fence"
+  FM_CLIMB_ARGV=("${FM_CLIMB_ENV[@]}")
   if [ -n "${FM_CLIMB_WORKER:-}" ]; then
     FM_CLIMB_ARGV+=("$FM_CLIMB_WORKER" "$role" "$harness" "$model" "$effort")
     return 0
@@ -342,11 +375,204 @@ fm_climb_lock_ok() {
   return 0
 }
 
+# _fm_climb_gap <a> <b>: |a - b|.  _fm_climb_mid <a> <b>: their middle.
+_fm_climb_gap() { awk -v a="$1" -v b="$2" 'BEGIN { d = a - b; if (d < 0) d = -d; printf "%.10g\n", d }'; }
+_fm_climb_mid() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.10g\n", (a + b) / 2 }'; }
+
+# _fm_climb_better <a> <b> <lower|higher> <margin>: succeed when score <a> is
+# better than <b> by more than <margin> in the Score line's direction.
+_fm_climb_better() {
+  awk -v a="$1" -v b="$2" -v d="$3" -v m="$4" 'BEGIN { g = (d == "lower") ? b - a : a - b; exit !(g > m) }'
+}
+
+# fm_climb_score <state> <id> <worktree> <rev> <visible|held-back> <label> [patch]:
+# score a fresh clean copy of <rev>, with <patch> applied when given, with
+# the climb's scorer, and append the scoring to the folder's results. Prints
+# score=, failed= (the failing floors, comma-separated), line= (the reading
+# as `SCORE <n>; <floor>=pass|fail; ...` in the spec's floor order),
+# seconds=, and why= for a void reading. Status 0 is a reading, 1 a void
+# one, 2 a lock that no longer holds (stop the climb).
+fm_climb_score() {
+  local state=$1 id=$2 wt=$3 rev=$4 set=$5 label=$6 patch=${7:-}
+  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
+    printf 'why=%s\n' "$why"
+    return 2
+  fi
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-copy.XXXXXX") || { printf 'why=no temporary folder for a clean copy\n'; return 1; }
+  started=$(date +%s)
+  mkdir -p "$tmp/copy"
+  if ! git -C "$wt" archive "$rev" | tar -x -C "$tmp/copy" 2>/dev/null; then
+    why="commit $rev cannot be copied"
+  elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
+    why="$(basename "$patch") does not apply to commit $rev"
+  elif ! _fm_climb_fence "$tmp/fence"; then
+    why='its worker fence cannot be made'
+  else
+    _fm_climb_fenced_env "$tmp/fence"
+    ( cd "$dir" && fm_run_timed "$FM_CLIMB_SCORE_LIMIT" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
+        < /dev/null > "$tmp/out" 2>/dev/null ) || rc=$?
+    why=
+    if [ "$rc" = 124 ]; then
+      why="the scoring took longer than its limit of $FM_CLIMB_SCORE_LIMIT seconds"
+    else
+      last=$(grep . "$tmp/out" | tail -n 1)
+      re='^SCORE (-?[0-9]+(\.[0-9]+)?)(;.*)?$'
+      if [[ $last =~ $re ]]; then
+        score=${BASH_REMATCH[1]}
+        rest=${BASH_REMATCH[3]}
+        line="SCORE $score"
+        while IFS= read -r name; do
+          [ -n "$name" ] || continue
+          verdict=$(printf '%s\n' "$rest" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+            | grep -E "^$name=(pass|fail)$" | tail -n 1 | cut -d = -f 2)
+          if [ -z "$verdict" ]; then
+            why="its last line names no pass or fail for the $name floor"
+            break
+          fi
+          line="$line; $name=$verdict"
+          [ "$verdict" = pass ] || failed=${failed:+$failed,}$name
+        done < <(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1)
+      else
+        why="its last line is not SCORE <number>; <floor>=pass|fail; ... (exit status $rc)"
+      fi
+    fi
+  fi
+  secs=$(( $(date +%s) - started ))
+  chmod -R u+w "$tmp" 2>/dev/null
+  rm -rf "${tmp:?}"
+  if [ -n "$why" ]; then
+    score='' line='' failed='' status=1
+  fi
+  _fm_climb_results "$dir" "$(jq -nc --arg label "$label" --arg set "$set" --arg rev "$rev" --arg patch "${patch:+$(basename "$patch")}" \
+    --arg score "$score" --arg failed "$failed" --argjson seconds "$secs" --arg why "$why" '
+    {kind: "scoring", label: $label, set: $set, rev: $rev, patch: (if $patch == "" then null else $patch end),
+     score: (if $score == "" then null else ($score | tonumber) end),
+     failed: ($failed | split(",") | map(select(. != ""))), seconds: $seconds,
+     reading: (if $why == "" then "ok" else "void" end), why: (if $why == "" then null else $why end)}')"
+  if ! broken=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
+    printf 'why=%s\n' "$broken"
+    return 2
+  fi
+  printf 'score=%s\nfailed=%s\nline=%s\nseconds=%s\nwhy=%s\n' "$score" "$failed" "$line" "$secs" "$why"
+  return "$status"
+}
+
+# _fm_climb_dry <label> <set> [patch]: one dry-run scoring of the start into
+# FM_CLIMB_OUT; its status is fm_climb_score's. Reads the dry run's locals.
+_fm_climb_dry() {
+  local rc=0
+  FM_CLIMB_OUT=$(fm_climb_score "$state" "$id" "$wt" "$rev" "$2" "$1" ${3:+"$3"}) || rc=$?
+  return "$rc"
+}
+
+# fm_climb_dryrun <state> <data> <meta> <id>: the dry run (header). Prints
+# dryrun-passed, dryrun-retry (a fresh scorer worker runs next),
+# dryrun-failed or dryrun-slow (the climb is stopped).
+fm_climb_dryrun() {
+  local state=$1 data=$2 meta=$3 id=$4
+  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs noise start hb_noise hb_start w why rc first
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  wt=$(fm_meta_get "$meta" worktree)
+  rev=$(fm_session_runner_get "$state" "$id" start_rev)
+  k=$(fm_session_runner_get "$state" "$id" scorer_runs)
+  climb=$(fm_session_runner_climb "$dir/spec.md")
+  sdir=$(_fm_sr_kv "$climb" score_dir)
+  names=$(_fm_sr_kv_all "$climb" floor | cut -d ' ' -f 1)
+  [ -x "$dir/scorer/score" ] || reasons+=("scorer/score is missing or not executable")
+  [ -f "$dir/scorer/worse.patch" ] || reasons+=("scorer/worse.patch is missing")
+  for f in $names; do
+    [ -f "$dir/scorer/broken-$f.patch" ] || reasons+=("scorer/broken-$f.patch is missing")
+  done
+  if [ "${#reasons[@]}" -gt 0 ] && [ "$(fm_session_runner_get "$state" "$id" scorer_exit)" != 0 ]; then
+    reasons+=("the scorer worker ended with exit status $(fm_session_runner_get "$state" "$id" scorer_exit)")
+  fi
+  if [ "${#reasons[@]}" -eq 0 ]; then
+    if ! _fm_climb_dry dry-start visible; then
+      reasons+=("scoring the starting version: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    else
+      v1=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+      line1=$(_fm_sr_kv "$FM_CLIMB_OUT" line)
+      secs=$(_fm_sr_kv "$FM_CLIMB_OUT" seconds)
+      if [ "$secs" -gt "$FM_CLIMB_SCORE_SECS" ] && [ "$(_fm_sr_kv "$climb" gate_slow_scorer)" != 1 ]; then
+        _fm_sr_stop "$state" "$data" "$id" "one scoring took $secs seconds, over the $FM_CLIMB_SCORE_SECS seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add a line under the spec's Gates for release giving the captain's yes for a scorer that takes about $(( (secs + 59) / 60 )) minutes"
+        printf 'dryrun-slow\n'
+        return 0
+      fi
+      for f in $(printf '%s\n' "$(_fm_sr_kv "$FM_CLIMB_OUT" failed)" | tr , ' '); do
+        reasons+=("the starting version fails the $f floor")
+      done
+      if _fm_climb_dry dry-start visible; then
+        v2=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+      else
+        reasons+=("scoring the starting version a second time: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+      fi
+    fi
+    _fm_climb_dry dry-start held-back && h1=$(_fm_sr_kv "$FM_CLIMB_OUT" score) \
+      || reasons+=("scoring the starting version on the held-back cases: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    _fm_climb_dry dry-start held-back && h2=$(_fm_sr_kv "$FM_CLIMB_OUT" score) \
+      || reasons+=("scoring the starting version on the held-back cases a second time: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    if [ -n "${v2:-}" ]; then
+      noise=$(_fm_climb_gap "$v1" "$v2")
+      start=$(_fm_climb_mid "$v1" "$v2")
+      if ! _fm_climb_dry dry-worse visible "$dir/scorer/worse.patch"; then
+        reasons+=("scoring the known-worse copy: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+      else
+        w=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+        _fm_climb_better "$start" "$w" "$sdir" "$noise" \
+          || reasons+=("the known-worse copy (worse.patch) scored $w, not worse than the starting version's $start by more than the noise of $noise")
+      fi
+    fi
+    for f in $names; do
+      if ! _fm_climb_dry "dry-broken-$f" visible "$dir/scorer/broken-$f.patch"; then
+        reasons+=("scoring the broken-$f copy: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+      else
+        case ",$(_fm_sr_kv "$FM_CLIMB_OUT" failed)," in
+          *",$f,"*) ;;
+          *) reasons+=("broken-$f.patch did not make the $f floor fail") ;;
+        esac
+      fi
+    done
+  fi
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    printf '%s\n' "${reasons[@]}" > "$dir/dryrun-$k.why"
+    why=$(printf '%s; ' "${reasons[@]}")
+    why=${why%; }
+    _fm_climb_results "$dir" "$(printf '%s\n' "${reasons[@]}" | jq -Rsc --argjson run "$k" '{kind: "dryrun", run: $run, passed: false, why: (split("\n") | map(select(. != "")))}')"
+    if [ "$k" -lt 2 ]; then
+      rm -rf "${dir:?}/scorer.failed-$k"
+      mv "$dir/scorer" "$dir/scorer.failed-$k"
+      fm_session_runner_set "$state" "$id" phase=climb-scorer
+      printf 'dryrun-retry\n'
+      return 0
+    fi
+    first=$(paste -sd ';' "$dir/dryrun-$((k - 1)).why" 2>/dev/null | sed 's/;/; /g')
+    _fm_sr_stop "$state" "$data" "$id" "the climb's scorer failed its dry run twice: first ${first:-for reasons not kept}; then $why"
+    printf 'dryrun-failed\n'
+    return 0
+  fi
+  hb_noise=$(_fm_climb_gap "$h1" "$h2")
+  hb_start=$(_fm_climb_mid "$h1" "$h2")
+  if ! fm_climb_lock "$state" "$id" "$dir"; then
+    _fm_sr_stop "$state" "$data" "$id" "the climb's scorer passed its dry run but cannot be locked in $dir"
+    printf 'dryrun-failed\n'
+    return 0
+  fi
+  rc=${line1#SCORE "$v1"}
+  _fm_climb_results "$dir" "$(jq -nc --argjson run "$k" --argjson start "$start" --argjson noise "$noise" \
+    --argjson hb_start "$hb_start" --argjson hb_noise "$hb_noise" --argjson seconds "$secs" \
+    '{kind: "dryrun", run: $run, passed: true, start: $start, noise: $noise, hb_start: $hb_start, hb_noise: $hb_noise, seconds: $seconds}')"
+  fm_session_runner_set "$state" "$id" phase=climb-round "start_score=$start" "noise=$noise" "hb_start=$hb_start" \
+    "hb_noise=$hb_noise" "score_secs=$secs" "best=$start" "best_rev=$rev" "best_line=SCORE $start$rc" rounds=0 flat=0 void=0
+  printf 'dryrun-passed\n'
+}
+
 # fm_climb_step <config> <state> <data> <meta> <id> <now>: one step of the
 # climb's current phase; prints what it did. A climb that cannot start is
 # stopped with one `check: session-runner` wake.
 fm_climb_step() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 why phase
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 why phase dir k
   fm_climb_config "$config"
   if [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
     if ! why=$(fm_climb_start "$state" "$data" "$meta" "$id" "$now"); then
@@ -363,7 +589,16 @@ fm_climb_step() {
       [ "$(fm_climb_note "$state" "$id")" = note-filed ] || { printf 'note-waiting\n'; return 0; }
       fm_climb_scorer "$config" "$state" "$data" "$meta" "$id"
       ;;
-    climb-scorer) fm_climb_scorer "$config" "$state" "$data" "$meta" "$id" ;;
+    climb-scorer)
+      dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+      k=$(fm_session_runner_get "$state" "$id" scorer_runs)
+      if [ -f "$dir/dryrun-${k:-0}.why" ]; then
+        fm_climb_scorer "$config" "$state" "$data" "$meta" "$id" "$(cat "$dir/dryrun-$k.why")"
+      else
+        fm_climb_scorer "$config" "$state" "$data" "$meta" "$id"
+      fi
+      ;;
+    climb-dryrun) fm_climb_dryrun "$state" "$data" "$meta" "$id" ;;
     *) printf '%s\n' "$phase" ;;
   esac
 }

@@ -251,12 +251,42 @@ printf '%s\n' "${GH_TOKEN-unset}" > "$log/gh-token"
 { gh auth status; printf 'gh=%s\n' "$?"; board.py publish x; printf 'board=%s\n' "$?"; } > "$log/fence" 2>&1
 cat > "$log/prompt"
 if [ "$1" = scorer ]; then
-  mkdir -p scorer
-  printf '#!/bin/sh\necho "SCORE $(cat "$1/n.txt"); all-run=pass; all-pass=pass"\n' > scorer/score
-  chmod +x scorer/score
-  : > scorer/worse.patch
-  : > scorer/broken-all-run.patch
-  : > scorer/broken-all-pass.patch
+  # The toy scorer: the score is the number in n.txt (doubled on the
+  # held-back cases); all-run fails without tests/api/t.py, all-pass fails
+  # with a file named broken. FM_TEST_SCORER_MODES gives each scorer run's
+  # mode in turn: good, noisy (visible scores alternate by one), lax (floors
+  # never fail), flat (worse.patch makes it better), garbled (no SCORE line),
+  # empty (delivers nothing), slow (the first scoring takes two seconds).
+  run=$(grep -c '^scorer ' "$log/calls")
+  mode=$(printf '%s\n' ${FM_TEST_SCORER_MODES:-good} | sed -n "${run}p")
+  mode=${mode:-good}
+  if [ "$mode" != empty ]; then
+    mkdir -p scorer
+    printf '%s\n' "$mode" > scorer/mode
+    cat > scorer/score <<'SCORE'
+#!/bin/sh
+mode=$(cat "$(dirname "$0")/mode")
+count=$FM_TEST_WORKER_LOG/scorings
+c=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
+echo "$c" > "$count"
+[ "$mode" != slow ] || [ "$c" != 1 ] || sleep 2
+n=$(cat "$1/n.txt")
+if [ "$2" = held-back ]; then n=$((n * 2)); elif [ "$mode" = noisy ]; then n=$((n + c % 2)); fi
+run=pass ok=pass
+[ -f "$1/tests/api/t.py" ] || run=fail
+[ ! -f "$1/broken" ] || ok=fail
+[ "$mode" != lax ] || { run=pass; ok=pass; }
+echo "ran some tests"
+[ "$mode" != garbled ] || { echo "score: $n"; exit 0; }
+echo "SCORE $n; all-run=$run; all-pass=$ok"
+SCORE
+    chmod +x scorer/score
+    worse=60
+    [ "$mode" != flat ] || worse=29
+    printf 'diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-30\n+%s\n' "$worse" > scorer/worse.patch
+    printf 'diff --git a/tests/api/t.py b/tests/api/t.py\ndeleted file mode 100644\n--- a/tests/api/t.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-test\n' > scorer/broken-all-run.patch
+    printf 'diff --git a/broken b/broken\nnew file mode 100644\n--- /dev/null\n+++ b/broken\n@@ -0,0 +1 @@\n+x\n' > scorer/broken-all-pass.patch
+  fi
 fi
 printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":7}}\n'
 EOF
@@ -399,5 +429,112 @@ test_climb_lock() {
   pass 'the locked scorer catches any change'
 }
 
+# --- the dry run --------------------------------------------------------------
+
+# dry_task <id> <scorer-modes>: a fresh climb, no private note, whose scorer
+# runs take the given modes in turn.
+dry_task() {
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task "$1" 'the tests in tests/jobs'
+  export FM_TEST_SCORER_MODES=$2
+}
+scorings() { jq -c 'select(.kind == "scoring") | [.label, .set, .patch, .score, .failed]' "$CLIMB_DIR/results" | paste -sd ' ' -; }
+
+test_climb_dryrun_passes() {
+  local tmp=$TMP_ROOT/tmp rev
+  dry_task w2 noisy
+  rev=$(git -C "$TMP_ROOT/wt-w2" rev-parse fm/w2)
+  fm_test_remove_tree "$tmp"
+  mkdir -p "$tmp"
+  assert_equals scorer-ran "$(step w2)" 'the scorer worker runs first'
+  assert_equals dryrun-passed "$(TMPDIR=$tmp step w2)" 'then the dry run passes'
+  assert_equals "$(printf 'climb-round\n30.5\n1\n60\n0\n30.5\n%s\nSCORE 30.5; all-run=pass; all-pass=pass' "$rev")" \
+    "$(for k in phase start_score noise hb_start hb_noise best best_rev best_line; do crec w2 "$k"; done)" \
+    'the start scores the middle of two readings, their gap is the noise, the held-back start is kept, and the rounds start from the start'
+  assert_equals '["dry-start","visible",null,31,[]] ["dry-start","visible",null,30,[]] ["dry-start","held-back",null,60,[]] ["dry-start","held-back",null,60,[]] ["dry-worse","visible","worse.patch",61,[]] ["dry-broken-all-run","visible","broken-all-run.patch",30,["all-run"]] ["dry-broken-all-pass","visible","broken-all-pass.patch",31,["all-pass"]]' \
+    "$(scorings)" 'twice visible, twice held back, the worse copy, and each broken copy, each on a fresh copy'
+  assert_equals '{"passed":true,"noise":1}' "$(jq -c 'select(.kind == "dryrun") | {passed, noise}' "$CLIMB_DIR/results")" 'the dry run is recorded'
+  [ "$(crec w2 score_secs)" -ge 0 ] 2>/dev/null || fail 'the first scoring is timed'
+  assert_equals "$(_fm_climb_sha "$CLIMB_DIR/lock")" "$(crec w2 climb_lock)" 'the scorer is locked'
+  fm_climb_lock_ok "$STATE" w2 "$CLIMB_DIR" || fail 'and its lock holds'
+  [ ! -w "$CLIMB_DIR/scorer/score" ] || fail 'the scorer files are read-only'
+  assert_equals '' "$(git -C "$TMP_ROOT/wt-w2" status --porcelain)" 'the project copy is untouched'
+  assert_equals '' "$(ls -A "$tmp")" 'no temporary copy is left behind'
+  assert_equals 'climb-round' "$(step w2)" 'the next step is a round'
+  pass 'the dry run measures the noise, checks the worse and broken copies, and locks the scorer'
+}
+
+test_climb_dryrun_worse_not_worse() {
+  local why
+  dry_task w2 'flat good'
+  step w2 >/dev/null
+  assert_equals dryrun-retry "$(step w2)" 'a worse copy that scores better fails the dry run'
+  why="the known-worse copy (worse.patch) scored 29, not worse than the starting version's 30 by more than the noise of 0"
+  assert_equals "$why" "$(cat "$CLIMB_DIR/dryrun-1.why")" 'with why'
+  assert_equals climb-scorer "$(crec w2 phase)" 'a fresh scorer worker is next'
+  assert_present "$CLIMB_DIR/scorer.failed-1/worse.patch" 'the failed scorer is moved aside'
+  assert_absent "$CLIMB_DIR/scorer/worse.patch" 'and the fresh worker starts with an empty scorer folder'
+  assert_equals '' "$(crec w2 climb_lock)" 'nothing is locked'
+  assert_equals scorer-ran "$(step w2)" 'the second scorer worker runs'
+  assert_contains "$(cat "$WORKER_LOG/prompt")" "$(printf '## A first scorer failed its dry run\n\n%s' "$why")" 'told why the first failed'
+  assert_equals dryrun-passed "$(step w2)" 'and its scorer passes'
+  dry_task w3 'flat flat'
+  step w3 >/dev/null
+  step w3 >/dev/null
+  step w3 >/dev/null
+  assert_equals dryrun-failed "$(step w3)" 'a second failure'
+  assert_equals stopped "$(crec w3 outcome)" 'stops the climb'
+  assert_equals "the climb's scorer failed its dry run twice: first $why; then $why" "$(crec w3 reason)" 'with both reasons'
+  assert_contains "$(cut -f5 "$STATE/.wake-queue")" 'check: session-runner w3 stopped' 'and firstmate is told'
+  assert_equals 2 "$(grep -c '^scorer ' "$WORKER_LOG/calls")" 'after exactly two scorer workers'
+  pass 'a worse copy that is not worse gets one fresh scorer, then stops the climb'
+}
+
+test_climb_dryrun_floor_never_fails() {
+  dry_task w2 'lax lax'
+  step w2 >/dev/null
+  assert_equals dryrun-retry "$(step w2)" 'floors that never fail fail the dry run'
+  assert_equals "$(printf 'broken-all-run.patch did not make the all-run floor fail\nbroken-all-pass.patch did not make the all-pass floor fail')" \
+    "$(cat "$CLIMB_DIR/dryrun-1.why")" 'naming each floor'
+  step w2 >/dev/null
+  assert_equals dryrun-failed "$(step w2)" 'twice'
+  assert_contains "$(crec w2 reason)" 'failed its dry run twice: first broken-all-run.patch did not make the all-run floor fail; broken-all-pass.patch' 'stops with both'
+  pass 'a floor the broken copy cannot fail gets one fresh scorer, then stops the climb'
+}
+
+test_climb_dryrun_unreadable() {
+  dry_task w2 'empty garbled'
+  step w2 >/dev/null
+  assert_equals dryrun-retry "$(step w2)" 'a scorer that delivered nothing fails the dry run'
+  assert_equals "$(printf 'scorer/score is missing or not executable\nscorer/worse.patch is missing\nscorer/broken-all-run.patch is missing\nscorer/broken-all-pass.patch is missing')" \
+    "$(cat "$CLIMB_DIR/dryrun-1.why")" 'naming what is missing'
+  step w2 >/dev/null
+  assert_equals dryrun-failed "$(step w2)" 'a score line it cannot read fails it too'
+  assert_contains "$(crec w2 reason)" 'then scoring the starting version: its last line is not SCORE <number>; <floor>=pass|fail; ... (exit status 0)' 'as a void reading'
+  assert_equals '"void"' "$(jq -c 'select(.kind == "scoring") | .reading' "$CLIMB_DIR/results" | head -n 1)" 'recorded as void'
+  pass 'a missing or unreadable scorer fails the dry run'
+}
+
+test_climb_dryrun_slow_scorer() {
+  printf 'climb-score-seconds=1\n' > "$CONFIG/session-runner"
+  dry_task w2 slow
+  step w2 >/dev/null
+  assert_equals dryrun-slow "$(step w2)" 'a scoring slower than climb-score-seconds'
+  assert_equals stopped "$(crec w2 outcome)" 'stops the climb before round 1'
+  assert_contains "$(crec w2 reason)" "seconds, over the 1 seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add a line under the spec's Gates for release giving the captain's yes" \
+    'saying how long it took and what to add'
+  assert_equals 1 "$(jq -s 'map(select(.kind == "scoring")) | length' "$CLIMB_DIR/results")" 'after one scoring'
+  assert_equals '' "$(crec w2 climb_lock)" 'nothing is locked'
+  dry_task w3 slow
+  printf '%s\n' '## Gates for release' "- Josh's yes for a scorer that takes about 4 minutes." >> "$DATA/w3/launch-brief.md"
+  step w3 >/dev/null
+  assert_equals dryrun-passed "$(step w3)" "with the captain's yes in Gates for release it starts"
+  [ "$(crec w3 score_secs)" -ge 2 ] || fail "the slow scoring's time is recorded ($(crec w3 score_secs))"
+  rm -f "$CONFIG/session-runner"
+  pass 'a slow scorer stops the climb unless Gates for release allows it'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode \
-  test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock
+  test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
+  test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
+  test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer

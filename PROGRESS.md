@@ -16,7 +16,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 
 - [x] 1. Spec reader for climbs
 - [x] 2. Private records and the locked scorer
-- [ ] 3. Dry run
+- [x] 3. Dry run
 - [ ] 4. Script-scored rounds with keep or undo
 - [ ] 5. Stop rules and endings
 - [ ] 6. Climb instructions
@@ -229,6 +229,27 @@ Decisions made in item 2:
 
 Live check (30 Nov 2026, claude 2.1.333 on claude-haiku-5-5, pi on openai-codex/gpt-6.2-sol, a few thousand tokens): both write-mode command lines wrote a file and ran a shell command in their working folder; `gh auth status` was refused on both (Claude by the disallowed rule, Pi by the deny shim); `_fm_climb_usage` read Claude's `result` event and Pi's assistant `message_end` events.
 
+## Item 3 as built (session 4)
+
+What later items read, all in `bin/fm-climb-lib.sh`:
+
+- `fm_climb_score <state> <id> <worktree> <rev> <visible|held-back> <label> [patch]` is the one scoring path for items 4 and 5: lock check, `git archive` into a temporary folder, `git apply` of the patch (with `GIT_CEILING_DIRECTORIES` so no repository above is used), `scorer/score <copy> <set>` run from the private folder behind the worker fence with `fm_run_timed`, lock check again.
+  It prints `score=`, `failed=` (failing floors, comma-separated), `line=` (`SCORE <n>; <floor>=pass|fail; ...` in the spec's floor order, the only text a builder may see), `seconds=`, `why=`; status 0 a reading, 1 void, 2 a broken lock (stop the climb).
+  Every scoring appends `{kind: "scoring", label, set, rev, patch, score, failed, seconds, reading, why}` to `results`; item 4 labels its scorings `round-<r>` and item 5 `heldback`.
+- `_fm_climb_better <a> <b> <lower|higher> <margin>`, `_fm_climb_gap`, `_fm_climb_mid` do the number work.
+- On a pass the run record holds `phase=climb-round`, `start_score`, `noise`, `hb_start`, `hb_noise`, `score_secs`, `best`, `best_rev` (the start), `best_line`, `rounds=0`, `flat=0`, `void=0`; `results` gets `{kind: "dryrun", passed: true, start, noise, hb_start, hb_noise, seconds}`.
+- `fm_climb_step` runs `climb-dryrun`; its `climb-scorer` branch passes `<dir>/dryrun-<scorer_runs>.why` to the fresh scorer worker when it exists.
+- `fm_climb_config` reads `climb-score-seconds` (180) and `climb-score-limit` (1800) too; item 9 documents both.
+
+Decisions made in item 3:
+
+- The starting score is the middle of the two visible readings and the noise their gap; held back likewise.
+- The start must pass every floor, because a floor the start fails would undo every round.
+- Exit status of the score command does not void a reading that prints a valid line (a scorer may exit non-zero when tests fail); only the time limit (`climb-score-limit`) and an unreadable last line do.
+- A slow first scoring stops the climb at once, without the retry, because a fresh scorer is not the remedy; the reason names the time and the Gates for release line to add.
+- Scorings run behind the same fence as the workers (no GitHub tokens, refusing gh, gh-axi and board.py), since the scorer is model-written code.
+- All checks run and every reason is collected, so the retry worker hears every problem at once.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -242,7 +263,9 @@ Live check (30 Nov 2026, claude 2.1.333 on claude-haiku-5-5, pi on openai-codex/
   Tried and fixed: the mode test first passed vacuously because `fm_meta_get` was not loaded (it lives in `bin/fm-backend.sh`, now sourced).
 - Session 3: item 2 passes (`test_climb_private_folder`, `test_climb_private_note_gate`, `test_climb_scorer_worker`, `test_climb_lock`; 7 of 7 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Tried and fixed: Pi ignored an attached prompt file until told to follow it (live check above).
+- Session 4: item 3 passes (`test_climb_dryrun_passes`, `test_climb_dryrun_worse_not_worse`, `test_climb_dryrun_floor_never_fails`, `test_climb_dryrun_unreadable`, `test_climb_dryrun_slow_scorer`; 12 of 12 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  Tried and fixed: the void reading's reason was blanked by the second lock check reusing its variable.
 
 ## Last good commit
 
-Item 2: the private folder, private-note wait, scorer worker and lock (the commit that ticks item 2).
+Item 3: the dry run (the commit that ticks item 3).
