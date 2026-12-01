@@ -780,13 +780,34 @@ fm_climb_round_prompt() {
   printf 'Do not use gh, GitHub, or any board; push nothing.\n'
 }
 
-# _fm_climb_round_undo <wt> <branch> <best-rev> <tip> <ref>: keep <tip> under
-# <ref> when it is a new commit, then put the branch back on the best version.
+# _fm_climb_snapshot <wt> <message>: print a new commit holding the project
+# copy exactly as it is, tracked and untracked files alike (not ignored
+# ones), whose parent is whatever HEAD is; it touches neither the copy, its
+# index, nor any branch. Fails when it cannot.
+_fm_climb_snapshot() {
+  local wt=$1 msg=$2 idx head tree c rc=1
+  idx=$(mktemp "${TMPDIR:-/tmp}/fm-climb-index.XXXXXX") || return 1
+  rm -f "$idx"
+  if head=$(git -C "$wt" rev-parse --verify -q 'HEAD^{commit}') \
+    && GIT_INDEX_FILE=$idx git -C "$wt" read-tree "$head" \
+    && GIT_INDEX_FILE=$idx git -C "$wt" add -A >/dev/null 2>&1 \
+    && tree=$(GIT_INDEX_FILE=$idx git -C "$wt" write-tree) \
+    && c=$(git -C "$wt" commit-tree "$tree" -p "$head" -m "$msg"); then
+    printf '%s\n' "$c"
+    rc=0
+  fi
+  rm -f "$idx"
+  return "$rc"
+}
+
+# _fm_climb_round_undo <wt> <branch> <best-rev>: put the project copy back on
+# its branch at the best version, clean. The round's work must already be
+# kept (_fm_climb_snapshot); fails when the copy cannot be put back.
 _fm_climb_round_undo() {
-  local wt=$1 branch=$2 best=$3 tip=$4 ref=$5
-  [ -z "$tip" ] || [ "$tip" = "$best" ] || git -C "$wt" update-ref "$ref" "$tip" || return 1
-  git -C "$wt" checkout -q -f "$branch" 2>/dev/null || return 1
-  git -C "$wt" reset -q --hard "$best" && git -C "$wt" clean -fdq
+  local wt=$1 branch=$2 best=$3
+  git -C "$wt" checkout -q -f "$branch" >/dev/null 2>&1 || return 1
+  git -C "$wt" reset -q --hard "$best" >/dev/null 2>&1 && git -C "$wt" clean -fdq >/dev/null 2>&1 || return 1
+  [ "$(git -C "$wt" rev-parse --verify -q HEAD 2>/dev/null)" = "$best" ] && [ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ]
 }
 
 # fm_climb_round <config> <state> <data> <meta> <id>: run one round (header)
@@ -797,7 +818,7 @@ _fm_climb_round_undo() {
 fm_climb_round() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5
   local dir wt branch best best_rev best_line noise r spec climb build model effort harness prompt record fence
-  local started ended rc=0 usage fresh=0 head tip committed phys rec_dir outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
+  local started ended rc=0 usage fresh=0 head tip committed phys rec_dir snap stuck outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
@@ -837,6 +858,20 @@ fm_climb_round() {
   rm -rf "${fence:?}"
   usage=$(_fm_climb_usage "$record")
   [ "$usage" = null ] || fresh=$(printf '%s' "$usage" | jq '.input + .output + .cache_write')
+  # The copy as the builder left it is kept before anything is judged or undone.
+  if ! snap=$(_fm_climb_snapshot "$wt" "climb round $r, as the builder left it"); then
+    _fm_sr_stop "$state" "$data" "$id" "round $r's work cannot be saved before it is judged, so the project copy $wt is left as the builder left it"
+    printf 'round-stopped\n'
+    return 0
+  fi
+  if [ "$(git -C "$wt" rev-parse "$snap^{tree}")" != "$(git -C "$wt" rev-parse "$best_rev^{tree}")" ] \
+    || [ "$(git -C "$wt" rev-parse "$snap^")" != "$best_rev" ]; then
+    if ! git -C "$wt" update-ref "$ref" "$snap"; then
+      _fm_sr_stop "$state" "$data" "$id" "round $r's work cannot be kept under $ref, so the project copy $wt is left as the builder left it"
+      printf 'round-stopped\n'
+      return 0
+    fi
+  fi
   head=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || head=
   committed=0
   if [ "$head" = "$branch" ] && [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
@@ -876,7 +911,7 @@ fm_climb_round() {
       n=0
       out=$(fm_climb_score "$state" "$id" "$wt" "$tip" visible "round-$r") || n=$?
       if [ "$n" = 2 ]; then
-        _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref"
+        _fm_climb_round_undo "$wt" "$branch" "$best_rev" || true
         _fm_sr_stop "$state" "$data" "$id" "the climb's scorer lock broke in round $r: $(_fm_sr_kv "$out" why)"
         printf 'round-stopped\n'
         return 0
@@ -897,22 +932,23 @@ fm_climb_round() {
   fi
   flat=$(fm_session_runner_get "$state" "$id" flat)
   void=$(fm_session_runner_get "$state" "$id" void)
+  stuck=
   case "$outcome" in
     kept)
       flat=0 void=0
       fm_session_runner_set "$state" "$id" "best=$score" "best_rev=$tip" "best_line=$line"
+      git -C "$wt" update-ref -d "$ref" >/dev/null 2>&1 || true
       ;;
     void)
       void=$((void + 1)) flat=0
-      _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref" \
-        || why="$why; the project copy could not be put back on the best version"
+      _fm_climb_round_undo "$wt" "$branch" "$best_rev" || stuck=1
       ;;
     *)
       flat=$((flat + 1)) void=0
-      [ "$outcome" = no-change ] || _fm_climb_round_undo "$wt" "$branch" "$best_rev" "$tip" "$ref" \
-        || why="$why; the project copy could not be put back on the best version"
+      [ "$outcome" = no-change ] || _fm_climb_round_undo "$wt" "$branch" "$best_rev" || stuck=1
       ;;
   esac
+  [ -z "$stuck" ] || why="$why; the project copy could not be put back on the best version"
   [ "$tip" != "$best_rev" ] || tip=
   _fm_climb_results "$dir" "$(jq -nc --argjson round "$r" --arg outcome "$outcome" --arg why "$why" --arg rev "$tip" \
     --arg score "$score" --arg line "$line" --arg harness "$harness" --arg model "$model" --arg effort "$effort" \
@@ -930,6 +966,11 @@ fm_climb_round() {
     >> "$data/$id/sessions.jsonl"
   fm_session_runner_set "$state" "$id" "rounds=$r" "flat=$flat" "void=$void" \
     "climb_tokens=$(( $(fm_session_runner_get "$state" "$id" climb_tokens) + fresh ))"
+  if [ -n "$stuck" ]; then
+    _fm_sr_stop "$state" "$data" "$id" "round $r was $outcome, but the project copy $wt could not be put back on the best version $best_rev; the round's work is kept under $ref"
+    printf 'round-stopped\n'
+    return 0
+  fi
   printf 'round-%s\n' "$outcome"
 }
 

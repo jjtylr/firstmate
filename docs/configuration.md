@@ -697,7 +697,7 @@ A failed dry run starts one fresh scorer worker given every reason, and a second
 
 Each round starts one builder from the best version so far, with the Builder part word for word, the best version's score line, how the last five rounds ended, the paths, and the rules; it never sees the round number, the target, the noise, or anything held back.
 The runner commits what the builder left and keeps the round only when it changed nothing outside `May change`, nothing in `Locked`, every floor passes, and the score gains more than the noise.
-Anything else is undone, the round's commit kept under `refs/climb/<task-id>/round-<r>`.
+Before judging, the runner keeps the project copy exactly as the builder left it, new files included and whatever branch or commit it is on, as a commit under `refs/climb/<task-id>/round-<r>`; anything but a kept round is then undone, and a copy that cannot be put back on the best version stops the climb at once.
 A round that changes nothing, or is undone, is flat; a builder that fails, runs past `climb-round-seconds`, leaves the branch, or names the private folder, or a scoring that cannot be read, makes the round void.
 
 ### Stop rules and endings

@@ -860,6 +860,30 @@ test_climb_round_builder_fails_voids() {
   pass 'a round whose builder fails, times out, or wanders is void'
 }
 
+test_climb_round_keeps_wandering_work() {
+  local wt=$TMP_ROOT/wt-w2 kept
+  round_task w2
+  assert_equals round-void "$(round w2 "git checkout -q --detach; printf '12\n' > n.txt; printf 'new\n' > fresh.txt")" \
+    'a builder that detaches the copy and leaves edits'
+  kept=$(git -C "$wt" rev-parse refs/climb/w2/round-1)
+  assert_equals "$(printf '12\nnew')" "$(git -C "$wt" show "$kept:n.txt" "$kept:fresh.txt")" 'has its edits and its new file kept before the undo'
+  assert_equals "$START_REV" "$(git -C "$wt" rev-parse "$kept^")" 'on top of the commit it left'
+  assert_equals "$(printf 'fm/w2\n%s\n' "$START_REV")" "$(git -C "$wt" symbolic-ref --short HEAD; tip w2; git -C "$wt" status --porcelain)" \
+    'and the copy is back on its branch at the best version, clean'
+  assert_equals round-void "$(round w2 "git checkout -q -b side; printf 'side\n' > side.txt; git add side.txt; git commit -q -m side; printf '11\n' > n.txt")" \
+    'a builder that commits on another branch and leaves edits'
+  kept=$(git -C "$wt" rev-parse refs/climb/w2/round-2)
+  assert_equals "$(printf '11\nside')" "$(git -C "$wt" show "$kept:n.txt" "$kept:side.txt")" 'has both kept'
+  assert_equals "$(git -C "$wt" rev-parse side)" "$(git -C "$wt" rev-parse "$kept^")" 'on top of its own commit'
+  assert_equals round-stopped "$(round w2 "printf '10\n' > n.txt; : > .git/index.lock")" 'a round whose copy cannot be put back'
+  assert_contains "$(crec w2 reason)" "round 3 was void, but the project copy $wt could not be put back on the best version $START_REV; the round's work is kept under refs/climb/w2/round-3" \
+    'stops the climb at once'
+  assert_equals 10 "$(git -C "$wt" show refs/climb/w2/round-3:n.txt)" 'with the work kept'
+  assert_equals stopped "$(crec w2 outcome)" 'and no further round runs'
+  rm -f "$wt/.git/index.lock"
+  pass 'a round keeps the work its builder actually left before undoing it, and stops when it cannot undo'
+}
+
 # --- stop rules and endings -----------------------------------------------------
 
 CONTROL=$TMP_ROOT/fm-control-standin.sh
@@ -1335,7 +1359,7 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_dryrun_unreadable test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
-  test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
+  test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
   test_climb_delivers_the_scored_version \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
