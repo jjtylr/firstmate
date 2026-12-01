@@ -19,7 +19,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 3. Dry run
 - [x] 4. Script-scored rounds with keep or undo
 - [x] 5. Stop rules and endings
-- [ ] 6. Climb instructions
+- [x] 6. Climb instructions
 - [ ] 7. Climb board with a score chart
 - [ ] 8. Report fields
 - [ ] 9. Documentation
@@ -292,6 +292,24 @@ Decisions made in item 5:
 - Rounds stay silent; firstmate is woken only on a stop, a refusal, a private-note wait, or a delivery that waits for the captain's look (card climb-build). A plain delivery wakes no one, because the window's own `done` line does.
 - The round tests (item 4) now call `fm_climb_round` directly, because a step now also applies the stop rules and some of those tests run more than three flat rounds on purpose.
 
+## Item 6 as built (session 7)
+
+What later items read:
+
+- `fm_session_runner_climb_part <brief> <builder|scorer|judges>` (runner library) prints that sub-heading's lines under the spec's Climb heading word for word, quote markers dropped, up to the next heading of its level or above; it fails when the part is missing.
+  Item 9's judges work in pull request 2 can reuse it for the `### Judges` part.
+- `fm_climb_round_prompt <spec-file> <climb> <best-line> <results>` replaces item 4's first form: the Builder part word for word (or the Goal, Score and Screen lines when the spec has no `### Builder` sub-heading), the best version's score line, how the last five rounds ended, the paths, and the rules.
+- `fm_session_runner_brief_section` carries a `## Climb build` part: for a climb the Notes and Session by session parts do not apply, the first turn ends at once, the window leaves the branch, scorer and status lines alone while the climb runs, and opens the pull request when the delivery note (item 5) says the target was reached.
+  The heading is `## Climb build`, not `## Climb`, so the spec reader never takes it for the spec's Climb part (tested).
+
+Decisions made in item 6:
+
+- The earlier rounds are listed with fixed wording per outcome (kept, undone with its score line, undone before scoring with the path, changed nothing, void), never the recorded reason, because the reasons name the noise and a void scoring's text.
+  Reason: proposal section 2 lets only the score line and floor names reach the builder.
+- Only the last five rounds are listed, so the list stays short and does not count the rounds out for the builder (the proposal keeps the round number out of the work order).
+- The best score line stays in the prompt although proposal line 132 says the work order carries no scores, because line 151 of the same proposal says the score line comes back to the builder, and a fresh builder each round has no other way to hear it; the PR body names this choice.
+- The explicit path lines stay after the Builder part, because they are what the runner enforces, normalized, even when the spec puts May change or Locked outside the Builder part.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -314,6 +332,9 @@ Decisions made in item 5:
   `test_climb_mode` now expects `busy` from a pass, since a pass hands the climb to the climb runner, which waits for the first turn to end.
   Tried and fixed: a Limits line appended to the spec copy after the start has no effect, so the caps tests put it in the brief before the climb starts.
 
+- Session 7: item 6 passes (`test_climb_brief_part`, `test_climb_part_reader`, `test_climb_round_prompt`, `test_climb_round_prompt_without_builder_part`, and `test_climb_round_kept` now expecting the Goal line word for word; 30 of 30 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  Tried and fixed: the quoting case first used BSD `sed` with `\n` in a replacement, which macOS does not support; it uses `perl` now.
+
 ## Last good commit
 
-Item 5: stop rules and endings (the commit that ticks item 5).
+Item 6: climb instructions (the commit that ticks item 6).

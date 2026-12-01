@@ -240,6 +240,41 @@ test_climb_mode() {
   pass 'a climb brief is a climb, never an item-by-item run'
 }
 
+# shellcheck disable=SC2016 # the backticks are literal brief text.
+test_climb_brief_part() {
+  local home=$TMP_ROOT/brief-home brief
+  mkdir -p "$home/data" "$home/state" "$home/config"
+  FM_HOME=$home bash "$ROOT/bin/fm-brief.sh" c1 demo --mode direct-PR --spec-build >/dev/null || fail 'a spec-build brief is made'
+  brief=$(cat "$home/data/c1/brief.md")
+  assert_contains "$brief" "$(printf '## Climb build\nThis part applies when the spec'"'"'s `Build shape:` line starts with "climb", and then the Notes and Session by session parts above do not')" \
+    'a spec-build brief carries the climb part'
+  assert_contains "$brief" 'In your first session, end your turn at once, without reading the code, planning, building, or writing `PROGRESS.md`.' 'which ends the first turn at once'
+  assert_contains "$brief" 'While the climb runs, do not change `fm/c1`, look for or run its scorer, or append status lines.' 'leaves the branch to the runner'
+  assert_contains "$brief" 'open the pull request as the Definition of done says, with `Closes #<n>` and the Report fields the note gives' 'and opens the pull request when told'
+  { script_spec; fm_session_runner_brief_section fm/w1; } > "$SPEC"
+  local before
+  before=$(script_spec > "$TMP_ROOT/bare.md"; fm_session_runner_climb "$TMP_ROOT/bare.md")
+  assert_equals "$before" "$(climb)" "the climb part is not read as the spec's Climb part"
+  assert_equals "$(fm_session_runner_climb_part "$TMP_ROOT/bare.md" builder)" "$(fm_session_runner_climb_part "$SPEC" builder)" 'nor as its Builder part'
+  pass 'a spec-build brief tells the window to leave a climb to the runner'
+}
+
+# shellcheck disable=SC2016 # the backticks are literal brief text.
+test_climb_part_reader() {
+  script_spec > "$SPEC"
+  assert_equals "$(printf '%s\n' 'Goal: The API tests finish sooner because their **shared** setup does less work.' \
+    'Score: seconds, wall-clock seconds, lower is better' '**May change:** `tests/__support__/`; ./src/fixtures; tests/conftest.py' \
+    'Locked: tests/api; pyproject.toml' 'Screen: no')" "$(fm_session_runner_climb_part "$SPEC" builder)" 'the Builder part word for word'
+  assert_equals "$(printf '%s\n' 'Measures: wall-clock time of the tests in tests/api, median of three runs' 'Held-back rule: private note')" \
+    "$(fm_session_runner_climb_part "$SPEC" scorer)" 'the Scorer part, up to the next heading of its level or above'
+  script_spec | perl -pe 's/^/> /; s/^> Screen: no\n/> ```\n> ## not a heading\n> ```\n> Screen: no\n/' > "$SPEC"
+  assert_contains "$(fm_session_runner_climb_part "$SPEC" builder)" "$(printf '```\n## not a heading\n```\nScreen: no')" 'quote markers dropped, a heading in a code fence kept as text'
+  fm_session_runner_climb_part "$SPEC" judges >/dev/null && fail 'a part the spec lacks fails'
+  printf '## Climb\nGoal: faster\n' > "$SPEC"
+  fm_session_runner_climb_part "$SPEC" builder >/dev/null && fail 'a Climb part without sub-headings has no Builder part'
+  pass 'a Climb sub-part is read word for word'
+}
+
 # --- the private folder, the note, the scorer worker, the lock --------------
 
 WORKER=$TMP_ROOT/worker-standin.sh
@@ -585,7 +620,7 @@ test_climb_round_kept() {
   assert_equals unset "$(cat "$WORKER_LOG/gh-token")" 'without the GitHub token'
   assert_contains "$(cat "$WORKER_LOG/fence")" "$(printf 'gh is not available to a climb worker\ngh=1')" 'and behind the fence'
   prompt=$(cat "$WORKER_LOG/prompt")
-  assert_contains "$prompt" 'Goal: The API tests finish sooner because their shared setup does less work.' 'the prompt carries the goal'
+  assert_contains "$prompt" 'Goal: The API tests finish sooner because their **shared** setup does less work.' 'the prompt carries the goal'
   assert_contains "$prompt" 'scored: SCORE 30; all-run=pass; all-pass=pass' "and the best version's score line"
   assert_contains "$prompt" 'You may change only these paths: tests/__support__; src/fixtures; tests/conftest.py; n.txt' 'and the paths'
   assert_contains "$prompt" 'Never change these paths: tests/api; pyproject.toml' 'and the locked ones'
@@ -666,6 +701,52 @@ test_climb_round_leak_voids() {
   assert_equals 10 "$(git -C "$TMP_ROOT/wt-w2" show refs/climb/w2/round-1:n.txt)" 'and is kept aside'
   assert_equals round-void "$(round w2 "printf '10\n' > n.txt; echo 'see data/climbs'")" 'the folder name alone is a leak too'
   pass 'a round whose builder found the private folder is void'
+}
+
+test_climb_round_prompt() {
+  local prompt leak
+  round_task w2
+  round w2 "printf '25\n' > n.txt" >/dev/null
+  round w2 "printf '27\n' > n.txt" >/dev/null
+  round w2 "printf '20\n' > n.txt; printf 'x\n' > other.txt" >/dev/null
+  round w2 "true" >/dev/null
+  round w2 "printf '20\n' > n.txt; exit 3" >/dev/null
+  round w2 "printf '20\n' > n.txt; mkdir -p src/fixtures; : > src/fixtures/broken" >/dev/null
+  round w2 "true" >/dev/null
+  assert_equals '[1,"kept",25] [2,"undone",27] [3,"undone",null] [4,"no-change",null] [5,"void",null] [6,"undone",20] [7,"no-change",null]' \
+    "$(rounds)" 'seven rounds ended each way'
+  prompt=$(cat "$DATA/w2/climb/r6.prompt.md")
+  assert_contains "$prompt" "$(printf 'What to improve:\n\n%s\n' "$(fm_session_runner_climb_part "$CLIMB_DIR/spec.md" builder)")" "the round's instructions carry the Builder part word for word"
+  assert_contains "$prompt" 'scored: SCORE 25; all-run=pass; all-pass=pass' "and the best version's score line"
+  assert_contains "$prompt" "$(printf '%s\n' '- kept; it scored SCORE 25; all-run=pass; all-pass=pass' \
+    '- undone; it scored SCORE 27; all-run=pass; all-pass=pass' \
+    '- undone before scoring, because it changed a path it may not change (other.txt is outside May change)' \
+    '- it changed nothing' \
+    '- void; it did not end cleanly, or its change could not be scored')" 'and how the last few rounds ended, oldest first'
+  assert_contains "$prompt" 'oldest first (kept changes are already in the project; undone ones are gone):
+- kept;' 'oldest first'
+  prompt=$(cat "$WORKER_LOG/prompt")
+  assert_equals "$prompt" "$(cat "$DATA/w2/climb/r7.prompt.md")" 'the builder gets its prompt file'
+  assert_not_contains "$prompt" '- kept;' 'only the last five rounds are listed'
+  assert_contains "$prompt" '- undone; it scored SCORE 20; all-run=pass; all-pass=fail' 'a failed floor shows only in its score line'
+  for leak in "$CLIMB_DIR" data/climbs scorer/ Held-back held-back Measures 'median of three' 'Target' '12 or lower' \
+    'round 7' 'round 6' 'noise' 'exit status' 'private'; do
+    assert_not_contains "$prompt" "$leak" "but not $leak"
+  done
+  assert_contains "$prompt" 'Do not commit; the runner commits your change.' 'the rules follow'
+  pass "a round's instructions carry the Builder part, the best score line, and how recent rounds ended, and nothing private"
+}
+
+test_climb_round_prompt_without_builder_part() {
+  printf '%s\n' '## Climb' 'Goal: faster tests' 'Score: seconds, wall-clock seconds, lower is better' 'May change: src' 'Screen: no' \
+    'Measures: the tests, timed' > "$SPEC"
+  local prompt
+  prompt=$(fm_climb_round_prompt "$SPEC" "$(climb)" 'SCORE 9; ok=pass' "$TMP_ROOT/no-results")
+  assert_contains "$prompt" "$(printf 'Goal: faster tests\nScore: seconds, wall-clock seconds, lower is better\nScreen: no')" 'a spec without a Builder part gives its Goal, Score and Screen lines'
+  assert_not_contains "$prompt" 'Measures' 'and not the Scorer lines'
+  assert_not_contains "$prompt" 'How the last few' 'a first round lists no earlier rounds'
+  assert_contains "$prompt" 'You may change only these paths: src' 'with its paths'
+  pass 'a climb without a Builder sub-heading still tells the builder its goal'
 }
 
 test_climb_round_builder_fails_voids() {
@@ -898,12 +979,12 @@ test_climb_tick() {
   pass 'a pass runs a climb one detached step at a time'
 }
 
-fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode \
+fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
-  test_climb_round_builder_fails_voids \
+  test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick

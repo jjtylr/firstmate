@@ -611,21 +611,37 @@ _fm_climb_path_in() {
   return 1
 }
 
-# fm_climb_round_prompt <climb> <best-line>: the builder worker's
-# instructions on stdout: the goal, the score line of the best version so
-# far, the paths it may and may not change, and the rules. Never the round
-# number, the target, the noise, anything held back, or a private path.
+# fm_climb_round_prompt <spec-file> <climb> <best-line> <results>: the
+# builder worker's instructions on stdout, in place of the item-by-item ones:
+# the spec's Builder part word for word (or, without one, its Goal, Score and
+# Screen lines), the score line of the best version so far, how the last few
+# rounds ended (from the folder's results: kept, undone, no change or void,
+# with only their score lines), the paths it may and may not change, and the
+# rules. Never the round number, a target, the noise, the Scorer or Judges
+# part, anything held back, a failure's text, or a private path.
 # shellcheck disable=SC2016 # the backticks are markdown in the prompt.
 fm_climb_round_prompt() {
-  local climb=$1 best=$2 locked
+  local spec=$1 climb=$2 best=$3 results=$4 part locked k earlier=''
   locked=$(_fm_climb_paths "$climb" locked | paste -sd ';' - | sed 's/;/; /g')
-  printf 'You are improving this project toward one goal by making one focused change. A scorer you cannot see measures each change; a change is kept only when it scores better.\n\n'
-  printf 'Goal: %s\n' "$(_fm_sr_kv "$climb" goal)"
-  [ -z "$(_fm_sr_kv "$climb" score)" ] || printf 'Score: %s\n' "$(_fm_sr_kv "$climb" score)"
-  printf 'The best version so far, which is the project as you find it, scored: %s\n\n' "$best"
-  printf 'You may change only these paths: %s\n' "$(_fm_climb_paths "$climb" may_change | paste -sd ';' - | sed 's/;/; /g')"
+  printf 'You are improving this project toward one goal by making one focused change. A scorer you cannot see measures each change; a change is kept only when it scores better and every floor still passes.\n\n'
+  if part=$(fm_session_runner_climb_part "$spec" builder); then
+    printf 'What to improve:\n\n%s\n\n' "$part"
+  else
+    for k in goal score screen; do
+      [ -z "$(_fm_sr_kv "$climb" "$k")" ] || printf '%s: %s\n' "$(printf '%s' "${k:0:1}" | tr '[:lower:]' '[:upper:]')${k:1}" "$(_fm_sr_kv "$climb" "$k")"
+    done
+    printf '\n'
+  fi
+  printf 'The best version so far, which is the project as you find it, scored: %s\n' "$best"
+  [ ! -s "$results" ] || earlier=$(jq -r 'select(.kind == "round") | if .outcome == "kept" then "- kept; it scored \(.line)"
+      elif .outcome == "undone" and .line != null then "- undone; it scored \(.line)"
+      elif .outcome == "undone" then "- undone before scoring, because it changed a path it may not change (\(.why | sub("^.*may not: "; "")))"
+      elif .outcome == "no-change" then "- it changed nothing"
+      else "- void; it did not end cleanly, or its change could not be scored" end' "$results" 2>/dev/null | tail -n 5)
+  [ -z "$earlier" ] || printf '\nHow the last few changes before yours ended, oldest first (kept changes are already in the project; undone ones are gone):\n%s\n' "$earlier"
+  printf '\nYou may change only these paths: %s\n' "$(_fm_climb_paths "$climb" may_change | paste -sd ';' - | sed 's/;/; /g')"
   printf 'Never change these paths: %s\n\n' "${locked:-none}"
-  printf 'Make one focused change toward the goal, then end. A change outside the paths you may change is undone.\n'
+  printf 'Make one focused change toward the goal, then end. A change outside the paths you may change, or inside one you may not, is undone without scoring.\n'
   printf 'Do not commit; the runner commits your change. Do not look for, run, or guess at the scorer.\n'
   printf 'Do not use gh, GitHub, or any board; push nothing.\n'
 }
@@ -673,7 +689,7 @@ fm_climb_round() {
   mkdir -p "$data/$id/climb"
   prompt=$data/$id/climb/r$r.prompt.md
   record=$data/$id/climb/r$r.jsonl
-  fm_climb_round_prompt "$climb" "$best_line" > "$prompt"
+  fm_climb_round_prompt "$dir/spec.md" "$climb" "$best_line" "$dir/results" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
   if ! _fm_climb_fence "$fence" || ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" builder "$fence"; then
     rm -rf "${fence:?}"

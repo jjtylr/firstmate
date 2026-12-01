@@ -529,6 +529,39 @@ fm_session_runner_climb() {
   ' "$1"
 }
 
+# fm_session_runner_climb_part <brief-file> <builder|scorer|judges> prints
+# that sub-heading's lines under the Climb heading word for word (quote
+# markers dropped, blank lines at either end trimmed), up to the next heading
+# of its level or above; it fails, printing nothing, when there is none.
+# Headings inside code fences do not count.
+fm_session_runner_climb_part() {
+  perl -CSD -e '
+    use strict; use warnings;
+    my $want = shift @ARGV;
+    my ($fence, $climb, $climbdone, $in, @out) = (0, 0, 0, 0);
+    sub plain { my $s = shift; $s =~ s/\*\*|__|`//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; return lc $s }
+    while (my $l = <>) {
+      chomp $l; $l =~ s/\r$//;
+      my $s = $l; $s =~ s/^\s*(?:>\s?)+//;
+      if ($s =~ /^\s*(?:```|~~~)/) { $fence = !$fence; push @out, $s if $in; next }
+      if (!$fence && $s =~ /^(#+)\s+(.*)$/) {
+        my $lvl = length $1; (my $t = plain($2)) =~ s/\s*#+$//;
+        if ($in && $lvl <= $in) { last }
+        if ($climb && $lvl <= $climb) { $climb = 0; $climbdone = 1 }
+        if (!$climb && !$climbdone && $t eq "climb") { $climb = $lvl; next }
+        if ($climb && !$in && $t eq $want) { $in = $lvl; next }
+        push @out, $s if $in;
+        next;
+      }
+      push @out, $s if $in;
+    }
+    shift @out while @out && $out[0] !~ /\S/;
+    pop @out while @out && $out[-1] !~ /\S/;
+    exit 1 unless @out;
+    print "$_\n" for @out;
+  ' "$2" "$1"
+}
+
 # fm_session_runner_climb_check <spec> <climb>: the output of
 # fm_session_runner_spec and fm_session_runner_climb for one brief. Prints the
 # first reason a climb cannot start as error=<why> and fails, or prints
@@ -1216,8 +1249,10 @@ _fm_sr_gaps() {
 
 # fm_session_runner_brief_section <branch> [session-by-session]: the
 # "# Spec build" section bin/fm-brief.sh --spec-build writes into a ship
-# brief: the notes rules every spec build follows, and the session rules that
-# apply when its spec's Build shape asks for session by session. With a second
+# brief: the notes rules every spec build follows, the session rules that
+# apply when its spec's Build shape asks for session by session, and the
+# climb part that replaces both when the Build shape is a climb (the window
+# then only opens the pull request; bin/fm-climb-lib.sh builds). With a second
 # argument (bin/fm-brief.sh --session-by-session) it also carries
 # FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
 # Build shape says.
@@ -1248,6 +1283,12 @@ When a note says a quick check found gaps in an item that had passed, fix those 
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
 Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
+
+## Climb build
+This part applies when the spec's \`Build shape:\` line starts with "climb", and then the Notes and Session by session parts above do not: firstmate's runner builds a climb round by round with workers of its own, and commits each kept change to \`$branch\` itself.
+In your first session, end your turn at once, without reading the code, planning, building, or writing \`PROGRESS.md\`.
+While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
+When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
 
 EOF
 }
