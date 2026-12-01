@@ -371,6 +371,9 @@ climb_task() {
   git -C "$wt" add -A
   git -C "$wt" commit -q -m start
   git -C "$wt" checkout -q -b "fm/$id"
+  fm_test_remove_tree "$TMP_ROOT/remote-$id.git"
+  git init -q --bare "$TMP_ROOT/remote-$id.git"
+  git -C "$wt" remote add origin "$TMP_ROOT/remote-$id.git"
   printf 'kind=ship\nharness=pi\nworktree=%s\nbranch=fm/%s\nspawn_gen=s%s.1.1\nproject=%s/projects/widgets\n' \
     "$wt" "$id" "$((NOW - 600))" "$TMP_ROOT" > "$STATE/$id.meta"
   { printf 'Spec: https://github.com/acme/widgets/issues/7\n'
@@ -963,7 +966,9 @@ test_climb_target_then_heldback_improves_delivers() {
   assert_contains "$note" '- Tokens: input 200, output 40' 'and the tokens'
   assert_not_contains "$note" "$CLIMB_DIR" 'never the private folder'
   assert_equals '' "$(wakes | grep 'session-runner w2')" 'firstmate is not woken for a delivery that needs no look'
+  assert_contains "$note" "push the branch as it is, so the pull request's head is exactly commit $(tip w2)" 'naming the exact commit to push'
   assert_equals delivering "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW")" 'a pass waits for the pull request'
+  git -C "$TMP_ROOT/wt-w2" push -q origin fm/w2
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
   assert_equals finished "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW")" 'the done line finishes the run'
   assert_equals finished "$(crec w2 outcome)" 'it is finished'
@@ -985,6 +990,54 @@ test_climb_target_then_heldback_improves_delivers() {
   assert_equals relaunch-failed "$(FM_TEST_RELAUNCH_FAIL=1 step w2)" 'a relaunch that fails'
   assert_contains "$(crec w2 reason)" 'the relaunch for session 2 failed' 'stops the climb with why'
   pass 'a climb that meets its target and improves on the held-back cases opens its pull request'
+}
+
+# delivered_task: the climb w2 delivered, its window relaunched to open the
+# pull request; prints the commit the held-back cases scored.
+delivered_task() {
+  round_task w2
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  [ "$(step w2)" = delivering ] || fail 'the climb delivers'
+  tip w2
+}
+finish_pass() { FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW"; }
+
+test_climb_delivers_the_scored_version() {
+  local wt=$TMP_ROOT/wt-w2 scored
+  round_task w2
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  printf 'later\n' > "$wt/later.txt"
+  git -C "$wt" add later.txt
+  git -C "$wt" commit -q -m later
+  assert_equals stopped "$(step w2)" 'a branch that moved after the target was met'
+  assert_contains "$(crec w2 reason)" "it reached its target, but the project copy $wt is not the branch fm/w2, clean, at the best version" \
+    'is never scored on the held-back cases or delivered'
+  assert_equals '[]' "$(jq -sc 'map(select(.label == "heldback"))' "$CLIMB_DIR/results")" 'and no held-back scoring ran'
+  scored=$(delivered_task)
+  assert_equals "$scored" "$(crec w2 deliver_rev)" 'a delivery records the commit the held-back cases scored'
+  printf 'more\n' > "$wt/more.txt"
+  git -C "$wt" add more.txt
+  git -C "$wt" commit -q -m more
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals stopped "$(finish_pass)" 'a pull request whose branch moved on'
+  assert_contains "$(crec w2 reason)" "its pull request was reported, but the branch fm/w2 is at $(tip w2), not at $scored, the version the held-back cases scored; do not merge it" \
+    'does not finish, and says why'
+  assert_contains "$(wakes | tail -n 1)" 'do not merge it' 'firstmate is told'
+  scored=$(delivered_task)
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals stopped "$(finish_pass)" 'a pull request whose branch was never pushed'
+  assert_contains "$(crec w2 reason)" 'the branch fm/w2 as pushed to origin is at nothing it could read' 'does not finish either'
+  scored=$(delivered_task)
+  git -C "$wt" push -q origin "$(crec w2 start_rev):refs/heads/fm/w2"
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals stopped "$(finish_pass)" 'nor one whose pushed branch is another commit'
+  assert_contains "$(crec w2 reason)" "the branch fm/w2 as pushed to origin is at $(crec w2 start_rev), not at $scored" 'naming both'
+  scored=$(delivered_task)
+  git -C "$wt" push -q origin fm/w2
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals finished "$(finish_pass)" 'the scored commit, pushed as it is, finishes the climb'
+  pass 'a climb delivers only the commit its held-back cases scored'
 }
 
 test_climb_target_heldback_flat_stops() {
@@ -1243,6 +1296,7 @@ test_climb_end_to_end_toy() {
   assert_contains "$(cat "$CALLS")" 'w2 relaunch --note' 'the task window is relaunched to open the pull request'
   assert_contains "$(cat "$CALLS")" '- Rounds run: 5 (3 kept, 2 flat, 0 void)' 'with the Report fields'
   assert_equals 'climb-deliver/running' "$(ticks 1)" 'a tick waits for the pull request'
+  git -C "$TMP_ROOT/wt-w2" push -q origin fm/w2
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
   assert_equals 'climb-deliver/finished climb-deliver/finished' "$(ticks 2)" 'the done line finishes the climb, and it stays finished'
   report=$(cat "$DATA/w2/session-runner-report.md")
@@ -1283,5 +1337,6 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
+  test_climb_delivers_the_scored_version \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
   test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat

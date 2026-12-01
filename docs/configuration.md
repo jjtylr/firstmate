@@ -705,7 +705,9 @@ A round that changes nothing, or is undone, is flat; a builder that fails, runs 
 After every round, in this order: a broken lock stops the climb; the best score meeting every Target moves to the held-back scoring; 3 flat rounds in a row or 2 void rounds in a row stop it; and so does a Limits cap.
 The caps are rounds run, hours since the task started, and the input, output, and cache-write tokens of every worker the climb started; the hours and tokens caps are checked before each round too.
 At the held-back scoring the best version must beat the held-back start by more than its noise with every floor passing.
-Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, and its `done` line or recorded PR finishes the run; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
+The branch must sit, clean, at the best version both before and after that scoring, or the climb stops.
+Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, pushing the branch as it is so the pull request's head is exactly the commit the held-back cases scored; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
+Its `done` line or recorded PR finishes the run only when the branch, here and as pushed to its remote, is still at that commit; otherwise the climb stops with one notification saying not to merge the pull request until it carries that version.
 Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
 A climb that cannot start (a spec error, a judged climb, a model no headless worker runs, no sandbox on the machine, a private folder another task owns) is stopped the same way.
 Rounds themselves are silent.

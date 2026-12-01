@@ -61,9 +61,13 @@
 #
 # ENDINGS (fm_climb_heldback, fm_climb_deliver, _fm_climb_stop). The best
 # version is scored on the held-back cases; better than their start by more
-# than their noise, every floor passing, relaunches the task's own window
-# with a note to open the pull request with `Closes #<n>` and the Report
-# fields (fm_climb_fields); its done line or recorded PR finishes the run. A
+# than their noise, every floor passing, with the branch clean at that
+# version before and after (_fm_climb_at_best), relaunches the task's own
+# window with a note to push that exact commit (deliver_rev) and open the
+# pull request with `Closes #<n>` and the Report fields (fm_climb_fields);
+# its done line or recorded PR finishes the run only while the branch, here
+# and as pushed, is still at deliver_rev (_fm_climb_published), and else
+# stops it saying not to merge. A
 # Screen: yes climb also wakes firstmate, since it waits for the captain's
 # look. Anything else stops the climb with one `check: session-runner` wake
 # naming why and where the best version stays; nothing is opened. A climb
@@ -1222,17 +1226,58 @@ fm_climb_board() {
   return 0
 }
 
+# _fm_climb_at_best <state> <meta> <id>: succeed when the project copy is on
+# its branch, clean, with the branch at best_rev; else print why and fail.
+_fm_climb_at_best() {
+  local wt branch rev head tip
+  wt=$(fm_meta_get "$2" worktree)
+  branch=$(fm_meta_get "$2" branch)
+  rev=$(fm_session_runner_get "$1" "$3" best_rev)
+  head=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || head=
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  [ "$head" = "$branch" ] && [ "$tip" = "$rev" ] && [ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ] && return 0
+  printf 'the project copy %s is not the branch %s, clean, at the best version %s\n' "$wt" "$branch" "$rev"
+  return 1
+}
+
+# _fm_climb_published <state> <meta> <id>: succeed when the task's branch,
+# here and as pushed to its remote, is at deliver_rev, the version the
+# held-back cases scored; else print why and fail.
+_fm_climb_published() {
+  local wt branch rev tip remote pushed
+  wt=$(fm_meta_get "$2" worktree)
+  branch=$(fm_meta_get "$2" branch)
+  rev=$(fm_session_runner_get "$1" "$3" deliver_rev)
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  if [ -z "$rev" ] || [ "$tip" != "$rev" ]; then
+    printf 'the branch %s is at %s, not at %s, the version the held-back cases scored\n' "$branch" "${tip:-no commit}" "${rev:-unknown}"
+    return 1
+  fi
+  remote=$(git -C "$wt" config "branch.$branch.remote" 2>/dev/null) || remote=origin
+  pushed=$(fm_run_timed 60 git -C "$wt" ls-remote "$remote" "refs/heads/$branch" 2>/dev/null | cut -f 1 | head -n 1) || pushed=
+  if [ "$pushed" != "$rev" ]; then
+    printf 'the branch %s as pushed to %s is at %s, not at %s, the version the held-back cases scored\n' "$branch" "$remote" "${pushed:-nothing it could read}" "$rev"
+    return 1
+  fi
+}
+
 # fm_climb_heldback <state> <data> <meta> <id> <now>: score the best version
 # on the held-back cases; better than the start by more than their noise,
-# with every floor passing, delivers it; anything else stops the climb.
-# Prints delivering, relaunch-failed, or stopped.
+# with every floor passing and the branch still at that version, delivers
+# it; anything else stops the climb. Prints delivering, relaunch-failed, or
+# stopped.
 fm_climb_heldback() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb rev out rc=0 score failed start noise
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb rev out rc=0 score failed start noise why
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   climb=$(fm_session_runner_climb "$dir/spec.md")
   rev=$(fm_session_runner_get "$state" "$id" best_rev)
   start=$(fm_session_runner_get "$state" "$id" hb_start)
   noise=$(fm_session_runner_get "$state" "$id" hb_noise)
+  if ! why=$(_fm_climb_at_best "$state" "$meta" "$id"); then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "it reached its target, but $why, so the held-back cases cannot vouch for what would be delivered"
+    printf 'stopped\n'
+    return 0
+  fi
   out=$(fm_climb_score "$state" "$id" "$(fm_meta_get "$meta" worktree)" "$rev" held-back heldback) || rc=$?
   if [ "$rc" = 2 ]; then
     _fm_climb_stop "$state" "$data" "$meta" "$id" "the climb's scorer lock broke while scoring the held-back cases: $(_fm_sr_kv "$out" why)"
@@ -1252,6 +1297,9 @@ fm_climb_heldback() {
   elif ! _fm_climb_better "$score" "$start" "$(_fm_sr_kv "$climb" score_dir)" "$noise"; then
     _fm_climb_stop "$state" "$data" "$meta" "$id" "it reached its target, but the held-back cases did not improve: they scored $score against $start at the start, within or beyond the noise of $noise, so the builder fitted the visible cases"
     printf 'stopped\n'
+  elif ! why=$(_fm_climb_at_best "$state" "$meta" "$id"); then
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "its held-back cases improved, but then $why, so what would be delivered is not what they scored"
+    printf 'stopped\n'
   else
     fm_climb_deliver "$state" "$data" "$meta" "$id" "$now"
   fi
@@ -1263,14 +1311,16 @@ fm_climb_heldback() {
 # the run. A climb whose Screen line is yes also tells firstmate the change
 # waits for the captain's look. Prints delivering or relaunch-failed.
 fm_climb_deliver() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb issue note screen=''
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb issue note rev screen=''
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   climb=$(fm_session_runner_climb "$dir/spec.md")
   issue=$(_fm_sr_plain < "$dir/spec.md" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
   issue=${issue:+${issue##*/}}
   [ "$(_fm_sr_kv "$climb" screen)" != yes ] || screen=' The change shows on a screen, so the pull request waits for the captain'"'"'s look before it merges; say so in its body.'
-  note="The climb reached its target and its held-back cases improved, so its best version is on this branch, committed. This is session $(( $(fm_session_runner_get "$state" "$id" session) + 1 )), a fresh session on the same branch with the same instructions: do not change the code; open the pull request as the Definition of done says, with ${issue:+\`Closes #$issue\` and }these Report fields in its body, then append the done status line.$screen"$'\n\n'"$(fm_climb_fields "$state" "$id")"
-  case "$(_fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$(fm_session_runner_get "$state" "$id" best_rev)" "$note" climb-deliver deliver)" in
+  rev=$(fm_session_runner_get "$state" "$id" best_rev)
+  note="The climb reached its target and its held-back cases improved, so its best version, commit $rev, is on this branch. This is session $(( $(fm_session_runner_get "$state" "$id" session) + 1 )), a fresh session on the same branch with the same instructions: do not change the code or add a commit; push the branch as it is, so the pull request's head is exactly commit $rev, open the pull request as the Definition of done says, with ${issue:+\`Closes #$issue\` and }these Report fields in its body, then append the done status line.$screen"$'\n\n'"$(fm_climb_fields "$state" "$id")"
+  fm_session_runner_set "$state" "$id" "deliver_rev=$rev"
+  case "$(_fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$rev" "$note" climb-deliver deliver)" in
     relaunched) ;;
     *) printf 'relaunch-failed\n'; return 0 ;;
   esac
@@ -1365,6 +1415,13 @@ fm_climb_task() {
     _fm_sr_done "$state" "$meta" "$id" || { printf 'delivering\n'; return 0; }
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    if ! why=$(_fm_climb_published "$state" "$meta" "$id"); then
+      _fm_sr_stop "$state" "$data" "$id" "its pull request was reported, but $why; do not merge it until it carries that version"
+      fm_climb_config "$config"
+      fm_climb_board "$state" "$data" "$id"
+      printf 'stopped\n'
+      return 0
+    fi
     fm_session_runner_set "$state" "$id" outcome=finished reason=
     _fm_sr_write_report "$data" "$state" "$id"
     fm_climb_config "$config"
