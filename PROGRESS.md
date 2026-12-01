@@ -57,7 +57,7 @@ The findings as `/Users/josh/code/jeeves/data/fm-climb-mode/review-2.md` numbers
 - [x] R2.8. critical: `bin/fm-climb-lib.sh:660–665,1479–1481,1389–1410`: A malformed held-back verdict includes the unexpected field verbatim in `why`; held-back failure sends that reason to the board page and publish note. A scorer that inadvertently leaves case details in a malformed field can therefore publish them, even though the directory path is scrubbed. Keep raw scorer diagnostics private and publish only fixed error categories.
 - [x] R2.9. partial: R1.9 `bin/fm-session-runner-lib.sh:474–485`, `bin/fm-climb-lib.sh:849–856,1020–1026`: The raw Git diff, root lock and failure handling are fixed, but valid locked paths can still disappear or never match: the `none` sentinel is tested after stripping underscores (so a backticked `__none__` is treated as no lock), and internal `./` or repeated `/` are accepted but do not match the canonical Git path. Normalize or reject noncanonical paths and distinguish the sentinel from literal paths before scope checks.
 - [x] R2.10. critical: `bin/fm-session-runner-lib.sh:360–370`: `Limits:` uses unanchored searches and validates only that at least one part matched. For example, `Limits: 2 rounds, .5 hours` becomes five hours, and `Limits: 2 rounds, 500k toknes` silently expands the intended token cap to 20M. Defaults should apply only to omitted parts; reject unreadable or duplicate parts instead of extracting numeric suffixes or defaulting them.
-- [ ] R2.11. partial: R1.6 `bin/fm-session-runner-lib.sh:451–459`, `bin/fm-climb-lib.sh:759–811`: All visible calibration timings now contribute, but the approval suffix is a denylist, not an affirmative grammar: `Slow scorer: Josh's yes expired` still sets the gate. Match only the affirmative line and a defined optional date or verified approval record.
+- [x] R2.11. partial: R1.6 `bin/fm-session-runner-lib.sh:451–459`, `bin/fm-climb-lib.sh:759–811`: All visible calibration timings now contribute, but the approval suffix is a denylist, not an affirmative grammar: `Slow scorer: Josh's yes expired` still sets the gate. Match only the affirmative line and a defined optional date or verified approval record.
 
 ## Plan
 
@@ -464,6 +464,10 @@ The pull request must either drop `PROGRESS.md` from the branch before it opens 
 
 - R2.10: `_fm_sr_limits` splits the Limits line at commas, semicolons, and "and", and each part must read whole as `<n> rounds`, `<n> hours` (a decimal with a leading digit), or `<n> tokens` (after `k`, `thousand`, `m`, or `million`, or none), each kind at most once; anything else, an empty line, a token count that is not whole, or a zero cap makes the line unreadable, so the climb does not start. Defaults apply only to a kind the line leaves out.
   Test: `test_climb_spec_refusals` (`.5 hours`, `500k toknes`, rounds twice, an empty line), `test_climb_spec_lines` (`3 rounds and 500000 tokens.`).
+
+- R2.11: the slow-scorer gate is an affirmative grammar, not a denylist: after `Slow scorer: Josh's yes` (or the captain's) only nothing, a full stop, or the date of the yes may follow (`2026-11-30`, `30 Nov 2026`, `Nov 30, 2026`; after a comma, semicolon, colon, `on`, or `given`, or in brackets), so `Josh's yes expired`, `(revoked)`, `, maybe`, and a date followed by more do not count.
+  Decision: a date only, not an approval record, since the spec format names no record to verify.
+  Test: `test_climb_spec_lines` (four more lines that are not the yes; three dated or bare forms that are).
 
 ## Decisions
 

@@ -132,10 +132,16 @@ test_climb_spec_lines() {
   # shellcheck disable=SC1112 # the curly apostrophe is the case under test.
   { script_spec; printf '%s\n' '## Gates for release' '- **Slow scorer:** the captain’s yes'; } > "$SPEC"
   assert_contains "$(climb)" 'gate_slow_scorer=1' "so does the captain's, in bold and with a curly apostrophe"
+  local yes
+  for yes in "Slow scorer: Josh's yes on 2026-11-30." "Slow scorer: Josh's yes (Nov 30, 2026)" "Slow scorer: Josh's yes."; do
+    { script_spec; printf '%s\n' '## Gates for release' "- $yes"; } > "$SPEC"
+    assert_contains "$(climb)" 'gate_slow_scorer=1' "and so does the yes with only its date after it: $yes"
+  done
   local no
   for no in "Josh's yes is still required before slow scoring" "Slow scorer: Josh's yes is needed first" \
     "Slow scorer: needs Josh's yes" "Slow scorer: Josh's yes?" "Slow scorer: Josh's yes once the timing is known" \
-    "A slow scorer waits for Josh's yes"; do
+    "A slow scorer waits for Josh's yes" "Slow scorer: Josh's yes expired" "Slow scorer: Josh's yes (revoked)" \
+    "Slow scorer: Josh's yes, maybe" "Slow scorer: Josh's yes, 30 Nov, then withdrawn"; do
     { script_spec; printf '%s\n' '## Gates for release' "- $no"; } > "$SPEC"
     assert_not_contains "$(climb)" 'gate_slow_scorer' "a line that only mentions the yes is not the yes: $no"
   done

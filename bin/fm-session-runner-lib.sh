@@ -432,7 +432,9 @@ _fm_sr_kv_all() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 #   criterion <name> <definition>, examples <name> <paths>   one per line
 #   gate_slow_scorer  1 when a line under Gates for release reads
 #                     `Slow scorer: Josh's yes` (or the captain's), with
-#                     nothing after it that asks for, awaits, or conditions it
+#                     nothing after it but the date of the yes (2026-11-30,
+#                     30 Nov 2026, Nov 30, 2026; after a comma, "on", or
+#                     in brackets)
 # A line it cannot read adds error=<why>; fm_session_runner_climb_check says
 # which required line is missing.
 fm_session_runner_climb() {
@@ -466,14 +468,18 @@ fm_session_runner_climb() {
         next;
       }
       if ($gate) {
-        # Only an affirmative Slow scorer line naming the yes counts; one that
-        # asks for, awaits, or conditions the yes does not.
+        # Only the affirmative line counts, with at most the date of the yes
+        # after it: anything else after the yes (asking, awaiting, expiring,
+        # conditioning) is not the yes.
         (my $g = lc plain($s)) =~ s/^[-*+]\s+//;
         $g =~ s/\x{2019}/\x27/g;
+        my $mon = qr/jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?/;
+        my $date = qr/\d{4}-\d{2}-\d{2}|\d{1,2}\s+$mon(?:\s+\d{4})?|$mon\s+\d{1,2}(?:,?\s+\d{4})?/;
         if ($g =~ /^slow scor(?:er|ing)\s*:\s*(?:josh|the captain|captain)(?:\x27s)?\s+yes\b(.*)$/) {
           my $rest = $1;
           push @out, "gate_slow_scorer=1"
-            if $rest !~ /\b(?:no|not|never|still|requires?|required|needs?|needed|pending|awaits?|awaiting|until|unless|if|before|without|wanted|asks?|asked|once)\b|\?/ && !$seen{gate}++;
+            if ($rest =~ /^\s*\.?\s*$/ || $rest =~ /^(?:\s*[,;:]\s*|\s+)(?:(?:on|given)\s+)?(?:$date)\s*\.?\s*$/
+                || $rest =~ /^\s*\(\s*(?:(?:on|given)\s+)?(?:$date)\s*\)\s*\.?\s*$/) && !$seen{gate}++;
         }
       }
       if ($dw) {

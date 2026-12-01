@@ -668,7 +668,7 @@ Under the spec's `## Climb` heading, with its `### Builder`, `### Scorer`, and (
 - A judged climb's `Capture`, `Work`, `Criterion <name>`, `Examples <name>`, `Requirements`, and `House rules` lines are read and checked for the judged climbs to come.
 
 Every climb needs Build shape, Models, at least one Target, Held back, Goal, May change, Screen, Measures, and Held-back rule, plus Score when script-scored; a Target must name the Score.
-The line `Slow scorer: Josh's yes` (or `the captain's yes`) under the spec's `Gates for release` heading lets a slow scorer start; it may add when the yes was given, as in `- Slow scorer: Josh's yes, 30 Nov`, but a line that asks for, awaits, or conditions the yes does not count.
+The line `Slow scorer: Josh's yes` (or `the captain's yes`) under the spec's `Gates for release` heading lets a slow scorer start; it may add only the date the yes was given, as in `- Slow scorer: Josh's yes, 30 Nov`, `on 2026-11-30`, or `(Nov 30, 2026)`, and a line with anything else after the yes does not count.
 
 ### Private records and the locked scorer
 
