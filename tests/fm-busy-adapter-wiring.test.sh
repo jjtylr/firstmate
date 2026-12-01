@@ -655,10 +655,13 @@ test_claude_hooks_semantic_lifecycle() {
   [ "$out" = "busy fm-spawn" ] || fail "seed after spawn must be 'busy fm-spawn', got '$out'"
 
   rm -f "$state/$id.turn-ended"
-  run_claude_hook "$settings" Stop || fail "Stop hook command failed"
+  printf '%s' '{"background_tasks":[{"id":"b1","status":"running"}],"session_crons":[{"id":"c1"}]}' \
+    | run_claude_hook "$settings" Stop || fail "Stop hook command failed"
   [ -f "$state/$id.turn-ended" ] || fail "Stop no longer touches the notification marker"
   out=$(classify claude "$id" "$state")
   [ "$out" = "idle claude-hook" ] || fail "Stop must classify 'idle claude-hook', got '$out'"
+  out=$(fm_busy_background_count "$state" "$id") || fail "Stop recorded no leftover background work"
+  [ "$out" = 2 ] || fail "Stop must record the running task and the scheduled wake-up, got '$out'"
 
   run_claude_hook "$settings" UserPromptSubmit || fail "UserPromptSubmit hook command failed"
   out=$(classify claude "$id" "$state")

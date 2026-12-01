@@ -49,7 +49,12 @@ fm_backend_composer_state() { printf empty; }
 cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
-[ "${FM_TEST_RELAUNCH_FAIL:-0}" = 0 ] || exit 1
+if [ "${FM_TEST_RELAUNCH_FAIL:-0}" != 0 ]; then
+  echo "notice: stopping $1"
+  echo "error: task $1 is blocked on a prompt: Claude background-task exit picker. Refusing to type Enter into it." >&2
+  echo "error: relaunch of $1 failed while stopping the old agent, which is still running" >&2
+  exit 1
+fi
 meta=$FM_HOME/state/$1.meta
 model= effort=
 while [ "$#" -gt 0 ]; do
@@ -374,7 +379,57 @@ test_failed_relaunch_stops() {
   FM_TEST_RELAUNCH_FAIL=1 run_task $((T0 + HOUR + 300)) > "$TMP_ROOT/out"
   assert_equals relaunch-failed "$(cat "$TMP_ROOT/out")" 'a failed relaunch stops the run'
   assert_contains "$(wakes)" 'the relaunch for session 2 failed' 'firstmate is told'
-  pass 'a failed relaunch stops'
+  assert_contains "$(rec reason)" 'relaunch: error: task w1 is blocked on a prompt: Claude background-task exit picker' \
+    'the run record says why'
+  assert_contains "$(wakes)" 'blocked on a prompt' 'and so does the wake'
+  assert_contains "$(rec reason)" 'full output in data/w1/session-runner-relaunch.log' 'and points at the log'
+  assert_contains "$(cat "$DATA/w1/session-runner-relaunch.log")" 'failed while stopping the old agent' \
+    'the log keeps all of the control output'
+  assert_contains "$(cat "$DATA/w1/session-runner-relaunch.log")" 'notice: stopping w1' 'both streams of it'
+  pass 'a failed relaunch stops and says why'
+}
+
+# stop_payload <background-tasks-json> <session-crons-json>: a Claude Stop
+# hook payload, recorded through the writer the hook calls.
+stop_payload() {
+  printf '{"hook_event_name":"Stop","background_tasks":%s,"session_crons":%s}\n' "$1" "$2" \
+    | "$ROOT/bin/fm-busy-event.sh" background "$STATE" w1 --gen g1
+}
+
+test_background_work_is_waited_for() {
+  local shell='[{"id":"b1","type":"shell","status":"running","command":"pytest"}]'
+  local wakeup='[{"id":"c1","schedule":"36 2 * * *","recurring":false,"prompt":"check the tests"}]'
+  reset
+  session_one
+  stop_payload "$shell" '[]'
+  assert_equals background "$(run_task $((T0 + HOUR + 300)))" 'a turn that left a background task is not relaunched'
+  assert_equals 0 "$(relaunches)" 'nothing relaunched'
+  assert_equals running "$(rec outcome)" 'the run is still running'
+  assert_equals 1 "$(rec session)" 'and session 1 is still open'
+  assert_absent "$DATA/w1/sessions.jsonl" 'with nothing recorded as closed'
+  assert_equals '' "$(wakes)" 'firstmate is not woken for an ordinary wait'
+  stop_payload '[]' "$wakeup"
+  assert_equals background "$(run_task $((T0 + HOUR + 400)))" 'a scheduled wake-up holds the session too'
+  assert_equals background "$(run_task $((T0 + 2 * HOUR)))" 'it keeps waiting past the limit'
+  assert_equals background "$(run_task $((T0 + 2 * HOUR + 60)))" 'on every pass'
+  assert_contains "$(wakes)" 'session 1 ended its turn 60 minutes ago and still has 1 background task(s) or scheduled wake-up(s)' \
+    'a long wait is reported'
+  assert_equals 1 "$(wakes | wc -l | tr -d ' ')" 'once'
+  stop_payload '[]' '[]'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 120)))" 'a turn that leaves nothing behind is relaunched'
+  reset
+  printf 'background-seconds=200\n' > "$CONFIG/session-runner"
+  session_one
+  stop_payload "$shell" "$wakeup"
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(wakes)" 'still has 2 background task(s)' 'the home sets the limit'
+  reset
+  session_one
+  stop_payload "$shell" '[]'
+  printf 'g2\n' > "$STATE/w1.busy-gen"
+  sed 's/gen=g1/gen=g2/' "$STATE/w1.busy-state" > "$STATE/w1.busy-state.tmp" && mv "$STATE/w1.busy-state.tmp" "$STATE/w1.busy-state"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" "an earlier launch's record holds nothing"
+  pass 'background work is waited for'
 }
 
 test_items_parser() {
@@ -954,6 +1009,7 @@ test_only_opted_in_local_ship_builds
 test_missing_progress_file_stops
 test_relaunch_by_firstmate_starts_next_session
 test_failed_relaunch_stops
+test_background_work_is_waited_for
 test_items_parser
 test_entry_script_and_tick
 test_brief_flag

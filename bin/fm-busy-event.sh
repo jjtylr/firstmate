@@ -42,6 +42,13 @@
 #       an old task from retiring a newly armed incarnation. A missing sidecar
 #       is already retired, so any orphan record is removed idempotently.
 #
+#   background <state-dir> <id> --gen G
+#       Read a Claude Stop hook payload on stdin and record in
+#       state/<id>.background how many background tasks and scheduled wake-ups
+#       the ended turn leaves behind (format and reader: bin/fm-busy-lib.sh).
+#       A payload that does not report both lists removes the record. Arm,
+#       retire, and a session-end event clear it.
+#
 #   stream <state-dir> <id> <open|progress|close> --gen G --request N
 #       Mutate the optional Pi stream contract owned by fm-busy-lib.sh.
 #       Open requires a strictly newer request; open and progress both require
@@ -60,6 +67,7 @@ usage:
   fm-busy-event.sh arm <state-dir> <id> [--state busy|idle|unknown] [--source S] [--event E]
   fm-busy-event.sh apply <state-dir> <id> <busy|idle|unknown> (--gen G | --current-gen) --source S --event E [--turn-ended]
   fm-busy-event.sh progress <state-dir> <id> --gen G
+  fm-busy-event.sh background <state-dir> <id> --gen G   (Stop hook payload on stdin)
   fm-busy-event.sh stream <state-dir> <id> <open|progress|close> --gen G --request N
   fm-busy-event.sh retire <state-dir> <id> (--gen G | --current-gen)
 See the header comment for the full contract.
@@ -73,7 +81,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CMD=${1:-}
 case "$CMD" in
-  arm|apply|progress|stream|retire) shift ;;
+  arm|apply|progress|background|stream|retire) shift ;;
   *) usage ;;
 esac
 
@@ -122,6 +130,13 @@ if [ "$CMD" = apply ] || [ "$CMD" = arm ]; then
 fi
 
 [ "$CMD" != progress ] || [ "$USE_CURRENT_GEN" = 0 ] || usage
+LEFT=
+if [ "$CMD" = background ]; then
+  [ "$USE_CURRENT_GEN" = 0 ] || usage
+  # Read the payload before taking the lock, so a slow writer never holds it.
+  LEFT=$(jq -r 'if (.background_tasks | type) == "array" and (.session_crons | type) == "array"
+    then (.background_tasks | length) + (.session_crons | length) else empty end' 2>/dev/null) || LEFT=
+fi
 if [ "$CMD" = stream ]; then
   [ "$USE_CURRENT_GEN" = 0 ] || usage
   fm_busy_stream_uint_valid "$REQUEST" || usage
@@ -216,7 +231,7 @@ if [ "$CMD" = arm ]; then
   lock_acquire || exit 1
   {
     printf '%s\n' "$GEN" > "$GEN_FILE.tmp.$$" && mv -f "$GEN_FILE.tmp.$$" "$GEN_FILE" \
-      && write_record "$GEN" 1 && rm -f "$STATE/$ID.progress" && clear_stream_incarnation
+      && write_record "$GEN" 1 && rm -f "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation
   } || { lock_release; umask "$old_umask"; echo "error: arm failed for $ID" >&2; exit 1; }
   lock_release
   umask "$old_umask"
@@ -224,7 +239,7 @@ if [ "$CMD" = arm ]; then
   exit 0
 fi
 
-# apply / progress / retire
+# apply / progress / background / retire
 if [ "$USE_CURRENT_GEN" = 1 ] && [ "$CMD" != retire ]; then
   GEN=$(fm_busy_current_gen "$STATE" "$ID") || {
     umask "$old_umask"
@@ -239,7 +254,7 @@ fi
 lock_acquire || { umask "$old_umask"; exit 1; }
 CURRENT=$(fm_busy_current_gen "$STATE" "$ID") || {
   if [ "$CMD" = retire ] && [ ! -e "$GEN_FILE" ] && [ ! -L "$GEN_FILE" ]; then
-    if ! { rm -f "$REC" "$STATE/$ID.progress" && clear_stream_incarnation; }; then
+    if ! { rm -f "$REC" "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation; }; then
       lock_release
       umask "$old_umask"
       echo "error: busy-state retirement failed for $ID" >&2
@@ -264,7 +279,7 @@ if [ "$GEN" != "$CURRENT" ]; then
   exit 1
 fi
 if [ "$CMD" = retire ]; then
-  if ! { rm -f "$GEN_FILE" "$REC" "$STATE/$ID.progress" && clear_stream_incarnation; }; then
+  if ! { rm -f "$GEN_FILE" "$REC" "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation; }; then
     lock_release
     umask "$old_umask"
     echo "error: busy-state retirement failed for $ID" >&2
@@ -278,6 +293,19 @@ if [ "$CMD" = progress ]; then
   touch "$STATE/$ID.progress" || { lock_release; umask "$old_umask"; exit 1; }
   lock_release
   umask "$old_umask"
+  exit 0
+fi
+if [ "$CMD" = background ]; then
+  record="$STATE/$ID.background"
+  case "$LEFT" in
+    ''|*[!0-9]*) rm -f "$record" || { lock_release; exit 1; } ;;
+    *)
+      if ! { printf 'v1 gen=%s count=%s\n' "$GEN" "$LEFT" > "$record.tmp.$$" && mv -f "$record.tmp.$$" "$record"; }; then
+        lock_release; exit 1
+      fi
+      ;;
+  esac
+  lock_release
   exit 0
 fi
 if [ "$CMD" = stream ]; then
@@ -346,6 +374,8 @@ write_record "$GEN" $((OLD_SEQ + 1)) || {
 if [ "$NEW_STATE" != busy ]; then
   clear_stream || { lock_release; exit 1; }
 fi
+# A process that shut down took its background work with it.
+[ "$EVENT" != session-end ] || rm -f "$STATE/$ID.background" || { lock_release; exit 1; }
 umask "$old_umask"
 # Best effort: the record already settled, so a failed touch never refuses it.
 [ "$TURN_ENDED" = 0 ] || touch "$STATE/$ID.turn-ended" 2>/dev/null || true

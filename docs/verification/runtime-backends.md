@@ -1787,6 +1787,34 @@ That watcher and away-daemon reporting is covered by fakes in `tests/fm-watch-tr
 No recorded screen was available for a model-downgrade confirmation, an MCP approval, or a Claude exit confirmation other than this picker, so those dialogs are not covered.
 Refusing an Enter that would confirm a dialog restores an existing safety path, so it is not gated behind a flag.
 
+### Claude leftover work at a turn's end
+
+Measured 2026-12-01 against Claude Code 2.1.333, with the guard that refreshes the payload half:
+
+```sh
+FM_CLAUDE_LIVE_E2E=1 bash tests/fm-claude-stop-background-live-e2e.test.sh
+```
+
+```
+ok - 2.1.333 (Claude Code): a running background shell is recorded at the turn's end
+ok - 2.1.333 (Claude Code): a turn with nothing left records zero
+```
+
+The `Stop` hook payload carries `background_tasks` and `session_crons` lists, and a finished task leaves `background_tasks`:
+
+```
+{"background_tasks":[{"id":"byzaqbgme","type":"shell","status":"running","description":"Sleep for 947 seconds in background","command":"sleep 947"}],"session_crons":[]}
+{"background_tasks":[],"session_crons":[]}
+```
+
+In an isolated Herdr lab, a worker idle with a background shell, and separately one idle with only a `ScheduleWakeup` pending, both answered `fm-control.sh <id> exit` with the picker above (`scheduled task` is its row for the wake-up):
+
+```
+error: task <id> is blocked on a prompt: Claude background-task exit picker. Refusing to type Enter into it.
+```
+
+The same `exit` printed `stopped <id> harness=claude backend=herdr ...` once the shell had ended.
+
 ### Prune and respawn
 
 The real label-collision reproduction is owned by:

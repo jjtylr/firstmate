@@ -220,6 +220,22 @@ fm_busy_gen_path() {  # <state-dir> <id>
   printf '%s/%s.busy-gen' "$1" "$2"
 }
 
+# What a Claude turn left running. The busy writer records it from the Stop
+# hook payload's background_tasks and session_crons lists:
+#   background: v1 gen=<token> count=<uint>
+# A worker with a count above zero reads idle but will be re-invoked, and
+# Claude Code answers /exit with a picker until the count is zero.
+# fm_busy_background_count prints the current generation's count; it fails when
+# no readable record of that generation exists.
+fm_busy_background_count() {  # <state-dir> <id>
+  local gen line count
+  gen=$(fm_busy_current_gen "$1" "$2") || return 1
+  line=$(head -n 1 "$1/$2.background" 2>/dev/null) || return 1
+  case "$line" in "v1 gen=$gen count="*) count=${line##* count=} ;; *) return 1 ;; esac
+  case "$count" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$count"
+}
+
 # Optional Pi model-stream contract. The busy writer owns every mutation under
 # its incarnation lock. model-stream is active evidence; model-stream-order
 # retains the latest request and active/closed phase after the marker is cleared.

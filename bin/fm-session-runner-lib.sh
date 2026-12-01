@@ -43,10 +43,13 @@
 # A PASS (fm_session_runner_task) acts on a session only when it has stopped:
 # its busy record reads idle with a turn ended in this session at least
 # settle-seconds ago, the live classifier agrees, no status decision, blocker,
-# pause, or failure of the worker's is open, and its steering inbox is empty.
-# Then it closes and records the session and either finishes the run (a `done`
-# line or a recorded PR), stops it with one `check: session-runner` wake, or
-# relaunches a fresh session through bin/fm-control.sh relaunch with a note.
+# pause, or failure of the worker's is open, its steering inbox is empty, and
+# the turn left no background task or scheduled wake-up
+# (fm_busy_background_count). One left past background-seconds gets one
+# `check: session-runner` wake and the run keeps waiting. Then it closes and
+# records the session and either finishes the run (a `done` line or a recorded
+# PR), stops it with one `check: session-runner` wake, or relaunches a fresh
+# session through bin/fm-control.sh relaunch with a note.
 # A relaunch made by someone else (a new spawn_gen) closes the open session
 # and opens the next one without a relaunch of the runner's own.
 #
@@ -77,6 +80,8 @@
 #   max-idle-sessions=<n>   (2)   sessions in a row that pass no new item
 #   settle-seconds=<n>      (120) idle time before a stopped session is acted on
 #   check-seconds=<n>       (900) time limit of one quick check
+#   background-seconds=<n>  (3600) idle time with background work still pending
+#                                 before firstmate is told
 #   quick-check=0                 turns quick checks off for the home
 #   floor-projects=<a,b>          projects added to the Opus floor (darkpoolz
 #                                 always has it)
@@ -95,7 +100,8 @@
 # session turned from passing back to failing. data/<id>/quick-checks/ holds one
 # JSON result per check, data/<id>/review-<n>.md each round's checklist and
 # filed bugs, and data/<id>/session-runner-report.md is rewritten from those
-# records whenever the run stops or finishes.
+# records whenever the run stops or finishes. A failed relaunch leaves
+# bin/fm-control.sh's output in data/<id>/session-runner-relaunch.log.
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
@@ -111,6 +117,7 @@ fm_session_runner_config() {
   FM_SR_MAX_IDLE=2
   FM_SR_SETTLE=120
   FM_SR_CHECK_SECS=900
+  FM_SR_BACKGROUND_SECS=3600
   FM_SR_QUICK_CHECK=1
   FM_SR_FLOOR_PROJECTS=$FM_SR_FLOOR_PROJECTS_BUILTIN
   [ -f "$file" ] || return 0
@@ -131,6 +138,7 @@ fm_session_runner_config() {
       max-idle-sessions) FM_SR_MAX_IDLE=$value ;;
       settle-seconds) FM_SR_SETTLE=$value ;;
       check-seconds) FM_SR_CHECK_SECS=$value ;;
+      background-seconds) FM_SR_BACKGROUND_SECS=$value ;;
     esac
   done < "$file"
   return 0
@@ -980,7 +988,7 @@ _fm_sr_name() {  # <item-lines> <key>
 
 # _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why]
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} n m e
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} n m e log why
   local -a args=("$id" relaunch --note "$note" --fresh-conversation)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
@@ -989,11 +997,17 @@ _fm_sr_relaunch() {
     args+=(--model "$m")
     [ -z "$e" ] || args+=(--effort "$e")
   fi
-  if ! FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >/dev/null 2>&1; then
-    _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch)"
+  # A file, never a pipe: a process the relaunch leaves behind cannot hold it.
+  log="$data/$id/session-runner-relaunch.log"
+  mkdir -p "$data/$id"
+  if ! FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
+    why=$(grep -m 1 -E '^(error|REFUSED):' "$log") || why=$(grep . "$log" | tail -n 1)
+    why=$(printf '%s' "$why" | tr '\t\r' '  ' | cut -c1-300)
+    _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch${why:+: $why}); full output in data/$id/session-runner-relaunch.log"
     printf 'relaunch-failed\n'
     return 0
   fi
+  rm -f "$log"
   fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
     "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy"
   [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
@@ -1001,11 +1015,12 @@ _fm_sr_relaunch() {
 }
 
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
-# skip|off|finished|stopped|held|busy|settling|relaunched|<stopped reason>.
+# skip|off|finished|stopped|held|busy|settling|background|relaunched|<stopped
+# reason>.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
-  local backend target phase planned plan_lines next model why up stepped streak passed
+  local backend target phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items gap_text round limit hours missing name stuck effort mwhy
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -1097,10 +1112,22 @@ fm_session_runner_task() {
     idle\ *) ;;
     *) printf 'busy\n'; return 0 ;;
   esac
+  n=$(fm_session_runner_get "$state" "$id" session)
+  # A turn that left background work behind is not the end of the session: the
+  # worker will be re-invoked, and a relaunch would only open its exit picker.
+  if left=$(fm_busy_background_count "$state" "$id") && [ "$left" -gt 0 ]; then
+    if [ $((now - ts)) -ge "$FM_SR_BACKGROUND_SECS" ] \
+      && [ "$(fm_session_runner_get "$state" "$id" background_told)" != "$n" ]; then
+      fm_wake_append check "session-runner:$id:$n:background" \
+        "check: session-runner $id: session $n ended its turn $(((now - ts) / 60)) minutes ago and still has $left background task(s) or scheduled wake-up(s), so the next session waits for them; look at the worker" \
+        2>/dev/null && fm_session_runner_set "$state" "$id" "background_told=$n"
+    fi
+    printf 'background\n'
+    return 0
+  fi
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
-  n=$(fm_session_runner_get "$state" "$id" session)
 
   # A review round firstmate handed over starts its fresh session now.
   if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
