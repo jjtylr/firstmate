@@ -1057,6 +1057,40 @@ test_climb_board() {
   pass 'the runner writes the climb board after every step and publishes it when the board keys are set'
 }
 
+test_climb_report() {
+  local report
+  rm -f "$CONFIG/session-runner"
+  round_task w2
+  climb_round w2 "printf '25\n' > n.txt" >/dev/null
+  climb_round w2 "printf '31\n' > n.txt" >/dev/null
+  climb_round w2 "exit 3" >/dev/null
+  fm_session_runner_set "$STATE" w2 "board_error=publishing the climb board as climb-widgets-7 failed (exit status 3)"
+  report=$(bash -c '. "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-backend.sh"; . "$1/bin/fm-session-runner-lib.sh"; fm_session_runner_report "$2" "$3" w2' _ "$ROOT" "$DATA" "$STATE")
+  assert_contains "$report" '# Climb w2' 'a climb without its library loaded is still reported as a climb'
+  assert_not_contains "$report" '- Rounds run' 'with no Report fields it cannot read'
+  report=$(fm_session_runner_report "$DATA" "$STATE" w2)
+  assert_contains "$report" '# Climb w2' 'the report names a climb'
+  assert_contains "$report" '- Rounds run: 3 (1 kept, 1 flat, 1 void)' 'with the rounds run'
+  assert_contains "$report" "- Best score: SCORE 25; all-run=pass; all-pass=pass at $(tip w2 | cut -c1-12), from 30 at the start" 'the best score and its commit'
+  assert_contains "$report" '- Held-back score: not scored (60 at the start)' 'the held-back score before it is scored'
+  assert_contains "$report" '- Tokens: input 400, output 80, cache read 2000, cache write 28, of the scorer and round workers' "the climb workers' tokens"
+  assert_contains "$report" '- Tokens in all, counting the task window: input 400' 'and the tokens in all'
+  assert_contains "$report" "- Climb board: $DATA/w2/climb-board.html; its last publish failed: publishing the climb board as climb-widgets-7 failed (exit status 3)" \
+    'the board and its failed publish'
+  assert_contains "$report" '- Sessions: 4, counting the task window and every scorer and round worker' 'the scorer worker counts as a session'
+  assert_contains "$report" '| - | climb | scorer-1 |' 'and is listed as one'
+  assert_contains "$report" '| climb | round-3 |' 'with every round'
+  assert_not_contains "$report" 'Items passing' 'without the item lines of an item-by-item build'
+  assert_not_contains "$report" '## Per item' 'or its per-item table'
+  assert_not_contains "$report" "$CLIMB_DIR" 'and never the private folder'
+  round_task w2
+  climb_round w2 "printf '10\n' > n.txt" >/dev/null
+  step w2 >/dev/null
+  assert_contains "$(fm_session_runner_report "$DATA" "$STATE" w2)" '- Held-back score: 20, from 60 at the start, a gap of 40 against a noise of 0' \
+    'once scored, the held-back score has its gap and noise'
+  pass 'the report of a climb carries its Report fields, its board, and its scorer worker'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
@@ -1066,4 +1100,4 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
-  test_climb_board
+  test_climb_board test_climb_report

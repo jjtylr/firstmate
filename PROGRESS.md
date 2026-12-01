@@ -21,7 +21,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 5. Stop rules and endings
 - [x] 6. Climb instructions
 - [x] 7. Climb board with a score chart
-- [ ] 8. Report fields
+- [x] 8. Report fields
 - [ ] 9. Documentation
 - [ ] 10. End-to-end dry climb on a toy scorer
 
@@ -331,6 +331,20 @@ Decisions made in item 7:
 - The publish runs outside the worker fence with a 120-second limit, since firstmate, not a worker, publishes.
 - The board is not shown to the builder: it lives in the task's data folder like the session records, and its target and noise lines are firstmate's and the captain's view.
 
+## Item 8 as built (session 9)
+
+What later items read:
+
+- `fm_session_runner_report` (runner library) reports a climb (run record `climb=1`) under `# Climb <id>`: the Report fields from `fm_climb_fields` (rounds run, best score, held-back score with its gap and noise, tokens of the scorer and round workers), `- Climb board:` with its address or page and any failed publish, the tokens in all counting the task window, and the models.
+  It leaves out the item lines and the per-item table of an item-by-item build, and lists each scorer worker from the folder's `results` in the per-session table as `scorer-<k>` with session `-`, sorted with the rounds by start time.
+- `fm_climb_fields`'s tokens line now ends `, of the scorer and round workers`, so it is not mistaken for the report's total.
+- Without the climb library loaded the report is still headed as a climb but carries no Report fields.
+
+Decisions made in item 8:
+
+- Scorer workers are read from `results` into the report rather than written to `sessions.jsonl`, because that log's lines are numbered by count and the rounds' tests read it whole; adding scorer lines would renumber the rounds.
+- The report's text has no apostrophes inside its jq program, since that program is a single-quoted shell string.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -360,6 +374,9 @@ Decisions made in item 7:
   A sample page was rendered in headless Chromium to check the chart's layout.
   Tried and fixed: a test first matched jq's escaped apostrophe, which differs between jq builds; it now matches text without one.
 
+- Session 9: item 8 passes (`test_climb_report`; 32 of 32 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  Tried and fixed: an apostrophe in the report's jq text ended the shell's quoted program.
+
 ## Last good commit
 
-Item 7: climb board with a score chart (the commit that ticks item 7).
+Item 8: report fields (the commit that ticks item 8).

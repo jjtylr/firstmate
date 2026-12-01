@@ -818,9 +818,25 @@ fm_session_runner_close() {
 }
 
 # fm_session_runner_report <data> <state> <id>: the run's summary in Markdown.
+# A climb's report (docs/configuration.md "Climbs") also lists its scorer
+# workers as sessions and carries its Report fields (fm_climb_fields) and board.
 fm_session_runner_report() {
-  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds
-  [ -s "$log" ] || { printf 'No session of %s has been recorded.\n' "$id"; return 0; }
+  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds climb=0 workers='[]' fields='' board='' dir
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+    climb=1
+    dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+    workers=$(jq -c 'select(.kind == "scorer") | {session: null, phase: "climb", item: "scorer-\(.run)", model, started, ended,
+      tokens, passed: [], reopened: [], passing: [], failing: [], gap_fixes: [],
+      ended_by: (if .exit == 0 then "ended" else "exit status \(.exit)" end)}' "$dir/results" 2>/dev/null | jq -sc .) || workers='[]'
+    [ -n "$workers" ] || workers='[]'
+    ! declare -F fm_climb_fields >/dev/null || fields=$(fm_climb_fields "$state" "$id")
+    board=$(fm_session_runner_get "$state" "$id" board_url)
+    [ -n "$board" ] || [ ! -f "$data/$id/climb-board.html" ] || board=$data/$id/climb-board.html
+    [ -z "$board" ] || board="- Climb board: $board"
+    [ -z "$(fm_session_runner_get "$state" "$id" board_error)" ] \
+      || board="${board:-- Climb board: not written}; its last publish failed: $(fm_session_runner_get "$state" "$id" board_error)"
+  fi
+  [ -s "$log" ] || [ "$workers" != '[]' ] || { printf 'No session of %s has been recorded.\n' "$id"; return 0; }
   checks=$(cat "$data/$id"/quick-checks/*.json 2>/dev/null | jq -sc 'sort_by(.started)' 2>/dev/null) || checks='[]'
   [ -n "$checks" ] || checks='[]'
   rounds=$(for f in "$data/$id"/review-[0-9]*.md; do
@@ -834,7 +850,9 @@ fm_session_runner_report() {
     --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
     --arg limit "$(fm_session_runner_get "$state" "$id" max_sessions)" \
     --arg hours "$(fm_session_runner_get "$state" "$id" max_hours)" \
-    --argjson checks "$checks" --argjson rounds "$rounds" '
+    --argjson checks "$checks" --argjson rounds "$rounds" --argjson climb "$climb" --argjson workers "$workers" \
+    --arg fields "$fields" --arg board "$board" '
+    (. + $workers | sort_by(.started)) |
     def tok(f): [.[] | .tokens | select(. != null) | f] | add // 0;
     def keys(f): [.[] | f[]] | unique;
     def list(a): if (a | length) == 0 then "none" else (a | join(", ")) end;
@@ -842,15 +860,17 @@ fm_session_runner_report() {
     def slot: if .phase == "plan" then "plan" elif (.item // "") != "" then .item elif (.passed | length) > 0 then .passed[0] else "-" end;
     (map(select(.tokens == null)) | length) as $unread
     | (last.passing | length) as $pass | ((last.passing + last.failing) | length) as $all
-    | "# Session-by-session build \($id)\n",
+    | "# \(if $climb == 1 then "Climb" else "Session-by-session build" end) \($id)\n",
       "- Outcome: \(if $outcome == "" then "running" else $outcome end)\(if $reason != "" then " (\($reason))" else "" end)",
-      "- Sessions: \(length)\(if $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
+      "- Sessions: \(length)\(if $climb == 1 then ", counting the task window and every scorer and round worker" elif $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
       "- Hours: \(hm(last.ended - first.started)) from the first session start to the last session end\(if $hours != "" then " (limit \($hours)h)" else "" end)",
-      "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
+      (if $climb == 1 then ($fields | select(. != "")), ($board | select(. != "")) else empty end),
+      "- Tokens\(if $climb == 1 then " in all, counting the task window" else "" end): input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
       "- Models: \(list([.[] | .model // empty] | unique))",
-      "- Items passing at the end: \($pass) of \($all)",
-      "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
-      "- Items reopened: \(keys(.reopened) | length) (\(list(keys(.reopened))))",
+      (if $climb == 1 then empty else
+        "- Items passing at the end: \($pass) of \($all)",
+        "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
+        "- Items reopened: \(keys(.reopened) | length) (\(list(keys(.reopened))))" end),
       (if ($checks | length) > 0 then
         "- Quick checks: \($checks | length), \([$checks[] | select(.status == "gaps")] | length) with gaps (\(list([$checks[] | select(.status == "gaps") | .item] | unique))), \([$checks[] | select(.status != "gaps" and .status != "clear")] | length) not run or unreadable"
        else empty end),
@@ -860,20 +880,21 @@ fm_session_runner_report() {
       (if ([.[] | select(.model_why != null)] | length) > 0 then
         "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(.model // "-"): \(.model_why)"] | join("; "))"
        else empty end),
-      "",
-      "## Per item",
-      "",
-      "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
-      "|---|---|---|---|---|---|---|---|",
-      (group_by(slot) | sort_by(.[0].session) | .[]
-        | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |"),
+      (if $climb == 1 then empty else
+        "",
+        "## Per item",
+        "",
+        "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
+        "|---|---|---|---|---|---|---|---|",
+        (group_by(slot) | sort_by(.[0].session) | .[]
+          | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |") end),
       "",
       "## Per session",
       "",
       "| Session | Phase | Item | Model | Minutes | Input | Output | Cache read | Cache write | Passed | Reopened | Gaps fixed first | Ended by |",
       "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-      (.[] | "| \(.session) | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
-  ' "$log"
+      (.[] | "| \(.session // "-") | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
+  ' < <(cat "$log" 2>/dev/null || true)
 }
 
 _fm_sr_write_report() {  # <data> <state> <id>

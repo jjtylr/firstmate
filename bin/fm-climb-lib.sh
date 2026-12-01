@@ -930,7 +930,7 @@ fm_climb_fields() {
     "- Best score: \($best) at \($rev[0:12]), from \($start) at the start",
     (if $hb == "" then "- Held-back score: not scored (\($hb_start) at the start)"
      else "- Held-back score: \($hb), from \($hb_start) at the start, a gap of \(($hb | tonumber) - ($hb_start | tonumber) | if . < 0 then -. else . end) against a noise of \($hb_noise)" end),
-    "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))"
+    "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write)), of the scorer and round workers"
   ' "$dir/results" 2>/dev/null
 }
 
