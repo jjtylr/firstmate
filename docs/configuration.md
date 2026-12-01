@@ -711,7 +711,9 @@ A round that changes nothing, or is undone, is flat; a builder that fails, runs 
 
 After every round, in this order: a broken lock stops the climb; so does the hours or tokens cap; the best score meeting every Target moves to the held-back scoring; 3 flat rounds in a row or 2 void rounds in a row stop it; and so does the rounds cap.
 The caps are rounds run, hours since the task started, and the input, output, and cache-write tokens of every worker the climb started.
-The hours and tokens caps are hard: they are checked before every step, every worker and scoring may run only as long as the climb has left, and a worker is stopped while it runs once its session record shows more tokens than the climb has left, which makes its round void and stops the climb.
+The hours and tokens caps are hard.
+Each step measures its copy, its workers, its scorings, and whether a reading counts against one deadline, the task's start plus the hours cap: no step, worker, or scoring starts without time left, and a reading taken past the deadline is void.
+A worker keeps two model calls' worth of tokens in reserve (`climb-call-tokens`, below): none starts with less than that left, and one is stopped while it runs once its session record leaves less, so the call it may have under way still fits under the cap; its round is then void and the climb stops.
 A worker whose tokens cannot be read from its session record stops the climb, since its spend could not be counted.
 At the held-back scoring the best version must beat the held-back start by more than its noise with every floor passing.
 The branch must sit, clean, at the best version both before and after that scoring, or the climb stops.
@@ -738,6 +740,7 @@ The command is written for the Bridge's `board.py`; a failed publish is kept in 
 - `climb-score-seconds=<n>` is the longest one scoring may take without the captain's yes in Gates for release (default 180).
 - `climb-score-limit=<n>` is how long one scoring may run before it is void (default 1800).
 - `climb-round-seconds=<n>` is how long one builder may run (default 3600).
+- `climb-call-tokens=<n>` is the most input, output, and cache-write tokens one model call may count (default 100000); the reserve above is twice this.
 - `climb-board=<board command>` and `climb-board-as=<speaker>` publish the climb board.
 
 The run record is `state/<task-id>.session-runner`, as for session builds, and each round is one line in `data/<task-id>/sessions.jsonl`.

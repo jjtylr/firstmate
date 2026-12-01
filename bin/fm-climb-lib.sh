@@ -61,11 +61,13 @@
 # held-back scoring; 3 flat rounds in a row (undone or unchanged) or 2 void
 # rounds in a row stop it; so does the rounds cap. Hours run from the task's
 # start; tokens are the input, output, and cache writes of every worker the
-# climb started. Those two caps are hard (_fm_climb_left, _fm_climb_run):
-# checked before every step; every worker and scoring bounded by the time
-# left; a worker stopped, its whole process group, once its record shows
-# more tokens than are left; and a worker whose tokens cannot be read stops
-# the climb.
+# climb started. Those two caps are hard (_fm_climb_deadline,
+# _fm_climb_reserve, _fm_climb_run): checked before every step; one deadline
+# bounds every copy, worker, and scoring, and voids a reading taken past it;
+# no worker starts with fewer tokens left than its reserve, two model calls
+# (climb-call-tokens), and one is stopped, its whole process group, once its
+# record leaves less; and a worker whose tokens cannot be read stops the
+# climb.
 #
 # ENDINGS (fm_climb_heldback, fm_climb_deliver, _fm_climb_stop). The best
 # version is scored on the held-back cases; better than their start by more
@@ -120,6 +122,8 @@
 # longest one scoring may take without the Gates for release yes;
 # climb-score-limit=<n> (1800), the time limit of one scoring;
 # climb-round-seconds=<n> (3600), the time limit of one builder worker;
+# climb-call-tokens=<n> (100000), the most tokens (input, output, and cache
+# write) one model call may count, of which a worker keeps two in reserve;
 # climb-board=<board command> and climb-board-as=<speaker>, both needed to
 # publish the climb board (below).
 #
@@ -141,6 +145,7 @@ fm_climb_config() {
   FM_CLIMB_SCORE_SECS=180
   FM_CLIMB_SCORE_LIMIT=1800
   FM_CLIMB_ROUND_SECS=3600
+  FM_CLIMB_CALL_TOKENS=100000
   FM_CLIMB_BOARD=''
   FM_CLIMB_BOARD_AS=''
   [ -f "$file" ] || return 0
@@ -157,6 +162,7 @@ fm_climb_config() {
       climb-score-seconds) FM_CLIMB_SCORE_SECS=$value ;;
       climb-score-limit) FM_CLIMB_SCORE_LIMIT=$value ;;
       climb-round-seconds) FM_CLIMB_ROUND_SECS=$value ;;
+      climb-call-tokens) FM_CLIMB_CALL_TOKENS=$value ;;
     esac
   done < "$file"
   return 0
@@ -584,7 +590,9 @@ _fm_climb_spent() { printf '%s' "$1" | jq 'if . == null then 0 else .input + .ou
 # _fm_climb_run <seconds> <tokens> <record> <stdin> <cwd> <command>...: run one
 # climb worker in <cwd>, its output into <record>, in a process group of its
 # own, and stop the whole group once <seconds> pass or the record shows more
-# than <tokens> tokens. Status: the worker's own, 124 at the time bound, and
+# than <tokens> tokens. Callers pass the tokens left less the reserve
+# (_fm_climb_reserve), so a worker stopped there, with a call under way, ends
+# within the cap. Status: the worker's own, 124 at the time bound, and
 # 125 when its tokens passed <tokens>, whether it was stopped for that or
 # ended first. Whatever it leaves running in its group is stopped after it.
 _fm_climb_run() {
@@ -625,20 +633,33 @@ _fm_climb_run() {
   return "$rc"
 }
 
+# _fm_climb_deadline <state> <id>: the second the climb's hours cap ends,
+# from the task's start; FM_CLIMB_DEADLINE, when set, instead (the scoring of
+# a review round's fixes, which comes after the climb). Every step measures
+# its setup, its workers, its scorings, and whether a reading counts against
+# this one deadline.
+_fm_climb_deadline() {
+  if [ -n "${FM_CLIMB_DEADLINE:-}" ]; then printf '%s\n' "$FM_CLIMB_DEADLINE"; return 0; fi
+  awk -v f="$(fm_session_runner_get "$1" "$2" first)" -v h="$(fm_session_runner_get "$1" "$2" limit_hours)" \
+    'BEGIN { printf "%d\n", (f == "" ? 0 : f) + int((h == "" ? 6 : h) * 3600) }'
+}
+
 # _fm_climb_left <state> <id> <now>: print the seconds and the tokens the
 # climb has left under its hours and tokens caps, as "<seconds> <tokens>".
 _fm_climb_left() {
-  local first hours limit used
-  first=$(fm_session_runner_get "$1" "$2" first)
-  hours=$(fm_session_runner_get "$1" "$2" limit_hours)
+  local limit used
   limit=$(fm_session_runner_get "$1" "$2" limit_tokens)
   used=$(fm_session_runner_get "$1" "$2" climb_tokens)
-  awk -v f="${first:-0}" -v h="${hours:-6}" -v n="$3" -v l="${limit:-20000000}" -v u="${used:-0}" \
-    'BEGIN { printf "%d %d\n", f + int(h * 3600) - n, l - u }'
+  printf '%d %d\n' "$(( $(_fm_climb_deadline "$1" "$2") - $3 ))" "$(( ${limit:-20000000} - ${used:-0} ))"
 }
 
-# _fm_climb_bound <configured-seconds> <seconds-left>: the smaller, at least 1.
-_fm_climb_bound() { local b=$1; [ "$2" -ge "$b" ] || b=$2; [ "$b" -ge 1 ] || b=1; printf '%s\n' "$b"; }
+# _fm_climb_reserve: the tokens a worker keeps in reserve, two model calls'
+# worth: one that may be under way when its record is read, and the next.
+_fm_climb_reserve() { printf '%s\n' "$(( 2 * ${FM_CLIMB_CALL_TOKENS:-100000} ))"; }
+
+# _fm_climb_bound <configured-seconds> <seconds-left>: the smaller; fails,
+# printing nothing, when no second is left.
+_fm_climb_bound() { local b=$1; [ "$2" -ge 1 ] || return 1; [ "$2" -ge "$b" ] || b=$2; printf '%s\n' "$b"; }
 
 # _fm_climb_scorer_prompt <dir> <climb> [failure-reasons]: the scorer
 # worker's instructions on stdout: the Scorer lines, the Score line, the
@@ -719,8 +740,15 @@ fm_climb_scorer() {
   fi
   started=$(date +%s)
   read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
+  left=$(( left - $(_fm_climb_reserve) ))
+  if ! secs=$(_fm_climb_bound "$FM_CLIMB_SCORER_SECS" "$secs") || [ "$left" -lt 0 ]; then
+    _fm_climb_fence_end "$fence"
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "$(fm_climb_budget "$state" "$id" "$started") before its scorer worker could start"
+    printf 'scorer-unstartable\n'
+    return 0
+  fi
   rc=0
-  _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_SCORER_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$dir" "${FM_CLIMB_ARGV[@]}" || rc=$?
+  _fm_climb_run "$secs" "$left" "$record" "$FM_CLIMB_STDIN" "$dir" "${FM_CLIMB_ARGV[@]}" || rc=$?
   _fm_climb_fence_end "$fence"
   usage=$(_fm_climb_usage "$record")
   fresh=$(_fm_climb_spent "$usage")
@@ -816,7 +844,7 @@ _fm_climb_better() {
 # one, 2 a lock that no longer holds (stop the climb).
 fm_climb_score() {
   local state=$1 id=$2 wt=$3 rev=$4 set=$5 label=$6 patch=${7:-}
-  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit
+  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit deadline hours
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     printf 'why=%s\n' "$why"
@@ -824,25 +852,28 @@ fm_climb_score() {
   fi
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-copy.XXXXXX") || { printf 'why=no temporary folder for a clean copy\n'; return 1; }
   started=$(date +%s)
+  # One deadline covers the copy, the scoring, and whether its reading counts.
+  deadline=$(_fm_climb_deadline "$state" "$id")
+  hours=$(fm_session_runner_get "$state" "$id" limit_hours)
   mkdir -p "$tmp/copy"
-  if ! git -C "$wt" archive "$rev" | tar -x -C "$tmp/copy" 2>/dev/null; then
-    why="commit $rev cannot be copied"
+  if ! left=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$(( deadline - started ))"); then
+    why="the climb had no time left under its limit of $hours hours"
+  elif ! fm_run_timed "$left" sh -c 'git -C "$1" archive "$2" | tar -x -C "$3"' _ "$wt" "$rev" "$tmp/copy" >/dev/null 2>&1; then
+    why="commit $rev cannot be copied within the time left"
   elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
     why="$(basename "$patch") does not apply to commit $rev"
   # The scorer, and every program it runs on the copy, may read only scorer/,
   # write only the copy, and reach no network.
   elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" no "$tmp/copy" -- "$dir/scorer" || ! _fm_climb_fenced_env "$tmp/fence"; then
     why='its sandbox cannot be made'
+  elif ! limit=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$(( deadline - $(date +%s) ))"); then
+    why="the climb reached its limit of $hours hours before the scoring could start"
   else
-    if [ -n "${FM_CLIMB_DEADLINE:-}" ]; then left=$(( FM_CLIMB_DEADLINE - started )); else read -r left _ <<< "$(_fm_climb_left "$state" "$id" "$started")"; fi
-    limit=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$left")
     ( cd "$dir" && fm_run_timed "$limit" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
         < /dev/null > "$tmp/fence/out" 2>/dev/null ) || rc=$?
     why=
-    if [ "$left" -le 0 ]; then
-      why="the climb had no time left under its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours"
-    elif [ "$rc" = 124 ] && [ "$limit" -lt "$FM_CLIMB_SCORE_LIMIT" ]; then
-      why="the climb reached its limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours during the scoring"
+    if [ "$(date +%s)" -gt "$deadline" ] || { [ "$rc" = 124 ] && [ "$limit" -lt "$FM_CLIMB_SCORE_LIMIT" ]; }; then
+      why="the climb reached its limit of $hours hours during the scoring"
     elif [ "$rc" = 124 ]; then
       why="the scoring took longer than its limit of $FM_CLIMB_SCORE_LIMIT seconds"
     elif [ "$rc" != 0 ]; then
@@ -1164,7 +1195,14 @@ fm_climb_round() {
   fi
   started=$(date +%s)
   read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
-  _fm_climb_run "$(_fm_climb_bound "$FM_CLIMB_ROUND_SECS" "$secs")" "$left" "$record" "$FM_CLIMB_STDIN" "$wt" "${FM_CLIMB_ARGV[@]}" || rc=$?
+  left=$(( left - $(_fm_climb_reserve) ))
+  if ! secs=$(_fm_climb_bound "$FM_CLIMB_ROUND_SECS" "$secs") || [ "$left" -lt 0 ]; then
+    _fm_climb_fence_end "$fence"
+    _fm_climb_stop "$state" "$data" "$meta" "$id" "$(fm_climb_budget "$state" "$id" "$started") before round $r's builder could start"
+    printf 'round-stopped\n'
+    return 0
+  fi
+  _fm_climb_run "$secs" "$left" "$record" "$FM_CLIMB_STDIN" "$wt" "${FM_CLIMB_ARGV[@]}" || rc=$?
   ended=$(date +%s)
   _fm_climb_fence_end "$fence"
   usage=$(_fm_climb_usage "$record")
@@ -1193,7 +1231,7 @@ fm_climb_round() {
   if [ "$head" != "$branch" ]; then
     outcome=void why="the builder left the branch $branch"
   elif [ "$rc" = 125 ]; then
-    outcome=void why="the builder went past the climb's limit of $(fm_session_runner_get "$state" "$id" limit_tokens) tokens"
+    outcome=void why="the builder was stopped to keep within the climb's limit of $(fm_session_runner_get "$state" "$id" limit_tokens) tokens"
   elif [ "$rc" = 124 ] && [ "$secs" -lt "$FM_CLIMB_ROUND_SECS" ]; then
     outcome=void why="the builder ran into the climb's limit of $(fm_session_runner_get "$state" "$id" limit_hours) hours"
   elif [ "$rc" = 124 ]; then
@@ -1368,7 +1406,8 @@ _fm_climb_target_met() {
 
 # fm_climb_budget <state> <id> <now>: print the hours or tokens cap the
 # climb has reached, if any: its hours since the task started, or the tokens
-# (input, output, and cache write) of every worker it started.
+# (input, output, and cache write) of every worker it started, reached once
+# fewer than the reserve (_fm_climb_reserve) are left.
 fm_climb_budget() {
   local secs left
   read -r secs left <<< "$(_fm_climb_left "$1" "$2" "$3")"
@@ -1376,6 +1415,9 @@ fm_climb_budget() {
     printf 'it reached its limit of %s hours\n' "$(fm_session_runner_get "$1" "$2" limit_hours)"
   elif [ "$left" -le 0 ]; then
     printf 'it used its limit of %s tokens\n' "$(fm_session_runner_get "$1" "$2" limit_tokens)"
+  elif [ "$left" -lt "$(_fm_climb_reserve)" ]; then
+    printf 'it used its limit of %s tokens, all but %s, too few for two more model calls (climb-call-tokens is %s)\n' \
+      "$(fm_session_runner_get "$1" "$2" limit_tokens)" "$left" "$FM_CLIMB_CALL_TOKENS"
   fi
   return 0
 }
@@ -1711,8 +1753,7 @@ fm_climb_rescore() {
   elif [ "$tip" != "$(fm_session_runner_get "$state" "$id" deliver_rev)" ]; then
     for set in visible held-back; do
       rc=0
-      FM_CLIMB_DEADLINE=$(( $(date +%s) + FM_CLIMB_SCORE_LIMIT + 60 ))
-      out=$(FM_CLIMB_DEADLINE=$FM_CLIMB_DEADLINE fm_climb_score "$state" "$id" "$wt" "$tip" "$set" "review-$round-$set") || rc=$?
+      out=$(FM_CLIMB_DEADLINE=$(( $(date +%s) + FM_CLIMB_SCORE_LIMIT + 60 )) fm_climb_score "$state" "$id" "$wt" "$tip" "$set" "review-$round-$set") || rc=$?
       score=$(_fm_sr_kv "$out" score)
       failed=$(_fm_sr_kv "$out" failed)
       if [ "$rc" = 2 ]; then
@@ -1855,6 +1896,12 @@ _fm_climb_phase_step() {
   case "$phase" in
     climb-note)
       [ "$(fm_climb_note "$state" "$id")" = note-filed ] || { printf 'note-waiting\n'; return 0; }
+      # The note may have come after the time or tokens ran out.
+      if why=$(fm_climb_budget "$state" "$id" "$(date +%s)") && [ -n "$why" ]; then
+        _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
+        printf 'stopped\n'
+        return 0
+      fi
       fm_climb_scorer "$config" "$state" "$data" "$meta" "$id"
       ;;
     climb-scorer)

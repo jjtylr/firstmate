@@ -466,6 +466,14 @@ test_climb_private_note_gate() {
   assert_equals scorer-ran "$(step w2)" 'the note filed, the scorer worker runs'
   assert_equals climb-dryrun "$(crec w2 phase)" 'and the climb moves on to the dry run'
   assert_contains "$(cat "$WORKER_LOG/prompt")" 'Hold back the tests in tests/jobs.' 'the scorer worker is given the note'
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2
+  assert_equals note-waiting "$(step w2)" 'a climb waiting for its note'
+  fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 6 * 3600 - 5 ))"
+  printf 'Hold back the tests in tests/jobs.\n' > "$CLIMB_DIR/note.md"
+  assert_equals stopped "$(step w2)" 'whose note comes after its hours ran out'
+  assert_absent "$WORKER_LOG/calls" 'starts no scorer worker'
+  assert_contains "$(crec w2 reason)" 'it reached its limit of 6 hours' 'and says why'
   pass 'a climb with a private note waits for it'
 }
 
@@ -1137,9 +1145,10 @@ test_climb_caps() {
   assert_contains "$(crec w2 reason)" 'it used its limit of 20000000 tokens' 'at the default token cap'
   round_task w2 'Limits: 500000 tokens'
   fm_session_runner_set "$STATE" w2 climb_tokens=499900
-  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '31\n' > n.txt")" "a builder that spends past the Limits line's cap"
-  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" "the builder went past the climb's limit of 500000 tokens" 'is void, its change never scored'
-  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'and the climb stops at the cap'
+  assert_equals stopped "$(climb_round w2 "printf '31\n' > n.txt")" "with fewer of the Limits line's tokens left than two model calls may take"
+  assert_absent "$DATA/w2/climb/r1.jsonl" 'no builder starts'
+  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens, all but 100, too few for two more model calls (climb-call-tokens is 100000)' \
+    'and the climb stops at the cap'
   pass 'a climb stops at its Limits caps, or their defaults'
 }
 
@@ -1151,17 +1160,23 @@ test_climb_caps_are_hard() {
   printf '{"type":"assistant","message":{"id":"c","usa' >> "$rec"
   assert_equals '{"input":12,"output":4,"cache_read":50,"cache_write":2}' "$(_fm_climb_usage "$rec")" \
     "a running Claude record counts each message's last usage once and skips a line cut short"
-  usage='{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":400,"output_tokens":10}}}'
+  # Model calls here count up to 700 tokens each, so a worker keeps 1400 back.
+  printf 'climb-call-tokens=700\n' > "$CONFIG/session-runner"
+  usage='{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":590,"output_tokens":10}}}'
   round_task w2 'Limits: 500000 tokens'
-  fm_session_runner_set "$STATE" w2 climb_tokens=499900
+  fm_session_runner_set "$STATE" w2 climb_tokens=498500
   t0=$(date +%s)
-  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '%s\n' '$usage'; sleep 20")" 'a builder whose running record passes the tokens left'
-  [ $(( $(date +%s) - t0 )) -lt 10 ] || fail "is stopped while it runs, not when it ends ($(( $(date +%s) - t0 )) seconds)"
-  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'and the climb stops'
+  assert_equals "$(printf 'round-void\nstopped')" "$(climb_round w2 "printf '%s\n' '$usage'; sleep 20")" \
+    'a builder whose next model call could pass the tokens left'
+  [ $(( $(date +%s) - t0 )) -lt 10 ] || fail "is stopped while it runs, before that call, not when it ends ($(( $(date +%s) - t0 )) seconds)"
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" "the builder was stopped to keep within the climb's limit of 500000 tokens" \
+    'its round void, its change never scored'
+  assert_equals 499100 "$(crec w2 climb_tokens)" 'and the climb has spent no more than its cap'
+  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens, all but 900' 'which stops it'
   round_task w2 'Limits: 500000 tokens'
-  fm_session_runner_set "$STATE" w2 climb_tokens=499873
-  assert_equals "$(printf 'round-kept\nstopped')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a round that meets the target on the last tokens'
-  assert_contains "$(crec w2 reason)" 'it used its limit of 500000 tokens' 'stops at the cap rather than going on to the held-back scoring'
+  fm_session_runner_set "$STATE" w2 climb_tokens=498000
+  assert_equals "$(printf 'round-kept\ntarget-met')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a builder whose calls leave the reserve is not stopped'
+  rm -f "$CONFIG/session-runner"
   round_task w2 'Limits: 1.5 hours'
   assert_equals 1.5 "$(crec w2 limit_hours)" 'hours are kept as written'
   fm_session_runner_set "$STATE" w2 "first=$(( $(date +%s) - 5400 + 3 ))"
