@@ -15,7 +15,7 @@
 # stops the run at a cap and appends one `check: session-runner` wake.
 # bin/fm-session-runner-lib.sh owns the rules and records;
 # docs/configuration.md "Session-by-session builds" owns the opt-in, the spec
-# lines, and the caps.
+# lines, and the caps, and "Climbs" there owns a climb's.
 # A secondmate's home runs its own builds from its own watcher, because every
 # path here resolves from FM_HOME.
 #

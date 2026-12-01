@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavior tests for climbs (bin/fm-session-runner-lib.sh's climb reader,
-# bin/fm-climb-lib.sh, and docs/configuration.md "Session-by-session builds"):
+# bin/fm-climb-lib.sh, and docs/configuration.md "Climbs"):
 # the spec lines a climb adds, read from a real brief file, how a run treats a
 # climb brief, and the climb's private folder, private-note wait, scorer
 # worker, lock, dry run, rounds, stop rules, and endings, on a real git

@@ -16,6 +16,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
 | Running a long spec build one fresh session per Done-when item | [Session-by-session builds](#session-by-session-builds-configsession-runner) |
+| Running a climb that raises one score round by round | [Climbs](#climbs-configsession-runner) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -630,6 +631,100 @@ Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its pha
 An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
 `bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
+
+## Climbs (config/session-runner)
+
+A climb is a spec build that raises one score a round at a time.
+Each round a fresh builder makes one change, a scorer the builder cannot see or edit scores it, and the runner keeps the change or undoes it.
+The session runner drives the whole climb, so firstmate hears only when a climb stops, needs a call, or is ready for its pull request.
+Script-scored climbs run today; a judged climb's lines are read and checked, but the climb is refused at its start until judges are added.
+
+### A climb's spec
+
+Scaffold the brief with `--spec-build` as for any spec build ([Spec builds and the opt-in](#spec-builds-and-the-opt-in)), and carry the spec's text in its intent.
+The brief's `## Climb build` part tells the task's own window to end its first turn at once, leave the branch and the scorer alone while the climb runs, and open the pull request when its delivery note says the target was reached.
+Firstmate reads these lines from the spec:
+
+| Line | Meaning |
+| --- | --- |
+| `Build shape: climb - script: <why>` | A script-scored climb; specs write an em dash between `climb` and its kind, and an en dash or a spaced hyphen reads the same; `judged` in place of `script` is a judged climb |
+| `Models: build <model> <effort>; scorer <model> <effort>` | The round builder and the scorer worker; a climb names no plan model and no range, and a judged climb adds `judges other family` |
+| `Planned: <r> rounds, <s> sessions, about <h> hours` | The estimate only, as session builds keep it; a climb never takes its caps from it |
+| `Limits: 10 rounds, 6 hours, 20M tokens` | The caps; a part left out, or the whole line, keeps 10 rounds, 6 hours, and 20000000 tokens, and tokens may be written `20M`, `20 million`, `1.5M`, or a plain number |
+| Done-when `Target <name>: <number> or lower` (or `higher`) | The score the climb must reach; its name is the Score's name |
+| Done-when `Floor <name>: <what must hold>` | A check every kept round and the delivered version must pass |
+| Done-when `Held back: improves` | The best version must also improve on cases the builder never saw |
+
+The Done-when items stand numbered or not, and a numbered item of another kind is an error.
+Under the spec's `## Climb` heading, with its `### Builder`, `### Scorer`, and (judged) `### Judges` sub-headings, one line each:
+
+- `Goal:` is one sentence on what gets better.
+- `Score: <name>, <unit>, <lower|higher> is better` names the number a script-scored climb raises.
+- `May change:` and `Locked:` are file or folder paths separated by `;`; a folder covers everything in it, `Locked` wins, and `Locked: none` locks nothing.
+  They are read as written, so `__` and `**` in a path survive, and a wildcard, `..`, or an absolute path is an error.
+- `Screen: no`, or `Screen: yes, <app key>` when the change shows on a screen and waits for the captain's look.
+- `Measures:` says how the number is taken, and `Held-back rule:` how the scorer picks cases the builder is not shown.
+  `Held-back rule: private note` means the architect sends the cases privately; the climb waits, with one notification naming where to file the note, until firstmate files it as `note.md` in the private folder below.
+- A judged climb's `Capture`, `Work`, `Criterion <name>`, `Examples <name>`, `Requirements`, and `House rules` lines are read and checked for the judged climbs to come.
+
+Every climb needs Build shape, Models, at least one Target, Held back, Goal, May change, Screen, Measures, and Held-back rule, plus Score when script-scored; a Target must name the Score.
+A line under the spec's `Gates for release` heading that names the captain's yes (the word `captain` or `Josh`) for the scorer lets a slow scorer start, for example `- Josh's yes to a scorer slower than three minutes`.
+
+### Private records and the locked scorer
+
+Each part of the spec goes only to its own worker: the builder gets its `### Builder` part and the project copy, the scorer worker gets its `### Scorer` part and the private folder.
+The private folder is `data/climbs/<repo>/<issue>/` in the home, from the brief's `Spec:` issue link (else the project's name and the task id), outside every project copy; `bin/fm-climb-lib.sh`'s header lists its files.
+It holds the spec as it stood when the climb started, which is the only copy the climb reads, so editing the issue mid-climb changes nothing.
+The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
+Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch stops the climb.
+Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own), without GitHub tokens, and with `gh`, `gh-axi`, and `board.py` refused.
+This is not a hard wall, since every worker runs as the same Mac user: the lock catches a changed scorer, not one that was read, the builder is never given the private folder's path, and a round whose session record names that folder is void and undone.
+
+### Dry run
+
+Before round 1 the starting version scores twice on visible and twice on held-back cases: each pair's gap is its noise, and its middle is the starting score.
+The start must pass every floor, the worse copy must score worse than the start by more than the noise, and each broken copy must fail its floor.
+The first scoring is timed with its setup, and one over `climb-score-seconds` stops the climb before round 1 unless the Gates for release line above is present.
+A failed dry run starts one fresh scorer worker given every reason, and a second failure stops the climb with both.
+
+### Rounds
+
+Each round starts one builder from the best version so far, with the Builder part word for word, the best version's score line, how the last five rounds ended, the paths, and the rules; it never sees the round number, the target, the noise, or anything held back.
+The runner commits what the builder left and keeps the round only when it changed nothing outside `May change`, nothing in `Locked`, every floor passes, and the score gains more than the noise.
+Anything else is undone, the round's commit kept under `refs/climb/<task-id>/round-<r>`.
+A round that changes nothing, or is undone, is flat; a builder that fails, runs past `climb-round-seconds`, leaves the branch, or names the private folder, or a scoring that cannot be read, makes the round void.
+
+### Stop rules and endings
+
+After every round, in this order: a broken lock stops the climb; the best score meeting every Target moves to the held-back scoring; 3 flat rounds in a row or 2 void rounds in a row stop it; and so does a Limits cap.
+The caps are rounds run, hours since the task started, and the input, output, and cache-write tokens of every worker the climb started; the hours and tokens caps are checked before each round too.
+At the held-back scoring the best version must beat the held-back start by more than its noise with every floor passing.
+Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, and its `done` line or recorded PR finishes the run; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
+Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
+A climb that cannot start (a spec error, a judged climb, a model no headless worker runs, a private folder another task owns) is stopped the same way.
+Rounds themselves are silent.
+
+### The climb board
+
+Once the dry run passes, every step rewrites `data/<task-id>/climb-board.html`: the goal, where the climb stands, a chart of the score per round, the Report fields, and a table of rounds.
+The chart marks kept, undone, unscored, and void rounds by shape, the best-so-far as a solid line, the target as a dashed line, and the noise as a band, each named in a legend, so no meaning rests on colour.
+The runner publishes it, never a worker, when `config/session-runner` sets both `climb-board=<board command>` and `climb-board-as=<speaker>`: `<board command> publish climb-<repo>-<issue> <page> --as <speaker> --json`, with `--new --repo <repo>` the first time and `--expect-revision` after, whenever the page changed.
+The command is written for the Bridge's `board.py`; a failed publish is kept in the run record and the report and never stops the climb, and without the keys the page stays local and every stop notification names it.
+
+### Climb settings and records
+
+`config/session-runner` (above) may also hold:
+
+- `climb-scorer-seconds=<n>` is how long one scorer worker may run (default 3600).
+- `climb-score-seconds=<n>` is the longest one scoring may take without the captain's yes in Gates for release (default 180).
+- `climb-score-limit=<n>` is how long one scoring may run before it is void (default 1800).
+- `climb-round-seconds=<n>` is how long one builder may run (default 3600).
+- `climb-board=<board command>` and `climb-board-as=<speaker>` publish the climb board.
+
+The run record is `state/<task-id>.session-runner`, as for session builds, and each round is one line in `data/<task-id>/sessions.jsonl`.
+The private folder's `results` holds one JSON line per worker run and per scoring, and the workers' prompts and session records are kept in `data/<task-id>/climb/`.
+`bin/fm-session-runner.sh report <task-id>` gives a climb's Report fields: rounds run with their kept, flat, and void counts, the best score with its commit, the held-back score with its gap and noise, and the tokens of the scorer and round workers, plus the board's address and each scorer worker and round as a session.
+`bin/fm-climb-lib.sh` owns the climb's steps and `bin/fm-session-runner-lib.sh` its spec lines, with coverage in [`tests/fm-session-runner-climb.test.sh`](../tests/fm-session-runner-climb.test.sh).
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 

@@ -22,7 +22,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 6. Climb instructions
 - [x] 7. Climb board with a score chart
 - [x] 8. Report fields
-- [ ] 9. Documentation
+- [x] 9. Documentation
 - [ ] 10. End-to-end dry climb on a toy scorer
 
 ## Plan
@@ -345,6 +345,19 @@ Decisions made in item 8:
 - Scorer workers are read from `results` into the report rather than written to `sessions.jsonl`, because that log's lines are numbered by count and the rounds' tests read it whole; adding scorer lines would renumber the rounds.
 - The report's text has no apostrophes inside its jq program, since that program is a single-quoted shell string.
 
+## Item 9 as built (session 10)
+
+- `docs/configuration.md` has a new `## Climbs (config/session-runner)` section right after "Session-by-session builds", with a row in "Find a setting": a climb's spec, private records and the locked scorer, dry run, rounds, stop rules and endings, the climb board, and the climb settings and records.
+- The headers of `bin/fm-climb-lib.sh`, `bin/fm-session-runner-lib.sh`, `bin/fm-session-runner.sh`, and `tests/fm-session-runner-climb.test.sh` now point at "Climbs" for a climb's lines and settings, and `bin/fm-climb-lib.sh`'s header stays the owner of the mechanics (the private folder's file list among them), which the docs point to rather than restate.
+
+Decisions made in item 9:
+
+- The docs write the Build shape line as `climb - script: <why>` and say in words that specs write an em dash and an en dash or spaced hyphen reads the same, because the repo's style rule is a plain dash, never an em dash, and the reader accepts the spaced hyphen.
+- The Gates for release line is documented as naming the captain's yes by the word `captain` or `Josh`, since that is what the reader matches, with one example line.
+
+For the Definition of done: `bin/fm-doc-audience-check.sh` fails on this branch only with `unclassified: PROGRESS.md`, because these notes are a tracked Markdown file at the root, and on a copy without `PROGRESS.md` it prints `ok surfaces=142 local_links=1293`.
+The pull request must either drop `PROGRESS.md` from the branch before it opens or account for it, or the repository's own documentation check fails on it.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -377,6 +390,9 @@ Decisions made in item 8:
 - Session 9: item 8 passes (`test_climb_report`; 32 of 32 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Tried and fixed: an apostrophe in the report's jq text ended the shell's quoted program.
 
+- Session 10: item 9 passes (`bin/fm-doc-audience-check.sh` passes on the branch without `PROGRESS.md`, see "Item 9 as built"; `bin/fm-lint.sh` clean on the changed files).
+  Only comments changed in scripts and tests, so the test files were checked with `bash -n` and not rerun.
+
 ## Last good commit
 
-Item 8: report fields (the commit that ticks item 8).
+Item 9: documentation (the commit that ticks item 9).

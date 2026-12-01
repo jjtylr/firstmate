@@ -5,8 +5,8 @@
 # fm_session_runner_spec and fm_session_runner_climb, owns the spec lines),
 # bin/fm-wake-lib.sh, bin/fm-backend.sh, bin/fm-busy-lib.sh,
 # bin/fm-classify-lib.sh, bin/fm-timeout-lib.sh, and
-# bin/fm-worker-account-lib.sh. docs/configuration.md "Session-by-session
-# builds" owns how a build opts in and the spec lines.
+# bin/fm-worker-account-lib.sh. docs/configuration.md "Climbs" owns a
+# climb's spec lines and settings; this header owns the mechanics below.
 #
 # PRIVATE FOLDER (fm_climb_dir). $DATA/climbs/<repo>/<issue>/, outside every
 # project copy, from the brief's `Spec: https://github.com/<owner>/<repo>/issues/<n>`

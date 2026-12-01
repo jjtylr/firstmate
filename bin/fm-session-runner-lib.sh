@@ -2,7 +2,8 @@
 # fm-session-runner-lib.sh - run a long build one fresh session per Done-when
 # item. Sourced, never executed; bin/fm-session-runner.sh is the entry point
 # the watcher calls, and docs/configuration.md "Session-by-session builds" owns
-# how a build opts in, the spec lines it reads, and the stop limits.
+# how a build opts in, the spec lines it reads, and the stop limits, and "Climbs"
+# there owns a climb's.
 #
 # WHY. A long build that keeps one conversation drifts as its context fills.
 # A session-by-session build keeps its memory in PROGRESS.md on its own branch
