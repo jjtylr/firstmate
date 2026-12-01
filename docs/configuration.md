@@ -677,8 +677,13 @@ The private folder is `data/climbs/<repo>/<issue>/` in the home, from the brief'
 It holds the spec as it stood when the climb started, which is the only copy the climb reads, so editing the issue mid-climb changes nothing.
 The scorer worker writes `scorer/score`, which prints `SCORE <number>; <floor>=pass|fail; ...` as its last line, a `worse.patch` that must score worse, and one `broken-<floor>.patch` per floor that must fail that floor.
 Once the dry run passes, the scorer's files are made read-only and fingerprinted, and every scoring checks the fingerprints before and after it runs; a mismatch stops the climb.
-Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own), without GitHub tokens, and with `gh`, `gh-axi`, and `board.py` refused.
-This is not a hard wall, since every worker runs as the same Mac user: the lock catches a changed scorer, not one that was read, the builder is never given the private folder's path, and a round whose session record names that folder is void and undone.
+Every worker the climb starts runs headless and one-shot, on the harness of the first `config/crew-dispatch.json` profile with the spec's model (else the task's own).
+Every worker and every scoring runs inside a macOS sandbox (`sandbox-exec`) that lets it read and write only its own folder among the home's records: the project copy for the builder, the private folder for the scorer.
+It cannot read the home's `state/`, `data/`, or `config/`, so a builder never reaches the private folder, the scorer worker's prompt, or the climb board, and it cannot read `~/.ssh`, gh's config, or git's stored credentials.
+It cannot run `gh`, `gh-axi`, the board command, or a git credential helper, it runs without GitHub tokens or an SSH agent, and it can connect only to HTTPS (port 443) and DNS, so the Bridge's port and SSH are out of reach.
+A machine without `sandbox-exec` cannot start a climb.
+One opening stays: a worker on Claude keeps the macOS keychain tool, because Claude signs in through it, so it could still ask the login keychain for a stored password; a worker on any other harness is refused that tool.
+As a second check, a round whose session record names the private folder or the climb's records is void and undone.
 
 ### Dry run
 
@@ -701,7 +706,7 @@ The caps are rounds run, hours since the task started, and the input, output, an
 At the held-back scoring the best version must beat the held-back start by more than its noise with every floor passing.
 Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, and its `done` line or recorded PR finishes the run; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
 Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
-A climb that cannot start (a spec error, a judged climb, a model no headless worker runs, a private folder another task owns) is stopped the same way.
+A climb that cannot start (a spec error, a judged climb, a model no headless worker runs, no sandbox on the machine, a private folder another task owns) is stopped the same way.
 Rounds themselves are silent.
 
 ### The climb board

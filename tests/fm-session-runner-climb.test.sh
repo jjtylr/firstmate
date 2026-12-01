@@ -342,6 +342,13 @@ exit "$rc"
 EOF
 chmod +x "$WORKER"
 export FM_CLIMB_WORKER=$WORKER FM_TEST_WORKER_LOG=$WORKER_LOG
+# Off macOS there is no sandbox-exec, so a stand-in runs the command as it is;
+# test_climb_sandbox then checks only that a climb needs a sandbox.
+if [ "$(uname -s)" != Darwin ]; then
+  printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$TMP_ROOT/sandbox-standin.sh"
+  chmod +x "$TMP_ROOT/sandbox-standin.sh"
+  export FM_CLIMB_SANDBOX_EXEC=$TMP_ROOT/sandbox-standin.sh
+fi
 
 # climb_task <id> [held-back-rule]: a ship task on a real branch whose brief
 # is the worked example with a Spec link, as bin/fm-brief.sh --spec-build
@@ -637,6 +644,54 @@ test_climb_round_kept() {
   assert_equals round-kept "$(round w2 "printf '20\n' > n.txt")" 'the next round starts from the kept version'
   assert_equals "$kept" "$(git -C "$wt" rev-parse "$(tip w2)^")" 'and builds on it'
   pass 'a round that scores better is kept'
+}
+
+# sandbox_probe <port> <fake-gh> <out>: shell text that tries each thing a
+# climb worker must not do and writes what it managed to <out>.
+# shellcheck disable=SC2016 # expanded by the probe's own shell.
+sandbox_probe() {
+  printf '%s' "{ cat '$CLIMB_DIR/spec.md' >/dev/null && echo read-private; cat '$STATE/w2.meta' >/dev/null && echo read-state; \
+cat '$DATA/w2/climb/scorer-1.prompt.md' >/dev/null && echo read-scorer-prompt; cat '$CONFIG/probe.txt' >/dev/null && echo read-config; \
+'$2' >/dev/null && echo ran-gh; /usr/bin/security list-keychains >/dev/null && echo ran-security; \
+perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new(PeerAddr => \"127.0.0.1:$1\", Timeout => 3) ? 0 : 1)' && echo reached-port; \
+} > '$3' 2>/dev/null; true"
+}
+
+test_climb_sandbox() {
+  local fake=$TMP_ROOT/fakebin out=$TMP_ROOT/probe port listener probe k
+  if [ "$(uname -s)" != Darwin ]; then
+    FM_CLIMB_SANDBOX_EXEC='' bash -c '. "$1/bin/fm-timeout-lib.sh"; . "$1/bin/fm-climb-lib.sh"; _fm_climb_sandbox' _ "$ROOT" >/dev/null \
+      && fail 'off macOS there is no climb sandbox'
+    pass 'skip: the climb sandbox is sandbox-exec, on macOS; off it a climb cannot start'
+    return 0
+  fi
+  round_task w2
+  mkdir -p "$fake"
+  printf '#!/bin/sh\necho gh\n' > "$fake/gh"
+  chmod +x "$fake/gh"
+  printf 'secret\n' > "$CONFIG/probe.txt"
+  perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1", LocalPort => 0, ReuseAddr => 1) or die;
+    open(my $f, ">", $ARGV[0]) or die; print $f $s->sockport, "\n"; close $f;
+    while (my $c = $s->accept) { close $c }' "$TMP_ROOT/port" &
+  listener=$!
+  for k in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP_ROOT/port" ] || sleep 0.2; done
+  port=$(cat "$TMP_ROOT/port")
+  probe=$(sandbox_probe "$port" "$fake/gh" "$out")
+  sh -c "$probe"
+  assert_equals "$(printf '%s\n' read-private read-state read-scorer-prompt read-config ran-gh ran-security reached-port)" "$(cat "$out")" \
+    'outside the sandbox the probe reaches everything, so the check below is not vacuous'
+  rm -f "$out"
+  assert_equals round-kept "$(PATH=$fake:$PATH round w2 "printf '25\n' > n.txt; $probe")" 'a sandboxed builder still changes its project copy'
+  assert_equals '' "$(cat "$out")" "but cannot read the private folder, firstmate's state, data, or config, run gh or the keychain tool, or reach a port other than HTTPS"
+  printf '%s\n' '{"default":{"harness":"claude","model":"claude-opus-5-5"}}' > "$CONFIG/crew-dispatch.json"
+  assert_equals round-kept "$(PATH=$fake:$PATH round w2 "printf '20\n' > n.txt; $probe")" 'a builder on Claude'
+  rm -f "$CONFIG/crew-dispatch.json"
+  assert_equals ran-security "$(cat "$out")" 'keeps only the keychain tool that Claude signs in through'
+  kill "$listener" 2>/dev/null
+  wait "$listener" 2>/dev/null
+  rm -f "$CONFIG/probe.txt" "$TMP_ROOT/port"
+  pass 'a climb worker runs in a sandbox that keeps it to its own folder and HTTPS'
 }
 
 test_climb_round_undone_no_gain() {
@@ -1192,7 +1247,7 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_slow_scorer \
-  test_climb_round_kept test_climb_round_undone_no_gain test_climb_round_floor_fails \
+  test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \

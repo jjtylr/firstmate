@@ -29,9 +29,8 @@
 # THE LOCK (fm_climb_lock, fm_climb_lock_ok). Once the dry run passes the
 # scorer files are made read-only, their fingerprints written to `lock`, and
 # the fingerprint of `lock` kept as climb_lock in the run record. Before that
-# fm_climb_lock_ok checks nothing. Same Mac user, permission prompts off: the
-# lock catches a changed scorer, not one that was read; the builder is never
-# given the folder's path.
+# fm_climb_lock_ok checks nothing. The lock catches a changed scorer; the
+# sandbox below keeps a builder from reading it.
 #
 # SCORING (fm_climb_score). Every scoring checks the lock, extracts a fresh
 # clean copy of a commit (git archive) into a temporary folder, applies a
@@ -78,11 +77,22 @@
 # WORKERS (_fm_climb_worker_command). One headless, one-shot run on the
 # model the spec names, on the harness of the first config/crew-dispatch.json
 # profile with that model, else the task's own harness, honoring the home's
-# worker account pin (_fm_sr_check_command). Every worker runs without GitHub
-# tokens, with an empty GH_CONFIG_DIR, and with refusing gh, gh-axi, and
-# board.py shims first on PATH. FM_CLIMB_WORKER names a stand-in command for
-# tests: it is run as `<stand-in> <role> <harness> <model> <effort>` with the
-# prompt on stdin, in the same environment.
+# worker account pin (_fm_sr_check_command). FM_CLIMB_WORKER names a stand-in
+# command for tests: it is run as `<stand-in> <role> <harness> <model>
+# <effort>` with the prompt on stdin, behind the same fence.
+#
+# FENCE (_fm_climb_fence, _fm_climb_fenced_env). Every worker and every
+# scoring runs under macOS sandbox-exec with a profile written for it: it may
+# read and write its own folders (the project copy, or the private folder and
+# the scoring's copy) and its fence; it may not read or write the home's
+# state/, data/, or config/, ~/.ssh, gh's config, or git's stored
+# credentials; it may not read or run gh, gh-axi, the board command, or a git
+# credential helper, nor /usr/bin/security unless its harness is claude,
+# which signs in through the keychain; and it may connect only to TCP 443,
+# DNS, and the system resolver. It also runs without GitHub tokens, an SSH
+# agent, or git credential helpers, with an empty GH_CONFIG_DIR and refusing
+# gh, gh-axi, and board.py shims first on PATH. Without sandbox-exec no
+# climb starts (FM_CLIMB_SANDBOX_EXEC names a stand-in for tests elsewhere).
 #
 # CONFIG (config/session-runner, optional): climb-scorer-seconds=<n> (3600),
 # the time limit of one scorer worker; climb-score-seconds=<n> (180), the
@@ -105,6 +115,7 @@
 # fm_climb_config <config-dir>: read the climb's keys.
 fm_climb_config() {
   local file=$1/session-runner line key value
+  FM_CLIMB_CONFIG_DIR=$1
   FM_CLIMB_SCORER_SECS=3600
   FM_CLIMB_SCORE_SECS=180
   FM_CLIMB_SCORE_LIMIT=1800
@@ -228,46 +239,124 @@ _fm_climb_harness() {
   printf '%s\n' "$h"
 }
 
-# _fm_climb_fence <dir>: make <dir> a deny folder (refusing gh, gh-axi, and
-# board.py shims) beside an empty gh config folder <dir>/gh.
+# _fm_climb_sandbox: the program that runs a command in the climb's sandbox
+# (FENCE in the header): FM_CLIMB_SANDBOX_EXEC when set (a stand-in for
+# tests on a machine without one), else macOS's /usr/bin/sandbox-exec. Fails
+# when there is none, and then no climb worker or scoring runs.
+_fm_climb_sandbox() {
+  if [ -n "${FM_CLIMB_SANDBOX_EXEC:-}" ]; then printf '%s\n' "$FM_CLIMB_SANDBOX_EXEC"; return 0; fi
+  [ "$(uname -s 2>/dev/null)" = Darwin ] && [ -x /usr/bin/sandbox-exec ] || return 1
+  printf '/usr/bin/sandbox-exec\n'
+}
+
+# _fm_climb_real <path>...: each path with every symbolic link resolved, one
+# a line; a path that does not exist keeps its missing tail.
+_fm_climb_real() {
+  perl -MCwd=abs_path -e '
+    for my $p (@ARGV) {
+      my $rest = "";
+      while (!-e $p && $p =~ m{^(.*)/([^/]+)/*$}) { $rest = "/$2$rest"; $p = $1 eq "" ? "/" : $1 }
+      my $a = abs_path($p) // $p;
+      $a = "" if $a eq "/";
+      print "$a$rest\n";
+    }' "$@"
+}
+
+# _fm_climb_sb <path>: <path> as a sandbox profile string.
+_fm_climb_sb() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"; }
+
+# _fm_climb_fence <dir> <harness> <state> <data> <own-dir>...: make <dir> the
+# fence of one worker or scoring: refusing gh, gh-axi, and board.py shims in
+# <dir>/bin, an empty gh config in <dir>/gh, and the sandbox profile
+# <dir>/sandbox.sb (FENCE in the header). <own-dir>s are the folders it works
+# in; <harness> claude keeps the keychain tool its sign-in needs.
 _fm_climb_fence() {
-  local tool
-  mkdir -p "$1/bin" "$1/gh" || return 1
+  local fence=$1 harness=$2 state=$3 data=$4 tool p
+  local -a deny=() exec=() own=()
+  shift 4
+  mkdir -p "$fence/bin" "$fence/gh" || return 1
   for tool in gh gh-axi board.py; do
-    printf '#!/bin/sh\necho "%s is not available to a climb worker" >&2\nexit 1\n' "$tool" > "$1/bin/$tool"
-    chmod +x "$1/bin/$tool"
+    printf '#!/bin/sh\necho "%s is not available to a climb worker" >&2\nexit 1\n' "$tool" > "$fence/bin/$tool" || return 1
+    chmod +x "$fence/bin/$tool"
   done
+  while IFS= read -r p; do
+    [ -z "$p" ] || deny+=("(subpath $(_fm_climb_sb "$p"))")
+  done < <(_fm_climb_real "$state" "$data" "${FM_CLIMB_CONFIG_DIR:-$state/../config}" \
+    "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.netrc" "$HOME/.config/git/credentials")
+  for tool in gh gh-axi "${FM_CLIMB_BOARD:-}"; do
+    [ -n "$tool" ] || continue
+    tool=$(type -P "${tool%% *}" 2>/dev/null) || continue
+    while IFS= read -r p; do
+      exec+=("(literal $(_fm_climb_sb "$p"))")
+    done < <(printf '%s\n' "$tool"; _fm_climb_real "$tool")
+  done
+  [ "$harness" = claude ] || exec+=('(literal "/usr/bin/security")')
+  while IFS= read -r p; do
+    [ -z "$p" ] || own+=("(subpath $(_fm_climb_sb "$p"))")
+  done < <(_fm_climb_real "$fence" "$@")
+  {
+    printf '(version 1)\n(allow default)\n'
+    printf '(deny file-read* file-write* %s)\n' "${deny[*]}"
+    printf '(allow file-read* file-write* %s)\n' "${own[*]}"
+    [ "${#exec[@]}" = 0 ] || printf '(deny file-read* process-exec %s)\n' "${exec[*]}"
+    printf '(deny process-exec (regex #"/git-credential-[^/]*$"))\n'
+    printf '(deny network-outbound)\n'
+    printf '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
+  } > "$fence/sandbox.sb"
 }
 
-# _fm_climb_fenced_env <fence-dir>: fill FM_CLIMB_ENV with the env prefix
-# that runs a command without GitHub tokens or Herdr variables, with the
-# fence's empty gh config and its refusing shims first on PATH.
+# _fm_climb_fenced_env <fence-dir>: fill FM_CLIMB_ENV with the prefix that
+# runs a command in the fence's sandbox, without GitHub tokens, Herdr
+# variables, an SSH agent, or git credential helpers, with the fence's empty
+# gh config and its refusing shims first on PATH. Fails when this machine
+# has no sandbox (_fm_climb_sandbox).
 _fm_climb_fenced_env() {
+  local sandbox
+  sandbox=$(_fm_climb_sandbox) || return 1
   FM_CLIMB_ENV=(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GH_ENTERPRISE_HOST -u GH_HOST
-    -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION
-    "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH")
+    -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION -u SSH_AUTH_SOCK
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+    "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH" "$sandbox" -f "$1/sandbox.sb")
 }
 
-# _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir>
-# fills FM_CLIMB_ARGV and FM_CLIMB_STDIN with one headless worker run that
-# may read, write, and run commands in its working folder; sets FM_CLIMB_WHY
-# and fails when it cannot. Call it directly, never in a command substitution.
+# _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir> <state> <data> <own-dir>
+# fills FM_CLIMB_ARGV and FM_CLIMB_STDIN with one headless worker run in the
+# climb's sandbox that may read, write, and run commands in <own-dir>; makes
+# <fence-dir> its fence (_fm_climb_fence), with a copy of the prompt the
+# worker reads; sets FM_CLIMB_WHY and fails when it cannot. With <fence-dir>
+# /dev/null it only says whether it could (a climb's start). Call it
+# directly, never in a command substitution.
 _fm_climb_worker_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a
+  local -a roots=()
   FM_CLIMB_WHY=
-  FM_CLIMB_STDIN=$prompt
-  _fm_climb_fenced_env "$fence"
-  FM_CLIMB_ARGV=("${FM_CLIMB_ENV[@]}")
-  if [ -n "${FM_CLIMB_WORKER:-}" ]; then
-    FM_CLIMB_ARGV+=("$FM_CLIMB_WORKER" "$role" "$harness" "$model" "$effort")
-    return 0
-  fi
-  if ! _fm_sr_check_command "$config" "$harness" "$model" "$effort" "$prompt" write; then
-    FM_CLIMB_WHY=$FM_SR_CHECK_WHY
+  if ! _fm_climb_sandbox >/dev/null; then
+    FM_CLIMB_WHY='this machine has no worker sandbox (sandbox-exec, on macOS)'
     return 1
   fi
-  FM_CLIMB_ARGV+=("${FM_SR_CHECK_ARGV[@]}")
-  FM_CLIMB_STDIN=$FM_SR_CHECK_STDIN
+  if [ -d "$fence" ]; then
+    cp "$prompt" "$fence/prompt.md" || { FM_CLIMB_WHY='its prompt cannot be copied into its fence'; return 1; }
+    prompt=$fence/prompt.md
+  fi
+  FM_CLIMB_STDIN=$prompt
+  if [ -n "${FM_CLIMB_WORKER:-}" ]; then
+    FM_SR_CHECK_ARGV=("$FM_CLIMB_WORKER" "$role" "$harness" "$model" "$effort")
+  elif ! _fm_sr_check_command "$config" "$harness" "$model" "$effort" "$prompt" write; then
+    FM_CLIMB_WHY=$FM_SR_CHECK_WHY
+    return 1
+  else
+    FM_CLIMB_STDIN=$FM_SR_CHECK_STDIN
+  fi
+  [ -d "$fence" ] || return 0
+  # A worker account pin's own folder stays readable, wherever it lives.
+  for a in "${FM_SR_CHECK_ARGV[@]}"; do
+    case "$a" in PI_CODING_AGENT_DIR=?* | CLAUDE_CONFIG_DIR=?*) roots+=("${a#*=}") ;; esac
+  done
+  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" "$workdir" ${roots[@]+"${roots[@]}"} || ! _fm_climb_fenced_env "$fence"; then
+    FM_CLIMB_WHY='its worker fence cannot be made'
+    return 1
+  fi
+  FM_CLIMB_ARGV=("${FM_CLIMB_ENV[@]}" "${FM_SR_CHECK_ARGV[@]}")
 }
 
 # _fm_climb_usage <session-record>: the worker's tokens as JSON {input,
@@ -359,10 +448,10 @@ fm_climb_scorer() {
   record=$data/$id/climb/scorer-$k.jsonl
   _fm_climb_scorer_prompt "$dir" "$climb" "$reasons" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
-  if ! _fm_climb_fence "$fence" || ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" scorer "$fence"; then
+  if ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" scorer "$fence" "$state" "$data" "$dir"; then
     rm -rf "${fence:?}"
     fm_session_runner_set "$state" "$id" "scorer_runs=$k"
-    _fm_sr_stop "$state" "$data" "$id" "the climb's scorer worker on $model cannot start: ${FM_CLIMB_WHY:-its worker fence cannot be made}"
+    _fm_sr_stop "$state" "$data" "$id" "the climb's scorer worker on $model cannot start: ${FM_CLIMB_WHY}"
     printf 'scorer-unstartable\n'
     return 0
   fi
@@ -454,10 +543,9 @@ fm_climb_score() {
     why="commit $rev cannot be copied"
   elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
     why="$(basename "$patch") does not apply to commit $rev"
-  elif ! _fm_climb_fence "$tmp/fence"; then
-    why='its worker fence cannot be made'
+  elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" "$dir" "$tmp/copy" || ! _fm_climb_fenced_env "$tmp/fence"; then
+    why='its sandbox cannot be made'
   else
-    _fm_climb_fenced_env "$tmp/fence"
     ( cd "$dir" && fm_run_timed "$FM_CLIMB_SCORE_LIMIT" "${FM_CLIMB_ENV[@]}" "$dir/scorer/score" "$tmp/copy" "$set" \
         < /dev/null > "$tmp/out" 2>/dev/null ) || rc=$?
     why=
@@ -681,7 +769,7 @@ _fm_climb_round_undo() {
 fm_climb_round() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5
   local dir wt branch best best_rev best_line noise r spec climb build model effort harness prompt record fence
-  local started ended rc=0 usage fresh=0 head tip committed phys outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
+  local started ended rc=0 usage fresh=0 head tip committed phys rec_dir outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
@@ -709,9 +797,9 @@ fm_climb_round() {
   record=$data/$id/climb/r$r.jsonl
   fm_climb_round_prompt "$dir/spec.md" "$climb" "$best_line" "$dir/results" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
-  if ! _fm_climb_fence "$fence" || ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" builder "$fence"; then
+  if ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" builder "$fence" "$state" "$data" "$wt"; then
     rm -rf "${fence:?}"
-    _fm_sr_stop "$state" "$data" "$id" "the climb's builder worker on $model cannot start: ${FM_CLIMB_WHY:-its worker fence cannot be made}"
+    _fm_sr_stop "$state" "$data" "$id" "the climb's builder worker on $model cannot start: ${FM_CLIMB_WHY}"
     printf 'round-stopped\n'
     return 0
   fi
@@ -727,13 +815,14 @@ fm_climb_round() {
     { git -C "$wt" add -A && git -C "$wt" commit -q --no-verify -m "climb round $r"; } >/dev/null 2>&1 || committed=1
   fi
   phys=$(cd "$dir" 2>/dev/null && pwd -P) || phys=$dir
+  rec_dir=$(cd "$data/$id/climb" 2>/dev/null && pwd -P) || rec_dir=$data/$id/climb
   if [ "$head" != "$branch" ]; then
     outcome=void why="the builder left the branch $branch"
   elif [ "$rc" = 124 ]; then
     outcome=void why="the builder took longer than its limit of $FM_CLIMB_ROUND_SECS seconds"
   elif [ "$rc" != 0 ]; then
     outcome=void why="the builder ended with exit status $rc"
-  elif grep -qF -e "$dir" -e "$phys" -e 'data/climbs' "$record" 2>/dev/null; then
+  elif grep -qF -e "$dir" -e "$phys" -e 'data/climbs' -e "$data/$id/climb" -e "$rec_dir" "$record" 2>/dev/null; then
     outcome=void why="the builder's session record names the climb's private folder"
   elif [ "$committed" != 0 ]; then
     outcome=void why="the builder's change cannot be committed"
