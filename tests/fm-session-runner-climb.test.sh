@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Behavior tests for climbs (bin/fm-session-runner-lib.sh's climb reader and
-# docs/configuration.md "Session-by-session builds"): the spec lines a climb
-# adds, read from a real brief file, and how a run treats a climb brief.
+# Behavior tests for climbs (bin/fm-session-runner-lib.sh's climb reader,
+# bin/fm-climb-lib.sh, and docs/configuration.md "Session-by-session builds"):
+# the spec lines a climb adds, read from a real brief file, how a run treats a
+# climb brief, and the climb's private folder, private-note wait, scorer
+# worker, and lock, on a real git branch. Only the headless worker is a
+# stand-in (FM_CLIMB_WORKER), which records how it was called.
 set -u
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+command -v jq >/dev/null 2>&1 || { printf 'skip: jq absent\n'; exit 0; }
 
 TMP_ROOT=$(fm_test_tmproot fm-session-runner-climb)
 HOME_DIR="$TMP_ROOT/home"
@@ -19,8 +24,14 @@ mkdir -p "$CONFIG" "$STATE" "$DATA/w1"
 . "$ROOT/bin/fm-wake-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-backend.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$ROOT/bin/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-worker-account-lib.sh
+. "$ROOT/bin/fm-worker-account-lib.sh"
 # shellcheck source=bin/fm-session-runner-lib.sh
 . "$ROOT/bin/fm-session-runner-lib.sh"
+# shellcheck source=bin/fm-climb-lib.sh
+. "$ROOT/bin/fm-climb-lib.sh"
 
 SPEC=$TMP_ROOT/spec.md
 
@@ -220,4 +231,173 @@ test_climb_mode() {
   pass 'a climb brief is a climb, never an item-by-item run'
 }
 
-fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode
+# --- the private folder, the note, the scorer worker, the lock --------------
+
+WORKER=$TMP_ROOT/worker-standin.sh
+WORKER_LOG=$TMP_ROOT/worker
+NOW=$(date +%s)
+CLIMB_DIR=$DATA/climbs/widgets/7
+
+# The headless worker stand-in: records its arguments, folder, environment,
+# and prompt, writes a scorer when it is the scorer worker, and prints a
+# Claude result event with its tokens.
+cat > "$WORKER" <<'EOF'
+#!/usr/bin/env bash
+log=$FM_TEST_WORKER_LOG
+mkdir -p "$log"
+printf '%s\n' "$*" >> "$log/calls"
+pwd -P > "$log/pwd"
+printf '%s\n' "${GH_TOKEN-unset}" > "$log/gh-token"
+{ gh auth status; printf 'gh=%s\n' "$?"; board.py publish x; printf 'board=%s\n' "$?"; } > "$log/fence" 2>&1
+cat > "$log/prompt"
+if [ "$1" = scorer ]; then
+  mkdir -p scorer
+  printf '#!/bin/sh\necho "SCORE $(cat "$1/n.txt"); all-run=pass; all-pass=pass"\n' > scorer/score
+  chmod +x scorer/score
+  : > scorer/worse.patch
+  : > scorer/broken-all-run.patch
+  : > scorer/broken-all-pass.patch
+fi
+printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":7}}\n'
+EOF
+chmod +x "$WORKER"
+export FM_CLIMB_WORKER=$WORKER FM_TEST_WORKER_LOG=$WORKER_LOG
+
+# climb_task <id> [held-back-rule]: a ship task on a real branch whose brief
+# is the worked example with a Spec link, as bin/fm-brief.sh --spec-build
+# writes it.
+climb_task() {
+  local id=$1 rule=${2:-private note} wt=$TMP_ROOT/wt-$1
+  fm_test_remove_tree "$wt"
+  fm_test_remove_tree "$DATA/$id"
+  fm_test_remove_tree "$WORKER_LOG"
+  rm -f "$STATE/$id".* "$STATE/.wake-queue" "$STATE/.wake-queue.seq"
+  mkdir -p "$wt" "$DATA/$id"
+  git -C "$wt" init -q -b main
+  fm_git_identity
+  printf '30\n' > "$wt/n.txt"
+  mkdir -p "$wt/tests/api"
+  printf 'test\n' > "$wt/tests/api/t.py"
+  git -C "$wt" add -A
+  git -C "$wt" commit -q -m start
+  git -C "$wt" checkout -q -b "fm/$id"
+  printf 'kind=ship\nharness=pi\nworktree=%s\nbranch=fm/%s\nspawn_gen=s%s.1.1\nproject=%s/projects/widgets\n' \
+    "$wt" "$id" "$((NOW - 600))" "$TMP_ROOT" > "$STATE/$id.meta"
+  { printf 'Spec: https://github.com/acme/widgets/issues/7\n'
+    script_spec | sed "s|^Held-back rule: private note|Held-back rule: $rule|"
+    fm_session_runner_brief_section "fm/$id"; } > "$DATA/$id/launch-brief.md"
+}
+
+step() { fm_climb_step "$CONFIG" "$STATE" "$DATA" "$STATE/$1.meta" "$1" "$NOW"; }
+crec() { fm_session_runner_get "$STATE" "$1" "$2"; }
+
+test_climb_private_folder() {
+  local rev
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  rev=$(git -C "$TMP_ROOT/wt-w2" rev-parse fm/w2)
+  fm_climb_start "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW" || fail 'the climb starts'
+  assert_equals "$CLIMB_DIR" "$(crec w2 climb_dir)" "the private folder is data/climbs/<repo>/<issue> from the Spec line"
+  assert_equals '' "$(diff "$DATA/w2/launch-brief.md" "$CLIMB_DIR/spec.md")" 'the spec is copied as it stands'
+  assert_equals w2 "$(cat "$CLIMB_DIR/task")" 'the folder names its task'
+  assert_equals "$(printf '30\ntest')" "$(cat "$CLIMB_DIR/start/n.txt" "$CLIMB_DIR/start/tests/api/t.py")" 'start/ holds the starting commit'
+  assert_absent "$CLIMB_DIR/start/.git" 'as files, not a repository'
+  assert_equals "$rev" "$(crec w2 start_rev)" 'the starting commit is recorded'
+  assert_equals "$(printf 'climb-scorer\n%s\n10\n6\n20000000' "$((NOW - 600))")" \
+    "$(printf '%s\n' "$(crec w2 phase)" "$(crec w2 first)" "$(crec w2 limit_rounds)" "$(crec w2 limit_hours)" "$(crec w2 limit_tokens)")" \
+    'with no private note asked for it goes to the scorer, timed from the first launch, with the default caps'
+  printf 'edited later\n' >> "$DATA/w2/launch-brief.md"
+  assert_not_contains "$(cat "$CLIMB_DIR/spec.md")" 'edited later' 'a later edit to the brief does not reach the copy'
+  climb_task w3 'the tests in tests/jobs'
+  assert_equals start-refused "$(step w3)" 'another task with the same spec link'
+  assert_equals stopped "$(crec w3 outcome)" 'is stopped'
+  assert_contains "$(crec w3 reason)" "the climb cannot start: its private folder $CLIMB_DIR belongs to task w2" 'with why'
+  assert_contains "$(cut -f5 "$STATE/.wake-queue")" 'check: session-runner w3 stopped' 'and firstmate is told'
+  assert_equals w2 "$(cat "$CLIMB_DIR/task")" "and the folder stays w2's"
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w4 'the tests in tests/jobs'
+  sed -i.bak '/^Spec: /d' "$DATA/w4/launch-brief.md"
+  fm_climb_start "$STATE" "$DATA" "$STATE/w4.meta" w4 "$NOW" || fail 'a climb with no Spec line starts'
+  assert_equals "$DATA/climbs/widgets/w4" "$(crec w4 climb_dir)" 'without a Spec line the folder is <project>/<task>'
+  pass 'a climb takes its private copies in its own folder'
+}
+
+test_climb_private_note_gate() {
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2
+  assert_equals note-waiting "$(step w2)" 'a private-note climb waits for the note'
+  assert_equals note-waiting "$(step w2)" 'and keeps waiting'
+  assert_equals 1 "$(grep -c 'climb-note' "$STATE/.wake-queue")" 'firstmate is told once'
+  assert_contains "$(cut -f5 "$STATE/.wake-queue")" "file the architect's note at $CLIMB_DIR/note.md" 'where to file the note'
+  assert_absent "$WORKER_LOG/calls" 'no scorer worker starts without the note'
+  printf 'Hold back the tests in tests/jobs.\n' > "$CLIMB_DIR/note.md"
+  assert_equals scorer-ran "$(step w2)" 'the note filed, the scorer worker runs'
+  assert_equals climb-dryrun "$(crec w2 phase)" 'and the climb moves on to the dry run'
+  assert_contains "$(cat "$WORKER_LOG/prompt")" 'Hold back the tests in tests/jobs.' 'the scorer worker is given the note'
+  pass 'a climb with a private note waits for it'
+}
+
+test_climb_scorer_worker() {
+  local prompt
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w2 'the tests in tests/jobs'
+  printf '%s\n' '{"rules":[{"use":[{"harness":"claude","model":"claude-opus-5-5","effort":"high"}]}],"default":{"harness":"pi","model":"openai-codex/gpt-6.2-sol"}}' > "$CONFIG/crew-dispatch.json"
+  assert_equals scorer-ran "$(GH_TOKEN=secret-token step w2)" 'the scorer worker runs'
+  rm -f "$CONFIG/crew-dispatch.json"
+  assert_equals 'scorer claude claude-opus-5-5 high' "$(cat "$WORKER_LOG/calls")" 'on the scorer model, on the harness the dispatch config names for it'
+  assert_equals "$(cd "$CLIMB_DIR" && pwd -P)" "$(cat "$WORKER_LOG/pwd")" 'in the private folder'
+  assert_equals unset "$(cat "$WORKER_LOG/gh-token")" 'without the GitHub token'
+  assert_contains "$(cat "$WORKER_LOG/fence")" "$(printf 'gh is not available to a climb worker\ngh=1')" 'gh refuses'
+  assert_contains "$(cat "$WORKER_LOG/fence")" "$(printf 'board.py is not available to a climb worker\nboard=1')" 'and so does the board'
+  prompt=$(cat "$WORKER_LOG/prompt")
+  assert_contains "$prompt" 'Measures: wall-clock time of the tests in tests/api, median of three runs' 'the prompt carries the Scorer lines'
+  assert_contains "$prompt" 'Held-back rule: the tests in tests/jobs' 'and the held-back rule'
+  assert_contains "$prompt" 'Score: seconds, wall-clock seconds, lower is better' 'and the Score line'
+  assert_contains "$prompt" 'Target seconds: 12 or lower' 'and the target'
+  assert_contains "$prompt" 'Floor all-run: every test in tests/api that ran at the start still runs' 'and the floors'
+  assert_contains "$prompt" 'May change (the only paths the builder may change): tests/__support__; src/fixtures; tests/conftest.py' 'and the paths'
+  assert_contains "$prompt" 'scorer/broken-all-pass.patch' 'and one broken copy per floor to deliver'
+  assert_not_contains "$prompt" 'shared setup does less work' 'but not the Goal'
+  assert_absent "$TMP_ROOT/wt-w2/scorer" 'nothing is written into the project copy'
+  assert_equals '{"kind":"scorer","run":1,"model":"claude-opus-5-5","exit":0,"tokens":{"input":100,"output":20,"cache_read":500,"cache_write":7}}' \
+    "$(jq -c '{kind, run, model, exit, tokens}' "$CLIMB_DIR/results")" 'the run is recorded with its tokens'
+  assert_equals 127 "$(crec w2 climb_tokens)" 'input, output, and cache writes count toward the cap'
+  assert_present "$DATA/w2/climb/scorer-1.jsonl" 'its session record is kept with the task'
+  fm_test_remove_tree "$DATA/climbs"
+  climb_task w5 'the tests in tests/jobs'
+  step w5 >/dev/null
+  assert_equals 'scorer pi claude-opus-5-5 high' "$(cat "$WORKER_LOG/calls")" "with no dispatch profile for the model, the task's own harness"
+  pass 'the scorer worker runs fenced in the private folder'
+}
+
+test_climb_lock() {
+  local dir=$TMP_ROOT/lockdir
+  fm_test_remove_tree "$dir"
+  mkdir -p "$dir/scorer/cases"
+  printf 'echo SCORE 1\n' > "$dir/scorer/score"
+  printf 'case\n' > "$dir/scorer/cases/a"
+  rm -f "$STATE/w6.session-runner"
+  fm_climb_lock_ok "$STATE" w6 "$dir" || fail 'before the lock nothing is checked'
+  fm_climb_lock "$STATE" w6 "$dir" || fail 'the scorer locks'
+  assert_equals "$(printf '%s  scorer/cases/a\n%s  scorer/score' "$(_fm_climb_sha "$dir/scorer/cases/a")" "$(_fm_climb_sha "$dir/scorer/score")")" \
+    "$(cat "$dir/lock")" 'lock lists each file with its fingerprint'
+  assert_equals "$(_fm_climb_sha "$dir/lock")" "$(crec w6 climb_lock)" "the run record keeps lock's own fingerprint"
+  [ ! -w "$dir/scorer/score" ] || fail 'the scorer files are read-only'
+  fm_climb_lock_ok "$STATE" w6 "$dir" || fail 'an unchanged scorer passes'
+  chmod u+w "$dir/scorer/cases/a"
+  printf 'casf\n' > "$dir/scorer/cases/a"
+  assert_contains "$(fm_climb_lock_ok "$STATE" w6 "$dir")" 'a scorer file' 'one changed byte is caught'
+  printf 'case\n' > "$dir/scorer/cases/a"
+  fm_climb_lock_ok "$STATE" w6 "$dir" || fail 'restored, it passes again'
+  printf 'x\n' > "$dir/scorer/cases/b"
+  assert_contains "$(fm_climb_lock_ok "$STATE" w6 "$dir")" 'appeared' 'an added file is caught'
+  rm -f "$dir/scorer/cases/b"
+  chmod u+w "$dir/lock"
+  printf 'x  scorer/new\n' >> "$dir/lock"
+  assert_contains "$(fm_climb_lock_ok "$STATE" w6 "$dir")" "the scorer's lock list" 'an edited lock is caught'
+  fm_test_remove_tree "$dir"
+  pass 'the locked scorer catches any change'
+}
+
+fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode \
+  test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock

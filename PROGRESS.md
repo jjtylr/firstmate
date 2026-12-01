@@ -15,7 +15,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 ## Done when
 
 - [x] 1. Spec reader for climbs
-- [ ] 2. Private records and the locked scorer
+- [x] 2. Private records and the locked scorer
 - [ ] 3. Dry run
 - [ ] 4. Script-scored rounds with keep or undo
 - [ ] 5. Stop rules and endings
@@ -203,6 +203,32 @@ Decisions made in item 1:
 
 For item 6: the climb reader takes the first heading whose text is exactly "Climb", and the spec text comes before the brief's spec build section, so the brief's own climb part must not be headed `## Climb` alone (use `## Climb build` or similar) to stay clear of it.
 
+## Item 2 as built (session 3)
+
+What later items read, all in the new `bin/fm-climb-lib.sh` (sourced after `bin/fm-session-runner-lib.sh`, `bin/fm-timeout-lib.sh` and `bin/fm-worker-account-lib.sh`):
+
+- `fm_climb_step <config> <state> <data> <meta> <id> <now>` does one step: starts the climb when the record has no `climb=1`, then runs the phase (`climb-note`, `climb-scorer`); any other phase is printed back untouched, for items 3 to 5 to add their own branches.
+  It is not yet called from the tick: item 5 wires it in where `fm_session_runner_task` returns `skip` for a climb, with the detached `fm-session-runner.sh climb <id>` command and `FM_CLIMB_INLINE`.
+- `fm_climb_start` records `climb=1`, `climb_dir`, `start_rev`, `first` (spawn_gen's epoch), `session=1`, `outcome=running`, `climb_tokens=0`, `scorer_runs=0`, `limit_rounds`, `limit_hours`, `limit_tokens`, and `phase` (`climb-note` or `climb-scorer`).
+  Every later step reads the spec from `<climb_dir>/spec.md`, never the brief.
+- `fm_climb_scorer ... [failure-reasons]` runs one scorer worker and sets `phase=climb-dryrun`, `scorer_runs`, `scorer_exit`; item 3 passes the first dry run's failure reasons as the last argument for the one retry.
+  The prompt and session record are `data/<id>/climb/scorer-<k>.prompt.md` and `scorer-<k>.jsonl`.
+  `results` gets `{kind: "scorer", run, harness, model, effort, started, ended, exit, tokens}`.
+- `_fm_climb_worker_command <config> <harness> <model> <effort> <prompt> <role> <fence-dir>` fills `FM_CLIMB_ARGV` and `FM_CLIMB_STDIN`; `_fm_climb_fence <dir>` makes the deny shims and empty gh config; `_fm_climb_harness <config> <meta> <model>` picks the harness; `_fm_climb_usage <record>` reads tokens. Item 4's builder reuses all four with role `builder` and cwd the worktree.
+- `fm_climb_lock <state> <id> <dir>` and `fm_climb_lock_ok <state> <id> <dir>` (prints what changed and fails); `_fm_climb_sha <file>`.
+- `fm_climb_config <config>` reads `climb-scorer-seconds` (3600); items 3 and 4 add their keys there.
+
+Decisions made in item 2:
+
+- `_fm_sr_check_command` gained a `write` mode instead of a second command builder, so the account-pin handling stays in one place.
+  Claude runs with `--restricted --permission-mode dontAsk --allowedTools 'Read,Edit,Write,Bash,Grep,Glob' --disallowedTools 'Bash(gh *),Bash(gh-axi *),Bash(*board.py*)' --output-format stream-json --verbose`, not the home's permission flag, because `--restricted` refuses bypassPermissions (claude 2.1.333 help).
+  Pi runs with `--tools read,bash,edit,write,grep,find,ls --mode json` and a one-line message telling it to follow the attached prompt file, because Pi reads an `@file` alone as an attachment and asked whether to act.
+- Only the scorer files and `lock` are made read-only, not the folders, so a cleanup can still remove them; an added file is caught by the lock list instead.
+- A scorer worker that cannot start (no headless form, account pin refusal) stops the climb with the reason rather than retrying every pass.
+- The folder name is the repository's name without its owner, as the proposal writes it (`data/climbs/<repo>/<issue>/`).
+
+Live check (30 Nov 2026, claude 2.1.333 on claude-haiku-5-5, pi on openai-codex/gpt-6.2-sol, a few thousand tokens): both write-mode command lines wrote a file and ran a shell command in their working folder; `gh auth status` was refused on both (Claude by the disallowed rule, Pi by the deny shim); `_fm_climb_usage` read Claude's `result` event and Pi's assistant `message_end` events.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -214,7 +240,9 @@ For item 6: the climb reader takes the first heading whose text is exactly "Clim
 - Session 1 (planning): read both documents, the runner, its tests and docs; wrote this plan. No item built.
 - Session 2: item 1 passes (`tests/fm-session-runner-climb.test.sh`: `test_climb_spec_lines`, `test_climb_spec_refusals`, `test_climb_mode`); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Tried and fixed: the mode test first passed vacuously because `fm_meta_get` was not loaded (it lives in `bin/fm-backend.sh`, now sourced).
+- Session 3: item 2 passes (`test_climb_private_folder`, `test_climb_private_note_gate`, `test_climb_scorer_worker`, `test_climb_lock`; 7 of 7 in the climb file); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  Tried and fixed: Pi ignored an attached prompt file until told to follow it (live check above).
 
 ## Last good commit
 
-Item 1: the climb spec reader (the commit that ticks item 1).
+Item 2: the private folder, private-note wait, scorer worker and lock (the commit that ticks item 2).

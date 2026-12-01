@@ -1046,13 +1046,16 @@ _fm_sr_review_profile() {
   printf '%s\n' "$out"
 }
 
-# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file>
+# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file> [write]
 # fills the array FM_SR_CHECK_ARGV (and FM_SR_CHECK_STDIN) with a headless,
 # read-only, one-shot run of that profile, honoring the home's worker account
-# pin; sets FM_SR_CHECK_WHY and fails when it cannot. Call it directly, never
-# in a command substitution, which would lose the array.
+# pin; sets FM_SR_CHECK_WHY and fails when it cannot. With write (a climb's
+# worker, bin/fm-climb-lib.sh) the run may also edit, write, and run commands
+# in its working folder, approves those tools without asking, refuses gh and
+# board commands, and prints its session record as JSON lines. Call it
+# directly, never in a command substitution, which would lose the array.
 _fm_sr_check_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 pin root providers provider
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 write=${6:-} pin root providers provider
   FM_SR_CHECK_STDIN=/dev/null
   FM_SR_CHECK_WHY=
   FM_SR_CHECK_ARGV=(env -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION)
@@ -1067,11 +1070,17 @@ _fm_sr_check_command() {
         case " $providers " in *" $provider "*) ;; *) FM_SR_CHECK_WHY="config/pi-account does not declare provider $provider"; return 1 ;; esac
         FM_SR_CHECK_ARGV+=("PI_CODING_AGENT_DIR=$root")
       fi
-      FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files
-        --tools 'read,grep,find,ls')
+      FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files)
+      if [ "$write" = write ]; then
+        FM_SR_CHECK_ARGV+=(--tools 'read,bash,edit,write,grep,find,ls' --mode json)
+      else
+        FM_SR_CHECK_ARGV+=(--tools 'read,grep,find,ls')
+      fi
       [ -z "$provider" ] || FM_SR_CHECK_ARGV+=(--provider "$provider")
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--thinking "$effort")
+      # Pi reads an @file as an attachment, so a worker is told to follow it.
+      [ "$write" != write ] || FM_SR_CHECK_ARGV+=('Your instructions are the attached file. Follow them now, without asking.')
       FM_SR_CHECK_ARGV+=("@$prompt")
       ;;
     claude)
@@ -1084,7 +1093,15 @@ _fm_sr_check_command() {
         [ -z "$root" ] || FM_SR_CHECK_ARGV+=("CLAUDE_CONFIG_DIR=$root")
         [ -n "$root" ] || FM_SR_CHECK_ARGV+=(-u CLAUDE_CONFIG_DIR)
       fi
-      FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
+      if [ "$write" = write ]; then
+        # --restricted refuses bypassPermissions, so the tools are approved by name.
+        FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Edit,Write,Bash,Grep,Glob'
+          --allowedTools 'Read,Edit,Write,Bash,Grep,Glob' --permission-mode dontAsk
+          --disallowedTools 'Bash(gh *),Bash(gh-axi *),Bash(*board.py*)'
+          --no-session-persistence --strict-mcp-config --output-format stream-json --verbose)
+      else
+        FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
+      fi
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--effort "$effort")
       FM_SR_CHECK_STDIN=$prompt
