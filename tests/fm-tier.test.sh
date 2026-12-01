@@ -355,6 +355,8 @@ test_due_detection() {
 test_each_trigger_steps_once() {
   local trigger id n=0
   rm -f "$LOG/control.calls"
+  # The opt-in fleet activity ledger (docs/fleet-ledger.md) is on for this case.
+  : > "$HOME_DIR/config/fleet-ledger"
   for trigger in failed blocked check-failed-twice over-budget review-class-a; do
     n=$((n + 1))
     id="t-$trigger"
@@ -371,6 +373,11 @@ test_each_trigger_steps_once() {
   done
   assert_contains "$(tail -n 1 "$LOG/control.calls")" 't-review-class-a relaunch --harness claude --model claude-opus-5-5 --effort high --note-file' \
     "the restart goes through fm-control.sh relaunch with the new profile and a note"
+  assert_equals '["build.step_up","t-failed",2,null,"claude-sonnet-5-5","claude-opus-5-5"]' \
+    "$(jq -c 'select(.task == "t-failed") | [.event, .task, .v, .item, .from, .to]' "$STATE/fleet-ledger.jsonl")" \
+    "the fleet ledger records the whole job's move up a model, with no item"
+  assert_equals 5 "$(wc -l < "$STATE/fleet-ledger.jsonl" | tr -d ' ')" "one ledger record per step"
+  rm -f "$HOME_DIR/config/fleet-ledger" "$STATE/fleet-ledger.jsonl"
   assert_contains "$(cat "$LOG/note.t-blocked")" 'moved from the standard tier (claude claude-sonnet-5-5 high) to the strong tier, because the worker reported blocked' \
     "the note names the step and its trigger"
   assert_contains "$(cat "$LOG/note.t-blocked")" 'first worker notes: parser half done' "the note carries the first worker's reports"

@@ -142,7 +142,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-credential-source-lib.sh` | Single owner of the declared credential-source schema and its adapters, read by `fm-dispatch-resolve.sh` and checked by `fm-bootstrap.sh` |
 | `fm-dispatch-record.sh` | Append spawn, relaunch, and cleanup outcome lines to the per-dispatch record and print its summary counts |
 | `fm-dispatch-record-lib.sh` | Single owner of the per-dispatch record's path and append, shared by `fm-dispatch-resolve.sh` and `fm-dispatch-record.sh` |
-| `fm-dispatch-facts-lib.sh` | Single owner of the declared job-fact brief lines, the rule `facts` validation, and the reviewed job's builder lookup, shared by `fm-dispatch-resolve.sh` and `fm-bootstrap.sh` |
+| `fm-dispatch-facts-lib.sh` | Single owner of the declared job-fact brief lines, the rule `facts` validation, the reviewed job's builder lookup, and a job's spec reference, shared by `fm-dispatch-resolve.sh`, `fm-bootstrap.sh`, and `fm-spawn.sh` |
 | `fm-dispatch-replay.sh` | Replay this home's recorded dispatches against a proposed `crew-dispatch.json` and report disagreements with firstmate's filings beside a default-for-everything control, with a capped Jev request count |
 | `fm-tier.sh`            | Read a job's worker tier, list jobs due one step up, and restart a job fresh one tier up through `fm-control.sh relaunch` |
 | `fm-tier-lib.sh`        | Shared tier-table validation, profile-to-tier lookup, and checkable-failure line reader for `fm-dispatch-resolve.sh`, `fm-bootstrap.sh`, and `fm-tier.sh` |
@@ -152,7 +152,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-wake-grant.sh`       | Serialize Pi supervision-branch wake-row claim activation, publication, release, and deactivation |
 | `fm-wake-lib.sh`         | Shared durable wake queue, recovery generations, portable locks, and watcher identity/health helpers |
 | `fm-path-lib.sh`         | Fork-free `dirname`/`basename` equivalents with no source-time side effects             |
-| `fm-classify-lib.sh`     | Shared wake classification, durable keyed-decision folds and scans, unread status selection, home-owned status-append ranges, and bounded latest-event snapshots |
+| `fm-classify-lib.sh`     | Shared wake classification, durable keyed-decision folds and scans, the status line's wait tag, unread status selection, home-owned status-append ranges, and bounded latest-event snapshots |
 | `fm-send.sh`             | Steer a task via a durable inbox record plus doorbell, or send a supported key or typed harness invocation through the recorded backend |
 | `fm-branch-prompt.sh`    | Emit the shared supervision branch's byte-stable system prompt ([pi-supervision-branch.md](pi-supervision-branch.md), [supervision-host.md](supervision-host.md)) |
 | `fm-branch-outcome.sh`   | Own the supervision branch's append-only outcome store, cursors, bounded status-coverage indexes, and session-start replay |

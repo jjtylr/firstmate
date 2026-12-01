@@ -293,10 +293,35 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
 
+# The opt-in fleet activity ledger (docs/fleet-ledger.md) records a hold as a
+# wait on the captain, or a parked one when the captain deferred it, and its
+# answer as that wait clearing. It is written in the home that owns the hold
+# only, at the one place every hold and every resolution passes through; the
+# origin a hold names carries its spec. Off costs one file test.
+HOLD_LEDGER_ORIGIN=
+ledger_hold() {  # <task-id> <verb> [until-date]
+  local on=josh
+  local -a args
+  [ -e "$CONFIG/fleet-ledger" ] || return 0
+  case "$2" in
+    needs-decision)
+      [ -z "${3:-}" ] || on=parked
+      args=(waiting "$1" fm:hold "$on")
+      [ -z "$HOLD_LEDGER_ORIGIN" ] || args+=(--origin "$HOLD_LEDGER_ORIGIN")
+      [ -z "${3:-}" ] || args+=(--until "$3")
+      ;;
+    resolved) args=(waiting "$1" fm:hold clear) ;;
+    *) return 0 ;;
+  esac
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-fleet-ledger.sh" "${args[@]}" >/dev/null 2>&1 || true
+}
+
 PARENT_HOLD_PUBLISHED=0
 publish_parent_hold() {  # <task-id> <occurrence> <verb> <note> [until-date]
   local id=$1 occurrence=$2 verb=$3 note=$4 until=${5:-} head rc=0
   PARENT_HOLD_PUBLISHED=0
+  ledger_hold "$id" "$verb" "$until"
   head="$verb [key=captain-hold-$id-$occurrence]"
   [ -z "$until" ] || head="$head [until=$until]"
   fm_parent_channel_report "$FM_HOME" "$STATE" \
@@ -1345,6 +1370,7 @@ command_hold() {
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id lost its hold-set stamp while being held"
   occurrence=$(( $(resolution_record_count "$(show_field "$show" body)") + 1 ))
+  HOLD_LEDGER_ORIGIN=$origin
   publish_parent_hold "$id" "$occurrence" needs-decision "$reason" "$until"
   if [ -n "$origin" ]; then
     write_hold_origin "$id" "$(show_field "$show" body)" "$origin" "$call_open" || exit $?

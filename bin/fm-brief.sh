@@ -212,6 +212,7 @@ IFS= read -r -d '' CREWMATE_PAUSE_INSTRUCTIONS <<EOF || true
    Do not declare active implementation or reasoning as a wait.
    Firstmate may still raise one first-sight alert; the declared wait then uses the existing long recheck cadence instead of repeated possible-wedge alarms.
    When you know when the wait clears, include \`until <YYYY-MM-DDTHH:MMZ>\` (UTC) for a recheck at that time; for your own background job or command with a timeout, that time is its start plus its timeout, rounded up to the minute.
+   Say what the wait is on with one \`[on=<value>]\` tag before the colon, as in \`$PAUSED_VERB [on=job] [at=<epoch>]: ...\`: \`job\` (your own run, check, or command), \`other-work\` (another task, spec, or PR that must land first), \`architect\` (a planning answer), \`reviewer\` (a review), or \`external\` (a service, vendor, or data outside the fleet); a \`needs-decision\` or \`blocked\` line takes the same tag when one of those fits, and without it waits on firstmate.
    Follow the resolution rule below when the wait clears, then resume the task.
    Use \`blocked:\` when you are stuck and need help.
 EOF
@@ -507,7 +508,9 @@ shell_quote() {
 STATUS_FILE=$(shell_quote "$STATE/$ID.status")
 # The worker's status command: the plain append always carries the line, then
 # the opt-in fleet ledger (docs/fleet-ledger.md) records it at once, costing one
-# file test when the flag is absent. A host without that flag, such as a remote
+# file test when the flag is absent. The pause instructions above teach the
+# `[on=<value>]` tag that ledger reads a wait's subject from; the status
+# reader ignores it (bin/fm-classify-lib.sh status_line_on). A host without that flag, such as a remote
 # second mate's, runs only the append; the watcher capture is the backstop.
 STATUS_APPEND="echo \"{state} [at=<epoch>]: {one short line}\" >> $STATUS_FILE && { [ ! -e $(shell_quote "$CONFIG/fleet-ledger") ] || $(shell_quote "$FM_ROOT/bin/fm-fleet-ledger.sh") appended $(shell_quote "$CONFIG") $STATUS_FILE >/dev/null 2>&1 || true; }"
 INBOX_DIR=$(shell_quote "$STATE/$ID.inbox")

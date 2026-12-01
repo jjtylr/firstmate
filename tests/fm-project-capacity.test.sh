@@ -272,6 +272,38 @@ test_exhausted_capacity_defers_without_leaving_anything_behind() {
   pass "a spawn beyond capacity is deferred before any record, brief, endpoint, worktree, or backlog move exists"
 }
 
+# A deferral is a wait the opt-in fleet activity ledger knows (docs/fleet-ledger.md):
+# recorded once however often the launch is retried, and cleared by the launch.
+test_fleet_ledger_records_a_deferral_as_a_capacity_wait() {
+  local case_dir home out rc=0 ledger
+  command -v jq >/dev/null 2>&1 || { pass "skip: jq absent"; return 0; }
+  case_dir=$(make_case ledger-wait task-c)
+  home="$case_dir/home"
+  ledger="$home/state/fleet-ledger.jsonl"
+  : > "$home/config/fleet-ledger"
+  declare_capacity "$home" "project 1"
+  write_live "$home" live-a "$case_dir/project"
+  out=$(run_spawn "$case_dir" "$home" "$case_dir/unused" task-c "$case_dir/project" \
+    --mode no-mistakes --yolo off --spec acme/web#3) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a spawn beyond capacity was not deferred: $out"
+  rc=0
+  out=$(run_spawn "$case_dir" "$home" "$case_dir/unused" task-c "$case_dir/project" \
+    --mode no-mistakes --yolo off --spec acme/web#3) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a retried spawn beyond capacity was not deferred: $out"
+  assert_equals '["task.waiting","task-c","acme/web#3","fm:capacity","capacity"]' \
+    "$(jq -c '[.event, .task, .spec, .key, .on]' "$ledger")" "the deferral's wait, recorded once across two attempts"
+  assert_absent "$home/state/task-c.meta" "the deferred spawn published a task record"
+  # The place frees and the same task is launched.
+  rm -f "$home/state/live-a.meta"
+  rc=0
+  out=$(run_spawn "$case_dir" "$home" "$(new_worktree "$case_dir" task-c)" task-c "$case_dir/project" \
+    --mode no-mistakes --yolo off --spec acme/web#3) || rc=$?
+  expect_code 0 "$rc" "the spawn was refused once a place was free: $out"
+  assert_equals "$(printf '%s\n' '["task.waiting","acme/web#3","fm:capacity","capacity"]' '["task.dispatched","acme/web#3",null,null]' '["task.waiting","acme/web#3","fm:capacity",null]')" \
+    "$(jq -c '[.event, .spec, .key, .on]' "$ledger")" "the launch clears the capacity wait"
+  pass "ledger on: a capacity deferral is one wait on capacity, carrying the spec the launch named, and the launch clears it"
+}
+
 # The capacity is the last field, so a project whose clone directory name holds
 # spaces can be declared. An indented '#' line is still a comment.
 test_spaced_project_name_is_declared() {
@@ -718,6 +750,7 @@ test_lane_capacity_gate_refuses_an_unreadable_opt_in() {
 test_undeclared_capacity_keeps_dispatch_uncapped
 test_available_capacity_admits_the_worker
 test_exhausted_capacity_defers_without_leaving_anything_behind
+test_fleet_ledger_records_a_deferral_as_a_capacity_wait
 test_spaced_project_name_is_declared
 test_hash_prefixed_project_name_is_declared
 test_symlinked_home_counts_each_worker_once

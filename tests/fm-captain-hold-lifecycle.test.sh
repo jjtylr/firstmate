@@ -593,6 +593,49 @@ test_answer_records_and_closes() {
   pass "answer records the captain's words, closes idempotently, and releases routed work"
 }
 
+# The opt-in fleet activity ledger (docs/fleet-ledger.md) records a hold as a
+# wait on the captain, a deferred one as parked, and the answer as its close,
+# each carrying the spec of the task the hold was raised from.
+test_fleet_ledger_records_a_hold_as_a_wait() {
+  local home id rows
+  home=$(make_home ledger-hold)
+  id=sample-ledger-build
+  : > "$home/config/fleet-ledger"
+  tasks_in "$home" add "$id" "Build the stage log" --kind ship --repo sample --start >/dev/null \
+    || fail "could not create the origin task"
+  write_origin_meta "$home" "$id" ship
+  printf 'spec=acme/sample#7\n' >> "$home/state/$id.meta"
+  run_captain "$home" hold sample-ledger-call --title "Choose the store" \
+    --reason "which store holds the stage log" --repo sample --origin "$id" >/dev/null \
+    || fail "could not hold the call"
+  run_captain "$home" hold sample-ledger-call --reason "which store holds the stage log" >/dev/null \
+    || fail "could not repeat the hold"
+  run_captain "$home" hold sample-ledger-call --reason "which store holds the stage log" --until 2099-01-01 >/dev/null \
+    || fail "could not defer the hold"
+  # The origin's record is gone by the time the captain answers.
+  rm -f "$home/state/$id.meta"
+  printf 'Use the small store.\n' > "$home/ledger-decision.txt"
+  run_captain "$home" answer sample-ledger-call --decision-file "$home/ledger-decision.txt" >/dev/null \
+    || fail "could not answer the call"
+  run_captain "$home" answer sample-ledger-call --decision-file "$home/ledger-decision.txt" >/dev/null \
+    || fail "the answer retry failed"
+  rows=$(jq -c '[.event, .v, .task, .spec, .key, .on, .origin, .until]' "$home/state/fleet-ledger.jsonl")
+  assert_equals "$(cat <<EOF
+["task.waiting",2,"sample-ledger-call","acme/sample#7","fm:hold","josh","$id",null]
+["task.waiting",2,"sample-ledger-call","acme/sample#7","fm:hold","parked","$id","2099-01-01"]
+["task.waiting",2,"sample-ledger-call","acme/sample#7","fm:hold",null,"$id",null]
+EOF
+)" "$rows" "the hold's ledger rows"
+  assert_equals "" "$(cd "$home/state" && find . -name '.sample-ledger-call.fleet-ledger-*')" \
+    "an answered hold left ledger bookkeeping behind"
+  # With the flag absent nothing is written.
+  home=$(make_home ledger-hold-off)
+  run_captain "$home" hold sample-quiet-call --title "Choose quietly" --reason "a quiet choice" --repo sample >/dev/null \
+    || fail "could not hold the call with the ledger off"
+  assert_equals "" "$(cd "$home/state" && find . -name '*fleet-ledger*')" "ledger files with the flag absent"
+  pass "ledger on: a hold is a wait on the captain, parked when deferred, recorded once, and closed by the answer with its origin's spec"
+}
+
 # --release lifts the hold instead of closing, preserving the work item's own
 # body under the record; a re-held task later accepts a new answer.
 test_release_frees_held_work() {
@@ -2606,6 +2649,7 @@ test_hold_reason_round_trips_awkward_characters
 test_uninventoried_report_decision_refuses_completion
 test_completion_gate_attests_and_transfers
 test_answer_records_and_closes
+test_fleet_ledger_records_a_hold_as_a_wait
 test_release_frees_held_work
 test_release_is_attended_only
 test_release_rechecks_away_after_waiting_on_task_lock

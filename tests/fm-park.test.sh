@@ -385,8 +385,16 @@ test_park_stops_agent_records_lane_and_leases_slot() {
     || mode=$(stat -f %Lp "$w/state/lane.review-park" 2>/dev/null) \
     || fail "park: could not read record mode"
   [ "$mode" = 600 ] || fail "park: record is not private (mode=$mode)"
-  tail -1 "$w/state/lane.status" | grep -q "^paused \[at=[0-9]*\]: parked on review: PR $GH_URL clean at ${head:0:12}" \
-    || fail "park: no declared wait in the status log: $(tail -1 "$w/state/lane.status")"
+  tail -1 "$w/state/lane.status" | grep -q "^paused \[on=reviewer\] \[at=[0-9]*\]: parked on review: PR $GH_URL clean at ${head:0:12}" \
+    || fail "park: no declared wait on the reviewer in the status log: $(tail -1 "$w/state/lane.status")"
+  # The opt-in fleet activity ledger (docs/fleet-ledger.md) reads that line as a wait on the reviewer.
+  mkdir -p "$w/config"
+  : > "$w/config/fleet-ledger"
+  FM_HOME="$w" FM_STATE_OVERRIDE="$w/state" FM_CONFIG_OVERRIDE="$w/config" "$ROOT/bin/fm-fleet-ledger.sh" capture \
+    || fail "park: the fleet ledger capture failed"
+  [ "$(jq -c 'select(.event == "task.waiting") | [.task, .key, .on]' "$w/state/fleet-ledger.jsonl" | tail -1)" = '["lane","fm:pause","reviewer"]' ] \
+    || fail "park: the fleet ledger does not record a wait on the reviewer: $(cat "$w/state/fleet-ledger.jsonl")"
+  rm -f "$w/config/fleet-ledger" "$w/state/fleet-ledger.jsonl" "$w/state"/.lane.fleet-ledger-*
   [ "$(cat "$w/gh.count")" = 2 ] || fail "park: expected a fresh gate read and a re-check before the stop, got $(cat "$w/gh.count") reads"
   out=$(run_park "$w" list)
   case "$out" in "lane	PR $GH_URL	head ${head:0:12}	parked "*) ;; *) fail "park: list output $out" ;; esac

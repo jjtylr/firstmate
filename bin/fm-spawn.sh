@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Spawn a direct report: a crewmate in a treehouse or Orca worktree, or a
 # secondmate in its isolated firstmate home.
-# Usage: fm-spawn.sh <task-id> <project-dir> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> [--branch-prefix <prefix>] [--base-branch <branch>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--dispatch-override <reason>] [--dispatch-rule <rule_N|default>] [--hermes-profile <name>] [--account <entry>] [--backend <name>] [--herdr-resume-lock-wait]
-#        fm-spawn.sh <task-id> <project-dir> --scout [--base-branch <branch>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--dispatch-override <reason>] [--dispatch-rule <rule_N|default>] [--hermes-profile <name>] [--account <entry>] [--backend <name>] [--herdr-resume-lock-wait]
+# Usage: fm-spawn.sh <task-id> <project-dir> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> [--branch-prefix <prefix>] [--base-branch <branch>] [--spec <owner>/<repo>#<n>|<issue URL>|none] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--dispatch-override <reason>] [--dispatch-rule <rule_N|default>] [--hermes-profile <name>] [--account <entry>] [--backend <name>] [--herdr-resume-lock-wait]
+#        fm-spawn.sh <task-id> <project-dir> --scout [--base-branch <branch>] [--spec <owner>/<repo>#<n>|<issue URL>|none] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--dispatch-override <reason>] [--dispatch-rule <rule_N|default>] [--hermes-profile <name>] [--account <entry>] [--backend <name>] [--herdr-resume-lock-wait]
 #        fm-spawn.sh <task-id> [<firstmate-home>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] --secondmate
 #   --mode and --yolo are this task's delivery contract, REQUIRED for every ship
 #   spawn and refused on --scout and --secondmate spawns. Firstmate resolves both
@@ -60,6 +60,19 @@
 #   base_branch= in state/<id>.meta, which a relaunch reuses and later review and
 #   cleanup read; it is refused on secondmates and relaunches, and without it
 #   nothing changes.
+#   --spec names the tracker issue a ship or scout works toward, as
+#   <owner>/<repo>#<n> or its GitHub issue URL. The spawn records it as spec= in
+#   state/<id>.meta, which a relaunch keeps and every fleet ledger record of the
+#   task carries (docs/fleet-ledger.md). Without the flag the spec is the one
+#   the brief's first "Spec: <reference>" line names; a brief line and a flag
+#   that name different specs are refused. A job whose brief carries
+#   "Review of: <task id or PR URL>" and names no spec takes the reviewed task's
+#   recorded spec, else the spec that pull request's body closes (one bounded
+#   gh read). A ship whose brief carries the spec build section
+#   (bin/fm-brief.sh --spec-build) is refused when none of these names its
+#   spec, because a build with no spec is on no one's timeline; `--spec none`
+#   says the spec is not a tracker issue and records nothing. Refused on
+#   secondmates and relaunches.
 #   Ship/scout launches always put fm-dod-lib.sh's current worker role scope
 #   first in the private launch-brief overlay, including the exact task-owned
 #   steering inbox. This never rewrites a project's instruction files or a
@@ -1006,6 +1019,11 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-worker-account-lib.sh"
 # shellcheck source=bin/fm-omp-profile-lib.sh
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
+# shellcheck source=bin/fm-dispatch-facts-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-facts-lib.sh"
+# FM_SESSION_RUNNER_SPEC_LINE, the line that marks a spec build's brief.
+# shellcheck source=bin/fm-session-runner-lib.sh
+. "$SCRIPT_DIR/fm-session-runner-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -1037,6 +1055,8 @@ BASE_BRANCH=
 BASE_BRANCH_SET=0
 UPSTREAM_CONSENT=
 UPSTREAM_CONSENT_SET=0
+SPEC_ARG=
+SPEC_SET=0
 TRACEPARENT_SET=0
 ACCOUNT_ARG=
 ACCOUNT_SET=0
@@ -1097,6 +1117,10 @@ for a in "$@"; do
     upstream-consent)
       UPSTREAM_CONSENT=$a
       UPSTREAM_CONSENT_SET=1
+      ;;
+    spec)
+      SPEC_ARG=$a
+      SPEC_SET=1
       ;;
     traceparent)
       TRACEPARENT_ARG=$a
@@ -1177,6 +1201,11 @@ for a in "$@"; do
     UPSTREAM_CONSENT=${a#--upstream-consent=}
     UPSTREAM_CONSENT_SET=1
     ;;
+  --spec) want_value=spec ;;
+  --spec=*)
+    SPEC_ARG=${a#--spec=}
+    SPEC_SET=1
+    ;;
   --traceparent) want_value=traceparent ;;
   --traceparent=*)
     TRACEPARENT_ARG=${a#--traceparent=}
@@ -1236,6 +1265,16 @@ fi
 }
 [ "$TRACEPARENT_SET" -eq 0 ] || [ -n "$TRACEPARENT_ARG" ] || {
   echo "error: --traceparent requires a non-empty value" >&2
+  exit 1
+}
+if [ "$SPEC_SET" -eq 1 ] && [ "$SPEC_ARG" != none ]; then
+  SPEC_ARG=$(fm_facts_spec_norm "$SPEC_ARG") || {
+    echo "error: --spec must be <owner>/<repo>#<n>, a GitHub issue URL, or none" >&2
+    exit 1
+  }
+fi
+[ "$SPEC_SET" -eq 0 ] || [ "$KIND" != secondmate ] || {
+  echo "error: --spec applies only to ship and scout spawns; a secondmate is not a job toward one spec" >&2
   exit 1
 }
 [ "$ACCOUNT_SET" -eq 0 ] || [ -n "$ACCOUNT_ARG" ] || {
@@ -1300,6 +1339,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
   }
   [ "$UPSTREAM_CONSENT_SET" -eq 0 ] || {
     echo "error: --relaunch reuses the task's recorded upstream consent; --upstream-consent cannot override it" >&2
+    exit 1
+  }
+  [ "$SPEC_SET" -eq 0 ] || {
+    echo "error: --relaunch keeps the task's recorded spec; --spec cannot override it" >&2
     exit 1
   }
 else
@@ -2209,6 +2252,7 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
   [ "$YOLO_SET" -eq 0 ] || shared_args+=(--yolo "$YOLO")
   [ "$BRANCH_PREFIX_SET" -eq 0 ] || shared_args+=(--branch-prefix "$BRANCH_PREFIX")
   [ "$BASE_BRANCH_SET" -eq 0 ] || shared_args+=(--base-branch "$BASE_BRANCH")
+  [ "$SPEC_SET" -eq 0 ] || shared_args+=(--spec "$SPEC_ARG")
   [ "$HERDR_RESUME_LOCK_WAIT" -eq 0 ] || shared_args+=(--herdr-resume-lock-wait)
   [ "$ACCOUNT_SET" -eq 0 ] || shared_args+=(--account "$ACCOUNT_ARG")
   for pair in "${POS[@]}"; do
@@ -4328,6 +4372,39 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] &&
   echo "error: spawn refused: project $PROJ_ABS has no commit yet (unborn HEAD), so there is nothing to branch a worktree from; make one commit in the project, for example 'git -C $PROJ_ABS commit --allow-empty -m \"chore: initial commit\"', then spawn again" >&2
   exit 1
 fi
+# The spec the flag or the brief's own "Spec:" line names, with no forge read:
+# sets SPEC, and SPEC_NONE=1 when the caller said the job has none. Exits on a
+# flag and a brief line that name different specs.
+SPEC=
+SPEC_NONE=0
+spawn_spec_declared() {
+  local brief_spec=''
+  SPEC=
+  if [ "$SPEC_SET" -eq 1 ] && [ "$SPEC_ARG" = none ]; then
+    SPEC_NONE=1
+    return 0
+  fi
+  [ ! -f "$BRIEF" ] || brief_spec=$(fm_facts_brief_spec "$BRIEF") || brief_spec=
+  if [ "$SPEC_SET" -eq 1 ]; then
+    if [ -n "$brief_spec" ] && [ "$brief_spec" != "$SPEC_ARG" ]; then
+      echo "error: --spec $SPEC_ARG disagrees with the brief's Spec: line, which names $brief_spec; pass the brief's spec or correct the line" >&2
+      exit 1
+    fi
+    SPEC=$SPEC_ARG
+  else
+    SPEC=$brief_spec
+  fi
+}
+# A launch deferred for capacity is a wait the fleet ledger knows
+# (docs/fleet-ledger.md); the launch that follows clears it. Off costs one file test.
+spawn_ledger_capacity_wait() {
+  [ -e "$CONFIG/fleet-ledger" ] || return 0
+  local -a spec_args=()
+  spawn_spec_declared
+  [ -z "$SPEC" ] || spec_args=(--spec "$SPEC")
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" \
+    waiting "$ID" fm:capacity capacity ${spec_args[@]+"${spec_args[@]}"} || true
+}
 # Project capacity admission (bin/fm-project-capacity-lib.sh owns the
 # declaration, what holds a place, and why this is race-safe). A fresh worker
 # for a project whose declared capacity is already held is deferred here, before
@@ -4377,6 +4454,7 @@ if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
   fi
   if [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
     echo "deferred: project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine ($FM_PROJECT_CAPACITY_FILE) and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place ($FM_PROJECT_CAPACITY_OCCUPANT_IDS); task $ID was not launched and its backlog item stays queued - dispatch it again once one of them records its ready PR or is cleaned up" >&2
+    spawn_ledger_capacity_wait
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
   fi
 fi
@@ -4406,6 +4484,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
     0) ;;
     75)
       echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
+      spawn_ledger_capacity_wait
       exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
       ;;
     *)
@@ -4469,6 +4548,30 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   elif fm_brief_base_branches "$BRIEF" >/dev/null; then
     echo "error: $BRIEF records a Base branch line but the spawn has no --base-branch; pass the brief's base with --base-branch or re-scaffold the brief without one" >&2
     exit 1
+  fi
+  # The spec this job works toward (the header's --spec note owns the order).
+  # A relaunch keeps the recorded one.
+  REVIEW_OF=
+  REVIEW_OF_TASK=
+  if [ "$RELAUNCH" -eq 0 ]; then
+    spawn_spec_declared
+    while IFS=$'\t' read -r SPEC_FACT SPEC_FACT_VALUE _; do
+      [ "$SPEC_FACT" != review-of ] || REVIEW_OF=$SPEC_FACT_VALUE
+    done < <(fm_facts_read < "$BRIEF")
+    if [ -n "$REVIEW_OF" ]; then
+      REVIEW_OF_TASK=$(fm_facts_review_task "$DATA" "$STATE" "$REVIEW_OF") || REVIEW_OF_TASK=
+      # A task id as written counts only when this home holds that task.
+      [ -z "$REVIEW_OF_TASK" ] || [ -f "$STATE/$REVIEW_OF_TASK.meta" ] || [ -d "$DATA/$REVIEW_OF_TASK" ] || REVIEW_OF_TASK=
+      if [ -z "$SPEC" ] && [ "$SPEC_NONE" -eq 0 ]; then
+        [ -z "$REVIEW_OF_TASK" ] || SPEC=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" spec 2>/dev/null) || SPEC=
+        [ -n "$SPEC" ] || SPEC=$(fm_facts_pr_spec "$REVIEW_OF") || SPEC=
+      fi
+    fi
+    if [ "$KIND" = ship ] && [ -z "$SPEC" ] && [ "$SPEC_NONE" -eq 0 ] &&
+      grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$BRIEF"; then
+      echo "error: $BRIEF is a spec build and names no spec; pass --spec <owner>/<repo>#<n> (or the issue URL) so its records name the spec, or --spec none when the spec is not a tracker issue" >&2
+      exit 1
+    fi
   fi
   # Use the existing launch-brief overlay for every worker kind, including
   # pre-scope briefs and relaunches. Charters never enter this worker path.
@@ -7459,6 +7562,9 @@ preserve_relaunch_meta() {
   echo "tasktmp=$TASK_TMP"
   [ -z "$BASE_BRANCH" ] || echo "base_branch=$BASE_BRANCH"
   [ -z "$UPSTREAM_CONSENT" ] || echo "upstream_consent=$UPSTREAM_CONSENT"
+  # Written by a fresh spawn only when the job names a spec, so every other
+  # task record stays byte-identical; a relaunch keeps the line it finds.
+  [ -z "${SPEC:-}" ] || echo "spec=$SPEC"
   # Read by bin/fm-dod-lib.sh's ready-report gate; absent on every other forge.
   [ "$EXTERNAL_REVIEW" = 0 ] || echo "forge=external"
   [ -z "$EXTERNAL_BACKUP_REMOTE" ] || echo "backup_remote=$EXTERNAL_BACKUP_REMOTE"
@@ -8419,7 +8525,32 @@ SPAWN_ACCOUNT=
 [ -z "$WORKER_ACCOUNT_PROVIDER" ] || SPAWN_ACCOUNT="$SPAWN_ACCOUNT account_provider=$WORKER_ACCOUNT_PROVIDER"
 [ -z "$OMP_PROFILE_PIN" ] || SPAWN_ACCOUNT="$SPAWN_ACCOUNT omp_profile=$OMP_PROFILE_PIN"
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
-[ ! -e "$CONFIG/fleet-ledger" ] || [ "$RELAUNCH" -eq 1 ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" || true
+if [ -e "$CONFIG/fleet-ledger" ]; then
+  if [ "$RELAUNCH" -eq 1 ]; then
+    spawn_ledger_via=spawn
+    [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ] || spawn_ledger_via=control
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" relaunched "$ID" "$HARNESS" "$MODEL" "$spawn_ledger_via" || true
+  else
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" || true
+    # A fresh worker whose instructions carry "Review of:" starts a review
+    # round: one more than the rounds already handed to the reviewed task
+    # (data/<task>/review-<n>.md), when this home holds that task.
+    if [ -n "${REVIEW_OF:-}" ]; then
+      spawn_review_pr=-
+      spawn_review_round=-
+      case "$REVIEW_OF" in *://*) spawn_review_pr=$REVIEW_OF ;; esac
+      if [ -n "$REVIEW_OF_TASK" ]; then
+        [ "$spawn_review_pr" != - ] || spawn_review_pr=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" pr 2>/dev/null) || spawn_review_pr=-
+        spawn_review_round=1
+        for spawn_review_file in "$DATA/$REVIEW_OF_TASK"/review-[0-9]*.md; do
+          [ ! -f "$spawn_review_file" ] || spawn_review_round=$((spawn_review_round + 1))
+        done
+      fi
+      FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" review_started "$ID" \
+        "${REVIEW_OF_TASK:--}" "${spawn_review_pr:--}" "$spawn_review_round" || true
+    fi
+  fi
+fi
 # Per-dispatch record (docs/configuration.md "Dispatch record"): every ship or
 # scout launch and relaunch, whatever the override. A failure changes nothing.
 if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
