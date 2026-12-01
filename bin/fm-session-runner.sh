@@ -35,7 +35,9 @@
 # A planned build's round two holding a partial finding runs its fix sessions
 # one model up from the spec's builder, when the spec names one. A third round
 # is refused. It prints what it did and exits 1 with the reason when the round
-# cannot be taken.
+# cannot be taken. A spec build that is not run session by session takes the
+# same command: its round is recorded and its checklist written, and firstmate
+# sends that checklist to the worker.
 #
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json.

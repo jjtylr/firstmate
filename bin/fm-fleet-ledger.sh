@@ -11,22 +11,48 @@
 # Producers:
 #   bin/fm-brief.sh              appended (in every worker's status command,
 #                                right after its unchanged plain append)
-#   bin/fm-spawn.sh              dispatched (fresh spawns only, never relaunch)
+#   bin/fm-spawn.sh              dispatched (fresh spawns), relaunched,
+#                                review_started (a fresh worker whose
+#                                instructions carry "Review of:"), waiting
+#                                fm:capacity (a launch deferred for capacity)
 #   bin/fm-watch.sh              capture, once per poll cycle
 #   bin/fm-pr-check.sh           pr_ready (a PR registered for review, not the
-#                                merge-time re-record from bin/fm-pr-merge.sh)
+#                                merge-time re-record from bin/fm-pr-merge.sh),
+#                                then waiting fm:merge when the task's merges
+#                                need the captain
 #   bin/fm-merge-outcome-lib.sh  merged ... pr (a recorded PR merge)
 #   bin/fm-merge-local.sh        merged ... local (a local-only landing)
 #   bin/fm-teardown.sh           cleaned_up
+#   bin/fm-session-runner-lib.sh phase, progress, check_started, check_done,
+#                                step_up, stopped, review_findings, waiting
+#                                fm:run
+#   bin/fm-tier.sh               step_up (a whole job moved one tier up)
+#   bin/fm-captain-hold.sh       waiting fm:hold
 #
 # Usage:
 #   fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model>
+#   fm-fleet-ledger.sh relaunched <task> <harness> <model> <via>
 #   fm-fleet-ledger.sh pr_ready <task> <url>
-#   fm-fleet-ledger.sh merged <task> pr <url>
+#   fm-fleet-ledger.sh merged <task> pr <url> [detected]
 #   fm-fleet-ledger.sh merged <task> local
 #   fm-fleet-ledger.sh cleaned_up <task>
 #   fm-fleet-ledger.sh capture
 #   fm-fleet-ledger.sh appended <config> <state>/<task>.status
+#   fm-fleet-ledger.sh phase <task> <plan|build> [<at>]
+#   fm-fleet-ledger.sh progress <task> <passing> <total> [<at>]
+#   fm-fleet-ledger.sh check_started <task> <session> <item> [<at>]
+#   fm-fleet-ledger.sh check_done <task> <session> <item> <status> [<at>]
+#   fm-fleet-ledger.sh step_up <task> <item|-> <from-model> <to-model> [<at>]
+#   fm-fleet-ledger.sh stopped <task> <reason> [<at>]
+#   fm-fleet-ledger.sh review_started <task> <reviewed-task|-> <pr-url|-> <round|->
+#   fm-fleet-ledger.sh review_findings <task> <round> <to-fix> <filed> <partial> [<at>]
+#   fm-fleet-ledger.sh waiting <task> <fm:name> <on|clear> [--spec <spec>]
+#                      [--origin <task>] [--until <YYYY-MM-DD>]
+#
+# Every record's spec is the task's spec= line in state/<task>.meta, which
+# bin/fm-spawn.sh writes; waiting --spec names it for a task with no record yet.
+# <at> is the Unix time the thing happened: absent means now, and `detected`
+# on a merge means the producer only noticed it, so the record's at is null.
 #
 # capture appends one task.status record for every complete (newline-ended)
 # line added to a state/<task>.status log since that task's byte offset in
@@ -40,10 +66,28 @@
 # recording it again. Its arguments name the home, because a worker has no
 # firstmate environment: the flag lives in <config> and the state directory is
 # the status file's directory.
-# pr_ready, merged, and cleaned_up first capture their own task, so its status
-# records precede them. cleaned_up then deletes the task's offset, because teardown
-# retires that status log right after. dispatched deletes any leftover offset
-# so a reused task id starts at byte 0 of its fresh log.
+# pr_ready, merged, review_findings, and cleaned_up first capture their own
+# task, so its status records precede them. dispatched deletes the task's
+# leftover ledger files so a reused task id starts at byte 0 of its fresh log.
+#
+# WAITS. A captured status line also opens and closes the task.waiting records
+# its line implies, by the status reader's own rules (bin/fm-classify-lib.sh):
+# the lines before the offset are folded again, silently, to know what was
+# open, so nothing about these waits is saved between captures. A needs-decision
+# or blocked line the task raised about its own work opens a wait under its
+# key; resolved, captain-held, and a ship's or scout's done or failed close it.
+# A paused line opens the one wait fm:pause, which the next event closes unless
+# it is a resolved line for another key. waiting records a wait a firstmate
+# script knows, under a key that begins fm:, which a status key cannot. Those
+# are remembered in state/.<task>.fleet-ledger-waits (key, on, spec, origin),
+# so opening an open wait again with the same `on` and clearing one that is not
+# open write nothing, and a clearing record carries its opening's spec.
+# dispatched clears fm:capacity, merged clears fm:merge, and cleaned_up clears
+# every wait of the task still open.
+# review_findings with something to fix saves the round in
+# state/.<task>.fleet-ledger-review; the next captured done line of that task
+# writes review.done and removes it. A round with nothing to fix is done at once.
+# cleaned_up removes every state/.<task>.fleet-ledger-* file.
 # Every write holds state/.fleet-ledger.lock.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, and FM_CONFIG_OVERRIDE resolve the
@@ -65,7 +109,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | pr_ready <task> <url> | merged <task> pr <url> | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>]" >&2
   exit 2
 }
 
@@ -73,13 +117,45 @@ task_ok() {
   case "$1" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
 }
 
+num_ok() {
+  case "$1" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+  [ "${#1}" -le 12 ]
+}
+
+# The values of a wait's `on`; bin/fm-classify-lib.sh's FM_CLASSIFY_WAIT_ON_VALUES
+# is the same list for the status tag, and docs/fleet-ledger.md owns the meanings.
+on_ok() {
+  case "$1" in
+    josh|parked|architect|reviewer|firstmate|job|other-work|capacity|external|unstated) return 0 ;;
+  esac
+  return 1
+}
+
+# at_arg <argument-count> <position-of-the-optional-at> <value>: sets AT.
+AT=now
+at_arg() {
+  [ "$1" -le "$2" ] || return 1
+  [ "$1" -eq "$2" ] || return 0
+  num_ok "$3" || return 1
+  AT=$3
+}
+
 cmd=${1:-}
+SPEC_OVERRIDE=''
+WAIT_ORIGIN=''
+WAIT_UNTIL=''
 case "$cmd" in
   dispatched) { [ "$#" -eq 6 ] && task_ok "$2"; } || usage ;;
+  relaunched) { [ "$#" -eq 5 ] && task_ok "$2"; } || usage ;;
   pr_ready) { [ "$#" -eq 3 ] && task_ok "$2" && [ -n "$3" ]; } || usage ;;
   merged)
     task_ok "${2:-}" || usage
-    case "$#:${3:-}" in 4:pr) [ -n "$4" ] || usage ;; 3:local) ;; *) usage ;; esac
+    case "$#:${3:-}" in
+      4:pr) [ -n "$4" ] || usage ;;
+      5:pr) { [ -n "$4" ] && [ "$5" = detected ]; } || usage; AT=unknown ;;
+      3:local) ;;
+      *) usage ;;
+    esac
     ;;
   cleaned_up) { [ "$#" -eq 2 ] && task_ok "$2"; } || usage ;;
   capture) [ "$#" -eq 1 ] || usage ;;
@@ -94,6 +170,54 @@ case "$cmd" in
     LEDGER="$STATE/fleet-ledger.jsonl"
     LOCK="$STATE/.fleet-ledger.lock"
     ;;
+  phase)
+    { [ "$#" -ge 3 ] && task_ok "$2" && at_arg "$#" 4 "${4:-}"; } || usage
+    case "$3" in plan|build) ;; *) usage ;; esac
+    ;;
+  progress)
+    { [ "$#" -ge 4 ] && task_ok "$2" && num_ok "$3" && num_ok "$4" && at_arg "$#" 5 "${5:-}"; } || usage
+    ;;
+  check_started)
+    { [ "$#" -ge 4 ] && task_ok "$2" && num_ok "$3" && [ -n "$4" ] && at_arg "$#" 5 "${5:-}"; } || usage
+    ;;
+  check_done)
+    { [ "$#" -ge 5 ] && task_ok "$2" && num_ok "$3" && [ -n "$4" ] && at_arg "$#" 6 "${6:-}"; } || usage
+    case "$5" in clear|gaps|skipped|failed) ;; *) usage ;; esac
+    ;;
+  step_up)
+    { [ "$#" -ge 5 ] && task_ok "$2" && [ -n "$3" ] && [ -n "$5" ] && at_arg "$#" 6 "${6:-}"; } || usage
+    ;;
+  stopped) { [ "$#" -ge 3 ] && task_ok "$2" && at_arg "$#" 4 "${4:-}"; } || usage ;;
+  review_started)
+    { [ "$#" -eq 5 ] && task_ok "$2" && [ -n "$3" ] && [ -n "$4" ]; } || usage
+    [ "$3" = - ] || task_ok "$3" || usage
+    [ "$5" = - ] || num_ok "$5" || usage
+    ;;
+  review_findings)
+    { [ "$#" -ge 6 ] && task_ok "$2" && num_ok "$3" && num_ok "$4" && num_ok "$5" && num_ok "$6" \
+      && at_arg "$#" 7 "${7:-}"; } || usage
+    ;;
+  waiting)
+    { [ "$#" -ge 4 ] && task_ok "$2"; } || usage
+    case "$3" in fm:?*) ;; *) usage ;; esac
+    case "${3#fm:}" in *[!a-z0-9-]*) usage ;; esac
+    [ "$4" = clear ] || on_ok "$4" || usage
+    WAIT_TASK=$2 WAIT_KEY=$3 WAIT_ON=$4
+    shift 4
+    while [ "$#" -gt 0 ]; do
+      [ "$#" -ge 2 ] || usage
+      case "$1" in
+        --spec) SPEC_OVERRIDE=$2 ;;
+        --origin) task_ok "$2" || usage; WAIT_ORIGIN=$2 ;;
+        --until) WAIT_UNTIL=$2 ;;
+        *) usage ;;
+      esac
+      shift 2
+    done
+    case "$SPEC_OVERRIDE" in *[[:space:]]*) usage ;; esac
+    case "$WAIT_UNTIL" in ''|[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;; *) usage ;; esac
+    set -- waiting "$WAIT_TASK"
+    ;;
   *) usage ;;
 esac
 
@@ -101,6 +225,8 @@ esac
 [ -d "$STATE" ] && [ ! -L "$STATE" ] || exit 1
 
 offset_path() { printf '%s/.%s.fleet-ledger-offset' "$STATE" "$1"; }
+waits_path() { printf '%s/.%s.fleet-ledger-waits' "$STATE" "$1"; }
+review_path() { printf '%s/.%s.fleet-ledger-review' "$STATE" "$1"; }
 
 read_offset() { # <task> <out-var>: saved byte offset, 0 when absent or malformed
   local value=0
@@ -140,31 +266,239 @@ load_libs() {
   LIBS_LOADED=1
 }
 
-# append <event> <task> <jq-object-of-extra-members> [jq --arg pairs...]
+# spec_of <task> <out-var>: the task's recorded spec, or empty.
+SPEC_TASK=''
+SPEC_VALUE=''
+spec_of() {
+  local line
+  if [ -n "$SPEC_OVERRIDE" ]; then
+    printf -v "$2" '%s' "$SPEC_OVERRIDE"
+    return 0
+  fi
+  if [ "$SPEC_TASK" != "$1" ]; then
+    SPEC_TASK=$1
+    SPEC_VALUE=''
+    if [ -f "$STATE/$1.meta" ] && [ ! -L "$STATE/$1.meta" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in spec=*) SPEC_VALUE=${line#spec=} ;; esac
+      done < "$STATE/$1.meta"
+    fi
+  fi
+  printf -v "$2" '%s' "$SPEC_VALUE"
+}
+
+# append <event> <task> <at> <jq-object-of-extra-members> [jq --arg pairs...]
+# <at> is an epoch, `now` for the moment of writing, or `unknown` for null.
 append() {
-  local event=$1 task=$2 extra=$3 line
-  shift 3
-  line=$(jq -cn --arg event "$event" --arg task "$task" "$@" \
-    "def n: if . == \"\" then null else . end; {v: 1, ts: (now | floor), event: \$event, task: \$task} + ($extra)") \
+  local event=$1 task=$2 at=$3 extra=$4 line spec
+  shift 4
+  spec_of "$task" spec
+  line=$(jq -cn --arg event "$event" --arg task "$task" --arg at "$at" --arg spec "$spec" "$@" \
+    "def n: if . == \"\" then null else . end; def num: if . == \"\" or . == \"-\" then null else tonumber end;
+     (now | floor) as \$ts
+     | {v: 2, ts: \$ts, at: (if \$at == \"now\" then \$ts elif \$at == \"unknown\" then null else (\$at | tonumber) end),
+        event: \$event, task: \$task, spec: (\$spec | n)} + ($extra)") \
     || return 1
   printf '%s\n' "$line" >> "$LEDGER"
 }
 
+# --- waits a firstmate script knows -------------------------------------------
+
+wait_row() { # <task> <key>: print the saved "<key>\t<on>\t<spec>\t<origin>" row
+  local file row
+  file=$(waits_path "$1")
+  [ -f "$file" ] || return 1
+  while IFS= read -r row || [ -n "$row" ]; do
+    case "$row" in "$2"$'\t'*) printf '%s\n' "$row"; return 0 ;; esac
+  done < "$file"
+  return 1
+}
+
+wait_save() { # <task> <key> [<row>]: replace the key's row, or drop it
+  local file row keep=''
+  file=$(waits_path "$1")
+  if [ -f "$file" ]; then
+    while IFS= read -r row || [ -n "$row" ]; do
+      case "$row" in ''|"$2"$'\t'*) ;; *) keep="$keep$row"$'\n' ;; esac
+    done < "$file"
+  fi
+  [ -z "${3:-}" ] || keep="$keep$3"$'\n'
+  if [ -z "$keep" ]; then
+    rm -f -- "$file"
+  else
+    printf '%s' "$keep" > "$file.tmp" && mv -f "$file.tmp" "$file"
+  fi
+}
+
+# shellcheck disable=SC2016 # $names in the jq text are jq variables.
+wait_open() { # <task> <key> <on> <origin> <until>
+  local task=$1 key=$2 on=$3 origin=$4 until=$5 row spec='' old_on old_spec old_origin
+  if row=$(wait_row "$task" "$key"); then
+    IFS=$'\t' read -r _ old_on old_spec old_origin <<< "$row"
+    [ "$old_on" != "$on" ] || return 0
+    [ -n "$origin" ] || origin=${old_origin#-}
+    spec=${old_spec#-}
+  fi
+  # The spec named for this wait, else the task's own, else its origin's.
+  [ -z "$SPEC_OVERRIDE" ] || spec=$SPEC_OVERRIDE
+  [ -n "$spec" ] || spec_of "$task" spec
+  [ -n "$spec" ] || [ -z "$origin" ] || spec_of "$origin" spec
+  SPEC_OVERRIDE=$spec
+  append task.waiting "$task" now \
+    '{key: $key, on: $on} + (if $origin == "" then {} else {origin: $origin} end) + (if $until == "" then {} else {until: $until} end)' \
+    --arg key "$key" --arg on "$on" --arg origin "$origin" --arg until "$until" || return 1
+  wait_save "$task" "$key" "$key"$'\t'"$on"$'\t'"${spec:--}"$'\t'"${origin:--}"
+}
+
+# shellcheck disable=SC2016 # $names in the jq text are jq variables.
+wait_clear() { # <task> <key>
+  local task=$1 key=$2 row spec origin status=0
+  row=$(wait_row "$task" "$key") || return 0
+  IFS=$'\t' read -r _ _ spec origin <<< "$row"
+  SPEC_OVERRIDE=${spec#-}
+  origin=${origin#-}
+  append task.waiting "$task" now \
+    '{key: $key, on: null} + (if $origin == "" then {} else {origin: $origin} end)' \
+    --arg key "$key" --arg origin "$origin" || status=1
+  SPEC_OVERRIDE=''
+  [ "$status" -eq 0 ] || return 1
+  wait_save "$task" "$key"
+}
+
+wait_clear_all() { # <task>
+  local file row keys='' key
+  file=$(waits_path "$1")
+  [ -f "$file" ] || return 0
+  while IFS= read -r row || [ -n "$row" ]; do
+    [ -z "$row" ] || keys="$keys${row%%$'\t'*}"$'\n'
+  done < "$file"
+  while IFS= read -r key; do
+    [ -z "$key" ] || wait_clear "$1" "$key" || return 1
+  done <<< "$keys"
+}
+
+# --- waits read from status lines ---------------------------------------------
+# The status-line grammar and the open and close rules belong to
+# bin/fm-classify-lib.sh; this folds a task's lines through them and writes a
+# record when the set of open waits changes.
+
+W_EMIT=0        # 1 while folding lines this capture is recording
+W_OPEN=''       # the status reader's open-decision set
+W_ON=''         # "<key>\t<on>" for each wait open under a decision key
+W_PAUSE_OPEN=0  # 1 while a pause is the task's declared wait
+W_PAUSE=''      # that pause's phase key
+W_PAUSE_ON=''
+
+wait_fold_reset() { W_OPEN=''; W_ON=''; W_PAUSE_OPEN=0; W_PAUSE=''; W_PAUSE_ON=''; }
+
+# shellcheck disable=SC2016 # $names in the jq text are jq variables.
+wait_emit() { # <task> <key> <on-or-empty> <at>
+  [ "$W_EMIT" = 1 ] || return 0
+  append task.waiting "$1" "$4" '{key: $key, on: ($on | n)}' --arg key "$2" --arg on "$3"
+}
+
+wait_fold() { # <task> <status-line> <kind>
+  local task=$1 line=$2 kind=$3 verb at key on prev folded old
+  local resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
+  local held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
+  local paused=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}
+  status_line_verb "$line" verb
+  _fm_status_at_epoch "$line" at || at=unknown
+  case "$verb" in
+    needs-decision|blocked|done|failed|"$resolve"|"$held")
+      prev=$W_OPEN
+      _fm_decision_fold_line "$W_OPEN" "$line" "$resolve" "$held" "$kind" '' folded
+      W_OPEN=$folded
+      while IFS=$'\t' read -r key _; do
+        [ -n "$key" ] || continue
+        ! _fm_open_set_has "$W_OPEN" "$key" || continue
+        _fm_open_set_has "$W_ON" "$key" || continue
+        wait_emit "$task" "$key" '' "$at" || return 1
+        _fm_decision_drop "$W_ON" "$key" W_ON
+      done <<< "$prev"
+      case "$verb" in
+        needs-decision|blocked)
+          if _fm_decision_key "$line" default key && _fm_decision_key_own "$key" \
+            && _fm_open_set_has "$W_OPEN" "$key"; then
+            status_line_on "$line" on || on=firstmate
+            old=$(_fm_open_set_verb "$W_ON" "$key")
+            if [ "$old" != "$on" ]; then
+              wait_emit "$task" "$key" "$on" "$at" || return 1
+              _fm_decision_drop "$W_ON" "$key" W_ON
+              W_ON="${W_ON:+$W_ON$'\n'}$key"$'\t'"$on"
+            fi
+          fi
+          ;;
+      esac
+      ;;
+  esac
+  _fm_status_line_is_event "$line" \
+    "^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})" || return 0
+  if [ "$verb" = "$paused" ]; then
+    status_line_on "$line" on || on=unstated
+    _fm_decision_key "$line" "$_FM_CLASSIFY_KEYLESS_PHASE" key || key=''
+    if [ "$W_PAUSE_OPEN" != 1 ] || [ "$W_PAUSE_ON" != "$on" ]; then
+      wait_emit "$task" fm:pause "$on" "$at" || return 1
+    fi
+    W_PAUSE_OPEN=1 W_PAUSE=$key W_PAUSE_ON=$on
+  elif [ "$W_PAUSE_OPEN" = 1 ]; then
+    if [ "$verb" = "$resolve" ]; then
+      _fm_decision_key "$line" "$_FM_CLASSIFY_KEYLESS_PHASE" key || key=''
+      [ "$key" = "$W_PAUSE" ] || return 0
+    fi
+    wait_emit "$task" fm:pause '' "$at" || return 1
+    W_PAUSE_OPEN=0
+  fi
+}
+
+wait_fold_lines() { # <task> <kind> <lines>
+  local line
+  while IFS= read -r line; do
+    [ -n "${line//[[:space:]]/}" ] || continue
+    wait_fold "$1" "$line" "$2" || return 1
+  done <<< "$3"
+}
+
+# Close every status-line wait the task's whole log leaves open.
+wait_fold_close_all() { # <task>; caller holds the lock
+  local task=$1 log key
+  log="$STATE/$task.status"
+  [ -f "$log" ] && [ ! -L "$log" ] || return 0
+  wait_fold_reset
+  W_EMIT=0
+  wait_fold_lines "$task" "$(_fm_status_kind "$log")" "$(cat "$log")" || return 1
+  W_EMIT=1
+  while IFS=$'\t' read -r key _; do
+    [ -z "$key" ] || wait_emit "$task" "$key" '' now || return 1
+  done <<< "$W_ON"
+  [ "$W_PAUSE_OPEN" != 1 ] || wait_emit "$task" fm:pause '' now || return 1
+  W_EMIT=0
+}
+
 # The status-line grammar belongs to bin/fm-classify-lib.sh; this only projects it.
+# shellcheck disable=SC2016 # $names in the jq text are jq variables.
 append_status() { # <task> <status-line>
-  local task=$1 line=$2 verb key text
+  local task=$1 line=$2 verb key text at round
   status_line_verb "$line" verb
   case "$verb" in [a-z]*) case "$verb" in *[!a-z-]*) verb='' ;; esac ;; *) verb='' ;; esac
   key=$(_fm_decision_key "$line" 2>/dev/null) || key=''
   [ "$key" != default ] || key=''
+  _fm_status_at_epoch "$line" at || at=unknown
   text=${line#*:}
-  append task.status "$task" \
+  append task.status "$task" "$at" \
     "{state: (\$state | n), key: (\$key | n), text: \$text[0:$TEXT_MAX_CHARS]}" \
-    --arg state "$verb" --arg key "$key" --arg text "$text"
+    --arg state "$verb" --arg key "$key" --arg text "$text" || return 1
+  if [ "$verb" = "done" ] && [ -f "$(review_path "$task")" ]; then
+    { IFS= read -r round < "$(review_path "$task")"; } 2>/dev/null || round=''
+    if num_ok "$round"; then
+      append review.done "$task" "$at" '{round: ($round | tonumber)}' --arg round "$round" || return 1
+    fi
+    rm -f -- "$(review_path "$task")"
+  fi
 }
 
 capture_task() { # <task>; caller holds the lock
-  local task=$1 log offset data complete tail line saved
+  local task=$1 log offset data complete tail line saved kind
   log="$STATE/$task.status"
   saved=$(offset_path "$task")
   [ -f "$log" ] && [ ! -L "$log" ] || return 0
@@ -179,10 +513,17 @@ capture_task() { # <task>; caller holds the lock
   tail=${data##*$'\n'}
   complete=${data%"$tail"}
   [ -n "$complete" ] || return 0
+  kind=$(_fm_status_kind "$log")
+  wait_fold_reset
+  W_EMIT=0
+  [ "$offset" -eq 0 ] || wait_fold_lines "$task" "$kind" "$(head -c "$offset" "$log")" || return 1
+  W_EMIT=1
   while IFS= read -r line; do
     [ -n "${line//[[:space:]]/}" ] || continue
     append_status "$task" "$line" || return 1
+    wait_fold "$task" "$line" "$kind" || return 1
   done <<< "${complete%$'\n'}"
+  W_EMIT=0
   offset=$((offset + ${#complete}))
   printf '%s\n' "$offset" > "$saved.tmp" && mv -f "$saved.tmp" "$saved"
 }
@@ -207,27 +548,89 @@ case "$cmd" in
     capture_task "$APPENDED_TASK" || rc=1
     ;;
   dispatched)
-    rm -f -- "$(offset_path "$2")"
-    append task.dispatched "$2" \
+    capacity=$(wait_row "$2" fm:capacity) || capacity=''
+    rm -f -- "$STATE/.$2".fleet-ledger-*
+    append task.dispatched "$2" now \
       '{kind: ($kind | n), project: ($project | n), harness: ($harness | n), model: ($model | n)}' \
       --arg kind "$3" --arg project "$4" --arg harness "$5" --arg model "$6" || rc=1
+    if [ -n "$capacity" ]; then
+      spec_of "$2" spec
+      # A task record without a spec keeps the one its deferral named.
+      [ -n "$spec" ] || { IFS=$'\t' read -r _ _ spec _ <<< "$capacity"; SPEC_OVERRIDE=${spec#-}; }
+      append task.waiting "$2" now '{key: "fm:capacity", on: null}' || rc=1
+      SPEC_OVERRIDE=''
+    fi
+    ;;
+  relaunched)
+    append task.relaunched "$2" now \
+      '{harness: ($harness | n), model: ($model | n), via: ($via | n)}' \
+      --arg harness "$3" --arg model "$4" --arg via "$5" || rc=1
     ;;
   pr_ready)
     capture_task "$2" || rc=1
-    append task.pr_ready "$2" '{pr: $pr}' --arg pr "$3" || rc=1
+    append task.pr_ready "$2" now '{pr: $pr}' --arg pr "$3" || rc=1
     ;;
   merged)
     capture_task "$2" || rc=1
     if [ "$3" = pr ]; then
-      append task.merged "$2" '{via: "pr", pr: $pr}' --arg pr "$4" || rc=1
+      append task.merged "$2" "$AT" '{via: "pr", pr: $pr}' --arg pr "$4" || rc=1
     else
-      append task.merged "$2" '{via: "local"}' || rc=1
+      append task.merged "$2" now '{via: "local"}' || rc=1
     fi
+    wait_clear "$2" fm:merge || rc=1
     ;;
   cleaned_up)
     capture_task "$2" || rc=1
-    append task.cleaned_up "$2" '{}' || rc=1
-    [ "$rc" -ne 0 ] || rm -f -- "$(offset_path "$2")"
+    wait_fold_close_all "$2" || rc=1
+    wait_clear_all "$2" || rc=1
+    append task.cleaned_up "$2" now '{}' || rc=1
+    [ "$rc" -ne 0 ] || rm -f -- "$STATE/.$2".fleet-ledger-*
+    ;;
+  phase)
+    append build.phase "$2" "$AT" '{phase: $phase}' --arg phase "$3" || rc=1
+    ;;
+  progress)
+    append build.progress "$2" "$AT" '{passing: ($passing | tonumber), total: ($total | tonumber)}' \
+      --arg passing "$3" --arg total "$4" || rc=1
+    ;;
+  check_started)
+    append check.started "$2" "$AT" '{session: ($session | tonumber), item: $item}' \
+      --arg session "$3" --arg item "$4" || rc=1
+    ;;
+  check_done)
+    append check.done "$2" "$AT" '{session: ($session | tonumber), item: $item, status: $status}' \
+      --arg session "$3" --arg item "$4" --arg status "$5" || rc=1
+    ;;
+  step_up)
+    append build.step_up "$2" "$AT" '{item: ($item | if . == "-" then null else . end), from: ($from | n), to: $to}' \
+      --arg item "$3" --arg from "$4" --arg to "$5" || rc=1
+    ;;
+  stopped)
+    append build.stopped "$2" "$AT" "{reason: \$reason[0:$TEXT_MAX_CHARS]}" --arg reason "$3" || rc=1
+    ;;
+  review_started)
+    append review.started "$2" now \
+      '{of: ($of | if . == "-" then null else . end), pr: ($pr | if . == "-" then null else . end), round: ($round | num)}' \
+      --arg of "$3" --arg pr "$4" --arg round "$5" || rc=1
+    ;;
+  review_findings)
+    capture_task "$2" || rc=1
+    append review.findings "$2" "$AT" \
+      '{round: ($round | tonumber), to_fix: ($fix | tonumber), filed: ($filed | tonumber), partial: ($partial | tonumber)}' \
+      --arg round "$3" --arg fix "$4" --arg filed "$5" --arg partial "$6" || rc=1
+    if [ "$4" -gt 0 ]; then
+      printf '%s\n' "$3" > "$(review_path "$2")" || rc=1
+    else
+      rm -f -- "$(review_path "$2")"
+      append review.done "$2" "$AT" '{round: ($round | tonumber)}' --arg round "$3" || rc=1
+    fi
+    ;;
+  waiting)
+    if [ "$WAIT_ON" = clear ]; then
+      wait_clear "$WAIT_TASK" "$WAIT_KEY" || rc=1
+    else
+      wait_open "$WAIT_TASK" "$WAIT_KEY" "$WAIT_ON" "$WAIT_ORIGIN" "$WAIT_UNTIL" || rc=1
+    fi
     ;;
 esac
 [ "$rc" -eq 0 ] || echo "fm-fleet-ledger: could not record $cmd${2:+ for $2}; the ledger may be missing records" >&2

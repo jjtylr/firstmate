@@ -528,6 +528,31 @@ _fm_status_until_date() {  # <status-line> <out-var> -> 0 date, 1 absent, 2 malf
   esac
 }
 
+# --- optional wait tag ---------------------------------------------------------
+# A needs-decision, blocked, or paused line may say on whom or what it waits
+# with "[on=<value>]" before the first colon, beside its key and time tags:
+#   paused [on=job] [at=1790000000]: tests running
+# The value is one of FM_CLASSIFY_WAIT_ON_VALUES; docs/fleet-ledger.md owns what
+# each means, and the fleet ledger is the tag's only reader. The verb, key,
+# note, and time readers never see it: the verb ends at the first bracket, and
+# the others read only their own bracketed field. Returns 0 and the value when
+# exactly one well-formed tag is present, and 1 when it is absent, repeated, or
+# not one of the values, so a bad tag reads as no tag. The head is located on
+# the unstamped copy, exactly as the key reader does.
+FM_CLASSIFY_WAIT_ON_VALUES='josh parked architect reviewer firstmate job other-work capacity external unstated'
+status_line_on() {  # <status-line> [<out-var>] -> wait tag value; nonzero when none
+  local __fm_on_head __fm_on_rest __fm_on_value
+  _fm_status_unstamped "$1" __fm_on_head
+  case "$__fm_on_head" in *:*) __fm_on_head=${__fm_on_head%%:*} ;; *) return 1 ;; esac
+  case "$__fm_on_head" in *\[on=*\]*) ;; *) return 1 ;; esac
+  __fm_on_rest=${__fm_on_head#*\[on=}
+  __fm_on_value=${__fm_on_rest%%\]*}
+  case "${__fm_on_rest#*\]}" in *\[on=*) return 1 ;; esac
+  case "$__fm_on_value" in ''|*[!a-z-]*) return 1 ;; esac
+  case " $FM_CLASSIFY_WAIT_ON_VALUES " in *" $__fm_on_value "*) ;; *) return 1 ;; esac
+  if [ "$#" -gt 1 ]; then printf -v "$2" '%s' "$__fm_on_value"; else printf '%s' "$__fm_on_value"; fi
+}
+
 status_line_at_epoch() {  # <status-line> -> epoch; nonzero when unknown
   local epoch
   _fm_status_at_epoch "$1" epoch || return 1
@@ -1064,13 +1089,20 @@ EOF
 # recovery and a fire-and-forget retry ring consult this set and leave a task
 # alone while it is non-empty.
 status_own_open_decisions() {  # <status-file>
-  local line prefix
+  local line
   status_open_decisions "$1" | while IFS= read -r line || [ -n "$line" ]; do
-    for prefix in ${FM_CLASSIFY_RESERVED_KEY_PREFIXES:-$FM_CLASSIFY_RESERVED_KEY_PREFIXES_DEFAULT} remote-reply-continuity- captain-hold-; do
-      case "$line" in "$prefix"*) continue 2 ;; esac
-    done
-    printf '%s\n' "$line"
+    if _fm_decision_key_own "${line%%$'\t'*}"; then printf '%s\n' "$line"; fi
   done
+}
+
+# 0 when the task raised <key> about its own work: none of the supervisor-side
+# prefixes status_own_open_decisions documents above leads it.
+_fm_decision_key_own() {  # <key>
+  local prefix
+  for prefix in ${FM_CLASSIFY_RESERVED_KEY_PREFIXES:-$FM_CLASSIFY_RESERVED_KEY_PREFIXES_DEFAULT} remote-reply-continuity- captain-hold-; do
+    case "$1" in "$prefix"*) return 1 ;; esac
+  done
+  return 0
 }
 
 # 0 when the fold above still holds at least one decision OPENED by

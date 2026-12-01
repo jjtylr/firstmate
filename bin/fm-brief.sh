@@ -212,6 +212,7 @@ IFS= read -r -d '' CREWMATE_PAUSE_INSTRUCTIONS <<EOF || true
    Do not declare active implementation or reasoning as a wait.
    Firstmate may still raise one first-sight alert; the declared wait then uses the existing long recheck cadence instead of repeated possible-wedge alarms.
    When you know when the wait clears, include \`until <YYYY-MM-DDTHH:MMZ>\` (UTC) for a recheck at that time; for your own background job or command with a timeout, that time is its start plus its timeout, rounded up to the minute.
+   Say what the wait is on with one \`[on=<value>]\` tag before the colon, as in \`$PAUSED_VERB [on=job] [at=<epoch>]: ...\`: \`job\` (your own run, check, or command), \`other-work\` (another task, spec, or PR that must land first), \`architect\` (a planning answer), \`reviewer\` (a review), or \`external\` (a service, vendor, or data outside the fleet); a \`needs-decision\` or \`blocked\` line takes the same tag when one of those fits, and without it waits on firstmate.
    Follow the resolution rule below when the wait clears, then resume the task.
    Use \`blocked:\` when you are stuck and need help.
 EOF

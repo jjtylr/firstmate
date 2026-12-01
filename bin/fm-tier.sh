@@ -382,6 +382,9 @@ cmd_step_up() {
      from_profile: {harness: $fh, model: $fm, effort: $fe}, to_profile: {harness: $th, model: $tm, effort: $te}}')
   fm_dispatch_record_append "$DATA" "$record" \
     || echo "tier step-up: could not append to $(fm_dispatch_record_path "$DATA"); the step is not recorded" >&2
+  # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
+  [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-fleet-ledger.sh" step_up "$TASK" - "$T_MODEL" "$m" >/dev/null 2>&1 || true
   printf 'stepped up: %s %s -> %s (--harness %s --model %s --effort %s), trigger %s\n' "$TASK" "$T_TIER" "$T_NEXT" "$h" "$m" "$e" "$trigger"
 }
 

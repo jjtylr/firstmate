@@ -103,6 +103,14 @@
 # filed bugs, and data/<id>/session-runner-report.md is rewritten from those
 # records whenever the run stops or finishes. A failed relaunch leaves
 # bin/fm-control.sh's output in data/<id>/session-runner-relaunch.log.
+#
+# FLEET LEDGER. While the home's opt-in fleet activity ledger is on
+# (docs/fleet-ledger.md owns its records), the run also writes there, through
+# _fm_sr_ledger: its planning and building phases, the items passing each time
+# the committed checklist changes, each quick check started and done, a model
+# step-up, a stop (with a wait on firstmate until the run goes on), and each
+# review round's findings. A spec build run as one conversation gets the items
+# passing and its review rounds recorded the same way.
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
@@ -818,6 +826,66 @@ _fm_sr_json_keys() {  # <csv> -> JSON array of strings
   printf '%s\n' "$1" | tr , '\n' | grep . | jq -R . | jq -sc .
 }
 
+# --- fleet ledger ---------------------------------------------------------------
+
+# _fm_sr_ledger <state> <fm-fleet-ledger.sh arguments...>: one record in the
+# home's opt-in fleet activity ledger. Off costs one file test, and a failure
+# changes nothing here. FM_SR_CONFIG is the config directory of the pass,
+# review, or check under way.
+_fm_sr_ledger() {
+  local state=$1 config=${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}
+  shift
+  [ -e "$config/fleet-ledger" ] || return 0
+  FM_HOME=${FM_HOME:-} FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config \
+    "${FM_SESSION_RUNNER_LEDGER:-$FM_SR_BIN/fm-fleet-ledger.sh}" "$@" >/dev/null 2>&1 || true
+}
+
+# _fm_sr_ledger_progress <state> <id> <worktree> <tip>: record the items passing
+# in the committed PROGRESS.md at <tip> when their count differs from the last
+# one recorded, timed by the commit that last changed the file. The tip and
+# count last seen are kept in state/.<id>.fleet-ledger-progress.
+_fm_sr_ledger_progress() {
+  local state=$1 id=$2 wt=$3 tip=$4 config=${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}
+  local memo="$1/.$2.fleet-ledger-progress" items n m at
+  [ -e "$config/fleet-ledger" ] && [ -n "$tip" ] || return 0
+  [ "$(sed -n 1p "$memo" 2>/dev/null)" != "$tip" ] || return 0
+  if items=$(fm_session_runner_items_at "$wt" "$tip"); then
+    n=$(_fm_sr_keys "$items" 1 | grep -c .)
+    m=$(printf '%s\n' "$items" | grep -c .)
+    if [ "$n/$m" != "$(sed -n 2p "$memo" 2>/dev/null)" ]; then
+      at=$(git -C "$wt" log -1 --format=%ct "$tip" -- PROGRESS.md 2>/dev/null) || at=
+      case "$at" in '' | *[!0-9]*) _fm_sr_ledger "$state" progress "$id" "$n" "$m" ;;
+        *) _fm_sr_ledger "$state" progress "$id" "$n" "$m" "$at" ;;
+      esac
+    fi
+  else
+    n=$(sed -n 2p "$memo" 2>/dev/null | cut -d/ -f1)
+    m=$(sed -n 2p "$memo" 2>/dev/null | cut -d/ -f2)
+  fi
+  printf '%s\n%s\n' "$tip" "${n:+$n/$m}" > "$memo" 2>/dev/null || true
+}
+
+# _fm_sr_ledger_one_session <config> <state> <meta> <id> <brief>: the items
+# passing of a spec build the runner does not drive, read at each pass.
+_fm_sr_ledger_one_session() {
+  local wt branch tip
+  [ -e "$1/fleet-ledger" ] || return 0
+  grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$5" 2>/dev/null || return 0
+  wt=$(fm_meta_get "$3" worktree)
+  branch=$(fm_meta_get "$3" branch)
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || return 0
+  FM_SR_CONFIG=$1 _fm_sr_ledger_progress "$2" "$4" "$wt" "$tip"
+}
+
+# _fm_sr_ledger_resumed <state> <id>: clear the wait a stop opened, once the
+# run is no longer stopped. The row is read from the ledger's own record of
+# open waits (bin/fm-fleet-ledger.sh), so a run that never stopped costs one
+# file test.
+_fm_sr_ledger_resumed() {
+  grep -q "^fm:run$(printf '\t')" "$1/.$2.fleet-ledger-waits" 2>/dev/null || return 0
+  _fm_sr_ledger "$1" waiting "$2" fm:run clear
+}
+
 # fm_session_runner_close <state> <data> <meta> <id> <ended> <how>: record the
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
@@ -859,6 +927,7 @@ fm_session_runner_close() {
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   if [ -n "$passed" ]; then streak=0; else streak=$((streak + 1)); fi
   fm_session_runner_set "$state" "$id" open=0 "tokens=$total" "idle_streak=$streak" "tip=$tip" gaps=
+  _fm_sr_ledger_progress "$state" "$id" "$wt" "$tip"
   printf '%s\n' "$hist"
 }
 
@@ -954,6 +1023,8 @@ _fm_sr_stop() {
   n=$(fm_session_runner_get "$state" "$id" session)
   fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0
   _fm_sr_write_report "$data" "$state" "$id"
+  _fm_sr_ledger "$state" stopped "$id" "$reason"
+  _fm_sr_ledger "$state" waiting "$id" fm:run firstmate
   fm_wake_append check "session-runner:$id:$n" \
     "check: session-runner $id stopped after session $n: $reason; no further session starts; summary: bin/fm-session-runner.sh report $id" \
     2>/dev/null || true
@@ -1235,11 +1306,16 @@ fm_session_runner_check() {
   dir=$(dirname "$out")
   mkdir -p "$dir" || return 1
   started=$(date +%s)
+  FM_SR_CONFIG=$config
+  _fm_sr_ledger "$state" check_started "$id" "$session" "$item" "$started"
   _fm_sr_check_write() {  # <status> <gaps> <reason> [model]
+    local ended
+    ended=$(date +%s)
     jq -nc --arg item "$item" --argjson session "$session" --arg status "$1" --arg gaps "$2" --arg reason "$3" \
-      --arg model "${4:-}" --argjson started "$started" --argjson ended "$(date +%s)" --arg base "$base" --arg tip "$tip" \
+      --arg model "${4:-}" --argjson started "$started" --argjson ended "$ended" --arg base "$base" --arg tip "$tip" \
       '{item: $item, session: $session, status: $status, gaps: $gaps, reason: $reason, model: $model,
-        started: $started, ended: $ended, base: $base, tip: $tip, handed: false}' > "$out.tmp" && mv -f "$out.tmp" "$out"
+        started: $started, ended: $ended, base: $base, tip: $tip, handed: false}' > "$out.tmp" && mv -f "$out.tmp" "$out" \
+      && _fm_sr_ledger "$state" check_done "$id" "$session" "$item" "$1" "$ended"
   }
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
   line=
@@ -1435,6 +1511,7 @@ fm_session_runner_task() {
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items gap_text round limit hours missing name stuck effort mwhy mode
+  FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
   # A climb that has started is routed by its run record, never by the brief,
@@ -1450,7 +1527,11 @@ fm_session_runner_task() {
   spec=$(fm_session_runner_spec "$brief")
   [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
   case "$mode" in
-    skip) printf 'skip\n'; return 0 ;;
+    skip)
+      _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief"
+      printf 'skip\n'
+      return 0
+      ;;
     # A climb never runs item by item: bin/fm-climb-lib.sh runs it.
     climb) fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0 ;;
     climb-review) planned=0 ;;
@@ -1485,6 +1566,7 @@ fm_session_runner_task() {
     fm_session_runner_set "$state" "$id" session=1 "started=${started:-$now}" base=- "gen=$gen" \
       "first=${started:-$now}" idle_streak=0 tokens=0 open=1 outcome=running "planned=$planned" "phase=$phase" \
       item= round=0 || return 1
+    _fm_sr_ledger "$state" phase "$id" "$phase" "${started:-$now}"
     if [ "$planned" = 1 ]; then
       fm_session_runner_set "$state" "$id" "max_sessions=$(_fm_sr_kv "$spec" sessions)" \
         "max_hours=$(h=$(_fm_sr_kv "$spec" hours); [ -z "$h" ] || printf '%s' $((h * 2)))"
@@ -1521,10 +1603,12 @@ fm_session_runner_task() {
     fi
     fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
     _fm_sr_write_report "$data" "$state" "$id"
+    _fm_sr_ledger_resumed "$state" "$id"
     printf 'finished\n'
     return 0
   fi
   [ "$outcome" != stopped ] || { printf 'stopped\n'; return 0; }
+  _fm_sr_ledger_resumed "$state" "$id"
   # A relaunch someone else made starts the next session.
   rgen=$(fm_session_runner_get "$state" "$id" gen)
   if [ -n "$gen" ] && [ "$gen" != "$rgen" ]; then
@@ -1563,6 +1647,7 @@ fm_session_runner_task() {
     # Round one's fixes found only partly done move round two one model up.
     if [ "$planned" = 1 ] && [ "$round" = 2 ] && [ "$(fm_session_runner_get "$state" "$id" review_partial)" -gt 0 ] 2>/dev/null; then
       if up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$model")"); then
+        _fm_sr_ledger "$state" step_up "$id" "R$round" "$(_fm_sr_model "$model")" "$up" "$now"
         model=$(_fm_sr_with_effort "$up" "$(_fm_sr_effort "$model")")
         why="one model up, for round one's partly done fixes"
       else
@@ -1606,6 +1691,7 @@ fm_session_runner_task() {
     if [ -z "$missing" ]; then
       phase=build
       fm_session_runner_set "$state" "$id" phase=build idle_streak=0
+      _fm_sr_ledger "$state" phase "$id" build "$now"
     fi
   elif [ "$phase" = build ] && [ "$planned" = 1 ] && [ -n "$passed" ]; then
     _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip"
@@ -1685,6 +1771,7 @@ fm_session_runner_task() {
       model=$(_fm_sr_with_effort "$up" "$effort")
       why="one model up, for item $stuck alone; if it does not pass, the build stops"
       fm_session_runner_set "$state" "$id" "stepped=$stuck"
+      _fm_sr_ledger "$state" step_up "$id" "$stuck" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")" "$up" "$now"
       note="$note Items have not moved for $streak sessions."
     fi
     name=$(_fm_sr_name "$lines" "$next")
@@ -1715,11 +1802,24 @@ fm_session_runner_task() {
 # hands one review round's findings to a run. Prints what it did; returns 1
 # with the reason when the round cannot be taken, having changed nothing but
 # finishing a run whose done line the passes had not yet read.
+# A spec build that is not run session by session (its brief carries the spec
+# build section and it has no run record) gets the same round: the checklist
+# file, round two's bug issues, and the round's fleet ledger record. Nothing
+# starts a session for it, so firstmate sends the checklist to its worker, and
+# its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
   local brief round findings gaps crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since=
-  [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
+  local since='' run=1 f
+  FM_SR_CONFIG=$config
+  brief=$(fm_session_runner_brief "$data" "$id") || brief=
+  if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
+    run=0
+    if [ -z "$brief" ] || ! grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; then
+      echo "error: $id is not a session-by-session build" >&2
+      return 1
+    fi
+  fi
   fm_session_runner_config "$config" || true
   # A climb finishes only through its own check that a scored version is
   # pushed and is its pull request's head, a review round's fixes included.
@@ -1727,7 +1827,12 @@ fm_session_runner_review() {
     echo "error: $id is a climb whose latest version has not been scored and delivered, so a review round cannot start" >&2
     return 1
   fi
-  if [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+  if [ "$run" = 0 ]; then
+    if ! _fm_sr_done "$state" "$meta" "$id"; then
+      echo "error: $id has not finished its build (no done line or recorded PR yet), so a review round cannot start" >&2
+      return 1
+    fi
+  elif [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
     [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] || since=$(fm_session_runner_get "$state" "$id" round_mark)
     if ! _fm_sr_done "$state" "$meta" "$id" "$since"; then
       echo "error: $id has not finished its build or its last review round (no done line yet), so a review round cannot start" >&2
@@ -1737,7 +1842,14 @@ fm_session_runner_review() {
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
     fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
   fi
-  round=$(( $(fm_session_runner_get "$state" "$id" round) + 1 ))
+  if [ "$run" = 1 ]; then
+    round=$(( $(fm_session_runner_get "$state" "$id" round) + 1 ))
+  else
+    round=1
+    for f in "$data/$id"/review-[0-9]*.md; do
+      [ ! -f "$f" ] || round=$((round + 1))
+    done
+  fi
   if [ "$round" -gt 2 ]; then
     echo "error: $id has had its two review rounds; file what remains as bug issues instead of a third round" >&2
     return 1
@@ -1766,13 +1878,14 @@ fm_session_runner_review() {
       bugs="$bugs$text"$'\n'
     fi
   done <<< "$findings"
-  brief=$(fm_session_runner_brief "$data" "$id") || brief=
   if [ -n "$bugs" ]; then
     [ -n "$spec" ] || [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
+    # Else the spec the task record names (bin/fm-spawn.sh --spec).
+    [ -n "$spec" ] || spec=$(fm_meta_get "$meta" spec | sed -n 's|^\([^/#]*/[^/#]*\)#\([0-9][0-9]*\)$|https://github.com/\1/issues/\2|p')
     [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
     case "$spec" in
       https://github.com/*/*/issues/[0-9]*) ;;
-      *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL> or carry a 'Spec: <issue URL>' line in the brief); nothing changed" >&2; return 1 ;;
+      *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL>, carry a 'Spec: <issue URL>' line in the brief, or spawn the task with --spec); nothing changed" >&2; return 1 ;;
     esac
     repo=$(printf '%s\n' "$spec" | sed 's#https://github.com/\([^/]*/[^/]*\)/issues/.*#\1#')
     pr=$(fm_meta_get "$meta" pr)
@@ -1804,8 +1917,8 @@ PR: $pr}"
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
-      printf 'Fix these in a fresh session, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$round" "$fix"
-      [ "$partial" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
+      printf 'Fix these%s, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$round" "$fix"
+      [ "$partial" = 0 ] || [ "$run" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
     else
       printf 'Nothing to fix before merge in this round.\n'
     fi
@@ -1815,16 +1928,25 @@ PR: $pr}"
     fi
   } > "$data/$id/review-$round.md"
   [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
+  _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
   if [ -z "$fix" ]; then
-    fm_session_runner_set "$state" "$id" "round=$round"
-    _fm_sr_write_report "$data" "$state" "$id"
+    if [ "$run" = 1 ]; then
+      fm_session_runner_set "$state" "$id" "round=$round"
+      _fm_sr_write_report "$data" "$state" "$id"
+    fi
     printf 'round %s: nothing to fix; %s finding(s) filed as bug issues\n' "$round" "$(printf '%s' "$bugs" | grep -c .)"
+    return 0
+  fi
+  if [ "$run" = 0 ]; then
+    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, so send them to its worker (bin/fm-send.sh); %s filed as bug issues; see %s\n' \
+      "$round" "$k" "$id" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md"
     return 0
   fi
   mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
   fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
     "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
     outcome=running reason= idle_streak=0
+  _fm_sr_ledger_resumed "$state" "$id"
   printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s\n' "$round" "$k" \
     "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
     "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md"

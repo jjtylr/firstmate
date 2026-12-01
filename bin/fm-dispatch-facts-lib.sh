@@ -27,6 +27,14 @@
 #   fm_facts_latest_profile <data-dir> <task>: print the harness and model of
 #                          the task's latest dispatch.spawned or
 #                          dispatch.relaunched record, tab-separated, or exit 1
+#   fm_facts_spec_norm     <reference>: print a spec reference as
+#                          <owner>/<repo>#<n>, from that form or its GitHub
+#                          issue URL, or exit 1
+#   fm_facts_brief_spec    <brief-file>: print the spec the brief's first
+#                          "Spec: <reference>" line names, or exit 1
+#   fm_facts_pr_spec       <PR URL>: print the spec the pull request closes,
+#                          read from the closing keyword in its body with gh,
+#                          or exit 1
 #
 # A fact name is whole-spec, cause-unknown, or review:<provider>, where
 # <provider> is the quota-axi provider family of the model that built the
@@ -138,4 +146,73 @@ fm_facts_latest_profile() {  # <data-dir> <task>
     | "\(.harness)\t\(.model // "")"' "$path" 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s\n' "$out"
+}
+
+# A spec is the tracker issue a job builds toward. bin/fm-spawn.sh records it as
+# spec= in the task record, and docs/fleet-ledger.md owns what reads it.
+fm_facts_spec_norm() {  # <reference>
+  local ref=$1 owner repo n
+  ref=${ref#"${ref%%[![:space:]]*}"}
+  ref=${ref%"${ref##*[![:space:]]}"}
+  case "$ref" in
+    https://github.com/*/*/issues/*)
+      ref=${ref#https://github.com/}
+      owner=${ref%%/*}
+      ref=${ref#*/}
+      repo=${ref%%/*}
+      n=${ref#*/issues/}
+      n=${n%%[!0-9]*}
+      ;;
+    *?/?*'#'?*)
+      owner=${ref%%/*}
+      repo=${ref#*/}
+      n=${repo#*#}
+      repo=${repo%%#*}
+      ;;
+    *) return 1 ;;
+  esac
+  case "$owner" in ''|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+  case "$repo" in ''|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+  case "$n" in ''|0*|*[!0-9]*) return 1 ;; esac
+  printf '%s/%s#%s\n' "$owner" "$repo" "$n"
+}
+
+# The line is read the way the declared-fact lines above are, with Markdown
+# emphasis and backticks around it ignored, as bin/fm-session-runner-lib.sh
+# reads the same line for a review round's bug issues.
+fm_facts_brief_spec() {  # <brief-file>
+  local line value word
+  [ -f "$1" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line//\*\*/}
+    line=${line//\`/}
+    line=${line#"${line%%[![:space:]>]*}"}
+    line=${line#- }
+    case "$line" in [Ss]pec:*) ;; *) continue ;; esac
+    value=${line#*:}
+    for word in $value; do
+      word=${word%[.,;\)]}
+      word=${word#\(}
+      fm_facts_spec_norm "$word" && return 0
+    done
+  done < "$1"
+  return 1
+}
+
+# Bounded and best-effort: a forge that cannot be read names no spec.
+fm_facts_pr_spec() {  # <PR URL>
+  local url=$1 path owner repo body ref
+  case "$url" in https://github.com/*/*/pull/[0-9]*) ;; *) return 1 ;; esac
+  command -v gh >/dev/null 2>&1 || return 1
+  path=${url#https://github.com/}
+  owner=${path%%/*}
+  path=${path#*/}
+  repo=${path%%/*}
+  body=$(fm_run_timed "${FM_FACTS_PR_SPEC_SECS:-15}" gh pr view "$url" --json body --jq .body 2>/dev/null) || return 1
+  ref=$(printf '%s\n' "$body" | grep -o -i -E \
+    '(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+)' \
+    | head -n 1) || return 1
+  ref=${ref##*[[:space:]]}
+  case "$ref" in '#'*) ref="$owner/$repo$ref" ;; esac
+  fm_facts_spec_norm "$ref"
 }
