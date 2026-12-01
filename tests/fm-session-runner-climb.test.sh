@@ -37,6 +37,8 @@ mkdir -p "$CONFIG" "$STATE" "$DATA/w1"
 . "$ROOT/bin/fm-session-runner-lib.sh"
 # shellcheck source=bin/fm-climb-lib.sh
 . "$ROOT/bin/fm-climb-lib.sh"
+# shellcheck source=bin/fm-climb-judge-lib.sh
+. "$ROOT/bin/fm-climb-judge-lib.sh"
 
 fm_backend_target_exists() { return 0; }
 fm_backend_busy_state() { printf idle; }
@@ -1493,8 +1495,8 @@ test_climb_start_refusals() {
   fm_test_remove_tree "$DATA/climbs"
   climb_task w2 'the tests in tests/jobs'
   judged_spec > "$DATA/w2/launch-brief.md"
-  assert_equals start-refused "$(step w2)" 'a judged climb'
-  assert_contains "$(crec w2 reason)" 'the climb cannot start: it is a judged climb, and this runner runs only script-scored climbs so far' 'is refused with why'
+  assert_equals start-refused "$(step w2)" 'a judged climb whose example pictures are not in the project'
+  assert_contains "$(crec w2 reason)" 'the climb cannot start: its Examples clarity file docs/__shots__/a.png is not in the starting commit' 'is refused with why'
   assert_absent "$WORKER_LOG/calls" 'before any worker runs'
   assert_absent "$DATA/climbs/widgets" 'or any private copy is taken'
   climb_task w2 'the tests in tests/jobs'

@@ -16,7 +16,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
 | Running a long spec build one fresh session per Done-when item | [Session-by-session builds](#session-by-session-builds-configsession-runner) |
-| Running a climb that raises one score round by round | [Climbs](#climbs-configsession-runner) |
+| Running a climb that raises one score round by round, and the judges of a judged one | [Climbs](#climbs-configsession-runner) and its [judge list](#the-judge-list-configclimb-judgesjson) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -644,7 +644,7 @@ An item is reopened when a `PROGRESS.md` commit in the session turns it from pas
 A climb is a spec build that raises one score a round at a time.
 Each round a fresh builder makes one change, a scorer the builder cannot see or edit scores it, and the runner keeps the change or undoes it.
 The session runner drives the whole climb, so firstmate hears only when a climb stops, needs a call, or is ready for its pull request.
-Script-scored climbs run today; a judged climb's lines are read and checked, but the climb is refused at its start until judges are added.
+A script-scored climb's scorer prints a number; a judged climb's change is compared with the best version by two judges of another model family, who look at pictures of both ([Judged climbs](#judged-climbs)).
 
 ### A climb's spec
 
@@ -672,9 +672,9 @@ Under the spec's `## Climb` heading, with its `### Builder`, `### Scorer`, and (
 - `Screen: no`, or `Screen: yes, <app key>` when the change shows on a screen and waits for the captain's look.
 - `Measures:` says how the number is taken, and `Held-back rule:` how the scorer picks cases the builder is not shown.
   `Held-back rule: private note` means the architect sends the cases privately; the climb waits, with one notification naming where to file the note, until firstmate files it as `note.md` in the private folder below.
-- A judged climb's `Capture`, `Work`, `Criterion <name>`, `Examples <name>`, `Requirements`, and `House rules` lines are read and checked for the judged climbs to come.
+- A judged climb's `Capture:` line (under Scorer) names the screens, states, and sizes the judges are shown; its Judges part holds `Work:` (one neutral sentence on what the judges look at), `Criterion <name>:` (a one-line definition), `Examples <name>: 4 = <path>; 8 = <path>` (pictures in the project at fixed scores from 0 to 10), `Requirements:`, and `House rules:`.
 
-Every climb needs Build shape, Models, at least one Target, Held back, Goal, May change, Screen, Measures, and Held-back rule, plus Score when script-scored; a Target must name the Score.
+Every climb needs Build shape, Models, at least one Target, Held back, Goal, May change, Screen, Measures, and Held-back rule, plus Score when script-scored, or Capture, Work, Criterion, and Examples when judged; a Target must name the Score, or in a judged climb a Criterion.
 The line `Slow scorer: Josh's yes` (or `the captain's yes`) under the spec's `Gates for release` heading lets a slow scorer start; it may add only the date the yes was given, as in `- Slow scorer: Josh's yes, 30 Nov`, `on 2026-11-30`, or `(Nov 30, 2026)`, and a line with anything else after the yes does not count.
 
 ### Private records and the locked scorer
@@ -731,8 +731,66 @@ Its `done` line or recorded PR finishes the run only when the branch, here and a
 Once finished, a climb takes review rounds like any session-by-session build (`fm-session-runner.sh review`), each fixed in a fresh session of the task's window; a climb not yet finished takes none.
 A climb that has started is run from its run record, so changing or removing its brief cannot stop it or turn it into an item-by-item build.
 Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
-A climb that cannot start (a spec error, a judged climb, a `Models: firstmate's rules` line, since no rule names a scorer, a model no headless worker runs, no sandbox on the machine, a private folder another task owns) is stopped the same way.
+A climb that cannot start (a spec error, a `Models: firstmate's rules` line, since no rule names a scorer, a model no headless worker runs, no sandbox on the machine, a private folder another task owns, or, in a judged climb, no judge of another family, a Judges part that gives something away, or an Examples picture missing from the starting commit) is stopped the same way.
 Rounds themselves are silent.
+
+### Judged climbs
+
+A judged climb has no Score: anything code can measure is a Floor, and its scorer worker delivers, in place of a scored `scorer/score`:
+
+- `scorer/capture <copy> visible|held-back <out>`, which writes the pictures the Capture line names (`.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif`), the same views under the same names for every version.
+- `scorer/score <copy> visible|held-back`, which checks the floors and prints `FLOORS; <floor>=pass|fail; ...` as its last line.
+- `scorer/serve <copy> <port>` when the Screen line is yes, which serves that version on `127.0.0.1:<port>` until it is stopped.
+- `worse.patch`, a copy that looks clearly worse, and one `broken-<floor>.patch` per floor.
+
+A capture runs fenced like a scoring, but may connect to this machine itself, so it can start the app and a headless browser kept under `scorer/`.
+
+The judges are picked once, when the climb starts, from the [judge list](#the-judge-list-configclimb-judgesjson): the builder's family is the first whose model patterns match the build model, and a model never judges its own family's work.
+
+| Families that can run here, other than the builder's | Judges |
+| --- | --- |
+| Two or more | One judge from each of the first two on the list |
+| Exactly one (today: GPT judges a Claude build, Claude judges a GPT build) | Two separate sessions of that family's model |
+| None | The climb does not start |
+
+The two judges never change; one that cannot run later gives no answer, so its round is void, and 2 void rounds in a row stop the climb.
+Two sessions of one model agree more often than two families would, so "both judges prefer it" protects less until a third family is on the list.
+
+Each judge gets only the Judges lines and pictures under neutral names: a read-only folder holding `examples/<criterion>-<score>.<ext>`, copied from the starting commit and fingerprinted when the climb starts, and `A/` and `B/` with `view-<n>.<ext>` each.
+It runs one-shot in the climb's sandbox with read tools only, no command or web tool, no gh, no board command, and no Bridge access, and the project copy and private records are hidden from it.
+The council's leak check refuses a Judges part, and every judge's instructions, that carry the Goal sentence, a Target's number with its direction, a round number or round id, the words champion, candidate, baseline, sentinel, holdout, or calibrated, or the private folder; a Judges part that fails it stops the climb before it starts.
+
+Each judge compares the older and the newer version in both orders (A first, then B first), four answers in all.
+A judge prefers a version only when it picks it in both orders.
+A criterion's value is the middle of the four answers, or the lower judge's own average when the judges are 1.5 points or more apart.
+A round is kept only when every floor passes, both judges prefer the change, and no criterion's value fell; a judge that gives no readable answer voids the round.
+The best version's values meet the Targets when each criterion's value meets its own.
+
+The dry run checks the floors on the visible and held-back cases, each broken copy, and captures of both; then two captures of the starting version are judged against each other, and both judges must not prefer the same one, and both must prefer the start over the worse copy.
+The start's values come from that last judging and must not already meet every Target.
+At the held-back scoring the best version must pass every floor and both judges must prefer it over the start on the held-back captures; a review round's fixes must pass every floor, must not be what both judges find worse than the delivered version, and must still be preferred over the start on the held-back captures.
+
+A judged climb whose Screen line is `no` merges like a script-scored one.
+One whose Screen line is yes, once delivered, leaves its best version running from `scorer/serve` on the first free port from 5100 to 5199 of this machine, which must be the Bridge's host, and asks the captain on the climb board's card `workshop-look` to open that app in the Workshop.
+Its pull request does not finish the climb, so the merge script refuses it, until `bin/fm-session-runner.sh looked <task-id>` records the captain's look; the next pass then finishes it and stops the preview.
+A review round's fixes ask for the look again.
+One that stops short with a kept version is left running the same way, its card labelled with why it stopped; nothing merges unless the captain says so.
+Without the climb board keys, the notification asks firstmate to put the card up itself.
+
+#### The judge list (config/climb-judges.json)
+
+The judges' model families, in order; without the file, firstmate's built-in list applies, GPT then Claude, each at the model and effort firstmate uses when one family reviews the other's work:
+
+```json
+{"families": [
+  {"family": "gpt", "models": ["gpt-*", "*/gpt-*"], "harness": "pi", "model": "openai-codex/gpt-6.2-sol", "effort": "xhigh"},
+  {"family": "claude", "models": ["claude-*", "*/claude-*"], "harness": "claude", "model": "claude-opus-5-5", "effort": "high"}
+]}
+```
+
+`models` are shell patterns for the build models that belong to the family, and `harness`, `model`, and optional `effort` are what its judges run on.
+Adding a family is adding an entry here; no spec or code changes.
+A file it cannot read, an empty list, a family named twice, or a judge model its own patterns do not match stops a judged climb before it starts, and the built-in list is never used in its place.
 
 ### The climb board
 
@@ -750,12 +808,15 @@ The command is written for the Bridge's `board.py`; a failed publish is kept in 
 - `climb-score-limit=<n>` is how long one scoring may run before it is void (default 1800).
 - `climb-round-seconds=<n>` is how long one builder may run (default 3600).
 - `climb-call-tokens=<n>` is the most input, output, and cache-write tokens one model call may count (default 100000); the reserve above is twice this.
+- `climb-judge-seconds=<n>` is how long one judge may run (default 1200).
+- `climb-serve-seconds=<n>` is how long a judged screen climb's preview may take to answer on its port (default 120).
 - `climb-board=<board command>` and `climb-board-as=<speaker>` publish the climb board.
 
 The run record is `state/<task-id>.session-runner`, as for session builds, and each round is one line in `data/<task-id>/sessions.jsonl`.
-The private folder's `results` holds one JSON line per worker run and per scoring, and the workers' prompts and session records are kept in `data/<task-id>/climb/`.
+The private folder's `results` holds one JSON line per worker run, scoring, capture, and judge run, and the workers' prompts and session records are kept in `data/<task-id>/climb/`.
 `bin/fm-session-runner.sh report <task-id>` gives a climb's Report fields: rounds run with their kept, flat, and void counts, the best score with its commit, the held-back score with its gap and noise, and the tokens of the scorer and round workers, plus the board's address and each scorer worker and round as a session.
-`bin/fm-climb-lib.sh` owns the climb's steps and `bin/fm-session-runner-lib.sh` its spec lines, with coverage in [`tests/fm-session-runner-climb.test.sh`](../tests/fm-session-runner-climb.test.sh).
+A judged climb's give each criterion's value in place of the score, whether both judges preferred it on the held-back captures, its judges, each round's judge verdicts, and the judges' tokens too.
+`bin/fm-climb-lib.sh` owns the climb's steps, `bin/fm-climb-judge-lib.sh` a judged climb's own, and `bin/fm-session-runner-lib.sh` its spec lines, with coverage in [`tests/fm-session-runner-climb.test.sh`](../tests/fm-session-runner-climb.test.sh) and [`tests/fm-session-runner-judged.test.sh`](../tests/fm-session-runner-judged.test.sh).
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 
