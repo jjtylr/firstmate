@@ -111,7 +111,7 @@ test_climb_spec_lines() {
   assert_contains "$s" 'hours=4' 'Planned keeps its meaning as the estimate'
   script_spec 'Limits: 4 hours, 20 million tokens' > "$SPEC"
   assert_contains "$(spec)" "$(printf 'limit_rounds=10\nlimit_hours=4\nlimit_tokens=20000000')" 'a part the Limits line leaves out takes its default'
-  script_spec 'Limits: 3 rounds, 500000 tokens' > "$SPEC"
+  script_spec 'Limits: 3 rounds and 500000 tokens.' > "$SPEC"
   assert_contains "$(spec)" "$(printf 'limit_rounds=3\nlimit_hours=6\nlimit_tokens=500000')" 'a plain token count is read'
   script_spec > "$SPEC"
   c=$(climb)
@@ -181,6 +181,14 @@ test_climb_spec_refusals() {
   refused 'the Limits line cannot be read' 'a Limits line it cannot read'
   script_spec 'Limits: 0 rounds' > "$SPEC"
   refused 'the Limits line cannot be read: a cap of zero' 'a zero cap'
+  script_spec 'Limits: 2 rounds, .5 hours' > "$SPEC"
+  refused 'the Limits line cannot be read: ".5 hours" is not <n> rounds, <n> hours, or <n> tokens' 'an hours part without its leading digit, never read as 5 hours'
+  script_spec 'Limits: 2 rounds, 500k toknes' > "$SPEC"
+  refused 'the Limits line cannot be read: "500k toknes" is not <n> rounds, <n> hours, or <n> tokens' 'a misspelt part, never left at its default'
+  script_spec 'Limits: 2 rounds, 3 rounds' > "$SPEC"
+  refused 'the Limits line cannot be read: it names rounds twice' 'a part named twice'
+  script_spec 'Limits:' > "$SPEC"
+  refused 'the Limits line cannot be read: it names no rounds, hours, or tokens' 'an empty Limits line'
   script_with 's/^- Models:.*//'
   refused 'it has no Models line' 'Models is required'
   script_with 's/^1\. Target.*//'

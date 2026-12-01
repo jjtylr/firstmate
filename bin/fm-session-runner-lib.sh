@@ -355,19 +355,34 @@ fm_session_runner_spec() {
 }
 
 # _fm_sr_limits <text> <whole-line>: a climb's caps from the text after
-# "Limits:", each part it leaves out at its default; error=<why> when the line
-# is there and none of it can be read, or a cap is zero.
+# "Limits:", each part it leaves out at its default. Its parts, split at
+# commas, semicolons, and "and", must each read whole as <n> rounds,
+# <n> hours (h, hr, hrs; a decimal with a leading digit), or <n> tokens
+# (after k, thousand, m, or million, or none), each at most once; anything
+# else, no part at all, or a cap of zero prints error=<why>.
 _fm_sr_limits() {
   perl -e '
     my ($t, $line) = (lc($ARGV[0]), $ARGV[1]);
-    my ($r, $h, $k, $got) = (10, 6, 20000000, 0);
+    my %cap = (rounds => 10, hours => 6, tokens => 20000000); my %got;
     my %unit = (m => 1e6, million => 1e6, k => 1e3, thousand => 1e3);
-    if ($t =~ /(\d+)\s*rounds?\b/) { $r = $1; $got++ }
-    if ($t =~ /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/) { $h = $1 + 0; $got++ }
-    if ($t =~ /(\d+(?:\.\d+)?)\s*(m|million|k|thousand)?\s*tokens?\b/) { $k = int($1 * ($unit{$2 // ""} // 1) + 0.5); $got++ }
-    if ($line ne "" && !$got) { print "error=the Limits line cannot be read: it names no rounds, hours, or tokens\n"; exit }
-    if (!$r || !$h || !$k) { print "error=the Limits line cannot be read: a cap of zero stops the climb before it starts\n"; exit }
-    print "limit_rounds=$r\nlimit_hours=$h\nlimit_tokens=$k\n";
+    sub bad { print "error=the Limits line cannot be read: $_[0]\n"; exit }
+    $t =~ s/^\s+|\s+$//g; $t =~ s/\.$//;
+    for my $p (split /\s*(?:[,;]|\band\b)\s*/, $t) {
+      next if $p eq "" && $t ne "";
+      my ($k, $v);
+      if ($p =~ /^(\d+)\s*rounds?$/) { ($k, $v) = ("rounds", $1) }
+      elsif ($p =~ /^(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)$/) { ($k, $v) = ("hours", $1 + 0) }
+      elsif ($p =~ /^(\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*tokens?$/) {
+        $v = $1 * ($unit{$2 // ""} // 1);
+        bad("\"$p\" is not a whole number of tokens") if $v != int($v);
+        $k = "tokens";
+      } else { bad("\"$p\" is not <n> rounds, <n> hours, or <n> tokens") }
+      bad("it names $k twice") if $got{$k}++;
+      $cap{$k} = $v;
+    }
+    bad("it names no rounds, hours, or tokens") if $line ne "" && !%got;
+    bad("a cap of zero stops the climb before it starts") if !$cap{rounds} || !$cap{hours} || !$cap{tokens};
+    print "limit_rounds=$cap{rounds}\nlimit_hours=$cap{hours}\nlimit_tokens=$cap{tokens}\n";
   ' "$1" "$2"
 }
 

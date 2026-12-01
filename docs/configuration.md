@@ -650,7 +650,7 @@ Firstmate reads these lines from the spec:
 | `Build shape: climb - script: <why>` | A script-scored climb; specs write an em dash between `climb` and its kind, and an en dash or a spaced hyphen reads the same; `judged` in place of `script` is a judged climb |
 | `Models: build <model> <effort>; scorer <model> <effort>` | The round builder and the scorer worker; a climb names no plan model and no range, and a judged climb adds `judges other family` |
 | `Planned: <r> rounds, <s> sessions, about <h> hours` | The estimate only, as session builds keep it; a climb never takes its caps from it |
-| `Limits: 10 rounds, 6 hours, 20M tokens` | The caps; a part left out, or the whole line, keeps 10 rounds, 6 hours, and 20000000 tokens; hours may have decimals, and tokens may be written `20M`, `20 million`, `1.5M`, or a plain number |
+| `Limits: 10 rounds, 6 hours, 20M tokens` | The caps; a part left out, or the whole line, keeps 10 rounds, 6 hours, and 20000000 tokens; hours may have decimals with a leading digit, and tokens may be written `20M`, `20 million`, `1.5M`, `500k`, or a plain number; a part that is not one of these, or a part named twice, makes the line unreadable rather than taking a default |
 | Done-when `Target <name>: <number> or lower` (or `higher`) | The score the climb must reach; its name is the Score's name |
 | Done-when `Floor <name>: <what must hold>` | A check every kept round and the delivered version must pass |
 | Done-when `Held back: improves` | The best version must also improve on cases the builder never saw |
