@@ -999,6 +999,10 @@ test_same_harness_relaunch_keeps_the_profile_axes() {
   sed 's/^model=default$/model=opus/; s/^effort=default$/effort=high/' \
     "$dir/home/state/rl6.meta" > "$dir/home/state/rl6.meta.tmp"
   mv "$dir/home/state/rl6.meta.tmp" "$dir/home/state/rl6.meta"
+  # The task is on a spec, and this home's fleet activity ledger is on.
+  printf 'spec=acme/web#5\n' >> "$dir/home/state/rl6.meta"
+  mkdir -p "$dir/home/config"
+  : > "$dir/home/config/fleet-ledger"
   out=$(run_control "$dir" rl6 relaunch --note "same runtime"); rc=$?
   expect_code 0 "$rc" "a same-harness relaunch should succeed"$'\n'"$out"
   [ "$(meta_field "$dir" rl6 model)" = opus ] || fail "the model should carry across a same-harness relaunch"
@@ -1006,7 +1010,13 @@ test_same_harness_relaunch_keeps_the_profile_axes() {
   assert_equals 'dispatch.relaunched rl6 claude/opus/high control' \
     "$(jq -r '"\(.event) \(.task) \(.profile.harness)/\(.profile.model)/\(.profile.effort) \(.via)"' "$dir/home/data/dispatch-record.jsonl")" \
     "the relaunch appends its new profile to the dispatch record"
-  pass "fm-control relaunch: a same-harness relaunch keeps the profile axes it was running with and records the relaunch"
+  [ "$(meta_field "$dir" rl6 spec)" = 'acme/web#5' ] || fail "the task's spec should carry across a relaunch"
+  assert_equals '["task.relaunched","rl6","acme/web#5","claude","opus","control",2]' \
+    "$(jq -c '[.event, .task, .spec, .harness, .model, .via, .v]' "$dir/home/state/fleet-ledger.jsonl")" \
+    "the relaunch is in the fleet ledger with the task's spec"
+  assert_equals "$(meta_field "$dir" rl6 spawn_gen | sed 's/^s\([0-9]*\)\..*/\1/')" "$(jq .at "$dir/home/state/fleet-ledger.jsonl")" \
+    "the relaunch is timed by the launch its task record names"
+  pass "fm-control relaunch: a same-harness relaunch keeps the profile axes and the spec it was running with and records the relaunch"
 }
 
 test_native_ultra_relaunch_preserves_profile_and_rejects_before_stop() {

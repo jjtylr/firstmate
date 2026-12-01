@@ -53,6 +53,9 @@
 # bin/fm-spawn.sh writes; waiting --spec names it for a task with no record yet.
 # <at> is the Unix time the thing happened: absent means now, and `detected`
 # on a merge means the producer only noticed it, so the record's at is null.
+# dispatched and relaunched are timed by the launch the task record names
+# (the epoch in its spawn_gen= line), which is the time a session-by-session
+# build's first phase and session start from, so neither is timed after them.
 #
 # capture appends one task.status record for every complete (newline-ended)
 # line added to a state/<task>.status log since that task's byte offset in
@@ -71,9 +74,12 @@
 # leftover ledger files so a reused task id starts at byte 0 of its fresh log.
 #
 # WAITS. A captured status line also opens and closes the task.waiting records
-# its line implies, by the status reader's own rules (bin/fm-classify-lib.sh):
-# the lines before the offset are folded again, silently, to know what was
-# open, so nothing about these waits is saved between captures. A needs-decision
+# its line implies, by the status reader's own rules (bin/fm-classify-lib.sh).
+# What was open at the offset is kept in state/.<task>.fleet-ledger-fold, saved
+# with the offset it holds for just before the offset itself; when the two
+# disagree or the file is missing, the lines before the offset are folded
+# again, silently, so a lost or stale file costs time and never a wrong wait.
+# A needs-decision
 # or blocked line the task raised about its own work opens a wait under its
 # key; resolved, captain-held, and a ship's or scout's done or failed close it.
 # A paused line opens the one wait fm:pause, which the next event closes unless
@@ -227,6 +233,7 @@ esac
 offset_path() { printf '%s/.%s.fleet-ledger-offset' "$STATE" "$1"; }
 waits_path() { printf '%s/.%s.fleet-ledger-waits' "$STATE" "$1"; }
 review_path() { printf '%s/.%s.fleet-ledger-review' "$STATE" "$1"; }
+fold_path() { printf '%s/.%s.fleet-ledger-fold' "$STATE" "$1"; }
 
 read_offset() { # <task> <out-var>: saved byte offset, 0 when absent or malformed
   local value=0
@@ -285,6 +292,18 @@ spec_of() {
     fi
   fi
   printf -v "$2" '%s' "$SPEC_VALUE"
+}
+
+# launch_at <task> <out-var>: the epoch of the launch the task record names, or `now`.
+launch_at() {
+  local line gen=''
+  if [ -f "$STATE/$1.meta" ] && [ ! -L "$STATE/$1.meta" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in spawn_gen=s[0-9]*.*) gen=${line#spawn_gen=s}; gen=${gen%%.*} ;; esac
+    done < "$STATE/$1.meta"
+  fi
+  num_ok "$gen" || gen=now
+  printf -v "$2" '%s' "$gen"
 }
 
 # append <event> <task> <at> <jq-object-of-extra-members> [jq --arg pairs...]
@@ -451,6 +470,50 @@ wait_fold() { # <task> <status-line> <kind>
   fi
 }
 
+# wait_fold_save <task> <offset>: keep the fold as it stands after <offset> bytes.
+wait_fold_save() {
+  local file key value
+  file=$(fold_path "$1")
+  {
+    printf 'offset\t%s\n' "$2"
+    printf 'pause\t%s\t%s\t=%s\n' "$W_PAUSE_OPEN" "${W_PAUSE_ON:--}" "$W_PAUSE"
+    while IFS=$'\t' read -r key value _; do
+      [ -z "$key" ] || printf 'open\t%s\t%s\n' "$key" "$value"
+    done <<< "$W_OPEN"
+    while IFS=$'\t' read -r key value _; do
+      [ -z "$key" ] || printf 'on\t%s\t%s\n' "$key" "$value"
+    done <<< "$W_ON"
+  } > "$file.tmp" && mv -f "$file.tmp" "$file"
+}
+
+# wait_fold_load <task> <offset>: 0 with the kept fold when it is the one for
+# exactly <offset> bytes; otherwise 1 with an empty fold.
+wait_fold_load() {
+  local file kind a b c matched=0
+  file=$(fold_path "$1")
+  wait_fold_reset
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  while IFS=$'\t' read -r kind a b c || [ -n "$kind" ]; do
+    case "$kind" in
+      offset) [ "$a" = "$2" ] && matched=1 ;;
+      pause) W_PAUSE_OPEN=$a W_PAUSE_ON=${b#-} W_PAUSE=${c#=} ;;
+      open) W_OPEN="${W_OPEN:+$W_OPEN$'\n'}$a"$'\t'"$b"$'\t' ;;
+      on) W_ON="${W_ON:+$W_ON$'\n'}$a"$'\t'"$b" ;;
+    esac
+  done < "$file"
+  [ "$matched" = 1 ] && return 0
+  wait_fold_reset
+  return 1
+}
+
+# wait_fold_at <task> <kind> <log> <offset>: the fold as it stands after the
+# log's first <offset> bytes, from the kept file or by folding them again.
+wait_fold_at() {
+  W_EMIT=0
+  wait_fold_load "$1" "$4" && return 0
+  [ "$4" -eq 0 ] || wait_fold_lines "$1" "$2" "$(head -c "$4" "$3")"
+}
+
 wait_fold_lines() { # <task> <kind> <lines>
   local line
   while IFS= read -r line; do
@@ -461,12 +524,11 @@ wait_fold_lines() { # <task> <kind> <lines>
 
 # Close every status-line wait the task's whole log leaves open.
 wait_fold_close_all() { # <task>; caller holds the lock
-  local task=$1 log key
+  local task=$1 log key size
   log="$STATE/$task.status"
   [ -f "$log" ] && [ ! -L "$log" ] || return 0
-  wait_fold_reset
-  W_EMIT=0
-  wait_fold_lines "$task" "$(_fm_status_kind "$log")" "$(cat "$log")" || return 1
+  size=$(wc -c < "$log") || return 1
+  wait_fold_at "$task" "$(_fm_status_kind "$log")" "$log" "${size//[[:space:]]/}" || return 1
   W_EMIT=1
   while IFS=$'\t' read -r key _; do
     [ -z "$key" ] || wait_emit "$task" "$key" '' now || return 1
@@ -514,9 +576,7 @@ capture_task() { # <task>; caller holds the lock
   complete=${data%"$tail"}
   [ -n "$complete" ] || return 0
   kind=$(_fm_status_kind "$log")
-  wait_fold_reset
-  W_EMIT=0
-  [ "$offset" -eq 0 ] || wait_fold_lines "$task" "$kind" "$(head -c "$offset" "$log")" || return 1
+  wait_fold_at "$task" "$kind" "$log" "$offset" || return 1
   W_EMIT=1
   while IFS= read -r line; do
     [ -n "${line//[[:space:]]/}" ] || continue
@@ -525,6 +585,7 @@ capture_task() { # <task>; caller holds the lock
   done <<< "${complete%$'\n'}"
   W_EMIT=0
   offset=$((offset + ${#complete}))
+  wait_fold_save "$task" "$offset" || return 1
   printf '%s\n' "$offset" > "$saved.tmp" && mv -f "$saved.tmp" "$saved"
 }
 
@@ -550,7 +611,8 @@ case "$cmd" in
   dispatched)
     capacity=$(wait_row "$2" fm:capacity) || capacity=''
     rm -f -- "$STATE/.$2".fleet-ledger-*
-    append task.dispatched "$2" now \
+    launch_at "$2" AT
+    append task.dispatched "$2" "$AT" \
       '{kind: ($kind | n), project: ($project | n), harness: ($harness | n), model: ($model | n)}' \
       --arg kind "$3" --arg project "$4" --arg harness "$5" --arg model "$6" || rc=1
     if [ -n "$capacity" ]; then
@@ -562,7 +624,8 @@ case "$cmd" in
     fi
     ;;
   relaunched)
-    append task.relaunched "$2" now \
+    launch_at "$2" AT
+    append task.relaunched "$2" "$AT" \
       '{harness: ($harness | n), model: ($model | n), via: ($via | n)}' \
       --arg harness "$3" --arg model "$4" --arg via "$5" || rc=1
     ;;

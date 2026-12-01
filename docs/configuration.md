@@ -551,6 +551,7 @@ The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate c
 ### Spec builds and the opt-in
 
 Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and carry the spec's text in its intent.
+Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and round two's bug issues read it, and refuses a spec build that names none unless it is launched with `--spec none`.
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist in `PROGRESS.md` (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session".
 Firstmate reads these spec lines from the brief:
@@ -604,10 +605,11 @@ A gap it finds goes to the next session's note, to be fixed first and recorded i
 
 After the PR opens, hand each review round's findings to the run with `bin/fm-session-runner.sh review <task-id> <findings-file>`: one `- ` line per finding, `- critical: ...` (or `[critical]`) for a correctness, security, or data-loss finding, and in round two `- partial: ...` (or `[partial]`) for one of round one's fixes that the review finds only partly done, such as `- partial: R1.3 the retry covers uploads but not resumes`.
 Round one's findings all become a checklist, written to `data/<task-id>/review-1.md`, that a fresh session fixes under a `## Review round 1` heading; a session that stops with findings still open is followed by another, as in the build, and a fresh `done` line ends the round.
-Round two fixes only its critical and partial findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines); without a spec link it refuses and changes nothing.
+Round two fixes only its critical and partial findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines, else the spec the task's record names); without a spec link it refuses and changes nothing.
 When round two holds a partial finding and the build is planned, its fix sessions run on the next model up from the spec's builder, with the builder's effort, chosen as a stuck item's step-up is, so Fable only when the Models line names it; when the line names nothing above the builder, they run on the builder.
 Either way the session's record and the report give the model and why.
 A third round is refused.
+A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
 
 ### Pi sessions
 

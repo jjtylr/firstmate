@@ -206,7 +206,7 @@ EOF
 # one of these DOD blocks, since a broken heredoc corrupts or empties the
 # generated brief content, not just the script's own syntax.
 test_ship_modes_generate_clean_briefs() {
-  local home id mode brief status
+  local home id mode brief status value
   home="$TMP_ROOT/ship-home"
   write_registry "$home"
 
@@ -227,9 +227,18 @@ test_ship_modes_generate_clean_briefs() {
     assert_grep 'never a bare number such as "PR 108"' "$brief" "$id: brief missing the full-PR-URL rule"
     assert_grep "mid-task \`working:\` line (including setup complete) is nonterminal" "$brief" \
       "$id: brief missing nonterminal working:/setup-complete gate protection"
+    assert_grep 'Say what the wait is on with one `[on=<value>]` tag before the colon, as in `paused [on=job] [at=<epoch>]: ...`' "$brief" \
+      "$id: brief does not tell the worker how to say what a wait is on"
+    for value in job other-work architect reviewer external; do
+      assert_grep "\`$value\` (" "$brief" "$id: brief does not offer the wait value $value"
+    done
     assert_no_grep "EOF" "$brief" "$id: brief leaked a heredoc EOF marker (unterminated heredoc)"
   done
-  pass "fm-brief.sh: no-mistakes/direct-PR/local-only briefs generate cleanly"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-scout-a4 some-proj --scout >/dev/null 2>&1; status=$?
+  expect_code 0 "$status" "fm-brief.sh --scout should exit 0"
+  assert_grep 'with one `[on=<value>]` tag before the colon' "$home/data/brief-scout-a4/brief.md" \
+    "a scout brief does not tell the worker how to say what a wait is on"
+  pass "fm-brief.sh: no-mistakes/direct-PR/local-only briefs generate cleanly, and ship and scout briefs teach the wait tag"
 }
 
 # --forge forgejo is the Forgejo value of the project's registered forge binding

@@ -3,7 +3,12 @@
 # through the real producers: bin/fm-spawn.sh (fake tmux, real git worktree),
 # the real watcher through bin/fm-watch-checkpoint.sh, bin/fm-pr-check.sh,
 # bin/fm-merge-local.sh, the shared PR merge outcome in bin/fm-merge-outcome-lib.sh, and
-# bin/fm-teardown.sh. docs/fleet-ledger.md owns the record contract.
+# bin/fm-teardown.sh. docs/fleet-ledger.md owns the record contract. The other
+# producers are covered where their own harness lives: the session runner in
+# tests/fm-session-runner.test.sh, a relaunch in tests/fm-control-relaunch.test.sh,
+# a tier step-up in tests/fm-tier.test.sh, a captain hold in
+# tests/fm-captain-hold-lifecycle.test.sh, a capacity deferral in
+# tests/fm-project-capacity.test.sh, and a parked PR in tests/fm-park.test.sh.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -74,11 +79,11 @@ in_home() {  # <command...>: run one real script against the case home
     PATH="$FAKEBIN:$PATH" "$@"
 }
 
-# Spawn, write status lines, poll once, land locally, clean up.
+# Spawn on a spec, write status lines, poll once, land locally, clean up.
 run_lifecycle() {
   local out
-  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off 2>&1) \
-    || fail "spawn failed: $out"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off \
+    --spec https://github.com/acme/sample/issues/7 2>&1) || fail "spawn failed: $out"
   {
     printf 'working [at=1790000000]: setup done\n'
     printf 'needs-decision [key=pick-one]: choose "a"\\b or c\n'
@@ -95,6 +100,7 @@ run_lifecycle() {
   git -C "$WT_DIR" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
     commit -qm 'landed'
   printf 'local_done_head=%s\n' "$(git -C "$WT_DIR" rev-parse HEAD)" >> "$HOME_DIR/state/$TASK.meta"
+  cp "$HOME_DIR/state/$TASK.meta" "$HOME_DIR/state/$TASK.meta.kept"
   out=$(in_home "$ROOT/bin/fm-merge-local.sh" "$TASK" 2>&1) || fail "local merge failed: $out"
   out=$(in_home "$ROOT/bin/fm-teardown.sh" "$TASK" 2>&1) || fail "teardown failed: $out"
 }
@@ -108,25 +114,38 @@ test_flag_on_records_the_task_lifecycle() {
   make_case on-lifecycle on
   run_lifecycle
 
-  jq -e -s 'all(.[]; .v == 1 and (.ts | type) == "number" and (.task | type) == "string")' \
+  jq -e -s 'all(.[]; .v == 2 and (.ts | type) == "number" and (.task | type) == "string"
+      and .spec == "acme/sample#7" and has("at") and (.at == null or (.at | type) == "number"))' \
     "$HOME_DIR/state/fleet-ledger.jsonl" >/dev/null \
-    || fail "every record must carry v, ts, event, and task: $(cat "$HOME_DIR/state/fleet-ledger.jsonl")"
-  rows=$(ledger_rows '[.event, .task] + (del(.v, .ts, .event, .task) | to_entries | map(.value))')
+    || fail "every record must carry v 2, ts, at, event, task, and the task's spec: $(cat "$HOME_DIR/state/fleet-ledger.jsonl")"
+  assert_equals 'spec=acme/sample#7' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta.kept" 2>/dev/null || true)" \
+    "the spawn did not record the spec in the task record"
+  rows=$(ledger_rows '[.event, .task] + (del(.v, .ts, .at, .spec, .event, .task) | to_entries | map(.value))')
   assert_equals "$(cat <<EOF
 ["task.dispatched","$TASK","ship","sample","claude",null]
 ["task.status","$TASK","working",null," setup done"]
 ["task.status","$TASK","needs-decision","pick-one"," choose \"a\"\\\\b or c"]
+["task.waiting","$TASK","pick-one","firstmate"]
 ["task.status","$TASK","resolved","pick-one"," [key=pick-one]  chose a"]
+["task.waiting","$TASK","pick-one",null]
 ["task.status","$TASK",null,null,"partial line without its newline finished"]
 ["task.status","$TASK","done",null," ready in branch"]
 ["task.merged","$TASK","local"]
 ["task.cleaned_up","$TASK"]
 EOF
 )" "$rows" "ledger rows"
+  assert_equals '[1790000000,null,null,null,null]' \
+    "$(ledger_rows 'select(.event == "task.status") | .at' | jq -sc .)" \
+    "a status record's at is its line's own stamp, and null for a line without one"
+  assert_equals true "$(ledger_rows 'select(.event | IN("task.merged", "task.cleaned_up")) | .at == .ts' | jq -s all)" \
+    "a record written as the thing happens has at equal to ts"
+  assert_equals "$(sed -n 's/^spawn_gen=s\([0-9]*\)\..*/\1/p' "$HOME_DIR/state/$TASK.meta.kept")" \
+    "$(ledger_rows 'select(.event == "task.dispatched") | .at')" \
+    "the dispatch is timed by the launch its task record names, which a build's first phase starts from"
   assert_not_contains "$LEDGER_AFTER_POLL" "partial line" "the poll recorded a line before its newline arrived"
   assert_contains "$LEDGER_AFTER_POLL" '"state":"needs-decision"' "the watcher poll did not record the status lines"
-  assert_absent "$HOME_DIR/state/.$TASK.fleet-ledger-offset" "cleanup left the task's ledger offset behind"
-  pass "flag on: dispatch, polled status lines, the local merge after its task's pending lines, and cleanup are recorded in order"
+  assert_equals "" "$(cd "$HOME_DIR/state" && find . -name ".$TASK.fleet-ledger-*")" "cleanup left the task's ledger files behind"
+  pass "flag on: dispatch, polled status lines with the waits they open and close, the local merge after its task's pending lines, and cleanup are recorded in order, each with the spec and its own time"
 }
 
 test_flag_on_records_a_pr_merge_once() {
@@ -148,7 +167,18 @@ test_flag_on_records_a_pr_merge_once() {
 ["task.merged",null,"pr","$pr_url"]
 EOF
 )" "$rows" "PR merge rows"
-  pass "flag on: a PR merge is recorded once, after the task's pending status lines"
+  assert_equals true "$(ledger_rows 'select(.event == "task.merged") | .at == .ts')" \
+    "a merge this home made is timed when it was made"
+  # A merge the poll only noticed has no time of its own.
+  make_case on-pr-detected on
+  (
+    # shellcheck source=bin/fm-merge-outcome-lib.sh
+    . "$ROOT/bin/fm-merge-outcome-lib.sh"
+    FM_CONFIG_OVERRIDE="$HOME_DIR/config" fm_merge_outcome_report "$HOME_DIR" "$HOME_DIR/state" "$TASK" "$pr_url" poll \
+      || fail "the detected merge outcome was not recorded"
+  ) || exit 1
+  assert_equals '["task.merged",null,"pr"]' "$(ledger_rows '[.event, .at, .via]')" "detected PR merge row"
+  pass "flag on: a PR merge is recorded once, after the task's pending status lines, with no time when it was only noticed"
 }
 
 test_flag_on_records_a_pr_registration() {
@@ -163,14 +193,31 @@ test_flag_on_records_a_pr_registration() {
   out=$(in_home "$ROOT/bin/fm-pr-check.sh" "$TASK" "$pr_url" 2>&1) || fail "PR registration failed: $out"
   out=$(in_home env FM_PR_CHECK_MERGE=1 "$ROOT/bin/fm-pr-check.sh" "$TASK" "$pr_url" 2>&1) \
     || fail "merge-time PR re-record failed: $out"
-  rows=$(ledger_rows '[.event, .state, .pr]')
+  rows=$(ledger_rows '[.event, .state, .pr, .key, .on]')
   assert_equals "$(cat <<EOF
-["task.dispatched",null,null]
-["task.status","done",null]
-["task.pr_ready",null,"$pr_url"]
+["task.dispatched",null,null,null,null]
+["task.status","done",null,null,null]
+["task.pr_ready",null,"$pr_url",null,null]
+["task.waiting",null,null,"fm:merge","josh"]
 EOF
 )" "$rows" "PR registration rows"
-  pass "flag on: registering a PR records task.pr_ready with its full URL after the task's pending status lines, and the merge-time re-record adds nothing"
+  (
+    # shellcheck source=bin/fm-merge-outcome-lib.sh
+    . "$ROOT/bin/fm-merge-outcome-lib.sh"
+    FM_CONFIG_OVERRIDE="$HOME_DIR/config" fm_merge_outcome_report "$HOME_DIR" "$HOME_DIR/state" "$TASK" "$pr_url" self \
+      || fail "the merge outcome was not recorded"
+  ) || exit 1
+  assert_equals '["task.waiting","fm:merge",null]' "$(ledger_rows '[.event, .key, .on]' | tail -n 1)" \
+    "the recorded merge did not close the wait on the captain"
+  # A task whose merges need no captain opens no wait.
+  make_case on-pr-ready-yolo on
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKEBIN/gh"
+  chmod +x "$FAKEBIN/gh"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode direct-PR --yolo on 2>&1) \
+    || fail "spawn failed: $out"
+  out=$(in_home "$ROOT/bin/fm-pr-check.sh" "$TASK" "$pr_url" 2>&1) || fail "PR registration failed: $out"
+  assert_equals '["task.dispatched","task.pr_ready"]' "$(ledger_rows .event | jq -sc .)" "PR registration rows with yolo on"
+  pass "flag on: registering a PR records task.pr_ready with its full URL after the task's pending status lines, opens a wait on the captain only when the task's merges need the captain, closes it at the merge, and the merge-time re-record adds nothing"
 }
 
 # Scaffold a real brief for TASK and print its status command, filled the way a
@@ -207,9 +254,11 @@ test_worker_status_line_is_recorded_when_written() {
   assert_equals "needs-decision [at=1790000000]: pick a lamp colour" \
     "$(cat "$HOME_DIR/state/$TASK.status")" "status log"
   assert_equals '["task.status","needs-decision"," pick a lamp colour"]' \
-    "$(ledger_rows '[.event, .state, .text]')" "ledger rows right after the append"
+    "$(ledger_rows 'select(.event == "task.status") | [.event, .state, .text]')" "ledger rows right after the append"
+  assert_equals '["task.waiting","default","firstmate",1790000000]' \
+    "$(ledger_rows 'select(.event == "task.waiting") | [.event, .key, .on, .at]')" "the wait the line opens"
   out=$(in_home "$ROOT/bin/fm-fleet-ledger.sh" capture 2>&1) || fail "backstop capture failed: $out"
-  assert_equals 1 "$(wc -l < "$HOME_DIR/state/fleet-ledger.jsonl" | tr -d ' ')" \
+  assert_equals 2 "$(wc -l < "$HOME_DIR/state/fleet-ledger.jsonl" | tr -d ' ')" \
     "ledger records after the backstop capture"
   pass "flag on: a worker's status command records its line at once, and the watcher backstop does not record it again"
 }
@@ -223,7 +272,7 @@ test_worker_status_line_is_recorded_under_a_state_override() {
     || fail "the worker status command failed: $out"
   assert_equals "blocked [at=1790000000]: need a token" "$(cat "$state_dir/$TASK.status")" "status log"
   assert_equals '["task.status","blocked"]' \
-    "$(jq -c '[.event, .state]' "$state_dir/fleet-ledger.jsonl" 2>/dev/null)" \
+    "$(jq -c 'select(.event == "task.status") | [.event, .state]' "$state_dir/fleet-ledger.jsonl" 2>/dev/null)" \
     "ledger rows right after the append"
   pass "flag on, state override outside the home: the worker's status command records its line at once"
 }
@@ -235,7 +284,7 @@ test_worker_status_line_is_recorded_under_a_relative_config_override() {
   out=$(cd "$PROJ_DIR" && run_worker_command \
     "$(worker_status_command needs-decision 'which lamp' "$HOME_DIR/state" config)" 2>&1) \
     || fail "the worker status command failed: $out"
-  assert_equals '["task.status","needs-decision"]' "$(ledger_rows '[.event, .state]')" \
+  assert_equals '["task.status","needs-decision"]' "$(ledger_rows 'select(.event == "task.status") | [.event, .state]')" \
     "ledger rows right after the append"
   pass "flag on, relative config override: a worker running elsewhere still records its line at once"
 }
@@ -288,6 +337,188 @@ test_flag_off_writes_nothing() {
   pass "flag off: the whole lifecycle leaves no ledger file, offset, or lock"
 }
 
+# Append one status line the way firstmate's own scripts do, then capture.
+status_line() {  # <line>
+  printf '%s\n' "$1" >> "$HOME_DIR/state/$TASK.status"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" capture || fail "capture failed after: $1"
+}
+
+waits() {  # the task.waiting rows so far, as [key, on, at]
+  ledger_rows 'select(.event == "task.waiting") | [.key, .on, .at]'
+}
+
+test_tagged_worker_status_lines_open_and_close_waits() {
+  local out
+  make_case on-tags on
+  mkdir -p "$HOME_DIR/data"
+  printf 'kind=ship\nspec=acme/sample#9\n' > "$HOME_DIR/state/$TASK.meta"
+  out=$(run_worker_command "$(worker_status_command 'paused [on=job]' 'the full test run')" 2>&1) \
+    || fail "the worker status command failed: $out"
+  assert_equals "paused [on=job] [at=1790000000]: the full test run" "$(cat "$HOME_DIR/state/$TASK.status")" "status log"
+  assert_equals '["task.status","paused",null," the full test run","acme/sample#9"]' \
+    "$(ledger_rows 'select(.event == "task.status") | [.event, .state, .key, .text, .spec]')" \
+    "the tagged line's status record reads as an untagged one's would"
+  assert_equals '["fm:pause","job",1790000000]' "$(waits)" "a tagged pause"
+  status_line 'working [at=1790000100]: tests green'
+  status_line 'paused: waiting'
+  status_line 'paused [on=external] [key=vendor] [at=1790000200]: the vendor sandbox'
+  status_line 'resolved [key=other] [at=1790000250]: an unrelated answer'
+  # What was open is kept between captures; losing that file changes nothing.
+  rm -f "$HOME_DIR/state/.$TASK.fleet-ledger-fold"
+  status_line 'resolved [key=vendor] [at=1790000300]: sandbox is back'
+  status_line 'needs-decision [key=plan] [on=architect] [at=1790000400]: which store'
+  status_line 'blocked [on=nobody] [at=1790000500]: a tag that is not one of the values'
+  status_line 'needs-decision [key=captain-hold-x-1] [at=1790000550]: captain hold x: relayed from another home'
+  status_line 'paused [on=other-work] [at=1790000600]: waiting for the other spec'
+  # Nor does a kept file that is for some other point in the log.
+  printf 'offset\t1\non\tghost\tjosh\nopen\tghost\tblocked\n' > "$HOME_DIR/state/.$TASK.fleet-ledger-fold"
+  status_line 'done [at=1790000700]: PR https://github.com/acme/sample/pull/3'
+  assert_equals "$(cat <<EOF
+["fm:pause","job",1790000000]
+["fm:pause",null,1790000100]
+["fm:pause","unstated",null]
+["fm:pause","external",1790000200]
+["fm:pause",null,1790000300]
+["plan","architect",1790000400]
+["default","firstmate",1790000500]
+["fm:pause","other-work",1790000600]
+["plan",null,1790000700]
+["default",null,1790000700]
+["fm:pause",null,1790000700]
+EOF
+)" "$(waits)" "waits opened and closed by status lines"
+  assert_equals true "$(ledger_rows 'select(.event == "task.waiting") | .spec == "acme/sample#9"' | jq -s all)" \
+    "a wait carries its task's spec"
+  pass "flag on: a pause is on its tag or unstated, a decision on its tag or firstmate, each closes by the status reader's own rules, a relayed captain hold opens nothing, and a lost or stale record of what was open changes no wait"
+}
+
+test_cleanup_closes_waits_left_open() {
+  local out
+  make_case on-cleanup-waits on
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off 2>&1) \
+    || fail "spawn failed: $out"
+  status_line 'blocked [key=stuck] [at=1790000000]: cannot reach the registry'
+  status_line 'paused [on=job] [at=1790000100]: a long run'
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run firstmate || fail "could not open a script wait"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run firstmate || fail "could not repeat a script wait"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:merge clear || fail "clearing a wait that is not open failed"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" cleaned_up "$TASK" || fail "cleanup record failed"
+  assert_equals "$(cat <<EOF
+["task.waiting","stuck","firstmate"]
+["task.waiting","fm:pause","job"]
+["task.waiting","fm:run","firstmate"]
+["task.waiting","stuck",null]
+["task.waiting","fm:pause",null]
+["task.waiting","fm:run",null]
+["task.cleaned_up",null,null]
+EOF
+)" "$(ledger_rows 'select(.event != "task.status" and .event != "task.dispatched") | [.event, .key, .on]')" "rows through cleanup"
+  pass "flag on: a script's wait is recorded once, clearing one that is not open writes nothing, and cleanup closes every wait still open before its own record"
+}
+
+# A brief for another task of the case's home, with extra lines in its spec.
+write_brief() {  # <task> <firstmate-spec-line>...
+  local task=$1
+  shift
+  mkdir -p "$HOME_DIR/data/$task"
+  {
+    printf "# Task\n## Captain's intent\nReview the work.\n\n## Firstmate spec\n"
+    printf '%s\n' "$@"
+  } > "$HOME_DIR/data/$task/brief.md"
+}
+
+test_review_worker_takes_the_spec_of_what_it_reviews() {
+  local out pr_url=https://github.com/acme/sample/pull/9
+  make_case on-review on
+  # The reviewed task is in this home, on a spec, with one round already handed over.
+  printf 'kind=ship\nspec=acme/sample#7\npr=%s\n' "$pr_url" > "$HOME_DIR/state/built.meta"
+  mkdir -p "$HOME_DIR/data/built"
+  : > "$HOME_DIR/data/built/review-1.md"
+  write_brief "$TASK" 'Review of: built'
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout 2>&1) || fail "review spawn failed: $out"
+  assert_equals 'spec=acme/sample#7' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta")" "the review task's recorded spec"
+  assert_equals "[\"review.started\",\"$TASK\",\"acme/sample#7\",\"built\",\"$pr_url\",2]" \
+    "$(ledger_rows 'select(.event == "review.started") | [.event, .task, .spec, .of, .pr, .round]')" "review of a task in this home"
+  assert_equals true "$(ledger_rows 'select(.event == "task.dispatched") | .spec == "acme/sample#7"')" \
+    "the review worker's own records carry the spec"
+  pass "flag on: a review of a task this home holds takes that task's spec and opens the next round"
+}
+
+test_review_worker_reads_the_spec_a_pull_request_closes() {
+  local out pr_url=https://github.com/acme/sample/pull/12
+  make_case on-review-pr on
+  cat > "$FAKEBIN/gh" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  "pr view https://github.com/acme/sample/pull/12 --json body --jq .body")
+    printf 'Adds the stage log.\n\nCloses #41\n' ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$FAKEBIN/gh"
+  write_brief "$TASK" "- Review of: $pr_url"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout 2>&1) || fail "review spawn failed: $out"
+  assert_equals 'spec=acme/sample#41' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta")" "the review task's recorded spec"
+  assert_equals "[\"review.started\",\"acme/sample#41\",null,\"$pr_url\",null]" \
+    "$(ledger_rows 'select(.event == "review.started") | [.event, .spec, .of, .pr, .round]')" "review of a pull request"
+  # A pull request that closes nothing names no spec, and the review still starts.
+  make_case on-review-nospec on
+  printf '#!/usr/bin/env bash\nprintf "Part of acme/sample#41\\n"\n' > "$FAKEBIN/gh"
+  chmod +x "$FAKEBIN/gh"
+  write_brief "$TASK" "Review of: $pr_url"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout 2>&1) || fail "review spawn failed: $out"
+  assert_equals '' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta" || true)" "a review with no closing reference records no spec"
+  assert_equals '["review.started",null]' "$(ledger_rows 'select(.event == "review.started") | [.event, .spec]')" \
+    "review of a pull request that closes nothing"
+  pass "flag on: a review of a pull request takes the spec its body closes, and none when it closes nothing"
+}
+
+test_spawn_reads_and_requires_a_spec() {
+  local out rc
+  make_case on-spec-line on
+  write_brief "$TASK" 'Build it.' '- **Spec:** https://github.com/acme/sample/issues/15'
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off --spec acme/other#2 2>&1) && rc=0 || rc=$?
+  [ "$rc" -ne 0 ] || fail "a --spec that disagrees with the brief's Spec: line was accepted: $out"
+  assert_contains "$out" "disagrees with the brief's Spec: line, which names acme/sample#15" "the disagreement refusal"
+  assert_absent "$HOME_DIR/state/$TASK.meta" "a refused spawn published a task record"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off 2>&1) \
+    || fail "spawn with a Spec: line failed: $out"
+  assert_equals 'spec=acme/sample#15' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta")" "the spec read from the brief"
+
+  make_case on-spec-bad on
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off --spec sample-15 2>&1) && rc=0 || rc=$?
+  [ "$rc" -ne 0 ] || fail "a malformed --spec was accepted: $out"
+  assert_contains "$out" "--spec must be <owner>/<repo>#<n>, a GitHub issue URL, or none" "the malformed --spec refusal"
+
+  # A spec build must name its spec, or say it has none.
+  make_case on-spec-build on
+  {
+    cat "$HOME_DIR/data/$TASK/brief.md"
+    printf '\n# Spec build\nThis is a spec build: keep its notes and sessions as this section says.\n'
+  } > "$HOME_DIR/data/$TASK/brief.tmp"
+  mv "$HOME_DIR/data/$TASK/brief.tmp" "$HOME_DIR/data/$TASK/brief.md"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off 2>&1) && rc=0 || rc=$?
+  [ "$rc" -ne 0 ] || fail "a spec build with no spec was launched: $out"
+  assert_contains "$out" "is a spec build and names no spec; pass --spec" "the spec build refusal"
+  assert_absent "$HOME_DIR/state/$TASK.meta" "a refused spec build published a task record"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off --spec none 2>&1) \
+    || fail "a spec build with --spec none failed: $out"
+  assert_equals '' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta" || true)" "--spec none records no spec"
+  assert_equals '["task.dispatched",null]' "$(ledger_rows '[.event, .spec]')" "a task with no spec has a null spec"
+  pass "a spawn takes its spec from --spec or the brief's Spec: line, refuses the two disagreeing, and refuses a spec build that names none"
+}
+
+test_flag_off_spawn_still_records_the_spec() {
+  local out leftovers
+  make_case off-spec off
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off --spec acme/sample#7 2>&1) \
+    || fail "spawn failed: $out"
+  assert_equals 'spec=acme/sample#7' "$(grep '^spec=' "$HOME_DIR/state/$TASK.meta")" "the task record's spec with the ledger off"
+  leftovers=$(cd "$HOME_DIR/state" && find . -name '*fleet-ledger*')
+  assert_equals "" "$leftovers" "ledger files with the flag absent"
+  pass "flag off: the task record still names its spec, and no ledger file is written"
+}
+
 test_flag_on_records_the_task_lifecycle
 test_flag_on_records_a_pr_merge_once
 test_flag_on_records_a_pr_registration
@@ -298,3 +529,9 @@ test_worker_status_command_fails_when_the_append_fails
 test_worker_status_line_lands_when_the_ledger_fails
 test_worker_status_line_with_the_flag_absent
 test_flag_off_writes_nothing
+test_tagged_worker_status_lines_open_and_close_waits
+test_cleanup_closes_waits_left_open
+test_review_worker_takes_the_spec_of_what_it_reviews
+test_review_worker_reads_the_spec_a_pull_request_closes
+test_spawn_reads_and_requires_a_spec
+test_flag_off_spawn_still_records_the_spec

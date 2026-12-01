@@ -12,7 +12,9 @@
 # status_line_verb / status_open_decisions / status_open_decisions_incremental
 # functions over crafted status files and assert their folded output, never the
 # fold's own source text. Also covers status_event_recorded: a recorded line
-# stays recorded across a later resolved line for its key. Also covers
+# stays recorded across a later resolved line for its key. Also covers the
+# "[on=<value>]" wait tag: status_line_on reads it, and a tagged line reads
+# exactly as the same line without it in every other reader. Also covers
 # status_key_closing_verb, which reports how
 # the status side currently reads one key so a consumer can tell a settled key
 # from one handed to a durable captain-held task (bin/fm-captain-hold.sh
@@ -604,3 +606,74 @@ test_recorded_line_stays_recorded_across_a_resolve() {
 }
 
 test_recorded_line_stays_recorded_across_a_resolve
+
+# Every per-line reading of <line> that a supervisor acts on, one per line.
+line_readings() {  # <status-line>
+  local verb note key at until
+  status_line_verb "$1" verb
+  status_line_note "$1" note
+  key=$(_fm_decision_key "$1") || key='(invalid)'
+  at=$(status_line_at_epoch "$1") || at='(none)'
+  until=$(status_paused_until "$1") || until='(none)'
+  printf 'verb=%s\nnote=%s\nkey=%s\nat=%s\nuntil=%s\n' "$verb" "$note" "$key" "$at" "$until"
+  status_prefix_unrecognized "$1" && printf 'unrecognized\n'
+  status_is_captain_relevant "$1" && printf 'captain-relevant\n'
+  status_is_terminal_verb "$1" && printf 'terminal\n'
+  status_is_paused "$1" && printf 'paused\n'
+  return 0
+}
+
+test_wait_tag_changes_no_other_reading() {
+  local dir plain tagged value line got
+  dir=$(case_dir wait-tag)
+  # The same log twice: once as written today, once with a wait tag on every
+  # line that can carry one, in each position a writer might put it.
+  plain="$dir/plain.status"
+  tagged="$dir/tagged.status"
+  : > "$plain"
+  : > "$tagged"
+  while IFS='|' read -r line value; do
+    printf '%s\n' "${line//@/}" >> "$plain"
+    printf '%s\n' "${line//@/$value}" >> "$tagged"
+    assert_equals "$(line_readings "${line//@/}")" "$(line_readings "${line//@/$value}")" \
+      "a wait tag changed how this line reads: ${line//@/$value}"
+  done <<'EOF'
+working@ [at=1790000000]: setup done|
+needs-decision@ [key=pick-one] [at=1790000010]: choose a or b| [on=architect]
+resolved [key=pick-one] [at=1790000020]: chose a|
+paused [key=suite]@ [at=1790000030]: the full suite, until 2026-12-01T10:30Z| [on=job]
+resolved [key=suite] [at=1790000040]: suite is green|
+blocked@: cannot reach the registry| [on=external]
+needs-decision [key=captain-hold-api-1] [until=2026-12-24]@ [at=1790000050]: captain hold api: which plan| [on=josh]
+paused [at=1790000060]@: waiting for the other spec| [on=other-work]
+EOF
+  assert_equals "$(status_open_decisions "$plain" ship)" "$(status_open_decisions "$tagged" ship)" \
+    "wait tags changed the open decisions"
+  assert_equals "$(status_own_open_decisions "$plain")" "$(status_own_open_decisions "$tagged")" \
+    "wait tags changed the task's own open decisions"
+  assert_equals "$(status_open_decisions_incremental "$plain" '' timed)" "$(status_open_decisions_incremental "$tagged" '' timed)" \
+    "wait tags changed the timed open decisions"
+  assert_equals "$(status_current_line "$plain" ship)" "$(status_current_line "$tagged" ship)" \
+    "wait tags changed the log's current declaration"
+  got=$(status_declared_wait_line "$tagged")
+  assert_equals 'paused [at=1790000060] [on=other-work]: waiting for the other spec' "$got" \
+    "the declared wait is the tagged pause, byte for byte"
+  assert_equals "$(status_declared_wait_line "$plain")" "${got/ \[on=other-work\]/}" \
+    "wait tags changed which line is the declared wait"
+  assert_equals "$(status_pause_age "$(status_declared_wait_line "$plain")" 7 1790000100)" \
+    "$(status_pause_age "$got" 7 1790000100)" "a wait tag changed a pause's age"
+  # The tag's own reader: one well-formed value before the first colon.
+  assert_equals architect "$(status_line_on 'needs-decision [key=pick-one] [on=architect] [at=1790000010]: choose')" "a tag after the key"
+  assert_equals job "$(status_line_on 'paused [on=job]: tests')" "a tag with no other field"
+  assert_equals other-work "$(status_line_on 'paused [at=10:30] [on=other-work]: a readable stamp before it')" "a tag after a readable stamp"
+  for line in 'paused: tests' 'paused [on=]: tests' 'paused [on=someone]: tests' 'paused [on=job] [on=external]: tests' \
+    'paused: [on=job] in the note' 'paused [on=job' 'paused [on=Job]: tests'; do
+    if value=$(status_line_on "$line"); then fail "read a wait tag '$value' from: $line"; fi
+  done
+  for value in $FM_CLASSIFY_WAIT_ON_VALUES; do
+    assert_equals "$value" "$(status_line_on "paused [on=$value] [at=1790000000]: x")" "the value $value"
+  done
+  assert_equals 10 "$(printf '%s\n' $FM_CLASSIFY_WAIT_ON_VALUES | wc -l | tr -d ' ')" "the number of wait values"
+  pass "a wait tag is read only by its own reader: the verb, note, key, time, and every fold of a tagged log read exactly as the untagged one"
+}
+test_wait_tag_changes_no_other_reading

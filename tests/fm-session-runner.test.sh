@@ -974,6 +974,228 @@ test_spec_build_opt_in() {
   pass 'spec builds opt in by their Build shape'
 }
 
+# --- the opt-in fleet activity ledger (docs/fleet-ledger.md) ------------------
+
+# ledger_on: turn this home's ledger on for one case, empty, with w1 on a spec.
+ledger_on() {
+  rm -f "$STATE/fleet-ledger.jsonl" "$STATE"/.w1.fleet-ledger-*
+  : > "$CONFIG/fleet-ledger"
+  printf 'spec=acme/widgets#77\n' >> "$STATE/w1.meta"
+}
+ledger_off() { rm -f "$CONFIG/fleet-ledger" "$STATE/fleet-ledger.jsonl" "$STATE"/.w1.fleet-ledger-*; }
+ledger_rows() { jq -c "$1" "$STATE/fleet-ledger.jsonl" 2>/dev/null; }  # <jq filter>
+ledger_capture() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-fleet-ledger.sh" capture; }
+checklist_time() { git -C "$WORKTREE" log -1 --format=%ct fm/w1 -- PROGRESS.md; }
+# The issue tracker stand-in these cases file bugs with, and its empty call log.
+ledger_tracker() {
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$FM_TEST_GH_CALLS"' \
+    'printf "created: https://github.com/acme/widgets/issues/9\n"' > "$FM_SESSION_RUNNER_GH"
+  chmod +x "$FM_SESSION_RUNNER_GH"
+  : > "$FM_TEST_GH_CALLS"
+  : > "$FM_TEST_GH_CALLS.n"
+}
+
+test_ledger_records_phases_progress_step_up_and_stop() {
+  local planned_at passed_at rows
+  MODEL0=claude-opus-5-5
+  reset
+  ledger_on
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-sonnet-5-5 medium'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  planned_at=$(checklist_time)
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  passed_at=$(checklist_time)
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  next_session 4 ''
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 300)))" 'the stuck item moves up a model'
+  next_session 5 ''
+  assert_equals no-progress "$(run_task $((T0 + 5 * HOUR + 300)))" 'and the build stops when it fails there too'
+  assert_equals stopped "$(run_task $((T0 + 5 * HOUR + 400)))" 'a stopped run stays stopped'
+  rows=$(ledger_rows 'select(.event != "build.stopped" and .event != "task.waiting") | [.event, .at, .spec] + (del(.v, .ts, .at, .event, .task, .spec) | to_entries | map(.value))')
+  assert_equals "$(cat <<EOF
+["build.phase",$T0,"acme/widgets#77","plan"]
+["build.progress",$planned_at,"acme/widgets#77",0,3]
+["build.phase",$((T0 + HOUR + 300)),"acme/widgets#77","build"]
+["build.progress",$passed_at,"acme/widgets#77",1,3]
+["build.step_up",$((T0 + 4 * HOUR + 300)),"acme/widgets#77","2","claude-sonnet-5-5","claude-opus-5-5"]
+EOF
+)" "$rows" 'the phases, the items passing, and the step-up, each with its own time'
+  assert_contains "$(ledger_rows 'select(.event == "build.stopped") | [.spec, .reason]')" \
+    '["acme/widgets#77","item 2 did not pass on the next model up either' 'the stop gives its reason'
+  assert_equals '["fm:run","firstmate"]' "$(ledger_rows 'select(.event == "task.waiting") | [.key, .on]')" \
+    'and opens one wait on firstmate, not one per pass'
+  jq -e -s 'all(.[]; .v == 2 and (.ts | type) == "number" and .task == "w1")' "$STATE/fleet-ledger.jsonl" >/dev/null \
+    || fail "every record carries v 2, ts, and its task: $(cat "$STATE/fleet-ledger.jsonl")"
+  # Firstmate lets the run go on, as by raising its limit.
+  fm_session_runner_set "$STATE" w1 outcome=running reason= idle_streak=0
+  run_task $((T0 + 5 * HOUR + 500)) >/dev/null
+  assert_equals '["fm:run",null]' "$(ledger_rows 'select(.event == "task.waiting") | [.key, .on]' | tail -n 1)" \
+    'a run that goes on closes the wait'
+  ledger_off
+  MODEL0=
+  pass 'ledger on: the plan and build phases, items passing, a step-up, and a stop with its wait are recorded'
+}
+
+test_ledger_records_quick_checks_and_review_rounds() {
+  local out rc i findings=$TMP_ROOT/findings.md
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  reset
+  ledger_on
+  ledger_tracker
+  : > "$FM_TEST_PI_CALLS"
+  printf '%s\n' '{"rules":[{"when":"review","use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"xhigh","provider":"codex"},"facts":["review:claude"]}]}' \
+    > "$CONFIG/crew-dispatch.json"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  i=0
+  while [ -z "$(ledger_rows 'select(.event == "check.done")')" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_equals "$(printf '%s\n' '["check.started","acme/widgets#77",2,"1"]' '["check.done","acme/widgets#77",2,"1","clear"]')" \
+    "$(ledger_rows 'select(.event | startswith("check.")) | [.event, .spec, .session, .item] + (if .status then [.status] else [] end)')" \
+    'a quick check is recorded when it starts and when it ends, with its result'
+  assert_equals true "$(ledger_rows 'select(.event | startswith("check.")) | .at' | jq -s '.[0] <= .[1]')" 'each at its own time'
+  # Round one: every finding is fixed; a fresh done line ends the round.
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 3 * HOUR))
+  printf '%s\n' '- critical: a half piece is marked whole' '- the sweep log names the wrong bucket' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 1 is taken: $out"
+  FM_TEST_NEXT_START=$((T0 + 4 * HOUR))
+  run_task $((T0 + 4 * HOUR)) >/dev/null
+  progress 'R1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. half piece' '- [x] R1.2. sweep log'
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 5 * HOUR)) >> "$STATE/w1.status"
+  ledger_capture
+  idle_at $((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR + 60)) >/dev/null
+  # Round two: the critical finding is fixed and the other filed.
+  printf '%s\n' '- critical: resume can double-count a piece' '- the progress bar flickers' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 2 is taken: $out"
+  assert_equals "$(cat <<EOF
+["review.findings","acme/widgets#77",1,2,0,0]
+["review.done","acme/widgets#77",1,$((T0 + 5 * HOUR))]
+["review.findings","acme/widgets#77",2,1,1,0]
+EOF
+)" "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .spec, .round] + (if .event == "review.done" then [.at] else [.to_fix, .filed, .partial] end)')" \
+    "each round's findings are recorded, and round one is done at its done line's own time"
+  assert_equals 1 "$(ledger_rows 'select(.event == "task.status" and .state == "done" and .at == '$((T0 + 3 * HOUR))')' | wc -l | tr -d ' ')" \
+    "the build's own done line is recorded once and ends no round"
+  # A round with nothing to fix is done at once.
+  reset
+  ledger_on
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  printf '%s\n' '- a typo in a log line' > "$findings"
+  review "$findings" >/dev/null 2>&1
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
+  run_task $((T0 + 3 * HOUR)) >/dev/null
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 4 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 4 * HOUR))
+  run_task $((T0 + 4 * HOUR + 60)) >/dev/null
+  review "$findings" >/dev/null 2>&1
+  assert_equals '[["review.findings",2,0,1],["review.done",2,null,null]]' \
+    "$(ledger_rows 'select(.round == 2) | [.event, .round, .to_fix, .filed]' | jq -sc .)" \
+    'a round two that only files bugs is recorded with its findings and done at once'
+  # A round two with a partly done fix records its move up a model.
+  round_one_done
+  ledger_on
+  printf '%s\n' '- partial: R1.1 resume still retries forever' > "$findings"
+  review "$findings" >/dev/null 2>&1
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR)) >/dev/null
+  assert_equals '["R2","claude-opus-5-5","claude-fable-5-2"]' "$(ledger_rows 'select(.event == "build.step_up") | [.item, .from, .to]')" \
+    "round two's move up a model is recorded against the round"
+  assert_equals '[2,1,0,1]' "$(ledger_rows 'select(.event == "review.findings") | [.round, .to_fix, .filed, .partial]')" \
+    'with the partly done fix counted'
+  ledger_off
+  unset FM_SESSION_RUNNER_GH
+  pass 'ledger on: quick checks, review findings, a round done, and a round moved up a model are recorded'
+}
+
+test_ledger_follows_a_one_conversation_spec_build() {
+  local out rc first second findings=$TMP_ROOT/findings.md
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  reset
+  ledger_on
+  ledger_tracker
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1; } > "$DATA/w1/launch-brief.md"
+  progress 'plan' '- [ ] 1. pieces' '- [ ] 2. resume'
+  first=$(checklist_time)
+  assert_equals skip "$(run_task $((T0 + 600)))" 'the runner does not drive a one-conversation spec build'
+  assert_equals skip "$(run_task $((T0 + 660)))" 'at any pass'
+  progress 'item 1' '- [x] 1. pieces' '- [ ] 2. resume'
+  git -C "$WORKTREE" commit -q --allow-empty -m 'unrelated work'
+  second=$(checklist_time)
+  run_task $((T0 + 720)) >/dev/null
+  assert_equals "$(printf '["build.progress",%s,"acme/widgets#77",0,2]\n["build.progress",%s,"acme/widgets#77",1,2]\n' "$first" "$second")" \
+    "$(ledger_rows '[.event, .at, .spec, .passing, .total]')" \
+    "its items passing are recorded as its committed checklist changes, timed by the checklist's commit, once each"
+  [ ! -e "$STATE/w1.session-runner" ] || fail 'following its checklist started a session-by-session run'
+  # Its review rounds are recorded by the same command; firstmate sends the checklist.
+  printf '%s\n' '- the retry never stops' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'a round cannot start before the build is done'
+  assert_contains "$out" 'has not finished its build' 'and says why'
+  printf 'done [at=%s]: PR https://example.test/pr/5\n' $((T0 + HOUR)) >> "$STATE/w1.status"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 1 is recorded: $out"
+  assert_contains "$out" 'round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session, so send them to its worker' \
+    'firstmate is told to send the findings'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. the retry never stops' 'the checklist is written'
+  [ ! -e "$STATE/w1.session-runner" ] || fail 'recording a round started a session-by-session run'
+  printf 'done [at=%s]: PR https://example.test/pr/5 (round 1 fixed)\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  ledger_capture
+  printf '%s\n' '- critical: a piece is lost' '- a log line is noisy' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 2 is recorded: $out"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title a log line is noisy' \
+    "round two's other finding is filed on the tracker of the spec the task record names"
+  assert_equals "$(cat <<EOF
+["review.findings",1,1,0]
+["review.done",1,null,null]
+["review.findings",2,1,1]
+EOF
+)" "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .round, .to_fix, .filed]')" 'its rounds are in the ledger'
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'a third round is refused'
+  # A build that is not a spec build keeps the refusal.
+  printf '# Task\nNo spec build here.\n' > "$DATA/w1/launch-brief.md"
+  rm -f "$DATA/w1"/review-*.md
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 1 "$rc" 'an ordinary task takes no review round'
+  assert_contains "$out" 'is not a session-by-session build' 'and says why'
+  ledger_off
+  unset FM_SESSION_RUNNER_GH
+  pass 'ledger on: a one-conversation spec build has its items passing and its review rounds recorded'
+}
+
+test_ledger_off_writes_nothing() {
+  reset
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_equals '' "$(cd "$STATE" && find . -name '*fleet-ledger*')" 'ledger files with the flag absent'
+  pass 'ledger off: a run leaves no ledger file'
+}
+
 test_pi_session_reads_pi_usage() {
   local pidir
   reset pi
@@ -1025,4 +1247,8 @@ test_review_rounds
 test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
 test_spec_build_opt_in
+test_ledger_records_phases_progress_step_up_and_stop
+test_ledger_records_quick_checks_and_review_rounds
+test_ledger_follows_a_one_conversation_spec_build
+test_ledger_off_writes_nothing
 test_pi_session_reads_pi_usage

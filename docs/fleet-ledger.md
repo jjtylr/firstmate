@@ -31,6 +31,7 @@ Readers must ignore members and events they do not recognize, so later versions 
 It comes from the source of the thing: a status line's own `[at=<epoch>]` stamp, the commit that changed a checklist, the moment a session or a check started or ended.
 It is `null` for a status line that carries no readable stamp and for a merge firstmate only noticed on a later poll; `ts` is then no more than the latest the thing can have happened.
 A record written as the thing happens has `at` equal to `ts`.
+`task.dispatched` and `task.relaunched` are timed by the launch itself, the moment the worker's session counts from, so a build's first `build.phase` record is never timed before its `task.dispatched`: the two carry the same `at`, a few seconds before the dispatch record's `ts`.
 
 `spec` is the tracker issue the task's job works toward.
 A task gets it at launch, from `bin/fm-spawn.sh --spec`, from a `Spec:` line in its instructions, or, for a review, from the reviewed task or the issue the reviewed pull request closes; `bin/fm-spawn.sh`'s header owns that order.
@@ -151,11 +152,11 @@ Opening one of these waits again with the same `on`, or closing one that is not 
 Example:
 
 ```json
-{"v":2,"ts":1790132857,"at":1790132857,"event":"task.dispatched","task":"build-290","spec":"acme/webapp#290","kind":"ship","project":"webapp","harness":"claude","model":"claude-fable-5-2"}
-{"v":2,"ts":1790132857,"at":1790132851,"event":"build.phase","task":"build-290","spec":"acme/webapp#290","phase":"plan"}
+{"v":2,"ts":1790132857,"at":1790132851,"event":"task.dispatched","task":"build-290","spec":"acme/webapp#290","kind":"ship","project":"webapp","harness":"claude","model":"claude-fable-5-2"}
+{"v":2,"ts":1790132910,"at":1790132851,"event":"build.phase","task":"build-290","spec":"acme/webapp#290","phase":"plan"}
 {"v":2,"ts":1790134001,"at":1790133920,"event":"build.progress","task":"build-290","spec":"acme/webapp#290","passing":0,"total":4}
 {"v":2,"ts":1790134001,"at":1790134001,"event":"build.phase","task":"build-290","spec":"acme/webapp#290","phase":"build"}
-{"v":2,"ts":1790134003,"at":1790134003,"event":"task.relaunched","task":"build-290","spec":"acme/webapp#290","harness":"claude","model":"claude-fable-5-2","via":"control"}
+{"v":2,"ts":1790134006,"at":1790134003,"event":"task.relaunched","task":"build-290","spec":"acme/webapp#290","harness":"claude","model":"claude-fable-5-2","via":"control"}
 {"v":2,"ts":1790136500,"at":1790136410,"event":"build.progress","task":"build-290","spec":"acme/webapp#290","passing":1,"total":4}
 {"v":2,"ts":1790136501,"at":1790136501,"event":"check.started","task":"build-290","spec":"acme/webapp#290","session":2,"item":"1"}
 {"v":2,"ts":1790136590,"at":1790136590,"event":"check.done","task":"build-290","spec":"acme/webapp#290","session":2,"item":"1","status":"clear"}
