@@ -508,7 +508,10 @@ The pull request must either drop `PROGRESS.md` from the branch before it opens 
   Tried and fixed: the first assertion expected one phase from two ticks.
 - Session 13: review round 1's R1.7, R1.9, R1.10 with R1.11, R1.12, and R1.13 pass (44 of 44 in the climb file, about four minutes); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
   Committed as one commit, since the six fixes share the climb library, its test file, and the docs section.
+- Session 14: review round 2's R2.1 to R2.11 pass, each committed (R2.1 to R2.3 in one commit, since all three rewrite the fence and the delivery check together); `tests/fm-session-runner-climb.test.sh` 49 of 49 (about twelve minutes on a loaded machine; the old suite took about nine there), `tests/fm-session-runner.test.sh` 30 of 30 unchanged, the new `tests/fm-pr-merge.test.sh` case passes, `bin/fm-lint.sh` clean on the changed files, and `bin/fm-doc-audience-check.sh` clean on a copy without `PROGRESS.md`.
+  The final climb run printed all 49 passes and its completion marker, then a stray "command not found" because two comment-only lint directives were added to the test file while bash was still reading it; only comments changed after that run started, so it was not rerun.
+  Live checks of the new fence on real Claude and Pi workers are under R2.1 above.
 
 ## Last good commit
 
-Review round 1: every finding fixed (the commit that ticks R1.7 to R1.13).
+Review round 2: every finding fixed (the commit that records session 14).
