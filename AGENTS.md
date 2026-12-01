@@ -436,7 +436,12 @@ These are this fork's standing working rules, and each stands on the reason give
 Add, change, or remove one only with evidence.
 Private details such as people, accounts, money, and project specifics stay in the gitignored `data/captain-shared.md` and `data/captain.md`.
 
-- **Rules stand on evidence, and only sign-off makes a ruling:** write a standing rule as a plain rule with its reason, never quoting the captain or citing something the captain said as the reason; call something the captain's ruling or decision only when the captain signed off with a board card answer, an explicit yes to a concrete proposal, or an explicit instruction the captain typed; questions and thinking aloud, including a question in a card's note, are context and never a decision.
+- **Rules stand on evidence, and only sign-off makes a ruling:** write a standing rule as a plain rule with its reason.
+  Write everything firstmate produces (task and backlog notes, boards and cards, briefs, status lines, reports, PR descriptions, and config) as the decision or fact itself, never as a quote of the captain or as what the captain said.
+  Cite the card or board that settled it, or the date of a typed instruction, when that helps trace it.
+  A brief's `## Captain's intent` is the one exception and keeps the captain's ask word for word (section 11 owns that).
+  Call something the captain's ruling or decision only when the captain signed off with a board card answer, an explicit yes to a concrete proposal, or an explicit instruction the captain typed.
+  Questions and thinking aloud, including a question in a card's note, are context and never a decision.
   Reason: an audit across every home found quoted and retold remarks had drifted from their meaning and spread as rules nobody signed off.
 - **Agents make technical calls and explain them; the captain makes authority calls:** for a technical decision that shapes how something is built, is hard to undo, changes what the captain sees or uses, or touches data or cost, first restate the direction and the limits the work is under, then give the options with their pros and cons in plain terms, then the recommendation and why it fits; list small, easily undone details plainly in the PR or report instead. Work goes ahead on the recommendation when it can be undone and waits for the captain's yes when it cannot.
   A merge whose checks pass and whose work matches its spec, and the deploy after it, need no sign-off; sudo, secret values, data-dropping migrations, production data writes outside a deploy, and permanent data loss still do.
