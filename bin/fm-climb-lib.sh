@@ -2126,6 +2126,8 @@ fm_climb_task() {
   fm_session_runner_config "$config" || { printf 'off\n'; return 0; }
   outcome=$(fm_session_runner_get "$state" "$id" outcome)
   case "$outcome" in finished | stopped) printf '%s\n' "$outcome"; return 0 ;; esac
+  # A climb that goes on after a stop clears the fleet ledger wait the stop opened.
+  _fm_sr_ledger_resumed "$state" "$id"
   # A decision, blocker, wait, or unread steer of the task's window pauses it.
   fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
   if [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
