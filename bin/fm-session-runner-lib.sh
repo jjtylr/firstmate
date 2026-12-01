@@ -163,13 +163,19 @@ fm_session_runner_opted_in() {
 #                 session with that section: plan first, then one item each
 #   legacy        a brief carrying FM_SESSION_RUNNER_LINE without the spec
 #                 build section: one item each, as before plans and models
-#   unscaffolded  the spec asks for session by session, and the brief has
-#                 neither the section nor the line
+#   climb         a spec build whose spec's Build shape is climb
+#   unscaffolded  the spec asks for session by session or a climb, and the
+#                 brief lacks the spec build section (and, for session by
+#                 session, the line)
 #   skip          anything else
 fm_session_runner_mode() {
   local brief=$1 spec=$2 marker=0 forced=0
   grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null && marker=1
   grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null && forced=1
+  if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
+    if [ "$marker" = 1 ]; then printf 'climb\n'; else printf 'unscaffolded\n'; fi
+    return 0
+  fi
   if [ "$(_fm_sr_kv "$spec" shape)" = session-by-session ] || [ "$forced" = 1 ]; then
     if [ "$marker" = 1 ]; then printf 'planned\n'
     elif [ "$forced" = 1 ]; then printf 'legacy\n'
@@ -218,16 +224,24 @@ _fm_sr_model_effort() {
 
 # fm_session_runner_spec <brief-file> prints the spec lines it reads, one
 # key=value each:
-#   shape     session-by-session, one-session, tickets, or the line's own text
+#   shape     session-by-session, one-session, tickets, climb, or the line's
+#             own text
+#   climb     script or judged, from a climb's Build shape (its kind after an
+#             em dash, en dash, or hyphen)
 #   models    rules, when the Models line defers to firstmate's rules
-#   plan, build   <model>[:<effort>]
+#   plan, build, scorer   <model>[:<effort>]
+#   judges    other-family
 #   low, high     the range's two ends, lowest first
-#   sessions, hours, items   from the Planned line
-# A Models line that cannot be read prints error=<why> instead of its keys; it
-# must name a build model, and a plan model too when the shape is session by
-# session.
+#   sessions, hours, items, rounds   from the Planned line, the estimate
+#   limit_rounds, limit_hours, limit_tokens   a climb's caps, from its Limits
+#             line, 10, 6 and 20000000 for any part it leaves out
+# A line that cannot be read prints error=<why> instead of its keys. The
+# Models line must name a build model, a plan model too when the shape is
+# session by session, and a scorer model and no plan model or range in a
+# climb; scorer and judges are words of a climb only.
 fm_session_runner_spec() {
-  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape=''
+  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape='' kind
+  local scorer='' judges=''
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^build shape:') || line=
   if [ -n "$line" ]; then
     low=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//' | tr '[:upper:]' '[:lower:]')
@@ -235,9 +249,20 @@ fm_session_runner_spec() {
       'session by session'* | session-by-session*) shape='session-by-session' ;;
       'one session'*) shape='one-session' ;;
       tickets*) shape=tickets ;;
+      climb | climb[!a-z]*) shape=climb ;;
       *) shape=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//') ;;
     esac
     printf 'shape=%s\n' "$shape"
+    if [ "$shape" = climb ]; then
+      # The architect writes an em dash before the kind; an en dash or a hyphen
+      # reads the same, since specs are typed by hand.
+      kind=$(printf '%s' "$low" | perl -CSD -ne 'print lc $1 if /^climb\s*(?:\x{2014}|\x{2013}|-+)\s*(script|judged)\b/i')
+      if [ -n "$kind" ]; then
+        printf 'climb=%s\n' "$kind"
+      else
+        printf 'error=the Build shape line says climb but not script or judged\n'
+      fi
+    fi
   fi
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^models:') || line=
   if [ -n "$line" ]; then
@@ -256,6 +281,23 @@ fm_session_runner_spec() {
       case "$role" in
         plan | planning | planner)
           plan=$(_fm_sr_model_effort "$value") || err="the plan model '$value' is not one model id and an effort"
+          [ "$shape" != climb ] || err="a climb names no plan model"
+          ;;
+        scorer)
+          if [ "$shape" != climb ]; then
+            err="'$role' is not plan, build, or range"
+          else
+            scorer=$(_fm_sr_model_effort "$value") || err="the scorer model '$value' is not one model id and an effort"
+          fi
+          ;;
+        judges)
+          if [ "$shape" != climb ]; then
+            err="'$role' is not plan, build, or range"
+          elif [ "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ' | sed 's/ $//')" = 'other family' ]; then
+            judges=other-family
+          else
+            err="judges takes only 'other family', not '$value'"
+          fi
           ;;
         build | builder)
           build=$(_fm_sr_model_effort "$value") || err="the build model '$value' is not one model id and an effort"
@@ -268,6 +310,7 @@ fm_session_runner_spec() {
             err="the range '${part#* }' is not two model ids joined by a dash"
             rlow='' rhigh=''
           fi
+          [ "$shape" != climb ] || err="a climb names no range"
           ;;
         *) err="'$role' is not plan, build, or range" ;;
       esac
@@ -278,6 +321,7 @@ fm_session_runner_spec() {
         # Only a session-by-session build has a planning session to name.
         [ -n "$err" ] || [ -n "$plan" ] || [ "$shape" != session-by-session ] || err="it names no plan model"
         [ -n "$err" ] || [ -n "$build" ] || err="it names no build model"
+        [ -n "$err" ] || [ -n "$scorer" ] || [ "$shape" != climb ] || err="it names no scorer model"
         ;;
     esac
     if [ -n "$err" ]; then
@@ -285,6 +329,8 @@ fm_session_runner_spec() {
     else
       [ -z "$plan" ] || printf 'plan=%s\n' "$plan"
       [ -z "$build" ] || printf 'build=%s\n' "$build"
+      [ -z "$scorer" ] || printf 'scorer=%s\n' "$scorer"
+      [ -z "$judges" ] || printf 'judges=%s\n' "$judges"
       [ -z "$rlow" ] || printf 'low=%s\nhigh=%s\n' "$rlow" "$rhigh"
     fi
   fi
@@ -297,8 +343,31 @@ fm_session_runner_spec() {
     n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9.]*[[:space:]]*h' | grep -o '^[0-9][0-9.]*')
     # Whole hours, rounded up.
     [ -z "$n" ] || printf 'hours=%s\n' "$(awk -v h="$n" 'BEGIN { n = int(h); if (n < h) n++; if (n < 1) n = 1; print n }')"
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*rounds\{0,1\}' | grep -o '^[0-9]*')
+    [ -z "$n" ] || printf 'rounds=%s\n' "$n"
+  fi
+  if [ "$shape" = climb ]; then
+    line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^limits:') || line=
+    _fm_sr_limits "${line#*:}" "$line"
   fi
   return 0
+}
+
+# _fm_sr_limits <text> <whole-line>: a climb's caps from the text after
+# "Limits:", each part it leaves out at its default; error=<why> when the line
+# is there and none of it can be read, or a cap is zero.
+_fm_sr_limits() {
+  perl -e '
+    my ($t, $line) = (lc($ARGV[0]), $ARGV[1]);
+    my ($r, $h, $k, $got) = (10, 6, 20000000, 0);
+    my %unit = (m => 1e6, million => 1e6, k => 1e3, thousand => 1e3);
+    if ($t =~ /(\d+)\s*rounds?\b/) { $r = $1; $got++ }
+    if ($t =~ /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/) { my $x = $1; $h = int($x); $h++ if $h < $x; $got++ }
+    if ($t =~ /(\d+(?:\.\d+)?)\s*(m|million|k|thousand)?\s*tokens?\b/) { $k = int($1 * ($unit{$2 // ""} // 1) + 0.5); $got++ }
+    if ($line ne "" && !$got) { print "error=the Limits line cannot be read: it names no rounds, hours, or tokens\n"; exit }
+    if (!$r || !$h || !$k) { print "error=the Limits line cannot be read: a cap of zero stops the climb before it starts\n"; exit }
+    print "limit_rounds=$r\nlimit_hours=$h\nlimit_tokens=$k\n";
+  ' "$1" "$2"
 }
 
 _fm_sr_kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }  # <kv-text> <key>
@@ -322,6 +391,204 @@ fm_session_runner_spec_items() {
     }
     n != "" && $0 ~ /[^[:space:]]/ { text = text " " $0 }
     END { flush() }'
+}
+
+# _fm_sr_kv_all <kv-text> <key>: every value of a key that may repeat.
+_fm_sr_kv_all() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+
+# fm_session_runner_climb <brief-file> prints a climb spec's own lines, one
+# key=value each, read from the brief as it stands (headings and lines inside
+# code fences are skipped):
+#   target    <name> <number> <lower|higher>     one per Target item
+#   floor     <name> <what must hold>             one per Floor item
+#   heldback  improves
+#     (the Done-when items, numbered or not, under the first Done-when heading)
+#   part_builder, part_scorer, part_judges   1 for each such sub-heading
+#   goal, score, screen, measures, heldback_rule, capture, work,
+#   requirements, house_rules   the one-line keys under the Climb heading
+#   score_name, score_unit, score_dir   the Score line's three parts
+#   screen_app    the app key after "yes" on the Screen line
+#   private_note  1 when the Held-back rule is "private note"
+#   may_change, locked   one path each, read from the raw line so `__` and
+#                        `**` survive; a trailing slash and leading ./ dropped
+#   criterion <name> <definition>, examples <name> <paths>   one per line
+#   gate_slow_scorer  1 when a line under Gates for release names Josh's (or
+#                     the captain's) yes for the scorer or its scoring
+# A line it cannot read adds error=<why>; fm_session_runner_climb_check says
+# which required line is missing.
+fm_session_runner_climb() {
+  perl -CSD -e '
+    use strict; use warnings;
+    my ($fence, $dw, $dwdone, $climb, $climbdone, $gate, $part) = (0, 0, 0, 0, 0, 0, "");
+    my (@items, $cur, %seen, @err, @out);
+    my %single = ("goal" => "goal", "score" => "score", "screen" => "screen", "measures" => "measures",
+      "held-back rule" => "heldback_rule", "held back rule" => "heldback_rule", "capture" => "capture",
+      "work" => "work", "requirements" => "requirements", "house rules" => "house_rules");
+    sub plain { my $s = shift; $s =~ s/\*\*//g; $s =~ s/__//g; $s =~ s/`//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; return $s }
+    sub name_ok { return $_[0] =~ /^[a-z][a-z0-9-]*$/ }
+    sub item_end { push @items, $cur if defined $cur; undef $cur }
+    while (my $l = <>) {
+      chomp $l; $l =~ s/\r$//;
+      if ($l =~ /^\s*(?:```|~~~)/) { $fence = !$fence; next }
+      next if $fence;
+      my $s = $l; $s =~ s/^[\s>]*//;
+      if ($s =~ /^(#+)\s+(.*)$/) {
+        my $lvl = length $1; my $t = lc plain($2); $t =~ s/\s*#+$//;
+        if ($dw) { item_end(); $dw = 0; $dwdone = 1 }
+        if ($climb && $lvl <= $climb) { $climb = 0; $climbdone = 1 }
+        $gate = 0 if $gate && $lvl <= $gate;
+        if (!$dwdone && $t =~ /done[ -]when/) { $dw = 1; next }
+        if (!$climb && !$climbdone && $t eq "climb") { $climb = $lvl; $part = ""; next }
+        if (!$gate && $t =~ /^gates? for release\b/) { $gate = $lvl; next }
+        if ($climb) {
+          $part = $t =~ /^(builder|scorer|judges)$/ ? $1 : "other";
+          push @out, "part_$part=1" if $part ne "other" && !$seen{"part $part"}++;
+        }
+        next;
+      }
+      if ($gate) {
+        my $g = lc $s;
+        push @out, "gate_slow_scorer=1" if $g =~ /\b(?:josh|captain)\b/ && $g =~ /\byes\b/ && $g =~ /scor/ && !$seen{gate}++;
+      }
+      if ($dw) {
+        $s =~ s/^[-*+]\s+//; $s =~ s/^\[[ xX]\]\s*//;
+        if ($s !~ /\S/) { item_end(); next }
+        if ($s =~ s/^\d+[.)]\s+//) { item_end(); $cur = { n => 1, t => $s } }
+        elsif (plain($s) =~ /^(?:target|floor|held[ -]back)\b/i) { item_end(); $cur = { n => 0, t => $s } }
+        elsif (defined $cur) { $cur->{t} .= " $s" }
+        next;
+      }
+      next unless $climb;
+      $s =~ s/^[-*+]\s+//;
+      next unless $s =~ /^(\*\*|__)?([A-Za-z][A-Za-z0-9 -]*?)(?:\1)?\s*:(?:\1)?\s*(.*?)\s*$/;
+      my ($k, $raw) = (lc $2, $3); $k =~ s/\s+/ /g;
+      my $v = plain($raw);
+      if ($k eq "may change" || $k eq "locked") {
+        my $key = $k eq "locked" ? "locked" : "may_change";
+        push @err, "the Climb part has two $k lines" if $seen{$key}++;
+        next if $key eq "locked" && $v =~ /^none\.?$/i;
+        for my $p (split /;/, $raw) {
+          $p =~ s/^\s+|\s+$//g; $p =~ s/^`//; $p =~ s/`$//; $p =~ s/^\s+|\s+$//g;
+          next if $p eq "";
+          if ($p =~ /[*?\[]/) { push @err, "the $k path $p has a wildcard; name plain files or folders"; next }
+          if ($p =~ m{^/} || $p =~ m{(?:^|/)\.\.(?:/|$)}) { push @err, "the $k path $p leaves the project"; next }
+          $p =~ s{^(?:\./)+}{}; $p =~ s{/+$}{};
+          push @out, "$key=" . ($p eq "" ? "." : $p);
+        }
+      } elsif ($k =~ /^(criterion|examples) (\S+)$/) {
+        my ($what, $n) = ($1, $2);
+        if (!name_ok($n)) { push @err, "the $what name $n is not one lowercase word"; next }
+        push @err, "the Climb part has two $what $n lines" if $seen{"$what $n"}++;
+        my $val = $what eq "examples" ? do { (my $x = $raw) =~ s/`//g; $x } : $v;
+        push @out, "$what=$n $val";
+      } elsif (my $key = $single{$k}) {
+        push @err, "the Climb part has two $k lines" if $seen{$key}++;
+        push @out, "$key=$v";
+        if ($key eq "score") {
+          my @f = map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split /,/, $v;
+          if (@f >= 3 && name_ok($f[0]) && $f[-1] =~ /^(lower|higher) is better\.?$/i) {
+            push @out, "score_name=$f[0]", "score_unit=" . join(", ", @f[1 .. $#f - 1]), "score_dir=" . lc $1;
+          } else {
+            push @err, "the Score line is not <name>, <unit>, lower or higher is better";
+          }
+        } elsif ($key eq "screen") {
+          if ($v =~ /^no\.?$/i) { $out[-1] = "screen=no" }
+          elsif ($v =~ /^yes\b[,:;]?\s*(.*?)\.?$/i) { $out[-1] = "screen=yes"; push @out, "screen_app=$1" if $1 ne "" }
+          else { push @err, "the Screen line says neither no nor yes" }
+        } elsif ($key eq "heldback_rule" && $v =~ /^private note\.?$/i) {
+          push @out, "private_note=1";
+        }
+      }
+    }
+    item_end();
+    for my $it (@items) {
+      my $t = plain($it->{t});
+      if ($t =~ /^target\b/i) {
+        if ($t =~ /^target\s+(\S+?)\s*:\s*(\d+(?:\.\d+)?)\s+or\s+(lower|higher)\s*\.?$/i && name_ok($1)) {
+          push @err, "two Target items name $1" if $seen{"target $1"}++;
+          push @out, "target=$1 $2 " . lc $3;
+        } else {
+          push @err, "the Done-when item \"$t\" is not Target <name>: <number> or lower|higher";
+        }
+      } elsif ($t =~ /^floor\b/i) {
+        if ($t =~ /^floor\s+(\S+?)\s*:\s*(\S.*)$/i && name_ok($1)) {
+          push @err, "two Floor items name $1" if $seen{"floor $1"}++;
+          push @out, "floor=$1 $2";
+        } else {
+          push @err, "the Done-when item \"$t\" is not Floor <name>: <what must hold>";
+        }
+      } elsif ($t =~ /^held[ -]back\b/i) {
+        if ($t =~ /^held[ -]back\s*:\s*improves\s*\.?$/i) { push @out, "heldback=improves" unless $seen{heldback}++ }
+        else { push @err, "the Done-when item \"$t\" is not Held back: improves" }
+      } elsif ($it->{n}) {
+        push @err, "a climb holds only Target, Floor and Held back items in Done when, not \"$t\"";
+      }
+    }
+    print "$_\n" for @out;
+    print "error=$_\n" for @err;
+  ' "$1"
+}
+
+# fm_session_runner_climb_check <spec> <climb>: the output of
+# fm_session_runner_spec and fm_session_runner_climb for one brief. Prints the
+# first reason a climb cannot start as error=<why> and fails, or prints
+# nothing. Required: Build shape, Models, a Target, Held back, Goal, May
+# change, Screen, Measures, and Held-back rule; Score in a script-scored
+# climb; Capture, Work, Criterion, and Examples in a judged one. Each Target
+# names the Score (script) or a Criterion (judged), and a Models line that
+# names models says judges other family exactly when a Judges part exists.
+fm_session_runner_climb_check() {
+  local spec=$1 climb=$2 kind err name names key
+  err=$(_fm_sr_kv "$spec" error)
+  [ -n "$err" ] || err=$(_fm_sr_kv "$climb" error)
+  if [ -z "$err" ]; then
+    kind=$(_fm_sr_kv "$spec" climb)
+    if [ "$(_fm_sr_kv "$spec" shape)" != climb ]; then err="its Build shape line does not say climb"
+    elif [ -z "$(_fm_sr_kv "$spec" build)" ] && [ "$(_fm_sr_kv "$spec" models)" != rules ]; then err="it has no Models line"
+    elif [ -z "$(_fm_sr_kv "$climb" target)" ]; then err="its Done when has no Target item"
+    elif [ -z "$(_fm_sr_kv "$climb" heldback)" ]; then err="its Done when has no Held back item"
+    fi
+  fi
+  if [ -z "$err" ]; then
+    for key in goal:Goal may_change:'May change' screen:Screen measures:Measures heldback_rule:'Held-back rule'; do
+      [ -n "$(_fm_sr_kv "$climb" "${key%%:*}")" ] || { err="its Climb part has no ${key#*:} line"; break; }
+    done
+  fi
+  if [ -z "$err" ]; then
+    if [ "$kind" = script ]; then
+      [ -n "$(_fm_sr_kv "$climb" score)" ] || err="a script-scored climb has no Score line"
+      names=$(_fm_sr_kv "$climb" score_name)
+    else
+      for key in capture:Capture work:Work criterion:Criterion examples:Examples; do
+        [ -n "$(_fm_sr_kv "$climb" "${key%%:*}")" ] || { err="a judged climb has no ${key#*:} line"; break; }
+      done
+      names=$(_fm_sr_kv_all "$climb" criterion | cut -d ' ' -f 1)
+      if [ -z "$err" ]; then
+        while IFS= read -r name; do
+          [ -z "$name" ] || printf '%s\n' "$names" | grep -qxF "$name" || { err="Examples $name names no Criterion"; break; }
+        done <<< "$(_fm_sr_kv_all "$climb" examples | cut -d ' ' -f 1)"
+      fi
+    fi
+  fi
+  if [ -z "$err" ]; then
+    while IFS= read -r name; do
+      printf '%s\n' "$names" | grep -qxF "$name" && continue
+      if [ "$kind" = script ]; then err="Target $name names no score: the Score line's name is $names"
+      else err="Target $name names no Criterion"
+      fi
+      break
+    done <<< "$(_fm_sr_kv_all "$climb" target | cut -d ' ' -f 1)"
+  fi
+  if [ -z "$err" ] && [ "$(_fm_sr_kv "$spec" models)" != rules ]; then
+    if [ -n "$(_fm_sr_kv "$spec" judges)" ] && [ -z "$(_fm_sr_kv "$climb" part_judges)" ]; then
+      err="its Models line says judges other family, but it has no Judges part"
+    elif [ -z "$(_fm_sr_kv "$spec" judges)" ] && [ -n "$(_fm_sr_kv "$climb" part_judges)" ]; then
+      err="it has a Judges part, but its Models line does not say judges other family"
+    fi
+  fi
+  [ -n "$err" ] || return 0
+  printf 'error=%s\n' "$err"
+  return 1
 }
 
 # --- PROGRESS.md -------------------------------------------------------------
@@ -1013,6 +1280,8 @@ fm_session_runner_task() {
   spec=$(fm_session_runner_spec "$brief")
   case "$(fm_session_runner_mode "$brief" "$spec")" in
     skip) printf 'skip\n'; return 0 ;;
+    # A climb never runs item by item.
+    climb) printf 'skip\n'; return 0 ;;
     unscaffolded)
       [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
       if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
@@ -1021,7 +1290,11 @@ fm_session_runner_task() {
       fi
       fm_session_runner_set "$state" "$id" session=0 outcome=unscaffolded open=0 || return 1
       fm_wake_append check "session-runner:$id:unscaffolded" \
-        "check: session-runner $id: its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation" \
+        "check: session-runner $id: $(if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
+          printf "its spec's Build shape is a climb, but its brief was made without bin/fm-brief.sh --spec-build, so the climb cannot run; relaunch it with that section"
+        else
+          printf "its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation"
+        fi)" \
         2>/dev/null || true
       printf 'unscaffolded\n'
       return 0

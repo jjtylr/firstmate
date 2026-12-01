@@ -14,7 +14,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 
 ## Done when
 
-- [ ] 1. Spec reader for climbs
+- [x] 1. Spec reader for climbs
 - [ ] 2. Private records and the locked scorer
 - [ ] 3. Dry run
 - [ ] 4. Script-scored rounds with keep or undo
@@ -181,6 +181,28 @@ Test: `bin/fm-doc-audience-check.sh` passes; `bin/fm-lint.sh` on the changed scr
 Approach: one test drives a whole climb through `fm_session_runner_tick` with `FM_CLIMB_INLINE=1`: a toy project (a file holding a number), a toy scorer the stub scorer worker writes (prints `SCORE <the number>; parses=pass`), a stub builder that lowers the number by a step each round (one round makes no gain, one breaks the floor), a Target the climb reaches, a held-back score that improves, and the delivery relaunch at the end; then the same toy with a builder that never gains stops after 3 flat rounds. All session-runner tests pass and `bin/fm-lint.sh` is clean.
 Test: `test_climb_end_to_end_toy`, `test_climb_end_to_end_flat`; then `bash tests/fm-session-runner.test.sh`, `bash tests/fm-session-runner-climb.test.sh`, `bin/fm-lint.sh <changed scripts>`.
 
+## Item 1 as built (session 2)
+
+What later items read, all in `bin/fm-session-runner-lib.sh`:
+
+- `fm_session_runner_spec` prints `shape=climb`, `climb=script|judged`, `scorer=`, `judges=other-family`, `rounds=` (Planned), and for a climb always `limit_rounds`, `limit_hours`, `limit_tokens` (defaults 10, 6, 20000000).
+- `fm_session_runner_climb <brief>` prints the climb's own lines; repeated keys are read with `_fm_sr_kv_all <text> <key>`.
+  Formats that differ from the plan above: `floor=<name> <what must hold>` (the text is kept for the scorer prompt), `criterion=<name> <definition>`, `examples=<name> <paths>`, plus `score_name`, `score_unit`, `score_dir`, `screen_app`, `private_note=1`, `part_builder|part_scorer|part_judges=1`.
+- `fm_session_runner_climb_check <spec> <climb>` prints the first `error=<why>` and fails, or prints nothing.
+- `fm_session_runner_mode` prints `climb` (shape climb with the spec build section, whatever FM_SESSION_RUNNER_LINE says) or `unscaffolded` (without it); the unscaffolded wake names a climb.
+- `fm_session_runner_task` returns `skip` for a climb, so a climb never runs item by item; item 5 replaces that line with the climb's start.
+
+Decisions made in item 1:
+
+- Done-when items are read numbered or not, because the architect's reply says the Target, Floor and Held back lines stand "in place of numbered items"; a numbered item of another kind is an error, unnumbered prose is ignored, and a blank line ends an item.
+- A Models line that names models must name a scorer model in a climb, and a plan model or range there is an error, because the proposal says a climb has neither.
+- `scorer` and `judges` outside a climb keep today's error ("is not plan, build, or range").
+- Path lines drop a trailing slash and a leading `./` (prefix matching in item 4 then needs no clean-up); `Locked: none` means no locked paths; `..` and absolute paths are refused as leaving the project.
+- The Climb part and Gates for release are found by heading text at any level; the Climb part ends at the next heading of its level or above; lines in code fences are skipped. Keys are not tied to their subsection (the proposal does not require it).
+- The judge part's leak check (proposal: refuse a judge part that gives away the goal or a target) is left to pull request 2 with the judges.
+
+For item 6: the climb reader takes the first heading whose text is exactly "Climb", and the spec text comes before the brief's spec build section, so the brief's own climb part must not be headed `## Climb` alone (use `## Climb build` or similar) to stay clear of it.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -190,7 +212,9 @@ Test: `test_climb_end_to_end_toy`, `test_climb_end_to_end_flat`; then `bash test
 ## Sessions
 
 - Session 1 (planning): read both documents, the runner, its tests and docs; wrote this plan. No item built.
+- Session 2: item 1 passes (`tests/fm-session-runner-climb.test.sh`: `test_climb_spec_lines`, `test_climb_spec_refusals`, `test_climb_mode`); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed files.
+  Tried and fixed: the mode test first passed vacuously because `fm_meta_get` was not loaded (it lives in `bin/fm-backend.sh`, now sourced).
 
 ## Last good commit
 
-The plan commit.
+Item 1: the climb spec reader (the commit that ticks item 1).
