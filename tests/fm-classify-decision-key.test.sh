@@ -673,7 +673,7 @@ EOF
   for value in $FM_CLASSIFY_WAIT_ON_VALUES; do
     assert_equals "$value" "$(status_line_on "paused [on=$value] [at=1790000000]: x")" "the value $value"
   done
-  assert_equals 10 "$(printf '%s\n' $FM_CLASSIFY_WAIT_ON_VALUES | wc -l | tr -d ' ')" "the number of wait values"
+  assert_equals 10 "$(printf '%s' "$FM_CLASSIFY_WAIT_ON_VALUES" | wc -w | tr -d ' ')" "the number of wait values"
   pass "a wait tag is read only by its own reader: the verb, note, key, time, and every fold of a tagged log read exactly as the untagged one"
 }
 test_wait_tag_changes_no_other_reading

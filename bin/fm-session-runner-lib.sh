@@ -1557,7 +1557,12 @@ fm_session_runner_task() {
   esac
   # A brief rescaffolded after the wake above starts a run of its own.
   [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || rm -f "$(_fm_sr_rec "$state" "$id")"
-  fm_session_runner_config "$config" || { printf 'off\n'; return 0; }
+  if ! fm_session_runner_config "$config"; then
+    # With the runner off, the build runs as one conversation.
+    _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief"
+    printf 'off\n'
+    return 0
+  fi
   gen=$(fm_meta_get "$meta" spawn_gen)
   if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
     started=$(_fm_sr_gen_epoch "$gen")

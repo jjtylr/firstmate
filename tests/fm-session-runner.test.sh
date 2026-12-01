@@ -989,8 +989,11 @@ checklist_time() { git -C "$WORKTREE" log -1 --format=%ct fm/w1 -- PROGRESS.md; 
 # The issue tracker stand-in these cases file bugs with, and its empty call log.
 ledger_tracker() {
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
-  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$FM_TEST_GH_CALLS"' \
-    'printf "created: https://github.com/acme/widgets/issues/9\n"' > "$FM_SESSION_RUNNER_GH"
+  cat > "$FM_SESSION_RUNNER_GH" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_GH_CALLS"
+printf 'created: https://github.com/acme/widgets/issues/9\n'
+SH
   chmod +x "$FM_SESSION_RUNNER_GH"
   : > "$FM_TEST_GH_CALLS"
   : > "$FM_TEST_GH_CALLS.n"
