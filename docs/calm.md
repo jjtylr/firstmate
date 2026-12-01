@@ -225,6 +225,7 @@ The Pi extension keeps its standard ANSI blue and yellow.
 ### Supervision notes on Claude Code
 
 With the flag on, the mod shows the supervision notes Pi shows, whether Calm is on or off, because on Pi they are supervision UI rather than Calm UI.
+They belong to main's own window and a secondmate's own window: a ship or scout worker, whose session carries `FM_TASK_ID`, shows none even when its copy is a Firstmate checkout that loads the mod.
 Each note is appended to the transcript as its own system-notice row, which Claude Code draws in gray behind a `⏺` bullet and the plugin's name (`fm:`), which Claude Code adds to every mod's transcript line, and never sends to the model:
 
 | Line | When |
