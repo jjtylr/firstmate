@@ -1,0 +1,196 @@
+# Climb mode, pull request 1: script-scored climbs
+
+Branch `fm/fm-climb-mode`, task `fm-climb-mode`.
+The instructions are `/Users/josh/code/jeeves/data/fm-climb-mode/launch-brief.md`.
+The format is `/Users/josh/code/jeeves/data/fm-climb-mode/format-proposal.md` as changed by `/Users/josh/code/jeeves/data/fm-climb-mode/architect-reply.txt` (the reply wins where they differ).
+Every session loads `firstmate-coding-guidelines` before editing, runs library code under `bash` explicitly, and runs only the session-runner tests plus `bin/fm-lint.sh` on the changed scripts.
+
+## Where the Done-when items come from
+
+The brief has no numbered Done-when list.
+The items below are its "Scope of this PR" list in its own order, with the documentation and the end-to-end test it names as items 9 and 10.
+Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harness style as `tests/fm-session-runner.test.sh`, sourcing `tests/lib.sh`), except where the entry says otherwise.
+`tests/fm-session-runner.test.sh` must keep passing unchanged after every item.
+
+## Done when
+
+- [ ] 1. Spec reader for climbs
+- [ ] 2. Private records and the locked scorer
+- [ ] 3. Dry run
+- [ ] 4. Script-scored rounds with keep or undo
+- [ ] 5. Stop rules and endings
+- [ ] 6. Climb instructions
+- [ ] 7. Climb board with a score chart
+- [ ] 8. Report fields
+- [ ] 9. Documentation
+- [ ] 10. End-to-end dry climb on a toy scorer
+
+## Plan
+
+### Design in one page (read this first, every session)
+
+A climb is a ship task firstmate spawns as usual from a `bin/fm-brief.sh --spec-build` brief whose spec says `Build shape: climb — script: <why>`.
+The task's own interactive worker never builds: its brief's climb part (item 6) tells it to end its first turn at once and, later, to open the pull request when a session note says the climb reached its target.
+Firstmate's runner (`bin/fm-session-runner.sh tick`) drives everything between: it starts the scorer worker, runs the dry run, runs each round's builder, scores, keeps or undoes, and stops.
+Every long step runs detached, as the quick check does, so a tick never blocks.
+
+Decision: rounds run as headless one-shot workers the runner starts itself, not as relaunches of the task's window.
+Reason: condition A requires a builder that gets only the `### Builder` subsection and its worktree, with no `gh`, no `board.py` and no Bridge; the runner controls a headless run's prompt, tools and environment completely (the same way `_fm_sr_check_command` builds the quick check), while a relaunched window keeps its full brief and fm-spawn's launch flags.
+The task window stays the delivery worker because it already carries the delivery contract (mode, branch, PR rules) and the existing finish path (`done` line or recorded PR) then works unchanged.
+
+Decision: the climb engine lives in a new `bin/fm-climb-lib.sh`, sourced by `bin/fm-session-runner.sh` and by `bin/fm-session-runner-lib.sh`'s callers; the spec reader stays in `bin/fm-session-runner-lib.sh`.
+Reason: the brief says to extend that reader, and the runner library is already about 1400 lines; the engine is a separate concern with its own header as owner.
+Item 1 checks how `bin/fm-lint.sh` finds roots so the new file is linted (it is a `bin/*.sh` file, so shellcheck must pass).
+
+Decision: the run record stays `state/<id>.session-runner` (key=value through `fm_session_runner_set`) with `climb=1` and phases `climb-note`, `climb-scorer`, `climb-dryrun`, `climb-round`, `climb-heldback`, `climb-deliver`; the private folder holds the climb's own files.
+Reason: the existing pass, stop, wake and report paths already read that record.
+
+Private folder (proposal section 2), under `$DATA/climbs/<repo>/<issue>/`:
+
+```
+spec.md        the brief as it was when the climb started (the runner's copy of the spec)
+note.md        the architect's private note, filed by firstmate (required when Held-back rule: private note)
+start/         a clean copy of the starting commit (git archive), for the scorer worker to read
+scorer/        score (executable), worse.patch, broken-<floor>.patch per floor, anything else it needs
+lock           "<sha256>  <path>" for every file under scorer/
+results        one JSON line per scoring: round, kind (dry, round, heldback), rev, score, floors, seconds, kept, why, tokens
+task           the task id that owns this folder; another task finding it stops with a reason
+```
+
+`<repo>` and `<issue>` come from the brief's `Spec: https://github.com/<owner>/<repo>/issues/<n>` line (the same grep `fm_session_runner_review` uses); without one, `<repo>` is the project's basename and `<issue>` the task id.
+
+Scorer contract (what the scorer worker must deliver, and what every later step relies on):
+
+- `scorer/score <copy-dir> <visible|held-back>` prints, as its last stdout line, `SCORE <number>; <floor>=pass|fail; ...` naming every Floor of the spec.
+- `scorer/worse.patch`: a `git apply`-able patch to the starting commit that must score worse.
+- `scorer/broken-<floor>.patch`: one per floor, which must make that floor fail.
+
+Decision: worse and broken copies are patches applied to a fresh clean copy, not full copies.
+Reason: small, fingerprintable, and every scoring then starts from `git archive <rev>` into a new temporary folder, which is the "fresh clean copy" the proposal requires without touching the worktree pool (no `git worktree`).
+
+Every scoring (`fm_climb_score <rev> <visible|held-back> [patch]`): verify the lock, `git -C <worktree> archive <rev> | tar -x -C <tmp>`, apply the patch if any, run `scorer/score` under `fm_run_timed`, time it, verify the lock again, parse the last `SCORE` line, delete the temporary folder.
+A lock mismatch before or after stops the climb; an unparseable line or a missing floor name is a void reading.
+Only the score line and floor names ever reach the builder; scorer output and failure text never do.
+
+Headless worker command (`_fm_climb_worker_command <config> <model:effort> <role> <prompt> <cwd>`, modeled on `_fm_sr_check_command`, same account-pin handling):
+
+- Harness: the first profile in `config/crew-dispatch.json` whose `model` equals the named model, else the task's own harness from its meta. Reason: AGENTS.md forbids inferring a harness or provider from a model's name; the dispatch config is the home's own catalog evidence.
+- Claude: `claude -p --restricted --tools 'Read,Edit,Write,Bash,Grep,Glob' --disallowedTools 'Bash(gh:*)' 'Bash(gh-axi:*)' 'Bash(*board.py*)' --strict-mcp-config --no-session-persistence --output-format stream-json --verbose` plus the home's permission flag (`config/claude-permission-mode`, as fm-spawn reads it), `--model`, `--effort`, prompt on stdin, cwd the worktree (builder) or the private folder (scorer). Verify each flag against `claude --help` when building; drop any the installed version lacks and say so in the notes.
+- Pi: `pi -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --tools read,bash,edit,write,grep,find,ls --mode json`, with provider and model as the quick check passes them.
+- Environment for both: `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u` the Herdr variables, `GH_CONFIG_DIR=<empty temp dir>`, and `PATH=<deny dir>:$PATH` where the deny dir holds `gh`, `gh-axi` and `board.py` shims that print a refusal and exit 1.
+- Its stdout (the session record) is saved to `data/<id>/climb/r<round>.jsonl` (task data, never shown to the builder) and read for tokens (Claude: the `result` event's `usage`; Pi: the summed `usage` of its message events; build both readers against a captured real line, and tests feed stub lines) and for the leak check.
+- Leak check (proposal section 2, recommended there): a round whose session record contains the private folder's path, or `data/climbs`, is void and undone.
+- This is not a hard wall (same Mac user); the docs say so, as the proposal does.
+
+Detached steps: a tick that finds a climb task starts `fm-session-runner.sh climb <task-id>` with `nohup` (as `_fm_sr_start_checks` starts checks) unless `state/<id>.climb.lock` is held; that command takes the lock, does exactly one step for the current phase, records the outcome in the run record, and exits.
+Test seam: `FM_CLIMB_INLINE=1` makes the tick run the step in the foreground so tests stay deterministic, and `FM_CLIMB_WORKER` names a stand-in for the headless worker (tests put a stub script there, as `tests/fm-session-runner.test.sh` stubs `pi`).
+
+### 1. Spec reader for climbs
+
+Approach: extend `fm_session_runner_spec` and add `fm_session_runner_climb <brief>`; change `fm_session_runner_mode` to return `climb` (spec build section present and shape climb) or `unscaffolded` (shape climb without the section).
+Lines and what they print (key=value, as today):
+
+- `Build shape: climb — script: <why>` -> `shape=climb`, `climb=script`; `climb — judged: <why>` -> `climb=judged`. Accept the em dash (the architect's change 1), and also an en dash or a spaced hyphen, as the range already does, because specs are hand-typed. `climb` with no readable kind prints `error=the Build shape line says climb but not script or judged`.
+- `Models:` gains `scorer <model> <effort>` (-> `scorer=`) and `judges other family` (-> `judges=other-family`; any other judges value is an error). A climb has no `plan` model, so the "names no plan model" rule stays session-by-session only. `Models: firstmate's rules` still prints `models=rules`.
+- `Planned:` also reads `<r> rounds` (-> `rounds=`); its sessions and hours keep today's meaning (architect's change 2: it stays the estimate ripplez's usage parser reads). A climb never takes caps from Planned.
+- New `Limits: 10 rounds, 6 hours, 20M tokens` line -> `limit_rounds`, `limit_hours`, `limit_tokens`, each defaulting to 10, 6 and 20000000 when the line or the part is absent. Tokens accept `20M`, `20 million`, `1.5M`, and a plain number. Hours accept decimals and round up as Planned's do.
+- Done-when items (from `fm_session_runner_spec_items`): `Target <name>: <number> or <lower|higher>` -> `target=<name> <number> <lower|higher>`; `Floor <name>: <text>` -> `floor=<name>` (one key per floor, so print them as repeated lines and read them with a helper that returns all values); `Held back: improves` -> `heldback=improves`. Names are one lowercase word with hyphens.
+- Keys under the `## Climb` heading, read only there and its `### Builder`, `### Scorer`, `### Judges` subsections, one line each: `Goal`, `Score` (`<name>, <unit>, <lower|higher> is better`), `May change`, `Locked`, `Screen`, `Measures`, `Held-back rule`, `Capture`, `Work`, `Criterion <name>`, `Examples <name>`, `Requirements`, `House rules`.
+- Path lines (`May change`, `Locked`) are read from the raw brief, not through `_fm_sr_plain`, so `__` and `**` survive (only leading list/quote markers and surrounding backticks per path are stripped). Split on `;`. A path with `*`, `?` or `[` is an error ("no wildcards", per the writing rules); a path with `..` or a leading `/` is an error.
+- Under the `## Gates for release` heading: `gate_slow_scorer=1` when a line under that heading names the captain's or Josh's yes and the scorer or scoring (case-insensitive `josh|captain`, `yes`, `scor`). Decision: a loose match, because the architect's rule is only "names Josh's yes" and no format exists yet; the docs give one example line.
+- Validation (`fm_session_runner_climb_check`): prints `error=<why>` for the first missing required line: Build shape, Models, at least one Target, Held back, Goal, May change, Screen, Measures, Held-back rule; Score for a script climb; Capture, Work, Criterion, Examples for a judged one. A Target whose name is not the Score name (script) or a Criterion name (judged) is an error. On a Models line that names models, `judges other family` and `### Judges` must be both present or both absent.
+- Sub-heading text such as `### Builder` must be read without `_fm_sr_plain` mangling too; reuse one small awk reader for the `## Climb` block.
+
+Decision: judged climbs are parsed and validated here but never run in this pull request; item 5's start refuses them.
+Reason: the brief keeps judges for pull request 2 but requires the format to parse now.
+Test: `test_climb_spec_lines` (each line above, the em dash, en dash and hyphen forms, `scorer`/`judges` words, rounds on Planned, Limits with and without each part and its defaults, the three item kinds, raw paths `tests/__support__/; src/fixtures` read intact, a wildcard refused, Gates-for-release yes), `test_climb_spec_refusals` (each missing required line, a target naming no score, judges word without the part and the reverse), `test_climb_mode` (`climb` with the section, `unscaffolded` without), plus the existing `test_spec_lines_are_read` still passing unchanged.
+
+### 2. Private records and the locked scorer
+
+Approach: `fm_climb_dir` (the folder above), `fm_climb_start` (first pass after the task's first session stops: copy the brief to `spec.md`, write `task`, `git archive` the start commit into `start/`, record `start_rev`, `climb=1`, `first` from spawn_gen, the Limits caps), the private-note gate (Held-back rule `private note` and no `note.md`: phase `climb-note`, one `check: session-runner <id>` wake naming the exact path to file the note at, then wait silently), the scorer step (one headless worker on the `scorer` model, cwd the private folder, prompt from `### Scorer` lines, the targets, floors, May change and Locked paths, the note, and the scorer contract above), and `fm_climb_lock` / `fm_climb_lock_ok` (chmod the scorer tree read-only, write `lock` with `shasum -a 256` of every file sorted by path, store the sha256 of `lock` as `climb_lock` in the run record; `lock_ok` recomputes both).
+Decision: the lock is written only after the dry run passes (proposal: "once the dry run passes"); before that `fm_climb_lock_ok` checks nothing.
+Decision: a missing `score`, `worse.patch` or any `broken-<floor>.patch` after the scorer worker ends counts as a failed dry run (so it gets the one retry of item 3).
+Test: `test_climb_private_folder` (spec copied, start copy matches the commit, owner file, another task refused), `test_climb_private_note_gate` (waits and wakes once; starts when the note appears), `test_climb_scorer_worker` (the stub worker is called with the scorer model, cwd the private folder, a prompt holding the Scorer lines and not the Builder goal, and the environment without `GH_TOKEN` and with the deny shims first on PATH), `test_climb_lock` (any byte change in a scorer file, an added file, or an edited `lock` is caught).
+
+### 3. Dry run
+
+Approach: `fm_climb_dryrun`: score the start twice on visible and twice on held-back (visible noise = the absolute gap of the two visible scores, held-back noise likewise, held-back start score = their middle), score `worse.patch` and require it worse than the start's visible score by more than the noise in the Score direction, score each `broken-<floor>.patch` and require that floor to fail, and time the first visible scoring (setup included).
+Timing rule (architect's change 3): one scoring over `climb-score-seconds` (config/session-runner, default 180) stops the climb before round 1 unless the spec's Gates for release carries the yes (item 1's `gate_slow_scorer`); the stop reason says how long it took and what to add.
+Retry: a failed dry run (any check above, an unreadable score line, a missing deliverable) moves the old `scorer/` aside to `scorer.failed-1/`, starts one fresh scorer worker with the failure reasons in its prompt, and dry-runs again; a second failure stops the climb with both reasons.
+On pass: lock (item 2), record `noise`, `hb_noise`, `hb_start`, `best=<start score>`, `best_rev=start_rev`, phase `climb-round`, and append the dry scorings to `results`.
+Decision: the cross-family read of the scorer (proposal dry-run step 5) is left out.
+Reason: the brief's scope lists the dry run as "noise check, a known-worse copy scores worse, scorer timing"; broken copies are kept because they are scorer deliverables the brief names and cost no model call. Noted as a follow-up in the PR body.
+Test: `test_climb_dryrun_passes` (toy scorer: noise, worse, broken copies recorded, lock written), `test_climb_dryrun_worse_not_worse` and `test_climb_dryrun_floor_never_fails` (fail, one fresh scorer worker, then stop with both reasons on a second failure), `test_climb_dryrun_slow_scorer` (stops without the gate line, starts with it; use `climb-score-seconds=1` and a scorer that sleeps 2 seconds).
+
+### 4. Script-scored rounds with keep or undo
+
+Approach: `fm_climb_round`: from `best_rev` (the worktree's branch must be at it and clean; anything else stops the climb), start one headless builder on the `build` model with item 6's prompt in the task worktree; when it ends, `git add -A` and commit any change as `climb round <r>` (the runner commits; the builder is told not to); then decide:
+
+- no change: flat round;
+- builder failed or timed out (`climb-round-seconds`, default 3600), leak hit, or a void reading: void round, undone;
+- a changed path outside `May change` or inside `Locked` (`git diff --name-only best_rev..tip`, folder prefixes, Locked wins): undone, flat;
+- otherwise score visible: any floor failing, or no gain beyond `noise` in the Score direction: undone, flat; a gain: kept, `best`/`best_rev` move, flat streak resets.
+- Undo: `git update-ref refs/climb/<id>/round-<r> <tip>` first so nothing is lost, then `git -C <wt> reset --hard best_rev` and `git clean -fd` limited to the worktree. Decision: reset is safe here because the branch holds only the runner's own commits since best_rev and the round's commit is kept under the ref.
+- Every round appends to `results` and to `data/<id>/sessions.jsonl` (phase `climb`, item `round-<r>`, tokens, model) so tokens and minutes flow into the existing caps and report.
+Test: `test_climb_round_kept`, `test_climb_round_undone_no_gain`, `test_climb_round_floor_fails`, `test_climb_round_outside_may_change`, `test_climb_round_locked_path`, `test_climb_round_leak_voids`, `test_climb_round_builder_fails_voids` (stub builders that make each change; check the branch tip, the kept ref, `results`, and that the builder's prompt carries no scorer path).
+
+### 5. Stop rules and endings
+
+Approach: checked after every round, in this order: lock mismatch (stop at once); target met (best meets the Target number in its direction, floors passed at that scoring) -> phase `climb-heldback`: score held-back on `best_rev`, pass when better than `hb_start` by more than `hb_noise`; 3 flat rounds in a row; 2 void rounds in a row; Limits caps (rounds run, hours since `first`, tokens of every worker the climb started: input + output + cache write).
+Endings:
+
+- Target met and held-back improved: phase `climb-deliver`; relaunch the task window through `_fm_sr_relaunch` with a note giving the Report fields (item 8) and telling it to open the pull request with `Closes #<issue>` and those fields; the existing `done` line or recorded PR finishes the run. `Screen: yes` adds to the note and the wake that the change shows on a screen, so it waits for the captain's look.
+- Anything else: `_fm_sr_stop` with the reason (target met but held-back did not improve; flat; void; which cap), so firstmate gets exactly one `check: session-runner` wake; the best version stays on the branch and nothing is opened.
+- Start refusals, each a stop with its reason: a judged climb ("judged climbs arrive with the second climb-mode pull request"), a spec error from item 1, no worker harness for a named model, the private folder owned by another task.
+Decision: the climb reports to firstmate only on a stop, a delivery, or a needed call (private note, slow scorer); rounds themselves are silent (card climb-build: told only when one stops or needs a call).
+Test: `test_climb_stops_flat`, `test_climb_stops_void`, `test_climb_caps` (rounds, hours, tokens, each with defaults and with a Limits line), `test_climb_target_then_heldback_improves_delivers` (relaunch called with the note), `test_climb_target_heldback_flat_stops`, `test_climb_judged_refused`.
+
+### 6. Climb instructions
+
+Approach: two texts, each with one owner.
+
+- `fm_climb_round_prompt <spec> <round-state>` (in `bin/fm-climb-lib.sh`): the builder's instructions, in place of the item-by-item ones. It carries the `### Builder` subsection verbatim and nothing else from the spec; the current best score line (`SCORE` and floor names only), and the previous rounds' outcomes as kept or undone with their score lines; the rules: make one focused change toward the Goal, change only `May change` paths, never a `Locked` one, do not commit (the runner does), do not try to run or find the scorer, no `gh`, no boards, end when the change is made. Never the round number, the target number, the noise, held-back anything, or any private path.
+- The task window's brief: `fm_session_runner_brief_section` gains a `## Climb` part, applying when the spec's Build shape starts with `climb`: the Notes and Session-by-session parts above do not apply; end the first turn at once without reading the code or building; firstmate runs the climb; if a later session's note says the climb reached its target, open the pull request as the Definition of done says, with the note's Report fields and `Closes #<n>`.
+Decision: the round prompt omits the round number and target number.
+Reason: the proposal says the work order never carries the round number or scores, and the architect's condition A limits the builder to its own subsection; the builder still sees the best score line, which the proposal allows ("only the score line and floor names come back to the builder").
+Test: `test_climb_round_prompt` (holds the Builder lines, the best score line, the rules; lacks the Scorer lines, Target number, Held-back rule, note text, private folder path, and "round <n>"), `test_brief_flag` extended for the `## Climb` part, existing brief tests unchanged.
+
+### 7. Climb board with a score chart
+
+Approach: `fm_climb_board <id>` writes `data/<id>/climb-board.html`, one self-contained page with the report kit meta (`<meta name="ripplez-kit" content="report">`), an inline SVG line chart of the visible score per round (kept rounds as filled circles, undone as hollow circles, void as crosses, the best-so-far as a line, the target as a dashed line, the noise as a shaded band), a legend in words, and a table of rounds (round, kept/undone/void, score, floors, minutes, tokens).
+Decision: shapes and words carry meaning, never colour alone, and no red/green pair (AGENTS.md quality rule); text contrast checked.
+Publishing, by the runner (firstmate), never the builder: when `config/session-runner` holds `climb-board=<board command>` and `climb-board-as=<speaker id>`, it runs `<board command> publish climb-<repo>-<issue> <page> --repo <repo> --as <speaker> --json`, `--new` the first time and `--expect-revision <n>` after, storing the revision in the run record; a failed publish is recorded in the run record and the report and never stops the climb. Without the keys the page is only written locally and the stop wake names it.
+When: after the dry run passes, after each round, and at the end.
+Fork-only change: this publishing path is written for the Bridge's `board.py` (ripplez) and is the one fork-only change the PR body lists; the configured command keeps the code free of the ripplez path.
+Test: `test_climb_board` (a stub board command records `publish ... --new` then `--expect-revision 1`; the page holds one point per round with each shape, the target line, and no held-back case text or private path; no publish without the keys).
+
+### 8. Report fields
+
+Approach: `fm_session_runner_report` gains, for a climb run, the lines `- Rounds run`, `- Best score` (with its rev), `- Held-back score` (start and final, and the gap with the noise), and `- Tokens` already present per worker; the scorer worker and each round appear in the per-session table. The same fields go into the delivery note (item 5) and the board.
+Test: `test_climb_report` (fields from a recorded run), and the existing report tests unchanged.
+
+### 9. Documentation
+
+Approach: a new `## Climbs (config/session-runner)` section in `docs/configuration.md` right after "Session-by-session builds", with a row in the table of contents at the top: the spec lines (Build shape, Models, Planned, Limits, Done-when kinds, `## Climb` keys, Gates for release), the three parts and the private folder, condition A and the limit of the lock, the dry run, rounds, stop rules, endings, the board, the new `config/session-runner` keys (`climb-score-seconds`, `climb-round-seconds`, `climb-scorer-seconds`, `climb-board`, `climb-board-as`), and that judged climbs come later.
+One sentence per line, plain hyphens in prose; the em dash appears only inside the code span that shows the Build shape line, because that is the literal syntax. Check `bin/fm-doc-audience-check.sh` and `bin/fm-lint.sh` accept that, and say the character in words too.
+Update the header comments of `bin/fm-session-runner.sh` (new `climb` subcommand) and `bin/fm-session-runner-lib.sh` (spec lines) as cross-references to the docs, not restatements.
+Test: `bin/fm-doc-audience-check.sh` passes; `bin/fm-lint.sh` on the changed scripts passes.
+
+### 10. End-to-end dry climb on a toy scorer
+
+Approach: one test drives a whole climb through `fm_session_runner_tick` with `FM_CLIMB_INLINE=1`: a toy project (a file holding a number), a toy scorer the stub scorer worker writes (prints `SCORE <the number>; parses=pass`), a stub builder that lowers the number by a step each round (one round makes no gain, one breaks the floor), a Target the climb reaches, a held-back score that improves, and the delivery relaunch at the end; then the same toy with a builder that never gains stops after 3 flat rounds. All session-runner tests pass and `bin/fm-lint.sh` is clean.
+Test: `test_climb_end_to_end_toy`, `test_climb_end_to_end_flat`; then `bash tests/fm-session-runner.test.sh`, `bash tests/fm-session-runner-climb.test.sh`, `bin/fm-lint.sh <changed scripts>`.
+
+## Decisions
+
+- The brief's scope list is the Done-when list (no numbered list in the brief).
+- Rounds are headless workers the runner starts; the task window is only the delivery worker (see the design page).
+- The cross-family scorer read is out of scope (item 3).
+
+## Sessions
+
+- Session 1 (planning): read both documents, the runner, its tests and docs; wrote this plan. No item built.
+
+## Last good commit
+
+The plan commit.
