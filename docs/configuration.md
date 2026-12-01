@@ -576,7 +576,7 @@ Only a local ship task is run this way; a Pi build runs too, each session a new 
 ### What each pass does
 
 The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
-When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, and its steering inbox is empty, the pass reads the committed `PROGRESS.md` at the tip of the task's branch:
+When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, its steering inbox is empty, and the turn left no background task or scheduled wake-up, the pass reads the committed `PROGRESS.md` at the tip of the task's branch:
 
 - A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
 - Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
@@ -586,6 +586,11 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 - Two sessions in a row that pass no new item give the stuck item one session on the next model up the Models line names (within the range when there is one, else the planning model), and the run stops if that session fails too or there is none.
 - Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
 - A cap stops the run before the next session starts.
+
+A Claude worker that ends its turn while a background task is running or a wake-up is scheduled will be re-invoked, and Claude Code answers `/exit` with a picker until none is left.
+Its `Stop` hook records that count (`state/<task-id>.background`, owned by `bin/fm-busy-lib.sh`), and the pass waits while it is above zero.
+After `background-seconds` firstmate gets one `check: session-runner <task-id>: ... the next session waits for them` notification, and the run goes on once the work ends.
+The count comes from a worker launched with that hook; other harnesses record none.
 
 ### Quick checks
 
@@ -620,12 +625,14 @@ The optional home-local `config/session-runner` file may hold these lines:
 - `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
 - `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
 - `check-seconds=<n>` is how long one quick check may run (default 900).
+- `background-seconds=<n>` is how long a stopped session may keep background work pending before firstmate is told (default 3600).
 - `quick-check=0` turns quick checks off, and `floor-projects=<a,b>` adds projects to the Opus floor.
 - `enabled=0` turns the runner off for the whole home.
 
 Blank lines and unusable values keep their defaults, and the file is read at every pass.
 A run's `max_sessions` and `max_hours` in `state/<task-id>.session-runner` are read at every stop check, so one run's limit can be raised there.
 A stop appends one `check: session-runner <task-id> stopped ...` notification naming the reason, and no further session starts.
+When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first error line, and its whole output is in `data/<task-id>/session-runner-relaunch.log`.
 
 Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and, for a round two with partly done fixes, why (`model_why`), when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
 An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.

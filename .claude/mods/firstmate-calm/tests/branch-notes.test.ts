@@ -58,6 +58,21 @@ describe("supervision notes", () => {
     expect(files.get(PROCESSED)).toBe("1\n");
   });
 
+  test("a task worker session shows none of main's notes, neither replayed nor new", async ($, on) => {
+    const { clock, files, journal } = world(on, { env: { FM_TASK_ID: "fm-worker" } });
+    files.set(TAIL, tail(history));
+    files.set(CURSOR, "3\n");
+    files.set(PROCESSED, "1\n");
+    files.set(HEALTH, health("s1", 0));
+    await $.session.start(sessionStart);
+    files.set(TAIL, tail([...history, { seq: 6, task: "fm-e", verdict: "captain", summary: "for main only" }]));
+    files.set(HEALTH, health("s1", 300));
+    await clock.advance(POLL * 3);
+    expect(journal.logs).toEqual([]);
+    // Only the notes are withheld: the worker still has the rest of the mod.
+    expect(journal.commands).toEqual(["calm"]);
+  });
+
   test("each new row becomes one line on the next slow tick, a silent row none, and none twice", async ($, on) => {
     const { clock, files, journal } = world(on, { preference: "on\n" });
     files.set(TAIL, tail(history));

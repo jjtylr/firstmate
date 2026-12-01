@@ -32,8 +32,8 @@
 // latch, and `$.ui.log` appends one dim line per new outcome or latch change, never
 // sent to the model. The first tail copy a session sees, at `session.start` or later,
 // replays the outcomes unread or unprocessed at `session.start` that this session has
-// not already shown. The mod only reads the Firstmate home: the drain remains the one
-// presenter that marks outcomes read.
+// not already shown. A task worker's session shows none. The mod only reads the
+// Firstmate home: the drain remains the one presenter that marks outcomes read.
 // ../lib/fm-branch-notes.ts owns every line and which rows are due.
 //
 // Loading is lazy and cached within a session: a resumed transcript or a hot reload can
@@ -263,8 +263,13 @@ async function readIfChanged(
   return text === undefined ? undefined : { stamp: settled ? current : undefined, text };
 }
 
-/** Replay the due outcomes, then follow the store from its current tail. */
+/**
+ * Replay the due outcomes, then follow the store from its current tail. The notes are
+ * main's: a task worker whose copy is a Firstmate checkout loads this mod too, so a
+ * session bin/fm-spawn.sh marked with FM_TASK_ID shows none.
+ */
 async function startNotes($: EngineInterface): Promise<void> {
+  if (await $.env.get("FM_TASK_ID")) return;
   const state = firstmateStateDirectory(
     {
       FM_HOME: await $.env.get("FM_HOME"),
