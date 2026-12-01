@@ -5,6 +5,7 @@
 #        fm-session-runner.sh report <task-id>
 #        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev>
+#        fm-session-runner.sh climb <task-id>
 #
 # tick is one pass: the watcher (bin/fm-watch.sh) starts one detached pass at
 # most every FM_SESSION_RUNNER_TICK_SECS (default 60) seconds, and a pass that
@@ -14,7 +15,7 @@
 # stops the run at a cap and appends one `check: session-runner` wake.
 # bin/fm-session-runner-lib.sh owns the rules and records;
 # docs/configuration.md "Session-by-session builds" owns the opt-in, the spec
-# lines, and the caps.
+# lines, and the caps, and "Climbs" there owns a climb's.
 # A secondmate's home runs its own builds from its own watcher, because every
 # path here resolves from FM_HOME.
 #
@@ -38,9 +39,13 @@
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json.
 #
+# climb is the detached step a pass starts for a climb task: under the task's
+# climb lock it runs one step of the climb (bin/fm-climb-lib.sh owns the
+# steps), and exits at once when another step holds the lock.
+#
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE, and
-# FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick and
-# check print nothing and exit 0; report exits 0; a usage error exits 2.
+# FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick,
+# check, and climb print nothing and exit 0; report exits 0; a usage error exits 2.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,13 +57,13 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> | climb <task-id>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | review:[3-7] | check:6) ;;
+  report:2 | review:[3-7] | check:6 | climb:2) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
@@ -76,8 +81,14 @@ fi
 . "$SCRIPT_DIR/fm-busy-lib.sh"
 # shellcheck source=bin/fm-classify-lib.sh
 . "$SCRIPT_DIR/fm-classify-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-worker-account-lib.sh
+. "$SCRIPT_DIR/fm-worker-account-lib.sh"
 # shellcheck source=bin/fm-session-runner-lib.sh
 . "$SCRIPT_DIR/fm-session-runner-lib.sh"
+# shellcheck source=bin/fm-climb-lib.sh
+. "$SCRIPT_DIR/fm-climb-lib.sh"
 
 case "$1" in
   report)
@@ -102,11 +113,12 @@ case "$1" in
     fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/$id.meta" "$id" "$file" "$spec" "$area" "$(date +%s)"
     exit $?
     ;;
+  climb)
+    [ -f "$STATE/$2.meta" ] || exit 0
+    fm_climb_locked_step "$CONFIG" "$STATE" "$DATA" "$2" "$(date +%s)" >/dev/null || true
+    exit 0
+    ;;
   check)
-    # shellcheck source=bin/fm-timeout-lib.sh
-    . "$SCRIPT_DIR/fm-timeout-lib.sh"
-    # shellcheck source=bin/fm-worker-account-lib.sh
-    . "$SCRIPT_DIR/fm-worker-account-lib.sh"
     # shellcheck source=bin/fm-quota-axi-lib.sh
     . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     [ -f "$STATE/$2.meta" ] || exit 0

@@ -57,8 +57,9 @@
 #   "Spec build" section bin/fm-session-runner-lib.sh's
 #   fm_session_runner_brief_section prints, carrying the notes rules every
 #   spec build follows (PROGRESS.md on the branch, the plan, the Done-when
-#   checklist, two review rounds) and the session rules that apply when the
-#   spec's Build shape line starts with "session by session". The runner reads
+#   checklist, two review rounds), the session rules that apply when the
+#   spec's Build shape line starts with "session by session", and the climb
+#   part that replaces both when it starts with "climb". The runner reads
 #   that line from the spec text the brief carries.
 #   --session-by-session (ship only) is --spec-build plus the line that runs
 #   the build session by session whatever its spec's Build shape says.

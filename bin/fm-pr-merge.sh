@@ -64,6 +64,8 @@
 # supplied value on GitHub, GitLab, and Forgejo. A later preflight in this run
 # does not replace it with a newly read head. Omitting the flag keeps the
 # previous behavior: the live head read at verification is the matched value.
+# A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
+# scorer last accepted, and is refused until its run has finished.
 # Reading that state needs gh and jq, and either one absent stops the merge before any
 # state is recorded. An attended --allow-red <check-name> may be passed once,
 # with the name as a separate argument; it waives only checks with that exact
@@ -679,6 +681,24 @@ fi
 if [ "$FM_BACKLOG_META_SPAWN_GEN" != "$MERGE_EXPECTED_SPAWN_GEN" ]; then
   echo "error: task $ID changed incarnation while waiting to merge; refusing" >&2
   exit 1
+fi
+
+# A climb (bin/fm-climb-lib.sh "ENDINGS") lands only the commit its scorer
+# last accepted, deliver_rev in its run record, and only once that record
+# says finished: that commit becomes the expected head, so the forge's head
+# match refuses any other.
+CLIMB_RECORD="$STATE/$ID.session-runner"
+if [ -f "$CLIMB_RECORD" ] && grep -qx 'climb=1' "$CLIMB_RECORD"; then
+  climb_rev=$(sed -n 's/^deliver_rev=//p' "$CLIMB_RECORD" | head -n 1)
+  if [ "$(sed -n 's/^outcome=//p' "$CLIMB_RECORD" | head -n 1)" != finished ] || ! fm_pr_head_valid "$climb_rev"; then
+    echo "error: task $ID is a climb whose latest version has not been scored and delivered; refusing" >&2
+    exit 1
+  fi
+  if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$climb_rev" ]; then
+    echo "error: task $ID is a climb whose scored version is $climb_rev, not the expected head $EXPECTED_HEAD; refusing" >&2
+    exit 1
+  fi
+  EXPECTED_HEAD=$climb_rev
 fi
 
 # Reading the merge request state needs both tools. Report them together and

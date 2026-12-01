@@ -2,7 +2,8 @@
 # fm-session-runner-lib.sh - run a long build one fresh session per Done-when
 # item. Sourced, never executed; bin/fm-session-runner.sh is the entry point
 # the watcher calls, and docs/configuration.md "Session-by-session builds" owns
-# how a build opts in, the spec lines it reads, and the stop limits.
+# how a build opts in, the spec lines it reads, and the stop limits, and "Climbs"
+# there owns a climb's.
 #
 # WHY. A long build that keeps one conversation drifts as its context fills.
 # A session-by-session build keeps its memory in PROGRESS.md on its own branch
@@ -171,13 +172,19 @@ fm_session_runner_opted_in() {
 #                 session with that section: plan first, then one item each
 #   legacy        a brief carrying FM_SESSION_RUNNER_LINE without the spec
 #                 build section: one item each, as before plans and models
-#   unscaffolded  the spec asks for session by session, and the brief has
-#                 neither the section nor the line
+#   climb         a spec build whose spec's Build shape is climb
+#   unscaffolded  the spec asks for session by session or a climb, and the
+#                 brief lacks the spec build section (and, for session by
+#                 session, the line)
 #   skip          anything else
 fm_session_runner_mode() {
   local brief=$1 spec=$2 marker=0 forced=0
   grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null && marker=1
   grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null && forced=1
+  if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
+    if [ "$marker" = 1 ]; then printf 'climb\n'; else printf 'unscaffolded\n'; fi
+    return 0
+  fi
   if [ "$(_fm_sr_kv "$spec" shape)" = session-by-session ] || [ "$forced" = 1 ]; then
     if [ "$marker" = 1 ]; then printf 'planned\n'
     elif [ "$forced" = 1 ]; then printf 'legacy\n'
@@ -226,16 +233,24 @@ _fm_sr_model_effort() {
 
 # fm_session_runner_spec <brief-file> prints the spec lines it reads, one
 # key=value each:
-#   shape     session-by-session, one-session, tickets, or the line's own text
+#   shape     session-by-session, one-session, tickets, climb, or the line's
+#             own text
+#   climb     script or judged, from a climb's Build shape (its kind after an
+#             em dash, en dash, or hyphen)
 #   models    rules, when the Models line defers to firstmate's rules
-#   plan, build   <model>[:<effort>]
+#   plan, build, scorer   <model>[:<effort>]
+#   judges    other-family
 #   low, high     the range's two ends, lowest first
-#   sessions, hours, items   from the Planned line
-# A Models line that cannot be read prints error=<why> instead of its keys; it
-# must name a build model, and a plan model too when the shape is session by
-# session.
+#   sessions, hours, items, rounds   from the Planned line, the estimate
+#   limit_rounds, limit_hours, limit_tokens   a climb's caps, from its Limits
+#             line, 10, 6 and 20000000 for any part it leaves out
+# A line that cannot be read prints error=<why> instead of its keys. The
+# Models line must name a build model, a plan model too when the shape is
+# session by session, and a scorer model and no plan model or range in a
+# climb; scorer and judges are words of a climb only.
 fm_session_runner_spec() {
-  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape=''
+  local brief=$1 line low rest part role value err='' plan='' build='' rlow='' rhigh='' n shape='' kind
+  local scorer='' judges=''
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^build shape:') || line=
   if [ -n "$line" ]; then
     low=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//' | tr '[:upper:]' '[:lower:]')
@@ -243,9 +258,20 @@ fm_session_runner_spec() {
       'session by session'* | session-by-session*) shape='session-by-session' ;;
       'one session'*) shape='one-session' ;;
       tickets*) shape=tickets ;;
+      climb | climb[!a-z]*) shape=climb ;;
       *) shape=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//') ;;
     esac
     printf 'shape=%s\n' "$shape"
+    if [ "$shape" = climb ]; then
+      # The architect writes an em dash before the kind; an en dash or a hyphen
+      # reads the same, since specs are typed by hand.
+      kind=$(printf '%s' "$low" | perl -CSD -ne 'print lc $1 if /^climb\s*(?:\x{2014}|\x{2013}|-+)\s*(script|judged)\b/i')
+      if [ -n "$kind" ]; then
+        printf 'climb=%s\n' "$kind"
+      else
+        printf 'error=the Build shape line says climb but not script or judged\n'
+      fi
+    fi
   fi
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^models:') || line=
   if [ -n "$line" ]; then
@@ -264,6 +290,23 @@ fm_session_runner_spec() {
       case "$role" in
         plan | planning | planner)
           plan=$(_fm_sr_model_effort "$value") || err="the plan model '$value' is not one model id and an effort"
+          [ "$shape" != climb ] || err="a climb names no plan model"
+          ;;
+        scorer)
+          if [ "$shape" != climb ]; then
+            err="'$role' is not plan, build, or range"
+          else
+            scorer=$(_fm_sr_model_effort "$value") || err="the scorer model '$value' is not one model id and an effort"
+          fi
+          ;;
+        judges)
+          if [ "$shape" != climb ]; then
+            err="'$role' is not plan, build, or range"
+          elif [ "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ' | sed 's/ $//')" = 'other family' ]; then
+            judges=other-family
+          else
+            err="judges takes only 'other family', not '$value'"
+          fi
           ;;
         build | builder)
           build=$(_fm_sr_model_effort "$value") || err="the build model '$value' is not one model id and an effort"
@@ -276,6 +319,7 @@ fm_session_runner_spec() {
             err="the range '${part#* }' is not two model ids joined by a dash"
             rlow='' rhigh=''
           fi
+          [ "$shape" != climb ] || err="a climb names no range"
           ;;
         *) err="'$role' is not plan, build, or range" ;;
       esac
@@ -286,6 +330,7 @@ fm_session_runner_spec() {
         # Only a session-by-session build has a planning session to name.
         [ -n "$err" ] || [ -n "$plan" ] || [ "$shape" != session-by-session ] || err="it names no plan model"
         [ -n "$err" ] || [ -n "$build" ] || err="it names no build model"
+        [ -n "$err" ] || [ -n "$scorer" ] || [ "$shape" != climb ] || err="it names no scorer model"
         ;;
     esac
     if [ -n "$err" ]; then
@@ -293,6 +338,8 @@ fm_session_runner_spec() {
     else
       [ -z "$plan" ] || printf 'plan=%s\n' "$plan"
       [ -z "$build" ] || printf 'build=%s\n' "$build"
+      [ -z "$scorer" ] || printf 'scorer=%s\n' "$scorer"
+      [ -z "$judges" ] || printf 'judges=%s\n' "$judges"
       [ -z "$rlow" ] || printf 'low=%s\nhigh=%s\n' "$rlow" "$rhigh"
     fi
   fi
@@ -305,8 +352,46 @@ fm_session_runner_spec() {
     n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9.]*[[:space:]]*h' | grep -o '^[0-9][0-9.]*')
     # Whole hours, rounded up.
     [ -z "$n" ] || printf 'hours=%s\n' "$(awk -v h="$n" 'BEGIN { n = int(h); if (n < h) n++; if (n < 1) n = 1; print n }')"
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*rounds\{0,1\}' | grep -o '^[0-9]*')
+    [ -z "$n" ] || printf 'rounds=%s\n' "$n"
+  fi
+  if [ "$shape" = climb ]; then
+    line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^limits:') || line=
+    _fm_sr_limits "${line#*:}" "$line"
   fi
   return 0
+}
+
+# _fm_sr_limits <text> <whole-line>: a climb's caps from the text after
+# "Limits:", each part it leaves out at its default. Its parts, split at
+# commas, semicolons, and "and", must each read whole as <n> rounds,
+# <n> hours (h, hr, hrs; a decimal with a leading digit), or <n> tokens
+# (after k, thousand, m, or million, or none), each at most once; anything
+# else, no part at all, or a cap of zero prints error=<why>.
+_fm_sr_limits() {
+  perl -e '
+    my ($t, $line) = (lc($ARGV[0]), $ARGV[1]);
+    my %cap = (rounds => 10, hours => 6, tokens => 20000000); my %got;
+    my %unit = (m => 1e6, million => 1e6, k => 1e3, thousand => 1e3);
+    sub bad { print "error=the Limits line cannot be read: $_[0]\n"; exit }
+    $t =~ s/^\s+|\s+$//g; $t =~ s/\.$//;
+    for my $p (split /\s*(?:[,;]|\band\b)\s*/, $t) {
+      next if $p eq "" && $t ne "";
+      my ($k, $v);
+      if ($p =~ /^(\d+)\s*rounds?$/) { ($k, $v) = ("rounds", $1) }
+      elsif ($p =~ /^(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)$/) { ($k, $v) = ("hours", $1 + 0) }
+      elsif ($p =~ /^(\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*tokens?$/) {
+        $v = $1 * ($unit{$2 // ""} // 1);
+        bad("\"$p\" is not a whole number of tokens") if $v != int($v);
+        $k = "tokens";
+      } else { bad("\"$p\" is not <n> rounds, <n> hours, or <n> tokens") }
+      bad("it names $k twice") if $got{$k}++;
+      $cap{$k} = $v;
+    }
+    bad("it names no rounds, hours, or tokens") if $line ne "" && !%got;
+    bad("a cap of zero stops the climb before it starts") if !$cap{rounds} || !$cap{hours} || !$cap{tokens};
+    print "limit_rounds=$cap{rounds}\nlimit_hours=$cap{hours}\nlimit_tokens=$cap{tokens}\n";
+  ' "$1" "$2"
 }
 
 _fm_sr_kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }  # <kv-text> <key>
@@ -330,6 +415,258 @@ fm_session_runner_spec_items() {
     }
     n != "" && $0 ~ /[^[:space:]]/ { text = text " " $0 }
     END { flush() }'
+}
+
+# _fm_sr_kv_all <kv-text> <key>: every value of a key that may repeat.
+_fm_sr_kv_all() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+
+# fm_session_runner_climb <brief-file> prints a climb spec's own lines, one
+# key=value each, read from the brief as it stands (headings and lines inside
+# code fences are skipped):
+#   target    <name> <number> <lower|higher>     one per Target item
+#   floor     <name> <what must hold>             one per Floor item
+#   heldback  improves
+#     (the Done-when items, numbered or not, under the first Done-when heading)
+#   part_builder, part_scorer, part_judges   1 for each such sub-heading
+#   goal, score, screen, measures, heldback_rule, capture, work,
+#   requirements, house_rules   the one-line keys under the Climb heading
+#   score_name, score_unit, score_dir   the Score line's three parts
+#   screen_app    the app key after "yes" on the Screen line
+#   private_note  1 when the Held-back rule is "private note"
+#   may_change, locked   one path each, read from the raw line so `__` and
+#                        `**` survive, written as git names it (no empty or
+#                        . segment); `Locked: none`, bold or not, is none,
+#                        while `none` in backticks or __none__ is a path
+#   criterion <name> <definition>, examples <name> <paths>   one per line
+#   gate_slow_scorer  1 when a line under Gates for release reads
+#                     `Slow scorer: Josh's yes` (or the captain's), with
+#                     nothing after it but the date of the yes (2026-11-30,
+#                     30 Nov 2026, Nov 30, 2026; after a comma, "on", or
+#                     in brackets)
+# A line it cannot read adds error=<why>; fm_session_runner_climb_check says
+# which required line is missing.
+fm_session_runner_climb() {
+  perl -CSD -e '
+    use strict; use warnings;
+    my ($fence, $dw, $dwdone, $climb, $climbdone, $gate, $part) = (0, 0, 0, 0, 0, 0, "");
+    my (@items, $cur, %seen, @err, @out);
+    my %single = ("goal" => "goal", "score" => "score", "screen" => "screen", "measures" => "measures",
+      "held-back rule" => "heldback_rule", "held back rule" => "heldback_rule", "capture" => "capture",
+      "work" => "work", "requirements" => "requirements", "house rules" => "house_rules");
+    sub plain { my $s = shift; $s =~ s/\*\*//g; $s =~ s/__//g; $s =~ s/`//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; return $s }
+    sub name_ok { return $_[0] =~ /^[a-z][a-z0-9-]*$/ }
+    sub item_end { push @items, $cur if defined $cur; undef $cur }
+    while (my $l = <>) {
+      chomp $l; $l =~ s/\r$//;
+      if ($l =~ /^\s*(?:```|~~~)/) { $fence = !$fence; next }
+      next if $fence;
+      my $s = $l; $s =~ s/^[\s>]*//;
+      if ($s =~ /^(#+)\s+(.*)$/) {
+        my $lvl = length $1; my $t = lc plain($2); $t =~ s/\s*#+$//;
+        if ($dw) { item_end(); $dw = 0; $dwdone = 1 }
+        if ($climb && $lvl <= $climb) { $climb = 0; $climbdone = 1 }
+        $gate = 0 if $gate && $lvl <= $gate;
+        if (!$dwdone && $t =~ /done[ -]when/) { $dw = 1; next }
+        if (!$climb && !$climbdone && $t eq "climb") { $climb = $lvl; $part = ""; next }
+        if (!$gate && $t =~ /^gates? for release\b/) { $gate = $lvl; next }
+        if ($climb) {
+          $part = $t =~ /^(builder|scorer|judges)$/ ? $1 : "other";
+          push @out, "part_$part=1" if $part ne "other" && !$seen{"part $part"}++;
+        }
+        next;
+      }
+      if ($gate) {
+        # Only the affirmative line counts, with at most the date of the yes
+        # after it: anything else after the yes (asking, awaiting, expiring,
+        # conditioning) is not the yes.
+        (my $g = lc plain($s)) =~ s/^[-*+]\s+//;
+        $g =~ s/\x{2019}/\x27/g;
+        my $mon = qr/jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?/;
+        my $date = qr/\d{4}-\d{2}-\d{2}|\d{1,2}\s+$mon(?:\s+\d{4})?|$mon\s+\d{1,2}(?:,?\s+\d{4})?/;
+        if ($g =~ /^slow scor(?:er|ing)\s*:\s*(?:josh|the captain|captain)(?:\x27s)?\s+yes\b(.*)$/) {
+          my $rest = $1;
+          push @out, "gate_slow_scorer=1"
+            if ($rest =~ /^\s*\.?\s*$/ || $rest =~ /^(?:\s*[,;:]\s*|\s+)(?:(?:on|given)\s+)?(?:$date)\s*\.?\s*$/
+                || $rest =~ /^\s*\(\s*(?:(?:on|given)\s+)?(?:$date)\s*\)\s*\.?\s*$/) && !$seen{gate}++;
+        }
+      }
+      if ($dw) {
+        $s =~ s/^[-*+]\s+//; $s =~ s/^\[[ xX]\]\s*//;
+        if ($s !~ /\S/) { item_end(); next }
+        if ($s =~ s/^\d+[.)]\s+//) { item_end(); $cur = { n => 1, t => $s } }
+        elsif (plain($s) =~ /^(?:target|floor|held[ -]back)\b/i) { item_end(); $cur = { n => 0, t => $s } }
+        elsif (defined $cur) { $cur->{t} .= " $s" }
+        next;
+      }
+      next unless $climb;
+      $s =~ s/^[-*+]\s+//;
+      next unless $s =~ /^(\*\*|__)?([A-Za-z][A-Za-z0-9 -]*?)(?:\1)?\s*:(?:\1)?\s*(.*?)\s*$/;
+      my ($k, $raw) = (lc $2, $3); $k =~ s/\s+/ /g;
+      my $v = plain($raw);
+      if ($k eq "may change" || $k eq "locked") {
+        my $key = $k eq "locked" ? "locked" : "may_change";
+        push @err, "the Climb part has two $k lines" if $seen{$key}++;
+        # Only a plain none (bold or not) locks nothing: `none` and __none__
+        # are paths.
+        (my $bare = $raw) =~ s/^\s+|\s+$//g;
+        $bare =~ s/^\*\*(.*)\*\*$/$1/;
+        next if $key eq "locked" && $bare =~ /^none\.?$/i;
+        for my $p (split /;/, $raw) {
+          $p =~ s/^\s+|\s+$//g; $p =~ s/^`//; $p =~ s/`$//; $p =~ s/^\s+|\s+$//g;
+          next if $p eq "";
+          if ($p =~ /[*?\[]/) { push @err, "the $k path $p has a wildcard; name plain files or folders"; next }
+          if ($p =~ m{^/} || $p =~ m{(?:^|/)\.\.(?:/|$)}) { push @err, "the $k path $p leaves the project"; next }
+          # As git names it: no empty or . segment, so src//a/./b is src/a/b.
+          my $c = join "/", grep { $_ ne "" && $_ ne "." } split m{/}, $p;
+          push @out, "$key=" . ($c eq "" ? "." : $c);
+        }
+      } elsif ($k =~ /^(criterion|examples) (\S+)$/) {
+        my ($what, $n) = ($1, $2);
+        if (!name_ok($n)) { push @err, "the $what name $n is not one lowercase word"; next }
+        push @err, "the Climb part has two $what $n lines" if $seen{"$what $n"}++;
+        my $val = $what eq "examples" ? do { (my $x = $raw) =~ s/`//g; $x } : $v;
+        push @out, "$what=$n $val";
+      } elsif (my $key = $single{$k}) {
+        push @err, "the Climb part has two $k lines" if $seen{$key}++;
+        push @out, "$key=$v";
+        if ($key eq "score") {
+          my @f = map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split /,/, $v;
+          if (@f >= 3 && name_ok($f[0]) && $f[-1] =~ /^(lower|higher) is better\.?$/i) {
+            push @out, "score_name=$f[0]", "score_unit=" . join(", ", @f[1 .. $#f - 1]), "score_dir=" . lc $1;
+          } else {
+            push @err, "the Score line is not <name>, <unit>, lower or higher is better";
+          }
+        } elsif ($key eq "screen") {
+          if ($v =~ /^no\.?$/i) { $out[-1] = "screen=no" }
+          elsif ($v =~ /^yes\b[,:;]?\s*(.*?)\.?$/i) { $out[-1] = "screen=yes"; push @out, "screen_app=$1" if $1 ne "" }
+          else { push @err, "the Screen line says neither no nor yes" }
+        } elsif ($key eq "heldback_rule" && $v =~ /^private note\.?$/i) {
+          push @out, "private_note=1";
+        }
+      }
+    }
+    item_end();
+    for my $it (@items) {
+      my $t = plain($it->{t});
+      if ($t =~ /^target\b/i) {
+        if ($t =~ /^target\s+(\S+?)\s*:\s*(\d+(?:\.\d+)?)\s+or\s+(lower|higher)\s*\.?$/i && name_ok($1)) {
+          push @err, "two Target items name $1" if $seen{"target $1"}++;
+          push @out, "target=$1 $2 " . lc $3;
+        } else {
+          push @err, "the Done-when item \"$t\" is not Target <name>: <number> or lower|higher";
+        }
+      } elsif ($t =~ /^floor\b/i) {
+        if ($t =~ /^floor\s+(\S+?)\s*:\s*(\S.*)$/i && name_ok($1)) {
+          push @err, "two Floor items name $1" if $seen{"floor $1"}++;
+          push @out, "floor=$1 $2";
+        } else {
+          push @err, "the Done-when item \"$t\" is not Floor <name>: <what must hold>";
+        }
+      } elsif ($t =~ /^held[ -]back\b/i) {
+        if ($t =~ /^held[ -]back\s*:\s*improves\s*\.?$/i) { push @out, "heldback=improves" unless $seen{heldback}++ }
+        else { push @err, "the Done-when item \"$t\" is not Held back: improves" }
+      } elsif ($it->{n}) {
+        push @err, "a climb holds only Target, Floor and Held back items in Done when, not \"$t\"";
+      }
+    }
+    print "$_\n" for @out;
+    print "error=$_\n" for @err;
+  ' "$1"
+}
+
+# fm_session_runner_climb_part <brief-file> <builder|scorer|judges> prints
+# that sub-heading's lines under the Climb heading word for word (quote
+# markers dropped, blank lines at either end trimmed), up to the next heading
+# of its level or above; it fails, printing nothing, when there is none.
+# Headings inside code fences do not count.
+fm_session_runner_climb_part() {
+  perl -CSD -e '
+    use strict; use warnings;
+    my $want = shift @ARGV;
+    my ($fence, $climb, $climbdone, $in, @out) = (0, 0, 0, 0);
+    sub plain { my $s = shift; $s =~ s/\*\*|__|`//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; return lc $s }
+    while (my $l = <>) {
+      chomp $l; $l =~ s/\r$//;
+      my $s = $l; $s =~ s/^\s*(?:>\s?)+//;
+      if ($s =~ /^\s*(?:```|~~~)/) { $fence = !$fence; push @out, $s if $in; next }
+      if (!$fence && $s =~ /^(#+)\s+(.*)$/) {
+        my $lvl = length $1; (my $t = plain($2)) =~ s/\s*#+$//;
+        if ($in && $lvl <= $in) { last }
+        if ($climb && $lvl <= $climb) { $climb = 0; $climbdone = 1 }
+        if (!$climb && !$climbdone && $t eq "climb") { $climb = $lvl; next }
+        if ($climb && !$in && $t eq $want) { $in = $lvl; next }
+        push @out, $s if $in;
+        next;
+      }
+      push @out, $s if $in;
+    }
+    shift @out while @out && $out[0] !~ /\S/;
+    pop @out while @out && $out[-1] !~ /\S/;
+    exit 1 unless @out;
+    print "$_\n" for @out;
+  ' "$2" "$1"
+}
+
+# fm_session_runner_climb_check <spec> <climb>: the output of
+# fm_session_runner_spec and fm_session_runner_climb for one brief. Prints the
+# first reason a climb cannot start as error=<why> and fails, or prints
+# nothing. Required: Build shape, Models, a Target, Held back, Goal, May
+# change, Screen, Measures, and Held-back rule; Score in a script-scored
+# climb; Capture, Work, Criterion, and Examples in a judged one. Each Target
+# names the Score (script) or a Criterion (judged), and a Models line that
+# names models says judges other family exactly when a Judges part exists.
+fm_session_runner_climb_check() {
+  local spec=$1 climb=$2 kind err name names key
+  err=$(_fm_sr_kv "$spec" error)
+  [ -n "$err" ] || err=$(_fm_sr_kv "$climb" error)
+  if [ -z "$err" ]; then
+    kind=$(_fm_sr_kv "$spec" climb)
+    if [ "$(_fm_sr_kv "$spec" shape)" != climb ]; then err="its Build shape line does not say climb"
+    elif [ -z "$(_fm_sr_kv "$spec" build)" ] && [ "$(_fm_sr_kv "$spec" models)" != rules ]; then err="it has no Models line"
+    elif [ -z "$(_fm_sr_kv "$climb" target)" ]; then err="its Done when has no Target item"
+    elif [ -z "$(_fm_sr_kv "$climb" heldback)" ]; then err="its Done when has no Held back item"
+    fi
+  fi
+  if [ -z "$err" ]; then
+    for key in goal:Goal may_change:'May change' screen:Screen measures:Measures heldback_rule:'Held-back rule'; do
+      [ -n "$(_fm_sr_kv "$climb" "${key%%:*}")" ] || { err="its Climb part has no ${key#*:} line"; break; }
+    done
+  fi
+  if [ -z "$err" ]; then
+    if [ "$kind" = script ]; then
+      [ -n "$(_fm_sr_kv "$climb" score)" ] || err="a script-scored climb has no Score line"
+      names=$(_fm_sr_kv "$climb" score_name)
+    else
+      for key in capture:Capture work:Work criterion:Criterion examples:Examples; do
+        [ -n "$(_fm_sr_kv "$climb" "${key%%:*}")" ] || { err="a judged climb has no ${key#*:} line"; break; }
+      done
+      names=$(_fm_sr_kv_all "$climb" criterion | cut -d ' ' -f 1)
+      if [ -z "$err" ]; then
+        while IFS= read -r name; do
+          [ -z "$name" ] || printf '%s\n' "$names" | grep -qxF "$name" || { err="Examples $name names no Criterion"; break; }
+        done <<< "$(_fm_sr_kv_all "$climb" examples | cut -d ' ' -f 1)"
+      fi
+    fi
+  fi
+  if [ -z "$err" ]; then
+    while IFS= read -r name; do
+      printf '%s\n' "$names" | grep -qxF "$name" && continue
+      if [ "$kind" = script ]; then err="Target $name names no score: the Score line's name is $names"
+      else err="Target $name names no Criterion"
+      fi
+      break
+    done <<< "$(_fm_sr_kv_all "$climb" target | cut -d ' ' -f 1)"
+  fi
+  if [ -z "$err" ] && [ "$(_fm_sr_kv "$spec" models)" != rules ]; then
+    if [ -n "$(_fm_sr_kv "$spec" judges)" ] && [ -z "$(_fm_sr_kv "$climb" part_judges)" ]; then
+      err="its Models line says judges other family, but it has no Judges part"
+    elif [ -z "$(_fm_sr_kv "$spec" judges)" ] && [ -n "$(_fm_sr_kv "$climb" part_judges)" ]; then
+      err="it has a Judges part, but its Models line does not say judges other family"
+    fi
+  fi
+  [ -n "$err" ] || return 0
+  printf 'error=%s\n' "$err"
+  return 1
 }
 
 # --- PROGRESS.md -------------------------------------------------------------
@@ -526,9 +863,25 @@ fm_session_runner_close() {
 }
 
 # fm_session_runner_report <data> <state> <id>: the run's summary in Markdown.
+# A climb's report (docs/configuration.md "Climbs") also lists its scorer
+# workers as sessions and carries its Report fields (fm_climb_fields) and board.
 fm_session_runner_report() {
-  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds
-  [ -s "$log" ] || { printf 'No session of %s has been recorded.\n' "$id"; return 0; }
+  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds climb=0 workers='[]' fields='' board='' dir
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+    climb=1
+    dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+    workers=$(jq -c 'select(.kind == "scorer") | {session: null, phase: "climb", item: "scorer-\(.run)", model, started, ended,
+      tokens, passed: [], reopened: [], passing: [], failing: [], gap_fixes: [],
+      ended_by: (if .exit == 0 then "ended" else "exit status \(.exit)" end)}' "$dir/results" 2>/dev/null | jq -sc .) || workers='[]'
+    [ -n "$workers" ] || workers='[]'
+    ! declare -F fm_climb_fields >/dev/null || fields=$(fm_climb_fields "$state" "$id")
+    board=$(fm_session_runner_get "$state" "$id" board_url)
+    [ -n "$board" ] || [ ! -f "$data/$id/climb-board.html" ] || board=$data/$id/climb-board.html
+    [ -z "$board" ] || board="- Climb board: $board"
+    [ -z "$(fm_session_runner_get "$state" "$id" board_error)" ] \
+      || board="${board:-- Climb board: not written}; its last publish failed: $(fm_session_runner_get "$state" "$id" board_error)"
+  fi
+  [ -s "$log" ] || [ "$workers" != '[]' ] || { printf 'No session of %s has been recorded.\n' "$id"; return 0; }
   checks=$(cat "$data/$id"/quick-checks/*.json 2>/dev/null | jq -sc 'sort_by(.started)' 2>/dev/null) || checks='[]'
   [ -n "$checks" ] || checks='[]'
   rounds=$(for f in "$data/$id"/review-[0-9]*.md; do
@@ -542,7 +895,9 @@ fm_session_runner_report() {
     --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
     --arg limit "$(fm_session_runner_get "$state" "$id" max_sessions)" \
     --arg hours "$(fm_session_runner_get "$state" "$id" max_hours)" \
-    --argjson checks "$checks" --argjson rounds "$rounds" '
+    --argjson checks "$checks" --argjson rounds "$rounds" --argjson climb "$climb" --argjson workers "$workers" \
+    --arg fields "$fields" --arg board "$board" '
+    (. + $workers | sort_by(.started)) |
     def tok(f): [.[] | .tokens | select(. != null) | f] | add // 0;
     def keys(f): [.[] | f[]] | unique;
     def list(a): if (a | length) == 0 then "none" else (a | join(", ")) end;
@@ -550,15 +905,17 @@ fm_session_runner_report() {
     def slot: if .phase == "plan" then "plan" elif (.item // "") != "" then .item elif (.passed | length) > 0 then .passed[0] else "-" end;
     (map(select(.tokens == null)) | length) as $unread
     | (last.passing | length) as $pass | ((last.passing + last.failing) | length) as $all
-    | "# Session-by-session build \($id)\n",
+    | "# \(if $climb == 1 then "Climb" else "Session-by-session build" end) \($id)\n",
       "- Outcome: \(if $outcome == "" then "running" else $outcome end)\(if $reason != "" then " (\($reason))" else "" end)",
-      "- Sessions: \(length)\(if $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
+      "- Sessions: \(length)\(if $climb == 1 then ", counting the task window and every scorer and round worker" elif $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
       "- Hours: \(hm(last.ended - first.started)) from the first session start to the last session end\(if $hours != "" then " (limit \($hours)h)" else "" end)",
-      "- Tokens: input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
+      (if $climb == 1 then ($fields | select(. != "")), ($board | select(. != "")) else empty end),
+      "- Tokens\(if $climb == 1 then " in all, counting the task window" else "" end): input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
       "- Models: \(list([.[] | .model // empty] | unique))",
-      "- Items passing at the end: \($pass) of \($all)",
-      "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
-      "- Items reopened: \(keys(.reopened) | length) (\(list(keys(.reopened))))",
+      (if $climb == 1 then empty else
+        "- Items passing at the end: \($pass) of \($all)",
+        "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
+        "- Items reopened: \(keys(.reopened) | length) (\(list(keys(.reopened))))" end),
       (if ($checks | length) > 0 then
         "- Quick checks: \($checks | length), \([$checks[] | select(.status == "gaps")] | length) with gaps (\(list([$checks[] | select(.status == "gaps") | .item] | unique))), \([$checks[] | select(.status != "gaps" and .status != "clear")] | length) not run or unreadable"
        else empty end),
@@ -568,20 +925,21 @@ fm_session_runner_report() {
       (if ([.[] | select(.model_why != null)] | length) > 0 then
         "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(.model // "-"): \(.model_why)"] | join("; "))"
        else empty end),
-      "",
-      "## Per item",
-      "",
-      "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
-      "|---|---|---|---|---|---|---|---|",
-      (group_by(slot) | sort_by(.[0].session) | .[]
-        | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |"),
+      (if $climb == 1 then empty else
+        "",
+        "## Per item",
+        "",
+        "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
+        "|---|---|---|---|---|---|---|---|",
+        (group_by(slot) | sort_by(.[0].session) | .[]
+          | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |") end),
       "",
       "## Per session",
       "",
       "| Session | Phase | Item | Model | Minutes | Input | Output | Cache read | Cache write | Passed | Reopened | Gaps fixed first | Ended by |",
       "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-      (.[] | "| \(.session) | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
-  ' "$log"
+      (.[] | "| \(.session // "-") | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
+  ' < <(cat "$log" 2>/dev/null || true)
 }
 
 _fm_sr_write_report() {  # <data> <state> <id>
@@ -787,13 +1145,16 @@ _fm_sr_review_profile() {
   printf '%s\n' "$out"
 }
 
-# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file>
+# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file> [write]
 # fills the array FM_SR_CHECK_ARGV (and FM_SR_CHECK_STDIN) with a headless,
 # read-only, one-shot run of that profile, honoring the home's worker account
-# pin; sets FM_SR_CHECK_WHY and fails when it cannot. Call it directly, never
-# in a command substitution, which would lose the array.
+# pin; sets FM_SR_CHECK_WHY and fails when it cannot. With write (a climb's
+# worker, bin/fm-climb-lib.sh) the run may also edit, write, and run commands
+# in its working folder, approves those tools without asking, refuses gh and
+# board commands, and prints its session record as JSON lines. Call it
+# directly, never in a command substitution, which would lose the array.
 _fm_sr_check_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 pin root providers provider
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 write=${6:-} pin root providers provider
   FM_SR_CHECK_STDIN=/dev/null
   FM_SR_CHECK_WHY=
   FM_SR_CHECK_ARGV=(env -u HERDR_PANE_ID -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u HERDR_SESSION)
@@ -808,11 +1169,17 @@ _fm_sr_check_command() {
         case " $providers " in *" $provider "*) ;; *) FM_SR_CHECK_WHY="config/pi-account does not declare provider $provider"; return 1 ;; esac
         FM_SR_CHECK_ARGV+=("PI_CODING_AGENT_DIR=$root")
       fi
-      FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files
-        --tools 'read,grep,find,ls')
+      FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files)
+      if [ "$write" = write ]; then
+        FM_SR_CHECK_ARGV+=(--tools 'read,bash,edit,write,grep,find,ls' --mode json)
+      else
+        FM_SR_CHECK_ARGV+=(--tools 'read,grep,find,ls')
+      fi
       [ -z "$provider" ] || FM_SR_CHECK_ARGV+=(--provider "$provider")
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--thinking "$effort")
+      # Pi reads an @file as an attachment, so a worker is told to follow it.
+      [ "$write" != write ] || FM_SR_CHECK_ARGV+=('Your instructions are the attached file. Follow them now, without asking.')
       FM_SR_CHECK_ARGV+=("@$prompt")
       ;;
     claude)
@@ -825,7 +1192,15 @@ _fm_sr_check_command() {
         [ -z "$root" ] || FM_SR_CHECK_ARGV+=("CLAUDE_CONFIG_DIR=$root")
         [ -n "$root" ] || FM_SR_CHECK_ARGV+=(-u CLAUDE_CONFIG_DIR)
       fi
-      FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
+      if [ "$write" = write ]; then
+        # --restricted refuses bypassPermissions, so the tools are approved by name.
+        FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Edit,Write,Bash,Grep,Glob'
+          --allowedTools 'Read,Edit,Write,Bash,Grep,Glob' --permission-mode dontAsk
+          --disallowedTools 'Bash(gh *),Bash(gh-axi *),Bash(*board.py*)'
+          --no-session-persistence --strict-mcp-config --output-format stream-json --verbose)
+      else
+        FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)
+      fi
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--effort "$effort")
       FM_SR_CHECK_STDIN=$prompt
@@ -940,8 +1315,10 @@ _fm_sr_gaps() {
 
 # fm_session_runner_brief_section <branch> [session-by-session]: the
 # "# Spec build" section bin/fm-brief.sh --spec-build writes into a ship
-# brief: the notes rules every spec build follows, and the session rules that
-# apply when its spec's Build shape asks for session by session. With a second
+# brief: the notes rules every spec build follows, the session rules that
+# apply when its spec's Build shape asks for session by session, and the
+# climb part that replaces both when the Build shape is a climb (the window
+# then only opens the pull request; bin/fm-climb-lib.sh builds). With a second
 # argument (bin/fm-brief.sh --session-by-session) it also carries
 # FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
 # Build shape says.
@@ -972,6 +1349,13 @@ When a note says a quick check found gaps in an item that had passed, fix those 
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
 Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
+
+## Climb build
+This part applies when the spec's \`Build shape:\` line starts with "climb", and then the Notes and Session by session parts above do not: firstmate's runner builds a climb round by round with workers of its own, and commits each kept change to \`$branch\` itself.
+In your first session, end your turn at once, without reading the code, planning, building, or writing \`PROGRESS.md\`.
+While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
+When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
+After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in a \`PROGRESS.md\` that holds only the review rounds.
 
 EOF
 }
@@ -1014,20 +1398,52 @@ _fm_sr_relaunch() {
   printf 'relaunched\n'
 }
 
+# _fm_sr_idle <state> <meta> <id> <since> <now>: succeed when the task's
+# window ended a turn after <since>, at least FM_SR_SETTLE seconds ago, and is
+# still idle; else print busy or settling and fail.
+_fm_sr_idle() {
+  local state=$1 meta=$2 id=$3 since=$4 now=$5 busy ts
+  busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || { printf 'busy\n'; return 1; }
+  case "$busy" in idle\ *) ;; *) printf 'busy\n'; return 1 ;; esac
+  ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
+  case "$ts" in '' | *[!0-9]*) printf 'busy\n'; return 1 ;; esac
+  [ "$ts" -ge "${since:-0}" ] || { printf 'busy\n'; return 1; }
+  [ $((now - ts)) -ge "$FM_SR_SETTLE" ] || { printf 'settling\n'; return 1; }
+  case "$(fm_busy_classify_live "$(fm_backend_of_meta "$meta")" "$(fm_backend_target_of_meta "$meta")" \
+    "$(fm_meta_get "$meta" harness)" "$id" "$state" 2>/dev/null)" in
+    idle\ *) return 0 ;;
+  esac
+  printf 'busy\n'
+  return 1
+}
+
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
 # skip|off|finished|stopped|held|busy|settling|background|relaunched|<stopped
-# reason>.
+# reason>, or for a climb what fm_climb_task prints.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
-  local backend target phase planned plan_lines next model why up stepped streak passed left
-  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy
+  local phase planned plan_lines next model why up stepped streak passed left
+  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy mode
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
+  # A climb that has started is routed by its run record, never by the brief,
+  # which may have changed since; once delivered, a review round handed to it
+  # (phase review) runs its fix sessions below like any build's.
+  mode=
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+    [ "$(fm_session_runner_get "$state" "$id" phase)" = review ] \
+      || { fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0; }
+    mode='climb-review'
+  fi
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
   spec=$(fm_session_runner_spec "$brief")
-  case "$(fm_session_runner_mode "$brief" "$spec")" in
+  [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
+  case "$mode" in
     skip) printf 'skip\n'; return 0 ;;
+    # A climb never runs item by item: bin/fm-climb-lib.sh runs it.
+    climb) fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"; return 0 ;;
+    climb-review) planned=0 ;;
     unscaffolded)
       [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || { printf 'unscaffolded\n'; return 0; }
       if [ -f "$(_fm_sr_rec "$state" "$id")" ] || ! fm_session_runner_config "$config"; then
@@ -1036,7 +1452,11 @@ fm_session_runner_task() {
       fi
       fm_session_runner_set "$state" "$id" session=0 outcome=unscaffolded open=0 || return 1
       fm_wake_append check "session-runner:$id:unscaffolded" \
-        "check: session-runner $id: its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation" \
+        "check: session-runner $id: $(if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
+          printf "its spec's Build shape is a climb, but its brief was made without bin/fm-brief.sh --spec-build, so the climb cannot run; relaunch it with that section"
+        else
+          printf "its spec's Build shape asks for session by session, but its brief was made without bin/fm-brief.sh --spec-build, so the builder will not stop after each item; relaunch it with that section, or leave it to run as one conversation"
+        fi)" \
         2>/dev/null || true
       printf 'unscaffolded\n'
       return 0
@@ -1083,6 +1503,12 @@ fm_session_runner_task() {
   if [ "$outcome" = closing ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    # A climb's fixes are scored before the run finishes (fm_climb_rescore).
+    if [ "$mode" = climb-review ]; then
+      fm_session_runner_set "$state" "$id" phase=climb-rescore review_pending=0
+      fm_climb_task "$config" "$state" "$data" "$meta" "$id" "$now"
+      return 0
+    fi
     fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
     _fm_sr_write_report "$data" "$state" "$id"
     printf 'finished\n'
@@ -1099,19 +1525,9 @@ fm_session_runner_task() {
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
   fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
-  busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || { printf 'busy\n'; return 0; }
-  case "$busy" in idle\ *) ;; *) printf 'busy\n'; return 0 ;; esac
+  busy=$(_fm_sr_idle "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" started)" "$now") \
+    || { printf '%s\n' "$busy"; return 0; }
   ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
-  started=$(fm_session_runner_get "$state" "$id" started)
-  case "$ts" in '' | *[!0-9]*) printf 'busy\n'; return 0 ;; esac
-  [ "$ts" -ge "$started" ] || { printf 'busy\n'; return 0; }
-  [ $((now - ts)) -ge "$FM_SR_SETTLE" ] || { printf 'settling\n'; return 0; }
-  backend=$(fm_backend_of_meta "$meta")
-  target=$(fm_backend_target_of_meta "$meta")
-  case "$(fm_busy_classify_live "$backend" "$target" "$(fm_meta_get "$meta" harness)" "$id" "$state" 2>/dev/null)" in
-    idle\ *) ;;
-    *) printf 'busy\n'; return 0 ;;
-  esac
   n=$(fm_session_runner_get "$state" "$id" session)
   # A turn that left background work behind is not the end of the session: the
   # worker will be re-invoked, and a relaunch would only open its exit picker.
@@ -1295,6 +1711,12 @@ fm_session_runner_review() {
   local since=
   [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
   fm_session_runner_config "$config" || true
+  # A climb finishes only through its own check that a scored version is
+  # pushed and is its pull request's head, a review round's fixes included.
+  if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+    echo "error: $id is a climb whose latest version has not been scored and delivered, so a review round cannot start" >&2
+    return 1
+  fi
   if [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
     [ "$(fm_session_runner_get "$state" "$id" phase)" != review ] || since=$(fm_session_runner_get "$state" "$id" round_mark)
     if ! _fm_sr_done "$state" "$meta" "$id" "$since"; then

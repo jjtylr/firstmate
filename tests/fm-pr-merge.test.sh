@@ -2831,6 +2831,49 @@ test_expected_head_mismatch_refuses_before_merge() {
   pass "fm-pr-merge refuses before any merge write when the live head differs from --expected-head"
 }
 
+# A climb's merge expects the commit its scorer last accepted
+# (bin/fm-climb-lib.sh "ENDINGS"), and waits for its run to finish.
+test_climb_merge_pins_the_scored_head() {
+  local case_dir rc scored other
+  scored=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  other=dddddddddddddddddddddddddddddddddddddddd
+
+  case_dir=$(make_case climb-unfinished)
+  mkdir -p "$case_dir/wt"
+  add_gh_mocks "$case_dir" "$scored"
+  printf 'climb=1\noutcome=running\ndeliver_rev=%s\n' "$scored" > "$case_dir/state/task-x1.session-runner"
+  set +e
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/211 > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "climb-unfinished: a climb whose fixes are not yet scored must refuse"
+  assert_grep 'is a climb whose latest version has not been scored and delivered' "$case_dir/stderr" \
+    "climb-unfinished: the refusal did not say why"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "climb-unfinished: gh pr merge ran"
+
+  case_dir=$(make_case climb-moved)
+  mkdir -p "$case_dir/wt"
+  add_gh_mocks "$case_dir" "$other"
+  printf 'climb=1\noutcome=finished\ndeliver_rev=%s\n' "$scored" > "$case_dir/state/task-x1.session-runner"
+  set +e
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/212 > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "climb-moved: a head other than the scored commit must refuse"
+  assert_grep "the live head is \"$other\", not the expected head $scored" "$case_dir/stderr" \
+    "climb-moved: the refusal did not name both heads"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "climb-moved: gh pr merge ran"
+
+  case_dir=$(make_case climb-scored)
+  mkdir -p "$case_dir/wt"
+  add_gh_mocks "$case_dir" "$scored"
+  printf 'climb=1\noutcome=finished\ndeliver_rev=%s\n' "$scored" > "$case_dir/state/task-x1.session-runner"
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/213 > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "climb-scored: the scored head should merge: $(cat "$case_dir/stderr")"
+  assert_logged_gh_merge "$case_dir" 213 example/repo --squash
+  pass "fm-pr-merge lands a climb only at the commit its scorer accepted, once its run has finished"
+}
+
 test_expected_head_push_after_verify_is_refused_by_the_forge() {
   local case_dir rc merge_line old new
   old=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -5552,6 +5595,7 @@ test_allow_no_pipeline_merges_only_a_null_head_pipeline
 test_allow_no_pipeline_is_attended_only_and_gitlab_only
 test_expected_head_matching_reaches_each_forge
 test_expected_head_mismatch_refuses_before_merge
+test_climb_merge_pins_the_scored_head
 test_expected_head_push_after_verify_is_refused_by_the_forge
 test_expected_head_later_preflight_does_not_adopt_a_new_head
 test_expected_head_bad_inputs_refuse_before_effects
