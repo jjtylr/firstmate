@@ -23,7 +23,7 @@ Each item's test goes in `tests/fm-session-runner-climb.test.sh` (new, same harn
 - [x] 7. Climb board with a score chart
 - [x] 8. Report fields
 - [x] 9. Documentation
-- [ ] 10. End-to-end dry climb on a toy scorer
+- [x] 10. End-to-end dry climb on a toy scorer
 
 ## Plan
 
@@ -358,6 +358,13 @@ Decisions made in item 9:
 For the Definition of done: `bin/fm-doc-audience-check.sh` fails on this branch only with `unclassified: PROGRESS.md`, because these notes are a tracked Markdown file at the root, and on a copy without `PROGRESS.md` it prints `ok surfaces=142 local_links=1293`.
 The pull request must either drop `PROGRESS.md` from the branch before it opens or account for it, or the repository's own documentation check fails on it.
 
+## Item 10 as built (session 11)
+
+- `test_climb_end_to_end_toy` drives the whole climb through `fm_session_runner_tick` with `FM_CLIMB_INLINE=1` and nothing called directly: the private-note wait and its wake, the scorer worker, the dry run, five rounds from a toy builder (a gain kept, no gain undone, a broken floor undone and kept aside under its ref, two more gains kept, the last meeting the target), the held-back scoring, the delivery relaunch with the Report fields, a tick that waits for the pull request, and the done line that finishes it with its report and board.
+- `test_climb_end_to_end_flat` drives the same toy with a builder that never gains: three ticks of rounds stop it, later ticks run nothing, the branch is back at the start, firstmate is told once, and no pull request is asked for.
+- The toy builder (`$TMP_ROOT/toy-builder.sh`) reads each round's change from `FM_TEST_TOY_PLAN` and counts its calls in `FM_TEST_TOY_COUNT`; the toy scorer is the stand-in scorer worker's `good` mode from item 2.
+- Only the climb test file changed; no library change was needed for the loop to run end to end.
+
 ## Decisions
 
 - The brief's scope list is the Done-when list (no numbered list in the brief).
@@ -393,6 +400,9 @@ The pull request must either drop `PROGRESS.md` from the branch before it opens 
 - Session 10: item 9 passes (`bin/fm-doc-audience-check.sh` passes on the branch without `PROGRESS.md`, see "Item 9 as built"; `bin/fm-lint.sh` clean on the changed files).
   Only comments changed in scripts and tests, so the test files were checked with `bash -n` and not rerun.
 
+- Session 11: item 10 passes (`test_climb_end_to_end_toy`, `test_climb_end_to_end_flat`; 34 of 34 in the climb file, about three minutes); `tests/fm-session-runner.test.sh` passes unchanged (30 of 30); `bin/fm-lint.sh` clean on the changed file.
+  Tried and fixed: the first assertion expected one phase from two ticks.
+
 ## Last good commit
 
-Item 9: documentation (the commit that ticks item 9).
+Item 10: end-to-end dry climb on a toy scorer (the commit that ticks item 10).

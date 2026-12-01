@@ -1091,6 +1091,103 @@ test_climb_report() {
   pass 'the report of a climb carries its Report fields, its board, and its scorer worker'
 }
 
+# --- end to end ---------------------------------------------------------------
+
+TOY=$TMP_ROOT/toy-builder.sh
+# The toy builder: each call is the next round, counted in FM_TEST_TOY_COUNT,
+# and FM_TEST_TOY_PLAN gives each round's change in turn: a number to write to
+# n.txt, "same" for no change, or "<number>+broken" to write it and break the
+# all-pass floor.
+cat > "$TOY" <<'EOF'
+#!/bin/sh
+r=$(( $(cat "$FM_TEST_TOY_COUNT" 2>/dev/null || echo 0) + 1 ))
+echo "$r" > "$FM_TEST_TOY_COUNT"
+step=$(printf '%s\n' $FM_TEST_TOY_PLAN | sed -n "${r}p")
+case "$step" in
+  '' | same) ;;
+  *+broken) printf '%s\n' "${step%+broken}" > n.txt; mkdir -p src/fixtures; printf 'x\n' > src/fixtures/broken ;;
+  *) printf '%s\n' "$step" > n.txt ;;
+esac
+EOF
+chmod +x "$TOY"
+
+# toy_climb <plan>: the climb task w2 alone in the home, its window idle after
+# its first turn, with the toy builder following <plan>.
+toy_climb() {
+  fm_test_remove_tree "$DATA/climbs"
+  rm -f "$STATE"/*.meta "$CONFIG/session-runner" "$CALLS"
+  climb_task w2
+  idle_since w2 "$((NOW - 300))"
+  export FM_TEST_SCORER_MODES=good FM_TEST_BUILD="sh $TOY" FM_TEST_TOY_COUNT=$TMP_ROOT/toy-count FM_TEST_TOY_PLAN=$1
+  rm -f "$FM_TEST_TOY_COUNT"
+  START_REV=$(tip w2)
+}
+# tick: one runner tick over the home, each climb step in the foreground.
+tick() { FM_CLIMB_INLINE=1 fm_session_runner_tick "$CONFIG" "$STATE" "$DATA" "$NOW"; }
+# ticks <n>: n ticks, printing the climb's phase and outcome after each.
+ticks() {
+  local k
+  for k in $(seq "$1"); do
+    tick
+    printf '%s/%s\n' "$(crec w2 phase)" "$(crec w2 outcome)"
+  done | paste -sd ' ' -
+}
+
+test_climb_end_to_end_toy() {
+  local report
+  toy_climb '25 26 18+broken 18 10'
+  assert_equals 'climb-note/running climb-note/running' "$(ticks 2)" 'a tick starts the climb, which waits for the private note'
+  assert_contains "$(wakes)" "file the architect's note at $CLIMB_DIR/note.md" 'firstmate is told where to file it'
+  printf 'Hold back the tests in tests/jobs.\n' > "$CLIMB_DIR/note.md"
+  assert_equals 'climb-dryrun/running climb-round/running' "$(ticks 2)" 'the note filed, ticks run the scorer worker and the dry run'
+  assert_equals '30' "$(crec w2 best)" 'which scores the start'
+  assert_equals 'climb-round/running climb-round/running climb-round/running climb-round/running climb-heldback/running' \
+    "$(ticks 5)" 'five ticks run five rounds, the last meeting the target'
+  assert_equals '[1,"kept",25] [2,"undone",26] [3,"undone",18] [4,"kept",18] [5,"kept",10]' "$(rounds)" \
+    'a gain is kept, no gain is undone, a broken floor is undone, and the next gains are kept'
+  assert_equals "$(printf '10\n%s\n5\n0\n0' "$(tip w2)")" "$(for k in best best_rev rounds flat void; do crec w2 "$k"; done)" \
+    'the best version is on the branch'
+  assert_equals 3 "$(git -C "$TMP_ROOT/wt-w2" rev-list --count "$START_REV..fm/w2")" 'as the three kept rounds and nothing else'
+  assert_absent "$TMP_ROOT/wt-w2/src/fixtures/broken" 'the broken round left nothing behind'
+  git -C "$TMP_ROOT/wt-w2" rev-parse -q --verify refs/climb/w2/round-3 >/dev/null || fail 'but is kept aside under its ref'
+  : > "$CALLS"
+  assert_equals 'climb-deliver/running' "$(ticks 1)" 'the next tick scores the held-back cases and delivers'
+  assert_equals 20 "$(crec w2 hb_final)" 'the held-back cases improved'
+  assert_contains "$(cat "$CALLS")" 'w2 relaunch --note' 'the task window is relaunched to open the pull request'
+  assert_contains "$(cat "$CALLS")" '- Rounds run: 5 (3 kept, 2 flat, 0 void)' 'with the Report fields'
+  assert_equals 'climb-deliver/running' "$(ticks 1)" 'a tick waits for the pull request'
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
+  assert_equals 'climb-deliver/finished climb-deliver/finished' "$(ticks 2)" 'the done line finishes the climb, and it stays finished'
+  report=$(cat "$DATA/w2/session-runner-report.md")
+  assert_contains "$report" '- Rounds run: 5 (3 kept, 2 flat, 0 void)' 'the report has the rounds run'
+  assert_contains "$report" '- Best score: SCORE 10; all-run=pass; all-pass=pass' 'the best score'
+  assert_contains "$report" '- Held-back score: 20, from 60 at the start, a gap of 40 against a noise of 0' 'the held-back score and its gap'
+  assert_contains "$(cat "$DATA/w2/climb-board.html")" 'Finished after 5 rounds' 'the climb board says it finished'
+  assert_equals 5 "$(cat "$FM_TEST_TOY_COUNT")" 'the builder ran once per round'
+  assert_equals 1 "$(grep -c '^scorer ' "$WORKER_LOG/calls")" 'and the scorer worker once'
+  assert_not_contains "$(cat "$DATA"/w2/climb/r*.prompt.md)" "$CLIMB_DIR" 'no builder was told where the scorer lives'
+  assert_equals '' "$(wakes | grep 'session-runner w2 stopped')" 'firstmate was never told the climb stopped'
+  unset FM_TEST_BUILD FM_TEST_TOY_PLAN
+  pass 'ticks drive a toy climb from its private note to its pull request'
+}
+
+test_climb_end_to_end_flat() {
+  toy_climb '31 same 32 10'
+  assert_equals 'climb-note/running' "$(ticks 1)" 'the climb waits for its private note'
+  printf 'Hold back the tests in tests/jobs.\n' > "$CLIMB_DIR/note.md"
+  assert_equals 'climb-dryrun/running climb-round/running' "$(ticks 2)" 'the scorer worker and the dry run'
+  assert_equals 'climb-round/running climb-round/running climb-round/stopped' "$(ticks 3)" 'three rounds without a gain stop the climb'
+  assert_equals 'climb-round/stopped climb-round/stopped' "$(ticks 2)" 'and later ticks run nothing'
+  assert_equals 3 "$(cat "$FM_TEST_TOY_COUNT")" 'the builder ran three rounds'
+  assert_equals '[1,"undone",31] [2,"no-change",null] [3,"undone",32]' "$(rounds)" 'each undone or unchanged'
+  assert_equals "$START_REV" "$(tip w2)" 'the branch is back at the start'
+  assert_contains "$(crec w2 reason)" '3 rounds in a row brought no real gain; no round was kept, so nothing is opened' 'with why'
+  assert_equals 1 "$(wakes | grep -c 'session-runner w2 stopped')" 'firstmate is told once'
+  assert_equals '' "$(cat "$CALLS" 2>/dev/null)" 'and no pull request is asked for'
+  unset FM_TEST_BUILD FM_TEST_TOY_PLAN
+  pass 'ticks stop a toy climb that never gains after three flat rounds'
+}
+
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
@@ -1100,4 +1197,4 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_round_builder_fails_voids test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_target_then_heldback_improves_delivers \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
-  test_climb_board test_climb_report
+  test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat
