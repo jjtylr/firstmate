@@ -58,8 +58,11 @@
 #
 # REVIEW ROUNDS (fm_session_runner_review). Firstmate hands each review round's
 # findings to the run; a fresh session fixes them as a checklist. Round two
-# fixes only critical findings and files the rest as `bug` issues; there is no
-# round three.
+# fixes only critical findings and round one's fixes it finds only partly done
+# (`partial:`), and files the rest as `bug` issues; there is no round three.
+# When round two holds a partly done fix and the build is planned, its fix
+# sessions run one model up from the spec's builder (_fm_sr_next_up), or on the
+# builder when the spec names nothing above it, and say so in their record.
 #
 # CAPS (config/session-runner, all optional; defaults in parentheses):
 #   max-sessions=<n>        (8)   sessions before the run stops; a planned
@@ -83,7 +86,8 @@
 #
 # RECORDS. state/<id>.session-runner holds the run's current state (key=value).
 # data/<id>/sessions.jsonl gets one JSON object per closed session: number,
-# phase, item, model, started, ended, tokens {input, output, cache_read,
+# phase, item, model, why it ran on that model when a round two moved it
+# (model_why, else null), started, ended, tokens {input, output, cache_read,
 # cache_write} or null, passed and reopened item keys, the items passing and
 # failing at its end, the items whose quick-check gaps it was given to fix
 # first, the branch
@@ -494,6 +498,7 @@ fm_session_runner_close() {
     --arg phase "$(fm_session_runner_get "$state" "$id" phase)" \
     --arg item "$(fm_session_runner_get "$state" "$id" item)" \
     --arg model "$(fm_meta_get "$meta" model)" \
+    --arg why "$(fm_session_runner_get "$state" "$id" model_why)" \
     --argjson passed "$(_fm_sr_json_keys "$passed")" \
     --argjson reopened "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^reopened=//p')")" \
     --argjson passing "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^passing=//p')")" \
@@ -501,6 +506,7 @@ fm_session_runner_close() {
     --argjson gaps "$(_fm_sr_json_keys "$gaps")" \
     '{session: $session, phase: (if $phase == "" then "build" else $phase end),
       item: (if $item == "" then null else $item end), model: (if $model == "" then null else $model end),
+      model_why: (if $why == "" then null else $why end),
       started: $started, ended: $ended, tokens: $tokens, passed: $passed,
       reopened: $reopened, passing: $passing, failing: $failing, gap_fixes: $gaps, tip: $tip, ended_by: $how}' \
     >> "$data/$id/sessions.jsonl"
@@ -519,9 +525,10 @@ fm_session_runner_report() {
   [ -n "$checks" ] || checks='[]'
   rounds=$(for f in "$data/$id"/review-[0-9]*.md; do
     [ -f "$f" ] || continue
-    printf '%s\t%s\t%s\n' "$(basename "$f" .md | sed 's/^review-//')" \
-      "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)"
-  done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber)})')
+    printf '%s\t%s\t%s\t%s\n' "$(basename "$f" .md | sed 's/^review-//')" \
+      "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)" \
+      "$(grep -c '^- \[ \] R[0-9.]*\. partial: ' "$f" 2>/dev/null || true)"
+  done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber), partial: (.[3] | tonumber)})')
   [ -n "$rounds" ] || rounds='[]'
   jq -rs --arg id "$id" --arg outcome "$(fm_session_runner_get "$state" "$id" outcome)" \
     --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
@@ -548,7 +555,10 @@ fm_session_runner_report() {
         "- Quick checks: \($checks | length), \([$checks[] | select(.status == "gaps")] | length) with gaps (\(list([$checks[] | select(.status == "gaps") | .item] | unique))), \([$checks[] | select(.status != "gaps" and .status != "clear")] | length) not run or unreadable"
        else empty end),
       (if ($rounds | length) > 0 then
-        "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix, \(.filed) filed as bugs"] | join("; ")))"
+        "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix\(if .partial > 0 then " (\(.partial) partly done fixes from round one)" else "" end), \(.filed) filed as bugs"] | join("; ")))"
+       else empty end),
+      (if ([.[] | select(.model_why != null)] | length) > 0 then
+        "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(.model // "-"): \(.model_why)"] | join("; "))"
        else empty end),
       "",
       "## Per item",
@@ -941,7 +951,7 @@ Under a \`## Done when\` heading, list the spec's Done-when items as a checklist
 Each time an item passes, commit the work and update the notes: the items passing, each decision with its reason, what you tried that failed, and the last good commit.
 Two items tangled together are done together, and the notes say so.
 Your final report gives your sessions, models, hours, and tokens (input, output, cache read); in a session-by-session build firstmate's record of each session supplies them per item.
-After your PR opens, a review may find problems, and there are two review rounds at most: fix every finding of round one; in round two fix only the critical ones (correctness, security, data loss), because firstmate files the rest as \`bug\` issues, so do not file those yourself.
+After your PR opens, a review may find problems, and there are two review rounds at most: fix every finding of round one; in round two fix only the critical ones (correctness, security, data loss) and the ones marked \`partial:\`, which are round one's fixes only partly done, because firstmate files the rest as \`bug\` issues, so do not file those yourself.
 
 ## Session by session
 This part applies when the spec's \`Build shape:\` line starts with "session by session", or when this brief says this build runs session by session.
@@ -968,9 +978,9 @@ _fm_sr_name() {  # <item-lines> <key>
   printf '%s\n' "$1" | awk -F '\t' -v k="$2" '$1 == k { print $3; exit }'
 }
 
-# _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items]
+# _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why]
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} n m e
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} n m e
   local -a args=("$id" relaunch --note "$note" --fresh-conversation)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
@@ -985,7 +995,7 @@ _fm_sr_relaunch() {
     return 0
   fi
   fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
-    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps"
+    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy"
   [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
   printf 'relaunched\n'
 }
@@ -996,7 +1006,7 @@ fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local backend target phase planned plan_lines next model why up stepped streak passed
-  local gaps gap_items gap_text round limit hours missing name stuck effort
+  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
@@ -1095,10 +1105,20 @@ fm_session_runner_task() {
   # A review round firstmate handed over starts its fresh session now.
   if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
     model=
+    why=
     [ "$planned" != 1 ] || model=$(_fm_sr_kv "$spec" build)
-    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line."
-    fm_session_runner_set "$state" "$id" review_pending=0
-    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model"
+    # Round one's fixes found only partly done move round two one model up.
+    if [ "$planned" = 1 ] && [ "$round" = 2 ] && [ "$(fm_session_runner_get "$state" "$id" review_partial)" -gt 0 ] 2>/dev/null; then
+      if up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$model")"); then
+        model=$(_fm_sr_with_effort "$up" "$(_fm_sr_effort "$model")")
+        why="one model up, for round one's partly done fixes"
+      else
+        why="the same model, for round one's partly done fixes, because the spec's models name none above $(_fm_sr_model "$model")"
+      fi
+    fi
+    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
+    fm_session_runner_set "$state" "$id" review_pending=0 "review_model=${why:+$model}" "review_why=$why"
+    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "$why"
     return 0
   fi
 
@@ -1187,7 +1207,9 @@ fm_session_runner_task() {
       why=${why#*$'\t'}
       [ -z "$model" ] || model=$(_fm_sr_with_effort "$model" "$effort")
     elif [ "$planned" = 1 ]; then
-      model=$(_fm_sr_kv "$spec" build)
+      model=$(fm_session_runner_get "$state" "$id" review_model)
+      [ -n "$model" ] || model=$(_fm_sr_kv "$spec" build)
+      why=$(fm_session_runner_get "$state" "$id" review_why)
     fi
     if [ "$streak" -ge "$FM_SR_MAX_IDLE" ]; then
       stuck=$(fm_session_runner_get "$state" "$id" item)
@@ -1222,14 +1244,16 @@ fm_session_runner_task() {
       note="$note First fix what the quick check found in items ${gap_items//,/, }, which had passed, and record the fix in PROGRESS.md: $gap_text."
     fi
     if [ "$phase" = review ]; then
-      note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them."
+      note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     elif [ "$planned" = 1 ]; then
       note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update PROGRESS.md, commit, and end your turn."
     else
       note="$note Read the spec and the committed PROGRESS.md, then take the next item that is not passing."
     fi
   fi
-  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items"
+  mwhy=
+  [ "$phase" != review ] || mwhy=$why
+  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy"
 }
 
 # --- review rounds -------------------------------------------------------------
@@ -1240,7 +1264,7 @@ fm_session_runner_task() {
 # finishing a run whose done line the passes had not yet read.
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
-  local brief round findings gaps crit k=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
+  local brief round findings gaps crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
   local since=
   [ -f "$(_fm_sr_rec "$state" "$id")" ] || { echo "error: $id is not a session-by-session build" >&2; return 1; }
   fm_session_runner_config "$config" || true
@@ -1259,12 +1283,14 @@ fm_session_runner_review() {
     echo "error: $id has had its two review rounds; file what remains as bug issues instead of a third round" >&2
     return 1
   fi
-  # Findings: one "- " line each, "critical:" marking a critical one;
+  # Findings: one "- " line each, "critical:" marking a critical one and, in
+  # round two, "partial:" one of round one's fixes found only partly done;
   # indented lines continue the finding above.
-  findings=$(awk '
+  findings=$(awk -v round="$round" '
     function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
     /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
       if (tolower(t) ~ /^(\[critical\]|critical:)/) { c = 1; sub(/^(\[[Cc]ritical\]|[Cc]ritical:)[[:space:]]*/, "", t) }
+      else if (round > 1 && tolower(t) ~ /^(\[partial\]|partial:)/) { c = 2; sub(/^(\[[Pp]artial\]|[Pp]artial:)[[:space:]]*/, "", t) }
       next }
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
@@ -1273,9 +1299,10 @@ fm_session_runner_review() {
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   [ -n "$findings" ] || { echo "error: $file lists no findings (one '- ' line each)" >&2; return 1; }
   while IFS=$'\t' read -r crit text; do
-    if [ "$round" = 1 ] || [ "$crit" = 1 ]; then
+    if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
       k=$((k + 1))
-      fix="$fix- [ ] R$round.$k. $( [ "$crit" = 1 ] && printf 'critical: ')$text"$'\n'
+      [ "$crit" != 2 ] || partial=$((partial + 1))
+      fix="$fix- [ ] R$round.$k. $(case $crit in 1) printf 'critical: ' ;; 2) printf 'partial: ' ;; esac)$text"$'\n'
     else
       bugs="$bugs$text"$'\n'
     fi
@@ -1299,7 +1326,7 @@ fm_session_runner_review() {
       filed=$(T=$text awk -F '\t' '$1 == ENVIRON["T"] { print $2; exit }' "$ledger")
       [ -z "$filed" ] || continue
       title=$(printf '%s' "$text" | cut -c1-90)
-      body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is not critical.
+      body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is neither critical nor one of round one's fixes left partly done.
 
 $text
 ${area:+
@@ -1319,11 +1346,12 @@ PR: $pr}"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
       printf 'Fix these in a fresh session, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$round" "$fix"
+      [ "$partial" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
     else
       printf 'Nothing to fix before merge in this round.\n'
     fi
     if [ -n "$bugs" ]; then
-      printf '\nFiled as bug issues instead of fixed (round 2 fixes only critical findings):\n\n'
+      printf '\nFiled as bug issues instead of fixed (round 2 fixes only critical findings and partly done round-one fixes):\n\n'
       awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
     fi
   } > "$data/$id/review-$round.md"
@@ -1336,9 +1364,10 @@ PR: $pr}"
   fi
   mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
   fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
-    "round_mark=${mark:-0}" phase=review review_pending=1 \
+    "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
     outcome=running reason= idle_streak=0
-  printf 'round %s: %s finding(s) to fix in a fresh session; %s filed as bug issues; see %s\n' "$round" "$k" \
+  printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s\n' "$round" "$k" \
+    "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
     "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md"
 }
 

@@ -792,6 +792,81 @@ EOF
   pass 'review rounds: a fresh-session checklist, two rounds, the rest filed as bugs'
 }
 
+# round_one_done [models-line]: a planned build whose PR is done and whose
+# review round one (one finding, R1.1) a fresh session fixed.
+round_one_done() {
+  local findings=$TMP_ROOT/findings.md
+  reset
+  : > "$FM_TEST_GH_CALLS"
+  : > "$FM_TEST_GH_CALLS.n"
+  planned_brief "${1:-}"
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  printf '%s\n' '- resume retries forever on a lost piece' > "$findings"
+  review "$findings" >/dev/null 2>&1
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
+  run_task $((T0 + 3 * HOUR)) >/dev/null
+  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry'
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 4 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 4 * HOUR))
+  run_task $((T0 + 4 * HOUR + 60)) >/dev/null
+}
+
+test_round_two_partial_fix_moves_up_a_model() {
+  local out rc report findings=$TMP_ROOT/findings.md
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  round_one_done
+  assert_equals finished "$(rec outcome)" 'round one is fixed and done'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "round one stays on the spec's builder"
+  printf '%s\n' '- partial: R1.1 the retry stops for uploads but resume still retries forever' '- [Partial] R1.1 no test covers the lost piece' '- the progress bar flickers' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
+  assert_contains "$out" "round 2: 2 finding(s) to fix in a fresh session, 2 of them round one's fixes only partly done; 1 filed as bug issues" \
+    'partial findings are fixed, not filed'
+  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.1. partial: R1.1 the retry stops for uploads but resume still retries forever' 'on the checklist, marked'
+  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.2. partial: R1.1 no test covers the lost piece' 'either marker form'
+  assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'only the unmarked finding is filed'
+  assert_not_contains "$(cat "$FM_TEST_GH_CALLS")" 'retries forever' 'a partial finding is never filed as a bug'
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session starts for round two'
+  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort medium' "one model up from the builder, with the builder's effort"
+  assert_contains "$(last_call)" "This round runs on claude-fable-5-2 (one model up, for round one's partly done fixes)." 'the note says why'
+  progress 'R2.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. partial: retry' '- [ ] R2.2. partial: test'
+  next_session 6 ''
+  assert_equals relaunched "$(run_task $((T0 + 6 * HOUR + 300)))" 'a fix session that stops early is followed by another'
+  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort medium' 'on the same stepped-up model'
+  assert_equals 'one model up, for round one'"'"'s partly done fixes' "$(session_json 4 | jq -r .model_why)" 'the session record gives the reason'
+  assert_equals claude-fable-5-2 "$(session_json 4 | jq -r .model)" 'and the model'
+  assert_equals null "$(session_json 3 | jq -r .model_why)" 'round one records no reason'
+  report=$(fm_session_runner_report "$DATA" "$STATE" w1)
+  assert_contains "$report" "round 2: 2 to fix (2 partly done fixes from round one), 1 filed as bugs" 'the report counts the partly done fixes'
+  assert_contains "$report" "- Model reasons: session 4 on claude-fable-5-2: one model up, for round one's partly done fixes" 'and gives the model and why'
+  # With nothing named above the builder, round two stays on it and says so.
+  round_one_done 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium'
+  printf '%s\n' '- partial: R1.1 resume still retries forever' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
+  assert_equals 0 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'nothing is filed'
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session starts for round two'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'on the same model'
+  assert_contains "$(last_call)" "because the spec's models name none above claude-opus-5-5" 'and the note says why'
+  progress 'R2.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. partial: retry'
+  printf 'done [at=%s]: PR https://example.test/pr/3 (round 2 fixed)\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 6 * HOUR))
+  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 60)))" 'the round finishes'
+  assert_contains "$(session_json 4 | jq -r .model_why)" "the same model, for round one's partly done fixes, because the spec's models name none above claude-opus-5-5" \
+    'the session record says it stayed'
+  unset FM_SESSION_RUNNER_GH
+  pass "a round two with round one's fixes partly done moves one model up, or says why not"
+}
+
 test_round_two_needs_the_spec_link() {
   local out rc findings=$TMP_ROOT/findings.md
   reset
@@ -892,5 +967,6 @@ test_floor_keeps_risky_items_on_opus
 test_quick_check_gap_goes_to_the_next_session
 test_review_rounds
 test_round_two_needs_the_spec_link
+test_round_two_partial_fix_moves_up_a_model
 test_spec_build_opt_in
 test_pi_session_reads_pi_usage

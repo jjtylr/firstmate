@@ -596,9 +596,11 @@ A gap it finds goes to the next session's note, to be fixed first and recorded i
 
 ### Review rounds
 
-After the PR opens, hand each review round's findings to the run with `bin/fm-session-runner.sh review <task-id> <findings-file>`: one `- ` line per finding, `- critical: ...` for a correctness, security, or data-loss finding.
+After the PR opens, hand each review round's findings to the run with `bin/fm-session-runner.sh review <task-id> <findings-file>`: one `- ` line per finding, `- critical: ...` (or `[critical]`) for a correctness, security, or data-loss finding, and in round two `- partial: ...` (or `[partial]`) for one of round one's fixes that the review finds only partly done, such as `- partial: R1.3 the retry covers uploads but not resumes`.
 Round one's findings all become a checklist, written to `data/<task-id>/review-1.md`, that a fresh session fixes under a `## Review round 1` heading; a session that stops with findings still open is followed by another, as in the build, and a fresh `done` line ends the round.
-Round two fixes only its critical findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines); without a spec link it refuses and changes nothing.
+Round two fixes only its critical and partial findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines); without a spec link it refuses and changes nothing.
+When round two holds a partial finding and the build is planned, its fix sessions run on the next model up from the spec's builder, with the builder's effort, chosen as a stuck item's step-up is, so Fable only when the Models line names it; when the line names nothing above the builder, they run on the builder.
+Either way the session's record and the report give the model and why.
 A third round is refused.
 
 ### Pi sessions
@@ -624,7 +626,7 @@ Blank lines and unusable values keep their defaults, and the file is read at eve
 A run's `max_sessions` and `max_hours` in `state/<task-id>.session-runner` are read at every stop check, so one run's limit can be raised there.
 A stop appends one `check: session-runner <task-id> stopped ...` notification naming the reason, and no further session starts.
 
-Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
+Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and, for a round two with partly done fixes, why (`model_why`), when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
 An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
 `bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
