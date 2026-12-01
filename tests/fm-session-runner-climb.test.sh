@@ -362,6 +362,9 @@ echo "ran some tests"
 # fails; twice names a floor twice, fail then pass.
 [ "$mode" != crashy ] || [ "$c" -le 7 ] || { echo "SCORE 1; all-run=pass; all-pass=pass"; exit 3; }
 [ "$mode" != twice ] || [ "$c" -le 7 ] || { echo "SCORE 1; all-run=fail; all-run=pass; all-pass=pass"; exit 0; }
+# leaky: after the dry run, its held-back reading names a case in a field of
+# its own.
+[ "$mode" != leaky ] || [ "$c" -le 7 ] || [ "$2" != held-back ] || { echo "SCORE 20; all-run=pass; all-pass=pass; case=secret-case-17"; exit 0; }
 echo "SCORE $n; all-run=$run; all-pass=$ok"
 SCORE
     chmod +x scorer/score
@@ -895,8 +898,10 @@ test_climb_round_reading_must_be_clean() {
     assert_equals round-void "$(round w2 "printf '10\n' > n.txt")" "a $mode reading that claims every floor passes"
     assert_equals 30 "$(crec w2 best)" 'is never kept'
   done
-  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the scoring was void: its last line names the all-run floor twice' \
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the scoring was void: its last line does not name each floor of the spec once' \
     'a floor named twice, fail then pass, is void'
+  assert_contains "$(jq -r 'select(.kind == "scoring") | .detail // empty' "$CLIMB_DIR/results")" 'its last line names the all-run floor twice' \
+    'with what the scorer printed kept in the private records'
   dry_task w3 crashy
   step w3 >/dev/null
   step w3 >/dev/null
@@ -1535,6 +1540,25 @@ printf '{"created": true, "changed": true, "revision": %s, "url": "https://bridg
 EOF
 chmod +x "$BOARD"
 
+test_climb_heldback_output_stays_private() {
+  local page=$DATA/w2/climb-board.html log=$TMP_ROOT/board-calls
+  export FM_TEST_BOARD_LOG=$log
+  rm -f "$log"
+  dry_task w2 leaky
+  step w2 >/dev/null
+  [ "$(step w2)" = dryrun-passed ] || fail 'the leaky scorer passes its dry run'
+  printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
+  assert_equals "$(printf 'round-kept\ntarget-met')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a round meets the target'
+  assert_equals stopped "$(step w2)" 'a held-back reading with a field of its own is void'
+  assert_contains "$(crec w2 reason)" 'scoring the held-back cases was void: its last line does not name each floor of the spec once' 'for a fixed reason'
+  assert_not_contains "$(crec w2 reason; wakes; cat "$page" "$log")" 'secret-case-17' \
+    'and what the scorer printed reaches neither firstmate nor the board page nor its publish note'
+  assert_contains "$(jq -r 'select(.label == "heldback") | .detail' "$CLIMB_DIR/results")" 'secret-case-17' 'only the private records'
+  rm -f "$CONFIG/session-runner" "$log"
+  unset FM_TEST_BOARD_LOG
+  pass "a scorer's own output stays in the private records"
+}
+
 test_climb_board() {
   local page=$DATA/w2/climb-board.html log=$TMP_ROOT/board-calls n
   export FM_TEST_BOARD_LOG=$log
@@ -1744,4 +1768,4 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \
   test_climb_delivers_the_scored_version test_climb_review_round test_climb_review_fix_that_regresses test_climb_routes_by_record \
   test_climb_target_heldback_flat_stops test_climb_start_refusals test_climb_tick \
-  test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat
+  test_climb_heldback_output_stays_private test_climb_board test_climb_report test_climb_end_to_end_toy test_climb_end_to_end_flat

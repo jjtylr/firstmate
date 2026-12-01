@@ -19,8 +19,9 @@
 #   start/    the starting commit, checked out, for the scorer worker
 #   scorer/   what the scorer worker delivers: score, worse.patch, and one
 #             broken-<floor>.patch per floor
-#   scorer.failed-<k>/, dryrun-<k>.why
-#             a scorer that failed its dry run, and the reasons, one a line
+#   scorer.failed-<k>/, dryrun-<k>.why, dryrun-<k>.detail
+#             a scorer that failed its dry run, the reasons, one a line,
+#             and what in its output made a reading void
 #   lock      "<sha256>  scorer/<path>" per scorer file, sorted by path
 #   results   one JSON line per worker run and per scoring
 # Prompts and session records of the climb's workers are kept in
@@ -862,11 +863,13 @@ _fm_climb_better() {
 # the climb's scorer, and append the scoring to the folder's results. Prints
 # score=, failed= (the failing floors, comma-separated), line= (the reading
 # as `SCORE <n>; <floor>=pass|fail; ...` in the spec's floor order),
-# seconds=, and why= for a void reading. Status 0 is a reading, 1 a void
+# seconds=, and why= for a void reading, one of a fixed set of reasons, with
+# detail= what in the scorer's own output made it void, which only the
+# private records and the scorer worker see. Status 0 is a reading, 1 a void
 # one, 2 a lock that no longer holds (stop the climb).
 fm_climb_score() {
   local state=$1 id=$2 wt=$3 rev=$4 set=$5 label=$6 patch=${7:-}
-  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit deadline hours
+  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit deadline hours detail=
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     printf 'why=%s\n' "$why"
@@ -908,7 +911,7 @@ fm_climb_score() {
         rest=${BASH_REMATCH[3]}
         line="SCORE $score"
         # Each floor once, as <floor>=pass or <floor>=fail, and nothing else.
-        why=$(printf '%s\n' "${rest#;}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+        detail=$(printf '%s\n' "${rest#;}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
           | awk -v floors="$(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1 | paste -sd ' ' -)" '
             BEGIN { n = split(floors, f, " "); for (i = 1; i <= n; i++) known[f[i]] = 1 }
             $0 == "" && NR == 1 { next }
@@ -917,6 +920,9 @@ fm_climb_score() {
               if (kv[1] in seen) { print "its last line names the " kv[1] " floor twice"; exit }
               seen[kv[1]] = kv[2] }
             END { for (i = 1; i <= n; i++) if (!(f[i] in seen)) { print "its last line names no pass or fail for the " f[i] " floor"; exit } }')
+        # What the scorer printed stays in the private records; the reason
+        # given anywhere else is this fixed one.
+        [ -z "$detail" ] || why='its last line does not name each floor of the spec once, as <floor>=pass or <floor>=fail'
         if [ -z "$why" ]; then
           while IFS= read -r name; do
             [ -n "$name" ] || continue
@@ -937,25 +943,29 @@ fm_climb_score() {
     score='' line='' failed='' status=1
   fi
   _fm_climb_results "$dir" "$(jq -nc --arg label "$label" --arg set "$set" --arg rev "$rev" --arg patch "${patch:+$(basename "$patch")}" \
-    --arg score "$score" --arg failed "$failed" --argjson seconds "$secs" --arg why "$why" '
+    --arg score "$score" --arg failed "$failed" --argjson seconds "$secs" --arg why "$why" --arg detail "$detail" '
     {kind: "scoring", label: $label, set: $set, rev: $rev, patch: (if $patch == "" then null else $patch end),
      score: (if $score == "" then null else ($score | tonumber) end),
      failed: ($failed | split(",") | map(select(. != ""))), seconds: $seconds,
-     reading: (if $why == "" then "ok" else "void" end), why: (if $why == "" then null else $why end)}')"
+     reading: (if $why == "" then "ok" else "void" end), why: (if $why == "" then null else $why end),
+     detail: (if $detail == "" then null else $detail end)}')"
   if ! broken=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     printf 'why=%s\n' "$broken"
     return 2
   fi
-  printf 'score=%s\nfailed=%s\nline=%s\nseconds=%s\nwhy=%s\n' "$score" "$failed" "$line" "$secs" "$why"
+  printf 'score=%s\nfailed=%s\nline=%s\nseconds=%s\nwhy=%s\ndetail=%s\n' "$score" "$failed" "$line" "$secs" "$why" "${detail//$'\n'/ }"
   return "$status"
 }
 
 # _fm_climb_dry <label> <set> [patch]: one dry-run scoring of the start into
 # FM_CLIMB_OUT; its status is fm_climb_score's. Reads the dry run's locals,
-# and keeps the slowest visible scoring's seconds in its `slow`.
+# keeps the slowest visible scoring's seconds in its `slow`, and what made a
+# reading void in its `details`.
 _fm_climb_dry() {
   local rc=0 t
   FM_CLIMB_OUT=$(fm_climb_score "$state" "$id" "$wt" "$rev" "$2" "$1" ${3:+"$3"}) || rc=$?
+  t=$(_fm_sr_kv "$FM_CLIMB_OUT" detail)
+  [ -z "$t" ] || details+=("$1 ($2): $t")
   t=$(_fm_sr_kv "$FM_CLIMB_OUT" seconds)
   [ "$2" != visible ] || [ -z "$t" ] || [ "$t" -le "$slow" ] || slow=$t
   return "$rc"
@@ -985,7 +995,7 @@ _fm_climb_dry_slow() {
 # dryrun-failed or dryrun-slow (the climb is stopped).
 fm_climb_dryrun() {
   local state=$1 data=$2 meta=$3 id=$4
-  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs='' slow=0 noise start hb_noise hb_start w why rc first
+  local dir wt rev climb sdir names f k reasons=() details=() v1 v2 h1 h2 line1 secs='' slow=0 noise start hb_noise hb_start w why rc first
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   rev=$(fm_session_runner_get "$state" "$id" start_rev)
@@ -1062,6 +1072,8 @@ fm_climb_dryrun() {
   fi
   if [ "${#reasons[@]}" -gt 0 ]; then
     printf '%s\n' "${reasons[@]}" > "$dir/dryrun-$k.why"
+    # The scorer's own output, for the next scorer worker only.
+    [ "${#details[@]}" = 0 ] || printf '%s\n' "${details[@]}" > "$dir/dryrun-$k.detail"
     why=$(printf '%s; ' "${reasons[@]}")
     why=${why%; }
     _fm_climb_results "$dir" "$(printf '%s\n' "${reasons[@]}" | jq -Rsc --argjson run "$k" '{kind: "dryrun", run: $run, passed: false, why: (split("\n") | map(select(. != "")))}')"
@@ -1941,7 +1953,8 @@ _fm_climb_phase_step() {
       dir=$(fm_session_runner_get "$state" "$id" climb_dir)
       k=$(fm_session_runner_get "$state" "$id" scorer_runs)
       if [ -f "$dir/dryrun-${k:-0}.why" ]; then
-        fm_climb_scorer "$config" "$state" "$data" "$meta" "$id" "$(cat "$dir/dryrun-$k.why")"
+        fm_climb_scorer "$config" "$state" "$data" "$meta" "$id" "$(cat "$dir/dryrun-$k.why"
+          [ ! -s "$dir/dryrun-$k.detail" ] || { printf '\nWhat your scorer printed that made those readings void:\n'; cat "$dir/dryrun-$k.detail"; })"
       else
         fm_climb_scorer "$config" "$state" "$data" "$meta" "$id"
       fi
