@@ -976,6 +976,21 @@ test_climb_round_paths_as_written() {
   step w3 >/dev/null
   assert_equals round-undone "$(round w3 "printf '10\n' > n.txt")" 'Locked: ./ locks the whole project'
   assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'n.txt is locked' 'with why'
+  dry_task w3 good
+  sed -i.bak -e 's|^Locked: tests/api; pyproject.toml|Locked: `__none__`|' -e 's|tests/conftest.py; n.txt|tests/conftest.py; n.txt; ./src//lib/./x/; __none__|' "$DATA/w3/launch-brief.md"
+  assert_contains "$(fm_session_runner_climb "$DATA/w3/launch-brief.md")" "$(printf 'may_change=src/lib/x\nmay_change=__none__\nlocked=__none__')" \
+    'a path is written as git names it, and a none in backticks or underscores is a path, not the word none'
+  local plain
+  for plain in 'Locked: none' '**Locked:** **none**' 'Locked: None.'; do
+    sed -e "s|^Locked: .*|$plain|" "$DATA/w3/launch-brief.md" > "$TMP_ROOT/plain-none.md"
+    assert_not_contains "$(fm_session_runner_climb "$TMP_ROOT/plain-none.md")" 'locked=' "but $plain locks nothing"
+  done
+  step w3 >/dev/null
+  step w3 >/dev/null
+  assert_equals round-kept "$(round w3 "printf '10\n' > n.txt; mkdir -p src/lib/x; printf 'y\n' > src/lib/x/f")" \
+    'a change under src//lib/./x/ is in May change'
+  assert_equals round-undone "$(round w3 "printf '9\n' > n.txt; printf 'z\n' > __none__")" 'and a change to __none__ is locked'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results" | tail -n 1)" '__none__ is locked' 'with why'
   dry_task w4 good
   step w4 >/dev/null
   step w4 >/dev/null

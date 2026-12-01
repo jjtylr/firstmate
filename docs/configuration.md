@@ -661,7 +661,7 @@ Under the spec's `## Climb` heading, with its `### Builder`, `### Scorer`, and (
 - `Goal:` is one sentence on what gets better.
 - `Score: <name>, <unit>, <lower|higher> is better` names the number a script-scored climb raises.
 - `May change:` and `Locked:` are file or folder paths separated by `;`; a folder covers everything in it, `.` is the whole project, `Locked` wins, and `Locked: none` locks nothing; each changed path is matched as git stores it, and a round whose changed paths cannot be listed is void.
-  They are read as written, so `__` and `**` in a path survive, and a wildcard, `..`, or an absolute path is an error.
+  They are read as written, so `__` and `**` in a path survive (`` `none` `` and `__none__` are paths, not the word none), each is written as git names it (`./src//lib/./x/` is `src/lib/x`), and a wildcard, `..`, or an absolute path is an error.
 - `Screen: no`, or `Screen: yes, <app key>` when the change shows on a screen and waits for the captain's look.
 - `Measures:` says how the number is taken, and `Held-back rule:` how the scorer picks cases the builder is not shown.
   `Held-back rule: private note` means the architect sends the cases privately; the climb waits, with one notification naming where to file the note, until firstmate files it as `note.md` in the private folder below.

@@ -411,7 +411,9 @@ _fm_sr_kv_all() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 #   screen_app    the app key after "yes" on the Screen line
 #   private_note  1 when the Held-back rule is "private note"
 #   may_change, locked   one path each, read from the raw line so `__` and
-#                        `**` survive; a trailing slash and leading ./ dropped
+#                        `**` survive, written as git names it (no empty or
+#                        . segment); `Locked: none`, bold or not, is none,
+#                        while `none` in backticks or __none__ is a path
 #   criterion <name> <definition>, examples <name> <paths>   one per line
 #   gate_slow_scorer  1 when a line under Gates for release reads
 #                     `Slow scorer: Josh's yes` (or the captain's), with
@@ -475,14 +477,19 @@ fm_session_runner_climb() {
       if ($k eq "may change" || $k eq "locked") {
         my $key = $k eq "locked" ? "locked" : "may_change";
         push @err, "the Climb part has two $k lines" if $seen{$key}++;
-        next if $key eq "locked" && $v =~ /^none\.?$/i;
+        # Only a plain none (bold or not) locks nothing: `none` and __none__
+        # are paths.
+        (my $bare = $raw) =~ s/^\s+|\s+$//g;
+        $bare =~ s/^\*\*(.*)\*\*$/$1/;
+        next if $key eq "locked" && $bare =~ /^none\.?$/i;
         for my $p (split /;/, $raw) {
           $p =~ s/^\s+|\s+$//g; $p =~ s/^`//; $p =~ s/`$//; $p =~ s/^\s+|\s+$//g;
           next if $p eq "";
           if ($p =~ /[*?\[]/) { push @err, "the $k path $p has a wildcard; name plain files or folders"; next }
           if ($p =~ m{^/} || $p =~ m{(?:^|/)\.\.(?:/|$)}) { push @err, "the $k path $p leaves the project"; next }
-          $p =~ s{^(?:\./)+}{}; $p =~ s{/+$}{};
-          push @out, "$key=" . ($p eq "" ? "." : $p);
+          # As git names it: no empty or . segment, so src//a/./b is src/a/b.
+          my $c = join "/", grep { $_ ne "" && $_ ne "." } split m{/}, $p;
+          push @out, "$key=" . ($c eq "" ? "." : $c);
         }
       } elsif ($k =~ /^(criterion|examples) (\S+)$/) {
         my ($what, $n) = ($1, $2);
