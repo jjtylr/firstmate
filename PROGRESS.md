@@ -297,7 +297,7 @@ Decisions made in item 5:
 What later items read:
 
 - `fm_session_runner_climb_part <brief> <builder|scorer|judges>` (runner library) prints that sub-heading's lines under the spec's Climb heading word for word, quote markers dropped, up to the next heading of its level or above; it fails when the part is missing.
-  Item 9's judges work in pull request 2 can reuse it for the `### Judges` part.
+  Pull request 2's judges can reuse it for the `### Judges` part.
 - `fm_climb_round_prompt <spec-file> <climb> <best-line> <results>` replaces item 4's first form: the Builder part word for word (or the Goal, Score and Screen lines when the spec has no `### Builder` sub-heading), the best version's score line, how the last five rounds ended, the paths, and the rules.
 - `fm_session_runner_brief_section` carries a `## Climb build` part: for a climb the Notes and Session by session parts do not apply, the first turn ends at once, the window leaves the branch, scorer and status lines alone while the climb runs, and opens the pull request when the delivery note (item 5) says the target was reached.
   The heading is `## Climb build`, not `## Climb`, so the spec reader never takes it for the spec's Climb part (tested).
