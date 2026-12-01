@@ -43,11 +43,12 @@
 # and scorer/ holds only plain files and folders (the lock list refuses
 # anything else, a symbolic link above all);
 # the starting version scores twice on visible and twice on held-back cases
-# (the gap of each pair is its noise, the middle its starting score) and
-# passes every floor; worse.patch scores worse than the start by more than
-# the noise; each broken-<floor>.patch fails its floor. The first scoring's
-# time, setup included, over climb-score-seconds stops the climb unless the
-# spec's Gates for release names the captain's yes for a slow scorer. A first
+# (the gap of each pair is its noise, the middle its starting score), passes
+# every floor on all four, and does not already meet its target;
+# worse.patch scores worse than the start by more than the noise; each
+# broken-<floor>.patch fails its floor. The slowest visible scoring, setup
+# included, over climb-score-seconds stops the climb unless the spec's Gates
+# for release reads `Slow scorer: Josh's yes` (gate_slow_scorer). A first
 # failure starts one fresh scorer worker given the reasons; a second stops
 # the climb. A pass locks the scorer and starts the rounds from the start.
 #
@@ -687,11 +688,33 @@ fm_climb_score() {
 }
 
 # _fm_climb_dry <label> <set> [patch]: one dry-run scoring of the start into
-# FM_CLIMB_OUT; its status is fm_climb_score's. Reads the dry run's locals.
+# FM_CLIMB_OUT; its status is fm_climb_score's. Reads the dry run's locals,
+# and keeps the slowest visible scoring's seconds in its `slow`.
 _fm_climb_dry() {
-  local rc=0
+  local rc=0 t
   FM_CLIMB_OUT=$(fm_climb_score "$state" "$id" "$wt" "$rev" "$2" "$1" ${3:+"$3"}) || rc=$?
+  t=$(_fm_sr_kv "$FM_CLIMB_OUT" seconds)
+  [ "$2" != visible ] || [ -z "$t" ] || [ "$t" -le "$slow" ] || slow=$t
   return "$rc"
+}
+
+# _fm_climb_dry_floors <format>: add a dry-run reason, from <format> with the
+# floor's name, for each floor the last dry-run scoring failed.
+_fm_climb_dry_floors() {
+  local f
+  for f in $(printf '%s\n' "$(_fm_sr_kv "$FM_CLIMB_OUT" failed)" | tr , ' '); do
+    # shellcheck disable=SC2059 # the format is the caller's own text.
+    reasons+=("$(printf "$1" "$f")")
+  done
+}
+
+# _fm_climb_dry_slow: when the slowest visible dry-run scoring so far took
+# over climb-score-seconds and the spec has no Gates for release yes for a
+# slow scorer, stop the climb, print dryrun-slow, and succeed.
+_fm_climb_dry_slow() {
+  [ "$slow" -gt "$FM_CLIMB_SCORE_SECS" ] && [ "$(_fm_sr_kv "$climb" gate_slow_scorer)" != 1 ] || return 1
+  _fm_sr_stop "$state" "$data" "$id" "one scoring took $slow seconds, over the $FM_CLIMB_SCORE_SECS seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add the line \`Slow scorer: Josh's yes\` under the spec's Gates for release once the captain agrees to a scorer that takes about $(( (slow + 59) / 60 )) minutes"
+  printf 'dryrun-slow\n'
 }
 
 # fm_climb_dryrun <state> <data> <meta> <id>: the dry run (header). Prints
@@ -699,7 +722,7 @@ _fm_climb_dry() {
 # dryrun-failed or dryrun-slow (the climb is stopped).
 fm_climb_dryrun() {
   local state=$1 data=$2 meta=$3 id=$4
-  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs noise start hb_noise hb_start w why rc first
+  local dir wt rev climb sdir names f k reasons=() v1 v2 h1 h2 line1 secs slow=0 noise start hb_noise hb_start w why rc first
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   rev=$(fm_session_runner_get "$state" "$id" start_rev)
@@ -726,27 +749,33 @@ fm_climb_dryrun() {
       v1=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
       line1=$(_fm_sr_kv "$FM_CLIMB_OUT" line)
       secs=$(_fm_sr_kv "$FM_CLIMB_OUT" seconds)
-      if [ "$secs" -gt "$FM_CLIMB_SCORE_SECS" ] && [ "$(_fm_sr_kv "$climb" gate_slow_scorer)" != 1 ]; then
-        _fm_sr_stop "$state" "$data" "$id" "one scoring took $secs seconds, over the $FM_CLIMB_SCORE_SECS seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add a line under the spec's Gates for release giving the captain's yes for a scorer that takes about $(( (secs + 59) / 60 )) minutes"
-        printf 'dryrun-slow\n'
-        return 0
-      fi
-      for f in $(printf '%s\n' "$(_fm_sr_kv "$FM_CLIMB_OUT" failed)" | tr , ' '); do
-        reasons+=("the starting version fails the $f floor")
-      done
+      # A slow first scoring stops the dry run at once.
+      _fm_climb_dry_slow && return 0
+      _fm_climb_dry_floors 'the starting version fails the %s floor'
       if _fm_climb_dry dry-start visible; then
         v2=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+        _fm_climb_dry_floors 'the starting version fails the %s floor on its second scoring'
       else
         reasons+=("scoring the starting version a second time: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
       fi
     fi
-    _fm_climb_dry dry-start held-back && h1=$(_fm_sr_kv "$FM_CLIMB_OUT" score) \
-      || reasons+=("scoring the starting version on the held-back cases: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
-    _fm_climb_dry dry-start held-back && h2=$(_fm_sr_kv "$FM_CLIMB_OUT" score) \
-      || reasons+=("scoring the starting version on the held-back cases a second time: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    if _fm_climb_dry dry-start held-back; then
+      h1=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+      _fm_climb_dry_floors 'the starting version fails the %s floor on the held-back cases'
+    else
+      reasons+=("scoring the starting version on the held-back cases: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    fi
+    if _fm_climb_dry dry-start held-back; then
+      h2=$(_fm_sr_kv "$FM_CLIMB_OUT" score)
+      _fm_climb_dry_floors 'the starting version fails the %s floor on the held-back cases, scored a second time'
+    else
+      reasons+=("scoring the starting version on the held-back cases a second time: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
+    fi
     if [ -n "${v2:-}" ]; then
       noise=$(_fm_climb_gap "$v1" "$v2")
       start=$(_fm_climb_mid "$v1" "$v2")
+      ! _fm_climb_target_met "$climb" "$start" \
+        || reasons+=("the starting version already meets its target, scoring $start")
       if ! _fm_climb_dry dry-worse visible "$dir/scorer/worse.patch"; then
         reasons+=("scoring the known-worse copy: $(_fm_sr_kv "$FM_CLIMB_OUT" why)")
       else
@@ -765,6 +794,8 @@ fm_climb_dryrun() {
         esac
       fi
     done
+    # Every visible scoring is a round's scoring, so the slowest one decides.
+    [ -z "$secs" ] || ! _fm_climb_dry_slow || return 0
   fi
   if [ "${#reasons[@]}" -gt 0 ]; then
     printf '%s\n' "${reasons[@]}" > "$dir/dryrun-$k.why"
@@ -792,10 +823,10 @@ fm_climb_dryrun() {
   fi
   rc=${line1#SCORE "$v1"}
   _fm_climb_results "$dir" "$(jq -nc --argjson run "$k" --argjson start "$start" --argjson noise "$noise" \
-    --argjson hb_start "$hb_start" --argjson hb_noise "$hb_noise" --argjson seconds "$secs" \
+    --argjson hb_start "$hb_start" --argjson hb_noise "$hb_noise" --argjson seconds "$slow" \
     '{kind: "dryrun", run: $run, passed: true, start: $start, noise: $noise, hb_start: $hb_start, hb_noise: $hb_noise, seconds: $seconds}')"
   fm_session_runner_set "$state" "$id" phase=climb-round "start_score=$start" "noise=$noise" "hb_start=$hb_start" \
-    "hb_noise=$hb_noise" "score_secs=$secs" "best=$start" "best_rev=$rev" "best_line=SCORE $start$rc" rounds=0 flat=0 void=0
+    "hb_noise=$hb_noise" "score_secs=$slow" "best=$start" "best_rev=$rev" "best_line=SCORE $start$rc" rounds=0 flat=0 void=0
   printf 'dryrun-passed\n'
 }
 

@@ -127,8 +127,18 @@ test_climb_spec_lines() {
   assert_equals 1 "$(printf '%s\n' "$c" | grep -c '^goal=')" 'a key outside the Climb part is not read'
   assert_not_contains "$c" 'gate_slow_scorer' 'no slow scorer is allowed without a Gates for release line'
   assert_equals '' "$(check)" 'the worked example can start'
-  { script_spec; printf '%s\n' '## Gates for release' '- Josh'"'"'s yes for a scorer that takes about 4 minutes.'; } > "$SPEC"
-  assert_contains "$(climb)" 'gate_slow_scorer=1' "a Gates for release line naming Josh's yes for the scorer allows a slow one"
+  { script_spec; printf '%s\n' '## Gates for release' '- Slow scorer: Josh'"'"'s yes, 30 Nov 2026'; } > "$SPEC"
+  assert_contains "$(climb)" 'gate_slow_scorer=1' "a Gates for release line giving Josh's yes for a slow scorer allows one"
+  # shellcheck disable=SC1112 # the curly apostrophe is the case under test.
+  { script_spec; printf '%s\n' '## Gates for release' '- **Slow scorer:** the captain’s yes'; } > "$SPEC"
+  assert_contains "$(climb)" 'gate_slow_scorer=1' "so does the captain's, in bold and with a curly apostrophe"
+  local no
+  for no in "Josh's yes is still required before slow scoring" "Slow scorer: Josh's yes is needed first" \
+    "Slow scorer: needs Josh's yes" "Slow scorer: Josh's yes?" "Slow scorer: Josh's yes once the timing is known" \
+    "A slow scorer waits for Josh's yes"; do
+    { script_spec; printf '%s\n' '## Gates for release' "- $no"; } > "$SPEC"
+    assert_not_contains "$(climb)" 'gate_slow_scorer' "a line that only mentions the yes is not the yes: $no"
+  done
 
   printf '%s\n' 'Build shape: climb - script: x' > "$SPEC"
   assert_contains "$(spec)" 'climb=script' 'a hyphen reads like the em dash'
@@ -304,7 +314,10 @@ if [ "$1" = scorer ]; then
   # mode in turn: good, noisy (visible scores alternate by one), lax (floors
   # never fail), flat (worse.patch makes it better), garbled (no SCORE line),
   # empty (delivers nothing), slow (the first scoring takes two seconds),
-  # linked (scorer/score is a link to a file outside scorer/),
+  # linked (scorer/score is a link to a file outside scorer/), slow2 (the
+  # second scoring takes two seconds), flaky (the second scoring fails
+  # all-pass), hbfail (the held-back cases fail all-run), met (visible
+  # scores are 25 lower, so the start meets the target),
   # fitted (the held-back cases always score as the start does).
   run=$(grep -c '^scorer ' "$log/calls")
   mode=$(printf '%s\n' ${FM_TEST_SCORER_MODES:-good} | sed -n "${run}p")
@@ -319,6 +332,7 @@ count=$FM_TEST_WORKER_LOG/scorings
 c=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
 echo "$c" > "$count"
 [ "$mode" != slow ] || [ "$c" != 1 ] || sleep 2
+[ "$mode" != slow2 ] || [ "$c" != 2 ] || sleep 2
 n=$(cat "$1/n.txt")
 [ "$mode" != fitted ] || [ "$2" != held-back ] || n=30
 if [ "$2" = held-back ]; then n=$((n * 2)); elif [ "$mode" = noisy ]; then n=$((n + c % 2)); fi
@@ -326,6 +340,9 @@ run=pass ok=pass
 [ -f "$1/tests/api/t.py" ] || run=fail
 [ ! -f "$1/broken" ] && [ ! -f "$1/src/fixtures/broken" ] || ok=fail
 [ "$mode" != lax ] || { run=pass; ok=pass; }
+[ "$mode" != flaky ] || [ "$c" != 2 ] || ok=fail
+[ "$mode" != hbfail ] || [ "$2" != held-back ] || run=fail
+[ "$mode" != met ] || [ "$2" = held-back ] || n=$((n - 25))
 echo "ran some tests"
 [ "$mode" != garbled ] || { echo "score: $n"; exit 0; }
 echo "SCORE $n; all-run=$run; all-pass=$ok"
@@ -594,6 +611,22 @@ test_climb_dryrun_unreadable() {
   pass 'a missing or unreadable scorer fails the dry run'
 }
 
+test_climb_dryrun_start_floors() {
+  dry_task w2 'flaky hbfail'
+  step w2 >/dev/null
+  assert_equals dryrun-retry "$(step w2)" 'a start that fails a floor on its second visible scoring fails the dry run'
+  assert_equals 'the starting version fails the all-pass floor on its second scoring' "$(cat "$CLIMB_DIR/dryrun-1.why")" 'naming the floor and the scoring'
+  step w2 >/dev/null
+  assert_equals dryrun-failed "$(step w2)" 'so does one that fails a floor on the held-back cases'
+  assert_contains "$(crec w2 reason)" 'then the starting version fails the all-run floor on the held-back cases; the starting version fails the all-run floor on the held-back cases, scored a second time' \
+    'on both held-back scorings'
+  dry_task w3 'met met'
+  step w3 >/dev/null
+  assert_equals dryrun-retry "$(step w3)" 'a start that already meets its target fails the dry run'
+  assert_equals 'the starting version already meets its target, scoring 5' "$(cat "$CLIMB_DIR/dryrun-1.why")" 'so no unchanged version reaches the held-back scoring'
+  pass 'every scoring that qualifies the start must pass its floors, and the start must not already meet its target'
+}
+
 test_climb_dryrun_linked_scorer() {
   dry_task w2 'linked linked'
   step w2 >/dev/null
@@ -613,15 +646,27 @@ test_climb_dryrun_slow_scorer() {
   step w2 >/dev/null
   assert_equals dryrun-slow "$(step w2)" 'a scoring slower than climb-score-seconds'
   assert_equals stopped "$(crec w2 outcome)" 'stops the climb before round 1'
-  assert_contains "$(crec w2 reason)" "seconds, over the 1 seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add a line under the spec's Gates for release giving the captain's yes" \
+  assert_contains "$(crec w2 reason)" "seconds, over the 1 seconds a climb's scoring may take (climb-score-seconds); to run it anyway, add the line \`Slow scorer: Josh's yes\` under the spec's Gates for release once the captain agrees" \
     'saying how long it took and what to add'
   assert_equals 1 "$(jq -s 'map(select(.kind == "scoring")) | length' "$CLIMB_DIR/results")" 'after one scoring'
   assert_equals '' "$(crec w2 climb_lock)" 'nothing is locked'
   dry_task w3 slow
-  printf '%s\n' '## Gates for release' "- Josh's yes for a scorer that takes about 4 minutes." >> "$DATA/w3/launch-brief.md"
+  printf '%s\n' '## Gates for release' "- Slow scorer: Josh's yes" >> "$DATA/w3/launch-brief.md"
   step w3 >/dev/null
   assert_equals dryrun-passed "$(step w3)" "with the captain's yes in Gates for release it starts"
   [ "$(crec w3 score_secs)" -ge 2 ] || fail "the slow scoring's time is recorded ($(crec w3 score_secs))"
+  printf 'climb-score-seconds=1\n' > "$CONFIG/session-runner"
+  dry_task w4 slow2
+  step w4 >/dev/null
+  assert_equals dryrun-slow "$(step w4)" 'a fast first scoring and a slow second one stop the climb too'
+  assert_contains "$(crec w4 reason)" "add the line \`Slow scorer: Josh's yes\` under the spec's Gates for release" 'naming the line to add'
+  assert_equals '' "$(crec w4 climb_lock)" 'with nothing locked'
+  dry_task w5 slow2
+  { cat "$DATA/w5/launch-brief.md"; printf '%s\n' '## Gates for release' "- Josh's yes is still required before slow scoring"; } > "$DATA/w5/brief.tmp"
+  mv "$DATA/w5/brief.tmp" "$DATA/w5/launch-brief.md"
+  step w5 >/dev/null
+  assert_equals dryrun-slow "$(step w5)" 'and a line that only mentions the yes does not let it start'
+  rm -f "$CONFIG/session-runner"
   rm -f "$CONFIG/session-runner"
   pass 'a slow scorer stops the climb unless Gates for release allows it'
 }
@@ -1400,7 +1445,7 @@ test_climb_end_to_end_flat() {
 fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_climb_brief_part test_climb_part_reader \
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
-  test_climb_dryrun_unreadable test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
+  test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
   test_climb_round_kept test_climb_sandbox test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \

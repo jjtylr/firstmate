@@ -413,8 +413,9 @@ _fm_sr_kv_all() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 #   may_change, locked   one path each, read from the raw line so `__` and
 #                        `**` survive; a trailing slash and leading ./ dropped
 #   criterion <name> <definition>, examples <name> <paths>   one per line
-#   gate_slow_scorer  1 when a line under Gates for release names Josh's (or
-#                     the captain's) yes for the scorer or its scoring
+#   gate_slow_scorer  1 when a line under Gates for release reads
+#                     `Slow scorer: Josh's yes` (or the captain's), with
+#                     nothing after it that asks for, awaits, or conditions it
 # A line it cannot read adds error=<why>; fm_session_runner_climb_check says
 # which required line is missing.
 fm_session_runner_climb() {
@@ -448,8 +449,15 @@ fm_session_runner_climb() {
         next;
       }
       if ($gate) {
-        my $g = lc $s;
-        push @out, "gate_slow_scorer=1" if $g =~ /\b(?:josh|captain)\b/ && $g =~ /\byes\b/ && $g =~ /scor/ && !$seen{gate}++;
+        # Only an affirmative Slow scorer line naming the yes counts; one that
+        # asks for, awaits, or conditions the yes does not.
+        (my $g = lc plain($s)) =~ s/^[-*+]\s+//;
+        $g =~ s/\x{2019}/\x27/g;
+        if ($g =~ /^slow scor(?:er|ing)\s*:\s*(?:josh|the captain|captain)(?:\x27s)?\s+yes\b(.*)$/) {
+          my $rest = $1;
+          push @out, "gate_slow_scorer=1"
+            if $rest !~ /\b(?:no|not|never|still|requires?|required|needs?|needed|pending|awaits?|awaiting|until|unless|if|before|without|wanted|asks?|asked|once)\b|\?/ && !$seen{gate}++;
+        }
       }
       if ($dw) {
         $s =~ s/^[-*+]\s+//; $s =~ s/^\[[ xX]\]\s*//;
