@@ -864,13 +864,15 @@ fm_session_runner_close() {
 
 # fm_session_runner_report <data> <state> <id>: the run's summary in Markdown.
 # A climb's report (docs/configuration.md "Climbs") also lists its scorer
-# workers as sessions and carries its Report fields (fm_climb_fields) and board.
+# workers, and a judged climb's judge runs, as sessions and carries its
+# Report fields (fm_climb_fields) and board.
 fm_session_runner_report() {
   local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds climb=0 workers='[]' fields='' board='' dir
   if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
     climb=1
     dir=$(fm_session_runner_get "$state" "$id" climb_dir)
-    workers=$(jq -c 'select(.kind == "scorer") | {session: null, phase: "climb", item: "scorer-\(.run)", model, started, ended,
+    workers=$(jq -c 'select(.kind == "scorer" or .kind == "judge") | {session: null, phase: "climb",
+      item: (if .kind == "scorer" then "scorer-\(.run)" else "judge-\(.label)-\(.judge)-\(.order)" end), model, started, ended,
       tokens, passed: [], reopened: [], passing: [], failing: [], gap_fixes: [],
       ended_by: (if .exit == 0 then "ended" else "exit status \(.exit)" end)}' "$dir/results" 2>/dev/null | jq -sc .) || workers='[]'
     [ -n "$workers" ] || workers='[]'
@@ -907,7 +909,7 @@ fm_session_runner_report() {
     | (last.passing | length) as $pass | ((last.passing + last.failing) | length) as $all
     | "# \(if $climb == 1 then "Climb" else "Session-by-session build" end) \($id)\n",
       "- Outcome: \(if $outcome == "" then "running" else $outcome end)\(if $reason != "" then " (\($reason))" else "" end)",
-      "- Sessions: \(length)\(if $climb == 1 then ", counting the task window and every scorer and round worker" elif $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
+      "- Sessions: \(length)\(if $climb == 1 then ", counting the task window and every scorer\(if any(.[]; (.item // "") | startswith("judge-")) then ", round, and judge" else " and round" end) worker" elif $limit != "" then " of a \($limit)-session limit set from the plan" else "" end)",
       "- Hours: \(hm(last.ended - first.started)) from the first session start to the last session end\(if $hours != "" then " (limit \($hours)h)" else "" end)",
       (if $climb == 1 then ($fields | select(. != "")), ($board | select(. != "")) else empty end),
       "- Tokens\(if $climb == 1 then " in all, counting the task window" else "" end): input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
@@ -1145,13 +1147,16 @@ _fm_sr_review_profile() {
   printf '%s\n' "$out"
 }
 
-# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file> [write]
+# _fm_sr_check_command <config> <harness> <model> <effort> <prompt-file> [write|judge]
 # fills the array FM_SR_CHECK_ARGV (and FM_SR_CHECK_STDIN) with a headless,
 # read-only, one-shot run of that profile, honoring the home's worker account
 # pin; sets FM_SR_CHECK_WHY and fails when it cannot. With write (a climb's
 # worker, bin/fm-climb-lib.sh) the run may also edit, write, and run commands
 # in its working folder, approves those tools without asking, refuses gh and
-# board commands, and prints its session record as JSON lines. Call it
+# board commands, and prints its session record as JSON lines. With judge (a
+# climb's judge, bin/fm-climb-judge-lib.sh) it keeps the read tools only, no
+# command or web tool, approves them without asking, and prints its session
+# record as JSON lines. Call it
 # directly, never in a command substitution, which would lose the array.
 _fm_sr_check_command() {
   local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 write=${6:-} pin root providers provider
@@ -1172,6 +1177,8 @@ _fm_sr_check_command() {
       FM_SR_CHECK_ARGV+=("$harness" -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files)
       if [ "$write" = write ]; then
         FM_SR_CHECK_ARGV+=(--tools 'read,bash,edit,write,grep,find,ls' --mode json)
+      elif [ "$write" = judge ]; then
+        FM_SR_CHECK_ARGV+=(--tools 'read,grep,find,ls' --mode json)
       else
         FM_SR_CHECK_ARGV+=(--tools 'read,grep,find,ls')
       fi
@@ -1179,7 +1186,7 @@ _fm_sr_check_command() {
       [ -z "$model" ] || FM_SR_CHECK_ARGV+=(--model "$model")
       [ -z "$effort" ] || FM_SR_CHECK_ARGV+=(--thinking "$effort")
       # Pi reads an @file as an attachment, so a worker is told to follow it.
-      [ "$write" != write ] || FM_SR_CHECK_ARGV+=('Your instructions are the attached file. Follow them now, without asking.')
+      [ -z "$write" ] || FM_SR_CHECK_ARGV+=('Your instructions are the attached file. Follow them now, without asking.')
       FM_SR_CHECK_ARGV+=("@$prompt")
       ;;
     claude)
@@ -1197,6 +1204,9 @@ _fm_sr_check_command() {
         FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Edit,Write,Bash,Grep,Glob'
           --allowedTools 'Read,Edit,Write,Bash,Grep,Glob' --permission-mode dontAsk
           --disallowedTools 'Bash(gh *),Bash(gh-axi *),Bash(*board.py*)'
+          --no-session-persistence --strict-mcp-config --output-format stream-json --verbose)
+      elif [ "$write" = judge ]; then
+        FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --allowedTools 'Read,Grep,Glob' --permission-mode dontAsk
           --no-session-persistence --strict-mcp-config --output-format stream-json --verbose)
       else
         FM_SR_CHECK_ARGV+=(claude -p --restricted --tools 'Read,Grep,Glob' --no-session-persistence --strict-mcp-config)

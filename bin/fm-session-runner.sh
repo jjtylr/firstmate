@@ -6,6 +6,7 @@
 #        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev>
 #        fm-session-runner.sh climb <task-id>
+#        fm-session-runner.sh looked <task-id>
 #
 # tick is one pass: the watcher (bin/fm-watch.sh) starts one detached pass at
 # most every FM_SESSION_RUNNER_TICK_SECS (default 60) seconds, and a pass that
@@ -43,6 +44,11 @@
 # climb lock it runs one step of the climb (bin/fm-climb-lib.sh owns the
 # steps), and exits at once when another step holds the lock.
 #
+# looked records the captain's look at a judged climb that changes a screen
+# (bin/fm-climb-judge-lib.sh "THE SCREEN ENDING"): its run finishes on the
+# next pass, so its pull request can merge. It exits 1 with the reason when
+# the task's climb is not waiting for a look.
+#
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE, and
 # FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick,
 # check, and climb print nothing and exit 0; report exits 0; a usage error exits 2.
@@ -57,19 +63,19 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> | climb <task-id>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> | climb <task-id> | looked <task-id>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | review:[3-7] | check:6 | climb:2) ;;
+  report:2 | review:[3-7] | check:6 | climb:2 | looked:2) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  [ "$1" = review ] || exit 0
-  echo "error: review needs jq and this home's state directory ($STATE)" >&2
+  case "$1" in review | looked) ;; *) exit 0 ;; esac
+  echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
 
@@ -89,6 +95,8 @@ fi
 . "$SCRIPT_DIR/fm-session-runner-lib.sh"
 # shellcheck source=bin/fm-climb-lib.sh
 . "$SCRIPT_DIR/fm-climb-lib.sh"
+# shellcheck source=bin/fm-climb-judge-lib.sh
+. "$SCRIPT_DIR/fm-climb-judge-lib.sh"
 
 case "$1" in
   report)
@@ -116,6 +124,11 @@ case "$1" in
   climb)
     [ -f "$STATE/$2.meta" ] || exit 0
     fm_climb_locked_step "$CONFIG" "$STATE" "$DATA" "$2" "$(date +%s)" >/dev/null || true
+    exit 0
+    ;;
+  looked)
+    if ! why=$(fm_climb_looked "$STATE" "$2"); then echo "error: $why" >&2; exit 1; fi
+    echo "the captain's look at $2 is recorded; its climb finishes on the next pass"
     exit 0
     ;;
   check)

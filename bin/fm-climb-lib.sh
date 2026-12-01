@@ -41,7 +41,8 @@
 # again, and reads the last line, `SCORE <number>; <floor>=pass|fail; ...`,
 # which must name every Floor of the spec exactly once and nothing else, from
 # a command that exited 0 (a failing floor is its verdict, not its exit
-# status). Anything else is a void reading.
+# status); a judged climb's reads `FLOORS; <floor>=pass|fail; ...` instead.
+# Anything else is a void reading.
 #
 # DRY RUN (fm_climb_dryrun). Before round 1: the scorer's deliverables exist
 # and scorer/ holds only plain files and folders (the lock list refuses
@@ -139,6 +140,7 @@
 # The private folder's path never reaches the page.
 
 # fm_climb_config <config-dir>: read the climb's keys.
+# shellcheck disable=SC2034 # FM_CLIMB_SERVE_SECS is bin/fm-climb-judge-lib.sh's.
 fm_climb_config() {
   local file=$1/session-runner line key value
   FM_CLIMB_CONFIG_DIR=$1
@@ -147,6 +149,8 @@ fm_climb_config() {
   FM_CLIMB_SCORE_LIMIT=1800
   FM_CLIMB_ROUND_SECS=3600
   FM_CLIMB_CALL_TOKENS=100000
+  FM_CLIMB_JUDGE_SECS=1200
+  FM_CLIMB_SERVE_SECS=120
   FM_CLIMB_BOARD=''
   FM_CLIMB_BOARD_AS=''
   [ -f "$file" ] || return 0
@@ -164,6 +168,8 @@ fm_climb_config() {
       climb-score-limit) FM_CLIMB_SCORE_LIMIT=$value ;;
       climb-round-seconds) FM_CLIMB_ROUND_SECS=$value ;;
       climb-call-tokens) FM_CLIMB_CALL_TOKENS=$value ;;
+      climb-judge-seconds) FM_CLIMB_JUDGE_SECS=$value ;;
+      climb-serve-seconds) FM_CLIMB_SERVE_SECS=$value ;;
     esac
   done < "$file"
   return 0
@@ -221,7 +227,7 @@ _fm_climb_results() { printf '%s\n' "$2" >> "$1/results"; }
 # (climb-note while a private note is wanted, else climb-scorer). Prints why
 # and fails when the climb cannot start.
 fm_climb_start() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 brief dir owner wt branch rev spec climb started phase
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 brief dir owner wt branch rev spec climb started phase judges
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'the task has no instructions file\n'; return 1; }
   dir=$(fm_climb_dir "$data" "$brief" "$meta" "$id")
   owner=$(cat "$dir/task" 2>/dev/null) || owner=
@@ -244,6 +250,15 @@ fm_climb_start() {
   fi
   spec=$(fm_session_runner_spec "$dir/spec.md")
   climb=$(fm_session_runner_climb "$dir/spec.md")
+  # A judged climb's judges are picked once, and its examples copied and
+  # locked from the starting commit (bin/fm-climb-judge-lib.sh).
+  if [ "$(_fm_sr_kv "$spec" climb)" = judged ]; then
+    judges=$(fm_climb_pick_judges "${FM_CLIMB_CONFIG_DIR:-}" "$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")") \
+      || { printf '%s\n' "$judges"; return 1; }
+    fm_session_runner_set "$state" "$id" "judge_1=$(printf '%s\n' "$judges" | sed -n 1p)" "judge_2=$(printf '%s\n' "$judges" | sed -n 2p)" \
+      || { printf 'its run record cannot be written\n'; return 1; }
+    fm_climb_examples_copy "$state" "$id" "$dir" "$climb" || { printf "its judges' examples cannot be copied from the starting commit\n"; return 1; }
+  fi
   phase='climb-scorer'
   [ "$(_fm_sr_kv "$climb" private_note)" != 1 ] || [ -f "$dir/note.md" ] || phase='climb-note'
   started=$(_fm_sr_gen_epoch "$(fm_meta_get "$meta" spawn_gen)")
@@ -336,7 +351,9 @@ _fm_climb_home_tools() {
 # refusing shims in <dir>/bin, an empty gh config in <dir>/gh, its own temp
 # folder <dir>/tmp, and the sandbox profile <dir>/sandbox.sb. <rw-dir>s are
 # the folders it works in, <ro-dir>s folders it may only read; <net> yes
-# allows HTTPS and DNS, no allows no network at all. A claude <harness> gets
+# allows HTTPS and DNS, local only this machine itself (a judged climb's
+# capture and preview, bin/fm-climb-judge-lib.sh), no allows no network at
+# all. A claude <harness> gets
 # the keychain relay (_fm_climb_keychain_start), never the keychain tool.
 _fm_climb_fence() {
   local fence=$1 harness=$2 state=$3 data=$4 net=$5 tool p home tmp git
@@ -352,11 +369,13 @@ _fm_climb_fence() {
   done
   # Its `security` calls the keychain relay, which only a claude fence runs.
   printf '%s\n' "$_FM_CLIMB_KEYCHAIN_SHIM" > "$fence/bin/security" && chmod +x "$fence/bin/security" || return 1
-  # Firstmate's records and stored credentials, wherever they live.
+  # Firstmate's records and stored credentials, wherever they live, and
+  # FM_CLIMB_FENCE_HIDE, a folder a judge must not read (the project copy).
   while IFS= read -r p; do
     [ -z "$p" ] || deny+=("(subpath $(_fm_climb_sb "$p"))")
   done < <(_fm_climb_real "$state" "$data" "${FM_CLIMB_CONFIG_DIR:-$state/../config}" \
-    "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.netrc" "$HOME/.config/git/credentials")
+    "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.netrc" "$HOME/.config/git/credentials" \
+    ${FM_CLIMB_FENCE_HIDE:+"$FM_CLIMB_FENCE_HIDE"})
   # Other climb steps' temporary folders, and firstmate's own Claude temp folder.
   tmp=$(_fm_climb_real "${TMPDIR:-/tmp}")
   deny+=("(regex #\"^$(printf '%s' "${tmp%/}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')/fm-climb-\")")
@@ -425,6 +444,7 @@ _fm_climb_fence() {
     printf '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents"))\n'
     printf '(deny network-outbound)\n'
     [ "$net" != yes ] || printf '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
+    [ "$net" != local ] || printf '(allow network-outbound (remote ip "localhost:*"))\n'
     [ "$harness" != claude ] || printf '(allow network-outbound (remote unix-socket (path-literal %s)))\n' "$(_fm_climb_sb "$(_fm_climb_real "$fence")/kc")"
   } > "$fence/sandbox.sb"
   [ "$harness" != claude ] || _fm_climb_keychain_start "$fence"
@@ -536,13 +556,17 @@ _fm_climb_fenced_env() {
 
 # _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir> <state> <data> <own-dir>
 # fills FM_CLIMB_ARGV and FM_CLIMB_STDIN with one headless worker run in the
-# climb's sandbox that may read, write, and run commands in <own-dir>; makes
+# climb's sandbox that may read, write, and run commands in <own-dir>, or,
+# when <role> is judge, only read it with read tools (no command or web
+# tool; bin/fm-climb-judge-lib.sh); makes
 # <fence-dir> its fence (_fm_climb_fence), with a copy of the prompt the
 # worker reads; sets FM_CLIMB_WHY and fails when it cannot. With <fence-dir>
 # /dev/null it only says whether it could (a climb's start). Call it
 # directly, never in a command substitution.
 _fm_climb_worker_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a mode=write
+  local -a dirs=("$workdir")
+  [ "$role" != judge ] || { mode=judge; dirs=(-- "$workdir"); }
   FM_CLIMB_WHY=
   if ! _fm_climb_sandbox >/dev/null; then
     FM_CLIMB_WHY='this machine has no worker sandbox (sandbox-exec, on macOS)'
@@ -555,7 +579,7 @@ _fm_climb_worker_command() {
   FM_CLIMB_STDIN=$prompt
   if [ -n "${FM_CLIMB_WORKER:-}" ]; then
     FM_SR_CHECK_ARGV=("$FM_CLIMB_WORKER" "$role" "$harness" "$model" "$effort")
-  elif ! _fm_sr_check_command "$config" "$harness" "$model" "$effort" "$prompt" write; then
+  elif ! _fm_sr_check_command "$config" "$harness" "$model" "$effort" "$prompt" "$mode"; then
     FM_CLIMB_WHY=$FM_SR_CHECK_WHY
     return 1
   else
@@ -570,7 +594,7 @@ _fm_climb_worker_command() {
       CLAUDE_CONFIG_DIR=?*) FM_CLIMB_CLAUDE_DIR=${a#*=} ;;
     esac
   done
-  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" yes "$workdir" || ! _fm_climb_fenced_env "$fence" "$harness"; then
+  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" yes "${dirs[@]}" || ! _fm_climb_fenced_env "$fence" "$harness"; then
     FM_CLIMB_WHY='its worker fence cannot be made'
     return 1
   fi
@@ -685,19 +709,20 @@ _fm_climb_bound() { local b=$1; [ "$2" -ge 1 ] || return 1; [ "$2" -ge "$b" ] ||
 # targets, floors, paths, and the private note, never the Goal.
 # shellcheck disable=SC2016 # the backticks are markdown in the prompt.
 _fm_climb_scorer_prompt() {
-  local dir=$1 climb=$2 reasons=${3:-} floors floor
+  local dir=$1 climb=$2 reasons=${3:-} floors floor judged=''
   floors=$(_fm_sr_kv_all "$climb" floor)
+  [ -n "$(_fm_sr_kv "$climb" score)" ] || judged=1
   printf 'You are writing the scorer for a climb: a build that tries to raise one score a round at a time, each change kept only when this scorer says it is better.\n'
   printf 'Another worker makes the changes later; it never sees your files or this folder, and you never change the project.\n\n'
   printf 'Your working folder is %s.\n' "$dir"
   printf 'start/ holds a clean copy of the project at its starting version. Read it; do not change it.\n'
   printf 'Write everything you deliver into scorer/, and write nowhere else.\n\n'
   printf '## What the spec asks the scorer to measure\n\n'
-  printf 'Score: %s\n' "$(_fm_sr_kv "$climb" score)"
+  [ -n "$judged" ] || printf 'Score: %s\n' "$(_fm_sr_kv "$climb" score)"
   printf 'Measures: %s\n' "$(_fm_sr_kv "$climb" measures)"
   printf 'Held-back rule: %s\n' "$(_fm_sr_kv "$climb" heldback_rule)"
   [ -z "$(_fm_sr_kv "$climb" capture)" ] || printf 'Capture: %s\n' "$(_fm_sr_kv "$climb" capture)"
-  _fm_sr_kv_all "$climb" target | while read -r name num dir_; do printf 'Target %s: %s or %s\n' "$name" "$num" "$dir_"; done
+  [ -n "$judged" ] || _fm_sr_kv_all "$climb" target | while read -r name num dir_; do printf 'Target %s: %s or %s\n' "$name" "$num" "$dir_"; done
   while IFS= read -r floor; do
     [ -n "$floor" ] || continue
     printf 'Floor %s: %s\n' "${floor%% *}" "${floor#* }"
@@ -710,20 +735,24 @@ _fm_climb_scorer_prompt() {
     printf '\n'
   fi
   printf '\n## What to deliver in scorer/\n\n'
-  printf -- '- scorer/score: an executable run as `scorer/score <copy-folder> visible` or `scorer/score <copy-folder> held-back`, where <copy-folder> is a fresh clean copy of some version of the project. It scores that copy on the visible cases, or on the held-back cases the builder is never shown, and prints as its last line exactly `SCORE <number>; <floor>=pass|fail; ...`'
-  if [ -n "$floors" ]; then
-    printf ', naming every floor: %s' "$(printf '%s\n' "$floors" | cut -d ' ' -f 1 | paste -sd ' ' - | sed 's/ /, /g')"
+  if [ -n "$judged" ]; then
+    _fm_climb_judged_deliverables "$climb" "$floors"
+  else
+    printf -- '- scorer/score: an executable run as `scorer/score <copy-folder> visible` or `scorer/score <copy-folder> held-back`, where <copy-folder> is a fresh clean copy of some version of the project. It scores that copy on the visible cases, or on the held-back cases the builder is never shown, and prints as its last line exactly `SCORE <number>; <floor>=pass|fail; ...`'
+    if [ -n "$floors" ]; then
+      printf ', naming every floor: %s' "$(printf '%s\n' "$floors" | cut -d ' ' -f 1 | paste -sd ' ' - | sed 's/ /, /g')"
+    fi
+    printf '.\n'
+    printf -- '- scorer/worse.patch: a patch `git apply` takes on the starting version that makes it score clearly worse.\n'
+    while IFS= read -r floor; do
+      [ -n "$floor" ] || continue
+      printf -- '- scorer/broken-%s.patch: a patch on the starting version that makes the %s floor fail.\n' "${floor%% *}" "${floor%% *}"
+    done <<< "$floors"
+    printf -- '- Anything else the score command needs, such as the held-back cases, also under scorer/.\n\n'
+    printf 'Each scoring runs from this folder with no network, may read only scorer/ and the copy, and may write only the copy and its own temporary folder ($TMPDIR); so put everything it needs, dependencies included, under scorer/.\n'
+    printf 'One scoring, setup included, should take under about two minutes. Score the starting copy yourself before you finish to see it works.\n'
+    printf 'The score command must exit 0 whenever it prints its SCORE line, a failing floor included; any other exit status voids the reading. It names each floor once, must not change the copy it is given in a way that changes a second scoring, and must print no test output or failure text on its last line.\n'
   fi
-  printf '.\n'
-  printf -- '- scorer/worse.patch: a patch `git apply` takes on the starting version that makes it score clearly worse.\n'
-  while IFS= read -r floor; do
-    [ -n "$floor" ] || continue
-    printf -- '- scorer/broken-%s.patch: a patch on the starting version that makes the %s floor fail.\n' "${floor%% *}" "${floor%% *}"
-  done <<< "$floors"
-  printf -- '- Anything else the score command needs, such as the held-back cases, also under scorer/.\n\n'
-  printf 'Each scoring runs from this folder with no network, may read only scorer/ and the copy, and may write only the copy and its own temporary folder ($TMPDIR); so put everything it needs, dependencies included, under scorer/.\n'
-  printf 'One scoring, setup included, should take under about two minutes. Score the starting copy yourself before you finish to see it works.\n'
-  printf 'The score command must exit 0 whenever it prints its SCORE line, a failing floor included; any other exit status voids the reading. It names each floor once, must not change the copy it is given in a way that changes a second scoring, and must print no test output or failure text on its last line.\n'
   printf 'Do not use gh, GitHub, or any board; push nothing. End when the files are in scorer/.\n'
   if [ -n "$reasons" ]; then
     printf '\n## A first scorer failed its dry run\n\n%s\n\nWrite a new scorer that does not fail these checks.\n' "$reasons"
@@ -870,8 +899,9 @@ _fm_climb_better() {
 # one, 2 a lock that no longer holds (stop the climb).
 fm_climb_score() {
   local state=$1 id=$2 wt=$3 rev=$4 set=$5 label=$6 patch=${7:-}
-  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit deadline hours detail=
+  local dir why broken tmp started secs rc=0 last re score rest name verdict line failed='' status=0 left limit deadline hours detail='' word=SCORE
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  [ "$(_fm_sr_kv "$(fm_session_runner_spec "$dir/spec.md")" climb)" != judged ] || word=FLOORS
   if ! why=$(fm_climb_lock_ok "$state" "$id" "$dir"); then
     printf 'why=%s\n' "$why"
     return 2
@@ -907,10 +937,11 @@ fm_climb_score() {
     else
       last=$(grep . "$tmp/fence/out" | tail -n 1)
       re='^SCORE (-?[0-9]+(\.[0-9]+)?)(;.*)?$'
+      [ "$word" = SCORE ] || re='^FLOORS()()(;.*)?$'
       if [[ $last =~ $re ]]; then
         score=${BASH_REMATCH[1]}
         rest=${BASH_REMATCH[3]}
-        line="SCORE $score"
+        line="$word${score:+ $score}"
         # Each floor once, as <floor>=pass or <floor>=fail, and nothing else.
         detail=$(printf '%s\n' "${rest#;}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
           | awk -v floors="$(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1 | paste -sd ' ' -)" '
@@ -933,7 +964,7 @@ fm_climb_score() {
           done < <(_fm_sr_kv_all "$(fm_session_runner_climb "$dir/spec.md")" floor | cut -d ' ' -f 1)
         fi
       else
-        why="its last line is not SCORE <number>; <floor>=pass|fail; ... (exit status $rc)"
+        why="its last line is not $word$([ "$word" = FLOORS ] || printf ' <number>'); <floor>=pass|fail; ... (exit status $rc)"
       fi
     fi
   fi
@@ -1133,7 +1164,11 @@ _fm_climb_path_in() {
 fm_climb_round_prompt() {
   local spec=$1 climb=$2 best=$3 results=$4 part locked k earlier=''
   locked=$(_fm_climb_paths "$climb" locked | paste -sd ';' - | sed 's/;/; /g')
-  printf 'You are improving this project toward one goal by making one focused change. A scorer you cannot see measures each change; a change is kept only when it scores better and every floor still passes.\n\n'
+  if [ -n "$(_fm_sr_kv "$climb" score)" ]; then
+    printf 'You are improving this project toward one goal by making one focused change. A scorer you cannot see measures each change; a change is kept only when it scores better and every floor still passes.\n\n'
+  else
+    printf 'You are improving this project toward one goal by making one focused change. Judges you cannot see compare each change with the version you start from; a change is kept only when both prefer it, no score of theirs falls, and every floor still passes.\n\n'
+  fi
   if part=$(fm_session_runner_climb_part "$spec" builder); then
     printf 'What to improve:\n\n%s\n\n' "$part"
   else
@@ -1204,6 +1239,7 @@ fm_climb_round() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5
   local dir wt branch best best_rev best_line noise r spec climb build model effort harness prompt record fence
   local started ended rc=0 usage fresh=0 secs left head tip committed phys rec_dir snap stuck outcome='' why='' score='' line='' failed='' out src f bad='' n flat void ref
+  local values='' verdict=''
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
@@ -1314,6 +1350,15 @@ fm_climb_round() {
       outcome=void why="the paths the builder changed cannot be read"
     elif [ -n "$bad" ]; then
       outcome=undone why="the builder changed a path it may not: $bad"
+    elif [ "$(_fm_sr_kv "$spec" climb)" = judged ]; then
+      # Floors, then the judges (bin/fm-climb-judge-lib.sh).
+      if ! _fm_climb_judged_score "$state" "$data" "$meta" "$id" "$wt" "$best_rev" "$tip" "$r"; then
+        _fm_climb_round_undo "$wt" "$branch" "$best_rev" || true
+        fm_session_runner_set "$state" "$id" "rounds=$r" "climb_tokens=$(( $(fm_session_runner_get "$state" "$id" climb_tokens) + fresh ))"
+        _fm_climb_stop "$state" "$data" "$meta" "$id" "round $r stopped the climb: $why"
+        printf 'round-stopped\n'
+        return 0
+      fi
     else
       n=0
       out=$(fm_climb_score "$state" "$id" "$wt" "$tip" visible "round-$r") || n=$?
@@ -1343,7 +1388,7 @@ fm_climb_round() {
   case "$outcome" in
     kept)
       flat=0 void=0
-      fm_session_runner_set "$state" "$id" "best=$score" "best_rev=$tip" "best_line=$line"
+      fm_session_runner_set "$state" "$id" "best=$score" "best_rev=$tip" "best_line=$line" ${values:+"best_values=$values"}
       # The kept commit is the copy; what was staged apart from it stays kept.
       git -C "$wt" rev-parse -q --verify "$snap^2" >/dev/null || git -C "$wt" update-ref -d "$ref" >/dev/null 2>&1 || true
       ;;
@@ -1360,10 +1405,11 @@ fm_climb_round() {
   [ "$tip" != "$best_rev" ] || tip=
   _fm_climb_results "$dir" "$(jq -nc --argjson round "$r" --arg outcome "$outcome" --arg why "$why" --arg rev "$tip" \
     --arg score "$score" --arg line "$line" --arg harness "$harness" --arg model "$model" --arg effort "$effort" \
-    --argjson started "$started" --argjson ended "$ended" --argjson exit "$rc" --argjson tokens "$usage" '
+    --argjson started "$started" --argjson ended "$ended" --argjson exit "$rc" --argjson tokens "$usage" --argjson verdict "${verdict:-null}" '
     {kind: "round", round: $round, outcome: $outcome, why: $why, rev: (if $rev == "" then null else $rev end),
      score: (if $score == "" then null else ($score | tonumber) end), line: (if $line == "" then null else $line end),
-     harness: $harness, model: $model, effort: $effort, started: $started, ended: $ended, exit: $exit, tokens: $tokens}')"
+     harness: $harness, model: $model, effort: $effort, started: $started, ended: $ended, exit: $exit, tokens: $tokens}
+    + (if $verdict == null then {} else {judges: $verdict} end)')"
   n=0
   [ ! -f "$data/$id/sessions.jsonl" ] || n=$(wc -l < "$data/$id/sessions.jsonl")
   n=$((n + 1))
@@ -1390,20 +1436,18 @@ fm_climb_round() {
 
 # _fm_climb_refusal <config> <data> <meta> <id>: print why the climb cannot
 # start and succeed, or print nothing and fail: a spec it cannot read, a
-# judged climb, a Models line left to firstmate's rules, or a model no
-# headless worker can run.
+# Models line left to firstmate's rules, a model no headless worker can run,
+# or, in a judged climb (bin/fm-climb-judge-lib.sh), no judge of another
+# family, a Judges part that gives away the goal or a target, or an example
+# missing from the starting commit.
 _fm_climb_refusal() {
-  local config=$1 data=$2 meta=$3 id=$4 brief spec climb why role model harness
+  local config=$1 data=$2 meta=$3 id=$4 brief spec climb why role model harness part
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'the task has no instructions file\n'; return 0; }
   spec=$(fm_session_runner_spec "$brief")
   climb=$(fm_session_runner_climb "$brief")
   why=$(_fm_sr_kv "$spec" error)
   [ -n "$why" ] || why=$(fm_session_runner_climb_check "$spec" "$climb" | sed -n 's/^error=//p' | head -n 1)
   [ -z "$why" ] || { printf '%s\n' "$why"; return 0; }
-  if [ "$(_fm_sr_kv "$spec" climb)" = judged ]; then
-    printf 'it is a judged climb, and this runner runs only script-scored climbs so far\n'
-    return 0
-  fi
   # No firstmate rule names a scorer, and an empty model would launch on
   # whatever the harness defaults to, so a climb names both of its models.
   if [ "$(_fm_sr_kv "$spec" models)" = rules ]; then
@@ -1419,17 +1463,35 @@ _fm_climb_refusal() {
       return 0
     fi
   done
+  [ "$(_fm_sr_kv "$spec" climb)" = judged ] || return 1
+  why=$(fm_climb_pick_judges "$config" "$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")") || { printf '%s\n' "$why"; return 0; }
+  part=$(mktemp "${TMPDIR:-/tmp}/fm-climb-part.XXXXXX") || { printf 'no temporary folder to check its Judges part\n'; return 0; }
+  fm_session_runner_climb_part "$brief" judges > "$part"
+  why=$(fm_climb_leak_check "$part" "$climb") || why="its Judges part gives away what a judge must not know: $(printf '%s' "$why" | paste -sd ';' - | sed 's/;/; /g')"
+  rm -f "$part"
+  case "$why" in its*) printf '%s\n' "$why"; return 0 ;; esac
+  why=$(fm_climb_examples_check "$(fm_meta_get "$meta" worktree)" "refs/heads/$(fm_meta_get "$meta" branch)" "$climb") \
+    || { printf '%s\n' "$why"; return 0; }
   return 1
 }
 
 # _fm_climb_stop <state> <data> <meta> <id> <reason>: stop the climb with
-# one wake that also says where its best version stays.
+# one wake that also says where its best version stays. A judged climb whose
+# Screen line is yes, with a kept version and its scorer still locked, also
+# leaves that version running for the captain's look (_fm_climb_show).
 _fm_climb_stop() {
-  local state=$1 data=$2 meta=$3 id=$4 reason=$5 line rev
+  local state=$1 data=$2 meta=$3 id=$4 reason=$5 line rev dir show=''
   line=$(fm_session_runner_get "$state" "$id" best_line)
   rev=$(fm_session_runner_get "$state" "$id" best_rev)
+  dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  if [ -n "$rev" ] && [ "$rev" != "$(fm_session_runner_get "$state" "$id" start_rev)" ] \
+    && [ "$(_fm_sr_kv "$(fm_session_runner_climb "$dir/spec.md")" screen)" = yes ] \
+    && [ "$(_fm_sr_kv "$(fm_session_runner_spec "$dir/spec.md")" climb)" = judged ] \
+    && fm_climb_lock_ok "$state" "$id" "$dir" >/dev/null; then
+    show=$(_fm_climb_show "$state" "$data" "$meta" "$id" stopped "$reason")
+  fi
   if [ -n "$rev" ] && [ "$rev" != "$(fm_session_runner_get "$state" "$id" start_rev)" ]; then
-    reason="$reason; the best version ($line) stays on $(fm_meta_get "$meta" branch) at $rev, and nothing is opened"
+    reason="$reason; the best version ($line) stays on $(fm_meta_get "$meta" branch) at $rev, and nothing is opened${show:+; $show}"
   elif [ -n "$rev" ]; then
     reason="$reason; no round was kept, so nothing is opened"
   fi
@@ -1448,6 +1510,16 @@ _fm_climb_target_met() {
       -- "$2" "$num" "$dir" || return 1
   done < <(_fm_sr_kv_all "$1" target)
   [ -n "$(_fm_sr_kv_all "$1" target)" ]
+}
+
+# _fm_climb_met <state> <id> <climb>: succeed when the best version meets
+# every Target: its score, or in a judged climb each criterion's value.
+_fm_climb_met() {
+  if [ -n "$(fm_session_runner_get "$1" "$2" best_values)" ]; then
+    fm_climb_judged_met "$3" "$(fm_session_runner_get "$1" "$2" best_values)"
+  else
+    _fm_climb_target_met "$3" "$(fm_session_runner_get "$1" "$2" best)"
+  fi
 }
 
 # fm_climb_budget <state> <id> <now>: print the hours or tokens cap the
@@ -1492,7 +1564,7 @@ fm_climb_after_round() {
   elif why=$(fm_climb_budget "$state" "$id" "$now") && [ -n "$why" ]; then
     _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
     printf 'stopped\n'
-  elif _fm_climb_target_met "$(fm_session_runner_climb "$dir/spec.md")" "$(fm_session_runner_get "$state" "$id" best)"; then
+  elif _fm_climb_met "$state" "$id" "$(fm_session_runner_climb "$dir/spec.md")"; then
     fm_session_runner_set "$state" "$id" phase=climb-heldback
     printf 'target-met\n'
   elif [ "$(fm_session_runner_get "$state" "$id" flat)" -ge 3 ] 2>/dev/null; then
@@ -1511,11 +1583,18 @@ fm_climb_after_round() {
 }
 
 # fm_climb_fields <state> <id>: the climb's Report fields, one `- ` line
-# each: rounds run, best score, held-back score and its gap, and tokens.
+# each: rounds run, best score, held-back score and its gap, and tokens; a
+# judged climb gives its criteria's values in place of a score, says whether
+# both judges preferred it on the held-back captures, and adds its judges
+# and each round's judge verdicts.
 fm_climb_fields() {
   local state=$1 id=$2 dir hb
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   hb=$(fm_session_runner_get "$state" "$id" hb_final)
+  if [ -n "$(fm_session_runner_get "$state" "$id" judge_1)" ]; then
+    fm_climb_judged_fields "$state" "$id" "$dir"
+    return 0
+  fi
   jq -rs --arg best "$(fm_session_runner_get "$state" "$id" best_line)" --arg rev "$(fm_session_runner_get "$state" "$id" best_rev)" \
     --arg start "$(fm_session_runner_get "$state" "$id" start_score)" --arg hb "$hb" \
     --arg hb_start "$(fm_session_runner_get "$state" "$id" hb_start)" --arg hb_noise "$(fm_session_runner_get "$state" "$id" hb_noise)" '
@@ -1643,7 +1722,7 @@ def word: {kept: "kept", undone: "undone", "no-change": "changed nothing", void:
 </ul>
 </figcaption>
 </figure>
-<h2>Report</h2>
+\(if $look != "" then "<h2>Your look</h2>\n<p>\($look | esc)</p>\n<div data-rz-decision=\"workshop-look\"></div>\n" else "" end)<h2>Report</h2>
 <ul>
 \($fields | split("\n") | map(select(startswith("- ")) | "<li>\(.[2:] | esc)</li>") | join("\n"))
 </ul>
@@ -1664,7 +1743,7 @@ def word: {kept: "kept", undone: "undone", "no-change": "changed nothing", void:
 # board keys are set (fm_climb_config) and the page changed, publish it. Does
 # nothing before the dry run passes, prints nothing, and never fails.
 fm_climb_board() {
-  local state=$1 data=$2 id=$3 dir climb page sum repo issue slug status out err rc=0 rev url
+  local state=$1 data=$2 id=$3 dir climb page sum repo issue slug status out err rc=0 rev url sn su sd look=''
   local -a how
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   [ -n "$(fm_session_runner_get "$state" "$id" best)" ] && [ -f "$dir/spec.md" ] || return 0
@@ -1676,10 +1755,16 @@ fm_climb_board() {
   # The page and the publish note both say the folder only by name.
   status=$(_fm_climb_board_status "$state" "$id")
   status=${status//"$dir"/the climb\'s private folder}
+  sn=$(_fm_sr_kv "$climb" score_name) su=$(_fm_sr_kv "$climb" score_unit) sd=$(_fm_sr_kv "$climb" score_dir)
+  if [ -z "$(_fm_sr_kv "$climb" score)" ]; then
+    # A judged climb charts its first Target's criterion, as the judges score it.
+    read -r sn _ sd <<< "$(_fm_sr_kv_all "$climb" target | head -n 1)"
+    su="the judges' score out of 10"
+  fi
+  [ "$(fm_session_runner_get "$state" "$id" look)" != asked ] || look=$(fm_session_runner_get "$state" "$id" look_note)
   mkdir -p "$data/$id"
   jq -rs --arg dir "$dir" --arg repo "$repo" --arg issue "$issue" --arg task "$id" --arg status "$status" \
-    --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$(_fm_sr_kv "$climb" score_name)" \
-    --arg score_unit "$(_fm_sr_kv "$climb" score_unit)" --arg score_dir "$(_fm_sr_kv "$climb" score_dir)" \
+    --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$sn" --arg score_unit "$su" --arg score_dir "$sd" --arg look "$look" \
     --arg targets "$(_fm_sr_kv_all "$climb" target | jq -Rsc 'split("\n") | map(select(. != "") | split(" ") | {name: .[0], num: (.[1] | tonumber), dir: .[2]})')" \
     --arg start "$(fm_session_runner_get "$state" "$id" start_score)" --arg noise "$(fm_session_runner_get "$state" "$id" noise)" \
     --arg fields "$(fm_climb_fields "$state" "$id")" "$_FM_CLIMB_BOARD_JQ" "$dir/results" > "$page.tmp" 2>/dev/null \
@@ -1687,9 +1772,13 @@ fm_climb_board() {
   mv -f "$page.tmp" "$page" || return 0
   [ -n "${FM_CLIMB_BOARD:-}" ] && [ -n "${FM_CLIMB_BOARD_AS:-}" ] || return 0
   sum=$(_fm_climb_sha "$page") || return 0
-  [ "$sum" != "$(fm_session_runner_get "$state" "$id" board_sha)" ] || return 0
   slug=$(printf 'climb-%s-%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-')
   slug=${slug%-}
+  # The page places the captain's look card before it is asked.
+  if [ "$sum" = "$(fm_session_runner_get "$state" "$id" board_sha)" ]; then
+    _fm_climb_look_card "$state" "$data" "$id" "$slug"
+    return 0
+  fi
   rev=$(fm_session_runner_get "$state" "$id" board_rev)
   if [ -n "$rev" ]; then how=(--expect-revision "$rev"); else how=(--new --repo "$repo"); fi
   err=$(mktemp "${TMPDIR:-/tmp}/fm-climb-board.XXXXXX") || return 0
@@ -1698,6 +1787,7 @@ fm_climb_board() {
   if [ "$rc" = 0 ] && rev=$(printf '%s' "$out" | jq -er '.revision' 2>/dev/null); then
     url=$(printf '%s' "$out" | jq -r '.url // empty' 2>/dev/null)
     fm_session_runner_set "$state" "$id" "board_rev=$rev" "board_url=$url" "board_sha=$sum" board_error=
+    _fm_climb_look_card "$state" "$data" "$id" "$slug"
   else
     out=$(grep . "$err" | tail -n 1 | tr -d '\r' | cut -c 1-200)
     fm_session_runner_set "$state" "$id" "board_error=publishing the climb board as $slug failed (exit status $rc)${out:+: $out}"
@@ -1796,6 +1886,15 @@ fm_climb_rescore() {
   why=
   if [ "$head" != "$branch" ] || [ -z "$tip" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
     why="the project copy $wt is not the branch $branch, clean"
+  elif [ "$tip" != "$(fm_session_runner_get "$state" "$id" deliver_rev)" ] \
+    && [ "$(_fm_sr_kv "$(fm_session_runner_spec "$dir/spec.md")" climb)" = judged ]; then
+    why=$(FM_CLIMB_DEADLINE=$(( $(date +%s) + FM_CLIMB_SCORE_LIMIT * 4 + FM_CLIMB_JUDGE_SECS * 8 + 60 )) \
+      _fm_climb_judged_rescore "$state" "$data" "$meta" "$id" "$tip")
+    if [ -z "$why" ] && { [ "$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null)" != "$tip" ] \
+      || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; }; then
+      why="the branch $branch moved while they were judged"
+    fi
+    [ -n "$why" ] || fm_session_runner_set "$state" "$id" "deliver_rev=$tip"
   elif [ "$tip" != "$(fm_session_runner_get "$state" "$id" deliver_rev)" ]; then
     for set in visible held-back; do
       rc=0
@@ -1832,6 +1931,17 @@ fm_climb_rescore() {
     printf 'stopped\n'
     return 0
   fi
+  # A judged screen climb's fixes wait for the captain's look again.
+  if [ -n "$(fm_session_runner_get "$state" "$id" look)" ] && [ "$(fm_session_runner_get "$state" "$id" look_how)" = deliver ]; then
+    fm_session_runner_set "$state" "$id" "best_rev=$(fm_session_runner_get "$state" "$id" deliver_rev)"
+    _fm_climb_show "$state" "$data" "$meta" "$id" deliver >/dev/null
+    fm_session_runner_set "$state" "$id" phase=climb-look
+    fm_wake_append check "session-runner:$id:climb-look-$round" \
+      "check: session-runner $id: review round $round's fixes were judged and still hold; the captain's look is asked again on the climb board's card workshop-look, and the pull request merges only after it (bin/fm-session-runner.sh looked $id)" \
+      2>/dev/null || true
+    printf 'waiting-look\n'
+    return 0
+  fi
   fm_session_runner_set "$state" "$id" outcome=finished reason=
   _fm_sr_write_report "$data" "$state" "$id"
   printf 'finished\n'
@@ -1845,6 +1955,10 @@ fm_climb_rescore() {
 fm_climb_heldback() {
   local state=$1 data=$2 meta=$3 id=$4 now=$5 dir climb rev out rc=0 score failed start noise why
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+  if [ "$(_fm_sr_kv "$(fm_session_runner_spec "$dir/spec.md")" climb)" = judged ]; then
+    fm_climb_judged_heldback "$@"
+    return 0
+  fi
   climb=$(fm_session_runner_climb "$dir/spec.md")
   rev=$(fm_session_runner_get "$state" "$id" best_rev)
   start=$(fm_session_runner_get "$state" "$id" hb_start)
@@ -1900,9 +2014,16 @@ fm_climb_deliver() {
     relaunched) ;;
     *) printf 'relaunch-failed\n'; return 0 ;;
   esac
-  [ -z "$screen" ] || fm_wake_append check "session-runner:$id:climb-screen" \
-    "check: session-runner $id: its climb reached its target and is opening its pull request; the change shows on a screen, so it waits for the captain's look before it merges" \
-    2>/dev/null || true
+  if [ -n "$screen" ] && [ "$(_fm_sr_kv "$(fm_session_runner_spec "$dir/spec.md")" climb)" = judged ]; then
+    # The screen ending (bin/fm-climb-judge-lib.sh): a preview and a card.
+    fm_wake_append check "session-runner:$id:climb-screen" \
+      "check: session-runner $id: its judged climb reached its target and is opening its pull request; $(_fm_climb_show "$state" "$data" "$meta" "$id" deliver); it merges only after the captain's look: once he has looked and says yes, run bin/fm-session-runner.sh looked $id" \
+      2>/dev/null || true
+  elif [ -n "$screen" ]; then
+    fm_wake_append check "session-runner:$id:climb-screen" \
+      "check: session-runner $id: its climb reached its target and is opening its pull request; the change shows on a screen, so it waits for the captain's look before it merges" \
+      2>/dev/null || true
+  fi
   printf 'delivering\n'
 }
 
@@ -1960,7 +2081,13 @@ _fm_climb_phase_step() {
         fm_climb_scorer "$config" "$state" "$data" "$meta" "$id"
       fi
       ;;
-    climb-dryrun) fm_climb_dryrun "$state" "$data" "$meta" "$id" ;;
+    climb-dryrun)
+      if [ "$(_fm_sr_kv "$(fm_session_runner_spec "$(fm_session_runner_get "$state" "$id" climb_dir)/spec.md")" climb)" = judged ]; then
+        fm_climb_judged_dryrun "$state" "$data" "$meta" "$id"
+      else
+        fm_climb_dryrun "$state" "$data" "$meta" "$id"
+      fi
+      ;;
     climb-round)
       if why=$(fm_climb_caps "$state" "$id" "$(date +%s)") && [ -n "$why" ]; then
         _fm_climb_stop "$state" "$data" "$meta" "$id" "$why before reaching its target"
@@ -2015,6 +2142,35 @@ fm_climb_task() {
       printf 'stopped\n'
       return 0
     fi
+    # A judged screen climb finishes, so it can merge, only after the look.
+    if [ "$(fm_session_runner_get "$state" "$id" look)" = asked ]; then
+      fm_session_runner_set "$state" "$id" phase=climb-look
+      fm_climb_config "$config"
+      fm_climb_board "$state" "$data" "$id"
+      printf 'waiting-look\n'
+      return 0
+    fi
+    fm_session_runner_set "$state" "$id" outcome=finished reason=
+    _fm_sr_write_report "$data" "$state" "$id"
+    fm_climb_config "$config"
+    fm_climb_board "$state" "$data" "$id"
+    printf 'finished\n'
+    return 0
+  elif [ "$(fm_session_runner_get "$state" "$id" phase)" = climb-look ]; then
+    fm_climb_config "$config"
+    if [ "$(fm_session_runner_get "$state" "$id" look)" != given ]; then
+      # A card that could not be asked is asked again.
+      fm_climb_board "$state" "$data" "$id"
+      printf 'waiting-look\n'
+      return 0
+    fi
+    if ! why=$(_fm_climb_published "$state" "$meta" "$id"); then
+      _fm_sr_stop "$state" "$data" "$id" "the captain looked, but $why; do not merge the pull request until it carries that version"
+      fm_climb_board "$state" "$data" "$id"
+      printf 'stopped\n'
+      return 0
+    fi
+    _fm_climb_preview_stop "$state" "$id"
     fm_session_runner_set "$state" "$id" outcome=finished reason=
     _fm_sr_write_report "$data" "$state" "$id"
     fm_climb_config "$config"
