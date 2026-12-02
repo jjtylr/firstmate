@@ -400,7 +400,7 @@ test_a_hook_never_waits_on_the_bridge() {
 }
 
 test_a_home_without_a_chat_is_untouched() {
-  local home before after
+  local home
   home="$TMP_ROOT/unconfigured"
   mkdir -p "$home/state" "$home/config"
   hook "$home" prompt "hello"
