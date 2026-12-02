@@ -2214,7 +2214,7 @@ Both files are local and gitignored.
 
 ### File format and provider selection
 
-`config/claude-account` holds one line: `ordinary`, the absolute path of an existing Claude config directory, or a [1Password token reference](#claude-tokens-from-1password) for ships and scouts.
+`config/claude-account` holds one line: `ordinary`, the absolute path of an existing Claude config directory, or a [1Password token reference](#claude-tokens-from-1password).
 `config/pi-account` holds that same root on line 1 and, on line 2, the providers this home may spend, separated by spaces, for example `openai-codex anthropic`.
 
 A final newline is optional; any other line, a relative path, or a control character such as a CR refuses.
@@ -2280,8 +2280,8 @@ A relaunch or recovery of that task keeps its recorded account, re-checking that
 To move a task to another declared account, for example when its own account is exhausted, relaunch it explicitly with `bin/fm-control.sh <id> relaunch --account <entry> --note <text>`; nothing moves a running task automatically.
 A task with no recorded account, or one whose account is no longer declared, refuses a plain relaunch and needs that explicit `--account`.
 
-The list covers Claude ships and scouts only.
-A local secondmate's own agent never draws from it: under a list it needs its own [per-secondmate account pin](#per-secondmate-account-pins), and `--account` refuses for every secondmate, local or remote.
+The list selects accounts for Claude ships and scouts only.
+A local secondmate's own agent needs its own [per-secondmate account pin](#per-secondmate-account-pins), even if the same account is in the list; `--account` refuses for every secondmate, local or remote.
 Other runners ignore the list, and `--account` refuses for them unless their own list exists, such as [`config/codex-accounts`](#several-codex-accounts-configcodex-accounts).
 Like the single pin, the list is not inherited into secondmate homes.
 
@@ -2289,18 +2289,20 @@ Like the single pin, the list is not inherited into secondmate homes.
 
 An entry `op://<vault>/<item>/<field>` references a field containing a Claude OAuth token (for example, from `claude setup-token`), not the 1Password service-account credential.
 Use the actual field name in place of `credential` in the example, and quote a reference with spaces when passing it as `--account`.
-These entries require macOS and `op` on the launcher and pane's `PATH`, and support canonical Claude ship and scout launches only, not raw commands or secondmates.
+These entries require macOS and `op` on the launcher and pane's `PATH`, and support canonical Claude launches, not raw commands.
+A local secondmate can use a reference only in its own [per-secondmate account pin](#per-secondmate-account-pins), not by falling back to the home-wide pin.
 
 Create a 1Password service account with read access only to the vault that holds the Claude token.
 On the Mac that will run the workers, use **Keychain Access** to create a password item in the **login** keychain named `firstmate-op-service-account`, with the local macOS username (`$USER`) as the account name and the 1Password service-account token as the password.
 Enter the secret in the Keychain Access password field, not in chat, a shell command, a Firstmate file, or a shell profile.
 The login keychain must be unlocked and allow the macOS `security` CLI to read that item from the launch context.
 
-Before creating an endpoint, local copy, or task record, Firstmate reads the Keychain item and uses it only as `OP_SERVICE_ACCOUNT_TOKEN` for `op read`.
+Before creating an endpoint, local copy, or task record, and before stopping a running agent on relaunch, Firstmate reads the Keychain item and uses it only as `OP_SERVICE_ACCOUNT_TOKEN` for `op read`.
 In a scratch profile, `claude auth status` must report that Claude is signed in using the environment OAuth token; an ordinary login cannot answer for it.
 This checks local credential selection without spending quota, not whether Anthropic accepts the token for inference.
 The pane resolves the reference again for launch and execs Claude with `CLAUDE_CODE_OAUTH_TOKEN` after shedding ambient credentials.
 The worker uses ordinary Claude settings, workspace trust, and session storage (`CLAUDE_CONFIG_DIR` unset), so there is no second local profile to configure or maintain.
+A secondmate still launches in its own home, where Claude reads the project's SessionStart and Stop hooks and loads the generated secondmate settings via `--settings`.
 Firstmate never writes either secret to its files or passes it in command arguments or typed pane text; this does not isolate processes running under the same macOS user.
 Replace the Claude token in the 1Password field to renew it for future launches; already running workers keep their original token until relaunched.
 
@@ -2340,7 +2342,8 @@ A pin for another runner does not apply, and `pi` and `pi-signed` share `pi-acco
 An empty, malformed, unreadable, or unusable per-secondmate pin refuses with its path and reason rather than falling back to the primary's account.
 
 For example, `config/secondmate-accounts/work/claude-account` containing `/home/me/.claude-work` selects that existing Claude login for the local secondmate named `work`.
-Removing that file restores the primary home's account selection on the next launch.
+Use `op://firstmate/claude-account-2/credential` in that file instead to select a [Claude token from 1Password](#claude-tokens-from-1password).
+Removing that file restores the primary home's account selection rules on the next launch.
 Every spawn, control-plane relaunch, and automatic recovery reads the durable setting again, never a previous task record or ambient account choice.
 After changing a live mate's pin, use `bin/fm-control.sh <id> relaunch` to apply it.
 The relaunch checks the selected pin before stopping the current agent.

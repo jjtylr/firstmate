@@ -20,9 +20,10 @@
 # .claude.json and keys its macOS Keychain entry to any CLAUDE_CONFIG_DIR that
 # is set, even $HOME/.claude; for Pi it is $HOME/.pi/agent. Any other value is
 # one absolute path to an existing readable, searchable directory. Firstmate
-# never copies credentials or changes a global login. A Claude ship or scout
-# can also select a 1Password reference: check and launch resolve it separately
-# via fm-claude-token-launch.sh, using the ordinary root for the worker.
+# never copies credentials or changes a global login. A Claude ship or scout,
+# or a local secondmate with its own pin, can select a 1Password reference:
+# check and launch resolve it separately via fm-claude-token-launch.sh, using
+# the ordinary root for the worker.
 #
 # A Pi root can hold several provider identities, so config/pi-account names
 # the root on line 1 and the providers that home may spend on line 2,
@@ -520,8 +521,8 @@ fm_worker_account_select() {
     root=${root%%$'\t'*}
   fi
   if fm_worker_account_is_op_ref "$declared"; then
-    if [ -n "$mate" ]; then
-      echo "error: $setting uses a 1Password Claude account, which is supported for ships and scouts only" >&2
+    if [ -n "$mate" ] && [ "$selected_config" = "$config" ]; then
+      echo "error: $setting uses a home-wide 1Password Claude account; secondmate $mate needs its own pin in config/secondmate-accounts/$mate/$pin_file" >&2
       return 1
     fi
     if [ -n "$raw" ]; then

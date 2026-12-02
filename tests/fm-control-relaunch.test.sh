@@ -1222,6 +1222,52 @@ test_codex_account_list_relaunch_keeps_or_moves_the_recorded_account() {
   pass "fm-control relaunch: a Codex task keeps its recorded account, refuses a signed-out one before stopping, and moves only on --account"
 }
 
+check_secondmate_token_relaunch() {
+  local dir=$1 id=$2 pin=$3 out rc ref=op://firstmate/claude-account-2/credential
+  printf '%s\n' "$ref" > "$pin"
+  cat > "$dir/fakebin/security" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' fixture-service-key
+SH
+  cat > "$dir/fakebin/op" <<'SH'
+#!/usr/bin/env bash
+[[ $# = 2 && $1 = read && $2 = op://firstmate/claude-account-2/credential &&
+   ${OP_SERVICE_ACCOUNT_TOKEN:-} = fixture-service-key ]] || exit 2
+printf '%s\n' fixture-oauth-token
+SH
+  cat > "$dir/fakebin/claude" <<SH
+#!/usr/bin/env bash
+[ "\$*" = 'auth status' ] || exit 0
+[ "\${CLAUDE_CODE_OAUTH_TOKEN:-}" = fixture-oauth-token ] || exit 2
+printf 'checked\n' >> '$dir/token-checks'
+if [ -f '$dir/reject-token' ]; then
+  printf '%s\n' "\$CLAUDE_CODE_OAUTH_TOKEN" >&2
+  printf '{"loggedIn":false}\n'
+else
+  printf '{"loggedIn":true,"authMethod":"oauth_token"}\n'
+fi
+SH
+  chmod +x "$dir/fakebin/security" "$dir/fakebin/op" "$dir/fakebin/claude"
+  : > "$dir/reject-token"
+  : > "$dir/fake/literal"
+  : > "$dir/fake/keys"
+  cp "$dir/home/state/$id.meta" "$dir/meta-before"
+  out=$(run_control "$dir" "$id" relaunch); rc=$?
+  expect_code 1 "$rc" 'relaunch must refuse the newly pinned token when the sign-in check fails'
+  assert_contains "$out" 'Claude did not accept the OAuth token' 'the refusal must name the failing check'
+  assert_not_contains "$out" 'fixture-oauth-token' 'the sign-in failure must not disclose the token'
+  [ "$(<"$dir/token-checks")" = checked ] || fail 'the token must reach the sign-in check'
+  [ "$(<"$dir/fake/command")" = claude ] || fail 'the running Claude mate must remain alive'
+  [ ! -s "$dir/fake/literal" ] && [ ! -s "$dir/fake/keys" ] || fail 'a failed token check must send no lifecycle input'
+  cmp -s "$dir/meta-before" "$dir/home/state/$id.meta" || fail 'a failed token check must preserve metadata'
+  rm "$dir/reject-token"
+  out=$(run_control "$dir" "$id" relaunch); rc=$?
+  expect_code 0 "$rc" "the secondmate should relaunch once the token passes: $out"
+  [ "$(meta_field "$dir" "$id" account)" = "$ref" ] || fail 'the replacement must record the current per-mate pin'
+  assert_grep "launch '$ref'" "$dir/fake/literal" 'the replacement must launch on its token pin, not its previously recorded account'
+  pass 'fm-control relaunch: the local Claude secondmate must pass its current token check before the old agent stops'
+}
+
 test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop() {
   local dir out rc id=rl-sm-acct harness file variable pin
   for harness in claude pi; do
@@ -1292,6 +1338,7 @@ SH
     out=$(run_control "$dir" "$id" relaunch); rc=$?
     expect_code 0 "$rc" "removing the mate pin should restore the primary's pin: $out"
     assert_contains "$(cat "$dir/fake/literal")" "$variable='$dir/primary'" "an absent mate setting must restore the primary's pin"
+    if [ "$harness" = claude ]; then check_secondmate_token_relaunch "$dir" "$id" "$pin"; fi
   done
   pass "fm-control relaunch: mate pins are re-read for Claude and Pi, and unusable pins refuse before stopping the agent"
 }
