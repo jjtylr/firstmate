@@ -187,6 +187,20 @@ test_ordinary_is_measured_from_the_default_root() {
   pass "ordinary is measured from the default ~/.claude root"
 }
 
+test_token_entry_is_unmeasured_without_an_ambient_read() {
+  local out ref=op://firstmate/claude-account-2/credential
+  new_case token
+  account "$CASE/user-home/.claude" 50 0.3
+  printf '%s\n' "$ref" 'default ordinary' > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "row: $ref  root=(ordinary Claude config)  uncertainty: quota-axi cannot measure a Claude environment token" \
+    "token entries must report uncertainty instead of using the ordinary login"
+  assert_contains "$out" 'row: ordinary' 'other entries should still be measured'
+  [ "$(wc -l < "$CASE/reads" | tr -d ' ')" = 1 ] || fail 'only the ordinary account should query quota-axi'
+  assert_no_choice "$out"
+  pass 'a token entry is unmeasured; the marked ordinary account is read once'
+}
+
 test_absent_or_malformed_lists_refuse() {
   local out rc
   new_case refuse
@@ -208,6 +222,7 @@ test_the_claude_read_timeout_is_honored
 test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
+test_token_entry_is_unmeasured_without_an_ambient_read
 test_absent_or_malformed_lists_refuse
 
 echo "# all fm-claude-account-quota tests passed"

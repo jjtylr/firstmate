@@ -47,13 +47,14 @@ It never removes this skill's authority, and its `ambiguous`, `escalate`, and `e
 
 ## Declared account lists
 
-When the home declares `config/claude-accounts` or `config/codex-accounts`, each candidate on that runner is one candidate per declared account, and the spawn needs the chosen account as `--account <entry>`.
+When the home declares `config/claude-accounts` or `config/codex-accounts`, each candidate on that runner is one candidate per declared account.
+A [declared Claude default](../../../docs/configuration.md#several-claude-accounts-configclaude-accounts) is the only exception to passing `--account <entry>`; pass the other entry explicitly when the default's allowance is low and the gates below support the switch.
 Measure them with `bin/fm-claude-account-quota.sh [--model <model>]` or `bin/fm-codex-account-quota.sh [--model <model>]` instead of the default TOON's single `claude` or `codex` row, which reads only the ambient account; `bin/fm-account-quota-lib.sh` owns the per-account read and output.
 It prints data only, never a choice: each account's applicable scopes and any uncertainty it could not measure.
 Apply the three gates below to each account's rows, taking a projected runway's time from the row's own `usableRunwaySeconds`, rank the eligible ones by their limiting scope's `spendPriority` exactly as for profiles, and pass the chosen entry as `--account <entry>`.
 A genuine tie or no rankable account is the same terminal case as below: decide in the open from the rows or ask the captain, never by file order.
 Account for every declared account in the rationale, including unmeasured ones.
-A typed-resolver `clear` profile for a runner with a declared list still needs this step's `--account`.
+A typed-resolver `clear` profile for a runner with a declared list still needs this account selection step.
 The account is chosen once, at intake: a relaunch keeps the recorded one, and only an explicit `--account` relaunch moves a task ([`docs/configuration.md`](../../../docs/configuration.md#several-claude-accounts-configclaude-accounts) owns the contract and its [Codex specifics](../../../docs/configuration.md#several-codex-accounts-configcodex-accounts)).
 
 ## Read the default TOON
