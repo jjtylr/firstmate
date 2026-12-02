@@ -494,17 +494,21 @@ test_secondmate_account_refusals() {
 }
 
 test_remote_secondmate_account_override_refuses_locally() {
-  local out rc id=acct-remote
+  local out rc id=acct-remote ref=op://firstmate/claude-account-2/credential entry pin
   new_case remote-account claude
+  make_token_fakes "$ref"
   mkdir -p "$HOME_DIR/config/secondmate-accounts/$id"
-  printf 'ordinary\n' > "$HOME_DIR/config/secondmate-accounts/$id/claude-account"
+  pin="$HOME_DIR/config/secondmate-accounts/$id/claude-account"
   printf -- '- %s - Remote fixture (host: account-test.invalid; root: /srv/firstmate; home: /srv/mate; scope: tests; projects: none; added 2026-10-17)\n' \
     "$id" > "$HOME_DIR/data/secondmates.md"
-  out=$(fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" "$id" --secondmate); rc=$?
-  expect_code 1 "$rc" "a primary-side remote account override must refuse"
-  assert_refused_before_launch "$id" "$out" "$HOME_DIR/config/secondmate-accounts/$id/claude-account cannot pin remote secondmate"
-  assert_absent "$CASE/claude-checks" "a remote refusal must not inspect a local login"
-  pass "a remote route refuses a primary-side account override instead of silently ignoring it"
+  for entry in ordinary "$ref"; do
+    printf '%s\n' "$entry" > "$pin"
+    out=$(fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" "$id" --secondmate); rc=$?
+    expect_code 1 "$rc" "a primary-side remote account override must refuse"
+    assert_refused_before_launch "$id" "$out" "$pin cannot pin remote secondmate"
+  done
+  assert_absent "$CASE/token.argv" "a remote refusal must not inspect a local login or token"
+  pass "a remote route refuses a primary-side account override, including a 1Password reference"
 }
 
 test_remote_secondmate_refuses_account() {
@@ -660,6 +664,56 @@ test_claude_default_and_explicit_token() {
   expect_code 0 "$rc" "a single pin can hold a reference without a final newline"
   assert_grep "account=$ref" "$HOME_DIR/state/$id-pin.meta" "record the pinned reference"
   pass 'declared defaults and explicit token selection work; the pane fetches fresh credentials without leaking them'
+}
+
+test_local_secondmate_token_pin() {
+  local out rc id=acct-sm-token ref='op://firstmate/claude-account-2/oauth token' pin mate settings
+  new_case secondmate-token claude
+  make_token_fakes "$ref"
+  printf '%s\n' "$ref" > "$HOME_DIR/config/claude-account"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 1 "$rc" 'a secondmate must not take a home-wide token pin implicitly'
+  assert_refused_before_launch "$id" "$out" 'needs its own pin'
+  rm "$HOME_DIR/config/claude-account"
+  declare_accounts 'default ordinary' "$ref"
+
+  mkdir -p "$HOME_DIR/config/secondmate-accounts/$id"
+  pin="$HOME_DIR/config/secondmate-accounts/$id/claude-account"
+  printf '%s' "$ref" > "$pin"
+  out=$(spawn_account_secondmate "$id" --harness 'claude --print raw'); rc=$?
+  expect_code 1 "$rc" 'a raw secondmate launch must not receive a token'
+  assert_refused_before_launch "$id" "$out" 'rather than a raw command'
+  assert_absent "$CASE/token.argv" 'both refusals must precede credential reads'
+
+  : > "$CASE/token-rejected"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 1 "$rc" 'a refused token preflight must prevent a secondmate spawn'
+  assert_refused_before_launch "$id" "$out" 'Claude did not accept the OAuth token'
+  assert_absent "$FAKEBIN/.spawn-window" 'the refused sign-in check must not create an endpoint'
+  printf '%s\n' "$out" > "$CASE/refusal.out"
+  rm "$CASE/token-rejected"
+
+  mate="$CASE/$id-home"
+  mkdir -p "$mate/.claude"
+  cp "$ROOT/.claude/settings.json" "$mate/.claude/settings.json"
+  cp "$ROOT/bin/fm-turnend-guard.sh" "$mate/bin/fm-turnend-guard.sh"
+  out=$(FM_FAKE_PANE_LOG="$CASE/typed-text.log" FM_TEST_CLAUDE_CONFIG_DIR="$CASE/ambient-claude" \
+    spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a canonical local secondmate must accept its own reference: $out"
+  assert_grep "account=$ref" "$HOME_DIR/state/$id.meta" 'record only the per-mate reference'
+  assert_grep "$mate" "$HOME_DIR/user-home/.claude.json" 'the mate must get workspace trust in the ordinary store'
+  cmp -s "$ROOT/.claude/settings.json" "$mate/.claude/settings.json" || fail 'the project hook settings must stay intact'
+  assert_grep "id=$id" "$mate/.fm-busy-stop" 'the project Stop hook stays bound to the mate'
+  settings="$HOME_DIR/state/$id.claude-settings.json"
+  assert_grep 'UserPromptSubmit' "$settings" 'the generated secondmate hook settings must survive'
+  [ "$(<"$CASE/token-events")" = checked ] || fail 'the preflight must finish before the pane runs'
+  : > "$CASE/rotated"
+  run_pane > "$CASE/pane.out" 2>&1
+  [ "$(<"$CASE/token-events")" = $'checked\nlaunched' ] || fail 'the mate must exec Claude with a freshly resolved token in its environment'
+  assert_grep "--settings $settings" "$CASE/token.argv" 'Claude must still receive the generated secondmate settings'
+  printf '%s\n' "$out" > "$CASE/spawn.out"
+  assert_no_token_leak
+  pass 'a local secondmate uses its own token pin, preserving primary launch wiring without leaking credentials'
 }
 
 test_claude_token_refusals() {
@@ -901,6 +955,7 @@ test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_claude_default_and_explicit_token
+test_local_secondmate_token_pin
 test_claude_token_refusals
 test_account_list_refusals
 test_account_list_secondmate_needs_its_own_pin
