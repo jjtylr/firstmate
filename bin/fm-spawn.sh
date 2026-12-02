@@ -546,9 +546,8 @@
 #   bin/fm-worker-account-lib.sh owns parsing, the check, and the shed list.
 # Declared account lists (config/claude-accounts, config/codex-accounts,
 # --account <entry>):
-#   Opt-in, per runner. When a runner's list is present, a ship or scout spawn
-#   of that runner must name one declared entry with --account, chosen at
-#   intake, and that entry is checked, launched, and recorded exactly like a
+#   Opt-in, per runner. A ship or scout spawn uses --account or a declared
+#   Claude default, and the entry is checked, launched, and recorded like a
 #   pin (a Codex entry selects CODEX_HOME); a relaunch reuses the recorded entry
 #   unless --account moves it. Without the list, --account refuses and nothing
 #   else changes. docs/configuration.md "Several Claude accounts" and "Several
@@ -3023,7 +3022,7 @@ launch_template() {
   # project and fetched content. A persistent secondmate receives its own
   # supervisor contract instead, so this task-worker statement does not apply.
   claude)
-    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS____CLAUDESUPERVISOR__--settings __CLAUDESETTINGS__ '
+    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 __CLAUDEBIN__ __CLAUDEPERMFLAG__ __CLAUDEADDDIRS____CLAUDESUPERVISOR__--settings __CLAUDESETTINGS__ '
     if [ "$kind" != secondmate ]; then
       printf '%s' '__CLAUDEEXCLUDE__'
       printf '%s' "--append-system-prompt '$(spawn_claude_task_channel_statement)' "
@@ -3652,9 +3651,8 @@ RAW_COMMAND=
 [ "$RAW_LAUNCH" = 0 ] || RAW_COMMAND=$ARG3
 WORKER_ACCOUNT_MATE=
 [ "$KIND" != secondmate ] || WORKER_ACCOUNT_MATE=$ID
-# A declared account list (config/claude-accounts, config/codex-accounts)
-# needs the entry this launch spends: --account on a fresh spawn, and on a
-# relaunch that flag or else the account the task already records.
+# A fresh spawn can use a declared default; a relaunch needs --account or
+# the account the task already records.
 WORKER_ACCOUNT_REQUEST=$ACCOUNT_ARG
 if [ "$RELAUNCH" -eq 1 ]; then
   WORKER_ACCOUNT_REQUEST=$(fm_worker_account_relaunch_request "$HARNESS" "$CONFIG" "$RELAUNCH_PRIOR_HARNESS" \
@@ -7929,6 +7927,13 @@ case "$LAUNCH" in
   LAUNCH=${LAUNCH//__CLAUDEADDDIRS__/$CLAUDE_ADD_DIRS}
   ;;
 esac
+if [ "$HARNESS" = claude ] && [ "$RAW_LAUNCH" -eq 0 ]; then
+  claude_launch_bin=claude
+  if fm_worker_account_is_op_ref "$WORKER_ACCOUNT_DECLARED"; then
+    claude_launch_bin="$(shell_quote "$SCRIPT_DIR/fm-claude-token-launch.sh") launch $(shell_quote "$WORKER_ACCOUNT_DECLARED")"
+  fi
+  LAUNCH=${LAUNCH/__CLAUDEBIN__/"$claude_launch_bin"}
+fi
 case "$HARNESS" in
 claude | codex | opencode | pi | pi-signed | grok | kimi | gemini | muse | rovo | agy | devin | commandcode | cortex | kiro | hermes)
   LAUNCH="env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI $LAUNCH"

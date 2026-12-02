@@ -2214,7 +2214,7 @@ Both files are local and gitignored.
 
 ### File format and provider selection
 
-`config/claude-account` holds one line: `ordinary`, or the absolute path of an existing Claude config directory.
+`config/claude-account` holds one line: `ordinary`, the absolute path of an existing Claude config directory, or a [1Password token reference](#claude-tokens-from-1password) for ships and scouts.
 `config/pi-account` holds that same root on line 1 and, on line 2, the providers this home may spend, separated by spaces, for example `openai-codex anthropic`.
 
 A final newline is optional; any other line, a relative path, or a control character such as a CR refuses.
@@ -2227,7 +2227,7 @@ An unqualified model, an undeclared provider, or a raw Pi launch command, which 
 
 ### Launch scope and sign-in checks
 
-When a file is present, supported command-line launches of that runner from this home use it: ships, scouts, local secondmate agents, raw Claude launch commands, and relaunches.
+When a file is present, supported command-line launches of that runner from this home use it: ships, scouts, local secondmate agents, raw Claude launch commands, and relaunches, subject to the limits for 1Password entries below.
 A local secondmate can override this default with its own [per-secondmate account pin](#per-secondmate-account-pins).
 T3 Code selects the account through its provider instance instead, so `backend=t3code` refuses a worker account pin before mutation; [`t3code-backend.md`](t3code-backend.md#active-limits) owns that backend limit.
 A raw Claude launch command refuses if its leading assignments set `CLAUDE_CONFIG_DIR` or a credential that a pinned launch unsets, such as `ANTHROPIC_API_KEY`.
@@ -2240,7 +2240,7 @@ The check runs with only `HOME`, `PATH`, `TMPDIR`, `USER`, `LOGNAME`, and the pi
 A pinned Claude launch also unsets the environment credentials Claude ranks above a stored login, such as `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and the Bedrock and Vertex switches ([authentication precedence](https://code.claude.com/docs/en/authentication#authentication-precedence)).
 Pi ranks a root's stored logins above environment variables, so a pinned Pi launch unsets nothing.
 
-A home that authenticates Claude through environment credentials on purpose should leave the pin absent.
+A home that uses ambient Claude environment credentials on purpose should leave the pin absent.
 
 ### Failures, reporting, and inheritance
 
@@ -2255,22 +2255,24 @@ A remote secondmate is launched on its host from its own home's configuration, s
 ### Several Claude accounts (config/claude-accounts)
 
 A home with more than one Claude subscription can let each ship and scout launch on whichever declared account has quota to spare, instead of pinning every Claude worker to one account.
-Create `config/claude-accounts` with one account per line, each `ordinary` or the absolute path of an existing Claude config directory, written exactly as `config/claude-account` would hold it:
+Create `config/claude-accounts` with one account per line, in the same entry format as `config/claude-account`.
+Optionally prefix one line with `default `:
 
 ```text
-ordinary
-/home/me/.claude-second
+default ordinary
+op://firstmate/claude-account-2/credential
 ```
 
-A final newline is optional; a blank line, a relative path, a repeated entry, or a control character refuses.
+A final newline is optional; a blank line, a relative path, a repeated entry (even with different markers), a second default, or a control character refuses.
 The list is opt-in: without it, every launch, including the single pin above, behaves exactly as before, and `--account` refuses.
 A home keeps either the list or `config/claude-account`, never both; with both present, every Claude launch refuses.
 
-While the list is present, every Claude ship or scout spawn must name one declared entry with `--account <entry>`.
-Firstmate chooses that entry at dispatch intake under the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure, and [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh) measures each entry for it by running `quota-axi --provider claude --profile-only` under that entry's own config directory (`~/.claude` for `ordinary`).
-Firstmate never picks an entry by default, by file order, or from the ambient account, and never discovers, adds, or copies a login.
+While the list is present, a fresh Claude ship or scout spawn without `--account` uses the declared default, or refuses if there is none.
+Use `--account <entry>` without the `default ` prefix to choose a different entry, for example when the default's allowance is low.
+Firstmate never chooses by file order or falls back to the ambient account.
+The [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure uses [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh), which reads each config directory with `quota-axi --provider claude --profile-only` (`~/.claude` for `ordinary`) and reports 1Password entries as unmeasured because that mode does not read environment tokens.
 
-The named entry passes the same refusals as a pin before anything launches: its directory must exist, a raw Claude command must not override it, and `claude auth status` must say it is signed in, with the stripped environment and credential unsetting described above.
+The selected entry must pass the same pre-launch sign-in and raw-command checks as a single pin.
 An undeclared, missing, or signed-out entry refuses rather than falling back to another entry or the ambient account.
 The spawn line and the task record carry the entry as `account=`.
 
@@ -2282,6 +2284,25 @@ The list covers Claude ships and scouts only.
 A local secondmate's own agent never draws from it: under a list it needs its own [per-secondmate account pin](#per-secondmate-account-pins), and `--account` refuses for every secondmate, local or remote.
 Other runners ignore the list, and `--account` refuses for them unless their own list exists, such as [`config/codex-accounts`](#several-codex-accounts-configcodex-accounts).
 Like the single pin, the list is not inherited into secondmate homes.
+
+### Claude tokens from 1Password
+
+An entry `op://<vault>/<item>/<field>` references a field containing a Claude OAuth token (for example, from `claude setup-token`), not the 1Password service-account credential.
+Use the actual field name in place of `credential` in the example, and quote a reference with spaces when passing it as `--account`.
+These entries require macOS and `op` on the launcher and pane's `PATH`, and support canonical Claude ship and scout launches only, not raw commands or secondmates.
+
+Create a 1Password service account with read access only to the vault that holds the Claude token.
+On the Mac that will run the workers, use **Keychain Access** to create a password item in the **login** keychain named `firstmate-op-service-account`, with the local macOS username (`$USER`) as the account name and the 1Password service-account token as the password.
+Enter the secret in the Keychain Access password field, not in chat, a shell command, a Firstmate file, or a shell profile.
+The login keychain must be unlocked and allow the macOS `security` CLI to read that item from the launch context.
+
+Before creating an endpoint, local copy, or task record, Firstmate reads the Keychain item and uses it only as `OP_SERVICE_ACCOUNT_TOKEN` for `op read`.
+In a scratch profile, `claude auth status` must report that Claude is signed in using the environment OAuth token; an ordinary login cannot answer for it.
+This checks local credential selection without spending quota, not whether Anthropic accepts the token for inference.
+The pane resolves the reference again for launch and execs Claude with `CLAUDE_CODE_OAUTH_TOKEN` after shedding ambient credentials.
+The worker uses ordinary Claude settings, workspace trust, and session storage (`CLAUDE_CONFIG_DIR` unset), so there is no second local profile to configure or maintain.
+Firstmate never writes either secret to its files or passes it in command arguments or typed pane text; this does not isolate processes running under the same macOS user.
+Replace the Claude token in the 1Password field to renew it for future launches; already running workers keep their original token until relaunched.
 
 ### Several Codex accounts (config/codex-accounts)
 
@@ -2299,7 +2320,8 @@ A Codex home holds that account's whole Codex configuration, not only its login,
 
 The list follows the [Claude account list](#several-claude-accounts-configclaude-accounts) contract with these Codex specifics:
 
-- File format, opt-in behavior, the required `--account <entry>` on every Codex ship or scout spawn, the refusals, the `account=` record, and relaunch reuse are the same; without the list every Codex launch is unchanged and `--account` refuses.
+- Opt-in behavior, refusals, the `account=` record, and relaunch reuse are the same; without the list every Codex launch is unchanged and `--account` refuses.
+- Codex accepts neither a default marker nor a 1Password reference; a declared list requires `--account <entry>` on every fresh Codex ship or scout spawn.
 - [`bin/fm-codex-account-quota.sh`](../bin/fm-codex-account-quota.sh) measures each entry by running `quota-axi --provider codex --profile-only` under that entry's `CODEX_HOME`, and the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure chooses the entry at intake.
 - The sign-in check is `codex login status`, run with the same stripped environment, and a signed-out entry refuses.
 - The launch sets `CODEX_HOME` to the chosen entry, or unsets it for `ordinary`, and unsets `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN`, which Codex would otherwise spend instead of the stored login; `OPENAI_API_KEY` is not a Codex login and stays.

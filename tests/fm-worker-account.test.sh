@@ -132,7 +132,7 @@ spawn_ship() {
 run_pane() {
   env -i HOME="$HOME_DIR/user-home" PATH="$FAKEBIN:$PATH" TERM=xterm \
     CLAUDE_CONFIG_DIR="$CASE/ambient-claude" ANTHROPIC_API_KEY=ambient-pane-key \
-    CLAUDE_CODE_OAUTH_TOKEN=ambient-pane-token CLAUDE_CODE_USE_BEDROCK=1 \
+    CLAUDE_CODE_OAUTH_TOKEN=ambient-pane-token CLAUDE_CODE_USE_BEDROCK=1 OP_SERVICE_ACCOUNT_TOKEN=ambient-op-token \
     PI_CODING_AGENT_DIR="$CASE/ambient-pi" OPENAI_API_KEY=ambient-pane-openai \
     CODEX_HOME="$CASE/ambient-codex" CODEX_API_KEY=ambient-pane-codex-key CODEX_ACCESS_TOKEN=ambient-pane-codex-token \
     bash -c "$(cat "$CASE/launch.log")" || fail "the recorded launch failed in the synthetic pane"
@@ -573,6 +573,130 @@ test_account_list_launches_the_named_entry() {
   pass "a declared account named with --account is checked, launched, and recorded like a pin"
 }
 
+# The canaries are assembled at runtime so the fixture scripts themselves
+# do not contain the strings sought by the file and output scan.
+make_token_fakes() {
+  cat > "$FAKEBIN/security" <<SH
+#!/usr/bin/env bash
+printf 'security %s\n' "\$*" >> '$CASE/token.argv'
+[[ \$# = 7 && \$1 = find-generic-password && \$2 = -s && \$3 = firstmate-op-service-account &&
+   \$4 = -a && -n \$5 && \$6 = -w && \$7 = "\$HOME/Library/Keychains/login.keychain-db" ]] || exit 2
+[ -z "\${OP_SERVICE_ACCOUNT_TOKEN:-}\${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 2
+key=fm-test-service-"canary"
+printf '%s\n' "\$key" >&2
+[ ! -f '$CASE/no-keychain-item' ] || exit 1
+printf '%s\n' "\$key"
+SH
+  cat > "$FAKEBIN/op" <<SH
+#!/usr/bin/env bash
+printf 'op %s\n' "\$*" >> '$CASE/token.argv'
+[[ \$# = 2 && \$1 = read && \$2 = '$1' && \${OP_SERVICE_ACCOUNT_TOKEN:-} = fm-test-service-"canary" &&
+   -z \${CLAUDE_CODE_OAUTH_TOKEN:-} ]] || exit 2
+printf '%s\n' "\$OP_SERVICE_ACCOUNT_TOKEN" >&2
+[ ! -f '$CASE/op-error' ] || { printf '%s\n' "\$OP_SERVICE_ACCOUNT_TOKEN"; exit 1; }
+if [ -f '$CASE/rotated' ]; then
+  printf '%s\n' fm-test-rotated-"canary"
+else
+  printf '%s\n' fm-test-oauth-"canary"
+fi
+SH
+  cat > "$FAKEBIN/claude" <<SH
+#!/usr/bin/env bash
+printf 'claude %s\n' "\$*" >> '$CASE/token.argv'
+[ -z "\${OP_SERVICE_ACCOUNT_TOKEN:-}\${ANTHROPIC_API_KEY:-}\${CLAUDE_CODE_USE_BEDROCK:-}" ] || exit 2
+if [ "\$*" = 'auth status' ]; then
+  [[ \${CLAUDE_CODE_OAUTH_TOKEN:-} = fm-test-oauth-"canary" && \$PWD = "\$CLAUDE_CONFIG_DIR" ]] || exit 2
+  printf '%s\n' "\$CLAUDE_CODE_OAUTH_TOKEN" >&2
+  method=oauth_token
+  [ ! -f '$CASE/token-rejected' ] || method=claude_ai
+  printf '{"loggedIn":true,"authMethod":"%s","private":"%s"}\n' "\$method" "\$CLAUDE_CODE_OAUTH_TOKEN"
+  [ -f '$CASE/token-rejected' ] || printf 'checked\n' >> '$CASE/token-events'
+else
+  [[ \${CLAUDE_CODE_OAUTH_TOKEN:-} = fm-test-rotated-"canary" && -z \${CLAUDE_CONFIG_DIR:-} ]] || exit 2
+  printf 'launched\n' >> '$CASE/token-events'
+fi
+SH
+  chmod +x "$FAKEBIN/security" "$FAKEBIN/op" "$FAKEBIN/claude"
+}
+
+assert_no_token_leak() {
+  local needles=$'fm-test-service-canary\nfm-test-oauth-canary\nfm-test-rotated-canary' found
+  if found=$(printf '%s\n' "$needles" | grep -rlF -f /dev/stdin "$CASE"); then
+    fail "a token appeared in test-visible output, argv or a file: $found"
+  fi
+}
+
+test_claude_default_and_explicit_token() {
+  local out rc id=acct-token ref='op://firstmate/claude-account-2/oauth token'
+  new_case token claude
+  signed_in_claude_root "$HOME_DIR/user-home/.claude"
+  declare_accounts "$ref" 'default ordinary'
+  out=$(spawn_ship "$id-default"); rc=$?
+  expect_code 0 "$rc" "the declared default, not the first entry, should spawn: $out"
+  assert_grep 'account=ordinary' "$HOME_DIR/state/$id-default.meta" "record the default without the marker"
+  run_pane
+  assert_grep 'CLAUDE_CODE_OAUTH_TOKEN=unset' "$CASE/claude-worker" "the ordinary worker should not receive a token"
+
+  make_token_fakes "$ref"
+  out=$(spawn_ship "$id-explicit" --account "$ref"); rc=$?
+  expect_code 0 "$rc" "the explicitly selected token account should spawn"
+  assert_grep "account=$ref" "$HOME_DIR/state/$id-explicit.meta" "record only the reference"
+  assert_contains "$(cat "$HOME_DIR/user-home/.claude.json")" "$WT" "token workers use ordinary workspace trust"
+  [ "$(cat "$CASE/token-events")" = checked ] || fail 'token preflight must finish before the pane runs'
+  : > "$CASE/rotated"
+  run_pane > "$CASE/pane.out" 2>&1
+  [ "$(cat "$CASE/token-events")" = $'checked\nlaunched' ] || fail 'the pane must exec Claude with the freshly resolved token'
+  printf '%s\n' "$out" > "$CASE/spawn.out"
+  assert_no_token_leak
+
+  rm "$CASE/rotated"
+  declare_accounts ordinary "default $ref"
+  out=$(spawn_ship "$id-default-ref"); rc=$?
+  expect_code 0 "$rc" "a reference can also be the default"
+  assert_grep "account=$ref" "$HOME_DIR/state/$id-default-ref.meta" "record the default reference without the marker"
+  rm "$HOME_DIR/config/claude-accounts"
+  printf '%s' "$ref" > "$HOME_DIR/config/claude-account"
+  out=$(spawn_ship "$id-pin"); rc=$?
+  expect_code 0 "$rc" "a single pin can hold a reference without a final newline"
+  assert_grep "account=$ref" "$HOME_DIR/state/$id-pin.meta" "record the pinned reference"
+  pass 'declared defaults and explicit token selection work; the pane fetches fresh credentials without leaking them'
+}
+
+test_claude_token_refusals() {
+  local out rc n=0 id=acct-token-refuse ref=op://firstmate/claude-account-2/field body fault needle
+  new_case token-refusals claude
+  make_token_fakes "$ref"
+  for body in 'op://vault/item' 'op://vault//field' 'op://vault/item/field/extra' 'op://vault/item/field?foo=bar' \
+    "default $ref"$'\n''default ordinary' "$ref"$'\n'"default $ref" 'default  ordinary' 'ordinary default' \
+    "$ref"$'\r'; do
+    n=$((n + 1))
+    declare_accounts "$body"
+    out=$(spawn_ship "$id-$n"); rc=$?
+    expect_code 1 "$rc" "invalid account format #$n must refuse"
+    assert_refused_before_launch "$id-$n" "$out" 'config/claude-accounts'
+  done
+  assert_absent "$CASE/token.argv" 'malformed references and defaults must refuse before any credential read'
+  declare_accounts "default $ref"
+  out=$(spawn_ship "$id-raw" --harness 'claude --print raw'); rc=$?
+  expect_code 1 "$rc" 'token entries must not wrap arbitrary raw commands'
+  assert_refused_before_launch "$id-raw" "$out" 'rather than a raw command'
+  for fault in no-keychain-item op-error token-rejected; do
+    case "$fault" in
+      no-keychain-item) needle='login Keychain item firstmate-op-service-account' ;;
+      op-error) needle='1Password CLI (op read) failed' ;;
+      token-rejected) needle='Claude did not accept the OAuth token' ;;
+    esac
+    : > "$CASE/$fault"
+    out=$(spawn_ship "$id-$fault"); rc=$?
+    rm "$CASE/$fault"
+    expect_code 1 "$rc" "$fault must refuse the launch"
+    assert_refused_before_launch "$id-$fault" "$out" "$needle"
+    printf '%s\n' "$out" >> "$CASE/refusals.out"
+  done
+  assert_no_token_leak
+  pass 'bad references, ambiguous defaults, missing Keychain item, op failure and rejected tokens refuse before launch'
+}
+
 test_account_list_refusals() {
   local out rc id=acct-list-bad n=0 body
   new_case list-refusals claude
@@ -776,6 +900,8 @@ test_raw_claude_account_override_is_kept_without_a_pin
 test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
+test_claude_default_and_explicit_token
+test_claude_token_refusals
 test_account_list_refusals
 test_account_list_secondmate_needs_its_own_pin
 test_no_codex_account_list_keeps_today

@@ -1106,7 +1106,7 @@ add_listed_task() {
   mkdir -p "$dir/home/config" "$dir/first" "$dir/second" "$dir/signed-out"
   : > "$dir/first/.credentials.json"
   : > "$dir/second/.credentials.json"
-  printf '%s\n' "$dir/first" "$dir/second" "$dir/signed-out" > "$dir/home/config/claude-accounts"
+  printf '%s\n' "$dir/first" "default $dir/second" "$dir/signed-out" > "$dir/home/config/claude-accounts"
   [ -z "$recorded" ] || echo "account=$recorded" >> "$dir/home/state/$id.meta"
 }
 

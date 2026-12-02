@@ -20,7 +20,9 @@
 # .claude.json and keys its macOS Keychain entry to any CLAUDE_CONFIG_DIR that
 # is set, even $HOME/.claude; for Pi it is $HOME/.pi/agent. Any other value is
 # one absolute path to an existing readable, searchable directory. Firstmate
-# never copies credentials or changes a global login.
+# never copies credentials or changes a global login. A Claude ship or scout
+# can also select a 1Password reference: check and launch resolve it separately
+# via fm-claude-token-launch.sh, using the ordinary root for the worker.
 #
 # A Pi root can hold several provider identities, so config/pi-account names
 # the root on line 1 and the providers that home may spend on line 2,
@@ -58,14 +60,10 @@
 # select:
 #   claude          CLAUDE_CONFIG_DIR     config/claude-accounts
 #   codex           CODEX_HOME            config/codex-accounts
-# One entry per line, each `ordinary` or an absolute path exactly as a pin
-# would hold it, with no blank lines, duplicates, or control characters, and an
-# optional final newline. `ordinary` unsets the variable, so the runner uses its
-# default root (~/.claude or ~/.codex). The list is opt-in in the same way:
-# absent, nothing here changes. Present, every ship or scout launch of that
-# runner names one declared entry with --account; Firstmate chooses it at
-# intake (bin/fm-<runner>-account-quota.sh measures each entry) and never
-# defaults to the first entry, another entry, or the ambient account. The named
+# Each entry uses the pin syntax (Codex accepts `ordinary` or an absolute
+# path). A Claude list may prefix one entry with `default ` for fresh ships
+# and scouts without --account. Otherwise an explicit choice is required;
+# file order and the ambient account are never a fallback. The named
 # entry passes the same root, raw-command, and sign-in refusals as a pin and is
 # recorded as account=, which a ship or scout relaunch reuses unless an
 # explicit --account moves it. config/claude-accounts replaces the home-wide
@@ -131,9 +129,15 @@ fm_worker_account_file() {
   esac
 }
 
+# Shared Perl regex for the three nonempty components of a Claude secret
+# reference, with no controls, URI query, or fragment.
+FM_WORKER_ACCOUNT_OP_REF_RE='op://[^/\x00-\x1f\x7f?#]+/[^/\x00-\x1f\x7f?#]+/[^/\x00-\x1f\x7f?#]+'
+
+# fm_worker_account_is_op_ref <entry> - for entries already validated by the parser.
+fm_worker_account_is_op_ref() { [[ "$1" == op://* ]]; }
+
 # fm_worker_account_read <harness> <file>
-# Prints "declared<TAB>providers" for a valid pin, where declared is
-# `ordinary` or the absolute path and providers is empty for Claude. The final
+# Prints "declared<TAB>providers" for a valid pin, with providers empty for Claude. The final
 # newline is optional; any other control byte, including a CR, is malformed.
 # Parses bytes before the shell can drop NULs or trailing newlines; paths are
 # literal, never shell expressions. Returns 0 on success, 3 when the file does
@@ -141,7 +145,7 @@ fm_worker_account_file() {
 # it is not a readable regular file, and 6 when it is malformed.
 fm_worker_account_read() {
   perl -MErrno=ENOENT -e '
-    my ($harness, $f) = @ARGV;
+    my ($harness, $f, $ref) = @ARGV;
     unless (lstat $f) {
       exit 3 if $! == ENOENT;
       print STDERR "error: cannot inspect configuration source at $f: $!\n";
@@ -151,13 +155,13 @@ fm_worker_account_read() {
     open(my $fh, "<", $f) or exit 5;
     my $body = do { local $/; <$fh> } // "";
     if ($harness eq "claude") {
-      $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*)\n?\z/ or exit 6;
+      $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*|$ref)\n?\z/ or exit 6;
       print $1, "\t";
     } else {
       $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*)\n([A-Za-z0-9][A-Za-z0-9._-]*(?: +[A-Za-z0-9][A-Za-z0-9._-]*)*)\n?\z/ or exit 6;
       print $1, "\t", $2;
     }
-  ' -- "$1" "$2"
+  ' -- "$1" "$2" "$FM_WORKER_ACCOUNT_OP_REF_RE"
 }
 
 # fm_worker_account_config <harness> <config-dir> [<secondmate-id>]
@@ -205,7 +209,7 @@ fm_worker_account_resolve() {
     if [ "$file" = pi-account ]; then
       echo "error: $setting must hold 'ordinary' or one absolute path on line 1 and the providers this home may spend on line 2, separated by spaces, with no other lines or control characters: $cfg" >&2
     else
-      echo "error: $setting must hold 'ordinary' or one absolute path on a single line with no control characters: $cfg" >&2
+      echo "error: $setting must hold 'ordinary', one absolute path, or an op://vault/item/field reference on a single line with no control characters: $cfg" >&2
     fi
     return 1
     ;;
@@ -223,6 +227,7 @@ fm_worker_account_resolve() {
     *) root="${HOME:?HOME is required to resolve an ordinary Pi account}/.pi/agent" ;;
     esac
   fi
+  if fm_worker_account_is_op_ref "$declared"; then root=; fi
   if [ -n "$root" ] && { [ ! -d "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; }; then
     echo "error: $setting must name a readable, searchable existing directory (ordinary means $fallback): $cfg -> $root" >&2
     return 1
@@ -230,8 +235,9 @@ fm_worker_account_resolve() {
   printf '%s\t%s\t%s\n' "$declared" "$root" "${token#*$'\t'}"
 }
 
-# fm_worker_account_list <harness> <config-dir>
-# Prints the entries the runner's declared account list holds, one per line.
+# fm_worker_account_list <harness> <config-dir> [marked]
+# Prints one entry per line. `marked` also appends a tab and `default` to the
+# declared default, so selection can resolve membership and default together.
 # Prints nothing and returns 0 for a runner without a list or when the list is
 # absent. On a malformed or unreadable list prints one error naming the file
 # and returns 1.
@@ -240,7 +246,7 @@ fm_worker_account_list() {
   file=$(fm_worker_account_list_file "$harness") || return 0
   cfg="$2/$file"
   out=$(perl -MErrno=ENOENT -e '
-    my ($f) = @ARGV;
+    my ($f, $harness, $mode, $ref) = @ARGV;
     unless (lstat $f) {
       exit 3 if $! == ENOENT;
       print STDERR "error: cannot inspect configuration source at $f: $!\n";
@@ -249,13 +255,18 @@ fm_worker_account_list() {
     (-f $f && -r _) or exit 5;
     open(my $fh, "<", $f) or exit 5;
     my $body = do { local $/; <$fh> } // "";
-    $body =~ /\A(?:(?:ordinary|\/[^\x00-\x1f\x7f]*)\n)*(?:ordinary|\/[^\x00-\x1f\x7f]*)\n?\z/ or exit 6;
-    my %seen;
-    for my $entry (split /\n/, $body) {
+    $body =~ s/\n\z//;
+    length $body or exit 6;
+    my (%seen, $defaults);
+    for my $entry (split /\n/, $body, -1) {
+      my $default = $harness eq "claude" && $entry =~ s/\Adefault //;
+      exit 8 if $default && ++$defaults > 1;
+      ($entry =~ /\A(?:ordinary|\/[^\x00-\x1f\x7f]*)\z/
+        || ($harness eq "claude" && $entry =~ /\A$ref\z/)) or exit 6;
       exit 7 if $seen{$entry}++;
-      print $entry, "\n";
+      print $entry, ($default && $mode eq "marked" ? "\tdefault" : ""), "\n";
     }
-  ' -- "$cfg")
+  ' -- "$cfg" "$harness" "${3:-}" "$FM_WORKER_ACCOUNT_OP_REF_RE")
   rc=$?
   case "$rc" in
   0) printf '%s\n' "$out" ;;
@@ -269,8 +280,14 @@ fm_worker_account_list() {
     echo "error: config/$file declares the same account twice: $cfg" >&2
     return 1
     ;;
+  8)
+    echo "error: config/$file may declare only one default account: $cfg" >&2
+    return 1
+    ;;
   *)
-    echo "error: config/$file must hold one account per line, each 'ordinary' or an absolute path, with no blank lines or control characters: $cfg" >&2
+    local format="'ordinary' or an absolute path"
+    [ "$harness" != claude ] || format="$format or op://vault/item/field (one entry may have a 'default ' prefix)"
+    echo "error: config/$file must hold one account per line, each $format, with no blank lines or control characters: $cfg" >&2
     return 1
     ;;
   esac
@@ -291,7 +308,11 @@ fm_worker_account_relaunch_request() {
     return 0
   fi
   listed=$(fm_worker_account_list "$harness" "$config") || return 1
-  [ -n "$listed" ] && [ "$prior" = "$harness" ] || return 0
+  [ -n "$listed" ] || return 0
+  if [ "$prior" != "$harness" ] || [ -z "$recorded" ]; then
+    echo "error: a $harness relaunch without a recorded $harness account must name one with --account; the declared default is for fresh spawns only" >&2
+    return 1
+  fi
   printf '%s\n' "$recorded"
 }
 
@@ -313,7 +334,7 @@ fm_worker_account_pi_provider() {
 # Returns 0 only when the runner's own check says the selected root is signed
 # in for this launch; otherwise prints one error and returns 1.
 fm_worker_account_check() {
-  local harness=$1 declared=$2 root=$3 executable=$4 provider=${5:-} setting=${6:-} out verdict name
+  local harness=$1 declared=$2 root=$3 executable=$4 provider=${5:-} setting=${6:-} out verdict name probe_dir rc
   [ -n "$setting" ] || setting="config/$(fm_worker_account_file "$harness")"
   local -a clean=(env -i "HOME=${HOME:-}" "PATH=${PATH:-}")
   for name in TMPDIR USER LOGNAME; do
@@ -321,6 +342,23 @@ fm_worker_account_check() {
   done
   case "$harness" in
   claude)
+    if fm_worker_account_is_op_ref "$declared"; then
+      probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/fm-claude-token-check.XXXXXX") || {
+        echo 'error: could not create a scratch directory for the Claude sign-in check' >&2
+        return 1
+      }
+      # Resolve the path before the launcher changes cwd (TMPDIR may be relative).
+      probe_dir=$(cd "$probe_dir" && pwd -P) || return 1
+      rc=0
+      fm_run_timed "$FM_WORKER_ACCOUNT_CHECK_SECONDS" "${clean[@]}" \
+        "$(dirname "${BASH_SOURCE[0]}")/fm-claude-token-launch.sh" check "$declared" "$executable" "$probe_dir" </dev/null || rc=$?
+      rm -rf "$probe_dir"
+      if fm_timed_out "$rc"; then
+        printf 'error: Claude account %s: sign-in check timed out (login Keychain, op read, or Claude)\n' "$declared" >&2
+      fi
+      [ "$rc" -eq 0 ]
+      return
+    fi
     [ -z "$root" ] || clean+=("CLAUDE_CONFIG_DIR=$root")
     if fm_run_timed "$FM_WORKER_ACCOUNT_CHECK_SECONDS" "${clean[@]}" \
       "$executable" auth status >/dev/null 2>&1 </dev/null; then
@@ -401,7 +439,7 @@ fm_worker_account_request_valid() {
 fm_worker_account_select() {
   local harness=$1 config=$2 model=$3 executable=$4 raw=${5:-} mate=${6:-} account=${7:-}
   local selection declared root providers word provider='' selected_config setting listed count
-  local list_file pin_file label root_var ordinary_root
+  local list_file pin_file label root_var ordinary_root entry
   fm_worker_account_request_valid "$account" "$harness" || return 1
   list_file=$(fm_worker_account_list_file "$harness") || list_file=
   pin_file=$(fm_worker_account_file "$harness") || pin_file=
@@ -420,7 +458,7 @@ fm_worker_account_select() {
   fi
   # A secondmate without a pin file (Codex) never reads the ship list.
   [ -n "$mate" ] && [ -z "$pin_file" ] && return 0
-  listed=$(fm_worker_account_list "$harness" "$config") || return 1
+  listed=$(fm_worker_account_list "$harness" "$config" marked) || return 1
   if [ -z "$listed" ] && [ -n "$account" ]; then
     echo "error: --account '$account' needs config/$list_file, which this home does not declare" >&2
     return 1
@@ -431,21 +469,25 @@ fm_worker_account_select() {
   fi
   if [ -n "$listed" ] && [ -z "$mate" ]; then
     setting=config/$list_file
-    if [ -z "$account" ]; then
-      count=$(printf '%s\n' "$listed" | wc -l | tr -d ' ')
-      echo "error: $setting declares $count $label accounts, so a $label ship or scout launch must name one with --account; bin/fm-$harness-account-quota.sh measures each, and Firstmate never picks a default" >&2
-      return 1
-    fi
     declared=
     while IFS= read -r word; do
-      [ "$word" != "$account" ] || { declared=$account; break; }
+      entry=${word%%$'\t'*}
+      if [ "$entry" = "$account" ] || { [ -z "$account" ] && [ "$word" != "$entry" ]; }; then
+        declared=$entry
+        break
+      fi
     done <<< "$listed"
+    if [ -z "$declared" ] && [ -z "$account" ]; then
+      count=$(printf '%s\n' "$listed" | wc -l | tr -d ' ')
+      echo "error: $setting declares $count $label accounts, so a $label ship or scout launch must name one with --account unless a default is declared; see bin/fm-$harness-account-quota.sh" >&2
+      return 1
+    fi
     [ -n "$declared" ] || {
       echo "error: account '$account' is not declared in $setting; name a declared entry with --account" >&2
       return 1
     }
-    root=$account
-    [ "$declared" != ordinary ] || root=
+    root=$declared
+    if [ "$declared" = ordinary ] || fm_worker_account_is_op_ref "$declared"; then root=; fi
     if [ -n "$root" ] && { [ ! -d "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; }; then
       root_var=$(fm_worker_account_root_var "$harness")
       # shellcheck disable=SC2088  # Literal text for the refusal.
@@ -476,6 +518,16 @@ fm_worker_account_select() {
     root=${selection#*$'\t'}
     providers=${root#*$'\t'}
     root=${root%%$'\t'*}
+  fi
+  if fm_worker_account_is_op_ref "$declared"; then
+    if [ -n "$mate" ]; then
+      echo "error: $setting uses a 1Password Claude account, which is supported for ships and scouts only" >&2
+      return 1
+    fi
+    if [ -n "$raw" ]; then
+      echo "error: $setting uses a 1Password Claude account; launch with --harness claude and flags rather than a raw command" >&2
+      return 1
+    fi
   fi
   case "$harness" in
   claude | codex)
