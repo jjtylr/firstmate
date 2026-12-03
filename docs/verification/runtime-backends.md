@@ -799,6 +799,19 @@ Findings that shape the contract:
 - `--no-chrome` drops the Claude in Chrome system-prompt section and tools, and `"disableClaudeAiConnectors": true` drops every claude.ai connector's tools and instructions.
 - A `/clear` starts a new session in the same process with the same cuts.
 
+## Claude worker connector cut
+
+[Worker claude.ai connectors](../configuration.md#worker-claudeai-connectors) owns the contract; this record owns the check.
+Verified 2026-12-02 on macOS arm64 with Claude Code 2.1.335, logged in to an account with claude.ai connectors, in an empty directory.
+The command makes no model call: its result line reports zero tokens.
+
+```sh
+claude -p /context --output-format stream-json --verbose --no-session-persistence --settings '<the launch --settings JSON>'
+```
+
+The `init` line's `tools` held `mcp__claude_ai` names without the key, and none with `"disableClaudeAiConnectors":true`.
+It also held none when the key sat only in the directory's `.claude/settings.local.json` and the launch added `--setting-sources user,project,local`, which is the T3 Code worker's carrier.
+
 ## Secondmate busy contract
 
 Verified 2026-09-22 on this host with Claude Code 2.1.278, OpenCode 1.18.31, Pi 0.86.1, and Grok 1.0.40.

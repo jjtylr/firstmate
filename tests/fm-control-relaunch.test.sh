@@ -1086,6 +1086,8 @@ test_worker_account_pin_follows_the_relaunch() {
   [ "$(meta_field "$dir" "$id" account)" = "$dir/work" ] || fail "the relaunched record should carry the pinned account"
   assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/work'" \
     "the replacement should launch under the pinned root"
+  assert_contains "$(cat "$dir/fake/literal")" '"disableClaudeAiConnectors":true' \
+    "the relaunched Claude worker must start without claude.ai connectors"
   rm "$dir/home/config/claude-account"
   : > "$dir/fake/literal"
   out=$(run_control "$dir" "$id" relaunch --note "pin removed"); rc=$?
