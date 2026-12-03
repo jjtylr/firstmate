@@ -719,7 +719,9 @@ In the home folder it may read only the tool folders on `PATH`, git's own settin
 The home's `state/`, `data/`, and `config/`, `~/.ssh`, gh's config, git's stored credentials, other climb steps' temporary folders, and firstmate's Claude temporary folder show it file names but never contents.
 A project copy's git metadata, a linked copy's shared metadata included, may be read but never written, since the runner runs git there outside the sandbox.
 It cannot run `gh`, `gh-axi`, the board command, a git credential helper, the keychain tool, `open`, `osascript`, or `launchctl`; it gets a bare environment, with no tokens, SSH agent, or other secrets beyond its harness's own `ANTHROPIC_` or `PI_` variables; and whatever it leaves running is stopped when it ends.
-A worker can connect only to HTTPS (port 443) and DNS, so the Bridge's port and SSH are out of reach, and it holds no GitHub credential to use over HTTPS.
+A worker can connect only to HTTPS (port 443) and DNS, so the Bridge's port, databases, and SSH are out of reach, and it holds no GitHub credential to use over HTTPS.
+A judged climb's scorer worker may also connect to four TCP ports of this machine that its climb owns, so that it can try its capture and serve commands against the app; every other local port stays refused to it, and no builder or judge gets them.
+Ports 47100 to 47199 are kept for climbs, so run nothing else there: a climb is lent a block of four nothing else listens on, locked against every other climb on the machine, and the worker reads it from `FM_CLIMB_PORTS`.
 A scoring, and every program it runs on the version being scored, reaches no network at all and may read only `scorer/`, so held-back cases and the private records cannot leave it.
 A worker on Claude signs in through a relay outside the sandbox that runs the keychain tool only for Claude's own sign-in items, so no other keychain item, gh's included, is in reach.
 A machine without `sandbox-exec` cannot start a climb.
@@ -767,7 +769,7 @@ A judged climb has no Score: anything code can measure is a Floor, and its score
 - `scorer/serve <copy> <port>` when the Screen line is yes, which serves that version on `127.0.0.1:<port>` until it is stopped.
 - `worse.patch`, a copy that looks clearly worse, and one `broken-<floor>.patch` per floor.
 
-A capture runs fenced like a scoring, but may connect to this machine itself, so it can start the app and a headless browser kept under `scorer/`.
+A capture runs fenced like a scoring, but may connect to this machine itself, so it can start the app and a headless browser kept under `scorer/`; like a `serve`, it gets a block of the climb's own ports in `FM_CLIMB_PORTS`, as the scorer worker had when it tried them.
 
 The judges are picked once, when the climb starts, from the [judge list](#the-judge-list-configclimb-judgesjson): the builder's family is the first whose model patterns match the build model, and a model never judges its own family's work.
 
@@ -795,8 +797,13 @@ The start's values come from that last judging and must not already meet every T
 At the held-back scoring the best version must pass every floor and both judges must prefer it over the start on the held-back captures; a review round's fixes must pass every floor, must not be what both judges find worse than the delivered version, and must still be preferred over the start on the held-back captures.
 
 A judged climb whose Screen line is `no` merges like a script-scored one.
-One whose Screen line is yes, once delivered, leaves its best version running from `scorer/serve` on the first free port from 5100 to 5199 of this machine, which must be the Bridge's host, and asks the captain on the climb board's card `workshop-look` to open that app in the Workshop.
-Its pull request does not finish the climb, so the merge script refuses it, until `bin/fm-session-runner.sh looked <task-id>` records the captain's look; the next pass then finishes it and stops the preview.
+One whose Screen line is yes, once delivered, leaves its best version running from `scorer/serve` on the first free port from 5100 to 5199 of this machine, which must be the Bridge's host, puts it in the Workshop, and asks the captain on the climb board's card `workshop-look` to open that app there.
+The Screen line's app key must be the Workshop's own.
+The runner finds the one open Workshop session on it and sets the preview there with the home's `climb-board` command (`preview <session> --branch <branch> --port <port>`); that command cannot open a session, which the captain's first note on the app does.
+With no session open, another branch's preview on it, no `climb-board`, or a refusal, the notification and the card give the reason and say the Workshop still shows the usual copy, and each pass tries again and tells firstmate once it is shown.
+Its pull request does not finish the climb, so the merge script refuses it, until `bin/fm-session-runner.sh looked <task-id>` records the captain's look; the next pass then finishes it, stops the preview, and takes it off the Workshop session unless another branch's preview is there by then.
+A climb that stopped short shows its kept version the same way until `looked` is run; a delivered climb that stops has its preview and its card taken back on the next pass.
+A preview that cannot be taken off the session notifies firstmate once and is tried again each pass.
 A review round's fixes ask for the look again.
 One that stops short with a kept version is left running the same way, its card labelled with why it stopped; nothing merges unless the captain says so.
 Without the climb board keys, the notification asks firstmate to put the card up itself.
@@ -834,7 +841,7 @@ The command is written for the Bridge's `board.py`; a failed publish is kept in 
 - `climb-call-tokens=<n>` is the most input, output, and cache-write tokens one model call may count (default 100000); the reserve above is twice this.
 - `climb-judge-seconds=<n>` is how long one judge may run (default 1200).
 - `climb-serve-seconds=<n>` is how long a judged screen climb's preview may take to answer on its port (default 120).
-- `climb-board=<board command>` and `climb-board-as=<speaker>` publish the climb board.
+- `climb-board=<board command>` and `climb-board-as=<speaker>` publish the climb board; `climb-board` also puts a judged screen climb in the Workshop.
 
 The run record is `state/<task-id>.session-runner`, as for session builds, and each round is one line in `data/<task-id>/sessions.jsonl`.
 The private folder's `results` holds one JSON line per worker run, scoring, capture, and judge run, and the workers' prompts and session records are kept in `data/<task-id>/climb/`.
