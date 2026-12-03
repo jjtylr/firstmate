@@ -49,6 +49,9 @@ fm_backend_composer_state() { printf empty; }
 cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
+if [ -n "${FM_TEST_LATE_CHECK:-}" ]; then
+  cp "$FM_TEST_LATE_CHECK" "$FM_HOME/data/w1/quick-checks/late.json"
+fi
 if [ "${FM_TEST_RELAUNCH_FAIL:-0}" != 0 ]; then
   echo "notice: stopping $1"
   echo "error: task $1 is blocked on a prompt: Claude background-task exit picker. Refusing to type Enter into it." >&2
@@ -767,14 +770,18 @@ test_quick_check_gap_goes_to_the_next_session() {
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Done-when item 1: Uploads go in pieces: a test uploads three pieces and reads them back whole.' 'reading the Done-when line'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "The builder's plan names this test: tests/test_pieces.py::test_three_pieces" 'the test'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '+def test_three_pieces(): upload(3)' 'and the diff'
+  printf '%s\n' '{"item":"2","gaps":"a later check gap","status":"gaps","handed":false}' > "$TMP_ROOT/late-check.json"
   next_session 3 ''
-  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  FM_TEST_LATE_CHECK="$TMP_ROOT/late-check.json" run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  unset FM_TEST_LATE_CHECK
   assert_contains "$(last_call)" 'First fix what the quick check found in items 1, which had passed, and record the fix in PROGRESS.md: (item 1) the test never reads the pieces back whole.' \
-    'the gap goes to the next session, fixed first'
-  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/s2-1.json")" 'once'
+    'the captured gap goes to the next session, fixed first'
+  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/s2-1.json")" 'the captured check is handed once'
+  assert_equals false "$(jq -r .handed "$DATA/w1/quick-checks/late.json")" 'a check finishing after the note is written remains unhanded'
   next_session 4 ''
-  FM_TEST_NEXT_START=$((T0 + 4 * HOUR + 300)) run_task $((T0 + 4 * HOUR + 300)) >/dev/null
-  assert_not_contains "$(last_call)" 'quick check' 'and only once'
+  run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" 'a later check gap' 'the later gap is carried by the following note'
+  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/late.json")" 'the later check is handed after its gap is sent'
   assert_equals '["1"]' "$(session_json 4 | jq -c .gap_fixes)" 'the session that fixed it is recorded'
   # A clear check hands nothing on; a missing review rule skips with a reason.
   rm -f "$CONFIG/crew-dispatch.json"
