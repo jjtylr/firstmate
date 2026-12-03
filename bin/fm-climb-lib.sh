@@ -111,13 +111,24 @@
 # as the runner runs git there unfenced. It may not run gh, gh-axi, the
 # board command, a git credential helper, security, open, osascript, or
 # launchctl, and gets a bare environment. A worker may connect to TCP 443,
-# DNS, and the system resolver only; a scoring may read only scorer/ and
+# DNS, and the system resolver only, and a judged climb's scorer worker also
+# to the climb's own ports (below); a scoring may read only scorer/ and
 # reach no network. A Claude worker signs in through the keychain relay
 # (_FM_CLIMB_KEYCHAIN_RELAY). Whatever a worker leaves running is stopped
 # when it ends (_fm_climb_run). Without sandbox-exec no climb starts
 # (FM_CLIMB_SANDBOX_EXEC names a stand-in for tests elsewhere; tests name
 # the stand-in's variables in FM_CLIMB_TEST_ENV and its log in
 # FM_CLIMB_TEST_RW).
+#
+# THE CLIMB'S OWN PORTS (_fm_climb_ports_take). 47100 to 47199 on this
+# machine are kept for climbs, in blocks of four. A judged climb's scorer
+# worker, so that it can try its capture and serve commands, is lent one
+# block, named to it in FM_CLIMB_PORTS, and its fence lets it connect to
+# those four TCP ports of this machine and no other. A block is lent only
+# while nothing listens on it, under a lock all of this user's homes share
+# (/tmp/fm-climb-ports-<uid>/<first port>), so no other climb's block and no
+# other local service is in reach. Every capture and preview gets a block in
+# FM_CLIMB_PORTS too, so it runs as the worker tried it.
 #
 # CONFIG (config/session-runner, optional): climb-scorer-seconds=<n> (3600),
 # the time limit of one scorer worker; climb-score-seconds=<n> (180), the
@@ -127,7 +138,8 @@
 # climb-call-tokens=<n> (100000), the most tokens (input, output, and cache
 # write) one model call may count, of which a worker keeps two in reserve;
 # climb-board=<board command> and climb-board-as=<speaker>, both needed to
-# publish the climb board (below).
+# publish the climb board (below); the board command alone also puts a judged
+# screen climb's preview in the Workshop (bin/fm-climb-judge-lib.sh).
 #
 # THE CLIMB BOARD (fm_climb_board). Once the dry run passes, every step
 # rewrites data/<task>/climb-board.html: the goal, where the climb stands, a
@@ -346,19 +358,56 @@ _fm_climb_home_tools() {
     }'
 }
 
+# _fm_climb_ports_take: lend a free block of the climb's own ports (header):
+# its four ports in FM_CLIMB_PORTS, its lock in FM_CLIMB_PORTS_LOCK until
+# _fm_climb_ports_give. Fails, with both empty, when no block is free. Call it
+# directly, never in a command substitution, which would end holding the lock.
+_fm_climb_ports_take() {
+  local dir p
+  FM_CLIMB_PORTS='' FM_CLIMB_PORTS_LOCK=''
+  dir=/tmp/fm-climb-ports-$(id -u)
+  mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir" 2>/dev/null || return 1
+  for ((p = 47100; p <= 47196; p += 4)); do
+    fm_lock_try_acquire "$dir/$p" || continue
+    # Free on every address of this machine, IPv4 and IPv6, not 127.0.0.1 alone.
+    if perl -MSocket=:all -e '
+      for my $p (@ARGV) {
+        for my $a ([PF_INET, pack_sockaddr_in($p, INADDR_ANY)], [PF_INET6, pack_sockaddr_in6($p, IN6ADDR_ANY)]) {
+          socket(my $s, $a->[0], SOCK_STREAM, 0) or next;
+          setsockopt($s, IPPROTO_IPV6, IPV6_V6ONLY, 1) if $a->[0] == PF_INET6;
+          bind($s, $a->[1]) && listen($s, 1) or exit 1;
+        }
+      }' "$p" "$((p + 1))" "$((p + 2))" "$((p + 3))" 2>/dev/null; then
+      FM_CLIMB_PORTS="$p $((p + 1)) $((p + 2)) $((p + 3))" FM_CLIMB_PORTS_LOCK=$dir/$p
+      return 0
+    fi
+    fm_lock_release "$dir/$p" >/dev/null 2>&1 || true
+  done
+  return 1
+}
+
+# _fm_climb_ports_give: give back the block this process was lent, if any.
+_fm_climb_ports_give() {
+  [ -z "${FM_CLIMB_PORTS_LOCK:-}" ] || fm_lock_release "$FM_CLIMB_PORTS_LOCK" >/dev/null 2>&1 || true
+  FM_CLIMB_PORTS='' FM_CLIMB_PORTS_LOCK=''
+}
+
 # _fm_climb_fence <dir> <harness> <state> <data> <net> <rw-dir>... [-- <ro-dir>...]:
 # make <dir> the fence of one worker or scoring (FENCE in the header): its
 # refusing shims in <dir>/bin, an empty gh config in <dir>/gh, its own temp
 # folder <dir>/tmp, and the sandbox profile <dir>/sandbox.sb. <rw-dir>s are
 # the folders it works in, <ro-dir>s folders it may only read; <net> yes
-# allows HTTPS and DNS, local only this machine itself (a judged climb's
-# capture and preview, bin/fm-climb-judge-lib.sh), no allows no network at
-# all. A claude <harness> gets
+# allows HTTPS and DNS, yes:<port>,<port>... also those TCP ports of this
+# machine (a judged climb's scorer worker), local only this machine itself (a
+# judged climb's capture and preview, bin/fm-climb-judge-lib.sh), no allows no
+# network at all. A claude <harness> gets
 # the keychain relay (_fm_climb_keychain_start), never the keychain tool.
 _fm_climb_fence() {
-  local fence=$1 harness=$2 state=$3 data=$4 net=$5 tool p home tmp git
+  local fence=$1 harness=$2 state=$3 data=$4 net=$5 tool p home tmp git ports=''
   local -a deny=() exec=() rw=() ro=() reads=() writes=() rwd=() rod=() gitw=()
   shift 5
+  case "$net" in yes:*) ports=${net#yes:} net=yes ;; esac
+  case "$ports" in *[!0-9,]*) return 1 ;; esac
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do rwd+=("$1"); shift; done
   [ "$#" = 0 ] || shift
   rod=("$@")
@@ -444,6 +493,7 @@ _fm_climb_fence() {
     printf '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents"))\n'
     printf '(deny network-outbound)\n'
     [ "$net" != yes ] || printf '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
+    for p in ${ports//,/ }; do printf '(allow network-outbound (remote tcp "localhost:%s"))\n' "$p"; done
     [ "$net" != local ] || printf '(allow network-outbound (remote ip "localhost:*"))\n'
     [ "$harness" != claude ] || printf '(allow network-outbound (remote unix-socket (path-literal %s)))\n' "$(_fm_climb_sb "$(_fm_climb_real "$fence")/kc")"
   } > "$fence/sandbox.sb"
@@ -529,12 +579,12 @@ _fm_climb_fence_end() {
   rm -rf "${1:?}"
 }
 
-# _fm_climb_fenced_env <fence-dir> [harness]: fill FM_CLIMB_ENV with the prefix
+# _fm_climb_fenced_env <fence-dir> [harness] [ports]: fill FM_CLIMB_ENV with the prefix
 # that runs a command in the fence's sandbox with a bare environment: HOME,
 # USER, LOGNAME, SHELL, TERM, the locale, proxy and certificate settings, the
 # harness's own ANTHROPIC_ (claude) or PI_ (pi) variables, and the names in
-# FM_CLIMB_TEST_ENV (tests), nothing else; the fence's temp folder as TMPDIR,
-# its empty gh config, its shims first on PATH, and no git credential helper.
+# FM_CLIMB_TEST_ENV (tests), nothing else; [ports], when given, as
+# FM_CLIMB_PORTS; the fence's temp folder as TMPDIR, its empty gh config, its shims first on PATH, and no git credential helper.
 # Fails when this machine has no sandbox (_fm_climb_sandbox).
 _fm_climb_fenced_env() {
   local sandbox name re
@@ -551,22 +601,24 @@ _fm_climb_fenced_env() {
   done < <(compgen -e)
   FM_CLIMB_ENV+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
     "GH_CONFIG_DIR=$1/gh" "PATH=$1/bin:$PATH" "TMPDIR=$1/tmp" "CLAUDE_CODE_TMPDIR=$1/tmp" "FM_CLIMB_KEYCHAIN=$(_fm_climb_real "$1")/kc"
-    "$sandbox" -f "$1/sandbox.sb")
+    ${3:+"FM_CLIMB_PORTS=$3"} "$sandbox" -f "$1/sandbox.sb")
 }
 
 # _fm_climb_worker_command <config> <harness> <model> <effort> <prompt-file> <role> <fence-dir> <state> <data> <own-dir>
 # fills FM_CLIMB_ARGV and FM_CLIMB_STDIN with one headless worker run in the
 # climb's sandbox that may read, write, and run commands in <own-dir>, or,
 # when <role> is judge, only read it with read tools (no command or web
-# tool; bin/fm-climb-judge-lib.sh); makes
+# tool; bin/fm-climb-judge-lib.sh); a scorer <role> may also connect to the
+# climb's own ports named in FM_CLIMB_FENCE_PORTS, no other role; makes
 # <fence-dir> its fence (_fm_climb_fence), with a copy of the prompt the
 # worker reads; sets FM_CLIMB_WHY and fails when it cannot. With <fence-dir>
 # /dev/null it only says whether it could (a climb's start). Call it
 # directly, never in a command substitution.
 _fm_climb_worker_command() {
-  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a mode=write
+  local config=$1 harness=$2 model=$3 effort=$4 prompt=$5 role=$6 fence=$7 state=${8:-} data=${9:-} workdir=${10:-} a mode=write ports=''
   local -a dirs=("$workdir")
   [ "$role" != judge ] || { mode=judge; dirs=(-- "$workdir"); }
+  [ "$role" != scorer ] || ports=${FM_CLIMB_FENCE_PORTS:-}
   FM_CLIMB_WHY=
   if ! _fm_climb_sandbox >/dev/null; then
     FM_CLIMB_WHY='this machine has no worker sandbox (sandbox-exec, on macOS)'
@@ -594,7 +646,8 @@ _fm_climb_worker_command() {
       CLAUDE_CONFIG_DIR=?*) FM_CLIMB_CLAUDE_DIR=${a#*=} ;;
     esac
   done
-  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" yes "${dirs[@]}" || ! _fm_climb_fenced_env "$fence" "$harness"; then
+  if ! _fm_climb_fence "$fence" "$harness" "$state" "$data" "yes${ports:+:${ports// /,}}" "${dirs[@]}" \
+    || ! _fm_climb_fenced_env "$fence" "$harness" "$ports"; then
     FM_CLIMB_WHY='its worker fence cannot be made'
     return 1
   fi
@@ -765,7 +818,7 @@ _fm_climb_scorer_prompt() {
 # the reason.
 fm_climb_scorer() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 reasons=${6:-}
-  local dir spec climb scorer model effort harness k prompt record fence started rc usage fresh secs left
+  local dir spec climb scorer model effort harness k prompt record fence started rc usage fresh secs left why=''
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   spec=$(fm_session_runner_spec "$dir/spec.md")
   climb=$(fm_session_runner_climb "$dir/spec.md")
@@ -779,7 +832,18 @@ fm_climb_scorer() {
   record=$data/$id/climb/scorer-$k.jsonl
   _fm_climb_scorer_prompt "$dir" "$climb" "$reasons" > "$prompt"
   fence=$(mktemp -d "${TMPDIR:-/tmp}/fm-climb-fence.XXXXXX") || return 1
-  if ! _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" scorer "$fence" "$state" "$data" "$dir"; then
+  # A judged climb's scorer worker tries its capture and serve commands on
+  # ports of the climb's own.
+  FM_CLIMB_PORTS='' FM_CLIMB_PORTS_LOCK=''
+  if [ "$(_fm_sr_kv "$spec" climb)" = judged ] && ! _fm_climb_ports_take; then
+    FM_CLIMB_WHY='none of its own ports, 47100 to 47199, is free'
+    why=1
+  elif ! FM_CLIMB_FENCE_PORTS=$FM_CLIMB_PORTS \
+    _fm_climb_worker_command "$config" "$harness" "$model" "$effort" "$prompt" scorer "$fence" "$state" "$data" "$dir"; then
+    why=1
+  fi
+  if [ -n "$why" ]; then
+    _fm_climb_ports_give
     _fm_climb_fence_end "$fence"
     fm_session_runner_set "$state" "$id" "scorer_runs=$k"
     _fm_sr_stop "$state" "$data" "$id" "the climb's scorer worker on $model cannot start: ${FM_CLIMB_WHY}"
@@ -790,6 +854,7 @@ fm_climb_scorer() {
   read -r secs left <<< "$(_fm_climb_left "$state" "$id" "$started")"
   left=$(( left - $(_fm_climb_reserve) ))
   if ! secs=$(_fm_climb_bound "$FM_CLIMB_SCORER_SECS" "$secs") || [ "$left" -lt 0 ]; then
+    _fm_climb_ports_give
     _fm_climb_fence_end "$fence"
     _fm_climb_stop "$state" "$data" "$meta" "$id" "$(fm_climb_budget "$state" "$id" "$started") before its scorer worker could start"
     printf 'scorer-unstartable\n'
@@ -797,6 +862,7 @@ fm_climb_scorer() {
   fi
   rc=0
   _fm_climb_run "$secs" "$left" "$record" "$FM_CLIMB_STDIN" "$dir" "${FM_CLIMB_ARGV[@]}" || rc=$?
+  _fm_climb_ports_give
   _fm_climb_fence_end "$fence"
   usage=$(_fm_climb_usage "$record")
   fresh=$(_fm_climb_spent "$usage")
@@ -1739,6 +1805,13 @@ def word: {kept: "kept", undone: "undone", "no-change": "changed nothing", void:
 </html>"
 '
 
+# _fm_climb_board_slug <dir>: the climb board's address, climb-<repo>-<issue>.
+_fm_climb_board_slug() {
+  local repo=${1%/*} slug
+  slug=$(printf 'climb-%s-%s' "${repo##*/}" "${1##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-')
+  printf '%s\n' "${slug%-}"
+}
+
 # fm_climb_board <state> <data> <id>: rewrite the climb board and, when both
 # board keys are set (fm_climb_config) and the page changed, publish it. Does
 # nothing before the dry run passes, prints nothing, and never fails.
@@ -1761,7 +1834,7 @@ fm_climb_board() {
     read -r sn _ sd <<< "$(_fm_sr_kv_all "$climb" target | head -n 1)"
     su="the judges' score out of 10"
   fi
-  [ "$(fm_session_runner_get "$state" "$id" look)" != asked ] || look=$(fm_session_runner_get "$state" "$id" look_note)
+  [ "$(fm_session_runner_get "$state" "$id" look)" != asked ] || [ "$(fm_session_runner_get "$state" "$id" look_shown)" = over ] || look=$(fm_session_runner_get "$state" "$id" look_note)
   mkdir -p "$data/$id"
   jq -rs --arg dir "$dir" --arg repo "$repo" --arg issue "$issue" --arg task "$id" --arg status "$status" \
     --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$sn" --arg score_unit "$su" --arg score_dir "$sd" --arg look "$look" \
@@ -1772,8 +1845,7 @@ fm_climb_board() {
   mv -f "$page.tmp" "$page" || return 0
   [ -n "${FM_CLIMB_BOARD:-}" ] && [ -n "${FM_CLIMB_BOARD_AS:-}" ] || return 0
   sum=$(_fm_climb_sha "$page") || return 0
-  slug=$(printf 'climb-%s-%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-')
-  slug=${slug%-}
+  slug=$(_fm_climb_board_slug "$dir")
   # The page places the captain's look card before it is asked.
   if [ "$sum" = "$(fm_session_runner_get "$state" "$id" board_sha)" ]; then
     _fm_climb_look_card "$state" "$data" "$id" "$slug"
@@ -2124,6 +2196,8 @@ fm_climb_locked_step() {
 fm_climb_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 outcome why
   fm_session_runner_config "$config" || { printf 'off\n'; return 0; }
+  # A preview the Workshop does not show yet, or whose look is over.
+  fm_climb_look_pass "$config" "$state" "$data" "$id"
   outcome=$(fm_session_runner_get "$state" "$id" outcome)
   case "$outcome" in finished | stopped) printf '%s\n' "$outcome"; return 0 ;; esac
   # A climb that goes on after a stop clears the fleet ledger wait the stop opened.

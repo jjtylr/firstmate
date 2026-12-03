@@ -47,9 +47,9 @@
 # steps), and exits at once when another step holds the lock.
 #
 # looked records the captain's look at a judged climb that changes a screen
-# (bin/fm-climb-judge-lib.sh "THE SCREEN ENDING"): its run finishes on the
-# next pass, so its pull request can merge. It exits 1 with the reason when
-# the task's climb is not waiting for a look.
+# (bin/fm-climb-judge-lib.sh "THE SCREEN ENDING"): the next pass takes its
+# preview down and finishes a delivered run, so its pull request can merge. It
+# exits 1 with the reason when the task's climb is not waiting for a look.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE, and
 # FM_DATA_OVERRIDE resolve the home as the other bin/ scripts do. tick,
@@ -130,7 +130,7 @@ case "$1" in
     ;;
   looked)
     if ! why=$(fm_climb_looked "$STATE" "$2"); then echo "error: $why" >&2; exit 1; fi
-    echo "the captain's look at $2 is recorded; its climb finishes on the next pass"
+    echo "the captain's look at $2 is recorded; the next pass takes its preview down and finishes a delivered climb"
     exit 0
     ;;
   check)

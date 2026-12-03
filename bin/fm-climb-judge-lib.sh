@@ -40,7 +40,8 @@
 #
 # CAPTURE (fm_climb_capture). `scorer/capture <copy> visible|held-back <out>`
 # on a fresh copy of a version, fenced like a scoring but allowed to connect
-# to this machine itself, writes the pictures the Capture line names (.png,
+# to this machine itself, with a block of the climb's own ports
+# (bin/fm-climb-lib.sh) in FM_CLIMB_PORTS, writes the pictures the Capture line names (.png,
 # .jpg, .jpeg, .webp, or .gif) into <out>. A judged climb's `scorer/score`
 # prints `FLOORS; <floor>=pass|fail; ...` in place of a SCORE line.
 #
@@ -74,11 +75,24 @@
 # Screen line is yes, once delivered or when it stops with a kept version,
 # leaves its best version running from `scorer/serve <copy> <port>` on the
 # first free port from 5100 to 5199 on 127.0.0.1 (this machine must be the
-# Bridge's host), fenced like a capture, and asks the captain on the climb
-# board's card workshop-look to open the app in the Workshop. A delivered one
-# then waits (phase climb-look) after its pull request is reported, so the
-# merge script refuses it, until `fm-session-runner.sh looked <task-id>`
-# records the captain's look; the next pass finishes it and stops the preview.
+# Bridge's host), fenced like a capture, puts it in the Workshop (below), and
+# asks the captain on the climb board's card workshop-look to open the app
+# there. A delivered one then waits (phase climb-look) after its pull request
+# is reported, so the merge script refuses it, until `fm-session-runner.sh
+# looked <task-id>` records the captain's look; the next pass finishes it.
+#
+# IN THE WORKSHOP (_fm_climb_workshop_set, _fm_climb_workshop_clear,
+# fm_climb_look_pass). Through the home's board command (climb-board): `list
+# --json` finds the one open Workshop session on the Screen line's app, `show
+# <session> --json` says whether another branch's preview is on it, which is
+# left alone, and `preview <session> --branch <branch> --port <port>` sets the
+# climb's. The board command cannot open a session; the captain's first note
+# on the app does. What stops it is in firstmate's notification and the look
+# card, which then say the Workshop shows the usual copy, and each pass tries
+# again while the look is wanted. Every pass after the look is over (given, or
+# a delivered climb that stopped) stops the preview and takes it off the
+# session, if it is still the climb's, until that works; a delivered climb
+# that stopped also withdraws its look card.
 #
 # CONFIG: fm_climb_config (bin/fm-climb-lib.sh) reads climb-judge-seconds,
 # how long one judge may run, and climb-serve-seconds, how long the preview
@@ -113,7 +127,9 @@ _fm_climb_judged_deliverables() {
   done <<< "$floors"
   printf -- '- Anything else these commands need, such as the held-back cases, also under scorer/.\n\n'
   printf 'Each command runs from this folder with no network beyond this machine itself, may read only scorer/ and the copy, and may write only the copy, the out-folder, and its own temporary folder ($TMPDIR); so put everything it needs, a headless browser and dependencies included, under scorer/.\n'
-  printf 'One capture or check, setup included, should take under about two minutes. Run each on the starting copy yourself before you finish to see it works, and capture it twice to see the pictures do not change.\n'
+  printf 'Whatever a command starts that listens (the app, a browser) must listen on 127.0.0.1, on ports it reads from $FM_CLIMB_PORTS, four port numbers separated by spaces, which every capture and serve run gets; serve also listens on its <port>. The four differ from run to run, so never write one into a file.\n'
+  printf 'You have four such ports in $FM_CLIMB_PORTS now, and can connect to this machine on those only: every other local port is refused to you. Use one of them as the <port> when you try serve.\n'
+  printf 'One capture or check, setup included, should take under about two minutes. Run each on a copy of start/ in your $TMPDIR before you finish to see it works, and capture it twice to see the pictures do not change.\n'
 }
 
 # fm_climb_judge_families <config-dir>: the judge list, one family a line as
@@ -437,7 +453,11 @@ fm_climb_capture() {
     why="commit $rev cannot be copied within the time left"
   elif [ -n "$patch" ] && ! ( cd "$tmp/copy" && GIT_CEILING_DIRECTORIES=$tmp git apply "$patch" ) >/dev/null 2>&1; then
     why="$(basename "$patch") does not apply to commit $rev"
-  elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" local "$tmp/copy" "$out" -- "$dir/scorer" || ! _fm_climb_fenced_env "$tmp/fence"; then
+  elif ! _fm_climb_fence "$tmp/fence" '' "$state" "${dir%/climbs/*}" local "$tmp/copy" "$out" -- "$dir/scorer"; then
+    why='its sandbox cannot be made'
+  elif ! _fm_climb_ports_take; then
+    why='none of its own ports, 47100 to 47199, is free'
+  elif ! _fm_climb_fenced_env "$tmp/fence" '' "$FM_CLIMB_PORTS"; then
     why='its sandbox cannot be made'
   elif ! limit=$(_fm_climb_bound "$FM_CLIMB_SCORE_LIMIT" "$(( deadline - $(date +%s) ))"); then
     why="the climb reached its limit of $hours hours before the capture could start"
@@ -457,6 +477,7 @@ fm_climb_capture() {
       why='the capture wrote something other than plain files'
     fi
   fi
+  _fm_climb_ports_give
   secs=$(( $(date +%s) - started ))
   chmod -R u+w "$tmp" 2>/dev/null
   rm -rf "${tmp:?}"
@@ -899,9 +920,80 @@ _fm_climb_port_free() {
     exit(connect($s, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) ? 0 : 1)' "$1" 2>/dev/null
 }
 
-# _fm_climb_preview_stop <state> <id>: stop the climb's running preview, if any.
+# _fm_climb_workshop_call <args>...: run the home's board command; prints its
+# output, or why it failed.
+_fm_climb_workshop_call() {
+  local err out rc=0
+  err=$(mktemp "${TMPDIR:-/tmp}/fm-climb-board.XXXXXX") || { printf 'no temporary file for the board command\n'; return 1; }
+  out=$(fm_run_timed 60 "$FM_CLIMB_BOARD" "$@" < /dev/null 2> "$err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    out=$(grep . "$err" | tail -n 1 | tr -d '\r' | cut -c 1-200)
+    out="the board command's $1 failed (exit status $rc)${out:+: $out}"
+  fi
+  rm -f "$err"
+  printf '%s\n' "$out"
+  return "$rc"
+}
+
+# _fm_climb_workshop_set <state> <id> <app> <branch> <port>: put the running
+# preview in the Workshop (IN THE WORKSHOP in the header) and keep its
+# preview_session and preview_branch. Prints why and fails when it cannot.
+_fm_climb_workshop_set() {
+  local state=$1 id=$2 app=$3 branch=$4 port=$5 out slug other
+  [ -n "${FM_CLIMB_BOARD:-}" ] || { printf 'this home names no board command (climb-board)\n'; return 1; }
+  [ -n "$app" ] || { printf 'the Screen line names no app\n'; return 1; }
+  out=$(_fm_climb_workshop_call list --json) || { printf '%s\n' "$out"; return 1; }
+  slug=$(printf '%s' "$out" | jq -er --arg app "$app" \
+    '[.[] | select(.kind == "workshop" and .screen == $app and (.archived | not)) | .slug] | join(" ")' 2>/dev/null) \
+    || { printf "the board command's list of boards cannot be read\n"; return 1; }
+  case "$slug" in
+    '') printf "no Workshop session is open on %s; the captain's first note there opens one\n" "$app"; return 1 ;;
+    *' '*) printf 'more than one Workshop session is open on %s (%s)\n' "$app" "$slug"; return 1 ;;
+  esac
+  out=$(_fm_climb_workshop_call show "$slug" --json) || { printf '%s\n' "$out"; return 1; }
+  other=$(printf '%s' "$out" | jq -er '.session | if .port == null then "" else .branch end' 2>/dev/null) \
+    || { printf "the board command's reading of the session %s cannot be read\n" "$slug"; return 1; }
+  if [ -n "$other" ] && [ "$other" != "$branch" ]; then
+    printf 'its Workshop session %s already shows a preview of %s\n' "$slug" "$other"
+    return 1
+  fi
+  # Kept first, so that a call that worked but timed out is still cleared.
+  fm_session_runner_set "$state" "$id" "preview_session=$slug" "preview_branch=$branch" workshop_clear_error=
+  out=$(_fm_climb_workshop_call preview "$slug" --branch "$branch" --port "$port") || { printf '%s\n' "$out"; return 1; }
+}
+
+# _fm_climb_workshop_clear <state> <id>: take the climb's preview off its
+# Workshop session, unless another branch's is there by now. When it cannot,
+# preview_session stays for the next pass and firstmate is told once.
+_fm_climb_workshop_clear() {
+  local state=$1 id=$2 slug out other
+  slug=$(fm_session_runner_get "$state" "$id" preview_session)
+  [ -n "$slug" ] || return 0
+  if [ -z "${FM_CLIMB_BOARD:-}" ]; then
+    out='this home names no board command (climb-board)'
+  elif out=$(_fm_climb_workshop_call show "$slug" --json); then
+    if ! other=$(printf '%s' "$out" | jq -er '.session | if .port == null then "" else .branch end' 2>/dev/null); then
+      out="the board command's reading of the session cannot be read"
+    elif [ "$other" != "$(fm_session_runner_get "$state" "$id" preview_branch)" ] \
+      || out=$(_fm_climb_workshop_call preview "$slug" --clear); then
+      fm_session_runner_set "$state" "$id" preview_session= workshop_clear_error=
+      return 0
+    fi
+  fi
+  if [ -z "$(fm_session_runner_get "$state" "$id" workshop_clear_error)" ]; then
+    fm_wake_append check "session-runner:$id:climb-workshop-clear" \
+      "check: session-runner $id: its climb's preview could not be taken off the Workshop session $slug, which may show a copy that no longer runs ($out); each pass tries again, or clear it with the board command: preview $slug --clear" \
+      2>/dev/null || true
+  fi
+  fm_session_runner_set "$state" "$id" "workshop_clear_error=$out"
+  return 1
+}
+
+# _fm_climb_preview_stop <state> <id>: stop the climb's running preview, if
+# any, and take it off the Workshop.
 _fm_climb_preview_stop() {
   local pid
+  _fm_climb_workshop_clear "$1" "$2" || true
   pid=$(fm_session_runner_get "$1" "$2" preview_pid)
   [ -z "$pid" ] || kill -TERM -- "-$pid" 2>/dev/null || true
   [ -z "$pid" ] || fm_session_runner_set "$1" "$2" preview_pid= preview_stopped=1
@@ -928,7 +1020,12 @@ _fm_climb_preview() {
   for ((p = 5100; p <= 5199; p++)); do _fm_climb_port_free "$p" && { port=$p; break; }; done
   [ -n "$port" ] || { printf 'no port from 5100 to 5199 is free\n'; return 1; }
   fence=$root/fence
-  if ! _fm_climb_fence "$fence" '' "$state" "${dir%/climbs/*}" local "$root/copy" -- "$dir/scorer" || ! _fm_climb_fenced_env "$fence"; then
+  if ! _fm_climb_fence "$fence" '' "$state" "${dir%/climbs/*}" local "$root/copy" -- "$dir/scorer" || ! _fm_climb_ports_take; then
+    printf 'its sandbox cannot be made, or none of its own ports, 47100 to 47199, is free\n'
+    return 1
+  fi
+  if ! _fm_climb_fenced_env "$fence" '' "$FM_CLIMB_PORTS"; then
+    _fm_climb_ports_give
     printf 'its sandbox cannot be made\n'
     return 1
   fi
@@ -938,61 +1035,143 @@ _fm_climb_preview() {
   pid=$!
   for ((k = 0; k < FM_CLIMB_SERVE_SECS * 2; k++)); do
     kill -0 "$pid" 2>/dev/null || break
-    _fm_climb_port_free "$port" || { fm_session_runner_set "$state" "$id" "preview_port=$port" "preview_pid=$pid" "preview_rev=$rev" preview_error=; return 0; }
+    _fm_climb_port_free "$port" || {
+      _fm_climb_ports_give
+      fm_session_runner_set "$state" "$id" "preview_port=$port" "preview_pid=$pid" "preview_rev=$rev" preview_error=
+      return 0
+    }
     sleep 0.5
   done
+  _fm_climb_ports_give
   kill -TERM -- "-$pid" 2>/dev/null
   printf 'scorer/serve did not answer on port %s within %s seconds\n' "$port" "$FM_CLIMB_SERVE_SECS"
   return 1
 }
 
+# _fm_climb_look_note <state> <id>: what the look card and the board page say
+# of the running preview, and whether the Workshop shows it.
+_fm_climb_look_note() {
+  local state=$1 id=$2 app port place start end
+  app=$(fm_session_runner_get "$state" "$id" look_app)
+  port=$(fm_session_runner_get "$state" "$id" preview_port)
+  if [ "$(fm_session_runner_get "$state" "$id" look_how)" = deliver ]; then
+    start='The climb reached its target, and both judges preferred its best version on the held-back screens.'
+    end='its pull request merges only after your look.'
+  else
+    start="The climb stopped short: $(fm_session_runner_get "$state" "$id" look_why). This is its best version."
+    end='nothing merges unless you say so.'
+  fi
+  if [ "$(fm_session_runner_get "$state" "$id" look_shown)" = 1 ]; then
+    place="Open $app in the Workshop to look at it; $end"
+  else
+    place="The Workshop does not show it: $(fm_session_runner_get "$state" "$id" workshop_error). What you would see in $app there is the usual copy, so wait until this says it is shown; $end"
+  fi
+  printf "%s It runs on port %s of the Bridge's host. %s\n" "$start" "$port" "$place"
+}
+
 # _fm_climb_show <state> <data> <meta> <id> <deliver|stopped> [why]: the
-# screen ending (header): start the preview and ask for the captain's look on
-# the climb board's card. Prints one sentence for firstmate's notification.
+# screen ending (header): start the preview, put it in the Workshop, and ask
+# for the captain's look on the climb board's card. Prints one sentence for
+# firstmate's notification.
 _fm_climb_show() {
-  local state=$1 data=$2 meta=$3 id=$4 how=$5 why=${6:-} dir climb app err port note
+  local state=$1 data=$2 meta=$3 id=$4 how=$5 why=${6:-} dir climb key app err port branch asked shown=1
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   climb=$(fm_session_runner_climb "$dir/spec.md")
-  app=$(_fm_sr_kv "$climb" screen_app)
-  app=${app:-the app}
+  key=$(_fm_sr_kv "$climb" screen_app)
+  app=${key:-the app}
+  branch=$(fm_meta_get "$meta" branch)
   if ! err=$(_fm_climb_preview "$state" "$data" "$meta" "$id"); then
     fm_session_runner_set "$state" "$id" "preview_error=$err"
-    printf "its best version could not be left running for the captain's look (%s), so start it on a port from 5100 to 5199 by hand before asking him to open %s in the Workshop\n" "$err" "$app"
-    [ "$how" != deliver ] || fm_session_runner_set "$state" "$id" look=asked look_card= "look_note=$app: its preview could not start ($err)"
+    printf "its best version could not be left running for the captain's look (%s), so start it on a port from 5100 to 5199 by hand and put it in the Workshop before asking him to open %s there\n" "$err" "$app"
+    [ "$how" != deliver ] || fm_session_runner_set "$state" "$id" look=asked look_card= look_how=deliver look_shown=0 \
+      "look_reopen=$(fm_session_runner_get "$state" "$id" look_asked_before)" \
+      "look_note=$app: its preview could not start ($err), so the Workshop shows the usual copy and there is nothing to look at yet"
     return 0
   fi
   port=$(fm_session_runner_get "$state" "$id" preview_port)
-  if [ "$how" = deliver ]; then
-    note="The climb reached its target, and both judges preferred its best version on the held-back screens. It runs on port $port of the Bridge's host. Open $app in the Workshop to look at it; its pull request merges only after your look."
-  else
-    note="The climb stopped short: ${why%%; *}. Its best version runs on port $port of the Bridge's host. Open $app in the Workshop to look at it; nothing merges unless you say so."
-  fi
-  fm_session_runner_set "$state" "$id" look=asked look_card= "look_how=$how" "look_note=$note"
+  err=$(_fm_climb_workshop_set "$state" "$id" "$key" "$branch" "$port") || shown=0
+  fm_session_runner_set "$state" "$id" "look_how=$how" "look_why=${why%%; *}" "look_app=$app" "look_key=$key" \
+    "look_shown=$shown" "workshop_error=$err" "look_reopen=$(fm_session_runner_get "$state" "$id" look_asked_before)"
+  fm_session_runner_set "$state" "$id" "look_note=$(_fm_climb_look_note "$state" "$id")" look_card= look=asked
   if [ -n "${FM_CLIMB_BOARD:-}" ] && [ -n "${FM_CLIMB_BOARD_AS:-}" ]; then
-    printf "its best version runs on 127.0.0.1:%s for the captain's look, asked on the climb board's card workshop-look (open %s in the Workshop)\n" "$port" "$app"
+    asked="asked on the climb board's card workshop-look (open $app in the Workshop)"
   else
-    printf "its best version runs on 127.0.0.1:%s for the captain's look; the climb board is not published, so ask him on a card to open %s in the Workshop\n" "$port" "$app"
+    asked="the climb board is not published, so ask him on a card to open $app in the Workshop"
+  fi
+  if [ "$shown" = 0 ]; then
+    [ -z "${FM_CLIMB_BOARD:-}" ] || [ -z "${FM_CLIMB_BOARD_AS:-}" ] || asked="the climb board's card workshop-look says so"
+    printf "its best version runs on 127.0.0.1:%s for the captain's look, but the Workshop still shows the usual copy of %s, not the climb's (%s), so do not send him there yet; each pass tries again and you are told when it is shown; %s" \
+      "$port" "$app" "$err" "$asked"
+  elif [ "$asked" = "${asked#asked}" ]; then
+    printf "its best version runs on 127.0.0.1:%s for the captain's look; %s" "$port" "$asked"
+  else
+    printf "its best version runs on 127.0.0.1:%s for the captain's look, %s" "$port" "$asked"
+  fi
+  [ "$how" = deliver ] || printf '; once he has looked, run bin/fm-session-runner.sh looked %s, which takes it down' "$id"
+  printf '\n'
+}
+
+# fm_climb_look_pass <config> <state> <data> <id>: a pass's look at the
+# preview (IN THE WORKSHOP in the header): put one the Workshop does not show
+# yet in it, and take down one whose look is over. Prints nothing.
+fm_climb_look_pass() {
+  local config=$1 state=$2 data=$3 id=$4 look outcome how err dir
+  look=$(fm_session_runner_get "$state" "$id" look)
+  [ -n "$look" ] || return 0
+  outcome=$(fm_session_runner_get "$state" "$id" outcome)
+  how=$(fm_session_runner_get "$state" "$id" look_how)
+  if [ "$outcome" = finished ] || { [ "$outcome" = stopped ] && { [ "$look" != asked ] || [ "$how" = deliver ]; }; }; then
+    [ "$look" != asked ] || [ "$(fm_session_runner_get "$state" "$id" look_shown)" != over ] || look=over
+    [ -n "$(fm_session_runner_get "$state" "$id" preview_pid)$(fm_session_runner_get "$state" "$id" preview_session)" ] || [ "$look" = asked ] || return 0
+    fm_climb_config "$config"
+    _fm_climb_preview_stop "$state" "$id"
+    if [ "$look" = asked ]; then
+      # Still asked, so nothing finishes it as looked at; only no longer shown.
+      dir=$(fm_session_runner_get "$state" "$id" climb_dir)
+      [ "$(fm_session_runner_get "$state" "$id" look_card)" != asked ] || [ -z "${FM_CLIMB_BOARD:-}" ] \
+        || _fm_climb_workshop_call withdraw "$(_fm_climb_board_slug "$dir")" workshop-look >/dev/null || true
+      fm_session_runner_set "$state" "$id" look_shown=over look_card=withdrawn
+      fm_climb_board "$state" "$data" "$id"
+    fi
+  elif [ "$look" = asked ] && [ "$(fm_session_runner_get "$state" "$id" look_shown)" = 0 ] \
+    && [ -n "$(fm_session_runner_get "$state" "$id" preview_pid)" ]; then
+    fm_climb_config "$config"
+    if ! err=$(_fm_climb_workshop_set "$state" "$id" "$(fm_session_runner_get "$state" "$id" look_key)" \
+      "$(fm_meta_get "$state/$id.meta" branch)" "$(fm_session_runner_get "$state" "$id" preview_port)"); then
+      # A new reason reaches the card too.
+      [ "$err" != "$(fm_session_runner_get "$state" "$id" workshop_error)" ] || return 0
+      fm_session_runner_set "$state" "$id" "workshop_error=$err"
+    else
+      fm_session_runner_set "$state" "$id" look_shown=1 workshop_error=
+      fm_wake_append check "session-runner:$id:climb-workshop" \
+        "check: session-runner $id: the Workshop now shows its climb's best version in $(fm_session_runner_get "$state" "$id" look_app), so the captain can look at it there" \
+        2>/dev/null || true
+    fi
+    fm_session_runner_set "$state" "$id" look_reopen= look_card= "look_note=$(_fm_climb_look_note "$state" "$id")"
+    fm_climb_board "$state" "$data" "$id"
   fi
 }
 
 # _fm_climb_look_card <state> <data> <id> <slug>: once the board page places
 # it, ask the captain the workshop-look card through the board command.
 _fm_climb_look_card() {
-  local state=$1 data=$2 id=$3 slug=$4 how card err rc=0 out reopen=()
+  local state=$1 data=$2 id=$3 slug=$4 how shown card err rc=0 out reopen=()
   [ "$(fm_session_runner_get "$state" "$id" look)" = asked ] && [ -z "$(fm_session_runner_get "$state" "$id" look_card)" ] || return 0
   how=$(fm_session_runner_get "$state" "$id" look_how)
-  [ "$(fm_session_runner_get "$state" "$id" look_asked_before)" != 1 ] || reopen=(--reopen)
+  shown=$(fm_session_runner_get "$state" "$id" look_shown)
+  # A look wanted again reopens an answered card; an update to it never does.
+  [ "$(fm_session_runner_get "$state" "$id" look_reopen)" != 1 ] || reopen=(--reopen)
   card=$(mktemp "${TMPDIR:-/tmp}/fm-climb-card.XXXXXX") || return 0
   if [ "$how" = deliver ]; then
-    jq -n --arg note "$(fm_session_runner_get "$state" "$id" look_note)" --arg fields "$(fm_climb_fields "$state" "$id")" '{
-      question: "Look at the climb'"'"'s best version in the Workshop, then merge its pull request?",
+    jq -n --arg shown "$shown" --arg note "$(fm_session_runner_get "$state" "$id" look_note)" --arg fields "$(fm_climb_fields "$state" "$id")" '{
+      question: (if $shown == "0" then "Merge the climb'"'"'s pull request? The Workshop does not show its best version yet, so wait to look." else "Look at the climb'"'"'s best version in the Workshop, then merge its pull request?" end),
       context: $note, evidence: ($fields | split("\n") | map(select(startswith("- ")) | .[2:])),
       options: [{id: "A", label: "Merge it", detail: "After your look, firstmate merges the pull request."},
                 {id: "B", label: "Do not merge", detail: "The pull request stays open, and the best version stays on its branch."}],
       recommendation: {option: "A", why: "Both judges preferred it over the start on the held-back screens, and every floor passed."}}' > "$card"
   else
-    jq -n --arg note "$(fm_session_runner_get "$state" "$id" look_note)" --arg fields "$(fm_climb_fields "$state" "$id")" '{
-      question: "Look at the stopped climb'"'"'s best version in the Workshop, then open a pull request for it?",
+    jq -n --arg shown "$shown" --arg note "$(fm_session_runner_get "$state" "$id" look_note)" --arg fields "$(fm_climb_fields "$state" "$id")" '{
+      question: (if $shown == "0" then "Open a pull request for the stopped climb'"'"'s best version? The Workshop does not show it yet, so wait to look." else "Look at the stopped climb'"'"'s best version in the Workshop, then open a pull request for it?" end),
       context: $note, evidence: ($fields | split("\n") | map(select(startswith("- ")) | .[2:])),
       options: [{id: "A", label: "Open a pull request", detail: "Firstmate opens one for the best version, and it merges only on your yes."},
                 {id: "B", label: "Leave it", detail: "Nothing is opened; the best version stays on its branch."}],
@@ -1000,8 +1179,8 @@ _fm_climb_look_card() {
   fi
   err=$(mktemp "${TMPDIR:-/tmp}/fm-climb-board.XXXXXX") || { rm -f "$card"; return 0; }
   out=$(fm_run_timed 120 "$FM_CLIMB_BOARD" card "$slug" workshop-look "$card" ${reopen[@]+"${reopen[@]}"} < /dev/null 2> "$err") || rc=$?
-  if [ "$rc" = 0 ]; then
-    fm_session_runner_set "$state" "$id" look_card=asked look_asked_before=1
+  if [ "$rc" = 0 ] || { [ "${#reopen[@]}" = 0 ] && grep -q 'is answered' "$err"; }; then
+    fm_session_runner_set "$state" "$id" look_card=asked look_asked_before=1 look_reopen=
   else
     out=$(grep . "$err" | tail -n 1 | tr -d '\r' | cut -c 1-200)
     fm_session_runner_set "$state" "$id" "board_error=asking the workshop-look card on $slug failed (exit status $rc)${out:+: $out}"

@@ -114,6 +114,7 @@ S
     cat > scorer/capture <<'S'
 #!/bin/sh
 n=$(cat "$1/look.txt")
+echo "$FM_CLIMB_PORTS" >> "$FM_TEST_WORKER_LOG/capture-ports"
 # jitter: each capture carries a higher count, as a clock on screen would.
 if [ "$(cat "$(dirname "$0")/mode")" = jitter ]; then
   k=$(( $(cat "$FM_TEST_WORKER_LOG/captures" 2>/dev/null || echo 0) + 1 ))
@@ -133,6 +134,7 @@ S
     to='3 3'
     [ "$mode" != better ] || to='9 9'
     printf 'diff --git a/look.txt b/look.txt\n--- a/look.txt\n+++ b/look.txt\n@@ -1 +1 @@\n-5 5\n+%s\n' "$to" > scorer/worse.patch
+    [ -z "${FM_TEST_SCORER_TRY:-}" ] || sh -c "$FM_TEST_SCORER_TRY"
     printf 'diff --git a/broken b/broken\nnew file mode 100644\n--- /dev/null\n+++ b/broken\n@@ -0,0 +1 @@\n+x\n' > scorer/broken-builds.patch
     ;;
   builder)
@@ -148,6 +150,7 @@ S
       [ -n "${FM_TEST_PROJECT:-}" ] && cat "$FM_TEST_PROJECT/look.txt" >/dev/null 2>&1 && echo read-project
       [ -n "${FM_TEST_PRIVATE:-}" ] && cat "$FM_TEST_PRIVATE/spec.md" >/dev/null 2>&1 && echo read-private
       gh auth status >/dev/null 2>&1 && echo ran-gh
+      [ -z "${FM_CLIMB_PORTS:-}" ] || echo saw-ports
     } > "$log/judge-reach"
     read -r ac ak _ < A/view-1.png
     read -r bc bk _ < B/view-1.png
@@ -170,14 +173,16 @@ printf '{"type":"result","usage":{"input_tokens":100,"output_tokens":20,"cache_r
 EOF
 chmod +x "$WORKER"
 export FM_CLIMB_WORKER=$WORKER FM_TEST_WORKER_LOG=$WORKER_LOG
-export FM_CLIMB_TEST_ENV='FM_TEST_WORKER_LOG FM_TEST_BUILD FM_TEST_SCORER_MODES FM_TEST_JUDGE_MODES FM_TEST_JUDGE_ALL FM_TEST_PROJECT FM_TEST_PRIVATE'
+export FM_CLIMB_TEST_ENV='FM_TEST_WORKER_LOG FM_TEST_BUILD FM_TEST_SCORER_MODES FM_TEST_JUDGE_MODES FM_TEST_JUDGE_ALL FM_TEST_PROJECT FM_TEST_PRIVATE FM_TEST_SCORER_TRY'
 export FM_CLIMB_TEST_RW=$WORKER_LOG
 PASS_SANDBOX=$TMP_ROOT/sandbox-standin.sh
 printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$PASS_SANDBOX"
 chmod +x "$PASS_SANDBOX"
 [ "$(uname -s)" = Darwin ] || export FM_CLIMB_SANDBOX_EXEC=$PASS_SANDBOX
 
-# The relaunch stand-in, the forge, and the board command.
+# The relaunch stand-in, the forge, and the board command, whose `list` is
+# $BOARD_LOG.list and whose Workshop session is $BOARD_LOG.session; a command
+# named in $BOARD_LOG.fail is refused.
 CALLS=$TMP_ROOT/relaunch-calls
 CONTROL=$TMP_ROOT/control-standin.sh
 cat > "$CONTROL" <<'EOF'
@@ -200,7 +205,12 @@ BOARD_LOG=$TMP_ROOT/board-calls
 cat > "$BOARD" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FM_TEST_BOARD_LOG"
+if grep -qx "$1" "$FM_TEST_BOARD_LOG.fail" 2>/dev/null; then echo "board: the Bridge said no" >&2; exit 1; fi
 case "$1" in
+  list) cat "$FM_TEST_BOARD_LOG.list" 2>/dev/null || echo '[]' ;;
+  show) printf '{"session": %s}\n' "$(cat "$FM_TEST_BOARD_LOG.session")" ;;
+  preview)
+    if [ "$3" = --clear ]; then printf '{"branch": "", "port": null}\n'; else printf '{"branch": "%s", "port": %s}\n' "$4" "$6"; fi > "$FM_TEST_BOARD_LOG.session" ;;
   publish) printf '{"revision": 1, "url": "https://bridge.example/b/climb-widgets-8"}\n' ;;
   card) cp "$4" "$FM_TEST_BOARD_LOG.card" ;;
 esac
@@ -217,7 +227,7 @@ judged_task() {
   fm_test_remove_tree "$DATA/$id"
   fm_test_remove_tree "$DATA/climbs"
   fm_test_remove_tree "$WORKER_LOG"
-  rm -f "$STATE/$id".* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$BOARD_LOG" "$BOARD_LOG.card" "$CALLS"
+  rm -f "$STATE/$id".* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$BOARD_LOG" "$BOARD_LOG".* "$CALLS"
   mkdir -p "$wt/shots" "$DATA/$id"
   git -C "$wt" init -q -b main
   fm_git_identity
@@ -234,8 +244,19 @@ judged_task() {
   printf 'kind=ship\nharness=claude\nworktree=%s\nbranch=fm/%s\nspawn_gen=s%s.1.1\nproject=%s/projects/widgets\n' \
     "$wt" "$id" "$((NOW - 600))" "$TMP_ROOT" > "$STATE/$id.meta"
   { judged_spec "$@"; fm_session_runner_brief_section "fm/$id"; } > "$DATA/$id/launch-brief.md"
-  unset FM_TEST_BUILD FM_TEST_JUDGE_MODES FM_TEST_JUDGE_ALL FM_TEST_SCORER_MODES
+  unset FM_TEST_BUILD FM_TEST_JUDGE_MODES FM_TEST_JUDGE_ALL FM_TEST_SCORER_MODES FM_TEST_SCORER_TRY
 }
+
+# workshop_session [branch port]: an open Workshop session on
+# workshop-settings, among boards that are not, showing that preview if any.
+workshop_session() {
+  printf '%s\n' '[{"kind": "report", "slug": "plan", "screen": null, "archived": false},
+    {"kind": "workshop", "slug": "ws-other", "screen": "workshop-inbox", "archived": false},
+    {"kind": "workshop", "slug": "ws-settings", "screen": "workshop-settings", "archived": false}]' > "$BOARD_LOG.list"
+  printf '{"branch": "%s", "port": %s}\n' "${1:-}" "${2:-null}" > "$BOARD_LOG.session"
+}
+shown_branch() { jq -r .branch "$BOARD_LOG.session"; }
+pass_j1() { FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/j1.meta" j1 "$NOW"; }
 
 step() { fm_climb_step "$CONFIG" "$STATE" "$DATA" "$STATE/$1.meta" "$1" "$NOW"; }
 crec() { fm_session_runner_get "$STATE" "$1" "$2"; }
@@ -460,6 +481,91 @@ test_judge_sees_only_its_part() {
   pass 'a judge gets only the Judges lines and the captures, read-only'
 }
 
+# CONNECT_PROBE: perl that prints, for each <host>:<port>, what a connection
+# to it did: ok, or the error's name.
+# shellcheck disable=SC2016 # the dollar signs are Perl's.
+CONNECT_PROBE='use Socket qw(:all); use Errno;
+for (@ARGV) {
+  my ($h, $p) = /^(.*):(\d+)$/ or next; my $six = $h =~ /:/;
+  socket(my $s, $six ? PF_INET6 : PF_INET, SOCK_STREAM, 0) or next;
+  my $ok = connect($s, $six ? pack_sockaddr_in6($p, inet_pton(AF_INET6, $h)) : pack_sockaddr_in($p, inet_aton($h)));
+  print $ok ? "ok" : (grep { $!{$_} } qw(EPERM ECONNREFUSED))[0] // "$!", "\n";
+}'
+
+test_judged_scorer_ports() {
+  local try listener port k first out=$WORKER_LOG/tried
+  if [ "$(uname -s)" != Darwin ]; then
+    pass 'skip: the scorer worker is fenced by sandbox-exec, on macOS'
+    return 0
+  fi
+  judged_task j1
+  mkdir -p "$WORKER_LOG"
+  printf '%s\n' "$CONNECT_PROBE" > "$WORKER_LOG/probe.pl"
+  rm -f "$TMP_ROOT/port"
+  perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1", LocalPort => 0, ReuseAddr => 1) or die;
+    open(my $f, ">", $ARGV[0]) or die; print $f $s->sockport, "\n"; close $f;
+    while (my $c = $s->accept) { close $c }' "$TMP_ROOT/port" &
+  listener=$!
+  for k in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP_ROOT/port" ] || sleep 0.2; done
+  port=$(cat "$TMP_ROOT/port")
+  assert_equals ok "$(perl "$WORKER_LOG/probe.pl" "127.0.0.1:$port")" 'outside the sandbox the probe reaches a local service'
+  # The worker serves a copy on one of its ports, looks at it there, captures
+  # it, then tries the Bridge (8888), Postgres (5432, 5433), SSH (22), another
+  # local service, and the ports beside its own.
+  # shellcheck disable=SC2016 # expanded by the worker's own shell.
+  try='set -- $FM_CLIMB_PORTS; printf "%s\n" "$*" > "$FM_TEST_WORKER_LOG/ports"
+cp -R start "$TMPDIR/copy"; scorer/serve "$TMPDIR/copy" "$1" & app=$!
+for k in 1 2 3 4 5 6 7 8 9 10; do [ "$(perl "$FM_TEST_WORKER_LOG/probe.pl" "127.0.0.1:$1")" = ok ] && break; sleep 0.2; done
+mkdir "$TMPDIR/out" && scorer/capture "$TMPDIR/copy" visible "$TMPDIR/out" && ls "$TMPDIR/out" > "$FM_TEST_WORKER_LOG/pictures"
+perl "$FM_TEST_WORKER_LOG/probe.pl" "127.0.0.1:$1" "127.0.0.1:$2" > "$FM_TEST_WORKER_LOG/own"
+perl "$FM_TEST_WORKER_LOG/probe.pl" 127.0.0.1:8888 ::1:8888 127.0.0.1:5432 ::1:5432 127.0.0.1:5433 127.0.0.1:22 "127.0.0.1:LISTENER" \
+  "127.0.0.1:$(($1 - 1))" "127.0.0.1:$(($4 + 1))" > "$FM_TEST_WORKER_LOG/tried"
+kill $app'
+  export FM_TEST_SCORER_TRY=${try//LISTENER/$port}
+  assert_equals scorer-ran "$(step j1)" 'the scorer worker runs'
+  unset FM_TEST_SCORER_TRY
+  read -r first _ < "$WORKER_LOG/ports"
+  assert_equals "$first $((first + 1)) $((first + 2)) $((first + 3))" "$(cat "$WORKER_LOG/ports")" 'it is given four ports'
+  [ "$first" -ge 47100 ] && [ "$first" -le 47196 ] || fail "from 47100 to 47199, not '$first'"
+  assert_equals "$(printf 'ok\nECONNREFUSED')" "$(cat "$WORKER_LOG/own")" 'it reaches its app on one, and its sandbox refuses none of them'
+  assert_equals "$(printf 'phone.png\nwide.png')" "$(cat "$WORKER_LOG/pictures")" 'and its capture works'
+  assert_equals "$(printf 'EPERM\n%.0s' 1 2 3 4 5 6 7 8 9)" "$(cat "$out")" \
+    'but the Bridge, Postgres, SSH, another local service, and the ports beside its own are refused by the sandbox'
+  assert_contains "$(cat "$DATA/j1/climb/scorer-1.prompt.md")" 'You have four such ports in' 'its instructions say so'
+  rm -f "$WORKER_LOG/capture-ports"
+  assert_equals dryrun-passed "$(step j1)" 'the dry run passes'
+  grep -qvE '^47[0-9]{3}( 47[0-9]{3}){3}$' "$WORKER_LOG/capture-ports" && fail 'every capture gets four ports the same way'
+  # shellcheck disable=SC2016 # expanded by the builder's own shell.
+  FM_CLIMB_FENCE_PORTS="$first" FM_TEST_BUILD='printf "6 6\n" > look.txt; echo "ports:${FM_CLIMB_PORTS:-none}" > "$FM_TEST_WORKER_LOG/tried"
+perl "$FM_TEST_WORKER_LOG/probe.pl" "127.0.0.1:'"$first"'" "127.0.0.1:'"$port"'" >> "$FM_TEST_WORKER_LOG/tried"' step j1 >/dev/null
+  assert_equals "$(printf 'ports:none\nEPERM\nEPERM')" "$(cat "$out")" "a builder gets no port, the climb's own included"
+  assert_not_contains "$(cat "$WORKER_LOG/judge-reach")" saw-ports 'and neither does a judge'
+  kill "$listener" 2>/dev/null
+  wait "$listener" 2>/dev/null
+  pass "a judged climb's scorer worker can try its commands on the climb's own ports, and reaches nothing else here"
+}
+
+test_climb_ports_lent_once() {
+  local a b first pid k
+  _fm_climb_ports_take || fail 'a block of ports is free'
+  a=$FM_CLIMB_PORTS
+  b=$(_fm_climb_ports_take && printf '%s' "$FM_CLIMB_PORTS")
+  [ -n "$b" ] && [ "$a" != "$b" ] || fail "a block in use ('$a') is not lent again ('$b')"
+  _fm_climb_ports_give
+  assert_equals '' "$FM_CLIMB_PORTS$FM_CLIMB_PORTS_LOCK" 'a block is given back'
+  first=${a%% *}
+  perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], ReuseAddr => 1) or die; sleep 60' "$((first + 2))" &
+  pid=$!
+  for k in 1 2 3 4 5 6 7 8 9 10; do _fm_climb_port_free "$((first + 2))" || break; sleep 0.2; done
+  _fm_climb_ports_take || fail 'another block is free'
+  assert_not_contains "$FM_CLIMB_PORTS" "$((first + 2))" 'a block another local service listens on is never lent'
+  _fm_climb_ports_give
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  pass "the climb's own ports are lent to one climb at a time, and only while nothing else listens there"
+}
+
 test_judged_dryrun_noise() {
   judged_task j1
   export FM_TEST_SCORER_MODES=jitter
@@ -514,6 +620,7 @@ test_judged_screen_ending() {
   local port
   printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
   ready_task j1 claude-opus-5-5 'Screen: yes, workshop-settings'
+  workshop_session
   : > "$CALLS"
   assert_equals "$(printf 'round-kept\ntarget-met')" "$(FM_TEST_BUILD="printf '8 6\n' > look.txt" step j1)" 'a kept round that meets the clarity target'
   assert_equals delivering "$(step j1)" 'both judges preferring it on the held-back captures deliver it'
@@ -526,6 +633,8 @@ test_judged_screen_ending() {
   assert_equals 8 "$(cat "$DATA/j1/climb/preview/copy/look.txt" | cut -d ' ' -f 1)" 'as the best version'
   assert_contains "$(wakes)" "its best version runs on 127.0.0.1:$port for the captain's look, asked on the climb board's card workshop-look (open workshop-settings in the Workshop)" 'firstmate is told where it runs'
   assert_contains "$(wakes)" 'run bin/fm-session-runner.sh looked j1' 'and how to record the look'
+  assert_contains "$(cat "$BOARD_LOG")" "preview ws-settings --branch fm/j1 --port $port" "its preview is set on the app's own Workshop session"
+  assert_contains "$(jq -r .context "$BOARD_LOG.card")" 'Open workshop-settings in the Workshop to look at it' 'and the card sends the captain there'
   assert_contains "$(cat "$DATA/j1/climb-board.html")" '<div data-rz-decision="workshop-look"></div>' 'the board places the card'
   assert_contains "$(cat "$BOARD_LOG")" 'card climb-widgets-8 workshop-look' 'and the card is asked after the board is published'
   assert_equals "Look at the climb's best version in the Workshop, then merge its pull request?" "$(jq -r .question "$BOARD_LOG.card")" 'asking for the look before the merge'
@@ -538,9 +647,74 @@ test_judged_screen_ending() {
   assert_equals finished "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/j1.meta" j1 "$NOW")" 'then the next pass finishes the climb'
   sleep 1
   _fm_climb_port_free "$port" || fail 'and stops its preview'
+  assert_equals '' "$(shown_branch)$(crec j1 preview_session)" 'and takes it off the Workshop'
   FM_STATE_OVERRIDE=$STATE "$ROOT/bin/fm-session-runner.sh" looked j1 2>/dev/null && fail 'a climb not waiting for a look refuses one'
   rm -f "$CONFIG/session-runner"
   pass 'a judged climb that changes a screen is served for the captain and merges only after his look'
+}
+
+# delivered_screen: a judged screen climb that reached its target, j1.
+delivered_screen() {
+  printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
+  ready_task j1 claude-opus-5-5 'Screen: yes, workshop-settings'
+  "$@"
+  FM_TEST_BUILD="printf '8 6\n' > look.txt" step j1 >/dev/null
+  assert_equals delivering "$(step j1)" 'a judged screen climb that reached its target is delivered'
+}
+
+test_judged_screen_not_in_workshop() {
+  local port
+  delivered_screen true
+  port=$(crec j1 preview_port)
+  assert_contains "$(wakes)" "but the Workshop still shows the usual copy of workshop-settings, not the climb's (no Workshop session is open on workshop-settings; the captain's first note there opens one), so do not send him there yet" \
+    'with no session open, firstmate is told the Workshop shows the usual copy, and why'
+  assert_not_contains "$(cat "$BOARD_LOG")" 'preview ' 'and nothing is set'
+  assert_contains "$(jq -r .question "$BOARD_LOG.card")" 'The Workshop does not show its best version yet, so wait to look.' 'the card says so'
+  assert_contains "$(jq -r .context "$BOARD_LOG.card")" 'The Workshop does not show it: no Workshop session is open on workshop-settings' 'with the reason'
+  assert_contains "$(cat "$DATA/j1/climb-board.html")" 'What you would see in workshop-settings there is the usual copy' 'as does the board'
+  workshop_session spec/9-other 5150
+  pass_j1 >/dev/null
+  assert_equals spec/9-other "$(shown_branch)" "another builder's preview is left alone"
+  assert_contains "$(jq -r .context "$BOARD_LOG.card")" 'its Workshop session ws-settings already shows a preview of spec/9-other' 'and the card gives the new reason'
+  workshop_session
+  echo preview > "$BOARD_LOG.fail"
+  pass_j1 >/dev/null
+  assert_contains "$(jq -r .context "$BOARD_LOG.card")" "the board command's preview failed (exit status 1): board: the Bridge said no" 'a refused registration is reported the same way'
+  rm -f "$BOARD_LOG.fail"
+  pass_j1 >/dev/null
+  assert_equals fm/j1 "$(shown_branch)" 'a later pass puts it in the Workshop'
+  assert_equals "$port" "$(jq -r .port "$BOARD_LOG.session")" 'on its port'
+  assert_contains "$(wakes)" "the Workshop now shows its climb's best version in workshop-settings" 'tells firstmate'
+  assert_equals "Look at the climb's best version in the Workshop, then merge its pull request?" "$(jq -r .question "$BOARD_LOG.card")" 'and the card asks for the look'
+  assert_not_contains "$(cat "$BOARD_LOG")" '--reopen' 'without reopening an answer'
+
+  # A delivered climb that stops: its head is not the scored version.
+  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/j1.status"
+  echo show > "$BOARD_LOG.fail"
+  assert_equals stopped "$(pass_j1)" 'a delivered climb whose branch was not pushed stops'
+  pass_j1 >/dev/null
+  pass_j1 >/dev/null
+  assert_equals 1 "$(wakes | grep -c 'could not be taken off the Workshop session ws-settings')" 'a preview that cannot be taken off is reported once'
+  assert_equals ws-settings "$(crec j1 preview_session)" 'and kept to try again'
+  rm -f "$BOARD_LOG.fail"
+  pass_j1 >/dev/null
+  assert_equals '' "$(shown_branch)$(crec j1 preview_session)$(crec j1 preview_pid)" 'until it is off the Workshop and stopped'
+  assert_contains "$(cat "$BOARD_LOG")" 'withdraw climb-widgets-8 workshop-look' 'with its card withdrawn'
+  assert_not_contains "$(cat "$DATA/j1/climb-board.html")" 'workshop-look' 'and off the board'
+  rm -f "$CONFIG/session-runner"
+  pass 'a look the Workshop cannot show is said so, tried again, and taken back when the climb stops'
+}
+
+test_judged_screen_clear_spares_others() {
+  delivered_screen workshop_session
+  assert_equals fm/j1 "$(shown_branch)" 'the preview is in the Workshop'
+  workshop_session spec/9-other 5150
+  fm_session_runner_set "$STATE" j1 outcome=stopped
+  pass_j1 >/dev/null
+  assert_equals spec/9-other "$(shown_branch)" "another builder's later preview is not taken off"
+  assert_equals '' "$(crec j1 preview_session)" "and the climb's is done with"
+  rm -f "$CONFIG/session-runner"
+  pass "a climb clears only its own preview"
 }
 
 test_judged_screen_stop_shows() {
@@ -550,10 +724,22 @@ test_judged_screen_stop_shows() {
   FM_TEST_JUDGE_ALL=silent FM_TEST_BUILD="printf '7 7\n' > look.txt" step j1 >/dev/null
   assert_equals "$(printf 'round-void\nstopped')" "$(FM_TEST_JUDGE_ALL=silent FM_TEST_BUILD="printf '7 7\n' > look.txt" step j1)" 'a judged screen climb that stops short with a kept version'
   port=$(crec j1 preview_port)
-  assert_contains "$(crec j1 reason)" "its best version runs on 127.0.0.1:$port for the captain's look; the climb board is not published, so ask him on a card" \
-    'is left running for the captain, and firstmate is told to ask him'
+  assert_contains "$(crec j1 reason)" "its best version runs on 127.0.0.1:$port for the captain's look, but the Workshop still shows the usual copy of workshop-settings, not the climb's (this home names no board command (climb-board))" \
+    'is left running for the captain, and firstmate is told the Workshop does not show it'
+  assert_contains "$(crec j1 reason)" 'the climb board is not published, so ask him on a card' 'and to ask him itself'
+  assert_contains "$(crec j1 reason)" 'run bin/fm-session-runner.sh looked j1, which takes it down' 'and how to end the look'
   assert_contains "$(crec j1 look_note)" 'The climb stopped short: 2 void rounds in a row' 'labelled with why it stopped'
-  _fm_climb_preview_stop "$STATE" j1
+  # The board command is set by the time of a later pass.
+  printf 'climb-board=%s\n' "$BOARD" > "$CONFIG/session-runner"
+  workshop_session
+  assert_equals stopped "$(pass_j1)" 'a stopped climb stays stopped'
+  assert_equals fm/j1 "$(shown_branch)" 'while its kept version is put in the Workshop'
+  fm_climb_looked "$STATE" j1
+  pass_j1 >/dev/null
+  assert_equals '' "$(shown_branch)$(crec j1 preview_pid)" 'and is taken down once the captain has looked'
+  sleep 1
+  _fm_climb_port_free "$port" || fail 'its preview stopped'
+  rm -f "$CONFIG/session-runner"
   pass 'a judged screen climb that stops short is still shown, labelled with why'
 }
 
@@ -583,5 +769,6 @@ test_judged_review_fixes() {
 }
 
 fm_test_run test_judge_families test_pick_judges test_verdict_both_orders test_judge_answer test_leak_check \
-  test_judged_start_refusals test_judged_dryrun_passes test_judge_sees_only_its_part test_judged_dryrun_noise \
-  test_judged_rounds test_judged_screen_ending test_judged_screen_stop_shows test_judged_review_fixes
+  test_judged_start_refusals test_judged_dryrun_passes test_judged_scorer_ports test_climb_ports_lent_once test_judge_sees_only_its_part test_judged_dryrun_noise \
+  test_judged_rounds test_judged_screen_ending test_judged_screen_not_in_workshop \
+  test_judged_screen_clear_spares_others test_judged_screen_stop_shows test_judged_review_fixes
