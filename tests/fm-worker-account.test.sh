@@ -650,6 +650,7 @@ test_claude_default_and_explicit_token() {
   : > "$CASE/rotated"
   run_pane > "$CASE/pane.out" 2>&1
   [ "$(cat "$CASE/token-events")" = $'checked\nlaunched' ] || fail 'the pane must exec Claude with the freshly resolved token'
+  assert_grep '"disableClaudeAiConnectors":true' "$CASE/token.argv" 'a token-account worker must start without claude.ai connectors'
   printf '%s\n' "$out" > "$CASE/spawn.out"
   assert_no_token_leak
 

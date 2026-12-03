@@ -2017,6 +2017,7 @@ For omp secondmate launches, `fm-spawn.sh` names only the parent home's `state/<
 
 For a Claude secondmate, `fm-spawn.sh` writes the busy hooks into the parent home's `state/<id>.claude-settings.json` and passes that file as Claude Code's one `--settings` value.
 The same file carries `feedbackDrafts` and, unless `config/keep-ai-trailers` is present, the attribution policy every other Claude launch puts in its inline `--settings` JSON.
+A ship or scout's inline JSON also turns [claude.ai connectors](#worker-claudeai-connectors) off.
 It also carries the settings half of the [supervisor start cuts](#supervisor-start-cuts-configsupervisor-claude-keep), whose command-line half rides the same launch.
 Claude Code applies `--settings` for that session and does not write the file into the mate home.
 A key the file sets overrides the same key in user, project, and local settings.
@@ -2156,6 +2157,17 @@ Names present in the registry produce no report; unknown or unverified names do 
 Each relaunch installs a fresh worker extension with the home's current list, so the replacement performs the same check.
 
 [`bin/fm-exclude-tools-lib.sh`](../bin/fm-exclude-tools-lib.sh) implements parsing and pre-launch validation for this contract; [`bin/fm-spawn.sh`](../bin/fm-spawn.sh)'s header owns the launch-flag mechanics.
+
+## Worker claude.ai connectors
+
+A Claude account's connected claude.ai services, such as brokerage order entry, mail, calendar, and file storage, load into every Claude Code session signed in to it.
+Every Claude ship and scout that [`bin/fm-spawn.sh`](../bin/fm-spawn.sh) launches starts without them: its per-launch `--settings` JSON carries `"disableClaudeAiConnectors": true`, on a first spawn and every relaunch, under any worker account.
+A [T3 Code](t3code-backend.md) worker, whose command T3 owns, carries the same key in its worktree's `.claude/settings.local.json`.
+Claude Code honors the key as true from any settings source, so a project or user settings file cannot turn the connectors back on, and there is no switch to keep them.
+The key leaves local MCP servers, Claude in Chrome, skills, and plugins as they were.
+A raw launch command carries no Firstmate settings, so it keeps whatever its own command and settings load.
+A running worker keeps the tools it started with until it is next relaunched.
+The main firstmate and secondmates follow the [supervisor start cuts](#supervisor-start-cuts-configsupervisor-claude-keep) instead.
 
 ## Supervisor start cuts (config/supervisor-claude-keep)
 

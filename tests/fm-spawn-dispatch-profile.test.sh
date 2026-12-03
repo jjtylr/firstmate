@@ -2131,7 +2131,9 @@ test_pi_exclude_tools_do_not_leak_across_homes_or_to_secondmates() {
   id_a=excl-sm-claude-z9n
   rec_a=$(make_spawn_case excl-sm-claude claude "$id_a")
   read_case_record "$rec_a"
-  write_exclude_file "$HOME_DIR" 'Workflow'
+  # A name the supervisor start cuts never carry: a mate has its own
+  # --disallowedTools from those.
+  write_exclude_file "$HOME_DIR" 'mcp__srv__writeTool'
   sm="$CASE_DIR/secondmate-home"
   make_seeded_secondmate_home "$sm" "$id_a"
   sm=$(cd "$sm" && pwd -P)
@@ -2141,7 +2143,7 @@ test_pi_exclude_tools_do_not_leak_across_homes_or_to_secondmates() {
   expect_code 0 "$status" "Claude secondmate spawn should succeed"$'\n'"$out"
   launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
   assert_contains "$launch" "claude " "secondmate launch was not the Claude shape"
-  assert_not_contains "$launch" "--disallowedTools" "a Claude secondmate's own agent must not receive the worker exclusions"
+  assert_not_contains "$launch" "mcp__srv__writeTool" "a Claude secondmate's own agent must not receive the worker exclusions"
   pass "exclusions stay in the home that configured them and skip secondmate agents"
 }
 
@@ -2180,7 +2182,7 @@ test_claude_forwards_firstmate_config_dir_when_set() {
   status=$?
   expect_code 0 "$status" "claude spawn with CLAUDE_CONFIG_DIR set should succeed"
   launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
-  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings '{\"feedbackDrafts\":\"off\",\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
+  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings '{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
     "claude launch did not forward firstmate's CLAUDE_CONFIG_DIR to the crewmate pane"
   pass "claude forwards firstmate's CLAUDE_CONFIG_DIR so the crewmate uses the same credential store"
 }
@@ -2353,6 +2355,54 @@ test_claude_crewmate_launch_carries_the_attribution_policy() {
   assert_attribution_policy "$launch" "claude crewmate"
   [ -d "$HOME_DIR/state/$id.git-hooks" ] || fail "default config did not install the AI trailer hooks"
   pass "a claude crewmate launch carries the attribution-off policy in its own settings"
+}
+
+assert_connectors_off() {  # <launch-command> <what>
+  local launch=$1 what=$2 settings
+  settings=$(claude_settings_json_arg "$launch")
+  printf '%s' "$settings" | jq -e '.disableClaudeAiConnectors == true' >/dev/null \
+    || fail "$what launch settings JSON leaves the claude.ai connectors on: $settings"
+}
+
+test_claude_worker_launches_carry_the_connector_cut() {
+  local rec id out status kindflag
+  for kindflag in --ship --scout; do
+    id=profile-claude-connectors${kindflag#-}
+    rec=$(make_spawn_case "profile-claude-connectors${kindflag#-}" claude "$id")
+    read_case_record "$rec"
+    # keep-ai-trailers drops the neighbouring attribution key, not this one.
+    [ "$kindflag" = --ship ] || : > "$HOME_DIR/config/keep-ai-trailers"
+    if [ "$kindflag" = --ship ]; then
+      out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+    else
+      out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
+    fi
+    status=$?
+    expect_code 0 "$status" "claude ${kindflag#--} spawn should succeed"$'\n'"$out"
+    assert_connectors_off "$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")" "claude ${kindflag#--}"
+  done
+  pass "claude ship and scout launches start without claude.ai connectors"
+}
+
+# A second mate's connectors follow only its own home's supervisor cuts.
+test_claude_secondmate_launch_keeps_its_own_connector_choice() {
+  local rec id sm out status launch settings
+  id=profile-secondmate-connectors
+  rec=$(make_spawn_case profile-secondmate-connectors claude "$id")
+  read_case_record "$rec"
+  sm="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$sm" "$id"
+  mkdir -p "$sm/config"
+  printf 'connectors\n' > "$sm/config/supervisor-claude-keep"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "secondmate claude spawn should succeed"$'\n'"$out"
+  launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
+  settings=$(claude_settings_json_arg "$launch")
+  printf '%s' "$settings" | jq -e '.feedbackDrafts == "off" and (has("disableClaudeAiConnectors") | not)' >/dev/null \
+    || fail "a secondmate that keeps its connectors must not take the worker cut: $settings"
+  pass "a claude secondmate launch does not take the worker connector cut"
 }
 
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks() {
@@ -2794,7 +2844,7 @@ claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
-  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")export FM_HOME='$2'; env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '{\"feedbackDrafts\":\"off\",\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
+  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")export FM_HOME='$2'; env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
 }
 
 test_claude_permission_mode_absent_defaults_to_bypass() {
@@ -3152,6 +3202,8 @@ test_claude_crewmate_launch_carries_the_attribution_policy
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
 test_claude_secondmate_launch_carries_the_attribution_policy
+test_claude_worker_launches_carry_the_connector_cut
+test_claude_secondmate_launch_keeps_its_own_connector_choice
 test_active_dispatch_profile_does_not_block_secondmate_launch
 
 echo "# all fm-spawn-dispatch-profile tests passed"
