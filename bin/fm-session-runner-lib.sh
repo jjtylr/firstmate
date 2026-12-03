@@ -1382,19 +1382,38 @@ _fm_sr_start_checks() {
   done < <(printf '%s\n' "$items" | tr , '\n')
 }
 
-# _fm_sr_gaps <data> <id> [mark]: print each finished, not yet handed check's
-# gaps as "<item>\t<gap>" lines; with mark, record those checks as handed.
+# _fm_sr_gaps <data> <id> [snapshot|mark <checks-json>]: print each finished,
+# not-yet-handed check's gaps as "<item>\t<gap>" lines. Mark only the named
+# check files captured when their gaps were added to a note or checklist.
 _fm_sr_gaps() {
-  local f
+  local snapshot
+  if [ "${3:-}" = mark ]; then
+    local f name
+    while IFS= read -r name; do
+      case "$name" in '' | */* | *..*) continue ;; esac
+      f="$1/$2/quick-checks/$name"
+      jq -e '.status == "gaps" and (.handed | not)' "$f" >/dev/null 2>&1 || continue
+      jq -c '.handed = true' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
+    done < <(printf '%s' "${4:-[]}" | jq -r '.[]' 2>/dev/null)
+    return 0
+  fi
+  snapshot=$(_fm_sr_gap_snapshot "$1" "$2") || return 1
+  if [ "${3:-}" = snapshot ]; then printf '%s\n' "$snapshot"; return 0; fi
+  printf '%s\n' "$snapshot" | jq -r '.gaps'
+}
+
+# _fm_sr_gap_snapshot <data> <id>: capture gap text and its source files together.
+_fm_sr_gap_snapshot() {
+  local f name rows='' checks='' snapshot
   for f in "$1/$2"/quick-checks/*.json; do
     [ -f "$f" ] || continue
     jq -e '.status == "gaps" and (.handed | not)' "$f" >/dev/null 2>&1 || continue
-    if [ "${3:-}" = mark ]; then
-      jq -c '.handed = true' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
-    else
-      jq -r '.item as $i | .gaps | split("\n")[] | select(length > 0) | "\($i)\t\(.)"' "$f"
-    fi
+    name=${f##*/}
+    checks="${checks:+$checks$'\n'}$name"
+    rows="${rows:+$rows$'\n'}$(jq -r '.item as $i | .gaps | split("\n")[] | select(length > 0) | "\($i)\t\(.)"' "$f")"
   done
+  snapshot=$(jq -n --arg gaps "$rows" --arg checks "$checks" '{gaps:$gaps,checks:($checks | split("\n") | map(select(length > 0)))}') || return 1
+  printf '%s\n' "$snapshot"
 }
 
 # --- the brief's builder rules ------------------------------------------------
@@ -1458,7 +1477,7 @@ _fm_sr_name() {  # <item-lines> <key>
 
 # _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why]
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} n m e log why
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} gap_checks=${13:-[]} n m e log why
   local -a args=("$id" relaunch --note "$note" --fresh-conversation)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
@@ -1480,7 +1499,7 @@ _fm_sr_relaunch() {
   rm -f "$log"
   fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
     "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy"
-  [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
+  [ "$gap_checks" = '[]' ] || _fm_sr_gaps "$data" "$id" mark "$gap_checks"
   printf 'relaunched\n'
 }
 
@@ -1510,7 +1529,7 @@ fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
-  local gaps gap_items gap_text round limit hours missing name stuck effort mwhy mode
+  local gaps gap_items gap_text gap_snapshot gap_checks='[]' round limit hours missing name stuck effort mwhy mode
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -1782,7 +1801,9 @@ fm_session_runner_task() {
     name=$(_fm_sr_name "$lines" "$next")
     note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions."
     # Gaps a finished quick check found go to this next session, fixed first.
-    gaps=$(_fm_sr_gaps "$data" "$id")
+    gap_snapshot=$(_fm_sr_gaps "$data" "$id" snapshot)
+    gaps=$(printf '%s' "$gap_snapshot" | jq -r '.gaps')
+    gap_checks=$(printf '%s' "$gap_snapshot" | jq -c '.checks')
     gap_items=$(printf '%s\n' "$gaps" | cut -f1 | grep . | LC_ALL=C sort -u | _fm_sr_csv)
     if [ -n "$gaps" ]; then
       gap_text=$(printf '%s\n' "$gaps" | awk -F '\t' '{ printf "%s(item %s) %s", (NR > 1 ? "; " : ""), $1, $2 }')
@@ -1798,7 +1819,7 @@ fm_session_runner_task() {
   fi
   mwhy=
   [ "$phase" != review ] || mwhy=$why
-  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy"
+  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$gap_checks"
 }
 
 # --- review rounds -------------------------------------------------------------
@@ -1814,7 +1835,7 @@ fm_session_runner_task() {
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
-  local brief round findings gaps crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
+  local brief round findings gaps gap_snapshot gap_checks crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
   local since='' run=1 f
   FM_SR_CONFIG=$config
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
@@ -1871,7 +1892,10 @@ fm_session_runner_review() {
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
     END { flush() }' "$file")
-  gaps=$(_fm_sr_gaps "$data" "$id" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
+  gap_snapshot=$(_fm_sr_gaps "$data" "$id" snapshot)
+  gaps=$(printf '%s' "$gap_snapshot" | jq -r '.gaps')
+  [ -z "$gaps" ] || gaps=$(printf '%s\n' "$gaps" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
+  gap_checks=$(printf '%s' "$gap_snapshot" | jq -c '.checks')
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   [ -n "$findings" ] || { echo "error: $file lists no findings (one '- ' line each)" >&2; return 1; }
   while IFS=$'\t' read -r crit text; do
@@ -1932,7 +1956,7 @@ PR: $pr}"
       awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
     fi
   } > "$data/$id/review-$round.md"
-  [ -z "$gaps" ] || _fm_sr_gaps "$data" "$id" mark
+  [ "$gap_checks" = '[]' ] || _fm_sr_gaps "$data" "$id" mark "$gap_checks"
   _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
