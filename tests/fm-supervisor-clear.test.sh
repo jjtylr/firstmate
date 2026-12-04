@@ -117,7 +117,7 @@ add_mate() {  # <case-dir> <id> <busy|idle>
   local dir=$1 id=$2 smhome="$1/$2-home"
   mkdir -p "$smhome"
   {
-    echo "window=fmses:fm-$id"
+    echo 'window=%7'
     echo "endpoint_task_id=$id"
     echo "worktree=$smhome"
     echo "harness=claude"
@@ -222,7 +222,12 @@ test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it() {
   out=$(run_clear "$dir" tick)
   assert_contains "$out" "check: supervisor-clear: the conversation size for second mate sm1 could not be read for three consecutive passes" "three failed reads need one actionable notice"
   assert_contains "$(log_of "$dir")" $'sm1\t-\tsize-unreadable' "the failure must be recorded"
-  assert_equals "" "$(run_clear "$dir" tick)" "the same unreadable streak must not notify repeatedly"
+  local pass_number
+  for pass_number in 4 5 6 7; do
+    out=$(run_clear "$dir" tick)
+    assert_equals "" "$out" "unreadable pass $pass_number must not notify repeatedly"
+  done
+  assert_present "$dir/home/state/supervisor-clear/sm1.unreadable-reported" "the reported marker must persist through seven passes"
   write_log "$dir" "$dir/sm1-home" 100000
   run_clear "$dir" tick >/dev/null
   assert_absent "$dir/home/state/supervisor-clear/sm1.unreadable" "a successful read must clear the streak"
@@ -253,6 +258,20 @@ test_mate_attempts_are_spaced_and_old_readings_ignored() {
 
 # A restart that did not complete but left the mate running is a failure: it is
 # logged with its reason, and never recorded as a restart.
+test_tick_emits_at_most_one_check_line() {
+  local dir out
+  dir=$(make_case one-check)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  write_main_record "$dir"
+  write_log "$dir" "$dir/home" 210000
+  printf '2\n' > "$dir/home/state/supervisor-clear/sm1.unreadable"
+  out=$(run_clear "$dir" tick)
+  assert_equals 1 "$(printf '%s\n' "$out" | grep -c '^check:')" "one tick must emit no more than one check line"
+  assert_contains "$out" 'second mate sm1 could not be read' "the first actionable notification should be retained"
+  pass "a tick emits at most one check line across mate and main conditions"
+}
+
 test_failed_restart_with_the_mate_running_is_logged_as_a_failure() {
   local dir line
   dir=$(make_case mate-failed)
@@ -461,6 +480,7 @@ fm_test_run \
   test_mate_attempts_are_spaced_and_old_readings_ignored \
   test_op_account_mate_uses_ordinary_logs_and_old_restart_reading_is_ignored \
   test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it \
+  test_tick_emits_at_most_one_check_line \
   test_failed_restart_with_the_mate_running_is_logged_as_a_failure \
   test_main_is_asked_once_per_level \
   test_thresholds_come_from_config \
