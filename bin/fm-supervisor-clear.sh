@@ -257,7 +257,23 @@ mates_tick() {
     if [ -n "$attempt" ] && [ $((t - attempt)) -lt "$RETRY_SECS" ]; then
       continue
     fi
-    measure "$meta" || continue
+    if ! measure "$meta"; then
+      if [ -z "$(fm_meta_get "$meta" remote_host)" ]; then
+        local unreadable
+        unreadable=$(marker_read "$id.unreadable" 2>/dev/null || true)
+        case "$unreadable" in ''|*[!0-9]*) unreadable=0 ;; esac
+        unreadable=$((unreadable + 1))
+        if [ "$unreadable" -ge 3 ] && [ "$unreadable" -eq 3 ]; then
+          marker_write "$id.unreadable" "$unreadable reported" || true
+          log_event "$id" - size-unreadable "conversation size unavailable for three consecutive passes"
+          printf 'check: supervisor-clear: the conversation size for second mate %s could not be read for three consecutive passes, so its clear limit cannot be enforced.\n' "$id"
+        else
+          marker_write "$id.unreadable" "$unreadable" || true
+        fi
+      fi
+      continue
+    fi
+    rm -f "$DIR/$id.unreadable"
     restarted=$(marker_read "$id.restarted" 2>/dev/null || true)
     ! reading_predates "$restarted" || continue
     [ "$OBS_TOKENS" -ge "$SOFT" ] || continue

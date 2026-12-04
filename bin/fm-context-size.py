@@ -119,9 +119,10 @@ def local_observation(meta, compaction=False):
     if not cwd or not os.path.isabs(cwd):
         return unknown("missing working directory")
     account = meta.get("account")
-    if account and account != "ordinary" and not os.path.isabs(account):
+    op_account = harness == "claude" and bool(account) and account.startswith("op://")
+    if account and account != "ordinary" and not os.path.isabs(account) and not op_account:
         return unknown("invalid recorded account root")
-    root = Path(account) if account and account != "ordinary" else (
+    root = Path(account) if account and account != "ordinary" and not op_account else (
         Path.home() / (".claude" if harness == "claude" else ".pi/agent"))
     if harness == "claude":
         directory = root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)

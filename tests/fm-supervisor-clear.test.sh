@@ -194,6 +194,41 @@ test_busy_mate_waits_until_hard() {
   pass "a busy mate waits for its idle moment until the hard size"
 }
 
+test_op_account_mate_uses_ordinary_logs_and_old_restart_reading_is_ignored() {
+  local dir out
+  dir=$(make_case op-account)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  printf 'account=op://vault/item/field\n' >> "$dir/home/state/sm1.meta"
+  write_log "$dir" "$dir/sm1-home" 260000
+  out=$(run_clear "$dir" tick)
+  assert_equals "" "$out" "a readable token-account mate does not need an error notification"
+  wait_for_file "$dir/home/state/supervisor-clear/sm1.restarted" || fail "the over-limit token-account mate was not restarted"
+  assert_contains "$(log_of "$dir")" $'sm1\t260000\trestart-requested\thard' "the ordinary-root conversation must drive the hard-limit restart"
+  FM_SUPERVISOR_CLEAR_RETRY=0 run_clear "$dir" tick >/dev/null
+  sleep 0.2
+  assert_equals 1 "$(wc -l < "$dir/fake/restarts" | tr -d ' ')" "a reading from before its restart must not trigger another restart"
+  pass "token-account mates are measured from ordinary logs and pre-restart readings are ignored"
+}
+
+test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it() {
+  local dir out
+  dir=$(make_case unreadable)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  out=$(run_clear "$dir" tick)
+  assert_equals "" "$out" "one failed read is not reported yet"
+  run_clear "$dir" tick >/dev/null
+  out=$(run_clear "$dir" tick)
+  assert_contains "$out" "check: supervisor-clear: the conversation size for second mate sm1 could not be read for three consecutive passes" "three failed reads need one actionable notice"
+  assert_contains "$(log_of "$dir")" $'sm1\t-\tsize-unreadable' "the failure must be recorded"
+  assert_equals "" "$(run_clear "$dir" tick)" "the same unreadable streak must not notify repeatedly"
+  write_log "$dir" "$dir/sm1-home" 100000
+  run_clear "$dir" tick >/dev/null
+  assert_absent "$dir/home/state/supervisor-clear/sm1.unreadable" "a successful read must clear the streak"
+  pass "a sustained unreadable local mate is reported once and a good read clears it"
+}
+
 test_mate_attempts_are_spaced_and_old_readings_ignored() {
   local dir
   dir=$(make_case mate-retry)
@@ -424,6 +459,8 @@ fm_test_run \
   test_idle_mate_over_soft_is_restarted_on_its_profile \
   test_busy_mate_waits_until_hard \
   test_mate_attempts_are_spaced_and_old_readings_ignored \
+  test_op_account_mate_uses_ordinary_logs_and_old_restart_reading_is_ignored \
+  test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it \
   test_failed_restart_with_the_mate_running_is_logged_as_a_failure \
   test_main_is_asked_once_per_level \
   test_thresholds_come_from_config \
