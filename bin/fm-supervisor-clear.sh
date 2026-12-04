@@ -123,7 +123,7 @@ now() { date +%s; }
 # One log line: who, tokens before, event, detail.
 CHECK_EMITTED=0
 emit_check() {  # <line>
-  [ "$CHECK_EMITTED" -eq 0 ] || return 0
+  [ "$CHECK_EMITTED" -eq 0 ] || return 1
   printf '%s\n' "$1"
   CHECK_EMITTED=1
 }
@@ -279,10 +279,10 @@ mates_tick() {
         case "$unreadable" in ''|*[!0-9]*) unreadable=0 ;; esac
         unreadable=$((unreadable + 1))
         marker_write "$id.unreadable" "$unreadable" || true
-        if [ "$unreadable" -ge 3 ] && [ ! -e "$DIR/$id.unreadable-reported" ]; then
+        if [ "$unreadable" -ge 3 ] && [ ! -e "$DIR/$id.unreadable-reported" ] &&
+          emit_check "check: supervisor-clear: the conversation size for second mate $id could not be read for three consecutive passes, so its clear limit cannot be enforced."; then
           marker_write "$id.unreadable-reported" "$t" || true
           log_event "$id" - size-unreadable "conversation size unavailable for three consecutive passes"
-          emit_check "check: supervisor-clear: the conversation size for second mate $id could not be read for three consecutive passes, so its clear limit cannot be enforced."
         fi
       fi
       continue
@@ -354,10 +354,11 @@ main_tick() {
   backend=$(fm_meta_get "$rec" backend)
   if [ "$harness" != claude ] || { [ "$backend" != tmux ] && [ "$backend" != herdr ]; }; then
     if [ "$OBS_TOKENS" -ge "$HARD" ] && [ -z "$told" ]; then
-      marker_write main.told "$t" || return 0
-      log_event main "$OBS_TOKENS" captain-told "cannot type /clear on ${harness:-unknown} in ${backend:-unknown}"
-      emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and this runtime (%s in %s) cannot be cleared automatically. Tell the captain in one line that main needs a fresh conversation (/clear).\n' \
-        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")" "${harness:-unknown}" "${backend:-unknown}")"
+      if emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and this runtime (%s in %s) cannot be cleared automatically. Tell the captain in one line that main needs a fresh conversation (/clear).\n' \
+        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")" "${harness:-unknown}" "${backend:-unknown}")"; then
+        marker_write main.told "$t" || return 0
+        log_event main "$OBS_TOKENS" captain-told "cannot type /clear on ${harness:-unknown} in ${backend:-unknown}"
+      fi
     fi
     return 0
   fi
@@ -365,10 +366,11 @@ main_tick() {
   if [ -n "$saved" ]; then
     skipped=$(marker_read main.skipped 2>/dev/null || true)
     if [ "$OBS_TOKENS" -ge "$HARD" ] && [ -n "$skipped" ] && [ "$skipped" -ge "$saved" ] && [ -z "$told" ]; then
-      marker_write main.told "$t" || return 0
-      log_event main "$OBS_TOKENS" captain-told "$(sed -n '1s/^[0-9]* //p' "$DIR/main.skipped")"
-      emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and /clear could not be typed safely (%s). Tell the captain in one line that main needs a /clear.\n' \
-        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")" "$(sed -n '1s/^[0-9]* //p' "$DIR/main.skipped")")"
+      if emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and /clear could not be typed safely (%s). Tell the captain in one line that main needs a /clear.\n' \
+        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")" "$(sed -n '1s/^[0-9]* //p' "$DIR/main.skipped")")"; then
+        marker_write main.told "$t" || return 0
+        log_event main "$OBS_TOKENS" captain-told "$(sed -n '1s/^[0-9]* //p' "$DIR/main.skipped")"
+      fi
     fi
     clear_lock="$DIR/main.clearing"
     if [ -e "$clear_lock" ]; then
@@ -384,25 +386,26 @@ main_tick() {
   if [ "$asked_level" = hard ]; then
     asked=$(marker_read main.asked 2>/dev/null || true)
     if [ -z "$told" ] && [ -n "$asked" ] && [ $((t - asked)) -ge "$RETRY_SECS" ]; then
-      marker_write main.told "$t" || return 0
-      log_event main "$OBS_TOKENS" captain-told "main did not record a save"
-      emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and main has not recorded that its open work is saved, so /clear has not been typed. Tell the captain in one line that main needs a /clear.\n' \
-        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")")"
+      if emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and main has not recorded that its open work is saved, so /clear has not been typed. Tell the captain in one line that main needs a /clear.\n' \
+        "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")")"; then
+        marker_write main.told "$t" || return 0
+        log_event main "$OBS_TOKENS" captain-told "main did not record a save"
+      fi
     fi
     return 0
   fi
   if [ -f "$DIR/main.asked" ] && [ "$level" = soft ]; then
     return 0
   fi
-  marker_write main.asked "$t $level" || return 0
-  log_event main "$OBS_TOKENS" asked "$level"
   if [ "$level" = hard ]; then
     emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit. Finish the step you are on, write down the open work held only in this conversation (the /stow skill'"'"'s Open-record persistence section only), run bin/fm-supervisor-clear.sh saved, and end the turn; /clear is then typed into this pane at its next idle moment.\n' \
-      "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")")"
+      "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")")" || return 0
   else
     emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens (cleared from %s, always before %s). Write down the open work held only in this conversation (the /stow skill'"'"'s Open-record persistence section only), run bin/fm-supervisor-clear.sh saved, and end the turn; /clear is then typed into this pane at its next idle moment.\n' \
-      "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$SOFT")" "$(fmt_tokens "$HARD")")"
+      "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$SOFT")" "$(fmt_tokens "$HARD")")" || return 0
   fi
+  marker_write main.asked "$t $level" || return 0
+  log_event main "$OBS_TOKENS" asked "$level"
 }
 
 # Pane reads for the /clear guard. PANE_WHY names the first failed condition.
@@ -569,10 +572,10 @@ cmd_tick() {
     return 0
   elif [ "$rc" -ne 0 ]; then
     line="config/supervisor-clear is invalid ($POLICY_ERROR)"
-    if [ "$(cat "$DIR/.policy-error" 2>/dev/null || true)" != "$line" ]; then
+    if [ "$(cat "$DIR/.policy-error" 2>/dev/null || true)" != "$line" ] &&
+      emit_check "$(printf 'check: supervisor-clear: %s, so no supervisor is being cleared; fix or remove the file (docs/configuration.md "Supervisor clear policy").\n' "$line")"; then
       printf '%s\n' "$line" > "$DIR/.policy-error"
       log_event policy - invalid "$POLICY_ERROR"
-      emit_check "$(printf 'check: supervisor-clear: %s, so no supervisor is being cleared; fix or remove the file (docs/configuration.md "Supervisor clear policy").\n' "$line")"
     fi
     return 0
   fi

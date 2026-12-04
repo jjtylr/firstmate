@@ -269,7 +269,24 @@ test_tick_emits_at_most_one_check_line() {
   out=$(run_clear "$dir" tick)
   assert_equals 1 "$(printf '%s\n' "$out" | grep -c '^check:')" "one tick must emit no more than one check line"
   assert_contains "$out" 'second mate sm1 could not be read' "the first actionable notification should be retained"
-  pass "a tick emits at most one check line across mate and main conditions"
+  out=$(run_clear "$dir" tick)
+  assert_equals 1 "$(printf '%s\n' "$out" | grep -c '^check:')" "the suppressed main notice must be retried next tick"
+  assert_contains "$out" "main's conversation is at 210,000 tokens" "main's ask must not be lost"
+
+  local other
+  other=$(make_case two-mates)
+  arm_restart_recorder "$other"
+  add_mate "$other" sm1 idle
+  add_mate "$other" sm2 idle
+  mkdir -p "$other/home/state/supervisor-clear"
+  printf '2\n' > "$other/home/state/supervisor-clear/sm1.unreadable"
+  printf '2\n' > "$other/home/state/supervisor-clear/sm2.unreadable"
+  out=$(run_clear "$other" tick)
+  assert_contains "$out" 'second mate sm1 could not be read' "first unreadable mate must be reported first"
+  assert_not_contains "$out" 'second mate sm2 could not be read' "only one mate line may be emitted per tick"
+  out=$(run_clear "$other" tick)
+  assert_contains "$out" 'second mate sm2 could not be read' "suppressed mate notice must be retried next tick"
+  pass "suppressed notices remain unrecorded until emitted on a later tick"
 }
 
 test_failed_restart_with_the_mate_running_is_logged_as_a_failure() {
