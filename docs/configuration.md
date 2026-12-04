@@ -1502,6 +1502,22 @@ Keep the export root private and never serve it directly.
 The schema is versioned for compatible readers, but it is not a Firstmate command API and no Firstmate reader consumes it.
 [`architecture.md`](architecture.md#read-only-record-exports) describes the mechanism boundary; [`bin/fm-record-export.sh`](../bin/fm-record-export.sh) owns the exact allowlist, schema, path checks, publication, and retention mechanics.
 
+## Quiet empty watcher recovery (config/quiet-empty-recovery)
+
+Create this home-local, gitignored file to let the watcher settle a provably empty restart without waking main.
+Remove it to restore ordinary restart notices on the next recovery.
+The [recovery episode contract](watcher-continuity.md#recovery-episode-acknowledgement) describes what qualifies.
+The flag defaults to off and is not inherited by secondmate homes.
+
+## Wake packet (config/wake-packet)
+
+Create this home-local, gitignored file to append a small current-context section to main's wake drain for rows tied to a recorded local worker.
+The packet includes the worker state, recorded pull request, and work-list row; it excludes secondmate and branch-granted rows.
+It adds no GitHub reads and does not acknowledge anything.
+If a lookup fails or takes too long, the ordinary drain still stands on its own.
+Remove the file to turn the packet off on the next drain.
+The flag defaults to off and is not inherited by secondmate homes.
+
 ## Turn-end pane-churn absorb (config/turnend-churn-absorb)
 
 The optional local, gitignored `config/turnend-churn-absorb` presence flag opts this home into a default-off third form of positive work evidence in watcher triage.

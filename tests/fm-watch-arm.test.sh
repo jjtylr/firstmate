@@ -518,6 +518,39 @@ test_rearm_resurfaces_durable_queue_and_remote_open_decision() {
 # liveness beacon, every mktemp and readlink it runs - the lock and marker steps
 # of its first poll and its exit - is delayed, so the cycle outlasts the roughly
 # 8s that a fixed 80-poll wait allows on an idle host.
+test_quiet_empty_recovery() {
+  local mode=$1 dir state out outcome
+  dir=$(make_case "quiet-empty-$mode")
+  state=$dir/state out=$dir/arm.out
+  mkdir -p "$dir/config"
+  [ "$mode" = default ] || touch "$dir/config/quiet-empty-recovery"
+  printf 'pending:downtime:quiet-test\n' > "$state/.watcher-down"
+  case "$mode" in
+    unread) printf 'note: unread answer\n' > "$state/demo.status" ;;
+    ambiguous) ln -s "$dir/missing" "$state/demo.status" ;;
+    outcomes)
+      outcome="$ROOT/bin/fm-branch-outcome.sh"
+      FM_HOME="$dir" "$outcome" append --task demo --verdict captain --summary 'still unprocessed' >/dev/null \
+        || fail "could not seed a captain outcome"
+      FM_HOME="$dir" "$outcome" mark-read --through 1 || fail "could not mark fixture outcome read" ;;
+    queued) append_wake "$state" check inbox:demo 'check: captain inbox note demo' ;;
+  esac
+  start_rearm_arm "$dir" "$state" "$dir/fakebin" "$out"
+  if [ "$mode" = empty ]; then
+    wait_for_file_text "$state/.watch-triage.log" 'settled empty downtime generation quiet-test' \
+      || fail "the empty restart did not settle: $(cat "$out")"
+    [ "$(cat "$state/.watcher-down")" = acked:downtime:quiet-test ] || fail "quiet recovery did not retire its generation"
+    is_live_non_zombie "$ARM_PID" || fail "the quiet restart did not keep the watcher live"
+    append_wake "$state" check inbox:demo 'check: captain inbox note demo'
+  fi
+  wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" || fail "the $mode recovery did not wake"
+  grep -Fx 'check: rearm-resurface' "$out" >/dev/null || fail "the $mode recovery did not surface: $(cat "$out")"
+  if [ "$mode" = empty ]; then
+    grep -F 'inbox:demo' "$state/.wake-queue" >/dev/null || fail "settlement swallowed a later append"
+  fi
+  pass "watch-arm: quiet empty recovery ($mode)"
+}
+
 test_slow_rearm_recovery_is_still_surfaced() {
   local dir home state fakebin armout first_arm watcher_pid tool real started status
   dir=$(make_case slow-rearm-recovery)
@@ -1977,6 +2010,7 @@ test_attached_arm_still_fails_on_a_wake_it_did_not_deliver
 test_attached_arm_follows_a_slow_live_holder
 test_attached_arm_hands_a_stalled_holder_to_its_replacement
 test_rearm_resurfaces_durable_queue_and_remote_open_decision
+for mode in empty default unread ambiguous outcomes queued; do test_quiet_empty_recovery "$mode"; done
 test_slow_rearm_recovery_is_still_surfaced
 test_marker_publish_failure_retains_recovery_evidence
 test_delivery_gap_wake_is_recovered_once

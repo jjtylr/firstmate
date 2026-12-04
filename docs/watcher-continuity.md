@@ -236,7 +236,7 @@ In its `--claude` mode it cooperates with the auto-arm.
 ## Recovery episode acknowledgement
 
 A recovery episode is one generation of the `state/.watcher-down` marker.
-It is retired only by the generation-bound acknowledgement the drain prints as `WAKE_ACK_REQUIRED`.
+It is normally retired by the generation-bound acknowledgement the drain prints as `WAKE_ACK_REQUIRED`.
 The away return brief treats a still-open handling episode as a wake in progress, not watcher downtime; an open downtime episode remains a gap.
 
 ### Announcement
@@ -248,6 +248,9 @@ If an announced-but-unacknowledged episode has an empty queue, the arm leaves th
 If a durable row arrived after the announcement, the arm opens a fresh pending downtime generation so buried work still resurfaces once.
 A Codex foreground checkpoint skips the announced-episode reopen transition, so an already-announced generation stays announced while the checkpoint continues its bounded supervision.
 Its ordinary arm check still announces a never-announced generation, including one made pending by a durable queue append during the checkpoint.
+With [quiet empty recovery](configuration.md#quiet-empty-watcher-recovery-configquiet-empty-recovery) enabled, an ordinary watcher can settle its just-announced downtime generation without a model wake only when the queue is empty, status has no unpresented bytes, backstop event or open decision, and no inbox note or unread or unprocessed branch outcome is waiting.
+Uncertain evidence keeps the normal wake, including rows still held by the branch, unreadable records, or a generation that changed during inspection.
+Settlement is logged and rechecks the generation and queue under both locks; it consumes no rows or presentation cursors and does not change the handling-successor transition.
 
 ### Generation reuse
 
