@@ -117,7 +117,7 @@ add_mate() {  # <case-dir> <id> <busy|idle>
   local dir=$1 id=$2 smhome="$1/$2-home"
   mkdir -p "$smhome"
   {
-    echo "window=fmses:fm-$id"
+    echo 'window=%7'
     echo "endpoint_task_id=$id"
     echo "worktree=$smhome"
     echo "harness=claude"
@@ -194,6 +194,46 @@ test_busy_mate_waits_until_hard() {
   pass "a busy mate waits for its idle moment until the hard size"
 }
 
+test_op_account_mate_uses_ordinary_logs_and_old_restart_reading_is_ignored() {
+  local dir out
+  dir=$(make_case op-account)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  printf 'account=op://vault/item/field\n' >> "$dir/home/state/sm1.meta"
+  write_log "$dir" "$dir/sm1-home" 260000
+  out=$(run_clear "$dir" tick)
+  assert_equals "" "$out" "a readable token-account mate does not need an error notification"
+  wait_for_file "$dir/home/state/supervisor-clear/sm1.restarted" || fail "the over-limit token-account mate was not restarted"
+  assert_contains "$(log_of "$dir")" $'sm1\t260000\trestart-requested\thard' "the ordinary-root conversation must drive the hard-limit restart"
+  FM_SUPERVISOR_CLEAR_RETRY=0 run_clear "$dir" tick >/dev/null
+  sleep 0.2
+  assert_equals 1 "$(wc -l < "$dir/fake/restarts" | tr -d ' ')" "a reading from before its restart must not trigger another restart"
+  pass "token-account mates are measured from ordinary logs and pre-restart readings are ignored"
+}
+
+test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it() {
+  local dir out
+  dir=$(make_case unreadable)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  out=$(run_clear "$dir" tick)
+  assert_equals "" "$out" "one failed read is not reported yet"
+  run_clear "$dir" tick >/dev/null
+  out=$(run_clear "$dir" tick)
+  assert_contains "$out" "check: supervisor-clear: the conversation size for second mate sm1 could not be read for three consecutive passes" "three failed reads need one actionable notice"
+  assert_contains "$(log_of "$dir")" $'sm1\t-\tsize-unreadable' "the failure must be recorded"
+  local pass_number
+  for pass_number in 4 5 6 7; do
+    out=$(run_clear "$dir" tick)
+    assert_equals "" "$out" "unreadable pass $pass_number must not notify repeatedly"
+  done
+  assert_present "$dir/home/state/supervisor-clear/sm1.unreadable-reported" "the reported marker must persist through seven passes"
+  write_log "$dir" "$dir/sm1-home" 100000
+  run_clear "$dir" tick >/dev/null
+  assert_absent "$dir/home/state/supervisor-clear/sm1.unreadable" "a successful read must clear the streak"
+  pass "a sustained unreadable local mate is reported once and a good read clears it"
+}
+
 test_mate_attempts_are_spaced_and_old_readings_ignored() {
   local dir
   dir=$(make_case mate-retry)
@@ -218,6 +258,37 @@ test_mate_attempts_are_spaced_and_old_readings_ignored() {
 
 # A restart that did not complete but left the mate running is a failure: it is
 # logged with its reason, and never recorded as a restart.
+test_tick_emits_at_most_one_check_line() {
+  local dir out
+  dir=$(make_case one-check)
+  arm_restart_recorder "$dir"
+  add_mate "$dir" sm1 idle
+  write_main_record "$dir"
+  write_log "$dir" "$dir/home" 210000
+  printf '2\n' > "$dir/home/state/supervisor-clear/sm1.unreadable"
+  out=$(run_clear "$dir" tick)
+  assert_equals 1 "$(printf '%s\n' "$out" | grep -c '^check:')" "one tick must emit no more than one check line"
+  assert_contains "$out" 'second mate sm1 could not be read' "the first actionable notification should be retained"
+  out=$(run_clear "$dir" tick)
+  assert_equals 1 "$(printf '%s\n' "$out" | grep -c '^check:')" "the suppressed main notice must be retried next tick"
+  assert_contains "$out" "main's conversation is at 210,000 tokens" "main's ask must not be lost"
+
+  local other
+  other=$(make_case two-mates)
+  arm_restart_recorder "$other"
+  add_mate "$other" sm1 idle
+  add_mate "$other" sm2 idle
+  mkdir -p "$other/home/state/supervisor-clear"
+  printf '2\n' > "$other/home/state/supervisor-clear/sm1.unreadable"
+  printf '2\n' > "$other/home/state/supervisor-clear/sm2.unreadable"
+  out=$(run_clear "$other" tick)
+  assert_contains "$out" 'second mate sm1 could not be read' "first unreadable mate must be reported first"
+  assert_not_contains "$out" 'second mate sm2 could not be read' "only one mate line may be emitted per tick"
+  out=$(run_clear "$other" tick)
+  assert_contains "$out" 'second mate sm2 could not be read' "suppressed mate notice must be retried next tick"
+  pass "suppressed notices remain unrecorded until emitted on a later tick"
+}
+
 test_failed_restart_with_the_mate_running_is_logged_as_a_failure() {
   local dir line
   dir=$(make_case mate-failed)
@@ -424,6 +495,9 @@ fm_test_run \
   test_idle_mate_over_soft_is_restarted_on_its_profile \
   test_busy_mate_waits_until_hard \
   test_mate_attempts_are_spaced_and_old_readings_ignored \
+  test_op_account_mate_uses_ordinary_logs_and_old_restart_reading_is_ignored \
+  test_unreadable_local_mate_is_reported_once_and_good_reading_resets_it \
+  test_tick_emits_at_most_one_check_line \
   test_failed_restart_with_the_mate_running_is_logged_as_a_failure \
   test_main_is_asked_once_per_level \
   test_thresholds_come_from_config \

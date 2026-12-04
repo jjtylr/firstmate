@@ -99,6 +99,21 @@ pin = tmp / 'claude-pin'
 log(pin, 'claude', cwd, 'claude-sonnet-5-5', dict(input_tokens=12))
 assert read(meta('pinned', harness='claude', worktree=cwd, account=pin))['tokens'] == 12
 
+# A 1Password account reference is recorded without resolving or exposing its
+# credential; Claude sessions still live under the ordinary log root.
+op_cwd = '/workspace/secondmate'
+op_meta = meta('op-account', harness='claude', kind='secondmate', home=op_cwd,
+               worktree='/unused', account='op://vault/item/field')
+op_root = login / '.claude'
+old_op_log = log(op_root, 'claude', op_cwd, 'claude-opus-5-5',
+                 dict(input_tokens=900000), filename='before-restart.jsonl')
+os.utime(old_op_log, (now - 1000, now - 1000))
+new_op_log = log(op_root, 'claude', op_cwd, 'claude-opus-5-5',
+                 dict(input_tokens=250001), filename='after-restart.jsonl')
+os.utime(new_op_log, (now, now))
+row = read(op_meta)
+assert row['tokens'] == 250001 and row['over_threshold'] is True, row
+
 # Fake SSH exercises fm-on's real argv routing without a network or live agent.
 remote_home = tmp / 'remote-home'
 (remote_home / 'state/parent-route').mkdir(parents=True)
