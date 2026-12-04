@@ -1305,6 +1305,26 @@ _fm_recovery_marker_arm_check() {
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
 }
 
+# Settle only the announced generation the watcher inspected, with no queue
+# rows at all (including branch grants and malformed rows). A later append
+# must either veto settlement here or publish a fresh pending generation.
+fm_recovery_marker_settle_empty() {  # <marker> <announced-downtime-token>
+  local marker=$1 expected=$2 lock="$1.lock" rc=1
+  case "$expected" in announced:downtime:*) ;; *) return 1 ;; esac
+  fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || return 1
+  if fm_lock_try_acquire "$lock"; then
+    if { { [ ! -e "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ]; } \
+      || { [ -f "$FM_WAKE_QUEUE" ] && [ -r "$FM_WAKE_QUEUE" ] \
+        && [ ! -L "$FM_WAKE_QUEUE" ] && [ ! -s "$FM_WAKE_QUEUE" ]; }; } \
+      && fm_recovery_marker_read "$marker" && [ "$FM_RECOVERY_MARKER_TOKEN" = "$expected" ]; then
+      _fm_recovery_marker_write_locked "$marker" downtime "${expected##*:}" acked && rc=0
+    fi
+    fm_lock_release "$lock"
+  fi
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  return "$rc"
+}
+
 # Apply the owner-documented announced-episode arm transition atomically with
 # the queue read. Handling successors and foreground checkpoints must not call
 # this transition.

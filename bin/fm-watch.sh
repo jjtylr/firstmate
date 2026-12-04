@@ -4186,6 +4186,34 @@ rerecord_device_shifted_pr_poll() {  # <id>
   return 0
 }
 
+# The ordinary re-arm wake also covers decision/status/outcome-only recovery.
+# Prove those surfaces empty before settling; never use -s alone for a read
+# failure, and never consume rows, inbox notes, or outcome cursors here.
+settle_empty_downtime() {  # <announced-downtime-token>
+  local token=$1 record outcomes
+  [ -e "$CONFIG/quiet-empty-recovery" ] || return 1
+  case "$token" in announced:downtime:*) ;; *) return 1 ;; esac
+  [ ! -s "$FM_WAKE_QUEUE" ] || return 1
+  if [ -e "$STATE/inbox" ] || [ -L "$STATE/inbox" ]; then
+    [ -d "$STATE/inbox" ] && [ -r "$STATE/inbox" ] && [ -x "$STATE/inbox" ] \
+      && [ ! -L "$STATE/inbox" ] || return 1
+    for record in "$STATE/inbox/"*.note; do
+      if [ -e "$record" ] || [ -L "$record" ]; then return 1; fi
+    done
+  fi
+  status_recovery_proven_empty "$STATE" || return 1
+  for record in "$STATE/branch-outcomes.jsonl" "$STATE/.branch-outcomes-cursor" "$STATE/.branch-outcomes-processed"; do
+    if [ -e "$record" ] || [ -L "$record" ]; then
+      [ -f "$record" ] && [ -r "$record" ] && [ ! -L "$record" ] || return 1
+    fi
+  done
+  outcomes=$(fm_run_timed 2 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-branch-outcome.sh" present </dev/null 2>/dev/null) || return 1
+  [ -z "$outcomes" ] || return 1
+  fm_recovery_marker_settle_empty "$WATCHER_DOWNTIME_MARKER" "$token" || return 1
+  triage_log "rearm-resurface: settled empty downtime generation ${token##*:}"
+}
+
 resurface_after_downtime() {
   # Handling successors already have a predecessor-delivered wake on the way.
   # Re-announcing from this cycle is what turned a lost handshake into an
@@ -4207,6 +4235,10 @@ resurface_after_downtime() {
       exit 1
     fi
     [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || return 0
+  fi
+  if settle_empty_downtime "$FM_RECOVERY_MARKER_TOKEN"; then
+    WATCHER_RECOVERY_PENDING=0
+    return 0
   fi
   wake "check: rearm-resurface"
 }

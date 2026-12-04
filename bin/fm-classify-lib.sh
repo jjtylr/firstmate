@@ -1700,13 +1700,17 @@ EOF
   return 0
 }
 
-status_presentation_snapshot() {  # <state>
-  local state=$1 f task size ident exclude
+status_presentation_snapshot() {  # <state> [strict]
+  local state=$1 mode=${2:-} f task size ident exclude
+  if [ "$mode" = strict ]; then [ -r "$state" ] && [ -x "$state" ] || return 1; fi
   exclude=$(status_scan_parent_channel_exclude "$state")
   for f in "$state"/*.status; do
-    [ -e "$f" ] || continue
+    [ -e "$f" ] || { [ "$mode" = strict ] && [ -L "$f" ]; } || continue
     [ "$f" = "$exclude" ] && continue
-    [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || continue
+    if ! { [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ]; }; then
+      [ "$mode" != strict ] || return 1
+      continue
+    fi
     task=$(basename "$f"); task="${task%.status}"
     size=$(_fm_status_file_size "$f") || return 1
     size=${size//[[:space:]]/}
@@ -2237,6 +2241,38 @@ EOF
   done <<EOF
 $snapshot
 EOF
+}
+
+# Conservative read-only proof for empty downtime recovery. Require the actual
+# presentation manifest, not the independent legacy decision-fold cursor.
+# An unpresented byte (even routine prose), an unproved backstop, or a fold
+# that would need to ingest new bytes is not evidence of emptiness.
+status_recovery_proven_empty() {  # <state>
+  local state=$1 snapshot current task endpoint ident f offset open verb
+  snapshot=$(status_presentation_snapshot "$state" strict) || return 1
+  while IFS=$'\t' read -r task endpoint ident; do
+    [ -n "$task" ] || continue
+    [ "$endpoint" -ne 0 ] || continue
+    f="$state/$task.status"
+    [ -f "$state/.status-presentation-cursor" ] || return 1
+    offset=$(status_presentation_cursor_offset "$f") || return 1
+    [ "$offset" = "$endpoint" ] || return 1
+    offset=$(status_open_decisions_cursor_offset "$f") || return 1
+    [ "$offset" = "$endpoint" ] || return 1
+    open=$(status_open_decisions_incremental "$f" "$endpoint") || return 1
+    [ -z "$open" ] || return 1
+    status_snapshot_latest_event "$f" "$endpoint" "$ident" || return 1
+    verb=$(status_line_verb "$FM_STATUS_SNAPSHOT_EVENT_LINE")
+    [ -n "$verb" ] || return 1
+    if status_is_captain_relevant "$FM_STATUS_SNAPSHOT_EVENT_LINE"; then
+      offset=$(status_outcome_backstop_cursor_offset "$f") || return 1
+      [ "$offset" -ge "$FM_STATUS_SNAPSHOT_EVENT_ENDPOINT" ] || return 1
+    fi
+  done <<EOF
+$snapshot
+EOF
+  current=$(status_presentation_snapshot "$state" strict) || return 1
+  [ "$current" = "$snapshot" ]
 }
 
 # --- unread status lines since the presentation cursor ----------------------

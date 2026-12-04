@@ -358,6 +358,58 @@ test_atomic_double_drain() {
   pass "concurrent drains replay until one post-handling acknowledgement consumes records"
 }
 
+test_main_wake_packet() {
+  local dir state raw
+  dir=$(make_case wake-packet)
+  state=$dir/state
+  mkdir -p "$dir/data" "$dir/config"
+  printf 'kind=ship\npr=https://github.com/example/project/pull/7\n' > "$state/demo.meta"
+  printf 'kind=secondmate\n' > "$state/mate.meta"
+  printf 'kind=ship\n' > "$state/branch.meta"
+  append_wake "$state" signal demo.status 'signal: demo'
+  append_wake "$state" signal mate.status 'signal: mate'
+  append_wake "$state" signal branch.status 'signal: branch'
+  FM_HOME="$dir" "$GRANT" activate "$$" packet || fail "could not activate packet test grant"
+  FM_HOME="$dir" "$GRANT" publish packet 3 || fail "could not publish packet test grant"
+  cp "$state/.wake-queue" "$dir/queue.before"
+  cat > "$dir/fakebin/tasks-axi" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  'show demo')
+    printf '  title: Example work item\n  state: in_flight\n'
+    if [ "${PACKET_BACKLOG_FAIL:-0}" = 1 ]; then
+      printf 'called\n' > "$FM_HOME/backlog-called"
+      exec sleep 20
+    fi
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$dir/fakebin/tasks-axi"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir" "$DRAIN" > "$dir/default.out" 2> "$dir/default.err" \
+    || fail "default drain failed"
+  touch "$dir/config/wake-packet"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir" "$DRAIN" > "$dir/packet.out" 2> "$dir/packet.err" \
+    || fail "packet drain failed"
+  raw=$(grep -F 'row 1 demo:' "$dir/packet.out") || fail "packet omitted local demo context"
+  assert_contains "$raw" 'state: unknown' 'packet includes current worker state'
+  assert_contains "$raw" 'https://github.com/example/project/pull/7' 'packet includes recorded PR'
+  assert_contains "$raw" 'Example work item' 'packet includes work-list row'
+  ! grep -E '^row [23] (mate|branch):' "$dir/packet.out" >/dev/null || fail "packet added secondmate or branch context"
+  ! grep -F 'WAKE PACKET' "$dir/default.out" >/dev/null || fail "packet is not opt-in"
+  grep '^WAKE_ACK_REQUIRED:' "$dir/default.err" > "$dir/ack.before" || fail "ordinary drain omitted acknowledgement"
+  grep '^WAKE_ACK_REQUIRED:' "$dir/packet.err" > "$dir/ack.packet" || fail "packet drain omitted acknowledgement"
+  cmp -s "$dir/ack.before" "$dir/ack.packet" || fail "packet changed the acknowledgement target"
+  PACKET_BACKLOG_FAIL=1 PATH="$dir/fakebin:$PATH" FM_HOME="$dir" "$DRAIN" > "$dir/fallback.out" 2> "$dir/fallback.err" \
+    || fail "packet timeout broke the drain"
+  [ -e "$dir/backlog-called" ] || fail "packet did not attempt its bounded read"
+  cmp -s "$dir/default.out" "$dir/fallback.out" || fail "packet timeout did not preserve the ordinary drain"
+  grep '^WAKE_ACK_REQUIRED:' "$dir/fallback.err" > "$dir/ack.fallback" || fail "fallback drain omitted acknowledgement"
+  cmp -s "$dir/ack.before" "$dir/ack.fallback" || fail "packet timeout changed the acknowledgement target"
+  cmp -s "$dir/queue.before" "$state/.wake-queue" || fail "packet consumed queue rows"
+  pass "wake packet enriches main rows only and falls back after timeout without consuming them"
+}
+
 test_drain_dedupes_obvious_duplicates() {
   local dir state out count
   dir=$(make_case dedupe)
@@ -3891,6 +3943,7 @@ test_not_working_stale_enqueue_before_suppressor
 test_check_output_is_queued
 test_multiline_check_output_wakes_as_one_line
 test_atomic_double_drain
+test_main_wake_packet
 test_drain_dedupes_obvious_duplicates
 test_drain_presents_every_distinct_check_payload
 test_drain_asserts_watcher_liveness

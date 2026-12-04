@@ -16,6 +16,8 @@
 # locked drain rotates such leftovers away before doing anything else.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
+# With config/wake-packet, append at most 1900 bytes of current local worker
+# context after ordinary main presentation; discard it on error or a 4s bound.
 set -u
 
 SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
@@ -1131,5 +1133,14 @@ printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --a
 
 (print_status_presentation "$RAW_ROWS") || true
 print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+if [ "$ACTOR" = main ] && [ -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/wake-packet" ] \
+  && DRAIN_TMP=$(mktemp "${TMPDIR:-/tmp}/fm-wake-packet.XXXXXX"); then
+  if fm_run_timed 4 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-wake-packet.sh" <<< "$RAW_ROWS" > "$DRAIN_TMP" 2>/dev/null; then
+    command cat "$DRAIN_TMP" || true
+  fi
+  rm -f -- "$DRAIN_TMP"
+  DRAIN_TMP=
+fi
 assert_watcher_liveness
 exit "$BRANCH_OUTCOMES_RC"
