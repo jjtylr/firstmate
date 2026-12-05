@@ -4,7 +4,8 @@
 #   fm-claude-token-launch.sh check <op://ref> <claude> <probe-dir>
 #   fm-claude-token-launch.sh launch <op://ref> [Claude arguments...]
 # `check` runs under the calling library's deadline in a clean environment;
-# `launch` runs in the pane after ambient credentials are shed.
+# `launch` runs in the pane after ambient credentials are shed, and exports
+# FM_CLAUDE_ACCOUNT=<op://ref> so the session's usage capture names its account.
 set +ax
 set -u
 
@@ -43,5 +44,8 @@ if [ "$mode" = check ]; then
     fail 'Claude did not accept the OAuth token in the sign-in check (claude auth status)'
   fi
 else
+  # The reference, never the token, names this session's account to the usage
+  # capture (bin/fm-account-usage-capture.sh) its status line runs.
+  export FM_CLAUDE_ACCOUNT=$ref
   CLAUDE_CODE_OAUTH_TOKEN=$oauth exec claude "$@"
 fi
