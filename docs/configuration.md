@@ -118,6 +118,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Per-task steering-inbox records under `state/<id>.inbox/` (`bin/fm-task-inbox-lib.sh`).
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
+- The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
 
@@ -3462,6 +3463,31 @@ Arm the check once per home with `bin/fm-usage-warner.sh arm`.
 That writes `state/usage-warner.check.sh` and binds its bytes with `bin/fm-check-register.sh`, so the existing watcher polls it on its normal cadence and turns a crossing into a `check:` wake; no separate schedule is involved.
 `arm` refuses on any platform other than macOS.
 `bin/fm-usage-warner.sh disarm` removes the shim, its trust binding, and the de-dupe record (`state/.usage-warner`).
+
+## Claude account usage capture (state/account-usage)
+
+This records each Claude account's five-hour and weekly use from the sessions running on it, including an account a worker reaches only through a 1Password token, which no `quota-axi` read can see.
+It is opt-in on two fronts: a status-line command must call the capture, and the collector's LaunchAgent must be installed.
+
+- The capture, [`bin/fm-account-usage-capture.sh`](../bin/fm-account-usage-capture.sh), takes a status-line command's JSON input on stdin and records its `rate_limits` under the session's account label, printing nothing and always exiting 0.
+  Add it to the Claude status-line command as `printf '%s' "$input" | <code root>/bin/fm-account-usage-capture.sh >/dev/null 2>&1` after the command has read its input into `input`.
+- The label uses `config/claude-accounts`' vocabulary: the `op://` reference [`bin/fm-claude-token-launch.sh`](../bin/fm-claude-token-launch.sh) exports as `FM_CLAUDE_ACCOUNT`, else a non-default `CLAUDE_CONFIG_DIR`, else `ordinary`.
+  A session started on a token by any other launcher carries no label and is recorded as `ordinary`.
+- The collector, [`bin/fm-account-usage-collect.sh`](../bin/fm-account-usage-collect.sh), runs every 300 seconds once installed with `bin/fm-account-usage-collect.sh install` (macOS LaunchAgent `dev.firstmate.account-usage`; `uninstall` removes it).
+- [`bin/fm-account-usage.sh`](../bin/fm-account-usage.sh) prints one line per account: each window's used percent, its reset, and how long ago a session last reported it.
+
+The folder is `<code root>/state/account-usage`, or `FM_ACCOUNT_USAGE_DIR` when set.
+It follows the code root the status-line command names rather than `FM_HOME`, because every session on the machine writes to it whichever home dispatched that session.
+
+| Path | Contents |
+| --- | --- |
+| `captures/<session id>.json` | The newest limits one session reported; removed after 8 days untouched |
+| `latest.json` | The kept reading per account and window |
+| `history.jsonl` | One line each time an account window's used percent or reset time changes |
+| `snapshots/<account>.json` | A `quota-axi` cache-format file per account, read with `QUOTA_AXI_SNAPSHOT=<file> quota-axi --provider claude --json` |
+
+A reading is only as fresh as the last session on that account: with no session running, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.
+The merge rule, record formats, and LaunchAgent details are owned by the scripts' headers, starting with [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh).
 
 ## Mail plane (.env)
 
