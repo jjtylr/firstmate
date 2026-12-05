@@ -3250,6 +3250,29 @@ test_secondmate_merge_reports_upward_once() {
   pass "a merge a secondmate home performs itself is reported upward exactly once"
 }
 
+# A secondmate home holding config/parent-channel-quiet merges and registers
+# the PR as usual, but neither the PR-ready line nor the merged line reaches the
+# parent channel; the merge is still recorded so a repeat stays silent.
+test_quiet_secondmate_merge_reports_nothing_upward() {
+  local case_dir replies url
+  url=https://github.com/example/repo/pull/65
+  case_dir=$(make_home_case secondmate-merge-quiet remote)
+  mkdir -p "$case_dir/home/config"
+  : >"$case_dir/home/config/parent-channel-quiet"
+  add_gh_mocks "$case_dir" 5656565656565656565656565656565656565656
+  : >"$case_dir/gh-axi.log"
+  replies="$case_dir/state/parent-replies.status"
+
+  FM_TEST_HOME="$case_dir/home" run_pr_merge "$case_dir" task-x1 "$url" \
+    >"$case_dir/stdout" 2>"$case_dir/stderr" || fail "secondmate-merge-quiet: merge failed"
+
+  [ ! -s "$replies" ] \
+    || fail "secondmate-merge-quiet: a quiet home reported routine build news upward: $(cat "$replies")"
+  [ -e "$case_dir/state/task-x1.pr-poll-merge-notified" ] \
+    || fail "secondmate-merge-quiet: the quiet merge was not recorded as handled"
+  pass "a quiet secondmate home merges without a PR-ready or merged line upward"
+}
+
 test_secondmate_merge_reports_on_the_local_route() {
   local case_dir parent_status url
   url=https://github.com/example/repo/pull/62
@@ -5533,6 +5556,7 @@ test_allow_no_pipeline_is_attended_only_and_gitlab_only() {
 
 test_gitlab_head_override_args_refuse_before_recording
 test_secondmate_merge_reports_upward_once
+test_quiet_secondmate_merge_reports_nothing_upward
 test_secondmate_merge_reports_on_the_local_route
 test_gitlab_merge_reports_upward
 test_queued_gitlab_merge_leaves_the_poll_armed

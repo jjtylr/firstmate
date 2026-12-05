@@ -651,7 +651,8 @@ fm_pr_check_ready_line_waits_for_green() {
 # publish the child's PR-ready line with the canonical URL just recorded, so it
 # reaches the parent whether or not the mate model appends anything
 # (bin/fm-parent-channel-lib.sh). A main home has no channel and this is a
-# silent no-op there. The poll is armed either way; a channel that cannot be
+# silent no-op there, as it is in a home holding config/parent-channel-quiet.
+# The poll is armed either way; a channel that cannot be
 # written is reported as actionable, and bin/fm-inactive-reconcile.sh still
 # delivers the child's own ready line on the next supervision poll.
 READY_LINE="done [key=child-pr-$ID]: child $ID PR ready: $URL"
@@ -661,7 +662,7 @@ PR_YOLO=$(grep '^yolo=' "$META" | tail -1 | cut -d= -f2- || true)
 [ -z "$PR_YOLO" ] || READY_LINE="$READY_LINE yolo=$(fm_parent_channel_clean_note "$PR_YOLO")"
 READY_RC=0
 if ! fm_pr_check_ready_line_waits_for_green; then
-  fm_parent_channel_report "$FM_HOME" "$STATE" "$READY_LINE" || READY_RC=$?
+  fm_parent_channel_routine "$FM_HOME" "$STATE" "$READY_LINE" || READY_RC=$?
 fi
 case "$READY_RC" in
   0|1) ;;

@@ -337,7 +337,8 @@ publish_parent_hold() {  # <task-id> <occurrence> <verb> <note> [until-date]
   ledger_hold "$id" "$verb" "$until"
   head="$verb [key=captain-hold-$id-$occurrence]"
   [ -z "$until" ] || head="$head [until=$until]"
-  fm_parent_channel_report "$FM_HOME" "$STATE" \
+  # A config/parent-channel-quiet home keeps its holds on its own board only.
+  fm_parent_channel_routine "$FM_HOME" "$STATE" \
     "$head: captain hold $id: $(fm_parent_channel_clean_note "$note")" \
     "captain-hold-$id-$occurrence" || rc=$?
   case "$rc" in
