@@ -97,7 +97,8 @@ fm_merge_outcome_report() {  # <home> <state> <task-id> <pr-url> <origin> [autho
     return 0
   fi
 
-  if [ -n "$destination" ]; then
+  # A config/parent-channel-quiet home records the merge without the parent line.
+  if [ -n "$destination" ] && ! fm_parent_channel_quiet "$home"; then
     fm_parent_channel_append_once "$destination" "$(status_stamp_line "$line")" || status=1
   fi
   if [ "$status" -eq 0 ] && { [ "$origin" = poll ] || [ -z "$destination" ]; }; then

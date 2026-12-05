@@ -3596,6 +3596,76 @@ test_secondmate_home_teardown_delivers_final_line_or_refuses() {
   pass "a secondmate home's teardown delivers the child's final line or refuses until it can"
 }
 
+# With config/parent-channel-quiet a secondmate home's teardown does not
+# refuse for a child's routine done line it never delivers (the channel path is
+# a directory here, so any delivery attempt would fail), while a failed child's
+# final line still reaches the parent. run_teardown pins this home's config
+# to the case dir, so the opt-in lives there.
+test_quiet_secondmate_home_teardown_skips_routine_line_only() {
+  local case_dir rc channel wt_head
+
+  case_dir=$(make_case mate-teardown-quiet-done)
+  configure_secondmate_home "$case_dir" local "$case_dir/parent"
+  mkdir -p "$case_dir/parent/state/mate-x.status" "$case_dir/config"
+  : > "$case_dir/config/parent-channel-quiet"
+  channel="$case_dir/parent/state/mate-x.status"
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "merged work"
+  wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  printf 'done: PR https://github.com/example/repo/pull/9 checks green\n' > "$case_dir/state/task-x1.status"
+  set +e
+  FM_HOME="$case_dir/home" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "mate-teardown-quiet-done: teardown refused a quiet routine line: $(cat "$case_dir/stderr")"
+  [ -d "$channel" ] && [ -z "$(ls -A "$channel")" ] \
+    || fail "mate-teardown-quiet-done: a quiet home tried to deliver the routine line"
+  [ ! -e "$case_dir/state/task-x1.meta" ] || fail "mate-teardown-quiet-done: teardown left the task record"
+
+  case_dir=$(make_case mate-teardown-quiet-failed)
+  configure_secondmate_home "$case_dir" local "$case_dir/parent"
+  mkdir -p "$case_dir/parent/state" "$case_dir/config"
+  : > "$case_dir/config/parent-channel-quiet"
+  channel="$case_dir/parent/state/mate-x.status"
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "merged work"
+  wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  printf 'failed: build broke\n' > "$case_dir/state/task-x1.status"
+  set +e
+  FM_HOME="$case_dir/home" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "mate-teardown-quiet-failed: teardown should succeed: $(cat "$case_dir/stderr")"
+  sed -E 's/ \[at=[0-9]+\]//' "$channel" | grep -Eq '^failed \[key=child-outcome-task-x1-failed-[0-9a-f]{8}\]: child task-x1 failed: build broke' \
+    || fail "mate-teardown-quiet-failed: a quiet home withheld a failed child's final line: $(cat "$channel" 2>/dev/null)"
+  pass "a quiet secondmate home's teardown skips a routine done line but still delivers a failure"
+}
+
+# With config/parent-channel-quiet, registering a PR in a secondmate home arms
+# the poll but publishes no PR-ready line and reports no channel problem.
+test_quiet_secondmate_pr_registration_publishes_nothing() {
+  local case_dir channel url
+  url=https://github.com/example/repo/pull/7
+  case_dir=$(make_case mate-pr-ready-quiet)
+  configure_secondmate_home "$case_dir" local "$case_dir/parent"
+  mkdir -p "$case_dir/parent/state" "$case_dir/home/config"
+  : > "$case_dir/home/config/parent-channel-quiet"
+  channel="$case_dir/parent/state/mate-x.status"
+  write_meta "$case_dir" no-mistakes ship
+  wt_commit_file "$case_dir" feature.txt hello "add feature"
+  add_gh_pr_merged_for_head "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+    PATH="$case_dir/fakebin:$PATH" "$PR_CHECK" task-x1 "$url" > "$case_dir/pr-check.out" 2> "$case_dir/pr-check.err" \
+    || fail "mate-pr-ready-quiet: fm-pr-check failed: $(cat "$case_dir/pr-check.err")"
+  grep -q '^armed:' "$case_dir/pr-check.out" || fail "mate-pr-ready-quiet: poll was not armed"
+  [ ! -s "$channel" ] || fail "mate-pr-ready-quiet: a quiet home published the ready line: $(cat "$channel")"
+  ! grep -q '^actionable:' "$case_dir/pr-check.err" \
+    || fail "mate-pr-ready-quiet: a quiet registration reported a channel problem"
+  pass "fm-pr-check publishes no PR-ready line from a quiet secondmate home"
+}
+
 test_teardown_missing_busy_sidecar_completes() {
   local case_dir gen rc
   case_dir=$(make_case missing-busy-sidecar)
@@ -6840,6 +6910,8 @@ test_secondmate_pr_registration_publishes_ready_line
 test_secondmate_pr_ready_line_waits_for_green_when_opted_in
 test_secondmate_pr_ready_line_follows_green_report_with_trailing_text
 test_secondmate_home_teardown_delivers_final_line_or_refuses
+test_quiet_secondmate_home_teardown_skips_routine_line_only
+test_quiet_secondmate_pr_registration_publishes_nothing
 test_teardown_missing_busy_sidecar_completes
 test_teardown_retires_polytoken_wiring_on_pool_return
 test_teardown_preserves_tracked_polytoken_layer

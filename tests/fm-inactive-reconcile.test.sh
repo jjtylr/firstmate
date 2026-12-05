@@ -529,6 +529,42 @@ test_secondmate_ledger_delivery_carries_report_and_failure() {
   pass "ledger delivery carries the report pointer, the failed verb, and each new terminal line"
 }
 
+# With config/parent-channel-quiet, a ship child's done line is recorded as
+# delivered without reaching the parent, while a failed child, a scout's
+# findings, and a child that ended silently still do; the teardown-side report
+# then owes nothing for the quiet line.
+test_parent_channel_quiet_keeps_only_exceptions() {
+  local scout_key boom_key
+  make_world parent-quiet; bind_secondmate local
+  : > "$MATE/config/parent-channel-quiet"
+  write_child "$MATE" ship 'done: PR https://example.test/owner/repo/pull/1 checks green'
+  write_child "$MATE" boom 'failed: build broke'
+  write_child "$MATE" scout 'done: report written'
+  sed 's/^kind=ship$/kind=scout/' "$MATE/state/scout.meta" > "$MATE/state/scout.meta.tmp"
+  mv "$MATE/state/scout.meta.tmp" "$MATE/state/scout.meta"
+  mkdir -p "$MATE/data/scout"
+  printf '# findings\n' > "$MATE/data/scout/report.md"
+  write_child "$MATE" silent 'working: compiling'
+  age "$MATE/state/scout.meta"
+  FM_FAKE_CREW_STATE='failed' run_reconcile "$MATE" --startup
+  ! grep -q 'child-outcome-ship-' "$MAIN/state/mate.status" \
+    || fail "a quiet home delivered a ship child's done line: $(cat "$MAIN/state/mate.status")"
+  reported_outcome_key "$MATE" ship 'done' >/dev/null \
+    || fail "a quiet home did not record the ship child's done line as delivered"
+  boom_key=$(reported_outcome_key "$MATE" boom failed) || fail "failed receipt key missing"
+  sed -E 's/ \[at=[0-9]+\]//' "$MAIN/state/mate.status" | grep -Fq "failed [key=$boom_key]: child boom failed: build broke" \
+    || fail "a quiet home withheld a failed child: $(cat "$MAIN/state/mate.status")"
+  scout_key=$(reported_outcome_key "$MATE" scout 'done') || fail "scout receipt key missing"
+  sed -E 's/ \[at=[0-9]+\]//' "$MAIN/state/mate.status" | grep -Fq "done [key=$scout_key]: child scout done: report written" \
+    || fail "a quiet home withheld scout findings: $(cat "$MAIN/state/mate.status")"
+  sed -E 's/ \[at=[0-9]+\]//' "$MAIN/state/mate.status" | grep -Fq 'failed [key=inactive-outcome-mate-silent-failed]: inactive terminal child=silent' \
+    || fail "a quiet home withheld a child that ended silently: $(cat "$MAIN/state/mate.status")"
+  run_report "$MATE" ship || fail "teardown-side report refused a quiet ship done line"
+  ! grep -q 'child-outcome-ship-' "$MAIN/state/mate.status" \
+    || fail "teardown-side report delivered a quiet ship done line"
+  pass "config/parent-channel-quiet withholds a ship done line but keeps failed, scout, and silent-end lines"
+}
+
 # Children whose ready lines differ only in what config/pr-register-scan opts
 # into: a ready line after one naming the recorded PR, a ready line beside a
 # recorded PR the log never named, a GitLab ready line after one naming the
@@ -1493,6 +1529,7 @@ test_secondmate_unterminated_prose_reports_run_outcome
 test_inactive_receipt_ignores_later_status_prose
 test_busy_child_does_not_starve_later_ledger_outcomes
 test_secondmate_ledger_delivery_carries_report_and_failure
+test_parent_channel_quiet_keeps_only_exceptions
 test_pr_field_requires_recorded_pr_or_ready_signal_line
 test_terminal_line_during_state_read_yields_to_ledger_delivery
 test_terminal_line_after_inactive_delivery_is_not_reported_twice

@@ -565,6 +565,13 @@ report_child_ledger_locked() { # <id> <meta>
   elif [ "$?" -eq 2 ]; then
     return 1
   fi
+  # A ship child's done is routine build news that a config/parent-channel-quiet
+  # home records as delivered without the append; failed and scout lines stay.
+  if [ "$state" = "done" ] && [ "$(meta_field "$meta" kind)" != scout ] \
+    && fm_parent_channel_quiet "$FM_HOME"; then
+    mark_reported "$RECORD_PENDING" || return 1
+    return 0
+  fi
   note=$(clean_field "$(status_line_note "$last")")
   mode=$(clean_field "$(meta_field "$meta" mode)")
   yolo=$(clean_field "$(meta_field "$meta" yolo)")

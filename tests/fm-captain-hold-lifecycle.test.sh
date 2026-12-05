@@ -1560,6 +1560,37 @@ EOF
   pass "a secondmate home publishes each hold occurrence and its answer on the parent channel"
 }
 
+# A secondmate home holding config/parent-channel-quiet keeps its holds and
+# their answers on its own board: the hold and answer still succeed locally,
+# but neither reaches the parent channel.
+test_quiet_secondmate_home_keeps_holds_off_the_parent_channel() {
+  local parent mate fakebin channel decision
+  parent=$(make_home quiet-parent-channel)
+  mate="$TMP_ROOT/quiet-channel-mate-home"
+  mkdir -p "$mate/data" "$mate/state" "$mate/config" "$mate/projects"
+  fm_test_tasks_toml "$mate/.tasks.toml"
+  printf '# Synthetic secondmate home\n' > "$mate/AGENTS.md"
+  printf 'quiet-mate\n' > "$mate/.fm-secondmate-home"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$parent" \
+    > "$mate/.fm-secondmate-parent"
+  : > "$mate/config/parent-channel-quiet"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$mate/data/backlog.md"
+  fakebin=$(fm_fakebin "$mate")
+  fm_fake_exit0 "$fakebin" tmux treehouse no-mistakes gh gh-axi
+  channel="$parent/state/quiet-mate.status"
+  decision="$mate/decision.txt"
+
+  run_captain "$mate" hold quiet-call --title "Choose the quiet release" \
+    --reason "quiet choice pending" --repo sample >/dev/null \
+    || fail "quiet mate hold failed"
+  assert_grep 'quiet-call' "$mate/data/backlog.md" "the quiet mate did not record its hold locally"
+  printf 'ship it\n' > "$decision"
+  run_captain "$mate" answer quiet-call --decision-file "$decision" >/dev/null \
+    || fail "quiet mate answer failed"
+  [ ! -s "$channel" ] || fail "a quiet mate published a hold or answer to the parent: $(cat "$channel")"
+  pass "a quiet secondmate home keeps holds and answers off the parent channel"
+}
+
 test_secondmate_reconcile_publishes_before_request_retirement() {
   local parent mate channel evidence out show rc request
   parent=$(make_home reconcile-parent-channel)
@@ -2856,6 +2887,7 @@ test_completion_replaces_a_pair_recorded_after_pr
 test_terminal_single_owner_status_decision_does_not_block_empty_inventory
 test_secondmate_hold_stays_in_authoritative_home
 test_secondmate_home_publishes_holds_and_answers
+test_quiet_secondmate_home_keeps_holds_off_the_parent_channel
 test_secondmate_reconcile_publishes_before_request_retirement
 test_bound_channel_answers_close_at_answer_time
 test_reconcile_never_closes_through_the_keyed_answer_intake

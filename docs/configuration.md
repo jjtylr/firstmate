@@ -12,7 +12,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [several Claude accounts](#several-claude-accounts-configclaude-accounts), [several Codex accounts](#several-codex-accounts-configcodex-accounts), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [supervisor start cuts](#supervisor-start-cuts-configsupervisor-claude-keep), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [supervisor clear policy](#supervisor-clear-policy-configsupervisor-clear), [idle worker compaction](#idle-worker-compaction-configidle-worker-compact), and [Calm preference](#calm-preference-configcalm) |
-| Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
+| Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [quiet parent channel](#quiet-parent-channel-configparent-channel-quiet) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
 | Running a long spec build one fresh session per Done-when item | [Session-by-session builds](#session-by-session-builds-configsession-runner) |
@@ -1436,6 +1436,15 @@ A registration made earlier publishes nothing, and registering again after the g
 The `direct-PR` and `local-only` modes and Gerrit changes are unaffected.
 The child's own `done` line still reaches the parent through `bin/fm-inactive-reconcile.sh`.
 The flag is a home-local preference and is not inherited by secondmate homes; [`bin/fm-pr-check.sh`](../bin/fm-pr-check.sh) owns the mechanics.
+
+## Quiet parent channel (config/parent-channel-quiet)
+
+The optional local, gitignored `config/parent-channel-quiet` presence flag opts a secondmate home out of sending routine build news and captain holds to its parent.
+Create it with `touch "$FM_HOME/config/parent-channel-quiet"` in the secondmate home, or in a remote secondmate's own home on its machine; remove it to restore the default.
+It is off by default, and a main home has no parent channel, so the flag changes nothing there.
+With the flag present, the home records a ship child's PR ready, review ready, parked, `done:`, and merged lines, and its captain holds and their answers, as delivered without appending them to the parent channel, and teardown does not refuse for them.
+A failed child, a child that ended silently, scout findings, marked replies to the parent, and anything the mate appends itself still reach the parent.
+The flag is home-local and is not inherited by other secondmate homes; [`docs/secondmate-parent-channel.md`](secondmate-parent-channel.md) owns which outcome each publisher delivers.
 
 ## Task status archive (config/status-archive)
 

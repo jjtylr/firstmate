@@ -28,6 +28,13 @@
 # The mate's own appends are reserved for judgement (bin/fm-brief.sh charter).
 # docs/secondmate-parent-channel.md records the design and its coverage.
 #
+# QUIET OPT-IN. A home holding config/parent-channel-quiet publishes only the
+# exceptions: routine build news (a ship child's done, PR or review ready line,
+# a merged PR, a parked lane) and captain holds with their answers are recorded
+# locally as delivered without an append, through fm_parent_channel_routine
+# below. A failed child, a child that ended silently, scout findings, marked
+# replies, and the mate's own appends are unchanged.
+#
 # THE CHANNEL. It is resolved from the home's own durable identity and parent
 # binding, never from a caller's choice:
 #   - the .fm-secondmate-home marker names the mate's id in its parent home;
@@ -194,4 +201,19 @@ fm_parent_channel_report() {  # <home> <state> <line> [key]
   destination=$(fm_parent_channel_destination "$home" "$state") || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   fm_parent_channel_append_once "$destination" "$(status_stamp_line "$line")" "$key" || return 4
+}
+
+# True (0) when <home> holds the config/parent-channel-quiet opt-in, honoring
+# FM_CONFIG_OVERRIDE as every other home-local presence flag does. A remote
+# mate reads its own home's file, since these publishers run there.
+fm_parent_channel_quiet() {  # <home>
+  [ -e "${FM_CONFIG_OVERRIDE:-$1/config}/parent-channel-quiet" ]
+}
+
+# fm_parent_channel_report for a routine line the quiet opt-in suppresses:
+# returns 0 without appending when <home> is quiet, so a caller records the
+# outcome as delivered and teardown owes the parent nothing.
+fm_parent_channel_routine() {  # <home> <state> <line> [key]
+  fm_parent_channel_quiet "$1" && return 0
+  fm_parent_channel_report "$@"
 }
