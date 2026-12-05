@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Tests for the Claude account usage capture: bin/fm-account-usage-capture.sh
 # (run by the status line), bin/fm-account-usage-collect.sh (the collector and
-# its LaunchAgent), bin/fm-account-usage.sh (the print), and the account label
-# bin/fm-claude-token-launch.sh exports. Every case uses its own capture folder
+# its LaunchAgent), bin/fm-account-usage.sh (the print), the account label
+# bin/fm-claude-token-launch.sh exports, and the dispatch-time fallback read
+# bin/fm-account-usage-fallback.sh. Every case uses its own capture folder
 # through FM_ACCOUNT_USAGE_DIR; no case reads a real account, credential, or
-# status line, and the launcher case runs against stub security, op, and claude.
+# status line, and the launcher and fallback cases run against stub security,
+# op, curl, and claude, so no request is ever sent.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -14,6 +16,7 @@ CAPTURE="$ROOT/bin/fm-account-usage-capture.sh"
 COLLECT="$ROOT/bin/fm-account-usage-collect.sh"
 PRINT="$ROOT/bin/fm-account-usage.sh"
 LAUNCH="$ROOT/bin/fm-claude-token-launch.sh"
+FALLBACK="$ROOT/bin/fm-account-usage-fallback.sh"
 TMP_ROOT=$(fm_test_tmproot fm-account-usage)
 ACCT2='op://firstmate/claude-account-2/credential'
 ACCT2_SLUG='op-firstmate-claude-account-2-credential'
@@ -220,6 +223,138 @@ test_token_launcher_exports_the_account_reference() {
   pass "token launcher: exports FM_CLAUDE_ACCOUNT with the op:// reference it launched with"
 }
 
+# fallback_bin <case> [curl-delay] -> prints a fakebin whose security and op
+# hand out a stub token and whose curl logs each call, its arguments, its
+# environment, and its stdin, then answers with rate-limit headers (36% of the
+# five-hour window and 45% of the week used). A file `no-headers` in the case
+# makes it answer without them.
+fallback_bin() {
+  local case_dir=$1 delay=${2:-0} bin
+  bin=$(fm_fakebin "$case_dir")
+  printf '#!/bin/sh\necho service-key\n' > "$bin/security"
+  printf '#!/bin/sh\necho stub-oauth-value\n' > "$bin/op"
+  cat > "$bin/curl" <<SH
+#!/bin/sh
+echo call >> '$case_dir/curl.calls'
+printf '%s\n' "\$*" >> '$case_dir/curl.args'
+printf '%s|%s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${CLAUDE_CODE_OAUTH_TOKEN-unset}" >> '$case_dir/curl.env'
+cat >> '$case_dir/curl.stdin'
+sleep $delay
+if [ -f '$case_dir/no-headers' ]; then printf 'HTTP/2 400\r\n\r\n'; exit 0; fi
+printf 'HTTP/2 200\r\nanthropic-ratelimit-unified-5h-utilization: 0.36\r\nanthropic-ratelimit-unified-5h-reset: $((NOW + 9000))\r\nanthropic-ratelimit-unified-7d-utilization: 0.45\r\nanthropic-ratelimit-unified-7d-reset: $((NOW + 90000))\r\n\r\n'
+SH
+  chmod +x "$bin/security" "$bin/op" "$bin/curl"
+  printf '%s\n' "$bin"
+}
+
+# fallback <case> <bin> [VAR=value...]: run the fallback for account 2 with
+# a Claude config folder and token in the caller's environment, which the
+# read must not use.
+fallback() {
+  local case_dir=$1 bin=$2
+  shift 2
+  env PATH="$bin:$PATH" FM_ACCOUNT_USAGE_DIR="$case_dir/usage" CLAUDE_CONFIG_DIR="$case_dir/main-login" \
+    CLAUDE_CODE_OAUTH_TOKEN=ambient-token "$@" "$FALLBACK" "$ACCT2"
+}
+
+curl_calls() {
+  if [ -f "$1/curl.calls" ]; then wc -l < "$1/curl.calls" | tr -d ' '; else echo 0; fi
+}
+
+test_fallback_reads_a_stale_account_once() {
+  local dir bin out rec
+  dir=$(new_dir fallback-read)
+  bin=$(fallback_bin "$dir")
+  out=$(fallback "$dir" "$bin") || fail "the fallback read should succeed: $out"
+  assert_equals read "$out" "an account with no reading is read"
+  assert_equals 1 "$(curl_calls "$dir")" "exactly one request is sent"
+  rec="$dir/usage/captures/fm-fallback-$ACCT2_SLUG.json"
+  assert_equals "$ACCT2" "$(jq -r .account "$rec")" "the reading is recorded under the account's reference"
+  assert_equals '[36,45]' "$(jq -c '[.rate_limits.five_hour.used_percentage, .rate_limits.seven_day.used_percentage]' "$rec")" \
+    "the header fractions become used percents"
+  assert_equals '[36,45]' "$(jq -c '[.providers[0].windows[].percentUsed]' "$dir/usage/snapshots/$ACCT2_SLUG.json")" \
+    "the collector has already written the account's snapshot"
+  assert_grep 'header = "Authorization: Bearer stub-oauth-value"' "$dir/curl.stdin" "the token reaches curl as config on stdin"
+  if grep -q stub-oauth-value "$dir/curl.args"; then fail "the token must never be a curl argument"; fi
+  assert_equals 'unset|unset' "$(cat "$dir/curl.env")" "the read runs with no Claude config folder and no environment token"
+  if grep -rq stub-oauth-value "$dir/usage"; then fail "the token must never be written to the usage folder"; fi
+  pass "fallback: a stale account is read once, recorded as a capture, and its snapshot refreshed"
+}
+
+test_fallback_skips_a_fresh_account() {
+  local dir bin out
+  dir=$(new_dir fallback-fresh)
+  bin=$(fallback_bin "$dir")
+  capture "$dir/usage" "$ACCT2" "$(status_json s-two 36 $((NOW + 3000)) 45 $((NOW + 90000)))"
+  set_captured_at "$dir/usage" s-two $(($(date +%s) - 1700))
+  out=$(fallback "$dir" "$bin") || fail "the fallback should succeed: $out"
+  assert_equals fresh "$out" "a reading under 30 minutes old needs no read"
+  set_captured_at "$dir/usage" s-two $((NOW - 1900))
+  out=$(fallback "$dir" "$bin") || fail "the fallback should succeed: $out"
+  assert_equals read "$out" "a reading over 30 minutes old is refreshed"
+  assert_equals 1 "$(curl_calls "$dir")" "only the stale reading spent a request"
+  pass "fallback: a session's reading under 30 minutes old is used without a request"
+}
+
+test_fallback_runs_at_most_once_in_ten_minutes() {
+  local dir bin out stamp
+  dir=$(new_dir fallback-limit)
+  bin=$(fallback_bin "$dir")
+  : > "$dir/no-headers"
+  out=$(fallback "$dir" "$bin"); expect_code 1 $? "a response without limits fails"
+  assert_contains "$out" "failed: Claude account $ACCT2: the response carried no usage limits" "the failure names its reason"
+  assert_absent "$dir/usage/captures/fm-fallback-$ACCT2_SLUG.json" "a failed read records nothing"
+  rm -f "$dir/no-headers"
+  out=$(fallback "$dir" "$bin") || fail "a limited fallback exits 0: $out"
+  assert_equals limited "$out" "a failed attempt still counts toward the ten minutes"
+  assert_equals 1 "$(curl_calls "$dir")" "no second request inside ten minutes"
+  stamp="$dir/usage/fallback/$ACCT2_SLUG.last"
+  printf '%s\n' $(($(date +%s) - 590)) > "$stamp"
+  out=$(fallback "$dir" "$bin")
+  assert_equals limited "$out" "nine minutes fifty after the last attempt is still inside the limit"
+  printf '%s\n' $(($(date +%s) - 601)) > "$stamp"
+  out=$(fallback "$dir" "$bin") || fail "the fallback should read again: $out"
+  assert_equals read "$out" "ten minutes after the last attempt the account may be read again"
+  assert_equals 2 "$(curl_calls "$dir")" "two requests in all"
+  rm -rf "$dir/usage/captures" "$dir/usage/latest.json"
+  out=$(fallback "$dir" "$bin")
+  assert_equals limited "$out" "a reading gone stale right after a read still waits out the ten minutes"
+  assert_equals 2 "$(curl_calls "$dir")" "no third request"
+  pass "fallback: at most one read per account in ten minutes, counting failed attempts"
+}
+
+test_fallback_concurrent_dispatches_share_one_read() {
+  local dir bin a b
+  dir=$(new_dir fallback-concurrent)
+  bin=$(fallback_bin "$dir" 2)
+  fallback "$dir" "$bin" > "$dir/a.out" &
+  a=$!
+  fallback "$dir" "$bin" > "$dir/b.out" &
+  b=$!
+  wait "$a" || fail "the first concurrent fallback should succeed"
+  wait "$b" || fail "the second concurrent fallback should succeed"
+  assert_equals 1 "$(curl_calls "$dir")" "two concurrent dispatches send one request"
+  assert_equals 'fresh read' "$(cat "$dir/a.out" "$dir/b.out" | sort | tr '\n' ' ' | sed 's/ $//')" \
+    "one caller reads and the other waits for the lock and finds the reading fresh"
+  assert_absent "$dir/usage/fallback/$ACCT2_SLUG.lock" "the lock is released"
+  pass "fallback: concurrent dispatches share one read under the account's lock"
+}
+
+test_fallback_gives_up_on_a_held_lock() {
+  local dir bin out
+  dir=$(new_dir fallback-busy)
+  bin=$(fallback_bin "$dir")
+  mkdir -p "$dir/usage/fallback/$ACCT2_SLUG.lock"
+  out=$(fallback "$dir" "$bin" FM_ACCOUNT_USAGE_FALLBACK_WAIT=1) || fail "a busy fallback exits 0: $out"
+  assert_equals busy "$out" "a lock held past the wait gives up"
+  assert_equals 0 "$(curl_calls "$dir")" "no request while another read holds the lock"
+  touch -t "$(date -r $((NOW - 300)) +%Y%m%d%H%M.%S 2>/dev/null || date -d @$((NOW - 300)) +%Y%m%d%H%M.%S)" \
+    "$dir/usage/fallback/$ACCT2_SLUG.lock"
+  out=$(fallback "$dir" "$bin" FM_ACCOUNT_USAGE_FALLBACK_WAIT=1) || fail "a stale lock is taken over: $out"
+  assert_equals read "$out" "a lock older than two minutes is taken over"
+  pass "fallback: a held lock makes the caller give up, and an abandoned one is taken over"
+}
+
 fm_test_run \
   test_capture_records_each_account_label \
   test_capture_writes_nothing_it_cannot_trust \
@@ -229,4 +364,9 @@ fm_test_run \
   test_snapshot_is_accepted_by_quota_axi \
   test_print_shows_each_account \
   test_launchagent_runs_the_collector_every_300s \
-  test_token_launcher_exports_the_account_reference
+  test_token_launcher_exports_the_account_reference \
+  test_fallback_reads_a_stale_account_once \
+  test_fallback_skips_a_fresh_account \
+  test_fallback_runs_at_most_once_in_ten_minutes \
+  test_fallback_concurrent_dispatches_share_one_read \
+  test_fallback_gives_up_on_a_held_lock

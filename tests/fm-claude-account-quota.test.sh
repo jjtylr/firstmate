@@ -5,7 +5,10 @@
 #
 # A fake quota-axi answers from <root>/quota.json, the way the real
 # --profile-only read answers from that root's own credential file, and logs
-# the root and arguments of every read.
+# the root and arguments of every read. Without --profile-only it answers from
+# the QUOTA_AXI_SNAPSHOT file, the way a 1Password token entry is read from its
+# usage snapshot. Stub security, op, and curl stand in front of the real ones,
+# so no case can reach a real token or spend a request.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -13,6 +16,10 @@ set -u
 
 TMP_ROOT=$(fm_test_tmproot fm-claude-account-quota)
 TOOL="$ROOT/bin/fm-claude-account-quota.sh"
+CAPTURE="$ROOT/bin/fm-account-usage-capture.sh"
+COLLECT="$ROOT/bin/fm-account-usage-collect.sh"
+ACCT2=op://firstmate/claude-account-2/credential
+ACCT2_SLUG=op-firstmate-claude-account-2-credential
 
 # new_case <name> -> sets CASE HOME_DIR FAKEBIN
 new_case() {
@@ -22,13 +29,55 @@ new_case() {
   mkdir -p "$HOME_DIR/config" "$FAKEBIN" "$CASE/user-home"
   cat > "$FAKEBIN/quota-axi" <<SH
 #!/usr/bin/env bash
-printf '%s %s %s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" >> '$CASE/reads'
+printf '%s %s %s token=%s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" "\${CLAUDE_CODE_OAUTH_TOKEN-unset}" >> '$CASE/reads'
+if [ "\$*" = '--provider claude --json' ]; then
+  [ -f "\$QUOTA_AXI_SNAPSHOT" ] || exit 1
+  jq '{schemaVersion: 5, providers: [.providers[] | {provider, quotaSemantics: {status: "known",
+    effectiveAvailability: [{scope: "all_models", status: "known",
+      effectivePercentRemaining: ([.windows[].percentRemaining] | min),
+      runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}]}' "\$QUOTA_AXI_SNAPSHOT"
+  exit
+fi
 [ ! -f "\$CLAUDE_CONFIG_DIR/sleep" ] || sleep "\$(cat "\$CLAUDE_CONFIG_DIR/sleep")"
 [ -f "\$CLAUDE_CONFIG_DIR/quota.json" ] || exit 1
 cat "\$CLAUDE_CONFIG_DIR/quota.json"
 [ ! -f "\$CLAUDE_CONFIG_DIR/exit-1" ] || exit 1
 SH
   chmod +x "$FAKEBIN/quota-axi"
+  # The token path's stubs fail by default and log every call.
+  printf '#!/bin/sh\necho call >> "%s/security.calls"\nexit 1\n' "$CASE" > "$FAKEBIN/security"
+  printf '#!/bin/sh\necho stub-oauth-value\n' > "$FAKEBIN/op"
+  printf '#!/bin/sh\necho call >> "%s/curl.calls"\nexit 7\n' "$CASE" > "$FAKEBIN/curl"
+  chmod +x "$FAKEBIN/security" "$FAKEBIN/op" "$FAKEBIN/curl"
+}
+
+# token_reading <five-used> <week-used> [age-seconds]: record a reading for the
+# token account as its session's status line would, aged by the given seconds,
+# then run the collector so its snapshot is written.
+token_reading() {
+  local now dir="$CASE/usage" f tmp
+  now=$(date +%s)
+  jq -cn --argjson f "$1" --argjson w "$2" --argjson now "$now" '{session_id: "s-two",
+    rate_limits: {five_hour: {used_percentage: $f, resets_at: ($now + 9000)},
+                  seven_day: {used_percentage: $w, resets_at: ($now + 90000)}}}' |
+    FM_ACCOUNT_USAGE_DIR="$dir" FM_CLAUDE_ACCOUNT="$ACCT2" "$CAPTURE"
+  f="$dir/captures/s-two.json"
+  tmp=$(jq -c --argjson t "$((now - ${3:-0}))" '.captured_at = $t' "$f") && printf '%s\n' "$tmp" > "$f"
+  FM_ACCOUNT_USAGE_DIR="$dir" "$COLLECT" run || fail "the collector should run"
+}
+
+# token_read_succeeds <five-utilization> <week-utilization>: the stub token
+# path now answers, and curl returns those rate-limit headers.
+token_read_succeeds() {
+  local now
+  now=$(date +%s)
+  printf '#!/bin/sh\necho service-key\n' > "$FAKEBIN/security"
+  cat > "$FAKEBIN/curl" <<SH
+#!/bin/sh
+echo call >> '$CASE/curl.calls'
+cat > /dev/null
+printf 'HTTP/2 200\r\nanthropic-ratelimit-unified-5h-utilization: $1\r\nanthropic-ratelimit-unified-5h-reset: $((now + 9000))\r\nanthropic-ratelimit-unified-7d-utilization: $2\r\nanthropic-ratelimit-unified-7d-reset: $((now + 90000))\r\n\r\n'
+SH
 }
 
 # account <dir> <all_models-percent> <all_models-spendPriority> [runway] [model-scope-spendPriority] [usableRunwaySeconds]
@@ -74,6 +123,7 @@ rate_limited_account() {
 run_tool() {
   # shellcheck disable=SC2086  # RUN_ENV is split into separate assignments.
   env -i HOME="$CASE/user-home" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" \
+    FM_ACCOUNT_USAGE_DIR="$CASE/usage" CLAUDE_CODE_OAUTH_TOKEN=ambient-token \
     QUOTA_AXI_SNAPSHOT="$CASE/shared-fixture.json" ${RUN_ENV:-} "$TOOL" "$@" 2>&1
 }
 
@@ -187,18 +237,84 @@ test_ordinary_is_measured_from_the_default_root() {
   pass "ordinary is measured from the default ~/.claude root"
 }
 
-test_token_entry_is_unmeasured_without_an_ambient_read() {
-  local out ref=op://firstmate/claude-account-2/credential
-  new_case token
+test_token_entry_reads_its_fresh_snapshot() {
+  local out snap
+  new_case token-fresh
   account "$CASE/user-home/.claude" 50 0.3
-  printf '%s\n' "$ref" 'default ordinary' > "$HOME_DIR/config/claude-accounts"
+  printf '%s\n' "$ACCT2" 'default ordinary' > "$HOME_DIR/config/claude-accounts"
+  token_reading 36 45 600
+  snap="$CASE/usage/snapshots/$ACCT2_SLUG.json"
   out=$(run_tool)
-  assert_contains "$out" "row: $ref  root=(ordinary Claude config)  uncertainty: quota-axi cannot measure a Claude environment token" \
-    "token entries must report uncertainty instead of using the ordinary login"
+  assert_contains "$out" "row: $ACCT2  root=$snap  scope=all_models  status=known  remaining=55%  spendPriority=0.5  runway=through_reset" \
+    "a token entry should print the same rows as any other entry, from its own snapshot"
+  assert_not_contains "$out" "uncertainty" "a ten-minute-old reading carries no uncertainty"
+  assert_not_contains "$out" "unmeasured" "a token entry is no longer unmeasured"
   assert_contains "$out" 'row: ordinary' 'other entries should still be measured'
-  [ "$(wc -l < "$CASE/reads" | tr -d ' ')" = 1 ] || fail 'only the ordinary account should query quota-axi'
+  assert_grep " $snap --provider claude --json token=unset" "$CASE/reads" \
+    "the token entry is read from its snapshot alone, with no environment token"
+  if grep -q "^$CASE/user-home/.claude $snap" "$CASE/reads"; then
+    fail "the snapshot read must not use the ordinary Claude config"
+  fi
+  assert_absent "$CASE/security.calls" "a fresh reading needs no fallback read"
+  assert_absent "$CASE/curl.calls" "a fresh reading spends no request"
   assert_no_choice "$out"
-  pass 'a token entry is unmeasured; the marked ordinary account is read once'
+  pass "a token entry with a fresh reading prints its snapshot's rows without a fallback read"
+}
+
+test_token_entry_flags_a_stale_reading_with_its_age() {
+  local out
+  new_case token-stale
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  token_reading 36 45 7500
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$CASE/usage/snapshots/$ACCT2_SLUG.json  uncertainty: reading is 2h5m old" \
+    "a reading over 30 minutes old should carry an uncertainty row naming its age"
+  assert_contains "$out" "(fallback read: failed: Claude account $ACCT2: login Keychain item" \
+    "the uncertainty should say why the fallback read did not refresh it"
+  assert_contains "$out" "row: $ACCT2  root=$CASE/usage/snapshots/$ACCT2_SLUG.json  scope=all_models  status=known  remaining=55%" \
+    "the stale reading's numbers are still printed"
+  assert_grep call "$CASE/security.calls" "a stale reading should attempt the fallback read"
+  assert_absent "$CASE/curl.calls" "a failed token fetch spends no request"
+  assert_no_lingering_token "$CASE"
+  pass "a stale token reading prints its age and the fallback's outcome as uncertainty"
+}
+
+test_token_entry_is_refreshed_by_the_fallback_read() {
+  local out
+  new_case token-refresh
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  token_reading 36 45 7500
+  token_read_succeeds 0.5 0.7
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$CASE/usage/snapshots/$ACCT2_SLUG.json  scope=all_models  status=known  remaining=30%" \
+    "the fallback's reading should reach the snapshot dispatch reads"
+  assert_not_contains "$out" "uncertainty" "a refreshed reading is current"
+  out=$(run_tool)
+  assert_equals 1 "$(wc -l < "$CASE/curl.calls" | tr -d ' ')" "a second dispatch right after shares the first read"
+  assert_no_lingering_token "$CASE"
+  pass "a stale token reading is refreshed by one fallback read before dispatch reads it"
+}
+
+test_token_entry_without_a_reading_is_uncertain() {
+  local out
+  new_case token-missing
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$CASE/usage/snapshots/$ACCT2_SLUG.json  uncertainty: no usage reading for this account yet (fallback read: failed:" \
+    "a token entry with no snapshot should be disclosed uncertainty"
+  assert_not_contains "$out" "scope=" "no numbers are invented for it"
+  if [ -f "$CASE/reads" ] && grep -q -- "--provider claude --json" "$CASE/reads"; then
+    fail "with no snapshot, quota-axi must not be asked to read one"
+  fi
+  assert_no_choice "$out"
+  pass "a token entry with no reading at all is disclosed uncertainty"
+}
+
+# assert_no_lingering_token <case>: no file the case wrote holds the stub token.
+assert_no_lingering_token() {
+  if grep -rq stub-oauth-value "$1/usage" 2>/dev/null; then
+    fail "the token must never be written to the usage folder"
+  fi
 }
 
 test_absent_or_malformed_lists_refuse() {
@@ -222,7 +338,10 @@ test_the_claude_read_timeout_is_honored
 test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
-test_token_entry_is_unmeasured_without_an_ambient_read
+test_token_entry_reads_its_fresh_snapshot
+test_token_entry_flags_a_stale_reading_with_its_age
+test_token_entry_is_refreshed_by_the_fallback_read
+test_token_entry_without_a_reading_is_uncertain
 test_absent_or_malformed_lists_refuse
 
 echo "# all fm-claude-account-quota tests passed"

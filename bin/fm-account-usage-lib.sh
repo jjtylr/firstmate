@@ -2,9 +2,11 @@
 # fm-account-usage-lib.sh - shared folder, account naming, and reading merge for
 # the Claude account usage capture.
 #
-# Three scripts use it: fm-account-usage-capture.sh (run by the status line of
-# every Claude session), fm-account-usage-collect.sh (the collector, run by a
-# LaunchAgent), and fm-account-usage.sh (the one-line print). The file layout
+# Used by fm-account-usage-capture.sh (run by the status line of every Claude
+# session), fm-account-usage-collect.sh (the collector, run by a LaunchAgent),
+# fm-account-usage.sh (the one-line print), fm-account-usage-fallback.sh (the
+# dispatch-time read), and fm-account-quota-lib.sh (the dispatch quota read,
+# for each account's snapshot path). The file layout
 # and what each file means is owned by docs/configuration.md ("Claude account
 # usage capture"); this header owns the mechanics below.
 #
