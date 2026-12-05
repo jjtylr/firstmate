@@ -13,10 +13,22 @@
 # that root's credential file (no Keychain, refresh, fallback, or cache), so
 # each row is that account's own quota and never the ambient account's; a root
 # quota-axi cannot read there, such as an `ordinary` Claude login kept in the
-# macOS Keychain, is reported unmeasured. 1Password token entries are also
-# unmeasured: --profile-only cannot select an environment token. Do not fetch
-# the token or attempt an ambient read. QUOTA_AXI_SNAPSHOT is removed from
-# each read so a fixture for one account cannot answer for all. quota-axi exits
+# macOS Keychain, is reported unmeasured. QUOTA_AXI_SNAPSHOT is removed from
+# each such read so a fixture for one account cannot answer for all.
+#
+# A 1Password token entry (op://, Claude only) has no credential file, so it is
+# read from that account's usage snapshot, which the Claude account usage
+# capture keeps (docs/configuration.md, "Claude account usage capture"):
+#   QUOTA_AXI_SNAPSHOT=<snapshot> CLAUDE_CONFIG_DIR=<empty folder> \
+#     quota-axi --provider claude --json
+# with CLAUDE_CODE_OAUTH_TOKEN removed, so no login can answer for it; root=
+# names the snapshot file. Just before that read, bin/fm-account-usage-fallback.sh
+# runs for the entry, which spends one tiny request on the account only when no
+# reading is newer than 30 minutes and none was attempted in the last 10; its
+# header owns those limits and the lock. A snapshot whose oldest window reading
+# is over 30 minutes old adds an uncertainty row with its age, and the
+# fallback's outcome when it did not read; a missing snapshot is uncertainty.
+# This never fetches a token itself or attempts an ambient read. quota-axi exits
 # nonzero when it cannot measure a provider, for example when the vendor
 # rate-limits the quota endpoint, yet still prints a valid snapshot naming that
 # state; such a snapshot is kept, so the account is reported unmeasured with the
@@ -38,15 +50,16 @@
 #   where `-` means the snapshot gave no finite time. confidence is the
 #   runway's projectionConfidence, the default TOON's confidence column.
 #   Uncertainty names a failed or invalid read, quota-axi's own unknown or
-#   rate-limited state and reason, a missing <harness> row, or no applicable
-#   scope. A missing quota-axi prints `error: quota-axi not installed` in the
+#   rate-limited state and reason, a missing <harness> row, no applicable
+#   scope, or an old or missing usage snapshot. A missing quota-axi prints `error: quota-axi not installed` in the
 #   block. Readings return 0. Returns 2, with one error, for a missing jq, an
 #   absent list, or a list that bin/fm-worker-account-lib.sh refuses, which is
 #   actionable, never selected around.
 #
 # Data only: this never launches a runner, checks a sign-in, writes a
-# credential, or changes any home or account file. bin/fm-spawn.sh runs the
-# sign-in check for the account a launch names.
+# credential, or changes any home or account file; the fallback read writes
+# only the usage capture folder. bin/fm-spawn.sh runs the sign-in check for the
+# account a launch names.
 #
 # FM_ACCOUNT_QUOTA_SECONDS bounds each read (default 60); for Claude, the older
 # FM_CLAUDE_ACCOUNT_QUOTA_SECONDS is honored when FM_ACCOUNT_QUOTA_SECONDS is unset.
@@ -55,9 +68,14 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-worker-account-lib.sh"
 # shellcheck source=bin/fm-quota-axi-lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-quota-axi-lib.sh"
+# shellcheck source=bin/fm-account-usage-lib.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-account-usage-lib.sh"
+FM_ACCOUNT_QUOTA_BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+FM_ACCOUNT_QUOTA_STALE_SECONDS=1800
 
 fm_account_quota_report() {
   local harness=$1 config=$2 model=$3 file var listed work entry root error rc=0 seconds=60
+  local fallback refreshed
   [ "$harness" != claude ] || seconds=${FM_CLAUDE_ACCOUNT_QUOTA_SECONDS:-60}
   seconds=${FM_ACCOUNT_QUOTA_SECONDS:-$seconds}
   file=$(fm_worker_account_list_file "$harness") || {
@@ -82,15 +100,32 @@ fm_account_quota_report() {
     return 2
   }
 
-  # Every entry becomes {account, root, snapshot} or {account, root, error}.
+  # Every entry becomes {account, root, snapshot} or {account, root, error},
+  # plus, for a token entry, its snapshot's reading time and fallback outcome.
   : > "$work/accounts.jsonl"
+  mkdir "$work/no-login" || {
+    printf 'error: cannot create a scratch directory\n' >&2
+    rm -rf "$work"
+    return 2
+  }
   while IFS= read -r entry; do
     root=$entry
     [ "$entry" != ordinary ] || root="${HOME:?HOME is required to measure the ordinary account}/.$harness"
-    error=
+    error='' fallback='' refreshed=''
     if fm_worker_account_is_op_ref "$entry"; then
-      root='(ordinary Claude config)'
-      error='quota-axi cannot measure a Claude environment token in profile-only mode'
+      fallback=$(fm_run_timed "$seconds" "$FM_ACCOUNT_QUOTA_BIN/fm-account-usage-fallback.sh" "$entry" 2>/dev/null </dev/null |
+        head -n 1)
+      [ -n "$fallback" ] || fallback='failed: the fallback read did not finish'
+      root=$(fm_account_usage_snapshot_path "$entry") || root='(no usage capture folder)'
+      if [ ! -f "$root" ]; then
+        error="no usage reading for this account yet (fallback read: $fallback)"
+      elif fm_run_timed "$seconds" env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$work/no-login" \
+          QUOTA_AXI_SNAPSHOT="$root" quota-axi --provider "$harness" --json > "$work/snapshot.json" 2>/dev/null </dev/null; then
+        fm_quota_json_valid < "$work/snapshot.json" || error="quota-axi returned an invalid snapshot"
+      elif ! fm_quota_json_valid < "$work/snapshot.json"; then
+        error="quota-axi could not read this account's usage snapshot"
+      fi
+      refreshed=$(jq -r '[.providers[]?.state.refreshedAt | strings | fromdate?] | min // empty' "$root" 2>/dev/null) || refreshed=
     elif fm_run_timed "$seconds" env -u QUOTA_AXI_SNAPSHOT "$var=$root" \
         quota-axi --provider "$harness" --profile-only --json > "$work/snapshot.json" 2>/dev/null </dev/null; then
       fm_quota_json_valid < "$work/snapshot.json" || error="quota-axi returned an invalid snapshot"
@@ -100,7 +135,9 @@ fm_account_quota_report() {
     if [ -n "$error" ]; then
       jq -cn --arg account "$entry" --arg root "$root" --arg error "$error" '{account: $account, root: $root, error: $error}'
     else
-      jq -c --arg account "$entry" --arg root "$root" '{account: $account, root: $root, snapshot: .}' "$work/snapshot.json"
+      jq -c --arg account "$entry" --arg root "$root" --arg fallback "$fallback" --arg refreshed "$refreshed" '
+        {account: $account, root: $root, snapshot: .}
+        + (if $refreshed == "" then {} else {refreshed: ($refreshed | tonumber), fallback: $fallback} end)' "$work/snapshot.json"
     fi >> "$work/accounts.jsonl" || {
       printf 'error: cannot record the quota reading for %s\n' "$entry" >&2
       rm -rf "$work"
@@ -108,8 +145,11 @@ fm_account_quota_report() {
     }
   done <<< "$listed"
 
-  jq -rs --arg model "$model" --arg provider "$harness" '
+  jq -rs --arg model "$model" --arg provider "$harness" --argjson now "$(date +%s)" \
+    --argjson stale "$FM_ACCOUNT_QUOTA_STALE_SECONDS" '
     def flat: tostring | gsub("[\t\r\n]"; " ");
+    def age: if . < 3600 then "\(. / 60 | floor)m" elif . < 86400 then "\(. / 3600 | floor)h\(. % 3600 / 60 | floor)m"
+      else "\(. / 86400 | floor)d\(. % 86400 / 3600 | floor)h" end;
     def show($value): ($value // "-") | flat;
     def bare($m): ($m | split("/") | last);
     def applicable($row):
@@ -126,6 +166,9 @@ fm_account_quota_report() {
         if $row == null then "\($head)  uncertainty: no \($provider) quota row"
         else
           applicable($row) as $rows |
+          (.refreshed as $r | .fallback as $f | if $r != null and ($now - $r) > $stale then
+            "\($head)  uncertainty: reading is \($now - $r | age) old (reported \($r | todate)); use can only have grown since\(if $f == "read" then "" else " (fallback read: \($f | flat))" end)"
+           else empty end),
           (if (["known", "partial"] | index($row.quotaSemantics.status)) == null then
             "\($head)  uncertainty: quota \(show($row.quotaSemantics.status))\(if $row.state.status then " (\($row.state.status | flat): \(show($row.state.error)))" else "" end)"
            else empty end),

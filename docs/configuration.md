@@ -2306,7 +2306,7 @@ A home keeps either the list or `config/claude-account`, never both; with both p
 While the list is present, a fresh Claude ship or scout spawn without `--account` uses the declared default, or refuses if there is none.
 Use `--account <entry>` without the `default ` prefix to choose a different entry, for example when the default's allowance is low.
 Firstmate never chooses by file order or falls back to the ambient account.
-The [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure uses [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh), which reads each config directory with `quota-axi --provider claude --profile-only` (`~/.claude` for `ordinary`) and reports 1Password entries as unmeasured because that mode does not read environment tokens.
+The [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure uses [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh), which reads each config directory with `quota-axi --provider claude --profile-only` (`~/.claude` for `ordinary`) and reads a 1Password entry from its [usage snapshot](#claude-account-usage-capture-stateaccount-usage), with a reading over 30 minutes old reported as uncertainty that names its age.
 
 The selected entry must pass the same pre-launch sign-in and raw-command checks as a single pin.
 An undeclared, missing, or signed-out entry refuses rather than falling back to another entry or the ambient account.
@@ -3475,6 +3475,8 @@ It is opt-in on two fronts: a status-line command must call the capture, and the
   A session started on a token by any other launcher carries no label and is recorded as `ordinary`.
 - The collector, [`bin/fm-account-usage-collect.sh`](../bin/fm-account-usage-collect.sh), runs every 300 seconds once installed with `bin/fm-account-usage-collect.sh install` (macOS LaunchAgent `dev.firstmate.account-usage`; `uninstall` removes it).
 - [`bin/fm-account-usage.sh`](../bin/fm-account-usage.sh) prints one line per account: each window's used percent, its reset, and how long ago a session last reported it.
+- The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs only when the dispatch quota read reaches a 1Password entry whose newest reading is over 30 minutes old.
+  It spends one tiny request on that account's token, at most once in ten minutes per account, and records the result as a capture; nothing runs it on a timer.
 
 The folder is `<code root>/state/account-usage`, or `FM_ACCOUNT_USAGE_DIR` when set.
 It follows the code root the status-line command names rather than `FM_HOME`, because every session on the machine writes to it whichever home dispatched that session.
@@ -3485,8 +3487,9 @@ It follows the code root the status-line command names rather than `FM_HOME`, be
 | `latest.json` | The kept reading per account and window |
 | `history.jsonl` | One line each time an account window's used percent or reset time changes |
 | `snapshots/<account>.json` | A `quota-axi` cache-format file per account, read with `QUOTA_AXI_SNAPSHOT=<file> quota-axi --provider claude --json` |
+| `fallback/<account>.last`, `fallback/<account>.lock` | The time of the fallback read's last attempt for that account, and the lock concurrent dispatches share |
 
-A reading is only as fresh as the last session on that account: with no session running, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.
+A reading is only as fresh as the last session on that account, or the last fallback read: with neither, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.
 The merge rule, record formats, and LaunchAgent details are owned by the scripts' headers, starting with [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh).
 
 ## Mail plane (.env)
