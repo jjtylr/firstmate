@@ -3492,11 +3492,23 @@ It follows the code root the status-line command names rather than `FM_HOME`, be
 
 | Path | Contents |
 | --- | --- |
-| `captures/<session id>.json` | The newest limits one session reported; removed after 8 days untouched |
+| `captures/<session id>.json` | The newest limits and recent account stretches one session reported; removed after 8 days untouched |
 | `latest.json` | The kept reading per account and window |
 | `history.jsonl` | One line each time an account window's used percent or reset time changes |
 | `snapshots/<account>.json` | A `quota-axi` cache-format file per account, read with `QUOTA_AXI_SNAPSHOT=<file> quota-axi --provider claude --json` |
 | `fallback/<account>.last`, `fallback/<account>.lock` | The time of the fallback read's last attempt for that account, and the lock concurrent dispatches share |
+
+Each session capture keeps `schema: 1` and the same top-level `account`, `captured_at`, `session_id`, and `rate_limits` fields; `account` is still the current label.
+It adds an ordered `accounts` array of stretches, with `since` in epoch seconds at the first capture of each stretch:
+
+```json
+{"accounts":[{"account":"ordinary","since":1700000000},{"account":"op://vault/item/field","since":1700000600}]}
+```
+
+A capture on the same account carries the array forward unchanged; a switch appends a stretch and drops the oldest if there are more than 16.
+Without an array, a parseable previous capture's `account` and `captured_at` seed the first stretch when available.
+Readers attributing session usage should use `accounts` when present and fall back to `account` with `captured_at` otherwise.
+The collector still uses only the current account and its latest limits.
 
 A reading is only as fresh as the last session on that account, or the last fallback read: with neither, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.
 The merge rule, record formats, and LaunchAgent details are owned by the scripts' headers, starting with [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh).
