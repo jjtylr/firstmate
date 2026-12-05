@@ -86,6 +86,79 @@ test_capture_records_each_account_label() {
   pass "capture: records the limits under the session's account label"
 }
 
+test_capture_keeps_first_time_for_each_account_stretch() {
+  local dir rec input first next aged
+  dir=$(new_dir capture-stretches)
+  rec="$dir/captures/s.json"
+  input=$(status_json s 10 $((NOW + 3000)) '' '')
+  capture "$dir" "" "$input"
+  jq -e '.accounts == [{account: "ordinary", since: .captured_at}]' "$rec" >/dev/null ||
+    fail "the first capture starts one ordinary stretch at its capture time"
+
+  # Age the first capture so a reset of its start time cannot pass within the same second.
+  first=$((NOW - 600))
+  aged=$(jq -c --argjson t "$first" '.captured_at = $t | .accounts[0].since = $t' "$rec")
+  printf '%s\n' "$aged" > "$rec"
+  capture "$dir" "" "$input"
+  jq -e --argjson first "$first" '.accounts == [{account: "ordinary", since: $first}] and .captured_at > $first' \
+    "$rec" >/dev/null || fail "another ordinary capture updates captured_at but keeps one stretch with its first time"
+
+  capture "$dir" "$ACCT2" "$input"
+  next=$(jq -r .captured_at "$rec")
+  jq -e --argjson first "$first" --arg label "$ACCT2" '
+    .accounts == [{account: "ordinary", since: $first}, {account: $label, since: .captured_at}]' \
+    "$rec" >/dev/null || fail "the account switch appends a stretch at the new capture time"
+  assert_equals "1 s $ACCT2" "$(jq -r '"\(.schema) \(.session_id) \(.account)"' "$rec")" \
+    "schema and session id are unchanged and account is the latest label"
+
+  capture "$dir" "" "$input"
+  jq -e --argjson first "$first" --arg label "$ACCT2" --argjson next "$next" '
+    .accounts == [{account: "ordinary", since: $first}, {account: $label, since: $next},
+                  {account: "ordinary", since: .captured_at}]' "$rec" >/dev/null ||
+    fail "returning to an earlier account starts a distinct stretch"
+  pass "capture: repeated captures keep the first time and each switch adds a stretch"
+}
+
+test_capture_upgrades_a_legacy_capture() {
+  local dir rec first
+  dir=$(new_dir capture-legacy)
+  mkdir "$dir/captures"
+  rec="$dir/captures/s.json"
+  first=$((NOW - 600))
+  printf '{"schema":1,"captured_at":%s,"session_id":"s","account":"ordinary","rate_limits":{"five_hour":{"used_percentage":5,"resets_at":%s}}}\n' \
+    "$first" "$((NOW + 3000))" > "$rec"
+  capture "$dir" "$ACCT2" "$(status_json s 10 $((NOW + 3000)) '' '')"
+  jq -e --argjson first "$first" --arg label "$ACCT2" '
+    .accounts == [{account: "ordinary", since: $first}, {account: $label, since: .captured_at}]' \
+    "$rec" >/dev/null || fail "the legacy account and captured_at seed the first stretch"
+  pass "capture: upgrades an old-format capture with its previous account and time"
+}
+
+test_capture_keeps_only_the_last_sixteen_stretches() {
+  local dir input i expected
+  dir=$(new_dir capture-bound)
+  input=$(status_json s 10 $((NOW + 3000)) '' '')
+  for ((i=1; i<=17; i++)); do
+    capture "$dir" "$ACCT2-$i" "$input"
+  done
+  expected=$(jq -nc --arg label "$ACCT2" '[range(2; 18) | "\($label)-\(.)"]')
+  assert_equals "$expected" "$(jq -c '[.accounts[].account]' "$dir/captures/s.json")" \
+    "the oldest stretch is dropped and the other sixteen stay in order"
+  pass "capture: bounds the history to the newest sixteen stretches"
+}
+
+test_capture_replaces_an_unparseable_capture() {
+  local dir rec
+  dir=$(new_dir capture-corrupt)
+  mkdir "$dir/captures"
+  rec="$dir/captures/s.json"
+  printf '%s\n' '{"account":"ordinary","captured_at":1} trailing garbage' > "$rec"
+  capture "$dir" "$ACCT2" "$(status_json s 10 $((NOW + 3000)) '' '')"
+  jq -e --arg label "$ACCT2" '.accounts == [{account: $label, since: .captured_at}] and .account == $label' \
+    "$rec" >/dev/null || fail "an unparseable old file must be replaced with a fresh capture"
+  pass "capture: starts a fresh record when the old file cannot be parsed"
+}
+
 test_capture_writes_nothing_it_cannot_trust() {
   local dir
   dir=$(new_dir capture-refusals)
@@ -99,6 +172,20 @@ test_capture_writes_nothing_it_cannot_trust() {
   : > "$TMP_ROOT/blocker"
   capture "$TMP_ROOT/blocker/inside" "" "$(status_json ok 5 $((NOW + 3000)) '' '')"
   pass "capture: stays silent, exits 0, and writes nothing for bad input, unsafe ids, wrong labels, or an unwritable folder"
+}
+
+test_collector_uses_current_account_on_a_capture_with_stretches() {
+  local dir rec reset
+  dir=$(new_dir collect-stretches)
+  rec="$dir/captures/s.json"
+  reset=$((NOW + 3000))
+  capture "$dir" "" "$(status_json s 10 "$reset" '' '')"
+  capture "$dir" "$ACCT2" "$(status_json s 20 "$reset" '' '')"
+  assert_equals 2 "$(jq -r '.accounts | length' "$rec")" "the collector fixture contains both stretches"
+  collect "$dir"
+  assert_equals "[\"$ACCT2\"]" "$(latest "$dir" '.accounts | keys')" "only the current account gets a reading"
+  assert_equals 20 "$(latest "$dir" ".accounts[\"$ACCT2\"].five_hour.used")" "the latest rate limit is unchanged"
+  pass "collector: a capture with stretches still supplies limits only for the current account"
 }
 
 test_collector_newest_reading_wins() {
@@ -357,7 +444,12 @@ test_fallback_gives_up_on_a_held_lock() {
 
 fm_test_run \
   test_capture_records_each_account_label \
+  test_capture_keeps_first_time_for_each_account_stretch \
+  test_capture_upgrades_a_legacy_capture \
+  test_capture_keeps_only_the_last_sixteen_stretches \
+  test_capture_replaces_an_unparseable_capture \
   test_capture_writes_nothing_it_cannot_trust \
+  test_collector_uses_current_account_on_a_capture_with_stretches \
   test_collector_newest_reading_wins \
   test_collector_drops_expired_windows \
   test_collector_history_records_changes_only \
