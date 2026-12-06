@@ -52,6 +52,7 @@ Running the digest through the native adapter removes that discretion, so even a
 
 The nudge tier remains the floor for harnesses that cannot carry hook stdout into model context.
 It is never a second contract: both tiers end in the same `bin/fm-session-start.sh`.
+Confirm this session received the digest before acting: if the native adapter did not deliver it, run the command yourself rather than treating a nudge as the digest.
 
 ## Source routing
 

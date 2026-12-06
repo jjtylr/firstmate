@@ -3,6 +3,7 @@ name: project-management
 description: >-
   Load before adding, creating, removing, or initializing a project.
   Cloning or registering a project is add intake and uses the same trigger.
+  Also load before preparing or dispatching a correction or rule proposal for a project's AGENTS.md or CLAUDE.md.
 user-invocable: false
 metadata:
   internal: true
@@ -94,6 +95,14 @@ Run no-mistakes initialization only for `no-mistakes` and `no-mistakes-prod-only
 Initialization configures the local gate and does not vendor a no-mistakes skill into the project.
 Do not create a commit merely because initialization ran.
 If doctor reports an environment, authentication, or daemon problem, resolve that blocker before dispatching work and never restart the shared daemon from a project operation.
+
+## Project instruction files
+
+A crewmate may correct factually wrong information in a project's `AGENTS.md` or `CLAUDE.md`, including information its own change made wrong, through the project's normal PR path.
+A crewmate never adds a rule itself: it proposes one with evidence to firstmate, and the rule lands only on the captain's yes on a board card.
+Keep entries short and remove stale ones, because every entry loads into every agent session of that project; a new rule must cut or shorten an old one to fit the size check.
+A correction or addition never runs `bin/fm-ensure-agents-md.sh`, a manual project-initialization utility whose inserted sections and created pointer are not part of either.
+Keep quotes of the captain, fleet delivery posture, and captain-private strategy out of project memory.
 
 ## Remove
 

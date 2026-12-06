@@ -922,6 +922,13 @@ Run every routine Firstmate backlog command through [`bin/fm-tasks-axi.sh`](../b
 Like lifecycle transitions, it addresses this home's backlog and archive from any working directory.
 Bootstrap reports a code-root `data/backlog.md` or `data/done-archive.md` that is not this home's own file as a `BACKLOG_RECONCILE: code-root ...` line, even in a read-only session.
 
+### Task notes
+
+Keep free-form notes free of temporary paths, moving versions, ephemeral identifiers, and copied state that will rot.
+Inspect the current task note before replacing its considered body, and archive the superseded body when recoverability matters rather than appending by default.
+Verify volatile details against their authoritative config, live system, or API before acting, and correct or delete stale prose immediately.
+Preserve durable structured identifiers, dependencies, and completion artifact links, and route reusable knowledge as described in [AGENTS.md section 6](../AGENTS.md#6-project-and-knowledge-management) rather than scattering it through task notes.
+
 ## Runtime backend (config/backend / FM_BACKEND)
 
 For spawn-capable adapters, the runtime session-provider backend controls where task windows/endpoints are created, captured, sent to, watched, and killed.
