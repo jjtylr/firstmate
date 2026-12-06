@@ -11,8 +11,10 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
   The cause is found and fixed on this branch: see *Fixes outside the items*.
 - Session 4 built item 1, then fixed that cause as its own commit on firstmate's instruction.
 - Sessions 5 and 6 were started for item 2 on the spec's builder model and came up empty for the same cause, because the homes run the code on main and the fix is only on this branch.
-- Session 7 built item 2 on the next model up.
-- Last good commit: the commit titled "Give each session one fresh spec copy, one note, and a standing record".
+- Session 7 built item 2 on the next model up, then fixed the five gaps a quick check had found in item 1's tests.
+  Session 6 was handed those gaps and came up empty, and the runner had already marked them handed, so no later note carried them; see *Quick-check gaps*.
+- Session 8 reran the test files those fixes touch, which session 7 was stopped before finishing, and committed the fixes once they passed.
+- Last good commit: the commit titled "Make item 1's tests check the four rules where each harness reads them".
 - Items passing: 1, 2.
 
 ## Rules for every build session
@@ -256,6 +258,20 @@ Decisions:
 - The expected rules are the running checkout's own, so a home on an older commit shows as a missing rule.
 
 Test: new `tests/fm-builder-drift.test.sh` with fake `claude`, `pi`, `ssh` and board commands and a fixture inventory: a clean run raises nothing; an extra skill, a missing rule, an account tool present, and an unreachable remote home each raise exactly one alert whose title names what and where; a second run the same day sends the same sender id.
+
+## Quick-check gaps
+
+The quick check of item 1 found five gaps in its tests, numbered here in the order it gave them.
+All five are in the tests only; `bin/` did not change for them.
+
+- [x] G1. The shared check `fm_test_assert_base_rules` in `tests/lib.sh` now requires the four rules to close the role contract: the next line that is not blank must be the task's own first line, or nothing at all when the contract is read alone, so no identity line can follow the rules.
+- [x] G2. The same check now refuses a heading of any form inside the contract: an indented one, or the underline of a two-line one, as well as one in column one.
+- [x] G3. `test_worker_launch_delivers_the_four_base_rules` now gives Claude and Pi a brief written by hand in every ship mode and as a scout, and one whose author added a role section of its own, besides the scaffolded ones.
+- [x] G4. `test_relaunch_brief_carries_the_four_base_rules` now also relaunches as a new conversation, moves each task to the other harness and back, and relaunches a direct-PR and a local-only ship on each harness.
+- [x] G5. The stand-in harness now records each argument as its own file (`fm_test_argument_recorder`), and the brief is read only from the prompt argument: the last one, refused when the one before it is an option's name (`fm_test_prompt_argument`, `fm_test_delivered_brief`).
+
+Each stricter check was tried against a contract changed to break it (a late identity line, an indented heading, an underlined heading, the doorbell as an option's value) and refused all four.
+Checks run in session 8, one file at a time, all passing: `tests/fm-control-relaunch.test.sh` (112 checks, 11 minutes), `tests/fm-spawn-dispatch-profile.test.sh` (116 checks, 17 minutes), `tests/fm-dod-lib.test.sh`, and `bin/fm-lint.sh` on the three changed test files.
 
 ## Fixes outside the items
 

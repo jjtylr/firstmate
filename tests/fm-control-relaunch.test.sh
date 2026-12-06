@@ -934,55 +934,62 @@ test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop() {
 # read back the way that harness reads it: Pi from its launch argument, Claude
 # from the record its doorbell names.
 test_relaunch_brief_carries_the_four_base_rules() {
-  local dir out rc harness id launch given prompt doorbell record source note tmp
+  local dir id harness other mode tmp
+  # relaunched <harness-before> <harness-after> <note> [relaunch flags...]: one
+  # relaunch of $id in $dir, checked in the launch brief on disk and in the
+  # brief the replacement harness is given as its prompt. It reads $dir and $id
+  # from the loop below, which sets both before each call.
+  # shellcheck disable=SC2031
+  relaunched() {
+    local before=$1 after=$2 note=$3 out rc launch prompt source
+    shift 3
+    source="$dir/home/data/$id/brief.md"
+    prompt="$dir/prompt"
+    : > "$dir/fake/literal"
+    printf '%s' "$before" > "$dir/fake/command"
+    printf '%s' "$after" > "$dir/fake/becomes"
+    printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode\\n"\n' > "$dir/fakebin/pi"
+    chmod +x "$dir/fakebin/pi"
+    rm -f "$dir/fakebin/claude"
+    out=$(run_control "$dir" "$id" relaunch --note "$note" "$@"); rc=$?
+    expect_code 0 "$rc" "a relaunch from $before to $after should succeed ($note)"$'\n'"$out"
+    fm_test_assert_base_rules "$dir/home/data/$id/launch-brief.md" "$after relaunch brief ($note)" "$source"
+    launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+    fm_test_argument_recorder "$dir/fakebin/$after"
+    FM_TEST_ARGUMENTS="$dir/arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+      fail "could not run the $after relaunch command ($note)"
+    fm_test_delivered_brief "$after" "$dir/arguments" "$dir/home/state" "$prompt" "$after relaunch ($note)"
+    fm_test_assert_base_rules "$prompt" "$after relaunch brief as the harness receives it ($note)" "$source"
+    assert_grep "$note" "$prompt" "the $after replacement did not receive its progress note ($note)"
+  }
   for harness in claude pi; do
+    other=pi
+    [ "$harness" != pi ] || other=claude
     id="rl-rules-$harness"
     dir=$(new_case "rules-$harness" "$id")
     add_ship_task "$dir" "$id" "$harness"
-    printf '%s' "$harness" > "$dir/fake/command"
-    printf '%s' "$harness" > "$dir/fake/becomes"
-    if [ "$harness" = pi ]; then
-      printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode\\n"\n' > "$dir/fakebin/pi"
-      chmod +x "$dir/fakebin/pi"
-    fi
-    source="$dir/home/data/$id/brief.md"
-    for note in "first replacement" "second replacement"; do
-      : > "$dir/fake/literal"
-      printf '%s' "$harness" > "$dir/fake/command"
-      out=$(run_control "$dir" "$id" relaunch --note "$note"); rc=$?
-      expect_code 0 "$rc" "a $harness relaunch should succeed"$'\n'"$out"
-      fm_test_assert_base_rules "$dir/home/data/$id/launch-brief.md" "$harness relaunch brief ($note)" "$source"
-      launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
-      given="$dir/given-arguments"
-      prompt="$dir/prompt"
-      cp "$dir/fakebin/$harness" "$dir/harness-before" 2>/dev/null || :
-      cat > "$dir/fakebin/$harness" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$@" > "$FM_BASE_RULES_GIVEN"
-SH
-      chmod +x "$dir/fakebin/$harness"
-      FM_BASE_RULES_GIVEN="$given" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
-        fail "could not run the $harness relaunch command"
-      if [ "$harness" = claude ]; then
-        rm -f "$dir/fakebin/claude"
-        doorbell=$(grep -F ': Firstmate operational input waiting: read ' "$given" | head -1)
-        record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
-        [ -n "$record" ] || fail "the claude relaunch named no brief record: $(cat "$given")"
-        printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$dir/home/state" "$ROOT/bin/fm-operational-input.sh" open "$record" > "$prompt" ||
-          fail "could not open the brief record the claude relaunch named"
-      else
-        cp "$dir/harness-before" "$dir/fakebin/pi"
-        sed -n '/FIRSTMATE_OP: v1 launch-brief:/,$p' "$given" | "$ROOT/bin/fm-operational-input.sh" body > "$prompt" ||
-          fail "could not decode the brief the pi relaunch was given"
-      fi
-      fm_test_assert_base_rules "$prompt" "$harness relaunch brief as the harness receives it ($note)" "$source"
-      assert_grep "$note" "$prompt" "the $harness replacement did not receive its progress note"
-    done
+    relaunched "$harness" "$harness" "first replacement"
+    relaunched "$harness" "$harness" "second replacement"
+    relaunched "$harness" "$harness" "a new conversation" --fresh-conversation
+    relaunched "$harness" "$other" "moved to the other harness" --harness "$other"
+    relaunched "$other" "$harness" "moved back" --harness "$harness"
     for tmp in "/tmp/fm-$id"+*; do
       [ ! -e "$tmp" ] || TASK_TMPS+=("$tmp")
     done
+    for mode in direct-PR local-only; do
+      id="rl-rules-$harness-$mode"
+      dir=$(new_case "rules-$harness-$mode" "$id")
+      add_ship_task "$dir" "$id" "$harness"
+      sed "s/^mode=.*/mode=$mode/" "$dir/home/state/$id.meta" > "$dir/home/state/$id.meta.tmp" &&
+        mv "$dir/home/state/$id.meta.tmp" "$dir/home/state/$id.meta"
+      relaunched "$harness" "$harness" "a $mode ship"
+      for tmp in "/tmp/fm-$id"+*; do
+        [ ! -e "$tmp" ] || TASK_TMPS+=("$tmp")
+      done
+    done
   done
-  pass "fm-control relaunch: Claude and Pi replacements receive the four base rules at every relaunch"
+  unset -f relaunched
+  pass "fm-control relaunch: Claude and Pi replacements receive the four base rules at every relaunch, in every ship mode, across a harness switch and a new conversation"
 }
 
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox() {

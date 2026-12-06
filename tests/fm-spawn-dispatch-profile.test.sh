@@ -2802,57 +2802,53 @@ SH
 # so the launch command is run with a stand-in that records what it was given,
 # and the brief is read back the way that harness reads it.
 test_worker_launch_delivers_the_four_base_rules() {
-  local rec id out launch harness kind brief content given doorbell record prompt bin tmp
+  local rec id out launch harness kind brief_kind brief content prompt tmp
   for harness in claude pi; do
+  for brief_kind in scaffold legacy heading; do
   for kind in no-mistakes direct-PR local-only scout; do
-    id="base-rules-$harness-$kind"
+    [ "$brief_kind" = heading ] && [ "$kind" != no-mistakes ] && continue
+    id="base-rules-$harness-$brief_kind-$kind"
     rec=$(make_spawn_case "$id" "$harness")
     read_case_record "$rec"
-    if [ "$kind" = scout ]; then
-      FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --scout >/dev/null || fail "scout scaffold failed"
-    else
-      FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode "$kind" >/dev/null || fail "$kind scaffold failed"
-    fi
     brief="$HOME_DIR/data/$id/brief.md"
-    content=$(cat "$brief")
-    content=${content//'{TASK}'/brief for $id}
-    content=${content//'{FIRSTMATE_SPEC}'/Exercise the spawn behavior under test.}
-    printf '%s\n' "$content" > "$brief"
+    if [ "$brief_kind" != scaffold ]; then
+      # A brief written by hand, and one whose author gave it a role section of
+      # its own: the contract still comes first, and its rules before either.
+      fm_test_spawn_brief "$HOME_DIR" "$id"
+      [ "$brief_kind" != heading ] || printf '\n# Worker role\nFollow the project instructions.\n' >> "$brief"
+    else
+      if [ "$kind" = scout ]; then
+        FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --scout >/dev/null || fail "scout scaffold failed"
+      else
+        FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode "$kind" >/dev/null || fail "$kind scaffold failed"
+      fi
+      content=$(cat "$brief")
+      content=${content//'{TASK}'/brief for $id}
+      content=${content//'{FIRSTMATE_SPEC}'/Exercise the spawn behavior under test.}
+      printf '%s\n' "$content" > "$brief"
+    fi
     if [ "$kind" = scout ]; then
       out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
     else
       out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode "$kind" --yolo off)
     fi
-    expect_code 0 "$?" "$harness $kind worker spawn failed: $out"
-    fm_test_assert_base_rules "$HOME_DIR/data/$id/launch-brief.md" "$harness $kind launch brief" "$brief"
+    expect_code 0 "$?" "$harness $brief_kind $kind worker spawn failed: $out"
+    fm_test_assert_base_rules "$HOME_DIR/data/$id/launch-brief.md" "$harness $brief_kind $kind launch brief" "$brief"
     launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
-    given="$CASE_DIR/given-arguments"
     prompt="$CASE_DIR/prompt"
-    bin="$FAKEBIN_DIR/$harness"
-    cat > "$bin" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$@" > "$FM_BASE_RULES_GIVEN"
-SH
-    chmod +x "$bin"
-    FM_BASE_RULES_GIVEN="$given" PATH="$FAKEBIN_DIR:$PATH" bash -c "$launch" || fail "could not run the $harness $kind launch command"
-    if [ "$harness" = claude ]; then
-      doorbell=$(grep -F ': Firstmate operational input waiting: read ' "$given" | head -1)
-      record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
-      [ -n "$record" ] || fail "the claude $kind launch named no brief record: $(cat "$given")"
-      printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$HOME_DIR/state" "$ROOT/bin/fm-operational-input.sh" open "$record" > "$prompt" ||
-        fail "could not open the brief record the claude $kind launch named"
-    else
-      sed -n '/FIRSTMATE_OP: v1 launch-brief:/,$p' "$given" | "$ROOT/bin/fm-operational-input.sh" body > "$prompt" ||
-        fail "could not decode the brief the pi $kind launch was given"
-    fi
-    fm_test_assert_base_rules "$prompt" "$harness $kind brief as the harness receives it" "$brief"
-    assert_grep "brief for $id" "$prompt" "the $harness $kind launch lost the task"
+    fm_test_argument_recorder "$FAKEBIN_DIR/$harness"
+    FM_TEST_ARGUMENTS="$CASE_DIR/arguments" PATH="$FAKEBIN_DIR:$PATH" bash -c "$launch" ||
+      fail "could not run the $harness $brief_kind $kind launch command"
+    fm_test_delivered_brief "$harness" "$CASE_DIR/arguments" "$HOME_DIR/state" "$prompt" "$harness $brief_kind $kind launch"
+    fm_test_assert_base_rules "$prompt" "$harness $brief_kind $kind brief as the harness receives it" "$brief"
+    assert_grep "brief for" "$prompt" "the $harness $brief_kind $kind launch lost the task"
     for tmp in "/tmp/fm-$id" "/tmp/fm-$id"+*; do
       [ ! -e "$tmp" ] || fm_test_remove_tree "$tmp"
     done
   done
   done
-  pass "fm-spawn: Claude and Pi workers receive the four base rules in the role contract, before every other section"
+  done
+  pass "fm-spawn: Claude and Pi workers receive the four base rules in the role contract, before every other section, whatever kind of brief they were given"
 }
 
 # A spec build's first session starts from the spec as its tracker holds it at
