@@ -303,11 +303,8 @@ fm_climb_note() {
 # _fm_climb_harness <config> <meta> <model>: the harness of the first
 # config/crew-dispatch.json profile naming <model>, else the task's own.
 _fm_climb_harness() {
-  local rules=$1/crew-dispatch.json h=
-  [ ! -f "$rules" ] || h=$(jq -r --arg m "$3" '
-    def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
-    [((.rules // [])[] | profiles(.use)[]), profiles(.default // null)[], ((.tiers // {})[] | profiles(.use)[])]
-    | map(select((.model // "") == $m and (.harness | type) == "string")) | first | .harness // empty' "$rules" 2>/dev/null) || h=
+  local h
+  h=$(_fm_sr_model_harnesses "$1" "$3" | head -n 1)
   [ -n "$h" ] || h=$(fm_meta_get "$2" harness)
   printf '%s\n' "$h"
 }

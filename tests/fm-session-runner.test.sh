@@ -45,7 +45,7 @@ fm_backend_busy_state() { printf idle; }
 fm_backend_composer_state() { printf empty; }
 
 # The relaunch stand-in: records its arguments, mints a new spawn_gen, and
-# records a new model and effort as the real relaunch does.
+# records a new harness, model and effort as the real relaunch does.
 cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
@@ -59,15 +59,16 @@ if [ "${FM_TEST_RELAUNCH_FAIL:-0}" != 0 ]; then
   exit 1
 fi
 meta=$FM_HOME/state/$1.meta
-model= effort=
+model= effort= harness=
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --harness) harness=$2; shift ;;
     --model) model=$2; shift ;;
     --effort) effort=$2; shift ;;
   esac
   shift
 done
-sed -e "s/^spawn_gen=.*/spawn_gen=s${FM_TEST_NEXT_START}.2.$RANDOM/" \
+sed -e "s/^spawn_gen=.*/spawn_gen=s${FM_TEST_NEXT_START}.2.$RANDOM/" -e "${harness:+s#^harness=.*#harness=$harness#}" \
   -e "${model:+s#^model=.*#model=$model#}" -e "${effort:+s#^effort=.*#effort=$effort#}" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
 EOF
 chmod +x "$CONTROL"
@@ -675,6 +676,55 @@ test_stuck_item_moves_up_one_model_then_stops() {
   pass 'a stuck item moves up one model, then the build stops'
 }
 
+# A session's model may belong to another harness than the one the task is on:
+# the spec's builder can be a model Pi runs while the planning session ran on
+# Claude. The relaunch then names the harness the home's dispatch profiles give
+# that model, or the model would be started on a harness that cannot run it and
+# the session would end at once with nothing built.
+test_relaunch_moves_to_the_harness_that_runs_the_model() {
+  local profiles='{"rules":[{"when":"planning","use":[{"harness":"claude","model":"claude-fable-5-2","effort":"xhigh"}]},{"when":"hard builds","use":[{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"xhigh","provider":"codex"},{"harness":"claude","model":"claude-opus-5-5","effort":"high"}]}],"default":{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"high","provider":"codex"}}'
+  MODEL0=claude-fable-5-2
+  reset
+  printf '%s\n' "$profiles" > "$CONFIG/crew-dispatch.json"
+  planned_brief 'Models: plan claude-fable-5-2 high; build openai-codex/gpt-6.2-sol high'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'the plan moves the build on to the builder'
+  assert_contains "$(last_call)" '--harness pi --model openai-codex/gpt-6.2-sol --effort high' \
+    "the builder's session starts on the harness the dispatch profiles name for its model"
+  assert_equals pi "$(fm_meta_get "$STATE/w1.meta" harness)" 'and the task is now recorded on that harness'
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'a session without progress tries again'
+  assert_contains "$(last_call)" '--model openai-codex/gpt-6.2-sol' 'on the same model'
+  assert_not_contains "$(last_call)" '--harness' 'and names no harness, because the task is already on the one that runs it'
+  next_session 3 ''
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'the second in a row moves the item up'
+  assert_contains "$(last_call)" '--harness claude --model claude-fable-5-2 --effort high' \
+    'the step up to a Claude model moves the task back to Claude'
+  assert_equals claude "$(fm_meta_get "$STATE/w1.meta" harness)" 'and the record follows'
+
+  # A model the task's own harness is named for stays there, even when another
+  # harness is named for it first; a model no profile names stays there too.
+  reset
+  printf '%s\n' '{"rules":[{"when":"a","use":[{"harness":"pi","model":"shared-model"},{"harness":"claude","model":"shared-model"}]}]}' > "$CONFIG/crew-dispatch.json"
+  planned_brief 'Models: plan claude-fable-5-2 high; build shared-model high'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'the build moves on'
+  assert_contains "$(last_call)" '--model shared-model --effort high' 'on the builder'
+  assert_not_contains "$(last_call)" '--harness' "a model the task's own harness is named for does not move it"
+  reset
+  printf '%s\n' "$profiles" > "$CONFIG/crew-dispatch.json"
+  planned_brief 'Models: plan claude-fable-5-2 high; build unlisted-model high'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'the build moves on'
+  assert_not_contains "$(last_call)" '--harness' 'a model no profile names stays on the harness the task is on'
+  rm -f "$CONFIG/crew-dispatch.json"
+  MODEL0=
+  pass 'a relaunch moves to the harness the dispatch profiles name for its model'
+}
+
 test_plan_picks_models_within_range() {
   reset
   planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
@@ -1250,6 +1300,7 @@ test_planning_session_then_build_sessions
 test_incomplete_plan_is_planned_again
 test_session_limit_comes_from_the_plan
 test_stuck_item_moves_up_one_model_then_stops
+test_relaunch_moves_to_the_harness_that_runs_the_model
 test_plan_picks_models_within_range
 test_floor_keeps_risky_items_on_opus
 test_quick_check_gap_goes_to_the_next_session

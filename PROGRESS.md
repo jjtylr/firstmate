@@ -8,7 +8,8 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 
 - Session 1 (planning) wrote this plan and built nothing.
 - Sessions 2 and 3 were started for item 1 on the spec's builder model and ended within about three minutes each with no tokens spent and no commit, so nothing was tried in them.
-- Session 4 built item 1.
+  The cause is found and fixed on this branch: see *Fixes outside the items*.
+- Session 4 built item 1, then fixed that cause as its own commit on firstmate's instruction.
 - Last good commit: the commit titled "Give every worker the four base rules in its role contract".
 - Items passing: 1.
 
@@ -55,6 +56,7 @@ Built (session 4):
   After those runs the two new launch tests were changed only to remove the task temp folders they make, and were run again on their own.
 - `bin/fm-lint.sh` with no paths widens to every script when a shared library changes, which ran past ten minutes here and was stopped; name the changed files instead and leave the full pass to the pull request's checks.
 - Not fixed, filed as a bug: the spawn test files leave a `/tmp/fm-<task id>` folder behind for every task they start.
+  Firstmate now tracks it on its own backlog, and it stays out of this build.
 
 ### 2. Shorter brief and one fresh spec copy per session
 
@@ -202,6 +204,20 @@ Decisions:
 
 Test: new `tests/fm-builder-drift.test.sh` with fake `claude`, `pi`, `ssh` and board commands and a fixture inventory: a clean run raises nothing; an extra skill, a missing rule, an account tool present, and an unreachable remote home each raise exactly one alert whose title names what and where; a second run the same day sends the same sender id.
 
+## Fixes outside the items
+
+The pull request says how each of these was fixed.
+
+- **A session's model was started on the wrong harness.**
+  The session runner (the part of firstmate that closes one build session and starts the next) relaunched each session with the session's model but never said which harness runs it, and `bin/fm-control.sh relaunch` keeps a ship's recorded harness unless told otherwise.
+  This build planned on Claude and builds on a model Pi runs, so sessions 2 and 3 started that model under Claude, ended at once, and built nothing.
+  Fix, in `_fm_sr_relaunch` in `bin/fm-session-runner-lib.sh`: the relaunch looks the model up in the home's `config/crew-dispatch.json`.
+  When a profile names the model on the task's own harness, or no profile names it, nothing changes; otherwise the relaunch passes `--harness` for the first profile that names the model.
+  The lookup is one function, `_fm_sr_model_harnesses`, and the climb's own lookup (`_fm_climb_harness` in `bin/fm-climb-lib.sh`) now calls it instead of holding a second copy.
+  Test: `test_relaunch_moves_to_the_harness_that_runs_the_model` in `tests/fm-session-runner.test.sh` (a Claude-planned build moves to Pi for its builder, names no harness while it stays there, and moves back to Claude for the step up; a model named on the task's own harness, or by no profile, does not move it); it failed before the fix on the missing `--harness pi`.
+  Checks: `tests/fm-session-runner.test.sh` (36 checks), `tests/fm-session-runner-judged.test.sh` (17) and `tests/fm-session-runner-climb.test.sh` (49, about 15 minutes on a busy machine) pass, and lint is clean on the changed scripts.
+  Limits: a model that no profile names still starts on the harness the task is on; and the runner runs from each home's own copy, so sessions on a model of another harness keep coming up empty until this is merged and the homes are updated.
+
 ## What firstmate runs after the merge
 
 Filled in as items land, for the report: the home update, the `config/builder-skills` and `config/builder-drift` lines for each home (only once the inventory is on ripplez's main), the private-file wording changes from item 4, a look through running builds' old progress notes for instructions to move into the standing record, `bin/fm-builder-drift.sh run` on each home with its output pasted whole, and `bin/fm-builder-drift.sh install` on the main Mac.
@@ -214,7 +230,6 @@ Filled in as items land, for the report: the home update, the `config/builder-sk
 - The plan allows 7 sessions for 5 items, and items 2 and 3 are large.
 - `PROGRESS.md` is not classified in `docs/documentation-audiences.json`, so `bin/fm-doc-audience-check.sh` reports `unclassified: PROGRESS.md` and nothing else, and `tests/fm-documentation-audiences.test.sh` fails on this branch for that one reason, since the plan commit; it passes on main.
   The pull request's checks will show that failure for as long as the file is on the branch, so the session that opens the pull request has to settle it: remove the file in the last commit, or ask firstmate.
-- Sessions 2 and 3 spent no tokens on the spec's builder model, which reads as that model's sessions not starting rather than as failed attempts; firstmate may want to look at why before item 2 is sent to the same model.
 
 ## Done when
 

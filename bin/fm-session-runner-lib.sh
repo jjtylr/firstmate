@@ -30,7 +30,8 @@
 # sessions build one item each on the spec's builder (or, with a range, the
 # plan's pick), a stuck item moves one model up before the build stops, and
 # the session limit is <s> and the hour limit twice <h>. A brief with only
-# FM_SESSION_RUNNER_LINE runs as before this existed.
+# FM_SESSION_RUNNER_LINE runs as before this existed. Each session starts on
+# the harness that runs its model (_fm_sr_relaunch).
 #
 # PROGRESS.MD. The committed file at the tip of the task's branch, never the
 # working copy. Its items are checklist lines, `- [x] 3. name` passing and
@@ -1475,14 +1476,36 @@ _fm_sr_name() {  # <item-lines> <key>
   printf '%s\n' "$1" | awk -F '\t' -v k="$2" '$1 == k { print $3; exit }'
 }
 
+# _fm_sr_model_harnesses <config> <model>: the harness of each
+# config/crew-dispatch.json profile naming <model>, one per line in file order;
+# nothing when there is no such file or profile.
+_fm_sr_model_harnesses() {
+  local rules=$1/crew-dispatch.json
+  [ -f "$rules" ] || return 0
+  jq -r --arg m "$2" '
+    def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
+    [((.rules // [])[] | profiles(.use)[]), profiles(.default // null)[], ((.tiers // {})[] | profiles(.use)[])]
+    | map(select((.model // "") == $m and (.harness | type) == "string") | .harness)[]' "$rules" 2>/dev/null || true
+}
+
 # _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why]
+# A session's model can belong to another harness than the task is on (a Pi-run
+# builder after a Claude planning session, or the step back up). The relaunch
+# keeps the task's harness when a profile names the model on it or no profile
+# names the model at all; otherwise it passes the first harness a profile names
+# for the model, because bin/fm-control.sh relaunch never re-resolves a ship's
+# harness itself and would start the model on a harness that cannot run it.
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} gap_checks=${13:-[]} n m e log why
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} gap_checks=${13:-[]} n m e h log why
   local -a args=("$id" relaunch --note "$note" --fresh-conversation)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
     m=$(_fm_sr_model "$model")
     e=$(_fm_sr_effort "$model")
+    h=$(_fm_sr_model_harnesses "${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}" "$m")
+    if [ -n "$h" ] && ! printf '%s\n' "$h" | grep -qxF -- "$(fm_meta_get "$meta" harness)"; then
+      args+=(--harness "$(printf '%s\n' "$h" | head -n 1)")
+    fi
     args+=(--model "$m")
     [ -z "$e" ] || args+=(--effort "$e")
   fi
