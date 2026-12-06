@@ -1,0 +1,205 @@
+# Build notes: what firstmate hands every builder (spec jjtylr/ripplez#323)
+
+A builder is the agent firstmate starts to build a spec.
+This build changes what every builder starts from: four base rules, a shorter brief, the spec as it stands, only its own skills, and a daily check that says when any of that drifts.
+Branch `spec/323-builder-receives`; the pull request targets this repository's main and says `Closes jjtylr/ripplez#323`.
+
+## State
+
+- Session 1 (planning) wrote this plan and built nothing.
+- Last good commit: the plan commit itself.
+- Items passing: none.
+
+## Rules for every build session
+
+- Load `firstmate-coding-guidelines` before editing, and follow `CONTRIBUTING.md`.
+- Edit tracked files in this repository only.
+  Never edit the live ripplez checkout, any home's gitignored files, or anything on the remote Mac; read them only where an item says to.
+- Run one test file at a time with `bin/fm-test-run.sh tests/<file>.test.sh`, never the whole suite, then `bin/fm-lint.sh` and `bin/fm-doc-audience-check.sh` when scripts or docs changed.
+- Tests drive scripts through their command lines and stubs and never assert source bytes.
+- This fork is public and the spec's repository is private: keep people, accounts, host names and home-private wording out of tracked files, commit messages and the pull request.
+  The exact wording to change in a home's private files goes only in the private report under the task's data folder; the pull request names the file and the rule.
+- A departure from the spec is a `needs-decision` status line with the options, never a quiet choice.
+- A harness behaviour this plan marks "verify" is settled by running the real CLI with no model call, and the measurement is recorded in `docs/verification/runtime-backends.md` with a token-free live guard opened by `fm_live_gate`.
+
+## Plan
+
+### 1. Four base rules in the role contract
+
+Approach: `fm_brief_worker_role` in `bin/fm-dod-lib.sh` is the one emitter of the role contract, and `bin/fm-spawn.sh` prints it first in every ship and scout launch brief, on a first launch and on `--relaunch`, for every harness.
+Add `fm_brief_base_rules` beside it, printing the four rules from the spec's *Decided already* as four `- ` lines, byte for byte, and call it as the last thing `fm_brief_worker_role` prints.
+That places the rules after every identity line and before the blank line and the source brief, so no other section comes first.
+Print one lead-in line before them, `Base rules for every task:`, and no heading, because a heading would make them a section of their own.
+
+Decisions:
+- The rules live in one function and nowhere else, so the drift check in item 5 can read the same owner.
+- `bin/fm-polytoken-lib.sh` writes the role contract as a system-prompt facet: read it, and if it holds its own copy of the role lines rather than calling `fm_brief_worker_role`, point it at the shared function instead of adding a second copy.
+- Secondmate charters do not get the role contract and stay unchanged.
+- Climb rounds and headless quick checks get no brief and are out of scope.
+
+Test: `tests/fm-control-relaunch.test.sh` (new `test_relaunch_brief_carries_the_four_base_rules`, run for a fake Claude and a fake Pi harness, reading `data/<id>/launch-brief.md` and the brief the fake harness was given) and `tests/fm-spawn-dispatch-profile.test.sh` (the existing case near the `# Current worker role contract` assertions that reads the prompt each harness receives, extended to Claude and Pi), each asserting the four lines appear once, in order, byte for byte, after the last identity line and before the source brief's first line and before any other `# ` heading; `tests/fm-dod-lib.test.sh` covers the function; all fail on main.
+
+### 2. Shorter brief and one fresh spec copy per session
+
+Four parts, built together because they share one place: the launch-brief render in `bin/fm-spawn.sh` (where `SOURCE_BRIEF` becomes `data/<id>/launch-brief.md`).
+After this item the render order is: role contract with the base rules, the source brief with the cuts and the spec copy applied, the standing record, the latest progress note, then the no-mistakes intent overlay.
+
+(a) Climb section.
+Add a filter `fm_session_runner_brief_cut <shape>` to `bin/fm-session-runner-lib.sh` that drops the `## Climb build` part (from that heading to the next heading of level one or two) unless the shape is `climb`.
+The spawn applies it at every render, with the shape read from the session's spec copy, else from the brief.
+The scaffold in `bin/fm-brief.sh` keeps writing the whole `# Spec build` section, because it cannot see the spec when it runs.
+
+(b) No-mistakes part.
+In `bin/fm-brief.sh`, build `SHARED_INFRA_RULE` by mode.
+For `direct-PR` the daemon bullet is one sentence: never stop, restart or update the shared `no-mistakes` daemon.
+A `no-mistakes` brief keeps its daemon diagnostics word for word.
+The worktree-pool bullet and the closing "append `blocked`" line stay whole in both.
+Scout and `local-only` briefs are not named by the spec and stay as they are.
+
+(c) Latest note only, and a durable record.
+`record_note` in `bin/fm-control.sh` stops appending to `data/<id>/brief.md`.
+It writes the note to `data/<id>/progress-note.md`, replacing the last one, and appends it to `data/<id>/progress-notes.log` for audit, which nothing renders.
+The relaunch rollback restores the prior note file instead of the prior brief.
+The spawn renders that one note, with the inbox reminder `record_note` writes today, and strips every `## Progress note (` section an older build left in its source brief.
+New `bin/fm-standing-lib.sh` and `bin/fm-standing.sh <task-id> add <text> | resolve <entry-id> | list` own `data/<id>/standing.jsonl`, one JSON object per entry: `id`, `kind` (`instruction` or `gap`), `item`, `text`, `source`, `added`, `resolved`.
+An instruction entry is added by firstmate (a model change, a hold, an added item) and stays until `resolve`.
+A gap entry is added by the runner for each gap of a finished quick check, with ids `G1`, `G2`, and so on, once per check file, so a check that finishes during a relaunch is picked up at the next session start instead of being lost.
+The spawn renders every open entry under `# Standing instructions and open gaps`, telling the builder to fix each gap first and record it in `PROGRESS.md` under `## Quick-check gaps` as `- [x] G<n>. <what was done>`.
+At each pass the runner reads that section of the committed `PROGRESS.md` and resolves the gap entries it ticks; an unticked gap is rendered again for every later session.
+The `handed` flag and `_fm_sr_gaps ... mark` go away, and a review round still takes open gaps as findings, resolving each entry with the finding it became.
+
+(d) One spec read per session start.
+New `bin/fm-spec-snapshot-lib.sh` owns the read: `gh api repos/<owner>/<repo>/issues/<n>` (command overridable for tests), retried every 20 seconds for 180 seconds (both overridable), written to `data/<id>/spec/<nnn>.json` (body, labels, state, read time) and `data/<id>/spec/<nnn>.md` (the body), with `data/<id>/spec/current` naming the one the open session got.
+It applies to a ship task whose brief is a spec build and whose spec is a tracker issue; `--spec none` builds keep the text their brief carries.
+First launch: the spawn takes copy 001.
+Later sessions: `fm_session_runner_task` takes the next copy after the idle and background checks and before it closes the session, reads the Build shape, Models, Planned and Done-when lines from that file instead of the brief, and passes the file to the relaunch in `FM_SPAWN_SPEC_SNAPSHOT`, which `bin/fm-control.sh` hands on to the spawn, so brief, model choice and quick check share one read.
+A relaunch made by hand takes its own copy in the spawn.
+The spawn inserts the copy at the end of `## Captain's intent`, just before `## Firstmate spec`, under one line saying when it was read and that it replaces any other copy in the brief.
+A new spec build's source brief names the spec and does not paste it: the spawn refuses a first launch whose brief pastes a `Build shape:` line, and `docs/configuration.md` says so; a build already running with a pasted copy keeps working.
+For a no-mistakes build, take the intent string for the overlay after the insert, so it still holds the spec's text.
+The quick check takes the spec file of the session that passed the item as an argument, so a later render cannot change its words.
+
+Stop cases, each a `needs-decision [key=spec-<why>] [on=architect]` line the runner appends to `state/<id>.status`, plain, so firstmate is woken and the run is held by the existing open-decision test until a `resolved` line with that key lands: `spec-read` (the read still fails after the retry window), `spec-label` (no `build` label), `spec-shape` (the Build shape differs from the copy before), `spec-items` (the Done-when numbers differ from the copy before).
+The line gives the options: restore the spec, or accept the change with `bin/fm-session-runner.sh spec-accept <task-id>`, which records the current shape and numbering as the baseline.
+Because the read comes before the session is closed, a held pass records nothing, and the pass after the answer runs once.
+At a first launch the spawn refuses with the same words and launches nothing.
+
+Changed words.
+`data/<id>/spec/passed.tsv` keeps, per passed item, the hash of its Done-when text in the copy it passed on and the base and tip of its check.
+When a new copy's text for a passing item differs, the runner starts that item's quick check again on the new words (same base and tip, file `s<session>-<item>-recheck.json`) and updates the hash.
+A gap it finds becomes a gap entry, which is how the item is reopened; a clear result changes nothing; a re-check that cannot run gets one `check: session-runner` wake naming the item and why.
+
+Decisions:
+- The spec copy and the standing record are files under the task's data folder because the run record is rewritten whole and the brief is rendered fresh each launch.
+- Limits taken from the Planned line stay as set when the run started; firstmate raises them in the run record as today.
+- Update `docs/configuration.md` "Session-by-session builds" and the headers of the touched scripts; keep the contract in one owner each.
+
+Test: `tests/fm-session-runner.test.sh` with stubbed issue read, launch (`FM_SESSION_RUNNER_CONTROL`) and reviewer, no model call: new `test_gap_stays_until_recorded_fixed` (a third session still gets a gap the second received and left unticked), `test_issue_edit_reaches_brief_model_and_check` (an edit between sessions changes the spec file handed to the launch, the model flag, and the check prompt's Done-when line), `test_spec_stop_cases` (read failing past the window, label gone, shape changed, numbering changed, each appends its `needs-decision` and starts no session), `test_spec_read_retries` (two failures then success inside the window starts the session), `test_changed_words_recheck` (re-checked; reopened only on a gap); `tests/fm-brief.test.sh` for both sides of (b); `tests/fm-control-relaunch.test.sh` for both sides of (a) through a real spawn and relaunch, the latest-note-only brief, the rendered standing record, and the fresh spec copy in the brief; `tests/fm-session-runner-climb.test.sh` still passes.
+
+### 3. Only the builder's skills, from the inventory
+
+New `bin/fm-builder-skills-lib.sh` is the one owner; `bin/fm-spawn.sh` calls it for ship and scout launches and relaunches, and item 5 calls the same functions, so the probe and the real launch cannot differ.
+Secondmates, the main session, planning sessions and raw launch commands are untouched.
+
+Home config, `config/builder-skills` (home-local, `key=value`, documented in `docs/configuration.md`); with no such file a launch is exactly as today:
+- `inventory-checkout=<path>`: a ripplez checkout; the file is read with `git show` from `origin/main`, else `main`, never the working copy, and never with a fetch, because that checkout is live.
+- `inventory-repo=<owner>/<repo>`: read from GitHub with `gh api` (raw contents of `config/builder-skills.toml` at `main`), used when there is no checkout key.
+- `board=<board command>` and `alert-project=<project>` for Bridge alerts; the board command falls back to `climb-board` in `config/session-runner` through one small helper, `bin/fm-board-lib.sh`, that items 4 and 5 share.
+
+Reading at each start: a GitHub read is retried for 3 minutes, then the last good copy (`state/builder-skills.inventory.toml`) is used and one alert is raised (`board.py alert` with a sender id made from the key and the UTC date); with no copy at all a relaunch appends `needs-decision [key=builder-skills-inventory]` and a first launch refuses with the same words.
+Every good read replaces the last good copy.
+
+Proposed inventory file, to go in the pull request and report (fixture copy in `tests/fixtures/`), parsed by a small perl reader that accepts only this shape and refuses anything else:
+
+```toml
+[every]
+skills = ["gh-axi"]
+pipeline_skills = ["no-mistakes"]
+
+[projects.<name>]
+github = "<owner>/<repo>"
+skills = ["<skill>", "<skill>"]
+on_request = ["impeccable"]
+```
+
+One `[projects.<name>]` table per project, filled from the spec's *Decided already* list.
+A project is matched by its `origin` remote's slug against `github`, else by its folder name.
+The list for a builder is: the project's `skills`, `every.skills`, `every.pipeline_skills` when the task's mode is `no-mistakes`, and each `on_request` skill the spec copy names on a `Skills:` line.
+A project with no table gets every skill folder its own repository holds plus the `every` lists.
+A scout or reviewer gets the list of the project it works in, with the mode of the task it reviews when its brief names one.
+
+Where the files come from.
+A repository's own skill is `<worktree>/.agents/skills/<name>` (else `.claude/skills/<name>`).
+The skills every builder gets are handed out from this repository's own `.agents/skills/<name>`, which reaches every home by the normal update; the spec's sister spec moves the two skill folders there, so this build uses fixture skills and must not add them.
+A listed skill whose folder is missing is left out and raises one alert, and the launch goes on.
+
+Pi (verified on Pi 1.3.0 with no model call: in an untrusted folder a default start listed user skills and dropped the folder's own skill, and `--no-skills --skill <path>` listed only the named one): add `--no-skills` and one `--skill <absolute path>` per skill, behind a help probe like `pi_supports_tui_mode`; a Pi without the flags launches as today and raises one alert.
+Verify in a throwaway tmux lab pane that a fresh untrusted checkout started with the real flags and no prompt shows no "Trust project folder?" question.
+
+Claude: put two members into the one `--settings` value (and into `.claude/settings.local.json` for the T3 Code carrier): `skillOverrides` setting every discovered skill not on the list to `off`, and `enabledPlugins` setting every installed plugin to `false`.
+Discovered skills are the folders under the worktree's skill directories and under the worker account's `skills/` directory; installed plugins come from `claude plugin list --json` run under the worker account's environment, and when that fails the launch goes on with what it found and raises one alert.
+Hand the shared skills over by the first of these the probe shows listing the skill under its plain name: links under `data/<id>/.claude/skills/` (that folder is already an `--add-dir`), a per-task plugin folder passed with `--plugin-dir`, or links in the worktree's own `.claude/skills/` kept out of git with the spawn's `exclude_path`.
+Claude Code's own bundled skills: first try to switch them off with the same `skillOverrides`; if any cannot be switched off, append a `needs-decision` naming them instead of leaving them out of the comparison quietly.
+
+The probe, `fm_builder_probe_command <config> <harness> <checkout> <mode> <spec-file>`, fills an argv the way `_fm_sr_check_command` does, honouring the worker account pin: for Claude the real settings value and flags with `-p /context --output-format stream-json --verbose --no-session-persistence`, whose `init` line lists skills and tools at zero tokens; for Pi the real flags with `--mode rpc --no-session` and one `get_commands` request on stdin.
+`fm_builder_probe_skills` prints the sorted skill names from either answer.
+
+The remote home: its GitHub login can read the spec repository's metadata when run under a login shell (`gh` is not on the PATH of a plain `ssh` command there); finish the proof by reading the inventory file's contents the same way, read-only, and record it in the report.
+Also find, read-only, how that home reaches the Bridge without a ripplez checkout; when a home has no board command the alert becomes one `check: builder-skills` wake, and that fallback is reported.
+
+Test: new `tests/fm-builder-skills.test.sh` (fake harnesses and a fixture inventory: list building for a listed project, an unlisted one, the pipeline mode, a `Skills: impeccable` line, a reviewer; the exact flags and settings members a real `bin/fm-spawn.sh` launch and relaunch put in the pane for Claude and Pi, equal to what the probe uses; the GitHub read's retry, last-good copy with one alert, and the stop with no copy) and new `tests/fm-builder-skills-live.test.sh` (token-free live guard: starts each installed harness through the probe in throwaway clones of a ripplez and a liminal-ui checkout named by `FM_BUILDER_SKILLS_LIVE_CHECKOUTS`, with an unwanted user skill and plugin planted in a throwaway config directory, and asserts the listed skills equal the inventory; starts Pi with no prompt in a throwaway tmux lab pane in a fresh untrusted clone and asserts no trust question).
+
+### 4. Round two's critical fixes checked, and long checks left to the builder
+
+Fix check.
+When `fm_session_runner_review` takes round two with at least one `critical:` finding, it writes `state/<id>.fix-check` (`required=1`, `base=<branch tip then>`, `fails=0`), for a run and for a one-conversation spec build alike.
+New `bin/fm-session-runner.sh fix-check <task-id>` reads the pull request's head from the forge, builds a prompt holding only round two's critical findings and `git diff <base>..<head>`, and runs it headless and read-only through `_fm_sr_review_profile` and `_fm_sr_check_command`, a fresh process each time, within `check-seconds`.
+The answer is one `R2.<k>: FIXED` or `R2.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass` or `VERDICT: fail`; anything else is a failed check that does not count as a failed fix and is reported.
+A pass records `pass_head=<head>`.
+A first fail writes `data/<id>/fix-check-1.md` with the findings still open as `- [ ] F2.<k>. ...` lines for a `## Review round 2 fix check` heading (teach the checklist reader the `F<r>.<k>` key), sets `fails=1`, and for a run starts one more fix session on it; a one-conversation build prints that firstmate sends the file to the worker.
+A second fail stops the build (`_fm_sr_stop` for a run), appends one wake, and tells the project's architect with `<board command> tell --to architect-<repo> <note> --id fixcheck-<task-id>`.
+For a run, the pass that sees round two's fresh `done` line starts the fix check detached instead of finishing, and finishes only on a pass.
+Merge gate: in `bin/fm-pr-merge.sh`, beside the climb check, a task whose `state/<id>.fix-check` says `required=1` is refused unless `pass_head` is set, and `pass_head` becomes the expected head, so the forge's head match refuses a pull request pushed to after the pass; the refusal says to run the fix check again.
+
+Long checks.
+Add one rule to every ship brief in `bin/fm-brief.sh`, after the shell-path rule and outside the base rules: before a check expected to run more than a few minutes, state how long it should take, and stop it when it runs well past that.
+In `AGENTS.md` *Test proportionately*, cut the clause that offers any check over a few minutes first and defaults to no, and say in its place that long checks are the builder's call and that no rule asking for approval before a long test goes into a builder's brief; keep the file's size within its check.
+The home-private files the spec names (the shared preferences, the learnings file, and three homes' `config/brief-include.md`) are read, not edited: the private report lists each line to change and its new wording, and the pull request names the files.
+
+Test: `tests/fm-pr-merge.test.sh` (new cases through the real merge gate with a stubbed forge and reviewer, each for a session-runner run and for a one-conversation build: pass then merge; fail, fix, pass, then merge; fail twice, then stopped with the architect note sent and the merge refused; a push after the pass refuses the merge), `tests/fm-session-runner.test.sh` (new `test_round_two_fix_check` for the records and the extra fix session), and `tests/fm-brief.test.sh` (a generated brief for each of the three modes, with a home `config/brief-include.md` present, holds the time-limit sentence and no approval-before-long-tests wording).
+
+### 5. The drift check
+
+New `bin/fm-builder-drift.sh`, shaped like `bin/fm-account-usage-collect.sh`: `run` (default), `probe`, `plist`, `install`, `uninstall`.
+`probe` describes this home as JSON: its commit, the base rules as `fm_brief_worker_role` prints them from this home's own code, and for each registered project and each installed harness (Claude and Pi) the skills and the Claude account-service tools (`init` tool names starting `mcp__claude_ai`) that item 3's probe lists, with the mode from `bin/fm-project-mode.sh`.
+`run` reads `config/builder-drift` (home-local: one line per home, `<name> <path>` or `<name> ssh:<host>:<path>`), runs `probe` in each home (a remote one over `ssh -o BatchMode=yes -o ConnectTimeout=15 <host> 'zsh -lc ...'`, because the tools are only on the login shell's PATH there), and compares each answer with the four rules in its own code and with the inventory's list for that project.
+Each difference raises one alert through `bin/fm-board-lib.sh`: `<board command> alert --project <alert-project> --key builder-drift:<home>:<what> --state start --title <what and where> --body <expected and found> --id <hash of key, title and UTC date>`, so a retry the same day is one alert.
+A home that cannot be reached, or whose probe fails, is one alert naming the home and the first error line.
+MCP tools other than the account services are not compared.
+`run` prints the whole comparison, so its first run on every home can be pasted into the report.
+`plist` prints a daily LaunchAgent (label `dev.firstmate.builder-drift`) for this home; this build installs nothing.
+
+Decisions:
+- Home names, hosts and paths live in the home's private config, never in tracked code.
+- The expected rules are the running checkout's own, so a home on an older commit shows as a missing rule.
+
+Test: new `tests/fm-builder-drift.test.sh` with fake `claude`, `pi`, `ssh` and board commands and a fixture inventory: a clean run raises nothing; an extra skill, a missing rule, an account tool present, and an unreachable remote home each raise exactly one alert whose title names what and where; a second run the same day sends the same sender id.
+
+## What firstmate runs after the merge
+
+Filled in as items land, for the report: the home update, the `config/builder-skills` and `config/builder-drift` lines for each home (only once the inventory is on ripplez's main), the private-file wording changes from item 4, a look through running builds' old progress notes for instructions to move into the standing record, `bin/fm-builder-drift.sh run` on each home with its output pasted whole, and `bin/fm-builder-drift.sh install` on the main Mac.
+
+## Open points raised by the plan
+
+- The skills every builder gets are handed out from this repository's `.agents/skills/`; the sister spec's ticket that moves them needs that path.
+- `PROGRESS.md` has never been on this repository's main, so it should be removed when the pull request merges.
+- The remote home runs an older Pi and has no ripplez checkout, so item 3 must prove its skill flags and its alert path there before the rollout.
+- The plan allows 7 sessions for 5 items, and items 2 and 3 are large.
+
+## Done when
+
+- [ ] 1. Four base rules in the role contract
+- [ ] 2. Shorter brief and one fresh spec copy per session
+- [ ] 3. Only the builder's skills, from the inventory
+- [ ] 4. Round two's critical fixes checked, and long checks left to the builder
+- [ ] 5. The drift check
