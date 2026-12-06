@@ -10,8 +10,10 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 - Sessions 2 and 3 were started for item 1 on the spec's builder model and ended within about three minutes each with no tokens spent and no commit, so nothing was tried in them.
   The cause is found and fixed on this branch: see *Fixes outside the items*.
 - Session 4 built item 1, then fixed that cause as its own commit on firstmate's instruction.
-- Last good commit: the commit titled "Give every worker the four base rules in its role contract".
-- Items passing: 1.
+- Sessions 5 and 6 were started for item 2 on the spec's builder model and came up empty for the same cause, because the homes run the code on main and the fix is only on this branch.
+- Session 7 built item 2 on the next model up.
+- Last good commit: the commit titled "Give each session one fresh spec copy, one note, and a standing record".
+- Items passing: 1, 2.
 
 ## Rules for every build session
 
@@ -114,6 +116,57 @@ Decisions:
 - Update `docs/configuration.md` "Session-by-session builds" and the headers of the touched scripts; keep the contract in one owner each.
 
 Test: `tests/fm-session-runner.test.sh` with stubbed issue read, launch (`FM_SESSION_RUNNER_CONTROL`) and reviewer, no model call: new `test_gap_stays_until_recorded_fixed` (a third session still gets a gap the second received and left unticked), `test_issue_edit_reaches_brief_model_and_check` (an edit between sessions changes the spec file handed to the launch, the model flag, and the check prompt's Done-when line), `test_spec_stop_cases` (read failing past the window, label gone, shape changed, numbering changed, each appends its `needs-decision` and starts no session), `test_spec_read_retries` (two failures then success inside the window starts the session), `test_changed_words_recheck` (re-checked; reopened only on a gap); `tests/fm-brief.test.sh` for both sides of (b); `tests/fm-control-relaunch.test.sh` for both sides of (a) through a real spawn and relaunch, the latest-note-only brief, the rendered standing record, and the fresh spec copy in the brief; `tests/fm-session-runner-climb.test.sh` still passes.
+
+Built (session 7):
+- (a) `fm_session_runner_brief_cut` in `bin/fm-session-runner-lib.sh` drops the `## Climb build` part of the spec build section unless the shape is `climb`, and `bin/fm-spawn.sh` applies it at every render, with the shape read from the session's spec copy, else from the brief.
+  The scaffold still writes the whole section and the task's own `brief.md` is never rewritten.
+- (b) `bin/fm-brief.sh` builds rule 7 from three parts: for a `direct-PR` ship the daemon part is the one line "Never stop, restart or update the shared `no-mistakes` daemon."; every other brief keeps the diagnostics; the worktree-pool part and the way out are the same bytes in all.
+- (c) `bin/fm-control.sh relaunch` writes its note to `data/<id>/progress-note.md`, replacing the last one, and appends it to `data/<id>/progress-notes.log`; it no longer touches `brief.md`.
+  The rollback restores the note file instead of the brief, and the note's heading is now top level (`# Progress note (<time>)`), because it follows the standing section in the launch brief.
+  The spawn strips every `## Progress note (` section an older relaunch appended to a brief, and keeps the newest of them only when the task has no note file yet (a relaunch made straight through `bin/fm-spawn.sh --relaunch`).
+- (c) The standing record is `data/<id>/standing.jsonl`, owned by new `bin/fm-standing-lib.sh`, with `bin/fm-standing.sh <task-id> add <text> | resolve <entry-id> [<how>] | list [--all]` for firstmate.
+  Entries are `I<n>` (an instruction firstmate adds) and `G<n>` (a quick-check gap the runner adds); none is ever removed.
+  The spawn renders every open entry under `# Standing instructions and open gaps`, after the task's brief and before the note.
+  The runner adds each finished check's gaps at the next pass, marks the check file `recorded`, and resolves a gap when the committed `PROGRESS.md` ticks it under a `Quick-check gaps` heading; the `handed` flag and the mark step are gone.
+  A review round still takes open gaps as findings and resolves each entry with the round it joined.
+  The session note no longer repeats a gap's words: it names the open ids and items and points at the list in the instructions.
+- (d) New `bin/fm-spec-snapshot-lib.sh` owns the read (`gh api repos/<owner>/<repo>/issues/<n>`, command overridable) and its records under `data/<id>/spec/`.
+  A first launch reads in `bin/fm-spawn.sh`; a relaunch made by hand reads in `bin/fm-control.sh` before the old agent stops; the runner reads once per pass and hands the copy to the relaunch in `FM_SPAWN_SPEC_SNAPSHOT`.
+  The copy goes at the end of `## Captain's intent`, its headings pushed down to level three or below so the whole copy stays inside the intent, and a no-mistakes build's intent string is taken after the insert.
+  The runner reads the spec's lines from the open session's copy, the next session's model from the new copy, and gives each quick check the copy of the session that passed its item.
+  `bin/fm-session-runner.sh spec-accept <task-id>` makes the spec as it stands what the build expects.
+
+Decisions made while building, each with its reason:
+- The runner does not sleep through the three minutes: it reads once per pass (one a minute) and counts the window from the first failure in its run record.
+  A pass is shared by every build in the home, so a sleeping read would hold all of them.
+  A launch or a relaunch made by hand does wait, every 20 seconds for 180 seconds, because it is one command with one caller.
+- A copy is numbered and kept only when a session takes it.
+  A build held on a stop case reads again at every pass, and keeping each of those reads would write a file a minute.
+- The runner closes its own decision.
+  Each pass of a held build reads the spec again, and when it reads as the build expects, the runner appends the `resolved` line itself and starts the session.
+  So restoring the spec, or running `spec-accept`, needs no second step, and no steer is sent into a stopped worker's inbox.
+- "A changed Build shape" is read as the whole line's words changing, not only its kind, because that is what the spec says; `spec-accept` is the answer when the new words are to stand.
+- The first copy sets what later copies are held to, and a first launch clears anything an earlier, refused launch of the same task left.
+- The numbered copy keeps the issue's body without the carriage returns GitHub stores.
+- A re-check's result file is named by the spec copy that changed the words (`s<session>-<item>-recheck-<copy>.json`), not only by session and item as the plan had it, so a second change of the same item's words does not overwrite the first result before its gaps are taken.
+- The plan's "a re-check that cannot run gets one wake" is sent by the detached check itself when it ends skipped or failed, and by the pass when quick checks are off for the home.
+- An in-flight build whose brief pastes the spec keeps working: the launch adds the fresh copy and says it replaces any other, and the runner reads the copy, not the paste.
+  Only a first launch refuses a pasted spec.
+
+What I tried that did not work:
+- Appending the changed numbering to the end of the issue body in a test did not change the numbering, because only lines under the Done-when heading are items; the test now rewrites the body.
+- A variable named `other` in the runner made the linter read the unrelated assignment `judges=other-family` as arithmetic; it is named `okey`.
+
+Tests added, all failing on main (they call commands and flags main does not have) and passing here:
+- `tests/fm-session-runner.test.sh`: `test_gap_stays_until_recorded_fixed`, `test_standing_instruction_reaches_every_session_until_resolved`, `test_issue_edit_reaches_brief_model_and_check`, `test_spec_read_retries`, `test_spec_stop_cases`, `test_changed_words_recheck`; `test_quick_check_gap_goes_to_the_next_session` now reads the standing record.
+- `tests/fm-control-relaunch.test.sh`: `test_relaunch_carries_only_the_latest_progress_note`, `test_relaunch_renders_the_standing_record_until_resolved`, `test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec` (with the cut climb part), `test_relaunch_keeps_the_climb_part_of_a_climb`, `test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop`.
+- `tests/fm-spawn-dispatch-profile.test.sh`: `test_spec_build_launch_takes_one_fresh_copy_of_its_spec` (a first launch: session by session without the climb part, a climb with it, and the three refusals).
+- `tests/fm-brief.test.sh`: `test_direct_pr_brief_keeps_one_daemon_sentence` (both sides of b).
+
+Checks run, one file at a time, all passing: `tests/fm-session-runner.test.sh` (42 checks, 2.5 minutes), `tests/fm-brief.test.sh` (48), `tests/fm-dod-lib.test.sh` (35), `tests/fm-control-relaunch.test.sh` (112, 9.5 minutes), `tests/fm-spawn-dispatch-profile.test.sh` (116, 16.5 minutes), `tests/fm-session-runner-climb.test.sh` (49, 15.5 minutes), `tests/fm-session-runner-judged.test.sh` (17, 5 minutes), `tests/fm-fleet-ledger.test.sh` (16), `tests/fm-task-delivery.test.sh` (34), `tests/fm-claude-trust.test.sh` (31), and `bin/fm-lint.sh` on every changed script.
+`bin/fm-doc-audience-check.sh` reports only the known `unclassified: PROGRESS.md`.
+One existing test changed for a reason worth knowing: the ledger tests give their task a tracker spec and a brief that pastes the spec, so their runner now reads the issue too, and their stand-in tracker holds the same words the brief quotes.
+A decision for an unreadable spec is tagged as waiting on an outside service, and the other three as waiting on the architect.
 
 ### 3. Only the builder's skills, from the inventory
 
@@ -222,6 +275,15 @@ The pull request says how each of these was fixed.
 
 Filled in as items land, for the report: the home update, the `config/builder-skills` and `config/builder-drift` lines for each home (only once the inventory is on ripplez's main), the private-file wording changes from item 4, a look through running builds' old progress notes for instructions to move into the standing record, `bin/fm-builder-drift.sh run` on each home with its output pasted whole, and `bin/fm-builder-drift.sh install` on the main Mac.
 
+From item 2:
+- A spec build's brief now names its spec and does not paste it: a first launch refuses a brief that carries a `Build shape:` line when the spec is a tracker issue.
+  Whatever writes those briefs in each home (firstmate's own habit, and any brief wording a home keeps) has to stop pasting the spec's text.
+- Every spec issue a build starts from must carry the `build` label at launch and at every later session start, and each home's `gh` login must be able to read the spec's repository.
+- For each build running when the homes update: read the old `## Progress note (` sections in its `data/<id>/brief.md`, and put anything a later session must still be told into `bin/fm-standing.sh <task-id> add "<text>"`, because the next relaunch drops those sections.
+- A build running across the update gets every gap of its finished quick checks once more, whether or not an earlier session was already told of it, because the old `handed` mark did not say a gap was fixed.
+  Its next session ticks the ones already fixed.
+- Where standing instructions and unfixed gaps now live, for the report: `data/<task-id>/standing.jsonl` in the home that runs the task, shown by `bin/fm-standing.sh <task-id> list`.
+
 ## Open points raised by the plan
 
 - The skills every builder gets are handed out from this repository's `.agents/skills/`; the sister spec's ticket that moves them needs that path.
@@ -234,7 +296,7 @@ Filled in as items land, for the report: the home update, the `config/builder-sk
 ## Done when
 
 - [x] 1. Four base rules in the role contract
-- [ ] 2. Shorter brief and one fresh spec copy per session
+- [x] 2. Shorter brief and one fresh spec copy per session
 - [ ] 3. Only the builder's skills, from the inventory
 - [ ] 4. Round two's critical fixes checked, and long checks left to the builder
 - [ ] 5. The drift check

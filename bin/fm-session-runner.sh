@@ -4,7 +4,8 @@
 # Usage: fm-session-runner.sh tick
 #        fm-session-runner.sh report <task-id>
 #        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
-#        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev>
+#        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
+#        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
 #
@@ -40,7 +41,16 @@
 # sends that checklist to the worker.
 #
 # check is the detached quick check a pass starts for each item a session
-# passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json.
+# passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json. A pass
+# gives it the spec copy the session was given, and for an item whose words
+# changed the new copy and its number, which names the result
+# s<session>-<item>-recheck-<copy>.json.
+#
+# spec-accept answers a build held because its spec's Build shape line or
+# Done-when numbering changed (bin/fm-spec-snapshot-lib.sh "STOP CASES"): it
+# reads the spec once more and makes that line and numbering the ones the build
+# expects, so the next pass closes the decision and starts the session. It
+# exits 1 with the reason when the task takes no spec copy or the read fails.
 #
 # climb is the detached step a pass starts for a climb task: under the task's
 # climb lock it runs one step of the climb (bin/fm-climb-lib.sh owns the
@@ -65,18 +75,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> | climb <task-id> | looked <task-id>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | spec-accept <task-id> | climb <task-id> | looked <task-id>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | review:[3-7] | check:6 | climb:2 | looked:2) ;;
+  report:2 | review:[3-7] | check:[6-8] | spec-accept:2 | climb:2 | looked:2) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  case "$1" in review | looked) ;; *) exit 0 ;; esac
+  case "$1" in review | looked | spec-accept) ;; *) exit 0 ;; esac
   echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
@@ -139,7 +149,25 @@ case "$1" in
     [ -f "$STATE/$2.meta" ] || exit 0
     case "$3" in '' | *[!0-9]*) usage ;; esac
     fm_session_runner_config "$CONFIG" || true
-    fm_session_runner_check "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$3" "$4" "$5" "$6" || true
+    case "${8:-}" in *[!0-9]*) usage ;; esac
+    fm_session_runner_check "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$3" "$4" "$5" "$6" "${7:-}" "${8:-}" || true
+    exit 0
+    ;;
+  spec-accept)
+    id=$2
+    [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }
+    ref=$(fm_meta_get "$STATE/$id.meta" spec)
+    brief=$(fm_session_runner_brief "$DATA" "$id") || brief=
+    fm_spec_snapshot_applies "$brief" "$ref" \
+      || { echo "error: $id is not a spec build of a tracker issue, so it takes no spec copy" >&2; exit 1; }
+    LOCK="$STATE/.session-runner.lock"
+    fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }
+    trap 'fm_lock_release "$LOCK" >/dev/null 2>&1 || true' EXIT
+    fm_spec_snapshot_pending "$DATA" "$id" "$ref" wait \
+      || { echo "error: $ref could not be read from its tracker; nothing changed" >&2; exit 1; }
+    fm_spec_snapshot_baseline_set "$DATA" "$id" "$DATA/$id/spec/pending.md" \
+      || { echo "error: could not record what $id's build expects of its spec" >&2; exit 1; }
+    echo "$id's build now expects $ref as it stands: Build shape '$(sed -n 's/^shape=//p' "$DATA/$id/spec/baseline")', Done-when items $(sed -n 's/^items=//p' "$DATA/$id/spec/baseline"); the next pass goes on"
     exit 0
     ;;
 esac

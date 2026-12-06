@@ -21,8 +21,9 @@
 # is started as a new conversation in the same window (bin/fm-control.sh
 # relaunch --fresh-conversation).
 #
-# SPEC LINES (fm_session_runner_spec, read from the brief, which carries the
-# spec's text). docs/configuration.md "Session-by-session builds" owns them:
+# SPEC LINES (fm_session_runner_spec, read from the spec copy the open session
+# was given, or from the brief when the task takes none - "SPEC COPY" below).
+# docs/configuration.md "Session-by-session builds" owns them:
 #   Build shape: session by session - <tags>: <why>  | one session - ... | tickets - ...
 #   Models: plan <model> <effort>; build <model> <effort>; range <model>-<model>
 #   Planned: <n> items, <s> sessions, about <h> hours
@@ -55,11 +56,32 @@
 # A relaunch made by someone else (a new spawn_gen) closes the open session
 # and opens the next one without a relaunch of the runner's own.
 #
+# SPEC COPY (_fm_sr_spec_copy; bin/fm-spec-snapshot-lib.sh owns the read, its
+# records, and when it applies). A spec build of a tracker issue reads its
+# issue once at each session start, after the open session has stopped and
+# before it is closed. That one copy is handed to the launch for the brief
+# (FM_SPAWN_SPEC_SNAPSHOT), read for the next session's model, and given to
+# the quick check of each item that session passes. A read that fails is tried
+# again at each pass (one a minute) for FM_SPEC_SNAPSHOT_WINDOW_SECS (180)
+# seconds. A read that still fails, a spec without its `build` label, a changed
+# Build shape line, or changed Done-when numbering starts no session: the
+# runner appends one `needs-decision [key=spec-read|spec-label|spec-shape|
+# spec-items]` line to the task's status file (`[on=external]` for the read,
+# `[on=architect]` for the others), which holds the run and tells firstmate. It reads the spec again at every pass and appends
+# the `resolved` line itself once the spec reads as the build expects, which
+# `bin/fm-session-runner.sh spec-accept` makes true for a changed shape or
+# numbering that is to stand. When an item's words change after it passed, its
+# check runs again on them ("CHANGED WORDS" below).
+#
 # QUICK CHECK (planned builds). Each item a build session passes gets one
 # detached cross-family check (fm_session_runner_check): the review profile
 # config/crew-dispatch.json names for the builder's family, run headless and
 # read-only on the item's Done-when line, its plan's test, and the session's
-# diff. A gap it finds is handed to the next session to fix first.
+# diff. Each gap it finds becomes a gap entry in the task's standing record
+# (bin/fm-standing-lib.sh) at the next pass, and every launch renders every open
+# entry, so a gap reaches each later session until the committed PROGRESS.md
+# ticks it under a `Quick-check gaps` heading, `- [x] G<n>. <what was done>`,
+# or a review round takes it as a finding.
 #
 # REVIEW ROUNDS (fm_session_runner_review). Firstmate hands each review round's
 # findings to the run; a fresh session fixes them as a checklist. Round two
@@ -100,7 +122,8 @@
 # first, the branch
 # tip, and how it ended. "Reopened" are items some PROGRESS.md commit in the
 # session turned from passing back to failing. data/<id>/quick-checks/ holds one
-# JSON result per check, data/<id>/review-<n>.md each round's checklist and
+# JSON result per check (`recorded` once its gaps are in the standing record)
+# beside the prompt it was given, data/<id>/review-<n>.md each round's checklist and
 # filed bugs, and data/<id>/session-runner-report.md is rewritten from those
 # records whenever the run stops or finishes. A failed relaunch leaves
 # bin/fm-control.sh's output in data/<id>/session-runner-relaunch.log.
@@ -1031,16 +1054,42 @@ _fm_sr_stop() {
     2>/dev/null || true
 }
 
-# fm_session_runner_held <state> <id>: succeed when a worker decision,
-# blocker, pause, failure, or unread steer means the session is not ours.
+# fm_session_runner_held <state> <id> [but-spec]: succeed when a worker
+# decision, blocker, pause, failure, or unread steer means the session is not
+# ours. With but-spec, the runner's own open spec decisions
+# (FM_SPEC_SNAPSHOT_KEYS) do not count, so a pass can read the spec again.
 fm_session_runner_held() {
-  local f=$1/$2.status verb
-  [ -z "$(status_own_open_decisions "$f" 2>/dev/null)" ] || return 0
+  local f=$1/$2.status verb open
+  open=$(status_own_open_decisions "$f" 2>/dev/null)
+  [ -z "${3:-}" ] || open=$(printf '%s\n' "$open" | _fm_sr_not_spec_keys)
+  [ -z "$open" ] || return 0
   [ -z "$(status_declared_wait_line "$f" 2>/dev/null)" ] || return 0
   status_line_verb "$(last_status_line "$f" 2>/dev/null)" verb 2>/dev/null || verb=
   [ "$verb" != failed ] || return 0
   compgen -G "$1/$2.inbox/*.msg" >/dev/null && return 0
   return 1
+}
+
+# "<key>\t..." lines on stdin, without the runner's own spec decisions.
+_fm_sr_not_spec_keys() {
+  awk -F '\t' -v keys="$FM_SPEC_SNAPSHOT_KEYS" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) spec[k[i]] = 1 }
+    NF && !($1 in spec)'
+}
+
+# _fm_sr_spec_open <state> <id>: the runner's spec decisions still open, one
+# key per line.
+_fm_sr_spec_open() {
+  status_own_open_decisions "$1/$2.status" 2>/dev/null | awk -F '\t' -v keys="$FM_SPEC_SNAPSHOT_KEYS" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) spec[k[i]] = 1 }
+    ($1 in spec) { print $1 }'
+}
+
+# _fm_sr_status_append <state> <id> <line>: one status line of the runner's
+# own, which wakes firstmate as a worker's does.
+_fm_sr_status_append() {
+  printf '%s\n' "$3" >> "$1/$2.status" || return 1
+  _fm_sr_ledger "$1" appended "${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}" "$1/$2.status"
 }
 
 # _fm_sr_done <state> <meta> <id> [mark]: a done line, or a recorded PR; with
@@ -1295,15 +1344,22 @@ _fm_sr_check_command() {
   return 0
 }
 
-_fm_sr_check_file() { printf '%s/%s/quick-checks/s%s-%s.json' "$1" "$2" "$3" "$(printf '%s' "$4" | tr -c 'A-Za-z0-9._-' '_')"; }
+# <data> <id> <session> <item> [recheck-copy]
+_fm_sr_check_file() {
+  printf '%s/%s/quick-checks/s%s-%s%s.json' "$1" "$2" "$3" "$(printf '%s' "$4" | tr -c 'A-Za-z0-9._-' '_')" "${5:+-recheck-$5}"
+}
 
-# fm_session_runner_check <config> <state> <data> <meta> <id> <session> <item> <base> <tip>
+# fm_session_runner_check <config> <state> <data> <meta> <id> <session> <item> <base> <tip> [spec-file] [recheck-copy]
 # runs one quick check and writes its JSON result: status clear, gaps,
-# skipped (with a reason), or failed.
+# skipped (with a reason), or failed. The Done-when line is read from
+# <spec-file>, the spec copy of the session that passed the item, or from the
+# brief when the task has none. With <recheck-copy>, the number of the spec
+# copy whose changed words are being checked ("CHANGED WORDS"), the result goes
+# to its own file and a check that could not run tells firstmate once.
 fm_session_runner_check() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 session=$6 item=$7 base=$8 tip=$9
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 session=$6 item=$7 base=$8 tip=$9 specfile=${10:-} recheck=${11:-}
   local out dir started brief line test wt profile ph pm pe prompt result status gaps reason='' rc
-  out=$(_fm_sr_check_file "$data" "$id" "$session" "$item")
+  out=$(_fm_sr_check_file "$data" "$id" "$session" "$item" "$recheck")
   dir=$(dirname "$out")
   mkdir -p "$dir" || return 1
   started=$(date +%s)
@@ -1314,15 +1370,26 @@ fm_session_runner_check() {
     ended=$(date +%s)
     jq -nc --arg item "$item" --argjson session "$session" --arg status "$1" --arg gaps "$2" --arg reason "$3" \
       --arg model "${4:-}" --argjson started "$started" --argjson ended "$ended" --arg base "$base" --arg tip "$tip" \
+      --arg recheck "$recheck" \
       '{item: $item, session: $session, status: $status, gaps: $gaps, reason: $reason, model: $model,
-        started: $started, ended: $ended, base: $base, tip: $tip, handed: false}' > "$out.tmp" && mv -f "$out.tmp" "$out" \
+        started: $started, ended: $ended, base: $base, tip: $tip, recorded: false}
+       + (if $recheck == "" then {} else {recheck: $recheck} end)' > "$out.tmp" && mv -f "$out.tmp" "$out" \
       && _fm_sr_ledger "$state" check_done "$id" "$session" "$item" "$1" "$ended"
+    case "$recheck:$1" in
+      :* | *:clear | *:gaps) ;;
+      *)
+        fm_wake_append check "session-runner:$id:recheck:$item:$recheck" \
+          "check: session-runner $id: item $item's Done-when words changed in the spec, and the quick check of the new words could not run (${3:-$1}); the item stays passing unchecked on them" \
+          2>/dev/null || true
+        ;;
+    esac
   }
-  brief=$(fm_session_runner_brief "$data" "$id") || brief=
+  brief=$specfile
+  [ -n "$brief" ] && [ -f "$brief" ] || brief=$(fm_session_runner_brief "$data" "$id") || brief=
   line=
   [ -z "$brief" ] || line=$(fm_session_runner_spec_items "$brief" | awk -F '\t' -v k="$item" '$1 == k { print $2; exit }')
   if [ -z "$line" ]; then
-    _fm_sr_check_write skipped '' "the brief carries no Done-when line numbered $item"
+    _fm_sr_check_write skipped '' "the spec carries no Done-when line numbered $item"
     return 0
   fi
   wt=$(fm_meta_get "$meta" worktree)
@@ -1332,7 +1399,7 @@ fm_session_runner_check() {
     return 0
   fi
   IFS=$'\t' read -r ph pm pe <<< "$profile"
-  prompt="$dir/s$session-$(printf '%s' "$item" | tr -c 'A-Za-z0-9._-' '_').prompt.md"
+  prompt="${out%.json}.prompt.md"
   {
     printf 'You are making one quick check of one item of a build, in a few minutes.\n'
     printf 'Answer only this question: does the test the builder wrote really prove what the Done-when line below asks?\n'
@@ -1368,53 +1435,60 @@ fm_session_runner_check() {
   return 0
 }
 
-# _fm_sr_start_checks <config> <state> <data> <id> <session> <items-csv> <base> <tip>:
+# _fm_sr_start_checks <config> <state> <data> <id> <session> <items-csv> <base> <tip> [spec-file]:
 # one detached check per item, so the builder's next session is never held.
 _fm_sr_start_checks() {
-  local config=$1 state=$2 data=$3 id=$4 session=$5 items=$6 base=$7 tip=$8 item
+  local config=$1 state=$2 data=$3 id=$4 session=$5 items=$6 base=$7 tip=$8 specfile=${9:-} item
   [ "$FM_SR_QUICK_CHECK" = 1 ] || return 0
   [ -n "$items" ] && [ -n "$tip" ] && [ "$base" != - ] && [ -n "$base" ] || return 0
   mkdir -p "$data/$id/quick-checks"
   while IFS= read -r item; do
     [ -n "$item" ] || continue
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
-      nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" check "$id" "$session" "$item" "$base" "$tip" \
+      nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" check "$id" "$session" "$item" "$base" "$tip" ${specfile:+"$specfile"} \
       </dev/null >/dev/null 2>&1 &
   done < <(printf '%s\n' "$items" | tr , '\n')
 }
 
-# _fm_sr_gaps <data> <id> [snapshot|mark <checks-json>]: print each finished,
-# not-yet-handed check's gaps as "<item>\t<gap>" lines. Mark only the named
-# check files captured when their gaps were added to a note or checklist.
-_fm_sr_gaps() {
-  local snapshot
-  if [ "${3:-}" = mark ]; then
-    local f name
-    while IFS= read -r name; do
-      case "$name" in '' | */* | *..*) continue ;; esac
-      f="$1/$2/quick-checks/$name"
-      jq -e '.status == "gaps" and (.handed | not)' "$f" >/dev/null 2>&1 || continue
-      jq -c '.handed = true' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
-    done < <(printf '%s' "${4:-[]}" | jq -r '.[]' 2>/dev/null)
-    return 0
-  fi
-  snapshot=$(_fm_sr_gap_snapshot "$1" "$2") || return 1
-  if [ "${3:-}" = snapshot ]; then printf '%s\n' "$snapshot"; return 0; fi
-  printf '%s\n' "$snapshot" | jq -r '.gaps'
-}
-
-# _fm_sr_gap_snapshot <data> <id>: capture gap text and its source files together.
-_fm_sr_gap_snapshot() {
-  local f name rows='' checks='' snapshot
+# _fm_sr_gaps_record <data> <id> <now>: add every finished check's gaps to the
+# task's standing record (bin/fm-standing-lib.sh), one gap entry per line of
+# the check's answer, and mark the check file recorded. A check that finishes
+# while a relaunch is under way is picked up by the next pass, and its gaps
+# reach the session after that one.
+_fm_sr_gaps_record() {
+  local f item gap name
   for f in "$1/$2"/quick-checks/*.json; do
     [ -f "$f" ] || continue
-    jq -e '.status == "gaps" and (.handed | not)' "$f" >/dev/null 2>&1 || continue
+    jq -e '.status == "gaps" and (.recorded != true)' "$f" >/dev/null 2>&1 || continue
     name=${f##*/}
-    checks="${checks:+$checks$'\n'}$name"
-    rows="${rows:+$rows$'\n'}$(jq -r '.item as $i | .gaps | split("\n")[] | select(length > 0) | "\($i)\t\(.)"' "$f")"
+    item=$(jq -r '.item // ""' "$f")
+    while IFS= read -r gap; do
+      [ -n "$gap" ] || continue
+      fm_standing_add "$1" "$2" gap "$item" "$gap" "$name" "$3" >/dev/null || return 1
+    done < <(jq -r '.gaps | split("\n")[] | select(length > 0)' "$f")
+    jq -c '.recorded = true' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
   done
-  snapshot=$(jq -n --arg gaps "$rows" --arg checks "$checks" '{gaps:$gaps,checks:($checks | split("\n") | map(select(length > 0)))}') || return 1
-  printf '%s\n' "$snapshot"
+}
+
+# _fm_sr_gaps_ticked <data> <id> <worktree> <rev> <now>: resolve each open gap
+# the committed PROGRESS.md at <rev> ticks under a `Quick-check gaps` heading,
+# `- [x] G<n>. <what was done>`.
+_fm_sr_gaps_ticked() {
+  local entry
+  [ -n "$4" ] || return 0
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    fm_standing_resolve "$1" "$2" "$entry" "ticked in PROGRESS.md at ${4:0:12}" "$5" || true
+  done < <(_fm_sr_progress_at "$3" "$4" | awk '
+    /^#+[[:space:]]/ { inside = (tolower($0) ~ /quick-check gaps/); next }
+    inside && match($0, /^[[:space:]]*[-*][[:space:]]+\[[xX]\][[:space:]]+G[0-9]+/) {
+      line = substr($0, RSTART, RLENGTH); sub(/^.*G/, "G", line); print line
+    }')
+}
+
+# _fm_sr_gap_rows <data> <id>: the open gaps as "<item>\t<text>\t<entry-id>".
+_fm_sr_gap_rows() {
+  fm_standing_open "$1" "$2" gap | jq -r '"\(.item)\t\(.text)\t\(.id)"'
 }
 
 # --- the brief's builder rules ------------------------------------------------
@@ -1451,7 +1525,7 @@ Your first session only plans: write the plan fully enough that a fresh session 
 When the spec's \`Models:\` line has a range, give each plan entry three more lines: \`Size:\` (routine, standard, or hard), \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it), and \`Risk:\`: \`data\` when the item could quietly corrupt data, \`concurrency\` when it runs several things at once, otherwise \`none\`.
 Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
 When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
-When a note says a quick check found gaps in an item that had passed, fix those first, record the fix in the notes, and then build your own item.
+When these instructions list open quick-check gaps, fix those first, tick each one in \`PROGRESS.md\` as that list says, and then build your own item.
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
 Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
@@ -1464,6 +1538,22 @@ When a later session's note says the climb reached its target, open the pull req
 After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in a \`PROGRESS.md\` that holds only the review rounds.
 
 EOF
+}
+
+# fm_session_runner_brief_cut <shape>: a brief on stdin, printed without the
+# `## Climb build` part of its spec build section unless <shape> is climb
+# (fm_session_runner_spec's shape key). bin/fm-spawn.sh applies it each time it
+# renders a launch brief, because the scaffold cannot see the spec when it runs.
+fm_session_runner_brief_cut() {
+  if [ "$1" = climb ]; then
+    cat
+    return
+  fi
+  awk '
+    /^#[[:space:]]/ { inside = ($0 == "# Spec build"); skip = 0 }
+    inside && /^## Climb build[[:space:]]*$/ { skip = 1; next }
+    skip && /^##[[:space:]]/ { skip = 0 }
+    !skip { print }'
 }
 
 # --- one pass ----------------------------------------------------------------
@@ -1488,7 +1578,10 @@ _fm_sr_model_harnesses() {
     | map(select((.model // "") == $m and (.harness | type) == "string") | .harness)[]' "$rules" 2>/dev/null || true
 }
 
-# _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why]
+# _fm_sr_relaunch <state> <data> <meta> <id> <now> <tip> <note> <phase> <item> [model] [gap-items] [model-why] [spec-file]
+# <spec-file> is the spec copy this pass took for the session ("SPEC COPY"),
+# handed to the launch in FM_SPAWN_SPEC_SNAPSHOT so it reads the issue no
+# second time.
 # A session's model can belong to another harness than the task is on (a Pi-run
 # builder after a Claude planning session, or the step back up). The relaunch
 # keeps the task's harness when a profile names the model on it or no profile
@@ -1496,7 +1589,7 @@ _fm_sr_model_harnesses() {
 # for the model, because bin/fm-control.sh relaunch never re-resolves a ship's
 # harness itself and would start the model on a harness that cannot run it.
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} gap_checks=${13:-[]} n m e h log why
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} specfile=${13:-} n m e h log why
   local -a args=("$id" relaunch --note "$note" --fresh-conversation)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
@@ -1512,7 +1605,7 @@ _fm_sr_relaunch() {
   # A file, never a pipe: a process the relaunch leaves behind cannot hold it.
   log="$data/$id/session-runner-relaunch.log"
   mkdir -p "$data/$id"
-  if ! FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
+  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
     why=$(grep -m 1 -E '^(error|REFUSED):' "$log") || why=$(grep . "$log" | tail -n 1)
     why=$(printf '%s' "$why" | tr '\t\r' '  ' | cut -c1-300)
     _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch${why:+: $why}); full output in data/$id/session-runner-relaunch.log"
@@ -1522,7 +1615,7 @@ _fm_sr_relaunch() {
   rm -f "$log"
   fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
     "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy"
-  [ "$gap_checks" = '[]' ] || _fm_sr_gaps "$data" "$id" mark "$gap_checks"
+  [ -z "$specfile" ] || fm_spec_snapshot_set_current "$data" "$id" "$specfile"
   printf 'relaunched\n'
 }
 
@@ -1545,14 +1638,110 @@ _fm_sr_idle() {
   return 1
 }
 
+# _fm_sr_spec_copy <state> <data> <id> <spec-ref> <now>: the spec copy for the
+# session this pass is about to start ("SPEC COPY"). Prints its path, or
+# prints the pass's answer and fails: spec-read while a failed read is still
+# inside its window, held once a stop case has its decision line. A decision
+# of the runner's own closes by itself on the first pass whose read is good.
+_fm_sr_spec_copy() {
+  local state=$1 data=$2 id=$3 ref=$4 now=$5 out key why open okey since n on=architect
+  open=$(_fm_sr_spec_open "$state" "$id")
+  n=$(fm_session_runner_get "$state" "$id" session)
+  if out=$(fm_spec_snapshot_start "$data" "$id" "$ref"); then
+    fm_session_runner_set "$state" "$id" spec_read_since=
+    while IFS= read -r okey; do
+      [ -z "$okey" ] || _fm_sr_status_append "$state" "$id" "resolved [key=$okey] [at=$now]: the spec reads as this build expects again"
+    done <<< "$open"
+    printf '%s\n' "$out"
+    return 0
+  fi
+  key=${out%%$'\t'*}
+  why=${out#*$'\t'}
+  if [ "$key" = spec-read ]; then
+    since=$(fm_session_runner_get "$state" "$id" spec_read_since)
+    case "$since" in
+      '' | *[!0-9]*)
+        since=$now
+        fm_session_runner_set "$state" "$id" "spec_read_since=$now"
+        ;;
+    esac
+    if [ $((now - since)) -lt "${FM_SPEC_SNAPSHOT_WINDOW_SECS:-180}" ]; then
+      printf 'spec-read\n'
+      return 1
+    fi
+    why="$why for $(( (now - since) / 60 )) minutes"
+    on=external
+  else
+    fm_session_runner_set "$state" "$id" spec_read_since=
+  fi
+  while IFS= read -r okey; do
+    [ -z "$okey" ] || [ "$okey" = "$key" ] \
+      || _fm_sr_status_append "$state" "$id" "resolved [key=$okey] [at=$now]: no longer the reason; see $key"
+  done <<< "$open"
+  printf '%s\n' "$open" | grep -qxF -- "$key" \
+    || _fm_sr_status_append "$state" "$id" "needs-decision [key=$key] [on=$on] [at=$now]: $why, so session $((n + 1)) was not started; $(fm_spec_snapshot_options "$key" "$id"); the build goes on by itself once the spec reads as it expects"
+  printf 'held\n'
+  return 1
+}
+
+# CHANGED WORDS. data/<id>/spec/passed.tsv keeps one row per item a build
+# session passed: "<item>\t<hash of its Done-when words>\t<base>\t<tip>\t<session>",
+# the words being those of the spec copy that session was given. When a later
+# copy's words for an item still passing differ, the item's quick check runs
+# again on the new words over the same diff, and the row takes the new hash. A
+# gap that check finds joins the standing record like any other, which is how
+# the item is reopened; a clear answer changes nothing.
+
+# _fm_sr_passed_record <data> <id> <spec-file> <items-csv> <base> <tip> <session>
+_fm_sr_passed_record() {
+  local file=$1/$2/spec/passed.tsv item hash
+  [ -n "$5" ] && [ "$5" != - ] && [ -n "$6" ] || return 0
+  mkdir -p "$1/$2/spec" && touch "$file" || return 0
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    hash=$(fm_spec_snapshot_item_hash "$3" "$item")
+    [ -n "$hash" ] || continue
+    { awk -F '\t' -v k="$item" '$1 != k' "$file"; printf '%s\t%s\t%s\t%s\t%s\n' "$item" "$hash" "$5" "$6" "$7"; } > "$file.tmp" \
+      && mv -f "$file.tmp" "$file"
+  done < <(printf '%s\n' "$4" | tr , '\n')
+}
+
+# _fm_sr_recheck_changed <config> <state> <data> <id> <new-spec-file> <items>
+_fm_sr_recheck_changed() {
+  local config=$1 state=$2 data=$3 id=$4 specfile=$5 items=$6 file rows item hash base tip session new copy
+  file=$data/$id/spec/passed.tsv
+  [ -s "$file" ] || return 0
+  copy=$(basename "$specfile" .md)
+  rows=$(cat "$file")
+  while IFS=$'\t' read -r item hash base tip session; do
+    [ -n "$item" ] || continue
+    printf '%s\n' "$items" | awk -F '\t' -v k="$item" '$1 == k && $2 == 1 { f = 1 } END { exit !f }' || continue
+    new=$(fm_spec_snapshot_item_hash "$specfile" "$item")
+    [ -n "$new" ] && [ "$new" != "$hash" ] || continue
+    { awk -F '\t' -v k="$item" '$1 != k' "$file"; printf '%s\t%s\t%s\t%s\t%s\n' "$item" "$new" "$base" "$tip" "$session"; } > "$file.tmp" \
+      && mv -f "$file.tmp" "$file"
+    if [ "$FM_SR_QUICK_CHECK" = 1 ]; then
+      mkdir -p "$data/$id/quick-checks"
+      FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
+        nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" check "$id" "$session" "$item" "$base" "$tip" "$specfile" "$copy" \
+        </dev/null >/dev/null 2>&1 &
+    else
+      fm_wake_append check "session-runner:$id:recheck:$item:$copy" \
+        "check: session-runner $id: item $item's Done-when words changed in the spec, and the quick check of the new words could not run (quick checks are turned off for this home); the item stays passing unchecked on them" \
+        2>/dev/null || true
+    fi
+  done <<< "$rows"
+}
+
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
-# skip|off|finished|stopped|held|busy|settling|background|relaunched|<stopped
-# reason>, or for a climb what fm_climb_task prints.
+# skip|off|finished|stopped|held|busy|settling|background|spec-read|relaunched|
+# <stopped reason>, or for a climb what fm_climb_task prints.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
-  local gaps gap_items gap_text gap_snapshot gap_checks='[]' round limit hours missing name stuck effort mwhy mode
+  local gaps gap_items round limit hours missing name stuck effort mwhy mode
+  local ref snap=0 specfile newspec=''
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -1566,8 +1755,13 @@ fm_session_runner_task() {
     mode='climb-review'
   fi
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
-  spec=$(fm_session_runner_spec "$brief")
+  # The spec's lines are those of the copy the open session was given; a task
+  # with no copy keeps the text its brief carries.
+  specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
+  spec=$(fm_session_runner_spec "$specfile")
   [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
+  ref=$(fm_meta_get "$meta" spec)
+  ! fm_spec_snapshot_applies "$brief" "$ref" || snap=1
   case "$mode" in
     skip)
       _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief"
@@ -1665,7 +1859,11 @@ fm_session_runner_task() {
     fm_session_runner_set "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
-  fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
+  if [ "$snap" = 1 ]; then
+    fm_session_runner_held "$state" "$id" but-spec && { printf 'held\n'; return 0; }
+  else
+    fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
+  fi
   busy=$(_fm_sr_idle "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" started)" "$now") \
     || { printf '%s\n' "$busy"; return 0; }
   ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
@@ -1686,6 +1884,13 @@ fm_session_runner_task() {
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
 
+  # The one read of the spec for the session about to start, before the open
+  # session is closed, so a held pass records nothing.
+  if [ "$snap" = 1 ]; then
+    newspec=$(_fm_sr_spec_copy "$state" "$data" "$id" "$ref" "$now") || { printf '%s\n' "$newspec"; return 0; }
+    spec=$(fm_session_runner_spec "$newspec")
+  fi
+
   # A review round firstmate handed over starts its fresh session now.
   if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
     model=
@@ -1703,7 +1908,7 @@ fm_session_runner_task() {
     fi
     note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     fm_session_runner_set "$state" "$id" review_pending=0 "review_model=${why:+$model}" "review_why=$why"
-    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "$why"
+    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "$why" "$newspec"
     return 0
   fi
 
@@ -1741,8 +1946,17 @@ fm_session_runner_task() {
       _fm_sr_ledger "$state" phase "$id" build "$now"
     fi
   elif [ "$phase" = build ] && [ "$planned" = 1 ] && [ -n "$passed" ]; then
-    _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip"
+    # A check reads the words the session that passed the item was given.
+    if [ "$specfile" != "$brief" ]; then
+      _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip" "$specfile"
+    else
+      _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip"
+    fi
+    [ "$snap" != 1 ] || _fm_sr_passed_record "$data" "$id" "$specfile" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip" "$n"
   fi
+  [ -z "$newspec" ] || _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" "$items"
+  _fm_sr_gaps_record "$data" "$id" "$now"
+  _fm_sr_gaps_ticked "$data" "$id" "$wt" "$tip" "$now"
   limit=$(fm_session_runner_get "$state" "$id" max_sessions)
   [ -n "$limit" ] || limit=$FM_SR_MAX_SESSIONS
   hours=$(fm_session_runner_get "$state" "$id" max_hours)
@@ -1823,14 +2037,12 @@ fm_session_runner_task() {
     fi
     name=$(_fm_sr_name "$lines" "$next")
     note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions."
-    # Gaps a finished quick check found go to this next session, fixed first.
-    gap_snapshot=$(_fm_sr_gaps "$data" "$id" snapshot)
-    gaps=$(printf '%s' "$gap_snapshot" | jq -r '.gaps')
-    gap_checks=$(printf '%s' "$gap_snapshot" | jq -c '.checks')
+    # Every gap not yet recorded as fixed goes to this next session, fixed
+    # first; the launch lists them from the standing record.
+    gaps=$(_fm_sr_gap_rows "$data" "$id")
     gap_items=$(printf '%s\n' "$gaps" | cut -f1 | grep . | LC_ALL=C sort -u | _fm_sr_csv)
     if [ -n "$gaps" ]; then
-      gap_text=$(printf '%s\n' "$gaps" | awk -F '\t' '{ printf "%s(item %s) %s", (NR > 1 ? "; " : ""), $1, $2 }')
-      note="$note First fix what the quick check found in items ${gap_items//,/, }, which had passed, and record the fix in PROGRESS.md: $gap_text."
+      note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in PROGRESS.md under a \`## Quick-check gaps\` heading."
     fi
     if [ "$phase" = review ]; then
       note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
@@ -1842,7 +2054,7 @@ fm_session_runner_task() {
   fi
   mwhy=
   [ "$phase" != review ] || mwhy=$why
-  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$gap_checks"
+  _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$newspec"
 }
 
 # --- review rounds -------------------------------------------------------------
@@ -1858,7 +2070,7 @@ fm_session_runner_task() {
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
-  local brief round findings gaps gap_snapshot gap_checks crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
+  local brief round findings gaps gap_rows entry wt crit k=0 partial=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
   local since='' run=1 f
   FM_SR_CONFIG=$config
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
@@ -1915,10 +2127,14 @@ fm_session_runner_review() {
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
     END { flush() }' "$file")
-  gap_snapshot=$(_fm_sr_gaps "$data" "$id" snapshot)
-  gaps=$(printf '%s' "$gap_snapshot" | jq -r '.gaps')
-  [ -z "$gaps" ] || gaps=$(printf '%s\n' "$gaps" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
-  gap_checks=$(printf '%s' "$gap_snapshot" | jq -c '.checks')
+  # Every gap still open joins the round as a finding.
+  _fm_sr_gaps_record "$data" "$id" "$now"
+  wt=$(fm_meta_get "$meta" worktree)
+  _fm_sr_gaps_ticked "$data" "$id" "$wt" \
+    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$now"
+  gap_rows=$(_fm_sr_gap_rows "$data" "$id")
+  gaps=
+  [ -z "$gap_rows" ] || gaps=$(printf '%s\n' "$gap_rows" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   [ -n "$findings" ] || { echo "error: $file lists no findings (one '- ' line each)" >&2; return 1; }
   while IFS=$'\t' read -r crit text; do
@@ -1979,7 +2195,9 @@ PR: $pr}"
       awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
     fi
   } > "$data/$id/review-$round.md"
-  [ "$gap_checks" = '[]' ] || _fm_sr_gaps "$data" "$id" mark "$gap_checks"
+  while IFS=$'\t' read -r _ _ entry; do
+    [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
+  done <<< "$gap_rows"
   _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
@@ -2017,3 +2235,7 @@ fm_session_runner_tick() {
 }
 
 FM_SR_BIN=${FM_SR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
+# shellcheck source=bin/fm-standing-lib.sh
+. "$FM_SR_BIN/fm-standing-lib.sh"
+# shellcheck source=bin/fm-spec-snapshot-lib.sh
+. "$FM_SR_BIN/fm-spec-snapshot-lib.sh"

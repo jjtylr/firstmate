@@ -573,11 +573,12 @@ The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate c
 
 ### Spec builds and the opt-in
 
-Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and carry the spec's text in its intent.
+Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and name the spec in it without pasting the spec's text.
 Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and round two's bug issues read it, and refuses a spec build that names none unless it is launched with `--spec none`.
+Each session then starts from its own fresh copy of that issue ([One spec copy per session](#one-spec-copy-per-session)); a build launched with `--spec none` works from the text its brief carries.
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist in `PROGRESS.md` (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
-It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session".
-Firstmate reads these spec lines from the brief:
+It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
+Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
 | Line | Meaning |
 | --- | --- |
@@ -596,6 +597,33 @@ A brief holding only that line, from before `--spec-build` existed, runs as it a
 A spec that asks for session by session in a brief with neither gets one `check: session-runner <task-id>: ... was made without bin/fm-brief.sh --spec-build` notification and is not run, because its builder would not stop after each item.
 A brief forced session by session against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
 Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
+
+### One spec copy per session
+
+A spec build whose spec is a tracker issue reads that issue once at each session start, with `gh api`, and that one copy is the session's whole view of the spec.
+The launch puts it at the end of the brief's `## Captain's intent`, under a line saying which issue it is and when it was read; the runner reads the next session's model from it; and the quick check of each item the session passes reads its Done-when line from it.
+A first launch reads the issue itself and refuses a brief that pastes the spec (one carrying a `Build shape:` line), so a session never holds a second, older copy.
+For every later session the runner reads the issue when the session before it has stopped, and hands that copy to the relaunch; a relaunch made by hand reads its own, before the running worker is stopped.
+An edit to the issue therefore reaches the next session, never the one at work.
+
+A read that fails is tried again for three minutes: every 20 seconds at a launch or a relaunch made by hand, and once at each pass of the runner.
+These four cases start no session:
+
+| Decision key | When |
+| --- | --- |
+| `spec-read` | The read still fails after three minutes |
+| `spec-label` | The issue no longer carries its `build` label |
+| `spec-shape` | Its `Build shape:` line differs from the first copy's |
+| `spec-items` | Its Done-when numbers differ from the first copy's |
+
+The runner appends one `needs-decision [key=<key>]` line to the task's status file, tagged `[on=external]` for a failed read and `[on=architect]` for the other three, which holds the run and tells firstmate, and closes the open session only once a session can start.
+It reads the issue again at every pass and appends the `resolved` line itself as soon as the spec reads as the build expects, so restoring the spec needs no further step.
+To let a changed Build shape line or numbering stand, run `bin/fm-session-runner.sh spec-accept <task-id>`, which makes the issue as it stands what the build expects.
+A launch or a relaunch made by hand refuses with the same words and changes nothing.
+
+When the Done-when words of an item that has passed differ in a new copy, the item's quick check runs once more on the new words over the change it passed with, written to `data/<task-id>/quick-checks/s<session>-<item>-recheck-<copy>.json`.
+A gap that check finds is handed on like any other gap, which is how the item is reopened; a clear answer changes nothing; and a check that cannot run sends one `check: session-runner <task-id>: item <n>'s Done-when words changed ...` notification.
+`bin/fm-spec-snapshot-lib.sh` owns the read and its records under `data/<task-id>/spec/`.
 
 ### What each pass does
 
@@ -622,8 +650,17 @@ The count comes from a worker launched with that hook; other harnesses record no
 Each item a build session passes gets one quick check, started detached so the builder's next session is never held (`bin/fm-session-runner.sh check`).
 It runs the cross-family review profile `config/crew-dispatch.json` names for the builder's provider family (the rule whose `facts` hold `review:<family>`, its first profile) headless, read-only, and in the build's worktree, on three things only: the item's Done-when line from the spec, the plan's `Test:` line, and the session's diff.
 Pi and Claude profiles have a headless form; any other, a rule that waits for the captain per job, or a missing rule skips the check with its reason.
-A gap it finds goes to the next session's note, to be fixed first and recorded in the notes; gaps found after the last session join review round one.
+Each gap it finds becomes an entry (`G1`, `G2`, ...) in the task's [standing record](#standing-instructions-and-open-gaps), which every launch puts into the worker's instructions.
+A gap is handed to every later session, to be fixed first, until the committed `PROGRESS.md` ticks it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when a review round is handed over join that round as findings.
 `quick-check=0` turns the checks off.
+
+### Standing instructions and open gaps
+
+A relaunch carries one progress note, its own: `bin/fm-control.sh relaunch --note` replaces the note before it, and the task's own brief is never rewritten.
+What must outlive one session goes into the task's standing record instead, and every launch and relaunch of the task, session by session or not, puts each open entry into the worker's instructions after the task's own brief.
+`bin/fm-standing.sh <task-id> add "<text>"` records a standing instruction, such as a model change, a hold, or an added item, and prints its id; `bin/fm-standing.sh <task-id> resolve <entry-id>` closes one; `list` shows what is open.
+Quick-check gaps are entries of the same record, added and closed by the runner.
+`bin/fm-standing-lib.sh` owns the record, `data/<task-id>/standing.jsonl`.
 
 ### Review rounds
 
@@ -674,7 +711,7 @@ A script-scored climb's scorer prints a number; a judged climb's change is compa
 
 ### A climb's spec
 
-Scaffold the brief with `--spec-build` as for any spec build ([Spec builds and the opt-in](#spec-builds-and-the-opt-in)), and carry the spec's text in its intent.
+Scaffold the brief with `--spec-build` as for any spec build ([Spec builds and the opt-in](#spec-builds-and-the-opt-in)), naming the spec; a climb launched with `--spec none` carries the spec's text in its intent instead.
 The brief's `## Climb build` part tells the task's own window to end its first turn at once, leave the branch and the scorer alone while the climb runs, and open the pull request when its delivery note says the target was reached.
 Firstmate reads these lines from the spec:
 

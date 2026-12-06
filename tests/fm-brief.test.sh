@@ -1853,6 +1853,49 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
+# A direct-PR ship never runs the pipeline, so of the daemon part it keeps only
+# the one sentence that still binds it. A no-mistakes ship keeps the daemon
+# diagnostics it needs, and the worktree-pool part is whole in both.
+test_direct_pr_brief_keeps_one_daemon_sentence() {
+  local home direct nm pool_direct pool_nm
+  home="$TMP_ROOT/daemon-part-home"
+  mkdir -p "$home/data"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-daemon-direct alpha --mode direct-PR >/dev/null 2>&1 \
+    || fail "fm-brief.sh --mode direct-PR exited non-zero"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-daemon-nm alpha --mode no-mistakes >/dev/null 2>&1 \
+    || fail "fm-brief.sh --mode no-mistakes exited non-zero"
+  direct="$home/data/brief-daemon-direct/brief.md"
+  nm="$home/data/brief-daemon-nm/brief.md"
+
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  grep -qxF '   - Never stop, restart or update the shared `no-mistakes` daemon.' "$direct" \
+    || fail "a direct-PR brief does not carry the one daemon sentence"
+  assert_no_grep "no-mistakes daemon status" "$direct" "a direct-PR brief still tells its worker to diagnose the daemon"
+  assert_no_grep "no-mistakes axi status" "$direct" "a direct-PR brief still names the pipeline status command"
+  assert_no_grep "{the daemon error}" "$direct" "a direct-PR brief still carries the daemon-error report line"
+  assert_no_grep "socket refus" "$direct" "a direct-PR brief still carries the socket diagnostics"
+  assert_no_grep "reattach and keep" "$direct" "a direct-PR brief still tells its worker to reattach to a run"
+  [ "$(awk '/^7\. Never administer/,/^8\. /' "$direct" | grep -c 'no-mistakes')" = 1 ] \
+    || fail "a direct-PR brief's shared-infrastructure rule names the daemon in more than its one sentence"
+
+  assert_grep "no-mistakes daemon status" "$nm" "a no-mistakes brief lost its daemon diagnostics"
+  assert_grep "no-mistakes axi status" "$nm" "a no-mistakes brief lost the pipeline status command"
+  assert_grep "{the daemon error}" "$nm" "a no-mistakes brief lost the daemon-error report line"
+  assert_grep "Only after ruling out socket refusal" "$nm" "a no-mistakes brief lost the reattach rule"
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  assert_no_grep 'Never stop, restart or update the shared `no-mistakes` daemon.' "$nm" \
+    "a no-mistakes brief got the short daemon sentence instead of its diagnostics"
+
+  pool_direct=$(awk '/^   - The worktree pool/,/^8\. /' "$direct")
+  pool_nm=$(awk '/^   - The worktree pool/,/^8\. /' "$nm")
+  [ -n "$pool_nm" ] || fail "a no-mistakes brief has no worktree-pool part to compare"
+  [ "$pool_direct" = "$pool_nm" ] || fail "the worktree-pool part differs between a direct-PR and a no-mistakes brief"
+  assert_grep "that it is free, and returning your own worktree is firstmate's job at cleanup, not yours." "$direct" \
+    "a direct-PR brief's worktree-pool part is cut short"
+  assert_grep "the daemon touched, append" "$direct" "a direct-PR brief lost the way out for a genuine need"
+  pass "fm-brief.sh: a direct-PR brief keeps one daemon sentence, a no-mistakes brief its diagnostics, and both the whole worktree-pool part"
+}
+
 test_script_parses
 test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
@@ -1898,4 +1941,5 @@ test_branch_prefix_is_refused_where_it_does_not_apply
 test_branch_prefix_value_is_validated
 test_branch_prefix_command_is_shell_safe
 test_crewmate_scaffolds_forbid_pool_administration
+test_direct_pr_brief_keeps_one_daemon_sentence
 test_browser_session_is_named_bundled_and_closed

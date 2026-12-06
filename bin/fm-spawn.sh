@@ -34,9 +34,23 @@
 #   bin/fm-herdr-lab.sh or a listed Herdr session/server lifecycle command must
 #   carry the Herdr isolation contract emitted by bin/fm-brief.sh --herdr-lab;
 #   the refusal names the first such match.
-#   Every ship or scout spawn renders `launch-brief.md`; for a no-mistakes ship
-#   it also carries the current `--intent` contract and the extracted captain
-#   intent. A legacy mixed Task is accepted there only under bin/fm-dod-lib.sh's
+#   Every ship or scout spawn renders `launch-brief.md`, in this order: the
+#   worker role contract; the task's own brief, without the progress notes an
+#   earlier relaunch appended to it, without the climb part of a spec build
+#   that is not a climb (fm_session_runner_brief_cut), and with the session's
+#   copy of the spec at the end of `## Captain's intent`; the task's open
+#   standing instructions and quick-check gaps (bin/fm-standing-lib.sh); and,
+#   on a relaunch, the one progress note bin/fm-control.sh recorded. The task's
+#   own brief.md is never rewritten.
+#   A spec build of a tracker issue starts every session from one fresh read of
+#   its spec (bin/fm-spec-snapshot-lib.sh owns the read and its stop cases): a
+#   first launch reads it here and refuses a brief that pastes the spec's text,
+#   and a relaunch takes the copy its caller hands over in
+#   FM_SPAWN_SPEC_SNAPSHOT or reads its own. A copy that cannot start a session
+#   refuses the launch, naming the decision.
+#   For a no-mistakes ship the launch brief
+#   also carries the current `--intent` contract and the extracted captain
+#   intent, which holds the spec copy when there is one. A legacy mixed Task is accepted there only under bin/fm-dod-lib.sh's
 #   provenance-marking rules; unmarked legacy Tasks stop for migration rather
 #   than becoming intent. That library owns the parsing and intent rules. When
 #   the explicit mode carries less rigor than the project's standing posture, a
@@ -4603,18 +4617,67 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   SOURCE_BRIEF=$BRIEF
   BRIEF="$DATA/$ID/launch-brief.md"
   BRIEF_TMP="$DATA/$ID/.launch-brief.md.${BASHPID:-$$}"
+  # A spec build of a tracker issue starts each session from one fresh read of
+  # its spec (bin/fm-spec-snapshot-lib.sh): a relaunch's caller hands the copy
+  # over in FM_SPAWN_SPEC_SNAPSHOT, and otherwise it is read here.
+  SPEC_COPY=
+  SPEC_REF=$SPEC
+  [ "$RELAUNCH" -eq 0 ] || SPEC_REF=$(fm_meta_get "$RELAUNCH_META" spec)
+  if [ "$KIND" = ship ] && fm_spec_snapshot_applies "$SOURCE_BRIEF" "$SPEC_REF"; then
+    if [ "$RELAUNCH" -eq 0 ] && [ -n "$(_fm_sr_kv "$(fm_session_runner_spec "$SOURCE_BRIEF")" shape)" ]; then
+      echo "error: $SOURCE_BRIEF pastes the spec's text (it carries a Build shape: line), and every session of a spec build now gets its own fresh copy of $SPEC_REF; name the spec in the brief and remove the pasted text, or pass --spec none to build from the brief's own text" >&2
+      exit 1
+    fi
+    # A first launch holds its copies to nothing an earlier, refused launch read.
+    [ "$RELAUNCH" -eq 1 ] || rm -f -- "$DATA/$ID/spec/baseline"
+    if [ "$RELAUNCH" -eq 1 ] && fm_spec_snapshot_owned "$DATA" "$ID" "${FM_SPAWN_SPEC_SNAPSHOT:-}"; then
+      SPEC_COPY=$FM_SPAWN_SPEC_SNAPSHOT
+    elif ! SPEC_COPY=$(fm_spec_snapshot_start "$DATA" "$ID" "$SPEC_REF" wait); then
+      SPEC_STOP=${SPEC_COPY%%$'\t'*}
+      echo "error: needs-decision [$SPEC_STOP]: ${SPEC_COPY#*$'\t'}, so no session of $ID was started; $(fm_spec_snapshot_options "$SPEC_STOP" "$ID")" >&2
+      exit 1
+    fi
+    fm_spec_snapshot_set_current "$DATA" "$ID" "$SPEC_COPY" || {
+      echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
+      exit 1
+    }
+  fi
+  # The task's own instructions as this launch gives them: without the progress
+  # notes an earlier relaunch appended (the one note is rendered below), without
+  # the climb part of a build that is not a climb, and with the spec copy.
+  SOURCE_RENDERED="$DATA/$ID/.launch-source.md.${BASHPID:-$$}"
+  NOTE_KEEP=none
+  [ "$RELAUNCH" -eq 0 ] || [ -f "$DATA/$ID/progress-note.md" ] || NOTE_KEEP=last
+  BRIEF_SHAPE=$(_fm_sr_kv "$(fm_session_runner_spec "${SPEC_COPY:-$SOURCE_BRIEF}")" shape)
+  {
+    fm_brief_progress_notes_cut "$NOTE_KEEP" <"$SOURCE_BRIEF" | fm_session_runner_brief_cut "$BRIEF_SHAPE" |
+      if [ -n "$SPEC_COPY" ]; then fm_spec_snapshot_insert "$SPEC_COPY"; else cat; fi
+  } >"$SOURCE_RENDERED" && [ -s "$SOURCE_RENDERED" ] || {
+    rm -f -- "$SOURCE_RENDERED"
+    echo "error: could not render current launch contract for $SOURCE_BRIEF" >&2
+    exit 1
+  }
+  # The intent a no-mistakes ship passes on holds the spec's text too.
+  if [ -n "$SPEC_COPY" ] && [ "$MODE" = no-mistakes ] && fm_brief_task_heading_present "$SOURCE_RENDERED" "## Captain's intent"; then
+    CAPTAIN_INTENT=$(fm_brief_task_heading_body "$SOURCE_RENDERED" "## Captain's intent")
+  fi
   {
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
       printf '\n' &&
-      cat "$SOURCE_BRIEF" &&
+      cat "$SOURCE_RENDERED" &&
+      fm_standing_render "$DATA" "$ID" &&
+      if [ "$RELAUNCH" -eq 1 ] && [ -f "$DATA/$ID/progress-note.md" ]; then
+        printf '\n' && cat "$DATA/$ID/progress-note.md"
+      fi &&
       if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
         fm_brief_intent_overlay "$CAPTAIN_INTENT"
       fi
   } >"$BRIEF_TMP" || {
-    rm -f -- "$BRIEF_TMP"
+    rm -f -- "$BRIEF_TMP" "$SOURCE_RENDERED"
     echo "error: could not render current launch contract for $SOURCE_BRIEF" >&2
     exit 1
   }
+  rm -f -- "$SOURCE_RENDERED"
   if ! mv "$BRIEF_TMP" "$BRIEF"; then
     rm -f -- "$BRIEF_TMP"
     echo "error: could not publish current launch contract for $SOURCE_BRIEF" >&2

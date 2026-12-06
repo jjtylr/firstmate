@@ -149,8 +149,11 @@
 # Ship briefs begin with a worktree-isolation assertion before the branch step.
 # Both crewmate scaffolds carry one shared rule against administering the
 # infrastructure every lane shares - the no-mistakes daemon and the worktree pool
-# their own slot came from - so ship and scout cannot drift apart. A secondmate
-# charter omits it: that home allocates and returns slots for its own crewmates.
+# their own slot came from - so ship and scout cannot drift apart. A direct-PR
+# ship never runs the pipeline, so its daemon part is one sentence (never stop,
+# restart or update it); the worktree-pool part is whole in every brief. A
+# secondmate charter omits the rule: that home allocates and returns slots for
+# its own crewmates.
 # --mode, --forge, --shape, and --pr are refused on scout and secondmate scaffolds: a
 # scout's deliverable is a report rather than a merge, and a charter is not a
 # delivery contract.
@@ -734,8 +737,10 @@ TASK_SECTION=${TASK_SECTION%$'\n'}
 # Rule 2 governs file edits, so it does not prohibit pool administration.
 # The secondmate charter deliberately omits this rule because a secondmate
 # legitimately allocates and returns slots for crewmates in its own home.
-IFS= read -r -d '' SHARED_INFRA_RULE <<'EOF' || true
-7. Never administer infrastructure that every lane shares. Two things are shared:
+# A direct-PR ship never runs the pipeline, so its daemon part is the one
+# sentence that still applies to it; the worktree-pool part is whole in every
+# brief.
+IFS= read -r -d '' SHARED_INFRA_DAEMON <<'EOF' || true
    - The `no-mistakes` daemon - one instance serving every lane/home, so stopping, restarting, or
      updating it kills other lanes' in-flight pipeline runs; only firstmate manages the daemon.
      Before you append `blocked:` about the pipeline, run `no-mistakes daemon status` and
@@ -747,16 +752,25 @@ IFS= read -r -d '' SHARED_INFRA_RULE <<'EOF' || true
      going. A drive-call error, timeout, slow read, or generic unreachability is NOT a daemon error:
      the daemon accepts `respond` immediately and runs the round in the background, so a killed or
      timed-out call was only waiting for a read while the run kept working.
+EOF
+SHARED_INFRA_DAEMON=${SHARED_INFRA_DAEMON%$'\n'}
+if [ "$KIND" = ship ] && [ "$MODE" = direct-PR ]; then
+  # shellcheck disable=SC2016 # the backticks are literal Markdown
+  SHARED_INFRA_DAEMON='   - Never stop, restart or update the shared `no-mistakes` daemon.'
+fi
+IFS= read -r -d '' SHARED_INFRA_RULE <<EOF || true
+7. Never administer infrastructure that every lane shares. Two things are shared:
+$SHARED_INFRA_DAEMON
    - The worktree pool your own worktree came from, and the repository every lane's worktree
      shares. Never create, remove, return, prune, move, or reassign a worktree or pool slot, and
      never write into a sibling slot's directory. Rule 2 does not cover this: removing a worktree
      is administration rather than an edit outside your directory, and it lands on lanes that are
-     running right now. The act is the rule and commands are only examples of it - `treehouse`
+     running right now. The act is the rule and commands are only examples of it - \`treehouse\`
      get/return/remove/prune, the equivalent operations on any other worktree provider or runtime
-     backend, and `git worktree add|remove|move|prune`. A slot that looks unused is not evidence
+     backend, and \`git worktree add|remove|move|prune\`. A slot that looks unused is not evidence
      that it is free, and returning your own worktree is firstmate's job at cleanup, not yours.
    If you genuinely need a second checkout, another slot, or the daemon touched, append
-   `blocked [at=<epoch>]: {what you need}` and stop; firstmate arranges it.
+   \`blocked [at=<epoch>]: {what you need}\` and stop; firstmate arranges it.
 EOF
 SHARED_INFRA_RULE=${SHARED_INFRA_RULE%$'\n'}
 

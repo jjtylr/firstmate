@@ -112,6 +112,17 @@
 #              inherits the local copy but none of the conversation; a
 #              secondmate reconciles its own home's records at startup, so its
 #              standing charter is never rewritten.
+#              The note becomes data/<id>/progress-note.md, replacing the one
+#              before it, and the launch owner puts that one note into the
+#              replacement's instructions; data/<id>/brief.md is never
+#              rewritten, and data/<id>/progress-notes.log keeps every note.
+#              What must outlive one relaunch goes in the task's standing
+#              record instead (bin/fm-standing.sh).
+#              A spec build of a tracker issue takes its fresh copy of the
+#              spec here, before the old agent stops, unless its caller hands
+#              one over in FM_SPAWN_SPEC_SNAPSHOT; a copy that cannot start a
+#              session refuses the relaunch with nothing changed
+#              (bin/fm-spec-snapshot-lib.sh "STOP CASES").
 #              Records a durable checkpoint and that note, exits the old agent,
 #              then delegates the launch to its single owner,
 #              bin/fm-spawn.sh --relaunch. A failure before publication keeps
@@ -226,6 +237,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-exclude-tools-lib.sh
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
+# shellcheck source=bin/fm-session-runner-lib.sh
+. "$SCRIPT_DIR/fm-session-runner-lib.sh"
 
 POLL=${FM_CONTROL_POLL:-0.5}
 SETTLE_WAIT=${FM_CONTROL_SETTLE_WAIT:-5}
@@ -893,7 +906,7 @@ do_exit() {
 # --- transactional relaunch -------------------------------------------------
 #
 # The transaction's durable record is state/<id>.control-relaunch, with the
-# prior metadata and brief preserved beside it. Every failure path runs through
+# prior metadata and progress note preserved beside it. Every failure path runs through
 # relaunch_rollback (an EXIT trap, so a refusal raised deep inside a shared
 # helper is covered too) and leaves either the pre-relaunch durable record or a
 # concrete, named partial state - never a task whose record claims an agent
@@ -901,8 +914,12 @@ do_exit() {
 
 JOURNAL="$STATE/$ID.control-relaunch"
 META_PRIOR="$JOURNAL.meta-prior"
-BRIEF_PRIOR="$JOURNAL.brief-prior"
+NOTE_PRIOR="$JOURNAL.note-prior"
 NOTE_FILE="$JOURNAL.note"
+RELAUNCH_NOTE="$DATA/$ID/progress-note.md"
+NOTE_WRITTEN=0
+NOTE_HAD_PRIOR=0
+RELAUNCH_SPEC_COPY=
 RELAUNCH_META_PUBLISHED=0
 RELAUNCH_AGENT_CONFIRMED=0
 RELAUNCH_TX=
@@ -948,6 +965,18 @@ journal_write() {  # <phase> [extra-line]...
   return 1
 }
 
+# note_restore: put the task's last progress note back as it was before this
+# relaunch recorded its own, so a relaunch that never replaced the agent leaves
+# the instructions a later launch renders byte-exact.
+note_restore() {
+  [ "$NOTE_WRITTEN" = 1 ] || return 0
+  if [ "$NOTE_HAD_PRIOR" = 1 ] && [ -f "$NOTE_PRIOR" ]; then
+    cp -p "$NOTE_PRIOR" "$RELAUNCH_NOTE" 2>/dev/null || true
+  else
+    rm -f "$RELAUNCH_NOTE"
+  fi
+}
+
 relaunch_rollback() {
   local state
   [ "$RELAUNCH_ACTIVE" = 1 ] || return 0
@@ -957,9 +986,7 @@ relaunch_rollback() {
     checkpoint|noted)
       # The old agent was never touched. Restore the instructions byte-exact so
       # a refused relaunch leaves nothing behind.
-      if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-        cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
-      fi
+      note_restore
       journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored" || true
       echo "error: relaunch of $ID was refused before its agent was touched; nothing changed" >&2
       ;;
@@ -967,9 +994,7 @@ relaunch_rollback() {
       state=$(agent_state 2>/dev/null || printf unknown)
       case "$state" in
         alive)
-          if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-            cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
-          fi
+          note_restore
           journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored-agent-alive" || true
           echo "error: relaunch of $ID failed while stopping the old agent, which is still running; its original instructions were restored" >&2
           ;;
@@ -981,11 +1006,9 @@ relaunch_rollback() {
           # The old agent was NOT proven stopped, so no replacement is coming
           # and the agent that may still be reading these instructions is the
           # original one. The note exists to brief a replacement; leaving it in
-          # a possibly-live agent's brief would be an unrequested edit to a
-          # running task. Restore byte-exact, exactly as the alive case does.
-          if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-            cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
-          fi
+          # a possibly-live agent's instructions would be an unrequested edit
+          # to a running task. Restore byte-exact, exactly as the alive case does.
+          note_restore
           journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored-agent-state-$state" || true
           echo "error: relaunch of $ID failed while stopping the old agent and its state is '$state', so it was not proven stopped; its original instructions were restored and the durable record was retained for recovery" >&2
           ;;
@@ -1217,10 +1240,13 @@ safe_checkpoint() {
 
 # record_note: put the required progress note somewhere durable, and - for a
 # ship or scout, whose only record of the interrupted reasoning is the
-# conversation about to be discarded - into the instructions the replacement
-# actually reads. A secondmate's charter is a durable standing document and is
-# never rewritten: a secondmate reconciles its own home's records at startup,
-# so the note stays parent-side audit evidence.
+# conversation about to be discarded - into data/<id>/progress-note.md, the one
+# note the launch owner renders into the instructions the replacement reads.
+# The note before it is replaced there and kept only in
+# data/<id>/progress-notes.log, which nothing renders. A secondmate's charter is
+# a durable standing document and is never rewritten: a secondmate reconciles
+# its own home's records at startup, so the note stays parent-side audit
+# evidence.
 record_note() {
   local stamp inbox_q
   [ -n "$NOTE" ] || return 0
@@ -1228,11 +1254,16 @@ record_note() {
   printf '%s\n' "$NOTE" > "$NOTE_FILE"
   case "$KIND" in
     ship|scout)
-      cp -p "$RELAUNCH_BRIEF" "$BRIEF_PRIOR" \
-        || die "could not preserve task $ID's instructions before recording the progress note"
+      rm -f "$NOTE_PRIOR"
+      NOTE_HAD_PRIOR=0
+      if [ -f "$RELAUNCH_NOTE" ]; then
+        cp -p "$RELAUNCH_NOTE" "$NOTE_PRIOR" \
+          || die "could not preserve task $ID's last progress note before recording the new one"
+        NOTE_HAD_PRIOR=1
+      fi
+      NOTE_WRITTEN=1
       {
-        echo
-        echo "## Progress note ($stamp)"
+        echo "# Progress note ($stamp)"
         echo
         echo "This task was relaunched. Continue from here; the local copy and every"
         echo "uncommitted change are exactly as the previous worker left them."
@@ -1244,10 +1275,33 @@ record_note() {
         echo "'$inbox_q/handled/'. A steer sent before the relaunch survives there."
         echo
         printf '%s\n' "$NOTE"
-      } >> "$RELAUNCH_BRIEF" \
-        || die "could not append the progress note to task $ID's instructions"
+      } > "$RELAUNCH_NOTE.tmp" \
+        || die "could not record the progress note for task $ID's replacement"
+      mv -f "$RELAUNCH_NOTE.tmp" "$RELAUNCH_NOTE" \
+        || die "could not record the progress note for task $ID's replacement"
+      { echo; cat "$RELAUNCH_NOTE"; } >> "$DATA/$ID/progress-notes.log" 2>/dev/null || true
       ;;
   esac
+}
+
+# relaunch_spec_copy: a spec build of a tracker issue starts every session
+# from one fresh read of its spec. Its caller may hand the copy over; otherwise
+# it is taken here, where a refusal still leaves the running agent untouched.
+relaunch_spec_copy() {
+  local ref out key
+  RELAUNCH_SPEC_COPY=
+  [ "$KIND" = ship ] || return 0
+  ref=$(fm_meta_get "$META" spec)
+  fm_spec_snapshot_applies "$RELAUNCH_BRIEF" "$ref" || return 0
+  if fm_spec_snapshot_owned "$DATA" "$ID" "${FM_SPAWN_SPEC_SNAPSHOT:-}"; then
+    RELAUNCH_SPEC_COPY=$FM_SPAWN_SPEC_SNAPSHOT
+    return 0
+  fi
+  if ! out=$(fm_spec_snapshot_start "$DATA" "$ID" "$ref" wait); then
+    key=${out%%$'\t'*}
+    die "needs-decision [$key]: ${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; $(fm_spec_snapshot_options "$key" "$ID")"
+  fi
+  RELAUNCH_SPEC_COPY=$out
 }
 
 do_relaunch() {
@@ -1292,6 +1346,7 @@ do_relaunch() {
   else
     note_line="note=none"
   fi
+  relaunch_spec_copy
   safe_checkpoint
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
@@ -1313,7 +1368,7 @@ do_relaunch() {
   [ "$TARGET_EFFORT" = default ] || spawn_args+=(--effort "$TARGET_EFFORT")
   [ -z "$TARGET_ACCOUNT" ] || spawn_args+=(--account "$TARGET_ACCOUNT")
   [ "$FRESH_CONVERSATION" = 0 ] || spawn_args+=(--fresh-conversation)
-  if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" \
+  if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_SPAWN_SPEC_SNAPSHOT="$RELAUNCH_SPEC_COPY" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
     # $T was resolved from the record before the launch. When the recorded

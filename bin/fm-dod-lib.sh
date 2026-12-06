@@ -192,6 +192,31 @@ EOF
   fm_brief_base_rules
 }
 
+# fm_brief_progress_notes_cut <none|last>: a brief on stdin, printed without the
+# `## Progress note (` sections an earlier relaunch appended to it, each running
+# to the next heading of level one or two. bin/fm-control.sh no longer appends
+# them: a relaunch's one note is data/<id>/progress-note.md, which
+# bin/fm-spawn.sh renders after the brief. With `last`, the newest appended
+# section is kept, for a task relaunched before that file existed.
+fm_brief_progress_notes_cut() {  # <none|last>
+  awk -v keep="$1" '
+    { lines[NR] = $0 }
+    /^## Progress note \(/ { notes++ }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] ~ /^## Progress note \(/) {
+          k++
+          skip = !(keep == "last" && k == notes)
+          if (skip) while (n > 0 && out[n] !~ /[^[:space:]]/) n--
+        } else if (skip && lines[i] ~ /^##?[[:space:]]/) {
+          skip = 0
+        }
+        if (!skip) out[++n] = lines[i]
+      }
+      for (i = 1; i <= n; i++) print out[i]
+    }'
+}
+
 # Return 0 when <mode> is one of the two publishing modes, whose Definition of
 # done below publishes the task for review: a pull request, or on a
 # forge=gerrit project a change. local-only publishes nothing, and a scout

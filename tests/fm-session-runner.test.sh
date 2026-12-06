@@ -5,10 +5,11 @@
 # Each case drives a real git branch whose PROGRESS.md history is recorded
 # commit by commit, real busy records, status files, and Claude and Pi session
 # records read by bin/fm-context-size.sh; only the backend pane primitives, the
-# relaunch (a stand-in that records its call and mints a new spawn generation,
-# rewriting the model as bin/fm-control.sh relaunch does), the quick check's
-# headless worker (a stand-in `pi` on PATH), and the issue tracker (a
-# stand-in gh-axi) are stubs.
+# relaunch (a stand-in that records its call and the spec copy it was handed
+# and mints a new spawn generation, rewriting the model as bin/fm-control.sh
+# relaunch does), the quick check's headless worker (a stand-in `pi` on PATH),
+# the spec read (a stand-in for `gh api`), and the issue tracker (a stand-in
+# gh-axi) are stubs.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -49,6 +50,7 @@ fm_backend_composer_state() { printf empty; }
 cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
+printf '%s\n' "${FM_SPAWN_SPEC_SNAPSHOT:-}" >> "$FM_TEST_CALLS.spec"
 if [ -n "${FM_TEST_LATE_CHECK:-}" ]; then
   cp "$FM_TEST_LATE_CHECK" "$FM_HOME/data/w1/quick-checks/late.json"
 fi
@@ -90,6 +92,7 @@ progress() {
     printf '# Progress\n\n## Plan\n\n- [ ] not an item: the plan is outside Done when\n%s\n\n## Done when\n\n' "${PLAN:-}"
     for line in "$@"; do printf '%s\n' "$line"; done
     printf '\n## Decisions\n\n- none yet\n'
+    [ -z "${GAP_LINES:-}" ] || printf '\n## Quick-check gaps\n\n%s\n' "$GAP_LINES"
   } > "$WORKTREE/PROGRESS.md"
   git -C "$WORKTREE" add PROGRESS.md
   git -C "$WORKTREE" commit -q -m "$msg"
@@ -111,10 +114,12 @@ idle_at() {  # <turn-end-epoch>: the turn-end record the task's harness writes
 }
 
 reset() {  # [harness]
-  rm -rf "$STATE"/w1.* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$DATA/w1" "$WORKTREE" "$CONFIG/session-runner" \
+  rm -rf "$STATE"/w1.* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$DATA/w1" "$WORKTREE" "$CONFIG/session-runner" "$TMP_ROOT/issue" \
     "$CONFIG/crew-dispatch.json" "$TRANSCRIPT_DIR"/*.jsonl "$TMP_ROOT/pi-agent"
   PLAN=
+  GAP_LINES=
   : > "$CALLS"
+  : > "$CALLS.spec"
   mkdir -p "$WORKTREE" "$DATA/w1" "$STATE/w1.inbox/handled"
   git -C "$WORKTREE" init -q -b main
   fm_git_identity
@@ -508,6 +513,11 @@ planned_brief() {
     printf '> 3. Sweep: a test sweeps stale pieces.\n>\n> ## Problem Statement\n>\n> 4. not an item\n\n'
     fm_session_runner_brief_section fm/w1
   } > "$DATA/w1/launch-brief.md"
+  # The tracker holds the same words the brief quotes, for a case whose task
+  # record names a tracker spec and so reads the issue at each session start.
+  mkdir -p "$ISSUE_DIR"
+  sed -n 's/^> \{0,1\}//p' "$DATA/w1/launch-brief.md" > "$ISSUE_DIR/body"
+  printf '["build"]\n' > "$ISSUE_DIR/labels"
 }
 
 # plan_entry <n> <test> [model] [risk]: one ## Plan entry.
@@ -820,19 +830,23 @@ test_quick_check_gap_goes_to_the_next_session() {
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Done-when item 1: Uploads go in pieces: a test uploads three pieces and reads them back whole.' 'reading the Done-when line'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "The builder's plan names this test: tests/test_pieces.py::test_three_pieces" 'the test'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '+def test_three_pieces(): upload(3)' 'and the diff'
-  printf '%s\n' '{"item":"2","gaps":"a later check gap","status":"gaps","handed":false}' > "$TMP_ROOT/late-check.json"
+  printf '%s\n' '{"item":"2","gaps":"a later check gap","status":"gaps","recorded":false}' > "$TMP_ROOT/late-check.json"
   next_session 3 ''
   FM_TEST_LATE_CHECK="$TMP_ROOT/late-check.json" run_task $((T0 + 3 * HOUR + 300)) >/dev/null
   unset FM_TEST_LATE_CHECK
-  assert_contains "$(last_call)" 'First fix what the quick check found in items 1, which had passed, and record the fix in PROGRESS.md: (item 1) the test never reads the pieces back whole.' \
+  assert_contains "$(last_call)" 'First fix the open quick-check gaps these instructions list (G1, in items 1, which had passed), and tick each in PROGRESS.md under a `## Quick-check gaps` heading.' \
     'the captured gap goes to the next session, fixed first'
-  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/s2-1.json")" 'the captured check is handed once'
-  assert_equals false "$(jq -r .handed "$DATA/w1/quick-checks/late.json")" 'a check finishing after the note is written remains unhanded'
+  assert_contains "$(fm_standing_render "$DATA" w1)" '- G1 (item 1): the test never reads the pieces back whole' \
+    'and the standing record the launch renders says what it is'
+  assert_equals true "$(jq -r .recorded "$DATA/w1/quick-checks/s2-1.json")" 'the captured check is recorded once'
+  assert_equals false "$(jq -r .recorded "$DATA/w1/quick-checks/late.json")" 'a check finishing during the relaunch is not yet recorded'
+  assert_not_contains "$(fm_standing_render "$DATA" w1)" 'a later check gap' 'so the session being started is not told of it'
   next_session 4 ''
   run_task $((T0 + 4 * HOUR + 300)) >/dev/null
-  assert_contains "$(last_call)" 'a later check gap' 'the later gap is carried by the following note'
-  assert_equals true "$(jq -r .handed "$DATA/w1/quick-checks/late.json")" 'the later check is handed after its gap is sent'
-  assert_equals '["1"]' "$(session_json 4 | jq -c .gap_fixes)" 'the session that fixed it is recorded'
+  assert_contains "$(last_call)" '(G1, G2, in items 1, 2, which had passed)' 'the later gap is carried to the following session, with the one still open'
+  assert_contains "$(fm_standing_render "$DATA" w1)" '- G2 (item 2): a later check gap' 'and is in the standing record'
+  assert_equals true "$(jq -r .recorded "$DATA/w1/quick-checks/late.json")" 'the later check is recorded after its gap is taken'
+  assert_equals '["1"]' "$(session_json 4 | jq -c .gap_fixes)" 'the session given the first gap is recorded'
   # A clear check hands nothing on; a missing review rule skips with a reason.
   rm -f "$CONFIG/crew-dispatch.json"
   FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
@@ -1277,6 +1291,305 @@ test_pi_session_reads_pi_usage() {
   pass "a Pi session is a new conversation whose usage comes from Pi's records"
 }
 
+# --- one spec copy per session, and the standing record ------------------------
+
+# The stand-in for `gh api repos/<owner>/<repo>/issues/<n>`: it answers with the
+# issue as $ISSUE_DIR holds it, and fails while $ISSUE_DIR/fail exists.
+ISSUE_DIR=$TMP_ROOT/issue
+GH_STANDIN=$TMP_ROOT/gh-standin.sh
+cat > "$GH_STANDIN" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_ISSUE_DIR/reads"
+[ ! -e "$FM_TEST_ISSUE_DIR/fail" ] || { echo 'HTTP 502' >&2; exit 1; }
+jq -n --rawfile body "$FM_TEST_ISSUE_DIR/body" --slurpfile labels "$FM_TEST_ISSUE_DIR/labels" \
+  '{number: 7, state: "open", title: "Uploads", labels: ($labels[0] | map({name: .})), body: $body}'
+EOF
+chmod +x "$GH_STANDIN"
+export FM_SPEC_SNAPSHOT_GH=$GH_STANDIN FM_TEST_ISSUE_DIR=$ISSUE_DIR
+
+# issue <build-shape> <models> <item-1-words> [extra-item]: the spec as its
+# tracker holds it now, written with the carriage returns GitHub keeps.
+issue() {
+  mkdir -p "$ISSUE_DIR"
+  {
+    printf 'Area: uploads\n'
+    printf 'Build shape: %s\n' "${1:-session by session — long, vital: three items}"
+    printf '%s\n' "${2:-Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium}"
+    printf 'Planned: 3 items, 9 sessions, about 5 hours\n\n## Done when\n\n'
+    printf '1. %s\n' "${3:-Uploads go in pieces: a test uploads three pieces and reads them back whole.}"
+    printf '2. Resume works: a test kills an upload and resumes it.\n'
+    printf '3. Sweep: a test sweeps stale pieces.\n'
+    [ -z "${4:-}" ] || printf '4. %s\n' "$4"
+    printf '\n## Problem Statement\n\nUploads fail on a slow line.\n'
+  } | sed 's/$/\r/' > "$ISSUE_DIR/body"
+  [ -f "$ISSUE_DIR/labels" ] || printf '["spec", "build"]\n' > "$ISSUE_DIR/labels"
+}
+
+spec_reads() { grep -c . "$ISSUE_DIR/reads" 2>/dev/null || true; }
+handed_spec() { tail -n 1 "$CALLS.spec"; }
+status_lines() { cat "$STATE/w1.status"; }
+
+# spec_task: a spec build of acme/uploads#7 whose brief names the spec without
+# pasting it, launched as bin/fm-spawn.sh launches one: with the first copy of
+# the spec taken and recorded as the one its session carries.
+spec_task() {
+  local copy
+  reset
+  issue "$@"
+  printf 'spec=acme/uploads#7\n' >> "$STATE/w1.meta"
+  {
+    printf "# Task\n## Captain's intent\nBuild the uploads spec.\n\n## Firstmate spec\nSpec: acme/uploads#7\n\n"
+    fm_session_runner_brief_section fm/w1
+  } > "$DATA/w1/launch-brief.md"
+  copy=$(fm_spec_snapshot_start "$DATA" w1 'acme/uploads#7') || fail "the first spec copy was refused: $copy"
+  fm_spec_snapshot_set_current "$DATA" w1 "$copy"
+  : > "$ISSUE_DIR/reads"
+}
+
+REVIEW_RULES='{"rules":[{"when":"review","use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"xhigh","provider":"codex"},"facts":["review:claude"]}]}'
+
+test_gap_stays_until_recorded_fixed() {
+  local render
+  reset
+  : > "$FM_TEST_PI_CALLS"
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf 'max-idle-sessions=5\n' > "$CONFIG/session-runner"
+  planned_brief 'Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium' 'Planned: 3 items, 9 sessions, about 5 hours'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  printf 'def test_three_pieces(): upload(3)\n' > "$WORKTREE/test_pieces.py"
+  git -C "$WORKTREE" add test_pieces.py
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS=$'GAPS:\n- the test never reads the pieces back whole\n- nothing checks the order of the pieces' \
+    FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1.json"
+  # Session 3 ends: its pass takes the finished check's gaps, and session 4 is
+  # the first to receive them.
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" 'First fix the open quick-check gaps these instructions list (G1, G2, in items 1, which had passed)' \
+    'the session after the check receives both gaps'
+  render=$(fm_standing_render "$DATA" w1)
+  assert_contains "$render" '- G1 (item 1): the test never reads the pieces back whole' 'the first gap is in what the launch renders'
+  assert_contains "$render" '- G2 (item 1): nothing checks the order of the pieces' 'and the second'
+  assert_contains "$render" 'record each fix in `PROGRESS.md` under a `## Quick-check gaps` heading as `- [x] G<n>. <what you did>`' \
+    'with how to record a fix'
+  # Session 4 fixes one gap and leaves the other: session 5 still gets that one.
+  GAP_LINES=$'- [x] G1. the test now reads the pieces back and compares them\n- [ ] G2. not done'
+  next_session 4 'one gap fixed' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" 'First fix the open quick-check gaps these instructions list (G2, in items 1, which had passed)' \
+    'the session after it still receives the gap left unfixed'
+  render=$(fm_standing_render "$DATA" w1)
+  assert_contains "$render" '- G2 (item 1): nothing checks the order of the pieces' 'the unfixed gap is rendered again'
+  assert_not_contains "$render" 'G1' 'and the gap recorded as fixed is not'
+  assert_equals '["1"]' "$(session_json 4 | jq -c .gap_fixes)" 'the session that received the gaps is recorded'
+  # Session 5 leaves it too: session 6 gets it a third time.
+  next_session 5 ''
+  run_task $((T0 + 5 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '(G2, in items 1, which had passed)' 'a gap is handed over until it is recorded as fixed, not once'
+  # Session 6 records it: nothing is left to hand over.
+  GAP_LINES=$'- [x] G1. the test now reads the pieces back and compares them\n- [x] G2. the test asserts the order'
+  next_session 6 'the other gap fixed' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 6 * HOUR + 300)) >/dev/null
+  assert_not_contains "$(last_call)" 'quick-check gaps' 'once every gap is recorded as fixed the note names none'
+  assert_equals '' "$(fm_standing_render "$DATA" w1)" 'and the launch renders no standing section'
+  assert_equals 'G1 G2' "$(jq -r 'select(.resolved != null) | .id' "$DATA/w1/standing.jsonl" | tr '\n' ' ' | sed 's/ $//')" \
+    'both entries stay in the record, resolved'
+  pass 'a quick-check gap is handed to every later session until PROGRESS.md records it fixed'
+}
+
+test_standing_instruction_reaches_every_session_until_resolved() {
+  local out
+  reset
+  out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-standing.sh" w1 add 'Hold item 3 until the upload service is back.') \
+    || fail "adding a standing instruction failed: $out"
+  assert_contains "$out" 'recorded I1 for w1' 'the instruction gets an id'
+  assert_contains "$(fm_standing_render "$DATA" w1)" '- I1 (added ' 'the launch renders it'
+  assert_contains "$(fm_standing_render "$DATA" w1)" 'Hold item 3 until the upload service is back.' 'in its own words'
+  assert_contains "$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-standing.sh" w1 list)" \
+    "$(printf 'I1\topen\t-\tHold item 3')" 'list shows it open'
+  out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-standing.sh" w1 resolve I9 2>&1) && fail 'resolving an unknown entry succeeded'
+  assert_contains "$out" 'w1 has no open standing entry I9' 'an unknown id is refused'
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-standing.sh" w1 resolve I1 >/dev/null \
+    || fail 'resolving the instruction failed'
+  assert_equals '' "$(fm_standing_render "$DATA" w1)" 'a resolved instruction is rendered no more'
+  assert_contains "$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA "$ROOT/bin/fm-standing.sh" w1 list --all)" \
+    "$(printf 'I1\tresolved')" 'and stays in the record'
+  pass 'a standing instruction is rendered into every launch until it is resolved'
+}
+
+test_issue_edit_reaches_brief_model_and_check() {
+  local copy
+  : > "$FM_TEST_PI_CALLS"
+  spec_task
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  run_task $((T0 + 120)) >/dev/null
+  assert_equals plan "$(rec phase)" 'the spec lines come from the copy the launch took, not from the brief'
+  assert_equals 9 "$(rec max_sessions)" 'its limits too'
+  planned_session_one
+  # The spec is edited while session 1 plans: another builder, and other words
+  # for item 1.
+  issue '' 'Models: plan claude-fable-5-2 xhigh; build claude-sonnet-5-5 high' \
+    'Uploads go in pieces of 5 MB: a test uploads three pieces and reads them back whole.'
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_equals 1 "$(spec_reads)" 'the session start reads the issue once'
+  copy=$(handed_spec)
+  assert_equals "$DATA/w1/spec/002.md" "$copy" 'the launch is handed the copy that read took'
+  assert_contains "$(cat "$copy")" '1. Uploads go in pieces of 5 MB: a test uploads' "the edit is in the copy the second session's brief is made from"
+  assert_not_contains "$(cat "$copy")" "$(printf '\r')" 'without the carriage returns the tracker keeps'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort high' "the edit chose the second session's model"
+  assert_equals "$copy" "$(fm_spec_snapshot_current "$DATA" w1)" 'and that copy is the one the open session carries'
+  # Session 2 passes item 1; its quick check reads the same copy.
+  printf 'def test_three_pieces(): upload(3)\n' > "$WORKTREE/test_pieces.py"
+  git -C "$WORKTREE" add test_pieces.py
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1.json"
+  assert_equals clear "$(jq -r .status "$DATA/w1/quick-checks/s2-1.json")" 'the quick check ran'
+  assert_contains "$(cat "$DATA/w1/quick-checks/s2-1.prompt.md")" \
+    'Done-when item 1: Uploads go in pieces of 5 MB: a test uploads three pieces and reads them back whole.' \
+    "the quick check reads the edited words of that session's copy"
+  assert_equals 2 "$(spec_reads)" 'and the next session start read the issue once more'
+  pass "an issue edit between sessions reaches the next session's brief, model, and quick check from one read"
+}
+
+test_spec_read_retries() {
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  : > "$ISSUE_DIR/fail"
+  assert_equals spec-read "$(run_task $((T0 + HOUR + 300)))" 'a failed read is not yet a stop'
+  assert_equals spec-read "$(run_task $((T0 + HOUR + 360)))" 'nor is a second, a minute later'
+  assert_equals 0 "$(relaunches)" 'no session starts without the spec'
+  rm -f "$ISSUE_DIR/fail"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 420)))" 'a read that succeeds within three minutes starts the session'
+  assert_not_contains "$(status_lines)" 'needs-decision' 'and nobody was asked anything'
+  assert_equals 3 "$(spec_reads)" 'three reads, one per pass'
+  assert_equals 2 "$(rec session)" 'session 2 is open'
+  pass 'a spec read that fails twice and then succeeds within three minutes does not stop the build'
+}
+
+test_spec_stop_cases() {
+  local out
+  # The read still fails after three minutes.
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  : > "$ISSUE_DIR/fail"
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  run_task $((T0 + HOUR + 400)) >/dev/null
+  assert_equals held "$(run_task $((T0 + HOUR + 480)))" 'a read still failing after three minutes stops the build'
+  assert_contains "$(status_lines)" 'needs-decision [key=spec-read] [on=external]' 'with a decision line that waits on the tracker'
+  assert_contains "$(status_lines)" 'acme/uploads#7 could not be read from its tracker for 3 minutes, so session 2 was not started' 'that says what happened'
+  assert_equals 0 "$(relaunches)" 'and starts no session'
+  assert_equals 1 "$(rec open)" 'the open session is not closed'
+  assert_absent "$DATA/w1/sessions.jsonl" 'and nothing is recorded for it'
+  assert_equals held "$(run_task $((T0 + HOUR + 540)))" 'the build stays held while the read fails'
+  assert_equals 1 "$(grep -c 'needs-decision \[key=spec-read\]' "$STATE/w1.status")" 'and asks once'
+  rm -f "$ISSUE_DIR/fail"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 600)))" 'once the read works the build goes on'
+  assert_contains "$(status_lines)" 'resolved [key=spec-read]' 'and closes its own decision'
+
+  # The build label is gone.
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  printf '["spec"]\n' > "$ISSUE_DIR/labels"
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'a spec without its build label stops the build'
+  assert_contains "$(status_lines)" 'needs-decision [key=spec-label] [on=architect]' 'with a decision line'
+  assert_contains "$(status_lines)" 'acme/uploads#7 does not carry its build label, so session 2 was not started; options: put the build label back, or stop the build' 'that gives the options'
+  assert_equals 0 "$(relaunches)" 'and starts no session'
+  assert_absent "$DATA/w1/spec/002.md" 'the copy it refused is not kept as a session copy'
+  printf '["build"]\n' > "$ISSUE_DIR/labels"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 360)))" 'with the label back the build goes on'
+  assert_contains "$(status_lines)" 'resolved [key=spec-label]' 'and closes its own decision'
+
+  # The Build shape line changed.
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  issue 'session by session — long: now with a different reason'
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'a changed Build shape line stops the build'
+  assert_contains "$(status_lines)" 'needs-decision [key=spec-shape] [on=architect]' 'with a decision line'
+  assert_contains "$(status_lines)" "Build shape line changed from 'session by session — long, vital: three items' to 'session by session — long: now with a different reason'" 'that shows both lines'
+  assert_contains "$(status_lines)" 'accept the change with bin/fm-session-runner.sh spec-accept w1' 'and how to accept the new one'
+  assert_equals 0 "$(relaunches)" 'and starts no session'
+  out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" spec-accept w1 2>&1) \
+    || fail "accepting the changed spec failed: $out"
+  assert_contains "$out" "Build shape 'session by session — long: now with a different reason'" 'accepting it says what the build now expects'
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 360)))" 'and the next pass starts the session'
+  assert_contains "$(status_lines)" 'resolved [key=spec-shape]' 'closing the decision'
+
+  # The Done-when numbering changed.
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  issue '' '' '' 'A fourth thing: a test proves it.'
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'changed Done-when numbering stops the build'
+  assert_contains "$(status_lines)" 'needs-decision [key=spec-items] [on=architect]' 'with a decision line'
+  assert_contains "$(status_lines)" "Done-when numbering changed from '1,2,3' to '1,2,3,4'" 'that shows both numberings'
+  assert_equals 0 "$(relaunches)" 'and starts no session'
+  issue
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 360)))" 'with the spec restored the build goes on'
+  pass 'a spec that cannot be read, lost its build label, or changed its Build shape or numbering stops the build with a decision'
+}
+
+test_changed_words_recheck() {
+  : > "$FM_TEST_PI_CALLS"
+  spec_task
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf 'max-idle-sessions=5\n' > "$CONFIG/session-runner"
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  printf 'def test_three_pieces(): upload(3)\n' > "$WORKTREE/test_pieces.py"
+  git -C "$WORKTREE" add test_pieces.py
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1.json"
+  # Unchanged words: the next session start checks nothing again.
+  next_session 3 ''
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_equals 1 "$(find "$DATA/w1/quick-checks" -name '*.json' | wc -l | tr -d ' ')" 'an item whose words did not change is not checked again'
+  # Item 1's words change; the check of the new words is clear.
+  issue '' '' 'Uploads go in pieces of 5 MB: a test uploads three pieces and reads them back whole.'
+  next_session 4 ''
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1-recheck-005.json"
+  assert_equals clear "$(jq -r .status "$DATA/w1/quick-checks/s2-1-recheck-005.json")" 'a passed item whose words changed is checked again'
+  assert_contains "$(cat "$DATA/w1/quick-checks/s2-1-recheck-005.prompt.md")" 'Done-when item 1: Uploads go in pieces of 5 MB:' 'on the new words'
+  assert_contains "$(cat "$DATA/w1/quick-checks/s2-1-recheck-005.prompt.md")" '+def test_three_pieces(): upload(3)' 'and the change it passed with'
+  next_session 5 ''
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 5 * HOUR + 300)) >/dev/null
+  assert_not_contains "$(last_call)" 'quick-check gaps' 'a clear check of the new words reopens nothing'
+  assert_equals '' "$(fm_standing_render "$DATA" w1)" 'and nothing is handed on'
+  assert_equals 2 "$(find "$DATA/w1/quick-checks" -name '*.json' | wc -l | tr -d ' ')" 'the new words are checked once, not at every session'
+  # The words change again, and this time the check finds a gap.
+  issue '' '' 'Uploads go in pieces of 5 MB, in order: a test uploads three pieces and reads them back whole.'
+  next_session 6 ''
+  PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS=$'GAPS:\n- nothing proves the pieces arrive in order' FM_HOME=$HOME_DIR run_task $((T0 + 6 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1-recheck-007.json"
+  assert_equals gaps "$(jq -r .status "$DATA/w1/quick-checks/s2-1-recheck-007.json")" 'the second change is checked too'
+  next_session 7 ''
+  run_task $((T0 + 7 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" 'First fix the open quick-check gaps these instructions list (G1, in items 1, which had passed)' \
+    'a gap in the new words reopens the item for the next session'
+  assert_contains "$(fm_standing_render "$DATA" w1)" '- G1 (item 1): nothing proves the pieces arrive in order' 'with the gap it found'
+  # A check that cannot run tells firstmate once.
+  rm -f "$CONFIG/crew-dispatch.json"
+  issue '' '' 'Uploads go in pieces of 6 MB: a test uploads three pieces and reads them back whole.'
+  next_session 8 ''
+  run_task $((T0 + 8 * HOUR + 300)) >/dev/null
+  wait_for "$DATA/w1/quick-checks/s2-1-recheck-009.json"
+  local i=0
+  while ! wakes | grep -q 'could not run' && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_contains "$(wakes)" "item 1's Done-when words changed in the spec, and the quick check of the new words could not run (no config/crew-dispatch.json)" \
+    'a re-check that cannot run is reported'
+  pass 'a passed item whose Done-when words changed is checked again, and reopened only when that check finds a gap'
+}
+
 test_fresh_session_starts_while_items_fail
 test_finish_when_all_pass
 test_all_passing_without_pr_stops_and_tells_firstmate
@@ -1304,6 +1617,12 @@ test_relaunch_moves_to_the_harness_that_runs_the_model
 test_plan_picks_models_within_range
 test_floor_keeps_risky_items_on_opus
 test_quick_check_gap_goes_to_the_next_session
+test_gap_stays_until_recorded_fixed
+test_standing_instruction_reaches_every_session_until_resolved
+test_issue_edit_reaches_brief_model_and_check
+test_spec_read_retries
+test_spec_stop_cases
+test_changed_words_recheck
 test_review_rounds
 test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
