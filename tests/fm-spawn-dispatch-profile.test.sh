@@ -2783,6 +2783,7 @@ SH
     if [ "$brief_kind" = heading ]; then
       assert_grep 'Follow the project instructions' "$prompt" "$kind command dropped the authored role section"
     fi
+    fm_test_assert_base_rules "$prompt" "$brief_kind $kind codex prompt" "$CASE_DIR/brief-before"
     cmp -s "$CASE_DIR/brief-before" "$HOME_DIR/data/$id/brief.md" || fail "spawn rewrote the authored brief"
     if [ "${FM_TEST_EVIDENCE:-0}" = 1 ]; then
       printf '# evidence begin: %s %s worker\n%s\n' "$brief_kind" "$kind" "$out"
@@ -2793,6 +2794,65 @@ SH
   done
   done
   pass "fm-spawn: actual ship/scout launch commands deliver the worker role contract"
+}
+
+# The four base rules reach a builder on Claude and on Pi as part of the role
+# contract, in every ship mode and for a scout. Each harness is handed its brief
+# differently - Pi as a launch argument, Claude as a record its doorbell names -
+# so the launch command is run with a stand-in that records what it was given,
+# and the brief is read back the way that harness reads it.
+test_worker_launch_delivers_the_four_base_rules() {
+  local rec id out launch harness kind brief content given doorbell record prompt bin tmp
+  for harness in claude pi; do
+  for kind in no-mistakes direct-PR local-only scout; do
+    id="base-rules-$harness-$kind"
+    rec=$(make_spawn_case "$id" "$harness")
+    read_case_record "$rec"
+    if [ "$kind" = scout ]; then
+      FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --scout >/dev/null || fail "scout scaffold failed"
+    else
+      FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode "$kind" >/dev/null || fail "$kind scaffold failed"
+    fi
+    brief="$HOME_DIR/data/$id/brief.md"
+    content=$(cat "$brief")
+    content=${content//'{TASK}'/brief for $id}
+    content=${content//'{FIRSTMATE_SPEC}'/Exercise the spawn behavior under test.}
+    printf '%s\n' "$content" > "$brief"
+    if [ "$kind" = scout ]; then
+      out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
+    else
+      out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode "$kind" --yolo off)
+    fi
+    expect_code 0 "$?" "$harness $kind worker spawn failed: $out"
+    fm_test_assert_base_rules "$HOME_DIR/data/$id/launch-brief.md" "$harness $kind launch brief" "$brief"
+    launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
+    given="$CASE_DIR/given-arguments"
+    prompt="$CASE_DIR/prompt"
+    bin="$FAKEBIN_DIR/$harness"
+    cat > "$bin" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FM_BASE_RULES_GIVEN"
+SH
+    chmod +x "$bin"
+    FM_BASE_RULES_GIVEN="$given" PATH="$FAKEBIN_DIR:$PATH" bash -c "$launch" || fail "could not run the $harness $kind launch command"
+    if [ "$harness" = claude ]; then
+      doorbell=$(grep -F ': Firstmate operational input waiting: read ' "$given" | head -1)
+      record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
+      [ -n "$record" ] || fail "the claude $kind launch named no brief record: $(cat "$given")"
+      printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$HOME_DIR/state" "$ROOT/bin/fm-operational-input.sh" open "$record" > "$prompt" ||
+        fail "could not open the brief record the claude $kind launch named"
+    else
+      sed -n '/FIRSTMATE_OP: v1 launch-brief:/,$p' "$given" | "$ROOT/bin/fm-operational-input.sh" body > "$prompt" ||
+        fail "could not decode the brief the pi $kind launch was given"
+    fi
+    fm_test_assert_base_rules "$prompt" "$harness $kind brief as the harness receives it" "$brief"
+    assert_grep "brief for $id" "$prompt" "the $harness $kind launch lost the task"
+    for tmp in "/tmp/fm-$id" "/tmp/fm-$id"+*; do
+      [ ! -e "$tmp" ] || fm_test_remove_tree "$tmp"
+    done
+  done
+  done
+  pass "fm-spawn: Claude and Pi workers receive the four base rules in the role contract, before every other section"
 }
 
 # config/claude-permission-mode: bypass remains the unconfigured default;
@@ -3108,6 +3168,7 @@ test_codex_permission_invalid_refuses_before_mutation
 test_codex_permission_does_not_change_other_harnesses
 test_launch_preserves_inherited_git_config
 test_worker_launch_delivers_role_scope
+test_worker_launch_delivers_the_four_base_rules
 test_no_profile_keeps_claude_profile_defaults
 test_claude_launch_brief_publishes_record_doorbell
 test_claude_secondmate_launch_brief_publishes_into_its_own_home

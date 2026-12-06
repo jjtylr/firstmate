@@ -7,8 +7,10 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 ## State
 
 - Session 1 (planning) wrote this plan and built nothing.
-- Last good commit: the plan commit itself.
-- Items passing: none.
+- Sessions 2 and 3 were started for item 1 on the spec's builder model and ended within about three minutes each with no tokens spent and no commit, so nothing was tried in them.
+- Session 4 built item 1.
+- Last good commit: the commit titled "Give every worker the four base rules in its role contract".
+- Items passing: 1.
 
 ## Rules for every build session
 
@@ -38,6 +40,21 @@ Decisions:
 - Climb rounds and headless quick checks get no brief and are out of scope.
 
 Test: `tests/fm-control-relaunch.test.sh` (new `test_relaunch_brief_carries_the_four_base_rules`, run for a fake Claude and a fake Pi harness, reading `data/<id>/launch-brief.md` and the brief the fake harness was given) and `tests/fm-spawn-dispatch-profile.test.sh` (the existing case near the `# Current worker role contract` assertions that reads the prompt each harness receives, extended to Claude and Pi), each asserting the four lines appear once, in order, byte for byte, after the last identity line and before the source brief's first line and before any other `# ` heading; `tests/fm-dod-lib.test.sh` covers the function; all fail on main.
+
+Built (session 4):
+- `fm_brief_base_rules` in `bin/fm-dod-lib.sh` prints the four rules, and `fm_brief_worker_role` prints the lead-in line `Base rules for every task:` and then calls it as its last step.
+  Nothing else in the repository holds the rules; item 5 reads this function.
+- The spawn's render was not changed: it already prints the role contract first for every ship and scout, at a first launch and a relaunch, on every harness.
+- `bin/fm-polytoken-lib.sh` was read and left alone: its facet is that harness's system prompt with its own wording, not a copy of the role contract, and a Polytoken worker still gets the launch brief, so it gets the rules there.
+- The fourth rule names the operator by first name, as the spec's bytes do; that name is already in tracked files here, so it adds no new kind of exposure.
+- Tests added: `fm_test_base_rules` and `fm_test_assert_base_rules` in `tests/lib.sh` (the expected four lines and one shared check: role contract first, each rule once, four consecutive lines in order, after the identity lines, before any other heading and before the task's own first line); `test_worker_role_ends_with_the_four_base_rules` in `tests/fm-dod-lib.test.sh`; `test_worker_launch_delivers_the_four_base_rules` in `tests/fm-spawn-dispatch-profile.test.sh` (Claude and Pi, each ship mode and a scout, a scaffolded brief); `test_relaunch_brief_carries_the_four_base_rules` in `tests/fm-control-relaunch.test.sh` (Claude and Pi, two relaunches in a row); and the existing Codex case now runs the same check.
+  The launch tests run the command the spawn typed with a stand-in harness that records its arguments, then read the brief the way the harness does: Pi from its launch argument, Claude from the record its doorbell names.
+- All three new tests fail when `bin/fm-dod-lib.sh` is put back to main's version (the first rule is found 0 times) and pass with the change.
+- Docs: one line each in `bin/fm-spawn.sh`'s header, `docs/scripts.md`, and `docs/configuration.md` "Home brief include", pointing at the owner.
+- Checks run, one file at a time, all passing: `tests/fm-dod-lib.test.sh`, `tests/fm-control-relaunch.test.sh` (107 checks, 8 minutes on a busy machine), `tests/fm-spawn-dispatch-profile.test.sh` (115 checks, 15 minutes), `tests/fm-task-delivery.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-claude-trust.test.sh`, and `bin/fm-lint.sh` on each changed script.
+  After those runs the two new launch tests were changed only to remove the task temp folders they make, and were run again on their own.
+- `bin/fm-lint.sh` with no paths widens to every script when a shared library changes, which ran past ten minutes here and was stopped; name the changed files instead and leave the full pass to the pull request's checks.
+- Not fixed, filed as a bug: the spawn test files leave a `/tmp/fm-<task id>` folder behind for every task they start.
 
 ### 2. Shorter brief and one fresh spec copy per session
 
@@ -195,10 +212,13 @@ Filled in as items land, for the report: the home update, the `config/builder-sk
 - `PROGRESS.md` has never been on this repository's main, so it should be removed when the pull request merges.
 - The remote home runs an older Pi and has no ripplez checkout, so item 3 must prove its skill flags and its alert path there before the rollout.
 - The plan allows 7 sessions for 5 items, and items 2 and 3 are large.
+- `PROGRESS.md` is not classified in `docs/documentation-audiences.json`, so `bin/fm-doc-audience-check.sh` reports `unclassified: PROGRESS.md` and nothing else, and `tests/fm-documentation-audiences.test.sh` fails on this branch for that one reason, since the plan commit; it passes on main.
+  The pull request's checks will show that failure for as long as the file is on the branch, so the session that opens the pull request has to settle it: remove the file in the last commit, or ask firstmate.
+- Sessions 2 and 3 spent no tokens on the spec's builder model, which reads as that model's sessions not starting rather than as failed attempts; firstmate may want to look at why before item 2 is sent to the same model.
 
 ## Done when
 
-- [ ] 1. Four base rules in the role contract
+- [x] 1. Four base rules in the role contract
 - [ ] 2. Shorter brief and one fresh spec copy per session
 - [ ] 3. Only the builder's skills, from the inventory
 - [ ] 4. Round two's critical fixes checked, and long checks left to the builder

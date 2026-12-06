@@ -1095,6 +1095,56 @@ assert_present() {
   [ -e "$1" ] || fail "$2"
 }
 
+# fm_test_base_rules: the four base rules every ship and scout worker starts
+# from, as their spec states them. Tests compare generated briefs with this copy.
+fm_test_base_rules() {
+  cat <<'EOF'
+- A shared Mac. Other agents and live apps run on this Mac. Stop only what you started, by its own id. Remove the containers and volumes you made. Never edit or restart a live checkout.
+- For good. Never do anything that loses data for good. Stop and report it as a decision.
+- Secrets. Never write a secret's value in code, config, a command, a log or a report.
+- What you write. Write pull requests and reports in plain words, for someone who did not watch: what the thing is, what changed, why it matters. Don't quote Josh.
+EOF
+}
+
+# fm_test_assert_base_rules <brief-file> <what> [source-brief]: the generated
+# brief opens with the role contract, and that contract carries the four base
+# rules byte for byte, once each, as four consecutive lines in order, after its
+# identity lines and before any other heading. With a source brief, they also
+# precede that brief's first line.
+fm_test_assert_base_rules() {
+  local brief=$1 what=$2 source=${3:-} rule count line prev=0 first=0 identity heading source_first
+  [ "$(sed -n '1p' "$brief")" = '# Current worker role contract' ] ||
+    fail "$what: the role contract does not open the brief"
+  while IFS= read -r rule; do
+    count=$(grep -cxF -- "$rule" "$brief")
+    [ "$count" -eq 1 ] || fail "$what: a base rule appears $count times instead of once: $rule"
+    line=$(grep -nxF -- "$rule" "$brief" | cut -d: -f1)
+    if [ "$prev" -eq 0 ]; then
+      first=$line
+    else
+      [ "$line" -eq $((prev + 1)) ] ||
+        fail "$what: the base rules are not four consecutive lines in order (line $line follows line $prev)"
+    fi
+    prev=$line
+  done < <(fm_test_base_rules)
+  [ $((prev - first)) -eq 3 ] || fail "$what: expected four base rules, found lines $first to $prev"
+  for rule in 'You are a crewmate: an autonomous worker agent managed by firstmate.' \
+    'Your steering inbox is ' 'skill name does not resolve in this session'; do
+    identity=$(grep -nF -- "$rule" "$brief" | head -1 | cut -d: -f1)
+    [ -n "$identity" ] && [ "$identity" -lt "$first" ] ||
+      fail "$what: the base rules do not follow the role contract's identity line: $rule"
+  done
+  heading=$(awk 'NR > 1 && /^#/ { print NR; exit }' "$brief")
+  [ -z "$heading" ] || [ "$heading" -gt "$prev" ] ||
+    fail "$what: another section (line $heading) comes before the base rules end (line $prev)"
+  if [ -n "$source" ]; then
+    source_first=$(sed -n '1p' "$source")
+    line=$(awk -v want="$source_first" 'NR > 1 && $0 == want { print NR; exit }' "$brief")
+    [ -n "$line" ] && [ "$line" -gt "$prev" ] ||
+      fail "$what: the base rules do not come before the task's own instructions"
+  fi
+}
+
 # fm_test_base_path_sans <base_path> <tool...>: returns the path to a single
 # curated directory that resolves every tool <base_path> would have resolved,
 # except the named ones. Some hosts have real system binaries (node, orca,

@@ -81,7 +81,8 @@
 #   nothing changes (bin/fm-dod-lib.sh's fm_closes_valid owns the check).
 #   Ship/scout launches always put fm-dod-lib.sh's current worker role scope
 #   first in the private launch-brief overlay, including the exact task-owned
-#   steering inbox. This never rewrites a project's instruction files or a
+#   steering inbox and, last in it, the four base rules every worker starts
+#   from. This never rewrites a project's instruction files or a
 #   secondmate's charter.
 #        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>] [--fresh-conversation]
 #   --relaunch launches a replacement agent for an EXISTING task into that

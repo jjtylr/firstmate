@@ -2469,6 +2469,7 @@ When the file exists, `bin/fm-brief.sh` appends its text verbatim as the scaffol
 
 An absent or blank file changes nothing, while a present path that is not a readable regular file, or text carrying its own `Delivery contract: mode=` line, stops the scaffold before anything is written.
 The text is static and never executed or expanded; secondmate charters never take it, and the file is local to each home rather than part of secondmate inherited configuration.
+The four base rules every ship and scout worker starts from are not home additions: the worker role contract that opens every launch brief carries them on every harness and in every home, at a first launch and at every relaunch (`fm_brief_base_rules` in `bin/fm-dod-lib.sh` owns their wording), so this file never repeats them.
 
 `bin/fm-brief.sh`'s header owns the placement rule and its safety argument.
 
