@@ -13,12 +13,11 @@
 #
 # CONFIG. config/builder-skills, home-local, one key=value per line. With no
 # inventory key a launch is exactly as it was before this file existed.
-#   inventory-checkout=<path>  a checkout of the repository that keeps the
-#                              inventory; read with `git show` from origin/main,
-#                              else main - never the working copy, and never
-#                              with a fetch, because that checkout may be live.
-#   inventory-repo=<owner>/<repo>  read from the forge with `gh api` at main,
-#                              used when there is no checkout key.
+#   inventory-checkout=<path>  identify the inventory repository by its GitHub
+#                              origin, without fetching into the live checkout.
+#                              A standalone local repository reads its main.
+#   inventory-repo=<owner>/<repo>  explicitly name the GitHub repository to
+#                              read with `gh api` at main, with or without a checkout.
 #   board=, alert-project=     where alerts go (bin/fm-board-lib.sh).
 #
 # READING (fm_builder_inventory_read). Every good read replaces the last good
@@ -153,8 +152,7 @@ fm_builder_inventory_parse() {
 _fm_bs_read_once() {  # <kind> <source> <out-file> <remaining-seconds>
   case "$1" in
     checkout)
-      git -C "$2" show "origin/main:$FM_BUILDER_SKILLS_INVENTORY_PATH" > "$3" 2>/dev/null \
-        || git -C "$2" show "main:$FM_BUILDER_SKILLS_INVENTORY_PATH" > "$3" 2>/dev/null
+      git -C "$2" show "refs/heads/main:$FM_BUILDER_SKILLS_INVENTORY_PATH" > "$3" 2>/dev/null
       ;;
     repo)
       fm_run_timed "$4" "${FM_BUILDER_SKILLS_GH:-gh}" api -H 'Accept: application/vnd.github.raw' \
@@ -163,17 +161,27 @@ _fm_bs_read_once() {  # <kind> <source> <out-file> <remaining-seconds>
   esac
 }
 
-# fm_builder_inventory_read <config-dir> <state-dir> [wait]: print the path of
-# the inventory to use. With no copy at all, print
+# fm_builder_inventory_read <config-dir> <state-dir> [wait|fresh]: print the
+# path of the inventory to use. Fresh requires a successful read without cache.
+# With no readable copy, print
 # `builder-skills-inventory<TAB><why>` and return 2.
 fm_builder_inventory_read() {
-  local config=$1 state=$2 wait=${3:-} kind source last tmp why end window interval remaining
+  local config=$1 state=$2 wait=${3:-} kind source last tmp why end window interval remaining origin
   last=$state/builder-skills.inventory.toml
-  source=$(fm_builder_skills_config_get "$config" inventory-checkout)
-  kind=checkout
+  source=$(fm_builder_skills_config_get "$config" inventory-repo)
+  kind=repo
   if [ -z "$source" ]; then
-    source=$(fm_builder_skills_config_get "$config" inventory-repo)
-    kind=repo
+    source=$(fm_builder_skills_config_get "$config" inventory-checkout)
+    kind=checkout
+    origin=$(git -C "$source" config --get remote.origin.url 2>/dev/null) || origin=
+    case "$origin" in
+      https://github.com/* | ssh://git@github.com/* | git@github.com:*)
+        kind=repo
+        source=$(_fm_bs_slug "$source")
+        ;;
+      '') ;;
+      *) kind=unsupported-origin ;;
+    esac
   fi
   tmp="$last.read.${BASHPID:-$$}"
   window=${FM_BUILDER_SKILLS_READ_WINDOW:-180}
@@ -183,7 +191,9 @@ fm_builder_inventory_read() {
   end=$((SECONDS + remaining))
   while :; do
     why=
-    if ! _fm_bs_read_once "$kind" "$source" "$tmp" "$remaining" || [ ! -s "$tmp" ]; then
+    if [ "$kind" = unsupported-origin ]; then
+      why="the inventory checkout $source has a non-GitHub origin; set inventory-repo to name its GitHub source"
+    elif ! _fm_bs_read_once "$kind" "$source" "$tmp" "$remaining" || [ ! -s "$tmp" ]; then
       why="the inventory could not be read from $kind $source"
     elif ! why=$(fm_builder_inventory_parse "$tmp"); then
       why="the inventory from $kind $source does not parse: $why"
@@ -201,6 +211,10 @@ fm_builder_inventory_read() {
     [ "$remaining" -gt 0 ] || break
   done
   rm -f "$tmp"
+  if [ "$wait" = fresh ]; then
+    printf 'builder-skills-inventory\t%s\n' "$why"
+    return 2
+  fi
   if [ -s "$last" ]; then
     fm_board_alert "$config" builder-skills:inventory \
       "Builder skills: the inventory could not be read, so builders start from the last good copy" \

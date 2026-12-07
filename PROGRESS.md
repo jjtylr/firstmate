@@ -448,7 +448,9 @@ From item 3:
 - [x] R1.10. Pin a scout or reviewer to its builder's selection
   Scouts and reviewers inherit the named task's selected skill names, with repo paths resolved in their own checkout.
   The builder-skills suite passed for both harnesses with direct-PR on a project that defaults to no-mistakes and with `impeccable` requested only by the builder.
-- [ ] R1.11. Read the actual upstream inventory
+- [x] R1.11. Read the actual upstream inventory
+  A checkout with a GitHub origin reads the inventory at the forge's `main` without fetching into its checkout, and drift cannot use a cached result as its reference.
+  The builder-skills and drift suites passed; the documentation checker reports `unclassified: PROGRESS.md`, which is already tracked on this branch and is absent from main.
 - [ ] R1.12. Record prelaunch decisions durably
 - [ ] R1.13. Publish snapshots only when replacements succeed
 - [ ] R1.14. Test inventory refresh and Claude relaunch

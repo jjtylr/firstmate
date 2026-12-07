@@ -2252,8 +2252,8 @@ A home turns this on with `config/builder-skills`, one `key=value` per line:
 
 | Key | Meaning |
 | --- | --- |
-| `inventory-checkout` | A checkout of the inventory's repository, read from its `origin/main` (else `main`) and never from its working copy |
-| `inventory-repo` | `<owner>/<repo>` read from the forge at `main`, for a home with no checkout |
+| `inventory-checkout` | A checkout whose GitHub origin identifies which repository to read at `main`; the read neither fetches into the checkout nor trusts local tracking refs |
+| `inventory-repo` | `<owner>/<repo>` read from GitHub at `main`; overrides the checkout's origin and also works without a checkout |
 | `board` | The Bridge board command alerts go through; without it, `climb-board` in `config/session-runner` |
 | `alert-project` | The Bridge project the alerts are filed under |
 

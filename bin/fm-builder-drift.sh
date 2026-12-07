@@ -115,7 +115,7 @@ do_probe() {
   trap 'rm -rf "$PROBE_TMP"' EXIT
   if fm_builder_skills_enabled "$CONFIG"; then
     configured=true
-    inv=$(fm_builder_inventory_read "$CONFIG" "$STATE") || inv=
+    inv=$(fm_builder_inventory_read "$CONFIG" "$STATE" fresh) || inv=
   fi
   if [ -n "$inv" ]; then
     for proj in "$FM_HOME"/projects/*/; do
@@ -209,7 +209,7 @@ do_run() {
   trap 'rm -rf "$TMP_RUN"' EXIT
   : > "$TMP_RUN/reported"
   role_rules > "$TMP_RUN/rules"
-  if ! fm_builder_skills_enabled "$CONFIG" || ! inv=$(fm_builder_inventory_read "$CONFIG" "$STATE") ||
+  if ! fm_builder_skills_enabled "$CONFIG" || ! inv=$(fm_builder_inventory_read "$CONFIG" "$STATE" fresh) ||
     [ ! -s "$inv" ] || ! cp "$inv" "$TMP_RUN/inventory" || ! want_inv=$(sha "$TMP_RUN/inventory") || [ -z "$want_inv" ]; then
     report reference inventory 'Builder drift: no readable reference inventory' \
       'The checking home could not read its configured builder skills inventory.'

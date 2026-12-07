@@ -190,6 +190,20 @@ SH
   printf 'inventory-checkout=%s\n' "$d/inv-repo" > "$home/config/builder-skills"
   out=$(fm_builder_inventory_read "$home/config" "$home/state" wait) || fail "a checkout read failed: $out"
   cmp -s "$out" "$INVENTORY" || fail "a checkout should be read from main, not its working copy"
+
+  # Once a checkout has a GitHub origin, this home's stale refs cannot mask
+  # changes to the upstream inventory or a forge outage.
+  git -C "$d/inv-repo" remote add origin https://github.com/acme/bridge.git
+  git -C "$d/inv-repo" update-ref refs/remotes/origin/main HEAD
+  printf '[every]\nskills = ["new-upstream-skill"]\n' > "$d/inventory"
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" fresh) || fail "upstream read failed: $out"
+  cmp -s "$out" "$d/inventory" || fail 'the stale local main hid the new upstream inventory'
+  [ "$(git -C "$d/inv-repo" show refs/remotes/origin/main:config/builder-skills.toml)" = "$(< "$INVENTORY")" ] || fail 'the read changed the tracking ref'
+  printf '99\n' > "$d/fails"
+  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" fresh); rc=$?
+  expect_code 2 "$rc" 'a strict drift read cannot succeed from cache'
+  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a builder should use the last known upstream copy'
+  cmp -s "$out" "$d/inventory" || fail 'fallback must use the last upstream copy, not stale local refs'
   unset FM_BUILDER_SKILLS_GH FM_TEST_GH_DIR FM_TEST_BOARD_DIR
   pass "fm-builder-skills: the forge read is retried, then the last good copy is used with one alert; with no copy the start stops; a checkout is read from main"
 }
