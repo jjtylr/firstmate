@@ -15,8 +15,11 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
   Session 6 was handed those gaps and came up empty, and the runner had already marked them handed, so no later note carried them; see *Quick-check gaps*.
 - Session 8 reran the test files those fixes touch, which session 7 was stopped before finishing, and committed the fixes once they passed.
 - Session 9 built item 3.
-- Last good commit: the commit titled "Give each builder only the skills its project's inventory lists".
-- Items passing: 1, 2, 3.
+- Sessions 10 and 11 were started on the spec's builder model inside Claude, the fault item 1 fixes but the homes do not yet run, and built nothing.
+  Session 10's note carried ten quick-check gaps in item 3; no later note repeated them, so they are listed, still open, under *Quick-check gaps*.
+- Session 12 built item 4, and goes on to item 5 in the same session on firstmate's instruction.
+- Last good commit: the commit titled "Check round two's critical fixes before merge, and leave long checks to the builder".
+- Items passing: 1, 2, 3, 4.
 
 ## Rules for every build session
 
@@ -279,6 +282,18 @@ Add one rule to every ship brief in `bin/fm-brief.sh`, after the shell-path rule
 In `AGENTS.md` *Test proportionately*, cut the clause that offers any check over a few minutes first and defaults to no, and say in its place that long checks are the builder's call and that no rule asking for approval before a long test goes into a builder's brief; keep the file's size within its check.
 The home-private files the spec names (the shared preferences, the learnings file, and three homes' `config/brief-include.md`) are read, not edited: the private report lists each line to change and its new wording, and the pull request names the files.
 
+Built (session 12):
+- `bin/fm-fix-check-lib.sh` owns the check, its record and its answers; `bin/fm-session-runner.sh fix-check <task-id>` runs it.
+- The check's state is written last, after the run record, the wake and the architect's note, so a pass that reads it never finds half a decision; the test caught the first version doing it the other way round.
+- A pass does not finish the run itself: it records the head, and the runner's next pass finishes the run, so a climb still rescores its fixes first.
+- The architect told is the spec's repository's (`architect-<repo>` from the task's `spec=` record, else the brief's `Spec:` line, else the project directory's name), because the spec's tracker is where the build's planning lives; for this build that is `architect-ripplez`.
+- A check that cannot run (no PR, an unreadable head, no review rule, an answer in the wrong shape) is an error: one wake, no failed fix counted, and the merge stays refused until firstmate runs the check again.
+  A pass already recorded stays a pass through such an error, since it holds only for its own head anyway.
+- The merge gate's refusal after a push names the passed head and says to run the check again for the new head.
+- The time-limit sentence is rule 9 of every ship and scout brief, beside the shell-path rule in one shared string.
+- `AGENTS.md` *Test proportionately* now says a builder judges its long checks and that no approval rule goes into a builder's brief; the file is no longer than before.
+- The home-private wording for the shared preferences, the learnings file and the homes' brief additions is in the task's private report folder (`item4-private-notes.md`): only the dpz home's brief additions carry the rule; main has no such file and ui's has no long-test rule.
+
 Test: `tests/fm-pr-merge.test.sh` (new cases through the real merge gate with a stubbed forge and reviewer, each for a session-runner run and for a one-conversation build: pass then merge; fail, fix, pass, then merge; fail twice, then stopped with the architect note sent and the merge refused; a push after the pass refuses the merge), `tests/fm-session-runner.test.sh` (new `test_round_two_fix_check` for the records and the extra fix session), and `tests/fm-brief.test.sh` (a generated brief for each of the three modes, with a home `config/brief-include.md` present, holds the time-limit sentence and no approval-before-long-tests wording).
 
 ### 5. The drift check
@@ -312,6 +327,19 @@ All five are in the tests only; `bin/` did not change for them.
 Each stricter check was tried against a contract changed to break it (a late identity line, an indented heading, an underlined heading, the doorbell as an option's value) and refused all four.
 Checks run in session 8, one file at a time, all passing: `tests/fm-control-relaunch.test.sh` (112 checks, 11 minutes), `tests/fm-spawn-dispatch-profile.test.sh` (116 checks, 17 minutes), `tests/fm-dod-lib.test.sh`, and `bin/fm-lint.sh` on the three changed test files.
 
+Item 3's gaps from the quick check, handed to session 10, which could not run; none is fixed yet, and a later session or the review takes them:
+
+- [ ] G6. The live test replays real spawn arguments on synthetic checkouts, not on ripplez and liminal-ui with ripplez's real inventory, and a one-off run found Pi without `council`, so exact equality on the real UI checkout is not shown.
+- [ ] G7. The fixture tests do not check that a skill from another repo cannot leak in or stand in for an allowed skill of the same name, and the fake tests accept unrestricted starts when the Claude probe fails or Pi lacks the flags.
+- [ ] G8. No test shows ripplez has the one real inventory on its main, or that a change to it is picked up at the next start; the relaunch test checks Pi only, not Claude.
+- [ ] G9. For a fresh untrusted Pi checkout, the interactive check only requires a transcript without the trust question, not that Pi reached its ready state.
+- [ ] G10. The `impeccable` checks exercise the list helper, not a launch with the real spec copy or an unlisted repo that holds `impeccable`.
+- [ ] G11. The unlisted-project rule is checked at list-building time and in a fake Pi relaunch, not by the skills each harness loads.
+- [ ] G12. The scout test checks one pipeline skill, not exact equality with the builder it serves, and no reviewer test checks that equality, a task-specific mode, or `Skills: impeccable`.
+- [ ] G13. The no-checkout tests use fake GitHub and Bridge commands and shortened retries: not the default three-minute window, a start on the cached list, or one real Bridge alert.
+- [ ] G14. The remote home's login read the repository, but the inventory path returned 404, so its read of the real inventory from ripplez's main is unproved (the inventory is not on ripplez's main yet).
+- [ ] G15. The no-config test does not show architects', the lead's and Josh's own planning sessions unchanged with the inventory on.
+
 ## Fixes outside the items
 
 The pull request says how each of these was fixed.
@@ -339,6 +367,10 @@ From item 2:
   Its next session ticks the ones already fixed.
 - Where standing instructions and unfixed gaps now live, for the report: `data/<task-id>/standing.jsonl` in the home that runs the task, shown by `bin/fm-standing.sh <task-id> list`.
 
+From item 4:
+- The wording to change in the home-private files is in `item4-private-notes.md` in the task's private folder: the shared preferences' testing line, the learnings file's long-runs line, and the dpz home's brief additions; the main home has no brief additions file and the ui home's carries no such rule.
+- A spec build run as one conversation whose review round two had a critical finding needs `bin/fm-session-runner.sh fix-check <task-id>` once its worker reports done; the merge gate refuses until it passes and says so.
+
 From item 3:
 - Get `config/builder-skills.toml` onto the spec repository's main through its architect, from the private report folder.
 - The skills every builder gets (`gh-axi`, `no-mistakes`) must be in this repository's `.agents/skills` before any home turns this on, which the sister spec's ticket does; until then a Pi builder starts without them and each launch raises an alert.
@@ -359,5 +391,5 @@ From item 3:
 - [x] 1. Four base rules in the role contract
 - [x] 2. Shorter brief and one fresh spec copy per session
 - [x] 3. Only the builder's skills, from the inventory
-- [ ] 4. Round two's critical fixes checked, and long checks left to the builder
+- [x] 4. Round two's critical fixes checked, and long checks left to the builder
 - [ ] 5. The drift check

@@ -241,6 +241,41 @@ test_ship_modes_generate_clean_briefs() {
   pass "fm-brief.sh: no-mistakes/direct-PR/local-only briefs generate cleanly, and ship and scout briefs teach the wait tag"
 }
 
+# How long a check may run is the builder's call: every ship brief, in each
+# delivery mode, carries the time-limit rule and no rule asking for approval
+# before a long test, with a home's own brief additions present too.
+asks_before_long_checks() {  # <file> [grep-flag]: print the lines that ask first
+  grep -Ei ${2:+"$2"} 'offer [^.]{0,40}(check|test|its (time|duration))|default(ing)? (is |to )?no|(approval|yes|permission)[^.]{0,60}(long|slow|lengthy) (check|test|run)|(long|slow|lengthy) (check|test|run)[^.]{0,60}(approval|yes|permission)' "$1"
+}
+
+test_long_checks_are_the_builders_call() {
+  local home id mode brief rule
+  home="$TMP_ROOT/long-checks-home"
+  write_registry "$home"
+  mkdir -p "$home/config"
+  printf '%s\n' 'Prefer small commits.' 'Write reports in plain words.' > "$home/config/brief-include.md"
+  rule='9. Before a check expected to run more than a few minutes, state how long it should take, and stop it when it runs well past that.'
+  for id_mode in "long-nomistakes-b1:no-mistakes" "long-directpr-b2:direct-PR" "long-localonly-b3:local-only"; do
+    id=${id_mode%%:*}
+    mode=${id_mode##*:}
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj --mode "$mode" >/dev/null 2>&1 \
+      || fail "fm-brief.sh $id --mode $mode should exit 0"
+    brief="$home/data/$id/brief.md"
+    assert_grep 'Prefer small commits.' "$brief" "$id: the home's additions are not in the brief"
+    grep -qxF "$rule" "$brief" || fail "$id: the brief does not carry the time-limit rule"
+    ! asks_before_long_checks "$brief" \
+      || fail "$id: the brief asks for approval before a long test: $(asks_before_long_checks "$brief" -n | head -n 3)"
+  done
+  # The detector finds the rule in the forms it has taken.
+  printf '%s\n' 'offer any check over a few minutes first, with its time and what it protects, defaulting to no' > "$TMP_ROOT/long-rule-1"
+  printf '%s\n' 'Before any check expected to exceed a few minutes, offer firstmate its duration and what it protects; the default is no.' > "$TMP_ROOT/long-rule-2"
+  printf '%s\n' 'Get approval before running a long test.' > "$TMP_ROOT/long-rule-3"
+  for rule in 1 2 3; do
+    asks_before_long_checks "$TMP_ROOT/long-rule-$rule" >/dev/null || fail "the detector missed approval rule form $rule"
+  done
+  pass "fm-brief.sh: every ship brief leaves long checks to the builder, with a time limit and no approval rule"
+}
+
 # --forge forgejo is the Forgejo value of the project's registered forge binding
 # (bin/fm-project-mode.sh --forge), passed at intake exactly like --mode. It
 # names tea instead of gh-axi in the ship brief's forge-CLI rule and in the
@@ -1901,6 +1936,7 @@ test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
 test_help_names_declared_fact_lines
 test_ship_modes_generate_clean_briefs
+test_long_checks_are_the_builders_call
 test_forge_selection_renders_correct_cli
 test_forge_external_renders_the_review_rail
 test_ship_mode_is_required_and_closed_set

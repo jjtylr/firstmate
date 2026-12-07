@@ -671,6 +671,10 @@ When round two holds a partial finding and the build is planned, its fix session
 Either way the session's record and the report give the model and why.
 A third round is refused.
 A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
+When round two has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the diff of their fixes at the pull request's head, and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
+A run starts the check itself when round two's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done.
+A failed fix goes back once, as `F2.<k>` lines under a `## Review round 2 fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
+`bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
 
 ### Pi sessions
 

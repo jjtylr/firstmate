@@ -774,11 +774,14 @@ $SHARED_INFRA_DAEMON
 EOF
 SHARED_INFRA_RULE=${SHARED_INFRA_RULE%$'\n'}
 
-# One shared string keeps the ship and scout shell-path rule identical.
+# One shared string keeps the ship and scout shell-path rule identical, and
+# with it the time limit on long checks: how long a check may run is the
+# worker's call, so no brief asks for approval before a long test.
 IFS= read -r -d '' SHARED_NO_CD_RULE <<'EOF' || true
 8. Never start a shell command with `cd`, and never run a search whose path depends on the current directory.
    Use absolute paths, `git -C <abs>`, or a `( cd <abs> && ... )` subshell.
    Pass this rule to every sub-agent you launch.
+9. Before a check expected to run more than a few minutes, state how long it should take, and stop it when it runs well past that.
 EOF
 SHARED_NO_CD_RULE=${SHARED_NO_CD_RULE%$'\n'}
 

@@ -34,6 +34,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-standing.sh` | Add, resolve, or list a task's standing instructions, which every later launch of the task gives its worker until each is resolved |
 | `fm-standing-lib.sh` | A task's standing record of instructions and open quick-check gaps, and the launch-brief section that lists them |
 | `fm-builder-skills-lib.sh` | The skills a builder, and the scouts and reviewers that serve it, start with: the inventory read, each project's list, and the Claude and Pi launch flags |
+| `fm-fix-check-lib.sh` | The fix check of review round two's critical findings: a fresh reviewer at the pull request's head, its record, and the merge gate's pin |
 | `fm-board-lib.sh` | One Bridge alert from firstmate's own scripts, with a same-day sender id so a retry stays one alert |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |

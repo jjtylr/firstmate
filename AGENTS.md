@@ -460,7 +460,7 @@ Private details such as people, accounts, money, and project specifics stay in t
   Reason: parallel work on the same thing collides.
 - **Fresh workers, small jobs:** give each worker one bounded job, close it when that job lands, and start a new worker for the next.
   Reason: long-running workers carry stale context and drift.
-- **Test proportionately:** a change gets its own test, the tests covering what it changed, lint, format and types, then it merges, deploys and is seen working; heavier checking is only for what a revert cannot undo, and then only the check for that risk; offer any check over a few minutes first, with its time and what it protects, defaulting to no, but plainly recommend one you judge vital, with what could break and what it costs; never re-test identical code.
+- **Test proportionately:** a change gets its own test, the tests covering what it changed, lint, format and types, then it merges, deploys and is seen working; heavier checking is only for what a revert cannot undo, and then only the check for that risk; a builder judges its long checks, stating each one's expected time and stopping it when it runs well past that, and no approval-before-long-tests rule goes into a builder's brief; never re-test identical code.
   Reason: a revert is cheap and an agent fixes a break in minutes, yet a 3-hour cost-measurement run once started on a change a revert would undo.
 - **Quality is part of correctness:** consistency, accessibility, and workflow quality are requirements, so verify contrast, never encode meaning by colour alone, and avoid red/green opposition.
   Reason: generic or inconsistent work gets redone.

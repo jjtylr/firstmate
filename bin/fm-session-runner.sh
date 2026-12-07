@@ -5,6 +5,7 @@
 #        fm-session-runner.sh report <task-id>
 #        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
+#        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
@@ -46,6 +47,13 @@
 # changed the new copy and its number, which names the result
 # s<session>-<item>-recheck-<copy>.json.
 #
+# fix-check checks the fixes of review round two's critical findings at the
+# pull request's head with a fresh reviewer (bin/fm-fix-check-lib.sh owns the
+# check, its record, and what a pass and a failure do). A pass run detached
+# finishes the run; firstmate runs it for a spec build run as one
+# conversation. It prints what it decided, and exits 1 with the reason when
+# the check could not run, is not due, or the build already stopped.
+#
 # spec-accept answers a build held because its spec's Build shape line or
 # Done-when numbering changed (bin/fm-spec-snapshot-lib.sh "STOP CASES"): it
 # reads the spec once more and makes that line and numbering the ones the build
@@ -75,18 +83,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | spec-accept <task-id> | climb <task-id> | looked <task-id>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | review:[3-7] | check:[6-8] | spec-accept:2 | climb:2 | looked:2) ;;
+  report:2 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  case "$1" in review | looked | spec-accept) ;; *) exit 0 ;; esac
+  case "$1" in review | looked | spec-accept | fix-check) ;; *) exit 0 ;; esac
   echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
@@ -152,6 +160,14 @@ case "$1" in
     case "${8:-}" in *[!0-9]*) usage ;; esac
     fm_session_runner_check "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$3" "$4" "$5" "$6" "${7:-}" "${8:-}" || true
     exit 0
+    ;;
+  fix-check)
+    # shellcheck source=bin/fm-quota-axi-lib.sh
+    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+    [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
+    fm_session_runner_config "$CONFIG" || true
+    fm_fix_check_run "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$(date +%s)"
+    exit $?
     ;;
   spec-accept)
     id=$2

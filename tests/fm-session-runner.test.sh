@@ -993,6 +993,93 @@ test_round_two_partial_fix_moves_up_a_model() {
   pass "a round two with round one's fixes partly done moves one model up, or says why not"
 }
 
+# A stand-in forge for the fix check's read of the pull request's head.
+FIX_GH_BIN=$TMP_ROOT/fix-gh
+mkdir -p "$FIX_GH_BIN"
+cat > "$FIX_GH_BIN/gh" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in *" pr view "*headRefOid*) git -C "$FM_TEST_WORKTREE" rev-parse fm/w1 ;; *) exit 1 ;; esac
+EOF
+chmod +x "$FIX_GH_BIN/gh"
+
+fix_state() { sed -n 's/^state=//p' "$STATE/w1.fix-check"; }
+wait_fix_state() {  # <state>
+  local i=0
+  while [ "$(fix_state)" = running ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_equals "$1" "$(fix_state)" "the fix check ended $1"
+}
+
+test_round_two_fix_check() {
+  local out rc findings=$TMP_ROOT/findings.md
+  local pass=$'R2.1: FIXED\nVERDICT: pass' fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  # fixed <hour> <checklist-lines...>: the fix session commits, pushes, reports done, and stops.
+  fixed() {
+    local h=$1
+    shift
+    progress "fixes at $h" '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' "$@"
+    printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + h * HOUR)) >> "$STATE/w1.status"
+    idle_at $((T0 + h * HOUR))
+  }
+  round_one_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is missing' > "$findings"
+  out=$(review "$findings" 2>&1); rc=$?
+  assert_equals 0 "$rc" "round 2 is taken: $out"
+  assert_contains "$out" 'its 1 critical fix(es) get a fix check when the session reports done, before the run finishes' 'round two says a fix check follows'
+  assert_equals 1 "$(sed -n 's/^required=//p' "$STATE/w1.fix-check")" 'the fix check is recorded as required'
+  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(sed -n 's/^base=//p' "$STATE/w1.fix-check")" 'from the branch tip round two was handed at'
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session fixes round two'
+  fixed 6 '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test'
+  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)))
+  assert_equals fix-check "$out" "round two's done line starts the fix check instead of finishing the run"
+  assert_equals running "$(rec outcome)" 'the run is not finished'
+  wait_fix_state fail
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: resume can double-count a piece' 'the reviewer reads the critical finding'
+  assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'retry test is missing' 'and not the others'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece still counts twice)' 'the failed fix goes back'
+  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 7 * HOUR)))" 'one more fix session starts'
+  assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." 'its note points at what the check found'
+  # shellcheck disable=SC2016 # the backticks are literal Markdown
+  assert_contains "$(last_call)" '`## Review round 2 fix check`' 'and the heading its checklist goes under'
+  assert_contains "$(last_call)" 'A second failed fix check stops the build.' 'and says what a second failure does'
+  # A fix session that stops early goes on from the next open fix-check line.
+  progress 'F2.1 half' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
+    '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test' '## Review round 2 fix check' '- [ ] F2.1. double count'
+  next_session 8 ''
+  assert_equals relaunched "$(run_task $((T0 + 8 * HOUR + 300)))" 'an unfinished fix session is followed by another'
+  assert_contains "$(last_call)" "Go on fixing what review round 2's fix check found from F2.1, as $DATA/w1/fix-check-1.md lists it." 'from the open fix-check line'
+  fixed 9 '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test' '## Review round 2 fix check' '- [x] F2.1. double count'
+  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 9 * HOUR + 60)))
+  assert_equals fix-check "$out" 'the next done line starts the fix check again'
+  wait_fix_state pass
+  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(sed -n 's/^pass_head=//p' "$STATE/w1.fix-check")" 'the pass holds for the head it read'
+  assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass after the fix check passes finishes the run'
+  # Two failures stop the run.
+  round_one_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+  review "$findings" >/dev/null 2>&1
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR)) >/dev/null
+  fixed 6 '## Review round 2' '- [x] R2.1. critical: double count'
+  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)) >/dev/null
+  wait_fix_state fail
+  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
+  run_task $((T0 + 7 * HOUR)) >/dev/null
+  fixed 8 '## Review round 2' '- [x] R2.1. critical: double count' '## Review round 2 fix check' '- [x] F2.1. double count'
+  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 8 * HOUR + 60)) >/dev/null
+  wait_fix_state stopped
+  assert_equals stopped "$(rec outcome)" 'the second failure stops the run'
+  assert_contains "$(wakes)" "review round two's critical fixes failed their fix check twice" 'and tells firstmate'
+  assert_equals stopped "$(run_task $((T0 + 8 * HOUR + 120)))" 'no pass finishes it'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass "round two's critical fixes get a fix check before the run finishes: one more fix session on a failure, a stop on the second"
+}
+
 test_round_two_needs_the_spec_link() {
   local out rc findings=$TMP_ROOT/findings.md
   reset
@@ -1626,6 +1713,7 @@ test_changed_words_recheck
 test_review_rounds
 test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
+test_round_two_fix_check
 test_spec_build_opt_in
 test_ledger_records_phases_progress_step_up_and_stop
 test_ledger_records_quick_checks_and_review_rounds
