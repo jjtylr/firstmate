@@ -26,8 +26,9 @@
 # and per builder the project, harness, mode, the skills expected from the
 # inventory, the skills the harness showed, the account-service tools
 # (`mcp__claude_ai*`) Claude listed, and any error. A home with no inventory
-# configured says so and lists no builders. MCP tools other than the account
-# services are not read.
+# configured says so and lists no builders. fm-spawn composes each worker's
+# launch in a private clone and exchanges the prompt for a local discovery
+# command. MCP tools other than the account services are not read.
 #
 # run reads config/builder-drift (home-local, one home per line):
 #   <name> <path>              a home on this machine
@@ -72,8 +73,6 @@ usage() {
 . "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
-# shellcheck source=bin/fm-worker-account-lib.sh
-. "$SCRIPT_DIR/fm-worker-account-lib.sh"
 
 sha() {  # <file>: its sha-256, or nothing
   [ -f "$1" ] || return 0
@@ -86,81 +85,27 @@ role_rules() {
   fm_brief_worker_role "$STATE" drift "$FM_ROOT" | awk 'f { print } /^Base rules for every task:$/ { f = 1 }'
 }
 
-json_lines() { jq -R . | jq -cs 'map(select(. != ""))'; }
-
-# Resolve the ordinary worker account rather than probing the checker's Claude
-# account. Configurations this standalone probe cannot reproduce are errors.
-probe_account() {
-  local harness=$1 bin=$2 model=$3 selection root var
-  selection=$(fm_worker_account_select "$harness" "$CONFIG" "$model" "$bin") || return 1
-  [ -n "$selection" ] || return 0
-  fm_worker_account_is_op_ref "${selection%%$'\t'*}" && return 1
-  root=${selection#*$'\t'}
-  root=${root%%$'\t'*}
-  var=$(fm_worker_account_root_var "$harness") || return 1
-  unset "$var"
-  [ -z "$root" ] || export "$var=$root"
-  for var in $(fm_worker_account_shed_vars "$harness"); do unset "$var"; done
+# probe_builder <inventory> <project> <harness> <mode> <spec>
+probe_builder() {
+  local inv=$1 proj=$2 harness=$3 mode=$4 spec=$5 out err='' id=fm-drift-probe
+  if ! out=$("$SCRIPT_DIR/fm-spawn.sh" --builder-probe "$inv" "$spec" "$id" "$proj" \
+    --mode "$mode" --yolo off --harness "$harness" 2>"$PROBE_TMP/spawn.err") ||
+    ! jq -e 'type == "object" and has("brief")' <<< "$out" >/dev/null; then
+    err=$(grep '^error:' "$PROBE_TMP/spawn.err" | head -n 1)
+    err=${err:-"$harness did not answer the startup query"}
+    out='{}'
+  fi
+  jq -c --arg project "$(basename "$proj")" --arg harness "$harness" --arg mode "$mode" --arg error "$err" '
+    def lines: split("\n") | map(select(length > 0));
+    {project: $project, harness: $harness, mode: $mode, error: $error,
+     rules: ((.brief // "") | split("\n") | index("Base rules for every task:") as $i |
+       if $i == null then [] else .[$i+1:] | (index("") // length) as $end | .[:$end] end),
+     expected: ((.expected // "") | lines | map(split("\t") | select(.[0] == "skill" or .[0] == "missing") | .[1]) | unique),
+     skills: ((.skills // "") | lines), account_tools: ((.tools // "") | lines)}' <<< "$out"
 }
 
-# probe_builder <inventory> <checkout> <project> <harness> <mode> <tmp> <spec>
-probe_builder() (
-  local inv=$1 wt=$2 proj=$3 harness=$4 mode=$5 tmp=$6 spec=$7 list expected seen='' tools='' err='' hand members out settings grants bin model
-  local -a flags=()
-  if [ "$harness" = claude ]; then
-    bin=${FM_BUILDER_SKILLS_CLAUDE:-claude}
-  else
-    bin=${FM_BUILDER_DRIFT_PI:-pi}
-  fi
-  model=$(awk '/^Models:/{print $NF; exit}' "$spec")
-  if ! probe_account "$harness" "$bin" "$model"; then
-    err='the home worker account could not be reproduced'
-  elif [ -e "$CONFIG/launch-env-allowlist" ]; then
-    err='the standalone probe cannot reproduce the home launch environment allowlist'
-  fi
-  list=$(fm_builder_skills_list "$inv" "$wt" "$proj" "$mode" "$spec") || err='the skills list could not be worked out'
-  expected=$(printf '%s\n' "$list" | awk -F'\t' '$1 == "skill" || $1 == "missing" { print $2 }' | LC_ALL=C sort -u)
-  if [ -z "$err" ]; then
-    case "$harness" in
-      claude)
-        hand=$tmp/data/drift
-        out=$tmp/claude.jsonl
-        if ! mkdir -p "$tmp/state" "$tmp/data" \
-          || ! grants=$(fm_builder_claude_add_dirs ship "$tmp/state" "$tmp/data" "$FM_ROOT" drift) \
-          || ! members=$(fm_builder_claude_filter "$wt" "$hand" "$grants" "$list"); then
-          err='the skills probe failed'
-        else
-          settings=$(fm_builder_claude_settings ",\"disableAllHooks\":true$members")
-          if fm_builder_claude_probe "$wt" "$out" "$grants" "$settings"; then
-            seen=$(fm_builder_probe_skills claude "$out" "$(basename "$hand")")
-            tools=$(fm_builder_probe_account_tools "$out")
-          else
-            err='Claude did not start with the launch settings'
-          fi
-        fi
-        ;;
-      pi)
-        if ! fm_builder_pi_supported "${FM_BUILDER_DRIFT_PI:-pi}"; then
-          err='this pi has no --no-skills, --skill or --no-approve'
-        else
-          eval "flags=($(fm_builder_pi_flags "$list"))"
-          if fm_builder_pi_probe "${FM_BUILDER_DRIFT_PI:-pi}" "$wt" "$tmp/pi.jsonl" "${flags[@]}"; then
-            seen=$(fm_builder_probe_skills pi "$tmp/pi.jsonl")
-          else
-            err='Pi did not answer in RPC mode'
-          fi
-        fi
-        ;;
-    esac
-  fi
-  jq -cn --arg project "$(basename "$proj")" --arg harness "$harness" --arg mode "$mode" --arg error "$err" \
-    --argjson expected "$(printf '%s\n' "$expected" | json_lines)" --argjson skills "$(printf '%s\n' "$seen" | json_lines)" \
-    --argjson tools "$(printf '%s\n' "$tools" | json_lines)" \
-    '{project: $project, harness: $harness, mode: $mode, expected: $expected, skills: $skills, account_tools: $tools, error: $error}'
-)
-
 do_probe() {
-  local inv='' proj harness mode n=0 builders='' configured=false wt origin scenario probe_mode spec row
+  local inv='' proj harness mode builders='' configured=false scenario probe_mode spec row
   PROBE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-builder-drift.XXXXXX") || exit 1
   trap 'rm -rf "$PROBE_TMP"' EXIT
   if fm_builder_skills_enabled "$CONFIG"; then
@@ -189,25 +134,19 @@ do_probe() {
           else
             command -v "${FM_BUILDER_DRIFT_PI:-pi}" >/dev/null 2>&1 || continue
           fi
-          n=$((n + 1))
-          mkdir -p "$PROBE_TMP/$n" || return 1
-          wt=$PROBE_TMP/$n/checkout
-          if ! git -C "$proj" clone --quiet --local --no-hardlinks -- "$proj" "$wt"; then
-            printf 'could not create a disposable checkout of %s\n' "$proj" >&2
-            return 1
-          fi
-          origin=$(git -C "$proj" config --get remote.origin.url) || origin=
-          [ -z "$origin" ] || git -C "$wt" remote set-url origin "$origin" || return 1
-          row=$(probe_builder "$inv" "$wt" "$proj" "$harness" "$probe_mode" "$PROBE_TMP/$n" "$spec") || return 1
+          row=$(probe_builder "$inv" "$proj" "$harness" "$probe_mode" "$spec") || return 1
           builders="$builders$row"$'\n'
         done
       done
     done
   fi
   jq -cn --arg commit "$(git -C "$FM_ROOT" rev-parse HEAD 2>/dev/null)" \
-    --argjson rules "$(role_rules | json_lines)" --arg inventory "$(sha "$inv")" --argjson configured "$configured" \
-    --argjson builders "$(printf '%s' "$builders" | jq -cs .)" \
-    '{commit: $commit, rules: $rules, inventory: $inventory, inventory_configured: $configured, builders: $builders}'
+    --arg inventory "$(sha "$inv")" --argjson configured "$configured" \
+    --argjson builders "$(printf '%s' "$builders" | jq -cs .)" '
+      [$builders[] | select(.error == "") | .rules] as $checked |
+      {commit: $commit, rules: (reduce $checked[1:][] as $rules ($checked[0] // [];
+        map(select(. as $rule | $rules | index($rule) != null)))),
+       inventory: $inventory, inventory_configured: $configured, builders: $builders}'
 }
 
 # An explicit home must supply both the code and operational paths. A caller's
@@ -303,6 +242,7 @@ do_run() {
       harness=$(printf '%s' "$b" | jq -r .harness)
       k="$project:$harness"
       if [ -n "$(printf '%s' "$b" | jq -r .error)" ]; then
+        printf '  probe error: %s\n' "$(printf '%s' "$b" | jq -r .error)"
         report "$name" "error:$k" "Builder drift: $name could not check $project's $harness builders" \
           "$(printf '%s' "$b" | jq -r .error)."
         continue

@@ -4,8 +4,7 @@
 # them, and no Claude account-service tools. The homes are throwaway folders
 # holding a project clone and the fixture inventory
 # (tests/fixtures/builder-skills.toml); Claude, Pi, ssh, and the Bridge board
-# are stand-ins, and each probe goes through the real skills list and the real
-# launch settings of bin/fm-builder-skills-lib.sh.
+# are stand-ins, and each probe goes through the real spawn configuration.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -47,14 +46,22 @@ SH
 # update starts loading would. $FM_TEST_CLAUDE_TOOLS are its tools.
 cat > "$FAKEBIN/claude" <<'SH'
 #!/usr/bin/env bash
-settings='{}' hand=
+settings='{}' hand= context=no channel=no
+if [ "$*" = 'auth status' ]; then exit 0; fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --settings) settings=$2; shift ;;
     --add-dir) if [ -d "$2/.claude/skills" ]; then hand=$2; fi; shift ;;
+    --append-system-prompt) channel=yes; shift ;;
+    -p) [ "$2" = /context ] || exit 11; context=yes; shift ;;
   esac
   shift
 done
+[ "$context" = yes ] || exit 12
+if [ "${FM_TASK_ID:-}" = fm-drift-probe ]; then
+  [ "$channel" = yes ] && [ "$PWD" = "$FM_HOME/checkout" ] &&
+    [ -d "$FM_TASK_INBOX" ] && [ -z "${CLAUDE_CONFIG_DIR+x}" ] || exit 13
+fi
 skills="user-extra planted:planted-skill"
 for d in .agents/skills/*/ "$hand"/.claude/skills/*/; do [ -f "$d/SKILL.md" ] && skills="$skills $(basename "$d")"; done
 [ -z "${FM_TEST_STICKY:-}" ] || skills="$skills $FM_TEST_STICKY"
@@ -82,7 +89,9 @@ while [ "$#" -gt 0 ]; do
   case "$1" in --skill) names="$names $(basename "$2")"; shift ;; esac
   shift
 done
-cat >/dev/null
+IFS= read -r request
+[ "$request" = '{"type":"get_commands","id":"fm-builder-skills"}' ] || exit 11
+[ "${FM_TASK_ID:-}" = fm-drift-probe ] && [ "$PWD" = "$FM_HOME/checkout" ] || exit 12
 [ -z "${FM_TEST_PI_STICKY:-}" ] || names="$names $FM_TEST_PI_STICKY"
 jq -cn --arg names "$names" '{type: "response", id: "fm-builder-skills", success: true,
   data: {commands: [$names | split(" ")[] | select(. != "") | {name: ("skill:" + .), source: "skill"}]}}'
@@ -111,6 +120,7 @@ chmod +x "$FAKEBIN"/*
 make_home() {
   local home=$1 proj=$1/projects/ui-kit s
   mkdir -p "$home/config" "$home/state" "$home/data"
+  printf 'ordinary\n' > "$home/config/claude-account"
   printf 'inventory-checkout=%s\nboard=%s\nalert-project=fleet\n' "$INV_REPO" "$FAKEBIN/board" > "$home/config/builder-skills"
   mkdir -p "$proj"
   git -C "$proj" init -q -b main
@@ -186,9 +196,12 @@ test_clean_run_raises_nothing() {
   # Explicit homes must not inherit the checking process's overrides, even
   # after a remote login shell. The endpoint wrappers reject inherited names.
   FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$MAIN/state" FM_CONFIG_OVERRIDE="$MAIN/config" \
-    FM_DATA_OVERRIDE="$MAIN/data" FM_PROJECTS_OVERRIDE="$MAIN/projects" run_drift
+    FM_DATA_OVERRIDE="$MAIN/data" FM_PROJECTS_OVERRIDE="$MAIN/projects" \
+    CLAUDE_CONFIG_DIR="$TMP_ROOT/wrong-ambient-account" run_drift
   expect_code 0 "$RC" "a clean run exits 0: $OUT"
   assert_equals 0 "$(alerts)" 'a clean run raises no alert'
+  assert_equals '' "$(find "$MAIN/state" "$MAIN/data" "$DPZ/state" "$DPZ/data" "$REMOTE/state" "$REMOTE/data" -type f ! -name builder-skills.inventory.toml)" \
+    'the probe leaves no live task records (only the inventory reader may update its cache)'
   assert_contains "$OUT" 'ok   ui-kit on claude: bklit-ui, council, gh-axi, no-mistakes, nucleo-customize, nucleo-icons, shadcn, unit-tests' \
     'Claude shows exactly the inventory'"'"'s skills'
   assert_contains "$OUT" 'ok   ui-kit on pi: bklit-ui, council, gh-axi, no-mistakes, nucleo-customize, nucleo-icons, shadcn, unit-tests' 'and so does Pi'

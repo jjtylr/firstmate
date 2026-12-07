@@ -416,16 +416,13 @@ From item 3:
   Claude stops if the probe fails or an allowed name resolves to a non-project source or a different physical project skill.
   Pi stops if the required allowlist flags are absent.
   The portable skills suite and the token-free live suite passed on Claude 2.1.337 and Pi 1.3.0; the file-scoped lint passed.
-- [ ] R1.2. Probe the real launch and account configuration
-  A home without its own executable probe raises an alert rather than borrowing the checking home's script.
-  Local and SSH probes also drop caller overrides for code, projects, config, data, and state so the named home's probe cannot silently read the checking home's rules or operational paths.
-  The drift regression covers both transports with all five overrides set, and full file-scoped lint passed.
-  The standalone drift probe now shares the interactive spawn's Claude settings, directory grants, and skill filter, selects the default worker account, and probes disposable clones in both the registered mode and an explicit alternate mode with `Skills: impeccable`.
-  The fixture checks the requested skill and task-mode change on both harnesses, and Claude's fake exposes an account tool if the effective connector setting is absent.
-  Remaining: route the probe through the actual pre-prompt spawn path and extract the rules from its delivered brief, not the standalone role renderer.
-  The standalone path explicitly reports unsupported account or environment configurations instead of probing them on the checking account; it does not yet reproduce the runtime environment or provider-owned settings.
-  The drift and builder-skills regression files passed, as did fast file-scoped lint and full lint on the drift script, skills library, and drift test.
-  Full explicit-path lint including `bin/fm-spawn.sh` exceeded the 115-second command budget and did not complete.
+- [x] R1.2. Probe the real launch and account configuration
+  A home without its own executable probe raises an alert rather than borrowing the checking home's script or operational paths.
+  Drift now invokes the spawn path with a private clone and scratch state, checks the rendered launch brief, and uses Claude's local `/context` or Pi's `get_commands` instead of submitting the brief.
+  The probe exercises the project's default delivery mode and an explicit alternate mode with `Skills: impeccable`.
+  The ordinary Claude account pin is tested against a different ambient account, and provider-owned configurations that cannot be reproduced are reported as unprobeable.
+  The drift test and the token-free live test passed on Claude 2.1.337 and Pi 1.3.0, and fast file-scoped lint passed.
+  The documentation audience check reports the pre-existing branch-only `PROGRESS.md` as unclassified; that file is absent from `origin/main`.
 - [ ] R1.3. Require the full drift matrix and reference inventory
 - [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
 - [ ] R1.5. Advance the passing hash only after a completed check

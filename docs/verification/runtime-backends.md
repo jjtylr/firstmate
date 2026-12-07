@@ -817,6 +817,12 @@ It also held none when the key sat only in the directory's `.claude/settings.loc
 [Builder skills](../configuration.md#builder-skills-configbuilder-skills) owns the contract; this record owns the check.
 Verified 2026-12-06 on macOS arm64 with Claude Code 2.1.337 and Pi 1.3.0, with no model call.
 `tests/fm-builder-skills-live.test.sh` refreshes it: it launches a builder through the real `bin/fm-spawn.sh` and starts each installed harness with exactly the arguments the launch gave it, stopping before any prompt.
+On 2026-12-07, `bash tests/fm-builder-skills-live.test.sh` also exercised the drift launch with a requested skill, a private checkout and no worker prompt:
+
+```text
+ok - claude 2.1.337 (Claude Code): the real pre-prompt drift launch matches the inventory
+ok - pi 1.3.0: the real pre-prompt drift launch matches the inventory
+```
 
 Claude, in a checkout holding a skill of its own, with a user skill and a plugin installed in a throwaway `CLAUDE_CONFIG_DIR`:
 

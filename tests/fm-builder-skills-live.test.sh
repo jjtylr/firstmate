@@ -181,9 +181,24 @@ check_pi() {  # <project> <mode>
   printf 'ok - live: pi %s: a %s %s builder lists exactly %s and starts without the trust question\n' "$(pi --version)" "$project" "$mode" "$(printf '%s' "$got" | tr '\n' ' ')"
 }
 
+check_drift_probe() {
+  local harness=$1 out expected
+  printf 'Build shape: session by session\nSkills: impeccable\n' > "$CASE_DIR/drift-spec.md"
+  out=$(FM_HOME="$HOME_DIR" HOME="$HOME_DIR/user-home" CLAUDE_CONFIG_DIR="$CLAUDE_CFG" \
+    "$ROOT/bin/fm-spawn.sh" --builder-probe "$INVENTORY" "$CASE_DIR/drift-spec.md" \
+    live-drift "$CASE_DIR/ui-kit" --mode direct-PR --yolo off --harness "$harness") ||
+    fail "$harness $("$harness" --version): the drift launch failed"
+  expected=$({ expected_skills ui-kit direct-PR; printf 'impeccable\n'; } | LC_ALL=C sort)
+  assert_equals "$expected" "$(jq -r .skills <<< "$out")" "$harness: drift reads the requested skill from the delivered spec"
+  assert_contains "$(jq -r .brief <<< "$out")" 'Base rules for every task:' "$harness: drift gets the launch brief"
+  assert_equals '' "$(jq -r .tools <<< "$out")" "$harness: drift sees no account-service tools"
+  pass "$harness $("$harness" --version): the real pre-prompt drift launch matches the inventory"
+}
+
 for h in "${HARNESSES[@]}"; do
   check_"$h" bridge direct-PR
   check_"$h" ui-kit no-mistakes
+  check_drift_probe "$h"
 done
 pass "fm-builder-skills live: every installed harness, launched as a builder, lists exactly the skills the inventory gives it"
 fm_test_cleanup
