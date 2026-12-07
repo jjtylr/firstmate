@@ -1923,6 +1923,13 @@ fm_session_runner_task() {
     spec=$(fm_session_runner_spec "$newspec")
   fi
 
+  lines=
+  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
+  items=$(printf '%s\n' "$lines" | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
+  # The snapshot can change at any session boundary, including review handoff
+  # and completion. Check previously passing items before either can return.
+  [ -z "$newspec" ] || _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" "$items"
+
   # A review round firstmate handed over starts its fresh session now.
   if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
     model=
@@ -1949,9 +1956,6 @@ fm_session_runner_task() {
     return 0
   fi
 
-  lines=
-  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
-  items=$(printf '%s\n' "$lines" | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   if [ -z "$lines" ]; then
     fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" no-progress-file >/dev/null
     _fm_sr_stop "$state" "$data" "$id" "session $n stopped with no Done-when checklist in a committed PROGRESS.md on $branch"
@@ -1960,7 +1964,12 @@ fm_session_runner_task() {
   fi
   failing=$(_fm_sr_keys "$items" 0 | _fm_sr_csv)
   if [ -z "$failing" ]; then
-    fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" all-passing >/dev/null
+    hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" all-passing)
+    passed=$(printf '%s\n' "$hist" | sed -n 's/^passed=//p')
+    if [ "$phase" = build ] && [ -n "$newspec" ] && [ -n "$passed" ]; then
+      _fm_sr_passed_record "$data" "$id" "$specfile" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip" "$n"
+      _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" "$(printf '%s\n' "$passed" | tr ',' '\n' | awk 'NF { print $0 "\t1" }')"
+    fi
     if [ "$phase" = review ]; then
       _fm_sr_stop "$state" "$data" "$id" "every item and review $round finding passes but session $n stopped without a fresh done line"
     else
@@ -1989,9 +1998,12 @@ fm_session_runner_task() {
     else
       _fm_sr_start_checks "$config" "$state" "$data" "$id" "$n" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip"
     fi
-    [ "$snap" != 1 ] || _fm_sr_passed_record "$data" "$id" "$specfile" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip" "$n"
+    if [ "$snap" = 1 ]; then
+      _fm_sr_passed_record "$data" "$id" "$specfile" "$passed" "$(fm_session_runner_get "$state" "$id" base)" "$tip" "$n"
+      [ -z "$newspec" ] || _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" \
+        "$(printf '%s\n' "$passed" | tr ',' '\n' | awk 'NF { print $0 "\t1" }')"
+    fi
   fi
-  [ -z "$newspec" ] || _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" "$items"
   _fm_sr_gaps_record "$data" "$id" "$now"
   _fm_sr_gaps_ticked "$data" "$id" "$wt" "$tip" "$now"
   limit=$(fm_session_runner_get "$state" "$id" max_sessions)

@@ -834,6 +834,7 @@ test_quick_check_gap_goes_to_the_next_session() {
   next_session 3 ''
   FM_TEST_LATE_CHECK="$TMP_ROOT/late-check.json" run_task $((T0 + 3 * HOUR + 300)) >/dev/null
   unset FM_TEST_LATE_CHECK
+  # shellcheck disable=SC2016  # Literal Markdown in the rendered note.
   assert_contains "$(last_call)" 'First fix the open quick-check gaps these instructions list (G1, in items 1, which had passed), and tick each in PROGRESS.md under a `## Quick-check gaps` heading.' \
     'the captured gap goes to the next session, fixed first'
   assert_contains "$(fm_standing_render "$DATA" w1)" '- G1 (item 1): the test never reads the pieces back whole' \
@@ -1422,7 +1423,7 @@ status_lines() { cat "$STATE/w1.status"; }
 spec_task() {
   local copy
   reset
-  issue "$@"
+  issue
   printf 'spec=acme/uploads#7\n' >> "$STATE/w1.meta"
   {
     printf "# Task\n## Captain's intent\nBuild the uploads spec.\n\n## Firstmate spec\nSpec: acme/uploads#7\n\n"
@@ -1460,6 +1461,7 @@ test_gap_stays_until_recorded_fixed() {
   render=$(fm_standing_render "$DATA" w1)
   assert_contains "$render" '- G1 (item 1): the test never reads the pieces back whole' 'the first gap is in what the launch renders'
   assert_contains "$render" '- G2 (item 1): nothing checks the order of the pieces' 'and the second'
+  # shellcheck disable=SC2016  # Literal Markdown in the rendered note.
   assert_contains "$render" 'record each fix in `PROGRESS.md` under a `## Quick-check gaps` heading as `- [x] G<n>. <what you did>`' \
     'with how to record a fix'
   # Session 4 fixes one gap and leaves the other: session 5 still gets that one.
@@ -1677,6 +1679,36 @@ test_changed_words_recheck() {
   pass 'a passed item whose Done-when words changed is checked again, and reopened only when that check finds a gap'
 }
 
+test_changed_words_at_early_boundaries() {
+  local boundary out
+  for boundary in all-passing review; do
+    spec_task
+    printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+    run_task $((T0 + 120)) >/dev/null
+    planned_session_one
+    run_task $((T0 + HOUR + 300)) >/dev/null
+    printf 'def test_three_pieces(): upload(3)\n' > "$WORKTREE/test_pieces.py"
+    git -C "$WORKTREE" add test_pieces.py
+    next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+    PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+    wait_for "$DATA/w1/quick-checks/s2-1.json"
+    next_session 3 'complete' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+    if [ "$boundary" = review ]; then
+      fm_session_runner_set "$STATE" w1 phase=review round=1 open=0 review_pending=1
+    fi
+    issue '' '' 'Uploads go in pieces of 5 MB: a test uploads three pieces and reads them back whole.'
+    out=$(PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 3 * HOUR + 300)))
+    if [ "$boundary" = review ]; then
+      assert_equals relaunched "$out" 'the pending review starts a fresh session'
+    else
+      assert_equals all-passing "$out" 'an all-passing checklist still closes the build session'
+    fi
+    wait_for "$DATA/w1/quick-checks/s2-1-recheck-004.json"
+    assert_equals clear "$(jq -r .status "$DATA/w1/quick-checks/s2-1-recheck-004.json")" "$boundary rechecks the passed item on the fresh words"
+  done
+  pass 'all-passing and review handoff both recheck changed acceptance criteria'
+}
+
 test_fresh_session_starts_while_items_fail
 test_finish_when_all_pass
 test_all_passing_without_pr_stops_and_tells_firstmate
@@ -1710,6 +1742,7 @@ test_issue_edit_reaches_brief_model_and_check
 test_spec_read_retries
 test_spec_stop_cases
 test_changed_words_recheck
+test_changed_words_at_early_boundaries
 test_review_rounds
 test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model

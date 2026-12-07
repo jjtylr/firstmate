@@ -427,7 +427,9 @@ From item 3:
   An unavailable harness is an explicit result, and a run needs a readable reference inventory and a complete Claude/Pi, default/requested matrix for every declared home and project.
   The checking home computes listed projects' expected skills from its own inventory, not the probed home's expected list.
   The drift and builder-skills regression files and full file-scoped lint passed.
-- [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
+- [x] R1.4. Recheck changed acceptance criteria at the snapshot boundary
+  Rechecks now run before the review handoff and all-passing branches, with a separate check for freshly passed items after their original acceptance words are recorded.
+  The first runner validation hit its 150-second timeout after the new regressions passed; the full runner file passed with a 240-second cap, and fast scoped lint passed.
 - [ ] R1.5. Advance the passing hash only after a completed check
 - [ ] R1.6. Require an unambiguous successful fix-check verdict
 - [ ] R1.7. Claim each fix-check attempt before running it
