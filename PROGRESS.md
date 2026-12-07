@@ -468,5 +468,8 @@ From item 3:
 - [x] R1.16. Test unlisted projects with the real harnesses
   The pre-prompt guard passed on Claude 2.1.337 and Pi 1.3.0 in both delivery modes with an unlisted repo, project skills, and unwanted ambient skills.
   The first run misplaced the existing UI drift check after the new fixture; keeping it next to the UI launch fixed the test.
-- [ ] R1.17. Test launching from the inventory cache
+- [x] R1.17. Test launching from the inventory cache
+  A checkout-free launch passed the exact cached skill list into Pi and invoked the fake Bridge once, both at the short portable deadline and at the default 180-second deadline.
+  The first fixture lacked the GitHub project key; adding it made the test prove a listed selection rather than the unlisted fallback.
+  The rollout owner still needs to verify real Bridge deduplication by repeating an inventory fallback in an authorized disposable home and confirming that the Bridge displays one `builder-skills:inventory` alert for the shared sender ID.
 - [ ] R1.18. Verify planning launches keep their abilities

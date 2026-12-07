@@ -478,6 +478,42 @@ SH
   pass 'fresh specs control impeccable on both unlisted Claude and Pi launches, and serving workers inherit the selected skills'
 }
 
+test_cached_inventory_reaches_the_harness() {
+  local out start window=2 want got
+  spawn_world cached-launch pi
+  printf 'inventory-repo=acme/bridge\nboard=%s\nalert-project=fleet\n' "$CASE_DIR/board.sh" > "$HOME_DIR/config/builder-skills"
+  cat > "$CASE_DIR/forge" <<'SH'
+#!/usr/bin/env bash
+if [ -e "$FM_TEST_PROBE_DIR/forge-down" ]; then sleep 210; exit 1; fi
+cat "$FM_TEST_PROBE_DIR/forge-inventory"
+SH
+  chmod +x "$CASE_DIR/forge"
+  printf '[every]\nskills = ["gh-axi"]\n[projects.ui-kit]\ngithub = "acme/ui-kit"\nskills = ["council"]\n' > "$CASE_DIR/forge-inventory"
+  out=$(FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache1 --mode direct-PR --yolo off)
+  expect_code 0 "$?" "the first start should cache the forge inventory: $out"
+  run_launch pi
+  want=$(all_arguments | awk -F/ 'p { print $NF; p = 0 } /^--skill$/ { p = 1 }')
+  assert_equals $'council\ngh-axi' "$want" 'the first start must receive the fixture inventory'
+  : > "$CASE_DIR/forge-down"
+  : > "$LAUNCH_LOG"
+  start=$SECONDS
+  if [ "${FM_TEST_DEFAULT_INVENTORY_WINDOW:-0}" = 1 ]; then
+    window=180
+    out=$(unset FM_BUILDER_SKILLS_READ_WINDOW; FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache2 --mode direct-PR --yolo off)
+  else
+    out=$(FM_BUILDER_SKILLS_READ_WINDOW=$window FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache2 --mode direct-PR --yolo off)
+  fi
+  expect_code 0 "$?" "the checkout-free start should continue on its cached inventory: $out"
+  [ "$((SECONDS - start))" -ge "$window" ] && [ "$((SECONDS - start))" -lt "$((window + 30))" ] ||
+    fail "cached launch did not finish near the ${window}s timeout (elapsed $((SECONDS - start))s)"
+  run_launch pi
+  got=$(all_arguments | awk -F/ 'p { print $NF; p = 0 } /^--skill$/ { p = 1 }')
+  assert_equals "$want" "$got" 'the second harness must receive the exact cached skill list'
+  assert_equals 1 "$(wc -l < "$CASE_DIR/board/calls" | tr -d ' ')" 'one cached launch should send one Bridge alert'
+  assert_grep 'builder-skills:inventory' "$CASE_DIR/board/calls" 'the alert must name the inventory failure'
+  pass "a checkout-free launch uses its cached skill list after the ${window}s forge timeout and sends one alert"
+}
+
 test_no_inventory_changes_nothing_and_no_copy_refuses() {
   local out settings
   spawn_world no-config claude no-config
@@ -520,5 +556,6 @@ test_claude_launch_turns_off_every_other_skill_and_plugin
 test_claude_refuses_shadowed_allowed_names
 test_pi_launch_names_exactly_its_skills
 test_no_inventory_changes_nothing_and_no_copy_refuses
+test_cached_inventory_reaches_the_harness
 test_unlisted_launch_respects_fresh_skill_request
 fm_test_cleanup
