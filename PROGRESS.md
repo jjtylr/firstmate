@@ -430,7 +430,9 @@ From item 3:
 - [x] R1.4. Recheck changed acceptance criteria at the snapshot boundary
   Rechecks now run before the review handoff and all-passing branches, with a separate check for freshly passed items after their original acceptance words are recorded.
   The first runner validation hit its 150-second timeout after the new regressions passed; the full runner file passed with a 240-second cap, and fast scoped lint passed.
-- [ ] R1.5. Advance the passing hash only after a completed check
+- [x] R1.5. Advance the passing hash only after a completed check
+  The runner records a pending check separately and promotes the hash only on a completed clear or gap result for the matching passing row.
+  The session-runner test passed after raising the fixture's idle-session limit to exercise both a skipped check and a detached check that never starts.
 - [ ] R1.6. Require an unambiguous successful fix-check verdict
 - [ ] R1.7. Claim each fix-check attempt before running it
 - [ ] R1.8. Bound inventory requests by the remaining retry budget

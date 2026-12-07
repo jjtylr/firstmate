@@ -1428,6 +1428,10 @@ fm_session_runner_check() {
     return 0
   fi
   result=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
+  if [ -n "$recheck" ] && [ "$rc" != 0 ]; then
+    _fm_sr_check_write failed '' "the reviewer exited $rc" "$pm"
+    return 0
+  fi
   status=$(printf '%s\n' "$result" | awk '
     /^[[:space:]]*GAPS:[[:space:]]*[Nn]one[[:space:]]*$/ { print "clear"; exit }
     /^[[:space:]]*GAPS:/ { print "gaps"; exit }')
@@ -1699,9 +1703,11 @@ _fm_sr_spec_copy() {
 # session passed: "<item>\t<hash of its Done-when words>\t<base>\t<tip>\t<session>",
 # the words being those of the spec copy that session was given. When a later
 # copy's words for an item still passing differ, the item's quick check runs
-# again on the new words over the same diff, and the row takes the new hash. A
-# gap that check finds joins the standing record like any other, which is how
-# the item is reopened; a clear answer changes nothing.
+# again on the new words over the same diff. Its request is kept separately in
+# recheck-<item>.tsv until a later runner pass sees the result. Only clear or
+# gaps promotes the hash, and only if the original passing row still matches.
+# A missing or unusable result leaves the old hash available for the next
+# snapshot to retry. Gaps join the standing record like any other check.
 
 # _fm_sr_passed_record <data> <id> <spec-file> <items-csv> <base> <tip> <session>
 _fm_sr_passed_record() {
@@ -1717,9 +1723,34 @@ _fm_sr_passed_record() {
   done < <(printf '%s\n' "$4" | tr , '\n')
 }
 
+# _fm_sr_recheck_complete <data> <id>: reconcile under the runner's lock,
+# rather than letting a detached check rewrite the passing record.
+_fm_sr_recheck_complete() {
+  local data=$1 id=$2 file pending item hash base tip session new copy result row
+  file=$data/$id/spec/passed.tsv
+  [ -s "$file" ] || return 0
+  for pending in "$data/$id/spec/"recheck-*.tsv; do
+    [ -f "$pending" ] || continue
+    IFS=$'\t' read -r item hash base tip session new copy < "$pending" || continue
+    result=$(_fm_sr_check_file "$data" "$id" "$session" "$item" "$copy")
+    case "$(jq -r '.status' "$result" 2>/dev/null)" in
+      clear | gaps)
+        row=$(awk -F '\t' -v k="$item" '$1 == k' "$file")
+        if [ "$row" = "$item"$'\t'"$hash"$'\t'"$base"$'\t'"$tip"$'\t'"$session" ]; then
+          { awk -F '\t' -v k="$item" '$1 != k' "$file"; printf '%s\t%s\t%s\t%s\t%s\n' "$item" "$new" "$base" "$tip" "$session"; } > "$file.tmp" || continue
+          mv -f "$file.tmp" "$file" || continue
+        fi
+        ;;
+      failed | skipped) ;;
+      *) continue ;;
+    esac
+    rm -f "$pending"
+  done
+}
+
 # _fm_sr_recheck_changed <config> <state> <data> <id> <new-spec-file> <items>
 _fm_sr_recheck_changed() {
-  local config=$1 state=$2 data=$3 id=$4 specfile=$5 items=$6 file rows item hash base tip session new copy
+  local config=$1 state=$2 data=$3 id=$4 specfile=$5 items=$6 file rows item hash base tip session new copy pending
   file=$data/$id/spec/passed.tsv
   [ -s "$file" ] || return 0
   copy=$(basename "$specfile" .md)
@@ -1729,9 +1760,11 @@ _fm_sr_recheck_changed() {
     printf '%s\n' "$items" | awk -F '\t' -v k="$item" '$1 == k && $2 == 1 { f = 1 } END { exit !f }' || continue
     new=$(fm_spec_snapshot_item_hash "$specfile" "$item")
     [ -n "$new" ] && [ "$new" != "$hash" ] || continue
-    { awk -F '\t' -v k="$item" '$1 != k' "$file"; printf '%s\t%s\t%s\t%s\t%s\n' "$item" "$new" "$base" "$tip" "$session"; } > "$file.tmp" \
-      && mv -f "$file.tmp" "$file"
     if [ "$FM_SR_QUICK_CHECK" = 1 ]; then
+      pending=$data/$id/spec/recheck-$item.tsv
+      [ "$(awk -F '\t' '{print $7}' "$pending" 2>/dev/null)" != "$copy" ] || continue
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$item" "$hash" "$base" "$tip" "$session" "$new" "$copy" > "$pending.tmp" || continue
+      mv -f "$pending.tmp" "$pending" || continue
       mkdir -p "$data/$id/quick-checks"
       FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
         nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" check "$id" "$session" "$item" "$base" "$tip" "$specfile" "$copy" \
@@ -1834,6 +1867,7 @@ fm_session_runner_task() {
       return 0
     fi
   fi
+  _fm_sr_recheck_complete "$data" "$id"
   outcome=$(fm_session_runner_get "$state" "$id" outcome)
   case "$outcome" in finished | unscaffolded) printf '%s\n' "$outcome"; return 0 ;; esac
   phase=$(fm_session_runner_get "$state" "$id" phase)

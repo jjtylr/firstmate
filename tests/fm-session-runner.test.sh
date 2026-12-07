@@ -1629,7 +1629,7 @@ test_changed_words_recheck() {
   : > "$FM_TEST_PI_CALLS"
   spec_task
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  printf 'max-idle-sessions=5\n' > "$CONFIG/session-runner"
+  printf 'max-idle-sessions=12\n' > "$CONFIG/session-runner"
   run_task $((T0 + 120)) >/dev/null
   planned_session_one
   run_task $((T0 + HOUR + 300)) >/dev/null
@@ -1676,6 +1676,17 @@ test_changed_words_recheck() {
   while ! wakes | grep -q 'could not run' && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
   assert_contains "$(wakes)" "item 1's Done-when words changed in the spec, and the quick check of the new words could not run (no config/crew-dispatch.json)" \
     'a re-check that cannot run is reported'
+  # The next attempt never starts, then the same words are read again.
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  next_session 9 ''
+  fm_session_runner_set "$STATE" w1 max_sessions=12 max_hours=12
+  assert_equals relaunched "$(FM_SESSION_RUNNER_ENTRY="$TMP_ROOT/nonexistent-runner" run_task $((T0 + 9 * HOUR + 300)))" 'the session advances even when its detached check cannot start'
+  assert_equals skipped "$(jq -r .status "$DATA/w1/quick-checks/s2-1-recheck-009.json")" 'the skipped result did not consume the new words'
+  [ ! -f "$DATA/w1/quick-checks/s2-1-recheck-010.json" ] || fail 'the missing entry point did not run the check'
+  next_session 10 ''
+  assert_equals relaunched "$(PATH="$STANDIN_BIN:$PATH" FM_TEST_GAPS='GAPS: none' FM_HOME=$HOME_DIR run_task $((T0 + 10 * HOUR + 300)))" 'the next session advances with the same fresh spec words'
+  wait_for "$DATA/w1/quick-checks/s2-1-recheck-011.json"
+  assert_equals clear "$(jq -r .status "$DATA/w1/quick-checks/s2-1-recheck-011.json")" 'an unchanged revision is retried after skipped and never-started checks'
   pass 'a passed item whose Done-when words changed is checked again, and reopened only when that check finds a gap'
 }
 
