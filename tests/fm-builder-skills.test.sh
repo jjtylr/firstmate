@@ -113,7 +113,7 @@ SH
 }
 
 test_inventory_read_retries_then_uses_the_last_good_copy() {
-  local d=$TMP_ROOT/read home out rc gh
+  local d=$TMP_ROOT/read home out rc gh start
   home="$d/home"
   mkdir -p "$home/config" "$home/state" "$d/board"
   export FM_TEST_BOARD_DIR="$d/board"
@@ -124,6 +124,7 @@ test_inventory_read_retries_then_uses_the_last_good_copy() {
 n=$(( $(cat "$FM_TEST_GH_DIR/count" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_GH_DIR/count"
 printf '%s\n' "$*" >> "$FM_TEST_GH_DIR/calls"
+[ ! -f "$FM_TEST_GH_DIR/hang" ] || sleep 12
 [ "$n" -gt "$(cat "$FM_TEST_GH_DIR/fails")" ] || exit 1
 cat "$FM_TEST_GH_DIR/inventory"
 SH
@@ -155,6 +156,16 @@ SH
   FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait >/dev/null
   [ "$(awk '{ print $NF }' "$d/board/calls" | sort -u | wc -l | tr -d ' ')" = 1 ] ||
     fail "a second alert the same day should send the same sender id: $(cat "$d/board/calls")"
+
+  # A call that hangs must not eat beyond the remaining retry window.
+  : > "$d/hang"
+  : > "$d/board/calls"
+  start=$SECONDS
+  out=$(FM_BUILDER_SKILLS_READ_WINDOW=2 FM_BUILDER_SKILLS_READ_INTERVAL=1 fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a hung read should use the cache'
+  [ "$((SECONDS - start))" -lt 8 ] || fail 'a hung forge invocation escaped its two-second retry budget'
+  cmp -s "$out" "$INVENTORY" || fail 'a hung read must not replace the cached inventory'
+  [ "$(wc -l < "$d/board/calls" | tr -d ' ')" = 1 ] || fail 'a hung read with a cache should raise one alert'
+  rm -f "$d/hang"
 
   # A read that does not parse counts as a failed read.
   printf 'nonsense\n' > "$d/inventory"

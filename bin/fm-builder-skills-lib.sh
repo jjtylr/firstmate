@@ -69,6 +69,11 @@ FM_BUILDER_SKILLS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FM_BUILDER_SKILLS_INVENTORY_PATH=config/builder-skills.toml
 FM_BUILDER_SKILLS_PROBE_SETTINGS='{"disableAllHooks":true,"disableClaudeAiConnectors":true}'
 
+if ! declare -F fm_run_timed >/dev/null; then
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$FM_BUILDER_SKILLS_LIB_DIR/fm-timeout-lib.sh"
+fi
+
 fm_builder_skills_config_get() {  # <config-dir> <key>
   local file=$1/builder-skills line
   [ -f "$file" ] || return 0
@@ -145,14 +150,14 @@ fm_builder_inventory_parse() {
   ' "$1"
 }
 
-_fm_bs_read_once() {  # <kind> <source> <out-file>
+_fm_bs_read_once() {  # <kind> <source> <out-file> <remaining-seconds>
   case "$1" in
     checkout)
       git -C "$2" show "origin/main:$FM_BUILDER_SKILLS_INVENTORY_PATH" > "$3" 2>/dev/null \
         || git -C "$2" show "main:$FM_BUILDER_SKILLS_INVENTORY_PATH" > "$3" 2>/dev/null
       ;;
     repo)
-      ${FM_BUILDER_SKILLS_GH:-gh} api -H 'Accept: application/vnd.github.raw' \
+      fm_run_timed "$4" "${FM_BUILDER_SKILLS_GH:-gh}" api -H 'Accept: application/vnd.github.raw' \
         "repos/$2/contents/$FM_BUILDER_SKILLS_INVENTORY_PATH?ref=main" > "$3" 2>/dev/null
       ;;
   esac
@@ -162,7 +167,7 @@ _fm_bs_read_once() {  # <kind> <source> <out-file>
 # the inventory to use. With no copy at all, print
 # `builder-skills-inventory<TAB><why>` and return 2.
 fm_builder_inventory_read() {
-  local config=$1 state=$2 wait=${3:-} kind source last tmp why start window interval
+  local config=$1 state=$2 wait=${3:-} kind source last tmp why end window interval remaining
   last=$state/builder-skills.inventory.toml
   source=$(fm_builder_skills_config_get "$config" inventory-checkout)
   kind=checkout
@@ -173,10 +178,12 @@ fm_builder_inventory_read() {
   tmp="$last.read.${BASHPID:-$$}"
   window=${FM_BUILDER_SKILLS_READ_WINDOW:-180}
   interval=${FM_BUILDER_SKILLS_READ_INTERVAL:-20}
-  start=$(date +%s)
+  # A zero retry window still allows a single bounded attempt.
+  remaining=$((window > 0 ? window : 1))
+  end=$((SECONDS + remaining))
   while :; do
     why=
-    if ! _fm_bs_read_once "$kind" "$source" "$tmp" || [ ! -s "$tmp" ]; then
+    if ! _fm_bs_read_once "$kind" "$source" "$tmp" "$remaining" || [ ! -s "$tmp" ]; then
       why="the inventory could not be read from $kind $source"
     elif ! why=$(fm_builder_inventory_parse "$tmp"); then
       why="the inventory from $kind $source does not parse: $why"
@@ -188,8 +195,10 @@ fm_builder_inventory_read() {
       printf '%s\n' "$last"
       return 0
     fi
-    [ "$wait" = wait ] && [ "$kind" = repo ] && [ $(( $(date +%s) - start + interval )) -le "$window" ] || break
+    [ "$wait" = wait ] && [ "$kind" = repo ] && [ "$window" -gt 0 ] && [ $((end - SECONDS)) -gt "$interval" ] || break
     sleep "$interval"
+    remaining=$((end - SECONDS))
+    [ "$remaining" -gt 0 ] || break
   done
   rm -f "$tmp"
   if [ -s "$last" ]; then
