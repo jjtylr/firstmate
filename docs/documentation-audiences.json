@@ -154,6 +154,14 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/gh-axi/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/no-mistakes/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/firstmate-codexapp/SKILL.md",
       "audience": "agent-runtime"
     },
