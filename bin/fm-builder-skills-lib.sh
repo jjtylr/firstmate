@@ -43,7 +43,7 @@
 # builder gets its skills, every.skills, every.pipeline_skills when the mode
 # is no-mistakes, and each on_request skill the spec names on a `Skills:` line.
 # A project the inventory does not list gets every skill folder its own
-# repository holds plus the every lists. A repository skill is
+# repository holds plus the every lists. Impeccable always requires a spec request. A repository skill is
 # <checkout>/.agents/skills/<name>, else .claude/skills/<name>; an every skill
 # comes from FM_BUILDER_SHARED_SKILLS_DIR (this code root's .agents/skills),
 # else from the repository. A listed skill with no folder is left out, and the
@@ -297,6 +297,9 @@ fm_builder_skills_list() {
     for name in $every; do printf 'every\t%s\n' "$name"; done
     [ "$mode" != no-mistakes ] || for name in $pipeline; do printf 'every\t%s\n' "$name"; done
   } | LC_ALL=C sort -t $'\t' -k2,2 -k1,1 | awk -F'\t' '!seen[$2]++' | while IFS=$'\t' read -r a name; do
+    if [ "$name" = impeccable ]; then
+      case " $requested " in *' impeccable '*) ;; *) continue ;; esac
+    fi
     path=
     if [ "$a" = every ]; then
       path=$(_fm_bs_shared_skill "$name") || path=

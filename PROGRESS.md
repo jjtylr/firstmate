@@ -442,7 +442,9 @@ From item 3:
   The runner fixture initially failed because it only waited for `running` and gave fix reviews a prose preamble; its corrected fixture waits through `queued` and supplies the exact answer.
 - [x] R1.8. Bound inventory requests by the remaining retry budget
   The builder-skills suite passed, including a hanging forge call that used the cached inventory and emitted one alert within the test's shortened budget.
-- [ ] R1.9. Gate impeccable for unlisted projects too
+- [x] R1.9. Gate impeccable for unlisted projects too
+  The launch tests on the builder-skills suite passed for both harnesses with and without the request in a freshly read issue.
+  The first run hit unfilled scaffold fields in the new fixture; the corrected fixture fills those fields before launch.
 - [ ] R1.10. Pin a scout or reviewer to its builder's selection
 - [ ] R1.11. Read the actual upstream inventory
 - [ ] R1.12. Record prelaunch decisions durably

@@ -392,6 +392,54 @@ test_pi_launch_names_exactly_its_skills() {
   pass "fm-spawn: a Pi builder or scout is launched with --no-approve, --no-skills and one --skill per skill on its list"
 }
 
+test_unlisted_launch_respects_fresh_skill_request() {
+  local harness request out id config_file gh brief content
+  for harness in claude pi; do
+    spawn_world "unlisted-$harness" "$harness"
+    config_file="$CASE_DIR/inv-repo/config/builder-skills.toml"
+    printf '[every]\nskills = ["gh-axi"]\n' > "$config_file"
+    git -C "$CASE_DIR/inv-repo" add config/builder-skills.toml
+    git -C "$CASE_DIR/inv-repo" -c user.name=t -c user.email=t@t commit -qm unlist
+    gh="$CASE_DIR/spec-gh"
+    cat > "$gh" <<'SH'
+#!/usr/bin/env bash
+jq -n --rawfile body "$FM_TEST_SKILL_SPEC" '{number: 7, state: "open", labels: [{name: "build"}], body: $body}'
+SH
+    chmod +x "$gh"
+    export FM_TEST_SKILL_SPEC="$CASE_DIR/issue.md"
+    FM_TEST_PROBE_SKILLS="$FM_TEST_PROBE_SKILLS impeccable"
+    for request in no yes; do
+      id="$harness-$request"
+      printf 'Build shape: session by session\n\n## Done when\n\n1. Pass a test.\n' > "$FM_TEST_SKILL_SPEC"
+      if [ "$request" = yes ]; then
+        printf 'Build shape: session by session\nSkills: impeccable\n\n## Done when\n\n1. Pass a test.\n' > "$FM_TEST_SKILL_SPEC"
+      fi
+      FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" project --mode direct-PR --spec-build >/dev/null || fail 'could not scaffold the spec build'
+      brief="$HOME_DIR/data/$id/brief.md"
+      content=$(< "$brief")
+      content=${content//'{TASK}'/Build the UI spec.}
+      content=${content//'{FIRSTMATE_SPEC}'/Spec: acme\/ui-kit#7}
+      printf '%s\n' "$content" > "$brief"
+      : > "$LAUNCH_LOG"
+      out=$(FM_SPEC_SNAPSHOT_GH="$gh" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
+        fm_test_run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR" --mode direct-PR --yolo off --spec 'acme/ui-kit#7')
+      expect_code 0 "$?" "$harness unlisted spec build ($request) failed: $out"
+      run_launch "$harness"
+      if [ "$harness" = claude ]; then
+        out=$(argument_after --settings | jq -r '.skillOverrides.impeccable // "absent"')
+        if [ "$request" = yes ]; then assert_equals absent "$out" 'Claude should keep the explicitly requested skill'
+        else assert_equals off "$out" 'Claude should turn off the unrequested skill'; fi
+      else
+        out=$(all_arguments | awk 'p { print; p = 0 } /^--skill$/ { p = 1 }')
+        if [ "$request" = yes ]; then assert_contains "$out" '/impeccable' 'Pi includes the requested skill';
+        else assert_not_contains "$out" '/impeccable' 'Pi omits the unrequested skill'; fi
+      fi
+    done
+  done
+  unset FM_TEST_SKILL_SPEC
+  pass 'fresh specs control impeccable on both unlisted Claude and Pi launches'
+}
+
 test_no_inventory_changes_nothing_and_no_copy_refuses() {
   local out settings
   spawn_world no-config claude no-config
@@ -419,4 +467,5 @@ test_claude_launch_turns_off_every_other_skill_and_plugin
 test_claude_refuses_shadowed_allowed_names
 test_pi_launch_names_exactly_its_skills
 test_no_inventory_changes_nothing_and_no_copy_refuses
+test_unlisted_launch_respects_fresh_skill_request
 fm_test_cleanup
