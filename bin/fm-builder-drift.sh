@@ -85,19 +85,24 @@ role_rules() {
   fm_brief_worker_role "$STATE" drift "$FM_ROOT" | awk 'f { print } /^Base rules for every task:$/ { f = 1 }'
 }
 
-# probe_builder <inventory> <project> <harness> <mode> <spec>
+# probe_builder <inventory> <project> <harness> <mode> <spec> <scenario>
 probe_builder() {
-  local inv=$1 proj=$2 harness=$3 mode=$4 spec=$5 out err='' id=fm-drift-probe
-  if ! out=$("$SCRIPT_DIR/fm-spawn.sh" --builder-probe "$inv" "$spec" "$id" "$proj" \
+  local inv=$1 proj=$2 harness=$3 mode=$4 spec=$5 scenario=$6 out err='' id=fm-drift-probe bin
+  bin=$harness
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    err="$bin is not installed or not on PATH"
+    out='{}'
+  elif ! out=$("$SCRIPT_DIR/fm-spawn.sh" --builder-probe "$inv" "$spec" "$id" "$proj" \
     --mode "$mode" --yolo off --harness "$harness" 2>"$PROBE_TMP/spawn.err") ||
     ! jq -e 'type == "object" and has("brief")' <<< "$out" >/dev/null; then
     err=$(grep '^error:' "$PROBE_TMP/spawn.err" | head -n 1)
     err=${err:-"$harness did not answer the startup query"}
     out='{}'
   fi
-  jq -c --arg project "$(basename "$proj")" --arg harness "$harness" --arg mode "$mode" --arg error "$err" '
+  jq -c --arg project "$(basename "$proj")" --arg slug "$(_fm_bs_slug "$proj")" --arg scenario "$scenario" \
+    --arg harness "$harness" --arg mode "$mode" --arg error "$err" '
     def lines: split("\n") | map(select(length > 0));
-    {project: $project, harness: $harness, mode: $mode, error: $error,
+    {project: $project, slug: $slug, scenario: $scenario, harness: $harness, mode: $mode, error: $error,
      rules: ((.brief // "") | split("\n") | index("Base rules for every task:") as $i |
        if $i == null then [] else .[$i+1:] | (index("") // length) as $end | .[:$end] end),
      expected: ((.expected // "") | lines | map(split("\t") | select(.[0] == "skill" or .[0] == "missing") | .[1]) | unique),
@@ -105,7 +110,7 @@ probe_builder() {
 }
 
 do_probe() {
-  local inv='' proj harness mode builders='' configured=false scenario probe_mode spec row
+  local inv='' proj harness mode builders='' projects='' configured=false scenario probe_mode spec row
   PROBE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-builder-drift.XXXXXX") || exit 1
   trap 'rm -rf "$PROBE_TMP"' EXIT
   if fm_builder_skills_enabled "$CONFIG"; then
@@ -116,6 +121,7 @@ do_probe() {
     for proj in "$FM_HOME"/projects/*/; do
       proj=${proj%/}
       git -C "$proj" rev-parse --git-dir >/dev/null 2>&1 || continue
+      projects="$projects$(jq -cn --arg project "$(basename "$proj")" '$project')"$'\n'
       mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$proj")" 2>/dev/null | awk '{ print $1 }') || mode=
       for scenario in default requested; do
         probe_mode=$mode
@@ -129,12 +135,7 @@ do_probe() {
           printf 'Build shape: session by session\nSkills: impeccable\n' > "$spec" || return 1
         fi
         for harness in claude pi; do
-          if [ "$harness" = claude ]; then
-            command -v "${FM_BUILDER_SKILLS_CLAUDE:-claude}" >/dev/null 2>&1 || continue
-          else
-            command -v "${FM_BUILDER_DRIFT_PI:-pi}" >/dev/null 2>&1 || continue
-          fi
-          row=$(probe_builder "$inv" "$proj" "$harness" "$probe_mode" "$spec") || return 1
+          row=$(probe_builder "$inv" "$proj" "$harness" "$probe_mode" "$spec" "$scenario") || return 1
           builders="$builders$row"$'\n'
         done
       done
@@ -142,11 +143,12 @@ do_probe() {
   fi
   jq -cn --arg commit "$(git -C "$FM_ROOT" rev-parse HEAD 2>/dev/null)" \
     --arg inventory "$(sha "$inv")" --argjson configured "$configured" \
+    --argjson projects "$(printf '%s' "$projects" | jq -cs .)" \
     --argjson builders "$(printf '%s' "$builders" | jq -cs .)" '
       [$builders[] | select(.error == "") | .rules] as $checked |
       {commit: $commit, rules: (reduce $checked[1:][] as $rules ($checked[0] // [];
         map(select(. as $rule | $rules | index($rule) != null)))),
-       inventory: $inventory, inventory_configured: $configured, builders: $builders}'
+       inventory: $inventory, inventory_configured: $configured, projects: $projects, builders: $builders}'
 }
 
 # An explicit home must supply both the code and operational paths. A caller's
@@ -200,26 +202,51 @@ report() {  # <home> <what> <title> <body>: one difference, one alert
 }
 
 do_run() {
-  local file=$CONFIG/builder-drift name where answer want_inv rule b project harness k extra missing tools
+  local file=$CONFIG/builder-drift name where answer inv want_inv rule b project harness k extra missing tools
+  local home_count=0 expected authority listed scenario slug mode spec
   [ -f "$file" ] || { echo "error: $file names no homes (one '<name> <path>' or '<name> ssh:<host>:<path>' per line)" >&2; exit 2; }
   TMP_RUN=$(mktemp -d "${TMPDIR:-/tmp}/fm-builder-drift-run.XXXXXX") || exit 1
   trap 'rm -rf "$TMP_RUN"' EXIT
   : > "$TMP_RUN/reported"
   role_rules > "$TMP_RUN/rules"
-  want_inv=
-  if fm_builder_skills_enabled "$CONFIG"; then
-    want_inv=$(sha "$(fm_builder_inventory_read "$CONFIG" "$STATE" || true)")
+  if ! fm_builder_skills_enabled "$CONFIG" || ! inv=$(fm_builder_inventory_read "$CONFIG" "$STATE") ||
+    [ ! -s "$inv" ] || ! cp "$inv" "$TMP_RUN/inventory" || ! want_inv=$(sha "$TMP_RUN/inventory") || [ -z "$want_inv" ]; then
+    report reference inventory 'Builder drift: no readable reference inventory' \
+      'The checking home could not read its configured builder skills inventory.'
+    exit 1
   fi
+  mkdir "$TMP_RUN/empty" || exit 1
+  printf 'Skills: impeccable\n' > "$TMP_RUN/requested.md" || exit 1
   printf 'builder drift check, %s, against commit %s\n' "$(date -u +%Y-%m-%dT%H:%MZ)" "$(git -C "$FM_ROOT" rev-parse --short HEAD 2>/dev/null)"
   while read -r name where _ || [ -n "${name:-}" ]; do
     case "${name:-}" in '' | '#'*) continue ;; esac
     if [ -z "${where:-}" ]; then echo "error: $file: home $name has no path" >&2; exit 2; fi
+    home_count=$((home_count + 1))
     if ! answer=$(probe_home "$name" "$where" 2>"$TMP_RUN/why"); then
       report "$name" unreachable "Builder drift: home $name could not be checked" \
         "The probe of $name ($where) failed: $(head -n 1 "$TMP_RUN/why")."
       continue
     fi
     printf 'home %s (%s) at commit %s\n' "$name" "$where" "$(printf '%s' "$answer" | jq -r '.commit[0:12]')"
+    if [ "$(printf '%s' "$answer" | jq -r .inventory_configured)" != true ]; then
+      report "$name" inventory "Builder drift: $name names no builder skills inventory" \
+        "$name has no config/builder-skills inventory key, so its builders start with every skill."
+      continue
+    fi
+    if [ "$(printf '%s' "$answer" | jq -r .inventory)" != "$want_inv" ]; then
+      report "$name" inventory "Builder drift: $name reads a different builder skills inventory" \
+        "The inventory $name read differs from the one the checking home reads."
+    fi
+    if ! jq -e '
+      .projects as $projects |
+      ($projects | type == "array" and length > 0) and
+      ([.builders[] | [.project, .harness, .scenario]] | sort) ==
+      ([$projects[] as $p | ("claude", "pi") as $h | ("default", "requested") as $s | [$p, $h, $s]] | sort)
+    ' <<< "$answer" >/dev/null; then
+      report "$name" matrix "Builder drift: $name returned an incomplete builder matrix" \
+        "Expected one default and one requested start on Claude and Pi for every project in $name."
+      continue
+    fi
     while IFS= read -r rule; do
       if printf '%s' "$answer" | jq -e --arg r "$rule" '.rules | index($r)' >/dev/null; then
         printf '  ok   rule: %s\n' "${rule:0:60}"
@@ -228,15 +255,6 @@ do_run() {
           "The role contract $name puts at the top of every builder's brief does not carry this rule byte for byte: $rule"
       fi
     done < "$TMP_RUN/rules"
-    if [ "$(printf '%s' "$answer" | jq -r .inventory_configured)" != true ]; then
-      [ -z "$want_inv" ] || report "$name" inventory "Builder drift: $name names no builder skills inventory" \
-        "$name has no config/builder-skills inventory key, so its builders start with every skill."
-      continue
-    fi
-    if [ -n "$want_inv" ] && [ "$(printf '%s' "$answer" | jq -r .inventory)" != "$want_inv" ]; then
-      report "$name" inventory "Builder drift: $name reads a different builder skills inventory" \
-        "The inventory $name read differs from the one this home reads from the inventory's main."
-    fi
     while IFS= read -r b; do
       project=$(printf '%s' "$b" | jq -r .project)
       harness=$(printf '%s' "$b" | jq -r .harness)
@@ -247,18 +265,38 @@ do_run() {
           "$(printf '%s' "$b" | jq -r .error)."
         continue
       fi
-      extra=$(printf '%s' "$b" | jq -r '(.skills - .expected) | join(", ")')
-      missing=$(printf '%s' "$b" | jq -r '(.expected - .skills) | join(", ")')
+      IFS=$'\t' read -r scenario mode < <(jq -r '[.scenario, .mode] | @tsv' <<< "$b")
+      slug=$(jq -r '.slug' <<< "$b")
+      spec=/dev/null
+      [ "$scenario" != requested ] || spec=$TMP_RUN/requested.md
+      if ! authority=$(fm_builder_skills_list "$TMP_RUN/inventory" "$TMP_RUN/empty" "$project" "$mode" "$spec" "$slug"); then
+        report "$name" "inventory:$k" "Builder drift: could not compare $name's $project $harness skills" \
+          'The reference inventory did not produce an expected list.'
+        continue
+      fi
+      listed=$(awk -F '\t' '$1 == "project" {print $2}' <<< "$authority")
+      authority=$(awk -F '\t' '$1 == "skill" || $1 == "missing" {print $2}' <<< "$authority" | jq -R . | jq -cs .)
+      expected=$authority
+      if [ -z "$listed" ]; then
+        # Unlisted repos are allowed their own committed skills, in addition
+        # to the independently computed shared skills.
+        expected=$(jq -c --argjson shared "$authority" '(.expected + $shared) | unique' <<< "$b")
+      fi
+      extra=$(jq -r --argjson expected "$expected" '(.skills - $expected) | join(", ")' <<< "$b")
+      missing=$(jq -r --argjson expected "$expected" '($expected - .skills) | join(", ")' <<< "$b")
       tools=$(printf '%s' "$b" | jq -r '.account_tools | join(", ")')
       [ -z "$extra" ] || report "$name" "extra:$k" "Builder drift: $name's $harness builders of $project have extra skills: $extra" \
-        "The inventory gives $project's builders $(printf '%s' "$b" | jq -r '.expected | join(", ")'); $harness on $name also loads $extra."
+        "The expected skills for $project are $(jq -r 'join(", ")' <<< "$expected"); $harness on $name also loads $extra."
       [ -z "$missing" ] || report "$name" "missing:$k" "Builder drift: $name's $harness builders of $project lack skills: $missing" \
-        "The inventory gives $project's builders $(printf '%s' "$b" | jq -r '.expected | join(", ")'); $harness on $name does not load $missing."
+        "The expected skills for $project are $(jq -r 'join(", ")' <<< "$expected"); $harness on $name does not load $missing."
       [ -z "$tools" ] || report "$name" "tools:$k" "Builder drift: $name's $harness builders of $project have Claude account tools: $tools" \
         "Builders start without the Claude account's connected services, but $harness on $name lists $tools."
       [ -n "$extra$missing$tools" ] || printf '  ok   %s on %s: %s\n' "$project" "$harness" "$(printf '%s' "$b" | jq -r '.skills | join(", ")')"
     done < <(printf '%s' "$answer" | jq -c '.builders[]')
   done < "$file"
+  if [ "$home_count" = 0 ]; then
+    report reference homes 'Builder drift: no homes configured' "$file names no homes to probe."
+  fi
   [ "$FOUND" = 0 ] || exit 1
   printf 'clean: every home matches\n'
 }

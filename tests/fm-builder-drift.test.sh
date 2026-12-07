@@ -157,6 +157,10 @@ cat > "$REMOTE/bin/fm-builder-drift.sh" <<SH
 . "$REMOTE/bin/assert-probe-environment"
 if [ -n "\${FM_TEST_REMOTE_OLD:-}" ]; then
   "$DRIFT" "\$@" | jq -c '.rules |= .[1:]'
+elif [ -n "\${FM_TEST_REMOTE_DROP_ROW:-}" ]; then
+  "$DRIFT" "\$@" | jq -c '.builders |= .[1:]'
+elif [ -n "\${FM_TEST_REMOTE_WRONG_EXPECTED:-}" ]; then
+  "$DRIFT" "\$@" | jq -c '.builders[] |= (.expected -= ["council"] | .skills -= ["council"])'
 else
   exec "$DRIFT" "\$@"
 fi
@@ -272,6 +276,41 @@ test_unreachable_home_raises_one_alert_and_retries_are_one() {
   pass 'drift check: an unreachable home raises one alert, and a retry the same day is the same alert'
 }
 
+test_incomplete_inputs_are_not_clean() {
+  local empty="$TMP_ROOT/empty-home"
+  homes
+  run_drift
+  expect_code 1 "$RC" 'empty config is not a clean run'
+  assert_contains "$OUT" 'no homes configured' 'the report says the home list was empty'
+  mkdir -p "$empty/bin" "$empty/config" "$empty/state"
+  cp "$MAIN/bin/fm-builder-drift.sh" "$empty/bin/fm-builder-drift.sh"
+  cp "$MAIN/config/builder-skills" "$empty/config/builder-skills"
+  homes "empty $empty"
+  run_drift
+  expect_code 1 "$RC" 'no projects is not a clean run'
+  assert_contains "$OUT" 'empty returned an incomplete builder matrix' 'the report names the home with no projects'
+  homes "remote ssh:stojack:$REMOTE"
+  FM_TEST_REMOTE_DROP_ROW=1 run_drift
+  expect_code 1 "$RC" 'one missing result is not a clean run'
+  assert_equals 1 "$(alerts)" 'the incomplete matrix raises one alert'
+  assert_contains "$OUT" 'remote returned an incomplete builder matrix' 'the report names the missing coverage'
+  mv "$MAIN/config/builder-skills" "$MAIN/config/builder-skills.saved"
+  run_drift
+  mv "$MAIN/config/builder-skills.saved" "$MAIN/config/builder-skills"
+  expect_code 1 "$RC" 'no reference inventory is not a clean run'
+  assert_contains "$OUT" 'no readable reference inventory' 'the report names the missing reference'
+  pass 'drift check: empty or incomplete inputs cannot pass'
+}
+
+test_reference_skills_are_not_taken_from_the_probe() {
+  homes "remote ssh:stojack:$REMOTE"
+  FM_TEST_REMOTE_WRONG_EXPECTED=1 run_drift
+  expect_code 1 "$RC" 'a remote cannot suppress a missing skill by changing its own expected list'
+  assert_equals 2 "$(alerts)" 'the reference detects the missing skill on both harnesses'
+  assert_contains "$OUT" "remote's claude builders of ui-kit lack skills: council" 'the named missing skill is compared against the reference'
+  pass 'drift check: the reference inventory determines listed project skills'
+}
+
 test_daily_schedule_is_defined_not_installed() {
   local plist
   plist=$(HOME="$TMP_ROOT/user-home" FM_HOME="$MAIN" "$DRIFT" plist)
@@ -288,4 +327,6 @@ test_extra_skill_raises_one_alert
 test_missing_rule_raises_one_alert
 test_account_tool_raises_one_alert
 test_unreachable_home_raises_one_alert_and_retries_are_one
+test_incomplete_inputs_are_not_clean
+test_reference_skills_are_not_taken_from_the_probe
 test_daily_schedule_is_defined_not_installed

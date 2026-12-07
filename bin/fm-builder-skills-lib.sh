@@ -229,7 +229,8 @@ _fm_bs_shared_skill() {  # <name>
   [ -f "$d/SKILL.md" ] && (cd "$d" && pwd -P)
 }
 
-# fm_builder_skills_list <inventory-file> <checkout> <project-dir> <mode> <spec-file>
+# fm_builder_skills_list <inventory-file> <checkout> <project-dir> <mode> <spec-file> [reported-slug]
+# The drift checker supplies the slug separately when comparing a remote probe.
 # Print `project<TAB><name>` (empty for a project the inventory does not list),
 # then `skill<TAB><name><TAB><folder>` per skill and `missing<TAB><name>` per
 # listed skill with no folder, each sorted by name.
@@ -237,7 +238,8 @@ fm_builder_skills_list() {
   local inv=$1 wt=$2 proj=$3 mode=$4 spec=$5 parsed slug folder project='' rec a b c rest
   local every='' pipeline='' pskills='' onreq='' requested='' name path d
   parsed=$(fm_builder_inventory_parse "$inv") || return 1
-  slug=$(_fm_bs_slug "$wt" | tr '[:upper:]' '[:lower:]')
+  if [ "$#" -ge 6 ]; then slug=$6; else slug=$(_fm_bs_slug "$wt"); fi
+  slug=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
   folder=$(basename "$proj")
   while IFS=$'\t' read -r rec a b c; do
     [ "$rec" = project ] && [ "$b" = github ] || continue

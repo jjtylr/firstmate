@@ -423,7 +423,10 @@ From item 3:
   The ordinary Claude account pin is tested against a different ambient account, and provider-owned configurations that cannot be reproduced are reported as unprobeable.
   The drift test and the token-free live test passed on Claude 2.1.337 and Pi 1.3.0, and fast file-scoped lint passed.
   The documentation audience check reports the pre-existing branch-only `PROGRESS.md` as unclassified; that file is absent from `origin/main`.
-- [ ] R1.3. Require the full drift matrix and reference inventory
+- [x] R1.3. Require the full drift matrix and reference inventory
+  An unavailable harness is an explicit result, and a run needs a readable reference inventory and a complete Claude/Pi, default/requested matrix for every declared home and project.
+  The checking home computes listed projects' expected skills from its own inventory, not the probed home's expected list.
+  The drift and builder-skills regression files and full file-scoped lint passed.
 - [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
 - [ ] R1.5. Advance the passing hash only after a completed check
 - [ ] R1.6. Require an unambiguous successful fix-check verdict
