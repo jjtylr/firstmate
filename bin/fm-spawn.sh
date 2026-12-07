@@ -6821,17 +6821,19 @@ if [ -n "${BUILDER_INVENTORY:-}" ]; then
   fm_builder_skills_missing_alert "$CONFIG" "$ID" "$BUILDER_SKILLS"
   case "$HARNESS" in
   claude)
-    if ! builder_hand=$(cd "$DATA/$ID" && pwd -P) || ! fm_builder_claude_handover "$builder_hand" "$WT" "$BUILDER_SKILLS"; then
+    if ! builder_hand=$(cd "$DATA/$ID" && pwd -P) \
+      || ! builder_probe_flags=$(claude_add_dirs_flag "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") \
+      || ! fm_builder_claude_handover "$builder_hand" "$WT" "$BUILDER_SKILLS" "$builder_probe_flags"; then
       echo "error: could not hand $ID its skills under $DATA/$ID/.claude/skills" >&2
       exit 1
     fi
-    builder_probe_flags=$(claude_add_dirs_flag "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") || builder_probe_flags=
     if ! fm_builder_claude_probe "$WT" "$DATA/$ID/builder-skills-probe.jsonl" "$builder_probe_flags" \
       || ! BUILDER_SKILLS_CLAUDE=$(fm_builder_claude_members "$DATA/$ID/builder-skills-probe.jsonl" "$BUILDER_SKILLS" "$(basename "$builder_hand")"); then
-      BUILDER_SKILLS_CLAUDE=
       fm_board_alert "$CONFIG" "builder-skills:probe:claude" \
-        "Builder skills: a Claude builder started with every skill, because the skills probe failed" \
-        "Task $ID: Claude's start record could not be read (data/$ID/builder-skills-probe.jsonl), so no skill or plugin was turned off." || true
+        "Builder skills: a Claude builder did not start because the skill filter could not be set" \
+        "Task $ID: check Claude's start record in data/$ID/builder-skills-probe.jsonl for missing discovery or an ambiguous skill source." || true
+      echo "error: refusing to start Claude for $ID without a verified skill filter" >&2
+      exit 1
     fi
     ;;
   pi | pi-signed)
@@ -6839,8 +6841,10 @@ if [ -n "${BUILDER_INVENTORY:-}" ]; then
       BUILDER_SKILLS_PI=$(fm_builder_pi_flags "$BUILDER_SKILLS")
     else
       fm_board_alert "$CONFIG" "builder-skills:flags:$HARNESS" \
-        "Builder skills: a $HARNESS builder started with every skill, because this $HARNESS has no --no-skills, --skill or --no-approve" \
-        "Task $ID: $PI_BIN does not list those flags in its help, so it was launched as before." || true
+        "Builder skills: a $HARNESS builder did not start because skill filtering is unavailable" \
+        "Task $ID: $PI_BIN does not list --no-skills, --skill and --no-approve in its help." || true
+      echo "error: refusing to start $HARNESS for $ID without the required skill flags" >&2
+      exit 1
     fi
     ;;
   esac

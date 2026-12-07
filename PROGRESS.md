@@ -409,3 +409,27 @@ From item 3:
 - [x] 3. Only the builder's skills, from the inventory
 - [x] 4. Round two's critical fixes checked, and long checks left to the builder
 - [x] 5. The drift check
+
+## Review round 1
+
+- [x] R1.1. Refuse unrestricted launches and check each skill's origin
+  Claude stops if the probe fails or an allowed name resolves to a non-project source or a different physical project skill.
+  Pi stops if the required allowlist flags are absent.
+  The portable skills suite and the token-free live suite passed on Claude 2.1.337 and Pi 1.3.0; the file-scoped lint passed.
+- [ ] R1.2. Probe the real launch and account configuration
+- [ ] R1.3. Require the full drift matrix and reference inventory
+- [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
+- [ ] R1.5. Advance the passing hash only after a completed check
+- [ ] R1.6. Require an unambiguous successful fix-check verdict
+- [ ] R1.7. Claim each fix-check attempt before running it
+- [ ] R1.8. Bound inventory requests by the remaining retry budget
+- [ ] R1.9. Gate impeccable for unlisted projects too
+- [ ] R1.10. Pin a scout or reviewer to its builder's selection
+- [ ] R1.11. Read the actual upstream inventory
+- [ ] R1.12. Record prelaunch decisions durably
+- [ ] R1.13. Publish snapshots only when replacements succeed
+- [ ] R1.14. Test inventory refresh and Claude relaunch
+- [ ] R1.15. Verify positive interactive Pi readiness
+- [ ] R1.16. Test unlisted projects with the real harnesses
+- [ ] R1.17. Test launching from the inventory cache
+- [ ] R1.18. Verify planning launches keep their abilities

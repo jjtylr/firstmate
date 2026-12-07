@@ -229,10 +229,11 @@ jq -cn --arg skills "$FM_TEST_PROBE_SKILLS" '{type: "system", subtype: "init",
   tools: ["Bash", "Read"]}'
 # /context's Skills table also shows skills the start record leaves out, and
 # a handed skill whose name another skill uses as <data folder>:<skill>.
-jq -cn --arg hand "${FM_TEST_PROBE_HAND:-}" '{type: "result", total_cost_usd: 0,
+jq -cn --arg hand "${FM_TEST_PROBE_HAND:-}" --arg shadow "${FM_TEST_PROBE_SHADOW:-}" '{type: "result", total_cost_usd: 0,
   result: ("## Context Usage\n\n### Skills\n\n| Skill | Source | Tokens |\n|-------|--------|--------|\n"
     + "| hidden-planner | Project | ~10 |\n| keybindings-help | Built-in | ~80 |\n| bklit-ui | Project | ~100 |\n"
     + (if $hand == "" then "" else "| " + $hand + ":gh-axi | Project | ~5 |\n" end)
+    + (if $shadow == "" then "" else "| " + $shadow + " | User | ~5 |\n" end)
     + "\n### Memory Files\n\n| Type | Path | Tokens |\n|------|------|--------|\n| User | /x | 1 |\n")}'
 SH
   chmod +x "$dir/probe.sh"
@@ -319,16 +320,34 @@ test_claude_launch_turns_off_every_other_skill_and_plugin() {
   out=$(spawn_task cl2 --mode no-mistakes --yolo off); expect_code 0 "$?" "the no-mistakes Claude spawn failed: $out"
   [ -L "$HOME_DIR/data/cl2/.claude/skills/no-mistakes" ] || fail "a no-mistakes builder should be handed no-mistakes"
 
-  # A probe that fails leaves every skill and raises one alert.
   : > "$CASE_DIR/fail"
-  out=$(spawn_task cl3 --mode direct-PR --yolo off); expect_code 0 "$?" "a failed probe should not stop the launch: $out"
-  run_launch claude
-  settings=$(argument_after --settings)
-  [ "$(printf '%s' "$settings" | jq -c '.skillOverrides // "none"')" = '"none"' ] || fail "a failed probe should turn nothing off: $settings"
+  : > "$LAUNCH_LOG"
+  out=$(spawn_task cl3 --mode direct-PR --yolo off); expect_code 1 "$?" "a failed probe must stop the launch: $out"
+  [ ! -s "$LAUNCH_LOG" ] || fail "a failed probe sent a launch command"
   [ "$(wc -l < "$CASE_DIR/board/calls" | tr -d ' ')" = 1 ] || fail "a failed probe should raise one alert: $(cat "$CASE_DIR/board/calls")"
   assert_contains "$(cat "$CASE_DIR/board/calls")" "builder-skills:probe:claude" "the alert should name the probe"
   rm -f "$CASE_DIR/fail"
   pass "fm-spawn: a Claude builder's launch turns off every skill outside its list, including those only /context shows, and every installed plugin, and is handed the shared skills"
+}
+
+test_claude_refuses_shadowed_allowed_names() {
+  local out
+  spawn_world claude-user-shadow claude
+  out=$(FM_TEST_PROBE_SHADOW=bklit-ui spawn_task shadow1 --mode direct-PR --yolo off)
+  expect_code 1 "$?" "an allowed name from the user config must not launch: $out"
+  assert_contains "$out" 'Claude skill bklit-ui has source User' 'the refusal should name the user source'
+  [ ! -s "$LAUNCH_LOG" ] || fail "a user skill shadow sent a launch command"
+
+  spawn_world claude-checkout-shadow claude
+  skill_folder "$PROJ_DIR/.agents/skills" gh-axi
+  git -C "$PROJ_DIR" add -A
+  git -C "$PROJ_DIR" -c user.name=t -c user.email=t@t commit -qm shadow
+  git -C "$PROJ_DIR" push -q origin HEAD
+  out=$(spawn_task shadow2 --mode direct-PR --yolo off)
+  expect_code 1 "$?" "the other repository must not supply a shared skill: $out"
+  assert_contains "$out" 'shadows the selected skill' 'the refusal should identify the other repository'
+  [ ! -s "$LAUNCH_LOG" ] || fail "a checkout skill shadow sent a launch command"
+  pass "fm-spawn: an allowed name from the user config or the wrong checkout cannot substitute for the selected skill"
 }
 
 test_pi_launch_names_exactly_its_skills() {
@@ -353,11 +372,10 @@ test_pi_launch_names_exactly_its_skills() {
   run_launch pi
   all_arguments | grep -qx "$(cd "$SHARED/no-mistakes" && pwd -P)" || fail "a scout should get the same list as the builder it serves: $(cat "$HOME_DIR/data/pi2/builder-skills.tsv"); mode $(cd "$ROOT" && FM_HOME="$HOME_DIR" bin/fm-project-mode.sh project 2>&1)"
 
-  # A Pi without the flags launches as before and raises one alert.
   : > "$CASE_DIR/old-pi"
-  out=$(spawn_task pi3 --mode direct-PR --yolo off); expect_code 0 "$?" "an older Pi should still launch: $out"
-  run_launch pi
-  ! all_arguments | grep -qx -- --no-skills || fail "an older Pi should not be given flags it lacks"
+  : > "$LAUNCH_LOG"
+  out=$(spawn_task pi3 --mode direct-PR --yolo off); expect_code 1 "$?" "Pi without skill flags must not launch: $out"
+  [ ! -s "$LAUNCH_LOG" ] || fail "Pi without skill flags received a launch command"
   [ "$(wc -l < "$CASE_DIR/board/calls" | tr -d ' ')" = 1 ] || fail "an older Pi should raise one alert"
   rm -f "$CASE_DIR/old-pi"
   pass "fm-spawn: a Pi builder or scout is launched with --no-approve, --no-skills and one --skill per skill on its list"
@@ -387,6 +405,7 @@ test_no_inventory_changes_nothing_and_no_copy_refuses() {
 test_the_list_follows_the_inventory
 test_inventory_read_retries_then_uses_the_last_good_copy
 test_claude_launch_turns_off_every_other_skill_and_plugin
+test_claude_refuses_shadowed_allowed_names
 test_pi_launch_names_exactly_its_skills
 test_no_inventory_changes_nothing_and_no_copy_refuses
 fm_test_cleanup

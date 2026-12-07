@@ -285,10 +285,10 @@ fm_builder_skills_list() {
     fi
     for name in $every; do printf 'every\t%s\n' "$name"; done
     [ "$mode" != no-mistakes ] || for name in $pipeline; do printf 'every\t%s\n' "$name"; done
-  } | LC_ALL=C sort -t $'\t' -k2,2 -u | while IFS=$'\t' read -r a name; do
+  } | LC_ALL=C sort -t $'\t' -k2,2 -k1,1 | awk -F'\t' '!seen[$2]++' | while IFS=$'\t' read -r a name; do
     path=
     if [ "$a" = every ]; then
-      path=$(_fm_bs_shared_skill "$name") || path=$(_fm_bs_repo_skill "$wt" "$name") || path=
+      path=$(_fm_bs_shared_skill "$name") || path=
     else
       path=$(_fm_bs_repo_skill "$wt" "$name") || path=
     fi
@@ -313,17 +313,37 @@ fm_builder_skills_missing_alert() {
     "The inventory lists $missing for ${project:-this project}'s builders, but no folder holds it, so task $2 started without it." || true
 }
 
-# fm_builder_claude_handover <hand-dir> <checkout> <list-text>: link each
+# fm_builder_claude_handover <hand-dir> <checkout> <list-text> [add-dir-flags]: link each
 # listed skill Claude would not find in the checkout's own .claude/skills
 # under <hand-dir>/.claude/skills, replacing what an earlier launch linked.
 fm_builder_claude_handover() {
-  local hand=$1/.claude/skills wt=$2 name path
+  local hand=$1/.claude/skills wt=$2 list=$3 flags=${4:-} name path root candidate resolved in_checkout
+  eval "set -- $flags"
+  local roots=("$wt")
+  while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] && [ "$1" = --add-dir ] || return 1
+    [ "$2" = "${hand%/.claude/skills}" ] || roots+=("$2")
+    shift 2
+  done
   rm -rf "$hand" && mkdir -p "$hand" || return 1
   while IFS=$'\t' read -r _ name path; do
     [ -n "$name" ] || continue
-    [ -f "$wt/.claude/skills/$name/SKILL.md" ] && continue
-    ln -s "$path" "$hand/$name" || return 1
-  done < <(printf '%s\n' "$3" | awk -F'\t' '$1 == "skill"')
+    in_checkout=0
+    # Claude switches skills off by name, not by file. Do not launch if two
+    # project sources can claim an allowed name from different files.
+    for root in "${roots[@]}"; do
+      for candidate in "$root/.claude/skills/$name" "$root/.agents/skills/$name"; do
+        [ -f "$candidate/SKILL.md" ] || continue
+        resolved=$(cd "$candidate" && pwd -P) || return 1
+        if [ "$resolved" != "$path" ]; then
+          printf 'error: Claude skill %s from %s shadows the selected skill at %s\n' "$name" "$resolved" "$path" >&2
+          return 1
+        fi
+        [ "$candidate" != "$wt/.claude/skills/$name" ] || in_checkout=1
+      done
+    done
+    [ "$in_checkout" -eq 1 ] || ln -s "$path" "$hand/$name" || return 1
+  done < <(printf '%s\n' "$list" | awk -F'\t' '$1 == "skill"')
 }
 
 # fm_builder_claude_probe <checkout> <out-file> <claude-flags>: start Claude in
@@ -338,8 +358,9 @@ fm_builder_claude_probe() {
     fm_run_timed "${FM_BUILDER_SKILLS_PROBE_SECONDS:-90}" \
       "${FM_BUILDER_SKILLS_CLAUDE:-claude}" "$@" --settings "$settings" \
       -p /context --output-format stream-json --verbose --no-session-persistence
-  ) < /dev/null > "$out" 2>/dev/null
-  grep -q '"subtype":"init"' "$out"
+  ) < /dev/null > "$out" 2>/dev/null || return 1
+  jq -es 'any(.[]; .type == "system" and .subtype == "init") and
+    any(.[]; .type == "result" and (.is_error != true) and ((.result // "") | contains("## Context Usage")))' "$out" >/dev/null
 }
 
 # fm_builder_claude_names <probe-out> [hand-name]: every skill a Claude probe
@@ -365,9 +386,20 @@ fm_builder_claude_names() {
 # probe showed and the list does not hold, and every plugin the probe listed
 # that is not built in.
 fm_builder_claude_members() {
-  local allowed names
+  local allowed names name source
   allowed=$(fm_builder_skills_names "$2" | jq -R . | jq -cs .) || return 1
-  grep -q '"subtype":"init"' "$1" || return 1
+  # The init record omits skills and carries no source for those it names.
+  # Reject an allowed name claimed by anything but the checked project roots.
+  while IFS=$'\t' read -r name source; do
+    [ "$source" != Project ] || continue
+    if jq -e --arg name "$name" 'index($name) != null' <<< "$allowed" >/dev/null; then
+      printf 'error: Claude skill %s has source %s, not the selected project skill\n' "$name" "$source" >&2
+      return 1
+    fi
+  done < <(jq -r 'select(.type == "result") | .result // empty' "$1" |
+    awk '/^### Skills/ { f = 1; next } /^#/ { f = 0 }
+      f && /^\|/ { split($0, row, "|"); for (i=2; i<=3; i++) { sub(/^ +/, "", row[i]); sub(/ +$/, "", row[i]) }
+        if (row[2] != "Skill" && row[2] !~ /^-+$/ && row[2] != "") print row[2] "\t" row[3] }')
   names=$(fm_builder_claude_names "$1" "${3:-}" | jq -R . | jq -cs .) || return 1
   jq -r --argjson allowed "$allowed" --argjson names "$names" '
     select(.type == "system" and .subtype == "init")
