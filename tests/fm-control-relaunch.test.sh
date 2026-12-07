@@ -982,28 +982,59 @@ test_relaunch_gives_the_builder_only_its_skills() {
   printf '%s\n' "$got" | grep -qx -- --no-skills || fail "the replacement should start with skill discovery off"
   printf '%s\n' "$got" | grep -qx -- --no-approve || fail "the replacement should not ask to trust the checkout"
 
+  # The next start reads the forge's changed main even though the local main
+  # still carries the old inventory. Switch to Claude through the same path.
+  git -C "$dir/inv" remote add origin git@github.com:acme/bridge.git
+  cat > "$dir/gh.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_INVENTORY_CALLS"
+printf '[every]\nskills = ["gh-axi"]\n[projects.wt]\nskills = []\n'
+SH
+  cat > "$dir/probe.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' '{"type":"system","subtype":"init","skills":["gh-axi","local-skill","no-mistakes"]}' \
+  '{"type":"result","result":"## Context Usage"}'
+SH
+  chmod +x "$dir/gh.sh" "$dir/probe.sh"
+  printf claude > "$dir/fake/becomes"
+  : > "$dir/fake/literal"
+  out=$(FM_TEST_INVENTORY_CALLS="$dir/forge-calls" FM_BUILDER_SKILLS_GH="$dir/gh.sh" \
+    FM_BUILDER_SKILLS_CLAUDE="$dir/probe.sh" run_control "$dir" "$id" relaunch --harness claude --note 'refreshed inventory'); rc=$?
+  expect_code 0 "$rc" "a Claude replacement should read the changed upstream: $out"
+  assert_grep 'repos/acme/bridge/contents/config/builder-skills.toml?ref=main' "$dir/forge-calls" 'relaunch should read the actual main'
+  launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+  fm_test_argument_recorder "$dir/fakebin/claude"
+  FM_TEST_ARGUMENTS="$dir/claude-arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+    fail 'could not replay the Claude relaunch command'
+  local settings=
+  for ((s = 1; s < $(cat "$dir/claude-arguments/count"); s++)); do
+    [ "$(< "$dir/claude-arguments/$s")" != --settings ] || settings=$(< "$dir/claude-arguments/$((s + 1))")
+  done
+  assert_equals off "$(jq -r '.skillOverrides["no-mistakes"]' <<< "$settings")" 'Claude must no longer get the removed pipeline skill'
+  assert_equals null "$(jq -r '.skillOverrides["gh-axi"]' <<< "$settings")" 'Claude must keep the shared skill still in main'
+
   # No copy of the inventory at all: the relaunch refuses and the agent runs on.
   pi_with_skill_flags
   rm -f "$dir/home/state/builder-skills.inventory.toml"
   printf 'inventory-repo=acme/bridge\n' > "$dir/home/config/builder-skills"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/gh.sh"
   chmod +x "$dir/gh.sh"
-  printf 'pi' > "$dir/fake/command"
+  printf 'claude' > "$dir/fake/command"
   : > "$dir/fake/literal"
-  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session three"); rc=$?
+  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session four"); rc=$?
   expect_code 1 "$rc" "a home with no copy of the inventory should refuse the relaunch"$'\n'"$out"
   assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
   grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$dir/home/state/$id.status" ||
     fail 'the inventory refusal should leave a keyed decision in the task status'
   assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs"
-  [ "$(cat "$dir/fake/command")" = pi ] || fail "the old agent was stopped for a relaunch that was refused"
+  [ "$(cat "$dir/fake/command")" = claude ] || fail "the old agent was stopped for a relaunch that was refused"
   [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane"
   unset FM_BUILDER_SHARED_SKILLS_DIR
   unset -f pi_with_skill_flags
   for s in "/tmp/fm-$id"+*; do
     [ ! -e "$s" ] || TASK_TMPS+=("$s")
   done
-  pass "fm-control relaunch: a Pi replacement is named exactly its skills, and a home with no copy of the inventory refuses before the old agent stops"
+  pass 'fm-control relaunch: Pi gets exactly its skills, Claude sees the new upstream inventory, and no copy refuses before stop'
 }
 
 # A relaunch hands the replacement the same role contract a first launch does,

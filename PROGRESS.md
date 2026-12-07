@@ -459,7 +459,9 @@ From item 3:
 - [x] R1.13. Publish snapshots only when replacements succeed
   Standalone spawn restores the prior brief and spec pointer on launch failure; control keeps the checkpoint until it confirms the replacement agent.
   The focused spec relaunch regression passed, including a replacement that never comes up after the new brief is delivered to its pane, and fast lint passed.
-- [ ] R1.14. Test inventory refresh and Claude relaunch
+- [x] R1.14. Test inventory refresh and Claude relaunch
+  The focused relaunch fixture switches from Pi to Claude and verifies the resulting Claude arguments drop a skill removed from upstream main while the local inventory ref remains stale.
+  The real ripplez inventory still depends on the authorized rollout owner publishing it.
 - [ ] R1.15. Verify positive interactive Pi readiness
 - [ ] R1.16. Test unlisted projects with the real harnesses
 - [ ] R1.17. Test launching from the inventory cache
