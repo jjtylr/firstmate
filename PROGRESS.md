@@ -436,7 +436,10 @@ From item 3:
 - [x] R1.6. Require an unambiguous successful fix-check verdict
   The focused merge-gate cases passed for both review modes and rejected invalid output and a nonzero exit without spending a fix attempt.
   The full merge test file timed out after six minutes before it reached these cases; it was not run on main.
-- [ ] R1.7. Claim each fix-check attempt before running it
+- [x] R1.7. Claim each fix-check attempt before running it
+  A locked claim identifies the running process and guards every result; another failure requires a new head.
+  The focused merge and runner cases pass, including a late success after the claim was superseded.
+  The runner fixture initially failed because it only waited for `running` and gave fix reviews a prose preamble; its corrected fixture waits through `queued` and supplies the exact answer.
 - [ ] R1.8. Bound inventory requests by the remaining retry budget
 - [ ] R1.9. Gate impeccable for unlisted projects too
 - [ ] R1.10. Pin a scout or reviewer to its builder's selection

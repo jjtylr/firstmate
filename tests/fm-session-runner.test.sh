@@ -792,7 +792,10 @@ cat > "$STANDIN_BIN/pi" <<'EOF'
 printf '%s\n' "$*" >> "$FM_TEST_PI_CALLS"
 printf 'cwd=%s\n' "$PWD" >> "$FM_TEST_PI_CALLS"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_PI_CALLS.prompt" ;; esac; done
-printf 'Looking at the test.\n\n%s\n' "$FM_TEST_GAPS"
+case "$FM_TEST_GAPS" in
+  R2.*) printf '%s\n' "$FM_TEST_GAPS" ;;
+  *) printf 'Looking at the test.\n\n%s\n' "$FM_TEST_GAPS" ;;
+esac
 EOF
 chmod +x "$STANDIN_BIN/pi"
 export FM_TEST_PI_CALLS=$TMP_ROOT/pi-calls
@@ -1005,8 +1008,11 @@ chmod +x "$FIX_GH_BIN/gh"
 
 fix_state() { sed -n 's/^state=//p' "$STATE/w1.fix-check"; }
 wait_fix_state() {  # <state>
-  local i=0
-  while [ "$(fix_state)" = running ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  local i current
+  for ((i=0; i<100; i++)); do
+    current=$(fix_state)
+    case "$current" in queued | running) sleep 0.1 ;; *) break ;; esac
+  done
   assert_equals "$1" "$(fix_state)" "the fix check ended $1"
 }
 

@@ -1889,14 +1889,20 @@ fm_session_runner_task() {
         stopped) printf 'stopped\n'; return 0 ;;
         error) printf 'fix-check-error\n'; return 0 ;;
         running)
+          if _fm_fc_live "$state" "$id"; then
+            printf 'fix-check\n'
+            return 0
+          fi
+          ;;
+        queued)
           ts=$(fm_fix_check_get "$state" "$id" started)
-          if [ -n "$ts" ] && [ $((now - ts)) -lt $((FM_SR_CHECK_SECS + 300)) ]; then
+          if [ -n "$ts" ] && [ $((now - ts)) -lt 120 ]; then
             printf 'fix-check\n'
             return 0
           fi
           ;;
       esac
-      fm_fix_check_set "$state" "$id" state=running "started=$now"
+      fm_fix_check_set "$state" "$id" state=queued "started=$now" pid= attempt=
       FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data \
         nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" fix-check "$id" </dev/null >/dev/null 2>&1 &
       printf 'fix-check\n'

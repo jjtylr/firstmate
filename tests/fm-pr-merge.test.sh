@@ -2909,6 +2909,13 @@ n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
 printf '%s\n' "$*" > "$FM_TEST_CASE/reviewer-args.$n"
+if [ -e "$FM_TEST_CASE/answers/$n.hold" ]; then
+  touch "$FM_TEST_CASE/answers/$n.ready"
+  for ((i=0; i<500; i++)); do
+    [ ! -e "$FM_TEST_CASE/answers/$n.hold" ] && break
+    sleep 0.05
+  done
+fi
 cat "$FM_TEST_CASE/answers/$n" || exit
 if [ -f "$FM_TEST_CASE/answers/$n.exit" ]; then
   exit "$(cat "$FM_TEST_CASE/answers/$n.exit")"
@@ -2955,6 +2962,49 @@ fix_merge() {  # <case_dir> <pr-number>; sets rc
 
 FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
 FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
+
+test_fix_check_claims_one_attempt() {
+  local case_dir pid i rc variant answer
+  for variant in fail superseded; do
+    answer=$FIX_FAIL
+    [ "$variant" != superseded ] || answer=$FIX_PASS
+    case_dir=$(fix_case "fix-claim-$variant" run "$answer")
+    fix_push "$case_dir" 'count each piece once'
+    touch "$case_dir/answers/1.hold"
+    fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
+    pid=$!
+    for ((i=0; i<200; i++)); do
+      [ ! -e "$case_dir/answers/1.ready" ] || break
+      sleep 0.05
+    done
+    [ -e "$case_dir/answers/1.ready" ] || fail 'first reviewer never started'
+    if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/second.out" 2>&1; then
+      fail 'a concurrent fix check succeeded while the original reviewer was held'
+    fi
+    assert_grep 'already has a running fix check' "$case_dir/second.out" 'the second call refused at claim time'
+    assert_equals 1 "$(cat "$case_dir/answers.n")" 'only the claimant reached the reviewer'
+    if [ "$variant" = superseded ]; then
+      # Model a replacement decision before the detached reviewer returns.
+      printf 'required=1\nstate=stopped\nfails=2\n' > "$case_dir/state/replace"
+      mv "$case_dir/state/replace" "$case_dir/state/task-x1.fix-check"
+    fi
+    rm -f "$case_dir/answers/1.hold"
+    rc=0; wait "$pid" || rc=$?
+    if [ "$variant" = superseded ]; then
+      expect_code 1 "$rc" 'a late pass was refused'
+      assert_grep 'superseded; its result was ignored' "$case_dir/first.out" 'the late result was rejected at completion'
+      grep -qxF state=stopped "$case_dir/state/task-x1.fix-check" || fail 'the late result changed stopped state'
+    else
+      expect_code 0 "$rc" 'the first finding was returned once'
+      if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/repeat.out" 2>&1; then fail 'the same failed head was checked twice'; fi
+      assert_grep 'push the next fixes' "$case_dir/repeat.out" 'another failure requires a new head'
+      grep -qxF fails=1 "$case_dir/state/task-x1.fix-check" || fail 'one head spent more than one attempt'
+    fi
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" 'merge stays closed after refusal'
+  done
+  pass 'one fix-check owner at a time; the same head cannot spend two attempts and a late pass cannot undo a stop'
+}
 
 test_invalid_fix_check_answers_keep_merge_closed() {
   local kind case_dir rc i
@@ -5821,6 +5871,7 @@ test_expected_head_mismatch_refuses_before_merge
 test_climb_merge_pins_the_scored_head
 test_fix_check_gates_the_merge
 test_invalid_fix_check_answers_keep_merge_closed
+test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge
 test_expected_head_later_preflight_does_not_adopt_a_new_head
 test_expected_head_bad_inputs_refuse_before_effects
