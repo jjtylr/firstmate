@@ -417,6 +417,8 @@ From item 3:
   Pi stops if the required allowlist flags are absent.
   The portable skills suite and the token-free live suite passed on Claude 2.1.337 and Pi 1.3.0; the file-scoped lint passed.
 - [ ] R1.2. Probe the real launch and account configuration
+  A home without its own executable probe now raises an alert instead of borrowing the checking home's script.
+  The drift test and file-scoped lint passed; the probe still needs to use the real spawn command, account environment, and optional-skill spec.
 - [ ] R1.3. Require the full drift matrix and reference inventory
 - [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
 - [ ] R1.5. Advance the passing hash only after a completed check

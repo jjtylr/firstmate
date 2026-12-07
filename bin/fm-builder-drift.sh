@@ -36,8 +36,7 @@
 #   <name> ssh:<host>:<path>   a home on another machine, probed over
 #                              `ssh -o BatchMode=yes -o ConnectTimeout=15`
 #                              through a login zsh, whose PATH has the tools
-# Blank lines and # comments are skipped. It runs probe in each home (its own
-# bin/fm-builder-drift.sh when it has one, else this one with FM_HOME set) and
+# Blank lines and # comments are skipped. It runs each home's own probe and
 # compares the answer with this checkout's own four rules and inventory: a rule
 # missing or changed, an inventory that differs, a skill extra or missing, an
 # account-service tool present, a builder that could not be probed, and a home
@@ -182,7 +181,10 @@ probe_home() {
     *)
       path=$where
       script=$path/bin/fm-builder-drift.sh
-      [ -x "$script" ] || script=$SCRIPT_DIR/fm-builder-drift.sh
+      if [ ! -x "$script" ]; then
+        printf 'the home has no executable probe at %s\n' "$script" >&2
+        return 1
+      fi
       out=$(fm_run_timed "${FM_BUILDER_DRIFT_PROBE_SECONDS:-900}" \
         env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_DATA_OVERRIDE "FM_HOME=$path" "$script" probe 2>"$TMP_RUN/err") || out=
       ;;

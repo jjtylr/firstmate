@@ -123,6 +123,12 @@ REMOTE="$TMP_ROOT/remote"
 make_home "$MAIN"
 make_home "$DPZ"
 make_home "$REMOTE"
+# Use wrappers so each probe runs the fixture's tracked code via its real path.
+for home in "$MAIN" "$DPZ"; do
+  mkdir -p "$home/bin"
+  printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$DRIFT" > "$home/bin/fm-builder-drift.sh"
+  chmod +x "$home/bin/fm-builder-drift.sh"
+done
 # The remote home runs its own copy of the script; an older one, whose role
 # contract lacks the first rule, when $FM_TEST_REMOTE_OLD is set.
 mkdir -p "$REMOTE/bin"
@@ -150,6 +156,18 @@ run_drift() {  # sets OUT and RC
 }
 
 alerts() { grep -c . "$BOARD_LOG" 2>/dev/null || true; }
+
+test_old_local_home_is_not_probed_with_the_checking_home_code() {
+  local old="$TMP_ROOT/old"
+  make_home "$old"
+  homes "old $old"
+  run_drift
+  expect_code 1 "$RC" 'a missing local probe must not appear clean'
+  assert_equals 1 "$(alerts)" 'a missing local probe raises one alert'
+  assert_contains "$OUT" 'home old could not be checked' 'the report names the old home'
+  assert_contains "$(< "$BOARD_LOG")" 'the home has no executable probe' 'the alert says what is missing'
+  pass 'drift check: a local home must run its own probe'
+}
 
 test_clean_run_raises_nothing() {
   homes "${ALL[@]}"
@@ -232,6 +250,7 @@ test_daily_schedule_is_defined_not_installed() {
   pass 'drift check: the daily schedule is printed, and only install installs it'
 }
 
+test_old_local_home_is_not_probed_with_the_checking_home_code
 test_clean_run_raises_nothing
 test_extra_skill_raises_one_alert
 test_missing_rule_raises_one_alert
