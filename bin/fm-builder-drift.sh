@@ -16,13 +16,11 @@
 # or a harness update that loads something new, changes what its builders get
 # without anyone seeing. This check says so on the Bridge.
 #
-# probe starts each kind of builder this home launches - every project clone
-# under projects/ that is a git checkout, on each installed harness (claude,
-# pi) - through the launch configuration bin/fm-spawn.sh uses, and stops
-# before any prompt (no model call): the skills list for that checkout, Claude
-# started twice as the launch's skills probe and then the launch itself start
-# it (with the launch's settings and the skills turned off, hooks off for the
-# check), Pi started in RPC mode with the launch's skill flags. It prints one
+# probe makes disposable clones of the projects and starts each installed
+# harness (Claude and Pi) without submitting a model prompt. It exercises the
+# registered mode and an explicit alternate mode with `Skills: impeccable`.
+# Claude uses the same settings, directory grants and skill filters as spawn,
+# with hooks off; Pi uses the launch's skill flags in RPC mode. It prints one
 # JSON object: the home's commit, the four rules its role contract carries
 # (bin/fm-dod-lib.sh fm_brief_worker_role), a hash of the inventory it read,
 # and per builder the project, harness, mode, the skills expected from the
@@ -74,6 +72,8 @@ usage() {
 . "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
+# shellcheck source=bin/fm-worker-account-lib.sh
+. "$SCRIPT_DIR/fm-worker-account-lib.sh"
 
 sha() {  # <file>: its sha-256, or nothing
   [ -f "$1" ] || return 0
@@ -88,28 +88,52 @@ role_rules() {
 
 json_lines() { jq -R . | jq -cs 'map(select(. != ""))'; }
 
-# probe_builder <inventory> <checkout> <project> <harness> <mode> <tmp>: one
-# builder as JSON.
-probe_builder() {
-  local inv=$1 wt=$2 proj=$3 harness=$4 mode=$5 tmp=$6 list expected seen='' tools='' err='' hand members out settings
+# Resolve the ordinary worker account rather than probing the checker's Claude
+# account. Configurations this standalone probe cannot reproduce are errors.
+probe_account() {
+  local harness=$1 bin=$2 model=$3 selection root var
+  selection=$(fm_worker_account_select "$harness" "$CONFIG" "$model" "$bin") || return 1
+  [ -n "$selection" ] || return 0
+  fm_worker_account_is_op_ref "${selection%%$'\t'*}" && return 1
+  root=${selection#*$'\t'}
+  root=${root%%$'\t'*}
+  var=$(fm_worker_account_root_var "$harness") || return 1
+  unset "$var"
+  [ -z "$root" ] || export "$var=$root"
+  for var in $(fm_worker_account_shed_vars "$harness"); do unset "$var"; done
+}
+
+# probe_builder <inventory> <checkout> <project> <harness> <mode> <tmp> <spec>
+probe_builder() (
+  local inv=$1 wt=$2 proj=$3 harness=$4 mode=$5 tmp=$6 spec=$7 list expected seen='' tools='' err='' hand members out settings grants bin model
   local -a flags=()
-  list=$(fm_builder_skills_list "$inv" "$wt" "$proj" "$mode" /dev/null) || err='the skills list could not be worked out'
+  if [ "$harness" = claude ]; then
+    bin=${FM_BUILDER_SKILLS_CLAUDE:-claude}
+  else
+    bin=${FM_BUILDER_DRIFT_PI:-pi}
+  fi
+  model=$(awk '/^Models:/{print $NF; exit}' "$spec")
+  if ! probe_account "$harness" "$bin" "$model"; then
+    err='the home worker account could not be reproduced'
+  elif [ -e "$CONFIG/launch-env-allowlist" ]; then
+    err='the standalone probe cannot reproduce the home launch environment allowlist'
+  fi
+  list=$(fm_builder_skills_list "$inv" "$wt" "$proj" "$mode" "$spec") || err='the skills list could not be worked out'
   expected=$(printf '%s\n' "$list" | awk -F'\t' '$1 == "skill" || $1 == "missing" { print $2 }' | LC_ALL=C sort -u)
   if [ -z "$err" ]; then
     case "$harness" in
       claude)
-        hand=$tmp/hand
-        out=$tmp/probe
-        if ! fm_builder_claude_handover "$hand" "$wt" "$list"; then
-          err='the skills could not be handed over'
-        elif ! fm_builder_claude_probe "$wt" "$out-1.jsonl" "--add-dir $(_fm_bs_quote "$hand")" \
-          || ! members=$(fm_builder_claude_members "$out-1.jsonl" "$list" "$(basename "$hand")"); then
+        hand=$tmp/data/drift
+        out=$tmp/claude.jsonl
+        if ! mkdir -p "$tmp/state" "$tmp/data" \
+          || ! grants=$(fm_builder_claude_add_dirs ship "$tmp/state" "$tmp/data" "$FM_ROOT" drift) \
+          || ! members=$(fm_builder_claude_filter "$wt" "$hand" "$grants" "$list"); then
           err='the skills probe failed'
         else
-          settings="{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true,\"disableAllHooks\":true$members}"
-          if fm_builder_claude_probe "$wt" "$out-2.jsonl" "--add-dir $(_fm_bs_quote "$hand")" "$settings"; then
-            seen=$(fm_builder_probe_skills claude "$out-2.jsonl" "$(basename "$hand")")
-            tools=$(fm_builder_probe_account_tools "$out-2.jsonl")
+          settings=$(fm_builder_claude_settings ",\"disableAllHooks\":true$members")
+          if fm_builder_claude_probe "$wt" "$out" "$grants" "$settings"; then
+            seen=$(fm_builder_probe_skills claude "$out" "$(basename "$hand")")
+            tools=$(fm_builder_probe_account_tools "$out")
           else
             err='Claude did not start with the launch settings'
           fi
@@ -133,10 +157,10 @@ probe_builder() {
     --argjson expected "$(printf '%s\n' "$expected" | json_lines)" --argjson skills "$(printf '%s\n' "$seen" | json_lines)" \
     --argjson tools "$(printf '%s\n' "$tools" | json_lines)" \
     '{project: $project, harness: $harness, mode: $mode, expected: $expected, skills: $skills, account_tools: $tools, error: $error}'
-}
+)
 
 do_probe() {
-  local inv='' proj harness mode n=0 builders='' configured=false
+  local inv='' proj harness mode n=0 builders='' configured=false wt origin scenario probe_mode spec row
   PROBE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-builder-drift.XXXXXX") || exit 1
   trap 'rm -rf "$PROBE_TMP"' EXIT
   if fm_builder_skills_enabled "$CONFIG"; then
@@ -148,15 +172,35 @@ do_probe() {
       proj=${proj%/}
       git -C "$proj" rev-parse --git-dir >/dev/null 2>&1 || continue
       mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$proj")" 2>/dev/null | awk '{ print $1 }') || mode=
-      for harness in claude pi; do
-        if [ "$harness" = claude ]; then
-          command -v "${FM_BUILDER_SKILLS_CLAUDE:-claude}" >/dev/null 2>&1 || continue
-        else
-          command -v "${FM_BUILDER_DRIFT_PI:-pi}" >/dev/null 2>&1 || continue
+      for scenario in default requested; do
+        probe_mode=$mode
+        spec=/dev/null
+        if [ "$scenario" = requested ]; then
+          # Exercise an explicit ship mode, not merely the project's registry
+          # default, with the optional skill present in the session spec.
+          probe_mode=direct-PR
+          [ "$mode" != direct-PR ] || probe_mode=no-mistakes
+          spec=$PROBE_TMP/requested.md
+          printf 'Build shape: session by session\nSkills: impeccable\n' > "$spec" || return 1
         fi
-        n=$((n + 1))
-        mkdir -p "$PROBE_TMP/$n"
-        builders="$builders$(probe_builder "$inv" "$proj" "$proj" "$harness" "$mode" "$PROBE_TMP/$n")"$'\n'
+        for harness in claude pi; do
+          if [ "$harness" = claude ]; then
+            command -v "${FM_BUILDER_SKILLS_CLAUDE:-claude}" >/dev/null 2>&1 || continue
+          else
+            command -v "${FM_BUILDER_DRIFT_PI:-pi}" >/dev/null 2>&1 || continue
+          fi
+          n=$((n + 1))
+          mkdir -p "$PROBE_TMP/$n" || return 1
+          wt=$PROBE_TMP/$n/checkout
+          if ! git -C "$proj" clone --quiet --local --no-hardlinks -- "$proj" "$wt"; then
+            printf 'could not create a disposable checkout of %s\n' "$proj" >&2
+            return 1
+          fi
+          origin=$(git -C "$proj" config --get remote.origin.url) || origin=
+          [ -z "$origin" ] || git -C "$wt" remote set-url origin "$origin" || return 1
+          row=$(probe_builder "$inv" "$wt" "$proj" "$harness" "$probe_mode" "$PROBE_TMP/$n" "$spec") || return 1
+          builders="$builders$row"$'\n'
+        done
       done
     done
   fi
@@ -201,7 +245,12 @@ FOUND=0
 report() {  # <home> <what> <title> <body>: one difference, one alert
   FOUND=1
   printf 'DRIFT %s: %s\n' "$1" "$3"
-  fm_board_alert "$CONFIG" "builder-drift:$1:$2" "$3" "$4"
+  # The same drift across multiple launch scenarios is still one alert.
+  local unique="$1:$2:$3"
+  if ! grep -Fxq -- "$unique" "$TMP_RUN/reported"; then
+    printf '%s\n' "$unique" >> "$TMP_RUN/reported"
+    fm_board_alert "$CONFIG" "builder-drift:$1:$2" "$3" "$4"
+  fi
 }
 
 do_run() {
@@ -209,6 +258,7 @@ do_run() {
   [ -f "$file" ] || { echo "error: $file names no homes (one '<name> <path>' or '<name> ssh:<host>:<path>' per line)" >&2; exit 2; }
   TMP_RUN=$(mktemp -d "${TMPDIR:-/tmp}/fm-builder-drift-run.XXXXXX") || exit 1
   trap 'rm -rf "$TMP_RUN"' EXIT
+  : > "$TMP_RUN/reported"
   role_rules > "$TMP_RUN/rules"
   want_inv=
   if fm_builder_skills_enabled "$CONFIG"; then

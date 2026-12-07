@@ -51,7 +51,7 @@ settings='{}' hand=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --settings) settings=$2; shift ;;
-    --add-dir) hand=$2; shift ;;
+    --add-dir) if [ -d "$2/.claude/skills" ]; then hand=$2; fi; shift ;;
   esac
   shift
 done
@@ -64,7 +64,9 @@ jq -cn --arg skills "$skills" --argjson settings "$settings" --arg sticky "${FM_
      skills: [$skills | split(" ")[] | select(. != "") | select(. == $sticky or ($off[.] != "off"))] | unique,
      plugins: (if ($settings.enabledPlugins // {})["planted@market"] == false then []
                else [{name: "planted", path: "/plugins/planted", source: "planted@market"}] end),
-     tools: [$tools | split(" ")[] | select(. != "")]}'
+     tools: ([$tools | split(" ")[] | select(. != "")] +
+       (if $settings.disableAllHooks == true and $settings.disableClaudeAiConnectors != true
+         then ["mcp__claude_ai_Test__list"] else [] end))}'
 jq -cn '{type: "result", result: "## Context Usage\n"}'
 SH
 
@@ -170,6 +172,7 @@ test_old_local_home_is_not_probed_with_the_checking_home_code() {
 }
 
 test_clean_run_raises_nothing() {
+  local h
   homes "${ALL[@]}"
   run_drift
   expect_code 0 "$RC" "a clean run exits 0: $OUT"
@@ -177,6 +180,10 @@ test_clean_run_raises_nothing() {
   assert_contains "$OUT" 'ok   ui-kit on claude: bklit-ui, council, gh-axi, no-mistakes, nucleo-customize, nucleo-icons, shadcn, unit-tests' \
     'Claude shows exactly the inventory'"'"'s skills'
   assert_contains "$OUT" 'ok   ui-kit on pi: bklit-ui, council, gh-axi, no-mistakes, nucleo-customize, nucleo-icons, shadcn, unit-tests' 'and so does Pi'
+  for h in claude pi; do
+    assert_contains "$OUT" "ok   ui-kit on $h: bklit-ui, council, gh-axi, impeccable, nucleo-customize, nucleo-icons, shadcn, unit-tests" \
+      'the explicit direct-PR spec loads the requested skill without the pipeline skill'
+  done
   assert_contains "$OUT" "home stojack (ssh:stojack:$REMOTE)" 'the remote home is checked'
   assert_contains "$(tail -n 1 "$SSH_LOG")" '-o BatchMode=yes -o ConnectTimeout=15 stojack zsh -lc' 'over ssh without a prompt, through a login shell'
   assert_contains "$OUT" 'clean: every home matches' 'and the run says so'

@@ -419,9 +419,12 @@ From item 3:
 - [ ] R1.2. Probe the real launch and account configuration
   A home without its own executable probe now raises an alert instead of borrowing the checking home's script.
   The drift test and file-scoped lint passed; the probe still needs to use the real spawn command, account environment, and optional-skill spec.
-  Next approach: give `fm-spawn.sh` a probe-only path that requires private task files and a disposable checkout, bypasses runtime allocation and trust writes, and substitutes a local harness query for the brief argument after normal launch assembly.
-  Use the normal account selection and launch environment, and read the rules from the resulting brief instead of calling the role renderer independently.
-  Make the drift fixture exercise that entry point and deliberately vary both the effective connector settings and the spec's optional-skill request.
+  The standalone drift probe now shares the interactive spawn's Claude settings, directory grants, and skill filter, selects the default worker account, and probes disposable clones in both the registered mode and an explicit alternate mode with `Skills: impeccable`.
+  The fixture checks the requested skill and task-mode change on both harnesses, and Claude's fake exposes an account tool if the effective connector setting is absent.
+  Remaining: route the probe through the actual pre-prompt spawn path and extract the rules from its delivered brief, not the standalone role renderer.
+  The standalone path explicitly reports unsupported account or environment configurations instead of probing them on the checking account; it does not yet reproduce the runtime environment or provider-owned settings.
+  The drift and builder-skills regression files passed, as did fast file-scoped lint and full lint on the drift script, skills library, and drift test.
+  Full explicit-path lint including `bin/fm-spawn.sh` exceeded the 115-second command budget and did not complete.
 - [ ] R1.3. Require the full drift matrix and reference inventory
 - [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
 - [ ] R1.5. Advance the passing hash only after a completed check

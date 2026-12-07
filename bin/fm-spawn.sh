@@ -4194,29 +4194,7 @@ rovo_config_override_flag() {
 # directory that does not exist at launch would leave the channel created
 # later outside the grant. The grant never covers the whole state/ (watcher
 # internals live there) or anything wider.
-claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
-  local kind=$1 state_dir=$2 data_dir=$3 code_root=$4 id=$5
-  local state_real data_real root_real out='' d
-  local dirs=()
-  state_real=$(cd "$state_dir" && pwd -P) || return 1
-  case "$kind" in
-  secondmate)
-    mkdir -p "$state_real/$id.inbox/handled" || return 1
-    dirs=("$state_real/$id.inbox")
-    ;;
-  *)
-    data_real=$(cd "$data_dir" && pwd -P) || return 1
-    root_real=$(cd "$code_root" && pwd -P) || return 1
-    [ -d "$root_real/.agents/skills" ] || return 1
-    mkdir -p "$state_real/operational-inbox" "$state_real/$id.inbox/handled" "$data_real/$id" || return 1
-    dirs=("$state_real/operational-inbox" "$state_real/$id.inbox" "$data_real/$id" "$root_real/.agents/skills")
-    ;;
-  esac
-  for d in "${dirs[@]}"; do
-    out="$out--add-dir $(shell_quote "$d") "
-  done
-  printf '%s' "$out"
-}
+claude_add_dirs_flag() { fm_builder_claude_add_dirs "$@"; }
 
 resolved_existing_dir() {
   local path=$1
@@ -6823,12 +6801,7 @@ if [ -n "${BUILDER_INVENTORY:-}" ]; then
   claude)
     if ! builder_hand=$(cd "$DATA/$ID" && pwd -P) \
       || ! builder_probe_flags=$(claude_add_dirs_flag "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") \
-      || ! fm_builder_claude_handover "$builder_hand" "$WT" "$BUILDER_SKILLS" "$builder_probe_flags"; then
-      echo "error: could not hand $ID its skills under $DATA/$ID/.claude/skills" >&2
-      exit 1
-    fi
-    if ! fm_builder_claude_probe "$WT" "$DATA/$ID/builder-skills-probe.jsonl" "$builder_probe_flags" \
-      || ! BUILDER_SKILLS_CLAUDE=$(fm_builder_claude_members "$DATA/$ID/builder-skills-probe.jsonl" "$BUILDER_SKILLS" "$(basename "$builder_hand")"); then
+      || ! BUILDER_SKILLS_CLAUDE=$(fm_builder_claude_filter "$WT" "$builder_hand" "$builder_probe_flags" "$BUILDER_SKILLS"); then
       fm_board_alert "$CONFIG" "builder-skills:probe:claude" \
         "Builder skills: a Claude builder did not start because the skill filter could not be set" \
         "Task $ID: check Claude's start record in data/$ID/builder-skills-probe.jsonl for missing discovery or an ambiguous skill source." || true
@@ -7969,7 +7942,7 @@ case "$LAUNCH" in
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true__CLAUDEATTRIBUTION__$BUILDER_SKILLS_CLAUDE}'"
+    claude_settings="'$(fm_builder_claude_settings "__CLAUDEATTRIBUTION__$BUILDER_SKILLS_CLAUDE")'"
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;

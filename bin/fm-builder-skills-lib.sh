@@ -346,6 +346,38 @@ fm_builder_claude_handover() {
   done < <(printf '%s\n' "$list" | awk -F'\t' '$1 == "skill"')
 }
 
+# Worker Claude settings shared by the interactive launch and its drift probe.
+fm_builder_claude_settings() {  # <extra JSON members, with leading commas>
+  printf '{"feedbackDrafts":"off","disableClaudeAiConnectors":true%s}' "$1"
+}
+
+# The explicit directory grants for a worker. Keep state-wide access out of
+# both the launch and any probe of it.
+fm_builder_claude_add_dirs() {  # <kind> <state> <data> <code-root> <id>
+  local kind=$1 state=$2 data=$3 root=$4 id=$5 out='' d
+  local dirs=()
+  state=$(cd "$state" && pwd -P) || return 1
+  if [ "$kind" = secondmate ]; then
+    mkdir -p "$state/$id.inbox/handled" || return 1
+    dirs=("$state/$id.inbox")
+  else
+    data=$(cd "$data" && pwd -P) || return 1
+    root=$(cd "$root" && pwd -P) || return 1
+    [ -d "$root/.agents/skills" ] || return 1
+    mkdir -p "$state/operational-inbox" "$state/$id.inbox/handled" "$data/$id" || return 1
+    dirs=("$state/operational-inbox" "$state/$id.inbox" "$data/$id" "$root/.agents/skills")
+  fi
+  for d in "${dirs[@]}"; do out="$out--add-dir $(_fm_bs_quote "$d") "; done
+  printf '%s' "$out"
+}
+
+fm_builder_claude_filter() {  # <checkout> <task-data> <directory flags> <skill list>
+  local wt=$1 hand=$2 flags=$3 list=$4 out=$2/builder-skills-probe.jsonl
+  fm_builder_claude_handover "$hand" "$wt" "$list" "$flags" &&
+    fm_builder_claude_probe "$wt" "$out" "$flags" &&
+    fm_builder_claude_members "$out" "$list" "$(basename "$hand")"
+}
+
 # fm_builder_claude_probe <checkout> <out-file> <claude-flags>: start Claude in
 # the checkout with the launch's own flags (a shell-quoted string, such as its
 # --add-dir grants) and hooks off, ask for /context, and keep the stream. No
