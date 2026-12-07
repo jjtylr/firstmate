@@ -21,11 +21,10 @@
 #   board=, alert-project=     where alerts go (bin/fm-board-lib.sh).
 #
 # READING (fm_builder_inventory_read). Every good read replaces the last good
-# copy, state/builder-skills.inventory.toml. A forge read is retried every
-# FM_BUILDER_SKILLS_READ_INTERVAL seconds (20) for FM_BUILDER_SKILLS_READ_WINDOW
-# (180) when the caller waits. A read that still fails uses the last good copy
-# and raises one alert; with no copy at all the launch stops, as
-# `needs-decision [builder-skills-inventory]`.
+# copy, state/builder-skills.inventory.toml. A forge read is made once, bounded
+# at FM_BUILDER_SKILLS_READ_TIMEOUT seconds (10), so a builder start never waits
+# on it. A read that fails uses the last good copy and raises one alert; with no
+# copy at all the launch stops, as `needs-decision [builder-skills-inventory]`.
 #
 # INVENTORY. Only this shape is accepted; anything else is a read that failed:
 #   [every]
@@ -166,7 +165,7 @@ _fm_bs_read_once() {  # <kind> <source> <out-file> <remaining-seconds>
 # With no readable copy, print
 # `builder-skills-inventory<TAB><why>` and return 2.
 fm_builder_inventory_read() {
-  local config=$1 state=$2 wait=${3:-} kind source last tmp why end window interval remaining origin
+  local config=$1 state=$2 wait=${3:-} kind source last tmp why timeout origin
   last=$state/builder-skills.inventory.toml
   source=$(fm_builder_skills_config_get "$config" inventory-repo)
   kind=repo
@@ -184,32 +183,23 @@ fm_builder_inventory_read() {
     esac
   fi
   tmp="$last.read.${BASHPID:-$$}"
-  window=${FM_BUILDER_SKILLS_READ_WINDOW:-180}
-  interval=${FM_BUILDER_SKILLS_READ_INTERVAL:-20}
-  # A zero retry window still allows a single bounded attempt.
-  remaining=$((window > 0 ? window : 1))
-  end=$((SECONDS + remaining))
-  while :; do
+  timeout=${FM_BUILDER_SKILLS_READ_TIMEOUT:-10}
+  case "$timeout" in '' | *[!0-9]* | 0) timeout=10 ;; esac
+  why=
+  if [ "$kind" = unsupported-origin ]; then
+    why="the inventory checkout $source has a non-GitHub origin; set inventory-repo to name its GitHub source"
+  elif ! _fm_bs_read_once "$kind" "$source" "$tmp" "$timeout" || [ ! -s "$tmp" ]; then
+    why="the inventory could not be read from $kind $source"
+  elif ! why=$(fm_builder_inventory_parse "$tmp"); then
+    why="the inventory from $kind $source does not parse: $why"
+  else
     why=
-    if [ "$kind" = unsupported-origin ]; then
-      why="the inventory checkout $source has a non-GitHub origin; set inventory-repo to name its GitHub source"
-    elif ! _fm_bs_read_once "$kind" "$source" "$tmp" "$remaining" || [ ! -s "$tmp" ]; then
-      why="the inventory could not be read from $kind $source"
-    elif ! why=$(fm_builder_inventory_parse "$tmp"); then
-      why="the inventory from $kind $source does not parse: $why"
-    else
-      why=
-    fi
-    if [ -z "$why" ]; then
-      mv -f "$tmp" "$last" || { rm -f "$tmp"; return 1; }
-      printf '%s\n' "$last"
-      return 0
-    fi
-    [ "$wait" = wait ] && [ "$kind" = repo ] && [ "$window" -gt 0 ] && [ $((end - SECONDS)) -gt "$interval" ] || break
-    sleep "$interval"
-    remaining=$((end - SECONDS))
-    [ "$remaining" -gt 0 ] || break
-  done
+  fi
+  if [ -z "$why" ]; then
+    mv -f "$tmp" "$last" || { rm -f "$tmp"; return 1; }
+    printf '%s\n' "$last"
+    return 0
+  fi
   rm -f "$tmp"
   if [ "$wait" = fresh ]; then
     printf 'builder-skills-inventory\t%s\n' "$why"

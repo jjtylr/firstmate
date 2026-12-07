@@ -2266,7 +2266,7 @@ A home turns this on with `config/builder-skills`, one `key=value` per line:
 
 With no inventory key, every launch is as it was.
 It applies to ships and scouts on Claude and Pi, at every first launch and relaunch, and never to secondmates, the main session, or a raw launch command.
-A forge read that keeps failing for three minutes uses the last good copy (`state/builder-skills.inventory.toml`) and raises one Bridge alert; a home with no copy at all refuses the launch or relaunch as `needs-decision [builder-skills-inventory]`, before the old agent stops.
+A forge read is made once and stopped after 10 seconds (`FM_BUILDER_SKILLS_READ_TIMEOUT`), so a start never waits on it; a read that fails uses the last good copy (`state/builder-skills.inventory.toml`) and raises one Bridge alert; a home with no copy at all refuses the launch or relaunch as `needs-decision [builder-skills-inventory]`, before the old agent stops.
 A listed skill with no folder, a Claude start record that cannot be read, or a Pi without the flags each raises one alert, and the worker starts anyway.
 The list each launch worked out is kept in `data/<task-id>/builder-skills.tsv`.
 `tests/fm-builder-skills-live.test.sh` checks every installed harness against it with no model call ([verification](verification/runtime-backends.md#builder-skills)).
