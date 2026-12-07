@@ -1297,7 +1297,7 @@ record_note() {
 # from one fresh read of its spec. Its caller may hand the copy over; otherwise
 # it is taken here, where a refusal still leaves the running agent untouched.
 relaunch_spec_copy() {
-  local ref out key
+  local ref out key reason
   RELAUNCH_SPEC_COPY=
   [ "$KIND" = ship ] || return 0
   ref=$(fm_meta_get "$META" spec)
@@ -1308,7 +1308,9 @@ relaunch_spec_copy() {
   fi
   if ! out=$(fm_spec_snapshot_start "$DATA" "$ID" "$ref" wait); then
     key=${out%%$'\t'*}
-    die "needs-decision [$key]: ${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; $(fm_spec_snapshot_options "$key" "$ID")"
+    reason="${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; $(fm_spec_snapshot_options "$key" "$ID")"
+    fm_session_preflight_decision "$STATE" "$ID" "$key" "$reason" || echo "warning: could not record $ID's decision" >&2
+    die "needs-decision [$key]: $reason"
   fi
   RELAUNCH_SPEC_COPY=$out
 }
@@ -1318,13 +1320,16 @@ relaunch_spec_copy() {
 # at all still leaves the running agent untouched
 # (bin/fm-builder-skills-lib.sh "READING").
 relaunch_builder_inventory() {
-  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} out
+  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} out key reason
   RELAUNCH_INVENTORY=
   case "$KIND" in ship | scout) ;; *) return 0 ;; esac
   case "$TARGET_HARNESS" in claude | pi | pi-signed) ;; *) return 0 ;; esac
   fm_builder_skills_enabled "$config" || return 0
   if ! out=$(fm_builder_inventory_read "$config" "$STATE" wait); then
-    die "needs-decision [${out%%$'\t'*}]: ${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; make the inventory readable from this home (config/builder-skills) and relaunch again"
+    key=${out%%$'\t'*}
+    reason="${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; make the inventory readable from this home (config/builder-skills) and relaunch again"
+    fm_session_preflight_decision "$STATE" "$ID" "$key" "$reason" || echo "warning: could not record $ID's decision" >&2
+    die "needs-decision [$key]: $reason"
   fi
   RELAUNCH_INVENTORY=$out
 }

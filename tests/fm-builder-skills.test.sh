@@ -495,6 +495,21 @@ test_no_inventory_changes_nothing_and_no_copy_refuses() {
   out=$(FM_BUILDER_SKILLS_GH="$CASE_DIR/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 spawn_task nc2 --mode direct-PR --yolo off); rc=$?
   expect_code 1 "$rc" "a home with no copy of the inventory should refuse the launch: $out"
   assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
+  grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$HOME_DIR/state/nc2.status" ||
+    fail 'the inventory refusal should leave a keyed decision in the task status'
+
+  FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" nc3 project --mode direct-PR --spec-build >/dev/null || fail 'could not scaffold the spec build'
+  local brief="$HOME_DIR/data/nc3/brief.md" content
+  content=$(< "$brief")
+  content=${content//'{TASK}'/Build the UI spec.}
+  content=${content//'{FIRSTMATE_SPEC}'/Spec: acme\/ui-kit#7}
+  printf '%s\n' "$content" > "$brief"
+  out=$(FM_SPEC_SNAPSHOT_GH="$CASE_DIR/gh.sh" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 \
+    FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" fm_test_run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" nc3 "$PROJ_DIR" \
+    --mode direct-PR --yolo off --spec 'acme/ui-kit#7'); rc=$?
+  expect_code 1 "$rc" "an unreadable first-session spec should refuse the launch: $out"
+  grep -Eq '^needs-decision \[key=spec-read\].*\[at=[0-9]+\]: ' "$HOME_DIR/state/nc3.status" ||
+    fail 'the spec refusal should leave a keyed decision in the task status'
   [ ! -s "$LAUNCH_LOG" ] || fail "a refused launch typed into the pane"
   pass "fm-spawn: with no inventory named nothing changes, and with no copy of it the launch refuses as a decision"
 }

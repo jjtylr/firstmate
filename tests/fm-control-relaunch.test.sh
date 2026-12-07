@@ -919,6 +919,8 @@ test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop() {
     out=$(run_control "$dir" "rl64$what" relaunch --note "session three"); rc=$?
     expect_code 1 "$rc" "a spec that cannot start a session must refuse the relaunch ($what)"$'\n'"$out"
     assert_contains "$out" "needs-decision [spec-$what]" "the refusal should name the decision ($what)"
+    grep -Eq "^needs-decision \\[key=spec-$what\\].*\\[at=[0-9]+\\]: " "$dir/home/state/rl64$what.status" ||
+      fail "the refusal should leave a keyed decision in the task status ($what)"
     assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs ($what)"
     [ "$(cat "$dir/fake/command")" = claude ] || fail "the old agent was stopped for a relaunch that was refused ($what)"
     [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane ($what)"
@@ -979,6 +981,8 @@ test_relaunch_gives_the_builder_only_its_skills() {
   out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session three"); rc=$?
   expect_code 1 "$rc" "a home with no copy of the inventory should refuse the relaunch"$'\n'"$out"
   assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
+  grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$dir/home/state/$id.status" ||
+    fail 'the inventory refusal should leave a keyed decision in the task status'
   assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs"
   [ "$(cat "$dir/fake/command")" = pi ] || fail "the old agent was stopped for a relaunch that was refused"
   [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane"

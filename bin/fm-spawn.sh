@@ -4677,9 +4677,12 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       SPEC_COPY=$FM_SPAWN_SPEC_SNAPSHOT
     elif ! SPEC_COPY=$(fm_spec_snapshot_start "$DATA" "$ID" "$SPEC_REF" wait); then
       SPEC_STOP=${SPEC_COPY%%$'\t'*}
-      echo "error: needs-decision [$SPEC_STOP]: ${SPEC_COPY#*$'\t'}, so no session of $ID was started; $(fm_spec_snapshot_options "$SPEC_STOP" "$ID")" >&2
+      SPEC_REASON="${SPEC_COPY#*$'\t'}, so no session of $ID was started; $(fm_spec_snapshot_options "$SPEC_STOP" "$ID")"
+      fm_session_preflight_decision "$STATE" "$ID" "$SPEC_STOP" "$SPEC_REASON" || echo "warning: could not record $ID's decision" >&2
+      echo "error: needs-decision [$SPEC_STOP]: $SPEC_REASON" >&2
       exit 1
     fi
+    fm_session_preflight_clear "$STATE" "$ID" "$FM_SPEC_SNAPSHOT_KEYS" || exit 1
     fm_spec_snapshot_set_current "$DATA" "$ID" "$SPEC_COPY" || {
       echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
       exit 1
@@ -4696,9 +4699,13 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       if [ "$RELAUNCH" -eq 1 ] && [ -s "${FM_SPAWN_BUILDER_INVENTORY:-}" ]; then
         BUILDER_INVENTORY=$FM_SPAWN_BUILDER_INVENTORY
       elif ! BUILDER_INVENTORY=$(fm_builder_inventory_read "$CONFIG" "$STATE" wait); then
-        echo "error: needs-decision [${BUILDER_INVENTORY%%$'\t'*}]: ${BUILDER_INVENTORY#*$'\t'}, so no session of $ID was started; make the inventory readable from this home (config/builder-skills) and launch again" >&2
+        INVENTORY_STOP=${BUILDER_INVENTORY%%$'\t'*}
+        INVENTORY_REASON="${BUILDER_INVENTORY#*$'\t'}, so no session of $ID was started; make the inventory readable from this home (config/builder-skills) and launch again"
+        fm_session_preflight_decision "$STATE" "$ID" "$INVENTORY_STOP" "$INVENTORY_REASON" || echo "warning: could not record $ID's decision" >&2
+        echo "error: needs-decision [$INVENTORY_STOP]: $INVENTORY_REASON" >&2
         exit 1
       fi
+      fm_session_preflight_clear "$STATE" "$ID" builder-skills-inventory || exit 1
     fi
     ;;
   esac

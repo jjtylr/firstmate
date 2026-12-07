@@ -1103,6 +1103,33 @@ _fm_sr_status_append() {
   _fm_sr_ledger "$1" appended "${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}" "$1/$2.status"
 }
 
+# fm_session_preflight_decision <state> <id> <key> <reason>: record a
+# spawn/control refusal even when no endpoint was provisioned, once per key.
+fm_session_preflight_decision() {
+  local state=$1 id=$2 key=$3 reason=$4 on
+  case "$key" in
+    spec-read | builder-skills-inventory) on=external ;;
+    spec-label | spec-shape | spec-items) on=architect ;;
+    *) return 1 ;;
+  esac
+  mkdir -p "$state" || return 1
+  if status_own_open_decisions "$state/$id.status" 2>/dev/null | cut -f1 | grep -Fx -- "$key" >/dev/null; then
+    return 0
+  fi
+  _fm_sr_status_append "$state" "$id" "needs-decision [key=$key] [on=$on] [at=$(date +%s)]: $reason"
+}
+
+# fm_session_preflight_clear <state> <id> <keys>: close only these checks'
+# decisions when the corresponding preflight can read an acceptable input.
+fm_session_preflight_clear() {
+  local state=$1 id=$2 keys=$3 key rest
+  while IFS=$'\t' read -r key rest; do
+    case " $keys " in
+      *" $key "*) _fm_sr_status_append "$state" "$id" "resolved [key=$key] [at=$(date +%s)]: $key no longer prevents launch" || return 1 ;;
+    esac
+  done < <(status_own_open_decisions "$state/$id.status" 2>/dev/null)
+}
+
 # _fm_sr_done <state> <meta> <id> [mark]: a done line, or a recorded PR; with
 # mark (a review round's start), only a done line appended after the status
 # file's first <mark> lines.

@@ -451,7 +451,11 @@ From item 3:
 - [x] R1.11. Read the actual upstream inventory
   A checkout with a GitHub origin reads the inventory at the forge's `main` without fetching into its checkout, and drift cannot use a cached result as its reference.
   The builder-skills and drift suites passed; the documentation checker reports `unclassified: PROGRESS.md`, which is already tracked on this branch and is absent from main.
-- [ ] R1.12. Record prelaunch decisions durably
+- [x] R1.12. Record prelaunch decisions durably
+  First spawn and manual relaunch now append keyed task status decisions before refusing startup; a later valid preflight resolves its decision.
+  Builder-skills and the focused relaunch cases passed, as did fast lint.
+  The full relaunch file hit its five-minute cap after the new cases passed and was not run on main.
+  The first builder-skills run used a literal match for a regex assertion; the corrected test passed.
 - [ ] R1.13. Publish snapshots only when replacements succeed
 - [ ] R1.14. Test inventory refresh and Claude relaunch
 - [ ] R1.15. Verify positive interactive Pi readiness
