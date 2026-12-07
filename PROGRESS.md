@@ -473,3 +473,5 @@ From item 3:
   The first fixture lacked the GitHub project key; adding it made the test prove a listed selection rather than the unlisted fallback.
   The rollout owner still needs to verify real Bridge deduplication by repeating an inventory fallback in an authorized disposable home and confirming that the Bridge displays one `builder-skills:inventory` alert for the shared sender ID.
 - [ ] R1.18. Verify planning launches keep their abilities
+  Read-only inspection of ripplez main located the production entry points: `scripts/lead` execs `scripts/architect ripplez`, and `scripts/architect` hands its Claude arguments to `scripts/architect_sitting.py`, which runs the harness directly rather than through `fm-spawn.sh`.
+  The outside launchers were not executed; the next check needs to run the architect and lead through a disposable fixture and verify native operator startup separately with inventory enabled.
