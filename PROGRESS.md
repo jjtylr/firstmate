@@ -472,6 +472,7 @@ From item 3:
   A checkout-free launch passed the exact cached skill list into Pi and invoked the fake Bridge once, both at the short portable deadline and at the default 180-second deadline.
   The first fixture lacked the GitHub project key; adding it made the test prove a listed selection rather than the unlisted fallback.
   The rollout owner still needs to verify real Bridge deduplication by repeating an inventory fallback in an authorized disposable home and confirming that the Bridge displays one `builder-skills:inventory` alert for the shared sender ID.
-- [ ] R1.18. Verify planning launches keep their abilities
-  Read-only inspection of ripplez main located the production entry points: `scripts/lead` execs `scripts/architect ripplez`, and `scripts/architect` hands its Claude arguments to `scripts/architect_sitting.py`, which runs the harness directly rather than through `fm-spawn.sh`.
-  The outside launchers were not executed; the next check needs to run the architect and lead through a disposable fixture and verify native operator startup separately with inventory enabled.
+- [x] R1.18. Verify planning launches keep their abilities
+  Ran ripplez main's `scripts/architect darkpoolz` and `scripts/lead` from a disposable fixture, through `architect_sitting.py` to Claude 2.1.337, and ran native Claude as the operator in a separate fixture directory.
+  Each path produced identical sorted startup skill and tool lists before and after enabling a valid builder inventory, including a user skill and a local MCP tool; the architect and lead also retained `to-spec`.
+  The probe used Claude's local `/context` command and did not register remote control or use live accounts or services.
