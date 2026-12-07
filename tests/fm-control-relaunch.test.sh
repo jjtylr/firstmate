@@ -928,6 +928,68 @@ test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop() {
   pass "fm-control relaunch: an unreadable, unlabelled, reshaped, or renumbered spec refuses before the old agent stops"
 }
 
+# A relaunch gives the replacement only the skills the inventory gives its
+# project (bin/fm-builder-skills-lib.sh), and a home with no copy of the
+# inventory refuses the relaunch before the old agent stops.
+test_relaunch_gives_the_builder_only_its_skills() {
+  local dir id=rl-skills out rc launch got want wt_real s
+  dir=$(new_case skills "$id")
+  add_ship_task "$dir" "$id" pi
+  printf 'pi' > "$dir/fake/command"
+  printf 'pi' > "$dir/fake/becomes"
+  mkdir -p "$dir/wt/.agents/skills/local-skill"
+  printf -- '---\nname: local-skill\ndescription: test\n---\n' > "$dir/wt/.agents/skills/local-skill/SKILL.md"
+  for s in gh-axi no-mistakes; do
+    mkdir -p "$dir/shared/$s"
+    printf -- '---\nname: %s\ndescription: test\n---\n' "$s" > "$dir/shared/$s/SKILL.md"
+  done
+  mkdir -p "$dir/inv/config" "$dir/home/config"
+  git -C "$dir/inv" init -q -b main
+  cp "$ROOT/tests/fixtures/builder-skills.toml" "$dir/inv/config/builder-skills.toml"
+  git -C "$dir/inv" add -A && git -C "$dir/inv" -c user.name=t -c user.email=t@t commit -qm inventory
+  printf 'inventory-checkout=%s\n' "$dir/inv" > "$dir/home/config/builder-skills"
+  pi_with_skill_flags() {
+    printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode --skill <path> --no-skills --no-approve\\n"\n' > "$dir/fakebin/pi"
+    chmod +x "$dir/fakebin/pi"
+  }
+  pi_with_skill_flags
+  export FM_BUILDER_SHARED_SKILLS_DIR="$dir/shared"
+  out=$(run_control "$dir" "$id" relaunch --note "session two"); rc=$?
+  expect_code 0 "$rc" "a relaunch with the inventory should succeed"$'\n'"$out"
+  launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+  fm_test_argument_recorder "$dir/fakebin/pi"
+  FM_TEST_ARGUMENTS="$dir/arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+    fail "could not run the relaunch command"
+  got=$(for ((s = 1; s <= $(cat "$dir/arguments/count"); s++)); do cat "$dir/arguments/$s"; printf '\n'; done)
+  wt_real=$(cd "$dir/wt" && pwd -P)
+  want=$(printf '%s\n' "$(cd "$dir/shared/gh-axi" && pwd -P)" "$wt_real/.agents/skills/local-skill" "$(cd "$dir/shared/no-mistakes" && pwd -P)")
+  [ "$(printf '%s\n' "$got" | awk 'p { print; p = 0 } /^--skill$/ { p = 1 }')" = "$want" ] ||
+    fail "the replacement should be named exactly its skills; it was given"$'\n'"$got"
+  printf '%s\n' "$got" | grep -qx -- --no-skills || fail "the replacement should start with skill discovery off"
+  printf '%s\n' "$got" | grep -qx -- --no-approve || fail "the replacement should not ask to trust the checkout"
+
+  # No copy of the inventory at all: the relaunch refuses and the agent runs on.
+  pi_with_skill_flags
+  rm -f "$dir/home/state/builder-skills.inventory.toml"
+  printf 'inventory-repo=acme/bridge\n' > "$dir/home/config/builder-skills"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/gh.sh"
+  chmod +x "$dir/gh.sh"
+  printf 'pi' > "$dir/fake/command"
+  : > "$dir/fake/literal"
+  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session three"); rc=$?
+  expect_code 1 "$rc" "a home with no copy of the inventory should refuse the relaunch"$'\n'"$out"
+  assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
+  assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs"
+  [ "$(cat "$dir/fake/command")" = pi ] || fail "the old agent was stopped for a relaunch that was refused"
+  [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane"
+  unset FM_BUILDER_SHARED_SKILLS_DIR
+  unset -f pi_with_skill_flags
+  for s in "/tmp/fm-$id"+*; do
+    [ ! -e "$s" ] || TASK_TMPS+=("$s")
+  done
+  pass "fm-control relaunch: a Pi replacement is named exactly its skills, and a home with no copy of the inventory refuses before the old agent stops"
+}
+
 # A relaunch hands the replacement the same role contract a first launch does,
 # so the four base rules reach every later session too. The replacement's launch
 # command is run with a stand-in that records what it was given, and the brief is
@@ -3809,6 +3871,7 @@ test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec
 test_relaunch_keeps_the_climb_part_of_a_climb
 test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop
 test_relaunch_brief_carries_the_four_base_rules
+test_relaunch_gives_the_builder_only_its_skills
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox
 test_relaunch_requires_a_note_for_a_ship_task
 test_harness_switch_moves_the_record_and_clears_prior_wiring

@@ -2235,10 +2235,30 @@ A Claude account's connected claude.ai services, such as brokerage order entry, 
 Every Claude ship and scout that [`bin/fm-spawn.sh`](../bin/fm-spawn.sh) launches starts without them: its per-launch `--settings` JSON carries `"disableClaudeAiConnectors": true`, on a first spawn and every relaunch, under any worker account.
 A [T3 Code](t3code-backend.md) worker, whose command T3 owns, carries the same key in its worktree's `.claude/settings.local.json`.
 Claude Code honors the key as true from any settings source, so a project or user settings file cannot turn the connectors back on, and there is no switch to keep them.
-The key leaves local MCP servers, Claude in Chrome, skills, and plugins as they were.
+The key leaves local MCP servers, Claude in Chrome, skills, and plugins as they were; [builder skills](#builder-skills-configbuilder-skills) owns which skills and plugins a worker starts with.
 A raw launch command carries no Firstmate settings, so it keeps whatever its own command and settings load.
 A running worker keeps the tools it started with until it is next relaunched.
 The main firstmate and secondmates follow the [supervisor start cuts](#supervisor-start-cuts-configsupervisor-claude-keep) instead.
+
+## Builder skills (config/builder-skills)
+
+A builder - the ship worker that builds a spec - and the scouts and reviewers that serve it start with only the skills one inventory gives its project, not every skill installed for the user, every plugin, and every planning skill its repository holds.
+The inventory is `config/builder-skills.toml` on the main branch of the repository that keeps it; [`bin/fm-builder-skills-lib.sh`](../bin/fm-builder-skills-lib.sh) owns its shape, how a project's list is worked out, the read with its retry and last good copy, and the Claude and Pi launch flags.
+A home turns this on with `config/builder-skills`, one `key=value` per line:
+
+| Key | Meaning |
+| --- | --- |
+| `inventory-checkout` | A checkout of the inventory's repository, read from its `origin/main` (else `main`) and never from its working copy |
+| `inventory-repo` | `<owner>/<repo>` read from the forge at `main`, for a home with no checkout |
+| `board` | The Bridge board command alerts go through; without it, `climb-board` in `config/session-runner` |
+| `alert-project` | The Bridge project the alerts are filed under |
+
+With no inventory key, every launch is as it was.
+It applies to ships and scouts on Claude and Pi, at every first launch and relaunch, and never to secondmates, the main session, or a raw launch command.
+A forge read that keeps failing for three minutes uses the last good copy (`state/builder-skills.inventory.toml`) and raises one Bridge alert; a home with no copy at all refuses the launch or relaunch as `needs-decision [builder-skills-inventory]`, before the old agent stops.
+A listed skill with no folder, a Claude start record that cannot be read, or a Pi without the flags each raises one alert, and the worker starts anyway.
+The list each launch worked out is kept in `data/<task-id>/builder-skills.tsv`.
+`tests/fm-builder-skills-live.test.sh` checks every installed harness against it with no model call ([verification](verification/runtime-backends.md#builder-skills)).
 
 ## Supervisor start cuts (config/supervisor-claude-keep)
 

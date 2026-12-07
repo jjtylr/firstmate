@@ -1,0 +1,28 @@
+# A builder skills inventory in the one shape bin/fm-builder-skills-lib.sh
+# accepts. The project names are made up; the shape is the real one.
+
+[every]
+skills = ["gh-axi"]
+pipeline_skills = ["no-mistakes"]
+
+[projects.shop]
+github = "acme/shop"
+skills = ["secret-leak-check", "research"]
+
+[projects.ui-kit]
+github = "acme/ui-kit"
+skills = ["bklit-ui", "shadcn", "unit-tests", "council", "nucleo-icons", "nucleo-customize"]
+on_request = ["impeccable"]
+
+[projects.garden]
+github = "acme/stash"
+skills = ["verify-viewer"]
+
+[projects.edge]
+github = "acme/edge"
+skills = []
+on_request = ["impeccable"]
+
+[projects.bridge]
+github = "acme/bridge"
+skills = []

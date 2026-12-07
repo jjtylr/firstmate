@@ -812,6 +812,34 @@ claude -p /context --output-format stream-json --verbose --no-session-persistenc
 The `init` line's `tools` held `mcp__claude_ai` names without the key, and none with `"disableClaudeAiConnectors":true`.
 It also held none when the key sat only in the directory's `.claude/settings.local.json` and the launch added `--setting-sources user,project,local`, which is the T3 Code worker's carrier.
 
+## Builder skills
+
+[Builder skills](../configuration.md#builder-skills-configbuilder-skills) owns the contract; this record owns the check.
+Verified 2026-12-06 on macOS arm64 with Claude Code 2.1.337 and Pi 1.3.0, with no model call.
+`tests/fm-builder-skills-live.test.sh` refreshes it: it launches a builder through the real `bin/fm-spawn.sh` and starts each installed harness with exactly the arguments the launch gave it, stopping before any prompt.
+
+Claude, in a checkout holding a skill of its own, with a user skill and a plugin installed in a throwaway `CLAUDE_CONFIG_DIR`:
+
+```sh
+claude -p /context --output-format stream-json --verbose --no-session-persistence --settings '<settings JSON>'
+```
+
+The `init` line's `skills` lists user skills, the checkout's `.claude/skills`, the skills Claude Code bundles, the skills of every enabled plugin as `<plugin>:<skill>`, and a built-in plugin's skill (`plugin-authoring`), and its `plugins` lists each installed plugin with its `source`; the result line reports zero tokens and works with no login.
+The start record leaves out a skill marked `user-invocable: false` and three built-in skills (`keybindings-help`, `init`, `security-review`); the result's `/context` text lists every skill in the model's context in its `### Skills` table, those included.
+`"skillOverrides"` set to `"off"` removed each named skill from both, bundled and built-in ones included, and `"enabledPlugins"` set to `false` removed the plugin and its skills.
+A handed skill whose name a user skill already uses shows in that table as `<handing folder>:<skill>`.
+A skill folder linked under a directory passed with `--add-dir`, in its `.claude/skills`, is listed by its plain name, and `"disableAllHooks": true` ran no hook.
+
+Pi, in an untrusted folder holding `.agents/skills`:
+
+```sh
+printf '%s\n' '{"type":"get_commands","id":"1"}' | pi <flags> --mode rpc --no-session
+```
+
+The response lists each skill as `skill:<name>` with source `skill`, and Pi exits at the end of its input.
+With no flags it listed the user's skills and dropped the folder's own; `--no-skills --skill <folder>` listed only the named one.
+Started interactively in a private pseudo-terminal, `--no-skills --skill <folder>` still showed "Trust project folder?", because any `.agents/skills` in the folder or above it asks for trust; adding `--no-approve` showed no question, loaded the named skill, still loaded the folder's `AGENTS.md`, and wrote nothing to `~/.pi/agent/trust.json`.
+
 ## Secondmate busy contract
 
 Verified 2026-09-22 on this host with Claude Code 2.1.278, OpenCode 1.18.31, Pi 0.86.1, and Grok 1.0.40.

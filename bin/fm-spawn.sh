@@ -48,6 +48,12 @@
 #   and a relaunch takes the copy its caller hands over in
 #   FM_SPAWN_SPEC_SNAPSHOT or reads its own. A copy that cannot start a session
 #   refuses the launch, naming the decision.
+#   A ship or scout on Claude or Pi in a home whose config/builder-skills names
+#   an inventory starts with only the skills that inventory gives its project
+#   (bin/fm-builder-skills-lib.sh owns the list, the read, and the flags): a
+#   first launch reads the inventory here, a relaunch takes the copy its caller
+#   hands over in FM_SPAWN_BUILDER_INVENTORY or reads its own, and with no copy
+#   at all the launch refuses, naming the decision.
 #   For a no-mistakes ship the launch brief
 #   also carries the current `--intent` contract and the extracted captain
 #   intent, which holds the spec copy when there is one. A legacy mixed Task is accepted there only under bin/fm-dod-lib.sh's
@@ -583,7 +589,9 @@
 #                  supplies its own trailing space, empty never used)
 #     __CLAUDESETTINGS__ the single claude --settings value: a quoted inline
 #                  JSON object for a crewmate or scout (claude.ai connectors
-#                  off), or a quoted path to
+#                  off, and in a home that names a builder skills inventory
+#                  the skillOverrides and enabledPlugins members of
+#                  bin/fm-builder-skills-lib.sh), or a quoted path to
 #                  state/<task-id>.claude-settings.json for a secondmate
 #     __PIBIN__    quoted concrete Pi-family executable path resolved from PATH
 #     __PITUIMODE__ optional --tui-mode regular when that executable advertises it
@@ -606,6 +614,10 @@
 #                  Code drops a disallowed tool's schema from every request, and
 #                  a later flag always follows so the variadic option cannot
 #                  swallow the launch prompt.
+#     __PISKILLS__ optional ` --no-approve --no-skills --skill '<path>'...` on a
+#                  Pi/pi-signed ship or scout in a home that names a builder
+#                  skills inventory (bin/fm-builder-skills-lib.sh; supplies its
+#                  own leading space, empty otherwise)
 #     __PIRESUME__ optional relaunch-only `--session <reference>` that keeps a
 #                  Pi replacement on the session the endpoint's runtime already
 #                  reports (relaunch_resume_args below owns it; it supplies its
@@ -1039,6 +1051,10 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-remote-herdr-identity-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-board-lib.sh
+. "$SCRIPT_DIR/fm-board-lib.sh"
+# shellcheck source=bin/fm-builder-skills-lib.sh
+. "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
@@ -3094,7 +3110,7 @@ launch_template() {
     ;;
   opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}__EFFORTFLAG__}'\'' __OPENCODEBIN__ __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
   pi | pi-signed)
-    printf '%s' '__PIBIN____PITUIMODE____PIAPPROVE____PIEXCLUDE____PIRESUME__'
+    printf '%s' '__PIBIN____PITUIMODE____PIAPPROVE____PIEXCLUDE____PISKILLS____PIRESUME__'
     if [ "$kind" = secondmate ]; then
       # The two primary extensions supervise the mate's own home. __PIEXT__ is
       # the parent-home busy contract, loaded from outside the home so Pi's
@@ -4642,6 +4658,21 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       exit 1
     }
   fi
+  # A builder's skills come from the inventory (bin/fm-builder-skills-lib.sh),
+  # read before anything is provisioned so a home with no copy refuses cleanly.
+  BUILDER_INVENTORY=
+  case "$HARNESS" in
+  claude | pi | pi-signed)
+    if [ "$RAW_LAUNCH" -eq 0 ] && fm_builder_skills_enabled "$CONFIG"; then
+      if [ "$RELAUNCH" -eq 1 ] && [ -s "${FM_SPAWN_BUILDER_INVENTORY:-}" ]; then
+        BUILDER_INVENTORY=$FM_SPAWN_BUILDER_INVENTORY
+      elif ! BUILDER_INVENTORY=$(fm_builder_inventory_read "$CONFIG" "$STATE" wait); then
+        echo "error: needs-decision [${BUILDER_INVENTORY%%$'\t'*}]: ${BUILDER_INVENTORY#*$'\t'}, so no session of $ID was started; make the inventory readable from this home (config/builder-skills) and launch again" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  esac
   # The task's own instructions as this launch gives them: without the progress
   # notes an earlier relaunch appended (the one note is rendered below), without
   # the climb part of a build that is not a climb, and with the spec copy.
@@ -6769,6 +6800,52 @@ esac
 # pi, pi-signed, or omp secondmate is not armed: those four reach their
 # wiring only through a launch-template flag (--settings, -e) that a raw
 # command does not carry, so the record would never be updated.
+# The builder's skills (bin/fm-builder-skills-lib.sh): the list for this
+# checkout, then Claude's settings members or Pi's flags. A scout gets the list
+# of the builder it serves: the mode of the task it reviews, else its
+# project's registered mode.
+BUILDER_SKILLS_CLAUDE=
+BUILDER_SKILLS_PI=
+if [ -n "${BUILDER_INVENTORY:-}" ]; then
+  builder_mode=$MODE
+  if [ "$KIND" = scout ]; then
+    builder_mode=
+    [ -z "${REVIEW_OF_TASK:-}" ] || builder_mode=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" mode 2>/dev/null) || builder_mode=
+    [ -n "$builder_mode" ] || builder_mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$PROJ_ABS")" 2>/dev/null | awk '{ print $1 }') || builder_mode=
+  fi
+  BUILDER_SKILLS=$(fm_builder_skills_list "$BUILDER_INVENTORY" "$WT" "$PROJ_ABS" "$builder_mode" "${SPEC_COPY:-$SOURCE_BRIEF}") || {
+    echo "error: could not work out $ID's skills from the inventory $BUILDER_INVENTORY" >&2
+    exit 1
+  }
+  printf '%s\n' "$BUILDER_SKILLS" > "$DATA/$ID/builder-skills.tsv" || true
+  fm_builder_skills_missing_alert "$CONFIG" "$ID" "$BUILDER_SKILLS"
+  case "$HARNESS" in
+  claude)
+    if ! builder_hand=$(cd "$DATA/$ID" && pwd -P) || ! fm_builder_claude_handover "$builder_hand" "$WT" "$BUILDER_SKILLS"; then
+      echo "error: could not hand $ID its skills under $DATA/$ID/.claude/skills" >&2
+      exit 1
+    fi
+    builder_probe_flags=$(claude_add_dirs_flag "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") || builder_probe_flags=
+    if ! fm_builder_claude_probe "$WT" "$DATA/$ID/builder-skills-probe.jsonl" "$builder_probe_flags" \
+      || ! BUILDER_SKILLS_CLAUDE=$(fm_builder_claude_members "$DATA/$ID/builder-skills-probe.jsonl" "$BUILDER_SKILLS" "$(basename "$builder_hand")"); then
+      BUILDER_SKILLS_CLAUDE=
+      fm_board_alert "$CONFIG" "builder-skills:probe:claude" \
+        "Builder skills: a Claude builder started with every skill, because the skills probe failed" \
+        "Task $ID: Claude's start record could not be read (data/$ID/builder-skills-probe.jsonl), so no skill or plugin was turned off." || true
+    fi
+    ;;
+  pi | pi-signed)
+    if fm_builder_pi_supported "$PI_BIN"; then
+      BUILDER_SKILLS_PI=$(fm_builder_pi_flags "$BUILDER_SKILLS")
+    else
+      fm_board_alert "$CONFIG" "builder-skills:flags:$HARNESS" \
+        "Builder skills: a $HARNESS builder started with every skill, because this $HARNESS has no --no-skills, --skill or --no-approve" \
+        "Task $ID: $PI_BIN does not list those flags in its help, so it was launched as before." || true
+    fi
+    ;;
+  esac
+fi
+
 busy_notify_turnend=true
 WIRING_HARNESS=$HARNESS
 if [ "$KIND" = secondmate ]; then
@@ -6900,7 +6977,9 @@ BUSY_GEN=
       # --settings and takes the connector cut from this file instead.
       connectors_key=
       [ "$BACKEND" != t3code ] || connectors_key='"disableClaudeAiConnectors":true,'
-      printf '{%s%s}\n' "$connectors_key" "$hooks_json" >"$WT/.claude/settings.local.json"
+      builder_local=
+      [ "$BACKEND" != t3code ] || builder_local=$BUILDER_SKILLS_CLAUDE
+      printf '{%s%s%s}\n' "$connectors_key" "$hooks_json" "$builder_local" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
     ;;
@@ -7873,6 +7952,7 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RESUME_ARGS=$(relaunch_resume_args "$HARNESS" "$BACKEND" "$T") || RESUME_ARGS=
 fi
 LAUNCH=${LAUNCH//__PIRESUME__/$RESUME_ARGS}
+LAUNCH=${LAUNCH//__PISKILLS__/${BUILDER_SKILLS_PI:-}}
 LAUNCH=${LAUNCH//__CLAUDEPERMFLAG__/$CLAUDE_PERM_FLAG}
 CLAUDE_EXCLUDE=
 [ -z "$EXCLUDE_TOOLS" ] || [ "$HARNESS" != claude ] || CLAUDE_EXCLUDE="--disallowedTools $(shell_quote "$EXCLUDE_TOOLS") "
@@ -7885,7 +7965,7 @@ case "$LAUNCH" in
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true__CLAUDEATTRIBUTION__}'"
+    claude_settings="'{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true__CLAUDEATTRIBUTION__$BUILDER_SKILLS_CLAUDE}'"
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;

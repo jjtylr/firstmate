@@ -14,8 +14,9 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 - Session 7 built item 2 on the next model up, then fixed the five gaps a quick check had found in item 1's tests.
   Session 6 was handed those gaps and came up empty, and the runner had already marked them handed, so no later note carried them; see *Quick-check gaps*.
 - Session 8 reran the test files those fixes touch, which session 7 was stopped before finishing, and committed the fixes once they passed.
-- Last good commit: the commit titled "Make item 1's tests check the four rules where each harness reads them".
-- Items passing: 1, 2.
+- Session 9 built item 3.
+- Last good commit: the commit titled "Give each builder only the skills its project's inventory lists".
+- Items passing: 1, 2, 3.
 
 ## Rules for every build session
 
@@ -223,6 +224,44 @@ Also find, read-only, how that home reaches the Bridge without a ripplez checkou
 
 Test: new `tests/fm-builder-skills.test.sh` (fake harnesses and a fixture inventory: list building for a listed project, an unlisted one, the pipeline mode, a `Skills: impeccable` line, a reviewer; the exact flags and settings members a real `bin/fm-spawn.sh` launch and relaunch put in the pane for Claude and Pi, equal to what the probe uses; the GitHub read's retry, last-good copy with one alert, and the stop with no copy) and new `tests/fm-builder-skills-live.test.sh` (token-free live guard: starts each installed harness through the probe in throwaway clones of a ripplez and a liminal-ui checkout named by `FM_BUILDER_SKILLS_LIVE_CHECKOUTS`, with an unwanted user skill and plugin planted in a throwaway config directory, and asserts the listed skills equal the inventory; starts Pi with no prompt in a throwaway tmux lab pane in a fresh untrusted clone and asserts no trust question).
 
+Built (session 9):
+- `bin/fm-builder-skills-lib.sh` owns the inventory's shape and its perl reader, the read with its retry and last good copy, each project's list, and the Claude and Pi flags; `bin/fm-board-lib.sh` sends one Bridge alert with a same-day sender id, else one `check: board-alert` wake.
+  Its header is the contract; `docs/configuration.md` "Builder skills" is the operator view.
+- `bin/fm-spawn.sh` reads the inventory before anything is provisioned (a home with no copy refuses as `needs-decision [builder-skills-inventory]`), works out the list once the checkout exists, keeps it in `data/<id>/builder-skills.tsv`, and puts it into the launch.
+  `bin/fm-control.sh relaunch` reads it before the old agent stops and hands it over in `FM_SPAWN_BUILDER_INVENTORY`, as it does the spec copy.
+- A scout's list is that of the builder it serves: the mode of the task its brief reviews, else its project's registered mode.
+- The real proposed inventory, with the five listed projects, is in the private report folder, not in the repository: this fork is public and the project names are private.
+  `tests/fixtures/builder-skills.toml` has the same shape with made-up names.
+
+Decisions made while building, each with its reason:
+- Claude: the plan's folder walk and `claude plugin list` were replaced by one probe of Claude itself, started in the checkout with the launch's own `--add-dir` grants and hooks off (`-p /context`, no model call, about 4 seconds).
+  Bundled, built-in and claude.ai-synced skills live in no folder a walk can see, and the probe lists them all.
+  The probe reads both the start record's `skills` and `/context`'s Skills table, because the start record leaves out a skill marked `user-invocable: false` and three built-in skills; that was found on a real UI-project clone, where `shadcn` stayed loaded.
+- Every skill the probe shows can be switched off with `skillOverrides`, so the plan's `needs-decision` for bundled skills that cannot be was not needed.
+- The skills Claude would not find in the checkout are linked under `data/<id>/.claude/skills`, which Claude reads because `data/<id>` is already an `--add-dir`; verified to list them by their plain names.
+- Pi: `--no-skills --skill` alone still shows "Trust project folder?" in a checkout with `.agents/skills`, because Pi asks whenever that folder exists, whatever is loaded.
+  The launch adds `--no-approve`, which skips the question, loads the named skills, and still loads `AGENTS.md`; it also means a builder never runs a project's own `.pi` extensions or settings.
+  This is how the spec's outcome is reached, not a change to it.
+- The origin remote is read with `git config` rather than `git remote get-url`, so a `url.insteadOf` rewrite cannot change which project a checkout is.
+- The every-builder skills come from this repository's `.agents/skills` (overridable for tests); a listed skill with no folder is left out with one alert and the launch goes on.
+
+What I tried that did not work:
+- Putting the test's skill folders in the task's checkout: the launch resets the checkout to the project's main, so the tests commit them to the project and push them to its origin.
+- Matching the stand-in Pi through `PATH`: Pi's launch names the executable it resolved, so the tests put the recorder in its place for one run.
+
+Proved:
+- `tests/fm-builder-skills.test.sh` (5 checks): lists for listed and unlisted projects, the pipeline mode, a `Skills: impeccable` line, a remote whose folder has another name; the read's retry, last good copy with one alert and the same sender id the same day, the stop with no copy, and a checkout read from main; the Claude launch's `skillOverrides` and `enabledPlugins` (including skills only `/context` shows), the handed links, and one alert when the probe fails; the Pi launch's exact `--skill` list, a scout's list, and one alert for a Pi without the flags; no change without the config; and the refusal with no copy.
+- `tests/fm-builder-skills-live.test.sh` (token-free live guard, runs by default where `claude` and `pi` are installed): real launches into a planning-heavy and a UI-shaped checkout, with a planted user skill and an installed plugin, list exactly the inventory's skills on Claude 2.1.337 and Pi 1.3.0, and Pi starts in the fresh checkout without the trust question.
+- `tests/fm-control-relaunch.test.sh` `test_relaunch_gives_the_builder_only_its_skills`: a Pi replacement gets exactly its `--skill` list, and with no copy the relaunch refuses before the old agent stops.
+- A one-off run on clones of the real planning project and UI project with the real proposed inventory: Claude shows exactly the inventory's skills and no account services; Pi shows them all but `council`, whose header is not valid YAML in that project (filed as https://github.com/jjtylr/ripplez/issues/471).
+- The remote Mac's GitHub login reads the spec repository and its files through `gh api` in a login shell; the inventory file is not on its main yet (404). Its Pi (0.85.1) has `--skill`, `--no-skills` and `--no-approve`, and its home has a board command that sends alerts.
+- All three new tests fail on main, where the library does not exist.
+
+Checks run in session 9, one file at a time: `tests/fm-builder-skills.test.sh` (5 checks, about 13 seconds), `tests/fm-builder-skills-live.test.sh` (5, about 1 minute), `tests/fm-control-relaunch.test.sh` (113, 11 minutes) and `tests/fm-spawn-dispatch-profile.test.sh` (232, 17 minutes) all pass, and `bin/fm-lint.sh` is clean on every changed script.
+`tests/fm-test-run.test.sh` (for the live guard's entry in the runner) fails one case, the shard coverage guard: every portable serial shard packs about 5% past its 15-minute target.
+It fails the same with this build's new test files taken out, and nothing on this branch changes the hints or rules it reads, so it fails on main too; filed as https://github.com/jjtylr/ripplez/issues/474.
+The spawn test file was run while the runner script was being edited, so the runner printed a syntax error after the file's own result line (`exit=0`); the script itself parses.
+
 ### 4. Round two's critical fixes checked, and long checks left to the builder
 
 Fix check.
@@ -300,11 +339,17 @@ From item 2:
   Its next session ticks the ones already fixed.
 - Where standing instructions and unfixed gaps now live, for the report: `data/<task-id>/standing.jsonl` in the home that runs the task, shown by `bin/fm-standing.sh <task-id> list`.
 
+From item 3:
+- Get `config/builder-skills.toml` onto the spec repository's main through its architect, from the private report folder.
+- The skills every builder gets (`gh-axi`, `no-mistakes`) must be in this repository's `.agents/skills` before any home turns this on, which the sister spec's ticket does; until then a Pi builder starts without them and each launch raises an alert.
+- Then give each home its `config/builder-skills` (the lines per home are in the private report folder): the homes on the main Mac read the spec repository's checkout, and the remote home reads it from GitHub with its own board command.
+- With the config on, `council` stays missing for Pi builders of the UI project until https://github.com/jjtylr/ripplez/issues/471 is fixed.
+
 ## Open points raised by the plan
 
 - The skills every builder gets are handed out from this repository's `.agents/skills/`; the sister spec's ticket that moves them needs that path.
 - `PROGRESS.md` has never been on this repository's main, so it should be removed when the pull request merges.
-- The remote home runs an older Pi and has no ripplez checkout, so item 3 must prove its skill flags and its alert path there before the rollout.
+- The remote home runs an older Pi and has no ripplez checkout; item 3 proved its Pi has the flags and its home has a board command that sends alerts, read-only.
 - The plan allows 7 sessions for 5 items, and items 2 and 3 are large.
 - `PROGRESS.md` is not classified in `docs/documentation-audiences.json`, so `bin/fm-doc-audience-check.sh` reports `unclassified: PROGRESS.md` and nothing else, and `tests/fm-documentation-audiences.test.sh` fails on this branch for that one reason, since the plan commit; it passes on main.
   The pull request's checks will show that failure for as long as the file is on the branch, so the session that opens the pull request has to settle it: remove the file in the last commit, or ask firstmate.
@@ -313,6 +358,6 @@ From item 2:
 
 - [x] 1. Four base rules in the role contract
 - [x] 2. Shorter brief and one fresh spec copy per session
-- [ ] 3. Only the builder's skills, from the inventory
+- [x] 3. Only the builder's skills, from the inventory
 - [ ] 4. Round two's critical fixes checked, and long checks left to the builder
 - [ ] 5. The drift check

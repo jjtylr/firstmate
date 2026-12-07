@@ -123,6 +123,10 @@
 #              one over in FM_SPAWN_SPEC_SNAPSHOT; a copy that cannot start a
 #              session refuses the relaunch with nothing changed
 #              (bin/fm-spec-snapshot-lib.sh "STOP CASES").
+#              A ship or scout on Claude or Pi in a home that names a builder
+#              skills inventory reads it here too and hands it over in
+#              FM_SPAWN_BUILDER_INVENTORY; a home with no copy at all refuses
+#              the relaunch with nothing changed (bin/fm-builder-skills-lib.sh).
 #              Records a durable checkpoint and that note, exits the old agent,
 #              then delegates the launch to its single owner,
 #              bin/fm-spawn.sh --relaunch. A failure before publication keeps
@@ -239,6 +243,10 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
 # shellcheck source=bin/fm-session-runner-lib.sh
 . "$SCRIPT_DIR/fm-session-runner-lib.sh"
+# shellcheck source=bin/fm-board-lib.sh
+. "$SCRIPT_DIR/fm-board-lib.sh"
+# shellcheck source=bin/fm-builder-skills-lib.sh
+. "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 
 POLL=${FM_CONTROL_POLL:-0.5}
 SETTLE_WAIT=${FM_CONTROL_SETTLE_WAIT:-5}
@@ -920,6 +928,7 @@ RELAUNCH_NOTE="$DATA/$ID/progress-note.md"
 NOTE_WRITTEN=0
 NOTE_HAD_PRIOR=0
 RELAUNCH_SPEC_COPY=
+RELAUNCH_INVENTORY=
 RELAUNCH_META_PUBLISHED=0
 RELAUNCH_AGENT_CONFIRMED=0
 RELAUNCH_TX=
@@ -1304,6 +1313,22 @@ relaunch_spec_copy() {
   RELAUNCH_SPEC_COPY=$out
 }
 
+# relaunch_builder_inventory: a ship or scout on Claude or Pi in a home that
+# names a builder skills inventory reads it here, where a home with no copy
+# at all still leaves the running agent untouched
+# (bin/fm-builder-skills-lib.sh "READING").
+relaunch_builder_inventory() {
+  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} out
+  RELAUNCH_INVENTORY=
+  case "$KIND" in ship | scout) ;; *) return 0 ;; esac
+  case "$TARGET_HARNESS" in claude | pi | pi-signed) ;; *) return 0 ;; esac
+  fm_builder_skills_enabled "$config" || return 0
+  if ! out=$(fm_builder_inventory_read "$config" "$STATE" wait); then
+    die "needs-decision [${out%%$'\t'*}]: ${out#*$'\t'}, so $ID's next session was not started and its agent was not touched; make the inventory readable from this home (config/builder-skills) and relaunch again"
+  fi
+  RELAUNCH_INVENTORY=$out
+}
+
 do_relaunch() {
   local exit_result state note_line
   local -a spawn_args
@@ -1347,6 +1372,7 @@ do_relaunch() {
     note_line="note=none"
   fi
   relaunch_spec_copy
+  relaunch_builder_inventory
   safe_checkpoint
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
@@ -1369,7 +1395,7 @@ do_relaunch() {
   [ -z "$TARGET_ACCOUNT" ] || spawn_args+=(--account "$TARGET_ACCOUNT")
   [ "$FRESH_CONVERSATION" = 0 ] || spawn_args+=(--fresh-conversation)
   if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_SPAWN_SPEC_SNAPSHOT="$RELAUNCH_SPEC_COPY" \
-      "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
+      FM_SPAWN_BUILDER_INVENTORY="$RELAUNCH_INVENTORY" "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
     # $T was resolved from the record before the launch. When the recorded
     # endpoint was gone, the launch owner created a fresh one and republished
