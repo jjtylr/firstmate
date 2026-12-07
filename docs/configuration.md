@@ -573,11 +573,12 @@ The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate c
 
 ### Spec builds and the opt-in
 
-Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and carry the spec's text in its intent.
+Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and name the spec in it without pasting the spec's text.
 Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and round two's bug issues read it, and refuses a spec build that names none unless it is launched with `--spec none`.
+Each session then starts from its own fresh copy of that issue ([One spec copy per session](#one-spec-copy-per-session)); a build launched with `--spec none` works from the text its brief carries.
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist in `PROGRESS.md` (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
-It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session".
-Firstmate reads these spec lines from the brief:
+It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
+Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
 | Line | Meaning |
 | --- | --- |
@@ -597,6 +598,33 @@ A spec that asks for session by session in a brief with neither gets one `check:
 A brief forced session by session against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
 Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
 
+### One spec copy per session
+
+A spec build whose spec is a tracker issue reads that issue once at each session start, with `gh api`, and that one copy is the session's whole view of the spec.
+The launch puts it at the end of the brief's `## Captain's intent`, under a line saying which issue it is and when it was read; the runner reads the next session's model from it; and the quick check of each item the session passes reads its Done-when line from it.
+A first launch reads the issue itself and refuses a brief that pastes the spec (one carrying a `Build shape:` line), so a session never holds a second, older copy.
+For every later session the runner reads the issue when the session before it has stopped, and hands that copy to the relaunch; a relaunch made by hand reads its own, before the running worker is stopped.
+An edit to the issue therefore reaches the next session, never the one at work.
+
+A read that fails is tried again for three minutes: every 20 seconds at a launch or a relaunch made by hand, and once at each pass of the runner.
+These four cases start no session:
+
+| Decision key | When |
+| --- | --- |
+| `spec-read` | The read still fails after three minutes |
+| `spec-label` | The issue no longer carries its `build` label |
+| `spec-shape` | Its `Build shape:` line differs from the first copy's |
+| `spec-items` | Its Done-when numbers differ from the first copy's |
+
+The runner appends one `needs-decision [key=<key>]` line to the task's status file, tagged `[on=external]` for a failed read and `[on=architect]` for the other three, which holds the run and tells firstmate, and closes the open session only once a session can start.
+It reads the issue again at every pass and appends the `resolved` line itself as soon as the spec reads as the build expects, so restoring the spec needs no further step.
+To let a changed Build shape line or numbering stand, run `bin/fm-session-runner.sh spec-accept <task-id>`, which makes the issue as it stands what the build expects.
+A launch or a relaunch made by hand refuses with the same words and changes nothing.
+
+When the Done-when words of an item that has passed differ in a new copy, the item's quick check runs once more on the new words over the change it passed with, written to `data/<task-id>/quick-checks/s<session>-<item>-recheck-<copy>.json`.
+A gap that check finds is handed on like any other gap, which is how the item is reopened; a clear answer changes nothing; and a check that cannot run sends one `check: session-runner <task-id>: item <n>'s Done-when words changed ...` notification.
+`bin/fm-spec-snapshot-lib.sh` owns the read and its records under `data/<task-id>/spec/`.
+
 ### What each pass does
 
 The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
@@ -605,6 +633,7 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 - A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
 - Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
 - Otherwise each session builds the one item its note names, on the spec's builder, starting through `bin/fm-control.sh <task-id> relaunch --model <model> --effort <effort> --fresh-conversation` with a short note.
+  When no `config/crew-dispatch.json` profile names that model on the harness the task is on, and one names it on another, the relaunch adds `--harness <name>` for the first such profile, so a builder model another harness runs is not started on the planning session's harness; a model no profile names stays on the task's harness.
 - With a range, the plan gives each item `Size:`, `Model:`, and `Risk:` lines, and its session starts on the plan's pick when the range holds it, otherwise on the builder.
   In darkpoolz, and any project `floor-projects` adds, an item the plan does not mark `Risk: none` runs on Opus or above whatever the plan picks, and the run stops if the range names no such model.
 - Two sessions in a row that pass no new item give the stuck item one session on the next model up the Models line names (within the range when there is one, else the planning model), and the run stops if that session fails too or there is none.
@@ -621,8 +650,17 @@ The count comes from a worker launched with that hook; other harnesses record no
 Each item a build session passes gets one quick check, started detached so the builder's next session is never held (`bin/fm-session-runner.sh check`).
 It runs the cross-family review profile `config/crew-dispatch.json` names for the builder's provider family (the rule whose `facts` hold `review:<family>`, its first profile) headless, read-only, and in the build's worktree, on three things only: the item's Done-when line from the spec, the plan's `Test:` line, and the session's diff.
 Pi and Claude profiles have a headless form; any other, a rule that waits for the captain per job, or a missing rule skips the check with its reason.
-A gap it finds goes to the next session's note, to be fixed first and recorded in the notes; gaps found after the last session join review round one.
+Each gap it finds becomes an entry (`G1`, `G2`, ...) in the task's [standing record](#standing-instructions-and-open-gaps), which every launch puts into the worker's instructions.
+A gap is handed to every later session, to be fixed first, until the committed `PROGRESS.md` ticks it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when a review round is handed over join that round as findings.
 `quick-check=0` turns the checks off.
+
+### Standing instructions and open gaps
+
+A relaunch carries one progress note, its own: `bin/fm-control.sh relaunch --note` replaces the note before it, and the task's own brief is never rewritten.
+What must outlive one session goes into the task's standing record instead, and every launch and relaunch of the task, session by session or not, puts each open entry into the worker's instructions after the task's own brief.
+`bin/fm-standing.sh <task-id> add "<text>"` records a standing instruction, such as a model change, a hold, or an added item, and prints its id; `bin/fm-standing.sh <task-id> resolve <entry-id>` closes one; `list` shows what is open.
+Quick-check gaps are entries of the same record, added and closed by the runner.
+`bin/fm-standing-lib.sh` owns the record, `data/<task-id>/standing.jsonl`.
 
 ### Review rounds
 
@@ -633,6 +671,10 @@ When round two holds a partial finding and the build is planned, its fix session
 Either way the session's record and the report give the model and why.
 A third round is refused.
 A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
+When round two has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the diff of their fixes at the pull request's head, and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
+A run starts the check itself when round two's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
+A failed fix goes back once, as `F2.<k>` lines under a `## Review round 2 fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
+`bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
 
 ### Pi sessions
 
@@ -673,7 +715,7 @@ A script-scored climb's scorer prints a number; a judged climb's change is compa
 
 ### A climb's spec
 
-Scaffold the brief with `--spec-build` as for any spec build ([Spec builds and the opt-in](#spec-builds-and-the-opt-in)), and carry the spec's text in its intent.
+Scaffold the brief with `--spec-build` as for any spec build ([Spec builds and the opt-in](#spec-builds-and-the-opt-in)), naming the spec; a climb launched with `--spec none` carries the spec's text in its intent instead.
 The brief's `## Climb build` part tells the task's own window to end its first turn at once, leave the branch and the scorer alone while the climb runs, and open the pull request when its delivery note says the target was reached.
 Firstmate reads these lines from the spec:
 
@@ -2204,10 +2246,33 @@ A Claude account's connected claude.ai services, such as brokerage order entry, 
 Every Claude ship and scout that [`bin/fm-spawn.sh`](../bin/fm-spawn.sh) launches starts without them: its per-launch `--settings` JSON carries `"disableClaudeAiConnectors": true`, on a first spawn and every relaunch, under any worker account.
 A [T3 Code](t3code-backend.md) worker, whose command T3 owns, carries the same key in its worktree's `.claude/settings.local.json`.
 Claude Code honors the key as true from any settings source, so a project or user settings file cannot turn the connectors back on, and there is no switch to keep them.
-The key leaves local MCP servers, Claude in Chrome, skills, and plugins as they were.
+The key leaves local MCP servers, Claude in Chrome, skills, and plugins as they were; [builder skills](#builder-skills-configbuilder-skills) owns which skills and plugins a worker starts with.
 A raw launch command carries no Firstmate settings, so it keeps whatever its own command and settings load.
 A running worker keeps the tools it started with until it is next relaunched.
 The main firstmate and secondmates follow the [supervisor start cuts](#supervisor-start-cuts-configsupervisor-claude-keep) instead.
+
+## Builder skills (config/builder-skills)
+
+A builder - the ship worker that builds a spec - and the scouts and reviewers that serve it start with only the skills one inventory gives its project, not every skill installed for the user, every plugin, and every planning skill its repository holds.
+The inventory is `config/builder-skills.toml` on the main branch of the repository that keeps it; [`bin/fm-builder-skills-lib.sh`](../bin/fm-builder-skills-lib.sh) owns its shape, how a project's list is worked out, the read with its retry and last good copy, and the Claude and Pi launch flags.
+A home turns this on with `config/builder-skills`, one `key=value` per line:
+
+| Key | Meaning |
+| --- | --- |
+| `inventory-checkout` | A checkout whose GitHub origin identifies which repository to read at `main`; the read neither fetches into the checkout nor trusts local tracking refs |
+| `inventory-repo` | `<owner>/<repo>` read from GitHub at `main`; overrides the checkout's origin and also works without a checkout |
+| `board` | The Bridge board command alerts go through; without it, `climb-board` in `config/session-runner` |
+| `alert-project` | The Bridge project the alerts are filed under |
+
+With no inventory key, every launch is as it was.
+It applies to ships and scouts on Claude and Pi, at every first launch and relaunch, and never to secondmates, the main session, or a raw launch command.
+A forge read that keeps failing for three minutes uses the last good copy (`state/builder-skills.inventory.toml`) and raises one Bridge alert; a home with no copy at all refuses the launch or relaunch as `needs-decision [builder-skills-inventory]`, before the old agent stops.
+A listed skill with no folder, a Claude start record that cannot be read, or a Pi without the flags each raises one alert, and the worker starts anyway.
+The list each launch worked out is kept in `data/<task-id>/builder-skills.tsv`.
+`tests/fm-builder-skills-live.test.sh` checks every installed harness against it with no model call ([verification](verification/runtime-backends.md#builder-skills)).
+
+`bin/fm-builder-drift.sh` checks every home's builders against the inventory, the four base rules, and the Claude account's connected services, starting each kind of builder as a launch does and stopping before any prompt, and raises one Bridge alert per difference or unreachable home.
+It reads the homes from `config/builder-drift`, one `<name> <path>` or `<name> ssh:<host>:<path>` per line, and runs daily once `bin/fm-builder-drift.sh install` has installed its LaunchAgent; the script's header owns what it compares and its output.
 
 ## Supervisor start cuts (config/supervisor-claude-keep)
 
@@ -2476,6 +2541,7 @@ When the file exists, `bin/fm-brief.sh` appends its text verbatim as the scaffol
 
 An absent or blank file changes nothing, while a present path that is not a readable regular file, or text carrying its own `Delivery contract: mode=` line, stops the scaffold before anything is written.
 The text is static and never executed or expanded; secondmate charters never take it, and the file is local to each home rather than part of secondmate inherited configuration.
+The four base rules every ship and scout worker starts from are not home additions: the worker role contract that opens every launch brief carries them on every harness and in every home, at a first launch and at every relaunch (`fm_brief_base_rules` in `bin/fm-dod-lib.sh` owns their wording), so this file never repeats them.
 
 `bin/fm-brief.sh`'s header owns the placement rule and its safety argument.
 

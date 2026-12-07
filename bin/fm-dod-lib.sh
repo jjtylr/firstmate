@@ -142,6 +142,12 @@
 # session does not register the skill, such as one in another project's
 # worktree, cannot, so the role also names the file as the fallback to read;
 # the Claude launch grants the skills directory that holds it.
+# fm_brief_base_rules owns the four base rules every ship and scout worker
+# starts from, on every harness, at a first launch and at every relaunch.
+# fm_brief_worker_role prints them last, after its identity lines, so they
+# precede every section of the brief. They are stated here once: a brief, a
+# home's config/brief-include.md, or a check that compares them reads this
+# function and never carries a second copy.
 # fm_ship_rule_one owns the mode-specific first ship safety rule shared by an
 # ordinary ship brief and the durable contract written during scout promotion.
 # It takes the same optional trailing forge argument, because the rule that keeps
@@ -158,6 +164,15 @@
 # shellcheck source=bin/fm-external-review-lib.sh
 . "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-external-review-lib.sh"
 
+fm_brief_base_rules() {
+  cat <<'EOF'
+- A shared Mac. Other agents and live apps run on this Mac. Stop only what you started, by its own id. Remove the containers and volumes you made. Never edit or restart a live checkout.
+- For good. Never do anything that loses data for good. Stop and report it as a decision.
+- Secrets. Never write a secret's value in code, config, a command, a log or a report.
+- What you write. Write pull requests and reports in plain words, for someone who did not watch: what the thing is, what changed, why it matters. Don't quote Josh.
+EOF
+}
+
 fm_brief_worker_role() {  # <state-dir> <task-id> <code-root>
   local state=$1 task_id=$2 root=$3
   cat <<'EOF'
@@ -173,6 +188,33 @@ When this task works on Firstmate itself, the repository root `AGENTS.md` (also 
 Project instructions still govern the work wherever they do not conflict with this worker identity, including `CONTRIBUTING.md` and `firstmate-coding-guidelines` for Firstmate changes.
 EOF
   printf "If the \`firstmate-coding-guidelines\` skill name does not resolve in this session, read \`%s/.agents/skills/firstmate-coding-guidelines/SKILL.md\` instead.\n" "$root"
+  printf '%s\n' 'Base rules for every task:'
+  fm_brief_base_rules
+}
+
+# fm_brief_progress_notes_cut <none|last>: a brief on stdin, printed without the
+# `## Progress note (` sections an earlier relaunch appended to it, each running
+# to the next heading of level one or two. bin/fm-control.sh no longer appends
+# them: a relaunch's one note is data/<id>/progress-note.md, which
+# bin/fm-spawn.sh renders after the brief. With `last`, the newest appended
+# section is kept, for a task relaunched before that file existed.
+fm_brief_progress_notes_cut() {  # <none|last>
+  awk -v keep="$1" '
+    { lines[NR] = $0 }
+    /^## Progress note \(/ { notes++ }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] ~ /^## Progress note \(/) {
+          k++
+          skip = !(keep == "last" && k == notes)
+          if (skip) while (n > 0 && out[n] !~ /[^[:space:]]/) n--
+        } else if (skip && lines[i] ~ /^##?[[:space:]]/) {
+          skip = 0
+        }
+        if (!skip) out[++n] = lines[i]
+      }
+      for (i = 1; i <= n; i++) print out[i]
+    }'
 }
 
 # Return 0 when <mode> is one of the two publishing modes, whose Definition of

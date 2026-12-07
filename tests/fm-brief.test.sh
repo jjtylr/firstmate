@@ -241,6 +241,41 @@ test_ship_modes_generate_clean_briefs() {
   pass "fm-brief.sh: no-mistakes/direct-PR/local-only briefs generate cleanly, and ship and scout briefs teach the wait tag"
 }
 
+# How long a check may run is the builder's call: every ship brief, in each
+# delivery mode, carries the time-limit rule and no rule asking for approval
+# before a long test, with a home's own brief additions present too.
+asks_before_long_checks() {  # <file> [grep-flag]: print the lines that ask first
+  grep -Ei ${2:+"$2"} 'offer [^.]{0,40}(check|test|its (time|duration))|default(ing)? (is |to )?no|(approval|yes|permission)[^.]{0,60}(long|slow|lengthy) (check|test|run)|(long|slow|lengthy) (check|test|run)[^.]{0,60}(approval|yes|permission)' "$1"
+}
+
+test_long_checks_are_the_builders_call() {
+  local home id mode brief rule
+  home="$TMP_ROOT/long-checks-home"
+  write_registry "$home"
+  mkdir -p "$home/config"
+  printf '%s\n' 'Prefer small commits.' 'Write reports in plain words.' > "$home/config/brief-include.md"
+  rule='9. Before a check expected to run more than a few minutes, state how long it should take, and stop it when it runs well past that.'
+  for id_mode in "long-nomistakes-b1:no-mistakes" "long-directpr-b2:direct-PR" "long-localonly-b3:local-only"; do
+    id=${id_mode%%:*}
+    mode=${id_mode##*:}
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj --mode "$mode" >/dev/null 2>&1 \
+      || fail "fm-brief.sh $id --mode $mode should exit 0"
+    brief="$home/data/$id/brief.md"
+    assert_grep 'Prefer small commits.' "$brief" "$id: the home's additions are not in the brief"
+    grep -qxF "$rule" "$brief" || fail "$id: the brief does not carry the time-limit rule"
+    ! asks_before_long_checks "$brief" \
+      || fail "$id: the brief asks for approval before a long test: $(asks_before_long_checks "$brief" -n | head -n 3)"
+  done
+  # The detector finds the rule in the forms it has taken.
+  printf '%s\n' 'offer any check over a few minutes first, with its time and what it protects, defaulting to no' > "$TMP_ROOT/long-rule-1"
+  printf '%s\n' 'Before any check expected to exceed a few minutes, offer firstmate its duration and what it protects; the default is no.' > "$TMP_ROOT/long-rule-2"
+  printf '%s\n' 'Get approval before running a long test.' > "$TMP_ROOT/long-rule-3"
+  for rule in 1 2 3; do
+    asks_before_long_checks "$TMP_ROOT/long-rule-$rule" >/dev/null || fail "the detector missed approval rule form $rule"
+  done
+  pass "fm-brief.sh: every ship brief leaves long checks to the builder, with a time limit and no approval rule"
+}
+
 # --forge forgejo is the Forgejo value of the project's registered forge binding
 # (bin/fm-project-mode.sh --forge), passed at intake exactly like --mode. It
 # names tea instead of gh-axi in the ship brief's forge-CLI rule and in the
@@ -1853,11 +1888,55 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
+# A direct-PR ship never runs the pipeline, so of the daemon part it keeps only
+# the one sentence that still binds it. A no-mistakes ship keeps the daemon
+# diagnostics it needs, and the worktree-pool part is whole in both.
+test_direct_pr_brief_keeps_one_daemon_sentence() {
+  local home direct nm pool_direct pool_nm
+  home="$TMP_ROOT/daemon-part-home"
+  mkdir -p "$home/data"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-daemon-direct alpha --mode direct-PR >/dev/null 2>&1 \
+    || fail "fm-brief.sh --mode direct-PR exited non-zero"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-daemon-nm alpha --mode no-mistakes >/dev/null 2>&1 \
+    || fail "fm-brief.sh --mode no-mistakes exited non-zero"
+  direct="$home/data/brief-daemon-direct/brief.md"
+  nm="$home/data/brief-daemon-nm/brief.md"
+
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  grep -qxF '   - Never stop, restart or update the shared `no-mistakes` daemon.' "$direct" \
+    || fail "a direct-PR brief does not carry the one daemon sentence"
+  assert_no_grep "no-mistakes daemon status" "$direct" "a direct-PR brief still tells its worker to diagnose the daemon"
+  assert_no_grep "no-mistakes axi status" "$direct" "a direct-PR brief still names the pipeline status command"
+  assert_no_grep "{the daemon error}" "$direct" "a direct-PR brief still carries the daemon-error report line"
+  assert_no_grep "socket refus" "$direct" "a direct-PR brief still carries the socket diagnostics"
+  assert_no_grep "reattach and keep" "$direct" "a direct-PR brief still tells its worker to reattach to a run"
+  [ "$(awk '/^7\. Never administer/,/^8\. /' "$direct" | grep -c 'no-mistakes')" = 1 ] \
+    || fail "a direct-PR brief's shared-infrastructure rule names the daemon in more than its one sentence"
+
+  assert_grep "no-mistakes daemon status" "$nm" "a no-mistakes brief lost its daemon diagnostics"
+  assert_grep "no-mistakes axi status" "$nm" "a no-mistakes brief lost the pipeline status command"
+  assert_grep "{the daemon error}" "$nm" "a no-mistakes brief lost the daemon-error report line"
+  assert_grep "Only after ruling out socket refusal" "$nm" "a no-mistakes brief lost the reattach rule"
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  assert_no_grep 'Never stop, restart or update the shared `no-mistakes` daemon.' "$nm" \
+    "a no-mistakes brief got the short daemon sentence instead of its diagnostics"
+
+  pool_direct=$(awk '/^   - The worktree pool/,/^8\. /' "$direct")
+  pool_nm=$(awk '/^   - The worktree pool/,/^8\. /' "$nm")
+  [ -n "$pool_nm" ] || fail "a no-mistakes brief has no worktree-pool part to compare"
+  [ "$pool_direct" = "$pool_nm" ] || fail "the worktree-pool part differs between a direct-PR and a no-mistakes brief"
+  assert_grep "that it is free, and returning your own worktree is firstmate's job at cleanup, not yours." "$direct" \
+    "a direct-PR brief's worktree-pool part is cut short"
+  assert_grep "the daemon touched, append" "$direct" "a direct-PR brief lost the way out for a genuine need"
+  pass "fm-brief.sh: a direct-PR brief keeps one daemon sentence, a no-mistakes brief its diagnostics, and both the whole worktree-pool part"
+}
+
 test_script_parses
 test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
 test_help_names_declared_fact_lines
 test_ship_modes_generate_clean_briefs
+test_long_checks_are_the_builders_call
 test_forge_selection_renders_correct_cli
 test_forge_external_renders_the_review_rail
 test_ship_mode_is_required_and_closed_set
@@ -1898,4 +1977,5 @@ test_branch_prefix_is_refused_where_it_does_not_apply
 test_branch_prefix_value_is_validated
 test_branch_prefix_command_is_shell_safe
 test_crewmate_scaffolds_forbid_pool_administration
+test_direct_pr_brief_keeps_one_daemon_sentence
 test_browser_session_is_named_bundled_and_closed

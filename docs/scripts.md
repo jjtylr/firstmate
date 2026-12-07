@@ -30,6 +30,13 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-supervisor-clear.sh` | Give main and each second mate a fresh conversation once theirs passes the set size, after it saves its open work |
 | `fm-session-runner.sh` | Run session-by-session spec builds (planning session, one item per session, quick checks, review rounds), stopping at the caps, and print a run's summary |
 | `fm-session-runner-lib.sh` | Session-by-session build rules, spec-line and `PROGRESS.md` reading, model choice, quick checks, review rounds, and session records |
+| `fm-spec-snapshot-lib.sh` | The one read of a spec build's tracker issue per session start: its copies, the build's expected shape and numbering, and the cases that start no session |
+| `fm-standing.sh` | Add, resolve, or list a task's standing instructions, which every later launch of the task gives its worker until each is resolved |
+| `fm-standing-lib.sh` | A task's standing record of instructions and open quick-check gaps, and the launch-brief section that lists them |
+| `fm-builder-skills-lib.sh` | The skills a builder, and the scouts and reviewers that serve it, start with: the inventory read, each project's list, and the Claude and Pi launch flags |
+| `fm-builder-drift.sh` | Check every home's builders against the inventory, the four base rules, and the Claude account's services, with one Bridge alert per difference; installs its daily macOS LaunchAgent |
+| `fm-fix-check-lib.sh` | The fix check of review round two's critical findings: a fresh reviewer at the pull request's head, its record, and the merge gate's pin |
+| `fm-board-lib.sh` | One Bridge alert from firstmate's own scripts, with a same-day sender id so a retry stays one alert |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |
 | `fm-remote-job-worker.sh` | Long-lived remote queue worker for tracked `fm-*.sh` commands in the account runtime |
@@ -40,7 +47,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-captain-hold.sh`     | Hold tasks for the captain, record the captain's answers, gate investigation completion, settle declared holds from forge PR evidence, and report record divergence between the status log and the backlog |
 | `fm-decision-hold.sh`    | One-release compatibility shim mapping the retired decision commands onto fm-captain-hold.sh |
 | `fm-brief.sh`            | Scaffold ship (explicit `--mode`, plus the project's registered `--forge` and `--pr`), scout, secondmate-charter, and Herdr-lab briefs, with Captain's intent and Firstmate spec subsections on ship/scout |
-| [`fm-dod-lib.sh`](../bin/fm-dod-lib.sh) | Own ship/scout worker role scope, ship definitions of done, the named-head reachability gate on ship `done:` acceptance, and the no-mistakes `--intent` contract |
+| [`fm-dod-lib.sh`](../bin/fm-dod-lib.sh) | Own ship/scout worker role scope and the four base rules it ends with, ship definitions of done, the named-head reachability gate on ship `done:` acceptance, and the no-mistakes `--intent` contract |
 | `fm-brief-heading-lib.sh` | Single owner of reading a brief's sections, shared by the `--intent` contract, spawn and promotion validation, and `fm-dispatch-resolve.sh` |
 | `fm-herdr-lab.sh`        | Provision and guardedly operate an isolated, never-default Herdr lab session         |
 | `fm-herdr-lab-viewer.py` | The pty engine behind `fm-herdr-lab.sh viewer`: one real foreground Herdr client on a non-zero window grid |

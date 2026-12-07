@@ -1,0 +1,316 @@
+# shellcheck shell=bash
+# fm-fix-check-lib.sh - the fix check of review round two's critical findings.
+# Sourced by bin/fm-session-runner-lib.sh, never executed;
+# `bin/fm-session-runner.sh fix-check <task-id>` is the command, and the
+# merge gate in bin/fm-pr-merge.sh reads the record.
+#
+# WHY. Review rounds stop at two (bin/fm-session-runner-lib.sh "REVIEW
+# ROUNDS"), so nothing looked again at the fixes of round two's critical
+# findings before the pull request merged. A fresh reviewer now reads only
+# those findings and the diff of their fixes at the pull request's head.
+#
+# WHEN. fm_session_runner_review writes the record when round two has at
+# least one `critical:` finding, for a session-by-session run and for a spec
+# build run as one conversation alike. For a run, the pass that sees round
+# two's fresh `done` line starts the check detached instead of finishing the
+# run, and the first pass after the check passes finishes it. A climb
+# finishes by rescoring its fixes, as before, and firstmate runs its check
+# once the rescored version is delivered, as for a one-conversation build. For a one-conversation build firstmate
+# runs the command once the worker has pushed its fixes and reported done; the
+# merge gate refuses until it passes, so it cannot be forgotten.
+#
+# RECORD. state/<id>.fix-check, key=value:
+#   required=1     a fix check must pass before the pull request merges
+#   base=<sha>     the branch tip when round two was handed over; the diff
+#                  the reviewer reads runs from here to the checked head
+#   state=due | queued | running | pass | fail | error | stopped
+#   fails=<n>      checks that found a fix not done (two stop the build)
+#   fail_head=<sha> latest head found not fixed; a retry needs a new head
+#   started=<epoch> when the check was queued or claimed
+#   pid, attempt   live owner and unique claim of a running check
+#   head=<sha>     the head the latest check read
+#   pass_head=<sha> the head a pass holds for, and only that head
+#   reason=<text>  why the latest check could not run (state=error)
+#
+# THE CHECK (fm_fix_check_run). It reads the pull request's head from the
+# forge, gives a fresh headless, read-only reviewer (the review profile of
+# the builder's family, as a quick check uses) only round two's critical
+# findings, from data/<id>/review-2.md, and `git diff <base>..<head>`, within
+# the quick check's time limit. The answer is one `R2.<k>: FIXED` or
+# `R2.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass`
+# or `VERDICT: fail`. Anything else is an error: it does not count as a failed
+# fix, it tells firstmate once, and the check is run again by hand.
+#   pass   records pass_head; a run's next pass finishes it.
+#   fail   the first writes data/<id>/fix-check-1.md, the findings still open
+#          as `- [ ] F2.<k>. ...` lines for a `## Review round 2 fix check`
+#          heading in PROGRESS.md; a run starts one more fix session on it,
+#          and for a one-conversation build firstmate sends the file to the
+#          worker. The second stops the build (state=stopped; a run stops as
+#          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
+#          and tells the architect of the spec's repository on the Bridge
+#          (`<board command> tell --to architect-<repo> <note> --id
+#          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
+#          without one, or a send that fails, gets a wake carrying the note.
+# Each check writes its prompt and answer under data/<id>/fix-check/.
+
+_fm_fc_rec() { printf '%s/%s.fix-check' "$1" "$2"; }
+
+fm_fix_check_get() {  # <state> <id> <key>
+  sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
+}
+
+fm_fix_check_set() {  # <state> <id> <key=value>...
+  local file
+  file=$(_fm_fc_rec "$1" "$2")
+  shift 2
+  _fm_sr_kv_write "$file" "$@"
+}
+
+# fm_fix_check_due <state> <id>: succeed when a fix check is required and has
+# not passed.
+fm_fix_check_due() {
+  [ "$(fm_fix_check_get "$1" "$2" required)" = 1 ] && [ "$(fm_fix_check_get "$1" "$2" state)" != pass ]
+}
+
+# fm_fix_check_require <state> <id> <base>: round two has critical findings.
+fm_fix_check_require() {
+  fm_fix_check_set "$1" "$2" required=1 "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+}
+
+# fm_fix_check_findings <data> <id>: round two's critical findings, one
+# "R2.<k>\t<text>" line each.
+fm_fix_check_findings() {
+  sed -n 's/^- \[ \] \(R2\.[0-9][0-9]*\)\. critical: \(.*\)$/\1\t\2/p' "$1/$2/review-2.md" 2>/dev/null
+}
+
+# _fm_fc_architect <meta> <data> <id>: the repository whose architect hears of
+# a stop: the spec's, from the task record or the brief's Spec line, else the
+# project's own directory name.
+_fm_fc_architect() {
+  local spec brief
+  spec=$(fm_meta_get "$1" spec | sed -n 's|^[^/#]*/\([^/#]*\)#[0-9][0-9]*$|\1|p')
+  if [ -z "$spec" ]; then
+    brief=$(fm_session_runner_brief "$2" "$3") || brief=
+    [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | sed -n 's|.*https://github\.com/[^/ ]*/\([^/ ]*\)/issues/[0-9].*|\1|p')
+  fi
+  [ -n "$spec" ] || spec=$(basename "$(fm_meta_get "$1" project)")
+  printf '%s\n' "$spec"
+}
+
+# _fm_fc_error <state> <id> <reason>: a check that could not run.
+_fm_fc_error() {
+  fm_fix_check_set "$1" "$2" state=error "reason=$3" started= pid= attempt=
+  fm_wake_append check "session-runner:$2:fix-check-error:$(fm_fix_check_get "$1" "$2" fails)" \
+    "check: session-runner $2: the fix check of review round two's critical fixes could not run ($3); it counts as no failed fix, and the pull request cannot merge until it passes: run bin/fm-session-runner.sh fix-check $2" \
+    2>/dev/null || true
+  printf 'error: the fix check could not run: %s\n' "$3" >&2
+  return 1
+}
+
+# _fm_fc_locked <state> <command...>: run it under the home's session-runner
+# lock, so a pass never reads a half-made decision.
+_fm_fc_locked() {
+  local lock=$1/.session-runner.lock rc
+  shift
+  fm_lock_acquire_wait_bounded "$lock" 120 || { echo "error: a session-runner pass held its lock for two minutes" >&2; return 1; }
+  "$@" && rc=0 || rc=$?
+  fm_lock_release "$lock" >/dev/null 2>&1 || true
+  return "$rc"
+}
+
+# _fm_fc_live <state> <id>: a running claim still has its owner.
+_fm_fc_live() {
+  local pid
+  pid=$(fm_fix_check_get "$1" "$2" pid)
+  case "$pid" in '' | 0 | *[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+# Claim and finish both use the same lock as the runner pass. A result from a
+# superseded review cannot write anything, including its retry note or wake.
+_fm_fc_claim() {  # <state> <id> <attempt> <now>
+  local current
+  current=$(fm_fix_check_get "$1" "$2" state)
+  if [ "$(fm_fix_check_get "$1" "$2" required)" != 1 ]; then
+    echo "error: $2 has no fix check due: review round two had no critical finding" >&2
+    return 1
+  fi
+  if [ "$current" = stopped ]; then
+    echo "error: $2 stopped after its second failed fix check; it needs a decision, not another check" >&2
+    return 1
+  fi
+  if [ "$current" = running ] && _fm_fc_live "$1" "$2"; then
+    echo "error: $2 already has a running fix check" >&2
+    return 1
+  fi
+  fm_fix_check_set "$1" "$2" state=running "pid=$$" "attempt=$3" "started=$4" reason=
+}
+
+_fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
+  if [ "$(fm_fix_check_get "$1" "$2" state)" != running ] || [ "$(fm_fix_check_get "$1" "$2" attempt)" != "$3" ]; then
+    echo "error: $2 fix check was superseded; its result was ignored" >&2
+    return 1
+  fi
+  shift 3
+  "$@"
+}
+
+# fm_fix_check_run <config> <state> <data> <meta> <id> <now>: run one fix
+# check and act on it. Prints what it decided; returns 1 when the check could
+# not run or the build is already stopped.
+fm_fix_check_run() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open
+  local attempt=$$.$now.$RANDOM
+  local -a finish=(_fm_fc_locked "$state" _fm_fc_finish "$state" "$id" "$attempt")
+  _fm_fc_locked "$state" _fm_fc_claim "$state" "$id" "$attempt" "$now" || return 1
+  url=$(fm_meta_get "$meta" pr)
+  [ -n "$url" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" 'the task records no pull request'; return 1; }
+  head=$(fm_run_timed 60 gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
+  printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' && [[ "$head" != *$'\n'* ]] \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" "the head of $url could not be read from the forge"; return 1; }
+  if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ]; then
+    "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
+    printf 'fix check: already passed at %s\n' "$head"
+    return 0
+  fi
+  if [ "$(fm_fix_check_get "$state" "$id" fail_head)" = "$head" ]; then
+    "${finish[@]}" fm_fix_check_set "$state" "$id" state=fail started= pid= attempt= || return 1
+    printf 'error: the fix check already failed at %s; push the next fixes before checking again\n' "$head" >&2
+    return 1
+  fi
+  findings=$(fm_fix_check_findings "$data" "$id")
+  [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-2.md lists no critical finding"; return 1; }
+  base=$(fm_fix_check_get "$state" "$id" base)
+  wt=$(fm_meta_get "$meta" worktree)
+  git -C "$wt" cat-file -e "$head^{commit}" 2>/dev/null \
+    || fm_run_timed 60 git -C "$wt" fetch -q origin "$head" >/dev/null 2>&1 \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" "the pull request's head $head is not in the task's local copy and could not be fetched"; return 1; }
+  git -C "$wt" cat-file -e "$base^{commit}" 2>/dev/null \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" "round two's base commit ${base:-(none)} is not in the task's local copy"; return 1; }
+  profile=$(_fm_sr_review_profile "$config" "$(fm_meta_get "$meta" harness)" "$(fm_meta_get "$meta" model)") \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" "$profile"; return 1; }
+  IFS=$'\t' read -r ph pm pe <<< "$profile"
+  dir=$data/$id/fix-check
+  mkdir -p "$dir"
+  n=$(( $(find "$dir" -name '*.prompt.md' 2>/dev/null | wc -l | tr -d ' ') + 1 ))
+  prompt=$dir/$n.prompt.md
+  {
+    printf 'You are checking, once, whether the fixes for some review findings really fix them.\n'
+    printf 'A review of a pull request found the critical problems below, and the builder then pushed fixes.\n'
+    printf 'Judge each finding only by the change below. Review nothing else, run nothing, and change no files.\n\n'
+    printf 'The findings:\n\n'
+    printf '%s\n' "$findings" | awk -F '\t' '{ print "- " $1 ": " $2 }'
+    printf '\nThe fixes (git diff %s..%s):\n\n```diff\n' "${base:0:12}" "${head:0:12}"
+    git -C "$wt" diff "$base" "$head" 2>/dev/null | head -c 200000
+    printf '\n```\n\n'
+    printf 'You may read files under this directory to see code in full; it may not be at that head, so the diff above is what you judge.\n\n'
+    printf 'Answer with one line per finding, in this exact shape, and then a last line, with nothing after it:\n\n'
+    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": FIXED" }' | head -n 1
+    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
+    printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
+  } > "$prompt"
+  _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
+  answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
+  printf '%s\n' "$answer" > "$dir/$n.answer.md"
+  if [ "$rc" != 0 ] || ! parsed=$(_fm_fc_answer "$findings" "$dir/$n.answer.md"); then
+    "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
+    return 1
+  fi
+  verdict=${parsed%%$'\n'*}
+  if [ "$verdict" = pass ]; then
+    "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
+    printf 'fix check: passed at %s; it holds only for that head\n' "$head"
+    return 0
+  fi
+  open=${parsed#*$'\n'}$'\n'
+  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url"
+}
+
+# _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
+# line per known finding and a final verdict consistent with all answers.
+_fm_fc_answer() {
+  awk '
+    NR == FNR {
+      key = $0; sub(/\t.*/, "", key)
+      if (key in findings) bad = 1
+      order[++count] = key
+      findings[key] = substr($0, length(key) + 2)
+      next
+    }
+    verdict != "" { bad = 1; next }
+    /^VERDICT: (pass|fail)$/ { verdict = substr($0, 10); next }
+    {
+      key = $0; sub(/:.*/, "", key)
+      answer = substr($0, length(key) + 1)
+      if (!(key in findings) || seen[key]++) { bad = 1; next }
+      if (answer == ": FIXED") next
+      if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
+        sub(/^: NOT FIXED - [[:space:]]*/, "", answer)
+        open[key] = answer
+        failed = 1
+      } else bad = 1
+    }
+    END {
+      if (bad || !count || verdict != (failed ? "fail" : "pass")) exit 1
+      for (i = 1; i <= count; i++) if (!seen[order[i]]) exit 1
+      print verdict
+      for (i = 1; i <= count; i++) {
+        key = order[i]
+        if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+      }
+    }' <(printf '%s\n' "$1") "$2"
+}
+
+_fm_fc_pass() {  # <state> <data> <id> <head>
+  fm_fix_check_set "$1" "$3" state=pass "head=$4" "pass_head=$4" started= pid= attempt= reason=
+}
+
+_fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url>
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 fails run=0 mark note cmd repo
+  fails=$(( $(fm_fix_check_get "$state" "$id" fails) + 1 ))
+  [ ! -f "$(_fm_sr_rec "$state" "$id")" ] || run=1
+  if [ "$fails" -lt 2 ]; then
+    {
+      printf '# Review round 2 fix check of %s\n\n' "$id"
+      printf 'The fix check found these critical findings of review round 2 not fixed at %s.\n' "${head:0:12}"
+      # shellcheck disable=SC2016 # the backticks are literal Markdown
+      printf 'Fix them as PROGRESS.md lines under `## Review round 2 fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n'
+      printf '%s' "$open"
+    } > "$data/$id/fix-check-$fails.md"
+    if [ "$run" = 1 ]; then
+      mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
+      fm_session_runner_set "$state" "$id" phase=review review_pending=1 "round_mark=${mark:-0}" fix_check=1 outcome=running reason=
+    fi
+    # The state is written last, so whoever reads it finds the rest done.
+    fm_fix_check_set "$state" "$id" state=fail "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
+    if [ "$run" = 1 ]; then
+      printf 'fix check: failed at %s; one more fix session starts on %s\n' "$head" "$data/$id/fix-check-$fails.md"
+    else
+      printf 'fix check: failed at %s; %s is not run session by session, so send %s to its worker (bin/fm-send.sh), and run this check again once it reports done\n' \
+        "$head" "$id" "$data/$id/fix-check-$fails.md"
+    fi
+    return 0
+  fi
+  note="The build $id stopped: the fixes for review round two's critical findings failed their fix check twice, the second time at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | sed 's/^- \[ \] //' | paste -sd ';' - | sed 's/;/; /g')"
+  if [ "$run" = 1 ]; then
+    _fm_sr_stop "$state" "$data" "$id" "review round two's critical fixes failed their fix check twice; its architect is told"
+  else
+    fm_wake_append check "session-runner:$id:fix-check-stopped" "check: session-runner $id: $note" 2>/dev/null || true
+  fi
+  repo=$(_fm_fc_architect "$meta" "$data" "$id")
+  cmd=$(fm_board_command "$config")
+  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "fixcheck-$id" >/dev/null 2>&1; then
+    fm_wake_append check "board-tell:fixcheck-$id" \
+      "check: board-tell fixcheck-$id: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
+  fi
+  fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
+  printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is told\n' "$head" "$repo"
+  return 0
+}
+
+if ! declare -F fm_board_command >/dev/null; then
+  # shellcheck source=bin/fm-board-lib.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/fm-board-lib.sh"
+fi

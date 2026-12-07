@@ -2783,6 +2783,7 @@ SH
     if [ "$brief_kind" = heading ]; then
       assert_grep 'Follow the project instructions' "$prompt" "$kind command dropped the authored role section"
     fi
+    fm_test_assert_base_rules "$prompt" "$brief_kind $kind codex prompt" "$CASE_DIR/brief-before"
     cmp -s "$CASE_DIR/brief-before" "$HOME_DIR/data/$id/brief.md" || fail "spawn rewrote the authored brief"
     if [ "${FM_TEST_EVIDENCE:-0}" = 1 ]; then
       printf '# evidence begin: %s %s worker\n%s\n' "$brief_kind" "$kind" "$out"
@@ -2793,6 +2794,143 @@ SH
   done
   done
   pass "fm-spawn: actual ship/scout launch commands deliver the worker role contract"
+}
+
+# The four base rules reach a builder on Claude and on Pi as part of the role
+# contract, in every ship mode and for a scout. Each harness is handed its brief
+# differently - Pi as a launch argument, Claude as a record its doorbell names -
+# so the launch command is run with a stand-in that records what it was given,
+# and the brief is read back the way that harness reads it.
+test_worker_launch_delivers_the_four_base_rules() {
+  local rec id out launch harness kind brief_kind brief content prompt tmp
+  for harness in claude pi; do
+  for brief_kind in scaffold legacy heading; do
+  for kind in no-mistakes direct-PR local-only scout; do
+    [ "$brief_kind" = heading ] && [ "$kind" != no-mistakes ] && continue
+    id="base-rules-$harness-$brief_kind-$kind"
+    rec=$(make_spawn_case "$id" "$harness")
+    read_case_record "$rec"
+    brief="$HOME_DIR/data/$id/brief.md"
+    if [ "$brief_kind" != scaffold ]; then
+      # A brief written by hand, and one whose author gave it a role section of
+      # its own: the contract still comes first, and its rules before either.
+      fm_test_spawn_brief "$HOME_DIR" "$id"
+      [ "$brief_kind" != heading ] || printf '\n# Worker role\nFollow the project instructions.\n' >> "$brief"
+    else
+      if [ "$kind" = scout ]; then
+        FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --scout >/dev/null || fail "scout scaffold failed"
+      else
+        FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode "$kind" >/dev/null || fail "$kind scaffold failed"
+      fi
+      content=$(cat "$brief")
+      content=${content//'{TASK}'/brief for $id}
+      content=${content//'{FIRSTMATE_SPEC}'/Exercise the spawn behavior under test.}
+      printf '%s\n' "$content" > "$brief"
+    fi
+    if [ "$kind" = scout ]; then
+      out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
+    else
+      out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode "$kind" --yolo off)
+    fi
+    expect_code 0 "$?" "$harness $brief_kind $kind worker spawn failed: $out"
+    fm_test_assert_base_rules "$HOME_DIR/data/$id/launch-brief.md" "$harness $brief_kind $kind launch brief" "$brief"
+    launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
+    prompt="$CASE_DIR/prompt"
+    fm_test_argument_recorder "$FAKEBIN_DIR/$harness"
+    FM_TEST_ARGUMENTS="$CASE_DIR/arguments" PATH="$FAKEBIN_DIR:$PATH" bash -c "$launch" ||
+      fail "could not run the $harness $brief_kind $kind launch command"
+    fm_test_delivered_brief "$harness" "$CASE_DIR/arguments" "$HOME_DIR/state" "$prompt" "$harness $brief_kind $kind launch"
+    fm_test_assert_base_rules "$prompt" "$harness $brief_kind $kind brief as the harness receives it" "$brief"
+    assert_grep "brief for" "$prompt" "the $harness $brief_kind $kind launch lost the task"
+    for tmp in "/tmp/fm-$id" "/tmp/fm-$id"+*; do
+      [ ! -e "$tmp" ] || fm_test_remove_tree "$tmp"
+    done
+  done
+  done
+  done
+  pass "fm-spawn: Claude and Pi workers receive the four base rules in the role contract, before every other section, whatever kind of brief they were given"
+}
+
+# A spec build's first session starts from the spec as its tracker holds it at
+# launch: one read, placed in the brief, with the climb part kept only for a
+# climb. The read is a stand-in for `gh api repos/<owner>/<repo>/issues/<n>`.
+test_spec_build_launch_takes_one_fresh_copy_of_its_spec() {
+  local rec id out brief content launch gh issue shape tmp
+  gh="$TMP_ROOT/spec-gh.sh"
+  cat > "$gh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_SPEC_DIR/reads"
+[ ! -e "$FM_TEST_SPEC_DIR/fail" ] || exit 1
+jq -n --rawfile body "$FM_TEST_SPEC_DIR/body" --slurpfile labels "$FM_TEST_SPEC_DIR/labels" \
+  '{number: 7, state: "open", labels: ($labels[0] | map({name: .})), body: $body}'
+SH
+  chmod +x "$gh"
+  export FM_SPEC_SNAPSHOT_GH="$gh" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 FM_SPEC_SNAPSHOT_RETRY_SECS=0
+  for shape in sessions climb pasted unlabelled unread; do
+    id="spec-copy-$shape"
+    rec=$(make_spawn_case "$id" claude)
+    read_case_record "$rec"
+    issue="$CASE_DIR/issue"
+    mkdir -p "$issue"
+    export FM_TEST_SPEC_DIR="$issue"
+    printf '["build"]\n' > "$issue/labels"
+    printf 'Area: uploads\nBuild shape: %s\nModels: plan claude-fable-5-2 high; build claude-opus-5-5 medium\n\n## Done when\n\n1. Uploads go in pieces.\n2. Resume works.\n' \
+      "$([ "$shape" = climb ] && printf 'climb — script: the score falls' || printf 'session by session — long: two items')" > "$issue/body"
+    FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode direct-PR --spec-build >/dev/null || fail "spec build scaffold failed"
+    brief="$HOME_DIR/data/$id/brief.md"
+    content=$(cat "$brief")
+    if [ "$shape" = pasted ]; then
+      content=${content//'{TASK}'/Build the uploads spec, pasted here.$'\n'Build shape: session by session — long: two items}
+    else
+      content=${content//'{TASK}'/Build the uploads spec.}
+    fi
+    content=${content//'{FIRSTMATE_SPEC}'/Spec: acme/uploads#7}
+    printf '%s\n' "$content" > "$brief"
+    [ "$shape" != unlabelled ] || printf '["spec"]\n' > "$issue/labels"
+    [ "$shape" != unread ] || : > "$issue/fail"
+    out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode direct-PR --yolo off --spec 'acme/uploads#7')
+    rc=$?
+    launch="$HOME_DIR/data/$id/launch-brief.md"
+    case "$shape" in
+      sessions | climb)
+        expect_code 0 "$rc" "a spec build spawn ($shape) failed: $out"
+        grep -qxF '1. Uploads go in pieces.' "$launch" || fail "the first session did not get the spec as it stands ($shape)"
+        assert_grep 'The spec as it stood when this session started, acme/uploads#7, read ' "$launch" "the copy does not say which spec it is ($shape)"
+        [ "$(wc -l < "$issue/reads" | tr -d ' ')" = 1 ] || fail "the launch read the issue $(wc -l < "$issue/reads") times ($shape)"
+        [ "$(cat "$HOME_DIR/data/$id/spec/current")" = 001 ] || fail "the launch did not record which copy its session carries ($shape)"
+        if [ "$shape" = climb ]; then
+          grep -qxF '## Climb build' "$launch" || fail "a climb's first session lost its climb part"
+          assert_grep 'In your first session, end your turn at once' "$launch" "a climb lost its first-session stop"
+        else
+          ! grep -qxF '## Climb build' "$launch" || fail "a session-by-session build's first session carries the climb part"
+          grep -qxF '## Session by session' "$launch" || fail "the session rules were cut with the climb part"
+          grep -qxF '# Definition of done' "$launch" || fail "what follows the climb part was cut with it"
+        fi
+        grep -qxF '## Climb build' "$brief" || fail "the launch rewrote the task's own brief"
+        ;;
+      pasted)
+        expect_code 1 "$rc" "a spec build whose brief pastes the spec was launched"
+        assert_contains "$out" "pastes the spec's text" "the refusal should say the brief pastes the spec"
+        assert_absent "$HOME_DIR/state/$id.meta" "a refused spec build published a task record"
+        ;;
+      unlabelled)
+        expect_code 1 "$rc" "a spec without its build label was launched"
+        assert_contains "$out" 'needs-decision [spec-label]: acme/uploads#7 does not carry its build label' "the refusal should name the decision"
+        assert_absent "$HOME_DIR/state/$id.meta" "a refused spec build published a task record"
+        [ ! -s "$LAUNCH_LOG" ] || fail "a refused spec build typed a launch"
+        ;;
+      unread)
+        expect_code 1 "$rc" "a spec that could not be read was launched"
+        assert_contains "$out" 'needs-decision [spec-read]: acme/uploads#7 could not be read from its tracker' "the refusal should name the decision"
+        assert_absent "$HOME_DIR/state/$id.meta" "a refused spec build published a task record"
+        ;;
+    esac
+    for tmp in "/tmp/fm-$id" "/tmp/fm-$id"+*; do
+      [ ! -e "$tmp" ] || fm_test_remove_tree "$tmp"
+    done
+  done
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS FM_SPEC_SNAPSHOT_RETRY_SECS
+  pass "fm-spawn: a spec build's first session gets one fresh copy of its spec, and a spec that cannot start one launches nothing"
 }
 
 # config/claude-permission-mode: bypass remains the unconfigured default;
@@ -3108,6 +3246,8 @@ test_codex_permission_invalid_refuses_before_mutation
 test_codex_permission_does_not_change_other_harnesses
 test_launch_preserves_inherited_git_config
 test_worker_launch_delivers_role_scope
+test_worker_launch_delivers_the_four_base_rules
+test_spec_build_launch_takes_one_fresh_copy_of_its_spec
 test_no_profile_keeps_claude_profile_defaults
 test_claude_launch_brief_publishes_record_doorbell
 test_claude_secondmate_launch_brief_publishes_into_its_own_home

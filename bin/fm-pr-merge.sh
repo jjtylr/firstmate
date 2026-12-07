@@ -65,7 +65,9 @@
 # does not replace it with a newly read head. Omitting the flag keeps the
 # previous behavior: the live head read at verification is the matched value.
 # A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
-# scorer last accepted, and is refused until its run has finished.
+# scorer last accepted, and is refused until its run has finished. A task whose
+# review round two had critical findings (bin/fm-fix-check-lib.sh) expects the
+# head its fix check passed on, and is refused until that check passes.
 # Reading that state needs gh and jq, and either one absent stops the merge before any
 # state is recorded. An attended --allow-red <check-name> may be passed once,
 # with the name as a separate argument; it waives only checks with that exact
@@ -306,6 +308,7 @@ ALLOW_NO_PIPELINE=false
 ALLOW_RED=()
 ALLOW_MISSING=()
 EXPECTED_HEAD=
+EXPECTED_HEAD_WHY=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --attended-override)
@@ -707,6 +710,29 @@ if [ -f "$CLIMB_RECORD" ] && grep -qx 'climb=1' "$CLIMB_RECORD"; then
   EXPECTED_HEAD=$climb_rev
 fi
 
+# Review round two's critical fixes (bin/fm-fix-check-lib.sh) land only at the
+# head their fix check passed on: that commit becomes the expected head, so a
+# push after the pass makes the forge's head match refuse.
+FIX_CHECK_RECORD="$STATE/$ID.fix-check"
+if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
+  fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
+  fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
+  if [ "$fix_state" = stopped ]; then
+    echo "error: task $ID stopped after review round two's critical fixes failed their fix check twice; refusing" >&2
+    exit 1
+  fi
+  if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then
+    echo "error: task $ID's review round two had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID; refusing" >&2
+    exit 1
+  fi
+  if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$fix_head" ]; then
+    echo "error: task $ID's fix check passed at $fix_head, not the expected head $EXPECTED_HEAD; refusing" >&2
+    exit 1
+  fi
+  EXPECTED_HEAD=$fix_head
+  EXPECTED_HEAD_WHY="the fix check of review round two passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
+fi
+
 # Reading the merge request state needs both tools. Report them together and
 # before anything is recorded, so a missing tool is a named prerequisite rather
 # than a merge that is armed and then refused for an unexplained reason.
@@ -770,7 +796,7 @@ FM_PR_EXPECTED_HEAD_REFUSAL=
 
 note_expected_head() {
   if [ -n "$EXPECTED_HEAD" ] && [ "$1" != "$EXPECTED_HEAD" ]; then
-    FM_PR_EXPECTED_HEAD_REFUSAL="  - the live head is \"$1\", not the expected head $EXPECTED_HEAD"
+    FM_PR_EXPECTED_HEAD_REFUSAL="  - the live head is \"$1\", not the expected head $EXPECTED_HEAD${EXPECTED_HEAD_WHY:+ ($EXPECTED_HEAD_WHY)}"
   else
     FM_PR_EXPECTED_HEAD_REFUSAL=
   fi

@@ -716,19 +716,21 @@ test_disabled_relaunch_clears_prior_trace_context() {
 }
 
 test_relaunch_appends_the_progress_note_to_the_instructions() {
-  local dir out rc brief launch_brief first_line role_line task_line
+  local dir out rc brief launch_brief first_line role_line task_line before
   dir=$(new_case note rl2)
   add_ship_task "$dir" rl2 claude
   cp "$ROOT/AGENTS.md" "$dir/wt/AGENTS.md"
+  brief="$dir/home/data/rl2/brief.md"
+  before=$(cat "$brief")
   out=$(run_control "$dir" rl2 relaunch --note "reproduced the crash in parser.go"); rc=$?
   expect_code 0 "$rc" "relaunch should succeed"$'\n'"$out"
-  brief="$dir/home/data/rl2/brief.md"
-  assert_grep "Exercise relaunch behavior for rl2." "$brief" "the original instructions must survive"
-  assert_grep "## Progress note" "$brief" "the note should be a dated section in the instructions"
-  assert_grep "reproduced the crash in parser.go" "$brief" "the note text should reach the replacement"
+  [ "$(cat "$brief")" = "$before" ] || fail "a relaunch must leave the task's own instructions as they were written"
+  launch_brief="$dir/home/data/rl2/launch-brief.md"
+  assert_grep "Exercise relaunch behavior for rl2." "$launch_brief" "the original instructions must reach the replacement"
+  assert_grep "# Progress note" "$launch_brief" "the note should be a dated section in the instructions"
+  assert_grep "reproduced the crash in parser.go" "$launch_brief" "the note text should reach the replacement"
   assert_grep "reproduced the crash in parser.go" "$dir/home/state/rl2.control-relaunch.note" \
     "the note should also be preserved beside the transaction record"
-  launch_brief="$dir/home/data/rl2/launch-brief.md"
   first_line=$(sed -n '1p' "$launch_brief")
   [ "$first_line" = '# Current worker role contract' ] ||
     fail "a Firstmate-worktree relaunch did not establish the crewmate identity first"
@@ -742,13 +744,370 @@ test_relaunch_appends_the_progress_note_to_the_instructions() {
   pass "fm-control relaunch: progress and the Firstmate-worktree worker identity reach the replacement"
 }
 
+# A relaunch carries one progress note, its own. Earlier notes stay out of the
+# replacement's instructions, whether an earlier relaunch recorded them or an
+# older firstmate appended them to the brief itself.
+test_relaunch_carries_only_the_latest_progress_note() {
+  local dir out rc brief launch
+  dir=$(new_case latest-note rl60)
+  add_ship_task "$dir" rl60 claude
+  brief="$dir/home/data/rl60/brief.md"
+  launch="$dir/home/data/rl60/launch-brief.md"
+  printf '\n## Progress note (2026-01-01T00:00:00Z)\n\nan appended note from long ago\n\n## Progress note (2026-01-02T00:00:00Z)\n\nthe last appended note\n' >> "$brief"
+  out=$(run_control "$dir" rl60 relaunch --note "first note: the parser test is red"); rc=$?
+  expect_code 0 "$rc" "the first relaunch should succeed"$'\n'"$out"
+  assert_grep "first note: the parser test is red" "$launch" "the first relaunch lost its note"
+  assert_no_grep "an appended note from long ago" "$launch" "a note appended to the brief long ago reached the replacement"
+  assert_no_grep "the last appended note" "$launch" "an appended note reached the replacement beside the new one"
+  printf 'claude' > "$dir/fake/command"
+  out=$(run_control "$dir" rl60 relaunch --note "second note: the parser test is green"); rc=$?
+  expect_code 0 "$rc" "the second relaunch should succeed"$'\n'"$out"
+  assert_grep "second note: the parser test is green" "$launch" "the second relaunch lost its note"
+  assert_no_grep "first note: the parser test is red" "$launch" "the note before the latest one reached the replacement"
+  [ "$(grep -c 'Progress note (' "$launch")" = 1 ] || fail "the replacement got $(grep -c 'Progress note (' "$launch") progress notes, not one"
+  assert_grep "Exercise relaunch behavior for rl60." "$launch" "the task itself must still reach the replacement"
+  assert_grep "first note: the parser test is red" "$dir/home/data/rl60/progress-notes.log" "the earlier note should be kept for audit"
+  assert_grep "second note: the parser test is green" "$dir/home/data/rl60/progress-notes.log" "the latest note should be kept for audit"
+  pass "fm-control relaunch: the replacement gets only the latest progress note"
+}
+
+# What must outlive one relaunch is the task's standing record, which every
+# launch renders until each entry is resolved.
+test_relaunch_renders_the_standing_record_until_resolved() {
+  local dir out rc launch standing_line note_line
+  dir=$(new_case standing rl61)
+  add_ship_task "$dir" rl61 claude
+  launch="$dir/home/data/rl61/launch-brief.md"
+  out=$(FM_HOME="$dir/home" "$ROOT/bin/fm-standing.sh" rl61 add "Build on the smaller model from here on.") \
+    || fail "could not add a standing instruction: $out"
+  ( . "$ROOT/bin/fm-standing-lib.sh"
+    fm_standing_add "$dir/home/data" rl61 gap 2 "the test never kills the upload" s3-2.json >/dev/null ) \
+    || fail "could not add a quick-check gap"
+  out=$(run_control "$dir" rl61 relaunch --note "session one of two"); rc=$?
+  expect_code 0 "$rc" "the first relaunch should succeed"$'\n'"$out"
+  assert_grep "# Standing instructions and open gaps" "$launch" "the replacement got no standing section"
+  assert_grep "- I1 (added " "$launch" "the standing instruction did not reach the replacement under its id"
+  assert_grep "): Build on the smaller model from here on." "$launch" "the standing instruction did not reach the replacement"
+  assert_grep "- G1 (item 2): the test never kills the upload" "$launch" "the open gap did not reach the replacement"
+  standing_line=$(grep -n '^# Standing instructions and open gaps$' "$launch" | cut -d: -f1)
+  note_line=$(grep -n '^# Progress note (' "$launch" | cut -d: -f1)
+  [ "$standing_line" -lt "$note_line" ] || fail "the standing record should come before the progress note"
+  printf 'claude' > "$dir/fake/command"
+  out=$(run_control "$dir" rl61 relaunch --note "session two of two"); rc=$?
+  expect_code 0 "$rc" "the second relaunch should succeed"$'\n'"$out"
+  assert_grep "): Build on the smaller model from here on." "$launch" "the instruction was handed over once, not until resolved"
+  assert_grep "- G1 (item 2): the test never kills the upload" "$launch" "the gap was handed over once, not until resolved"
+  FM_HOME="$dir/home" "$ROOT/bin/fm-standing.sh" rl61 resolve I1 >/dev/null || fail "could not resolve the instruction"
+  FM_HOME="$dir/home" "$ROOT/bin/fm-standing.sh" rl61 resolve G1 "not to be fixed" >/dev/null || fail "could not resolve the gap"
+  printf 'claude' > "$dir/fake/command"
+  out=$(run_control "$dir" rl61 relaunch --note "after both were resolved"); rc=$?
+  expect_code 0 "$rc" "the third relaunch should succeed"$'\n'"$out"
+  assert_no_grep "Standing instructions and open gaps" "$launch" "a resolved record was still rendered"
+  pass "fm-control relaunch: standing instructions and open gaps reach every replacement until resolved"
+}
+
+has_line() { grep -qxF -- "$1" "$2"; }  # <whole-line> <file>
+
+# The stand-in for `gh api repos/<owner>/<repo>/issues/<n>`.
+SPEC_GH="$TMP_ROOT/spec-gh.sh"
+cat > "$SPEC_GH" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_SPEC_DIR/reads"
+[ ! -e "$FM_TEST_SPEC_DIR/fail" ] || exit 1
+jq -n --rawfile body "$FM_TEST_SPEC_DIR/body" --slurpfile labels "$FM_TEST_SPEC_DIR/labels" \
+  '{number: 7, state: "open", labels: ($labels[0] | map({name: .})), body: $body}'
+SH
+chmod +x "$SPEC_GH"
+
+# spec_issue <dir> <build-shape> <item-1-words> [third-item-words]
+spec_issue() {
+  mkdir -p "$1"
+  printf 'Area: uploads\nBuild shape: %s\nModels: plan claude-fable-5-2 high; build claude-opus-5-5 medium\n\n## Done when\n\n1. %s\n2. Resume works.\n%s\n## Out of scope\n\nNothing else.\n' \
+    "$2" "$3" "${4:+3. $4$'\n'}" > "$1/body"
+  [ -f "$1/labels" ] || printf '["build"]\n' > "$1/labels"
+}
+
+# add_spec_build <case-dir> <id>: a ship task that is a spec build of
+# acme/uploads#7, its brief naming the spec without pasting it.
+add_spec_build() {
+  local dir=$1 id=$2
+  add_ship_task "$dir" "$id" claude
+  printf 'spec=acme/uploads#7\n' >> "$dir/home/state/$id.meta"
+  ( . "$ROOT/bin/fm-session-runner-lib.sh"
+    printf '\n'
+    fm_session_runner_brief_section "spec/7-uploads"
+    printf '# Definition of done\nOpen a pull request.\n' ) >> "$dir/home/data/$id/brief.md"
+}
+
+test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec() {
+  local dir out rc launch intent_line copy_line spec_line
+  dir=$(new_case spec-copy rl62)
+  add_spec_build "$dir" rl62
+  launch="$dir/home/data/rl62/launch-brief.md"
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_TEST_SPEC_DIR="$dir/issue" FM_SPEC_SNAPSHOT_WINDOW_SECS=0
+  spec_issue "$dir/issue" 'session by session — long: two items' 'Uploads go in pieces.'
+  out=$(run_control "$dir" rl62 relaunch --note "session two"); rc=$?
+  expect_code 0 "$rc" "a spec build relaunch should succeed"$'\n'"$out"
+  has_line '1. Uploads go in pieces.' "$launch" || fail "the replacement did not get the spec as it stands"
+  assert_grep 'The spec as it stood when this session started, acme/uploads#7, read ' "$launch" \
+    "the copy does not say which spec it is and when it was read"
+  assert_grep 'It replaces any other copy of the spec in these instructions.' "$launch" \
+    "the copy does not say it replaces any other"
+  intent_line=$(grep -n "^## Captain's intent$" "$launch" | cut -d: -f1)
+  copy_line=$(grep -nxF '1. Uploads go in pieces.' "$launch" | head -1 | cut -d: -f1)
+  spec_line=$(grep -n '^## Firstmate spec$' "$launch" | cut -d: -f1)
+  [ "$intent_line" -lt "$copy_line" ] && [ "$copy_line" -lt "$spec_line" ] \
+    || fail "the spec copy should close the captain's intent, before the Firstmate spec"
+  has_line '### Done when' "$launch" || fail "the copy's headings should sit below the intent heading"
+  [ "$(wc -l < "$dir/issue/reads" | tr -d ' ')" = 1 ] || fail "one session start read the issue $(wc -l < "$dir/issue/reads") times"
+  # A session-by-session build has no climb part.
+  ! has_line '## Climb build' "$launch" || fail "a session-by-session build still carries the climb part"
+  assert_no_grep 'firstmate'"'"'s runner builds a climb round by round' "$launch" "the climb part's words are still there"
+  has_line '## Session by session' "$launch" || fail "the session rules were cut with the climb part"
+  has_line '# Definition of done' "$launch" || fail "what follows the climb part was cut with it"
+  # The issue is edited; the next session gets the new words and not the old.
+  spec_issue "$dir/issue" 'session by session — long: two items' 'Uploads go in pieces of 5 MB.'
+  printf 'claude' > "$dir/fake/command"
+  out=$(run_control "$dir" rl62 relaunch --note "session three"); rc=$?
+  expect_code 0 "$rc" "the next relaunch should succeed"$'\n'"$out"
+  has_line '1. Uploads go in pieces of 5 MB.' "$launch" || fail "an edit to the issue did not reach the next session"
+  ! has_line '1. Uploads go in pieces.' "$launch" || fail "the next session still carries the old words"
+  # A caller that already read the issue hands its copy over, and it is not read again.
+  : > "$dir/issue/reads"
+  printf 'claude' > "$dir/fake/command"
+  out=$(FM_SPAWN_SPEC_SNAPSHOT="$dir/home/data/rl62/spec/001.md" run_control "$dir" rl62 relaunch --note "session four"); rc=$?
+  expect_code 0 "$rc" "a relaunch handed its copy should succeed"$'\n'"$out"
+  has_line '1. Uploads go in pieces.' "$launch" || fail "the copy handed over was not the one rendered"
+  [ ! -s "$dir/issue/reads" ] || fail "a relaunch handed its copy read the issue again"
+
+  cp "$launch" "$dir/original-brief"
+  local pointer="$dir/home/data/rl62/spec/current"
+  cp "$pointer" "$dir/original-pointer"
+  spec_issue "$dir/issue" 'session by session — long: two items' 'Words the failed replacement never received.'
+  printf 'claude' > "$dir/fake/command"
+  printf 'zsh' > "$dir/fake/becomes"
+  out=$(run_control "$dir" rl62 relaunch --note 'attempt that does not start'); rc=$?
+  expect_code 1 "$rc" "an unconfirmed replacement must fail: $out"
+  assert_contains "$out" 'did not come up' 'the fixture should reach replacement confirmation'
+  cmp -s "$launch" "$dir/original-brief" || fail 'an unconfirmed replacement changed the published brief'
+  cmp -s "$pointer" "$dir/original-pointer" || fail 'an unconfirmed replacement advanced the current spec'
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
+  pass "fm-control relaunch: each session of a spec build gets one fresh copy of its spec, without the climb part"
+}
+
+test_relaunch_keeps_the_climb_part_of_a_climb() {
+  local dir out rc launch
+  dir=$(new_case spec-climb rl63)
+  add_spec_build "$dir" rl63
+  launch="$dir/home/data/rl63/launch-brief.md"
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_TEST_SPEC_DIR="$dir/issue" FM_SPEC_SNAPSHOT_WINDOW_SECS=0
+  spec_issue "$dir/issue" 'climb — script: the score falls round by round' 'Target latency: 40 or lower'
+  out=$(run_control "$dir" rl63 relaunch --note "the climb reached its target"); rc=$?
+  expect_code 0 "$rc" "a climb relaunch should succeed"$'\n'"$out"
+  has_line '## Climb build' "$launch" || fail "a climb lost its climb part"
+  assert_grep 'In your first session, end your turn at once' "$launch" "a climb lost its first-session stop"
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
+  pass "fm-control relaunch: a climb keeps its climb part"
+}
+
+test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop() {
+  local dir out rc what
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 FM_SPEC_SNAPSHOT_RETRY_SECS=0
+  for what in read label shape items; do
+    dir=$(new_case "spec-stop-$what" "rl64$what")
+    add_spec_build "$dir" "rl64$what"
+    export FM_TEST_SPEC_DIR="$dir/issue"
+    spec_issue "$dir/issue" 'session by session — long: two items' 'Uploads go in pieces.'
+    out=$(run_control "$dir" "rl64$what" relaunch --note "session two"); rc=$?
+    expect_code 0 "$rc" "the first relaunch should succeed ($what)"$'\n'"$out"
+    printf 'claude' > "$dir/fake/command"
+    : > "$dir/fake/literal"
+    case "$what" in
+      read) : > "$dir/issue/fail" ;;
+      label) printf '["spec"]\n' > "$dir/issue/labels" ;;
+      shape) spec_issue "$dir/issue" 'one session — small' 'Uploads go in pieces.' ;;
+      items) spec_issue "$dir/issue" 'session by session — long: two items' 'Uploads go in pieces.' 'A third thing.' ;;
+    esac
+    out=$(run_control "$dir" "rl64$what" relaunch --note "session three"); rc=$?
+    expect_code 1 "$rc" "a spec that cannot start a session must refuse the relaunch ($what)"$'\n'"$out"
+    assert_contains "$out" "needs-decision [spec-$what]" "the refusal should name the decision ($what)"
+    grep -Eq "^needs-decision \\[key=spec-$what\\].*\\[at=[0-9]+\\]: " "$dir/home/state/rl64$what.status" ||
+      fail "the refusal should leave a keyed decision in the task status ($what)"
+    assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs ($what)"
+    [ "$(cat "$dir/fake/command")" = claude ] || fail "the old agent was stopped for a relaunch that was refused ($what)"
+    [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane ($what)"
+    assert_no_grep "session three" "$dir/home/data/rl64$what/launch-brief.md" "a refused relaunch changed the running agent's instructions ($what)"
+  done
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS FM_SPEC_SNAPSHOT_RETRY_SECS
+  pass "fm-control relaunch: an unreadable, unlabelled, reshaped, or renumbered spec refuses before the old agent stops"
+}
+
+# A relaunch gives the replacement only the skills the inventory gives its
+# project (bin/fm-builder-skills-lib.sh), and a home with no copy of the
+# inventory refuses the relaunch before the old agent stops.
+test_relaunch_gives_the_builder_only_its_skills() {
+  local dir id=rl-skills out rc launch got want wt_real s
+  dir=$(new_case skills "$id")
+  add_ship_task "$dir" "$id" pi
+  printf 'pi' > "$dir/fake/command"
+  printf 'pi' > "$dir/fake/becomes"
+  mkdir -p "$dir/wt/.agents/skills/local-skill"
+  printf -- '---\nname: local-skill\ndescription: test\n---\n' > "$dir/wt/.agents/skills/local-skill/SKILL.md"
+  for s in gh-axi no-mistakes; do
+    mkdir -p "$dir/shared/$s"
+    printf -- '---\nname: %s\ndescription: test\n---\n' "$s" > "$dir/shared/$s/SKILL.md"
+  done
+  mkdir -p "$dir/inv/config" "$dir/home/config"
+  git -C "$dir/inv" init -q -b main
+  cp "$ROOT/tests/fixtures/builder-skills.toml" "$dir/inv/config/builder-skills.toml"
+  git -C "$dir/inv" add -A && git -C "$dir/inv" -c user.name=t -c user.email=t@t commit -qm inventory
+  printf 'inventory-checkout=%s\n' "$dir/inv" > "$dir/home/config/builder-skills"
+  pi_with_skill_flags() {
+    printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode --skill <path> --no-skills --no-approve\\n"\n' > "$dir/fakebin/pi"
+    chmod +x "$dir/fakebin/pi"
+  }
+  pi_with_skill_flags
+  export FM_BUILDER_SHARED_SKILLS_DIR="$dir/shared"
+  out=$(run_control "$dir" "$id" relaunch --note "session two"); rc=$?
+  expect_code 0 "$rc" "a relaunch with the inventory should succeed"$'\n'"$out"
+  launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+  fm_test_argument_recorder "$dir/fakebin/pi"
+  FM_TEST_ARGUMENTS="$dir/arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+    fail "could not run the relaunch command"
+  got=$(for ((s = 1; s <= $(cat "$dir/arguments/count"); s++)); do cat "$dir/arguments/$s"; printf '\n'; done)
+  wt_real=$(cd "$dir/wt" && pwd -P)
+  want=$(printf '%s\n' "$(cd "$dir/shared/gh-axi" && pwd -P)" "$wt_real/.agents/skills/local-skill" "$(cd "$dir/shared/no-mistakes" && pwd -P)")
+  [ "$(printf '%s\n' "$got" | awk 'p { print; p = 0 } /^--skill$/ { p = 1 }')" = "$want" ] ||
+    fail "the replacement should be named exactly its skills; it was given"$'\n'"$got"
+  printf '%s\n' "$got" | grep -qx -- --no-skills || fail "the replacement should start with skill discovery off"
+  printf '%s\n' "$got" | grep -qx -- --no-approve || fail "the replacement should not ask to trust the checkout"
+
+  # The next start reads the forge's changed main even though the local main
+  # still carries the old inventory. Switch to Claude through the same path.
+  git -C "$dir/inv" remote add origin git@github.com:acme/bridge.git
+  cat > "$dir/gh.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_INVENTORY_CALLS"
+printf '[every]\nskills = ["gh-axi"]\n[projects.wt]\nskills = []\n'
+SH
+  cat > "$dir/probe.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' '{"type":"system","subtype":"init","skills":["gh-axi","local-skill","no-mistakes"]}' \
+  '{"type":"result","result":"## Context Usage"}'
+SH
+  chmod +x "$dir/gh.sh" "$dir/probe.sh"
+  printf claude > "$dir/fake/becomes"
+  : > "$dir/fake/literal"
+  out=$(FM_TEST_INVENTORY_CALLS="$dir/forge-calls" FM_BUILDER_SKILLS_GH="$dir/gh.sh" \
+    FM_BUILDER_SKILLS_CLAUDE="$dir/probe.sh" run_control "$dir" "$id" relaunch --harness claude --note 'refreshed inventory'); rc=$?
+  expect_code 0 "$rc" "a Claude replacement should read the changed upstream: $out"
+  assert_grep 'repos/acme/bridge/contents/config/builder-skills.toml?ref=main' "$dir/forge-calls" 'relaunch should read the actual main'
+  launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+  fm_test_argument_recorder "$dir/fakebin/claude"
+  FM_TEST_ARGUMENTS="$dir/claude-arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+    fail 'could not replay the Claude relaunch command'
+  local settings=
+  for ((s = 1; s < $(cat "$dir/claude-arguments/count"); s++)); do
+    [ "$(< "$dir/claude-arguments/$s")" != --settings ] || settings=$(< "$dir/claude-arguments/$((s + 1))")
+  done
+  assert_equals off "$(jq -r '.skillOverrides["no-mistakes"]' <<< "$settings")" 'Claude must no longer get the removed pipeline skill'
+  assert_equals null "$(jq -r '.skillOverrides["gh-axi"]' <<< "$settings")" 'Claude must keep the shared skill still in main'
+
+  # No copy of the inventory at all: the relaunch refuses and the agent runs on.
+  pi_with_skill_flags
+  rm -f "$dir/home/state/builder-skills.inventory.toml"
+  printf 'inventory-repo=acme/bridge\n' > "$dir/home/config/builder-skills"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/gh.sh"
+  chmod +x "$dir/gh.sh"
+  printf 'claude' > "$dir/fake/command"
+  : > "$dir/fake/literal"
+  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session four"); rc=$?
+  expect_code 1 "$rc" "a home with no copy of the inventory should refuse the relaunch"$'\n'"$out"
+  assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
+  grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$dir/home/state/$id.status" ||
+    fail 'the inventory refusal should leave a keyed decision in the task status'
+  assert_contains "$out" "its agent was not touched" "the refusal should say the agent still runs"
+  [ "$(cat "$dir/fake/command")" = claude ] || fail "the old agent was stopped for a relaunch that was refused"
+  [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch typed into the pane"
+  unset FM_BUILDER_SHARED_SKILLS_DIR
+  unset -f pi_with_skill_flags
+  for s in "/tmp/fm-$id"+*; do
+    [ ! -e "$s" ] || TASK_TMPS+=("$s")
+  done
+  pass 'fm-control relaunch: Pi gets exactly its skills, Claude sees the new upstream inventory, and no copy refuses before stop'
+}
+
+# A relaunch hands the replacement the same role contract a first launch does,
+# so the four base rules reach every later session too. The replacement's launch
+# command is run with a stand-in that records what it was given, and the brief is
+# read back the way that harness reads it: Pi from its launch argument, Claude
+# from the record its doorbell names.
+test_relaunch_brief_carries_the_four_base_rules() {
+  local dir id harness other mode tmp
+  # relaunched <harness-before> <harness-after> <note> [relaunch flags...]: one
+  # relaunch of $id in $dir, checked in the launch brief on disk and in the
+  # brief the replacement harness is given as its prompt. It reads $dir and $id
+  # from the loop below, which sets both before each call.
+  # shellcheck disable=SC2031
+  relaunched() {
+    local before=$1 after=$2 note=$3 out rc launch prompt source
+    shift 3
+    source="$dir/home/data/$id/brief.md"
+    prompt="$dir/prompt"
+    : > "$dir/fake/literal"
+    printf '%s' "$before" > "$dir/fake/command"
+    printf '%s' "$after" > "$dir/fake/becomes"
+    printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode\\n"\n' > "$dir/fakebin/pi"
+    chmod +x "$dir/fakebin/pi"
+    rm -f "$dir/fakebin/claude"
+    out=$(run_control "$dir" "$id" relaunch --note "$note" "$@"); rc=$?
+    expect_code 0 "$rc" "a relaunch from $before to $after should succeed ($note)"$'\n'"$out"
+    fm_test_assert_base_rules "$dir/home/data/$id/launch-brief.md" "$after relaunch brief ($note)" "$source"
+    launch=$(fm_test_launch_unframe "$(grep -vx -e /exit -e /quit "$dir/fake/literal")")
+    fm_test_argument_recorder "$dir/fakebin/$after"
+    FM_TEST_ARGUMENTS="$dir/arguments" PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" bash -c "$launch" ||
+      fail "could not run the $after relaunch command ($note)"
+    fm_test_delivered_brief "$after" "$dir/arguments" "$dir/home/state" "$prompt" "$after relaunch ($note)"
+    fm_test_assert_base_rules "$prompt" "$after relaunch brief as the harness receives it ($note)" "$source"
+    assert_grep "$note" "$prompt" "the $after replacement did not receive its progress note ($note)"
+  }
+  for harness in claude pi; do
+    other=pi
+    [ "$harness" != pi ] || other=claude
+    id="rl-rules-$harness"
+    dir=$(new_case "rules-$harness" "$id")
+    add_ship_task "$dir" "$id" "$harness"
+    relaunched "$harness" "$harness" "first replacement"
+    relaunched "$harness" "$harness" "second replacement"
+    relaunched "$harness" "$harness" "a new conversation" --fresh-conversation
+    relaunched "$harness" "$other" "moved to the other harness" --harness "$other"
+    relaunched "$other" "$harness" "moved back" --harness "$harness"
+    for tmp in "/tmp/fm-$id"+*; do
+      [ ! -e "$tmp" ] || TASK_TMPS+=("$tmp")
+    done
+    for mode in direct-PR local-only; do
+      id="rl-rules-$harness-$mode"
+      dir=$(new_case "rules-$harness-$mode" "$id")
+      add_ship_task "$dir" "$id" "$harness"
+      sed "s/^mode=.*/mode=$mode/" "$dir/home/state/$id.meta" > "$dir/home/state/$id.meta.tmp" &&
+        mv "$dir/home/state/$id.meta.tmp" "$dir/home/state/$id.meta"
+      relaunched "$harness" "$harness" "a $mode ship"
+      for tmp in "/tmp/fm-$id"+*; do
+        [ ! -e "$tmp" ] || TASK_TMPS+=("$tmp")
+      done
+    done
+  done
+  unset -f relaunched
+  pass "fm-control relaunch: Claude and Pi replacements receive the four base rules at every relaunch, in every ship mode, across a harness switch and a new conversation"
+}
+
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox() {
   local dir out rc brief cmd inbox shell_name status
   dir=$(new_case notelist rl2b)
   add_ship_task "$dir" rl2b claude
   out=$(run_control "$dir" rl2b relaunch --note "resume"); rc=$?
   expect_code 0 "$rc" "relaunch should succeed"$'\n'"$out"
-  brief="$dir/home/data/rl2b/brief.md"
+  brief="$dir/home/data/rl2b/progress-note.md"
   # shellcheck disable=SC2016
   cmd=$(sed -n 's/^`\(find [^`]*\)`.*/\1/p' "$brief" | head -1)
   [ -n "$cmd" ] || fail "the progress note does not give a find-based inbox listing command"
@@ -2302,7 +2661,7 @@ test_launch_failure_keeps_the_prior_record_and_reports_it() {
     || fail "the journal should record the failed phase, got '$(journal_field "$dir" rl13 phase)'"
   [ "$(journal_field "$dir" rl13 rollback)" = "prior-record-kept" ] \
     || fail "the journal should record what the rollback did"
-  assert_grep "carry this forward" "$dir/home/data/rl13/brief.md" \
+  assert_grep "carry this forward" "$dir/home/data/rl13/progress-note.md" \
     "the progress note must survive so a later recovery still has it"
   pass "fm-control relaunch: a launch failure after the stop keeps the prior record and reports the real state"
 }
@@ -2370,7 +2729,7 @@ test_stop_transport_failure_reconciles_a_dead_agent() {
   [ "$(journal_field "$dir" rl25 rollback)" = prior-record-kept-agent-dead ] \
     || fail "rollback should reconcile the observed dead agent"
   assert_contains "$out" "no agent is running" "the failure should report the reconciled dead state"
-  assert_grep "preserve this after stop" "$dir/home/data/rl25/brief.md" \
+  assert_grep "preserve this after stop" "$dir/home/data/rl25/progress-note.md" \
     "the progress note should survive once the old agent has stopped"
   pass "fm-control relaunch: partial stop reconciles actual agent state"
 }
@@ -2873,6 +3232,8 @@ assert_tmux_missing_refuses() {  # <case-dir> <id> <what-was-staged>
   expect_code 1 "$rc" "the relaunch transaction must fail closed ($what)"$'\n'"$out"
   [ "$(cat "$dir/home/data/$id/brief.md")" = "$brief_before" ] \
     || fail "a refused relaunch edited instructions an agent that may still be running is reading ($what)"
+  assert_absent "$dir/home/data/$id/progress-note.md" \
+    "a refused relaunch left its note where a launch of the running agent's task would render it ($what)"
   assert_absent "$dir/fake/created-windows" "a refused transaction must not create a window ($what)"
   assert_absent "$dir/fake/created-sessions" "a refused transaction must not create a session ($what)"
   [ ! -s "$dir/fake/literal" ] || fail "a refused transaction must launch nothing ($what)"
@@ -3365,7 +3726,7 @@ test_herdr_reclaim_keeps_the_task_whole() {
   assert_present "$dir/home/state/rl75.check-trust" "a reclaim broke the armed check's registration"
   assert_contains "$(cat "$dir/home/state/rl75.status")" "parked on an approval nobody can answer" \
     "a reclaim truncated the status log"
-  assert_contains "$(cat "$dir/home/data/rl75/brief.md")" "the pane was destroyed" \
+  assert_contains "$(cat "$dir/home/data/rl75/launch-brief.md")" "the pane was destroyed" \
     "the replacement must inherit the progress note"
   [ "$(journal_field "$dir" rl75 exit_result)" = endpoint-gone ] \
     || fail "the transaction should record that the endpoint was already gone"
@@ -3551,6 +3912,13 @@ test_traced_relaunch_keeps_an_armed_pr_poll_authenticated
 test_relaunch_serializes_concurrent_durable_metadata_publication
 test_disabled_relaunch_clears_prior_trace_context
 test_relaunch_appends_the_progress_note_to_the_instructions
+test_relaunch_carries_only_the_latest_progress_note
+test_relaunch_renders_the_standing_record_until_resolved
+test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec
+test_relaunch_keeps_the_climb_part_of_a_climb
+test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop
+test_relaunch_brief_carries_the_four_base_rules
+test_relaunch_gives_the_builder_only_its_skills
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox
 test_relaunch_requires_a_note_for_a_ship_task
 test_harness_switch_moves_the_record_and_clears_prior_wiring

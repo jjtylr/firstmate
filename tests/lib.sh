@@ -1095,6 +1095,122 @@ assert_present() {
   [ -e "$1" ] || fail "$2"
 }
 
+# fm_test_base_rules: the four base rules every ship and scout worker starts
+# from, as their spec states them. Tests compare generated briefs with this copy.
+fm_test_base_rules() {
+  cat <<'EOF'
+- A shared Mac. Other agents and live apps run on this Mac. Stop only what you started, by its own id. Remove the containers and volumes you made. Never edit or restart a live checkout.
+- For good. Never do anything that loses data for good. Stop and report it as a decision.
+- Secrets. Never write a secret's value in code, config, a command, a log or a report.
+- What you write. Write pull requests and reports in plain words, for someone who did not watch: what the thing is, what changed, why it matters. Don't quote Josh.
+EOF
+}
+
+# fm_test_assert_base_rules <brief-file> <what> [source-brief]: the generated
+# brief opens with the role contract, and that contract carries the four base
+# rules byte for byte, once each, as four consecutive lines in order, after its
+# identity lines and before any other heading, whatever its form. The rules
+# close the contract: with a source brief, the next line that is not blank is
+# that brief's first line, and without one nothing follows them, so no line of
+# the contract, an identity line included, can come after the rules.
+fm_test_assert_base_rules() {
+  local brief=$1 what=$2 source=${3:-} rule count line prev=0 first=0 identity heading source_first next
+  [ "$(sed -n '1p' "$brief")" = '# Current worker role contract' ] ||
+    fail "$what: the role contract does not open the brief"
+  while IFS= read -r rule; do
+    count=$(grep -cxF -- "$rule" "$brief")
+    [ "$count" -eq 1 ] || fail "$what: a base rule appears $count times instead of once: $rule"
+    line=$(grep -nxF -- "$rule" "$brief" | cut -d: -f1)
+    if [ "$prev" -eq 0 ]; then
+      first=$line
+    else
+      [ "$line" -eq $((prev + 1)) ] ||
+        fail "$what: the base rules are not four consecutive lines in order (line $line follows line $prev)"
+    fi
+    prev=$line
+  done < <(fm_test_base_rules)
+  [ $((prev - first)) -eq 3 ] || fail "$what: expected four base rules, found lines $first to $prev"
+  for rule in 'You are a crewmate: an autonomous worker agent managed by firstmate.' \
+    'Your steering inbox is ' 'skill name does not resolve in this session'; do
+    identity=$(grep -nF -- "$rule" "$brief" | head -1 | cut -d: -f1)
+    [ -n "$identity" ] && [ "$identity" -lt "$first" ] ||
+      fail "$what: the base rules do not follow the role contract's identity line: $rule"
+  done
+  # A heading in any form: an ATX one, indented or not, or the underline of a
+  # setext one. A rule line starts with "- " and words, so it is neither.
+  heading=$(awk -v last="$prev" 'NR > 1 && NR <= last && (/^[[:space:]]*#/ || /^[[:space:]]*(=+|-+)[[:space:]]*$/) { print NR; exit }' "$brief")
+  [ -z "$heading" ] ||
+    fail "$what: another section (line $heading) comes before the base rules end (line $prev)"
+  next=$(awk -v last="$prev" 'NR > last && /[^[:space:]]/ { print NR; exit }' "$brief")
+  if [ -n "$source" ]; then
+    source_first=$(sed -n '1p' "$source")
+    [ -n "$next" ] && [ "$(sed -n "${next}p" "$brief")" = "$source_first" ] ||
+      fail "$what: the base rules do not close the role contract: line ${next:-none} follows them, not the task's own first line"
+  else
+    [ -z "$next" ] || fail "$what: the role contract goes on after the base rules (line $next)"
+  fi
+}
+
+# fm_test_argument_recorder <path>: write a stand-in harness at <path> that
+# records each argument it is given as its own file, $FM_TEST_ARGUMENTS/<n>,
+# and their number in $FM_TEST_ARGUMENTS/count, so a test can tell which
+# argument carried what.
+fm_test_argument_recorder() {
+  cat > "$1" <<'SH'
+#!/usr/bin/env bash
+rm -rf "$FM_TEST_ARGUMENTS"
+mkdir -p "$FM_TEST_ARGUMENTS"
+n=0
+for argument in "$@"; do
+  n=$((n + 1))
+  printf '%s' "$argument" > "$FM_TEST_ARGUMENTS/$n"
+done
+printf '%s\n' "$n" > "$FM_TEST_ARGUMENTS/count"
+SH
+  chmod +x "$1"
+}
+
+# fm_test_prompt_argument <arguments-dir> <what>: print the path of the
+# argument a harness takes as its prompt: the last one, when the one before it
+# is not an option's name, which would make the last one that option's value.
+fm_test_prompt_argument() {
+  local dir=$1 what=$2 n
+  n=$(cat "$dir/count" 2>/dev/null) || n=0
+  [ "$n" -ge 1 ] || fail "$what: the harness was given no argument"
+  if [ "$n" -ge 2 ]; then
+    case "$(cat "$dir/$((n - 1))")" in
+      -*) fail "$what: the last argument is the value of the option $(cat "$dir/$((n - 1))"), not the prompt" ;;
+    esac
+  fi
+  printf '%s\n' "$dir/$n"
+}
+
+# fm_test_delivered_brief <harness> <arguments-dir> <state-dir> <out-file> <what>:
+# write the brief a Claude or Pi worker reads from the prompt argument it was
+# given: Pi's prompt is the brief's own envelope, and Claude's is the doorbell
+# naming the record that holds it.
+fm_test_delivered_brief() {
+  local harness=$1 dir=$2 state=$3 out=$4 what=$5 argument record
+  argument=$(fm_test_prompt_argument "$dir" "$what") || exit 1
+  if [ "$harness" = claude ]; then
+    case "$(cat "$argument")" in
+      *': Firstmate operational input waiting: read '*) ;;
+      *) fail "$what: claude's prompt argument is not the brief's doorbell: $(cat "$argument")" ;;
+    esac
+    record=$(sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p" "$argument")
+    [ -n "$record" ] || fail "$what: the claude doorbell names no brief record: $(cat "$argument")"
+    FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-operational-input.sh" open "$record" < "$argument" > "$out" ||
+      fail "$what: could not open the brief record the claude doorbell names"
+  else
+    case "$(cat "$argument")" in
+      *'FIRSTMATE_OP: v1 launch-brief:'*) ;;
+      *) fail "$what: pi's prompt argument is not the brief: $(cat "$argument" | head -c 200)" ;;
+    esac
+    "$ROOT/bin/fm-operational-input.sh" body < "$argument" > "$out" ||
+      fail "$what: could not decode the brief pi was given as its prompt"
+  fi
+}
+
 # fm_test_base_path_sans <base_path> <tool...>: returns the path to a single
 # curated directory that resolves every tool <base_path> would have resolved,
 # except the named ones. Some hosts have real system binaries (node, orca,

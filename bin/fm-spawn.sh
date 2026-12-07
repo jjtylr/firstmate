@@ -34,9 +34,29 @@
 #   bin/fm-herdr-lab.sh or a listed Herdr session/server lifecycle command must
 #   carry the Herdr isolation contract emitted by bin/fm-brief.sh --herdr-lab;
 #   the refusal names the first such match.
-#   Every ship or scout spawn renders `launch-brief.md`; for a no-mistakes ship
-#   it also carries the current `--intent` contract and the extracted captain
-#   intent. A legacy mixed Task is accepted there only under bin/fm-dod-lib.sh's
+#   Every ship or scout spawn renders `launch-brief.md`, in this order: the
+#   worker role contract; the task's own brief, without the progress notes an
+#   earlier relaunch appended to it, without the climb part of a spec build
+#   that is not a climb (fm_session_runner_brief_cut), and with the session's
+#   copy of the spec at the end of `## Captain's intent`; the task's open
+#   standing instructions and quick-check gaps (bin/fm-standing-lib.sh); and,
+#   on a relaunch, the one progress note bin/fm-control.sh recorded. The task's
+#   own brief.md is never rewritten.
+#   A spec build of a tracker issue starts every session from one fresh read of
+#   its spec (bin/fm-spec-snapshot-lib.sh owns the read and its stop cases): a
+#   first launch reads it here and refuses a brief that pastes the spec's text,
+#   and a relaunch takes the copy its caller hands over in
+#   FM_SPAWN_SPEC_SNAPSHOT or reads its own. A copy that cannot start a session
+#   refuses the launch, naming the decision.
+#   A ship or scout on Claude or Pi in a home whose config/builder-skills names
+#   an inventory starts with only the skills that inventory gives its project
+#   (bin/fm-builder-skills-lib.sh owns the list, the read, and the flags): a
+#   first launch reads the inventory here, a relaunch takes the copy its caller
+#   hands over in FM_SPAWN_BUILDER_INVENTORY or reads its own, and with no copy
+#   at all the launch refuses, naming the decision.
+#   For a no-mistakes ship the launch brief
+#   also carries the current `--intent` contract and the extracted captain
+#   intent, which holds the spec copy when there is one. A legacy mixed Task is accepted there only under bin/fm-dod-lib.sh's
 #   provenance-marking rules; unmarked legacy Tasks stop for migration rather
 #   than becoming intent. That library owns the parsing and intent rules. When
 #   the explicit mode carries less rigor than the project's standing posture, a
@@ -81,7 +101,8 @@
 #   nothing changes (bin/fm-dod-lib.sh's fm_closes_valid owns the check).
 #   Ship/scout launches always put fm-dod-lib.sh's current worker role scope
 #   first in the private launch-brief overlay, including the exact task-owned
-#   steering inbox. This never rewrites a project's instruction files or a
+#   steering inbox and, last in it, the four base rules every worker starts
+#   from. This never rewrites a project's instruction files or a
 #   secondmate's charter.
 #        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>] [--fresh-conversation]
 #   --relaunch launches a replacement agent for an EXISTING task into that
@@ -568,7 +589,9 @@
 #                  supplies its own trailing space, empty never used)
 #     __CLAUDESETTINGS__ the single claude --settings value: a quoted inline
 #                  JSON object for a crewmate or scout (claude.ai connectors
-#                  off), or a quoted path to
+#                  off, and in a home that names a builder skills inventory
+#                  the skillOverrides and enabledPlugins members of
+#                  bin/fm-builder-skills-lib.sh), or a quoted path to
 #                  state/<task-id>.claude-settings.json for a secondmate
 #     __PIBIN__    quoted concrete Pi-family executable path resolved from PATH
 #     __PITUIMODE__ optional --tui-mode regular when that executable advertises it
@@ -591,6 +614,10 @@
 #                  Code drops a disallowed tool's schema from every request, and
 #                  a later flag always follows so the variadic option cannot
 #                  swallow the launch prompt.
+#     __PISKILLS__ optional ` --no-approve --no-skills --skill '<path>'...` on a
+#                  Pi/pi-signed ship or scout in a home that names a builder
+#                  skills inventory (bin/fm-builder-skills-lib.sh; supplies its
+#                  own leading space, empty otherwise)
 #     __PIRESUME__ optional relaunch-only `--session <reference>` that keeps a
 #                  Pi replacement on the session the endpoint's runtime already
 #                  reports (relaunch_resume_args below owns it; it supplies its
@@ -791,6 +818,9 @@
 #   identity is owned by the parent home that holds its task metadata, while the
 #   pane export happens on the remote host (bin/fm-remote-secondmate-control.sh).
 #   Local spawns never pass it and resolve their own carrier exactly as before.
+#   Internal drift caller: --builder-probe <inventory> <spec-file> before the
+#   normal ship arguments. Runs launch discovery in a private checkout and
+#   replaces the initial model prompt with a local harness query.
 set -eu
 
 # Template replacements must stay literal on Bash 5.2+ and stock macOS Bash.
@@ -814,6 +844,24 @@ esac
 
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
+
+BUILDER_PROBE=
+if [ "${1:-}" = --builder-probe ]; then
+  [ "$#" -ge 5 ] && [ -s "$2" ] && [ -r "$3" ] || exit 2
+  PROBE_INVENTORY=$2 PROBE_SPEC=$3
+  shift 3
+  # No batch, relaunch, raw command, backend override, or secondmate route.
+  [ "$#" -eq 8 ] && [ "$3" = --mode ] && [ "$5" = --yolo ] && [ "$6" = off ] && [ "$7" = --harness ] || exit 2
+  case "$8" in claude|pi) ;; *) exit 2 ;; esac
+  case "$4" in direct-PR|no-mistakes|local-only) ;; *) exit 2 ;; esac
+  case "$1:$2" in -*|*:-*) exit 2 ;; esac
+  set -- "$@" --dispatch-override 'Read-only builder drift probe' --spec none
+  BUILDER_PROBE=$(mktemp -d "${TMPDIR:-/tmp}/fm-spawn-probe.XXXXXX") || exit 1
+  BUILDER_PROBE=$(cd "$BUILDER_PROBE" && pwd -P) || exit 1
+  trap 'rm -rf -- "$BUILDER_PROBE"' EXIT
+  export FM_STATE_OVERRIDE="$BUILDER_PROBE/state" FM_DATA_OVERRIDE="$BUILDER_PROBE/data"
+  mkdir -p "$FM_STATE_OVERRIDE" "$FM_DATA_OVERRIDE"
+fi
 
 # shellcheck source=bin/fm-tasks-axi-lib.sh
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
@@ -1024,6 +1072,10 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-remote-herdr-identity-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-board-lib.sh
+. "$SCRIPT_DIR/fm-board-lib.sh"
+# shellcheck source=bin/fm-builder-skills-lib.sh
+. "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
@@ -1040,7 +1092,7 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 fm_refuse_if_gate_agent
 # Skip the watcher guard when re-exec'd for one pair of a batch (FM_SPAWN_NO_GUARD is
 # set by the batch loop below), so the guard runs once for the batch, not once per pair.
-[ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
+[ -n "$BUILDER_PROBE" ] || [ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
 KIND=ship
 KIND_SET=0
 HARNESS_ARG=
@@ -1835,6 +1887,7 @@ CONFIG_INHERIT_LOCK=
 CONFIG_INHERIT_LOCK_HELD=0
 GIT_HOOKS_DIR=
 SPAWN_LAUNCH_SENT=0
+SPAWN_BRIEF_CHECKPOINT=
 SPAWN_ENDPOINT_CLOSED=0
 SPAWN_STAGED_LAUNCH_FILE=
 
@@ -1880,6 +1933,17 @@ spawn_orca_reclaim_launch_file() {
 
 spawn_abort_cleanup() {
   local status=$?
+  if [ -n "$BUILDER_PROBE" ]; then
+    rm -rf -- "$BUILDER_PROBE"
+    return "$status"
+  fi
+  if [ -n "$SPAWN_BRIEF_CHECKPOINT" ]; then
+    if [ "$status" = 0 ] || fm_spec_launch_restore "$DATA/$ID" "$SPAWN_BRIEF_CHECKPOINT"; then
+      rm -rf -- "$SPAWN_BRIEF_CHECKPOINT"
+    else
+      echo "error: could not restore $ID's launch brief and spec pointer; checkpoint kept at $SPAWN_BRIEF_CHECKPOINT" >&2
+    fi
+  fi
   if [ "$RELAUNCH_REPLACEMENT_PENDING" = 1 ] &&
     [ "$SPAWN_META_PUBLISH_STARTED" = 1 ] &&
     [ -n "$SPAWN_META_TMP" ] &&
@@ -2469,8 +2533,10 @@ if [ "$RELAUNCH" -eq 0 ]; then
     exit 1
   fi
   SPAWN_TASK_SET_LOCK_HELD=1
-  spawn_refuse_if_away_spend_cap
-  spawn_require_relocated_queued_work
+  if [ -z "$BUILDER_PROBE" ]; then
+    spawn_refuse_if_away_spend_cap
+    spawn_require_relocated_queued_work
+  fi
 fi
 if [ "$KIND" = secondmate ]; then
   if spawn_remote_secondmate "$ID"; then
@@ -2494,8 +2560,14 @@ if [ "$RELAUNCH" -eq 0 ]; then
   else
     # Called directly so the one detection that chose BACKEND also leaves
     # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
-    fm_backend_resolve
-    BACKEND=$FM_BACKEND_RESOLVED
+    if [ -n "$BUILDER_PROBE" ]; then
+      # An unattended probe must not identify a live pane by inspecting it.
+      BACKEND=$(fm_backend_explicit_name) || BACKEND=tmux
+      FM_BACKEND_DETECT_SIGNAL=
+    else
+      fm_backend_resolve
+      BACKEND=$FM_BACKEND_RESOLVED
+    fi
   fi
   fm_backend_validate_spawn "$BACKEND" || exit 1
   fm_backend_source "$BACKEND" || exit 1
@@ -2503,11 +2575,18 @@ if [ "$RELAUNCH" -eq 0 ]; then
     echo "error: backend=$BACKEND does not support --secondmate spawns yet" >&2
     exit 1
   fi
-  fm_backend_runtime_check "$BACKEND" || exit 1
-  if [ "$BACKEND" = rex ]; then
+  if [ -n "$BUILDER_PROBE" ]; then
+    if [ "$BACKEND" = t3code ] || { [ "$BACKEND" = orca ] && [ "$LAUNCH_ENV_ENABLED" = 1 ]; }; then
+      echo "error: cannot probe the $BACKEND provider's private launch environment" >&2
+      exit 1
+    fi
+  else
+    fm_backend_runtime_check "$BACKEND" || exit 1
+  fi
+  if [ "$BACKEND" = rex ] && [ -z "$BUILDER_PROBE" ]; then
     fm_backend_rex_local_server_ensure || exit 1
   fi
-  if [ "$BACKEND" = orca ]; then
+  if [ "$BACKEND" = orca ] && [ -z "$BUILDER_PROBE" ]; then
     ORCA_LAUNCH_ENV_ENABLED=$(fm_config_source_present "$CONFIG/launch-env-tmux-session") || exit 1
     if [ "$ORCA_LAUNCH_ENV_ENABLED" = 1 ]; then
       if [ "$LAUNCH_ENV_ENABLED" != 1 ]; then
@@ -3079,14 +3158,14 @@ launch_template() {
     ;;
   opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}__EFFORTFLAG__}'\'' __OPENCODEBIN__ __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
   pi | pi-signed)
-    printf '%s' '__PIBIN____PITUIMODE____PIAPPROVE____PIEXCLUDE____PIRESUME__'
+    printf '%s' '__PIBIN____PITUIMODE____PIAPPROVE____PIEXCLUDE____PISKILLS____PIRESUME__'
     if [ "$kind" = secondmate ]; then
       # The two primary extensions supervise the mate's own home. __PIEXT__ is
       # the parent-home busy contract, loaded from outside the home so Pi's
       # project-trust gate does not fire on it.
       printf '%s' ' __MODELFLAG____EFFORTFLAG__-e __PITURNEND__ -e __PIWATCH__ -e __PIEXT__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     else
-      printf '%s' ' __MODELFLAG____EFFORTFLAG__-e __PIEXT__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' ' __MODELFLAG____EFFORTFLAG__-e __PIEXT__ __PILAUNCHINPUT__'
     fi
     ;;
   # omp (Oh My Pi), a Pi fork. Same one-positional-brief, --model, --thinking,
@@ -4163,29 +4242,7 @@ rovo_config_override_flag() {
 # directory that does not exist at launch would leave the channel created
 # later outside the grant. The grant never covers the whole state/ (watcher
 # internals live there) or anything wider.
-claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
-  local kind=$1 state_dir=$2 data_dir=$3 code_root=$4 id=$5
-  local state_real data_real root_real out='' d
-  local dirs=()
-  state_real=$(cd "$state_dir" && pwd -P) || return 1
-  case "$kind" in
-  secondmate)
-    mkdir -p "$state_real/$id.inbox/handled" || return 1
-    dirs=("$state_real/$id.inbox")
-    ;;
-  *)
-    data_real=$(cd "$data_dir" && pwd -P) || return 1
-    root_real=$(cd "$code_root" && pwd -P) || return 1
-    [ -d "$root_real/.agents/skills" ] || return 1
-    mkdir -p "$state_real/operational-inbox" "$state_real/$id.inbox/handled" "$data_real/$id" || return 1
-    dirs=("$state_real/operational-inbox" "$state_real/$id.inbox" "$data_real/$id" "$root_real/.agents/skills")
-    ;;
-  esac
-  for d in "${dirs[@]}"; do
-    out="$out--add-dir $(shell_quote "$d") "
-  done
-  printf '%s' "$out"
-}
+claude_add_dirs_flag() { fm_builder_claude_add_dirs "$@"; }
 
 resolved_existing_dir() {
   local path=$1
@@ -4437,6 +4494,7 @@ spawn_ledger_capacity_wait() {
 # worker that already holds a place, and a secondmate is not a worker.
 SPAWN_PROJECT_CAPACITY=
 SPAWN_PROJECT_CAPACITY_ANY=
+if [ -z "$BUILDER_PROBE" ]; then
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
   SPAWN_CAPACITY_CONFIG=$(fm_project_capacity_config_dir "$FM_HOME" "$CONFIG") || {
     echo "error: could not resolve the root Firstmate home that declares project capacity for $PROJ_ABS" >&2
@@ -4517,6 +4575,10 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       ;;
   esac
 fi
+else
+  mkdir -p "$DATA/$ID"
+  printf '# Task\n## Captain\x27s intent\nInspect builder startup without a model call.\n\n## Firstmate spec\nProbe only.\n' > "$BRIEF"
+fi
 [ -f "$BRIEF" ] || {
   echo "error: task $ID has no brief at inaccessible data path $BRIEF" >&2
   exit 1
@@ -4577,7 +4639,9 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   # A relaunch keeps the recorded one.
   REVIEW_OF=
   REVIEW_OF_TASK=
-  if [ "$RELAUNCH" -eq 0 ]; then
+  if [ "$RELAUNCH" -eq 1 ]; then
+    REVIEW_OF_TASK=$(fm_meta_get "$RELAUNCH_META" review_of_task) || REVIEW_OF_TASK=
+  else
     spawn_spec_declared
     while IFS=$'\t' read -r SPEC_FACT SPEC_FACT_VALUE _; do
       [ "$SPEC_FACT" != review-of ] || REVIEW_OF=$SPEC_FACT_VALUE
@@ -4602,18 +4666,101 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   SOURCE_BRIEF=$BRIEF
   BRIEF="$DATA/$ID/launch-brief.md"
   BRIEF_TMP="$DATA/$ID/.launch-brief.md.${BASHPID:-$$}"
+  # A spec build of a tracker issue starts each session from one fresh read of
+  # its spec (bin/fm-spec-snapshot-lib.sh): a relaunch's caller hands the copy
+  # over in FM_SPAWN_SPEC_SNAPSHOT, and otherwise it is read here.
+  SPEC_COPY=
+  SPEC_REF=$SPEC
+  [ "$RELAUNCH" -eq 0 ] || SPEC_REF=$(fm_meta_get "$RELAUNCH_META" spec)
+  if [ -n "$BUILDER_PROBE" ]; then
+    SPEC_COPY=$PROBE_SPEC
+  elif [ "$KIND" = ship ] && fm_spec_snapshot_applies "$SOURCE_BRIEF" "$SPEC_REF"; then
+    if [ "$RELAUNCH" -eq 0 ] && [ -n "$(_fm_sr_kv "$(fm_session_runner_spec "$SOURCE_BRIEF")" shape)" ]; then
+      echo "error: $SOURCE_BRIEF pastes the spec's text (it carries a Build shape: line), and every session of a spec build now gets its own fresh copy of $SPEC_REF; name the spec in the brief and remove the pasted text, or pass --spec none to build from the brief's own text" >&2
+      exit 1
+    fi
+    # A first launch holds its copies to nothing an earlier, refused launch read.
+    [ "$RELAUNCH" -eq 1 ] || rm -f -- "$DATA/$ID/spec/baseline"
+    if [ "$RELAUNCH" -eq 1 ] && fm_spec_snapshot_owned "$DATA" "$ID" "${FM_SPAWN_SPEC_SNAPSHOT:-}"; then
+      SPEC_COPY=$FM_SPAWN_SPEC_SNAPSHOT
+    elif ! SPEC_COPY=$(fm_spec_snapshot_start "$DATA" "$ID" "$SPEC_REF" wait); then
+      SPEC_STOP=${SPEC_COPY%%$'\t'*}
+      SPEC_REASON="${SPEC_COPY#*$'\t'}, so no session of $ID was started; $(fm_spec_snapshot_options "$SPEC_STOP" "$ID")"
+      fm_session_preflight_decision "$STATE" "$ID" "$SPEC_STOP" "$SPEC_REASON" || echo "warning: could not record $ID's decision" >&2
+      echo "error: needs-decision [$SPEC_STOP]: $SPEC_REASON" >&2
+      exit 1
+    fi
+    fm_session_preflight_clear "$STATE" "$ID" "$FM_SPEC_SNAPSHOT_KEYS" || exit 1
+    # Control owns the checkpoint through its confirmation of the replacement.
+    # A standalone spawn has to restore its own published inputs on failure.
+    if [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ]; then
+      SPAWN_BRIEF_CHECKPOINT=$(fm_spec_launch_checkpoint "$DATA/$ID") || {
+        echo "error: could not checkpoint $ID's prior launch brief and spec pointer" >&2
+        exit 1
+      }
+    fi
+    fm_spec_snapshot_set_current "$DATA" "$ID" "$SPEC_COPY" || {
+      echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
+      exit 1
+    }
+  fi
+  # A builder's skills come from the inventory (bin/fm-builder-skills-lib.sh),
+  # read before anything is provisioned so a home with no copy refuses cleanly.
+  BUILDER_INVENTORY=
+  case "$HARNESS" in
+  claude | pi | pi-signed)
+    if [ -n "$BUILDER_PROBE" ]; then
+      BUILDER_INVENTORY=$PROBE_INVENTORY
+    elif [ "$RAW_LAUNCH" -eq 0 ] && fm_builder_skills_enabled "$CONFIG"; then
+      if [ "$RELAUNCH" -eq 1 ] && [ -s "${FM_SPAWN_BUILDER_INVENTORY:-}" ]; then
+        BUILDER_INVENTORY=$FM_SPAWN_BUILDER_INVENTORY
+      elif ! BUILDER_INVENTORY=$(fm_builder_inventory_read "$CONFIG" "$STATE" wait); then
+        INVENTORY_STOP=${BUILDER_INVENTORY%%$'\t'*}
+        INVENTORY_REASON="${BUILDER_INVENTORY#*$'\t'}, so no session of $ID was started; make the inventory readable from this home (config/builder-skills) and launch again"
+        fm_session_preflight_decision "$STATE" "$ID" "$INVENTORY_STOP" "$INVENTORY_REASON" || echo "warning: could not record $ID's decision" >&2
+        echo "error: needs-decision [$INVENTORY_STOP]: $INVENTORY_REASON" >&2
+        exit 1
+      fi
+      fm_session_preflight_clear "$STATE" "$ID" builder-skills-inventory || exit 1
+    fi
+    ;;
+  esac
+  # The task's own instructions as this launch gives them: without the progress
+  # notes an earlier relaunch appended (the one note is rendered below), without
+  # the climb part of a build that is not a climb, and with the spec copy.
+  SOURCE_RENDERED="$DATA/$ID/.launch-source.md.${BASHPID:-$$}"
+  NOTE_KEEP=none
+  [ "$RELAUNCH" -eq 0 ] || [ -f "$DATA/$ID/progress-note.md" ] || NOTE_KEEP=last
+  BRIEF_SHAPE=$(_fm_sr_kv "$(fm_session_runner_spec "${SPEC_COPY:-$SOURCE_BRIEF}")" shape)
+  {
+    fm_brief_progress_notes_cut "$NOTE_KEEP" <"$SOURCE_BRIEF" | fm_session_runner_brief_cut "$BRIEF_SHAPE" |
+      if [ -n "$SPEC_COPY" ]; then fm_spec_snapshot_insert "$SPEC_COPY"; else cat; fi
+  } >"$SOURCE_RENDERED" && [ -s "$SOURCE_RENDERED" ] || {
+    rm -f -- "$SOURCE_RENDERED"
+    echo "error: could not render current launch contract for $SOURCE_BRIEF" >&2
+    exit 1
+  }
+  # The intent a no-mistakes ship passes on holds the spec's text too.
+  if [ -n "$SPEC_COPY" ] && [ "$MODE" = no-mistakes ] && fm_brief_task_heading_present "$SOURCE_RENDERED" "## Captain's intent"; then
+    CAPTAIN_INTENT=$(fm_brief_task_heading_body "$SOURCE_RENDERED" "## Captain's intent")
+  fi
   {
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
       printf '\n' &&
-      cat "$SOURCE_BRIEF" &&
+      cat "$SOURCE_RENDERED" &&
+      fm_standing_render "$DATA" "$ID" &&
+      if [ "$RELAUNCH" -eq 1 ] && [ -f "$DATA/$ID/progress-note.md" ]; then
+        printf '\n' && cat "$DATA/$ID/progress-note.md"
+      fi &&
       if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
         fm_brief_intent_overlay "$CAPTAIN_INTENT"
       fi
   } >"$BRIEF_TMP" || {
-    rm -f -- "$BRIEF_TMP"
+    rm -f -- "$BRIEF_TMP" "$SOURCE_RENDERED"
     echo "error: could not render current launch contract for $SOURCE_BRIEF" >&2
     exit 1
   }
+  rm -f -- "$SOURCE_RENDERED"
   if ! mv "$BRIEF_TMP" "$BRIEF"; then
     rm -f -- "$BRIEF_TMP"
     echo "error: could not publish current launch contract for $SOURCE_BRIEF" >&2
@@ -4635,7 +4782,7 @@ delivery_rigor_rank() { # <mode> -> 3 (most rigor) .. 1 (least); 0 = not a task 
 # line, with " forge=<forge>" appended on a bound forge. A spawn that disagrees
 # would launch a worker whose instructions and whose recorded task delivery
 # differ, which is the exact drift this contract prevents.
-if [ "$KIND" = ship ]; then
+if [ "$KIND" = ship ] && [ -z "$BUILDER_PROBE" ]; then
   PROJ_NAME=$(basename "$PROJ_ABS")
   # The parser's own refusal reaches the operator here rather than being
   # discarded: an entry it refuses (an unknown forge token, or a forge on
@@ -5157,7 +5304,7 @@ herdr_projection_existing_meta_allows_flat() { # <meta>
 # a live pane. The authoritative mutation still runs under the meta lock below.
 BACKLOG_TRANSITION=0
 BACKLOG_ROW_STATE=
-if fm_backlog_transition_applies "$CONFIG" "$DATA" "$KIND"; then
+if [ -z "$BUILDER_PROBE" ] && fm_backlog_transition_applies "$CONFIG" "$DATA" "$KIND"; then
   BACKLOG_TRANSITION=1
   if fm_backlog_row_probe "$DATA" "$ID"; then
     BACKLOG_ROW_STATE=$FM_BACKLOG_ROW_STATE
@@ -5197,7 +5344,13 @@ if [ -e "$STATE/$ID.backlog-close" ] || [ -L "$STATE/$ID.backlog-close" ]; then
 fi
 
 W="fm-$ID"
-if [ "$RELAUNCH" -eq 1 ]; then
+if [ -n "$BUILDER_PROBE" ]; then
+  T=
+  WT="$BUILDER_PROBE/checkout"
+  git -c core.hooksPath=/dev/null clone -q --local --no-hardlinks -- "$PROJ_ABS" "$WT"
+  probe_origin=$(git -C "$PROJ_ABS" config --get remote.origin.url) || probe_origin=
+  [ -z "$probe_origin" ] || git -C "$WT" remote set-url origin "$probe_origin"
+elif [ "$RELAUNCH" -eq 1 ]; then
   # A secondmate's home already resolved WT above through the same validation a
   # fresh secondmate spawn uses; every other kind takes the recorded worktree.
   # Either way the worktree is REUSED, never re-created: its branch, commits and
@@ -6300,7 +6453,9 @@ polytoken_spawn_fail() {  # <detail>
   rovo_endpoint_cleanup
 }
 
-if [ "$RELAUNCH" -eq 1 ] && [ "$BACKEND" = orca ]; then
+if [ -n "$BUILDER_PROBE" ]; then
+  : # The private clone has no endpoint or pool lease.
+elif [ "$RELAUNCH" -eq 1 ] && [ "$BACKEND" = orca ]; then
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
 elif [ "$RELAUNCH" -eq 1 ]; then
   # No worktree is acquired: the recorded one is reused as-is. What must be
@@ -6432,7 +6587,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     SPAWN_SLOT_CLAIMED=1
   fi
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ]; then
+if [ -z "$BUILDER_PROBE" ] && [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ]; then
   freshen_spawn_worktree_base "$WT" "$BASE_BRANCH" "$PROJ_ABS" "$MODE" || exit 1
 fi
 
@@ -6440,8 +6595,10 @@ fi
 # adoption. This also updates Herdr's restored pane shell before any harness is
 # started, so a later host restart inherits the task worktree rather than the
 # tab's original project directory.
-spawn_enter_recorded_worktree
-spawn_assert_agent_worktree
+if [ -z "$BUILDER_PROBE" ]; then
+  spawn_enter_recorded_worktree
+  spawn_assert_agent_worktree
+fi
 
 # Pre-register Claude's workspace trust for the directory this launch starts in,
 # at the first point that directory is known and before any per-task state is
@@ -6467,6 +6624,7 @@ spawn_assert_agent_worktree
 # answers the dialog itself and, on a path that was not pre-registered, refuses
 # to count a busy turn as ready until it has done so.
 AGY_TRUST_PREREGISTERED=0
+if [ -z "$BUILDER_PROBE" ]; then
 case "$HARNESS" in
 claude*)
   if [ "$KIND" = secondmate ]; then
@@ -6493,6 +6651,8 @@ agy)
   ;;
 esac
 
+fi
+
 # Per-task temp root: /tmp/fm-<id>/ with Go's build temp nested at gotmp/. Go won't
 # create GOTMPDIR, so mkdir before it is used; fm-teardown removes the whole root.
 # Nested (not a bare /tmp/fm-<id>/gotmp) so other per-task temp can live alongside
@@ -6503,7 +6663,7 @@ esac
 # this user and writable by nobody else, then tightened, so no other local user
 # can plant or swap a file in it. The staged launch command lives in a sibling
 # directory namespaced by home identity, not in this shared per-id root.
-TASK_TMP="/tmp/fm-$ID"
+TASK_TMP="${BUILDER_PROBE:-/tmp}/fm-$ID"
 if (umask 077 && mkdir "$TASK_TMP") 2>/dev/null; then
   [ "$HARNESS" != polytoken ] || SPAWN_TASK_TMP_CREATED=1
 else
@@ -6705,6 +6865,66 @@ esac
 # pi, pi-signed, or omp secondmate is not armed: those four reach their
 # wiring only through a launch-template flag (--settings, -e) that a raw
 # command does not carry, so the record would never be updated.
+# The builder's skills (bin/fm-builder-skills-lib.sh): the list for this
+# checkout, then Claude's settings members or Pi's flags. A scout gets the list
+# of the builder it serves: the mode of the task it reviews, else its
+# project's registered mode.
+BUILDER_SKILLS_CLAUDE=
+BUILDER_SKILLS_PI=
+BUILDER_SKILLS=
+if [ -n "${BUILDER_INVENTORY:-}" ]; then
+  builder_mode=$MODE
+  builder_spec=${SPEC_COPY:-$SOURCE_BRIEF}
+  if [ -n "${REVIEW_OF_TASK:-}" ]; then
+    builder_meta="$STATE/$REVIEW_OF_TASK.meta"
+    builder_selected="$DATA/$REVIEW_OF_TASK/builder-skills.tsv"
+    if [ -s "$builder_selected" ]; then
+      builder_wt=$(fm_meta_get "$builder_meta" worktree) || builder_wt=
+      if [ -z "$builder_wt" ] || [ "$(fm_meta_get "$builder_meta" project)" != "$PROJ_ABS" ] ||
+        ! BUILDER_SKILLS=$(fm_builder_skills_inherit "$builder_selected" "$builder_wt" "$WT"); then
+        echo "error: could not inherit the saved skills of $REVIEW_OF_TASK for $ID" >&2
+        exit 1
+      fi
+    fi
+    builder_mode=$(fm_meta_get "$builder_meta" mode 2>/dev/null) || builder_mode=
+    builder_spec=$(fm_spec_snapshot_current "$DATA" "$REVIEW_OF_TASK") || builder_spec="$DATA/$REVIEW_OF_TASK/launch-brief.md"
+  elif [ "$KIND" = scout ]; then
+    builder_mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$PROJ_ABS")" 2>/dev/null | awk '{ print $1 }') || builder_mode=
+  fi
+  if [ -z "${BUILDER_SKILLS:-}" ]; then
+    BUILDER_SKILLS=$(fm_builder_skills_list "$BUILDER_INVENTORY" "$WT" "$PROJ_ABS" "$builder_mode" "$builder_spec") || {
+      echo "error: could not work out $ID's skills from the inventory $BUILDER_INVENTORY" >&2
+      exit 1
+    }
+  fi
+  printf '%s\n' "$BUILDER_SKILLS" > "$DATA/$ID/builder-skills.tsv" || true
+  [ -n "$BUILDER_PROBE" ] || fm_builder_skills_missing_alert "$CONFIG" "$ID" "$BUILDER_SKILLS"
+  case "$HARNESS" in
+  claude)
+    if ! builder_hand=$(cd "$DATA/$ID" && pwd -P) \
+      || ! builder_probe_flags=$(claude_add_dirs_flag "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") \
+      || ! BUILDER_SKILLS_CLAUDE=$(fm_builder_claude_filter "$WT" "$builder_hand" "$builder_probe_flags" "$BUILDER_SKILLS"); then
+      [ -n "$BUILDER_PROBE" ] || fm_board_alert "$CONFIG" "builder-skills:probe:claude" \
+        "Builder skills: a Claude builder did not start because the skill filter could not be set" \
+        "Task $ID: check Claude's start record in data/$ID/builder-skills-probe.jsonl for missing discovery or an ambiguous skill source." || true
+      echo "error: refusing to start Claude for $ID without a verified skill filter" >&2
+      exit 1
+    fi
+    ;;
+  pi | pi-signed)
+    if fm_builder_pi_supported "$PI_BIN"; then
+      BUILDER_SKILLS_PI=$(fm_builder_pi_flags "$BUILDER_SKILLS")
+    else
+      [ -n "$BUILDER_PROBE" ] || fm_board_alert "$CONFIG" "builder-skills:flags:$HARNESS" \
+        "Builder skills: a $HARNESS builder did not start because skill filtering is unavailable" \
+        "Task $ID: $PI_BIN does not list --no-skills, --skill and --no-approve in its help." || true
+      echo "error: refusing to start $HARNESS for $ID without the required skill flags" >&2
+      exit 1
+    fi
+    ;;
+  esac
+fi
+
 busy_notify_turnend=true
 WIRING_HARNESS=$HARNESS
 if [ "$KIND" = secondmate ]; then
@@ -6836,7 +7056,9 @@ BUSY_GEN=
       # --settings and takes the connector cut from this file instead.
       connectors_key=
       [ "$BACKEND" != t3code ] || connectors_key='"disableClaudeAiConnectors":true,'
-      printf '{%s%s}\n' "$connectors_key" "$hooks_json" >"$WT/.claude/settings.local.json"
+      builder_local=
+      [ "$BACKEND" != t3code ] || builder_local=$BUILDER_SKILLS_CLAUDE
+      printf '{%s%s%s}\n' "$connectors_key" "$hooks_json" "$builder_local" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
     ;;
@@ -7491,7 +7713,9 @@ EOF
 # home that keeps trailers gets a commit-msg wrapper that only chains.
 GIT_HOOKS_DIR="$STATE_REAL/$ID.git-hooks"
 GIT_HOOKS_INSTALLED=0
-if [ "$EXTERNAL_REVIEW" = 1 ]; then
+if [ -n "$BUILDER_PROBE" ]; then
+  : # Discovery does not make commits or pushes.
+elif [ "$EXTERNAL_REVIEW" = 1 ]; then
   PUSH_GUARD_FILE="$STATE_REAL/$ID.push-guard"
   guard_args=("$PUSH_GUARD_FILE" "$WT" "$BRANCH" "$(fm_ship_branch_prefix "$BRANCH" "$ID")")
   [ -z "$EXTERNAL_BACKUP_REMOTE" ] || guard_args+=("$EXTERNAL_BACKUP_REMOTE" "$EXTERNAL_BACKUP_PREFIX")
@@ -7604,6 +7828,9 @@ preserve_relaunch_meta() {
   # Written by a fresh spawn only when the job names a spec, so every other
   # task record stays byte-identical; a relaunch keeps the line it finds.
   [ -z "${SPEC:-}" ] || echo "spec=$SPEC"
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF_TASK:-}" ]; then
+    echo "review_of_task=$REVIEW_OF_TASK"
+  fi
   [ -z "$CLOSES" ] || echo "closes=$CLOSES"
   # Read by bin/fm-dod-lib.sh's ready-report gate; absent on every other forge.
   [ "$EXTERNAL_REVIEW" = 0 ] || echo "forge=external"
@@ -7783,7 +8010,7 @@ if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
   SPAWN_TASK_SET_LOCK_HELD=0
   fm_lock_release "$SPAWN_TASK_SET_LOCK"
 fi
-"$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
+[ -n "$BUILDER_PROBE" ] || "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 [ "$BACKEND" = orca ] && ORCA_ABORT_CLEANUP=0
 
 sq_brief=$(shell_quote "$BRIEF")
@@ -7809,6 +8036,11 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RESUME_ARGS=$(relaunch_resume_args "$HARNESS" "$BACKEND" "$T") || RESUME_ARGS=
 fi
 LAUNCH=${LAUNCH//__PIRESUME__/$RESUME_ARGS}
+LAUNCH=${LAUNCH//__PISKILLS__/${BUILDER_SKILLS_PI:-}}
+# shellcheck disable=SC2016
+pi_launch_input='"$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+[ -z "$BUILDER_PROBE" ] || pi_launch_input='--mode rpc --no-session'
+LAUNCH=${LAUNCH//__PILAUNCHINPUT__/$pi_launch_input}
 LAUNCH=${LAUNCH//__CLAUDEPERMFLAG__/$CLAUDE_PERM_FLAG}
 CLAUDE_EXCLUDE=
 [ -z "$EXCLUDE_TOOLS" ] || [ "$HARNESS" != claude ] || CLAUDE_EXCLUDE="--disallowedTools $(shell_quote "$EXCLUDE_TOOLS") "
@@ -7821,7 +8053,9 @@ case "$LAUNCH" in
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\",\"disableClaudeAiConnectors\":true__CLAUDEATTRIBUTION__}'"
+    probe_claude_settings=
+    [ -z "$BUILDER_PROBE" ] || probe_claude_settings=',"disableAllHooks":true'
+    claude_settings="'$(fm_builder_claude_settings "__CLAUDEATTRIBUTION__$BUILDER_SKILLS_CLAUDE$probe_claude_settings")'"
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;
@@ -7926,7 +8160,11 @@ case "$LAUNCH" in
     echo "error: could not publish the launch brief for $ID as an operational-inbox record under $brief_opstate; $HARNESS strips the typed operational marker, so the worker was not launched" >&2
     exit 1
   }
-  LAUNCH=${LAUNCH//__BRIEFDOORBELL__/"$(shell_quote "$brief_doorbell")"}
+  if [ -n "$BUILDER_PROBE" ]; then
+    LAUNCH=${LAUNCH//__BRIEFDOORBELL__/'-p /context --output-format stream-json --verbose --no-session-persistence'}
+  else
+    LAUNCH=${LAUNCH//__BRIEFDOORBELL__/"$(shell_quote "$brief_doorbell")"}
+  fi
   ;;
 esac
 case "$LAUNCH" in
@@ -8005,7 +8243,7 @@ if [ "$KIND" = secondmate ]; then
   LAUNCH="FM_ROOT_OVERRIDE= FM_STATE_OVERRIDE= FM_DATA_OVERRIDE= FM_PROJECTS_OVERRIDE= FM_CONFIG_OVERRIDE= FM_PUBLIC_FOLLOWUP_PRIMARY_HOME=$sq_primary_home FM_HOME=$sq_home FM_TRACE_CONTEXT=$SPAWN_TRACE_EFFECTIVE FM_SUPERVISION_MODEL=$supervision_model $LAUNCH"
 else
   # A ship or scout works for the active home itself.
-  LAUNCH="export FM_HOME=$(shell_quote "$FM_HOME"); $LAUNCH"
+  LAUNCH="export FM_HOME=$(shell_quote "${BUILDER_PROBE:-$FM_HOME}"); $LAUNCH"
 fi
 # Implement the launch-delivery contract in this script's header. The full
 # home-identity hash isolates equal task ids across homes, and the spawn token in
@@ -8047,7 +8285,7 @@ LAUNCH_DIR="/tmp/fm-$ID+$LAUNCH_HOME_TOKEN"
 # command, &&, || and that export list. A bad inherited count returns from the
 # sourced launch file before the worker runs, preserving the interactive pane
 # and its visible error for inspection.
-if [ "$GIT_HOOKS_INSTALLED" = 1 ]; then
+if [ "$GIT_HOOKS_INSTALLED" = 1 ] && [ -z "$BUILDER_PROBE" ]; then
   GIT_CONFIG_ENV_FILE=$(shell_quote "$LAUNCH_DIR/git-config.$SPAWN_GEN.sh")
   LAUNCH="$(shell_quote "$FM_ROOT/bin/fm-git-strip-ai-trailers.sh") env-file $(shell_quote "$GIT_HOOKS_DIR") $GIT_CONFIG_ENV_FILE && . $GIT_CONFIG_ENV_FILE || return 1 2>/dev/null || exit 1; $LAUNCH"
 fi
@@ -8094,9 +8332,11 @@ else
       ;;
   esac
 fi
+if [ -z "$BUILDER_PROBE" ]; then
 LAUNCH="$(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") arm --task $(shell_quote "$ID") --harness $(shell_quote "$HARNESS") --backend $(shell_quote "$BACKEND") --kind $(shell_quote "$KIND") --state $(shell_quote "$STATE_REAL") --config $(shell_quote "$CONFIG") --target $(shell_quote "$T") --agent-bin $(shell_quote "$OSC7501_AGENT_BIN") >/dev/null || true
 $LAUNCH
 $(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") disarm --state $(shell_quote "$STATE_REAL") >/dev/null 2>/dev/null || true"
+fi
 if [ "$LAVISH_AXI_HOST_CONFIG_PRESENT" = 1 ]; then
   LAUNCH="export LAVISH_AXI_HOST=$(shell_quote "$LAVISH_AXI_HOST"); $LAUNCH"
 fi
@@ -8266,6 +8506,28 @@ if [ "$LAUNCH_ENV_ENABLED" = 1 ]; then
     LAUNCH_ENV_PREFIX="$LAUNCH_ENV_PREFIX "'${TRACEPARENT+"TRACEPARENT=$TRACEPARENT"}'
   fi
   LAUNCH="$LAUNCH_ENV_PREFIX /bin/sh -c $(shell_quote "$LAUNCH")"
+fi
+if [ -n "$BUILDER_PROBE" ]; then
+  # Do not stage a pane command, register an endpoint, or deliver the brief.
+  # The real launch still produced the brief and known directory grants.
+  probe_out="$BUILDER_PROBE/harness.jsonl"
+  probe_input=
+  if [ "$HARNESS" = pi ]; then
+    probe_input='{"type":"get_commands","id":"fm-builder-skills"}'
+  fi
+  (cd "$WT" && fm_run_timed "${FM_BUILDER_SKILLS_PROBE_SECONDS:-90}" bash -c "$PANE_EXPORTS$LAUNCH") \
+    <<< "$probe_input" > "$probe_out" || exit 1
+  if [ "$HARNESS" = claude ]; then
+    jq -es 'any(.[]; .type == "system" and .subtype == "init") and
+      any(.[]; .type == "result" and (.is_error != true) and ((.result // "") | contains("## Context Usage")))' "$probe_out" >/dev/null
+  else
+    jq -es 'any(.[]; .type == "response" and .id == "fm-builder-skills" and .success == true)' "$probe_out" >/dev/null
+  fi
+  jq -cn --rawfile brief "$BRIEF" --arg expected "$BUILDER_SKILLS" \
+    --arg skills "$(fm_builder_probe_skills "$HARNESS" "$probe_out" "$ID")" \
+    --arg tools "$([ "$HARNESS" != claude ] || fm_builder_probe_account_tools "$probe_out")" \
+    '{brief: $brief, expected: $expected, skills: $skills, tools: $tools}'
+  exit 0
 fi
 if [ "$BACKEND" = t3code ]; then
   # No pane: the launch is the thread's first message, carrying the same

@@ -1435,6 +1435,7 @@ test_climb_review_round() {
   rv >/dev/null 2>&1 && fail 'a climb whose fixes are not yet scored takes no further review round'
   assert_equals finished "$(pass_at "$((later + 1800))")" "a fix commit is scored before the round finishes"
   assert_equals "$fixed" "$(crec w2 deliver_rev)" 'and becomes the version a merge may land'
+  assert_equals 1 "$(sed -n 's/^required=//p' "$STATE/w2.fix-check")" "and round two's critical fix still needs its fix check before a merge"
   assert_equals '["review-2-visible",10,[]] ["review-2-held-back",20,[]]' \
     "$(jq -c 'select(.kind == "scoring" and (.label | startswith("review"))) | [.label, .score, .failed]' "$CLIMB_DIR/results" | paste -sd ' ' -)" \
     'on the visible and the held-back cases'

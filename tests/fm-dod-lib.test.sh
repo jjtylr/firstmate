@@ -721,6 +721,23 @@ test_worker_role_names_skill_and_fallback_file() {
   pass "worker role names the skill and its fallback skill file"
 }
 
+# The role contract is the first thing every ship and scout worker reads, on
+# every harness. It ends with the four base rules, so they follow its identity
+# lines and come before any section of the brief that follows it.
+test_worker_role_ends_with_the_four_base_rules() {
+  local role_file rules_file
+  role_file="$TMP_ROOT/worker-role-rules.txt"
+  rules_file="$TMP_ROOT/base-rules.txt"
+  fm_brief_worker_role "$TMP_ROOT/state" rules-323 "$ROOT" >"$role_file"
+  fm_test_assert_base_rules "$role_file" "worker role contract"
+  fm_test_base_rules >"$rules_file"
+  [ "$(tail -n 4 "$role_file")" = "$(cat "$rules_file")" ] ||
+    fail "the role contract does not end with the four base rules: $(tail -n 4 "$role_file")"
+  [ "$(fm_brief_base_rules)" = "$(cat "$rules_file")" ] ||
+    fail "the base rules differ from the four their spec states: $(fm_brief_base_rules)"
+  pass "worker role contract ends with the four base rules, byte for byte"
+}
+
 # forge=external: a review tool uploads its own snapshot, so nothing is pushed.
 # The fixtures name an invented tool and an RFC 6761 reserved host only.
 EXT_CFG="$TMP_ROOT/external-config"
@@ -831,5 +848,6 @@ test_external_review_done_without_backup_is_accepted_on_the_url
 test_external_review_done_with_backup_needs_the_copy
 
 test_worker_role_names_skill_and_fallback_file
+test_worker_role_ends_with_the_four_base_rules
 
 echo "all fm-dod-lib tests passed"
