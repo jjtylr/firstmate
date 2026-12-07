@@ -445,7 +445,9 @@ From item 3:
 - [x] R1.9. Gate impeccable for unlisted projects too
   The launch tests on the builder-skills suite passed for both harnesses with and without the request in a freshly read issue.
   The first run hit unfilled scaffold fields in the new fixture; the corrected fixture fills those fields before launch.
-- [ ] R1.10. Pin a scout or reviewer to its builder's selection
+- [x] R1.10. Pin a scout or reviewer to its builder's selection
+  Scouts and reviewers inherit the named task's selected skill names, with repo paths resolved in their own checkout.
+  The builder-skills suite passed for both harnesses with direct-PR on a project that defaults to no-mistakes and with `impeccable` requested only by the builder.
 - [ ] R1.11. Read the actual upstream inventory
 - [ ] R1.12. Record prelaunch decisions durably
 - [ ] R1.13. Publish snapshots only when replacements succeed

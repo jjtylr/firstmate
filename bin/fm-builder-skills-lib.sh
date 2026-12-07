@@ -310,6 +310,27 @@ fm_builder_skills_list() {
   done
 }
 
+# fm_builder_skills_inherit <saved-list> <builder-worktree> <worker-worktree>
+# Keep the builder's selected names and shared paths. The serving worker uses
+# its own checkout of the project for repo skills, never the builder's slot.
+fm_builder_skills_inherit() {
+  local src kind name path replacement
+  src=$(cd "$2" && pwd -P) || return 1
+  while IFS=$'\t' read -r kind name path; do
+    case "$kind:$path" in
+      "skill:$src/"*)
+        replacement=$(_fm_bs_repo_skill "$3" "$name") || {
+          printf 'error: serving checkout is missing the builder\047s skill %s\n' "$name" >&2
+          return 1
+        }
+        path=$replacement
+        ;;
+      skill:*) [ -f "$path/SKILL.md" ] || return 1 ;;
+    esac
+    printf '%s\n' "$kind${name:+$'\t'$name}${path:+$'\t'$path}"
+  done < "$1"
+}
+
 # fm_builder_skills_names <list-text>: the listed skill names, one per line.
 fm_builder_skills_names() {
   printf '%s\n' "$1" | awk -F'\t' '$1 == "skill" { print $2 }'

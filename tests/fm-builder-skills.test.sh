@@ -393,11 +393,11 @@ test_pi_launch_names_exactly_its_skills() {
 }
 
 test_unlisted_launch_respects_fresh_skill_request() {
-  local harness request out id config_file gh brief content
+  local harness request out id config_file gh brief content consumer want got settings
   for harness in claude pi; do
     spawn_world "unlisted-$harness" "$harness"
     config_file="$CASE_DIR/inv-repo/config/builder-skills.toml"
-    printf '[every]\nskills = ["gh-axi"]\n' > "$config_file"
+    printf '[every]\nskills = ["gh-axi"]\npipeline_skills = ["no-mistakes"]\n' > "$config_file"
     git -C "$CASE_DIR/inv-repo" add config/builder-skills.toml
     git -C "$CASE_DIR/inv-repo" -c user.name=t -c user.email=t@t commit -qm unlist
     gh="$CASE_DIR/spec-gh"
@@ -435,9 +435,33 @@ SH
         else assert_not_contains "$out" '/impeccable' 'Pi omits the unrequested skill'; fi
       fi
     done
+    # The builder's task mode is direct-PR even though the project defaults to
+    # no-mistakes. Neither consumer's own brief requests impeccable.
+    want=$(fm_builder_skills_names "$(< "$HOME_DIR/data/$id/builder-skills.tsv")")
+    for consumer in scout reviewer; do
+      local -a args=(--scout)
+      [ "$consumer" != reviewer ] || args=(--mode direct-PR --yolo off)
+      fm_test_spawn_brief "$HOME_DIR" "$consumer" "Review of: $id"
+      : > "$LAUNCH_LOG"
+      out=$(FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" fm_test_run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" \
+        "$consumer" "$PROJ_DIR" "${args[@]}")
+      expect_code 0 "$?" "$harness $consumer failed: $out"
+      got=$(fm_builder_skills_names "$(< "$HOME_DIR/data/$consumer/builder-skills.tsv")")
+      assert_equals "$want" "$got" "$harness $consumer gets the builder's complete selected list"
+      grep -qxF "review_of_task=$id" "$HOME_DIR/state/$consumer.meta" || fail 'the association was not recorded'
+      run_launch "$harness"
+      if [ "$harness" = pi ]; then
+        got=$(all_arguments | awk -F/ 'p { print $NF; p = 0 } /^--skill$/ { p = 1 }')
+        assert_equals "$want" "$got" 'Pi is passed exactly the selected list'
+      else
+        settings=$(argument_after --settings)
+        assert_equals null "$(printf '%s' "$settings" | jq -c '.skillOverrides.impeccable')" 'Claude keeps the requested skill'
+        [ ! -e "$HOME_DIR/data/$consumer/.claude/skills/no-mistakes" ] || fail 'Claude inherited the project mode instead of the task mode'
+      fi
+    done
   done
   unset FM_TEST_SKILL_SPEC
-  pass 'fresh specs control impeccable on both unlisted Claude and Pi launches'
+  pass 'fresh specs control impeccable on both unlisted Claude and Pi launches, and serving workers inherit the selected skills'
 }
 
 test_no_inventory_changes_nothing_and_no_copy_refuses() {

@@ -4631,7 +4631,9 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   # A relaunch keeps the recorded one.
   REVIEW_OF=
   REVIEW_OF_TASK=
-  if [ "$RELAUNCH" -eq 0 ]; then
+  if [ "$RELAUNCH" -eq 1 ]; then
+    REVIEW_OF_TASK=$(fm_meta_get "$RELAUNCH_META" review_of_task) || REVIEW_OF_TASK=
+  else
     spawn_spec_declared
     while IFS=$'\t' read -r SPEC_FACT SPEC_FACT_VALUE _; do
       [ "$SPEC_FACT" != review-of ] || REVIEW_OF=$SPEC_FACT_VALUE
@@ -6846,17 +6848,32 @@ esac
 # project's registered mode.
 BUILDER_SKILLS_CLAUDE=
 BUILDER_SKILLS_PI=
+BUILDER_SKILLS=
 if [ -n "${BUILDER_INVENTORY:-}" ]; then
   builder_mode=$MODE
-  if [ "$KIND" = scout ]; then
-    builder_mode=
-    [ -z "${REVIEW_OF_TASK:-}" ] || builder_mode=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" mode 2>/dev/null) || builder_mode=
-    [ -n "$builder_mode" ] || builder_mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$PROJ_ABS")" 2>/dev/null | awk '{ print $1 }') || builder_mode=
+  builder_spec=${SPEC_COPY:-$SOURCE_BRIEF}
+  if [ -n "${REVIEW_OF_TASK:-}" ]; then
+    builder_meta="$STATE/$REVIEW_OF_TASK.meta"
+    builder_selected="$DATA/$REVIEW_OF_TASK/builder-skills.tsv"
+    if [ -s "$builder_selected" ]; then
+      builder_wt=$(fm_meta_get "$builder_meta" worktree) || builder_wt=
+      if [ -z "$builder_wt" ] || [ "$(fm_meta_get "$builder_meta" project)" != "$PROJ_ABS" ] ||
+        ! BUILDER_SKILLS=$(fm_builder_skills_inherit "$builder_selected" "$builder_wt" "$WT"); then
+        echo "error: could not inherit the saved skills of $REVIEW_OF_TASK for $ID" >&2
+        exit 1
+      fi
+    fi
+    builder_mode=$(fm_meta_get "$builder_meta" mode 2>/dev/null) || builder_mode=
+    builder_spec=$(fm_spec_snapshot_current "$DATA" "$REVIEW_OF_TASK") || builder_spec="$DATA/$REVIEW_OF_TASK/launch-brief.md"
+  elif [ "$KIND" = scout ]; then
+    builder_mode=$("$SCRIPT_DIR/fm-project-mode.sh" "$(basename "$PROJ_ABS")" 2>/dev/null | awk '{ print $1 }') || builder_mode=
   fi
-  BUILDER_SKILLS=$(fm_builder_skills_list "$BUILDER_INVENTORY" "$WT" "$PROJ_ABS" "$builder_mode" "${SPEC_COPY:-$SOURCE_BRIEF}") || {
-    echo "error: could not work out $ID's skills from the inventory $BUILDER_INVENTORY" >&2
-    exit 1
-  }
+  if [ -z "${BUILDER_SKILLS:-}" ]; then
+    BUILDER_SKILLS=$(fm_builder_skills_list "$BUILDER_INVENTORY" "$WT" "$PROJ_ABS" "$builder_mode" "$builder_spec") || {
+      echo "error: could not work out $ID's skills from the inventory $BUILDER_INVENTORY" >&2
+      exit 1
+    }
+  fi
   printf '%s\n' "$BUILDER_SKILLS" > "$DATA/$ID/builder-skills.tsv" || true
   [ -n "$BUILDER_PROBE" ] || fm_builder_skills_missing_alert "$CONFIG" "$ID" "$BUILDER_SKILLS"
   case "$HARNESS" in
@@ -7788,6 +7805,9 @@ preserve_relaunch_meta() {
   # Written by a fresh spawn only when the job names a spec, so every other
   # task record stays byte-identical; a relaunch keeps the line it finds.
   [ -z "${SPEC:-}" ] || echo "spec=$SPEC"
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF_TASK:-}" ]; then
+    echo "review_of_task=$REVIEW_OF_TASK"
+  fi
   [ -z "$CLOSES" ] || echo "closes=$CLOSES"
   # Read by bin/fm-dod-lib.sh's ready-report gate; absent on every other forge.
   [ "$EXTERNAL_REVIEW" = 0 ] || echo "forge=external"
