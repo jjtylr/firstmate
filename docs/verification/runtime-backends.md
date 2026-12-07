@@ -824,6 +824,13 @@ ok - claude 2.1.337 (Claude Code): the real pre-prompt drift launch matches the 
 ok - pi 1.3.0: the real pre-prompt drift launch matches the inventory
 ```
 
+On 2026-12-07, `bash bin/fm-test-run.sh tests/fm-builder-skills-live.test.sh` verified Pi 1.3.0 reached the interactive composer on both fixture launches without receiving input or showing a trust question.
+
+```text
+ok - live: pi 1.3.0: a bridge direct-PR builder lists exactly gh-axi and starts without the trust question
+ok - live: pi 1.3.0: a ui-kit no-mistakes builder lists exactly bklit-ui council gh-axi no-mistakes nucleo-customize nucleo-icons shadcn unit-tests and starts without the trust question
+```
+
 Claude, in a checkout holding a skill of its own, with a user skill and a plugin installed in a throwaway `CLAUDE_CONFIG_DIR`:
 
 ```sh

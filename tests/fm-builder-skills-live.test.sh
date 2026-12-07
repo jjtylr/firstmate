@@ -7,8 +7,8 @@
 # exactly the arguments the launch gave it, stopping before any prompt is sent
 # (Claude: `-p /context`; Pi: one RPC `get_commands`), and checks the skills it
 # lists equal the inventory's list. On Pi it also starts the launch in a private
-# pseudo-terminal in the fresh, untrusted checkout and checks no project-trust
-# question appears. No model call is made, so the guard runs by default where
+# pseudo-terminal in the fresh, untrusted checkout and checks that the
+# interactive composer appears without a project-trust question. No model call is made, so the guard runs by default where
 # the tools are installed; FM_BUILDER_SKILLS_LIVE=0 turns it off.
 set -u
 
@@ -159,7 +159,8 @@ check_claude() {  # <project> <mode>
 }
 
 check_pi() {  # <project> <mode>
-  local project=$1 mode=$2 got want screen
+  local project=$1 mode=$2 got want screen rc shell_cmd
+  local -a terminal
   launch_builder pi "$project" "$mode"
   launch_arguments
   ( cd "$WT_DIR" && printf '%s\n' '{"type":"get_commands","id":"live"}' |
@@ -173,11 +174,24 @@ check_pi() {  # <project> <mode>
   # The same launch, interactive, in the fresh untrusted checkout: no trust
   # question. Stopped after a few seconds; no prompt is sent.
   screen="$CASE_DIR/screen"
-  ( cd "$WT_DIR" && HOME="$HOME_DIR/user-home" fm_run_timed 10 script -q "$screen.raw" pi "${LAUNCH_ARGS[@]}" ) < /dev/zero > /dev/null 2>&1 || true
+  if [ "$(uname -s)" = Linux ]; then
+    printf -v shell_cmd '%q ' pi "${LAUNCH_ARGS[@]}"
+    terminal=(script -q -c "$shell_cmd" /dev/null)
+  else
+    terminal=(script -q /dev/null pi "${LAUNCH_ARGS[@]}")
+  fi
+  # Keep the input pipe open without sending bytes. Capture script's stdout;
+  # the transcript file may not be flushed when the timeout kills script.
+  rc=0
+  ( cd "$WT_DIR" && sleep 11 | HOME="$HOME_DIR/user-home" TERM=xterm-256color SHELL="$(command -v bash)" \
+    fm_run_timed 10 "${terminal[@]}" ) > "$screen.raw" 2>&1 || rc=$?
   perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\e\][^\a]*\a//g' "$screen.raw" > "$screen"
-  [ -s "$screen" ] || fail "pi $(pi --version): the interactive start showed nothing"
   ! grep -q 'Trust project folder' "$screen" ||
     fail "pi $(pi --version): a $project builder in a fresh checkout stopped at the project-trust question"
+  [ "$rc" = 124 ] || fail "pi $(pi --version): $project interactive start exited before the observation window (exit $rc)"
+  # The startup key hints and context-usage footer are separate TUI signals.
+  grep -Eq 'escape interrupt|[0-9]+\.[0-9]+%/[0-9]' "$screen" ||
+    fail "pi $(pi --version): $project did not reach an interactive composer"
   printf 'ok - live: pi %s: a %s %s builder lists exactly %s and starts without the trust question\n' "$(pi --version)" "$project" "$mode" "$(printf '%s' "$got" | tr '\n' ' ')"
 }
 

@@ -462,7 +462,9 @@ From item 3:
 - [x] R1.14. Test inventory refresh and Claude relaunch
   The focused relaunch fixture switches from Pi to Claude and verifies the resulting Claude arguments drop a skill removed from upstream main while the local inventory ref remains stale.
   The real ripplez inventory still depends on the authorized rollout owner publishing it.
-- [ ] R1.15. Verify positive interactive Pi readiness
+- [x] R1.15. Verify positive interactive Pi readiness
+  The private PTY sends no input and requires the process to stay up through the observation window and render composer signals without a trust question.
+  The real pre-prompt guard passed with Claude 2.1.337 and Pi 1.3.0.
 - [ ] R1.16. Test unlisted projects with the real harnesses
 - [ ] R1.17. Test launching from the inventory cache
 - [ ] R1.18. Verify planning launches keep their abilities
