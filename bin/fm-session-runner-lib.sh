@@ -1849,7 +1849,8 @@ fm_session_runner_task() {
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
     # Round two's critical fixes are checked first, by a detached fix check;
     # once it passes, a later pass finishes the run (bin/fm-fix-check-lib.sh).
-    if [ "$phase" = review ] && fm_fix_check_due "$state" "$id"; then
+    # A climb rescores its fixes instead, and its check is run by hand.
+    if [ "$phase" = review ] && [ "$mode" != climb-review ] && fm_fix_check_due "$state" "$id"; then
       case "$(fm_fix_check_get "$state" "$id" state)" in
         stopped) printf 'stopped\n'; return 0 ;;
         error) printf 'fix-check-error\n'; return 0 ;;
@@ -2243,7 +2244,9 @@ PR: $pr}"
   if [ "$round" = 2 ] && [ "$critical" -gt 0 ]; then
     fm_fix_check_require "$state" "$id" \
       "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)"
-    if [ "$run" = 1 ]; then
+    if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+      fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"
+    elif [ "$run" = 1 ]; then
       fixcheck="; its $critical critical fix(es) get a fix check when the session reports done, before the run finishes"
     else
       fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"

@@ -13,8 +13,9 @@
 # least one `critical:` finding, for a session-by-session run and for a spec
 # build run as one conversation alike. For a run, the pass that sees round
 # two's fresh `done` line starts the check detached instead of finishing the
-# run, and the first pass after the check passes finishes it (a climb's
-# rescores its fixes first, as it would have). For a one-conversation build firstmate
+# run, and the first pass after the check passes finishes it. A climb
+# finishes by rescoring its fixes, as before, and firstmate runs its check
+# once the rescored version is delivered, as for a one-conversation build. For a one-conversation build firstmate
 # runs the command once the worker has pushed its fixes and reported done; the
 # merge gate refuses until it passes, so it cannot be forgotten.
 #

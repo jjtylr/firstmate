@@ -18,7 +18,7 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 - Sessions 10 and 11 were started on the spec's builder model inside Claude, the fault item 1 fixes but the homes do not yet run, and built nothing.
   Session 10's note carried ten quick-check gaps in item 3; no later note repeated them, so they are listed, still open, under *Quick-check gaps*.
 - Session 12 built item 4, then item 5 in the same session on firstmate's instruction.
-- Last good commit: the commit titled "Say on the Bridge when a home's builders drift from the inventory or the base rules".
+- Last good commit: the commit titled "Let a climb's review round finish by rescoring, and check its fixes at merge".
 - Items passing: 1, 2, 3, 4, 5.
 
 ## Rules for every build session
@@ -285,7 +285,9 @@ The home-private files the spec names (the shared preferences, the learnings fil
 Built (session 12):
 - `bin/fm-fix-check-lib.sh` owns the check, its record and its answers; `bin/fm-session-runner.sh fix-check <task-id>` runs it.
 - The check's state is written last, after the run record, the wake and the architect's note, so a pass that reads it never finds half a decision; the test caught the first version doing it the other way round.
-- A pass does not finish the run itself: it records the head, and the runner's next pass finishes the run, so a climb still rescores its fixes first.
+- A pass does not finish the run itself: it records the head, and the runner's next pass finishes the run.
+- A climb is not held for the check: its round still finishes by rescoring the fixes, as the climb tests require, and firstmate runs the check by hand once the rescored version is delivered, as for a one-conversation build; the merge gate refuses until then.
+  The first version held a climb's round for the check, and `tests/fm-session-runner-climb.test.sh` caught it.
 - The architect told is the spec's repository's (`architect-<repo>` from the task's `spec=` record, else the brief's `Spec:` line, else the project directory's name), because the spec's tracker is where the build's planning lives; for this build that is `architect-ripplez`.
 - A check that cannot run (no PR, an unreadable head, no review rule, an answer in the wrong shape) is an error: one wake, no failed fix counted, and the merge stays refused until firstmate runs the check again.
   A pass already recorded stays a pass through such an error, since it holds only for its own head anyway.
