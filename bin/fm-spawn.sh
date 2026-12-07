@@ -1887,6 +1887,7 @@ CONFIG_INHERIT_LOCK=
 CONFIG_INHERIT_LOCK_HELD=0
 GIT_HOOKS_DIR=
 SPAWN_LAUNCH_SENT=0
+SPAWN_BRIEF_CHECKPOINT=
 SPAWN_ENDPOINT_CLOSED=0
 SPAWN_STAGED_LAUNCH_FILE=
 
@@ -1935,6 +1936,13 @@ spawn_abort_cleanup() {
   if [ -n "$BUILDER_PROBE" ]; then
     rm -rf -- "$BUILDER_PROBE"
     return "$status"
+  fi
+  if [ -n "$SPAWN_BRIEF_CHECKPOINT" ]; then
+    if [ "$status" = 0 ] || fm_spec_launch_restore "$DATA/$ID" "$SPAWN_BRIEF_CHECKPOINT"; then
+      rm -rf -- "$SPAWN_BRIEF_CHECKPOINT"
+    else
+      echo "error: could not restore $ID's launch brief and spec pointer; checkpoint kept at $SPAWN_BRIEF_CHECKPOINT" >&2
+    fi
   fi
   if [ "$RELAUNCH_REPLACEMENT_PENDING" = 1 ] &&
     [ "$SPAWN_META_PUBLISH_STARTED" = 1 ] &&
@@ -4683,6 +4691,14 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       exit 1
     fi
     fm_session_preflight_clear "$STATE" "$ID" "$FM_SPEC_SNAPSHOT_KEYS" || exit 1
+    # Control owns the checkpoint through its confirmation of the replacement.
+    # A standalone spawn has to restore its own published inputs on failure.
+    if [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ]; then
+      SPAWN_BRIEF_CHECKPOINT=$(fm_spec_launch_checkpoint "$DATA/$ID") || {
+        echo "error: could not checkpoint $ID's prior launch brief and spec pointer" >&2
+        exit 1
+      }
+    fi
     fm_spec_snapshot_set_current "$DATA" "$ID" "$SPEC_COPY" || {
       echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
       exit 1

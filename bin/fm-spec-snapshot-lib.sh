@@ -204,6 +204,35 @@ fm_spec_snapshot_current() {
   printf '%s\n' "$dir/$n.md"
 }
 
+# fm_spec_launch_checkpoint <task-data>: preserve both published inputs in a
+# private directory on the same filesystem, including whether each existed.
+fm_spec_launch_checkpoint() {
+  local task=$1 save path
+  save=$(mktemp -d "$task/.launch-checkpoint.XXXXXX") || return 1
+  for path in launch-brief.md spec/current; do
+    [ -e "$task/$path" ] || continue
+    if ! cp -p -- "$task/$path" "$save/${path##*/}"; then
+      rm -rf -- "$save"
+      return 1
+    fi
+  done
+  printf '%s\n' "$save"
+}
+
+# fm_spec_launch_restore <task-data> <checkpoint>: restore the two published
+# inputs, leaving the checkpoint in place if a restore fails.
+fm_spec_launch_restore() {
+  local task=$1 save=$2 path rc=0
+  for path in launch-brief.md spec/current; do
+    if [ -f "$save/${path##*/}" ]; then
+      cp -p -- "$save/${path##*/}" "$save/restore" && mv -f -- "$save/restore" "$task/$path" || rc=1
+    else
+      rm -f -- "$task/$path" || rc=1
+    fi
+  done
+  return "$rc"
+}
+
 # fm_spec_snapshot_item_hash <copy.md> <item>: a hash of the item's Done-when
 # words in that copy, empty when the copy has no such item.
 fm_spec_snapshot_item_hash() {

@@ -267,12 +267,20 @@ LIVENESS_LOCK=
 LIVENESS_LOCK_HELD=0
 RELAUNCH_ACTIVE=0
 RELAUNCH_PHASE=start
+RELAUNCH_BRIEF_CHECKPOINT=
 
 control_cleanup() {
   local status=$?
   if [ "$RELAUNCH_ACTIVE" = 1 ] \
      && declare -F relaunch_rollback >/dev/null 2>&1; then
     relaunch_rollback || true
+  fi
+  if [ -n "$RELAUNCH_BRIEF_CHECKPOINT" ]; then
+    if [ "$RELAUNCH_AGENT_CONFIRMED" = 1 ] || fm_spec_launch_restore "$DATA/$ID" "$RELAUNCH_BRIEF_CHECKPOINT"; then
+      rm -rf -- "$RELAUNCH_BRIEF_CHECKPOINT"
+    else
+      echo "error: could not restore $ID's launch brief and spec pointer; checkpoint kept at $RELAUNCH_BRIEF_CHECKPOINT" >&2
+    fi
   fi
   # Remove the dialog file while the lock is still held: once it is released,
   # the next lifecycle command for this task writes the same path.
@@ -1399,6 +1407,9 @@ do_relaunch() {
   [ "$TARGET_EFFORT" = default ] || spawn_args+=(--effort "$TARGET_EFFORT")
   [ -z "$TARGET_ACCOUNT" ] || spawn_args+=(--account "$TARGET_ACCOUNT")
   [ "$FRESH_CONVERSATION" = 0 ] || spawn_args+=(--fresh-conversation)
+  if [ -n "$RELAUNCH_SPEC_COPY" ]; then
+    RELAUNCH_BRIEF_CHECKPOINT=$(fm_spec_launch_checkpoint "$DATA/$ID") || die "could not checkpoint $ID's prior launch brief and spec pointer"
+  fi
   if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_SPAWN_SPEC_SNAPSHOT="$RELAUNCH_SPEC_COPY" \
       FM_SPAWN_BUILDER_INVENTORY="$RELAUNCH_INVENTORY" "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1

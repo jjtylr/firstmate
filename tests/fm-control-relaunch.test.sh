@@ -879,6 +879,18 @@ test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec() {
   expect_code 0 "$rc" "a relaunch handed its copy should succeed"$'\n'"$out"
   has_line '1. Uploads go in pieces.' "$launch" || fail "the copy handed over was not the one rendered"
   [ ! -s "$dir/issue/reads" ] || fail "a relaunch handed its copy read the issue again"
+
+  cp "$launch" "$dir/original-brief"
+  local pointer="$dir/home/data/rl62/spec/current"
+  cp "$pointer" "$dir/original-pointer"
+  spec_issue "$dir/issue" 'session by session — long: two items' 'Words the failed replacement never received.'
+  printf 'claude' > "$dir/fake/command"
+  printf 'zsh' > "$dir/fake/becomes"
+  out=$(run_control "$dir" rl62 relaunch --note 'attempt that does not start'); rc=$?
+  expect_code 1 "$rc" "an unconfirmed replacement must fail: $out"
+  assert_contains "$out" 'did not come up' 'the fixture should reach replacement confirmation'
+  cmp -s "$launch" "$dir/original-brief" || fail 'an unconfirmed replacement changed the published brief'
+  cmp -s "$pointer" "$dir/original-pointer" || fail 'an unconfirmed replacement advanced the current spec'
   unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
   pass "fm-control relaunch: each session of a spec build gets one fresh copy of its spec, without the climb part"
 }

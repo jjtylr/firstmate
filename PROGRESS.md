@@ -456,7 +456,9 @@ From item 3:
   Builder-skills and the focused relaunch cases passed, as did fast lint.
   The full relaunch file hit its five-minute cap after the new cases passed and was not run on main.
   The first builder-skills run used a literal match for a regex assertion; the corrected test passed.
-- [ ] R1.13. Publish snapshots only when replacements succeed
+- [x] R1.13. Publish snapshots only when replacements succeed
+  Standalone spawn restores the prior brief and spec pointer on launch failure; control keeps the checkpoint until it confirms the replacement agent.
+  The focused spec relaunch regression passed, including a replacement that never comes up after the new brief is delivered to its pane, and fast lint passed.
 - [ ] R1.14. Test inventory refresh and Claude relaunch
 - [ ] R1.15. Verify positive interactive Pi readiness
 - [ ] R1.16. Test unlisted projects with the real harnesses
