@@ -419,6 +419,9 @@ From item 3:
 - [ ] R1.2. Probe the real launch and account configuration
   A home without its own executable probe now raises an alert instead of borrowing the checking home's script.
   The drift test and file-scoped lint passed; the probe still needs to use the real spawn command, account environment, and optional-skill spec.
+  Next approach: give `fm-spawn.sh` a probe-only path that requires private task files and a disposable checkout, bypasses runtime allocation and trust writes, and substitutes a local harness query for the brief argument after normal launch assembly.
+  Use the normal account selection and launch environment, and read the rules from the resulting brief instead of calling the role renderer independently.
+  Make the drift fixture exercise that entry point and deliberately vary both the effective connector settings and the spec's optional-skill request.
 - [ ] R1.3. Require the full drift matrix and reference inventory
 - [ ] R1.4. Recheck changed acceptance criteria at the snapshot boundary
 - [ ] R1.5. Advance the passing hash only after a completed check
