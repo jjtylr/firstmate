@@ -465,6 +465,8 @@ From item 3:
 - [x] R1.15. Verify positive interactive Pi readiness
   The private PTY sends no input and requires the process to stay up through the observation window and render composer signals without a trust question.
   The real pre-prompt guard passed with Claude 2.1.337 and Pi 1.3.0.
-- [ ] R1.16. Test unlisted projects with the real harnesses
+- [x] R1.16. Test unlisted projects with the real harnesses
+  The pre-prompt guard passed on Claude 2.1.337 and Pi 1.3.0 in both delivery modes with an unlisted repo, project skills, and unwanted ambient skills.
+  The first run misplaced the existing UI drift check after the new fixture; keeping it next to the UI launch fixed the test.
 - [ ] R1.17. Test launching from the inventory cache
 - [ ] R1.18. Verify planning launches keep their abilities

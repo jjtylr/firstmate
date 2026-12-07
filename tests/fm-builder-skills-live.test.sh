@@ -64,7 +64,7 @@ if [[ " ${HARNESSES[*]} " == *" claude "* ]]; then
     fail "claude $(claude --version 2>/dev/null): could not install the throwaway plugin"
 fi
 
-# One launch: <harness> <project: bridge|ui-kit> <mode>. Sets CASE_DIR, WT_DIR,
+# One launch: <harness> <project: bridge|ui-kit|unlisted> <mode>. Sets CASE_DIR, WT_DIR,
 # HOME_DIR and ID, and leaves the recorded launch arguments in
 # $CASE_DIR/arguments.
 launch_builder() {
@@ -86,8 +86,10 @@ launch_builder() {
     # leaves out and only /context shows.
     mkdir -p "$proj/.agents/skills/hidden-planner"
     printf -- '---\nname: hidden-planner\ndescription: a test skill\nuser-invocable: false\n---\nbody\n' > "$proj/.agents/skills/hidden-planner/SKILL.md"
-  else
+  elif [ "$project" = ui-kit ]; then
     for s in bklit-ui shadcn unit-tests council nucleo-icons nucleo-customize impeccable turborepo; do skill_folder "$proj/.agents/skills" "$s"; done
+  else
+    for s in repo-check repo-style impeccable; do skill_folder "$proj/.agents/skills" "$s"; done
   fi
   mkdir -p "$proj/.claude"
   ln -s ../.agents/skills "$proj/.claude/skills"
@@ -137,6 +139,7 @@ expected_skills() {  # <project> <mode>
     printf 'gh-axi\n'
     [ "$2" != no-mistakes ] || printf 'no-mistakes\n'
     [ "$1" != ui-kit ] || printf '%s\n' bklit-ui shadcn unit-tests council nucleo-icons nucleo-customize
+    [ "$1" != unlisted ] || printf '%s\n' repo-check repo-style
   } | LC_ALL=C sort
 }
 
@@ -213,6 +216,8 @@ for h in "${HARNESSES[@]}"; do
   check_"$h" bridge direct-PR
   check_"$h" ui-kit no-mistakes
   check_drift_probe "$h"
+  check_"$h" unlisted direct-PR
+  check_"$h" unlisted no-mistakes
 done
 pass "fm-builder-skills live: every installed harness, launched as a builder, lists exactly the skills the inventory gives it"
 fm_test_cleanup
