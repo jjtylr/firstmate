@@ -2264,6 +2264,9 @@ A listed skill with no folder, a Claude start record that cannot be read, or a P
 The list each launch worked out is kept in `data/<task-id>/builder-skills.tsv`.
 `tests/fm-builder-skills-live.test.sh` checks every installed harness against it with no model call ([verification](verification/runtime-backends.md#builder-skills)).
 
+`bin/fm-builder-drift.sh` checks every home's builders against the inventory, the four base rules, and the Claude account's connected services, starting each kind of builder as a launch does and stopping before any prompt, and raises one Bridge alert per difference or unreachable home.
+It reads the homes from `config/builder-drift`, one `<name> <path>` or `<name> ssh:<host>:<path>` per line, and runs daily once `bin/fm-builder-drift.sh install` has installed its LaunchAgent; the script's header owns what it compares and its output.
+
 ## Supervisor start cuts (config/supervisor-claude-keep)
 
 A supervisor - the main firstmate and each Claude secondmate - is a long conversation that resends its whole start with every request until the next clear.

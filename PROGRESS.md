@@ -17,9 +17,9 @@ Branch `spec/323-builder-receives`; the pull request targets this repository's m
 - Session 9 built item 3.
 - Sessions 10 and 11 were started on the spec's builder model inside Claude, the fault item 1 fixes but the homes do not yet run, and built nothing.
   Session 10's note carried ten quick-check gaps in item 3; no later note repeated them, so they are listed, still open, under *Quick-check gaps*.
-- Session 12 built item 4, and goes on to item 5 in the same session on firstmate's instruction.
-- Last good commit: the commit titled "Check round two's critical fixes before merge, and leave long checks to the builder".
-- Items passing: 1, 2, 3, 4.
+- Session 12 built item 4, then item 5 in the same session on firstmate's instruction.
+- Last good commit: the commit titled "Say on the Bridge when a home's builders drift from the inventory or the base rules".
+- Items passing: 1, 2, 3, 4, 5.
 
 ## Rules for every build session
 
@@ -311,6 +311,15 @@ Decisions:
 - Home names, hosts and paths live in the home's private config, never in tracked code.
 - The expected rules are the running checkout's own, so a home on an older commit shows as a missing rule.
 
+Built (session 12):
+- `probe` reads the four rules from the role contract this home's own code prints, works out each builder's list with item 3's functions, and starts Claude twice as a launch does (the skills probe, then the launch's own settings with the skills and plugins turned off) and Pi in RPC mode with the launch's skill flags, with hooks off and no model call.
+- A builder's expected skills include a listed skill with no folder, so a home missing one shows it as missing rather than passing.
+- `run` also compares the inventory each home read with its own, by hash, so a home reading a stale or different inventory raises one alert; a home with no inventory configured raises one alert while the running home has one.
+- Each difference is one alert, so an extra skill on both harnesses is two; the tests give each case a single difference so each raises exactly one.
+- A one-off run against the real Claude 2.1.337 and Pi 1.3.0 on a throwaway home with the fixture inventory and the user's real Claude config was clean, in about 6 seconds.
+- The probe was also run read-only on the main home, which has no inventory yet: it reports the four rules and no builders.
+- Nothing is installed: `install` is for firstmate after the merge.
+
 Test: new `tests/fm-builder-drift.test.sh` with fake `claude`, `pi`, `ssh` and board commands and a fixture inventory: a clean run raises nothing; an extra skill, a missing rule, an account tool present, and an unreachable remote home each raise exactly one alert whose title names what and where; a second run the same day sends the same sender id.
 
 ## Quick-check gaps
@@ -367,6 +376,11 @@ From item 2:
   Its next session ticks the ones already fixed.
 - Where standing instructions and unfixed gaps now live, for the report: `data/<task-id>/standing.jsonl` in the home that runs the task, shown by `bin/fm-standing.sh <task-id> list`.
 
+From item 5:
+- Write `config/builder-drift` in the main home, one line per home: `main <path>`, `dpz <path>`, `ui <path>`, and `bliss ssh:stojack:<path>` (paths in the private report folder's item 3 notes); the check reads the homes' `config/builder-skills`, so it only means something once those are on.
+- Run `bin/fm-builder-drift.sh run` in the main home and paste its output whole into the report; then `bin/fm-builder-drift.sh install` there for the daily run (07:30).
+- Each home runs its own copy of the script when it has one, so every home must be updated first, or the check reports the old ones' differences.
+
 From item 4:
 - The wording to change in the home-private files is in `item4-private-notes.md` in the task's private folder: the shared preferences' testing line, the learnings file's long-runs line, and the dpz home's brief additions; the main home has no brief additions file and the ui home's carries no such rule.
 - A spec build run as one conversation whose review round two had a critical finding needs `bin/fm-session-runner.sh fix-check <task-id>` once its worker reports done; the merge gate refuses until it passes and says so.
@@ -392,4 +406,4 @@ From item 3:
 - [x] 2. Shorter brief and one fresh spec copy per session
 - [x] 3. Only the builder's skills, from the inventory
 - [x] 4. Round two's critical fixes checked, and long checks left to the builder
-- [ ] 5. The drift check
+- [x] 5. The drift check
