@@ -2909,7 +2909,10 @@ n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
 printf '%s\n' "$*" > "$FM_TEST_CASE/reviewer-args.$n"
-cat "$FM_TEST_CASE/answers/$n"
+cat "$FM_TEST_CASE/answers/$n" || exit
+if [ -f "$FM_TEST_CASE/answers/$n.exit" ]; then
+  exit "$(cat "$FM_TEST_CASE/answers/$n.exit")"
+fi
 SH
   chmod +x "$case_dir/fakebin/board" "$case_dir/fakebin/pi"
   printf 'done [at=1]: PR https://github.com/example/repo/pull/301\n' > "$case_dir/state/task-x1.status"
@@ -2952,6 +2955,34 @@ fix_merge() {  # <case_dir> <pr-number>; sets rc
 
 FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
 FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
+
+test_invalid_fix_check_answers_keep_merge_closed() {
+  local kind case_dir rc i
+  for kind in run conversation; do
+    case_dir=$(fix_case "fix-invalid-$kind" "$kind" "$FIX_PASS" \
+      $'R2.1: NOT FIXED - still broken\nR2.1: FIXED\nVERDICT: pass' \
+      $'R2.1: FIXED maybe\nVERDICT: pass' \
+      $'R2.1: FIXED\nVERDICT: fail\nVERDICT: pass' \
+      $'R2.1: FIXED\nR2.99: FIXED\nVERDICT: pass' \
+      $'R2.1: NOT FIXED - \nVERDICT: fail' "$FIX_PASS")
+    printf '124\n' > "$case_dir/answers/1.exit"
+    fix_push "$case_dir" 'count each piece once'
+    for i in 1 2 3 4 5 6; do
+      if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/check.out" 2>&1; then
+        fail "$kind: malformed or incomplete answer $i succeeded"
+      fi
+      grep -qxF 'state=error' "$case_dir/state/task-x1.fix-check" || fail "$kind: invalid answer $i is an error"
+      grep -qxF 'fails=0' "$case_dir/state/task-x1.fix-check" || fail "$kind: invalid answer $i does not count as a failed fix"
+      fix_merge "$case_dir" 301
+      expect_code 1 "$rc" "$kind: invalid answer $i cannot unlock merge"
+    done
+    assert_no_grep 'pr merge' "$case_dir/gh.log" "$kind: gh pr merge ran after a bad answer"
+    fix_runner "$case_dir" fix-check task-x1 > "$case_dir/check.out" 2>&1 || fail "$kind: a valid answer should recover: $(cat "$case_dir/check.out")"
+    fix_merge "$case_dir" 301
+    expect_code 0 "$rc" "$kind: only the complete successful review unlocks merge"
+  done
+  pass 'malformed, contradictory, and nonzero-exit reviews never unlock the merge gate'
+}
 
 test_fix_check_gates_the_merge() {
   local kind case_dir rc out fixed
@@ -5789,6 +5820,7 @@ test_expected_head_matching_reaches_each_forge
 test_expected_head_mismatch_refuses_before_merge
 test_climb_merge_pins_the_scored_head
 test_fix_check_gates_the_merge
+test_invalid_fix_check_answers_keep_merge_closed
 test_expected_head_push_after_verify_is_refused_by_the_forge
 test_expected_head_later_preflight_does_not_adopt_a_new_head
 test_expected_head_bad_inputs_refuse_before_effects

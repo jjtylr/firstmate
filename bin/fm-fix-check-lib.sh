@@ -126,7 +126,7 @@ _fm_fc_locked() {
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict bad open k text line
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open
   [ "$(fm_fix_check_get "$state" "$id" required)" = 1 ] \
     || { echo "error: $id has no fix check due: review round two had no critical finding" >&2; return 1; }
   [ "$(fm_fix_check_get "$state" "$id" state)" != stopped ] \
@@ -176,28 +176,53 @@ fm_fix_check_run() {
   fm_fix_check_set "$state" "$id" state=running "started=$now" "head=$head" reason=
   answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
   printf '%s\n' "$answer" > "$dir/$n.answer.md"
-  # One line per finding, then the verdict as the last line that is not blank.
-  verdict=$(printf '%s\n' "$answer" | grep . | tail -n 1 | awk '/^[[:space:]]*VERDICT:/ { sub(/^[[:space:]]*VERDICT:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); if ($0 == "pass" || $0 == "fail") print }')
-  open=
-  bad=
-  while IFS=$'\t' read -r k text; do
-    line=$(printf '%s\n' "$answer" | grep -E "^[[:space:]]*$(printf '%s' "$k" | sed 's/\./\\./'):[[:space:]]*(FIXED|NOT FIXED)" | tail -n 1)
-    case "$line" in
-      *": NOT FIXED"*) open="$open- [ ] F${k#R}. $text (not fixed: $(printf '%s' "$line" | sed 's/^[^:]*:[[:space:]]*NOT FIXED[[:space:]]*-*[[:space:]]*//'))"$'\n' ;;
-      *": FIXED"*) ;;
-      *) bad="$bad $k" ;;
-    esac
-  done <<< "$findings"
-  if [ -z "$verdict" ] || [ -n "$bad" ] || { [ "$verdict" = pass ] && [ -n "$open" ]; } || { [ "$verdict" = fail ] && [ -z "$open" ]; }; then
+  if [ "$rc" != 0 ] || ! parsed=$(_fm_fc_answer "$findings" "$dir/$n.answer.md"); then
     _fm_fc_locked "$state" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
   fi
+  verdict=${parsed%%$'\n'*}
   if [ "$verdict" = pass ]; then
     _fm_fc_locked "$state" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head\n' "$head"
     return 0
   fi
+  open=${parsed#*$'\n'}$'\n'
   _fm_fc_locked "$state" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url"
+}
+
+# _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
+# line per known finding and a final verdict consistent with all answers.
+_fm_fc_answer() {
+  awk '
+    NR == FNR {
+      key = $0; sub(/\t.*/, "", key)
+      if (key in findings) bad = 1
+      order[++count] = key
+      findings[key] = substr($0, length(key) + 2)
+      next
+    }
+    verdict != "" { bad = 1; next }
+    /^VERDICT: (pass|fail)$/ { verdict = substr($0, 10); next }
+    {
+      key = $0; sub(/:.*/, "", key)
+      answer = substr($0, length(key) + 1)
+      if (!(key in findings) || seen[key]++) { bad = 1; next }
+      if (answer == ": FIXED") next
+      if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
+        sub(/^: NOT FIXED - [[:space:]]*/, "", answer)
+        open[key] = answer
+        failed = 1
+      } else bad = 1
+    }
+    END {
+      if (bad || !count || verdict != (failed ? "fail" : "pass")) exit 1
+      for (i = 1; i <= count; i++) if (!seen[order[i]]) exit 1
+      print verdict
+      for (i = 1; i <= count; i++) {
+        key = order[i]
+        if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+      }
+    }' <(printf '%s\n' "$1") "$2"
 }
 
 _fm_fc_pass() {  # <state> <data> <id> <head>

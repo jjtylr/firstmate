@@ -433,7 +433,9 @@ From item 3:
 - [x] R1.5. Advance the passing hash only after a completed check
   The runner records a pending check separately and promotes the hash only on a completed clear or gap result for the matching passing row.
   The session-runner test passed after raising the fixture's idle-session limit to exercise both a skipped check and a detached check that never starts.
-- [ ] R1.6. Require an unambiguous successful fix-check verdict
+- [x] R1.6. Require an unambiguous successful fix-check verdict
+  The focused merge-gate cases passed for both review modes and rejected invalid output and a nonzero exit without spending a fix attempt.
+  The full merge test file timed out after six minutes before it reached these cases; it was not run on main.
 - [ ] R1.7. Claim each fix-check attempt before running it
 - [ ] R1.8. Bound inventory requests by the remaining retry budget
 - [ ] R1.9. Gate impeccable for unlisted projects too
