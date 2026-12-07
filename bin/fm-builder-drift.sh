@@ -210,17 +210,24 @@ do_probe() {
     '{commit: $commit, rules: $rules, inventory: $inventory, inventory_configured: $configured, builders: $builders}'
 }
 
+# An explicit home must supply both the code and operational paths. A caller's
+# overrides (for example when checking from a worktree) belong to the caller,
+# not to the homes it checks.
+PROBE_UNSET=(-u FM_ROOT_OVERRIDE -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_DATA_OVERRIDE -u FM_PROJECTS_OVERRIDE)
+
 # probe_home <name> <where>: the home's probe JSON on stdout, or the first
 # error line on stderr and a failure.
 probe_home() {
-  local where=$2 host path out err script
+  local where=$2 host path out err script command_line
   case "$where" in
     ssh:*:*)
       host=${where#ssh:}
       path=${host#*:}
       host=${host%%:*}
+      printf -v command_line ' %s' "${PROBE_UNSET[@]}"
+      command_line="env$command_line FM_HOME=$(_fm_bs_quote "$path") $(_fm_bs_quote "$path/bin/fm-builder-drift.sh") probe"
       out=$(fm_run_timed "${FM_BUILDER_DRIFT_PROBE_SECONDS:-900}" "${FM_BUILDER_DRIFT_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=15 "$host" \
-        "zsh -lc $(_fm_bs_quote "FM_HOME=$(_fm_bs_quote "$path") $(_fm_bs_quote "$path/bin/fm-builder-drift.sh") probe")" 2>"$TMP_RUN/err") || out=
+        "zsh -lc $(_fm_bs_quote "$command_line")" 2>"$TMP_RUN/err") || out=
       ;;
     *)
       path=$where
@@ -230,7 +237,7 @@ probe_home() {
         return 1
       fi
       out=$(fm_run_timed "${FM_BUILDER_DRIFT_PROBE_SECONDS:-900}" \
-        env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_DATA_OVERRIDE "FM_HOME=$path" "$script" probe 2>"$TMP_RUN/err") || out=
+        env "${PROBE_UNSET[@]}" "FM_HOME=$path" "$script" probe 2>"$TMP_RUN/err") || out=
       ;;
   esac
   if [ -z "$out" ] || ! printf '%s' "$out" | jq -e '.rules and .builders' >/dev/null 2>&1; then

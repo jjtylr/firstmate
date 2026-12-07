@@ -126,9 +126,17 @@ make_home "$MAIN"
 make_home "$DPZ"
 make_home "$REMOTE"
 # Use wrappers so each probe runs the fixture's tracked code via its real path.
-for home in "$MAIN" "$DPZ"; do
+for home in "$MAIN" "$DPZ" "$REMOTE"; do
   mkdir -p "$home/bin"
-  printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$DRIFT" > "$home/bin/fm-builder-drift.sh"
+  cat > "$home/bin/assert-probe-environment" <<'SH'
+for override in FM_ROOT_OVERRIDE FM_CONFIG_OVERRIDE FM_STATE_OVERRIDE FM_DATA_OVERRIDE FM_PROJECTS_OVERRIDE; do
+  if [ -n "${!override+x}" ]; then
+    echo "probe inherited $override" >&2
+    exit 1
+  fi
+done
+SH
+  printf '#!/usr/bin/env bash\n. %q\nexec %q "$@"\n' "$home/bin/assert-probe-environment" "$DRIFT" > "$home/bin/fm-builder-drift.sh"
   chmod +x "$home/bin/fm-builder-drift.sh"
 done
 # The remote home runs its own copy of the script; an older one, whose role
@@ -136,6 +144,7 @@ done
 mkdir -p "$REMOTE/bin"
 cat > "$REMOTE/bin/fm-builder-drift.sh" <<SH
 #!/usr/bin/env bash
+. "$REMOTE/bin/assert-probe-environment"
 if [ -n "\${FM_TEST_REMOTE_OLD:-}" ]; then
   "$DRIFT" "\$@" | jq -c '.rules |= .[1:]'
 else
@@ -174,7 +183,10 @@ test_old_local_home_is_not_probed_with_the_checking_home_code() {
 test_clean_run_raises_nothing() {
   local h
   homes "${ALL[@]}"
-  run_drift
+  # Explicit homes must not inherit the checking process's overrides, even
+  # after a remote login shell. The endpoint wrappers reject inherited names.
+  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$MAIN/state" FM_CONFIG_OVERRIDE="$MAIN/config" \
+    FM_DATA_OVERRIDE="$MAIN/data" FM_PROJECTS_OVERRIDE="$MAIN/projects" run_drift
   expect_code 0 "$RC" "a clean run exits 0: $OUT"
   assert_equals 0 "$(alerts)" 'a clean run raises no alert'
   assert_contains "$OUT" 'ok   ui-kit on claude: bklit-ui, council, gh-axi, no-mistakes, nucleo-customize, nucleo-icons, shadcn, unit-tests' \
