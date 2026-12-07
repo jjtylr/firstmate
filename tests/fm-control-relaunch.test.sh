@@ -1021,7 +1021,7 @@ SH
   chmod +x "$dir/gh.sh"
   printf 'claude' > "$dir/fake/command"
   : > "$dir/fake/literal"
-  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 run_control "$dir" "$id" relaunch --note "session four"); rc=$?
+  out=$(FM_BUILDER_SKILLS_GH="$dir/gh.sh" run_control "$dir" "$id" relaunch --note "session four"); rc=$?
   expect_code 1 "$rc" "a home with no copy of the inventory should refuse the relaunch"$'\n'"$out"
   assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
   grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$dir/home/state/$id.status" ||

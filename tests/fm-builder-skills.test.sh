@@ -112,7 +112,7 @@ SH
   chmod +x "$1"
 }
 
-test_inventory_read_retries_then_uses_the_last_good_copy() {
+test_inventory_read_is_one_bounded_try_then_the_last_good_copy() {
   local d=$TMP_ROOT/read home out rc gh start
   home="$d/home"
   mkdir -p "$home/config" "$home/state" "$d/board"
@@ -133,36 +133,36 @@ SH
   cp "$INVENTORY" "$d/inventory"
   printf 'inventory-repo=acme/bridge\nboard=%s\nalert-project=fleet\n' "$d/board.sh" > "$home/config/builder-skills"
 
-  # Two failed reads, then a good one, inside the window: no alert.
-  printf '2\n' > "$d/fails"
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=30 FM_BUILDER_SKILLS_READ_INTERVAL=1 fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
-  expect_code 0 "$rc" "two failed reads then a good one should read the inventory: $out"
+  # A good read replaces the last good copy and raises no alert.
+  printf '0\n' > "$d/fails"
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
+  expect_code 0 "$rc" "a good read should read the inventory: $out"
   [ "$out" = "$home/state/builder-skills.inventory.toml" ] || fail "the read should name the last good copy, got $out"
   cmp -s "$out" "$INVENTORY" || fail "the last good copy should hold what was read"
-  [ "$(cat "$d/count")" = 3 ] || fail "the read should have been tried three times, was $(cat "$d/count")"
+  [ "$(cat "$d/count")" = 1 ] || fail "the read should have been tried once, was $(cat "$d/count")"
   assert_contains "$(cat "$d/calls")" "repos/acme/bridge/contents/config/builder-skills.toml?ref=main" "the read should ask for main's copy"
   [ ! -s "$d/board/calls" ] || fail "a read that succeeds raises no alert"
 
-  # Reads that keep failing past the window: the last good copy and one alert,
-  # with the same sender id when it happens again the same day.
+  # A read that fails is not retried: the last good copy and one alert, with
+  # the same sender id when it happens again the same day.
   rm -f "$d/count"
   printf '99\n' > "$d/fails"
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=2 FM_BUILDER_SKILLS_READ_INTERVAL=1 fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
   expect_code 0 "$rc" "a failing read with a last good copy should go on: $out"
   [ "$out" = "$home/state/builder-skills.inventory.toml" ] || fail "a failing read should use the last good copy"
-  [ "$(cat "$d/count")" -ge 2 ] || fail "a failing read should be retried inside its window"
+  [ "$(cat "$d/count")" = 1 ] || fail "a failing read should be tried once, was $(cat "$d/count")"
   [ "$(wc -l < "$d/board/calls" | tr -d ' ')" = 1 ] || fail "a failing read should raise exactly one alert: $(cat "$d/board/calls")"
   assert_contains "$(cat "$d/board/calls")" "alert --project fleet --key builder-skills:inventory --state start" "the alert should name its key"
-  FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait >/dev/null
+  fm_builder_inventory_read "$home/config" "$home/state" wait >/dev/null
   [ "$(awk '{ print $NF }' "$d/board/calls" | sort -u | wc -l | tr -d ' ')" = 1 ] ||
     fail "a second alert the same day should send the same sender id: $(cat "$d/board/calls")"
 
-  # A call that hangs must not eat beyond the remaining retry window.
+  # A call that hangs is stopped at the read timeout.
   : > "$d/hang"
   : > "$d/board/calls"
   start=$SECONDS
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=2 FM_BUILDER_SKILLS_READ_INTERVAL=1 fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a hung read should use the cache'
-  [ "$((SECONDS - start))" -lt 8 ] || fail 'a hung forge invocation escaped its two-second retry budget'
+  out=$(FM_BUILDER_SKILLS_READ_TIMEOUT=2 fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a hung read should use the cache'
+  [ "$((SECONDS - start))" -lt 8 ] || fail 'a hung forge invocation escaped its two-second read timeout'
   cmp -s "$out" "$INVENTORY" || fail 'a hung read must not replace the cached inventory'
   [ "$(wc -l < "$d/board/calls" | tr -d ' ')" = 1 ] || fail 'a hung read with a cache should raise one alert'
   rm -f "$d/hang"
@@ -171,13 +171,13 @@ SH
   printf 'nonsense\n' > "$d/inventory"
   printf '0\n' > "$d/fails"
   : > "$d/board/calls"
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait)
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait)
   cmp -s "$out" "$INVENTORY" || fail "an inventory that does not parse should not replace the last good copy"
   assert_contains "$(cat "$d/board/calls")" "does not parse" "the alert should say the inventory does not parse"
 
   # No copy at all: stop.
   rm -f "$home/state/builder-skills.inventory.toml"
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
   expect_code 2 "$rc" "with no copy at all the read should stop: $out"
   assert_contains "$out" $'builder-skills-inventory\t' "the stop should name its decision"
 
@@ -200,12 +200,46 @@ SH
   cmp -s "$out" "$d/inventory" || fail 'the stale local main hid the new upstream inventory'
   [ "$(git -C "$d/inv-repo" show refs/remotes/origin/main:config/builder-skills.toml)" = "$(< "$INVENTORY")" ] || fail 'the read changed the tracking ref'
   printf '99\n' > "$d/fails"
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" fresh); rc=$?
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" fresh); rc=$?
   expect_code 2 "$rc" 'a strict drift read cannot succeed from cache'
-  out=$(FM_BUILDER_SKILLS_READ_WINDOW=0 fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a builder should use the last known upstream copy'
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait) || fail 'a builder should use the last known upstream copy'
   cmp -s "$out" "$d/inventory" || fail 'fallback must use the last upstream copy, not stale local refs'
   unset FM_BUILDER_SKILLS_GH FM_TEST_GH_DIR FM_TEST_BOARD_DIR
-  pass "fm-builder-skills: the forge read is retried, then the last good copy is used with one alert; with no copy the start stops; a checkout is read from main"
+  pass "fm-builder-skills: the forge read is one bounded try, then the last good copy is used with one alert; with no copy the start stops; a checkout is read from main"
+}
+
+test_gh_without_a_login_on_a_checkout_home_uses_the_cached_copy() {
+  local d=$TMP_ROOT/nologin home out rc start
+  home="$d/home"
+  mkdir -p "$home/config" "$home/state" "$d/board"
+  export FM_TEST_BOARD_DIR="$d/board"
+  fake_board "$d/board.sh"
+  # A checkout whose GitHub origin names the inventory, and a gh that is not logged in.
+  git -C "$d" init -q -b main inv-repo
+  git -C "$d/inv-repo" remote add origin https://github.com/acme/bridge.git
+  cat > "$d/gh.sh" <<'SH'
+#!/usr/bin/env bash
+echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
+exit 4
+SH
+  chmod +x "$d/gh.sh"
+  export FM_BUILDER_SKILLS_GH="$d/gh.sh"
+  printf 'inventory-checkout=%s\nboard=%s\nalert-project=fleet\n' "$d/inv-repo" "$d/board.sh" > "$home/config/builder-skills"
+
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
+  expect_code 2 "$rc" "with no login and no copy the read should stop: $out"
+  [ ! -s "$d/board/calls" ] || fail "a stop with no copy raises no alert"
+
+  cp "$INVENTORY" "$home/state/builder-skills.inventory.toml"
+  start=$SECONDS
+  out=$(fm_builder_inventory_read "$home/config" "$home/state" wait); rc=$?
+  expect_code 0 "$rc" "with no login the read should fall back to the cached copy: $out"
+  [ "$out" = "$home/state/builder-skills.inventory.toml" ] || fail "the fallback should name the cached copy, got $out"
+  [ "$((SECONDS - start))" -lt 8 ] || fail 'a gh with no login should not hold the start'
+  [ "$(wc -l < "$d/board/calls" | tr -d ' ')" = 1 ] || fail "the fallback should raise exactly one alert: $(cat "$d/board/calls")"
+  assert_contains "$(cat "$d/board/calls")" "builder-skills:inventory" "the alert should name the inventory failure"
+  unset FM_BUILDER_SKILLS_GH FM_TEST_BOARD_DIR
+  pass "fm-builder-skills: a gh with no login on a home with a checkout falls back to the cached copy with one alert, without waiting"
 }
 
 # The spawn world for one launch: a home whose config names the inventory, a
@@ -254,11 +288,19 @@ jq -cn --arg skills "$FM_TEST_PROBE_SKILLS" '{type: "system", subtype: "init",
   tools: ["Bash", "Read"]}'
 # /context's Skills table also shows skills the start record leaves out, and
 # a handed skill whose name another skill uses as <data folder>:<skill>.
-jq -cn --arg hand "${FM_TEST_PROBE_HAND:-}" --arg shadow "${FM_TEST_PROBE_SHADOW:-}" '{type: "result", total_cost_usd: 0,
+# A skill folder in the user's own Claude skills folder is listed with source User.
+user=
+for f in "$FM_TEST_PROBE_DIR"/user-home/.claude/skills/*/SKILL.md; do
+  [ -f "$f" ] || continue
+  n=${f%/SKILL.md}
+  user="$user| ${n##*/} | User | ~5 |\n"
+done
+jq -cn --arg user "$user" --arg hand "${FM_TEST_PROBE_HAND:-}" --arg shadow "${FM_TEST_PROBE_SHADOW:-}" '{type: "result", total_cost_usd: 0,
   result: ("## Context Usage\n\n### Skills\n\n| Skill | Source | Tokens |\n|-------|--------|--------|\n"
     + "| hidden-planner | Project | ~10 |\n| keybindings-help | Built-in | ~80 |\n| bklit-ui | Project | ~100 |\n"
     + (if $hand == "" then "" else "| " + $hand + ":gh-axi | Project | ~5 |\n" end)
     + (if $shadow == "" then "" else "| " + $shadow + " | User | ~5 |\n" end)
+    + $user
     + "\n### Memory Files\n\n| Type | Path | Tokens |\n|------|------|--------|\n| User | /x | 1 |\n")}'
 SH
   chmod +x "$dir/probe.sh"
@@ -362,6 +404,14 @@ test_claude_refuses_shadowed_allowed_names() {
   expect_code 1 "$?" "an allowed name from the user config must not launch: $out"
   assert_contains "$out" 'Claude skill bklit-ui has source User' 'the refusal should name the user source'
   [ ! -s "$LAUNCH_LOG" ] || fail "a user skill shadow sent a launch command"
+
+  # The same through a real folder in ~/.claude/skills named like an allowed skill.
+  spawn_world claude-user-folder claude
+  skill_folder "$CASE_DIR/user-home/.claude/skills" gh-axi
+  out=$(spawn_task shadow3 --mode direct-PR --yolo off)
+  expect_code 1 "$?" "a user skill folder named like an allowed skill must not launch: $out"
+  assert_contains "$out" 'Claude skill gh-axi has source User' 'the refusal should name the user skill folder'
+  [ ! -s "$LAUNCH_LOG" ] || fail "a user skill folder sent a launch command"
 
   spawn_world claude-checkout-shadow claude
   skill_folder "$PROJ_DIR/.agents/skills" gh-axi
@@ -497,14 +547,9 @@ SH
   : > "$CASE_DIR/forge-down"
   : > "$LAUNCH_LOG"
   start=$SECONDS
-  if [ "${FM_TEST_DEFAULT_INVENTORY_WINDOW:-0}" = 1 ]; then
-    window=180
-    out=$(unset FM_BUILDER_SKILLS_READ_WINDOW; FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache2 --mode direct-PR --yolo off)
-  else
-    out=$(FM_BUILDER_SKILLS_READ_WINDOW=$window FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache2 --mode direct-PR --yolo off)
-  fi
+  out=$(FM_BUILDER_SKILLS_READ_TIMEOUT=$window FM_BUILDER_SKILLS_GH="$CASE_DIR/forge" spawn_task cache2 --mode direct-PR --yolo off)
   expect_code 0 "$?" "the checkout-free start should continue on its cached inventory: $out"
-  [ "$((SECONDS - start))" -ge "$window" ] && [ "$((SECONDS - start))" -lt "$((window + 30))" ] ||
+  [ "$((SECONDS - start))" -ge "$window" ] && [ "$((SECONDS - start))" -lt "$((window + 20))" ] ||
     fail "cached launch did not finish near the ${window}s timeout (elapsed $((SECONDS - start))s)"
   run_launch pi
   got=$(all_arguments | awk -F/ 'p { print $NF; p = 0 } /^--skill$/ { p = 1 }')
@@ -528,7 +573,7 @@ test_no_inventory_changes_nothing_and_no_copy_refuses() {
   printf 'inventory-repo=acme/bridge\n' > "$HOME_DIR/config/builder-skills"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$CASE_DIR/gh.sh"
   chmod +x "$CASE_DIR/gh.sh"
-  out=$(FM_BUILDER_SKILLS_GH="$CASE_DIR/gh.sh" FM_BUILDER_SKILLS_READ_WINDOW=0 spawn_task nc2 --mode direct-PR --yolo off); rc=$?
+  out=$(FM_BUILDER_SKILLS_GH="$CASE_DIR/gh.sh" spawn_task nc2 --mode direct-PR --yolo off); rc=$?
   expect_code 1 "$rc" "a home with no copy of the inventory should refuse the launch: $out"
   assert_contains "$out" "needs-decision [builder-skills-inventory]" "the refusal should name the decision"
   grep -Eq '^needs-decision \[key=builder-skills-inventory\].*\[at=[0-9]+\]: ' "$HOME_DIR/state/nc2.status" ||
@@ -551,7 +596,8 @@ test_no_inventory_changes_nothing_and_no_copy_refuses() {
 }
 
 test_the_list_follows_the_inventory
-test_inventory_read_retries_then_uses_the_last_good_copy
+test_inventory_read_is_one_bounded_try_then_the_last_good_copy
+test_gh_without_a_login_on_a_checkout_home_uses_the_cached_copy
 test_claude_launch_turns_off_every_other_skill_and_plugin
 test_claude_refuses_shadowed_allowed_names
 test_pi_launch_names_exactly_its_skills
