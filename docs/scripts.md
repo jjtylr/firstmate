@@ -16,6 +16,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-fleet-sync.sh`       | Refresh project clones with safe fast-forwards, self-heals, `STUCK:` reports, branch pruning, and bounded recovery from an orphaned `.git/packed-refs.lock` |
 | `fm-fleet-snapshot.sh`   | Print structured fleet snapshot JSON and refresh only its parent-side remote-ledger cache (schema `fm-fleet-snapshot.v1`) |
 | `fm-home-summary-refresh.sh` | Atomically publish this home's structured summary ledger                         |
+| `fm-holds-refresh.sh`    | Atomically publish this home's held work-list items as `state/holds.json`          |
 | `fm-roster.sh`          | Print a read-only roster of mates, computers, and registered project assignments |
 | `fm-alert-wake.sh`       | Note an unanswered Bridge alert in its mate's inbox and start that second mate only when proven not running |
 | `fm-fleet-ledger.sh`     | Append the opt-in fleet activity ledger's records ([contract](fleet-ledger.md))      |
