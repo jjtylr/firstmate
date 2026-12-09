@@ -466,7 +466,7 @@ load_decision() {  # <path>; sets DECISION_TEXT and DECISION_DIGEST
 # the root's own tasks-axi configuration, exactly like the transition library's
 # mutate path.
 tasks_axi() {
-  local data file root backend
+  local data file root backend rc
   data=$(fm_backlog_data_absolute "$DATA") || fail "data directory cannot be resolved: $DATA"
   root=$(fm_backlog_root "$data") || fail "$FM_BACKLOG_TRANSITION_ERROR"
   backend=$(fm_tasks_axi_backend "$root") || return 2
@@ -476,6 +476,15 @@ tasks_axi() {
   else
     (cd "$root" && tasks-axi "$@")
   fi
+  rc=$?
+  # A hold set, lifted, or closed changes state/holds.json (bin/fm-holds-refresh.sh).
+  case "$1" in
+    hold|unhold|done)
+      [ "$rc" -ne 0 ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA \
+        "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort >/dev/null 2>&1 || true
+      ;;
+  esac
+  return "$rc"
 }
 
 require_tasks_axi() {

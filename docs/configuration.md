@@ -119,6 +119,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
 - The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
+- The home summary `state/home-summary.json` (`bin/fm-home-summary-refresh.sh`) and the holds file `state/holds.json` ([Holds file](#holds-file-stateholdsjson)).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
 
@@ -137,6 +138,23 @@ Untracked files and directories whose names begin with `scratchpad` are also git
 - The [`bin/fm-fleet-snapshot.sh` header](../bin/fm-fleet-snapshot.sh) owns the snapshot's event-time and age fields, including secondmate parent-event projections.
 
 - Wake, watcher, away-mode, and Relay-specific state mechanics remain with their named scripts and reference sections rather than being duplicated into one exhaustive state tree here.
+
+### Holds file (state/holds.json)
+
+Each home publishes the work-list items it holds in `state/holds.json`, so the Bridge can show them the way it reads each home's `state/home-summary.json`.
+`bin/fm-holds-refresh.sh` owns the file and rewrites it whole and atomically, so a reader sees the prior or the new complete document and never a torn one.
+The file is `{"written_at": <ISO 8601 UTC>, "holds": [...]}`, and `holds` is an empty list when nothing is held.
+Each entry describes one held work-list item with these fields:
+
+- `item` is the work-list item id.
+- `spec` is `owner/repo#N` when the item records a spec issue (`spec=` in its task record, else a `Spec <issue>` line in its body), otherwise null.
+- `hold_kind` is the hold's kind as the work list stores it: `captain` for a captain's hold, or `external`, `load`, `parked`, or `future`.
+- `hold_reason` is the decoded reason text.
+- `hold_until` is the `YYYY-MM-DD` date the hold lifts, or null when it has none; a hold whose date has arrived has expired and is not listed.
+- `held_at` is when the hold was set, taken from the hold's own `Captain hold set:` stamp, else kept from the earlier file, else the time of the refresh that first saw it.
+
+The file is refreshed after every hold set, release, or close in `bin/fm-captain-hold.sh`, and also at a full session start, at teardown, and on the watcher's side-band cadence, so a stale or missing file heals itself and an expired hold drops out.
+A failed refresh never changes the result of the command that triggered it.
 
 ### Session-start references
 

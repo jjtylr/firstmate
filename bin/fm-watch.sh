@@ -4082,8 +4082,12 @@ home_summary_refresh_detached() {
     wait "$HOME_SUMMARY_PID" 2>/dev/null || true
     HOME_SUMMARY_PID=
   fi
-  FM_HOME_SUMMARY_IF_IDLE=1 \
-    "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort </dev/null >/dev/null 2>&1 &
+  # The holds file rides the same detached run, so a hold that expired by date drops out.
+  {
+    FM_HOME_SUMMARY_IF_IDLE=1 \
+      "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort
+    "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort
+  } </dev/null >/dev/null 2>&1 &
   HOME_SUMMARY_PID=$!
 }
 
