@@ -1081,6 +1081,13 @@ fm_session_runner_held() {
   return 1
 }
 
+# _fm_sr_captain_held <id>: succeed when the task's work-list item is held for
+# the captain (bin/fm-captain-hold.sh open). A hold that cannot be read counts as
+# not held, so a broken work list never stops a build on its own.
+_fm_sr_captain_held() {
+  "${FM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/bin/fm-captain-hold.sh" open "$1" >/dev/null 2>&1
+}
+
 # "<key>\t..." lines on stdin, without the runner's own spec decisions.
 _fm_sr_not_spec_keys() {
   awk -F '\t' -v keys="$FM_SPEC_SNAPSHOT_KEYS" '
@@ -1958,6 +1965,9 @@ fm_session_runner_task() {
     fm_session_runner_set "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
+  # A captain hold on the build's work-list item starts no new session; a
+  # session already running finishes (docs/configuration.md "Bridge hold notes").
+  _fm_sr_captain_held "$id" && { printf 'held\n'; return 0; }
   if [ "$snap" = 1 ]; then
     fm_session_runner_held "$state" "$id" but-spec && { printf 'held\n'; return 0; }
   else
@@ -2358,6 +2368,27 @@ PR: $pr}"
     "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
 }
 
+# _fm_sr_stop_held <state> <meta> <id> <now>: a Bridge hold applied to a task
+# with a running worker leaves state/<id>.hold-stop (bin/fm-bridge-hold-note.sh).
+# Once the worker's turn has ended this exits it through bin/fm-control.sh, which
+# keeps its worktree and every change, and drops the marker; a relaunch after the
+# hold lifts goes the normal way. The marker is dropped unused when the hold has
+# already been lifted, and kept when the exit fails so the next pass tries again.
+_fm_sr_stop_held() {
+  local state=$1 meta=$2 id=$3 now=$4 marker
+  marker="$state/$id.hold-stop"
+  [ -f "$marker" ] || return 0
+  if ! _fm_sr_captain_held "$id"; then
+    rm -f "$marker"
+    return 0
+  fi
+  FM_SR_SETTLE=0 _fm_sr_idle "$state" "$meta" "$id" 0 "$now" >/dev/null || return 0
+  if FM_HOME=$FM_HOME "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "$id" exit >/dev/null 2>&1; then
+    rm -f "$marker"
+  fi
+  return 0
+}
+
 # fm_session_runner_tick <config> <state> <data> [now]: one pass over the
 # home's recorded tasks. Needs fm-backend.sh, fm-busy-lib.sh,
 # fm-classify-lib.sh, and fm-wake-lib.sh sourced, and FM_HOME set.
@@ -2366,6 +2397,7 @@ fm_session_runner_tick() {
   for meta in "$state"/*.meta; do
     [ -f "$meta" ] || continue
     id=$(basename "$meta" .meta)
+    _fm_sr_stop_held "$state" "$meta" "$id" "$now"
     fm_session_runner_task "$config" "$state" "$data" "$meta" "$id" "$now" >/dev/null || true
   done
 }
