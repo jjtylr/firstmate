@@ -72,6 +72,10 @@
 # counts as sent only once the Bridge accepts it: receipts reports its `bridge`
 # state. Acknowledging one with `drain --ack` tells the Bridge sink the current
 # turn answers it. bin/fm-bridge-chat.py owns both.
+# A note from the Bridge whose message is `hold <owner>/<repo>#<N>` or
+# `resume <owner>/<repo>#<N>` from sender `bridge` is acted on by
+# bin/fm-bridge-hold-note.sh when the note is announced, and acknowledged
+# without waking firstmate; if that script fails the note wakes as usual.
 # `ready` is the read-only primary-readiness projection (lock, wake-consumer
 # health, away posture, observation time). It never acquires the session lock
 # and never infers liveness from a lock file, a session, or a pane.
@@ -456,6 +460,19 @@ announce_note() {  # <id> <summary>
     return 0
   fi
   [ -f "$INBOX/$id.note" ] || return 2
+  # A Bridge hold or resume note is acted on here, with no model turn, and then
+  # acknowledged; any other note, or a failed action, wakes firstmate as usual.
+  if [ -x "$FM_ROOT/bin/fm-bridge-hold-note.sh" ]; then
+    case "$(note_request_id "$INBOX/$id.note")" in
+      bridge-?*)
+        if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+          "$FM_ROOT/bin/fm-bridge-hold-note.sh" "$INBOX/$id.note" >&2; then
+          cmd_drain --ack "$id" >/dev/null
+          return 2
+        fi
+        ;;
+    esac
+  fi
   if [ ! -r "$lib" ]; then
     printf 'fm-inbox: note saved but NOT announced (missing %s)\n' "$lib" >&2
     return 1

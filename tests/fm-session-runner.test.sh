@@ -174,6 +174,36 @@ test_fresh_session_starts_while_items_fail() {
   pass 'a fresh session starts while items still fail'
 }
 
+test_held_item_starts_no_new_session() {
+  command -v tasks-axi >/dev/null 2>&1 || { pass 'skip: tasks-axi absent'; return 0; }
+  reset
+  session_one
+  fm_test_tasks_toml "$HOME_DIR/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$DATA/backlog.md"
+  (cd "$HOME_DIR" && tasks-axi add w1 "Build the spec" --kind ship --repo sample >/dev/null) || fail 'could not add the item'
+  FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$ROOT/bin/fm-captain-hold.sh" hold w1 --reason "Bridge Hold: test" >/dev/null || fail 'could not hold the item'
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'a held item starts no new session'
+  assert_equals 0 "$(relaunches)" 'and no relaunch is made'
+  (cd "$HOME_DIR" && tasks-axi unhold w1 >/dev/null) || fail 'could not lift the hold'
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'once the hold is lifted the next session starts'
+  # A hold applied to a running worker stops it at its turn end, never mid-turn.
+  FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$ROOT/bin/fm-captain-hold.sh" hold w1 --reason "Bridge Hold: test" >/dev/null || fail 'could not hold the item again'
+  : > "$CALLS"
+  : > "$STATE/w1.hold-stop"
+  printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=%s\n' "$((T0 + HOUR + 400))" > "$STATE/w1.busy-state"
+  fm_session_runner_tick "$CONFIG" "$STATE" "$DATA" $((T0 + HOUR + 500))
+  assert_equals 0 "$(relaunches)" 'a busy held worker is not stopped'
+  [ -f "$STATE/w1.hold-stop" ] || fail 'the stop marker went while the worker was busy'
+  idle_at $((T0 + HOUR + 450))
+  fm_session_runner_tick "$CONFIG" "$STATE" "$DATA" $((T0 + HOUR + 500))
+  assert_equals 'w1 exit' "$(cat "$CALLS")" 'an idle held worker is exited through the control plane'
+  [ ! -f "$STATE/w1.hold-stop" ] || fail 'the stop marker stayed after the exit'
+  rm -f "$HOME_DIR/.tasks.toml" "$DATA/backlog.md"
+  pass 'a held item starts no new session'
+}
+
 test_finish_when_all_pass() {
   reset
   session_one
@@ -1727,6 +1757,7 @@ test_changed_words_at_early_boundaries() {
 }
 
 test_fresh_session_starts_while_items_fail
+test_held_item_starts_no_new_session
 test_finish_when_all_pass
 test_all_passing_without_pr_stops_and_tells_firstmate
 test_session_cap

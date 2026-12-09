@@ -156,6 +156,20 @@ Each entry describes one held work-list item with these fields:
 The file is refreshed after every hold set, release, or close in `bin/fm-captain-hold.sh`, and also at a full session start, at teardown, and on the watcher's side-band cadence, so a stale or missing file heals itself and an expired hold drops out.
 A failed refresh never changes the result of the command that triggered it.
 
+### Bridge hold notes
+
+Every released spec has a Hold button in the Bridge Inbox, and the Bridge sends this home a mailbox note from sender `bridge` whose message is `hold <owner>/<repo>#<N>` (optionally followed by reason text) or `resume <owner>/<repo>#<N>`.
+`bin/fm-inbox.sh` hands such a note to `bin/fm-bridge-hold-note.sh` when it announces it, so the hold takes effect with no model turn and the note is acknowledged without a wake.
+`hold` finds the work-list item for the spec the way the holds file does, adds a queued item for the spec first when none exists, and holds it for the captain with a reason that names the Bridge Hold.
+`resume` lifts the hold with `bin/fm-captain-hold.sh answer --release`; when no held item names the spec it changes nothing and wakes firstmate with one line saying so.
+A release is refused while the away posture is set, and any failed action leaves the note to wake firstmate as an ordinary note.
+Both change `state/holds.json` through `bin/fm-captain-hold.sh`.
+A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not merged (`bin/fm-pr-merge.sh`).
+`bin/fm-session-runner.sh` starts no new session for a held item.
+Each Bridge message id is applied once, in the order stored: applied ids are recorded in `state/bridge-hold-applied/ids`, and a note already applied, or older than a later note applied for the same spec, changes nothing, so a Hold delivered again after a Resume cannot re-hold.
+Every applied note rewrites `state/holds.json`.
+A hold on a spec whose build has a running worker also leaves `state/<id>.hold-stop`; the session-runner pass then exits that worker with `bin/fm-control.sh <id> exit` once its turn has ended, keeping its worktree and every change, and a resume drops the marker and relaunches through the normal path.
+
 ### Session-start references
 
 - `bin/fm-session-start.sh`'s header is the single owner of session-start ordering, composed commands, digest contents, and the digest's startup mechanism.
