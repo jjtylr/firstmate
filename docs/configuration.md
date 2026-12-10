@@ -144,14 +144,16 @@ Untracked files and directories whose names begin with `scratchpad` are also git
 Each home publishes the work-list items it holds in `state/holds.json`, so the Bridge can show them the way it reads each home's `state/home-summary.json`.
 `bin/fm-holds-refresh.sh` owns the file and rewrites it whole and atomically, so a reader sees the prior or the new complete document and never a torn one.
 The file is `{"written_at": <ISO 8601 UTC>, "holds": [...]}`, and `holds` is an empty list when nothing is held.
-Each entry describes one held work-list item with these fields:
+Each entry describes one hold on a work-list item, so an item can have two entries, with these fields:
 
 - `item` is the work-list item id.
 - `spec` is `owner/repo#N` when the item records a spec issue (`spec=` in its task record, else a `Spec <issue>` line in its body), otherwise null.
 - `hold_kind` is the hold's kind as the work list stores it: `captain` for a captain's hold, or `external`, `load`, `parked`, or `future`.
+  `limits` marks a display-only entry for a Claude item waiting on a low [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson); the work list holds nothing for it and nothing in firstmate reads it back.
 - `hold_reason` is the decoded reason text.
 - `hold_until` is the `YYYY-MM-DD` date the hold lifts, or null when it has none; a hold whose date has arrived has expired and is not listed.
 - `held_at` is when the hold was set, taken from the hold's own `Captain hold set:` stamp, else kept from the earlier file, else the time of the refresh that first saw it.
+- A `limits` entry's reason names the remaining percentage and the reset in Central time, its `hold_until` is the reset's Central date, and its `held_at` is when the gate went low.
 
 The file is refreshed after every hold set, release, or close in `bin/fm-captain-hold.sh`, and also at a full session start, at teardown, and on the watcher's side-band cadence, so a stale or missing file heals itself and an expired hold drops out.
 A failed refresh never changes the result of the command that triggered it.
@@ -2433,6 +2435,7 @@ The list selects accounts for Claude ships and scouts only.
 A local secondmate's own agent needs its own [per-secondmate account pin](#per-secondmate-account-pins), even if the same account is in the list; `--account` refuses for every secondmate, local or remote.
 Other runners ignore the list, and `--account` refuses for them unless their own list exists, such as [`config/codex-accounts`](#several-codex-accounts-configcodex-accounts).
 Like the single pin, the list is not inherited into secondmate homes.
+While every listed account this home can start a build on is low, the [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson) makes new Claude starts wait.
 
 ### Claude tokens from 1Password
 
@@ -2454,6 +2457,40 @@ The worker uses ordinary Claude settings, workspace trust, and session storage (
 A secondmate still launches in its own home, where Claude reads the project's SessionStart and Stop hooks and loads the generated secondmate settings via `--settings`.
 Firstmate never writes either secret to its files or passes it in command arguments or typed pane text; this does not isolate processes running under the same macOS user.
 Replace the Claude token in the 1Password field to renew it for future launches; already running workers keep their original token until relaunched.
+
+### Claude limits gate (state/claude-limits.json)
+
+A home that declares `config/claude-accounts` makes new Claude starts wait while every Claude account it can start a build on has under 15% of its week left.
+The number is the account-wide weekly scope's remaining percentage, as `bin/fm-claude-account-quota.sh` reports it; model and product scopes do not count, and exactly 15% is not low.
+A script decides and does the waiting: no model turn places or lifts a hold for it, and the work list is never changed.
+
+The gate reads one of three states:
+
+- **low:** every declared account whose launch sign-in check passes was measured under the line within the last 30 minutes and after its last reset, and the earliest reset is still to come.
+- **ok:** at least one such account was measured at the line or above.
+- **unknown:** anything else, such as an account that cannot be read, a malformed or old reading, a reset that has passed with no fresh reading, no account that can launch, or `quota-axi` missing.
+
+Unknown never stops a build: starts go on as before, firstmate gets one notification per run of unknown readings, and the captain is not told.
+
+While the gate reads low, these wait:
+
+- A fresh Claude ship or scout spawn: `bin/fm-spawn.sh` defers it with exit 75 before anything is created, and its work-list item stays queued; a batch reports it as a limits deferral.
+- The next session of a Claude build: the session runner waits at the session boundary with nothing changed, and the wait does not count against the build's hour cap.
+- `bin/fm-control.sh <id> relaunch` onto Claude: it refuses before touching the old worker, unless `--despite-limits` is given.
+
+Running workers keep going, and merges, Codex work, secondmate spawns, and `bin/fm-spawn.sh --relaunch` are not gated.
+
+The watcher runs `bin/fm-claude-limits.sh tick` as its own job about once a minute.
+The tick measures again every 15 minutes, every 5 minutes in the hour after a known reset, and at each known reset.
+It is the only writer of `state/claude-limits.json`; every other script reads the gate through `fm_claude_limits_gate` in `bin/fm-claude-limits-lib.sh`.
+A gate file older than 2 hours reads as unknown, so a stopped tick can never hold builds for ever.
+
+When the gate first reads low (an episode opens) and when it next reads ok (the episode closes), the tick posts one message to the home's lead chat through the [Bridge chat](#bridge-chat-configbridge-chat) and wakes firstmate once.
+Delivery is at least once and rarely twice; a home without `config/bridge-chat` sends nothing, records the message unsent, and still wakes firstmate.
+While the gate reads low, `state/holds.json` also lists each waiting Claude item as a display-only `limits` entry ([Holds file](#holds-file-stateholdsjson)).
+
+`bin/fm-claude-limits.sh status` shows the gate, what a start would be told now, and each account's last reading and its age, from the cached file alone: it reads no account and writes nothing.
+`bin/fm-claude-limits.sh`'s header owns the rhythm, episodes, notices, and the gate file's fields, and `bin/fm-claude-limits-lib.sh` owns the decision rules.
 
 ### Several Codex accounts (config/codex-accounts)
 
@@ -2554,6 +2591,7 @@ Posting never holds up a turn: hooks queue under `state/bridge-chat/` and a deta
 An absent file keeps the mirror exactly as before, and an inbox reply to a note from the Bridge is then recorded but reported unsent.
 A line the file does not take, or a malformed value, turns the sink off and is reported by `status` rather than guessed around.
 The file is home-local and is not inherited by secondmate homes, because each home's chat is its own.
+Other scripts post to the chat through `bin/fm-bridge-chat.py notice --key`, which the [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson) uses for its open and close messages, once per key.
 `bin/fm-bridge-chat.py` owns what is posted where, the queue, and the reply states.
 
 ## Lavish URL domain map (config/lavish-url-domains)

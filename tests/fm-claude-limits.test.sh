@@ -737,6 +737,71 @@ test_a_fresh_claude_spawn_and_a_claude_relaunch_start_on_an_ok_gate() {
   pass "under an ok gate a fresh Claude spawn and a Claude relaunch read the gate once each and go on as before"
 }
 
+# status <now> [home]: the cached-only status view of <home> (default H).
+status() {
+  local home=${2:-$H}
+  HOME="$home/user-home" PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data" \
+    FM_CLAUDE_LIMITS_NOW="$1" "$TICK" status
+}
+
+# status reads only the gate file, the account list and the clock: every tool a
+# read could reach fails loudly and logs, and the home is byte-identical after.
+test_status_is_cached_only_and_shows_the_gate_and_each_account() {
+  local before out tool
+  new_home status
+  # a is measured, b cannot be read, c is signed out: the gate reads unknown.
+  mkdir -p "$H/acct/c"
+  printf '%s\n' "$H/acct/c" >> "$H/config/claude-accounts"
+  reading "$A" 9 "$LATER"
+  rm -f "$B/quota.json"
+  reading "$H/acct/c" 50 "$LATER"
+  : > "$H/acct/c/signed-out"
+  tick "$NOW" || fail "the tick should run"
+  for tool in quota-axi claude op security curl python3; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/status-calls"\nexit 1\n' "$tool" "$H" > "$H/fakebin/$tool"
+  done
+  chmod +x "$H/fakebin/"*
+  before=$(listing "$H")
+  out=$(status "$((NOW + 600))") || fail "status should exit 0: $out"
+  assert_equals "$before" "$(listing "$H")" "status changed the home"
+  assert_absent "$H/status-calls" "status called a tool that could read an account"
+  assert_contains "$out" "gate: unknown" "status shows what the gate tells a start now"
+  assert_contains "$out" "claude-limits: unknown (" "status shows the recorded state and why"
+  assert_contains "$out" "checked: 10 min ago; next check in 5 min" "status shows the last check's age and the next"
+  assert_contains "$out" "account $A: 9% left, resets $LATER, read 10 min ago, can launch" "status shows a measured account's reading and its age"
+  assert_contains "$out" "account $B: not measured, read 10 min ago, can launch, error:" "status shows an unmeasured account and its error"
+  assert_contains "$out" "account $H/acct/c: 50% left, resets $LATER, read 10 min ago, cannot launch" "status shows a signed-out account"
+  # A low gate, with an account declared since the last tick.
+  new_home status-low
+  reading "$A" 9 "$LATER"
+  reading "$B" 12 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  printf '%s\n' "$H/acct/c" >> "$H/config/claude-accounts"
+  printf '#!/bin/sh\necho "quota-axi $*" >> "%s/status-calls"\nexit 1\n' "$H" > "$H/fakebin/quota-axi"
+  before=$(listing "$H")
+  out=$(status "$((NOW + 60))") || fail "status should exit 0"
+  assert_equals "$before" "$(listing "$H")" "status changed the low home"
+  assert_absent "$H/status-calls" "status read an account"
+  assert_contains "$out" "gate: low $LATER" "status shows the low verdict a start gets"
+  assert_contains "$out" "claude-limits: low until $LATER; roomier account 12% left" "status shows the low state and the roomier"
+  assert_contains "$out" "episode: 1, open since 60 s ago; last notice limits:status-low:1:open (unsent " "status shows the episode and its notice"
+  assert_contains "$out" "account $H/acct/c: declared, never read" "status names a declared account no tick has read"
+  # A stale gate file, a home with no gate file, and a plain home.
+  out=$(status "$((NOW + 7300))")
+  assert_contains "$out" "gate: unknown the gate file is stale" "status shows a stale gate as unknown"
+  rm -f "$H/state/claude-limits.json"
+  out=$(status "$NOW")
+  assert_contains "$out" "gate: unknown no gate file" "status with no gate file says so"
+  assert_contains "$out" "account $A: never read" "and lists the declared accounts"
+  rm -f "$H/config/claude-accounts"
+  before=$(listing "$H")
+  out=$(status "$NOW")
+  assert_equals "claude-limits: off (this home has no config/claude-accounts, so no Claude start waits)" "$out" "a plain home's gate is off"
+  assert_equals "$before" "$(listing "$H")" "status changed the plain home"
+  pass "status shows the gate, its verdict, the episode and each account's last reading and age, from cached files only, writing nothing"
+}
+
 # --- notice cases -----------------------------------------------------------
 # Opening and closing an episode each tell the home's lead chat once, through
 # bin/fm-bridge-chat.py `notice --key`, against a stand-in Bridge on 127.0.0.1
@@ -1123,6 +1188,7 @@ test_messages_show_central_time_and_the_roomier_percentage
 test_the_gate_never_validates_the_account_list
 test_a_fresh_claude_spawn_and_a_claude_relaunch_wait_on_a_low_gate
 test_a_fresh_claude_spawn_and_a_claude_relaunch_start_on_an_ok_gate
+test_status_is_cached_only_and_shows_the_gate_and_each_account
 test_five_blocked_starts_in_one_episode_tell_josh_once_each_way
 test_a_notice_reaches_the_chat_after_the_sender_gave_up
 test_older_queued_notices_go_out_in_order_when_a_later_one_re_arms

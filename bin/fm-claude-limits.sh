@@ -3,6 +3,7 @@
 #
 # Usage:
 #   fm-claude-limits.sh tick
+#   fm-claude-limits.sh status
 #
 # The gate answers one question for this home: may a new Claude build start?
 # docs/configuration.md "Several Claude accounts" owns the account list it reads;
@@ -58,6 +59,16 @@
 #   twice. Delivery is at least once, rarely twice (bin/fm-bridge-chat.py
 #   "KEYED NOTICES").
 #
+# status
+#   Prints, from the gate file, config/claude-accounts and the clock only, the
+#   gate's state, what fm_claude_limits_gate answers a start now, when it was
+#   last checked and is next due, the episode and its last notice, and each
+#   declared account's last reading (remaining percentage, reset, the reading's
+#   age, whether it can launch, any error). It is cached-only: it calls no
+#   quota-axi, reads no 1Password entry or Keychain, makes no request, takes
+#   no lock and writes nothing. A home with no config/claude-accounts says the
+#   gate is off. Exits 0.
+#
 # state/claude-limits.json, written atomically (a unique temporary file in
 # state/, then a rename) and only by the tick:
 #   {state: low|ok|unknown, why, reset, best,
@@ -93,10 +104,67 @@ usage() {
 }
 
 case "${1:-}:$#" in
-  tick:1) ;;
+  tick:1 | status:1) ;;
   -h:1 | --help:1 | help:1) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
+
+# status_report: the cached-only status view (see the header).
+status_report() {
+  local now declared verdict
+  if [ ! -e "$CONFIG/claude-accounts" ]; then
+    printf 'claude-limits: off (this home has no config/claude-accounts, so no Claude start waits)\n'
+    return 0
+  fi
+  command -v jq >/dev/null 2>&1 || { printf 'claude-limits: jq is not installed, so the gate cannot be shown\n'; return 0; }
+  # shellcheck source=bin/fm-worker-account-lib.sh
+  . "$SCRIPT_DIR/fm-worker-account-lib.sh"
+  # shellcheck source=bin/fm-claude-limits-lib.sh
+  . "$SCRIPT_DIR/fm-claude-limits-lib.sh"
+  now=${FM_CLAUDE_LIMITS_NOW:-$(date +%s)}
+  verdict=$(fm_claude_limits_gate "$STATE" "$CONFIG" "$now")
+  declared=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null) || declared=
+  printf 'gate: %s\n' "$verdict"
+  if [ ! -s "$GATE_FILE" ]; then
+    printf 'claude-limits: no gate file yet (the watcher'"'"'s tick has not written one)\n'
+    [ -z "$declared" ] || printf '%s\n' "$declared" | sed 's/^/account /; s/$/: never read/'
+    return 0
+  fi
+  jq -rs --argjson now "$now" --arg declared "$declared" '
+    def ago($t): if ($t | type) != "number" then "never"
+      else ($now - $t) as $d |
+        if $d < 0 then "in \(-$d / 60 | floor) min"
+        elif $d < 120 then "\($d) s ago"
+        elif $d < 7200 then "\($d / 60 | floor) min ago"
+        else "\($d / 3600 * 10 | floor / 10) h ago" end end;
+    def until($t): if ($t | type) != "number" then "unknown"
+      elif $t <= $now then "now" else "in \(($t - $now + 59) / 60 | floor) min" end;
+    if length != 1 or (.[0] | type) != "object" then "claude-limits: the gate file is not one JSON object"
+    else .[0] as $g |
+      ([$g.accounts // [] | .[]? | objects]) as $accounts |
+      "claude-limits: \($g.state // "none")"
+        + (if $g.state == "low" then " until \($g.reset // "an unknown reset")"
+           elif $g.state == "unknown" then " (\($g.why // "no reason recorded"))" else "" end)
+        + (if ($g.best | type) == "number" then "; roomier account \($g.best)% left" else "" end),
+      "checked: \(ago($g.checked_at)); next check \(until($g.next_check_at))",
+      "episode: \($g.episode // 0)" + (if ($g.low_since | type) == "number" then ", open since \(ago($g.low_since))" else ", none open" end)
+        + (if ($g.notice | type) == "object" then "; last notice \($g.notice.key) (\($g.notice_state // "unrecorded"))" else "" end),
+      ($accounts[] |
+        "account \(.account): "
+        + (if (.remaining | type) == "number" then "\(.remaining)% left" else "not measured" end)
+        + (if .resetsAt then ", resets \(.resetsAt)" else "" end)
+        + ", read \(ago(.read_at))"
+        + (if .eligible == true then ", can launch" elif .eligible == false then ", cannot launch" else ", launch check unfinished" end)
+        + (if .error then ", error: \(.error)" else "" end)),
+      ($declared | split("\n")[] | select(length > 0) as $d |
+        select([$accounts[] | .account] | index($d) | not) | "account \($d): declared, never read")
+    end' "$GATE_FILE" 2>/dev/null || printf 'claude-limits: the gate file is not valid JSON\n'
+}
+
+if [ "$1" = status ]; then
+  status_report
+  exit 0
+fi
 
 # A plain home: no read, no file, no output.
 [ -e "$CONFIG/claude-accounts" ] || exit 0
