@@ -777,8 +777,30 @@ open_text() {  # <home-name> <reset-epoch>
 
 epoch_of() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
 
+# drain_wakes [home]: present the home's queued wakes through the watcher's wake
+# drain, acknowledge them as firstmate does, and print the claude-limits lines.
+drain_wakes() {
+  local home=${1:-$H} out ack
+  out=$(FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" PATH="$home/fakebin:$PATH" "$ROOT/bin/fm-wake-drain.sh" 2>&1) || true
+  ack=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED: .*fm-wake-drain\.sh \(--ack-through .*\)$/\1/p' | head -n 1)
+  if [ -n "$ack" ]; then
+    # shellcheck disable=SC2086 # the printed arguments, word for word
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+      FM_CONFIG_OVERRIDE="$home/config" PATH="$home/fakebin:$PATH" "$ROOT/bin/fm-wake-drain.sh" $ack >/dev/null 2>&1 ||
+      fail "the wake acknowledgement failed: $ack"
+  fi
+  printf '%s\n' "$out" | grep -o 'check: claude-limits.*' || true
+}
+
+close_text() {  # <home-name> <best> <count>
+  printf "%s's Claude limits are back (%s%% left). %s builds that were waiting may start again." "$1" "$2" "$3"
+}
+
+notice_json() { jq -cS '.notice' "$H/state/claude-limits.json"; }
+
 test_five_blocked_starts_in_one_episode_tell_josh_once_each_way() {
-  local bridge before
+  local bridge before open_notice close_notice wakes
   bridge=$(limits_bridge once)
   new_home notices
   join_chat "$H" "$bridge" main
@@ -789,18 +811,29 @@ test_five_blocked_starts_in_one_episode_tell_josh_once_each_way() {
   assert_equals low "$(gate_field state)" "both accounts under the line read low"
   assert_equals "limits:main:1:open" "$(gate_field notice.key)" "the open notice is keyed by home, episode and kind"
   assert_equals queued "$(gate_field notice_state)" "the open notice is handed to the chat sink"
+  open_notice=$(notice_json)
+  assert_equals "$(jq -cnS --arg t "$(open_text main "$(epoch_of "$LATER")")" --argjson at "$NOW" \
+    '{key: "limits:main:1:open", kind: "open", text: $t, at: $at}')" "$open_notice" "the stored open notice, whole"
+  wakes=$(drain_wakes)
+  assert_equals 1 "$(printf '%s\n' "$wakes" | grep -c .)" "the open wakes firstmate once: $wakes"
+  assert_contains "$wakes" "check: claude-limits low: every Claude account this home can start a build on is under 15%" \
+    "the open wake reaches the watcher's wake drain"
   # Five blocked starts by three builds, as the session runner marks them.
   mkdir -p "$H/state/claude-limits-blocked"
   for id in task-1 task-2 task-1 task-3 task-2; do : > "$H/state/claude-limits-blocked/$id"; done
   # Still low, with a moved reset: nothing new is said.
   reading "$A" 8 "$SOON"
   tick "$((NOW + 900))" || fail "the tick should run"
-  assert_equals "limits:main:1:open" "$(gate_field notice.key)" "a moved reset keeps the open notice"
+  assert_equals "$open_notice" "$(notice_json)" "a moved reset leaves the stored open notice exactly as it was"
+  assert_equals "" "$(drain_wakes)" "a moved reset wakes nobody"
   # An unknown reading in the middle: firstmate's degraded wake only.
   mv "$B/quota.json" "$B/quota.saved"
   tick "$((NOW + 1800))" || fail "the tick should run"
   assert_equals unknown "$(gate_field state)" "an unreadable account reads unknown"
-  assert_equals "limits:main:1:open" "$(gate_field notice.key)" "an unknown reading says nothing new"
+  assert_equals "$open_notice" "$(notice_json)" "an unknown reading leaves the stored open notice exactly as it was"
+  wakes=$(drain_wakes)
+  assert_equals 1 "$(printf '%s\n' "$wakes" | grep -c .)" "the unknown reading wakes firstmate once: $wakes"
+  assert_contains "$wakes" "check: claude-limits cannot read this home's Claude limits" "the degraded wake reaches the watcher's wake drain"
   mv "$B/quota.saved" "$B/quota.json"
   reading "$B" 12 "$LATER"
   send_once || fail "the sender should post"
@@ -810,50 +843,93 @@ test_five_blocked_starts_in_one_episode_tell_josh_once_each_way() {
   reading "$A" 40 "$SOON"
   tick "$((NOW + 2700))" || fail "the tick should run"
   assert_equals ok "$(gate_field state)" "the gate reads ok"
-  assert_equals "limits:main:1:close" "$(gate_field notice.key)" "the close notice is keyed for the same episode"
+  close_notice=$(notice_json)
+  assert_equals "$(jq -cnS --arg t "$(close_text main 40 3)" --argjson at "$((NOW + 2700))" \
+    '{key: "limits:main:1:close", kind: "close", text: $t, at: $at}')" "$close_notice" "the stored close notice, whole"
+  wakes=$(drain_wakes)
+  assert_equals 1 "$(printf '%s\n' "$wakes" | grep -c .)" "the close wakes firstmate once: $wakes"
+  assert_contains "$wakes" "check: claude-limits back: Claude starts may go again (40% left on the roomier)" \
+    "the close wake reaches the watcher's wake drain"
   send_once || fail "the sender should post"
   assert_equals "$(open_text main "$(epoch_of "$LATER")")
-main's Claude limits are back (40% left). 3 builds that were waiting may start again." "$(chat "$bridge" main)" \
+$(close_text main 40 3)" "$(chat "$bridge" main)" \
     "one open and one close notice, the close counting the three builds that waited"
   assert_equals "" "$(find "$H/state/claude-limits-blocked" -type f)" "the waiting marks are cleared when the episode closes"
-  assert_equals 2 "$(notice_wakes)" "firstmate is woken once at the open and once at the close"
-  assert_equals 1 "$(wake_count)" "the unknown reading woke firstmate, and only firstmate"
   before=$(gate_field notice_state)
   tick "$((NOW + 3600))" || fail "the tick should run"
   assert_equals "queued sent" "$before $(gate_field notice_state)" "the next tick records the notice as sent"
-  # A later episode tells again.
-  reading "$A" 9 "$LATER"
+  assert_equals "$close_notice" "$(notice_json)" "recording delivery leaves the stored close notice exactly as it was"
   tick "$((NOW + 4500))" || fail "the tick should run"
+  assert_equals "$close_notice" "$(notice_json)" "a later ok tick leaves it exactly as it was"
+  assert_equals "" "$(drain_wakes)" "and wakes nobody"
+  # A later episode tells again, both ways.
+  reading "$A" 9 "$LATER"
+  tick "$((NOW + 5400))" || fail "the tick should run"
   assert_equals "limits:main:2:open" "$(gate_field notice.key)" "a second episode has its own notice"
+  assert_contains "$(drain_wakes)" "check: claude-limits low:" "the second open wakes firstmate"
   send_once || fail "the sender should post"
-  assert_equals 3 "$(chat "$bridge" main | wc -l | tr -d ' ')" "a second episode tells the chat again"
+  : > "$H/state/claude-limits-blocked/task-9"
+  reading "$A" 55 "$LATER"
+  tick "$((NOW + 6300))" || fail "the tick should run"
+  assert_equals "limits:main:2:close" "$(gate_field notice.key)" "the second episode closes with its own notice"
+  assert_contains "$(drain_wakes)" "check: claude-limits back: Claude starts may go again (55% left" "the second close wakes firstmate"
+  send_once || fail "the sender should post"
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")
+$(close_text main 40 3)
+$(open_text main "$(epoch_of "$LATER")")
+$(close_text main 55 1)" "$(chat "$bridge" main)" "the second episode tells the chat again, word for word, both ways"
   unset FM_BRIDGE_CHAT_NO_SPAWN
-  pass "five blocked starts in one episode give one open and one close notice, with the Central reset and the count; a second episode tells again"
+  pass "five blocked starts in one episode give one open and one close notice, each stored once and never changed, with one wake each through the drain; a second episode tells again"
 }
 
+# sender_gone <home>: wait until the home's sender has given up (its lock is
+# free and it left its last error), or fail.
+sender_gone() {
+  local i=0
+  until python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)' \
+      "$1/state/bridge-chat/sender.lock" 2>/dev/null && [ -s "$1/state/bridge-chat/last-error" ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "the sender never gave up"; sleep 0.1
+  done
+}
+
+# requests <bridge-state>: how many requests the stand-in Bridge has answered.
+requests() { [ -f "$1.log" ] && wc -l < "$1.log" | tr -d ' ' || echo 0; }
+
+# quick_tick <now>: a tick whose sender retries every second and gives up
+# after one, so a test watches a sender give up without waiting 30 minutes
+# (the default itself is tests/fm-bridge-chat.test.sh's).
+quick_tick() { FM_BRIDGE_CHAT_GIVE_UP_SECONDS=1 FM_BRIDGE_CHAT_BACKOFF_SECONDS=1 tick "$@"; }
+
 # A sender that gave up while the Bridge was down, in a home with no later hook
-# to start another: the next tick, before its next check too, starts it again.
+# to start another: every next tick, before its next check too, starts it again,
+# for as long as the Bridge stays down.
 test_a_notice_reaches_the_chat_after_the_sender_gave_up() {
-  local bridge i gate_before
+  local bridge gate_before seen round i
   bridge=$(limits_bridge rearm)
   new_home rearm
   join_chat "$H" "$bridge" main
   printf 'down\n' > "$bridge.mode"
   reading "$A" 9 "$LATER"
   reading "$B" 9 "$LATER"
-  FM_BRIDGE_CHAT_GIVE_UP_SECONDS=1 FM_BRIDGE_CHAT_BACKOFF_SECONDS=1 tick "$NOW" || fail "the tick should run"
+  quick_tick "$NOW" || fail "the tick should run"
   assert_equals queued "$(gate_field notice_state)" "the notice is queued"
-  # Wait for the sender to give up: its lock comes free.
-  i=0
-  until python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)' \
-      "$H/state/bridge-chat/sender.lock" 2>/dev/null && [ -s "$H/state/bridge-chat/last-error" ]; do
-    i=$((i + 1)); [ "$i" -lt 200 ] || fail "the sender never gave up"; sleep 0.1
+  sender_gone "$H"
+  gate_before=$(cksum < "$H/state/claude-limits.json")
+  # The Bridge stays down: each early tick starts a sender that tries again and gives up again.
+  for round in 1 2 3; do
+    seen=$(requests "$bridge")
+    rm -f "$H/state/bridge-chat/last-error"
+    quick_tick "$((NOW + 60 * round))" || fail "an early tick should run"
+    sender_gone "$H"
+    [ "$(requests "$bridge")" -gt "$seen" ] || fail "early tick $round did not start a sender that tried the Bridge again"
+    assert_equals "$gate_before" "$(cksum < "$H/state/claude-limits.json")" "early tick $round writes nothing"
+    assert_equals 1 "$(find "$H/state/bridge-chat/queue" -name '*.json' | wc -l | tr -d ' ')" "the notice is queued once, still"
   done
+  assert_equals "" "$(chat "$bridge" main)" "nothing posts while the Bridge is down"
   rm -f "$bridge.mode"
   sleep 1
   assert_equals "" "$(chat "$bridge" main)" "with the sender gone, nothing posts by itself"
-  gate_before=$(cksum < "$H/state/claude-limits.json")
-  tick "$((NOW + 60))" || fail "an early tick should run"
+  tick "$((NOW + 240))" || fail "an early tick should run"
   assert_equals "$gate_before" "$(cksum < "$H/state/claude-limits.json")" "an early tick still writes nothing"
   i=0
   until [ -n "$(chat "$bridge" main)" ]; do
@@ -865,11 +941,49 @@ test_a_notice_reaches_the_chat_after_the_sender_gave_up() {
   tick "$((NOW + 960))" || fail "an early tick should run"
   sleep 0.5
   assert_equals 1 "$(chat "$bridge" main | wc -l | tr -d ' ')" "a sent notice is never posted again"
-  pass "a notice whose sender gave up while the Bridge was down is posted once the next tick re-arms it"
+  pass "a notice whose sender gave up is handed over again by every tick while the Bridge stays down, and posted once it is back"
+}
+
+# Notices still queued from earlier transitions (an open, then its close, then
+# a new episode's open, all while the Bridge was down) are posted in order, once
+# each, when the newest one's re-arm starts a sender after the Bridge returns.
+test_older_queued_notices_go_out_in_order_when_a_later_one_re_arms() {
+  local bridge i
+  bridge=$(limits_bridge older)
+  new_home older
+  join_chat "$H" "$bridge" main
+  printf 'down\n' > "$bridge.mode"
+  reading "$A" 9 "$LATER"
+  reading "$B" 9 "$LATER"
+  quick_tick "$NOW" || fail "the tick should run"
+  sender_gone "$H"
+  reading "$A" 30 "$LATER"
+  quick_tick "$((NOW + 900))" || fail "the tick should run"
+  assert_equals "limits:main:1:close" "$(gate_field notice.key)" "the close replaces the open in the gate file"
+  sender_gone "$H"
+  reading "$A" 9 "$LATER"
+  quick_tick "$((NOW + 1800))" || fail "the tick should run"
+  assert_equals "limits:main:2:open" "$(gate_field notice.key)" "a new episode's open replaces the close"
+  sender_gone "$H"
+  assert_equals 3 "$(find "$H/state/bridge-chat/queue" -name '*.json' | wc -l | tr -d ' ')" "all three notices wait in the queue"
+  assert_equals "" "$(chat "$bridge" main)" "nothing posted while down"
+  rm -f "$bridge.mode"
+  tick "$((NOW + 1860))" || fail "an early tick should run"
+  i=0
+  until [ "$(chat "$bridge" main | wc -l | tr -d ' ')" -ge 3 ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "the re-armed sender did not post all three: $(chat "$bridge" main)"; sleep 0.1
+  done
+  sleep 0.5
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")
+$(close_text main 30 0)
+$(open_text main "$(epoch_of "$LATER")")" "$(chat "$bridge" main)" "the older open and close go out first, in order, then the new open, once each"
+  tick "$((NOW + 2700))" || fail "the tick should run"
+  assert_equals sent "$(gate_field notice_state)" "the newest notice is recorded sent"
+  pass "older notices still queued when a close or a new episode replaces them are posted in order, once each, by the newest one's re-arm"
 }
 
 test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate() {
-  local drain
+  local wakes
   new_home quiet-home
   reading "$A" 9 "$LATER"
   reading "$B" 9 "$LATER"
@@ -877,14 +991,73 @@ test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate()
   assert_equals "limits:quiet-home:1:open" "$(gate_field notice.key)" "a home with no chat names itself by its folder"
   assert_contains "$(gate_field notice_state)" "unsent this home names no Bridge chat" "the notice is recorded unsent"
   assert_absent "$H/state/bridge-chat" "nothing is queued for a chat that does not exist"
-  assert_equals 1 "$(notice_wakes)" "firstmate is still woken"
-  drain=$(FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$H" FM_STATE_OVERRIDE="$H/state" FM_DATA_OVERRIDE="$H/data" \
-    FM_CONFIG_OVERRIDE="$H/config" PATH="$H/fakebin:$PATH" "$ROOT/bin/fm-wake-drain.sh" 2>/dev/null) || true
-  assert_contains "$drain" "check: claude-limits low: every Claude account this home can start a build on is under 15%" \
-    "the wake reaches firstmate through the watcher's wake drain"
+  wakes=$(drain_wakes)
+  assert_equals 1 "$(printf '%s\n' "$wakes" | grep -c .)" "the open wakes firstmate once: $wakes"
+  assert_contains "$wakes" "check: claude-limits low: every Claude account this home can start a build on is under 15%" \
+    "the open wake reaches firstmate through the watcher's wake drain"
   tick "$((NOW + 60))" || fail "an early tick should run"
   assert_absent "$H/state/bridge-chat" "an unsent notice is not handed over again"
-  pass "a home with no config/bridge-chat records its notice unsent, sends nothing, and still wakes firstmate"
+  # The episode closes: the close is unsent too, and still wakes firstmate.
+  reading "$A" 30 "$LATER"
+  tick "$((NOW + 900))" || fail "the tick should run"
+  assert_equals "limits:quiet-home:1:close" "$(gate_field notice.key)" "the close is keyed for the same episode"
+  assert_equals "$(close_text quiet-home 30 0)" "$(gate_field notice.text)" "the close is recorded word for word"
+  assert_contains "$(gate_field notice_state)" "unsent this home names no Bridge chat" "the close is recorded unsent"
+  assert_absent "$H/state/bridge-chat" "nothing is queued for the close either"
+  wakes=$(drain_wakes)
+  assert_equals 1 "$(printf '%s\n' "$wakes" | grep -c .)" "the close wakes firstmate once: $wakes"
+  assert_contains "$wakes" "check: claude-limits back: Claude starts may go again (30% left on the roomier)" \
+    "the close wake reaches firstmate through the watcher's wake drain"
+  tick "$((NOW + 960))" || fail "an early tick should run"
+  assert_absent "$H/state/bridge-chat" "an unsent close is not handed over again"
+  pass "a home with no config/bridge-chat records its open and close unsent, sends nothing, and still wakes firstmate each time"
+}
+
+# Five real fresh Claude spawns refused in one open episode: the episode's open
+# notice is said once, and the refusals add no notice, no wake and no queue entry.
+test_refused_dispatches_in_an_open_episode_say_nothing_more() {
+  local bridge reset now gate_before queue_before i rc out
+  bridge=$(limits_bridge refused)
+  start_home refused
+  join_chat "$H/home" "$bridge" main
+  cat > "$H/fakebin/quota-axi" <<'SH'
+#!/usr/bin/env bash
+[ -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/quota.json" ] || exit 1
+cat "$CLAUDE_CONFIG_DIR/quota.json"
+SH
+  chmod +x "$H/fakebin/quota-axi"
+  now=$(date +%s)
+  reset=$(( (now + 3 * 86400) / 60 * 60 ))
+  reading "$H/acct-a" 9 "$(iso "$reset")"
+  reading "$H/acct-b" 11 "$(iso "$reset")"
+  export FM_BRIDGE_CHAT_NO_SPAWN=1
+  HOME="$H/user-home" PATH="$H/fakebin:$PATH" FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" \
+    FM_CONFIG_OVERRIDE="$H/home/config" FM_DATA_OVERRIDE="$H/home/data" FM_CLAUDE_LIMITS_NOW="$now" "$TICK" tick ||
+    fail "the tick should run"
+  jq -e '.state == "low" and .notice.kind == "open"' "$H/home/state/claude-limits.json" >/dev/null ||
+    fail "the tick should open an episode: $(cat "$H/home/state/claude-limits.json")"
+  assert_equals 1 "$(drain_wakes "$H/home" | grep -c .)" "the open wakes firstmate once"
+  gate_before=$(cksum < "$H/home/state/claude-limits.json")
+  queue_before=$(listing "$H/home/state/bridge-chat")
+  for i in 1 2 3 4 5; do
+    rc=0
+    out=$(run_start spawn task-l "$H/project" --mode no-mistakes --yolo off --harness claude) || rc=$?
+    expect_code 75 "$rc" "refused start $i was not deferred: $out"
+  done
+  assert_equals 5 "$(wc -l < "$H/gate.log" | tr -d ' ')" "each of the five starts read the gate"
+  assert_equals "$gate_before" "$(cksum < "$H/home/state/claude-limits.json")" "the refusals leave the gate file and its notice unchanged"
+  assert_equals "$queue_before" "$(listing "$H/home/state/bridge-chat")" "the refusals queue nothing for the chat"
+  assert_equals "" "$(drain_wakes "$H/home")" "the refusals wake nobody"
+  FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" FM_CONFIG_OVERRIDE="$H/home/config" python3 "$SINK" send --once ||
+    fail "the sender should post"
+  for i in 1 2 3 4 5; do
+    run_start spawn task-l "$H/project" --mode no-mistakes --yolo off --harness claude >/dev/null || true
+  done
+  FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" FM_CONFIG_OVERRIDE="$H/home/config" python3 "$SINK" send --once ||
+    fail "the sender should run"
+  assert_equals "$(open_text main "$reset")" "$(chat "$bridge" main)" "the chat holds the one open notice, nothing for the ten refusals"
+  unset FM_BRIDGE_CHAT_NO_SPAWN
+  pass "ten real refused Claude spawns in one open episode add no notice, no wake and no chat message"
 }
 
 test_two_homes_tell_their_own_chats() {
@@ -907,8 +1080,19 @@ test_two_homes_tell_their_own_chats() {
   H=$dpz send_once || fail "dpz's sender should post"
   assert_equals "$(open_text main "$(epoch_of "$LATER")")" "$(chat "$bridge" main)" "main's notice is on lead-main only"
   assert_equals "$(open_text dpz "$(epoch_of "$SOON")")" "$(chat "$bridge" dpz)" "dpz's notice is on lead-dpz only"
+  # Each closes on its own reading.
+  reading "$main/acct/a" 33 "$LATER"
+  reading "$dpz/acct/a" 21 "$SOON"
+  tick "$((NOW + 900))" "$main" || fail "main's tick should run"
+  tick "$((NOW + 900))" "$dpz" || fail "dpz's tick should run"
+  H=$main send_once || fail "main's sender should post"
+  H=$dpz send_once || fail "dpz's sender should post"
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")
+$(close_text main 33 0)" "$(chat "$bridge" main)" "main's close is on lead-main only"
+  assert_equals "$(open_text dpz "$(epoch_of "$SOON")")
+$(close_text dpz 21 0)" "$(chat "$bridge" dpz)" "dpz's close is on lead-dpz only"
   unset FM_BRIDGE_CHAT_NO_SPAWN
-  pass "main and a second mate each tell their own lead chat, never each other's"
+  pass "main and a second mate each tell their own lead chat, open and close, never each other's"
 }
 
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
@@ -941,7 +1125,9 @@ test_a_fresh_claude_spawn_and_a_claude_relaunch_wait_on_a_low_gate
 test_a_fresh_claude_spawn_and_a_claude_relaunch_start_on_an_ok_gate
 test_five_blocked_starts_in_one_episode_tell_josh_once_each_way
 test_a_notice_reaches_the_chat_after_the_sender_gave_up
+test_older_queued_notices_go_out_in_order_when_a_later_one_re_arms
 test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate
+test_refused_dispatches_in_an_open_episode_say_nothing_more
 test_two_homes_tell_their_own_chats
 
 echo "# all fm-claude-limits tests passed"

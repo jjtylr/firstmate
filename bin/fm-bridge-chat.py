@@ -51,7 +51,7 @@ receipts reports it.
 
 KEYED NOTICES. `notice --key <key>` takes the text on stdin and prints one word for the
 notice's delivery: `sent` once the sender has posted it (the key is in state/bridge-chat/
-sent-keys, newest 500), `queued` while it waits in the queue (the call also restarts the
+sent-keys, kept whole), `queued` while it waits in the queue (the call also restarts the
 sender, so calling again re-arms a sender that gave up), `refused <reason>` when the Bridge
 refused it for good (it sits in failed/ and is never queued again), or `unsent <reason>` when
 this home names no Bridge chat in config/bridge-chat (nothing is written). A key never queued
@@ -70,7 +70,7 @@ A line this file does not know, or a malformed value, turns the sink off and is 
 
 STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
 sender.lock, last-error, sent (the message ids this sender posted, newest 500), sent-keys (the
-keys of the keyed notices it delivered, newest 500), notice.lock, turn.json, and writing (the mirror state the chat was last told). Every record is written beside its target
+keys of the keyed notices it delivered, every one, never trimmed), notice.lock, turn.json, and writing (the mirror state the chat was last told). Every record is written beside its target
 and renamed into place, so the sender never reads half a record.
 
 Usage:
@@ -517,9 +517,11 @@ def sent_keys() -> list[str]:
 
 
 def remember_key(key: str) -> None:
+    # Kept whole, never trimmed: a delivered key must read sent for ever. It grows by one line
+    # per delivered keyed notice (the limits gate's two per episode).
     keys = [k for k in sent_keys() if k != key]
     keys.append(key)
-    store(SINK / "sent-keys", "\n".join(keys[-SENT_KEEP:]) + "\n")
+    store(SINK / "sent-keys", "\n".join(keys) + "\n")
 
 
 def remember_sent(mid: int) -> None:

@@ -264,6 +264,19 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 - [x] G28. The overnight case now runs every pass as a fresh runner process (`fresh_pass`, a new `bash` that knows only the home's files), with the runner down from 3h to 15h, and checks the recorded wait after each pass.
   After the recovery it tests the cap at its boundary from one saved home: one second under the cap (counting the wait out) starts session 3, and exactly at it the run takes `max-hours`; a planted `>` for `>=` fails.
 - [x] G29. The running-turn case runs whole passes (`fm_session_runner_tick`, which also runs the hold-stop exit) and checks no control call at all (no relaunch, no exit) and no `.hold-stop`; every blocked pass in the handoff cases checks the same.
+- [x] G30. `tests/fm-claude-limits.test.sh` `test_refused_dispatches_in_an_open_episode_say_nothing_more` opens an episode with the real tick, then runs ten real `fm-spawn.sh` Claude spawns (five before the open notice is posted, five after), each deferred with exit 75 after one gate read: the gate file (and its notice) and the chat queue are byte-identical, no wake is queued, and the chat holds the one open notice.
+- [x] G31. The five-starts case stores the whole open notice right after the open and compares it, whole, after the moved-reset and unknown ticks; it does the same for the close notice after the tick that records it sent and after a later ok tick, and checks each stored notice equals the expected `{key, kind, text, at}`.
+- [x] G32. `tests/fm-bridge-chat.test.sh` `test_a_sender_gives_up_after_half_an_hour_by_default` runs the real sender, with no give-up override, on a virtual clock (new fixture `tests/fixtures/fm-bridge-chat-fault.py clock`) against a down Bridge: it retries and gives up at the first failure past 1800 seconds, leaving the record queued.
+  The re-arm case now keeps the Bridge down through three early ticks, each starting a sender that tries the Bridge again (its request count grows) and gives up, with the gate file unchanged and one queued record, and posts once after the Bridge returns.
+  New `test_older_queued_notices_go_out_in_order_when_a_later_one_re_arms`: an open, its close and a second episode's open all queue while the Bridge is down; the newest one's re-arm posts all three in order, once each.
+- [x] G33. `test_concurrent_notices_queue_one_record_and_an_old_key_stays_sent`: twelve concurrent `notice --key` calls queue one record and all read `queued`; after 600 later delivered keys and one more delivery the oldest key still reads `sent` and is not queued.
+  That case failed against the old sink, which kept only the newest 500 keys, so `bin/fm-bridge-chat.py` now keeps `sent-keys` whole (judgment call 32).
+- [x] G34. New `test_a_keyed_notice_whose_sender_died_is_posted_at_most_twice` kills the real sender (the fault fixture's `die-after-post` and `die-before-dequeue`) and checks what it left: after the post, a queued record naming the attempt with no progress, no message id and no key; before the dequeue, the record marked posted with its message id recorded and no key.
+  The next sender finishes each without a repeat when the post is on the board; when the accepted post cannot be found (its time moved back on the stand-in), it posts once more, and never a third time.
+  The lost-answer case gained the same not-found variant.
+- [x] G35. A new `drain_wakes` helper presents the home's wakes through the real `bin/fm-wake-drain.sh` and acknowledges them as firstmate does; the five-starts case drains after every tick and requires exactly one `check: claude-limits` line for the open, the unknown reading and the close (each by its text), none for the moved reset or later ok ticks, and one for the second episode's open and close.
+- [x] G36. The no-chat case closes its episode: the close is recorded word for word and `unsent`, nothing is queued, one close wake reaches the drain, and an early tick hands nothing over.
+- [x] G37. The five-starts case checks the second episode's open and close word for word (four chat lines in order); the two-home case closes both homes and checks each close lands only on its own lead chat.
 
 ## Judgment calls to put on the pull request
 
@@ -302,6 +315,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 29. A queued item with a captain hold is still a queued item in the work list, so it gets its limits entry beside its captain entry; a queued item recorded on another harness gets none (item 6).
 30. The limits entries are display only, so a work-list read that fails while building them leaves them out rather than failing the whole holds refresh; captain entries are published as before (item 6).
 31. A limits entry's `held_at` is the gate's `low_since`, not the remembered `held_at` the captain entries use, because the reason text carries the moving percentage (item 6).
+32. `state/bridge-chat/sent-keys` is kept whole rather than the newest 500, so a delivered key reads `sent` for ever; it grows by one line per delivered keyed notice, two per limits episode (G33).
 
 ## Notes
 
