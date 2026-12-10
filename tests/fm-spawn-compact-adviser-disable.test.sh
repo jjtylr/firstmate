@@ -20,8 +20,10 @@ TMP_ROOT=$(fm_test_tmproot fm-spawn-compact-adviser)
 
 # A synthetic pane value the launch must override rather than inherit: the
 # switch is a floor, so a pane that already carries the wrong value still has to
-# start its agent with 1.
+# start its agent with 1. Likewise a shared tmux session may carry another
+# home's FM_HOME, which the worker pane and launch must both override.
 CONTRARY=0
+FOREIGN_HOME="$TMP_ROOT/foreign-main-home"
 
 # make_case <name> <harness> <id>...
 # Echoes "<case-dir>|<home>|<project>|<worktree>|<fakebin>|<launch-log>|<pane-log>".
@@ -75,24 +77,27 @@ emitted_launch_env() {
   local fakebin=$1 launchlog=$2 launch
   launch=$(cat "$launchlog")
   env -i HOME="$TMP_ROOT/pane-home" PATH="$fakebin:$PATH" TERM=xterm \
-    TMUX=synthetic-pane COMPACT_ADVISER_DISABLE="$CONTRARY" \
+    TMUX=synthetic-pane COMPACT_ADVISER_DISABLE="$CONTRARY" FM_HOME="$FOREIGN_HOME" \
     /bin/sh -c "$launch"
 }
 
 # Source the staged launch command the way the pane shell does, then report the
 # switch that shell is left holding. The pane receives no separate export lines:
 # the sourced file is what sets its environment.
-#   assert_pane_shell_keeps_switch <launch-log> <pane-log> <fakebin> <label>
+#   assert_pane_shell_keeps_switch <launch-log> <pane-log> <fakebin> <label> [<fm-home>]
 assert_pane_shell_keeps_switch() {
-  local launchlog=$1 panelog=$2 fakebin=$3 label=$4 kept
+  local launchlog=$1 panelog=$2 fakebin=$3 label=$4 want_home=${5:-} kept
   ! grep -q '^export ' "$panelog" \
     || fail "$label: the pane shell must receive no separately typed export line"
   # shellcheck disable=SC2016 # Expands in the synthetic pane shell.
   kept=$(env -i HOME="$TMP_ROOT/pane-home" PATH="$fakebin:$PATH" TERM=xterm \
-    TMUX=synthetic-pane COMPACT_ADVISER_DISABLE="$CONTRARY" \
-    /bin/sh -c '. "$1" >/dev/null; printf %s "$COMPACT_ADVISER_DISABLE"' sh "$launchlog") \
+    TMUX=synthetic-pane COMPACT_ADVISER_DISABLE="$CONTRARY" FM_HOME="$FOREIGN_HOME" \
+    /bin/sh -c '. "$1" >/dev/null; printf "%s\n%s" "$COMPACT_ADVISER_DISABLE" "$FM_HOME"' sh "$launchlog") \
     || fail "$label: sourcing the staged launch command failed"
-  assert_equals 1 "$kept" "$label: the pane shell must keep the compact-adviser switch after sourcing"
+  assert_equals 1 "${kept%%$'\n'*}" "$label: the pane shell must keep the compact-adviser switch after sourcing"
+  if [ -n "$want_home" ]; then
+    assert_equals "$want_home" "${kept#*$'\n'}" "$label: the pane shell must override inherited FM_HOME"
+  fi
 }
 
 test_ship_allowlist_absent() {
@@ -219,42 +224,55 @@ test_launch_exports_task_inbox() {
   pass "ship and secondmate launches export their absolute steering inbox as FM_TASK_INBOX"
 }
 
-# A pane does not inherit the spawner's FM_HOME, so every launch must set it:
-# ships and scouts get the spawner's active home, which here differs from the
-# code root, and a secondmate gets its own home. Without it a worker's bin/*.sh
-# scripts would resolve their code root as the home.
+# A shared tmux session or pane-owning daemon may carry another home's FM_HOME
+# (or none at all), so every launch must export FM_HOME into both the pane shell
+# and the launch command: ships and scouts get the spawner's active home, which
+# here differs from both the code root and FOREIGN_HOME, and a secondmate gets
+# its own home. Without it a worker's pane or bin/*.sh scripts would inherit a
+# foreign home or fall back to their code root.
 test_launch_exports_active_home() {
-  local kind rec id sm out status seen want
-  for kind in ship scout secondmate; do
-    id="home-$kind-a1"
-    rec=$(make_case "home-$kind" codex "$id")
-    read_case "$rec"
-    : > "$HOME_DIR/config/launch-env-allowlist"
-    want=$HOME_DIR
-    case "$kind" in
-    ship) out=$(run_case_spawn "$id" "$PROJ_DIR" --mode no-mistakes --yolo off) ;;
-    scout) out=$(run_case_spawn "$id" "$PROJ_DIR" --scout) ;;
-    secondmate)
-      sm="$CASE_DIR/secondmate-home"
-      mkdir -p "$sm/bin" "$sm/data"
-      printf '# Firstmate\n' > "$sm/AGENTS.md"
-      printf '%s\n' "$id" > "$sm/.fm-secondmate-home"
-      printf 'charter for %s\n' "$id" > "$sm/data/charter.md"
-      printf '%s\n' 'projects/' 'state/' 'data/' 'config/' '.no-mistakes/' > "$sm/.gitignore"
-      git -C "$sm" init -q -b main
-      want=$sm
-      out=$(run_case_spawn "$id" "$sm" --secondmate)
-      ;;
-    esac
-    status=$?
-    expect_code 0 "$status" "$kind spawn should succeed: $out"
-    install_env_probe "$FAKEBIN_DIR" codex FM_HOME
-    seen=$(emitted_launch_env "$FAKEBIN_DIR" "$LAUNCH_LOG") \
-      || fail "$kind: the emitted launch failed to run"
-    [ "$seen" != "$ROOT" ] || fail "$kind: FM_HOME must not be the code root"
-    assert_equals "$want" "$seen" "a $kind agent must start with FM_HOME set to its home"
+  local setting kind rec id sm out status seen nopane_seen want launch
+  for setting in absent enabled; do
+    for kind in ship scout secondmate; do
+      id="home-$setting-$kind-a1"
+      rec=$(make_case "home-$setting-$kind" codex "$id")
+      read_case "$rec"
+      [ "$setting" = absent ] || : > "$HOME_DIR/config/launch-env-allowlist"
+      want=$HOME_DIR
+      case "$kind" in
+      ship) out=$(run_case_spawn "$id" "$PROJ_DIR" --mode no-mistakes --yolo off) ;;
+      scout) out=$(run_case_spawn "$id" "$PROJ_DIR" --scout) ;;
+      secondmate)
+        sm="$CASE_DIR/secondmate-home"
+        mkdir -p "$sm/bin" "$sm/data"
+        printf '# Firstmate\n' > "$sm/AGENTS.md"
+        printf '%s\n' "$id" > "$sm/.fm-secondmate-home"
+        printf 'charter for %s\n' "$id" > "$sm/data/charter.md"
+        printf '%s\n' 'projects/' 'state/' 'data/' 'config/' '.no-mistakes/' > "$sm/.gitignore"
+        git -C "$sm" init -q -b main
+        want=$sm
+        out=$(run_case_spawn "$id" "$sm" --secondmate)
+        ;;
+      esac
+      status=$?
+      expect_code 0 "$status" "$kind (allowlist=$setting) spawn should succeed: $out"
+      install_env_probe "$FAKEBIN_DIR" codex FM_HOME
+      assert_pane_shell_keeps_switch "$LAUNCH_LOG" "$PANE_LOG" "$FAKEBIN_DIR" "$kind, allowlist $setting" "$want"
+      seen=$(emitted_launch_env "$FAKEBIN_DIR" "$LAUNCH_LOG") \
+        || fail "$kind (allowlist=$setting): the emitted launch failed to run"
+      [ "$seen" != "$ROOT" ] || fail "$kind (allowlist=$setting): FM_HOME must not be the code root"
+      assert_equals "$want" "$seen" "a $kind agent (allowlist=$setting) must start with FM_HOME set to its home"
+      # Drop the staged preamble to exercise the independent agent assignment.
+      launch=$(awk '/^export / && !started { next } { started=1; print }' "$LAUNCH_LOG")
+      nopane_seen=$(env -i HOME="$TMP_ROOT/pane-home" PATH="$FAKEBIN_DIR:$PATH" TERM=xterm \
+        TMUX=synthetic-pane COMPACT_ADVISER_DISABLE="$CONTRARY" FM_HOME="$FOREIGN_HOME" \
+        /bin/sh -c "$launch") \
+        || fail "$kind (allowlist=$setting): launch alone failed without pane exports"
+      assert_equals "$want" "$nopane_seen" \
+        "a $kind launch alone (allowlist=$setting) must still override an inherited foreign FM_HOME"
+    done
   done
-  pass "ship and scout launches export the active home as FM_HOME; a secondmate gets its own"
+  pass "ship, scout, and secondmate launches export FM_HOME into the pane and launch environment, overriding any inherited value"
 }
 
 # --- relaunch ---------------------------------------------------------------
@@ -364,12 +382,17 @@ test_relaunch_rebuilds_the_switch() {
     expect_code 0 "$status" "relaunch with allowlist=$setting should succeed: $out"
 
     [ -s "$dir/fake/launch" ] || fail "relaunch with allowlist=$setting sent no replacement launch command"
-    install_env_probe "$dir/fakebin" codex
-    assert_pane_shell_keeps_switch "$dir/fake/launch" "$dir/fake/keys" "$dir/fakebin" "relaunch, allowlist $setting"
+    cat > "$dir/fakebin/codex" <<'SH'
+#!/bin/sh
+printf '%s\n%s\n' "${COMPACT_ADVISER_DISABLE-unset}" "${FM_HOME-unset}"
+SH
+    chmod +x "$dir/fakebin/codex"
+    assert_pane_shell_keeps_switch "$dir/fake/launch" "$dir/fake/keys" "$dir/fakebin" "relaunch, allowlist $setting" "$home"
     seen=$(emitted_launch_env "$dir/fakebin" "$dir/fake/launch") \
       || fail "relaunch with allowlist=$setting: the replacement launch failed to run"
-    assert_equals 1 "$seen" \
-      "a relaunched agent with allowlist=$setting must start with the compact adviser disabled, exactly as a fresh spawn does"
+    assert_equals "1
+$home" "$seen" \
+      "a relaunched agent with allowlist=$setting must start with COMPACT_ADVISER_DISABLE=1 and active FM_HOME, overriding any inherited value"
   done
   pass "relaunch rebuilds the compact-adviser switch for the replacement agent in both allowlist postures"
 }
