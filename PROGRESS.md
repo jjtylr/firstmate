@@ -210,7 +210,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 - [x] 3. A fresh spawn and a relaunch are refused while low
 - [x] 4. The runner waits without losing its place, and the wait doesn't count against the hour
 - [x] 5. Josh is told once per episode per home, by code
-- [ ] 6. The wait is shown in the holds file
+- [x] 6. The wait is shown in the holds file
 - [ ] 7. Docs, the rule line, and the live check (D7 and the `data/captain-shared.md` line stay firstmate's after the merge)
 
 ## Quick-check gaps
@@ -298,6 +298,10 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 25. `<home>` in the texts and the key is the lead chat's roster id from `config/bridge-chat`, else the home folder's name (item 5).
 26. The open and close also each append a `check: claude-limits` wake (key `claude-limits:<open|close>:<episode>`, skipped while still queued), and the old degraded-wake count in tests now counts only `claude-limits:unknown:` keys (item 5).
 27. `bin/fm-bridge-chat.py` gained `FM_BRIDGE_CHAT_BACKOFF_SECONDS` and `FM_BRIDGE_CHAT_GIVE_UP_SECONDS` so a test can watch a sender give up in seconds rather than 30 minutes (item 5).
+28. An in-flight item counts as waiting between sessions when the session runner marked it (`state/claude-limits-blocked/<id>`), its recorded harness is Claude, and its busy record does not say a turn is running; the mark alone could outlive a session someone relaunched past the gate, so the busy record keeps a running item out (item 6).
+29. A queued item with a captain hold is still a queued item in the work list, so it gets its limits entry beside its captain entry; a queued item recorded on another harness gets none (item 6).
+30. The limits entries are display only, so a work-list read that fails while building them leaves them out rather than failing the whole holds refresh; captain entries are published as before (item 6).
+31. A limits entry's `held_at` is the gate's `low_since`, not the remembered `held_at` the captain entries use, because the reason text carries the moving percentage (item 6).
 
 ## Notes
 
@@ -336,4 +340,11 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
   `tests/fm-watch-claude-limits.test.sh`'s idle-home case now arms the watcher again after it returns, as supervision does, because opening an episode wakes firstmate and the watcher returns on a wake.
   Checks, all passing: `bin/fm-test-run.sh` on `tests/fm-claude-limits.test.sh` (114 s), `tests/fm-bridge-chat.test.sh` (48 s), `tests/fm-watch-claude-limits.test.sh`, `tests/fm-project-capacity.test.sh` (234 s), `tests/fm-control.test.sh` (139 s), `tests/fm-control-herdr-smoke.test.sh`, `tests/fm-spawn-batch.test.sh`, and `tests/fm-control-relaunch.test.sh` (841 s under a machine load near 28); `bin/fm-lint.sh --fast` on the changed shell files; `--check-coverage` ok.
   A whole-branch `bin/fm-lint.sh` was stopped after 20 minutes under that load (a `tests/lib.sh` change widens it toward the full set); item 7's Definition of done runs it again.
-- Last good commit: the item 5 commit on this branch.
+- Session 7 (gaps G25 to G29, then item 6): the gap fixes are listed under *Quick-check gaps*; they change tests only.
+  Item 6: `bin/fm-holds-refresh.sh` reads the gate with `fm_claude_limits_gate` (never writes it) and, only while it reads low in a home with `config/claude-accounts`, lists the queued and in-flight items and adds one `hold_kind: "limits"` entry per waiting Claude item (judgment calls 6 and 28 to 31), with the spec resolved by the same lookup the captain entries use (now one `spec_of` routine).
+  Tests: `tests/fm-holds-refresh.test.sh` `test_a_low_gate_shows_each_waiting_claude_item` (a never-dispatched queued item on a Claude crew harness, a captain-held queued Claude item with both entries, an in-flight item marked waiting; none for a Codex queued item, a running marked item, an unmarked in-flight item, or a Codex in-flight item; none for ok, unknown, stale, or no account list; the gate file's bytes unchanged); it fails against the pre-item script.
+  The ripplez reader check ran: ripplez#563 merged (ripplez PR #580), and `ripplez/plane/work/holds.py` from ripplez's main, exported to a scratch folder, read a holds file this script wrote: the queued spec reads `held` by `firstmate` with kind `limits`, the captain-held spec reads `held` with both `josh` and `firstmate` entries, and another spec reads `clear`; the file and output are kept in the task folder (`item6-holds-fixture.json`, `item6-ripplez-reader-output.txt`) for the pull request.
+  `docs/configuration.md` *Holds file* still says one entry per held item; item 7 updates it for the `limits` kind.
+  Checks, all passing: `bin/fm-test-run.sh` on `tests/fm-session-runner.test.sh` (265 s), `tests/fm-holds-refresh.test.sh`, `tests/fm-bridge-hold-note.test.sh`, `tests/fm-watch-claude-limits.test.sh`; `bin/fm-lint.sh --fast` on the changed files.
+- For item 7 and the pull request: firstmate's steer of 10 Dec says the fix for ripplez#592 merged to firstmate main as https://github.com/jjtylr/firstmate/pull/78 and touches the same relaunch code in `bin/fm-control.sh` and its test file; rebase onto the new main before opening the pull request and keep both behaviors (judgment call 17's "today's behavior" for a held task may change with it, so re-run `tests/fm-control-relaunch.test.sh` and `tests/fm-claude-limits.test.sh` after the rebase and update judgment call 17 to match).
+- Last good commit: the item 6 commit on this branch.

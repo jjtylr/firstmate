@@ -84,6 +84,93 @@ test_hold_release_through_the_script_rewrites_the_file() {
     || fail "the release left the hold in the file: $(cat "$file" 2>&1)"
 }
 
+# limits_gate_file <home> <state> <checked-at> <reset-epoch> <low-since>: the
+# gate file bin/fm-claude-limits.sh tick writes, with the roomier at 9%.
+limits_gate_file() {
+  jq -n --arg s "$2" --argjson at "$3" --argjson r "$4" --argjson since "$5" '{state: $s,
+    why: (if $s == "unknown" then "an account could not be read" else null end),
+    reset: ($r | todate), best: 9, accounts: [], low_since: $since, next_check_at: ($at + 900),
+    checked_at: $at, episode: 1, notice: null, notice_state: null, unknown_told: false}' > "$1/state/claude-limits.json"
+}
+
+refresh_in() {  # <home>
+  PATH="$1/fakebin:$PATH" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" FM_CONFIG_OVERRIDE="$1/config" \
+    FM_DATA_OVERRIDE="$1/data" "$ROOT/bin/fm-holds-refresh.sh"
+}
+
+limits_entries() {  # <holds-file>
+  jq -cS '[.holds[] | select(.hold_kind == "limits")] | sort_by(.item)' "$1"
+}
+
+test_a_low_gate_shows_each_waiting_claude_item() {
+  local home file now reset since reason until gate_sum expect
+  home=$(make_home holds-limits)
+  file="$home/state/holds.json"
+  printf '%s\n' "$home/acct" > "$home/config/claude-accounts"
+  printf 'claude\n' > "$home/config/crew-harness"
+  # Queued: one never dispatched (the crew harness is Claude), one recorded on
+  # Codex, and one recorded on Claude with a captain hold.
+  tasks_in "$home" add q-new "Build a new spec" --kind ship --repo sample \
+    --body "Spec https://github.com/acme/widgets/issues/42" >/dev/null || fail "could not add q-new"
+  tasks_in "$home" add q-codex "Build on Codex" --kind ship --repo sample >/dev/null || fail "could not add q-codex"
+  printf 'harness=codex\nspec=acme/widgets#43\n' > "$home/state/q-codex.meta"
+  tasks_in "$home" add q-held "Build a held spec" --kind ship --repo sample >/dev/null || fail "could not add q-held"
+  printf 'harness=claude\nspec=acme/widgets#44\n' > "$home/state/q-held.meta"
+  run_captain "$home" hold q-held --reason "wait for the captain" >/dev/null || fail "could not hold q-held"
+  # In flight: one waiting between sessions, one with a running turn, one the
+  # runner never marked, and one on Codex.
+  local id
+  for id in f-wait f-run f-unmarked f-codex; do
+    tasks_in "$home" add "$id" "Build $id" --kind ship --repo sample >/dev/null || fail "could not add $id"
+    tasks_in "$home" start "$id" >/dev/null || fail "could not start $id"
+    printf 'harness=claude\nspec=acme/widgets#%s\n' "${#id}" > "$home/state/$id.meta"
+    printf 'v1 gen=g1 seq=4 state=idle source=claude-hook event=stop ts=1\n' > "$home/state/$id.busy-state"
+  done
+  printf 'harness=codex\n' > "$home/state/f-codex.meta"
+  printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=2\n' > "$home/state/f-run.busy-state"
+  mkdir -p "$home/state/claude-limits-blocked"
+  : > "$home/state/claude-limits-blocked/f-wait"
+  : > "$home/state/claude-limits-blocked/f-run"
+  : > "$home/state/claude-limits-blocked/f-codex"
+
+  now=$(date +%s)
+  reset=$(( (now / 60 + 3 * 1440) * 60 ))
+  since=$((now - 600))
+  limits_gate_file "$home" low "$now" "$reset" "$since"
+  gate_sum=$(cksum < "$home/state/claude-limits.json")
+  refresh_in "$home" || fail "refresh with a low gate failed"
+  reason="Claude limits low: 9% left, resets $(TZ=America/Chicago date -r "$reset" '+%a %-d %b, %-I:%M %p' 2>/dev/null \
+    || TZ=America/Chicago date -d "@$reset" '+%a %-d %b, %-I:%M %p') Central"
+  until=$(TZ=America/Chicago date -r "$reset" +%Y-%m-%d 2>/dev/null || TZ=America/Chicago date -d "@$reset" +%Y-%m-%d)
+  expect=$(jq -cSn --arg r "$reason" --arg u "$until" --arg h "$(jq -rn --argjson t "$since" '$t | todate')" '
+    [["f-wait", "acme/widgets#6"], ["q-held", "acme/widgets#44"], ["q-new", "acme/widgets#42"]]
+    | map({item: .[0], spec: .[1], hold_kind: "limits", hold_reason: $r, hold_until: $u, held_at: $h})')
+  assert_equals "$expect" "$(limits_entries "$file")" \
+    "a low gate lists the queued Claude items and the one waiting between sessions, each with its spec, reason, date and time"
+  jq -e '[.holds[] | select(.item == "q-held") | .hold_kind] | sort == ["captain", "limits"]' "$file" >/dev/null \
+    || fail "a captain-held item keeps its captain entry beside the limits one: $(cat "$file")"
+  jq -e '(.holds | map(select(.hold_kind == "captain")) | length) == 1' "$file" >/dev/null \
+    || fail "only the captain hold is a captain entry: $(cat "$file")"
+  assert_equals "$gate_sum" "$(cksum < "$home/state/claude-limits.json")" "the refresh never writes the gate file"
+
+  limits_gate_file "$home" ok "$now" "$reset" "$since"
+  refresh_in "$home" || fail "refresh with an ok gate failed"
+  assert_equals '[]' "$(limits_entries "$file")" "an ok gate adds no limits entry"
+  limits_gate_file "$home" unknown "$now" "$reset" "$since"
+  refresh_in "$home" || fail "refresh with an unknown gate failed"
+  assert_equals '[]' "$(limits_entries "$file")" "an unknown gate adds no limits entry"
+  limits_gate_file "$home" low $((now - 7201)) "$reset" "$since"
+  refresh_in "$home" || fail "refresh with a stale gate failed"
+  assert_equals '[]' "$(limits_entries "$file")" "a stale low gate adds no limits entry"
+  limits_gate_file "$home" low "$now" "$reset" "$since"
+  rm -f "$home/config/claude-accounts"
+  refresh_in "$home" || fail "refresh in a home with no account list failed"
+  assert_equals '[]' "$(limits_entries "$file")" "a home with no account list adds no limits entry"
+  jq -e '[.holds[] | .item] == ["q-held"]' "$file" >/dev/null || fail "the captain hold is still listed: $(cat "$file")"
+  pass "a low gate shows each waiting Claude item in the holds file, and ok, unknown, stale or undeclared shows none"
+}
+
 test_hold_set_and_release_rewrite_the_holds_file
 test_hold_release_through_the_script_rewrites_the_file
+test_a_low_gate_shows_each_waiting_claude_item
 echo "fm-holds-refresh tests passed"
