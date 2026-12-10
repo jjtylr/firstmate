@@ -212,8 +212,13 @@ test_an_idle_home_reads_again_at_a_known_reset() {
   wait_for "$h/state/claude-limits.json" 8 || { stop_all; fail "the first tick never wrote: $(cat "$h/watch.out")"; }
   assert_equals low "$(jq -r .state "$h/state/claude-limits.json")" "both accounts under the line read low"
   assert_equals "$reset" "$(jq -r .next_check_at "$h/state/claude-limits.json")" "the next read is at the reset"
+  # Opening the episode woke firstmate, and the watcher returns on a wake;
+  # supervision arms it again, as this loop does.
   local i=0
-  while [ "$(jq -r .state "$h/state/claude-limits.json")" != ok ] && [ "$i" -lt 100 ]; do sleep 0.2; i=$((i + 1)); done
+  while [ "$(jq -r .state "$h/state/claude-limits.json")" != ok ] && [ "$i" -lt 100 ]; do
+    kill -0 "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || start_watcher "$h"
+    sleep 0.2; i=$((i + 1))
+  done
   stop_all
   assert_equals ok "$(jq -r .state "$h/state/claude-limits.json")" "the idle home read again at the reset and reopened"
   assert_equals 4 "$(count "$h/reads" .)" "the idle home read once at the start and once at the reset, nothing between"

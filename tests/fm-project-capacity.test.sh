@@ -191,7 +191,7 @@ run_spawn() {  # <case-dir> <home> <pane-path> <args...>
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux \
     FM_FAKE_PANE_PATH="$pane" FM_FAKE_CALL_LOG="$case_dir/calls.log" \
     PATH="$case_dir/fakebin:$PATH" \
-    "$SPAWN" "$@" 2>&1
+    "${SPAWN_BIN:-$SPAWN}" "$@" 2>&1
 }
 
 spawn_ship() {  # <case-dir> <id> [pane-path]
@@ -770,12 +770,17 @@ SH
   chmod +x "$case_dir/fakebin/claude"
 }
 
+# LIMITS_RESET is the reset every planted low gate names: two days ahead, on a
+# whole minute, so the Central clock time the deferral shows can be checked
+# against the same instant read by date(1) instead of the code under test.
+LIMITS_RESET=$(( ($(date +%s) + 2 * 86400) / 60 * 60 ))
+
 # plant_gate <home> <low|ok|unknown> [age-seconds]: the gate file a tick wrote
-# <age-seconds> ago, low until two days from now with 9% on the roomier.
+# <age-seconds> ago, low until LIMITS_RESET with 9% on the roomier.
 plant_gate() {
   local now
   now=$(date +%s)
-  jq -n --arg s "$2" --argjson c "$((now - ${3:-0}))" --argjson r "$((now + 2 * 86400))" '{
+  jq -n --arg s "$2" --argjson c "$((now - ${3:-0}))" --argjson r "$LIMITS_RESET" '{
     state: $s, why: (if $s == "unknown" then "b: quota-axi could not read this account" else "" end),
     reset: (if $s == "low" then ($r | todate) else null end), best: 9,
     accounts: [], low_since: (if $s == "low" then $c else null end),
@@ -783,21 +788,56 @@ plant_gate() {
     > "$1/state/claude-limits.json"
 }
 
-# limits_spawn <case-dir> <harness> <args...>: run_spawn with a throwaway HOME
-# and an empty CLAUDE_CONFIG_DIR, so a Claude spawn's trust registration never
-# reaches the developer's own ~/.claude.json, and an explicit harness.
+# central_of <epoch>: that instant as Central clock time, read by date(1).
+central_of() {
+  local fmt='%a %-d %b, %-I:%M %p'
+  TZ=America/Chicago date -r "$1" "+$fmt" 2>/dev/null || TZ=America/Chicago date -d "@$1" "+$fmt"
+}
+
+# limits_deferral <id>: the whole deferral line the spec words for <id>.
+limits_deferral() {
+  printf 'deferred: Claude limits are low (9%% left on the roomier); no Claude build starts before about %s Central; task %s was not launched and its backlog item stays queued\n' \
+    "$(central_of "$LIMITS_RESET")" "$1"
+}
+
+# A copy of the code root whose fm_claude_limits_gate logs each call
+# (tests/lib.sh fm_test_limits_gate_spy_root), so a case can show that a spawn
+# took its verdict from that function, or never asked it.
+SPY_ROOT=$(fm_test_limits_gate_spy_root "$TMP_ROOT/spy-root")
+
+# limits_spawn <case-dir> <harness> <args...>: run_spawn from the spy root with
+# a throwaway HOME and an empty CLAUDE_CONFIG_DIR, so a Claude spawn's trust
+# registration never reaches the developer's own ~/.claude.json, and an
+# explicit harness. Gate reads land in <case-dir>/gate.log.
 limits_spawn() {
   local case_dir=$1 harness=$2
   shift 2
-  HOME="$case_dir/user-home" CLAUDE_CONFIG_DIR='' \
+  SPAWN_BIN="$SPY_ROOT/bin/fm-spawn.sh" FM_TEST_GATE_LOG="$case_dir/gate.log" \
+    HOME="$case_dir/user-home" CLAUDE_CONFIG_DIR='' \
     run_spawn "$case_dir" "$case_dir/home" "${LIMITS_PANE:-$case_dir/unused}" "$@" --harness "$harness"
 }
+
+# gate_reads <case-dir>: how many times fm_claude_limits_gate was asked.
+gate_reads() { [ -s "$1/gate.log" ] && wc -l < "$1/gate.log" | tr -d ' ' || printf '0\n'; }
 
 # home_listing <home>: every path under the home with each file's checksum.
 home_listing() {
   ( cd "$1" && find . -print | LC_ALL=C sort | while IFS= read -r p; do
       if [ -f "$p" ]; then printf '%s %s\n' "$p" "$(cksum < "$p")"; else printf '%s\n' "$p"; fi
     done )
+}
+
+# assert_limits_deferred <case-dir> <id> <out> <rc> <calls-before> <worktrees-before> <listing-before> <what>
+assert_limits_deferred() {
+  local case_dir=$1 id=$2 out=$3 rc=$4 before=$5 worktrees=$6 listing=$7 what=$8
+  expect_code "$DEFER_EXIT" "$rc" "a fresh Claude $what under a low gate was not deferred: $out"
+  assert_contains "$out" "$(limits_deferral "$id")" \
+    "the $what deferral is not the spec's line with the planted reset in Central time"
+  assert_nothing_created "$case_dir" "$case_dir/home" "$id" "$before" "$worktrees"
+  assert_equals "$listing" "$(home_listing "$case_dir/home")" \
+    "a $what limits deferral changed a file in the home (state, data, or backlog)"
+  [ "$(tail -n 1 "$case_dir/gate.log")" = "$case_dir/home/state	low $(jq -r .reset "$case_dir/home/state/claude-limits.json")" ] ||
+    fail "the $what deferral did not take its verdict from fm_claude_limits_gate: $(cat "$case_dir/gate.log" 2>/dev/null)"
 }
 
 test_a_low_limits_gate_defers_a_fresh_claude_spawn_leaving_nothing_behind() {
@@ -810,39 +850,58 @@ test_a_low_limits_gate_defers_a_fresh_claude_spawn_leaving_nothing_behind() {
   worktrees=$(worktree_list "$case_dir")
   listing=$(home_listing "$home")
   out=$(limits_spawn "$case_dir" claude task-c "$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
-  expect_code "$DEFER_EXIT" "$rc" "a fresh Claude spawn under a low gate was not deferred: $out"
-  assert_contains "$out" "deferred: Claude limits are low (9% left on the roomier); no Claude build starts before about " \
-    "the deferral did not name the limits and the roomier account"
-  assert_contains "$out" " Central; task task-c was not launched and its backlog item stays queued" \
-    "the deferral did not give the Central reset time and say the task stays queued"
-  assert_nothing_created "$case_dir" "$home" task-c "$before" "$worktrees"
-  assert_equals "$listing" "$(home_listing "$home")" "a limits deferral changed a file in the home (state, data, or backlog)"
+  assert_limits_deferred "$case_dir" task-c "$out" "$rc" "$before" "$worktrees" "$listing" ship
   rc=0
+  before=$(call_count "$case_dir")
   out=$(limits_spawn "$case_dir" claude task-c "$case_dir/project" --scout) || rc=$?
-  expect_code "$DEFER_EXIT" "$rc" "a fresh Claude scout under a low gate was not deferred: $out"
-  pass "a low Claude limits gate defers a fresh Claude ship or scout before any record, brief, endpoint, worktree, or backlog move exists"
+  assert_limits_deferred "$case_dir" task-c "$out" "$rc" "$before" "$worktrees" "$listing" scout
+  [ "$(gate_reads "$case_dir")" = 2 ] || fail "each deferred spawn should ask the gate once: $(cat "$case_dir/gate.log")"
+  pass "a low Claude limits gate defers a fresh Claude ship or scout with the spec's line and the planted Central reset, before any record, brief, endpoint, worktree, or backlog move exists"
+}
+
+# spawn_shape <case-dir> <out>: a spawn's output and record with the case's own
+# paths and generated identities masked, so spawns in different cases compare.
+spawn_shape() {
+  local case_dir=$1 out=$2
+  { printf '%s\n' "$out"; printf -- '--- record\n'; cat "$case_dir/home/state/task-c.meta"; } |
+    sed -e "s#$case_dir#CASE#g" -e 's/[0-9]\{9,\}/N/g' -e 's/\(spawn_gen=\).*/\1G/' -e 's/\(gen=\).*/\1G/' |
+    LC_ALL=C sort
 }
 
 test_an_ok_unknown_stale_or_missing_limits_gate_spawns_as_today() {
-  local case_dir home out rc gate
-  for gate in ok unknown stale missing; do
-    case_dir=$(make_case "limits-$gate" task-c)
-    home="$case_dir/home"
-    limits_home "$case_dir"
-    case "$gate" in
-      stale) plant_gate "$home" low 7300 ;;
-      missing) ;;
-      *) plant_gate "$home" "$gate" ;;
-    esac
-    rc=0
-    LIMITS_PANE=$(new_worktree "$case_dir" "task-c-$gate")
-    out=$(LIMITS_PANE=$LIMITS_PANE limits_spawn "$case_dir" claude task-c "$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
-    expect_code 0 "$rc" "a Claude spawn under a $gate gate was refused: $out"
-    assert_contains "$out" "spawned task-c" "a Claude spawn under a $gate gate did not launch"
-    assert_not_contains "$out" "Claude limits" "a Claude spawn under a $gate gate printed a limits line"
-    assert_present "$home/state/task-c.meta" "a Claude spawn under a $gate gate published no record"
+  local case_dir home out rc gate kind shape first_shape args
+  for kind in ship scout; do
+    first_shape=
+    for gate in missing ok unknown stale; do
+      case_dir=$(make_case "limits-$kind-$gate" task-c)
+      home="$case_dir/home"
+      limits_home "$case_dir"
+      case "$gate" in
+        stale) plant_gate "$home" low 7300 ;;
+        missing) ;;
+        *) plant_gate "$home" "$gate" ;;
+      esac
+      if [ "$kind" = ship ]; then args=(--mode no-mistakes --yolo off); else args=(--scout); fi
+      rc=0
+      LIMITS_PANE=$(new_worktree "$case_dir" task-c)
+      out=$(LIMITS_PANE=$LIMITS_PANE limits_spawn "$case_dir" claude task-c "$case_dir/project" "${args[@]}") || rc=$?
+      expect_code 0 "$rc" "a Claude $kind under a $gate gate was refused: $out"
+      assert_contains "$out" "spawned task-c" "a Claude $kind under a $gate gate did not launch"
+      assert_present "$home/state/task-c.meta" "a Claude $kind under a $gate gate published no record"
+      [ "$(gate_reads "$case_dir")" = 1 ] || fail "a Claude $kind under a $gate gate did not ask the gate once"
+      case "$(cut -f2 "$case_dir/gate.log")" in
+        "unknown "*|go) ;;
+        *) fail "a Claude $kind under a $gate gate got a verdict that is not go or unknown: $(cat "$case_dir/gate.log")" ;;
+      esac
+      shape=$(spawn_shape "$case_dir" "$out")
+      if [ -z "$first_shape" ]; then
+        first_shape=$shape
+      else
+        assert_equals "$first_shape" "$shape" "a Claude $kind under a $gate gate did not print and record exactly what it does with no gate file"
+      fi
+    done
   done
-  pass "an ok, unknown, stale, or missing Claude limits gate spawns as today, with nothing extra printed"
+  pass "an ok, unknown, or stale Claude limits gate spawns a ship or scout with the same output and record as with no gate file"
 }
 
 test_a_low_limits_gate_does_not_hold_codex_or_an_undeclared_home() {
@@ -854,12 +913,14 @@ test_a_low_limits_gate_does_not_hold_codex_or_an_undeclared_home() {
   out=$(LIMITS_PANE=$(new_worktree "$case_dir" task-c) limits_spawn "$case_dir" codex task-c "$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
   expect_code 0 "$rc" "a Codex spawn under a low Claude gate was refused: $out"
   assert_contains "$out" "spawned task-c" "a Codex spawn under a low Claude gate did not launch"
+  [ "$(gate_reads "$case_dir")" = 0 ] || fail "a Codex spawn asked the Claude limits gate: $(cat "$case_dir/gate.log")"
   rm "$home/config/claude-accounts"
   rc=0
   out=$(LIMITS_PANE=$(new_worktree "$case_dir" task-d) limits_spawn "$case_dir" claude task-d "$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
   expect_code 0 "$rc" "a Claude spawn in a home with no account list was refused by a leftover gate file: $out"
   assert_not_contains "$out" "Claude limits" "a home with no account list printed a limits line"
-  pass "a low Claude limits gate never holds a Codex spawn, nor any spawn in a home with no config/claude-accounts"
+  [ "$(gate_reads "$case_dir")" = 0 ] || fail "a spawn in a home with no account list asked the gate: $(cat "$case_dir/gate.log")"
+  pass "a low Claude limits gate is never read for a Codex spawn, nor for any spawn in a home with no config/claude-accounts"
 }
 
 test_an_invalid_account_list_keeps_its_refusal_under_a_low_gate() {
@@ -874,28 +935,45 @@ test_an_invalid_account_list_keeps_its_refusal_under_a_low_gate() {
   assert_contains "$out" "config/claude-accounts must hold one account per line" "the existing refusal did not speak"
   assert_not_contains "$out" "deferred:" "the gate deferred instead of the list refusing"
   assert_absent "$home/state/task-c.meta" "a refused spawn published a record"
-  pass "an invalid config/claude-accounts still refuses with exit 1 under a low gate"
+  [ "$(gate_reads "$case_dir")" = 0 ] || fail "the gate was asked before the account list refused: $(cat "$case_dir/gate.log")"
+  pass "an invalid config/claude-accounts still refuses with exit 1 under a low gate, before the gate is asked"
 }
 
 test_a_repeated_dispatch_while_away_defers_again_without_a_hold() {
-  local case_dir home out rc i
+  local case_dir home out rc i real listing
   case_dir=$(make_case limits-away task-c)
   home="$case_dir/home"
   limits_home "$case_dir"
   plant_gate "$home" low
   printf 'version: 2\nwords: |\n  gone\n' > "$home/state/.afk-contract"
+  # Every work-list call is logged, so a hold is caught even where tasks-axi is
+  # not installed; installed, the real one still answers.
+  real=$(command -v tasks-axi || true)
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$case_dir/tasks-axi.log"
+[ -z "$real" ] || exec "$real" "\$@"
+exit 0
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+  listing=$(home_listing "$home")
   for i in 1 2; do
     rc=0
     out=$(limits_spawn "$case_dir" claude task-c "$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
     expect_code "$DEFER_EXIT" "$rc" "dispatch $i of a queued Claude item while away was not deferred: $out"
-    assert_contains "$out" "deferred: Claude limits are low" "dispatch $i while away did not name the limits"
+    assert_contains "$out" "$(limits_deferral task-c)" "dispatch $i while away did not print the limits deferral"
+    assert_not_contains "$out" "held" "dispatch $i while away met the held-item refusal"
   done
+  assert_equals "$listing" "$(home_listing "$home")" "a limits deferral while away changed the home or its work list"
+  if grep -Eq '^(hold|unhold|start|block|defer)( |$)' "$case_dir/tasks-axi.log" 2>/dev/null; then
+    fail "a limits deferral while away changed the work list: $(cat "$case_dir/tasks-axi.log")"
+  fi
   if [ "$HAVE_TASKS_AXI" = 1 ]; then
     [ "$(row_state "$home" task-c)" = queued ] || fail "a limits deferral while away moved the item: $(row_state "$home" task-c)"
     tasks-axi show task-c --file "$home/data/backlog.md" 2>/dev/null | grep -qx '  held: no' ||
       fail "a limits deferral while away turned the item into a hold"
   fi
-  pass "while away, a repeated dispatch of the queued item defers again and never becomes a hold"
+  pass "while away, a repeated dispatch of the queued item defers again, never meets the held-item refusal, and never writes a hold"
 }
 
 test_a_low_limits_gate_does_not_hold_a_secondmate() {
@@ -914,30 +992,42 @@ test_a_low_limits_gate_does_not_hold_a_secondmate() {
   # A home with an account list pins each secondmate on its own.
   mkdir -p "$home/config/secondmate-accounts/mate-x"
   printf '%s\n' "$case_dir/acct-b" > "$home/config/secondmate-accounts/mate-x/claude-account"
-  out=$(HOME="$case_dir/user-home" CLAUDE_CONFIG_DIR='' run_spawn "$case_dir" "$home" "$sm" mate-x "$sm" claude --secondmate) || rc=$?
+  out=$(SPAWN_BIN="$SPY_ROOT/bin/fm-spawn.sh" FM_TEST_GATE_LOG="$case_dir/gate.log" \
+    HOME="$case_dir/user-home" CLAUDE_CONFIG_DIR='' run_spawn "$case_dir" "$home" "$sm" mate-x "$sm" claude --secondmate) || rc=$?
   expect_code 0 "$rc" "a Claude secondmate spawn under a low gate was refused: $out"
-  assert_not_contains "$out" "Claude limits" "a secondmate spawn read the limits gate"
+  assert_not_contains "$out" "Claude limits" "a secondmate spawn printed a limits line"
   assert_present "$home/state/mate-x.meta" "the secondmate spawn published no record"
-  pass "a low Claude limits gate never holds a secondmate spawn"
+  [ "$(gate_reads "$case_dir")" = 0 ] || fail "a secondmate spawn asked the limits gate: $(cat "$case_dir/gate.log")"
+  pass "a low Claude limits gate is never read for a secondmate spawn"
 }
 
 test_batch_names_a_limits_deferral() {
   local case_dir home out rc=0
-  case_dir=$(make_case limits-batch task-c task-d)
+  case_dir=$(make_case limits-batch task-c task-d task-e)
   home="$case_dir/home"
   limits_home "$case_dir"
   plant_gate "$home" low
-  out=$(limits_spawn "$case_dir" claude "task-c=$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
+  # One batch of two Claude pairs. A batch shares one harness (--harness), so a
+  # Codex pair cannot sit in a Claude batch; the Codex batch below runs under
+  # the same low gate.
+  out=$(limits_spawn "$case_dir" claude "task-c=$case_dir/project" "task-e=$case_dir/other-project" \
+    --mode no-mistakes --yolo off) || rc=$?
   expect_code "$DEFER_EXIT" "$rc" "a Claude batch under a low gate did not exit with the deferral status: $out"
+  assert_contains "$out" "$(limits_deferral task-c)" "the batch did not pass on task-c's whole deferral line"
+  assert_contains "$out" "$(limits_deferral task-e)" "the batch did not pass on task-e's whole deferral line"
   assert_contains "$out" "batch: DEFERRED task-c ($case_dir/project) - Claude limits are low, so it stays queued" \
-    "the batch did not name the limits deferral"
-  assert_not_contains "$out" "lanes are at capacity" "the batch called a limits deferral a capacity wait"
-  assert_not_contains "$out" "batch: FAILED" "the batch reported a limits deferral as a failure"
+    "the batch did not name task-c's limits deferral"
+  assert_contains "$out" "batch: DEFERRED task-e ($case_dir/other-project) - Claude limits are low, so it stays queued" \
+    "the batch did not name task-e's limits deferral"
+  assert_not_contains "$out" "batch: DEFERRED task-c ($case_dir/project) - its project" "the batch called a limits deferral a capacity wait"
+  assert_not_contains "$out" "batch: FAILED" "the batch reported a deferral as a failure"
+  [ "$(gate_reads "$case_dir")" = 2 ] || fail "each Claude pair should ask the gate once: $(cat "$case_dir/gate.log")"
   rc=0
   out=$(LIMITS_PANE=$(new_worktree "$case_dir" task-d) limits_spawn "$case_dir" codex "task-d=$case_dir/project" --mode no-mistakes --yolo off) || rc=$?
   expect_code 0 "$rc" "a Codex batch under the same low gate did not spawn: $out"
   assert_contains "$out" "spawned task-d" "the Codex batch pair did not launch"
-  pass "a batch names a Claude limits deferral as such, while a Codex batch under the same gate spawns"
+  [ "$(gate_reads "$case_dir")" = 2 ] || fail "a Codex pair asked the Claude limits gate: $(cat "$case_dir/gate.log")"
+  pass "a batch passes on each pair's whole limits deferral and names it as such, while a Codex batch under the same gate spawns"
 }
 
 test_undeclared_capacity_keeps_dispatch_uncapped

@@ -230,7 +230,9 @@ gate_field() { jq -r ".$1 | if . == null then \"null\" else tostring end" "$H/st
 read_count() { [ -f "$H/reads" ] && wc -l < "$H/reads" | tr -d ' ' || echo 0; }
 gate() { fm_claude_limits_gate "$H/state" "$H/config" "$1"; }
 iso() { jq -rn --argjson t "$1" '$t | todate'; }
-wake_count() { [ -f "$H/state/.wake-queue" ] && grep -c 'claude-limits' "$H/state/.wake-queue" || echo 0; }
+# wake_count: the degraded (unknown) wakes; notice_wakes: the open and close ones.
+wake_count() { [ -f "$H/state/.wake-queue" ] || { echo 0; return; }; grep -c 'claude-limits:unknown:' "$H/state/.wake-queue" || true; }
+notice_wakes() { [ -f "$H/state/.wake-queue" ] || { echo 0; return; }; grep -Ec 'claude-limits:(open|close):' "$H/state/.wake-queue" || true; }
 signin_count() { [ -f "$H/signins" ] && wc -l < "$H/signins" | tr -d ' ' || echo 0; }
 account_field() { jq -r --arg a "$1" ".accounts[] | select(.account == \$a) | .$2 | tostring" "$H/state/claude-limits.json"; }
 
@@ -395,7 +397,9 @@ changed() {
 # Every tick path: a measured ok, a measured low, an unknown reading (which
 # also wakes firstmate), a report that fails as a whole, an early tick, a tick
 # that finds the lock held, and a plain home. Each changes nothing in the home
-# but its gate file, and the unknown ones add only the wake queue's own files.
+# but its gate file, and the low one (which opens an episode) and the unknown
+# ones add only the wake queue's own files; this home has no config/bridge-chat,
+# so its notice is recorded unsent and nothing else is written.
 test_every_tick_path_writes_only_the_gate_file_and_the_wake_queue() {
   local before diffs holder stray
   new_home inventory
@@ -413,7 +417,7 @@ test_every_tick_path_writes_only_the_gate_file_and_the_wake_queue() {
   inventory_step "measured ok" "$NOW" "$gate_only"
   inventory_step "early" "$((NOW + 10))" "$nothing"
   reading "$A" 9 "$LATER"
-  inventory_step "measured low" "$((NOW + 900))" "$gate_only"
+  inventory_step "measured low" "$((NOW + 900))" "$with_wake"
   rm -f "$B/quota.json"
   inventory_step "unknown reading" "$((NOW + 1800))" "$with_wake"
   assert_equals 1 "$(wake_count)" "the unknown reading woke firstmate"
@@ -585,6 +589,328 @@ test_messages_show_central_time_and_the_roomier_percentage() {
   pass "refusal messages show the reset in Central time and the roomier account's percentage"
 }
 
+test_the_gate_never_validates_the_account_list() {
+  local d state list want got
+  d="$TMP_ROOT/no-validate"
+  mkdir -p "$d/state" "$d/config" "$d/fakebin"
+  for tool in claude quota-axi op security; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit 1\n' "$tool" "$d" > "$d/fakebin/$tool"
+  done
+  chmod +x "$d/fakebin/"*
+  for state in low ok unknown; do
+    jq -n --arg s "$state" --argjson c "$NOW" --arg r "$SOON" '{state: $s, why: (if $s == "unknown" then "a: no reading" else "" end),
+      reset: (if $s == "low" then $r else null end), best: 9, accounts: [], low_since: null,
+      next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null}' > "$d/state/claude-limits.json"
+    printf '%s\n' "default /abs/a" /abs/b > "$d/config/claude-accounts"
+    want=$(PATH="$d/fakebin:$PATH" fm_claude_limits_gate "$d/state" "$d/config" "$NOW")
+    for list in 'relative/path' 'default' 'default /a
+default /b' '/same
+/same' ''; do
+      printf '%s\n' "$list" > "$d/config/claude-accounts"
+      got=$(PATH="$d/fakebin:$PATH" fm_claude_limits_gate "$d/state" "$d/config" "$NOW")
+      assert_equals "$want" "$got" "a $state gate read differently under the invalid account list '$list'"
+    done
+  done
+  assert_absent "$d/calls" "the gate ran a sign-in check or a quota read"
+  pass "the gate reads only its file: an invalid, duplicated, or empty config/claude-accounts never changes its verdict, and no account is checked"
+}
+
+# --- spawn and control cases ------------------------------------------------
+# The two starts that read the gate, driven end to end: a fresh Claude ship
+# from bin/fm-spawn.sh and a Claude relaunch from bin/fm-control.sh, each run
+# from a copy of the code root whose fm_claude_limits_gate logs every call
+# (tests/lib.sh fm_test_limits_gate_spy_root), so both are shown to take
+# their verdict from that function. tests/fm-project-capacity.test.sh and
+# tests/fm-control-relaunch.test.sh hold the wider spawn, batch, and relaunch
+# cases.
+
+# start_home <name>: a home whose Claude accounts are signed in (a stand-in
+# claude), a project clone with an origin, a brief for task-l, a recorded
+# Claude worker task-r whose pane runs claude, and a stand-in tmux that logs
+# every call. Sets H.
+start_home() {
+  H="$TMP_ROOT/$1"
+  mkdir -p "$H/home/config" "$H/home/state" "$H/home/data/task-l" "$H/home/data/task-r" "$H/fakebin" "$H/user-home" \
+    "$H/acct-a" "$H/acct-b"
+  : > "$H/acct-a/.credentials.json"
+  : > "$H/acct-b/.credentials.json"
+  touch "$H/home/state/.last-watcher-beat"
+  printf '%s\n' "default $H/acct-a" "$H/acct-b" > "$H/home/config/claude-accounts"
+  printf '# Task\n## Captain'"'"'s intent\nBuild it.\n\n## Firstmate spec\nBuild it.\n\n# Definition of done\nDelivery contract: mode=no-mistakes\n' \
+    | tee "$H/home/data/task-l/brief.md" > "$H/home/data/task-r/brief.md"
+  fm_git_init_commit "$H/project"
+  fm_git_add_origin "$H/project" "$H/project.origin.git"
+  git -C "$H/project" worktree add --quiet -b task-r "$H/wt-r"
+  fm_write_meta "$H/home/state/task-r.meta" "window=fmses:fm-task-r" "endpoint_task_id=task-r" "worktree=$H/wt-r" \
+    "project=$H/project" "harness=claude" "kind=ship" "mode=no-mistakes" "yolo=off" "model=default" "effort=default" \
+    "account=$H/acct-b"
+  cat > "$H/fakebin/claude" <<'SH'
+#!/usr/bin/env bash
+[ "${1:-}" = auth ] && [ "${2:-}" = status ] || exit 0
+[ -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" ]
+SH
+  cat > "$H/fakebin/tmux" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> '$H/tmux.log'
+case "\$*" in
+  *pane_current_command*) echo claude ;;
+  *pane_current_path*) echo '$H/wt-r' ;;
+  *cursor_y*) echo 1 ;;
+esac
+case "\${1:-}" in
+  display-message) echo firstmate ;;
+  list-windows) echo fm-task-r ;;
+  capture-pane) printf '\xe2\x95\xad\xe2\x94\x80\xe2\x95\xae\n\xe2\x94\x82  \xe2\x94\x82\n\xe2\x95\xb0\xe2\x94\x80\xe2\x95\xaf\n' ;;
+esac
+exit 0
+SH
+  printf '#!/bin/sh\necho "treehouse $*" >> "%s/tmux.log"\n' "$H" > "$H/fakebin/treehouse"
+  chmod +x "$H/fakebin/"*
+  fm_fake_exit0 "$H/fakebin" gh gh-axi no-mistakes
+}
+
+# run_start <spawn|control> <args...>: that script from the spy root, in H.
+run_start() {
+  local script=fm-spawn.sh spy
+  [ "$1" = spawn ] || script=fm-control.sh
+  shift
+  spy=$(fm_test_limits_gate_spy_root "$TMP_ROOT/spy-root")
+  env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
+    FM_ROOT_OVERRIDE='' FM_HOME="$H/home" FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux HOME="$H/user-home" CLAUDE_CONFIG_DIR='' \
+    FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
+    FM_TEST_GATE_LOG="$H/gate.log" PATH="$H/fakebin:$PATH" "$spy/bin/$script" "$@" 2>&1
+}
+
+plant_start_gate() {  # <low|ok> <reset-epoch>
+  local now
+  now=$(date +%s)
+  jq -n --arg s "$1" --argjson c "$now" --argjson r "$2" '{state: $s, why: "", reset: (if $s == "low" then ($r | todate) else null end),
+    best: 9, accounts: [], low_since: $c, next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null}' \
+    > "$H/home/state/claude-limits.json"
+}
+
+central_of() {
+  local fmt='%a %-d %b, %-I:%M %p'
+  TZ=America/Chicago date -r "$1" "+$fmt" 2>/dev/null || TZ=America/Chicago date -d "@$1" "+$fmt"
+}
+
+test_a_fresh_claude_spawn_and_a_claude_relaunch_wait_on_a_low_gate() {
+  local out rc reset before
+  start_home starts
+  reset=$(( ($(date +%s) + 3 * 86400) / 60 * 60 ))
+  plant_start_gate low "$reset"
+  before=$(listing "$H/home")
+  rc=0
+  out=$(run_start spawn task-l "$H/project" --mode no-mistakes --yolo off --harness claude) || rc=$?
+  expect_code 75 "$rc" "a fresh Claude spawn under a low gate was not deferred: $out"
+  assert_contains "$out" "deferred: Claude limits are low (9% left on the roomier); no Claude build starts before about $(central_of "$reset") Central; task task-l was not launched and its backlog item stays queued" \
+    "the spawn deferral is not the spec's line"
+  assert_equals "$before" "$(listing "$H/home")" "a deferred spawn changed the home"
+  assert_absent "$H/tmux.log" "a deferred spawn touched the terminal or the worktree pool"
+  rc=0
+  out=$(run_start control task-r relaunch --note "next session") || rc=$?
+  expect_code 1 "$rc" "a Claude relaunch under a low gate was not refused: $out"
+  assert_contains "$out" "refused: Claude limits are low until about $(central_of "$reset") Central; nothing was stopped" \
+    "the relaunch refusal is not the spec's line"
+  assert_equals "$before" "$(listing "$H/home")" "a refused relaunch changed the home"
+  ! grep -Eq '^(send-keys|kill-|new-|respawn)' "$H/tmux.log" 2>/dev/null ||
+    fail "a refused relaunch sent keys to or changed the old agent's pane: $(cat "$H/tmux.log")"
+  assert_equals "$(printf '%s\tlow %s\n%s\tlow %s' "$H/home/state" "$(iso "$reset")" "$H/home/state" "$(iso "$reset")")" \
+    "$(cat "$H/gate.log")" "the spawn and the relaunch each took their verdict from one fm_claude_limits_gate read"
+  pass "a fresh Claude spawn defers (exit 75) and a Claude relaunch refuses before touching the agent, each on one fm_claude_limits_gate read"
+}
+
+test_a_fresh_claude_spawn_and_a_claude_relaunch_start_on_an_ok_gate() {
+  local out rc
+  start_home starts-ok
+  plant_start_gate ok 0
+  rc=0
+  out=$(run_start spawn task-l "$H/project" --mode no-mistakes --yolo off --harness claude) || rc=$?
+  assert_not_contains "$out" "deferred:" "a spawn under an ok gate was deferred"
+  assert_not_contains "$out" "Claude limits" "a spawn under an ok gate printed a limits line"
+  rc=0
+  out=$(run_start control task-r relaunch --note "next session") || rc=$?
+  assert_not_contains "$out" "Claude limits" "a relaunch under an ok gate printed a limits line"
+  assert_equals "$(printf '%s\tgo\n%s\tgo' "$H/home/state" "$H/home/state")" "$(cat "$H/gate.log")" \
+    "the spawn and the relaunch each read the ok gate once"
+  pass "under an ok gate a fresh Claude spawn and a Claude relaunch read the gate once each and go on as before"
+}
+
+# --- notice cases -----------------------------------------------------------
+# Opening and closing an episode each tell the home's lead chat once, through
+# bin/fm-bridge-chat.py `notice --key`, against a stand-in Bridge on 127.0.0.1
+# (tests/fixtures/fm-bridge-standin.py), never the live one.
+
+STANDIN="$ROOT/tests/fixtures/fm-bridge-standin.py"
+SINK="$ROOT/bin/fm-bridge-chat.py"
+
+# limits_bridge <name>: a stand-in Bridge with the leads main and dpz; prints
+# its state file.
+limits_bridge() {
+  local dir="$TMP_ROOT/bridge-$1" i=0
+  mkdir -p "$dir"
+  jq -n '{boards: {}, leads: ["main", "dpz"], next_id: 7000}' > "$dir/state.json"
+  python3 "$STANDIN" "$dir/state.json" "$dir/port" >/dev/null 2>&1 &
+  while [ ! -s "$dir/port" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail "the stand-in Bridge did not start"
+    sleep 0.05
+  done
+  printf '%s\n' "$dir/state.json"
+}
+
+# chat <bridge-state> <lead>: the bodies posted to lead-<lead>, one per line.
+chat() { jq -r --arg s "lead-$2" '(.boards[$s].messages // [])[] | .body' "$1"; }
+
+# join_chat <home> <bridge-state> <lead>: point the home at the stand-in.
+join_chat() {
+  printf 'url=http://127.0.0.1:%s\nlead=%s\n' "$(cat "$(dirname "$2")/port")" "$3" > "$1/config/bridge-chat"
+}
+
+send_once() { FM_HOME="$H" FM_STATE_OVERRIDE="$H/state" FM_CONFIG_OVERRIDE="$H/config" python3 "$SINK" send --once; }
+
+open_text() {  # <home-name> <reset-epoch>
+  printf "%s's builds are waiting: every Claude account it can start a build on has under 15%% of the week left. New builds and new sessions wait until the limit resets, about %s Central; builds already running keep going." \
+    "$1" "$(central_of "$2")"
+}
+
+epoch_of() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
+
+test_five_blocked_starts_in_one_episode_tell_josh_once_each_way() {
+  local bridge before
+  bridge=$(limits_bridge once)
+  new_home notices
+  join_chat "$H" "$bridge" main
+  export FM_BRIDGE_CHAT_NO_SPAWN=1
+  reading "$A" 9 "$LATER"
+  reading "$B" 12 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals low "$(gate_field state)" "both accounts under the line read low"
+  assert_equals "limits:main:1:open" "$(gate_field notice.key)" "the open notice is keyed by home, episode and kind"
+  assert_equals queued "$(gate_field notice_state)" "the open notice is handed to the chat sink"
+  # Five blocked starts by three builds, as the session runner marks them.
+  mkdir -p "$H/state/claude-limits-blocked"
+  for id in task-1 task-2 task-1 task-3 task-2; do : > "$H/state/claude-limits-blocked/$id"; done
+  # Still low, with a moved reset: nothing new is said.
+  reading "$A" 8 "$SOON"
+  tick "$((NOW + 900))" || fail "the tick should run"
+  assert_equals "limits:main:1:open" "$(gate_field notice.key)" "a moved reset keeps the open notice"
+  # An unknown reading in the middle: firstmate's degraded wake only.
+  mv "$B/quota.json" "$B/quota.saved"
+  tick "$((NOW + 1800))" || fail "the tick should run"
+  assert_equals unknown "$(gate_field state)" "an unreadable account reads unknown"
+  assert_equals "limits:main:1:open" "$(gate_field notice.key)" "an unknown reading says nothing new"
+  mv "$B/quota.saved" "$B/quota.json"
+  reading "$B" 12 "$LATER"
+  send_once || fail "the sender should post"
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")" "$(chat "$bridge" main)" \
+    "the open notice names the home and the reset in Central clock time, once"
+  # The roomier account comes back.
+  reading "$A" 40 "$SOON"
+  tick "$((NOW + 2700))" || fail "the tick should run"
+  assert_equals ok "$(gate_field state)" "the gate reads ok"
+  assert_equals "limits:main:1:close" "$(gate_field notice.key)" "the close notice is keyed for the same episode"
+  send_once || fail "the sender should post"
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")
+main's Claude limits are back (40% left). 3 builds that were waiting may start again." "$(chat "$bridge" main)" \
+    "one open and one close notice, the close counting the three builds that waited"
+  assert_equals "" "$(find "$H/state/claude-limits-blocked" -type f)" "the waiting marks are cleared when the episode closes"
+  assert_equals 2 "$(notice_wakes)" "firstmate is woken once at the open and once at the close"
+  assert_equals 1 "$(wake_count)" "the unknown reading woke firstmate, and only firstmate"
+  before=$(gate_field notice_state)
+  tick "$((NOW + 3600))" || fail "the tick should run"
+  assert_equals "queued sent" "$before $(gate_field notice_state)" "the next tick records the notice as sent"
+  # A later episode tells again.
+  reading "$A" 9 "$LATER"
+  tick "$((NOW + 4500))" || fail "the tick should run"
+  assert_equals "limits:main:2:open" "$(gate_field notice.key)" "a second episode has its own notice"
+  send_once || fail "the sender should post"
+  assert_equals 3 "$(chat "$bridge" main | wc -l | tr -d ' ')" "a second episode tells the chat again"
+  unset FM_BRIDGE_CHAT_NO_SPAWN
+  pass "five blocked starts in one episode give one open and one close notice, with the Central reset and the count; a second episode tells again"
+}
+
+# A sender that gave up while the Bridge was down, in a home with no later hook
+# to start another: the next tick, before its next check too, starts it again.
+test_a_notice_reaches_the_chat_after_the_sender_gave_up() {
+  local bridge i gate_before
+  bridge=$(limits_bridge rearm)
+  new_home rearm
+  join_chat "$H" "$bridge" main
+  printf 'down\n' > "$bridge.mode"
+  reading "$A" 9 "$LATER"
+  reading "$B" 9 "$LATER"
+  FM_BRIDGE_CHAT_GIVE_UP_SECONDS=1 FM_BRIDGE_CHAT_BACKOFF_SECONDS=1 tick "$NOW" || fail "the tick should run"
+  assert_equals queued "$(gate_field notice_state)" "the notice is queued"
+  # Wait for the sender to give up: its lock comes free.
+  i=0
+  until python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)' \
+      "$H/state/bridge-chat/sender.lock" 2>/dev/null && [ -s "$H/state/bridge-chat/last-error" ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "the sender never gave up"; sleep 0.1
+  done
+  rm -f "$bridge.mode"
+  sleep 1
+  assert_equals "" "$(chat "$bridge" main)" "with the sender gone, nothing posts by itself"
+  gate_before=$(cksum < "$H/state/claude-limits.json")
+  tick "$((NOW + 60))" || fail "an early tick should run"
+  assert_equals "$gate_before" "$(cksum < "$H/state/claude-limits.json")" "an early tick still writes nothing"
+  i=0
+  until [ -n "$(chat "$bridge" main)" ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "the re-armed sender never posted"; sleep 0.1
+  done
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")" "$(chat "$bridge" main)" "the notice reaches the chat once the Bridge is back"
+  tick "$((NOW + 900))" || fail "the tick should run"
+  assert_equals sent "$(gate_field notice_state)" "the next due tick records it sent"
+  tick "$((NOW + 960))" || fail "an early tick should run"
+  sleep 0.5
+  assert_equals 1 "$(chat "$bridge" main | wc -l | tr -d ' ')" "a sent notice is never posted again"
+  pass "a notice whose sender gave up while the Bridge was down is posted once the next tick re-arms it"
+}
+
+test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate() {
+  local drain
+  new_home quiet-home
+  reading "$A" 9 "$LATER"
+  reading "$B" 9 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals "limits:quiet-home:1:open" "$(gate_field notice.key)" "a home with no chat names itself by its folder"
+  assert_contains "$(gate_field notice_state)" "unsent this home names no Bridge chat" "the notice is recorded unsent"
+  assert_absent "$H/state/bridge-chat" "nothing is queued for a chat that does not exist"
+  assert_equals 1 "$(notice_wakes)" "firstmate is still woken"
+  drain=$(FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$H" FM_STATE_OVERRIDE="$H/state" FM_DATA_OVERRIDE="$H/data" \
+    FM_CONFIG_OVERRIDE="$H/config" PATH="$H/fakebin:$PATH" "$ROOT/bin/fm-wake-drain.sh" 2>/dev/null) || true
+  assert_contains "$drain" "check: claude-limits low: every Claude account this home can start a build on is under 15%" \
+    "the wake reaches firstmate through the watcher's wake drain"
+  tick "$((NOW + 60))" || fail "an early tick should run"
+  assert_absent "$H/state/bridge-chat" "an unsent notice is not handed over again"
+  pass "a home with no config/bridge-chat records its notice unsent, sends nothing, and still wakes firstmate"
+}
+
+test_two_homes_tell_their_own_chats() {
+  local bridge main dpz
+  bridge=$(limits_bridge two)
+  export FM_BRIDGE_CHAT_NO_SPAWN=1
+  new_home two-main
+  main=$H
+  join_chat "$H" "$bridge" main
+  reading "$A" 9 "$LATER"
+  reading "$B" 9 "$LATER"
+  new_home two-dpz
+  dpz=$H
+  join_chat "$H" "$bridge" dpz
+  reading "$A" 7 "$SOON"
+  reading "$B" 7 "$SOON"
+  tick "$NOW" "$main" || fail "main's tick should run"
+  tick "$NOW" "$dpz" || fail "dpz's tick should run"
+  H=$main send_once || fail "main's sender should post"
+  H=$dpz send_once || fail "dpz's sender should post"
+  assert_equals "$(open_text main "$(epoch_of "$LATER")")" "$(chat "$bridge" main)" "main's notice is on lead-main only"
+  assert_equals "$(open_text dpz "$(epoch_of "$SOON")")" "$(chat "$bridge" dpz)" "dpz's notice is on lead-dpz only"
+  unset FM_BRIDGE_CHAT_NO_SPAWN
+  pass "main and a second mate each tell their own lead chat, never each other's"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -610,5 +936,12 @@ test_decide_reads_nothing_and_writes_nothing
 test_the_tick_records_the_decision_unchanged
 test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown
 test_messages_show_central_time_and_the_roomier_percentage
+test_the_gate_never_validates_the_account_list
+test_a_fresh_claude_spawn_and_a_claude_relaunch_wait_on_a_low_gate
+test_a_fresh_claude_spawn_and_a_claude_relaunch_start_on_an_ok_gate
+test_five_blocked_starts_in_one_episode_tell_josh_once_each_way
+test_a_notice_reaches_the_chat_after_the_sender_gave_up
+test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate
+test_two_homes_tell_their_own_chats
 
 echo "# all fm-claude-limits tests passed"

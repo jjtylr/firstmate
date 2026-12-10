@@ -98,7 +98,9 @@
 #              the old agent is touched. --despite-limits skips that read, for
 #              an operator who means it and for bin/fm-session-runner-lib.sh,
 #              which has just read the gate itself. A relaunch onto another
-#              harness and a secondmate's relaunch are not gated.
+#              harness, a secondmate's relaunch, and a task whose backlog item
+#              is not dispatchable (a captain hold, a block) are not gated, so
+#              a held task's relaunch behaves exactly as it would with no gate.
 #              A replacement omp secondmate likewise passes its per-secondmate
 #              omp profile pin (bin/fm-omp-profile-lib.sh) before the old agent
 #              stops.
@@ -1205,13 +1207,26 @@ resolve_relaunch_profile() {
 # relaunch_limits_gate: a ship or scout relaunched onto Claude waits while this
 # home's Claude limits gate reads low, refused here before anything is stopped
 # (header above). It runs after resolve_relaunch_profile, so an invalid account
-# list or pin keeps its own refusal.
+# list or pin keeps its own refusal. A task whose backlog item reads as not
+# dispatchable (a captain hold, a block) is left to the relaunch's own
+# work-list check, exactly as with no gate.
 relaunch_limits_gate() {
   local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} gate
   [ "$DESPITE_LIMITS" = 0 ] || return 0
   [ "$TARGET_HARNESS" = claude ] || return 0
   case "$KIND" in ship | scout) ;; *) return 0 ;; esac
   [ -e "$config/claude-accounts" ] || return 0
+  if ! declare -F fm_backlog_row_probe >/dev/null 2>&1; then
+    # shellcheck source=bin/fm-tasks-axi-lib.sh
+    declare -F fm_tasks_axi_backend >/dev/null 2>&1 || . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=bin/fm-backlog-transition-lib.sh
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  fi
+  if fm_backlog_transition_applies "$config" "$DATA" "$KIND" 2>/dev/null &&
+    fm_backlog_row_probe "$DATA" "$ID" 2>/dev/null &&
+    ! fm_backlog_row_dispatchable "$FM_BACKLOG_ROW_STATE"; then
+    return 0
+  fi
   gate=$(fm_claude_limits_gate "$STATE" "$config")
   case "$gate" in
     low\ *)
