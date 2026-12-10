@@ -213,6 +213,24 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 - [ ] 6. The wait is shown in the holds file
 - [ ] 7. Docs, the rule line, and the live check (D7 and the `data/captain-shared.md` line stay firstmate's after the merge)
 
+## Quick-check gaps
+
+- [x] G1. A stand-in cannot prove a real Keychain read, and the brief forbids calling a real account before D7, so the proof is quota-axi's own rule plus this Mac's grant marker, read without touching an account.
+  All three homes (main, dpz, ui) declare the same two accounts: `default op://firstmate/claude-account-2/credential` and `ordinary`.
+  The op:// entry is read from its usage snapshot with the existing unattended fallback (a login Keychain service key, no prompt), as dispatch already reads it.
+  For `ordinary`, quota-axi 0.1.57 (`dist/src/providers/claude.js`, `hasKeychainAccessMarker`) reads the Keychain value without `--allow-keychain-prompt` only when its grant marker exists, and otherwise reports `keychain_prompt_required` without prompting.
+  The marker for the unsuffixed `Claude Code-credentials` service and this macOS user exists (`~/.cache/quota-axi/claude-keychain-access-granted-e9c5dce8-account-386a85d8c88778b0`, dated 26 Nov; the two hashes were recomputed from the service name and user name), and the three homes share this Mac and user, so the ambient read needs no sign-in in any of them.
+  The live reading of each home stays D7 (firstmate's, after the merge); the pull request carries this evidence and says so.
+- [x] G2. `tests/fm-claude-limits.test.sh` `test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown` runs the real tick in a temporary home whose `ordinary` credential file is signed out and whose stand-in Keychain answers `keychain_prompt_required`: the gate file is unknown with that reason, `fm_claude_limits_gate` prints `unknown ...` (builds start as usual), firstmate gets one wake, and a granted read of the same login then measures it.
+  The pull request records G1's evidence, and the judgment-call list below now says the pull request must name any home without an unattended read.
+- [x] G3. `windowed_account` now adds an unreferenced window that resets later (`seven_day_sonnet`, 9 Jan) beside the earlier one, and the new `test_each_scope_takes_only_its_own_limiting_windows` covers an `all_products` row and a `model:opus` row limited by a different window.
+  Both cases fail against a lib that takes the latest reset across all windows (checked by swapping that mutant in).
+- [x] G4. `test_decide_reads_nothing_and_writes_nothing` runs the decision and the reading parser in a sealed folder with logging stand-ins for quota-axi, claude, security, op and curl: no file changes and no tool is called.
+  `test_the_tick_records_the_decision_unchanged` runs the real tick over seven scenarios (low, ok, exactly 15, unreadable, signed out, no reset, a moved line) and checks that each gate file's verdict equals `fm_claude_limits_decide` over the readings that same file records, so the tick adds no rule of its own.
+- [x] G5. Each case was run alone against the pre-item code (`48f24771`): every item-1 case in `tests/fm-claude-account-quota.test.sh` fails there (both reset cases, the Keychain read, the no-grant case, and the rate-limit case), and the older cases pass as before.
+  The rate-limit case now first shows a signed-out `ordinary` being read again as the ambient account, then the same home rate-limited and not read again, so it fails on code with no ambient read at all.
+  Every decide case in `tests/fm-claude-limits.test.sh` fails before item 1 because `bin/fm-claude-limits-lib.sh` did not exist.
+
 ## Judgment calls to put on the pull request
 
 1. Blocked time lives in a sidecar file, not the runner record, so the record and ledger stay byte-identical while blocked (item 4).
@@ -225,7 +243,8 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 8. When the gate reads low and the account list is invalid, the existing refusal wins over the deferral (item 3).
 9. The `ordinary` Keychain read is an ambient `quota-axi --provider claude --json --no-credential-refresh` with every profile selector and environment token unset, taken only when the `--profile-only` read measured nothing for a reason other than a vendor rate limit (item 1).
    It reads the Keychain only where an earlier `quota-axi --allow-keychain-prompt` grant left quota-axi's access marker, so it never prompts; without that grant the row stays unmeasured and the gate fails open in that home.
-   Whether main's home has that marker is read live only at D7 (firstmate's, after the merge).
+   This Mac holds that marker for the ordinary login (G1), so all three homes should measure `ordinary`; the live reading is D7 (firstmate's, after the merge).
+   The pull request names any home where no unattended read exists, with the evidence, and that home's gate stays unknown (fail-open).
 10. Each reading's `read_at` is the tick's own time: the report prints no per-row reading time, and a 1Password entry's old snapshot is already an uncertainty row, so it can never count as a fresh low reading (item 1).
 11. The report now binds a schema 6 snapshot to its `default` account row through the shared `quota_row` join, so an ambient read that expands to several Claude accounts still reports the ordinary one (item 1).
 12. The gate file carries four additive fields (`why`, `reset`, `best`, `unknown_told`) and a per-account `eligible` flag; `unknown_told` keeps the degraded wake to once per run of unknown readings across restarts (item 2).

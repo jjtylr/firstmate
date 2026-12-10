@@ -113,6 +113,9 @@ account() {
 
 # windowed_account <file> <percent> <reset-1> [reset-2]: a snapshot whose
 # all_models scope is limited by one or two windows with those reset times.
+# Two windows the scope does not name reset one earlier (five_hour) and one
+# later (seven_day_sonnet) than any limiting window, so a reset taken from the
+# wrong windows shows in the row.
 windowed_account() {
   mkdir -p "$(dirname "$1")"
   jq -n --argjson pct "$2" --arg r1 "$3" --arg r2 "${4:-}" '{
@@ -120,7 +123,7 @@ windowed_account() {
     providers: [{
       provider: "claude",
       windows: ([{id: "seven_day", resetsAt: $r1}] + (if $r2 == "" then [] else [{id: "seven_day_opus", resetsAt: $r2}] end)
-        + [{id: "five_hour", resetsAt: "2030-01-01T05:00:00Z"}]),
+        + [{id: "five_hour", resetsAt: "2030-01-01T05:00:00Z"}, {id: "seven_day_sonnet", resetsAt: "2030-01-09T00:00:00Z"}]),
       quotaSemantics: {
         status: "known",
         effectiveAvailability: [
@@ -294,6 +297,34 @@ test_each_scope_row_carries_its_latest_reset() {
   pass "each scope row carries the latest reset among its limiting windows"
 }
 
+test_each_scope_takes_only_its_own_limiting_windows() {
+  local out
+  new_case scope-resets
+  mkdir -p "$CASE/a" "$CASE/p"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude",
+    windows: [{id: "seven_day", resetsAt: "2030-01-03T12:00:00Z"}, {id: "seven_day_opus", resetsAt: "2030-01-06T00:00:00Z"},
+              {id: "five_hour", resetsAt: "2030-01-01T05:00:00Z"}],
+    quotaSemantics: {status: "known", effectiveAvailability: [
+      {scope: "all_models", status: "known", effectivePercentRemaining: 40, limitingWindowIds: ["seven_day"],
+       runway: {status: "through_reset"}, selection: {spendPriority: 0.5}},
+      {scope: "model:opus", status: "known", effectivePercentRemaining: 20, limitingWindowIds: ["five_hour"],
+       runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}]}' > "$CASE/a/quota.json"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude",
+    windows: [{id: "seven_day", resetsAt: "2030-01-04T09:30:00Z"}, {id: "seven_day_opus", resetsAt: "2030-01-08T00:00:00Z"}],
+    quotaSemantics: {status: "known", effectiveAvailability: [
+      {scope: "all_products", status: "known", effectivePercentRemaining: 30, limitingWindowIds: ["seven_day"],
+       runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}]}' > "$CASE/p/quota.json"
+  printf '%s\n' "$CASE/a" "$CASE/p" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool --model opus)
+  assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=all_models  status=known  remaining=40%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-03T12:00:00Z" \
+    "the account-wide scope takes its own limiting window, not the later model window"
+  assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=model:opus  status=known  remaining=20%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-01T05:00:00Z" \
+    "a model scope takes its own limiting window, not the account-wide one"
+  assert_contains "$out" "row: $CASE/p  root=$CASE/p  scope=all_products  status=known  remaining=30%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-04T09:30:00Z" \
+    "an all_products scope carries its own limiting window's reset"
+  pass "each scope's reset comes only from the windows its own limitingWindowIds name"
+}
+
 test_ordinary_in_the_keychain_is_read_as_the_ambient_account() {
   local out
   new_case ordinary-keychain
@@ -336,13 +367,22 @@ test_ordinary_without_a_keychain_grant_stays_unmeasured() {
 test_a_rate_limited_ordinary_is_not_read_twice() {
   local out
   new_case ordinary-rate-limited
-  rate_limited_account "$CASE/user-home/.claude"
+  signed_out_account "$CASE/user-home/.claude"
   windowed_account "$CASE/user-home/keychain.json" 50 2030-01-03T12:00:00Z
   printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+  # The same home, first signed out: the ambient read answers.
+  out=$(run_tool)
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=50%" \
+    "a signed-out credential file is read again as the ambient account"
+  assert_equals 1 "$(grep -c -- '--no-credential-refresh' "$CASE/reads")" "the signed-out read is followed by one ambient read"
+  # Then rate-limited: the vendor would only refuse a second read too.
+  rm -f "$CASE/user-home/.claude/exit-1"
+  rate_limited_account "$CASE/user-home/.claude"
   out=$(run_tool)
   assert_contains "$out" "uncertainty: quota unknown (rate_limited: Claude quota endpoint rate limited)" "the vendor's rate limit is kept"
-  assert_no_grep "--no-credential-refresh" "$CASE/reads" "a rate-limited ordinary read is not repeated"
-  pass "a rate-limited ordinary read is not repeated as an ambient read"
+  assert_not_contains "$out" "remaining=50%" "the ambient reading does not stand in for a rate-limited one"
+  assert_equals 1 "$(grep -c -- '--no-credential-refresh' "$CASE/reads")" "a rate-limited ordinary read is not repeated"
+  pass "a rate-limited ordinary read is not repeated as an ambient read, while a signed-out one is"
 }
 
 test_token_entry_reads_its_fresh_snapshot() {
@@ -447,6 +487,7 @@ test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
 test_each_scope_row_carries_its_latest_reset
+test_each_scope_takes_only_its_own_limiting_windows
 test_ordinary_in_the_keychain_is_read_as_the_ambient_account
 test_ordinary_without_a_keychain_grant_stays_unmeasured
 test_a_rate_limited_ordinary_is_not_read_twice

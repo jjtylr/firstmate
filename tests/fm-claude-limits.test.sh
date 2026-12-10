@@ -178,13 +178,20 @@ new_home() {
   H="$TMP_ROOT/$1"
   A="$H/acct/a"
   B="$H/acct/b"
-  mkdir -p "$H/config" "$H/state" "$H/data" "$H/fakebin" "$A" "$B"
+  mkdir -p "$H/config" "$H/state" "$H/data" "$H/fakebin" "$H/user-home" "$A" "$B"
   printf '%s\n%s\n' "$A" "$B" > "$H/config/claude-accounts"
   cat > "$H/fakebin/quota-axi" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\${CLAUDE_CONFIG_DIR-unset}" >> '$H/reads'
+if [ "\$*" = '--provider claude --json --no-credential-refresh' ]; then
+  # The ambient read of the ordinary login: the stand-in Keychain, if any.
+  [ -f "\$HOME/keychain.json" ] || exit 1
+  cat "\$HOME/keychain.json"
+  exit
+fi
 [ -f "\$CLAUDE_CONFIG_DIR/quota.json" ] || exit 1
 cat "\$CLAUDE_CONFIG_DIR/quota.json"
+[ ! -f "\$CLAUDE_CONFIG_DIR/exit-1" ] || exit 1
 SH
   cat > "$H/fakebin/claude" <<'SH'
 #!/usr/bin/env bash
@@ -205,10 +212,11 @@ reading() {
        selection: {spendPriority: 0.5}}]}}]}' > "$1/quota.json"
 }
 
-# tick <now> [home]: one tick of <home> (default H) at <now>.
+# tick <now> [home]: one tick of <home> (default H) at <now>. HOME is the
+# home's own user-home, so the ordinary account's root is its .claude.
 tick() {
   local home=${2:-$H}
-  PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+  HOME="$home/user-home" PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
     FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data" \
     FM_CLAUDE_LIMITS_NOW="$1" "$TICK" tick
 }
@@ -393,6 +401,84 @@ test_two_homes_write_only_their_own_files() {
   pass "two homes with distinct overrides each write only their own gate file"
 }
 
+test_decide_reads_nothing_and_writes_nothing() {
+  local box before after out readings
+  box="$TMP_ROOT/decide-box"
+  mkdir -p "$box/bin" "$box/home" "$box/tmp" "$box/cwd"
+  for tool in quota-axi claude security op curl; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit 1\n' "$tool" "$box" > "$box/bin/$tool"
+    chmod +x "$box/bin/$tool"
+  done
+  readings="[{\"account\":\"a\",\"remaining\":9,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true},
+    {\"account\":\"b\",\"remaining\":null,\"resetsAt\":null,\"read_at\":$NOW,\"error\":\"unread\",\"eligible\":null}]"
+  before=$(listing "$box")
+  out=$( cd "$box/cwd" && HOME="$box/home" TMPDIR="$box/tmp" PATH="$box/bin:$PATH" bash -c \
+    '. "$1"; fm_claude_limits_decide "$2" "[]" "$3"; printf "claude-account-quota:\n  row: a  root=/r  scope=all_models  remaining=9%%  resetsAt=-\n" | fm_claude_limits_readings "$3"' \
+    _ "$ROOT/bin/fm-claude-limits-lib.sh" "$readings" "$NOW" ) || fail "the decision should run"
+  after=$(listing "$box")
+  assert_equals "$before" "$after" "deciding writes no file, not even a temporary one"
+  assert_absent "$box/calls" "deciding calls no quota, sign-in, Keychain, 1Password or network tool"
+  assert_contains "$out" '"state":"unknown"' "the decision still answers: $out"
+  pass "the decision and the reading parser read nothing and write nothing"
+}
+
+# decide_over_gate <line>: fm_claude_limits_decide over the gate file's own
+# accounts, as a first tick sees them (no previous accounts).
+decide_over_gate() {
+  FM_CLAUDE_LIMITS_LINE=$1 bash -c '. "$1"; fm_claude_limits_decide "$(jq -c .accounts "$2")" "[]" "$3"' _ \
+    "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state/claude-limits.json" "$NOW" |
+    jq -cS '{state, why, reset, best}'
+}
+
+test_the_tick_records_the_decision_unchanged() {
+  local scenario line want got
+  for scenario in low ok exact unreadable signed-out no-reset moved-line; do
+    new_home "verdict-$scenario"
+    line=15
+    case "$scenario" in
+      low) reading "$A" 9 "$LATER"; reading "$B" 12 "$SOON" ;;
+      ok) reading "$A" 9 "$LATER"; reading "$B" 40 "$SOON" ;;
+      exact) reading "$A" 15 "$LATER"; reading "$B" 3 "$SOON" ;;
+      unreadable) reading "$A" 9 "$LATER" ;;
+      signed-out) reading "$A" 90 "$LATER"; reading "$B" 9 "$SOON"; : > "$A/signed-out" ;;
+      no-reset) reading "$A" 9 "$LATER"; reading "$B" 9 "-" ;;
+      moved-line) reading "$A" 12 "$LATER"; reading "$B" 3 "$SOON"; line=10 ;;
+    esac
+    FM_CLAUDE_LIMITS_LINE=$line tick "$NOW" || fail "the $scenario tick should run"
+    want=$(decide_over_gate "$line")
+    got=$(jq -cS '{state, why, reset, best}' "$H/state/claude-limits.json")
+    assert_equals "$want" "$got" "the $scenario gate records exactly the decision over its own readings"
+  done
+  assert_equals ok "$(gate_field state)" "the moved line is the tick's line too"
+  pass "every gate the tick writes is fm_claude_limits_decide's verdict over the readings it records"
+}
+
+test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown() {
+  local u windowed
+  new_home no-grant
+  u="$H/user-home"
+  printf 'ordinary\n' > "$H/config/claude-accounts"
+  mkdir -p "$u/.claude"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude", state: {status: "auth_required", error: "Claude sign-in required"},
+    quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$u/.claude/quota.json"
+  : > "$u/.claude/exit-1"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude", state: {status: "unavailable", error: "keychain_prompt_required"},
+    quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$u/keychain.json"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals unknown "$(gate_field state)" "an ordinary login the tick cannot read leaves the gate unknown"
+  assert_contains "$(gate_field why)" "keychain_prompt_required" "why keeps quota-axi's own reason"
+  case "$(gate "$NOW")" in unknown*keychain_prompt_required*) ;; *) fail "the gate reads unknown and fails open: $(gate "$NOW")" ;; esac
+  assert_equals 1 "$(wake_count)" "firstmate is told once that the limits cannot be read"
+  # With a grant, the same login measures under the line and the gate reads low.
+  windowed=$(jq -n --arg r "$LATER" '{schemaVersion: 5, providers: [{provider: "claude", windows: [{id: "seven_day", resetsAt: $r}],
+    quotaSemantics: {status: "known", effectiveAvailability: [{scope: "all_models", status: "known", effectivePercentRemaining: 9,
+      limitingWindowIds: ["seven_day"], runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}]}')
+  printf '%s\n' "$windowed" > "$u/keychain.json"
+  tick "$((NOW + 900))" || fail "the tick should run"
+  assert_equals low "$(gate_field state)" "the granted Keychain read measures the ordinary login"
+  pass "an ordinary login with no Keychain grant leaves the gate unknown, so builds start as usual"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -413,5 +499,8 @@ test_the_gate_reads_unknown_for_a_stale_missing_empty_or_invalid_file
 test_the_tick_writes_only_its_own_file
 test_a_home_with_no_account_list_reads_and_writes_nothing
 test_two_homes_write_only_their_own_files
+test_decide_reads_nothing_and_writes_nothing
+test_the_tick_records_the_decision_unchanged
+test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown
 
 echo "# all fm-claude-limits tests passed"
