@@ -193,12 +193,17 @@ fi
 cat "\$CLAUDE_CONFIG_DIR/quota.json"
 [ ! -f "\$CLAUDE_CONFIG_DIR/exit-1" ] || exit 1
 SH
-  cat > "$H/fakebin/claude" <<'SH'
+  cat > "$H/fakebin/claude" <<SH
 #!/usr/bin/env bash
-[ "$*" = "auth status" ] || exit 2
-[ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/signed-out" ]
+printf '%s\n' "\${CLAUDE_CONFIG_DIR-unset}" >> '$H/signins'
+[ "\$*" = "auth status" ] || exit 2
+[ ! -e "\${CLAUDE_CONFIG_DIR:-/nonexistent}/signed-out" ]
 SH
-  chmod +x "$H/fakebin/quota-axi" "$H/fakebin/claude"
+  # Any other tool a read could reach is logged, so a case can prove none ran.
+  for tool in op security curl; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/other-calls"\nexit 1\n' "$tool" "$H" > "$H/fakebin/$tool"
+  done
+  chmod +x "$H/fakebin/"*
 }
 
 # reading <root> <percent> <reset>: that root's account-wide reading, limited
@@ -226,6 +231,15 @@ read_count() { [ -f "$H/reads" ] && wc -l < "$H/reads" | tr -d ' ' || echo 0; }
 gate() { fm_claude_limits_gate "$H/state" "$H/config" "$1"; }
 iso() { jq -rn --argjson t "$1" '$t | todate'; }
 wake_count() { [ -f "$H/state/.wake-queue" ] && grep -c 'claude-limits' "$H/state/.wake-queue" || echo 0; }
+signin_count() { [ -f "$H/signins" ] && wc -l < "$H/signins" | tr -d ' ' || echo 0; }
+account_field() { jq -r --arg a "$1" ".accounts[] | select(.account == \$a) | .$2 | tostring" "$H/state/claude-limits.json"; }
+
+# listing <home>: every path under the home, with each file's checksum.
+listing() {
+  ( cd "$1" && find . -print | LC_ALL=C sort | while IFS= read -r p; do
+      if [ -f "$p" ]; then printf '%s %s\n' "$p" "$(cksum < "$p")"; else printf '%s\n' "$p"; fi
+    done )
+}
 
 test_tick_waits_for_next_check_and_reads_every_15_minutes() {
   new_home rhythm
@@ -235,9 +249,15 @@ test_tick_waits_for_next_check_and_reads_every_15_minutes() {
   assert_equals 2 "$(read_count)" "the first tick reads both accounts"
   assert_equals ok "$(gate_field state)" "one roomy account is ok"
   assert_equals "$((NOW + 900))" "$(gate_field next_check_at)" "the next read is 15 minutes away"
+  local before signins
+  before=$(listing "$H")
+  signins=$(signin_count)
   tick "$((NOW + 899))" || fail "an early tick should exit 0"
   assert_equals 2 "$(read_count)" "a tick before next_check_at reads nothing"
   assert_equals "$NOW" "$(gate_field checked_at)" "a tick before next_check_at writes nothing"
+  assert_equals "$before" "$(listing "$H")" "an early tick leaves the gate and every other file in the home unchanged"
+  assert_equals "$signins" "$(signin_count)" "an early tick runs no sign-in check"
+  [ ! -e "$H/other-calls" ] || fail "an early tick calls no other tool: $(cat "$H/other-calls")"
   tick "$((NOW + 900))" || fail "the due tick should run"
   assert_equals 4 "$(read_count)" "the tick reads again at 15 minutes"
   assert_equals "$((NOW + 900))" "$(gate_field checked_at)" "the due tick rewrites the gate"
@@ -269,10 +289,11 @@ test_low_then_reset_with_roomier_back_closes_the_episode() {
   assert_equals "$NOW" "$(gate_field low_since)" "low_since is the first low tick"
   assert_equals "$soon" "$(gate_field next_check_at)" "the next read is no later than the coming reset"
   assert_equals "low $(iso "$soon")" "$(gate "$NOW")" "a low gate reads low with the earliest reset"
-  # The reset passes and account a is roomy again.
-  reading "$A" 100 "$(iso "$((soon + 7 * 86400))")"
+  # The reset passes and account a is back at exactly the line, which is not low.
+  reading "$A" 15 "$(iso "$((soon + 7 * 86400))")"
   tick "$soon" || fail "the tick should run"
-  assert_equals ok "$(gate_field state)" "the roomier back over 15 is ok"
+  assert_equals ok "$(gate_field state)" "the roomier back at exactly 15 is ok"
+  assert_equals 15 "$(gate_field best)" "the gate records the boundary reading"
   assert_equals null "$(gate_field low_since)" "ok closes the episode"
   assert_equals 1 "$(gate_field episode)" "closing keeps the episode number"
   assert_equals 0 "$(wake_count)" "low and ok send no degraded wake"
@@ -291,6 +312,10 @@ test_low_then_reset_still_under_stays_low_with_the_new_reset() {
   assert_equals "$LATER" "$(gate_field reset)" "the gate takes the new earliest reset"
   assert_equals "$NOW" "$(gate_field low_since)" "the same episode keeps its low_since"
   assert_equals 1 "$(gate_field episode)" "no new episode opens"
+  assert_equals "$(iso "$next")" "$(account_field "$A" resetsAt)" "the refreshed account records its newly reported reset"
+  assert_equals 5 "$(account_field "$A" remaining)" "the refreshed account records its new reading"
+  assert_equals "$soon" "$(account_field "$A" read_at)" "each reading's read_at is the moved tick time"
+  assert_equals "$soon" "$(account_field "$B" read_at)" "the other account was read at the moved tick time too"
   pass "low, then a reset with the account still under 15, stays low with a new reset time"
 }
 
@@ -349,24 +374,83 @@ test_the_gate_reads_unknown_for_a_stale_missing_empty_or_invalid_file() {
   pass "a stale, missing, empty, or invalid gate file reads unknown"
 }
 
-# listing <home>: every path under the home, with each file's checksum.
-listing() {
-  ( cd "$1" && find . -print | LC_ALL=C sort | while IFS= read -r p; do
-      if [ -f "$p" ]; then printf '%s %s\n' "$p" "$(cksum < "$p")"; else printf '%s\n' "$p"; fi
-    done )
-}
-
 test_the_tick_writes_only_its_own_file() {
   local before after
   new_home only-own
   reading "$A" 9 "$LATER"
   reading "$B" 40 "$LATER"
-  before=$(listing "$H" | grep -v '^./reads')
+  before=$(listing "$H" | grep -v '^./reads' | grep -v '^./signins')
   tick "$NOW" || fail "the tick should run"
-  after=$(listing "$H" | grep -v '^./reads' | grep -v '^./state/claude-limits.json')
+  after=$(listing "$H" | grep -v '^./reads' | grep -v '^./signins' | grep -v '^./state/claude-limits.json')
   assert_equals "$before" "$after" "the tick changes nothing in the home but its gate file"
   [ -s "$H/state/claude-limits.json" ] || fail "the tick should write its gate file"
   pass "the tick writes nothing but its own gate file"
+}
+
+# changed <before> <after>: the paths whose line differs between two listings.
+changed() {
+  diff <(printf '%s\n' "$1") <(printf '%s\n' "$2") | sed -n 's/^[<>] \(\.[^ ]*\).*/\1/p' | LC_ALL=C sort -u
+}
+
+# Every tick path: a measured ok, a measured low, an unknown reading (which
+# also wakes firstmate), a report that fails as a whole, an early tick, a tick
+# that finds the lock held, and a plain home. Each changes nothing in the home
+# but its gate file, and the unknown ones add only the wake queue's own files.
+test_every_tick_path_writes_only_the_gate_file_and_the_wake_queue() {
+  local before diffs holder stray
+  new_home inventory
+  reading "$A" 40 "$LATER"
+  reading "$B" 9 "$LATER"
+  inventory_step() {  # <label> <now> <allowed-regex>
+    before=$(listing "$H" | grep -v '^./reads' | grep -v '^./signins')
+    tick "$2" || fail "$1: the tick should exit 0"
+    diffs=$(changed "$before" "$(listing "$H" | grep -v '^./reads' | grep -v '^./signins')" | grep -Ev "$3" || true)
+    assert_equals "" "$diffs" "$1: the tick wrote only what it may"
+    stray=$(find "$H/state" -name '.claude-limits.json.*' -o -name '.claude-limits.lock' | head -1)
+    assert_equals "" "$stray" "$1: no temporary file or lock is left behind"
+  }
+  local gate_only='^\./state/claude-limits\.json$' with_wake='^\./state/(claude-limits\.json|\.wake-queue[^/]*|\.watcher-down)$' nothing='^$'
+  inventory_step "measured ok" "$NOW" "$gate_only"
+  inventory_step "early" "$((NOW + 10))" "$nothing"
+  reading "$A" 9 "$LATER"
+  inventory_step "measured low" "$((NOW + 900))" "$gate_only"
+  rm -f "$B/quota.json"
+  inventory_step "unknown reading" "$((NOW + 1800))" "$with_wake"
+  assert_equals 1 "$(wake_count)" "the unknown reading woke firstmate"
+  reading "$B" 9 "$LATER"
+  # A report that fails as a whole: quota-axi is gone and the list is unreadable.
+  mv "$H/config/claude-accounts" "$H/config/claude-accounts.saved"
+  printf 'not an account\n' > "$H/config/claude-accounts"
+  inventory_step "failed report" "$((NOW + 2700))" "$with_wake"
+  mv "$H/config/claude-accounts.saved" "$H/config/claude-accounts"
+  # The lock is held by a live tick of another process.
+  rm -f "$H/release"
+  # shellcheck disable=SC2016 # The holder's own shell expands its arguments.
+  STATE="$H/state" bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    fm_lock_try_acquire "$2/state/.claude-limits.lock" || exit 1
+    : > "$2/held"
+    while [ ! -e "$2/release" ]; do sleep 0.1; done
+    fm_lock_release "$2/state/.claude-limits.lock"
+  ' _ "$ROOT" "$H" &
+  holder=$!
+  local i=0
+  while [ ! -e "$H/held" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$H/held" ] || fail "the stand-in lock holder never took the lock"
+  before=$(listing "$H" | grep -v '^./reads' | grep -v '^./signins' | grep -v '^./held')
+  local reads_before
+  reads_before=$(read_count)
+  tick "$((NOW + 3600))" || fail "a tick that finds the lock held should exit 0"
+  assert_equals "$before" "$(listing "$H" | grep -v '^./reads' | grep -v '^./signins' | grep -v '^./held')" \
+    "a tick that finds the lock held writes nothing"
+  assert_equals "$reads_before" "$(read_count)" "a tick that finds the lock held reads nothing"
+  : > "$H/release"
+  wait "$holder" || fail "the stand-in lock holder should release cleanly"
+  rm -f "$H/held" "$H/release"
+  mv "$H/config/claude-accounts" "$H/config/claude-accounts.saved"
+  inventory_step "plain home" "$((NOW + 4500))" "$nothing"
+  [ ! -e "$H/other-calls" ] || fail "no tick path calls another tool: $(cat "$H/other-calls")"
+  pass "every tick path writes only its gate file, temporary files, and the wake queue"
 }
 
 test_a_home_with_no_account_list_reads_and_writes_nothing() {
@@ -379,6 +463,8 @@ test_a_home_with_no_account_list_reads_and_writes_nothing() {
   assert_equals "" "$out" "a plain home prints nothing"
   assert_equals "$before" "$(listing "$H")" "a plain home writes nothing"
   assert_equals 0 "$(read_count)" "a plain home reads nothing"
+  assert_equals 0 "$(signin_count)" "a plain home runs no sign-in check"
+  [ ! -e "$H/other-calls" ] || fail "a plain home calls no other tool: $(cat "$H/other-calls")"
   pass "a home with no config/claude-accounts reads nothing and writes nothing"
 }
 
@@ -392,8 +478,13 @@ test_two_homes_write_only_their_own_files() {
   reading "$A" 60 "$LATER"
   reading "$B" 9 "$LATER"
   h2=$H
+  local other
+  other=$(listing "$h2")
   tick "$NOW" "$h1" || fail "home one should tick"
+  assert_equals "$other" "$(listing "$h2")" "home one's tick writes nothing in home two"
+  other=$(listing "$h1")
   tick "$NOW" "$h2" || fail "home two should tick"
+  assert_equals "$other" "$(listing "$h1")" "home two's tick writes nothing in home one"
   assert_equals low "$(jq -r .state "$h1/state/claude-limits.json")" "home one reads its own accounts"
   assert_equals ok "$(jq -r .state "$h2/state/claude-limits.json")" "home two reads its own accounts"
   assert_equals "" "$(grep -v "^$h1/" "$h1/reads")" "home one read only its own roots"
@@ -512,6 +603,7 @@ test_low_then_no_fresh_read_after_the_reset_is_unknown_once
 test_a_signed_out_account_cannot_be_the_roomier
 test_the_gate_reads_unknown_for_a_stale_missing_empty_or_invalid_file
 test_the_tick_writes_only_its_own_file
+test_every_tick_path_writes_only_the_gate_file_and_the_wake_queue
 test_a_home_with_no_account_list_reads_and_writes_nothing
 test_two_homes_write_only_their_own_files
 test_decide_reads_nothing_and_writes_nothing
