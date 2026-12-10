@@ -115,7 +115,8 @@ idle_at() {  # <turn-end-epoch>: the turn-end record the task's harness writes
 
 reset() {  # [harness]
   rm -rf "$STATE"/w1.* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$DATA/w1" "$WORKTREE" "$CONFIG/session-runner" "$TMP_ROOT/issue" \
-    "$CONFIG/crew-dispatch.json" "$TRANSCRIPT_DIR"/*.jsonl "$TMP_ROOT/pi-agent"
+    "$CONFIG/crew-dispatch.json" "$TRANSCRIPT_DIR"/*.jsonl "$TMP_ROOT/pi-agent" \
+    "$STATE/claude-limits.json" "$STATE/claude-limits-blocked" "$CONFIG/claude-accounts"
   PLAN=
   GAP_LINES=
   : > "$CALLS"
@@ -1756,6 +1757,227 @@ test_changed_words_at_early_boundaries() {
   pass 'all-passing and review handoff both recheck changed acceptance criteria'
 }
 
+# --- the Claude limits gate (bin/fm-claude-limits.sh) --------------------------
+
+# limits_gate <low|ok|unknown> <now>: a home that declares one Claude account
+# and a gate file the tick wrote at <now>; a low gate resets three days later.
+limits_gate() {
+  printf '%s\n' "$ACCOUNT" > "$CONFIG/claude-accounts"
+  jq -n --arg s "$1" --argjson now "$2" '{state: $s, why: (if $s == "unknown" then "an account could not be read" else null end),
+    reset: (($now + 3 * 86400) | todate), best: 9, accounts: [], low_since: $now,
+    next_check_at: ($now + 900), checked_at: $now, episode: 1, notice: null, unknown_told: false}' > "$STATE/claude-limits.json"
+}
+
+# runner_snapshot: what a blocked pass must leave as it was - the run record,
+# the session ledger and every other run file, the fleet ledger and its memos,
+# the worker's record and generation, the state folder's names, and the
+# worktree with its uncommitted changes.
+runner_snapshot() {
+  printf 'record %s\n' "$(cksum < "$STATE/w1.session-runner")"
+  printf 'fleet %s\n' "$(cat "$STATE/fleet-ledger.jsonl" 2>/dev/null | cksum)"
+  printf 'meta %s\n' "$(cksum < "$STATE/w1.meta")"
+  ( cd "$STATE" && ls -a ) | grep -vx -e claude-limits-blocked -e w1.session-runner-blocked
+  ( cd "$DATA/w1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$f" "$(cksum < "$f")"; done )
+  git -C "$WORKTREE" rev-parse HEAD
+  git -C "$WORKTREE" status --porcelain
+  cksum < "$WORKTREE/PROGRESS.md"
+  cksum < "$WORKTREE/scratch.txt"
+}
+
+# uncommitted: the worker leaves an untracked file and an unsaved edit.
+uncommitted() {
+  printf 'half a thought\n' > "$WORKTREE/scratch.txt"
+  printf 'an edit not yet committed\n' >> "$WORKTREE/PROGRESS.md"
+}
+
+# blocked_pass <now> <label>: one pass under a low gate changes nothing.
+blocked_pass() {
+  local before
+  before=$(runner_snapshot)
+  assert_equals limits-wait "$(run_task "$1")" "$2: a low gate makes the pass wait"
+  assert_equals "$before" "$(runner_snapshot)" "$2: the run record, ledgers, worker and worktree are as they were"
+  assert_equals 0 "$(relaunches)" "$2: no relaunch while low"
+  [ -e "$STATE/claude-limits-blocked/w1" ] || fail "$2: the blocked pass marks the task for the gate's notice"
+  [ ! -e "$STATE/w1.hold-stop" ] || fail "$2: a limits wait writes no hold-stop marker"
+}
+
+# limits_gh: the stand-in tracker the review cases file bugs on, so each
+# limits case runs on its own.
+limits_gh() {
+  cat > "$TMP_ROOT/gh-axi" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_GH_CALLS"
+printf 'x\n' >> "$FM_TEST_GH_CALLS.n"
+printf 'created: https://github.com/acme/widgets/issues/10%s\n' "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')"
+EOF
+  chmod +x "$TMP_ROOT/gh-axi"
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
+  : > "$FM_TEST_GH_CALLS"
+  : > "$FM_TEST_GH_CALLS.n"
+}
+
+blocked_mark() { sed -n 's/^blocked_mark=//p' "$STATE/w1.session-runner-blocked" 2>/dev/null; }
+blocked_secs() { sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked" 2>/dev/null; }
+
+test_limits_wait_at_an_item_boundary() {
+  reset
+  ledger_on
+  session_one
+  # A first pass while the session settles opens the run record.
+  assert_equals settling "$(run_task $((T0 + HOUR + 10)))" 'the session is still settling'
+  uncommitted
+  limits_gate low $((T0 + HOUR + 300))
+  blocked_pass $((T0 + HOUR + 300)) 'item boundary'
+  assert_equals 1 "$(rec session)" 'the run is still on session 1'
+  assert_equals 1 "$(rec open)" 'session 1 is not closed while the next one waits'
+  limits_gate low $((T0 + HOUR + 1200))
+  blocked_pass $((T0 + HOUR + 1200)) 'item boundary, again'
+  limits_gate ok $((T0 + HOUR + 1500))
+  FM_TEST_NEXT_START=$((T0 + HOUR + 1500))
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 1500)))" 'an ok gate lets the intended relaunch go'
+  assert_equals 1 "$(relaunches)" 'exactly one relaunch'
+  assert_contains "$(last_call)" 'items 2, 3 still failing (it passed 1)' 'with the same intent the blocked pass held'
+  assert_contains "$(last_call)" '--despite-limits' 'the runner, having read the gate itself, relaunches past it'
+  assert_equals 2 "$(rec session)" 'the run moves to session 2 once'
+  assert_equals busy "$(run_task $((T0 + HOUR + 1560)))" 'the next pass sees the new session, not another relaunch'
+  assert_equals 1 "$(relaunches)" 'still one relaunch'
+  assert_equals 'half a thought' "$(cat "$WORKTREE/scratch.txt")" 'the uncommitted file survives'
+  assert_not_contains "$(cat "$CALLS")" ' exit' 'no exit is ever sent to the worker'
+  ledger_off
+  pass 'a limits wait at an item boundary changes nothing until the gate reads ok, then relaunches once'
+}
+
+test_limits_wait_at_a_review_handoff() {
+  local findings=$TMP_ROOT/findings.md out
+  reset
+  limits_gh
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  printf '%s\n' '- the sweep log line names the wrong bucket' > "$findings"
+  out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" 2>&1) || fail "round 1 should be taken: $out"
+  assert_equals 1 "$(rec review_pending)" 'the round is handed over'
+  : > "$CALLS"
+  uncommitted
+  limits_gate low $((T0 + 3 * HOUR))
+  blocked_pass $((T0 + 3 * HOUR)) 'review handoff'
+  assert_equals 1 "$(rec review_pending)" 'the review round is still pending'
+  limits_gate ok $((T0 + 3 * HOUR + 900))
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR + 900))
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 900)))" 'an ok gate starts the review session'
+  assert_equals 1 "$(relaunches)" 'exactly once'
+  assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'with the pending review intact'
+  assert_equals 0 "$(rec review_pending)" 'the handoff is taken'
+  unset FM_SESSION_RUNNER_GH
+  pass 'a limits wait at a review handoff keeps the round pending until the gate reads ok'
+}
+
+test_limits_wait_at_a_fix_check_handoff() {
+  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  limits_gh
+  export FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  round_one_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1 || fail 'round 2 should be taken'
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR)) >/dev/null
+  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
+    '## Review round 2' '- [x] R2.1. critical: double count'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 6 * HOUR))
+  assert_equals fix-check "$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)))" \
+    'the done line starts the fix check'
+  wait_fix_state fail
+  assert_equals 1 "$(rec fix_check)" 'the failed fix check hands a fix session over'
+  : > "$CALLS"
+  uncommitted
+  limits_gate low $((T0 + 7 * HOUR))
+  blocked_pass $((T0 + 7 * HOUR)) 'fix-check handoff'
+  assert_equals 1 "$(rec review_pending)" 'the fix session is still pending'
+  limits_gate ok $((T0 + 7 * HOUR + 900))
+  FM_TEST_NEXT_START=$((T0 + 7 * HOUR + 900))
+  assert_equals relaunched "$(run_task $((T0 + 7 * HOUR + 900)))" 'an ok gate starts the fix session'
+  assert_equals 1 "$(relaunches)" 'exactly once'
+  assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." \
+    'with the fix-check findings intact'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass 'a limits wait at a fix-check handoff keeps the fix session pending until the gate reads ok'
+}
+
+test_a_limits_wait_does_not_count_against_the_hour_cap() {
+  reset
+  printf 'max-hours=2\n' > "$CONFIG/session-runner"
+  session_one
+  assert_equals settling "$(run_task $((T0 + HOUR + 10)))" 'the session is still settling'
+  # Blocked overnight from 1h05 to 20h, with the runner down from 3h to 15h.
+  local t
+  for t in $((T0 + HOUR + 300)) $((T0 + 3 * HOUR)) $((T0 + 15 * HOUR)) $((T0 + 20 * HOUR)); do
+    limits_gate low "$t"
+    assert_equals limits-wait "$(run_task "$t")" 'the build waits'
+    assert_equals "$t" "$(blocked_mark)" 'each blocked pass moves the mark to its own time'
+  done
+  assert_equals $((19 * HOUR - 300)) "$(blocked_secs)" 'the gap while the runner was down still counts as waiting'
+  limits_gate ok $((T0 + 20 * HOUR + 60))
+  FM_TEST_NEXT_START=$((T0 + 20 * HOUR + 60))
+  assert_equals relaunched "$(run_task $((T0 + 20 * HOUR + 60)))" 'after waiting past the 2-hour cap the build starts its next session'
+  assert_equals '' "$(blocked_mark)" 'the unblocked pass clears the mark'
+  assert_equals $((19 * HOUR - 240)) "$(blocked_secs)" 'and adds the last gap'
+  # Session 2 works one hour: real working time passes two hours.
+  idle_at $((T0 + 21 * HOUR + 300))
+  assert_equals max-hours "$(run_task $((T0 + 21 * HOUR + 600)))" 'an hour of real work after the wait still stops at the cap'
+  pass 'a limits wait, even overnight across a runner restart, does not count against the hour cap'
+}
+
+test_limits_wait_leaves_running_and_codex_tasks_alone() {
+  reset
+  session_one
+  printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=%s\n' $((T0 + HOUR + 200)) > "$STATE/w1.busy-state"
+  limits_gate low $((T0 + HOUR + 300))
+  assert_equals busy "$(run_task $((T0 + HOUR + 300)))" 'a task with a running turn goes on as today'
+  [ ! -e "$STATE/claude-limits-blocked/w1" ] || fail 'a running task is not counted as waiting'
+  [ ! -e "$STATE/w1.session-runner-blocked" ] || fail 'a running task starts no wait'
+  # A Codex worker's turn end is not yet read by this home (bin/fm-busy-lib.sh
+  # fm_busy_codex_semantic_source), so the Codex case takes its stopped turn
+  # as given; a Pi worker's turn end is read for real.
+  reset codex
+  session_one
+  limits_gate low $((T0 + HOUR + 300))
+  # shellcheck disable=SC2329 # run_task's pass calls the stand-in _fm_sr_idle.
+  assert_equals relaunched "$(_fm_sr_idle() { return 0; }; run_task $((T0 + HOUR + 300)))" 'a Codex task is not held by the Claude gate'
+  [ ! -e "$STATE/claude-limits-blocked/w1" ] || fail 'a Codex task is not counted as waiting'
+  reset pi
+  session_one
+  limits_gate low $((T0 + HOUR + 300))
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a Pi task is not held by the Claude gate'
+  [ ! -e "$STATE/claude-limits-blocked/w1" ] || fail 'a Pi task is not counted as waiting'
+  for g in ok unknown; do
+    reset
+    session_one
+    limits_gate "$g" $((T0 + HOUR + 300))
+    assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" "a gate that reads $g starts the session as today"
+  done
+  reset
+  session_one
+  limits_gate low $((T0 + HOUR + 300 - 7201))
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a stale low gate starts the session as today'
+  reset
+  session_one
+  limits_gate low $((T0 + HOUR + 300))
+  rm -f "$CONFIG/claude-accounts"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a home with no account list starts the session as today'
+  [ ! -e "$STATE/w1.session-runner-blocked" ] || fail 'and keeps no wait record'
+  pass 'a running task, a Codex or Pi task, and an ok, unknown, stale, or undeclared gate are not held'
+}
+
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
@@ -1796,6 +2018,11 @@ test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
 test_round_two_fix_check
 test_spec_build_opt_in
+test_limits_wait_at_an_item_boundary
+test_limits_wait_at_a_review_handoff
+test_limits_wait_at_a_fix_check_handoff
+test_a_limits_wait_does_not_count_against_the_hour_cap
+test_limits_wait_leaves_running_and_codex_tasks_alone
 test_ledger_records_phases_progress_step_up_and_stop
 test_ledger_records_quick_checks_and_review_rounds
 test_ledger_follows_a_one_conversation_spec_build

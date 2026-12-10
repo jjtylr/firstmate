@@ -57,6 +57,17 @@
 # A relaunch made by someone else (a new spawn_gen) closes the open session
 # and opens the next one without a relaunch of the runner's own.
 #
+# CLAUDE LIMITS (bin/fm-claude-limits.sh owns the gate). Once a Claude task's
+# session has stopped, and before anything for the next session is written, a
+# pass reads the home's limits gate once. While it reads low the pass prints
+# limits-wait and changes nothing of the run: no record key, ledger line, spec
+# copy, close, or relaunch, so the next pass takes up the same intent. It
+# touches state/claude-limits-blocked/<id> (the gate's notice counts them) and
+# counts the wait in state/<id>.session-runner-blocked (blocked_secs and
+# blocked_mark), which the hour cap subtracts. A task with a running turn, a
+# Codex task, and an ok, unknown, or stale gate go on as before. The runner's
+# own relaunch passes --despite-limits, since this pass already read the gate.
+#
 # SPEC COPY (_fm_sr_spec_copy; bin/fm-spec-snapshot-lib.sh owns the read, its
 # records, and when it applies). A spec build of a tracker issue reads its
 # issue once at each session start, after the open session has stopped and
@@ -98,7 +109,8 @@
 #   max-sessions=<n>        (8)   sessions before the run stops; a planned
 #                                 build whose spec has a Planned line takes its
 #                                 session count instead
-#   max-hours=<n>           (12)  wall time since the first session started; a
+#   max-hours=<n>           (12)  wall time since the first session started,
+#                                 less time waited on the Claude limits gate; a
 #                                 planned build whose spec has a Planned line
 #                                 takes twice its hours instead
 #   max-tokens=<n>          (20000000) input + output + cache-write tokens of
@@ -1639,7 +1651,9 @@ _fm_sr_model_harnesses() {
 # harness itself and would start the model on a harness that cannot run it.
 _fm_sr_relaunch() {
   local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} specfile=${13:-} n m e h log why
-  local -a args=("$id" relaunch --note "$note" --fresh-conversation)
+  # The pass read the limits gate itself; a gate that turned low since then
+  # must not make the relaunch fail and stop the whole build.
+  local -a args=("$id" relaunch --note "$note" --fresh-conversation --despite-limits)
   n=$(fm_session_runner_get "$state" "$id" session)
   if [ -n "$model" ]; then
     m=$(_fm_sr_model "$model")
@@ -1685,6 +1699,46 @@ _fm_sr_idle() {
   esac
   printf 'busy\n'
   return 1
+}
+
+# _fm_sr_limits_low <config> <state> <meta> <now>: succeed when the task runs
+# on Claude and the home's Claude limits gate reads low
+# (bin/fm-claude-limits-lib.sh). A home with no config/claude-accounts pays one
+# file test; an ok, unknown, stale, or missing gate never waits.
+_fm_sr_limits_low() {
+  [ "$(fm_meta_get "$3" harness)" = claude ] || return 1
+  [ -e "$1/claude-accounts" ] || return 1
+  case "$(fm_claude_limits_gate "$2" "$1" "$4" 2>/dev/null)" in low\ *) return 0 ;; esac
+  return 1
+}
+
+_fm_sr_blocked_rec() { printf '%s/%s.session-runner-blocked' "$1" "$2"; }
+
+# _fm_sr_blocked_secs <state> <id>: the seconds the run has waited on the
+# Claude limits gate, settled up to its last pass.
+_fm_sr_blocked_secs() {
+  local v
+  v=$(sed -n 's/^blocked_secs=//p' "$(_fm_sr_blocked_rec "$1" "$2")" 2>/dev/null | head -n 1)
+  case "$v" in '' | *[!0-9]*) printf '0\n' ;; *) printf '%s\n' "$v" ;; esac
+}
+
+# _fm_sr_blocked_note <state> <id> <now> <1|0>: count a pass against the
+# limits wait. A blocked pass (1) adds the time since the mark and sets the
+# mark to now; an unblocked pass (0) adds the last gap and clears the mark, and
+# writes nothing when no mark is set. The record sits beside the run record, so
+# a blocked pass leaves the run record and the ledger as they were, and a
+# runner restart in the middle of a wait still counts the gap.
+_fm_sr_blocked_note() {
+  local rec secs mark
+  rec=$(_fm_sr_blocked_rec "$1" "$2")
+  mark=$(sed -n 's/^blocked_mark=//p' "$rec" 2>/dev/null | head -n 1)
+  case "$mark" in *[!0-9]*) mark= ;; esac
+  [ "$4" = 1 ] || [ -n "$mark" ] || return 0
+  secs=$(_fm_sr_blocked_secs "$1" "$2")
+  [ -z "$mark" ] || [ "$3" -le "$mark" ] || secs=$((secs + $3 - mark))
+  mark=
+  [ "$4" != 1 ] || mark=$3
+  _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark"
 }
 
 # _fm_sr_spec_copy <state> <data> <id> <spec-ref> <now>: the spec copy for the
@@ -1812,7 +1866,7 @@ _fm_sr_recheck_changed() {
 }
 
 # fm_session_runner_task <config> <state> <data> <meta> <id> <now> prints
-# skip|off|finished|stopped|held|busy|settling|background|spec-read|relaunched|
+# skip|off|finished|stopped|held|busy|settling|background|limits-wait|spec-read|relaunched|
 # <stopped reason>, or for a climb what fm_climb_task prints.
 fm_session_runner_task() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
@@ -1989,6 +2043,17 @@ fm_session_runner_task() {
     printf 'background\n'
     return 0
   fi
+  # The one read of the Claude limits gate, before anything for the next
+  # session is written: while it reads low a Claude task waits here with its
+  # run record, ledger, and worker as they are, and the next pass takes up the
+  # same intent. The wait is not counted against the hour cap.
+  if _fm_sr_limits_low "$config" "$state" "$meta" "$now"; then
+    mkdir -p "$state/claude-limits-blocked" && touch "$state/claude-limits-blocked/$id"
+    _fm_sr_blocked_note "$state" "$id" "$now" 1
+    printf 'limits-wait\n'
+    return 0
+  fi
+  _fm_sr_blocked_note "$state" "$id" "$now" 0
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
@@ -2091,7 +2156,7 @@ fm_session_runner_task() {
     _fm_sr_stop "$state" "$data" "$id" "the $limit-session cap is reached with items $failing still failing"
     printf 'max-sessions\n'; return 0
   fi
-  if [ $((now - $(fm_session_runner_get "$state" "$id" first))) -ge $((hours * 3600)) ]; then
+  if [ $((now - $(fm_session_runner_get "$state" "$id" first) - $(_fm_sr_blocked_secs "$state" "$id"))) -ge $((hours * 3600)) ]; then
     _fm_sr_stop "$state" "$data" "$id" "the $hours-hour cap is reached with items $failing still failing"
     printf 'max-hours\n'; return 0
   fi
@@ -2409,3 +2474,5 @@ FM_SR_BIN=${FM_SR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$FM_SR_BIN/fm-spec-snapshot-lib.sh"
 # shellcheck source=bin/fm-fix-check-lib.sh
 . "$FM_SR_BIN/fm-fix-check-lib.sh"
+# shellcheck source=bin/fm-claude-limits-lib.sh
+. "$FM_SR_BIN/fm-claude-limits-lib.sh"

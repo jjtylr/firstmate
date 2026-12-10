@@ -208,7 +208,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 - [x] 1. Every declared account is measurable, and one function decides
 - [x] 2. The tick is its own bounded watcher job
 - [x] 3. A fresh spawn and a relaunch are refused while low
-- [ ] 4. The runner waits without losing its place, and the wait doesn't count against the hour
+- [x] 4. The runner waits without losing its place, and the wait doesn't count against the hour
 - [ ] 5. Josh is told once per episode per home, by code
 - [ ] 6. The wait is shown in the holds file
 - [ ] 7. Docs, the rule line, and the live check (D7 and the `data/captain-shared.md` line stay firstmate's after the merge)
@@ -267,6 +267,10 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
     The spec says both "a relaunch for a Claude task" is gated and "a relaunch that moves the task to another harness is not gated"; this reading keeps every new Claude start behind the gate.
 17. A captain-held in-flight task's relaunch today stops the old agent and then fails at the work-list check; under a low gate it is now refused earlier, with nothing stopped, and under an ok gate it behaves exactly as with no gate (item 3).
 18. The spawn and batch cases live in `tests/fm-project-capacity.test.sh` beside the other `deferred:` cases, and the relaunch cases in `tests/fm-control-relaunch.test.sh`, because those files already build the spawn and relaunch worlds; `tests/fm-claude-limits.test.sh` holds the message-helper cases (item 3).
+19. The session runner's limits wait sits after its idle and background checks and before the spec copy and every handoff, so a captain hold, a held status decision, a running turn and leftover background work all answer first as today; the first pass of a run still opens its run record before the gate, because that record belongs to the session already running (item 4).
+20. A session closed after a limits wait records its end at the close, so its `ended` time and the run report's hours include the wait; only the hour cap subtracts it (item 4).
+21. A Codex worker's turn end is not read by this firstmate yet (`fm_busy_codex_semantic_source`), so the Codex case in the runner test takes its stopped turn as given; a Pi task is also shown not held, with its turn end read for real (item 4).
+22. The account read a timed-out tick had started lives on until that read's own 60-second bound in `bin/fm-account-quota-lib.sh`; it is bounded and writes nothing, so it is left as is (G7).
 
 ## Notes
 
@@ -291,4 +295,11 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
   The lib gained `fm_claude_limits_best` and `fm_claude_limits_central` (Central time through jq's `strflocaltime` under `TZ=America/Chicago`, so GNU and BSD `date` differences do not matter).
   The session runner does not pass `--despite-limits` yet; item 4 adds it.
   Every new-behavior case fails against the pre-item scripts (checked by swapping them in); the keep-working cases pass on both.
-- Last good commit: the item 3 commit on this branch.
+- Session 5 (gaps G6 to G14, then item 4): the gap fixes are listed under *Quick-check gaps*; they change tests only.
+  Item 4: `fm_session_runner_task` reads the gate once (`_fm_sr_limits_low`: the task's meta harness is `claude`, the home declares `config/claude-accounts`, and `fm_claude_limits_gate` prints `low ...`), after the idle and background checks and before the spec copy, the review and fix-check handoffs, the session close and the relaunch.
+  On low the pass touches `state/claude-limits-blocked/<id>`, counts the wait in the sidecar `state/<id>.session-runner-blocked` (`blocked_secs`, `blocked_mark`; judgment call 1), prints `limits-wait` and returns; an unblocked pass adds the last gap and clears the mark, writing nothing when no mark is set.
+  The hour cap compares `now - first - blocked_secs`; `_fm_sr_relaunch` passes `--despite-limits` (judgment call 7); the lib header documents the wait and the cap.
+  Tests: five new cases in `tests/fm-session-runner.test.sh` (item boundary, review handoff, fix-check handoff, an overnight wait past a 2-hour cap with the runner down from 3h to 15h, and the not-held cases: running turn, Codex, Pi, ok, unknown, stale, no account list).
+  Each blocked pass compares a snapshot of the run record, every run file in `data/<id>/`, the fleet ledger and its memos, the task meta (generation), the state folder's names, and the worktree's head, status, uncommitted edit and untracked file.
+  The four new-behavior cases fail against the pre-item lib (checked by swapping it in, each case alone); the not-held case passes on both.
+- Last good commit: the item 4 commit on this branch.
