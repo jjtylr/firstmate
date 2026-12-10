@@ -1768,21 +1768,56 @@ limits_gate() {
     next_check_at: ($now + 900), checked_at: $now, episode: 1, notice: null, unknown_told: false}' > "$STATE/claude-limits.json"
 }
 
-# runner_snapshot: what a blocked pass must leave as it was - the run record,
-# the session ledger and every other run file, the fleet ledger and its memos,
-# the worker's record and generation, the state folder's names, and the
-# worktree with its uncommitted changes.
-runner_snapshot() {
-  printf 'record %s\n' "$(cksum < "$STATE/w1.session-runner")"
-  printf 'fleet %s\n' "$(cat "$STATE/fleet-ledger.jsonl" 2>/dev/null | cksum)"
-  printf 'meta %s\n' "$(cksum < "$STATE/w1.meta")"
-  ( cd "$STATE" && ls -a ) | grep -vx -e claude-limits-blocked -e w1.session-runner-blocked
-  ( cd "$DATA/w1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$f" "$(cksum < "$f")"; done )
-  git -C "$WORKTREE" rev-parse HEAD
-  git -C "$WORKTREE" status --porcelain
-  cksum < "$WORKTREE/PROGRESS.md"
-  cksum < "$WORKTREE/scratch.txt"
+# tree_bytes <root> [<relative path to skip>...]: every file under <root>
+# with its inode, modification time in nanoseconds, size, and whole bytes, so
+# a write that was later undone still shows (git's immutable objects carry no
+# bytes). Reading changes none of these.
+tree_bytes() {
+  python3 -I -c '
+import base64, os, sys
+root, skip = sys.argv[1], set(sys.argv[2:])
+for d, dirs, files in os.walk(root):
+    rd = os.path.relpath(d, root)
+    dirs[:] = sorted(x for x in dirs if os.path.normpath(os.path.join(rd, x)) not in skip)
+    for f in sorted(files):
+        rel = os.path.normpath(os.path.join(rd, f))
+        if rel in skip:
+            continue
+        p = os.path.join(d, f)
+        st = os.lstat(p)
+        body = b"" if rel.startswith(".git/objects/") else open(p, "rb").read()
+        print(rel, st.st_ino, st.st_mtime_ns, st.st_size, base64.b64encode(body).decode())
+' "$@"
 }
+
+# runner_snapshot: what a blocked pass must leave as it was - every file in
+# the state folder (the run record, the fleet ledger and its memos, the task
+# record and generation, the wake queue) but the two the wait itself keeps,
+# every run file in data/w1, and the worktree with its git folder and its
+# uncommitted changes, all byte for byte.
+runner_snapshot() {
+  printf '== state\n'
+  tree_bytes "$STATE" claude-limits-blocked w1.session-runner-blocked
+  printf '== data\n'
+  tree_bytes "$DATA/w1"
+  printf '== worktree %s\n' "$(git -C "$WORKTREE" rev-parse HEAD)"
+  tree_bytes "$WORKTREE"
+}
+
+# The gate spy: each read of the Claude limits gate in a pass is counted in
+# $GATE_READS, and the snapshot at that moment is kept in $GATE_READS.<n>, so a
+# case proves the pass reads the gate once and writes nothing before it.
+GATE_READS=$TMP_ROOT/gate-reads
+eval "_fm_test_real_limits_gate() $(declare -f fm_claude_limits_gate | tail -n +2)"
+fm_claude_limits_gate() {
+  local n
+  printf 'read\n' >> "$GATE_READS"
+  n=$(wc -l < "$GATE_READS" | tr -d ' ')
+  runner_snapshot > "$GATE_READS.$n"
+  _fm_test_real_limits_gate "$@"
+}
+gate_reads() { if [ -f "$GATE_READS" ]; then wc -l < "$GATE_READS" | tr -d ' '; else echo 0; fi; }
+gate_reads_reset() { rm -f "$GATE_READS" "$GATE_READS".*; }
 
 # uncommitted: the worker leaves an untracked file and an unsaved edit.
 uncommitted() {
@@ -1790,16 +1825,81 @@ uncommitted() {
   printf 'an edit not yet committed\n' >> "$WORKTREE/PROGRESS.md"
 }
 
-# blocked_pass <now> <label>: one pass under a low gate changes nothing.
+mtime_ns() { python3 -I -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+
+# blocked_pass <now> <label>: one whole pass (fm_session_runner_tick, which
+# also runs the hold-stop exit) under a low gate reads the gate once, before
+# any write, and changes nothing but the wait's own two files.
 blocked_pass() {
-  local before
+  local before marker=$STATE/claude-limits-blocked/w1 old=
+  if [ -e "$marker" ]; then
+    touch -t 200001010000 "$marker"
+    old=$(mtime_ns "$marker")
+  fi
+  gate_reads_reset
+  : > "$CALLS"
   before=$(runner_snapshot)
-  assert_equals limits-wait "$(run_task "$1")" "$2: a low gate makes the pass wait"
-  assert_equals "$before" "$(runner_snapshot)" "$2: the run record, ledgers, worker and worktree are as they were"
-  assert_equals 0 "$(relaunches)" "$2: no relaunch while low"
-  [ -e "$STATE/claude-limits-blocked/w1" ] || fail "$2: the blocked pass marks the task for the gate's notice"
+  fm_session_runner_tick "$CONFIG" "$STATE" "$DATA" "$1"
+  assert_equals 1 "$(gate_reads)" "$2: the pass reads the gate exactly once"
+  assert_equals "$before" "$(cat "$GATE_READS.1")" "$2: nothing is written before the gate is read"
+  assert_equals "$before" "$(runner_snapshot)" "$2: the run record, ledgers, worker and worktree are byte for byte as they were"
+  assert_equals '' "$(cat "$CALLS")" "$2: no relaunch, no exit, no control call at all while low"
+  [ -f "$marker" ] || fail "$2: the blocked pass marks the task for the gate's notice"
+  [ ! -s "$marker" ] || fail "$2: the mark is an empty file"
+  [ -z "$old" ] || [ "$(mtime_ns "$marker")" -gt "$old" ] || fail "$2: each blocked pass touches the mark again"
   [ ! -e "$STATE/w1.hold-stop" ] || fail "$2: a limits wait writes no hold-stop marker"
 }
+
+# ok_pass <now> <label>: the pass once the gate reads ok reads it once,
+# before writing anything, and makes the relaunch it held back.
+ok_pass() {
+  local before
+  gate_reads_reset
+  before=$(runner_snapshot)
+  assert_equals relaunched "$(run_task "$1")" "$2"
+  assert_equals 1 "$(gate_reads)" "$2: the gate is read once"
+  assert_equals "$before" "$(cat "$GATE_READS.1")" "$2: and before anything for the next session is written"
+}
+
+# limits_tick <now> <percent>: the real gate tick (bin/fm-claude-limits.sh)
+# reads the home's one account at <percent> with a stand-in quota-axi.
+limits_tick() {
+  local bin=$TMP_ROOT/limits-bin reset
+  mkdir -p "$bin"
+  # shellcheck disable=SC2016 # the stand-ins expand their own variables
+  printf '#!/bin/sh\ncat "$CLAUDE_CONFIG_DIR/quota.json"\n' > "$bin/quota-axi"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n[ "$*" = "auth status" ]\n' > "$bin/claude"
+  chmod +x "$bin/quota-axi" "$bin/claude"
+  reset=$(jq -rn --argjson t "$(($1 + 3 * 86400))" '$t | todate')
+  jq -n --argjson pct "$2" --arg r "$reset" '{schemaVersion: 5,
+    providers: [{provider: "claude", windows: [{id: "seven_day", resetsAt: $r}],
+    quotaSemantics: {status: "known", effectiveAvailability: [{scope: "all_models", status: "known",
+    effectivePercentRemaining: $pct, limitingWindowIds: ["seven_day"], runway: {status: "through_reset"},
+    selection: {spendPriority: 0.5}}]}}]}' > "$ACCOUNT/quota.json"
+  PATH="$bin:$PATH" FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    FM_CLAUDE_LIMITS_NOW=$1 FM_BRIDGE_CHAT_NO_SPAWN=1 "$ROOT/bin/fm-claude-limits.sh" tick
+}
+
+# A fresh runner process for one pass, as the watcher starts one per tick: it
+# knows only what the home's files hold.
+RUNNER_PASS=$TMP_ROOT/runner-pass.sh
+cat > "$RUNNER_PASS" <<'EOF'
+#!/usr/bin/env bash
+set -u
+root=$1
+shift
+. "$root/bin/fm-wake-lib.sh"
+. "$root/bin/fm-backend.sh"
+. "$root/bin/fm-busy-lib.sh"
+. "$root/bin/fm-classify-lib.sh"
+. "$root/bin/fm-session-runner-lib.sh"
+fm_backend_target_exists() { return 0; }
+fm_backend_busy_state() { printf idle; }
+fm_backend_composer_state() { printf empty; }
+fm_session_runner_task "$@"
+EOF
+fresh_pass() { bash "$RUNNER_PASS" "$ROOT" "$CONFIG" "$STATE" "$DATA" "$STATE/w1.meta" w1 "$1"; }
 
 # limits_gh: the stand-in tracker the review cases file bugs on, so each
 # limits case runs on its own.
@@ -1825,6 +1925,7 @@ test_limits_wait_at_an_item_boundary() {
   session_one
   # A first pass while the session settles opens the run record.
   assert_equals settling "$(run_task $((T0 + HOUR + 10)))" 'the session is still settling'
+  [ -s "$STATE/fleet-ledger.jsonl" ] || fail 'the fleet ledger holds the run so far, which the blocked passes must leave alone'
   uncommitted
   limits_gate low $((T0 + HOUR + 300))
   blocked_pass $((T0 + HOUR + 300)) 'item boundary'
@@ -1832,14 +1933,22 @@ test_limits_wait_at_an_item_boundary() {
   assert_equals 1 "$(rec open)" 'session 1 is not closed while the next one waits'
   limits_gate low $((T0 + HOUR + 1200))
   blocked_pass $((T0 + HOUR + 1200)) 'item boundary, again'
-  limits_gate ok $((T0 + HOUR + 1500))
-  FM_TEST_NEXT_START=$((T0 + HOUR + 1500))
-  assert_equals relaunched "$(run_task $((T0 + HOUR + 1500)))" 'an ok gate lets the intended relaunch go'
+  # The real tick reads the roomier back: it closes the episode, counts this
+  # build among those that waited, and clears the marks.
+  limits_tick $((T0 + HOUR + 2100)) 40 || fail 'the gate tick should run'
+  assert_equals ok "$(jq -r .state "$STATE/claude-limits.json")" 'the tick opens the gate'
+  assert_equals close "$(jq -r .notice.kind "$STATE/claude-limits.json")" 'and closes the episode'
+  assert_contains "$(jq -r .notice.text "$STATE/claude-limits.json")" '(40% left). 1 builds that were waiting may start again.' \
+    'its close notice counts the build the runner marked'
+  assert_equals '' "$(find "$STATE/claude-limits-blocked" -type f 2>/dev/null)" 'the tick clears the marks when the episode closes'
+  FM_TEST_NEXT_START=$((T0 + HOUR + 2100))
+  : > "$CALLS"
+  ok_pass $((T0 + HOUR + 2100)) 'an ok gate lets the intended relaunch go'
   assert_equals 1 "$(relaunches)" 'exactly one relaunch'
   assert_contains "$(last_call)" 'items 2, 3 still failing (it passed 1)' 'with the same intent the blocked pass held'
   assert_contains "$(last_call)" '--despite-limits' 'the runner, having read the gate itself, relaunches past it'
   assert_equals 2 "$(rec session)" 'the run moves to session 2 once'
-  assert_equals busy "$(run_task $((T0 + HOUR + 1560)))" 'the next pass sees the new session, not another relaunch'
+  assert_equals busy "$(run_task $((T0 + HOUR + 2160)))" 'the next pass sees the new session, not another relaunch'
   assert_equals 1 "$(relaunches)" 'still one relaunch'
   assert_equals 'half a thought' "$(cat "$WORKTREE/scratch.txt")" 'the uncommitted file survives'
   assert_not_contains "$(cat "$CALLS")" ' exit' 'no exit is ever sent to the worker'
@@ -1850,6 +1959,7 @@ test_limits_wait_at_an_item_boundary() {
 test_limits_wait_at_a_review_handoff() {
   local findings=$TMP_ROOT/findings.md out
   reset
+  ledger_on
   limits_gh
   planned_brief
   run_task $((T0 + 120)) >/dev/null
@@ -1863,17 +1973,19 @@ test_limits_wait_at_a_review_handoff() {
   out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" 2>&1) || fail "round 1 should be taken: $out"
   assert_equals 1 "$(rec review_pending)" 'the round is handed over'
-  : > "$CALLS"
+  [ -s "$STATE/fleet-ledger.jsonl" ] || fail 'the fleet ledger holds the run so far, which the blocked pass must leave alone'
   uncommitted
   limits_gate low $((T0 + 3 * HOUR))
   blocked_pass $((T0 + 3 * HOUR)) 'review handoff'
   assert_equals 1 "$(rec review_pending)" 'the review round is still pending'
   limits_gate ok $((T0 + 3 * HOUR + 900))
   FM_TEST_NEXT_START=$((T0 + 3 * HOUR + 900))
-  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 900)))" 'an ok gate starts the review session'
+  : > "$CALLS"
+  ok_pass $((T0 + 3 * HOUR + 900)) 'an ok gate starts the review session'
   assert_equals 1 "$(relaunches)" 'exactly once'
   assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'with the pending review intact'
   assert_equals 0 "$(rec review_pending)" 'the handoff is taken'
+  ledger_off
   unset FM_SESSION_RUNNER_GH
   pass 'a limits wait at a review handoff keeps the round pending until the gate reads ok'
 }
@@ -1884,6 +1996,7 @@ test_limits_wait_at_a_fix_check_handoff() {
   export FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   round_one_done
+  ledger_on
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
   printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
   FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
@@ -1898,43 +2011,62 @@ test_limits_wait_at_a_fix_check_handoff() {
     'the done line starts the fix check'
   wait_fix_state fail
   assert_equals 1 "$(rec fix_check)" 'the failed fix check hands a fix session over'
-  : > "$CALLS"
+  [ -s "$STATE/fleet-ledger.jsonl" ] || fail 'the fleet ledger holds the run so far, which the blocked pass must leave alone'
   uncommitted
   limits_gate low $((T0 + 7 * HOUR))
   blocked_pass $((T0 + 7 * HOUR)) 'fix-check handoff'
   assert_equals 1 "$(rec review_pending)" 'the fix session is still pending'
   limits_gate ok $((T0 + 7 * HOUR + 900))
   FM_TEST_NEXT_START=$((T0 + 7 * HOUR + 900))
-  assert_equals relaunched "$(run_task $((T0 + 7 * HOUR + 900)))" 'an ok gate starts the fix session'
+  : > "$CALLS"
+  ok_pass $((T0 + 7 * HOUR + 900)) 'an ok gate starts the fix session'
   assert_equals 1 "$(relaunches)" 'exactly once'
   assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." \
     'with the fix-check findings intact'
+  ledger_off
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass 'a limits wait at a fix-check handoff keeps the fix session pending until the gate reads ok'
 }
 
+# Every pass here is a fresh runner process (fresh_pass), as the watcher starts
+# one per tick, so each knows only what the home's files hold; the runner is
+# down from 3h to 15h. Working time is wall time less the wait.
 test_a_limits_wait_does_not_count_against_the_hour_cap() {
+  local t backup=$TMP_ROOT/cap-backup
   reset
   printf 'max-hours=2\n' > "$CONFIG/session-runner"
   session_one
-  assert_equals settling "$(run_task $((T0 + HOUR + 10)))" 'the session is still settling'
-  # Blocked overnight from 1h05 to 20h, with the runner down from 3h to 15h.
-  local t
+  assert_equals settling "$(fresh_pass $((T0 + HOUR + 10)))" 'the session is still settling'
+  # Blocked overnight from 1h05 to 20h.
   for t in $((T0 + HOUR + 300)) $((T0 + 3 * HOUR)) $((T0 + 15 * HOUR)) $((T0 + 20 * HOUR)); do
     limits_gate low "$t"
-    assert_equals limits-wait "$(run_task "$t")" 'the build waits'
+    assert_equals limits-wait "$(fresh_pass "$t")" 'the build waits'
     assert_equals "$t" "$(blocked_mark)" 'each blocked pass moves the mark to its own time'
+    assert_equals $((t - T0 - HOUR - 300)) "$(blocked_secs)" 'and the record holds the whole wait so far'
   done
   assert_equals $((19 * HOUR - 300)) "$(blocked_secs)" 'the gap while the runner was down still counts as waiting'
   limits_gate ok $((T0 + 20 * HOUR + 60))
   FM_TEST_NEXT_START=$((T0 + 20 * HOUR + 60))
-  assert_equals relaunched "$(run_task $((T0 + 20 * HOUR + 60)))" 'after waiting past the 2-hour cap the build starts its next session'
+  assert_equals relaunched "$(fresh_pass $((T0 + 20 * HOUR + 60)))" 'after waiting past the 2-hour cap the build starts its next session'
   assert_equals '' "$(blocked_mark)" 'the unblocked pass clears the mark'
   assert_equals $((19 * HOUR - 240)) "$(blocked_secs)" 'and adds the last gap'
-  # Session 2 works one hour: real working time passes two hours.
-  idle_at $((T0 + 21 * HOUR + 300))
-  assert_equals max-hours "$(run_task $((T0 + 21 * HOUR + 600)))" 'an hour of real work after the wait still stops at the cap'
-  pass 'a limits wait, even overnight across a runner restart, does not count against the hour cap'
+  # Session 2 ends; working time is now - T0 - (19h - 240), so the 2-hour cap
+  # falls at T0 + 21h - 240. One second before it the next session starts; at
+  # it the run stops. Both passes start from the same saved home.
+  idle_at $((T0 + 21 * HOUR - 900))
+  rm -rf "$backup"
+  mkdir -p "$backup"
+  cp -Rp "$STATE" "$backup/state"
+  cp -Rp "$DATA" "$backup/data"
+  cp -p "$CALLS" "$backup/calls"
+  FM_TEST_NEXT_START=$((T0 + 21 * HOUR - 241))
+  assert_equals relaunched "$(fresh_pass $((T0 + 21 * HOUR - 241)))" 'one second under the cap, counting out the wait, starts session 3'
+  rm -rf "$STATE" "$DATA"
+  cp -Rp "$backup/state" "$STATE"
+  cp -Rp "$backup/data" "$DATA"
+  cp -p "$backup/calls" "$CALLS"
+  assert_equals max-hours "$(fresh_pass $((T0 + 21 * HOUR - 240)))" 'exactly at the cap the run stops'
+  pass 'a limits wait, even overnight across a runner restart, does not count against the hour cap, which still holds to the second'
 }
 
 test_limits_wait_leaves_running_and_codex_tasks_alone() {
@@ -1943,6 +2075,10 @@ test_limits_wait_leaves_running_and_codex_tasks_alone() {
   printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=%s\n' $((T0 + HOUR + 200)) > "$STATE/w1.busy-state"
   limits_gate low $((T0 + HOUR + 300))
   assert_equals busy "$(run_task $((T0 + HOUR + 300)))" 'a task with a running turn goes on as today'
+  fm_session_runner_tick "$CONFIG" "$STATE" "$DATA" $((T0 + HOUR + 360))
+  assert_equals busy "$(run_task $((T0 + HOUR + 420)))" 'and whole passes leave it running'
+  assert_equals '' "$(cat "$CALLS")" 'no relaunch and no exit is sent to the running worker'
+  [ ! -e "$STATE/w1.hold-stop" ] || fail 'a running task gets no hold-stop marker'
   [ ! -e "$STATE/claude-limits-blocked/w1" ] || fail 'a running task is not counted as waiting'
   [ ! -e "$STATE/w1.session-runner-blocked" ] || fail 'a running task starts no wait'
   # A Codex worker's turn end is not yet read by this home (bin/fm-busy-lib.sh
