@@ -3817,6 +3817,37 @@ test_relaunch_moves_a_drifted_item_back_in_flight() {
   pass "relaunch heals an item that drifted out of In flight while the task stayed live"
 }
 
+test_relaunch_of_a_held_item_refuses_before_stopping_the_worker() {
+  local dir out rc
+  command -v tasks-axi >/dev/null 2>&1 || {
+    pass "skipped: tasks-axi is not installed, so the backlog check is inert"
+    return 0
+  }
+  fm_tasks_axi_compatible || {
+    pass "skipped: installed tasks-axi predates ${FM_TASKS_AXI_MIN}, so dispatch refuses automatic backlog transitions"
+    return 0
+  }
+  dir=$(new_case held-relaunch rl42)
+  add_ship_task "$dir" rl42 claude
+  seed_backlog "$dir" rl42 queued
+  tasks-axi hold rl42 --reason "captain decision pending" --kind captain \
+    --file "$dir/home/data/backlog.md" >/dev/null
+
+  out=$(run_control "$dir" rl42 relaunch --note "picking the work back up"); rc=$?
+  expect_code 1 "$rc" "a relaunch of a held item must refuse"$'\n'"$out"
+  assert_contains "$out" "not dispatchable" \
+    "the refusal should name the item as not dispatchable"
+  [ "$(cat "$dir/fake/command")" = claude ] \
+    || fail "a refused relaunch of a held item must leave the worker running"
+  assert_no_grep "/exit" "$dir/fake/literal" \
+    "a refused relaunch of a held item must not send the exit command"
+  [ ! -e "$dir/home/state/rl42.control-relaunch" ] \
+    || fail "a refused relaunch of a held item must not begin a relaunch journal"
+  [ "$(meta_field "$dir" rl42 harness)" = claude ] \
+    || fail "a refused relaunch of a held item must leave the task record unchanged"
+  pass "fm-control relaunch: a held backlog item refuses before the worker is stopped"
+}
+
 test_away_branch_relaunch_accepts_existing_dispatchable_items() {
   local dir id out rc state
   command -v tasks-axi >/dev/null 2>&1 || {
@@ -4007,4 +4038,5 @@ test_herdr_reclaim_of_a_secondmate_names_its_own_owner
 test_herdr_rebind_failure_from_a_plain_shell_names_the_real_cause
 test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
+test_relaunch_of_a_held_item_refuses_before_stopping_the_worker
 test_away_branch_relaunch_accepts_existing_dispatchable_items

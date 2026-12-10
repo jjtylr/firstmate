@@ -1301,6 +1301,35 @@ record_note() {
   esac
 }
 
+# relaunch_backlog_row: refuse a relaunch whose backlog item cannot be
+# dispatched, before the old agent is stopped. This is the same preflight
+# bin/fm-spawn.sh --relaunch runs (its backlog gate); that gate runs after
+# this verb has already sent the exit, so a held item would otherwise lose its
+# worker and then be refused.
+relaunch_backlog_row() {
+  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} applies_status=0
+  if ! declare -F fm_backlog_row_probe >/dev/null 2>&1; then
+    # shellcheck source=bin/fm-tasks-axi-lib.sh
+    . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=bin/fm-backlog-transition-lib.sh
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  fi
+  fm_backlog_transition_applies "$config" "$DATA" "$KIND" || applies_status=$?
+  case "$applies_status" in
+    0) ;;
+    2) die "task $ID's backlog data directory is inaccessible, so its relaunch cannot be checked: $DATA (${FM_BACKLOG_TRANSITION_ERROR:-unknown error}); refusing before its agent is touched" ;;
+    *) return 0 ;;
+  esac
+  if ! fm_backlog_row_probe "$DATA" "$ID"; then
+    if [ "$FM_BACKLOG_ROW_RESULT" = not_found ]; then
+      die "task $ID has no backlog item in this home, so relaunching it would leave a worker no record owns; refusing before its agent is touched"
+    fi
+    die "task $ID's backlog item could not be read before relaunch (${FM_BACKLOG_ROW_ERROR:-unknown error}); refusing before its agent is touched"
+  fi
+  fm_backlog_row_dispatchable "$FM_BACKLOG_ROW_STATE" \
+    || die "this home's backlog item $ID is not dispatchable in state $FM_BACKLOG_ROW_STATE; refusing before its agent is touched, so nothing was stopped"
+}
+
 # relaunch_spec_copy: a spec build of a tracker issue starts every session
 # from one fresh read of its spec. Its caller may hand the copy over; otherwise
 # it is taken here, where a refusal still leaves the running agent untouched.
@@ -1384,6 +1413,7 @@ do_relaunch() {
   else
     note_line="note=none"
   fi
+  relaunch_backlog_row
   relaunch_spec_copy
   relaunch_builder_inventory
   safe_checkpoint
