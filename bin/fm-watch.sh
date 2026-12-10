@@ -395,6 +395,14 @@ SESSION_RUNNER_TICK=${FM_SESSION_RUNNER_TICK_SECS:-60}  # seconds between sessio
 case "$SESSION_RUNNER_TICK" in
   ''|*[!0-9]*|0) SESSION_RUNNER_TICK=60 ;;
 esac
+CLAUDE_LIMITS_TICK=${FM_CLAUDE_LIMITS_TICK_SECS:-60}  # seconds between Claude limits gate ticks
+case "$CLAUDE_LIMITS_TICK" in
+  ''|*[!0-9]*|0) CLAUDE_LIMITS_TICK=60 ;;
+esac
+CLAUDE_LIMITS_TICK_TIMEOUT=${FM_CLAUDE_LIMITS_TICK_TIMEOUT:-300}  # bound on one gate tick
+case "$CLAUDE_LIMITS_TICK_TIMEOUT" in
+  ''|*[!0-9]*|0) CLAUDE_LIMITS_TICK_TIMEOUT=300 ;;
+esac
 SIGNAL_GRACE=${FM_SIGNAL_GRACE:-30}   # seconds to linger after a signal so trailing
                                       # signals (a status write, then the same turn's
                                       # turn-end hook) coalesce into one wake
@@ -4143,6 +4151,26 @@ session_runner_detached() {
   SESSION_RUNNER_PID=$!
 }
 
+# Claude limits gate tick (bin/fm-claude-limits.sh owns the gate): its own
+# detached job, never inside the home summary refresh, so a slow summary or
+# holds refresh cannot delay it nor it them. Bounded, and skipped while the
+# previous tick lives.
+CLAUDE_LIMITS_PID=
+claude_limits_detached() {
+  if [ -n "$CLAUDE_LIMITS_PID" ]; then
+    if kill -0 "$CLAUDE_LIMITS_PID" 2>/dev/null; then
+      return 0
+    fi
+    wait "$CLAUDE_LIMITS_PID" 2>/dev/null || true
+    CLAUDE_LIMITS_PID=
+  fi
+  touch "$STATE/.claude-limits-tick"
+  fm_run_timed "$CLAUDE_LIMITS_TICK_TIMEOUT" env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    FM_CONFIG_OVERRIDE="$CONFIG" FM_DATA_OVERRIDE="$DATA" \
+    "$SCRIPT_DIR/fm-claude-limits.sh" tick </dev/null >/dev/null 2>&1 &
+  CLAUDE_LIMITS_PID=$!
+}
+
 [ -e "$STATE/.last-heartbeat" ] || touch "$STATE/.last-heartbeat"
 
 # A merged poll may have queued its terminal wake and then lost the process
@@ -4337,6 +4365,10 @@ while :; do
   # one detached pass per SESSION_RUNNER_TICK; it wakes firstmate only on a stop.
   if [ "$(age_of "$STATE/.session-runner-tick")" -ge "$SESSION_RUNNER_TICK" ]; then
     session_runner_detached
+  fi
+  # Claude limits gate: a home with no config/claude-accounts pays one file test.
+  if [ -e "$CONFIG/claude-accounts" ] && [ "$(age_of "$STATE/.claude-limits-tick")" -ge "$CLAUDE_LIMITS_TICK" ]; then
+    claude_limits_detached
   fi
 
   # Bearings publishes reconcile asks as local one-shot request files and

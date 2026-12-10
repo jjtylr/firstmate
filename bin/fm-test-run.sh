@@ -330,7 +330,7 @@ family_for_basename() {
     fm-wake-queue.test.sh|fm-watch-arm.test.sh|fm-watch-checkpoint.test.sh|fm-watch-recovery-loop.test.sh|\
     fm-codex-stop-park.test.sh|\
     fm-watch-inbox-meta.test.sh|fm-watch-meta-index.test.sh|fm-watch-open-decisions.test.sh|\
-    fm-watch-triage.test.sh|fm-watch-beacon-progress.test.sh|fm-watch-triage-pause.test.sh|\
+    fm-watch-triage.test.sh|fm-watch-beacon-progress.test.sh|fm-watch-claude-limits.test.sh|fm-watch-triage-pause.test.sh|\
     fm-watch-triage-wedge-defer.test.sh|fm-watch-triage-busy.test.sh|fm-task-inbox.test.sh|\
     fm-watcher-lock.test.sh|fm-inactive-reconcile.test.sh|fm-watch-wedge-cap.test.sh|\
     fm-watch-wedge-cap-unconfigured-parity.test.sh)
@@ -1433,6 +1433,7 @@ families_for_changed_path() {
       ;;
     bin/fm-claude-limits-lib.sh|bin/fm-claude-limits.sh)
       printf '%s\n' "__script__:fm-claude-limits.test.sh"
+      printf '%s\n' "__script__:fm-watch-claude-limits.test.sh"
       ;;
     bin/fm-dispatch-resolve.sh|bin/fm-jev-client-lib.sh|bin/fm-dispatch-facts-lib.sh)
       printf '%s\n' "__script__:fm-dispatch-resolve.test.sh"

@@ -42,9 +42,21 @@
 #     unknown when a reset is missing, malformed, or already past.
 # why is empty except for unknown; reset and best are null where they do not
 # apply.
+#
+# fm_claude_limits_gate <state-dir> <config-dir> [<now-epoch>]
+# Reads <state-dir>/claude-limits.json, the gate file bin/fm-claude-limits.sh
+# tick writes, and prints one line: `go` (the gate reads ok), `low <reset UTC
+# time>`, or `unknown <why>`. It always returns 0. Unknown fails open: a caller
+# starts work exactly as it would without a gate. The gate reads unknown when
+# the home declares no config/claude-accounts, when the file is missing, empty,
+# or not a JSON object, when its checked_at is older than
+# FM_CLAUDE_LIMITS_STALE_SECONDS (7200, so a dead tick never stops builds for
+# ever), when it records unknown, and when a low file's reset has passed or is
+# missing. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the clock.
 
 FM_CLAUDE_LIMITS_LINE=${FM_CLAUDE_LIMITS_LINE:-15}
 FM_CLAUDE_LIMITS_FRESH_SECONDS=1800
+FM_CLAUDE_LIMITS_STALE_SECONDS=${FM_CLAUDE_LIMITS_STALE_SECONDS:-7200}
 
 fm_claude_limits_readings() {
   local now=$1
@@ -121,4 +133,35 @@ fm_claude_limits_decide() {
         {state: "low", why: "", reset: ($resets | min | todate), best: $best}
       end
     end'
+}
+
+fm_claude_limits_gate() {
+  local state=$1 config=$2 now=${3:-${FM_CLAUDE_LIMITS_NOW:-}} stale=$FM_CLAUDE_LIMITS_STALE_SECONDS
+  [ -n "$now" ] || now=$(date +%s)
+  case "$stale" in '' | *[!0-9]*) stale=7200 ;; esac
+  if [ ! -e "$config/claude-accounts" ]; then
+    printf 'unknown no Claude accounts are declared\n'
+    return 0
+  fi
+  if [ ! -s "$state/claude-limits.json" ]; then
+    printf 'unknown no gate file\n'
+    return 0
+  fi
+  local out
+  out=$(jq -s -r --argjson now "$now" --argjson stale "$stale" '
+    def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
+      elif type == "number" then . else null end;
+    if length != 1 or (.[0] | type) != "object" then "unknown the gate file is not one JSON object" else .[0] |
+    if (.checked_at | type) != "number" then "unknown the gate file has no check time"
+    elif ($now - .checked_at) > $stale then "unknown the gate file is stale (no tick for over \($stale / 60 | floor) minutes)"
+    elif .state == "ok" then "go"
+    elif .state == "low" then
+      ((.reset // null) | epoch) as $r |
+      if $r == null then "unknown a low gate has no reset time"
+      elif $r <= $now then "unknown the reset has passed since the last check"
+      else "low \(.reset)" end
+    elif .state == "unknown" then "unknown \(.why // "the last reading could not be trusted")"
+    else "unknown the gate file has no state" end end
+  ' "$state/claude-limits.json" 2>/dev/null) || out='unknown the gate file is not valid JSON'
+  printf '%s\n' "$out"
 }

@@ -206,7 +206,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 ## Done when
 
 - [x] 1. Every declared account is measurable, and one function decides
-- [ ] 2. The tick is its own bounded watcher job
+- [x] 2. The tick is its own bounded watcher job
 - [ ] 3. A fresh spawn and a relaunch are refused while low
 - [ ] 4. The runner waits without losing its place, and the wait doesn't count against the hour
 - [ ] 5. Josh is told once per episode per home, by code
@@ -228,6 +228,8 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
    Whether main's home has that marker is read live only at D7 (firstmate's, after the merge).
 10. Each reading's `read_at` is the tick's own time: the report prints no per-row reading time, and a 1Password entry's old snapshot is already an uncertainty row, so it can never count as a fresh low reading (item 1).
 11. The report now binds a schema 6 snapshot to its `default` account row through the shared `quota_row` join, so an ambient read that expands to several Claude accounts still reports the ordinary one (item 1).
+12. The gate file carries four additive fields (`why`, `reset`, `best`, `unknown_told`) and a per-account `eligible` flag; `unknown_told` keeps the degraded wake to once per run of unknown readings across restarts (item 2).
+13. The next read is never later than the next known reset still to come, so the gate reopens at the reset rather than up to 15 minutes after it (item 2).
 
 ## Notes
 
@@ -239,4 +241,11 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
   `docs/configuration.md` *Several Claude accounts* line on the quota read now mentions the ambient `ordinary` read.
   Checks: `bin/fm-test-run.sh tests/fm-claude-limits.test.sh`, `tests/fm-claude-account-quota.test.sh` and `tests/fm-codex-account-quota.test.sh` pass; `--check-coverage` ok.
   `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, from the plan commit: item 7 must settle it before the pull request (classify `PROGRESS.md` in `docs/documentation-audiences.json` or follow how earlier spec builds handled it).
-- Last good commit: the item 1 commit on this branch.
+- Session 3 (item 2): new `bin/fm-claude-limits.sh tick` (header owns the rhythm, episodes, gate file fields and the degraded wake) and `fm_claude_limits_gate` in the lib (prints `go`, `low <reset>` or `unknown <why>`; unknown for no account list, a missing, empty, invalid, multi-document or non-object file, a file over `FM_CLAUDE_LIMITS_STALE_SECONDS` old, a recorded unknown, and a low file whose reset is missing or has passed).
+  `bin/fm-watch.sh` starts the tick as its own detached job (`claude_limits_detached`, every `FM_CLAUDE_LIMITS_TICK_SECS` (60), bounded by `fm_run_timed` at `FM_CLAUDE_LIMITS_TICK_TIMEOUT` (300), skipped while the previous one lives), only when `config/claude-accounts` exists, outside `home_summary_refresh_detached`.
+  Decisions: the gate file adds `why`, `reset`, `best`, `unknown_told` and an `eligible` flag per account (additive; flag on the pull request); times are epoch seconds except `reset` and `resetsAt`; an account whose new reading carries no reset keeps its last known `resetsAt`, so "after its last reset" still has a reset to compare with; `next_check_at` is never later than the next known reset still to come, so the first read after a reset happens at it; an unknown reading leaves an open episode open (only ok closes it); the degraded wake is appended before the gate file is written, so a crash between repeats it rather than losing it.
+  Clearing `state/claude-limits-blocked/` at episode close is left to item 5, which needs the count first.
+  Tests: `tests/fm-claude-limits.test.sh` gained the tick and gate cases; new `tests/fm-watch-claude-limits.test.sh` drives the real watcher (stuck holds refresh, two homes, a plain home) and joins the `watcher-wake-lock` family and the changed-file map.
+  Checks: `bin/fm-test-run.sh tests/fm-claude-limits.test.sh`, `tests/fm-watch-claude-limits.test.sh`, `tests/fm-watch-beacon-progress.test.sh`, `tests/fm-watch-arm.test.sh`, `tests/fm-claude-account-quota.test.sh`, `bin/fm-lint.sh`, `--check-coverage` all pass.
+  `tests/fm-watch-beacon-progress.test.sh` failed once on its own timing guard (11 of 14 slow captures in its window) while the machine's load was about 20, and passed when run again; its home declares no accounts, so the new job is never started there.
+- Last good commit: the item 2 commit on this branch.
