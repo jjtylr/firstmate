@@ -665,6 +665,37 @@ fm_fakebin() {
   printf '%s\n' "$fakebin"
 }
 
+# fm_test_limits_gate_spy_root <dir>
+# Copies the firstmate code root (bin/ and .agents/) to <dir>, a git repository
+# with its own history (so a spawn can tell a project is not firstmate), and
+# wraps the copy's fm_claude_limits_gate so every call appends `<state-dir> TAB
+# <verdict>` to $FM_TEST_GATE_LOG before printing the verdict unchanged. A
+# caller run from the copy then shows whether, and through which function, it
+# read the Claude limits gate. Prints <dir>; a <dir> already made is reused.
+fm_test_limits_gate_spy_root() {
+  local dir=$1 lib
+  if [ -e "$dir/bin/fm-claude-limits-lib.sh" ]; then
+    printf '%s\n' "$dir"
+    return 0
+  fi
+  mkdir -p "$dir"
+  cp -R "$ROOT/bin" "$dir/bin"
+  [ ! -d "$ROOT/.agents" ] || cp -R "$ROOT/.agents" "$dir/.agents"
+  lib="$dir/bin/fm-claude-limits-lib.sh"
+  sed 's/^fm_claude_limits_gate() {$/_fm_test_real_claude_limits_gate() {/' "$lib" > "$lib.tmp"
+  cat >> "$lib.tmp" <<'SH'
+fm_claude_limits_gate() {
+  local verdict
+  verdict=$(_fm_test_real_claude_limits_gate "$@")
+  printf '%s\t%s\n' "$1" "$verdict" >> "${FM_TEST_GATE_LOG:?}"
+  printf '%s\n' "$verdict"
+}
+SH
+  mv "$lib.tmp" "$lib"
+  fm_git_init_commit "$dir" >/dev/null
+  printf '%s\n' "$dir"
+}
+
 # fm_fake_gnu_stat <fakebin>
 # Drops a `stat` that answers GNU `-c FORMAT` on a BSD host. A fixture that fakes
 # a non-Darwin uname steers product mtime readers to GNU `stat -c`, which BSD

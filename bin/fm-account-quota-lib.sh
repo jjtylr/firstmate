@@ -12,9 +12,23 @@
 # directory, or ~/.claude or ~/.codex for `ordinary`. --profile-only reads only
 # that root's credential file (no Keychain, refresh, fallback, or cache), so
 # each row is that account's own quota and never the ambient account's; a root
-# quota-axi cannot read there, such as an `ordinary` Claude login kept in the
-# macOS Keychain, is reported unmeasured. QUOTA_AXI_SNAPSHOT is removed from
-# each such read so a fixture for one account cannot answer for all.
+# quota-axi cannot read there is reported unmeasured. QUOTA_AXI_SNAPSHOT is
+# removed from each such read so a fixture for one account cannot answer for all.
+#
+# The Claude `ordinary` entry is the one exception: its login is often kept in
+# the macOS Keychain, which --profile-only never reads. When its --profile-only
+# read measures nothing for any reason but a vendor rate limit, it is read once
+# more as the ambient account, which `ordinary` is by definition:
+#   env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR \
+#     -u CLAUDE_CODE_OAUTH_TOKEN -u FM_CLAUDE_ACCOUNT -u QUOTA_AXI_SNAPSHOT \
+#     quota-axi --provider claude --json --no-credential-refresh
+# With no profile selector and no environment token, quota-axi selects the
+# unsuffixed `Claude Code-credentials` Keychain item and ~/.claude, both the
+# ordinary login's. It reads the Keychain value only where an earlier
+# `quota-axi --allow-keychain-prompt` grant left its access marker, so this
+# read never prompts; it never refreshes a credential and spends no inference.
+# Without that grant the row keeps quota-axi's own unmeasured reason. Only the
+# JSON quota-axi prints is handled here, never a token.
 #
 # A 1Password token entry (op://, Claude only) has no credential file, so it is
 # read from that account's usage snapshot, which the Claude account usage
@@ -34,7 +48,8 @@
 # state; such a snapshot is kept, so the account is reported unmeasured with the
 # vendor's own reason rather than as an unreadable root.
 #
-# Each entry binds to its own snapshot's <harness> row and to the scopes that
+# Each entry binds to its own snapshot's <harness> row (the `default` account
+# row of a schema 6 snapshot) and to the scopes that
 # bound <model>: all_models/all_products plus model:<id> and product:<id> for
 # the bare id. This prints facts only; it never judges eligibility or picks an
 # account. The quota-array-dispatch skill applies its gates and spendPriority
@@ -43,12 +58,14 @@
 # Output (stdout, TOON-style block), one or more lines per declared entry in
 # file order:
 #   <harness>-account-quota:
-#     row: <entry>  root=<dir>  scope=<scope>  status=..  remaining=..%  spendPriority=..  runway=..  usableRunwaySeconds=..  confidence=..
+#     row: <entry>  root=<dir>  scope=<scope>  status=..  remaining=..%  spendPriority=..  runway=..  usableRunwaySeconds=..  confidence=..  resetsAt=..
 #     row: <entry>  root=<dir>  uncertainty: <why this account is not fully measured>
 #   usableRunwaySeconds is that scope's own runway time from the same snapshot,
 #   printed whenever quota-axi reports it and always for projected_exhaustion,
 #   where `-` means the snapshot gave no finite time. confidence is the
 #   runway's projectionConfidence, the default TOON's confidence column.
+#   resetsAt, always last, is the latest resetsAt among the windows the scope's
+#   limitingWindowIds name, as UTC (2030-01-07T07:12:00Z), or `-` when none.
 #   Uncertainty names a failed or invalid read, quota-axi's own unknown or
 #   rate-limited state and reason, a missing <harness> row, no applicable
 #   scope, or an old or missing usage snapshot. A missing quota-axi prints `error: quota-axi not installed` in the
@@ -72,6 +89,20 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-account-usage-lib.sh"
 FM_ACCOUNT_QUOTA_BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FM_ACCOUNT_QUOTA_STALE_SECONDS=1800
+
+# _fm_account_quota_unmeasured <snapshot-file> <error>
+# True when a --profile-only Claude read measured nothing for a reason another
+# credential source could answer: the read failed, or its claude row is neither
+# known nor partial for any reason but a vendor rate limit, which a second read
+# would only repeat.
+_fm_account_quota_unmeasured() {
+  [ -z "$2" ] || return 0
+  jq -e "$FM_QUOTA_ROW_JQ"'
+    quota_row(.; "claude"; "") as $row |
+    $row == null or
+    ((["known", "partial"] | index($row.quotaSemantics.status)) == null and $row.state.status != "rate_limited")
+  ' "$1" >/dev/null 2>&1
+}
 
 fm_account_quota_report() {
   local harness=$1 config=$2 model=$3 file var listed work entry root error rc=0 seconds=60
@@ -132,6 +163,16 @@ fm_account_quota_report() {
     elif ! fm_quota_json_valid < "$work/snapshot.json"; then
       error="quota-axi could not read this account"
     fi
+    if [ "$harness" = claude ] && [ "$entry" = ordinary ] && _fm_account_quota_unmeasured "$work/snapshot.json" "$error"; then
+      # The ordinary login may live in the macOS Keychain, which --profile-only
+      # never reads; the ambient read below is the ordinary account itself.
+      fm_run_timed "$seconds" env -u QUOTA_AXI_SNAPSHOT -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR \
+        -u CLAUDE_CODE_OAUTH_TOKEN -u FM_CLAUDE_ACCOUNT \
+        quota-axi --provider claude --json --no-credential-refresh > "$work/ambient.json" 2>/dev/null </dev/null || true
+      if fm_quota_json_valid < "$work/ambient.json"; then
+        mv "$work/ambient.json" "$work/snapshot.json" && error=''
+      fi
+    fi
     if [ -n "$error" ]; then
       jq -cn --arg account "$entry" --arg root "$root" --arg error "$error" '{account: $account, root: $root, error: $error}'
     else
@@ -146,12 +187,17 @@ fm_account_quota_report() {
   done <<< "$listed"
 
   jq -rs --arg model "$model" --arg provider "$harness" --argjson now "$(date +%s)" \
-    --argjson stale "$FM_ACCOUNT_QUOTA_STALE_SECONDS" '
+    --argjson stale "$FM_ACCOUNT_QUOTA_STALE_SECONDS" "$FM_QUOTA_ROW_JQ"'
     def flat: tostring | gsub("[\t\r\n]"; " ");
     def age: if . < 3600 then "\(. / 60 | floor)m" elif . < 86400 then "\(. / 3600 | floor)h\(. % 3600 / 60 | floor)m"
       else "\(. / 86400 | floor)d\(. % 86400 / 3600 | floor)h" end;
     def show($value): ($value // "-") | flat;
     def bare($m): ($m | split("/") | last);
+    def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null)
+      elif type == "number" then . else null end;
+    def reset($row; $scope):
+      ([$scope.limitingWindowIds[]? as $id | $row.windows[]? | select(.id == $id) | .resetsAt | epoch | numbers] | max)
+      | if . == null then "-" else todate end;
     def applicable($row):
       bare($model) as $b |
       [$row.quotaSemantics.effectiveAvailability[]? | select(
@@ -162,7 +208,7 @@ fm_account_quota_report() {
     (.[] | "  row: \(.account | flat)  root=\(.root | flat)" as $head |
       if .error then "\($head)  uncertainty: \(.error | flat)"
       else
-        ([.snapshot.providers[]? | select(.provider == $provider)] | first) as $row |
+        quota_row(.snapshot; $provider; "") as $row |
         if $row == null then "\($head)  uncertainty: no \($provider) quota row"
         else
           applicable($row) as $rows |
@@ -176,7 +222,8 @@ fm_account_quota_report() {
           ($rows[] | "\($head)  scope=\(.scope | flat)  status=\(show(.status))  remaining=\(show(.effectivePercentRemaining))%  spendPriority=\(show(.selection.spendPriority))  runway=\(show(.runway.status))"
             + (if .runway.usableRunwaySeconds != null or .runway.status == "projected_exhaustion"
                then "  usableRunwaySeconds=\(show(.runway.usableRunwaySeconds))" else "" end)
-            + ((.runway.projectionConfidence // .confidence) as $c | if $c then "  confidence=\($c | flat)" else "" end))
+            + ((.runway.projectionConfidence // .confidence) as $c | if $c then "  confidence=\($c | flat)" else "" end)
+            + "  resetsAt=\(reset($row; .))")
         end
       end)
   ' "$work/accounts.jsonl" || {

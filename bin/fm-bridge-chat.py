@@ -31,7 +31,10 @@ own: firstmate's own prompts (watcher wakes, guard follow-ups, launch briefs, a 
   - an inbox reply: `fm-inbox.sh reply <id>` on a note from the Bridge, posted to the note's
     board as a reply to the captain's message;
   - a notice: the plain sentence that this home's mirror stopped (or started again) writing,
-    so a chat is never left silently empty.
+    so a chat is never left silently empty;
+  - a keyed notice: a sentence another script hands over with `notice --key <key>` (the Claude
+    limits gate's open and close messages, bin/fm-claude-limits.sh), posted to the home's chat
+    at least once and rarely twice (see KEYED NOTICES).
 A message the captain sent on the Bridge is never posted again: it reaches the home as an
 inbox note, which the mirror does not record as dialog.
 A text longer than the Bridge takes in one note (20000 characters) is posted in numbered parts.
@@ -46,6 +49,18 @@ Its state is state/inbox/.replies/.bridge/<note id>, one line: `queued`, `sent <
 `refused <reason>`, or `unsent <reason>` when this home names no Bridge address; fm-inbox.sh
 receipts reports it.
 
+KEYED NOTICES. `notice --key <key>` takes the text on stdin and prints one word for the
+notice's delivery: `sent` once the sender has posted it (the key is in state/bridge-chat/
+sent-keys, kept whole), `queued` while it waits in the queue (the call also restarts the
+sender, so calling again re-arms a sender that gave up), `refused <reason>` when the Bridge
+refused it for good (it sits in failed/ and is never queued again), or `unsent <reason>` when
+this home names no Bridge chat in config/bridge-chat (nothing is written). A key never queued
+before is queued, then reported `queued`. The key is checked under a lock against sent-keys,
+the queue and failed/, so the same key is never queued twice and never posted again once
+delivered. The promise is at least once, rarely twice: the Bridge's notes endpoint takes no
+replay key, so a sender that dies after the Bridge accepted a post but before it recorded the
+answer may post it once more when the board cannot show the earlier post (`landed`).
+
 CONFIGURATION. The optional, gitignored config/bridge-chat (docs/configuration.md "Bridge
 chat") turns the sink on, with one `key=value` per line: `url=` the Bridge's base address and
 `lead=` this home's roster id on the Bridge (main, dpz, ui, bliss). Without the file the mirror
@@ -54,8 +69,8 @@ A line this file does not know, or a malformed value, turns the sink off and is 
 `status`.
 
 STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
-sender.lock, last-error, sent (the message ids this sender posted, newest 500), turn.json, and
-writing (the mirror state the chat was last told). Every record is written beside its target
+sender.lock, last-error, sent (the message ids this sender posted, newest 500), sent-keys (the
+keys of the keyed notices it delivered, every one, never trimmed), notice.lock, turn.json, and writing (the mirror state the chat was last told). Every record is written beside its target
 and renamed into place, so the sender never reads half a record.
 
 Usage:
@@ -63,14 +78,18 @@ Usage:
   fm-bridge-chat.py writing <writing|host-off|no-lock>
   fm-bridge-chat.py answered <note-file>
   fm-bridge-chat.py inbox-reply <note-file> <reply-file>
+  fm-bridge-chat.py notice --key <key>             text on stdin
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
-on stderr when the reply cannot reach the Bridge); send exits 0, or 1 when --once stopped on a
+on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
+(KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
 post that may clear; status prints the sink's configuration, queue and last error.
 
 Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
-FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`).
+FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`);
+FM_BRIDGE_CHAT_BACKOFF_SECONDS (15) and FM_BRIDGE_CHAT_GIVE_UP_SECONDS (1800) shorten the
+sender's first retry wait and its give-up for tests.
 """
 
 from __future__ import annotations
@@ -95,9 +114,9 @@ PART_ROOM = NOTE_LIMIT - 40
 SENT_KEEP = 500
 TIMEOUT = 10
 SKEW = 1.0
-BACKOFF_FIRST = 15
+BACKOFF_FIRST = int(os.environ.get("FM_BRIDGE_CHAT_BACKOFF_SECONDS") or 15)
 BACKOFF_MAX = 300
-GIVE_UP = 1800
+GIVE_UP = int(os.environ.get("FM_BRIDGE_CHAT_GIVE_UP_SECONDS") or 1800)
 LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 MID_RE = re.compile(r"^[0-9]{1,18}$")
@@ -383,6 +402,60 @@ def cmd_inbox_reply(note: str, reply: str) -> None:
     )
 
 
+def keyed(folder: Path, key: str) -> Path | None:
+    """The record in <folder> that carries <key>, if any."""
+    for path in sorted(folder.glob("*.json")):
+        record = load(path)
+        if isinstance(record, dict) and record.get("key") == key:
+            return path
+    return None
+
+
+def cmd_notice(key: str) -> int:
+    if not SLUG_RE.match(key):
+        print(f"fm-bridge-chat: notice key is not [A-Za-z0-9._:-]{{1,128}}: {key!r}", file=sys.stderr)
+        return 2
+    text = sys.stdin.read().strip()
+    settings, problem = read_config()
+    if not settings.get("lead"):
+        why = problem or (
+            "config/bridge-chat names no lead chat"
+            if settings
+            else "this home names no Bridge chat in config/bridge-chat"
+        )
+        print(f"unsent {why}")
+        return 0
+    # The queue is looked at before sent-keys and failed/: the sender records a key before it
+    # removes the record from the queue, and moves a refused one to failed/ in one rename, so a
+    # notice leaving the queue is always found in one of the next two places.
+    with locked("notice.lock"):
+        if keyed(QUEUE, key) is None:
+            if key in sent_keys():
+                print("sent")
+                return 0
+            failed = keyed(FAILED, key)
+            if failed is not None:
+                try:
+                    why = (SINK / "last-error").read_text().strip()
+                except OSError:
+                    why = ""
+                print(f"refused {why if why.startswith(failed.name) else failed.name}")
+                return 0
+            lead = settings["lead"]
+            record = {
+                "kind": "notice",
+                "key": key,
+                "body": text,
+                "targets": [{"slug": f"lead-{lead}", "lead": lead}],
+                "epoch": time.time(),
+            }
+            store(QUEUE / f"{time.time_ns():020d}-{secrets.token_hex(4)}.json", record)
+    if os.environ.get("FM_BRIDGE_CHAT_NO_SPAWN") != "1":
+        start_sender()
+    print("queued")
+    return 0
+
+
 # ------------------------------------------------------------------ the sender
 
 
@@ -434,6 +507,21 @@ def sent_ids() -> set[int]:
         return {int(x) for x in (SINK / "sent").read_text().split() if x.isdigit()}
     except OSError:
         return set()
+
+
+def sent_keys() -> list[str]:
+    try:
+        return (SINK / "sent-keys").read_text().split()
+    except OSError:
+        return []
+
+
+def remember_key(key: str) -> None:
+    # Kept whole, never trimmed: a delivered key must read sent for ever. It grows by one line
+    # per delivered keyed notice (the limits gate's two per episode).
+    keys = [k for k in sent_keys() if k != key]
+    keys.append(key)
+    store(SINK / "sent-keys", "\n".join(keys) + "\n")
 
 
 def remember_sent(mid: int) -> None:
@@ -533,6 +621,8 @@ def deliver(base: str, path: Path, record: dict) -> None:
     if record.get("kind") == "inbox-reply":
         last = record["targets"][-1]
         store(REPLY_STATE / record["note"], f"sent {last.get('message') or 0}\n")
+    if isinstance(record.get("key"), str):
+        remember_key(record["key"])
 
 
 def fail_record(path: Path, record: dict, why: str) -> None:
@@ -614,6 +704,8 @@ def main(argv: list[str]) -> int:
         cmd_answered(args[0])
     elif command == "inbox-reply" and len(args) == 2:
         cmd_inbox_reply(*args)
+    elif command == "notice" and len(args) == 2 and args[0] == "--key":
+        return cmd_notice(args[1])
     elif command == "send" and args in ([], ["--once"]):
         return cmd_send(bool(args))
     elif command == "status" and not args:

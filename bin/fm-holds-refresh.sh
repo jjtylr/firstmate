@@ -21,6 +21,21 @@
 # spec is the item's recorded spec (spec= in state/<id>.meta), else the spec its
 # body names on a "Spec <issue URL>" or "Spec <owner>/<repo>#<n>" line, else null.
 #
+# While the Claude limits gate reads low (fm_claude_limits_gate in
+# bin/fm-claude-limits-lib.sh; this script reads state/claude-limits.json and
+# never writes it), each waiting Claude item also gets one display-only entry
+# of hold_kind "limits", beside any captain entry it has: hold_reason
+# "Claude limits low: <n>% left, resets <Sun 13 Dec, 5:00 PM Central>", where
+# <n> is the roomier account's reading, hold_until the reset's Central date,
+# and held_at the time the gate went low. A waiting item is a queued one whose
+# recorded harness (harness= in state/<id>.meta) is claude, or, with no
+# recorded harness, whose home's crew harness (bin/fm-harness.sh crew) is; or
+# an in-flight one on claude that the session runner marked as waiting
+# (state/claude-limits-blocked/<id>) and whose turn is not running
+# (state/<id>.busy-state). Nothing in firstmate reads these entries back. An
+# ok, unknown, or stale gate, or a home with no config/claude-accounts, adds
+# none, and a work-list read that fails here only leaves them out.
+#
 # Publication is atomic: a unique temporary file in the state directory is
 # renamed over the file, serialized by a home-local lock, so a reader sees the
 # prior or the new complete document and never a torn one. With --best-effort a
@@ -33,6 +48,7 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 HOLDS_FILE="$STATE/holds.json"
 HOLDS_LOCK="$STATE/.holds-refresh.lock"
 HOLDS_TIMEOUT=${FM_HOLDS_REFRESH_TIMEOUT:-20}
@@ -69,6 +85,9 @@ esac
 # shellcheck source=bin/fm-hold-reason-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-hold-reason-lib.sh"
+# shellcheck source=bin/fm-claude-limits-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 holds_cleanup() {
@@ -85,14 +104,18 @@ holds_fail() {
 }
 
 # Turn the decoded `tasks-axi list` rows into the holds document. Arguments:
-# previous file, state directory, now (UTC), today (local date).
-holds_document() {  # <previous-file> <state-dir> <now> <today>
+# previous file, state directory, now (UTC), today (local date), and for the
+# limits entries the crew harness, reason, date, and held_at (an empty reason
+# adds none). Rows after a `@@limits` line are the queued and in-flight items
+# the limits entries are chosen from.
+holds_document() {  # <previous-file> <state-dir> <now> <today> [<crew-harness> <reason> <until> <held-at>]
   perl -MJSON::PP -e '
     use strict;
     use warnings;
     binmode STDIN, ":encoding(UTF-8)";
     binmode STDOUT, ":encoding(UTF-8)";
-    my ($previous, $state, $now, $today) = @ARGV;
+    my ($previous, $state, $now, $today, $crew, $lreason, $luntil, $lheld) = @ARGV;
+    $lreason //= "";
     my $json = JSON::PP->new->allow_nonref->canonical;
     my %kept;
     if (open(my $fh, "<:encoding(UTF-8)", $previous)) {
@@ -115,9 +138,46 @@ holds_document() {  # <previous-file> <state-dir> <now> <today>
       return @out;
     }
     sub value { my ($v) = @_; return (!defined $v || $v eq "" || $v eq "-") ? undef : $v; }
-    my (@names, @holds);
+    sub meta_field {
+      my ($id, $key) = @_;
+      open(my $meta, "<", "$state/$id.meta") or return undef;
+      while (my $m = <$meta>) {
+        if ($m =~ /^\Q$key\E=(\S+)$/) { close $meta; return $1; }
+      }
+      close $meta;
+      return undef;
+    }
+    sub spec_of {
+      my ($id, $body) = @_;
+      my $spec = meta_field($id, "spec");
+      if (!defined $spec) {
+        my $text = $body;
+        $text =~ s/\\n/\n/g;
+        if ($text =~ m{\bSpec:?[ \t]+(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)|([\w.-]+/[\w.-]+)\#(\d+))}) {
+          $spec = defined $1 ? "$1#$2" : "$3#$4";
+        }
+      }
+      return $spec;
+    }
+    # A queued item waits when it would start on Claude; an in-flight one when
+    # the session runner marked it waiting and its turn is not running.
+    sub limits_waiting {
+      my ($id, $st) = @_;
+      my $harness = meta_field($id, "harness");
+      if ($st eq "queued") { return (($harness // $crew // "") eq "claude"); }
+      return 0 unless $st eq "in_flight" && ($harness // "") eq "claude" && -e "$state/claude-limits-blocked/$id";
+      if (open(my $busy, "<", "$state/$id.busy-state")) {
+        my $b = <$busy> // "";
+        close $busy;
+        return 0 if $b =~ /(?:^|\s)state=busy(?:\s|$)/;
+      }
+      return 1;
+    }
+    my (@names, @holds, @limits, %seen, $mode);
+    $mode = "held";
     while (my $line = <STDIN>) {
       chomp $line;
+      if ($line eq "\@\@limits") { $mode = "limits"; @names = (); next; }
       if ($line =~ /^tasks\[\d+\]\{([^}]*)\}:$/) { @names = split /,/, $1; next; }
       next unless @names && $line =~ /^  (.*)$/;
       my @values = fields($1);
@@ -125,6 +185,15 @@ holds_document() {  # <previous-file> <state-dir> <now> <today>
       @row{@names} = @values;
       my $id = value($row{id}) // next;
       next if (value($row{state}) // "") eq "done";
+      if ($mode eq "limits") {
+        next if $lreason eq "" || $seen{$id}++;
+        next unless limits_waiting($id, value($row{state}) // "");
+        push @limits, {
+          item => $id, spec => spec_of($id, $row{body} // ""), hold_kind => "limits", hold_reason => $lreason,
+          hold_until => value($luntil), held_at => value($lheld) // $now,
+        };
+        next;
+      }
       my $kind = value($row{hold_kind});
       my $reason = value($row{hold_reason});
       next unless defined $kind && defined $reason;
@@ -133,27 +202,35 @@ holds_document() {  # <previous-file> <state-dir> <now> <today>
       my $body = $row{body} // "";
       my $held_at = $body =~ /^Captain hold set:[ \t]*(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?)[ \t]*$/m ? $1 : undef;
       $held_at //= $kept{join("\0", $id, $kind, $reason)} // $now;
-      my $spec;
-      if (open(my $meta, "<", "$state/$id.meta")) {
-        while (my $m = <$meta>) {
-          if ($m =~ /^spec=(\S+)$/) { $spec = $1; last; }
-        }
-        close $meta;
-      }
-      if (!defined $spec) {
-        my $text = $body;
-        $text =~ s/\\n/\n/g;
-        if ($text =~ m{\bSpec:?[ \t]+(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)|([\w.-]+/[\w.-]+)\#(\d+))}) {
-          $spec = defined $1 ? "$1#$2" : "$3#$4";
-        }
-      }
       push @holds, {
-        item => $id, spec => $spec, hold_kind => $kind, hold_reason => $reason,
+        item => $id, spec => spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,
         hold_until => $until, held_at => $held_at,
       };
     }
-    print $json->encode({written_at => $now, holds => \@holds}), "\n";
-  ' "$1" "$2" "$3" "$4"
+    print $json->encode({written_at => $now, holds => [@holds, @limits]}), "\n";
+  ' "$@"
+}
+
+# limits_rows: when the Claude limits gate reads low, sets LIMITS_ARGS to the
+# limits arguments of holds_document and LIMITS_ROWS to the queued and
+# in-flight rows the entries are chosen from; leaves both empty otherwise.
+# Display only, so a failed read leaves the entries out rather than failing
+# the refresh.
+LIMITS_ARGS=("" "" "" "")
+LIMITS_ROWS=
+limits_rows() {
+  local gate reset reason until held crew queued flight
+  [ -e "$CONFIG/claude-accounts" ] || return 0
+  gate=$(fm_claude_limits_gate "$STATE" "$CONFIG")
+  case "$gate" in low\ *) reset=${gate#low } ;; *) return 0 ;; esac
+  reason="Claude limits low: $(fm_claude_limits_best "$STATE")% left, resets $(fm_claude_limits_central "$reset")"
+  until=$(TZ=America/Chicago jq -rn --arg t "$reset" '$t | sub("\\.[0-9]+"; "") | fromdateiso8601 | strflocaltime("%Y-%m-%d")' 2>/dev/null) || until=
+  held=$(jq -r '.low_since | if type == "number" then todate else empty end' "$STATE/claude-limits.json" 2>/dev/null) || held=
+  crew=$(FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-harness.sh" crew 2>/dev/null) || crew=
+  queued=$(FM_TASKS_AXI_TIMEOUT="$HOLDS_TIMEOUT" fm_backlog_row_list "$DATA" --state queued --fields body 2>/dev/null) || return 0
+  flight=$(FM_TASKS_AXI_TIMEOUT="$HOLDS_TIMEOUT" fm_backlog_row_list "$DATA" --state in_flight --fields body 2>/dev/null) || return 0
+  LIMITS_ARGS=("$crew" "$reason" "$until" "$held")
+  LIMITS_ROWS=$(printf '%s\n%s\n' "$queued" "$flight")
 }
 
 holds_refresh_once() {
@@ -170,8 +247,9 @@ holds_refresh_once() {
     || holds_fail "could not read the held work-list items"
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   today=$(date +%Y-%m-%d)
-  doc=$(printf '%s\n' "$rows" | fm_hold_reason_decode_stream \
-    | holds_document "$HOLDS_FILE" "$STATE" "$now" "$today") \
+  limits_rows
+  doc=$({ printf '%s\n' "$rows" | fm_hold_reason_decode_stream; printf '@@limits\n%s\n' "$LIMITS_ROWS"; } \
+    | holds_document "$HOLDS_FILE" "$STATE" "$now" "$today" "${LIMITS_ARGS[@]}") \
     || holds_fail "could not build the holds document"
   printf '%s\n' "$doc" | jq -e '(.written_at | type) == "string" and (.holds | type) == "array"' \
     >/dev/null 2>&1 || holds_fail "the holds document is malformed"

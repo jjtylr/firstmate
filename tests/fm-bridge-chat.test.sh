@@ -410,6 +410,190 @@ test_a_home_without_a_chat_is_untouched() {
   pass "bridge chat: a home without config/bridge-chat keeps the mirror exactly as before"
 }
 
+# --- keyed notices (`notice --key`, the Claude limits gate's messages) -------
+
+notice() {  # <home> <key> <text> -> prints what the sink said
+  printf '%s' "$3" | FM_HOME="$1" python3 "$SINK" notice --key "$2"
+}
+
+queued_count() { find "$1/state/bridge-chat/queue" -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }
+
+test_a_keyed_notice_is_queued_once_and_never_posted_again() {
+  local bridge home
+  bridge=$(start_bridge keyed)
+  home=$(make_home keyed "$bridge")
+  assert_equals queued "$(notice "$home" limits:main:1:open "main's builds are waiting.")" "a new key is queued"
+  assert_equals queued "$(notice "$home" limits:main:1:open "main's builds are waiting.")" "the same key again is still queued"
+  assert_equals 1 "$(queued_count "$home")" "the same key is never queued twice"
+  send_once "$home" || fail "the sender should post the notice"
+  assert_equals sent "$(notice "$home" limits:main:1:open "main's builds are waiting.")" "a delivered key reads sent"
+  assert_equals 0 "$(queued_count "$home")" "a delivered key is not queued again"
+  send_once "$home" || fail "an empty queue sends nothing"
+  assert_equals "firstmate|-|main's builds are waiting." "$(board "$bridge" lead-main)" "the notice is posted once, to the home's chat"
+  assert_equals queued "$(notice "$home" limits:main:1:close "main's Claude limits are back.")" "another key is its own notice"
+  send_once "$home" || fail "the sender should post the second notice"
+  assert_equals 2 "$(board "$bridge" lead-main | wc -l | tr -d ' ')" "each key is posted once"
+  if out=$(notice "$home" 'bad key' x 2>&1); then fail "a key outside the allowed characters must be refused: $out"; fi
+  pass "bridge chat: a keyed notice is queued once, posted once, and reads sent after"
+}
+
+FAULT="$ROOT/tests/fixtures/fm-bridge-chat-fault.py"
+
+# fault_send <home> <fault>: one `send --once` run that meets <fault>.
+fault_send() { FM_HOME="$1" python3 "$FAULT" "$2" send --once; }
+
+# left_record <home>: the one record the dead sender left in the queue.
+left_record() { cat "$(find "$1/state/bridge-chat/queue" -name '*.json')"; }
+
+# age_posts <bridge-state> <text>: the Bridge still holds the post, but it no
+# longer reads as one made since the attempt, so the sender cannot find it.
+age_posts() {
+  jq --arg t "$2" '(.boards["lead-main"].messages[] | select(.body == $t) | .created_at) = "2020-01-01T00:00:00+00:00"' \
+    "$1" > "$1.aged" && mv "$1.aged" "$1"
+}
+
+test_a_keyed_notice_survives_a_lost_answer() {
+  local bridge home
+  bridge=$(start_bridge keyed-lost)
+  home=$(make_home keyed-lost "$bridge")
+  # The Bridge stores the note but its answer never arrives.
+  notice "$home" limits:main:1:open "lost answer" >/dev/null
+  printf 'drop\n' > "$bridge.mode"
+  if send_once "$home"; then fail "a lost answer should leave the record queued"; fi
+  assert_equals queued "$(notice "$home" limits:main:1:open "lost answer")" "the record whose answer was lost is still queued, not queued again"
+  assert_equals 1 "$(queued_count "$home")" "one record for the key"
+  send_once "$home" || fail "the sender should finish the record"
+  assert_equals sent "$(notice "$home" limits:main:1:open "lost answer")" "the key reads sent after the repair"
+  assert_equals 1 "$(board "$bridge" lead-main | grep -c 'lost answer')" "the note the Bridge stored is not posted twice"
+  # A lost answer whose stored note the sender cannot find: one repeat, no more.
+  notice "$home" limits:main:2:open "lost and not found" >/dev/null
+  printf 'drop\n' > "$bridge.mode"
+  if send_once "$home"; then fail "a lost answer should leave the record queued"; fi
+  age_posts "$bridge" "lost and not found"
+  send_once "$home" || fail "the sender should deliver the record"
+  send_once "$home" || fail "an empty queue sends nothing"
+  assert_equals 2 "$(board "$bridge" lead-main | grep -c 'lost and not found')" "a stored note the sender cannot find is posted once more"
+  assert_equals sent "$(notice "$home" limits:main:2:open "lost and not found")" "and its key reads sent"
+  pass "bridge chat: a keyed notice whose Bridge answer was lost is posted once when found, and at most twice when not"
+}
+
+test_a_keyed_notice_whose_sender_died_is_posted_at_most_twice() {
+  local bridge home rc record
+  bridge=$(start_bridge keyed-died)
+  home=$(make_home keyed-died "$bridge")
+
+  # Dead after the Bridge accepted the post, before the answer was stored.
+  notice "$home" limits:main:1:open "died after the post" >/dev/null
+  rc=0; fault_send "$home" die-after-post || rc=$?
+  assert_equals 9 "$rc" "the sender died at the fault"
+  record=$(left_record "$home")
+  assert_equals "number|null|null" "$(jq -r '.targets[0] | "\(.tried | type)|\(.posted // null)|\(.done // null)"' <<< "$record")" \
+    "the dead sender left its record queued, naming the attempt, with no progress stored"
+  assert_absent "$home/state/bridge-chat/sent-keys" "the dead sender recorded no key"
+  assert_absent "$home/state/bridge-chat/sent" "the dead sender recorded no message id"
+  assert_equals queued "$(notice "$home" limits:main:1:open "died after the post")" "the left record is not queued again"
+  send_once "$home" || fail "the next sender should finish the left record"
+  assert_equals 1 "$(board "$bridge" lead-main | grep -c 'died after the post')" "a post found on the board is not posted again"
+  assert_equals sent "$(notice "$home" limits:main:1:open "died after the post")" "and its key reads sent"
+
+  # The same death, but the accepted post cannot be found: posted once more.
+  notice "$home" limits:main:2:open "posted but not found" >/dev/null
+  rc=0; fault_send "$home" die-after-post || rc=$?
+  assert_equals 9 "$rc" "the sender died at the fault"
+  age_posts "$bridge" "posted but not found"
+  send_once "$home" || fail "the next sender should deliver the left record"
+  assert_equals 2 "$(board "$bridge" lead-main | grep -c 'posted but not found')" \
+    "a post the sender cannot find is posted again, once"
+  send_once "$home" || fail "an empty queue sends nothing"
+  assert_equals sent "$(notice "$home" limits:main:2:open "posted but not found")" "and reads sent"
+  assert_equals 2 "$(board "$bridge" lead-main | grep -c 'posted but not found')" "never a third time"
+
+  # Dead after the message id was recorded, before the key and the queue moved.
+  notice "$home" limits:main:3:open "died before the queue moved" >/dev/null
+  rc=0; fault_send "$home" die-before-dequeue || rc=$?
+  assert_equals 9 "$rc" "the sender died at the fault"
+  record=$(left_record "$home")
+  assert_equals "posted|1" "$(jq -r '.targets[0] | "\(.done)|\(.posted)"' <<< "$record")" \
+    "the dead sender left its record queued and marked posted"
+  grep -qx "$(jq -r '.targets[0].message' <<< "$record")" "$home/state/bridge-chat/sent" ||
+    fail "the dead sender had recorded the message id"
+  ! grep -qx limits:main:3:open "$home/state/bridge-chat/sent-keys" || fail "the dead sender had not recorded the key"
+  assert_equals queued "$(notice "$home" limits:main:3:open "died before the queue moved")" "the left record is not queued again"
+  send_once "$home" || fail "the next sender should finish the left record"
+  assert_equals 0 "$(queued_count "$home")" "the left record is finished"
+  assert_equals sent "$(notice "$home" limits:main:3:open "died before the queue moved")" "and its key reads sent"
+  assert_equals 1 "$(board "$bridge" lead-main | grep -c 'died before the queue moved')" "a record already posted is not posted again"
+  pass "bridge chat: a sender that dies after the post or before the queue moves leaves its record queued; the next posts it at most once more"
+}
+
+test_concurrent_notices_queue_one_record_and_an_old_key_stays_sent() {
+  local bridge home i
+  bridge=$(start_bridge keyed-many)
+  home=$(make_home keyed-many "$bridge")
+  for i in $(seq 1 12); do
+    notice "$home" limits:main:1:open "at once" > "$home/said.$i" &
+  done
+  wait
+  assert_equals 1 "$(queued_count "$home")" "twelve submissions at once queue one record"
+  assert_equals queued "$(cat "$home"/said.* | sort -u)" "every submission reads queued"
+  send_once "$home" || fail "the sender should post the notice"
+  # Six hundred later notices are delivered after it.
+  for i in $(seq 1 600); do printf 'limits:main:%s:open\n' "$((i + 1))"; done >> "$home/state/bridge-chat/sent-keys"
+  notice "$home" limits:main:602:open "the newest" >/dev/null
+  send_once "$home" || fail "the sender should post the newest notice"
+  assert_equals sent "$(notice "$home" limits:main:1:open "at once")" "the oldest delivered key still reads sent"
+  assert_equals 0 "$(queued_count "$home")" "and is never queued again"
+  assert_equals 1 "$(board "$bridge" lead-main | grep -c 'at once')" "it was posted once"
+  pass "bridge chat: concurrent submissions of one key queue one record, and a long-delivered key never queues again"
+}
+
+# The sender's own give-up, at its default, on a virtual clock: it retries a
+# Bridge that answers 503 until half an hour of failure has passed, then exits
+# with the record still queued.
+test_a_sender_gives_up_after_half_an_hour_by_default() {
+  local bridge home rc virtual
+  bridge=$(start_bridge keyed-give-up)
+  home=$(make_home keyed-give-up "$bridge")
+  printf 'down\n' > "$bridge.mode"
+  notice "$home" limits:main:1:open "still down" >/dev/null
+  rc=0
+  virtual=$(env -u FM_BRIDGE_CHAT_GIVE_UP_SECONDS -u FM_BRIDGE_CHAT_BACKOFF_SECONDS FM_HOME="$home" \
+    python3 "$FAULT" clock send 2>&1 >/dev/null) || rc=$?
+  assert_equals 1 "$rc" "the sender gives up"
+  virtual=${virtual#virtual }
+  [ "$virtual" -gt 1800 ] && [ "$virtual" -le 2100 ] ||
+    fail "the sender gave up after $virtual virtual seconds, not at the first failure past 1800"
+  # One request per attempt: the post, then a look for it on the board before each retry.
+  [ "$(wc -l < "$bridge.log")" -ge 10 ] ||
+    fail "the sender did not keep retrying: $(cat "$bridge.log")"
+  assert_equals 1 "$(queued_count "$home")" "the record is left queued for the next sender"
+  pass "bridge chat: a sender retries a down Bridge and gives up at the first failure past its default 30 minutes"
+}
+
+test_a_refused_keyed_notice_is_reported_and_not_queued_again() {
+  local bridge home out
+  bridge=$(start_bridge keyed-refused "{\"lead-main\": {\"kind\": \"lead\", \"speaker\": \"main\", \"messages\": []}}")
+  home=$(make_home keyed-refused "$bridge")
+  printf 'refuse\n' > "$bridge.mode"
+  notice "$home" limits:main:1:open "refused" >/dev/null
+  send_once "$home" || fail "a refused record must not hold the sender"
+  rm -f "$bridge.mode"
+  out=$(notice "$home" limits:main:1:open "refused")
+  assert_contains "$out" "refused " "a notice the Bridge refused for good reads refused"
+  assert_equals 0 "$(queued_count "$home")" "a refused key is not queued again"
+  pass "bridge chat: a keyed notice the Bridge refused is reported refused and never queued again"
+}
+
+test_a_keyed_notice_without_a_chat_is_unsent_and_writes_nothing() {
+  local home out
+  home="$TMP_ROOT/keyed-unconfigured"
+  mkdir -p "$home/state" "$home/config"
+  out=$(notice "$home" limits:x:1:open "nobody hears this")
+  assert_contains "$out" "unsent this home names no Bridge chat" "a home with no config/bridge-chat reads unsent"
+  [ ! -e "$home/state/bridge-chat" ] || fail "a home without config/bridge-chat must not queue anything"
+  pass "bridge chat: a keyed notice in a home with no config/bridge-chat reads unsent and writes nothing"
+}
+
 fm_test_run \
   test_a_notification_reply_is_posted_and_its_prompt_is_not \
   test_what_the_captain_types_is_posted_as_typed \
@@ -425,4 +609,11 @@ fm_test_run \
   test_a_home_whose_mirror_does_not_write_says_so_on_its_chat \
   test_a_long_reply_is_posted_uncapped_in_parts \
   test_a_hook_never_waits_on_the_bridge \
-  test_a_home_without_a_chat_is_untouched
+  test_a_home_without_a_chat_is_untouched \
+  test_a_keyed_notice_is_queued_once_and_never_posted_again \
+  test_a_keyed_notice_survives_a_lost_answer \
+  test_a_keyed_notice_whose_sender_died_is_posted_at_most_twice \
+  test_concurrent_notices_queue_one_record_and_an_old_key_stays_sent \
+  test_a_sender_gives_up_after_half_an_hour_by_default \
+  test_a_refused_keyed_notice_is_reported_and_not_queued_again \
+  test_a_keyed_notice_without_a_chat_is_unsent_and_writes_nothing

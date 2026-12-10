@@ -293,9 +293,18 @@
 #   it) and keeps holding it through metadata publication; a verdict that does
 #   not admit prints `deferred:` and exits 75 with the task exactly as queued,
 #   and an unreadable declaration refuses with exit 1.
-#   A batch reports such a pair as `batch: DEFERRED` and exits 75 when nothing
-#   else failed. A relaunch and a --secondmate spawn are never counted against
-#   either capacity.
+#   Claude limits: a fresh Claude ship or scout from a home that declares
+#   config/claude-accounts reads the limits gate (bin/fm-claude-limits-lib.sh
+#   fm_claude_limits_gate) just before the capacity checks; while it reads low
+#   the spawn prints `deferred: Claude limits are low (...)` with the reset in
+#   Central time and exits 75 with the task exactly as queued. An ok, unknown,
+#   stale, or missing gate spawns as before; bin/fm-claude-limits.sh owns
+#   when the gate reads low.
+#   A batch reports such a pair as `batch: DEFERRED`, naming Claude limits when
+#   that was the reason (the child writes `limits` to FM_SPAWN_DEFER_REASON_FILE,
+#   which the batch sets per pair), and exits 75 when nothing else failed. A
+#   relaunch and a --secondmate spawn are never counted against either capacity
+#   and never read the limits gate.
 #   With no harness arg, a crewmate/scout spawn resolves the CREW harness only when
 #   config/crew-dispatch.json is absent. When that file exists, crewmate/scout
 #   spawns require an explicit harness so firstmate cannot silently skip dispatch
@@ -1080,6 +1089,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
 . "$SCRIPT_DIR/fm-worker-account-lib.sh"
+# shellcheck source=bin/fm-claude-limits-lib.sh
+. "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 # shellcheck source=bin/fm-omp-profile-lib.sh
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-dispatch-facts-lib.sh
@@ -2370,14 +2381,21 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
     pair_args=("${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}")
     [ "$KIND" != scout ] || pair_args+=(--scout)
     pair_rc=0
-    FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
-    if [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
+    # A pair deferred for Claude limits names that reason in this file, since
+    # its exit status alone is the same 75 a capacity deferral gives.
+    pair_reason=$(mktemp "${TMPDIR:-/tmp}/fm-spawn-defer.XXXXXX" 2>/dev/null) || pair_reason=
+    FM_SPAWN_DEFER_REASON_FILE=$pair_reason FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
+    if [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ] && [ -n "$pair_reason" ] && grep -qx limits "$pair_reason" 2>/dev/null; then
+      echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - Claude limits are low, so it stays queued" >&2
+      [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
+    elif [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
       echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - its project or this machine's lanes are at capacity, so it stays queued" >&2
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
     elif [ "$pair_rc" -ne 0 ]; then
       echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2
       rc=1
     fi
+    [ -z "$pair_reason" ] || rm -f "$pair_reason"
   done
   exit "$rc"
 fi
@@ -4495,6 +4513,22 @@ spawn_ledger_capacity_wait() {
 SPAWN_PROJECT_CAPACITY=
 SPAWN_PROJECT_CAPACITY_ANY=
 if [ -z "$BUILDER_PROBE" ]; then
+# Claude limits gate (header above; bin/fm-claude-limits-lib.sh owns the read).
+# A fresh Claude ship or scout from a home that declares config/claude-accounts
+# waits while the gate reads low, deferred like a capacity wait, before any
+# brief render, endpoint, worktree, record, or backlog move exists. An ok,
+# unknown, stale, or missing gate spawns as before, with nothing printed.
+if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } &&
+  [ "$HARNESS" = claude ] && [ -e "$CONFIG/claude-accounts" ]; then
+  SPAWN_LIMITS_GATE=$(fm_claude_limits_gate "$STATE" "$CONFIG")
+  case "$SPAWN_LIMITS_GATE" in
+    low\ *)
+      [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'limits\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
+      echo "deferred: Claude limits are low ($(fm_claude_limits_best "$STATE")% left on the roomier); no Claude build starts before about $(fm_claude_limits_central "${SPAWN_LIMITS_GATE#low }"); task $ID was not launched and its backlog item stays queued" >&2
+      exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+      ;;
+  esac
+fi
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
   SPAWN_CAPACITY_CONFIG=$(fm_project_capacity_config_dir "$FM_HOME" "$CONFIG") || {
     echo "error: could not resolve the root Firstmate home that declares project capacity for $PROJ_ABS" >&2
