@@ -2419,7 +2419,7 @@ A home keeps either the list or `config/claude-account`, never both; with both p
 While the list is present, a fresh Claude ship or scout spawn without `--account` uses the declared default, or refuses if there is none.
 Use `--account <entry>` without the `default ` prefix to choose a different entry, for example when the default's allowance is low.
 Firstmate never chooses by file order or falls back to the ambient account.
-The [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure uses [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh), which reads each config directory with `quota-axi --provider claude --profile-only` (`~/.claude` for `ordinary`) and reads a 1Password entry from its [usage snapshot](#claude-account-usage-capture-stateaccount-usage), with a reading over 30 minutes old reported as uncertainty that names its age.
+The [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure uses [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh), which reads each config directory with `quota-axi --provider claude --profile-only` (`~/.claude` for `ordinary`, read once more as the ambient account when that login lives in the macOS Keychain) and reads a 1Password entry from its [usage snapshot](#claude-account-usage-capture-stateaccount-usage), with a reading over 30 minutes old reported as uncertainty that names its age.
 
 The selected entry must pass the same pre-launch sign-in and raw-command checks as a single pin.
 An undeclared, missing, or signed-out entry refuses rather than falling back to another entry or the ambient account.

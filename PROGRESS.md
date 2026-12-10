@@ -205,7 +205,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 
 ## Done when
 
-- [ ] 1. Every declared account is measurable, and one function decides
+- [x] 1. Every declared account is measurable, and one function decides
 - [ ] 2. The tick is its own bounded watcher job
 - [ ] 3. A fresh spawn and a relaunch are refused while low
 - [ ] 4. The runner waits without losing its place, and the wait doesn't count against the hour
@@ -223,8 +223,20 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 6. A queued, never-dispatched item counts as Claude when the home's static crew harness is Claude (item 6).
 7. The runner passes `--despite-limits` so a gate flipping mid-pass cannot stop a build (items 3 and 4).
 8. When the gate reads low and the account list is invalid, the existing refusal wins over the deferral (item 3).
+9. The `ordinary` Keychain read is an ambient `quota-axi --provider claude --json --no-credential-refresh` with every profile selector and environment token unset, taken only when the `--profile-only` read measured nothing for a reason other than a vendor rate limit (item 1).
+   It reads the Keychain only where an earlier `quota-axi --allow-keychain-prompt` grant left quota-axi's access marker, so it never prompts; without that grant the row stays unmeasured and the gate fails open in that home.
+   Whether main's home has that marker is read live only at D7 (firstmate's, after the merge).
+10. Each reading's `read_at` is the tick's own time: the report prints no per-row reading time, and a 1Password entry's old snapshot is already an uncertainty row, so it can never count as a fresh low reading (item 1).
+11. The report now binds a schema 6 snapshot to its `default` account row through the shared `quota_row` join, so an ambient read that expands to several Claude accounts still reports the ordinary one (item 1).
 
 ## Notes
 
 - Session 1 (plan): read the quota libs, `fm-spawn.sh` capacity and batch paths, `fm-control.sh` relaunch validation, the runner pass, the watcher job pattern, `fm-bridge-chat.py` sender and `fm-holds-refresh.sh`; wrote this plan; built nothing.
-- Last good commit: the plan commit on this branch.
+- Session 2 (item 1): `bin/fm-account-quota-lib.sh` prints `resetsAt=` last on every scope row (latest reset among the scope's `limitingWindowIds`), binds rows with `quota_row`, and reads `ordinary` once more as the ambient account when its `--profile-only` read measures nothing (not for a rate limit).
+  New `bin/fm-claude-limits-lib.sh` holds `fm_claude_limits_readings` (report block to JSON readings) and `fm_claude_limits_decide` (the pure low/ok/unknown decision); `fm_claude_limits_gate` is item 2's.
+  New `tests/fm-claude-limits.test.sh` (decide cases) is registered as a standalone family and mapped from both new bin files in `bin/fm-test-run.sh`; it lands in the portable serial lane with no timing hint yet.
+  `tests/fm-claude-account-quota.test.sh` gained the reset-time, Keychain ambient-read, no-grant and rate-limited cases; the new cases fail against the pre-item lib (checked by swapping the old lib in).
+  `docs/configuration.md` *Several Claude accounts* line on the quota read now mentions the ambient `ordinary` read.
+  Checks: `bin/fm-test-run.sh tests/fm-claude-limits.test.sh`, `tests/fm-claude-account-quota.test.sh` and `tests/fm-codex-account-quota.test.sh` pass; `--check-coverage` ok.
+  `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, from the plan commit: item 7 must settle it before the pull request (classify `PROGRESS.md` in `docs/documentation-audiences.json` or follow how earlier spec builds handled it).
+- Last good commit: the item 1 commit on this branch.

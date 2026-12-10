@@ -29,13 +29,20 @@ new_case() {
   mkdir -p "$HOME_DIR/config" "$FAKEBIN" "$CASE/user-home"
   cat > "$FAKEBIN/quota-axi" <<SH
 #!/usr/bin/env bash
-printf '%s %s %s token=%s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" "\${CLAUDE_CODE_OAUTH_TOKEN-unset}" >> '$CASE/reads'
+printf '%s %s %s token=%s securestorage=%s fmaccount=%s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" \
+  "\${CLAUDE_CODE_OAUTH_TOKEN-unset}" "\${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}" "\${FM_CLAUDE_ACCOUNT-unset}" >> '$CASE/reads'
 if [ "\$*" = '--provider claude --json' ]; then
   [ -f "\$QUOTA_AXI_SNAPSHOT" ] || exit 1
   jq '{schemaVersion: 5, providers: [.providers[] | {provider, quotaSemantics: {status: "known",
     effectiveAvailability: [{scope: "all_models", status: "known",
       effectivePercentRemaining: ([.windows[].percentRemaining] | min),
       runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}]}' "\$QUOTA_AXI_SNAPSHOT"
+  exit
+fi
+if [ "\$*" = '--provider claude --json --no-credential-refresh' ]; then
+  # The ambient read: answers from the stand-in Keychain login, if any.
+  [ -f "\$HOME/keychain.json" ] || exit 1
+  cat "\$HOME/keychain.json"
   exit
 fi
 [ ! -f "\$CLAUDE_CONFIG_DIR/sleep" ] || sleep "\$(cat "\$CLAUDE_CONFIG_DIR/sleep")"
@@ -102,6 +109,38 @@ account() {
       }
     }]
   }' > "$dir/quota.json"
+}
+
+# windowed_account <file> <percent> <reset-1> [reset-2]: a snapshot whose
+# all_models scope is limited by one or two windows with those reset times.
+windowed_account() {
+  mkdir -p "$(dirname "$1")"
+  jq -n --argjson pct "$2" --arg r1 "$3" --arg r2 "${4:-}" '{
+    schemaVersion: 5,
+    providers: [{
+      provider: "claude",
+      windows: ([{id: "seven_day", resetsAt: $r1}] + (if $r2 == "" then [] else [{id: "seven_day_opus", resetsAt: $r2}] end)
+        + [{id: "five_hour", resetsAt: "2030-01-01T05:00:00Z"}]),
+      quotaSemantics: {
+        status: "known",
+        effectiveAvailability: [
+          {scope: "all_models", status: "known", effectivePercentRemaining: $pct,
+           limitingWindowIds: (["seven_day"] + (if $r2 == "" then [] else ["seven_day_opus"] end)),
+           runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}
+        ]
+      }
+    }]
+  }' > "$1"
+}
+
+# signed_out_account <dir>: a root whose credential file quota-axi reads as
+# signed out, the way a stale ~/.claude/.credentials.json reads.
+signed_out_account() {
+  mkdir -p "$1"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude",
+    state: {status: "auth_required", error: "Claude sign-in required"},
+    quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$1/quota.json"
+  : > "$1/exit-1"
 }
 
 # rate_limited_account <dir>: a root whose read the vendor rate-limits, which
@@ -237,6 +276,75 @@ test_ordinary_is_measured_from_the_default_root() {
   pass "ordinary is measured from the default ~/.claude root"
 }
 
+test_each_scope_row_carries_its_latest_reset() {
+  local out
+  new_case resets
+  windowed_account "$CASE/a/quota.json" 40 2030-01-03T12:00:00Z 2030-01-05T08:00:00.000Z
+  windowed_account "$CASE/b/quota.json" 30 2030-01-04T09:30:00Z
+  account "$CASE/c" 50 0.5
+  printf '%s\n' "$CASE/a" "$CASE/b" "$CASE/c" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=all_models  status=known  remaining=40%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-05T08:00:00Z" \
+    "two limiting windows give the later reset"
+  assert_contains "$out" "row: $CASE/b  root=$CASE/b  scope=all_models  status=known  remaining=30%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-04T09:30:00Z" \
+    "one limiting window gives its own reset, not another window's"
+  assert_contains "$out" "row: $CASE/c  root=$CASE/c  scope=all_models  status=known  remaining=50%  spendPriority=0.5  runway=through_reset  resetsAt=-" \
+    "a scope with no limiting window shows no reset"
+  assert_no_choice "$out"
+  pass "each scope row carries the latest reset among its limiting windows"
+}
+
+test_ordinary_in_the_keychain_is_read_as_the_ambient_account() {
+  local out
+  new_case ordinary-keychain
+  signed_out_account "$CASE/user-home/.claude"
+  windowed_account "$CASE/user-home/keychain.json" 12 2030-01-03T12:00:00Z
+  account "$CASE/b" 60 0.5
+  printf '%s\n' ordinary "$CASE/b" > "$HOME_DIR/config/claude-accounts"
+  out=$(RUN_ENV="CLAUDE_CONFIG_DIR=$CASE/b CLAUDE_SECURESTORAGE_CONFIG_DIR=$CASE/b FM_CLAUDE_ACCOUNT=$CASE/b" run_tool)
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=12%  spendPriority=0.5  runway=through_reset  resetsAt=2030-01-03T12:00:00Z" \
+    "an ordinary login kept in the Keychain should be measured by the ambient read"
+  assert_not_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  uncertainty" "the measured ambient read replaces the signed-out file's reason"
+  assert_grep "unset unset --provider claude --json --no-credential-refresh token=unset securestorage=unset fmaccount=unset" "$CASE/reads" \
+    "the ambient read names no profile, no snapshot and no environment token, and refreshes nothing"
+  assert_equals 1 "$(grep -c -- '--no-credential-refresh' "$CASE/reads")" "only ordinary gets the ambient read"
+  assert_no_grep "allow-keychain-prompt" "$CASE/reads" "the ambient read must never prompt for the Keychain"
+  assert_no_grep "allow-claude-inference" "$CASE/reads" "the ambient read must never spend inference"
+  assert_no_choice "$out"
+  pass "an ordinary login kept in the Keychain is read as the ambient account, with no token in its environment"
+}
+
+test_ordinary_without_a_keychain_grant_stays_unmeasured() {
+  local out
+  new_case ordinary-no-grant
+  signed_out_account "$CASE/user-home/.claude"
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude",
+    state: {status: "unavailable", error: "keychain_access_required"},
+    quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$CASE/user-home/keychain.json"
+  printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  uncertainty: quota unknown (unavailable: keychain_access_required)" \
+    "without a Keychain grant the ordinary row keeps quota-axi's own reason"
+  assert_not_contains "$out" "scope=" "no numbers are invented"
+  rm "$CASE/user-home/keychain.json"
+  out=$(run_tool)
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  uncertainty: quota unknown (auth_required: Claude sign-in required)" \
+    "an ambient read that prints nothing keeps the profile read's reason"
+  pass "an ordinary account the ambient read cannot measure stays unmeasured with its reason"
+}
+
+test_a_rate_limited_ordinary_is_not_read_twice() {
+  local out
+  new_case ordinary-rate-limited
+  rate_limited_account "$CASE/user-home/.claude"
+  windowed_account "$CASE/user-home/keychain.json" 50 2030-01-03T12:00:00Z
+  printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "uncertainty: quota unknown (rate_limited: Claude quota endpoint rate limited)" "the vendor's rate limit is kept"
+  assert_no_grep "--no-credential-refresh" "$CASE/reads" "a rate-limited ordinary read is not repeated"
+  pass "a rate-limited ordinary read is not repeated as an ambient read"
+}
+
 test_token_entry_reads_its_fresh_snapshot() {
   local out snap
   new_case token-fresh
@@ -338,6 +446,10 @@ test_the_claude_read_timeout_is_honored
 test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
+test_each_scope_row_carries_its_latest_reset
+test_ordinary_in_the_keychain_is_read_as_the_ambient_account
+test_ordinary_without_a_keychain_grant_stays_unmeasured
+test_a_rate_limited_ordinary_is_not_read_twice
 test_token_entry_reads_its_fresh_snapshot
 test_token_entry_flags_a_stale_reading_with_its_age
 test_token_entry_is_refreshed_by_the_fallback_read
