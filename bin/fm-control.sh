@@ -6,7 +6,7 @@
 #        fm-control.sh <task-id> exit
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>] [--account <entry>]
-#                                         [--fresh-conversation]
+#                                         [--fresh-conversation] [--despite-limits]
 #                                         (--note <text> | --note-file <path>)
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
@@ -90,6 +90,15 @@
 #              keeps the account its record names, and
 #              only an explicit --account <entry> moves it to another
 #              declared one, checked here the same way.
+#              A ship or scout relaunched onto Claude in a home that declares
+#              config/claude-accounts reads the Claude limits gate
+#              (bin/fm-claude-limits-lib.sh) after those checks: while it reads
+#              low the relaunch refuses with `refused: Claude limits are low
+#              until about <Central time>; nothing was stopped`, exit 1, before
+#              the old agent is touched. --despite-limits skips that read, for
+#              an operator who means it and for bin/fm-session-runner-lib.sh,
+#              which has just read the gate itself. A relaunch onto another
+#              harness and a secondmate's relaunch are not gated.
 #              A replacement omp secondmate likewise passes its per-secondmate
 #              omp profile pin (bin/fm-omp-profile-lib.sh) before the old agent
 #              stops.
@@ -237,6 +246,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
 . "$SCRIPT_DIR/fm-worker-account-lib.sh"
+# shellcheck source=bin/fm-claude-limits-lib.sh
+. "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 # shellcheck source=bin/fm-omp-profile-lib.sh
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-exclude-tools-lib.sh
@@ -332,6 +343,7 @@ ACCOUNT_SET=0
 NOTE=
 NOTE_SET=0
 FRESH_CONVERSATION=0
+DESPITE_LIMITS=0
 control_want_value=
 for control_arg in "$@"; do
   if [ -n "$control_want_value" ]; then
@@ -365,6 +377,7 @@ for control_arg in "$@"; do
     --note) control_want_value=note ;;
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
     --fresh-conversation) FRESH_CONVERSATION=1 ;;
+    --despite-limits) DESPITE_LIMITS=1 ;;
     --note-file) control_want_value=note_file ;;
     --note-file=*)
       [ -f "${control_arg#--note-file=}" ] || die "--note-file '${control_arg#--note-file=}' is not a readable file"
@@ -381,8 +394,8 @@ fi
 
 if [ "$VERB" != relaunch ]; then
   [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$ACCOUNT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
-    && [ "$FRESH_CONVERSATION" = 0 ] \
-    || die "--harness, --model, --effort, --account, --fresh-conversation, and --note apply to 'relaunch' only"
+    && [ "$FRESH_CONVERSATION" = 0 ] && [ "$DESPITE_LIMITS" = 0 ] \
+    || die "--harness, --model, --effort, --account, --fresh-conversation, --despite-limits, and --note apply to 'relaunch' only"
 fi
 [ "$ACCOUNT_SET" = 0 ] || [ -n "$NEW_ACCOUNT" ] || die "--account requires a non-empty value"
 [ "$HARNESS_SET" = 0 ] || [ -n "$NEW_HARNESS" ] || die "--harness requires a non-empty value"
@@ -1189,6 +1202,25 @@ resolve_relaunch_profile() {
   fi
 }
 
+# relaunch_limits_gate: a ship or scout relaunched onto Claude waits while this
+# home's Claude limits gate reads low, refused here before anything is stopped
+# (header above). It runs after resolve_relaunch_profile, so an invalid account
+# list or pin keeps its own refusal.
+relaunch_limits_gate() {
+  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} gate
+  [ "$DESPITE_LIMITS" = 0 ] || return 0
+  [ "$TARGET_HARNESS" = claude ] || return 0
+  case "$KIND" in ship | scout) ;; *) return 0 ;; esac
+  [ -e "$config/claude-accounts" ] || return 0
+  gate=$(fm_claude_limits_gate "$STATE" "$config")
+  case "$gate" in
+    low\ *)
+      echo "refused: Claude limits are low until about $(fm_claude_limits_central "${gate#low }"); nothing was stopped" >&2
+      exit 1
+      ;;
+  esac
+}
+
 # safe_checkpoint: prove, before anything is stopped, that the work a relaunch
 # must preserve is actually there and recoverable afterwards. Fills
 # CHECKPOINT_LINES with the journal lines describing what it proved, and
@@ -1389,6 +1421,7 @@ do_relaunch() {
     LIVENESS_LOCK_HELD=1
   fi
   resolve_relaunch_profile
+  relaunch_limits_gate
 
   case "$KIND" in
     ship|scout)

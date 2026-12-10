@@ -4040,3 +4040,125 @@ test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
 test_relaunch_of_a_held_item_refuses_before_stopping_the_worker
 test_away_branch_relaunch_accepts_existing_dispatchable_items
+
+# --- Claude limits gate -----------------------------------------------------
+# A ship or scout relaunched onto Claude in a home that declares
+# config/claude-accounts reads the limits gate (bin/fm-claude-limits-lib.sh)
+# and, while it reads low, refuses before the old agent is touched. The gate
+# file is planted as bin/fm-claude-limits.sh tick writes it.
+
+plant_limits_gate() {  # <case-dir> <low|ok|unknown>
+  local now
+  now=$(date +%s)
+  jq -n --arg s "$2" --argjson c "$now" --argjson r "$((now + 2 * 86400))" '{
+    state: $s, why: (if $s == "unknown" then "first: could not read" else "" end),
+    reset: (if $s == "low" then ($r | todate) else null end), best: 9, accounts: [],
+    low_since: (if $s == "low" then $c else null end), next_check_at: ($c + 900),
+    checked_at: $c, episode: 1, notice: null, unknown_told: false}' > "$1/home/state/claude-limits.json"
+}
+
+# assert_untouched <case-dir> <id> <what>: the old agent, its pane, and its
+# record are exactly as they were.
+assert_untouched() {
+  [ "$(cat "$1/fake/command")" = claude ] || fail "$3: the running agent was stopped"
+  [ ! -s "$1/fake/literal" ] || fail "$3: lifecycle input was sent: $(cat "$1/fake/literal")"
+  [ ! -s "$1/fake/keys" ] || fail "$3: keys were sent to the pane: $(cat "$1/fake/keys")"
+  cmp -s "$1/meta-before" "$1/home/state/$2.meta" || fail "$3: the task record changed"
+  assert_absent "$1/home/data/$2/progress-note.md" "$3: the progress note was written"
+}
+
+test_a_low_limits_gate_refuses_a_claude_relaunch_before_touching_the_agent() {
+  local dir out rc id=rl-limits kind
+  for kind in ship scout; do
+    dir=$(new_case "limits-low-$kind" "$id")
+    add_listed_task "$dir" "$id" "$dir/first"
+    [ "$kind" = ship ] || sed -i.bak 's/^kind=ship$/kind=scout/' "$dir/home/state/$id.meta"
+    plant_limits_gate "$dir" low
+    cp "$dir/home/state/$id.meta" "$dir/meta-before"
+    out=$(run_control "$dir" "$id" relaunch --note "next session"); rc=$?
+    expect_code 1 "$rc" "a $kind relaunch under a low gate must refuse"$'\n'"$out"
+    assert_contains "$out" "refused: Claude limits are low until about " "the $kind refusal should name the limits"
+    assert_contains "$out" " Central; nothing was stopped" "the $kind refusal should give the Central time and say nothing stopped"
+    assert_untouched "$dir" "$id" "a $kind relaunch refused for limits"
+  done
+  pass "fm-control relaunch: a low Claude limits gate refuses a ship or scout before the old agent is touched"
+}
+
+test_despite_limits_relaunches_under_a_low_gate() {
+  local dir out rc id=rl-limits-despite
+  dir=$(new_case limits-despite "$id")
+  add_listed_task "$dir" "$id" "$dir/first"
+  plant_limits_gate "$dir" low
+  out=$(run_control "$dir" "$id" relaunch --despite-limits --note "operator means it"); rc=$?
+  expect_code 0 "$rc" "--despite-limits should relaunch under a low gate"$'\n'"$out"
+  assert_contains "$out" "relaunched $id harness=claude" "the relaunch should report the replacement"
+  assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/first'" "the replacement keeps the recorded account"
+  out=$(run_control "$dir" "$id" exit --despite-limits); rc=$?
+  expect_code 1 "$rc" "--despite-limits must apply to relaunch only"$'\n'"$out"
+  pass "fm-control relaunch: --despite-limits relaunches under a low gate, and applies to relaunch only"
+}
+
+test_an_ok_or_unknown_limits_gate_relaunches_as_today() {
+  local dir out rc id=rl-limits-ok gate
+  for gate in ok unknown; do
+    dir=$(new_case "limits-$gate" "$id")
+    add_listed_task "$dir" "$id" "$dir/first"
+    plant_limits_gate "$dir" "$gate"
+    out=$(run_control "$dir" "$id" relaunch --note "next session"); rc=$?
+    expect_code 0 "$rc" "a relaunch under a $gate gate should succeed"$'\n'"$out"
+    assert_not_contains "$out" "Claude limits" "a relaunch under a $gate gate printed a limits line"
+  done
+  pass "fm-control relaunch: an ok or unknown Claude limits gate relaunches as today"
+}
+
+test_a_relaunch_off_claude_is_not_gated() {
+  local dir out rc id=rl-limits-off
+  dir=$(new_case limits-off "$id")
+  add_listed_task "$dir" "$id" "$dir/first"
+  plant_limits_gate "$dir" low
+  printf 'codex' > "$dir/fake/becomes"
+  out=$(run_control "$dir" "$id" relaunch --harness codex --note "moving off Claude"); rc=$?
+  expect_code 0 "$rc" "a relaunch onto codex under a low Claude gate should succeed"$'\n'"$out"
+  assert_contains "$out" "harness=codex from=claude" "the relaunch should move the task to codex"
+  pass "fm-control relaunch: a relaunch that moves the task off Claude is not gated"
+}
+
+test_a_captain_held_task_relaunches_as_today_beside_the_gate() {
+  local dir out rc id=rl-limits-held gate today_rc today_err
+  command -v tasks-axi >/dev/null 2>&1 || { pass "skip: tasks-axi absent"; return 0; }
+  for gate in none ok low; do
+    dir=$(new_case "limits-held-$gate" "$id")
+    add_listed_task "$dir" "$id" "$dir/first"
+    seed_backlog "$dir" "$id" in_flight
+    tasks-axi hold "$id" --reason "captain decision pending" --kind captain --file "$dir/home/data/backlog.md" >/dev/null
+    cp "$dir/home/data/backlog.md" "$dir/backlog-before"
+    cp "$dir/home/state/$id.meta" "$dir/meta-before"
+    [ "$gate" = none ] || plant_limits_gate "$dir" "$gate"
+    out=$(run_control "$dir" "$id" relaunch --note "held"); rc=$?
+    case "$gate" in
+      none)
+        today_rc=$rc
+        today_err=$(printf '%s\n' "$out" | grep -m1 'is not dispatchable') ||
+          fail "a captain-held task's relaunch with no gate file did not refuse at its hold: $out"
+        ;;
+      ok)
+        expect_code "$today_rc" "$rc" "a captain-held task under an ok gate must behave as with no gate"$'\n'"$out"
+        assert_contains "$out" "$today_err" "a captain-held task under an ok gate must refuse exactly as with no gate"
+        assert_not_contains "$out" "Claude limits" "an ok gate printed a limits line"
+        ;;
+      low)
+        expect_code 1 "$rc" "a captain-held Claude task under a low gate is refused like any other"$'\n'"$out"
+        assert_contains "$out" "refused: Claude limits are low" "the refusal should name the limits"
+        assert_untouched "$dir" "$id" "a held task's refused relaunch"
+        ;;
+    esac
+    cmp -s "$dir/backlog-before" "$dir/home/data/backlog.md" || fail "the $gate case changed the work list or its captain hold"
+  done
+  pass "fm-control relaunch: a captain-held task behaves as today under an ok gate, and the gate never touches its hold"
+}
+
+test_a_low_limits_gate_refuses_a_claude_relaunch_before_touching_the_agent
+test_despite_limits_relaunches_under_a_low_gate
+test_an_ok_or_unknown_limits_gate_relaunches_as_today
+test_a_relaunch_off_claude_is_not_gated
+test_a_captain_held_task_relaunches_as_today_beside_the_gate

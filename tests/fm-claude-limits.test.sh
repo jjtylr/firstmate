@@ -479,6 +479,21 @@ test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown() {
   pass "an ordinary login with no Keychain grant leaves the gate unknown, so builds start as usual"
 }
 
+test_messages_show_central_time_and_the_roomier_percentage() {
+  local d
+  assert_equals "Sun 13 Dec, 5:00 PM Central" "$(fm_claude_limits_central 2026-12-13T23:00:00Z)" "standard time is UTC-6"
+  assert_equals "Fri 3 Jul, 9:05 AM Central" "$(fm_claude_limits_central 2026-07-03T14:05:00.000Z)" "daylight time is UTC-5, with no leading zeros"
+  assert_equals "not-a-time" "$(fm_claude_limits_central not-a-time)" "an unreadable time is shown as given"
+  d="$TMP_ROOT/best"
+  mkdir -p "$d"
+  assert_equals "?" "$(fm_claude_limits_best "$d")" "no gate file has no best"
+  printf '{"best": 12.34}\n' > "$d/claude-limits.json"
+  assert_equals "12.3" "$(fm_claude_limits_best "$d")" "best is the roomier account's percentage"
+  printf '{"best": null}\n' > "$d/claude-limits.json"
+  assert_equals "?" "$(fm_claude_limits_best "$d")" "a gate with no best shows ?"
+  pass "refusal messages show the reset in Central time and the roomier account's percentage"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -502,5 +517,6 @@ test_two_homes_write_only_their_own_files
 test_decide_reads_nothing_and_writes_nothing
 test_the_tick_records_the_decision_unchanged
 test_an_ordinary_login_with_no_keychain_grant_leaves_the_gate_unknown
+test_messages_show_central_time_and_the_roomier_percentage
 
 echo "# all fm-claude-limits tests passed"

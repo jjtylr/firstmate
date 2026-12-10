@@ -53,6 +53,16 @@
 # FM_CLAUDE_LIMITS_STALE_SECONDS (7200, so a dead tick never stops builds for
 # ever), when it records unknown, and when a low file's reset has passed or is
 # missing. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the clock.
+#
+# fm_claude_limits_best <state-dir>
+# Prints the gate file's best (the highest remaining percentage measured on a
+# launch-eligible account), or `?` when the file has none. It reads only that
+# file, for a message that names how much the roomier account has left.
+#
+# fm_claude_limits_central <UTC time>
+# Prints that time as Central clock time for Josh, as `Sun 13 Dec, 5:00 PM
+# Central` (America/Chicago, daylight saving included), or the UTC time itself
+# when it cannot be read.
 
 FM_CLAUDE_LIMITS_LINE=${FM_CLAUDE_LIMITS_LINE:-15}
 FM_CLAUDE_LIMITS_FRESH_SECONDS=1800
@@ -164,4 +174,17 @@ fm_claude_limits_gate() {
     else "unknown the gate file has no state" end end
   ' "$state/claude-limits.json" 2>/dev/null) || out='unknown the gate file is not valid JSON'
   printf '%s\n' "$out"
+}
+
+fm_claude_limits_best() {
+  local out
+  out=$(jq -r '.best | if type == "number" then (. * 10 | round / 10 | tostring) else "?" end' "$1/claude-limits.json" 2>/dev/null) || out='?'
+  printf '%s\n' "${out:-?}"
+}
+
+fm_claude_limits_central() {
+  local out
+  out=$(TZ=America/Chicago jq -rn --arg t "$1" '$t | sub("\\.[0-9]+"; "") | fromdateiso8601
+    | strflocaltime("%a %d %b, %I:%M %p") | sub("^(?<w>[A-Za-z]+) 0"; "\(.w) ") | sub(", 0"; ", ") | . + " Central"' 2>/dev/null) || out=
+  printf '%s\n' "${out:-$1}"
 }

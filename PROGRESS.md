@@ -207,7 +207,7 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 
 - [x] 1. Every declared account is measurable, and one function decides
 - [x] 2. The tick is its own bounded watcher job
-- [ ] 3. A fresh spawn and a relaunch are refused while low
+- [x] 3. A fresh spawn and a relaunch are refused while low
 - [ ] 4. The runner waits without losing its place, and the wait doesn't count against the hour
 - [ ] 5. Josh is told once per episode per home, by code
 - [ ] 6. The wait is shown in the holds file
@@ -249,6 +249,12 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
 11. The report now binds a schema 6 snapshot to its `default` account row through the shared `quota_row` join, so an ambient read that expands to several Claude accounts still reports the ordinary one (item 1).
 12. The gate file carries four additive fields (`why`, `reset`, `best`, `unknown_told`) and a per-account `eligible` flag; `unknown_told` keeps the degraded wake to once per run of unknown readings across restarts (item 2).
 13. The next read is never later than the next known reset still to come, so the gate reopens at the reset rather than up to 15 minutes after it (item 2).
+14. The spawn gate sits just before the project-capacity check, after account selection, so an invalid `config/claude-accounts` keeps its own exit-1 refusal with no extra code; nothing is created before that point (item 3).
+15. A batch shares one harness across its pairs, so the spec's "one limited Claude item deferred and one Codex item spawned in the same batch" cannot happen; the test runs a Claude batch (named as a limits deferral) and a Codex batch under the same low gate (spawned), and the existing capacity batch case keeps the capacity label (item 3).
+16. `fm-control.sh relaunch` gates when the target harness is Claude, so a Codex task relaunched onto Claude also waits; a relaunch that moves a task off Claude is not gated (item 3).
+    The spec says both "a relaunch for a Claude task" is gated and "a relaunch that moves the task to another harness is not gated"; this reading keeps every new Claude start behind the gate.
+17. A captain-held in-flight task's relaunch today stops the old agent and then fails at the work-list check; under a low gate it is now refused earlier, with nothing stopped, and under an ok gate it behaves exactly as with no gate (item 3).
+18. The spawn and batch cases live in `tests/fm-project-capacity.test.sh` beside the other `deferred:` cases, and the relaunch cases in `tests/fm-control-relaunch.test.sh`, because those files already build the spawn and relaunch worlds; `tests/fm-claude-limits.test.sh` holds the message-helper cases (item 3).
 
 ## Notes
 
@@ -267,4 +273,10 @@ Test: `bin/fm-lint.sh`, `bin/fm-doc-audience-check.sh`, `bin/fm-test-run.sh --ch
   Tests: `tests/fm-claude-limits.test.sh` gained the tick and gate cases; new `tests/fm-watch-claude-limits.test.sh` drives the real watcher (stuck holds refresh, two homes, a plain home) and joins the `watcher-wake-lock` family and the changed-file map.
   Checks: `bin/fm-test-run.sh tests/fm-claude-limits.test.sh`, `tests/fm-watch-claude-limits.test.sh`, `tests/fm-watch-beacon-progress.test.sh`, `tests/fm-watch-arm.test.sh`, `tests/fm-claude-account-quota.test.sh`, `bin/fm-lint.sh`, `--check-coverage` all pass.
   `tests/fm-watch-beacon-progress.test.sh` failed once on its own timing guard (11 of 14 slow captures in its window) while the machine's load was about 20, and passed when run again; its home declares no accounts, so the new job is never started there.
-- Last good commit: the item 2 commit on this branch.
+- Session 4 (gaps G1 to G5, then item 3): the gap fixes are listed under *Quick-check gaps*.
+  Item 3: `bin/fm-spawn.sh` reads `fm_claude_limits_gate` for a fresh Claude ship or scout in a home with `config/claude-accounts`, just before the capacity checks, and on low prints the spec's `deferred:` line and exits 75; the batch hands each child `FM_SPAWN_DEFER_REASON_FILE` and prints `batch: DEFERRED <id> (<repo>) - Claude limits are low, so it stays queued` when the child wrote `limits` there.
+  `bin/fm-control.sh relaunch` gained `--despite-limits` and `relaunch_limits_gate`, run right after `resolve_relaunch_profile` and before anything is checkpointed or stopped; low prints `refused: Claude limits are low until about <Central>; nothing was stopped` and exits 1.
+  The lib gained `fm_claude_limits_best` and `fm_claude_limits_central` (Central time through jq's `strflocaltime` under `TZ=America/Chicago`, so GNU and BSD `date` differences do not matter).
+  The session runner does not pass `--despite-limits` yet; item 4 adds it.
+  Every new-behavior case fails against the pre-item scripts (checked by swapping them in); the keep-working cases pass on both.
+- Last good commit: the item 3 commit on this branch.
