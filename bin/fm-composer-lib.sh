@@ -252,7 +252,10 @@ fm_composer_normalize_trim_var() {  # <varname>
 # idle row, FM_COMPOSER_HINTED_IDLE_RE_DEFAULT). A caller that knows its target's
 # recorded harness sets it for its reads (bin/fm-send.sh, bin/fm-control.sh, the
 # watcher's and process-event re-rings); an unset or other value leaves every
-# read exactly as it was before kiro existed.
+# read exactly as it was before kiro existed. The same variable set to abacusai
+# turns on the abacusai-only rules: its titled top rule
+# (_fm_composer_titled_rule_row) and its busy rows for a tmux submit
+# (fm_tmux_submit_busy_harness in bin/fm-tmux-lib.sh).
 fm_composer_kiro_scope() {
   [ "${FM_COMPOSER_HARNESS:-}" = kiro ]
 }
@@ -460,6 +463,7 @@ fm_composer_strip_ghost() {
 # devin: "esc twice to interrupt" and its "❭ Guide Devin while it works" working composer;
 # cortex: "(esc to interrupt)" on its spinner row and "Type to queue message..." in its working composer;
 # commandcode: "esc to interrupt" beside a bullet-framed elapsed cell.
+# abacusai: "(esc/ctrl+c to interrupt)" on its spinner row and "enter to queue · ctrl+x ctrl+s to steer" in its working composer.
 # kiro: "Kiro is working".
 # Claude's current spinner has a rotating glyph and word, but every active-turn
 # line has an ellipsis followed by a parenthesized elapsed duration. Keep this
@@ -500,6 +504,16 @@ FM_DELIVERY_DEVIN_BUSY_REGEX_DEFAULT='esc twice to interrupt|^[[:space:]]*❭ Gu
 # composer reads `Type to queue message...`, with a `Type to queue next message`
 # footer. Independent delivery signals, never semantic worker-state evidence.
 FM_DELIVERY_CORTEX_BUSY_REGEX_DEFAULT='\(esc to interrupt\)|Type to queue message\.\.\.|Type to queue next message'
+# Abacus AI CLI 2.10.23: the spinner row ends `(esc/ctrl+c to interrupt)` and
+# the working composer row reads `❯ enter to queue · ctrl+x ctrl+s to steer`
+# on tmux and `❯ enter to queue · ctrl+enter to steer` on Herdr, which offers
+# the ctrl+enter chord (docs/verification/abacusai.md). Each is anchored to
+# its own row, so echoed text quoting either string elsewhere does not match.
+# Independent delivery signals. bin/fm-abacusai-lib.sh's version-pinned
+# interrupt check reads these same two signals through fm_busy_lines_match.
+# They are not part of the harness-less union above: a tmux submit to an
+# abacusai pane names the harness instead (fm_tmux_submit_busy_harness).
+FM_DELIVERY_ABACUSAI_BUSY_REGEX_DEFAULT='\(esc/ctrl\+c to interrupt\)[[:space:]]*$|^[[:space:]]*❯[[:space:]]+enter to queue · (ctrl\+x ctrl\+s|ctrl\+enter) to steer[[:space:]]*$'
 # Command Code 1.74.1 renders one status row while a turn runs, for example
 # ` ○ Contemplificating…  esc to interrupt • 2s • ↓ 41`: the `esc to interrupt`
 # token and the bullet-framed elapsed cell are independent delivery signals, and
@@ -578,6 +592,7 @@ fm_busy_lines_match() {  # [harness]
       claude) regex=$FM_DELIVERY_CLAUDE_BUSY_REGEX_DEFAULT ;;
       devin) regex=$FM_DELIVERY_DEVIN_BUSY_REGEX_DEFAULT ;;
       cortex) regex=$FM_DELIVERY_CORTEX_BUSY_REGEX_DEFAULT ;;
+      abacusai) regex=$FM_DELIVERY_ABACUSAI_BUSY_REGEX_DEFAULT ;;
       hermes) regex='^[[:space:]]*─.*·[[:space:]]*[0-9]+([.][0-9]+)?s[[:space:]]*│|^[[:space:]]*([a-z0-9][a-z0-9_-]*[[:space:]]+)?❯[[:space:]]+Ctrl[+]C to interrupt…' ;;
       commandcode) regex=$FM_DELIVERY_COMMANDCODE_BUSY_REGEX_DEFAULT ;;
       codex) regex=$FM_DELIVERY_CODEX_BUSY_REGEX_DEFAULT ;;
@@ -670,16 +685,20 @@ FM_COMPOSER_MODE_HINT_RE_DEFAULT='^[[:space:]]*(⏵|⏸)'
 # wrap region walks straight into that row and an idle omp pane reads
 # `pending`, the false verdict that skipped the doorbell on the first live omp
 # worker. A row is omp status furniture when it opens with omp's identity cell
-# then a middle dot (`π` under the unicode preset, `󰵗` under nerd: the
-# `icon.omp` of those omp 18.1.11 presets, never an arbitrary short token, so
+# then a middle dot (`π` under the unicode preset, `󰵗` under the omp 18.1.11
+# nerd preset, `` under the omp v19.2.1 nerd-icon minimal and compact
+# presets: the `icon.omp` of those presets, never an arbitrary short token, so
 # a wrapped typed row such as `fix · tests` stays composer input; the ascii
 # preset's `pi` is deliberately absent because that preset's `sep.dot` is
 # ` - `, so its status row never carries a middle dot and a `pi ·` alternative
 # could only ever match typed text), when it opens with one of omp's spinner
-# frames then an elapsed cell, or when it carries the context-usage cell after
-# a middle dot. It is consulted only as the boundary BELOW a bare composer,
-# never on the composer row itself.
-FM_COMPOSER_OMP_STATUS_RE_DEFAULT='^[[:space:]]*(π|󰵗)[[:space:]]+·[[:space:]]|^[[:space:]]*'"$FM_OMP_SPINNER_FRAMES_RE"'[[:space:]]+[0-9]+[smh]([[:space:]]|$)|[[:space:]]·[[:space:]].*[0-9]+(\.[0-9]+)?%/[0-9]+K'
+# frames then an elapsed cell, or when it carries the context-usage cell
+# (`%/NNNK`) after a middle dot. A 1M-context model renders the usage cell as
+# `%/1M`, which is ordinary in typed text (`usage · 7%/1M`), so a `%/1M` row is
+# furniture only through the identity or spinner opening, never by that cell.
+# It is consulted only as the boundary BELOW a bare composer, never on the
+# composer row itself.
+FM_COMPOSER_OMP_STATUS_RE_DEFAULT='^[[:space:]]*(π|󰵗|)[[:space:]]+·[[:space:]]|^[[:space:]]*'"$FM_OMP_SPINNER_FRAMES_RE"'[[:space:]]+[0-9]+[smh]([[:space:]]|$)|[[:space:]]·[[:space:]].*[0-9]+(\.[0-9]+)?%/[0-9]+K'
 # Pi's footer stats row opens at column 0 with the session cost when every
 # token counter is zero (`$0.000 (sub) 5.4%/272k (auto)` on pi 0.85.1).
 # That leading `$` is a cost cell, not a dead-shell prompt, only when a digit
@@ -980,11 +999,29 @@ _fm_composer_pi_separator_row() {  # <trimmed-row>
 # (issue #1988). Title text is ASCII-printable only, the same boundary
 # _fm_composer_titled_bottom_ok holds; any other glyph leaves residue, and the
 # verdict stays `unknown`, the safe direction.
+#
+# One non-ASCII title shape is known: the Abacus AI CLI 2.10.23 status line is
+# its composer's top rule, `──── <model> • <cwd>`, where a long cwd is cut
+# short with `…` (verified on Herdr, which has no cursor row to anchor the
+# composer instead). Only when the caller names the pane's harness as abacusai
+# (FM_COMPOSER_HARNESS, see fm_composer_kiro_scope) does a title holding
+# exactly one ` • ` map that bullet and any `…` to single ASCII columns; every
+# other harness, a read with no harness named, and every other glyph still
+# leave residue.
 _fm_composer_titled_rule_row() {  # <trimmed-row> <plain-rule-spaces>
-  local row=$1 expected=$2 spaces
+  local row=$1 expected=$2 spaces title=
   case "$row" in
     ────────*) ;;
     *) return 1 ;;
+  esac
+  [ "${FM_COMPOSER_HARNESS:-}" != abacusai ] || title=${row##*─}
+  case "$title" in
+    ' '[!' ']*' • '[!' ']*)
+      if [ "${title#*•}" = "${title##*•}" ]; then
+        row=${row/ • / . }
+        row=${row//…/.}
+      fi
+      ;;
   esac
   spaces=${row//─/ }
   spaces=$(printf '%s' "$spaces" | LC_ALL=C sed 's/[!-~]/ /g')
