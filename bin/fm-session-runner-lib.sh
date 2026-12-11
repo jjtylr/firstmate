@@ -392,14 +392,14 @@ fm_session_runner_spec() {
   fi
   line=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^planned:') || line=
   if [ -n "$line" ]; then
-    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*items\{0,1\}' | grep -o '^[0-9]*')
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i '[0-9][0-9]*[[:space:]]*items\{0,1\}' | head -n 1 | grep -o '^[0-9]*')
     [ -z "$n" ] || printf 'items=%s\n' "$n"
-    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*sessions\{0,1\}' | grep -o '^[0-9]*')
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i '[0-9][0-9]*[[:space:]]*sessions\{0,1\}' | head -n 1 | grep -o '^[0-9]*')
     [ -z "$n" ] || [ "$n" -lt 1 ] || printf 'sessions=%s\n' "$n"
-    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9.]*[[:space:]]*h' | grep -o '^[0-9][0-9.]*')
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i '[0-9][0-9.]*[[:space:]]*h' | head -n 1 | grep -o '^[0-9][0-9.]*')
     # Whole hours, rounded up.
     [ -z "$n" ] || printf 'hours=%s\n' "$(awk -v h="$n" 'BEGIN { n = int(h); if (n < h) n++; if (n < 1) n = 1; print n }')"
-    n=$(printf '%s\n' "${line#*:}" | grep -o -i -m 1 '[0-9][0-9]*[[:space:]]*rounds\{0,1\}' | grep -o '^[0-9]*')
+    n=$(printf '%s\n' "${line#*:}" | grep -o -i '[0-9][0-9]*[[:space:]]*rounds\{0,1\}' | head -n 1 | grep -o '^[0-9]*')
     [ -z "$n" ] || printf 'rounds=%s\n' "$n"
   fi
   if [ "$shape" = climb ]; then

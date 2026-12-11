@@ -660,6 +660,15 @@ test_incomplete_plan_is_planned_again() {
   pass 'an incomplete plan is planned again, then stops'
 }
 
+test_planned_line_with_two_numbers_for_one_unit_takes_the_first() {
+  reset
+  planned_brief '' 'Planned: 9 items, about 12 sessions, about 18 hours (run A 6 items, about 7 sessions; run B 2 items, about 3 hours)'
+  run_task $((T0 + 120)) >/dev/null
+  assert_equals 12 "$(rec max_sessions)" 'the first sessions number is the cap, not both'
+  assert_equals 36 "$(rec max_hours)" 'the first hours number, doubled, is the hour cap'
+  pass 'a Planned line with two numbers for one unit uses the first'
+}
+
 test_session_limit_comes_from_the_plan() {
   reset
   planned_brief '' 'Planned: 3 items, 2 sessions, about 5 hours'
@@ -2136,6 +2145,7 @@ test_brief_flag
 test_spec_lines_are_read
 test_planning_session_then_build_sessions
 test_incomplete_plan_is_planned_again
+test_planned_line_with_two_numbers_for_one_unit_takes_the_first
 test_session_limit_comes_from_the_plan
 test_stuck_item_moves_up_one_model_then_stops
 test_relaunch_moves_to_the_harness_that_runs_the_model
