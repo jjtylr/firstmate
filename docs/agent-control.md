@@ -71,7 +71,7 @@ It is not deterministic across the verified adapters: codex, grok, gemini, devin
 `relaunch` uses the brief on disk - not a harness-private session - as the durable instruction when the backend can prove the old agent stopped and the composer is empty; Devin on Herdr currently fails that composer check and refuses.
 T3 Code cannot host a fresh replacement agent in a thread, so `relaunch` refuses before stopping anything.
 A relaunch does take one session reference when the endpoint's own runtime recorded it - see [the relaunch transaction](#transactional-relaunch) - but that is a relaunch input, not a caller-facing verb.
-With `config/rex-claude-resume` set to `on`, a Claude worker relaunched on Rex resumes the `claude_session_id` its task record holds, when Claude still has that session's transcript; see [`rex-backend.md`](rex-backend.md#active-limits).
+For the optional exception to fresh relaunches on Rex, see [Claude session resume on Rex](rex-backend.md#active-limits).
 
 ## Transactional relaunch
 

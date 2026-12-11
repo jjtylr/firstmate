@@ -3761,6 +3761,25 @@ test_rex_claude_relaunch_resumes_the_recorded_conversation() {
   pass "fm-spawn --relaunch: a Rex claude worker resumes its recorded conversation and records the live session"
 }
 
+test_rex_fresh_conversation_overrides_claude_resume() {
+  local dir out rc=0
+  command -v jq >/dev/null 2>&1 || { echo "skip - rex relaunch needs jq"; return 0; }
+  dir=$(rex_claude_case rex-fresh rxfresh claude "$REX_CLAUDE_SESSION" yes "$REX_CLAUDE_LIVE_SESSION")
+  out=$(run_rex_spawn "$dir" rxfresh --relaunch --harness claude --fresh-conversation) || rc=$?
+  expect_code 0 "$rc" "a fresh Rex Claude relaunch should succeed"$'\n'"$out"
+  assert_not_contains "$(cat "$dir/rex/fake/launched")" '--resume' "an explicit fresh conversation must win over the opt-in"
+  assert_equals "$REX_CLAUDE_LIVE_SESSION" "$(meta_field "$dir" rxfresh claude_session_id)" \
+    "the next relaunch must see the replacement conversation's id"
+  : > "$dir/user-home/.claude/projects/p/$REX_CLAUDE_LIVE_SESSION.jsonl"
+  : > "$dir/rex/fake/launched"
+  fake_rex "$dir/rex" server stop || fail "could not stop the fake server between launches"
+  out=$(run_rex_spawn "$dir" rxfresh --relaunch --harness claude) || rc=$?
+  expect_code 0 "$rc" "an ordinary relaunch after the fresh one should succeed"$'\n'"$out"
+  assert_contains "$(cat "$dir/rex/fake/launched")" "--resume '$REX_CLAUDE_LIVE_SESSION'" \
+    "an ordinary relaunch must resume the new conversation"
+  pass "fm-spawn --relaunch: fresh Rex Claude conversations override resume and record the new id"
+}
+
 test_rex_claude_relaunch_keeps_the_recorded_pr_identity() {
   local dir out rc=0 url=https://github.com/example/repo/pull/7
   command -v jq >/dev/null 2>&1 || { echo "skip - rex relaunch needs jq"; return 0; }
@@ -4086,6 +4105,11 @@ SH
   pass "fm-control exit removes the dialog file before it releases the control lock"
 }
 
+if [ "${1:-}" = test_rex_fresh_conversation_overrides_claude_resume ]; then
+  fm_test_run test_rex_fresh_conversation_overrides_claude_resume
+  exit
+fi
+
 test_relaunch_off_opencode_removes_tracked_wiring
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
@@ -4192,6 +4216,7 @@ test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server
 test_herdr_rebind_stays_in_the_recorded_session
 test_herdr_reclaim_refuses_an_agent_that_came_back
 test_rex_claude_relaunch_resumes_the_recorded_conversation
+test_rex_fresh_conversation_overrides_claude_resume
 test_rex_claude_relaunch_keeps_the_recorded_pr_identity
 test_rex_pi_to_claude_relaunch_does_not_resume_an_old_claude_session
 test_rex_claude_relaunch_without_a_live_session_file_drops_the_old_id

@@ -67,7 +67,9 @@
 # --keep-profile restarts each mate on the harness, model, and effort its own
 # record already names instead of re-resolving config/secondmate-harness, and
 # --reason context words the persist request for a size-driven restart (and asks
-# a mate mid-turn to finish that step first). Both are what
+# a mate mid-turn to finish that step first). A size-driven Claude restart on
+# Rex explicitly drops the conversation even when the home opts in to resume.
+# Both options are what
 # bin/fm-supervisor-clear.sh passes; /updatefirstmate passes neither, because
 # re-resolving the launch-time wiring is the point of its reload.
 #
@@ -128,14 +130,15 @@ RECOVER_LOCK_WAIT=${FM_CONTROL_LIVENESS_WAIT:-180}
 
 IDS=()
 KEEP_PROFILE=0
+CONTEXT_RESTART=0
 REQUEST=$FM_SECONDMATE_PERSIST_REQUEST
 want_reason=0
 for arg in "$@"; do
   if [ "$want_reason" = 1 ]; then
     want_reason=0
     case "$arg" in
-      update) REQUEST=$FM_SECONDMATE_PERSIST_REQUEST ;;
-      context) REQUEST=$FM_SECONDMATE_PERSIST_REQUEST_CONTEXT ;;
+      update) CONTEXT_RESTART=0; REQUEST=$FM_SECONDMATE_PERSIST_REQUEST ;;
+      context) CONTEXT_RESTART=1; REQUEST=$FM_SECONDMATE_PERSIST_REQUEST_CONTEXT ;;
       *) echo "error: --reason must be update or context: $arg" >&2; exit 2 ;;
     esac
     continue
@@ -165,6 +168,7 @@ REASON=()
 CORR=()
 DEADLINE=()
 PLACEMENT=()
+BACKEND=()
 HOST=()
 HARNESS=()
 MODEL=()
@@ -289,7 +293,11 @@ recover_failed_restart() {  # <array-index> <failure-reason> <lock-held 0|1>
 
 restart_mate() {  # <array-index>
   local i=$1 id restart_out restart_rc restart_reason ran_on lock_held=0
+  local -a fresh=()
   id=${IDS[$i]}
+  if [ "$CONTEXT_RESTART" = 1 ] && [ "${BACKEND[i]}" = rex ] && [ "${HARNESS[i]}" = claude ]; then
+    fresh=(--fresh-conversation)
+  fi
   if [ "${PLACEMENT[i]}" = remote ]; then
     # The host-local transaction holds only the host's lock, while this home's
     # watcher probes the route from here; hold this home's lock across it.
@@ -300,7 +308,7 @@ restart_mate() {  # <array-index>
     lock_held=1
     restart_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
       "$SCRIPT_DIR/fm-remote-secondmate-relaunch.sh" \
-      "$id" "${HARNESS[i]}" "${MODEL[i]:-default}" "${EFFORT[i]:-default}" < /dev/null 2>&1)
+      "$id" "${HARNESS[i]}" "${MODEL[i]:-default}" "${EFFORT[i]:-default}" ${fresh[@]+"${fresh[@]}"} < /dev/null 2>&1)
     restart_rc=$?
     if [ "$restart_rc" -eq 0 ]; then
       fm_lock_release "$STATE/.secondmate-liveness-$id.lock" || true
@@ -312,7 +320,7 @@ restart_mate() {  # <array-index>
       relaunch_args+=(--harness "${HARNESS[i]}" --model "${MODEL[i]:-default}" --effort "${EFFORT[i]:-default}")
     fi
     restart_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
-      "$SCRIPT_DIR/fm-control.sh" "${relaunch_args[@]}" 2>&1)
+      "$SCRIPT_DIR/fm-control.sh" "${relaunch_args[@]}" ${fresh[@]+"${fresh[@]}"} 2>&1)
     restart_rc=$?
   fi
   if [ "$restart_rc" -eq 0 ]; then
@@ -396,6 +404,7 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
   CORR[i]=""
   DEADLINE[i]=""
   PLACEMENT[i]=""
+  BACKEND[i]=""
   HOST[i]=""
   HARNESS[i]=""
   MODEL[i]=""
@@ -406,6 +415,7 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
     continue
   fi
   PLACEMENT[i]=$FM_SECONDMATE_RESTART_PLACEMENT
+  BACKEND[i]=$FM_SECONDMATE_RESTART_BACKEND
   HOST[i]=$FM_SECONDMATE_RESTART_HOST
   HARNESS[i]=$FM_SECONDMATE_RESTART_HARNESS
   if [ "$KEEP_PROFILE" = 1 ]; then

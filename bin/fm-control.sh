@@ -122,8 +122,9 @@
 #              session the endpoint's runtime reports (see relaunch_resume_args
 #              in bin/fm-spawn.sh), that session's file is first moved to
 #              data/<id>/pi-conversations/, so Pi starts a new one at the same
-#              path and the window keeps reporting status. Every other harness
-#              already relaunches fresh, so for them it changes nothing.
+#              path and the window keeps reporting status. For Claude on Rex
+#              it overrides config/rex-claude-resume. On launch paths that
+#              already start fresh it changes nothing.
 #              bin/fm-session-runner-lib.sh passes it for every session.
 #              --note is required for a ship or scout, whose replacement
 #              inherits the local copy but none of the conversation; a
