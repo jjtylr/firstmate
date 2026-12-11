@@ -170,16 +170,20 @@ Away and quiet supervision use the Rex block ID and its resolved session as the 
 The away daemon runs in a dedicated Rex session, and `/afk` exit closes it by its exact recorded ID.
 Naming `rex` in `config/wedge-alarm` adds an opt-in wedge alarm on Firstmate's own pane: a blocked `id=fm-wedge` record plus a desktop notification, removed after the next delivered digest; `auto` never adds it.
 
+## Supervisor clear
+
+Claude main on Rex supports automatic `/clear` under the [supervisor clear policy](configuration.md#supervisor-clear-policy-configsupervisor-clear).
+
 ## Active limits
 
 - Rex is experimental and in beta, and the adapter refuses a CLI or server below API revision 5.
 - A Rex server stop kills every task's agent process.
   A restarted server restores the sessions themselves on the same endpoint and state directory, with each block returning as a fresh login shell preserving its working directory.
   Liveness relaunches the dead agent into the restored session.
-  When `config/rex-claude-resume` holds `on`, a Claude worker relaunched as Claude resumes with `claude --resume <session-id>` plus its normal launch line, so it keeps its conversation.
+  When `config/rex-claude-resume` holds `on`, an ordinary Claude-to-Claude relaunch uses `claude --resume <session-id>` if the recorded id and transcript are available.
+  `--fresh-conversation` takes precedence, including for session-by-session builds and size-driven Claude second-mate restarts on Rex.
   A relaunch from another harness never resumes, and every relaunch drops the old id from the record.
-  Spawn and relaunch record the live worker's id as `claude_session_id` in the task record, read from Claude's own `sessions/<pid>.json`.
-  When no id is recorded or Claude no longer holds the session transcript, the relaunch starts a fresh session as before.
+  With the option on, spawn and relaunch record the live worker's id as `claude_session_id` in the task record, read from Claude's own `sessions/<pid>.json`.
   When a session genuinely does not come back, recovery proves the task gone and reclaims it into a fresh tab.
 - The viewport is derived, not read directly, as described above.
 - Only harnesses that report OSC 7501 contribute native busy evidence; the others are classified from their own lifecycle and rendered footer.

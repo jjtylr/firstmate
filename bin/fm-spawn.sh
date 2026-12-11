@@ -120,7 +120,8 @@
 #   model, effort, and a declared Claude or Codex account may change, which
 #   is what makes a harness switch one ordinary relaunch. --fresh-conversation
 #   (relaunch only) makes a Pi replacement a new conversation that keeps the
-#   window's status binding (relaunch_resume_args below). It refuses unless the
+#   window's status binding (relaunch_resume_args below) and overrides Claude
+#   resume on Rex (relaunch_claude_resume_args below). Relaunch refuses unless the
 #   recorded endpoint is positively agent-free on a backend with both a
 #   recovery-grade agent-state classifier and replacement-agent support
 #   (tmux or herdr), and clears the previous harness's per-task wiring
@@ -4094,10 +4095,12 @@ claude_config_root() {
 # relaunch_claude_resume_args: `--resume <session-id> ` for a Claude worker
 # relaunched on Rex, so the replacement keeps its conversation across a Rex
 # Server stop (bin/fm-control-lib.sh's fm_control_claude_resumable_session owns
-# the rule). Anything else prints nothing and keeps the fresh-session relaunch.
+# the rule). An explicit --fresh-conversation takes precedence over the
+# opt-in; the normal post-launch session-id read still runs.
 relaunch_claude_resume_args() {  # <harness> <backend> <prior-harness> <prior-session-id>
   local harness=${1-} backend=${2-} prior=${3-} id
   [ "$harness" = claude ] && [ "$backend" = rex ] || return 0
+  [ "$FRESH_CONVERSATION" -eq 0 ] || return 0
   rex_claude_resume_enabled || return 0
   id=$(fm_control_claude_resumable_session "$(claude_config_root)" "$prior" "${4-}") || return 0
   printf -- '--resume %s ' "$(shell_quote "$id")"

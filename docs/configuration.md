@@ -598,7 +598,8 @@ The file is local to each home and is not inherited; a second mate's own home ap
 
 Size is the conversation's latest model call as `bin/fm-context-size.sh` reads it, so a runtime that command cannot read is never acted on.
 A second mate is restarted through `bin/fm-secondmate-restart.sh --keep-profile --reason context`, so it keeps the harness, model, and effort its record names.
-Main is cleared by typing `/clear` into its own pane, which session start records, and only on Claude in a tmux or Herdr pane; any other runtime gets one line for the captain at the hard size.
+Main is cleared by typing `/clear` into its own pane, which session start records, and only on Claude in tmux, Herdr, or Rex.
+Any other runtime gets one line for the captain at the hard size.
 Every ask, save, clear, skip, and restart is one line in `state/supervisor-clear/clear.log`.
 `bin/fm-supervisor-clear.sh`'s header owns the guards that decide when the pane may be typed into, the retry spacing, and the log format, with coverage in [`tests/fm-supervisor-clear.test.sh`](../tests/fm-supervisor-clear.test.sh).
 This policy is separate from [warm-cache compaction](#warm-cache-compaction-configwarm-compact), which is off unless a home opts in.
@@ -1182,7 +1183,8 @@ Use the explicit guarded cleanup path described in [`docs/herdr-backend.md`](her
 
 The local `config/rex-status-marks` file opts a home in to Rex attention marks: `on` sets a program-status badge and a notification on the pane of a Rex worker that needs the captain, plus validation progress in its hover card, and `off` (the default when absent) shows none of them.
 [Attention marks](rex-backend.md#attention-marks) owns the status mapping and its limits.
-The local `config/rex-claude-resume` file opts a home in to Claude session resume on a Rex relaunch: `on` records each Rex Claude worker's session id and relaunches it with `claude --resume`, and `off` (the default when absent) keeps the fresh-session relaunch; [Active limits](rex-backend.md#active-limits) owns the behavior.
+The local `config/rex-claude-resume` file opts a home in to Claude session resume on Rex: `on` permits resume on an ordinary relaunch, and `off` (the default when absent) keeps the fresh-session relaunch.
+See [Active limits](rex-backend.md#active-limits) for when a relaunch starts fresh even with the option on.
 The local `config/rex-tint` file opts in to a subtle background tint on waiting and failed workers: `off` (the default when absent), `subtle`, or `subtle-light`; [State tint](rex-backend.md#state-tint) owns its behavior and caveats.
 
 ### OSC 7501 worker status reporting

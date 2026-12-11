@@ -49,17 +49,18 @@
 # cannot take it down). The helper types into main's pane only when every one
 # of these holds, and otherwise skips and is retried on the next pass:
 #   - main's endpoint was recorded by its own session start (record-main), on a
-#     backend this helper can type into (tmux, herdr) and on Claude, whose
+#     backend this helper can type into (tmux, herdr, rex) and on Claude, whose
 #     /clear is the verified fresh-conversation command;
 #   - no model call in the last SETTLE seconds (10);
 #   - the pane is not busy, read twice QUIET seconds (3) apart: the backend's
-#     native state is idle where it has one (herdr) and not busy otherwise,
-#     and the Claude busy footer is absent;
+#     native state is idle on Herdr, and Rex must not report native busy;
+#     on all three backends the Claude busy footer is absent;
 #   - the composer is proven empty both times (bin/fm-composer-lib.sh's strict
 #     rule: anything typed, half-typed, or unrecognized is not empty);
 #   - the pane did not change at all between the two reads, so neither main
 #     nor the captain was doing anything in it.
-# It then types /clear and Enter once (retrying only Enter, never the text),
+# It then types /clear and Enter once (on tmux and Herdr only, Enter may be
+# retried; the text is never retried),
 # and confirms the clear by main's session start re-recording its endpoint
 # after the typing. At HARD, if main has saved but the helper could not
 # confirm a safe moment, or the runtime cannot be cleared here at all, main is
@@ -335,6 +336,10 @@ EOF
 
 main_record() { printf '%s' "$DIR/main.endpoint"; }
 
+main_clear_backend_supported() {
+  case "${1:-}" in tmux|herdr|rex) return 0 ;; *) return 1 ;; esac
+}
+
 # Prints one wake line for main, or nothing.
 main_tick() {
   local rec t cleared harness backend asked asked_level saved skipped told level clear_lock
@@ -352,7 +357,7 @@ main_tick() {
   told=$(marker_read main.told 2>/dev/null || true)
   harness=$(fm_meta_get "$rec" harness)
   backend=$(fm_meta_get "$rec" backend)
-  if [ "$harness" != claude ] || { [ "$backend" != tmux ] && [ "$backend" != herdr ]; }; then
+  if [ "$harness" != claude ] || ! main_clear_backend_supported "$backend"; then
     if [ "$OBS_TOKENS" -ge "$HARD" ] && [ -z "$told" ]; then
       if emit_check "$(printf 'check: supervisor-clear: main'"'"'s conversation is at %s tokens, past the %s limit, and this runtime (%s in %s) cannot be cleared automatically. Tell the captain in one line that main needs a fresh conversation (/clear).\n' \
         "$(fmt_tokens "$OBS_TOKENS")" "$(fmt_tokens "$HARD")" "${harness:-unknown}" "${backend:-unknown}")"; then
@@ -412,7 +417,7 @@ main_tick() {
 PANE_WHY=
 PANE_SCREEN=
 pane_quiet_once() {  # <backend> <target>
-  local backend=$1 target=$2 native composer
+  local backend=$1 target=$2 native composer visible
   PANE_SCREEN=
   native=$(fm_backend_busy_state "$backend" "$target" 2>/dev/null || printf 'unknown')
   if [ "$native" = busy ]; then
@@ -420,16 +425,28 @@ pane_quiet_once() {  # <backend> <target>
     return 1
   fi
   # Herdr reports the agent's own state, so there it must be exactly idle;
-  # tmux has no native state, and the rendered checks below carry the proof.
+  # Rex native state is a busy veto only, and tmux has no native state.
+  # The rendered checks below still have to pass on all three.
   if [ "$backend" = herdr ] && [ "$native" != idle ]; then
     PANE_WHY="main's pane could not be proven idle"
     return 1
   fi
-  if ! PANE_SCREEN=$(fm_backend_capture "$backend" "$target" 40 2>/dev/null); then
-    PANE_WHY="main's pane could not be read"
-    return 1
+  if [ "$backend" = rex ]; then
+    # Compare the whole styled viewport, not a tail of scrollback: Rex may
+    # have rows on screen outside the 40-line delivery probe.
+    if ! PANE_SCREEN=$(fm_backend_rex_visible_capture_vt "$target" 2>/dev/null); then
+      PANE_WHY="main's pane could not be read"
+      return 1
+    fi
+    visible=$(printf '%s' "$PANE_SCREEN" | fm_composer_strip_ansi)
+  else
+    if ! PANE_SCREEN=$(fm_backend_capture "$backend" "$target" 40 2>/dev/null); then
+      PANE_WHY="main's pane could not be read"
+      return 1
+    fi
+    visible=$PANE_SCREEN
   fi
-  if printf '%s' "$PANE_SCREEN" | grep -v '^[[:space:]]*$' | tail -12 | fm_busy_lines_match claude; then
+  if printf '%s' "$visible" | grep -v '^[[:space:]]*$' | tail -12 | fm_busy_lines_match claude; then
     PANE_WHY="main's pane shows a turn in progress"
     return 1
   fi
@@ -462,12 +479,13 @@ send_literal() {  # <backend> <target> <text>
   case "$1" in
     tmux) fm_backend_tmux_send_literal "$2" "$3" ;;
     herdr) fm_backend_herdr_send_literal "$2" "$3" ;;
+    rex) fm_backend_rex_send_literal "$2" "$3" ;;
     *) return 1 ;;
   esac
 }
 
 cmd_clear_main() {
-  local lock rec backend target recorded_at typed_at deadline saved t confirmed=0 enters=0 composer
+  local lock rec backend target recorded_at before typed_at deadline saved t confirmed=0 enters=0 composer
   [ ! -e "$FM_HOME/.fm-secondmate-home" ] || exit 0
   mkdir -p "$DIR" || exit 1
   lock="$DIR/main.clearing"
@@ -489,9 +507,10 @@ cmd_clear_main() {
   [ $((t - OBS_CALL_EPOCH)) -ge "$SETTLE" ] || skip "main made a model call in the last ${SETTLE}s"
   backend=$(fm_meta_get "$rec" backend)
   target=$(fm_meta_get "$rec" target)
-  recorded_at=$(fm_meta_get "$rec" recorded_at)
+  before=$(fm_meta_get "$rec" recorded_at)
+  case "$before" in ''|*[!0-9]*) skip "main's pane has no session-start timestamp" ;; esac
   [ "$(fm_meta_get "$rec" harness)" = claude ] || skip "main does not run on Claude"
-  case "$backend" in tmux|herdr) ;; *) skip "main's pane is on ${backend:-an unknown backend}, which this helper cannot type into" ;; esac
+  main_clear_backend_supported "$backend" || skip "main's pane is on ${backend:-an unknown backend}, which this helper cannot type into"
   [ -n "$target" ] || skip "main's pane was never recorded"
   fm_backend_target_exists "$backend" "$target" || skip "main's recorded pane was not found"
   pane_quiet "$backend" "$target" || skip "$PANE_WHY"
@@ -499,6 +518,8 @@ cmd_clear_main() {
   # record replaced while the pane was watched is not this helper's to act on.
   [ "$(marker_read main.saved 2>/dev/null || true)" = "$saved" ] || exit 0
   [ "$(fm_meta_get "$rec" target)" = "$target" ] || exit 0
+  [ "$(fm_meta_get "$rec" backend)" = "$backend" ] || exit 0
+  [ "$(fm_meta_get "$rec" recorded_at)" = "$before" ] || exit 0
   typed_at=$(now)
   send_literal "$backend" "$target" /clear || skip "typing into main's pane failed"
   log_event main "$OBS_TOKENS" typed "/clear into $backend $target"
@@ -506,16 +527,24 @@ cmd_clear_main() {
     sleep 1
     fm_backend_send_key "$backend" "$target" Enter >/dev/null 2>&1 || true
     enters=$((enters + 1))
-    deadline=$(( $(now) + CONFIRM / 3 + 1 ))
+    if [ "$backend" = rex ]; then
+      deadline=$(( $(now) + CONFIRM + 1 ))
+    else
+      deadline=$(( $(now) + CONFIRM / 3 + 1 ))
+    fi
     while [ "$(now)" -lt "$deadline" ]; do
       recorded_at=$(fm_meta_get "$rec" recorded_at)
       case "$recorded_at" in ''|*[!0-9]*) recorded_at=0 ;; esac
-      if [ "$recorded_at" -ge "$typed_at" ]; then
+      if [ "$recorded_at" -gt "$before" ] && [ "$recorded_at" -ge "$typed_at" ] &&
+        [ "$(fm_meta_get "$rec" backend)" = "$backend" ] && [ "$(fm_meta_get "$rec" target)" = "$target" ]; then
         confirmed=1
         break 2
       fi
       sleep 1
     done
+    # Do not risk submitting later, unrelated input while Rex is waiting
+    # for confirmation of the one command we sent.
+    [ "$backend" != rex ] || break
     composer=$(fm_backend_composer_state "$backend" "$target" 2>/dev/null || printf 'unknown')
     case "$composer" in pending|pending-unproven) ;; *) break ;; esac
   done

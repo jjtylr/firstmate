@@ -23,6 +23,8 @@ set -u
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/rex-fake-fixture.sh
+. "$(dirname "${BASH_SOURCE[0]}")/rex-fake-fixture.sh"
 
 CLEAR="$ROOT/bin/fm-supervisor-clear.sh"
 TMP_ROOT=$(fm_test_tmproot fm-supervisor-clear)
@@ -406,6 +408,57 @@ SH
   pass "/clear is typed once into a quiet, empty pane and confirmed by session start"
 }
 
+test_rex_main_clears_only_after_the_guard_and_confirms() {
+  local dir ids block log out
+  local -x REX_BIN_DIR FM_REX_FAKE_DIR REX_SESSION REX_BLOCK TERM_PROGRAM=rex CLAUDECODE=1
+  local -x REX_SERVER='' FM_SUPERVISOR_TARGET='' FM_SUPERVISOR_BACKEND='' TMUX='' TMUX_PANE=''
+  local -x HERDR_ENV='' HERDR_PANE_ID='' CLAUDE_CONFIG_DIR=''
+  local -x PATH="$PATH" HOME FM_HOME CLAUDE_PROJECT_DIR FM_TEST_CLEAR="$CLEAR"
+  local -x FM_SUPERVISOR_CLEAR_SETTLE=0 FM_SUPERVISOR_CLEAR_QUIET=0 FM_SUPERVISOR_CLEAR_CONFIRM=3
+  command -v jq >/dev/null 2>&1 || { echo "skip - Rex clear needs jq"; return 0; }
+  dir=$(make_case rex-main)
+  make_rex_fake "$dir/rex"
+  fm_fake_blind_ancestry "$dir/fakebin"
+  PATH="$dir/fakebin:$PATH"
+  ids=$(fake_rex "$dir/rex" new fm-test-main) || fail "could not create fake session"
+  REX_BIN_DIR="$dir/rex/bin" FM_REX_FAKE_DIR="$dir/rex/fake"
+  REX_SESSION=$(jq -r '.session_id' <<< "$ids")
+  REX_BLOCK=$(jq -r '.initial_windows[0].block_ids[0]' <<< "$ids")
+  HOME="$dir/userhome" FM_HOME="$dir/home" CLAUDE_PROJECT_DIR="$dir/home"
+  block=${REX_BLOCK#block:}
+  log="$dir/home/state/supervisor-clear/clear.log"
+  "$CLEAR" record-main || fail "session start could not record the fake Rex endpoint"
+  assert_grep 'backend=rex' "$dir/home/state/supervisor-clear/main.endpoint" "main must record its own Rex endpoint"
+  assert_grep 'harness=claude' "$dir/home/state/supervisor-clear/main.endpoint" "the recorded Rex main must be Claude"
+  write_log "$dir" "$dir/home" 205000
+  out=$("$CLEAR" tick)
+  assert_contains "$out" 'bin/fm-supervisor-clear.sh saved' "at hard size Rex main should be asked to save, not asked for a manual clear"
+  "$CLEAR" saved >/dev/null
+  printf '%s\n' "$TYPED_SCREEN" > "$dir/rex/fake/capture/$block.txt"
+  cp "$dir/rex/fake/capture/$block.txt" "$dir/rex/fake/capture/$block.vt"
+  "$CLEAR" clear-main
+  assert_absent "$dir/rex/fake/sent" "Rex must not type over a pending composer"
+  assert_absent "$dir/rex/fake/keys" "Rex must not submit someone else's input"
+  assert_grep "text is waiting in main's input box" "$log" "the Rex adapter should report the pending composer"
+  printf '%s\n' "$IDLE_SCREEN" > "$dir/rex/fake/capture/$block.txt"
+  cp "$dir/rex/fake/capture/$block.txt" "$dir/rex/fake/capture/$block.vt"
+  mv "$dir/rex/bin/rex" "$dir/rex/bin/rex-fake"
+  cat > "$dir/rex/bin/rex" <<'SH'
+#!/usr/bin/env bash
+"$(dirname "$0")/rex-fake" "$@" || exit $?
+case " $* " in
+  *' send-key '*' enter ')
+    if grep -qxF /clear "$FM_REX_FAKE_DIR/sent"; then "$FM_TEST_CLEAR" record-main; fi ;;
+esac
+SH
+  chmod +x "$dir/rex/bin/rex"
+  "$CLEAR" clear-main
+  assert_equals /clear "$(cat "$dir/rex/fake/sent")" "the Rex adapter must type /clear exactly once"
+  assert_equals enter "$(cat "$dir/rex/fake/keys")" "the Rex adapter must submit it once"
+  assert_grep $'main\t205000\tcleared\tsession start re-ran after /clear' "$log" "only a new session-start endpoint record confirms the clear"
+  pass "Rex main is asked to save and clears only in a quiet, empty pane with session-start confirmation"
+}
+
 assert_skipped_untouched() {  # <case-dir> <reason-fragment> <label>
   assert_equals "" "$(cat "$1/fake/literal")" "$3: nothing may be typed"
   assert_equals "" "$(cat "$1/fake/keys")" "$3: no key may be sent"
@@ -491,6 +544,11 @@ test_record_main_keeps_the_endpoint_it_was_given() {
   pass "record-main records main's own endpoint"
 }
 
+if [ "${1:-}" = test_rex_main_clears_only_after_the_guard_and_confirms ]; then
+  fm_test_run test_rex_main_clears_only_after_the_guard_and_confirms
+  exit
+fi
+
 fm_test_run \
   test_idle_mate_over_soft_is_restarted_on_its_profile \
   test_busy_mate_waits_until_hard \
@@ -503,6 +561,7 @@ fm_test_run \
   test_thresholds_come_from_config \
   test_secondmate_home_never_clears_itself \
   test_clear_typed_into_a_quiet_empty_pane_and_confirmed \
+  test_rex_main_clears_only_after_the_guard_and_confirms \
   test_guard_refuses_text_in_the_input_box \
   test_guard_refuses_a_turn_in_progress \
   test_guard_refuses_a_changing_pane \
