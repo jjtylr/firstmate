@@ -425,6 +425,46 @@ test_claude_refuses_shadowed_allowed_names() {
   pass "fm-spawn: an allowed name from the user config or the wrong checkout cannot substitute for the selected skill"
 }
 
+# A repository may install one skill twice, for Claude and for the other
+# harnesses, with copies that differ.
+test_claude_launches_with_the_checkouts_own_second_copy() {
+  local out
+  spawn_world claude-two-copies claude
+  rm "$PROJ_DIR/.claude/skills"
+  skill_folder "$PROJ_DIR/.claude/skills" bklit-ui
+  printf 'for Claude\n' >> "$PROJ_DIR/.claude/skills/bklit-ui/SKILL.md"
+  git -C "$PROJ_DIR" add -A
+  git -C "$PROJ_DIR" -c user.name=t -c user.email=t@t commit -qm copies
+  git -C "$PROJ_DIR" push -q origin HEAD
+  out=$(spawn_task two1 --mode direct-PR --yolo off)
+  expect_code 0 "$?" "a checkout's own two copies of a skill must not refuse the launch: $out"
+  [ ! -e "$HOME_DIR/data/two1/.claude/skills/bklit-ui" ] || fail "the checkout's own Claude copy should not be handed over twice"
+  pass "fm-spawn: a skill the checkout installs for Claude as well as for others starts with the checkout's copies"
+}
+
+# A checkout of firstmate itself carries its own copy of the shared skills.
+test_firstmate_checkout_uses_its_own_shared_skill() {
+  local out common own
+  spawn_world claude-firstmate claude
+  skill_folder "$PROJ_DIR/.agents/skills" gh-axi
+  git -C "$PROJ_DIR" add -A
+  git -C "$PROJ_DIR" -c user.name=t -c user.email=t@t commit -qm gh-axi
+  git -C "$PROJ_DIR" push -q origin HEAD
+  # Firstmate's lineage without copying its history: borrow its objects.
+  common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)
+  printf '%s/objects\n' "$common" >> "$PROJ_DIR/.git/objects/info/alternates"
+  # And this home's authority to publish to it, as a firstmate task needs.
+  git -C "$PROJ_DIR" remote add upstream https://github.com/acme/ui-kit
+  printf 'maintainer github.com/acme/ui-kit\n' > "$HOME_DIR/config/firstmate-role"
+  out=$(spawn_task own1 --mode direct-PR --yolo off)
+  expect_code 0 "$?" "a firstmate checkout's own gh-axi must not refuse the launch: $out"
+  own=$(cd "$WT_DIR/.agents/skills/gh-axi" && pwd -P)
+  grep -qx $'skill\tgh-axi\t'"$own" "$HOME_DIR/data/own1/builder-skills.tsv" ||
+    fail "a firstmate builder should get its checkout's gh-axi: $(cat "$HOME_DIR/data/own1/builder-skills.tsv")"
+  [ ! -e "$HOME_DIR/data/own1/.claude/skills/gh-axi" ] || fail "gh-axi should not be handed over twice"
+  pass "fm-spawn: a Claude builder on firstmate itself starts with its checkout's own shared skills"
+}
+
 test_pi_launch_names_exactly_its_skills() {
   local out want got wt_real
   spawn_world pi-launch pi
@@ -600,6 +640,8 @@ test_inventory_read_is_one_bounded_try_then_the_last_good_copy
 test_gh_without_a_login_on_a_checkout_home_uses_the_cached_copy
 test_claude_launch_turns_off_every_other_skill_and_plugin
 test_claude_refuses_shadowed_allowed_names
+test_firstmate_checkout_uses_its_own_shared_skill
+test_claude_launches_with_the_checkouts_own_second_copy
 test_pi_launch_names_exactly_its_skills
 test_no_inventory_changes_nothing_and_no_copy_refuses
 test_cached_inventory_reaches_the_harness

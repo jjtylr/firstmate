@@ -3541,7 +3541,8 @@ if [ -n "$DISPATCH_RULE" ]; then
   fi
 fi
 DISPATCH_RECORD="$DATA/$ID/dispatch-resolution.json"
-if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
+# A builder probe starts no task, so it has no dispatch resolution to match.
+if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
   if [ ! -e "$DISPATCH_RECORD" ]; then
     echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
     exit 1
@@ -8137,55 +8138,58 @@ preserve_relaunch_meta() {
   [ -z "${BUSY_GEN:-}" ] || echo "busy_gen=$BUSY_GEN"
   echo "spawn_gen=$SPAWN_GEN"
   # Default-off writes no traceparent= line.
+  # A builder probe creates no pane, so it has no endpoint ids to record.
+  meta_backend=$BACKEND
+  [ -z "$BUILDER_PROBE" ] || meta_backend=tmux
   # backend= is written only for a non-default (non-tmux) backend, so the
   # default path's meta stays byte-identical (absent backend= means tmux;
   # data/fm-backend-design-d7's P1 compatibility contract).
-  [ "$BACKEND" = tmux ] || echo "backend=$BACKEND"
+  [ "$meta_backend" = tmux ] || echo "backend=$meta_backend"
   # backend_detect= records which Herdr app signal auto-selected hc, so the
   # task record carries the reason, not just the result. Every other
   # selection (explicit, default, or another detected backend) writes none.
-  case "$BACKEND:${FM_BACKEND_DETECT_SIGNAL:-}" in
+  case "$meta_backend:${FM_BACKEND_DETECT_SIGNAL:-}" in
     hc:app-terminal) echo "backend_detect=$FM_BACKEND_DETECT_SIGNAL" ;;
   esac
-  if [ "$BACKEND" = herdr ]; then
+  if [ "$meta_backend" = herdr ]; then
     echo "herdr_session=$HERDR_SES"
     echo "herdr_workspace_id=$HERDR_WORKSPACE_ID"
     echo "herdr_tab_id=$HERDR_TAB_ID"
     echo "herdr_pane_id=$HERDR_PANE_ID"
   fi
-  if [ "$BACKEND" = zellij ]; then
+  if [ "$meta_backend" = zellij ]; then
     echo "zellij_session=$ZELLIJ_SES"
     echo "zellij_tab_id=$ZELLIJ_TAB_ID"
     echo "zellij_pane_id=$ZELLIJ_PANE_ID"
   fi
-  if [ "$BACKEND" = orca ]; then
+  if [ "$meta_backend" = orca ]; then
     echo "orca_worktree_id=$ORCA_WORKTREE_ID"
     echo "terminal=$ORCA_TERMINAL"
   fi
-  if [ "$BACKEND" = cmux ]; then
+  if [ "$meta_backend" = cmux ]; then
     echo "cmux_workspace_id=$CMUX_WORKSPACE_ID"
     echo "cmux_surface_id=$CMUX_SURFACE_ID"
   fi
-  if [ "$BACKEND" = paseo ]; then
+  if [ "$meta_backend" = paseo ]; then
     echo "paseo_terminal_id=$FM_PASEO_TASK_TERMINAL_ID"
     echo "paseo_workspace_id=$FM_PASEO_TASK_WORKSPACE_ID"
   fi
-  if [ "$BACKEND" = rex ]; then
+  if [ "$meta_backend" = rex ]; then
     echo "rex_server=$FM_REX_TASK_SERVER"
     echo "rex_session_id=$FM_REX_TASK_SESSION_ID"
     echo "rex_window_id=$FM_REX_TASK_WINDOW_ID"
     echo "rex_block_id=$FM_REX_TASK_BLOCK_ID"
   fi
-  if [ "$BACKEND" = t3code ]; then
+  if [ "$meta_backend" = t3code ]; then
     echo "t3_thread_id=$T"
     echo "t3_project_id=$T3CODE_PROJECT_ID"
   fi
-  if [ "$BACKEND" = tern ]; then
+  if [ "$meta_backend" = tern ]; then
     echo "tern_session_id=$TERN_SESSION_ID"
     echo "tern_tab_id=$TERN_TAB_ID"
     echo "tern_block_id=$TERN_BLOCK_ID"
   fi
-  if [ "$BACKEND" = hc ]; then
+  if [ "$meta_backend" = hc ]; then
     echo "hc_session=$HC_SES"
     echo "hc_terminal=$HC_TERMINAL"
     [ "$HC_KEEP_LEASED" = 0 ] || echo "hc_keep=1"
