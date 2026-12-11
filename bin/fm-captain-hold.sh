@@ -1347,10 +1347,11 @@ hold_on_record() {  # <task-id> <set-stamp> <jq filter>: a field of this lifecyc
 
 write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
   local id=$1 set=$2 on=$3 origin=$4 spec file="$DATA/$1/hold-on.json"
-  # The ledger's own order: the task's spec, else its origin's.
+  # The task's own spec, else the spec this lifecycle already recorded, else
+  # its origin's current spec; a recorded hold never re-reads a changed origin.
   spec=$(meta_value "$STATE/$id.meta" spec)
-  [ -n "$spec" ] || [ -z "$origin" ] || spec=$(meta_value "$STATE/$origin.meta" spec)
   [ -n "$spec" ] || spec=$(hold_on_record "$id" "$set" .spec)
+  [ -n "$spec" ] || [ -z "$origin" ] || spec=$(meta_value "$STATE/$origin.meta" spec)
   if ! { mkdir -p "$DATA/$id" \
     && jq -cn --arg set "$set" --arg on "$on" --arg spec "$spec" \
       '{set: $set, on: $on, spec: (if $spec == "" then null else $spec end)}' > "$file.tmp" \
