@@ -130,7 +130,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
 - The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
-- The home summary `state/home-summary.json` (`bin/fm-home-summary-refresh.sh`) and the holds file `state/holds.json` ([Holds file](#holds-file-stateholdsjson)).
+- The home summary `state/home-summary.json` (`bin/fm-home-summary-refresh.sh`), the holds file `state/holds.json` ([Holds file](#holds-file-stateholdsjson)), and the heartbeat `state/heartbeat.json` ([Bridge signals](#bridge-signals-configbridge-signals)).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
 
@@ -164,10 +164,32 @@ Each entry describes one hold on a work-list item, so an item can have two entri
 - `hold_reason` is the decoded reason text.
 - `hold_until` is the `YYYY-MM-DD` date the hold lifts, or null when it has none; a hold whose date has arrived has expired and is not listed.
 - `held_at` is when the hold was set, taken from the hold's own `Captain hold set:` stamp, else kept from the earlier file, else the time of the refresh that first saw it.
+- With [`config/bridge-signals`](#bridge-signals-configbridge-signals), every entry but a `limits` one also has `on`.
 - A `limits` entry's reason names the remaining percentage and the reset in Central time, its `hold_until` is the reset's Central date, and its `held_at` is when the gate went low.
 
 The file is refreshed after every hold set, release, or close in `bin/fm-captain-hold.sh`, and also at a full session start, at teardown, and on the watcher's side-band cadence, so a stale or missing file heals itself and an expired hold drops out.
 A failed refresh never changes the result of the command that triggered it.
+
+### Bridge signals (config/bridge-signals)
+
+The optional local, gitignored `config/bridge-signals` presence flag gives the Bridge the two facts it cannot otherwise read from this home: who each hold waits on, and whether the home is still awake.
+It is off by default and is not inherited by secondmate homes, so create it in each home the Bridge should watch.
+With the file absent, `state/holds.json` and the ledger waits are unchanged, and no heartbeat is written.
+
+Who a hold waits on is `josh`, `parked`, or `firstmate`.
+`bin/fm-captain-hold.sh hold --on` states it, `josh` when omitted, and a dated hold is `parked`; a [Bridge Hold](#bridge-hold-notes) states `parked`.
+It is each `state/holds.json` entry's `on` and the `on` of the hold's [ledger wait](fleet-ledger.md#waits-firstmates-scripts-know).
+An entry's `spec` is then also the spec of the task the hold was raised from, when the held item records none of its own.
+`bin/fm-holds-refresh.sh` owns how an entry's `on` and `spec` are read.
+After creating the flag, run `bin/fm-captain-hold.sh classify` once to record who the already open holds wait on, then re-hold each of firstmate's own follow-ups with `--on firstmate`.
+
+The heartbeat is `state/heartbeat.json`, `{"v": 1, "at": <ISO 8601 UTC>, "next_by": <ISO 8601 UTC>}`, written atomically, and the newest `at` wins.
+`next_by` is the latest the home expects to write the next one:
+
+- `bin/fm-wake-drain.sh` writes it before anything else, with `next_by` 60 minutes ahead, because the watcher may be stopped for the whole handling turn.
+- `bin/fm-watch.sh` writes it from its poll loop, at most once a minute, with `next_by` 5 minutes ahead.
+
+Nothing writes it when neither a turn nor the watcher runs, so a `next_by` that passes is the sign that the home has gone silent.
 
 ### Bridge hold notes
 

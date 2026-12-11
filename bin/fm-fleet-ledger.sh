@@ -354,9 +354,17 @@ wait_open() { # <task> <key> <on> <origin> <until>
   local task=$1 key=$2 on=$3 origin=$4 until=$5 row spec='' old_on old_spec old_origin
   if row=$(wait_row "$task" "$key"); then
     IFS=$'\t' read -r _ old_on old_spec old_origin <<< "$row"
-    [ "$old_on" != "$on" ] || return 0
     [ -n "$origin" ] || origin=${old_origin#-}
-    spec=${old_spec#-}
+    # A captain hold named under another spec moves: the old spec's wait is
+    # closed first, so no reader of that spec keeps it open.
+    if [ "$key" = fm:hold ] && [ -n "$SPEC_OVERRIDE" ] && [ "$SPEC_OVERRIDE" != "${old_spec#-}" ]; then
+      spec=$SPEC_OVERRIDE
+      wait_clear "$task" "$key" || return 1
+      SPEC_OVERRIDE=$spec
+    else
+      [ "$old_on" != "$on" ] || return 0
+      spec=${old_spec#-}
+    fi
   fi
   # The spec named for this wait, else the task's own, else its origin's.
   [ -z "$SPEC_OVERRIDE" ] || spec=$SPEC_OVERRIDE

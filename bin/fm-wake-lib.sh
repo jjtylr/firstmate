@@ -3643,3 +3643,38 @@ EOF
 
   return 0
 }
+
+# The home's heartbeat for the Bridge (docs/configuration.md "Bridge signals"):
+# state/heartbeat.json says when the next beat is due at the latest. Nothing
+# without config/bridge-signals. The newest `at` wins; with `yield` an equal one
+# also keeps the file. The comparison and the rename share one lock, so a slower
+# writer cannot put an older beat back. A failure never reaches the caller.
+fm_bridge_heartbeat() {  # <config-dir> <seconds-until-next> [yield]
+  local beat="$STATE/heartbeat.json" lock="$STATE/.heartbeat.lock" doc at old tmp
+  # Keeps this lock's bookkeeping from overwriting a caller's.
+  # shellcheck disable=SC2034 # set by the lock helpers
+  local FM_LOCK_HELD_PID FM_LOCK_HELD_PATH FM_LOCK_OWNER_DIR FM_LOCK_RECOVERED_PID FM_LOCK_RECLAIM_FAILED_PATH
+  [ -e "$1/bridge-signals" ] || return 0
+  doc=$(jq -nc --argjson ahead "$2" \
+    '(now | floor) as $n | {v: 1, at: ($n | todate), next_by: (($n + $ahead) | todate)}' 2>/dev/null) || return 0
+  at=${doc#*'"at":"'}
+  at=${at%%'"'*}
+  fm_lock_acquire_wait_max "$lock" 5 || return 0
+  old=
+  { IFS= read -r old < "$beat"; } 2>/dev/null || true
+  case "$old" in
+    *'"at":"'*)
+      old=${old#*'"at":"'}
+      old=${old%%'"'*}
+      if [[ $old > $at ]] || { [ "${3:-}" = yield ] && [ "$old" = "$at" ]; }; then
+        fm_lock_release "$lock" || true
+        return 0
+      fi
+      ;;
+  esac
+  if tmp=$(umask 077; mktemp "$STATE/.heartbeat.json.XXXXXX" 2>/dev/null); then
+    { printf '%s\n' "$doc" > "$tmp" && mv -f -- "$tmp" "$beat"; } 2>/dev/null || rm -f -- "$tmp"
+  fi
+  fm_lock_release "$lock" || true
+  return 0
+}
