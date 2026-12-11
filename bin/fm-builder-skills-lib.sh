@@ -376,6 +376,8 @@ fm_builder_claude_handover() {
     shift 2
   done
   rm -rf "$hand" && mkdir -p "$hand" || return 1
+  local own
+  own=$(cd "$wt" && pwd -P) || return 1
   while IFS=$'\t' read -r _ name path; do
     [ -n "$name" ] || continue
     in_checkout=0
@@ -385,7 +387,10 @@ fm_builder_claude_handover() {
       for candidate in "$root/.claude/skills/$name" "$root/.agents/skills/$name"; do
         [ -f "$candidate/SKILL.md" ] || continue
         resolved=$(cd "$candidate" && pwd -P) || return 1
-        if [ "$resolved" != "$path" ]; then
+        # The checkout's own install of the skill for Claude, which may differ
+        # from its copy for other harnesses, is the same skill.
+        if [ "$resolved" != "$path" ] &&
+          ! { [ "$candidate" = "$wt/.claude/skills/$name" ] && [ "$path" = "$own/.agents/skills/$name" ]; }; then
           printf 'error: Claude skill %s from %s shadows the selected skill at %s\n' "$name" "$resolved" "$path" >&2
           return 1
         fi

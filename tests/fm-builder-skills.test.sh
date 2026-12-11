@@ -425,6 +425,23 @@ test_claude_refuses_shadowed_allowed_names() {
   pass "fm-spawn: an allowed name from the user config or the wrong checkout cannot substitute for the selected skill"
 }
 
+# A repository may install one skill twice, for Claude and for the other
+# harnesses, with copies that differ.
+test_claude_launches_with_the_checkouts_own_second_copy() {
+  local out
+  spawn_world claude-two-copies claude
+  rm "$PROJ_DIR/.claude/skills"
+  skill_folder "$PROJ_DIR/.claude/skills" bklit-ui
+  printf 'for Claude\n' >> "$PROJ_DIR/.claude/skills/bklit-ui/SKILL.md"
+  git -C "$PROJ_DIR" add -A
+  git -C "$PROJ_DIR" -c user.name=t -c user.email=t@t commit -qm copies
+  git -C "$PROJ_DIR" push -q origin HEAD
+  out=$(spawn_task two1 --mode direct-PR --yolo off)
+  expect_code 0 "$?" "a checkout's own two copies of a skill must not refuse the launch: $out"
+  [ ! -e "$HOME_DIR/data/two1/.claude/skills/bklit-ui" ] || fail "the checkout's own Claude copy should not be handed over twice"
+  pass "fm-spawn: a skill the checkout installs for Claude as well as for others starts with the checkout's copies"
+}
+
 # A checkout of firstmate itself carries its own copy of the shared skills.
 test_firstmate_checkout_uses_its_own_shared_skill() {
   local out common own
@@ -624,6 +641,7 @@ test_gh_without_a_login_on_a_checkout_home_uses_the_cached_copy
 test_claude_launch_turns_off_every_other_skill_and_plugin
 test_claude_refuses_shadowed_allowed_names
 test_firstmate_checkout_uses_its_own_shared_skill
+test_claude_launches_with_the_checkouts_own_second_copy
 test_pi_launch_names_exactly_its_skills
 test_no_inventory_changes_nothing_and_no_copy_refuses
 test_cached_inventory_reaches_the_harness
