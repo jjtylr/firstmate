@@ -318,8 +318,24 @@ test_a_re_hold_moves_the_wait_to_the_new_spec() {
   pass "a re-hold under a new spec moves the ledger wait"
 }
 
+test_classify_keeps_a_recorded_spec_when_the_origin_changes() {
+  local home
+  home=$(signals_home classify-origin on)
+  add_item "$home" build-one
+  printf 'spec=acme/widgets#41\n' > "$home/state/source.meta"
+  run_captain "$home" hold build-one --reason "pick one" --origin source >/dev/null || fail "hold failed"
+  assert_equals '["josh","acme/widgets#41"]' "$(entry "$home" build-one)" "the hold records its origin's spec"
+  printf 'spec=acme/widgets#42\n' > "$home/state/source.meta"
+  run_captain "$home" classify >/dev/null || fail "first classify failed"
+  run_captain "$home" classify >/dev/null || fail "second classify failed"
+  assert_equals '["josh","acme/widgets#41"]' "$(entry "$home" build-one)" "classify keeps the recorded spec in holds.json"
+  assert_equals '["josh","acme/widgets#41"]' "$(wait_on "$home" build-one)" "classify keeps the recorded spec in the ledger"
+  pass "classify keeps a recorded spec when the held item has none of its own and its origin changed"
+}
+
 test_each_hold_says_who_it_waits_on_and_its_spec
 test_bridge_hold_resume_and_limits_entries
+test_classify_keeps_a_recorded_spec_when_the_origin_changes
 test_classify_records_already_open_holds_once
 test_without_the_flag_nothing_changes
 test_drain_and_watcher_write_the_heartbeat
