@@ -324,8 +324,10 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # only, at the one place every hold and every resolution passes through; the
 # origin a hold names carries its spec. Off costs one file test.
 HOLD_LEDGER_ORIGIN=
-# Who the hold being written waits on; set only with config/bridge-signals.
+# Who the hold being written waits on, and the spec holds.json will publish for
+# it; both set only with config/bridge-signals.
 HOLD_ON=
+HOLD_SPEC=
 ledger_hold() {  # <task-id> <verb> [until-date]
   local on=josh
   local -a args
@@ -336,6 +338,7 @@ ledger_hold() {  # <task-id> <verb> [until-date]
       on=${HOLD_ON:-$on}
       args=(waiting "$1" fm:hold "$on")
       [ -z "$HOLD_LEDGER_ORIGIN" ] || args+=(--origin "$HOLD_LEDGER_ORIGIN")
+      [ -z "$HOLD_SPEC" ] || args+=(--spec "$HOLD_SPEC")
       [ -z "${3:-}" ] || args+=(--until "$3")
       ;;
     resolved) args=(waiting "$1" fm:hold clear) ;;
@@ -1354,37 +1357,48 @@ write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
     && mv -f "$file.tmp" "$file"; }; then
     fail "could not record who task $id waits on"
   fi
+  HOLD_SPEC=$spec
 }
 
 command_classify() {
-  local holds id until body stamp on origin show
+  local ids id until body stamp on origin show reason
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
   [ -e "$CONFIG/bridge-signals" ] || fail "classify needs config/bridge-signals in this home"
   require_tasks_axi
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     "$SCRIPT_DIR/fm-holds-refresh.sh" || fail "could not publish the holds to classify"
-  holds=$(jq -r '.holds[] | select(.hold_kind == "captain") | "\(.item)|\(.hold_until // "")"' \
-    "$STATE/holds.json") || fail "could not read $STATE/holds.json"
-  while IFS='|' read -r id until <&3; do
+  ids=$(jq -r '.holds[] | select(.hold_kind == "captain") | .item' "$STATE/holds.json") \
+    || fail "could not read $STATE/holds.json"
+  while IFS= read -r id <&3; do
     [ -n "$id" ] || continue
     validate_slug task-id "$id"
     acquire_task_control_lock "$id"
     task_show_or_fail "$id" "task $id disappeared while being classified"
+    # The list was read before the lock: act on the hold as it stands now.
+    if [ "$(show_field "$show" state)" = "done" ] \
+      || [ "$(show_field_value "$show" hold_kind)" != captain ] \
+      || [ "$(show_field_value "$show" held)" != yes ]; then
+      release_task_control_lock
+      continue
+    fi
+    until=$(show_field_value "$show" hold_until)
     body=$(decode_shown_value "$(show_field "$show" body)") \
       || fail "could not decode the existing body for $id"
     stamp=$(body_hold_set_timestamp "$body")
     on=$(hold_on_record "$id" "$stamp" .on)
     origin=$(body_hold_origins "$body" | tail -n 1)
     if [ -z "$on" ]; then
-      on=$(jq -r --arg id "$id" 'first(.holds[] | select(.item == $id and .hold_kind == "captain") | .on)' \
-        "$STATE/holds.json") || fail "could not read $STATE/holds.json"
-      write_hold_on "$id" "$stamp" "$on" "$origin"
+      reason=$(show_field_value "$(printf '%s\n' "$show" | fm_hold_reason_decode_stream)" hold_reason)
+      on=josh
+      case "$reason" in 'Bridge Hold:'*) on=parked ;; esac
+      [ -z "$until" ] || on=parked
     fi
+    write_hold_on "$id" "$stamp" "$on" "$origin"
     HOLD_ON=$on
     HOLD_LEDGER_ORIGIN=$origin
     ledger_hold "$id" needs-decision "$until"
     release_task_control_lock
-  done 3<<< "$holds"
+  done 3<<< "$ids"
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     "$SCRIPT_DIR/fm-holds-refresh.sh" || fail "could not publish the classified holds"
   jq -r '.holds[] | select(.hold_kind == "captain") | "\(.item)\t\(.on)\t\(.hold_reason | gsub("[\n\r\t]+"; " "))"' \

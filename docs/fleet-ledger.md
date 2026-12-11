@@ -136,7 +136,7 @@ These use keys beginning `fm:`, which a status line's key can never be.
 
 | `key`         | `on`                 | Opens                                                                 | Closes |
 | ------------- | -------------------- | --------------------------------------------------------------------- | ------ |
-| `fm:hold`     | `josh`, `parked`, or `firstmate` | A task is held for the captain; `parked` when the hold has a date, and [Bridge signals](configuration.md#bridge-signals-configbridge-signals) lets a hold state who it waits on | The hold is answered, released, or reconciled |
+| `fm:hold`     | `josh`, `parked`, or `firstmate` | A task is held for the captain; `parked` when the hold has a date, and [Bridge signals](configuration.md#bridge-signals-configbridge-signals) lets a hold state who it waits on | The hold is answered, released, or reconciled; under Bridge signals, a re-hold under another spec also clears the old spec's wait before opening the new one |
 | `fm:merge`    | `josh`               | A PR is recorded as ready in a task whose merges need the captain      | The merge is recorded |
 | `fm:run`      | `firstmate`          | A session-by-session build stops                                       | The run goes on or finishes |
 | `fm:capacity` | `capacity`           | A launch is deferred because the project or the machine is at capacity | The task is launched |

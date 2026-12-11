@@ -237,9 +237,93 @@ test_drain_and_watcher_write_the_heartbeat() {
   pass "the drain writes the turn bound and the watcher beats at most once a minute"
 }
 
+# An older writer paused just before its rename, with a newer drain beat started
+# meanwhile, must not put the older beat back.
+test_a_late_older_beat_never_replaces_a_newer_one() {
+  local dir older newer i=0
+  dir="$TMP_ROOT/beat-race"
+  mkdir -p "$dir/state" "$dir/config"
+  : > "$dir/config/bridge-signals"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    mv() {
+      case "$*" in */heartbeat.json) : > "$FM_HOME/paused"; while [ ! -e "$FM_HOME/go" ]; do sleep 0.1; done ;; esac
+      command mv "$@"
+    }
+    fm_bridge_heartbeat "$FM_HOME/config" 300 yield' _ "$ROOT" &
+  older=$!
+  while [ ! -e "$dir/paused" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_present "$dir/paused" "the older writer never reached its rename"
+  sleep 1
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    fm_bridge_heartbeat "$FM_HOME/config" 3600' _ "$ROOT" &
+  newer=$!
+  sleep 1
+  : > "$dir/go"
+  wait "$older" "$newer"
+  assert_equals 3600 "$(beat_ahead "$dir/state")" "an older beat replaced a newer one"
+  pass "a late older beat never replaces a newer one"
+}
+
+# The release Bridge Resume runs, landing between classify's list of open holds
+# and its work on that task.
+test_classify_leaves_a_hold_released_meanwhile() {
+  local home real_jq
+  home=$(signals_home classify-race on)
+  add_item "$home" build-one
+  printf 'spec=acme/widgets#42\n' > "$home/state/build-one.meta"
+  run_captain "$home" hold build-one --reason "pick one" >/dev/null || fail "hold failed"
+  printf 'Go.\n' > "$home/decision.md"
+  real_jq=$(command -v jq)
+  cat > "$home/release.sh" <<EOF
+PATH="$home/fakebin:\$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" FM_HOME="$home" \
+  FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
+  "$ROOT/bin/fm-captain-hold.sh" answer build-one --decision-file "$home/decision.md" --release >/dev/null
+EOF
+  cat > "$home/fakebin/jq" <<EOF
+#!/usr/bin/env bash
+"$real_jq" "\$@"
+rc=\$?
+case "\$*" in
+  *'.hold_kind == "captain"'*)
+    if mv "$home/release.sh" "$home/release.run" 2>/dev/null; then
+      PATH="\${PATH#"$home/fakebin:"}" bash "$home/release.run" >&2 || exit 1
+    fi
+    ;;
+esac
+exit \$rc
+EOF
+  chmod +x "$home/fakebin/jq"
+  run_captain "$home" classify >/dev/null || fail "classify failed"
+  assert_present "$home/release.run" "the release never ran during classify"
+  assert_equals '[]' "$(jq -c .holds "$home/state/holds.json")" "the release did not lift the hold"
+  assert_equals null "$(wait_on "$home" build-one | jq -r '.[0]')" "classify reopened a released hold's wait"
+  pass "classify leaves a hold released while it runs"
+}
+
+test_a_re_hold_moves_the_wait_to_the_new_spec() {
+  local home
+  home=$(signals_home spec-move on)
+  add_item "$home" build-one
+  printf 'spec=acme/widgets#41\n' > "$home/state/source.meta"
+  run_captain "$home" hold build-one --reason "pick one" --origin source >/dev/null || fail "hold failed"
+  printf 'spec=acme/widgets#42\n' > "$home/state/build-one.meta"
+  run_captain "$home" hold build-one --reason "follow up" --on firstmate >/dev/null || fail "re-hold failed"
+  assert_equals '["firstmate","acme/widgets#42"]' "$(entry "$home" build-one)" "the new spec in holds.json"
+  assert_equals '["firstmate","acme/widgets#42"]' "$(wait_on "$home" build-one)" "the new spec in the ledger"
+  assert_equals null "$(jq -sr '[.[] | select(.event == "task.waiting" and .key == "fm:hold"
+    and .spec == "acme/widgets#41")] | last | .on' "$home/state/fleet-ledger.jsonl")" \
+    "the old spec's wait is still open"
+  pass "a re-hold under a new spec moves the ledger wait"
+}
+
 test_each_hold_says_who_it_waits_on_and_its_spec
 test_bridge_hold_resume_and_limits_entries
 test_classify_records_already_open_holds_once
 test_without_the_flag_nothing_changes
 test_drain_and_watcher_write_the_heartbeat
+test_a_late_older_beat_never_replaces_a_newer_one
+test_classify_leaves_a_hold_released_meanwhile
+test_a_re_hold_moves_the_wait_to_the_new_spec
 echo "fm-bridge-signals tests passed"
