@@ -219,6 +219,18 @@ test_clean_run_raises_nothing() {
   pass 'drift check: a clean run raises nothing and prints every comparison'
 }
 
+# A home that routes work through dispatch rules refuses a spawn with no
+# recorded resolution; the probe starts no task, so it needs none.
+test_probe_needs_no_dispatch_resolution() {
+  homes "main $MAIN"
+  printf '{"rules":[],"default":{"harness":"claude"}}\n' > "$MAIN/config/crew-dispatch.json"
+  run_drift
+  rm -f "$MAIN/config/crew-dispatch.json"
+  expect_code 0 "$RC" "a home with dispatch rules is probed like any other: $OUT"
+  assert_equals 0 "$(alerts)" 'and raises no alert'
+  pass 'drift check: dispatch rules do not stop the probe'
+}
+
 test_extra_skill_raises_one_alert() {
   homes "dpz $DPZ"
   FM_TEST_STICKY=turborepo run_drift
@@ -323,6 +335,7 @@ test_daily_schedule_is_defined_not_installed() {
 
 test_old_local_home_is_not_probed_with_the_checking_home_code
 test_clean_run_raises_nothing
+test_probe_needs_no_dispatch_resolution
 test_extra_skill_raises_one_alert
 test_missing_rule_raises_one_alert
 test_account_tool_raises_one_alert

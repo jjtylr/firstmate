@@ -44,7 +44,8 @@
 # repository holds plus the every lists. Impeccable always requires a spec request. A repository skill is
 # <checkout>/.agents/skills/<name>, else .claude/skills/<name>; an every skill
 # comes from FM_BUILDER_SHARED_SKILLS_DIR (this code root's .agents/skills),
-# else from the repository. A listed skill with no folder is left out, and the
+# else from the repository; a checkout of firstmate itself uses its own copy
+# first, as that is the same skill under the same name. A listed skill with no folder is left out, and the
 # launch raises one alert and goes on.
 #
 # CLAUDE. The skills Claude would not find in the checkout's own .claude/skills
@@ -67,6 +68,10 @@ FM_BUILDER_SKILLS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FM_BUILDER_SKILLS_INVENTORY_PATH=config/builder-skills.toml
 FM_BUILDER_SKILLS_PROBE_SETTINGS='{"disableAllHooks":true,"disableClaudeAiConnectors":true}'
 
+if ! declare -F fm_role_self_repo >/dev/null; then
+  # shellcheck source=bin/fm-role-lib.sh
+  . "$FM_BUILDER_SKILLS_LIB_DIR/fm-role-lib.sh"
+fi
 if ! declare -F fm_run_timed >/dev/null; then
   # shellcheck source=bin/fm-timeout-lib.sh
   . "$FM_BUILDER_SKILLS_LIB_DIR/fm-timeout-lib.sh"
@@ -285,6 +290,10 @@ fm_builder_skills_list() {
     requested=$(sed -n 's/^[[:space:]]*Skills:[[:space:]]*//p' "$spec" | tr ',\n\t' '   ')
   fi
   printf 'project\t%s\n' "$project"
+  # A checkout of firstmate itself carries its own copy of the shared skills,
+  # which Claude finds by name before any handed one.
+  local self=0
+  ! fm_role_self_repo "$wt" "$FM_BUILDER_SKILLS_LIB_DIR/.." || self=1
   {
     if [ -n "$project" ]; then
       for name in $pskills; do printf 'repo\t%s\n' "$name"; done
@@ -305,7 +314,9 @@ fm_builder_skills_list() {
       case " $requested " in *' impeccable '*) ;; *) continue ;; esac
     fi
     path=
-    if [ "$a" = every ]; then
+    if [ "$a" = every ] && [ "$self" = 1 ] && path=$(_fm_bs_repo_skill "$wt" "$name"); then
+      :
+    elif [ "$a" = every ]; then
       path=$(_fm_bs_shared_skill "$name") || path=
     else
       path=$(_fm_bs_repo_skill "$wt" "$name") || path=

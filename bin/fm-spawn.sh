@@ -3541,7 +3541,8 @@ if [ -n "$DISPATCH_RULE" ]; then
   fi
 fi
 DISPATCH_RECORD="$DATA/$ID/dispatch-resolution.json"
-if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
+# A builder probe starts no task, so it has no dispatch resolution to match.
+if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
   if [ ! -e "$DISPATCH_RECORD" ]; then
     echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
     exit 1
