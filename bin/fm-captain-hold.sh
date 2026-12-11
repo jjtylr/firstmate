@@ -21,7 +21,9 @@
 #
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
-#     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD]
+#     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
+#     [--on josh|parked|firstmate]
+#   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
@@ -57,6 +59,16 @@
 # replaces them. The reason may hold parentheses and line breaks:
 # tasks-axi refuses them, so `hold` escapes them where it writes the reason and
 # readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
+# `--on` says who the hold waits on: `josh` (the default), `parked`, or
+# `firstmate`; a dated hold is always `parked`. It takes effect only in a home
+# with config/bridge-signals (docs/configuration.md "Bridge signals"), where
+# `hold` records it with the task's spec in data/<task-id>/hold-on.json, and
+# state/holds.json and the ledger wait carry it. `classify` is the one-time
+# step for holds already open when that flag is set: it records each open
+# captain hold the way bin/fm-holds-refresh.sh reads an unrecorded one (dated or
+# from a Bridge Hold is `parked`, the rest `josh`), rewrites its ledger wait and
+# state/holds.json, and prints `<task-id>\t<on>\t<reason>` per hold. A hold
+# already recorded keeps its value, so a repeat changes nothing.
 # `--until` records the captain's own deferral date through `tasks-axi hold
 # --until`, so a "revisit later" answer is stored as a date instead of a live
 # card.
@@ -312,6 +324,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # only, at the one place every hold and every resolution passes through; the
 # origin a hold names carries its spec. Off costs one file test.
 HOLD_LEDGER_ORIGIN=
+# Who the hold being written waits on; set only with config/bridge-signals.
+HOLD_ON=
 ledger_hold() {  # <task-id> <verb> [until-date]
   local on=josh
   local -a args
@@ -319,6 +333,7 @@ ledger_hold() {  # <task-id> <verb> [until-date]
   case "$2" in
     needs-decision)
       [ -z "${3:-}" ] || on=parked
+      on=${HOLD_ON:-$on}
       args=(waiting "$1" fm:hold "$on")
       [ -z "$HOLD_LEDGER_ORIGIN" ] || args+=(--origin "$HOLD_LEDGER_ORIGIN")
       [ -z "${3:-}" ] || args+=(--until "$3")
@@ -1320,8 +1335,63 @@ EOF
   printf '%s %s %s\n' "$id" "$how" "$origin_state"
 }
 
+# data/<task-id>/hold-on.json ties who a hold waits on, and the spec its ledger
+# wait carries, to one hold lifecycle by its hold-set stamp, so a later
+# lifecycle never inherits it. bin/fm-holds-refresh.sh is its reader.
+hold_on_record() {  # <task-id> <set-stamp> <jq filter>: a field of this lifecycle's record, or nothing
+  jq -r --arg set "$2" "select(.set == \$set) | $3 // empty" "$DATA/$1/hold-on.json" 2>/dev/null || true
+}
+
+write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
+  local id=$1 set=$2 on=$3 origin=$4 spec file="$DATA/$1/hold-on.json"
+  # The ledger's own order: the task's spec, else its origin's.
+  spec=$(meta_value "$STATE/$id.meta" spec)
+  [ -n "$spec" ] || [ -z "$origin" ] || spec=$(meta_value "$STATE/$origin.meta" spec)
+  [ -n "$spec" ] || spec=$(hold_on_record "$id" "$set" .spec)
+  mkdir -p "$DATA/$id" \
+    && jq -cn --arg set "$set" --arg on "$on" --arg spec "$spec" \
+      '{set: $set, on: $on, spec: (if $spec == "" then null else $spec end)}' > "$file.tmp" \
+    && mv -f "$file.tmp" "$file" \
+    || fail "could not record who task $id waits on"
+}
+
+command_classify() {
+  local holds id until body stamp on origin show
+  [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+  [ -e "$CONFIG/bridge-signals" ] || fail "classify needs config/bridge-signals in this home"
+  require_tasks_axi
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-holds-refresh.sh" || fail "could not publish the holds to classify"
+  holds=$(jq -r '.holds[] | select(.hold_kind == "captain") | "\(.item)|\(.hold_until // "")"' \
+    "$STATE/holds.json") || fail "could not read $STATE/holds.json"
+  while IFS='|' read -r id until <&3; do
+    [ -n "$id" ] || continue
+    validate_slug task-id "$id"
+    acquire_task_control_lock "$id"
+    task_show_or_fail "$id" "task $id disappeared while being classified"
+    body=$(decode_shown_value "$(show_field "$show" body)") \
+      || fail "could not decode the existing body for $id"
+    stamp=$(body_hold_set_timestamp "$body")
+    on=$(hold_on_record "$id" "$stamp" .on)
+    origin=$(body_hold_origins "$body" | tail -n 1)
+    if [ -z "$on" ]; then
+      on=$(jq -r --arg id "$id" 'first(.holds[] | select(.item == $id and .hold_kind == "captain") | .on)' \
+        "$STATE/holds.json") || fail "could not read $STATE/holds.json"
+      write_hold_on "$id" "$stamp" "$on" "$origin"
+    fi
+    HOLD_ON=$on
+    HOLD_LEDGER_ORIGIN=$origin
+    ledger_hold "$id" needs-decision "$until"
+    release_task_control_lock
+  done 3<<< "$holds"
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-holds-refresh.sh" || fail "could not publish the classified holds"
+  jq -r '.holds[] | select(.hold_kind == "captain") | "\(.item)\t\(.on)\t\(.hold_reason | gsub("[\n\r\t]+"; " "))"' \
+    "$STATE/holds.json"
+}
+
 command_hold() {
-  local id=${1:-} title='' reason='' repo='' origin='' until='' show state existing_title body='' hold_kind hold_set occurrence
+  local id=${1:-} title='' reason='' repo='' origin='' until='' on='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
@@ -1332,6 +1402,8 @@ command_hold() {
       --repo) shift; repo=${1:-} ;;
       --origin) shift; origin=${1:-} ;;
       --until) shift; until=${1:-} ;;
+      --on) shift; on=${1:-}
+        case "$on" in josh|parked|firstmate) ;; *) fail "--on must be josh, parked, or firstmate: $on" ;; esac ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1410,6 +1482,12 @@ command_hold() {
   task_show_or_fail "$id" "task $id disappeared while recording its hold-set stamp"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id did not retain its hold-set stamp"
+  # Recorded before the hold, which rewrites state/holds.json.
+  if [ -e "$CONFIG/bridge-signals" ]; then
+    HOLD_ON=${on:-josh}
+    [ -z "$until" ] || HOLD_ON=parked
+    write_hold_on "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" "$HOLD_ON" "$origin"
+  fi
   if [ -n "$until" ]; then
     tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
       || hold_status=$?
@@ -2632,6 +2710,7 @@ command_open() {  # <task-id> [--identity] [--distinguish-absent]
 
 case "${1:-}" in
   hold) shift; command_hold "$@" ;;
+  classify) shift; command_classify "$@" ;;
   answer) shift; command_answer "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;

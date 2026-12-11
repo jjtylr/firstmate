@@ -3643,3 +3643,29 @@ EOF
 
   return 0
 }
+
+# The home's heartbeat for the Bridge (docs/configuration.md "Bridge signals"):
+# state/heartbeat.json says when the next beat is due at the latest. Nothing
+# without config/bridge-signals. The newest `at` wins; with `yield` an equal one
+# also keeps the file. A failure never reaches the caller.
+fm_bridge_heartbeat() {  # <config-dir> <seconds-until-next> [yield]
+  local beat="$STATE/heartbeat.json" doc at old tmp
+  [ -e "$1/bridge-signals" ] || return 0
+  doc=$(jq -nc --argjson ahead "$2" \
+    '(now | floor) as $n | {v: 1, at: ($n | todate), next_by: (($n + $ahead) | todate)}' 2>/dev/null) || return 0
+  at=${doc#*'"at":"'}
+  at=${at%%'"'*}
+  old=
+  { IFS= read -r old < "$beat"; } 2>/dev/null || true
+  case "$old" in
+    *'"at":"'*)
+      old=${old#*'"at":"'}
+      old=${old%%'"'*}
+      [[ ! $old > $at ]] || return 0
+      [ "${3:-}" != yield ] || [ "$old" != "$at" ] || return 0
+      ;;
+  esac
+  tmp=$(umask 077; mktemp "$STATE/.heartbeat.json.XXXXXX" 2>/dev/null) || return 0
+  { printf '%s\n' "$doc" > "$tmp" && mv -f -- "$tmp" "$beat"; } 2>/dev/null || rm -f -- "$tmp"
+  return 0
+}

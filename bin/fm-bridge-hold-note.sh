@@ -16,7 +16,9 @@
 #        bin/fm-holds-refresh.sh resolves it) and holds it for the captain through
 #        bin/fm-captain-hold.sh hold, with a reason naming the Bridge Hold. When
 #        no item exists yet it first adds a queued item for the spec. A repeat
-#        of an active hold changes nothing.
+#        of an active hold changes nothing. The hold is passed as `--on parked`
+#        (docs/configuration.md "Bridge signals"): Josh's own Hold asks him
+#        nothing.
 # resume lifts the hold on each held item for the spec through
 #        bin/fm-captain-hold.sh answer --release. When no item for the spec is
 #        held it changes nothing and appends one `check: bridge-hold` wake that
@@ -142,7 +144,7 @@ case "$verb" in
         || { echo "fm-bridge-hold-note: could not add an item for $spec" >&2; exit 1; }
     fi
     if ! captain_open "$id"; then
-      "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" >/dev/null \
+      "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" --on parked >/dev/null \
         || { echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1; }
     fi
     # A running build worker stops at its turn end (the session-runner pass).

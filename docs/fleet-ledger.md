@@ -102,7 +102,7 @@ A task can have several waits open at once.
 | `on`         | Meaning                                                   | Written by |
 | ------------ | --------------------------------------------------------- | ---------- |
 | `josh`       | The captain must answer or approve                        | A captain hold; a ready PR in a task whose merges need the captain |
-| `parked`     | The captain set a later date, so nobody should chase it   | A captain hold with a deferral date |
+| `parked`     | The captain set a later date, so nobody should chase it   | A captain hold with a deferral date, or one stated `parked` |
 | `architect`  | A planning answer                                         | A worker's tag |
 | `reviewer`   | A review, by a person or an agent                         | A PR parked on review; a worker's tag |
 | `firstmate`  | Firstmate must act                                        | A `needs-decision` or `blocked` line with no tag; a stopped session-by-session build |
@@ -136,7 +136,7 @@ These use keys beginning `fm:`, which a status line's key can never be.
 
 | `key`         | `on`                 | Opens                                                                 | Closes |
 | ------------- | -------------------- | --------------------------------------------------------------------- | ------ |
-| `fm:hold`     | `josh` or `parked`   | A task is held for the captain; `parked` when the hold has a date      | The hold is answered, released, or reconciled |
+| `fm:hold`     | `josh`, `parked`, or `firstmate` | A task is held for the captain; `parked` when the hold has a date, and [Bridge signals](configuration.md#bridge-signals-configbridge-signals) lets a hold state who it waits on | The hold is answered, released, or reconciled |
 | `fm:merge`    | `josh`               | A PR is recorded as ready in a task whose merges need the captain      | The merge is recorded |
 | `fm:run`      | `firstmate`          | A session-by-session build stops                                       | The run goes on or finishes |
 | `fm:capacity` | `capacity`           | A launch is deferred because the project or the machine is at capacity | The task is launched |

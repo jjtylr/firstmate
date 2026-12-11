@@ -379,6 +379,14 @@ WATCHER_BEAT_AT=$SECONDS
 watcher_beat_touch() {
   touch "$STATE/.last-watcher-beat"
   WATCHER_BEAT_AT=$SECONDS
+  [ ! -e "$CONFIG/bridge-signals" ] || bridge_beat_tick
+}
+# The Bridge's heartbeat (docs/configuration.md "Bridge signals"), at most once
+# a minute across watcher restarts, due again within five minutes.
+bridge_beat_tick() {
+  [ "$(age_of "$STATE/.last-bridge-beat")" -ge 60 ] || return 0
+  touch "$STATE/.last-bridge-beat"
+  fm_bridge_heartbeat "$CONFIG" 300 yield
 }
 # Called synchronously at step boundaries: a stuck step cannot refresh liveness.
 # Short cycles keep their cycle-top-only beacon writes. A command substitution

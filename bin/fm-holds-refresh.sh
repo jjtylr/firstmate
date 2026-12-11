@@ -21,6 +21,13 @@
 # spec is the item's recorded spec (spec= in state/<id>.meta), else the spec its
 # body names on a "Spec <issue URL>" or "Spec <owner>/<repo>#<n>" line, else null.
 #
+# With config/bridge-signals (docs/configuration.md "Bridge signals"), each
+# entry but a limits one also carries `on`, and spec is the item's recorded
+# spec, else the spec of the origin its hold was raised from, else the body
+# line. `on` is `parked` for a dated hold or a kind other than captain, else
+# what data/<id>/hold-on.json (bin/fm-captain-hold.sh) records for this hold's
+# stamp, else `parked` for a Bridge Hold and `josh` for the rest.
+#
 # While the Claude limits gate reads low (fm_claude_limits_gate in
 # bin/fm-claude-limits-lib.sh; this script reads state/claude-limits.json and
 # never writes it), each waiting Claude item also gets one display-only entry
@@ -106,15 +113,16 @@ holds_fail() {
 # Turn the decoded `tasks-axi list` rows into the holds document. Arguments:
 # previous file, state directory, now (UTC), today (local date), and for the
 # limits entries the crew harness, reason, date, and held_at (an empty reason
-# adds none). Rows after a `@@limits` line are the queued and in-flight items
+# adds none), then the data directory and 1 when config/bridge-signals is set.
+# Rows after a `@@limits` line are the queued and in-flight items
 # the limits entries are chosen from.
-holds_document() {  # <previous-file> <state-dir> <now> <today> [<crew-harness> <reason> <until> <held-at>]
+holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <reason> <until> <held-at> <data-dir> <signals>
   perl -MJSON::PP -e '
     use strict;
     use warnings;
     binmode STDIN, ":encoding(UTF-8)";
     binmode STDOUT, ":encoding(UTF-8)";
-    my ($previous, $state, $now, $today, $crew, $lreason, $luntil, $lheld) = @ARGV;
+    my ($previous, $state, $now, $today, $crew, $lreason, $luntil, $lheld, $data, $signals) = @ARGV;
     $lreason //= "";
     my $json = JSON::PP->new->allow_nonref->canonical;
     my %kept;
@@ -159,6 +167,14 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> [<crew-harness> 
       }
       return $spec;
     }
+    sub hold_on_record {
+      my ($id, $stamp) = @_;
+      open(my $fh, "<", "$data/$id/hold-on.json") or return {};
+      local $/;
+      my $rec = eval { JSON::PP->new->utf8->decode(<$fh>) };
+      close $fh;
+      return (ref($rec) eq "HASH" && ($rec->{set} // "") eq $stamp) ? $rec : {};
+    }
     # A queued item waits when it would start on Claude; an in-flight one when
     # the session runner marked it waiting and its turn is not running.
     sub limits_waiting {
@@ -201,10 +217,20 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> [<crew-harness> 
       next if defined $until && $until le $today;
       my $body = $row{body} // "";
       my $held_at = $body =~ /^Captain hold set:[ \t]*(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?)[ \t]*$/m ? $1 : undef;
+      my %extra;
+      my $spec;
+      if ($signals) {
+        my $rec = hold_on_record($id, $held_at // "");
+        $extra{on} = ($kind ne "captain" || defined $until) ? "parked"
+          : $rec->{on} // ($reason =~ /^Bridge Hold:/ ? "parked" : "josh");
+        my @origins = $body =~ /^Captain hold origin: (\S+)$/mg;
+        $spec = meta_field($id, "spec") // $rec->{spec};
+        $spec //= meta_field($origins[-1], "spec") if @origins;
+      }
       $held_at //= $kept{join("\0", $id, $kind, $reason)} // $now;
       push @holds, {
-        item => $id, spec => spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,
-        hold_until => $until, held_at => $held_at,
+        item => $id, spec => $spec // spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,
+        hold_until => $until, held_at => $held_at, %extra,
       };
     }
     print $json->encode({written_at => $now, holds => [@holds, @limits]}), "\n";
@@ -234,7 +260,7 @@ limits_rows() {
 }
 
 holds_refresh_once() {
-  local rows doc now today
+  local rows doc now today signals
   mkdir -p "$STATE" 2>/dev/null || holds_fail "state directory is unavailable: $STATE"
   trap holds_cleanup EXIT
   trap 'exit 129' HUP
@@ -248,8 +274,10 @@ holds_refresh_once() {
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   today=$(date +%Y-%m-%d)
   limits_rows
+  signals=
+  [ ! -e "$CONFIG/bridge-signals" ] || signals=1
   doc=$({ printf '%s\n' "$rows" | fm_hold_reason_decode_stream; printf '@@limits\n%s\n' "$LIMITS_ROWS"; } \
-    | holds_document "$HOLDS_FILE" "$STATE" "$now" "$today" "${LIMITS_ARGS[@]}") \
+    | holds_document "$HOLDS_FILE" "$STATE" "$now" "$today" "${LIMITS_ARGS[@]}" "$DATA" "$signals") \
     || holds_fail "could not build the holds document"
   printf '%s\n' "$doc" | jq -e '(.written_at | type) == "string" and (.holds | type) == "array"' \
     >/dev/null 2>&1 || holds_fail "the holds document is malformed"

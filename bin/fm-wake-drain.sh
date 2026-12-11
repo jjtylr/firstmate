@@ -17,6 +17,8 @@
 # locked drain rotates such leftovers away before doing anything else.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
+# With config/bridge-signals, every drain first writes the home's heartbeat
+# with the next one due within an hour (docs/configuration.md "Bridge signals").
 # With config/wake-packet, append at most 1900 bytes of current local worker
 # context after ordinary main presentation; discard it on error or a 4s bound.
 set -u
@@ -265,6 +267,10 @@ case "${1:-}" in
     ;;
   *) echo "usage: fm-wake-drain.sh [--ack-through SEQUENCE --recovery-generation GENERATION]" >&2; exit 2 ;;
 esac
+
+# First thing in a handling turn, before any acknowledgement: the watcher may be
+# stopped for as long as this turn runs.
+fm_bridge_heartbeat "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" 3600
 
 [ "$ACTOR" != branch ] || require_branch_eligible_rows || exit 1
 
