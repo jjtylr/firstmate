@@ -1348,11 +1348,12 @@ write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
   spec=$(meta_value "$STATE/$id.meta" spec)
   [ -n "$spec" ] || [ -z "$origin" ] || spec=$(meta_value "$STATE/$origin.meta" spec)
   [ -n "$spec" ] || spec=$(hold_on_record "$id" "$set" .spec)
-  mkdir -p "$DATA/$id" \
+  if ! { mkdir -p "$DATA/$id" \
     && jq -cn --arg set "$set" --arg on "$on" --arg spec "$spec" \
       '{set: $set, on: $on, spec: (if $spec == "" then null else $spec end)}' > "$file.tmp" \
-    && mv -f "$file.tmp" "$file" \
-    || fail "could not record who task $id waits on"
+    && mv -f "$file.tmp" "$file"; }; then
+    fail "could not record who task $id waits on"
+  fi
 }
 
 command_classify() {
