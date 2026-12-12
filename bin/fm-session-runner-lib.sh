@@ -2694,9 +2694,17 @@ fm_session_runner_task() {
   # The runner closes the finished session's pause itself, by the status
   # reader's own rule, so the ledger's fm:pause wait closes with it.
   if [ -n "$pause" ]; then
-    _fm_sr_pause_close "$config" "$state" "$id" "$n" "$now" "$pause" "$pdone" ${but:+"$but"} || { printf 'held\n'; return 0; }
-    # Kept until a session starts, so a stop in between never loses them.
-    fm_session_runner_set "$state" "$id" "pause_words=$(status_line_note "$pause")"
+    # Its words are kept before the close, until a session starts, so a pass
+    # that ends or a stop in between never loses them; a pause whose words
+    # cannot be kept stays open.
+    fm_session_runner_set "$state" "$id" "pause_words=$(status_line_note "$pause")" \
+      || { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
+    _fm_sr_pause_close "$config" "$state" "$id" "$n" "$now" "$pause" "$pdone" ${but:+"$but"} || {
+      fm_session_runner_set "$state" "$id" pause_words= || true
+      _fm_sr_held_note "$state" "$id" "$now"
+      printf 'held\n'
+      return 0
+    }
   fi
 
   lines=

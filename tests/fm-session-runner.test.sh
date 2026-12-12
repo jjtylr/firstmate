@@ -3011,7 +3011,7 @@ start_build() {
 }
 
 test_closable_pause_keeps_its_held_time_and_words() {
-  local words='waiting for develop to be rebuilt before the next session'
+  local orig words='waiting for develop to be rebuilt before the next session'
   # Three hours worked, then eight paused: the pause's time is not worked time.
   pause_build
   session_three_pauses 1 paused "$words"
@@ -3036,7 +3036,36 @@ test_closable_pause_keeps_its_held_time_and_words() {
   assert_contains "$(last_call)" "Session 3 ended with this pause, which the runner closed: \"$words\"." "and its note carries the pause's words"
   assert_equals '' "$(rec pause_words)" 'which are dropped once a session has them'
   ledger_off
-  pass "a closable pause's time is left out of the hour cap, and its words reach the next session across a stop"
+  # Words that cannot be kept keep the pause open.
+  pause_build
+  session_three_pauses 1 paused "$words"
+  orig=$(declare -f fm_session_runner_set)
+  eval "$(printf '%s\n' "$orig" | sed '1s/fm_session_runner_set/_real_runner_set/')"
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  fm_session_runner_set() { case " $* " in *' pause_words='[!\ ]*) return 1 ;; esac; _real_runner_set "$@"; }
+  assert_equals held "$(run_task $((T0 + 3 * HOUR + 300)))" "a pause whose words cannot be kept holds the run"
+  eval "$orig"
+  assert_equals 3 "$(rec session)" 'no session starts'
+  assert_equals 0 "$(runner_closes)" 'and the pause is not closed'
+  assert_contains "$(status_declared_wait_line "$STATE/w1.status")" "$words" 'it stays open'
+  ledger_off
+  # A pass that ends just after closing the pause: the words are kept, and
+  # the next pass starts the session with them.
+  pause_build
+  session_three_pauses 1 paused "$words"
+  orig=$(declare -f fm_wake_status_append_self_announced)
+  eval "$(printf '%s\n' "$orig" | sed '1s/fm_wake_status_append_self_announced/_real_self_announced/')"
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  fm_wake_status_append_self_announced() { _real_self_announced "$@"; exit 1; }
+  ( run_task $((T0 + 3 * HOUR + 300)) >/dev/null )
+  eval "$orig"
+  assert_equals 1 "$(runner_closes)" 'the pass closed the pause before it ended'
+  assert_equals "$words" "$(rec pause_words)" 'with its words already kept'
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR + 600))
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 600)))" 'the next pass starts the next session'
+  assert_contains "$(last_call)" "Session 3 ended with this pause, which the runner closed: \"$words\"." "and its note carries the pause's words"
+  ledger_off
+  pass "a closable pause's time is left out of the hour cap, and its words reach the next session across a stop or an ended pass"
 }
 
 test_pause_closes_only_while_it_is_still_the_open_pause() {

@@ -185,6 +185,7 @@ Risk: none.
 
 - Review round 2 (session 6, Opus 5.5 medium):
   - R2.1: the ask record is written `staged` before the stop is, and becomes `pending` (or `failed`) only after the report and the stop's ledger records. A later pass that finds it still `staged` writes the report if missing and the stop's ledger record if the ledger lacks one at that time (`_fm_sr_ledger_has_stop`, so the Bridge never sees two stops), and moves the wait to firstmate with the stop's time and the question. Passes hold the runner's lock, so `staged` seen by a later pass always means the stopping pass ended. `told` is written only after the wait has moved and the wake is queued, so a pass that ends between them repeats that step (a second wake at worst) instead of losing it. Test: `test_stop_left_part_way_is_settled_by_the_next_pass`, which fails on the round-one code.
+  - R2.2: the pause's words are kept in the run record before the close, and a pass whose save fails holds with the pause still open. A close that then fails drops the words again, so a later session never carries a pause it did not end with. Test: two new cases in `test_closable_pause_keeps_its_held_time_and_words` (a failed save holds; a pass that ends right after the close leaves the words for the next pass's session), the first failing on the round-one code.
 
 ## Tried and failed
 
@@ -237,6 +238,6 @@ Risk: none.
 ## Review round 2
 
 - [x] R2.1. partial: The ask record exists before the stop and wait are durable, and the told state follows the wait move
-- [ ] R2.2. partial: The pause's words are saved before its close, and a failed save keeps the pause open
+- [x] R2.2. partial: The pause's words are saved before its close, and a failed save keeps the pause open
 - [ ] R2.3. partial: Close only the pause that is still current, with no gap for a same-key pause
 - [ ] R2.4. partial: Held time ends at the line that releases the hold
