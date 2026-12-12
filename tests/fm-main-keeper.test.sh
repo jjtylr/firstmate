@@ -94,6 +94,14 @@ case " \$* " in
     # A launch that hangs before Rex sees it, or whose answer is lost after
     # Rex opened the window.
     while [ -e "$W/hang-launch" ]; do sleep 0.2; done
+    # Once, Rex opens the window and answers, and then the named folder
+    # refuses the keeper's next write of its launch record.
+    if blockdir=\$(cat "$W/block-pending-write" 2>/dev/null) && rm -f "$W/block-pending-write"; then
+      rc=0
+      "$W/guard/rex" "\$@" || rc=\$?
+      mkdir -p "\$blockdir/.pending.tmp"
+      exit "\$rc"
+    fi
     if [ -e "$W/lose-launch-reply" ]; then
       "$W/guard/rex" "\$@" >/dev/null 2>&1
       exit 1
@@ -665,6 +673,29 @@ test_a_launch_whose_answer_is_lost_is_found_not_repeated() {
   pass "a launch whose answer is lost is found by its label, never repeated"
 }
 
+launch_labeled() {  # <home>: windows still carrying a launch label firstmate-k<launch>
+  rex_test_cli api call -s "$(cat "$1/.rex-session")" session.view \
+    | jq -r '[(.windows // [])[]? | select((.label // "") | test("^firstmate-k[0-9]+$"))] | length'
+}
+
+test_a_failed_record_after_launch_keeps_the_window_findable() {
+  local home
+  home=$(new_home lostwrite)
+  printf '%s\n' "$home/state/main-keeper" >"$W/block-pending-write"
+  keeper "$home" tick
+  [ -d "$home/state/main-keeper/.pending.tmp" ] || fail "the stand-in did not block the record's write"
+  [ -z "$(sed -n 's/^target=//p' "$home/state/main-keeper/pending")" ] || fail "a record that could not be written still named a window"
+  assert_equals 1 "$(launch_labeled "$home")" "a window whose record could not be written lost the label that finds it"
+  rmdir "$home/state/main-keeper/.pending.tmp"
+  rex_test_wait_for 150 lock_live "$home" || fail "the window Rex opened never ran main"
+  settle "$home"
+  assert_equals 1 "$(events "$home" started)" "a failed record after the launch led to a second start"
+  assert_equals 1 "$(launch_windows "$home")" "a failed record after the launch led to a second window"
+  assert_equals 1 "$(main_blocks "$home")" "the found window was not labeled as main"
+  assert_equals 1 "$(events "$home" ok)" "the found start was not recorded as a success"
+  pass "a launch whose record cannot be written after Rex answers keeps its label, and is found, never repeated"
+}
+
 test_no_launch_without_its_record() {
   local home
   home=$(new_home norecord)
@@ -900,6 +931,7 @@ test_the_pass_lock_belongs_to_the_process_doing_the_pass
 test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch
 test_a_backward_wall_clock_does_not_stretch_the_claim_lock
 test_a_launch_whose_answer_is_lost_is_found_not_repeated
+test_a_failed_record_after_launch_keeps_the_window_findable
 test_no_launch_without_its_record
 test_failed_starts_and_their_limits
 test_a_damaged_start_log_is_ignored_and_dropped

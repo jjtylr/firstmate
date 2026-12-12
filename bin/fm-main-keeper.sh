@@ -457,8 +457,8 @@ alive_at() {
 # before Rex is asked for a window, naming the launch (`launch=<id>`; the
 # window is created labeled `firstmate-k<id>`) and the session asked
 # (`session=`, empty for a new session of this home's label). Once Rex's
-# answer names the block, `target=` and `window=` are added and the window is
-# relabeled `firstmate`. A pass that finds a record with no target looks for
+# answer names the block, `target=` and `window=` are added and, only once
+# that is recorded, the window is relabeled `firstmate`. A pass that finds a record with no target looks for
 # that label (pending_resolve): found, the record is completed; read in full
 # and not found once LAUNCH_GRACE_SECONDS have passed, Rex made no window and
 # it is a failed start; a read that fails decides nothing. So a lost or late
@@ -647,7 +647,8 @@ EOF
     return 0
   fi
   write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s\ntarget=%s\nwindow=%s' \
-    "$(kv "$DIR/pending" at)" "$launch" "$(kv "$DIR/pending" session)" "$(fm_backend_rex_target "$sid" "$bid")" "$wid")" || true
+    "$(kv "$DIR/pending" at)" "$launch" "$(kv "$DIR/pending" session)" "$(fm_backend_rex_target "$sid" "$bid")" "$wid")" \
+    || return 0  # Unrecorded: the window keeps its launch label, so a later pass finds it.
   finish_window "$sid" "$wid" "$bid"
   return 0
 }
