@@ -230,3 +230,10 @@ Risk: none.
 - [x] R1.17. Test: brief asks Risk on every entry
 - [x] R1.18. Test: model reasons in the report and every build session record
 - [x] R1.19. D3 is firstmate's post-merge check
+
+## Review round 2
+
+- [ ] R2.1. partial: The ask record exists before the stop and wait are durable, and the told state follows the wait move
+- [ ] R2.2. partial: The pause's words are saved before its close, and a failed save keeps the pause open
+- [ ] R2.3. partial: Close only the pause that is still current, with no gap for a same-key pause
+- [ ] R2.4. partial: Held time ends at the line that releases the hold
