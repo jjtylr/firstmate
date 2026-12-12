@@ -784,11 +784,29 @@ fm_backend_target_of_meta() {  # <meta-file>
     [ -n "$terminal" ] && { printf '%s' "$terminal"; return 0; }
   fi
   if [ "$backend" = bridge ]; then
-    terminal=$(fm_meta_get "$meta" bridge_folder)
-    [ -n "$terminal" ] && { printf '%s' "$terminal"; return 0; }
+    # Only the task's own canonical folder: a misplaced pointer resolves to
+    # no target (never the window name), so nothing steers or probes another
+    # home's runner through it.
+    fm_backend_bridge_folder_of_meta "$meta" || true
+    return 0
   fi
   window=$(fm_meta_get "$meta" window)
   [ -n "$window" ] && printf '%s' "$window"
+}
+
+# fm_backend_bridge_folder_of_meta <meta-file> [task-id]: print a bridge
+# record's runner folder only when it is exactly <id>.bridge beside the record,
+# in the record's own resolved directory, and not a symlink; otherwise print
+# nothing and return 1. The task id defaults to the record's file name. Both
+# the shared target resolver and endpoint validation use this one check.
+fm_backend_bridge_folder_of_meta() {  # <meta-file> [task-id]
+  local meta=$1 id=${2-} folder dir
+  [ -n "$id" ] || { id=${meta##*/}; id=${id%.meta}; }
+  [ -n "$id" ] || return 1
+  folder=$(fm_backend_meta_exact_value "$meta" bridge_folder) || return 1
+  dir=$(cd "$(dirname -- "$meta")" 2>/dev/null && pwd -P) || return 1
+  [ -n "$dir" ] && [ "$folder" = "$dir/$id.bridge" ] && [ ! -L "$folder" ] || return 1
+  printf '%s' "$folder"
 }
 
 # fm_backend_validate_task_endpoint: validate a task cleanup record entirely
@@ -1078,13 +1096,7 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
       # The runner's task folder is exactly <id>.bridge beside this record, in
       # this home's own state directory (resolved), and never a symlink: a
       # pointer anywhere else could close or steer another home's runner.
-      thread=$(fm_backend_meta_exact_value "$meta" bridge_folder) || thread=
-      if [ -n "$thread" ]; then
-        recorded_session=$(cd "$(dirname -- "$meta")" 2>/dev/null && pwd -P) || recorded_session=
-        if [ -z "$recorded_session" ] || [ "$thread" != "$recorded_session/$id.bridge" ] || [ -L "$thread" ]; then
-          thread=
-        fi
-      fi
+      thread=$(fm_backend_bridge_folder_of_meta "$meta" "$id") || thread=
       if [ "$window" != "fm-$id" ] || [ -z "$thread" ]; then
         echo "REFUSED: Bridge endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
         return 1

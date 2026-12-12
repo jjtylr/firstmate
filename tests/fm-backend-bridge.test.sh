@@ -689,6 +689,38 @@ test_endpoint_validation() {
   pass "fm-backend.sh: validates a bridge record only against its own canonical task folder beside it, never another place or a symlink, and maps the folder back"
 }
 
+test_misplaced_folder_resolves_nothing() {
+  local out rc a_vars a_folder sends b_meta
+  # Home A runs the task's runner.
+  br_case foreign-a fo
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  br_run 'fm_backend_send_text_submit bridge "$1" "first message" 1 0 0 >/dev/null' "$STATE/$ID.bridge"
+  a_vars=("$C" "$STATE" "$DATA" "$CFG" "$HOMEDIR" "$FB")
+  a_folder=$(sed -n 's/^bridge_folder=//p' "$STATE/$ID.meta")
+  sends=$(wc -l < "$a_folder/fake-sends.log" 2>/dev/null | tr -d ' ')
+  # Home B holds a record for the same task id whose pointer names A's folder.
+  br_case foreign-b fo
+  b_meta="$STATE/$ID.meta"
+  cp "${a_vars[1]}/$ID.meta" "$b_meta"
+  chmod 600 "$b_meta"
+  out=$(br_run 'fm_backend_target_of_meta "$1"; echo "rc=$?"' "$b_meta")
+  [ "$out" = "rc=0" ] || fail "the shared resolver gives a misplaced pointer no target, got '$out'"
+  out=$(br_run 'fm_backend_resolve_selector "$1" "$2"' "$ID" "$STATE" 2>&1) && fail "selector resolution must refuse a misplaced pointer: $out"
+  out=$(br_env "$ROOT/bin/fm-send.sh" "$ID" "steer for B only" 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "fm-send.sh must not deliver through a misplaced pointer: $out"
+  [ "$(wc -l < "$a_folder/fake-sends.log" 2>/dev/null | tr -d ' ')" = "$sends" ] || fail "A's runner received nothing from B"
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  case "$out" in *"state: idle"*|*"bridge-native"*) fail "B's crew state must not read A's runner: $out" ;; esac
+  # A's own record, beside its folder, resolves.
+  out=$(br_run 'fm_backend_target_of_meta "$1"' "${a_vars[1]}/$ID.meta")
+  [ "$out" = "$a_folder" ] || fail "A's own record resolves to its folder, got '$out'"
+  C=${a_vars[0]}; STATE=${a_vars[1]}; DATA=${a_vars[2]}; CFG=${a_vars[3]}; HOMEDIR=${a_vars[4]}; FB=${a_vars[5]}
+  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit A"
+  pass "bridge: a record whose folder pointer names another home's runner resolves to no target, so fm-send.sh and crew state never reach that runner"
+}
+
 test_watcher_reports_a_dead_runner() {
   local out rc key folder pid wpid i
   br_case watcher wt
@@ -846,6 +878,7 @@ test_ask_wait_against_the_wedge_threshold() {
 BR_TESTS=(
   test_capability_row
   test_endpoint_validation
+  test_misplaced_folder_resolves_nothing
   test_spawn_records_and_hides_the_token
   test_refusals_start_nothing
   test_failed_start_cleans_up
