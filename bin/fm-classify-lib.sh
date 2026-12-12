@@ -2568,6 +2568,7 @@ window_to_task() {
             window=*) mw=${line#window=} ;;
             terminal=*) mt=${line#terminal=} ;;
             t3_thread_id=*) t3_thread=${line#t3_thread_id=} ;;
+            bridge_folder=*) t3_thread=${line#bridge_folder=} ;;
           esac
         done < "$meta"
       } 2>/dev/null

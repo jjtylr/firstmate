@@ -435,6 +435,28 @@ EOF
   pass "flag on: waiting --at records the wait at the time it names, as a stop's own time"
 }
 
+test_bridge_ask_wait_key() {
+  local out rc key
+  make_case on-bridge-ask on
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off --spec acme/sample#7 2>&1) \
+    || fail "spawn failed: $out"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" bridge:ask:toolu_01Ab-c_9 josh \
+    || fail "a Bridge build's ask wait was refused"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" bridge:ask:toolu_01Ab-c_9 josh || fail "repeating it failed"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" bridge:ask:toolu_01Ab-c_9 clear || fail "closing it failed"
+  assert_equals "{\"event\":\"task.waiting\",\"task\":\"$TASK\",\"spec\":\"acme/sample#7\",\"key\":\"bridge:ask:toolu_01Ab-c_9\",\"on\":\"josh\"}
+{\"event\":\"task.waiting\",\"task\":\"$TASK\",\"spec\":\"acme/sample#7\",\"key\":\"bridge:ask:toolu_01Ab-c_9\",\"on\":null}" \
+    "$(ledger_rows 'select(.event == "task.waiting") | del(.v, .ts, .at)')" "the ask's two records"
+  assert_equals '["at","event","key","on","spec","task","ts","v"]' \
+    "$(ledger_rows 'select(.event == "task.waiting") | keys' | jq -sc 'unique | .[]')" \
+    "the ask records carry exactly these members"
+  for key in bridge:ask: bridge:ask:a:b 'bridge:ask:a b' bridge:ask:a.b bridge:other:x bridge:askx; do
+    out=$(in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" "$key" josh 2>&1) && rc=0 || rc=$?
+    expect_code 2 "$rc" "the key '$key' must be refused: $out"
+  done
+  pass "flag on: a Bridge build's ask wait (bridge:ask:<tool-use id>) opens and closes once, and other bridge: shapes are refused"
+}
+
 # A brief for another task of the case's home, with extra lines in its spec.
 write_brief() {  # <task> <firstmate-spec-line>...
   local task=$1
@@ -551,6 +573,7 @@ test_flag_off_writes_nothing
 test_tagged_worker_status_lines_open_and_close_waits
 test_cleanup_closes_waits_left_open
 test_script_wait_takes_its_time
+test_bridge_ask_wait_key
 test_review_worker_takes_the_spec_of_what_it_reviews
 test_review_worker_reads_the_spec_a_pull_request_closes
 test_spawn_reads_and_requires_a_spec

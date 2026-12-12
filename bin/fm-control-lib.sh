@@ -503,6 +503,9 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
 #     on the verified server, while an unreachable server reads `unreadable`.
 #     The proof re-reads the thread, but exit and relaunch refuse before it:
 #     V2 has no session stop and a thread cannot host a replacement.
+#   bridge has a local absence verdict: `missing` means the runner's task
+#     folder or its state file is gone; a runner gone while a process it
+#     recorded still runs reads `ambiguous`, never absent.
 #   tmux CANNOT. `list-windows -a` describes only the server the CURRENT
 #     process addresses (its TMUX_TMPDIR/socket), and a task's record does not
 #     carry the endpoint's socket identity - so a different but running server
@@ -549,6 +552,16 @@ fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta]
         alive) printf 'alive\t' ;;
         missing) printf 'gone\t' ;;
         *) printf 'unproven\tthe T3 server could not be reached to re-read thread %s' "$target" ;;
+      esac
+      ;;
+    bridge)
+      # The runner's task folder and state file are local: with neither
+      # there, no runner was ever started in it or its record is gone.
+      case "$(fm_backend_bridge_agent_state "$target")" in
+        dead) printf 'dead\t' ;;
+        alive) printf 'alive\t' ;;
+        missing) printf 'gone\t' ;;
+        *) printf 'unproven\tthe builder runner'"'"'s state in %s could not be read, or a process it recorded still runs' "$target" ;;
       esac
       ;;
     *)

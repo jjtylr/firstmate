@@ -28,6 +28,9 @@
 #                                fm:run
 #   bin/fm-tier.sh               step_up (a whole job moved one tier up)
 #   bin/fm-captain-hold.sh       waiting fm:hold
+#   bin/backends/bridge.sh       waiting bridge:ask:<tool-use id> (a Bridge
+#                                build's open permission ask, read by
+#                                bin/fm-watch.sh from the runner's state)
 #
 # Usage:
 #   fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model>
@@ -46,8 +49,8 @@
 #   fm-fleet-ledger.sh stopped <task> <reason> [<at>]
 #   fm-fleet-ledger.sh review_started <task> <reviewed-task|-> <pr-url|-> <round|->
 #   fm-fleet-ledger.sh review_findings <task> <round> <to-fix> <filed> <partial> [<at>]
-#   fm-fleet-ledger.sh waiting <task> <fm:name> <on|clear> [--spec <spec>]
-#                      [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]
+#   fm-fleet-ledger.sh waiting <task> <fm:name|bridge:ask:<id>> <on|clear>
+#                      [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]
 #
 # Every record's spec is the task's spec= line in state/<task>.meta, which
 # bin/fm-spawn.sh writes; waiting --spec names it for a task with no record yet.
@@ -84,7 +87,8 @@
 # key; resolved, captain-held, and a ship's or scout's done or failed close it.
 # A paused line opens the one wait fm:pause, which the next event closes unless
 # it is a resolved line for another key. waiting records a wait a firstmate
-# script knows, under a key that begins fm:, which a status key cannot. Those
+# script knows, under a key that begins fm: or bridge:ask:, which a status key
+# cannot; a bridge:ask: key ends in a tool-use id of [A-Za-z0-9_-]. Those
 # are remembered in state/.<task>.fleet-ledger-waits (key, on, spec, origin),
 # so opening an open wait again with the same `on` and clearing one that is not
 # open write nothing, and a clearing record carries its opening's spec.
@@ -115,7 +119,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -206,8 +210,11 @@ case "$cmd" in
     ;;
   waiting)
     { [ "$#" -ge 4 ] && task_ok "$2"; } || usage
-    case "$3" in fm:?*) ;; *) usage ;; esac
-    case "${3#fm:}" in *[!a-z0-9-]*) usage ;; esac
+    case "$3" in
+      fm:?*) case "${3#fm:}" in *[!a-z0-9-]*) usage ;; esac ;;
+      bridge:ask:?*) case "${3#bridge:ask:}" in *[!A-Za-z0-9_-]*) usage ;; esac ;;
+      *) usage ;;
+    esac
     [ "$4" = clear ] || on_ok "$4" || usage
     WAIT_TASK=$2 WAIT_KEY=$3 WAIT_ON=$4
     shift 4

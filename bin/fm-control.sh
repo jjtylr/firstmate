@@ -65,6 +65,10 @@
 #              Refused on t3code before anything is sent: T3's `/mcp` tools
 #              have no session stop (bin/fm-control-lib.sh
 #              fm_control_backend_exit_supported); interrupt ends its turn.
+#              On bridge, exit is the builder runner's close, confirmed only
+#              when the runner reports a clean close and no process it
+#              recorded is still alive; an uncertain close refuses with the
+#              pids it left (docs/bridge-backend.md).
 #   relaunch   Transactionally replace the running agent with a new one, in the
 #              SAME worktree - and the same endpoint whenever that endpoint
 #              still exists - on the same or a newly chosen
@@ -490,9 +494,9 @@ fm_control_harness_supported "$HARNESS" \
 FM_COMPOSER_HARNESS=$HARNESS
 
 fm_backend_validate "$BACKEND" || exit 1
-if [ "$BACKEND" = t3code ]; then
-  fm_backend_runtime_check t3code || exit 1
-fi
+case "$BACKEND" in
+  t3code|bridge) fm_backend_runtime_check "$BACKEND" || exit 1 ;;
+esac
 
 # --- shared helpers ---------------------------------------------------------
 
@@ -768,6 +772,27 @@ deliver_interrupt() {
     printf '%s' "${cancel:-unconfirmed}"
     return 0
   fi
+  # A Bridge build's runner ends the turn itself and answers which turn it
+  # interrupted (working, needs-you, idle). The Agent SDK fires no Stop hook
+  # for an interrupt, as a Claude pane fires none for Escape, so an ended turn
+  # is recorded idle the way fm-send's Claude Escape path records it
+  # (source fm-interrupt, no turn-ended notification).
+  if [ "$BACKEND" = bridge ]; then
+    cancel=$(fm_backend_bridge_native_interrupt "$T") \
+      || die "interrupt was not delivered to task $ID on $BACKEND"
+    case "$cancel" in
+      working|needs-you)
+        if [ -f "$STATE/$ID.busy-gen" ]; then
+          "$SCRIPT_DIR/fm-busy-event.sh" apply "$STATE" "$ID" idle \
+            --current-gen --source fm-interrupt --event interrupt >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+    INTERRUPT_ARMED=yes
+    INTERRUPT_HAZARD=none
+    printf 'was=%s' "${cancel:-unknown}"
+    return 0
+  fi
   prepare_interrupt_ack
   send_interrupt_keys
   if [ "$INTERRUPT_ARMED" = no ]; then
@@ -879,6 +904,21 @@ do_exit() {
   fm_control_backend_exit_supported "$BACKEND" \
     || die "task $ID runs on the $BACKEND backend, whose T3 Orchestrator V2 tools have no session stop, so 'exit' cannot stop its agent; 'interrupt' ends the running turn and teardown archives the thread"
   state=$(agent_state)
+  # A Bridge build has no exit command to type: the runner's close ends the
+  # session and every process the CLI started. Whatever the runner reads now,
+  # running, gone, or never started, exit claims it stopped only on the
+  # adapter's positive proof of a clean close by the recorded runner with
+  # nothing it recorded still running; anything else refuses, naming why.
+  if [ "$BACKEND" = bridge ]; then
+    fm_backend_kill bridge "$T" || die "exit-refused $ID: the builder's session could not be proven closed (above); its worktree may still be held"
+    if [ "$state" = alive ]; then
+      retire_busy_incarnation
+      printf 'stopped'
+    else
+      printf 'already-stopped'
+    fi
+    return 0
+  fi
   case "$state" in
     dead)
       printf 'already-stopped'
