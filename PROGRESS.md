@@ -297,3 +297,9 @@ Last good commit: the commit that adds this section.
 - Main had no new commits to take in.
 
 Last good commit: the commit that adds this section.
+
+## Review round 2 fix check
+
+- [ ] F2.1. Session lock owner: a sidecar with the live pid and a garbage start value must read as indeterminate, not reclaimable
+- [ ] F2.10. Keeper fence: bound the fence and the Rex call watchdog by a clock that cannot step backward
+- [ ] F2.11. Keeper launch: a failed post-launch pending write must not rename away the label that recovers the window
