@@ -898,20 +898,42 @@ fm_session_lock_pid_blocks_reclaim() {  # <pid> [lock-file]
 # possibly another harness, which the identity match alone would take for the
 # owner. A start time is fixed for a process's whole life, unlike the file's
 # time. Anything indeterminate - no record (a lock published before the record
-# existed), a record naming another pid, a tagged Windows pid, a start time it
-# cannot read - answers false and leaves the ordinary verdict.
+# existed), a record naming another pid, a tagged Windows pid, a recorded or
+# current start time that is not a well-formed one of the same shape, a start
+# time it cannot read - answers false and leaves the ordinary verdict.
 fm_session_lock_pid_other_incarnation() {  # <pid> <lock-file>
-  local pid=$1 rec=$2-incarnation line rec_pid rec_start now
+  local pid=$1 rec=$2-incarnation line rec_pid rec_start now kind
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   declare -F fm_pid_start_time >/dev/null || return 1
   [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
   IFS= read -r line < "$rec" 2>/dev/null || return 1
   rec_pid=${line%% *}
   rec_start=${line#* }
-  [ "$rec_pid" = "$pid" ] && [ "$rec_start" != "$line" ] && [ -n "$rec_start" ] || return 1
+  [ "$rec_pid" = "$pid" ] && [ "$rec_start" != "$line" ] || return 1
+  fm_session_lock_start_kind "$rec_start" || return 1
+  kind=$FM_SESSION_LOCK_START_KIND
   now=$(fm_pid_start_time "$pid") || return 1
-  [ -n "$now" ] || return 1
+  fm_session_lock_start_kind "$now" || return 1
+  [ "$FM_SESSION_LOCK_START_KIND" = "$kind" ] || return 1
   [ "$now" != "$rec_start" ]
+}
+
+# Classify a start-time value as one of the two shapes fm_pid_start_time
+# prints: "proc" for Linux's "proc-starttime=<ticks>", "lstart" for ps's
+# "Www Mmm dd hh:mm:ss yyyy". Anything else - empty, garbage, truncated - is
+# not a process identity and returns 1, so a record holding it is
+# indeterminate rather than proof of a different process. Two values are
+# compared only when they are the same shape, because the two sources never
+# agree on the same process.
+fm_session_lock_start_kind() {  # <value>; sets FM_SESSION_LOCK_START_KIND
+  FM_SESSION_LOCK_START_KIND=
+  if [[ $1 =~ ^proc-starttime=[0-9]{1,20}$ ]]; then
+    FM_SESSION_LOCK_START_KIND=proc
+  elif [[ $1 =~ ^[A-Z][a-z]{2}\ [A-Z][a-z]{2}\ {1,2}[0-9]{1,2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [0-9]{4}$ ]]; then
+    FM_SESSION_LOCK_START_KIND=lstart
+  else
+    return 1
+  fi
 }
 
 # --- trusted same-session identity -------------------------------------------

@@ -1853,6 +1853,15 @@ test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
   printf '%s %s\n' "$(( holder + 1 ))" "$start" > "$dir/state/.lock-incarnation"
   got=$(inspect)
   [ "$got" = 'held blocks' ] || fail "a record naming another pid was taken as proof of reuse: '$got'"
+  # A record naming the live pid with a start value that is not a well-formed
+  # start time of the same shape proves nothing, so the live owner still holds.
+  local garbage
+  for garbage in 'garbage' 'x' '0' 'proc-starttime=12' 'Sat Dec 12 13:06:41' 'Thu Jan  1 00:00:00 2026 extra'; do
+    printf '%s %s
+' "$holder" "$garbage" > "$dir/state/.lock-incarnation"
+    got=$(inspect)
+    [ "$got" = 'held blocks' ] || fail "a record with the live pid and start value '$garbage' was taken as proof of reuse: '$got'"
+  done
   # A real acquisition: refused against the matching record, taken against a
   # record of another incarnation, and it records its own incarnation first.
   printf '%s %s\n' "$holder" "$start" > "$dir/state/.lock-incarnation"
@@ -1860,6 +1869,11 @@ test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
   env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
     "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
   expect_code 1 "$rc" "fm-lock.sh took a lock from its live recorded owner: $(cat "$dir/state/acquire.out")"
+  printf '%s garbage\n' "$holder" > "$dir/state/.lock-incarnation"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
+  expect_code 1 "$rc" "fm-lock.sh took a lock from its live owner on a garbage start value: $(cat "$dir/state/acquire.out")"
   printf '%s Thu Jan  1 00:00:00 2026\n' "$holder" > "$dir/state/.lock-incarnation"
   rc=0
   env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
