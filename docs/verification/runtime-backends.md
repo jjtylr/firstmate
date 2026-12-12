@@ -3237,7 +3237,7 @@ It passes only on a real bad-reference read: a missing service-account Keychain 
 
 ### Supervision
 
-`tests/fm-backend-bridge-supervision-live-e2e.test.sh` ran on 2026-12-12 with the same versions, in two isolated Firstmate homes with their own fleet ledgers.
+`tests/fm-backend-bridge-supervision-live-e2e.test.sh` last ran on 2026-12-12 with the same Claude Code, SDK and Treehouse versions and the builder runner from ripplez at 1744042b (after the registration fix, jjtylr/ripplez#682), in two isolated Firstmate homes with their own fleet ledgers, with a twelve-character task id (`svbridge51ba`).
 In one, a real `fm-spawn.sh --backend bridge`, the hooks it wrote, the real runner, and the real CLI on ripplez's stand-in Messages API (a synthetic key, no account, retries off), with a disposable Bridge so a permission ask could open; in the other, the real `fm-spawn.sh` on the default backend's fake pane, with Claude's hook commands from the written settings run for each event.
 After each step it read the busy reading, the hook record (state, source, event, and whether its generation was the one armed), the turn-ended notification, the background record, one `fm-watch.sh` run's wake (drained and acknowledged as firstmate does), and the ledger records the step added.
 Both homes read the same at every step:
@@ -3255,11 +3255,12 @@ closed | busy=idle | record=idle claude-hook session-end gen-current | turn-ende
 
 The first prompt ran with no trust step.
 The SDK fired no `Stop` hook for the interrupt, as a pane fires none for Escape; the interrupt's idle record is firstmate's own, as `fm-send.sh`'s Claude Escape path writes it.
+The ask opened, so the disposable Bridge took the twelve-character id's registration.
 While the ask was open, crew state read `blocked` on the captain (`on=josh`), the watcher woke nobody, and it wrote the ask's two ledger lines with exactly the members, in the order, the Bridge's own work-record test writes as firstmate's:
 
 ```text
-{"v":2,"ts":1797065042,"at":1797065042,"event":"task.waiting","task":"<task>","spec":"acme/sample#7","key":"bridge:ask:toolu_172bf543919d44bda624","on":"josh"}
-{"v":2,"ts":1797065083,"at":1797065083,"event":"task.waiting","task":"<task>","spec":"acme/sample#7","key":"bridge:ask:toolu_172bf543919d44bda624","on":null}
+{"v":2,"ts":1797073511,"at":1797073511,"event":"task.waiting","task":"svbridge51ba","spec":"acme/sample#7","key":"bridge:ask:toolu_afcd3fa9c49c41f29dc7","on":"josh"}
+{"v":2,"ts":1797073551,"at":1797073551,"event":"task.waiting","task":"svbridge51ba","spec":"acme/sample#7","key":"bridge:ask:toolu_afcd3fa9c49c41f29dc7","on":null}
 ```
 
 ## tern
