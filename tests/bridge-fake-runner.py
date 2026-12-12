@@ -15,7 +15,9 @@ Knobs (environment):
   FM_BRIDGE_FAKE_CLOSE      uncertain: a close leaves that child running and reports it (exit 3)
   FM_BRIDGE_FAKE_SESSION    the SDK session id a fresh start reports (default fake-session-<n>)
 
-A message whose text holds HOLD keeps its turn working until an interrupt; any other ends in a moment.
+A message whose text holds HOLD keeps its turn working until an interrupt; one holding ASK <id>
+opens a permission ask with tool-use id <id> (turn needs-you, on josh) until an interrupt; any other
+ends in a moment.
 """
 
 from __future__ import annotations
@@ -102,7 +104,16 @@ class Fake:
         self.write(turn="working", step="thinking", last_frame_at=now())
         with open(self.folder / "fake-sends.log", "a") as fh:
             fh.write(json.dumps({"text": text}) + "\n")
-        if "HOLD" not in text:
+        asked = [w for w in text.split() if w] if "ASK " in text else []
+        if asked:
+            used = asked[asked.index("ASK") + 1]
+            self.write(
+                turn="needs-you",
+                on="josh",
+                ask={"id": f"{used}:{self.state['incarnation']}", "tool_use_id": used, "since": now(),
+                     "card": None},
+            )
+        elif "HOLD" not in text:
             self.turn_task = asyncio.create_task(self.finish_turn())
         return ident
 
@@ -110,7 +121,12 @@ class Fake:
         was = self.state["turn"]
         if self.turn_task is not None:
             self.turn_task.cancel()
-        self.write(turn="stopped" if was in ("working", "needs-you") else self.state["turn"], step=None)
+        self.write(
+            turn="stopped" if was in ("working", "needs-you") else self.state["turn"],
+            step=None,
+            on=None,
+            ask=None,
+        )
         return was
 
     async def close(self) -> dict[str, object]:

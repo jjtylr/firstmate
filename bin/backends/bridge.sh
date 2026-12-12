@@ -468,6 +468,48 @@ fm_backend_bridge_wait_ready() {  # <folder> <launched-pid> <old-incarnation> <s
   return 1
 }
 
+# fm_backend_bridge_open_ask <folder>: print the tool-use id of the permission
+# ask the runner shows open, and succeed, only while the runner runs, its turn
+# is needs-you, its wait is on josh, and the id is one ledger key can carry
+# ([A-Za-z0-9_-]). A runner gone with an ask still in its file has none open.
+fm_backend_bridge_open_ask() {  # <folder>
+  local folder=$1 used
+  [ "$(fm_backend_bridge_probe "$folder")" = needs-you ] || return 1
+  used=$(fm_backend_bridge_state_get "$folder" \
+    'if .on == "josh" and (.ask | type) == "object" then (.ask.tool_use_id // empty) else empty end') || return 1
+  case "$used" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+  printf '%s' "$used"
+}
+
+# fm_backend_bridge_ask_sync <state-dir> <config-dir> <id> <folder>: keep the
+# fleet ledger's wait for a Bridge build's open ask in step with the runner's
+# state file (docs/fleet-ledger.md, "Waits firstmate's scripts know"). An ask
+# that opens
+# writes task.waiting bridge:ask:<tool-use id> on josh; one that ends, or is
+# replaced by another, writes its closing record. The key last written is kept
+# in <folder>/ledger-ask, so a change is written once and nothing else is read
+# from the ledger's own files. bin/fm-watch.sh calls this once a poll for each
+# bridge task; with config/fleet-ledger absent the ledger writes nothing.
+fm_backend_bridge_ask_sync() {  # <state-dir> <config-dir> <id> <folder>
+  local state=$1 config=$2 id=$3 folder=$4 now='' was='' ledger
+  [ -d "$folder" ] || return 0
+  now=$(fm_backend_bridge_open_ask "$folder") || now=
+  { IFS= read -r was < "$folder/ledger-ask"; } 2>/dev/null || was=
+  [ "$now" != "$was" ] || return 0
+  ledger="$FM_BACKEND_LIB_DIR/fm-fleet-ledger.sh"
+  if [ -n "$was" ]; then
+    FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config \
+      "$ledger" waiting "$id" "bridge:ask:$was" clear >/dev/null 2>&1 || return 1
+  fi
+  if [ -n "$now" ]; then
+    FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config \
+      "$ledger" waiting "$id" "bridge:ask:$now" josh >/dev/null 2>&1 || return 1
+    printf '%s\n' "$now" > "$folder/ledger-ask"
+  else
+    rm -f "$folder/ledger-ask"
+  fi
+}
+
 # There is no pane: bin/fm-spawn.sh's launch-time typing helpers land here.
 fm_backend_bridge_send_literal() {
   echo "error: backend=bridge has no pane to type into" >&2

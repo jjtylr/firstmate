@@ -437,6 +437,54 @@ test_watcher_reports_a_dead_runner() {
   pass "fm-watch.sh on bridge: a runner gone without a close wakes firstmate once as a dead agent, not a wedge"
 }
 
+test_open_ask_is_a_wait_on_the_captain() {
+  local out rc folder wpid i
+  br_case ask ak
+  : > "$CFG/fleet-ledger"
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout --backend bridge --spec acme/sample#7 2>&1); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  folder="$STATE/$ID.bridge"
+  out=$(br_run 'fm_backend_send_text_submit bridge "$1" "ASK toolu_01Fake-ask_9" 1 0 0' "$folder")
+  [ "$out" = empty ] || fail "the message reaches the runner, got '$out'"
+  [ "$(br_state .turn)" = needs-you ] || fail "the fake opened its ask"
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  assert_contains "$out" "state: blocked" "crew state reads an open ask as blocked"
+  assert_contains "$out" "on=josh" "crew state says whom the build waits on"
+  assert_contains "$out" "toolu_01Fake-ask_9" "crew state names the ask"
+  # One watcher run: its per-poll read writes the wait; nothing else wakes it.
+  br_env env FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    "$ROOT/bin/fm-watch.sh" > "$C/watch1.out" 2>&1 &
+  wpid=$!
+  printf '%s\n' "$wpid" >> "$C/pids"
+  for i in $(seq 1 100); do
+    [ -f "$folder/ledger-ask" ] && break
+    kill -0 "$wpid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  assert_equals "{\"event\":\"task.waiting\",\"task\":\"$ID\",\"spec\":\"acme/sample#7\",\"key\":\"bridge:ask:toolu_01Fake-ask_9\",\"on\":\"josh\"}" \
+    "$(jq -c 'select(.event == "task.waiting") | del(.v, .ts, .at)' "$STATE/fleet-ledger.jsonl")" \
+    "the watcher records the open ask as the ledger's wait on josh"
+  # A second read with the ask still open writes nothing more.
+  br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || fail "a repeated read failed"
+  [ "$(jq -c 'select(.event == "task.waiting")' "$STATE/fleet-ledger.jsonl" | wc -l | tr -d ' ')" = 1 ] \
+    || fail "an ask still open is recorded once"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" interrupt 2>&1); rc=$?
+  expect_code 0 "$rc" "interrupt$'\n'$out"
+  assert_contains "$out" "cancel=was=needs-you" "the interrupt ends the waiting turn"
+  br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || fail "the closing read failed"
+  assert_equals "{\"event\":\"task.waiting\",\"task\":\"$ID\",\"spec\":\"acme/sample#7\",\"key\":\"bridge:ask:toolu_01Fake-ask_9\",\"on\":null}" \
+    "$(jq -c 'select(.event == "task.waiting") | del(.v, .ts, .at)' "$STATE/fleet-ledger.jsonl" | tail -n 1)" \
+    "the ask's end closes the wait"
+  assert_absent "$folder/ledger-ask" "nothing is remembered once the ask closed"
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  case "$out" in *"state: blocked"*) fail "an ended ask no longer blocks: $out" ;; esac
+  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit"
+  pass "bridge: an open ask is crew state blocked on josh and the ledger wait bridge:ask:<id>, closed once when it ends"
+}
+
 fm_test_run \
   test_capability_row \
   test_endpoint_validation \
@@ -447,5 +495,6 @@ fm_test_run \
   test_control_and_crew_state \
   test_relaunch_fresh_and_resume \
   test_watcher_reports_a_dead_runner \
+  test_open_ask_is_a_wait_on_the_captain \
   test_teardown_clean_and_uncertain \
   test_bridge_unreachable_same_view
