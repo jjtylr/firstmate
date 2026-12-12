@@ -2620,10 +2620,9 @@ test_stop_left_part_way_is_settled_by_the_next_pass() {
   real_wake=$(declare -f fm_wake_append)
   for where in report pending; do
     stop_case session-cap >/dev/null
+    # shellcheck disable=SC2329 # the pass calls the stand-ins.
     case "$where" in
-      # shellcheck disable=SC2329 # the pass calls the stand-in.
       report) _fm_sr_write_report() { exit 1; } ;;
-      # shellcheck disable=SC2329 # the pass calls the stand-in.
       pending) fm_session_runner_ask_set() { case " $* " in *' state=pending '*) exit 1 ;; esac; _fm_sr_kv_write "$(_fm_sr_ask_rec "$1" "$2")" "${@:3}"; } ;;
     esac
     # The pass runs in a subshell, as a pass that ends ends only itself.
@@ -3138,6 +3137,7 @@ test_held_time_ends_where_the_hold_did() {
   reset
   printf 'max-hours=3\n' > "$CONFIG/session-runner"
   session_one
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
   assert_equals held "$(_fm_sr_captain_held() { return 0; }; run_task $((T0 + HOUR + 300)))" 'a captain hold holds the run'
   printf 'working [at=%s]: still here\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
   FM_TEST_NEXT_START=$((T0 + 3 * HOUR + 300))
