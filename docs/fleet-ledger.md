@@ -85,7 +85,7 @@ A one-conversation spec build's checklist is read about once a minute, so its `t
 `build.step_up` members: `item` is the stuck item's key, `R2` for a second review round moved up because round one's fixes were only partly done, or `null` when the whole job moved one worker tier up; `from` and `to` are model ids, and `from` is `null` when the earlier model is not recorded.
 
 `build.stopped` members: `reason` is the runner's own sentence, capped at 2000 characters.
-A stop also opens the wait `fm:run` on `firstmate`.
+A stop also opens the wait `fm:run`, with the same `at` as the `build.stopped` record, so a reader finds the stop's reason by that time.
 
 `review.started` members: the record's `task` is the reviewing worker, `of` is the reviewed task's id when this home holds that task, else `null`, `pr` is the reviewed pull request's URL, or `null`, and `round` is the number of the round this review opens: one more than the rounds already handed to the reviewed task, or `null` when `of` is.
 `review.findings` and `review.done` are about the reviewed build's task.
@@ -103,9 +103,9 @@ A task can have several waits open at once.
 | ------------ | --------------------------------------------------------- | ---------- |
 | `josh`       | The captain must answer or approve                        | A captain hold; a ready PR in a task whose merges need the captain |
 | `parked`     | The captain set a later date, so nobody should chase it   | A captain hold with a deferral date, or one stated `parked` |
-| `architect`  | A planning answer                                         | A worker's tag |
+| `architect`  | A planning answer                                         | A worker's tag; a session-by-session build stopped where only its plan can fix it |
 | `reviewer`   | A review, by a person or an agent                         | A PR parked on review; a worker's tag |
-| `firstmate`  | Firstmate must act                                        | A `needs-decision` or `blocked` line with no tag; a stopped session-by-session build |
+| `firstmate`  | Firstmate must act                                        | A `needs-decision` or `blocked` line with no tag; a session-by-session build stopped where firstmate must act, or whose question to its architect could not be sent |
 | `job`        | The worker's own run, check, or command                   | A worker's tag |
 | `other-work` | Another spec, task, or PR must land first                 | A worker's tag |
 | `capacity`   | This machine has no room to start the task                | A launch deferred for capacity |
@@ -138,7 +138,7 @@ These use keys beginning `fm:`, which a status line's key can never be.
 | ------------- | -------------------- | --------------------------------------------------------------------- | ------ |
 | `fm:hold`     | `josh`, `parked`, or `firstmate` | A task is held for the captain; `parked` when the hold has a date, and [Bridge signals](configuration.md#bridge-signals-configbridge-signals) lets a hold state who it waits on | The hold is answered, released, or reconciled; under Bridge signals, a re-hold under another spec also clears the old spec's wait before opening the new one |
 | `fm:merge`    | `josh`               | A PR is recorded as ready in a task whose merges need the captain      | The merge is recorded |
-| `fm:run`      | `firstmate`          | A session-by-session build stops                                       | The run goes on or finishes |
+| `fm:run`      | `architect` or `firstmate` | A session-by-session build stops: on `architect` for a stop only the spec's plan can fix, moved to `firstmate` when the question cannot be sent, else on `firstmate` ([Session-by-session builds](configuration.md#session-by-session-builds-configsession-runner)) | The run goes on (`go-on`) or finishes |
 | `fm:capacity` | `capacity`           | A launch is deferred because the project or the machine is at capacity | The task is launched |
 
 A captain hold is a backlog task with its own id, which is the record's `task`.

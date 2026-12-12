@@ -47,7 +47,7 @@
 #   fm-fleet-ledger.sh review_started <task> <reviewed-task|-> <pr-url|-> <round|->
 #   fm-fleet-ledger.sh review_findings <task> <round> <to-fix> <filed> <partial> [<at>]
 #   fm-fleet-ledger.sh waiting <task> <fm:name> <on|clear> [--spec <spec>]
-#                      [--origin <task>] [--until <YYYY-MM-DD>]
+#                      [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]
 #
 # Every record's spec is the task's spec= line in state/<task>.meta, which
 # bin/fm-spawn.sh writes; waiting --spec names it for a task with no record yet.
@@ -115,7 +115,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -150,6 +150,7 @@ cmd=${1:-}
 SPEC_OVERRIDE=''
 WAIT_ORIGIN=''
 WAIT_UNTIL=''
+WAIT_AT=now
 case "$cmd" in
   dispatched) { [ "$#" -eq 6 ] && task_ok "$2"; } || usage ;;
   relaunched) { [ "$#" -eq 5 ] && task_ok "$2"; } || usage ;;
@@ -216,6 +217,7 @@ case "$cmd" in
         --spec) SPEC_OVERRIDE=$2 ;;
         --origin) task_ok "$2" || usage; WAIT_ORIGIN=$2 ;;
         --until) WAIT_UNTIL=$2 ;;
+        --at) num_ok "$2" || usage; WAIT_AT=$2 ;;
         *) usage ;;
       esac
       shift 2
@@ -371,7 +373,7 @@ wait_open() { # <task> <key> <on> <origin> <until>
   [ -n "$spec" ] || spec_of "$task" spec
   [ -n "$spec" ] || [ -z "$origin" ] || spec_of "$origin" spec
   SPEC_OVERRIDE=$spec
-  append task.waiting "$task" now \
+  append task.waiting "$task" "$WAIT_AT" \
     '{key: $key, on: $on} + (if $origin == "" then {} else {origin: $origin} end) + (if $until == "" then {} else {until: $until} end)' \
     --arg key "$key" --arg on "$on" --arg origin "$origin" --arg until "$until" || return 1
   wait_save "$task" "$key" "$key"$'\t'"$on"$'\t'"${spec:--}"$'\t'"${origin:--}"
@@ -384,7 +386,7 @@ wait_clear() { # <task> <key>
   IFS=$'\t' read -r _ _ spec origin <<< "$row"
   SPEC_OVERRIDE=${spec#-}
   origin=${origin#-}
-  append task.waiting "$task" now \
+  append task.waiting "$task" "$WAIT_AT" \
     '{key: $key, on: null} + (if $origin == "" then {} else {origin: $origin} end)' \
     --arg key "$key" --arg origin "$origin" || status=1
   SPEC_OVERRIDE=''

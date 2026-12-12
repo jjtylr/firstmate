@@ -136,7 +136,7 @@ Risk: none.
 
 - [x] 1. A finished session's pause gets its next session
 - [x] 2. Build sessions start on the dispatch file's model
-- [ ] 3. A stop only a plan can fix goes to the architect
+- [x] 3. A stop only a plan can fix goes to the architect
 
 ## Decisions
 
@@ -158,12 +158,40 @@ Risk: none.
   - The brief asks every plan entry for a `Risk:` line; `Size:` and `Model:` stay range-only.
   - Tests: `test_build_sessions_start_on_the_dispatch_files_model`, `test_start_model_item_steps_up_to_the_builder`, `test_start_model_unchanged_cases`. `planned_brief` takes its Build shape from `$SHAPE` (default unchanged).
 
+- Item 3 (session 4, Opus 5.5 medium):
+  - The architect's stops (`_fm_sr_stop_architect`) are every cap, every "no item moving" stop (the step-up that passed nothing, no model above, and the plain two-sessions stop of a run without a plan or in a review round), the plan never complete, and `floor-unmet`. Every other stop keeps `_fm_sr_stop` on firstmate, and climbs and the fix check are untouched.
+  - The wait opens on `architect` first, then the question is sent; a question that cannot be sent moves the wait to `firstmate` with the stop's time (two records, the second at the same `at`). Reason: the stop is on record before a send that may take up to its 60-second limit, and the Bridge's reader keeps the stop's reason for the moved wait because both carry the stop's time.
+  - `asked=<session>` is written before the send, so a crash during the send never asks twice; nothing retries.
+  - The roster id is `config/session-runner` `climb-board-as=` and the board command `fm_board_command`; no new setting.
+  - Firstmate still gets one wake for a sent question, saying whom it waits on and what to do with each answer; an unsent one carries the question's text.
+  - `go-on` accepts only an architect stop (`stop_kind=architect`): a stop where firstmate must act (a failed relaunch, no PR, no checklist) is refused. Reason: the spec's answers are the architect's, and the other stops need firstmate's fix, not more sessions.
+  - `go-on` writes `planned_sessions` (the sessions first planned, the record's `max_sessions` before its first go-on, else the home cap), `max_sessions=<session+N>`, `max_hours=2N` from `hours_from=<now>` less held time since (`hours_held`), `max_tokens=<tokens + N * cap / planned>`, `idle_streak=0`, `stepped=`, and `resumed=N`. The pass after it closes no session (the stopped one is already closed) and its note says the architect said go on.
+  - A cap reached with the stuck item due its step-up records `due_step`, the question says so, and the next session after go-on steps that item up and clears it.
+  - The question cuts what was tried first, then the list of sessions, and never the reason or the answers. "What was tried" is the lines under `PROGRESS.md` headings naming trying or failing, those naming the item when any do, the last six.
+  - The firstmate stops inside the pass now pass the pass's own time, so their stop and wait carry it too.
+  - `fm-fleet-ledger.sh waiting` takes `--at <at>`; other commands' clears keep "now".
+  - The old ledger case that expected one `firstmate` wait now expects the `architect` wait moved to `firstmate` (no board in that case).
+
 ## Tried and failed
 
 - Nothing failed for item 1.
 - Nothing failed for item 2.
+- Item 3: the first draft of the hour case could not tell hours counted from go-on from hours counted from the first session (the session cap stopped it first); the case now raises the session limit by hand to isolate the hour cap.
 
 ## Last good commit
 
 - Item 1: the commit "Close a finished session's own pause and leave held time out of the hour cap" (see `git log`).
 - Item 2: the commit "Start build items on the dispatch file's whole-spec model and step up to the builder" (see `git log`).
+- Item 3: the commit "Ask the spec's architect about a stop only its plan can fix, and go on at its word" (see `git log`).
+
+## Quick-check gaps
+
+- [x] G1. `test_eligible_pause_waits_for_the_turn_to_end`: an eligible pause stays open, with no session started and nothing closed, while the worker is busy, while its idle turn has not settled, and while background work remains; it closes once the turn has ended clean.
+- [x] G2. `test_pause_reads_only_the_committed_progress`: an item ticked only in the working copy, and a plan complete only in the working copy, keep the pause; committing them closes it.
+- [x] G3. The phrase cases add singular "a fresh session", "the NEXT Session", and "SESSION 4" in session 3.
+- [x] G4. Every positive case asserts the runner appended exactly one status line.
+- [x] G5. The planning case asserts the ledger's `fm:pause` close at the pass's time, no wake, and the first build session's note carrying the pause's words and the re-pause instruction.
+- [x] G6. `test_closed_pause_can_be_reasserted`: session 4 pauses again `[on=other-work]` after session 3's pause was closed, and that pause holds the run on later passes with no fifth session.
+- [x] G7. `test_brief_says_finished_sessions_end_without_a_pause`: the brief's Session by session part says to end a finished session by ending the turn with no paused line, keeping a tagged pause for what the next session cannot start without.
+- [x] G8. The hour-cap case also holds a run 8 hours of an 8-hour cap by a decision, a blocker, and a captain hold raised before the turn ended, and each starts its next session with the held time left out.
+- [x] G9. The three named D1 lines and the 8-hour cap case were run against the library before item 1 (commit 266dfd69) on a scratch copy: each line's pass answered `held` with no session started and no pause closed, and the cap case answered `max-hours`. Output kept in the task folder (`g9-fails-before.txt`).
