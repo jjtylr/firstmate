@@ -774,6 +774,38 @@ test_misplaced_folder_resolves_nothing() {
   pass "bridge: a record whose folder pointer names another home's runner resolves to no target, so fm-send.sh and crew state never reach that runner"
 }
 
+test_failed_relaunch_keeps_a_close_binding() {
+  local out rc inc
+  br_case relaunch-refused rr
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  # The replacement refuses before it writes any state: the record keeps the
+  # binding to the runner the relaunch closed, whose state file is still there.
+  out=$(FM_BRIDGE_FAKE_REFUSE="refused for the test" br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note again --fresh-conversation 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "a refused replacement fails the relaunch: $out"
+  [ "$(br_state .close)" = clean ] || fail "the old runner was closed cleanly by the relaunch"
+  inc=$(br_state .incarnation)
+  assert_grep "bridge_incarnation=$inc" "$STATE/$ID.meta" "the record still binds the closed runner"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1) || fail "exit proves the kept binding's clean close: $out"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "after the refusal" --fresh-conversation 2>&1); rc=$?
+  br_track
+  expect_code 0 "$rc" "a later relaunch is not stranded"$'\n'"$out"
+
+  # The replacement writes its state, never becomes ready, and its close is
+  # proven: the record binds it, so exit and teardown still prove the close.
+  out=$(FM_BRIDGE_FAKE_NEVER_READY=1 FM_BRIDGE_READY_SECONDS=2 br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note again --fresh-conversation 2>&1); rc=$?
+  br_track
+  [ "$rc" -ne 0 ] || fail "a replacement never ready fails the relaunch: $out"
+  [ "$(br_state .close)" = clean ] || fail "the replacement was closed cleanly: $out"
+  inc=$(br_state .incarnation)
+  assert_grep "bridge_incarnation=$inc" "$STATE/$ID.meta" "the record binds the replacement whose close was proven"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  expect_code 0 "$rc" "teardown proves the replacement's close"$'\n'"$out"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
+  pass "fm-control.sh relaunch on bridge: a replacement that fails before writing state keeps the prior close binding, and one closed with proof before ready is recorded, so neither strands the lease"
+}
+
 test_watcher_reports_a_dead_runner() {
   local out rc key folder pid wpid i
   br_case watcher wt
@@ -942,6 +974,7 @@ BR_TESTS=(
   test_long_folder_refused
   test_control_and_crew_state
   test_relaunch_fresh_and_resume
+  test_failed_relaunch_keeps_a_close_binding
   test_watcher_reports_a_dead_runner
   test_open_ask_is_a_wait_on_the_captain
   test_ask_wait_against_the_wedge_threshold

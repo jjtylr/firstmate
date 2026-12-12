@@ -1907,6 +1907,7 @@ BRIDGE_RUNNER_STARTED=0
 BRIDGE_LAUNCHED_PID=
 BRIDGE_OLD_INC=
 BRIDGE_RESUME_ID=
+BRIDGE_PRIOR_INC=
 BRIDGE_TOKEN=
 BRIDGE_TOKEN_SHA=
 BRIDGE_ENV=()
@@ -5756,8 +5757,11 @@ spawn_bridge_start_runner() {
 # out before its first state file) is sent SIGTERM by the launched pid, which
 # the runner answers with its own close; when it then never wrote this start's
 # state and no runner holds the folder's lock, it started nothing (the runner
-# writes its state before it starts the CLI). On a close that cannot be
-# proven, records this start's incarnation, when it has one, and returns 1.
+# writes its state before it starts the CLI). A relaunch's replacement whose
+# close is proven is recorded as the record's runner, since its state file now
+# describes it; one that never wrote state leaves the prior binding the
+# replacement record kept. On a close that cannot be proven, records this
+# start's incarnation, when it has one, and returns 1.
 spawn_bridge_abort_close() {
   local inc i
   inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || inc=
@@ -5782,7 +5786,15 @@ spawn_bridge_abort_close() {
       return 0
     fi
   fi
-  fm_backend_bridge_kill "$T" "$inc" && return 0
+  if fm_backend_bridge_kill "$T" "$inc"; then
+    # A relaunch's record outlives this abort: bind it to the replacement
+    # whose close was just proven, which is what its state file now describes.
+    if [ "$RELAUNCH" -eq 1 ] && [ -f "$STATE/$ID.meta" ]; then
+      spawn_bridge_record "bridge_incarnation=$inc" ||
+        echo "warning: could not record runner incarnation $inc for $ID after its proven close; set bridge_incarnation=$inc in its task record before exit or teardown" >&2
+    fi
+    return 0
+  fi
   [ ! -f "$STATE/$ID.meta" ] || spawn_bridge_record "bridge_incarnation=$inc" || true
   return 1
 }
@@ -5894,6 +5906,11 @@ elif [ "$RELAUNCH" -eq 1 ]; then
     # before the replacement record drops its bridge_ keys; the old runner's
     # state file speaks only when the record names none.
     BRIDGE_RESUME_ID=$(fm_meta_get "$RELAUNCH_META" bridge_sdk_session_id)
+    # The runner incarnation the record binds stays bound in the replacement
+    # record until a new runner is recorded in its place, so a replacement
+    # that fails before then leaves exit and teardown the binding they prove
+    # a close against.
+    BRIDGE_PRIOR_INC=$(fm_meta_get "$RELAUNCH_META" bridge_incarnation)
     [ -n "$BRIDGE_RESUME_ID" ] || BRIDGE_RESUME_ID=$(fm_backend_bridge_state_get "$T" '.sdk_session_id // empty' 2>/dev/null) || BRIDGE_RESUME_ID=
     WT_TARGET=$T
   elif [ "$RELAUNCH_REBIND" -eq 0 ]; then
@@ -8551,6 +8568,7 @@ preserve_relaunch_meta() {
     echo "bridge_socket=$T/runner.sock"
     echo "bridge_contract=$FM_BACKEND_BRIDGE_CONTRACT"
     echo "bridge_token_sha256=$BRIDGE_TOKEN_SHA"
+    [ "$RELAUNCH" -eq 0 ] || [ -z "$BRIDGE_PRIOR_INC" ] || echo "bridge_incarnation=$BRIDGE_PRIOR_INC"
   fi
   if [ "$meta_backend" = tern ]; then
     echo "tern_session_id=$TERN_SESSION_ID"
