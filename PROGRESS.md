@@ -37,9 +37,26 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.19. Five-second fetch bound proved
 - [x] R1.20. Fallback line wording and unconfigured silence
 - [x] R1.21. Outage starts complete with lock and wakes as normal
-- [ ] R1.22. Hold reason recorded and cleared
-- [ ] R1.23. Card outcome posted when done
-- [ ] R1.24. AGENTS.md states both rules
+- [x] R1.22. Hold reason recorded and cleared - answered without a new test, see below
+- [x] R1.23. Card outcome posted when done - answered without a new test, see below
+- [x] R1.24. AGENTS.md states both rules - answered without a new test, see below
+
+### Round 1 decisions
+
+- R1.1: which window the lock's owner runs in is `in`, `out`, or `unknown`; only `out` (the window is gone, or its processes were read and the owner's whole ancestry walked without meeting them) closes the keeper's window. `unknown` keeps the pending start.
+- R1.2: the fence is the session lock's own claim lock, `state/.lock.acquire`, which every session takes before writing `state/.lock` (`bin/fm-lock.sh`). The keeper holds it, through the same owner-checked helpers in `bin/fm-wake-lib.sh`, around every close of its window and every new start, after reading the lock once more. Reason: one existing mutex already orders lock publication, so no new protocol.
+- R1.3: the pass lock uses the same owner-checked lock helpers (reaped only when its recorded process is gone or its pid names a newer process), and each pass runs in a child bounded by `FM_KEEPER_PASS_SECONDS` (300), so a hung pass ends and frees the lock instead of being stolen from.
+- R1.4: fixed in the session lock itself, not only in the keeper, because a recycled pid naming another harness blocked main's own lock acquisition too: `fm_session_lock_pid_postdates` treats a pid whose process started more than a minute after the lock file was written as not the owner. Used by `fm_session_lock_inspect` and by `bin/fm-lock.sh`'s reclaim checks; anything it cannot read keeps today's verdict. The turn-end guards and the Stop auto-arm keep today's behavior.
+- R1.5: the start log is rewritten whole by rename on each event; readers take only whole lines (numeric epoch no more than five minutes ahead, an event word); anything else is ignored and dropped by the next write.
+- R1.6: a failed or short start records when main was last known up (the start's own time, or the last pass that saw the session alive, `alive-at`); a Bridge note at or after that moment resets the count once, and the reset names the note so it is never used twice.
+- R1.7: `stop` writes its marker by rename and reads it back before it ends anything; `resume` checks the marker is gone before saying so.
+- R1.8 and R1.9: the parent of the digest reads the page, on its own 5-second bound before the digest's runtime bound starts, and prints it between `BEGIN START PAGE` and `END START PAGE` with every line prefixed `> ` and control characters other than tab dropped. Read-check words are recorded by the writers as they print them, never scanned from the report. A compact re-emit on a non-Claude primary keeps its cue first.
+- R1.10 and R1.14 to R1.21: D5 now runs the real hook inside a stand-in harness (a process named claude), so the real lock is held across a startup and its `/clear`, a compaction, and a second mate's start, restart, and `/clear`.
+- R1.11: main's first prompt goes as the operational-input doorbell (`bin/fm-operational-input.sh record session-start`), because Claude drops the invisible envelope mark from a launch prompt.
+- R1.12: `conversation` is read only from a version 1 `start-page.json` of the same lock owner with a well-formed past `began_at`; readiness is used only when `fm-inbox.sh ready` read the same lock owner (read twice; otherwise `not-listening`, "its session lock changed hands while it was being read", with no conversation). The owner-change case has no test: it needs the lock to change hands between two reads inside one pass.
+- R1.13: the plist carries `REX_SERVER` and `REX_BIN_DIR` when the installing shell set them; `unload` checks `launchctl print`, fails and keeps the plist when bootout fails or leaves the job loaded. The docs and header now say a keeper's start uses the wrapper's own model and flags and the recorded account, and that a model or flag once given by hand is not carried over.
+- R1.20: no change. The fallback says "the captain", and a home with no Bridge prints nothing, because the brief says the repository is public (no people's names) and that a home with no Bridge configured starts exactly as today with no new line.
+- R1.22 to R1.24: no new test. These are instructions to firstmate itself (record a hold reason when it decides it cannot start a released spec, post a card's outcome when its thing is done); proving firstmate follows them needs a real model session, which this build may not run. The mechanism under R1.22 (`fm-captain-hold.sh hold ... --on firstmate`, then `fm-tasks-axi.sh unhold`) is already covered by `tests/fm-bridge-signals.test.sh`; posting an outcome is ripplez's board command; and the coding guidelines forbid tests that assert the bytes of a source file such as `AGENTS.md`.
 
 ## Plan
 
