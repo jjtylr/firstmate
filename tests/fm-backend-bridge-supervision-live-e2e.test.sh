@@ -266,7 +266,9 @@ in_t() {
 # ledger_mark <b|t>: remember how many ledger records exist, so a step's own
 # records can be read after it.
 ledger_mark() {
-  wc -l < "$TMP_ROOT/$1/s/fleet-ledger.jsonl" 2>/dev/null | tr -d ' ' > "$TMP_ROOT/$1/ledger.mark" || echo 0 > "$TMP_ROOT/$1/ledger.mark"
+  local n=0
+  [ ! -f "$TMP_ROOT/$1/s/fleet-ledger.jsonl" ] || n=$(wc -l < "$TMP_ROOT/$1/s/fleet-ledger.jsonl" | tr -d ' ')
+  printf '%s\n' "$n" > "$TMP_ROOT/$1/ledger.mark"
 }
 
 ledger_since() {  # <b|t>: the events written since the mark, one word each
