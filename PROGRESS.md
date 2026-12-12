@@ -195,3 +195,25 @@ Risk: none.
 - [x] G7. `test_brief_says_finished_sessions_end_without_a_pause`: the brief's Session by session part says to end a finished session by ending the turn with no paused line, keeping a tagged pause for what the next session cannot start without.
 - [x] G8. The hour-cap case also holds a run 8 hours of an 8-hour cap by a decision, a blocker, and a captain hold raised before the turn ended, and each starts its next session with the held time left out.
 - [x] G9. The three named D1 lines and the 8-hour cap case were run against the library before item 1 (commit 266dfd69) on a scratch copy: each line's pass answered `held` with no session started and no pause closed, and the cap case answered `max-hours`. Output kept in the task folder (`g9-fails-before.txt`).
+
+## Review round 1
+
+- [ ] R1.1. Bounded item title in the architect question
+- [ ] R1.2. Board ask does not hold up the pass
+- [ ] R1.3. Stop is not terminal until the question is delivered or moved to firstmate
+- [ ] R1.4. A revert reads a resumed record safely
+- [ ] R1.5. A new stop before a launch is a new stop
+- [ ] R1.6. A closable pause keeps its held time and stays open until launch
+- [ ] R1.7. Close only the pause that is still current
+- [ ] R1.8. Promise a step-up only when one exists
+- [ ] R1.9. Held time ends at the hold's recorded end
+- [ ] R1.10. Test: an earlier nonmatching rule is skipped; the homes' dispatch files
+- [ ] R1.11. Test: ordinary item takes the dispatch profile's effort
+- [ ] R1.12. Test: nonvital tag and unreadable Risk
+- [ ] R1.13. Test: step-up launch arguments
+- [ ] R1.14. Test: range with a pick, lower builder, unreadable file, other-harness relaunch
+- [ ] R1.15. Test: stored start model kept after a dispatch change; legacy run to completion
+- [ ] R1.16. Test: plan, review and fix-check models unchanged with the rule
+- [ ] R1.17. Test: brief asks Risk on every entry
+- [ ] R1.18. Test: model reasons in the report and every build session record
+- [ ] R1.19. D3 is firstmate's post-merge check
