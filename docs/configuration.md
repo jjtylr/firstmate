@@ -2749,6 +2749,7 @@ Posting never holds up a turn: hooks queue under `state/bridge-chat/` and a deta
 An absent file keeps the mirror exactly as before, and an inbox reply to a note from the Bridge is then recorded but reported unsent.
 A line the file does not take, or a malformed value, turns the sink off and is reported by `status` rather than guessed around.
 The file is home-local and is not inherited by secondmate homes, because each home's chat is its own.
+With `lead=`, every session start also reads that mate's start page from the Bridge as the digest's first section ([Start page](sessionstart-nudge.md#start-page)).
 Other scripts post to the chat through `bin/fm-bridge-chat.py notice --key`, which the [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson) uses for its open and close messages, once per key.
 `bin/fm-bridge-chat.py` owns what is posted where, the queue, and the reply states.
 
