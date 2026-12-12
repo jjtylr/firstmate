@@ -18,13 +18,17 @@
 # and every 120 seconds, with FM_HOME, the installing shell's PATH, and its
 # REX_SERVER and REX_BIN_DIR when set, and its output in
 # state/main-keeper/launchd.log, then loads it with `launchctl bootstrap
-# gui/<uid>`. `unload` runs `launchctl bootout` when `launchctl print` shows
-# the job loaded, fails when that bootout fails or leaves it loaded, and then
-# removes the plist. Both are idempotent. FM_KEEPER_LAUNCHCTL names the
-# launchctl to run.
+# gui/<uid>`. Only `launchctl print`'s "could not find service" means the job
+# is not loaded; any other failure to read it changes nothing. `install`
+# writes the new plist beside the old one and puts it in place only after a
+# loaded job is proven unloaded. `unload` unloads the job the same way and
+# then removes the plist; a bootout that fails, a job still loaded after it,
+# or a state that cannot be read is an error and keeps the plist. Both are
+# idempotent. FM_KEEPER_LAUNCHCTL names the launchctl to run.
 #
-# A PASS (`tick`), under state/main-keeper/.lock so two passes never overlap,
-# and bounded by FM_KEEPER_PASS_SECONDS (300):
+# A PASS (`tick`) runs in a child bounded by FM_KEEPER_PASS_SECONDS (300);
+# that child takes state/main-keeper/.lock itself, so two passes never overlap
+# even when only the outer tick is ended:
 #   1. Main's session lock (bin/fm-session-lock-lib.sh fm_session_lock_inspect)
 #      held by a live verified harness means main is alive: the keeper never
 #      starts, kills, or types into it. If a start of the keeper's is pending
@@ -51,7 +55,8 @@
 #      `reset` naming that note, and lets it try again; a note is used once.
 #   Steps 3 and 6 close the keeper's window or open a new one only while
 #   holding state/.lock.acquire (the fence below), after reading main's lock
-#   once more; a session that took the lock meanwhile is left alone.
+#   once more; a session that took the lock meanwhile is left alone. A new
+#   start is recorded (THE LAUNCH RECORD, below) before Rex is asked for it.
 #   6. Otherwise it starts main: Rex's server is started if it is stopped; a
 #      tab labeled `firstmate` opens in the Rex session of main's last
 #      recorded endpoint (state/supervisor-clear/main.endpoint) while that
@@ -112,15 +117,31 @@ usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
 now() { date +%s; }
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
-# The start log is the keeper's retry state. A line counts only when it is
-# whole: an epoch of digits no later than five minutes from now, an event word,
-# and an optional detail. Anything else (a torn append, a hand edit, a clock
-# that ran ahead) is ignored by every reader and dropped by the next write,
-# which rewrites the whole log to a temporary file and renames it over the
-# old one, so a reader never sees half a line.
+# The start log is the keeper's retry state. A line counts only when it is a
+# whole record of its own event: an epoch of digits no later than five minutes
+# from now, then an event with the fields that event is always written with
+# (valid_log's table below). Anything else - a torn or truncated row, a last
+# line with no newline, a hand edit, an event this keeper does not write, a
+# clock that ran ahead - is ignored by every reader and dropped by the next
+# write, which rewrites the whole log to a temporary file and renames it over
+# the old one, so a reader never sees half a line.
 valid_log() {
+  local whole
   [ -f "$LOG" ] || return 0
-  awk -v now="$(now)" '$1 ~ /^[0-9]+$/ && $1 <= now + 300 && $2 ~ /^[a-z][a-z-]*$/' "$LOG" 2>/dev/null
+  # Lines before the last newline are the only ones the writer finished.
+  whole=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
+  case "$whole" in ''|*[!0-9]*) return 0 ;; esac
+  awk -v now="$(now)" -v whole="$whole" '
+    NR > whole { exit }
+    $1 !~ /^[0-9]+$/ || $1 > now + 300 { next }
+    ($2 == "failed" || $2 == "short") && NF >= 4 && $3 ~ /^[0-9]+$/ { print; next }
+    ($2 == "ok") && NF == 4 && $3 == "pid" && $4 ~ /^[0-9]+$/ { print; next }
+    ($2 == "lost-to-other") && NF >= 4 && $3 == "pid" && $4 ~ /^[0-9]+$/ { print; next }
+    ($2 == "started" || $2 == "closed-shell") && NF == 3 { print; next }
+    ($2 == "reset") && NF == 3 && $3 ~ /[.]note$/ { print; next }
+    ($2 == "stopped") && NF >= 2 { print; next }
+    ($2 == "resumed" || $2 == "rex-server-started") && NF == 2 { print; next }
+  ' "$LOG" 2>/dev/null
 }
 
 log_event() {  # <event> [detail]
@@ -209,14 +230,19 @@ print(words.get(reason, "its session is alive, but whether it can take work is n
     || printf 'its session is alive, but whether it can take work is not known'
 }
 
-# lock_owner <home>: sets OWNER_STATE to alive|gone|unclear and OWNER_PID.
+# lock_owner <home>: sets OWNER_STATE to alive|gone|unclear, OWNER_PID, and,
+# for a live owner, OWNER_INC: its process start time (fm_pid_start_time),
+# which names this process and no later one reusing its pid.
 OWNER_STATE=unclear
 OWNER_PID=
+OWNER_INC=
 lock_owner() {
   fm_session_lock_inspect "$1/state"
   OWNER_PID=$FM_LOCK_INSPECT_PID
+  OWNER_INC=
   if [ "$FM_LOCK_INSPECT_STATE" = held ]; then
     OWNER_STATE=alive
+    OWNER_INC=$(fm_pid_start_time "$OWNER_PID" 2>/dev/null) || OWNER_INC=
   elif [ "$FM_LOCK_INSPECT_LIVE_HARNESS" = false ]; then
     # free, stale (the pid is gone, or names a process newer than the lock),
     # or a recorded pid now reused by something that is not a harness.
@@ -228,9 +254,14 @@ lock_owner() {
 
 # THE FENCE. state/.lock.acquire is the session lock's own claim lock: every
 # session takes it before it writes state/.lock (bin/fm-lock.sh). The keeper
-# holds it, through the same owner-checked lock helpers, around closing a
-# window it opened and around opening a new one, so no session can publish
-# the lock between the keeper's last read of it and that close or start.
+# holds it, through the same owner-checked lock helpers, around every close of
+# a window and around opening a new one, so no session can publish the lock
+# between the keeper's last read of it and that close or start. A session's
+# start waits for the fence, so the keeper holds it for at most
+# FM_KEEPER_FENCE_HOLD_SECONDS (45), well inside a start's own deadline: every
+# Rex call made while it is held runs bounded (fenced_op), and one that would
+# not fit in what is left is not made - that close or start waits for the
+# next pass.
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
@@ -238,15 +269,36 @@ lock_owner() {
 STATE="$FM_HOME/state"
 FENCE="$STATE/.lock.acquire"
 FENCE_HELD=0
+FENCE_AT=0
+FENCE_HOLD_SECONDS=${FM_KEEPER_FENCE_HOLD_SECONDS:-45}
+OP_SECONDS=${FM_KEEPER_REX_OP_SECONDS:-15}
 fence_take() {
   [ "$FENCE_HELD" -eq 0 ] || return 0
   fm_lock_acquire_wait_max "$FENCE" "${FM_KEEPER_FENCE_SECONDS:-20}" || return 1
   FENCE_HELD=1
+  FENCE_AT=$(now)
 }
 fence_release() {
   [ "$FENCE_HELD" -eq 1 ] || return 0
   fm_lock_release "$FENCE"
   FENCE_HELD=0
+}
+
+# bounded_op <op> <args...>: one keeper operation (op_dispatch) in a child of
+# this process bounded to OP_SECONDS, killed with its process group at the
+# bound or as soon as this process is gone (fm_exec_timed's owner watch), so
+# it never outlives the pass that holds the locks. Prints the op's output.
+bounded_op() {
+  ( FM_EXEC_TIMED_OWNER_PID=$$ fm_exec_timed "$OP_SECONDS" 2 \
+      env FM_KEEPER_IN_PASS=1 "$SCRIPT_DIR/fm-main-keeper.sh" __op "$@" )
+}
+
+# fenced_op <op> <args...>: bounded_op while the fence is held, only when it
+# fits in what is left of the fence's hold; returns 125 when it does not.
+fenced_op() {
+  [ "$FENCE_HELD" -eq 1 ] || return 125
+  [ $(( $(now) - FENCE_AT + OP_SECONDS )) -le "$FENCE_HOLD_SECONDS" ] || return 125
+  bounded_op "$@"
 }
 
 # ------------------------------------------------------------------ Rex
@@ -263,14 +315,14 @@ rex_load() {
 
 # owner_in_block <pid> <target>: prints `in` when <pid> or one of its
 # ancestors is a process of the block, `out` only on positive evidence that it
-# is not (the block is gone, or its processes were read and the pid's whole
-# ancestry was walked without meeting one), and `unknown` when either read
-# failed. Only `out` lets a pass close the block it opened.
+# is not (Rex says the block is gone, or the block's processes were read in
+# full - at least one, with any harness below a shell foreground - and the
+# pid's whole ancestry was walked without meeting one), and `unknown`
+# otherwise: a failed read, an empty process view, or a harness search below a
+# shell that failed. Only `out` lets a pass close the block it opened.
 owner_in_block() {
-  local pid=$1 live n=0 parent
-  if ! live=$(fm_backend_rex_live_pids "$2") || [ -z "$live" ]; then
-    # fm_backend_rex_live_pids runs in a subshell, so read the class again here.
-    fm_backend_rex_process_chain "$2" >/dev/null 2>&1 || true
+  local pid=$1 chain below live n=0 parent
+  if ! fm_backend_rex_process_chain "$2"; then
     if [ "${FM_BACKEND_REX_READ_CLASS:-}" = missing ]; then
       printf 'out'
     else
@@ -278,9 +330,13 @@ owner_in_block() {
     fi
     return 0
   fi
-  while [ "$n" -lt 32 ]; do
+  chain=$(printf '%s\n' "$FM_BACKEND_REX_CHAIN" | cut -f2 | grep -E '^[0-9]+$')
+  [ -n "$chain" ] || { printf 'unknown'; return 0; }
+  below=$(fm_backend_rex_shell_harness_pids) || { printf 'unknown'; return 0; }
+  live=$(printf '%s\n%s\n' "$chain" "$below" | grep -E '^[0-9]+$')
+  while [ "$n" -lt 64 ]; do
     case "$pid" in ''|*[!0-9]*) printf 'unknown'; return 0 ;; 0|1) printf 'out'; return 0 ;; esac
-    if jq -en --argjson live "$live" --argjson pid "$pid" '$live | index($pid) != null' >/dev/null 2>&1; then
+    if printf '%s\n' "$live" | grep -qx "$pid"; then
       printf 'in'
       return 0
     fi
@@ -294,6 +350,34 @@ owner_in_block() {
 
 close_block() {  # <target>
   fm_backend_rex_kill "$1" >/dev/null 2>&1
+}
+
+# op_dispatch <op> <args...>: what bounded_op runs, in its own process.
+#   state <target>          the block's agent state
+#   where <pid> <target>    owner_in_block
+#   close <target>          close the block; fails unless it is gone
+#   shut <target>           the same, leaving its session alone (for a caller
+#                           already holding the Rex session lock, which
+#                           retiring an emptied session takes)
+#   view <session>          the session's view
+#   rex <args...>           one rex CLI call
+op_dispatch() {
+  local op=${1:-}
+  shift || true
+  rex_load || return 1
+  case "$op" in
+    state) fm_backend_rex_agent_state "$1" ;;
+    where) owner_in_block "$1" "$2" ;;
+    close) close_block "$1" ;;
+    shut)
+      fm_backend_rex_parse_target "$1" || return 1
+      fm_backend_rex_cli block close -s "$FM_BACKEND_REX_SESSION" "$FM_BACKEND_REX_BLOCK" >/dev/null 2>&1 || true
+      [ "$(fm_backend_rex_block_presence "$1")" = missing ]
+      ;;
+    view) fm_backend_rex_session_view "$1" ;;
+    rex) fm_backend_rex_cli "$@" ;;
+    *) return 2 ;;
+  esac
 }
 
 # ------------------------------------------------------------------ limits
@@ -355,12 +439,76 @@ alive_at() {
 
 # ------------------------------------------------------------------ starting main
 
+# THE LAUNCH RECORD. state/main-keeper/pending is written, and read back,
+# before Rex is asked for a window, naming the launch (`launch=<id>`; the
+# window is created labeled `firstmate-k<id>`) and the session asked
+# (`session=`, empty for a new session of this home's label). Once Rex's
+# answer names the block, `target=` and `window=` are added and the window is
+# relabeled `firstmate`. A pass that finds a record with no target looks for
+# that label (pending_resolve): found, the record is completed; read in full
+# and not found once LAUNCH_GRACE_SECONDS have passed, Rex made no window and
+# it is a failed start; a read that fails decides nothing. So a lost or late
+# answer never leads to a second window, and a record that cannot be written
+# means no window is asked for.
+LAUNCH_GRACE_SECONDS=${FM_KEEPER_LAUNCH_GRACE_SECONDS:-60}
+
+write_pending() {  # <key=value lines>
+  local launch
+  launch=$(printf '%s\n' "$1" | sed -n 's/^launch=//p')
+  { printf '%s\n' "$1" > "$DIR/.pending.tmp" && mv -f "$DIR/.pending.tmp" "$DIR/pending"; } 2>/dev/null \
+    && [ -n "$launch" ] && [ "$(kv "$DIR/pending" launch)" = "$launch" ] && return 0
+  rm -f -- "$DIR/.pending.tmp" 2>/dev/null
+  return 1
+}
+
+# finish_window <session> <window> <block>: label the window and the block as
+# main's, outside the fence; a failure only leaves the launch label showing.
+finish_window() {
+  bounded_op rex window rename -s "$1" "$2" "$TAB" >/dev/null 2>&1 || true
+  bounded_op rex block rename -s "$1" "$3" "$(fm_backend_rex_scoped_name "$TAB")" >/dev/null 2>&1 || true
+}
+
+# pending_resolve: for a launch record with no target, look for its window.
+# Returns 0 when the record has (or now has) a target, 1 when every candidate
+# session was read and none holds it, and 2 when that could not be read.
+pending_resolve() {
+  local launch session at sessions sid view found wid bid unread=0
+  [ -z "$(kv "$DIR/pending" target)" ] || return 0
+  launch=$(kv "$DIR/pending" launch)
+  session=$(kv "$DIR/pending" session)
+  at=$(kv "$DIR/pending" at)
+  [ -n "$launch" ] || return 1
+  rex_load || return 2
+  if [ -n "$session" ]; then
+    sessions=$session
+  else
+    sessions=$(fm_backend_rex_home_sessions "$(fm_backend_rex_home_label)") || return 2
+  fi
+  for sid in $sessions; do
+    if ! view=$(bounded_op view "$sid"); then
+      unread=1
+      continue
+    fi
+    found=$(printf '%s' "$view" | jq -r --arg l "$TAB-k$launch" \
+      '[(.windows // [])[]? | select(.label == $l) | [.window_id, ([.layers[]?.blocks[]?.block_id][0] // "")] | join(" ")][0] // empty' 2>/dev/null)
+    [ -n "$found" ] || continue
+    read -r wid bid <<<"$found"
+    [ -n "$bid" ] || { unread=1; continue; }
+    write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s\ntarget=%s\nwindow=%s' \
+      "${at:-$(now)}" "$launch" "$session" "$(fm_backend_rex_target "$sid" "$bid")" "$wid")" || return 2
+    finish_window "$sid" "$wid" "$bid"
+    return 0
+  done
+  [ "$unread" -eq 0 ] || return 2
+  return 1
+}
+
 # start_main: open main's tab and record the pending start. Sets DOWN_REASON
 # and returns 1 when it could not start, and returns 2 when a live session
 # took main's lock first (read again under the fence just before opening).
 DOWN_REASON=
 start_main() {
-  local endpoint sid='' label name view husk state out wid bid target cmd account rc prompt
+  local endpoint sid='' label name view husk state out wid bid target cmd account rc prompt launch
   rex_load || { DOWN_REASON="the Rex adapter could not be loaded"; return 1; }
   fm_backend_rex_tool_check >/dev/null 2>&1 || { DOWN_REASON="the rex command or jq was not found"; return 1; }
   if ! fm_backend_rex_read api call server.status >/dev/null 2>&1; then
@@ -397,37 +545,6 @@ start_main() {
         ;;
     esac
   fi
-  name=$(fm_backend_rex_scoped_name "$TAB")
-  if [ -n "$sid" ]; then
-    view=$(fm_backend_rex_session_view "$sid") || {
-      fm_backend_rex_session_unlock
-      DOWN_REASON="Rex session $sid could not be read"
-      return 1
-    }
-    while IFS= read -r husk; do
-      [ -n "$husk" ] || continue
-      state=$(fm_backend_rex_agent_state "$(fm_backend_rex_target "$sid" "$husk")")
-      case "$state" in
-        missing) continue ;;
-        dead)
-          fm_backend_rex_cli block close -s "$sid" "$husk" >/dev/null 2>&1 || true
-          [ "$(fm_backend_rex_block_presence "$(fm_backend_rex_target "$sid" "$husk")")" = missing ] || {
-            fm_backend_rex_session_unlock
-            DOWN_REASON="a leftover window labeled as main could not be closed"
-            return 1
-          }
-          log_event closed-shell "$husk"
-          ;;
-        *)
-          fm_backend_rex_session_unlock
-          DOWN_REASON="a window labeled as main is open with something other than a shell in it ($state), so the keeper will not start a second"
-          return 1
-          ;;
-      esac
-    done <<EOF
-$(printf '%s' "$view" | jq -r --arg n "$name" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id' 2>/dev/null)
-EOF
-  fi
   if ! still_no_owner; then
     fm_backend_rex_session_unlock
     if [ "$FENCE_FAILED" -eq 1 ]; then
@@ -437,6 +554,41 @@ EOF
     [ "$OWNER_STATE" = alive ] && return 2
     DOWN_REASON="its session lock is held by a process that could not be identified"
     return 1
+  fi
+  # Under the fence no session can take main's lock. A block carrying main's
+  # label is read here, and closed only while it still holds a bare shell.
+  name=$(fm_backend_rex_scoped_name "$TAB")
+  if [ -n "$sid" ]; then
+    view=$(fenced_op view "$sid") || {
+      fence_release
+      fm_backend_rex_session_unlock
+      DOWN_REASON="Rex session $sid could not be read"
+      return 1
+    }
+    while IFS= read -r husk; do
+      [ -n "$husk" ] || continue
+      state=$(fenced_op state "$(fm_backend_rex_target "$sid" "$husk")") || state=unreadable
+      case "$state" in
+        missing) continue ;;
+        dead)
+          fenced_op shut "$(fm_backend_rex_target "$sid" "$husk")" >/dev/null 2>&1 || {
+            fence_release
+            fm_backend_rex_session_unlock
+            DOWN_REASON="a leftover window labeled as main could not be closed"
+            return 1
+          }
+          log_event closed-shell "$husk"
+          ;;
+        *)
+          fence_release
+          fm_backend_rex_session_unlock
+          DOWN_REASON="a window labeled as main is open with something other than a shell in it ($state), so the keeper will not start a second"
+          return 1
+          ;;
+      esac
+    done <<EOF
+$(printf '%s' "$view" | jq -r --arg n "$name" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id' 2>/dev/null)
+EOF
   fi
   # The first prompt is Firstmate's operational input, not the captain's:
   # Claude drops the invisible envelope mark from a launch prompt, so it goes
@@ -454,32 +606,35 @@ EOF
   cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
   case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
   cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$prompt")
+  launch="$(now)$$${RANDOM}"
+  if ! write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s' "$(now)" "$launch" "$sid")"; then
+    fence_release
+    fm_backend_rex_session_unlock
+    DOWN_REASON="the keeper could not record the start it was about to make, so it made none"
+    return 1
+  fi
+  log_event started "launch:$launch"
   rc=0
   if [ -n "$sid" ]; then
-    out=$(fm_backend_rex_cli window new -s "$sid" "$TAB" --focus=false --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+    out=$(fenced_op rex window new -s "$sid" "$TAB-k$launch" --focus=false --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
     wid=$(printf '%s' "$out" | jq -r '.window_id // empty' 2>/dev/null)
     bid=$(printf '%s' "$out" | jq -r '.block_ids[0] // empty' 2>/dev/null)
   else
-    out=$(fm_backend_rex_cli new "$(fm_backend_rex_home_label)" --window "$TAB" --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+    out=$(fenced_op rex new "$(fm_backend_rex_home_label)" --window "$TAB-k$launch" --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
     sid=$(printf '%s' "$out" | jq -r '.session_id // empty' 2>/dev/null)
     wid=$(printf '%s' "$out" | jq -r '.initial_windows[0].window_id // empty' 2>/dev/null)
     bid=$(printf '%s' "$out" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
   fi
-  fm_backend_rex_session_unlock
-  if [ "$rc" -ne 0 ] || [ -z "$bid" ]; then
-    fence_release
-    DOWN_REASON="Rex could not open a window for main"
-    log_event failed "$(now) rex could not open a window"
-    return 1
-  fi
-  {
-    printf 'at=%s\n' "$(now)"
-    printf 'target=%s\n' "$(fm_backend_rex_target "$sid" "$bid")"
-    printf 'window=%s\n' "$wid"
-  } > "$DIR/pending.tmp" && mv -f "$DIR/pending.tmp" "$DIR/pending"
-  log_event started "$(fm_backend_rex_target "$sid" "$bid")"
   fence_release
-  fm_backend_rex_finish_tab "$sid" "$wid" "$bid" "$TAB" >/dev/null 2>&1 || true
+  fm_backend_rex_session_unlock
+  if [ "$rc" -ne 0 ] || [ -z "$bid" ] || [ -z "$sid" ]; then
+    # Rex's answer was lost or refused: the launch record stays, and a later
+    # pass finds the window by its label or counts the failed start.
+    return 0
+  fi
+  write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s\ntarget=%s\nwindow=%s' \
+    "$(kv "$DIR/pending" at)" "$launch" "$(kv "$DIR/pending" session)" "$(fm_backend_rex_target "$sid" "$bid")" "$wid")" || true
+  finish_window "$sid" "$wid" "$bid"
   return 0
 }
 
@@ -500,18 +655,34 @@ since_for() {
   printf '%s' "$old_at"
 }
 
-# write_status <home> <mate> <state> <reason> <ready-word> <lock-pid|''> <context-record|''>
+# write_status <home> <mate> <state> <reason> <ready-word> <lock-pid|''>
+#   <lock-pid's start time|''> <context-record|''>
+# The conversation is one observation of one process: start-page.json is read
+# once, and it, the readiness word, and the context size count only when, after
+# all of them were read, the lock still names the same pid and that pid the
+# same process start time, which the record must carry too. Otherwise the
+# conversation reads as not known and readiness as unknown.
 write_status() {
-  local home=$1 mate=$2 state=$3 reason=$4 word=$5 pid=$6 record=$7 since ctx=''
+  local home=$1 mate=$2 state=$3 reason=$4 word=$5 pid=$6 inc=$7 record=$8 since ctx='' page=''
   [ -d "$home/state" ] && [ ! -L "$home/state" ] || return 0
   [ ! -L "$home/state/bridge-status.json" ] || return 0
   since=$(since_for "$mate" "$state")
-  if [ -n "$pid" ] && [ -n "$record" ] && [ -f "$record" ]; then
-    ctx=$("$SCRIPT_DIR/fm-context-size.sh" "$record" 2>/dev/null || true)
+  if [ -n "$pid" ]; then
+    if [ -f "$home/state/start-page.json" ] && [ ! -L "$home/state/start-page.json" ]; then
+      page=$(head -c 4096 "$home/state/start-page.json" 2>/dev/null) || page=
+    fi
+    if [ -n "$record" ] && [ -f "$record" ]; then
+      ctx=$("$SCRIPT_DIR/fm-context-size.sh" "$record" 2>/dev/null || true)
+    fi
+    if [ -z "$inc" ] || [ "$(cat "$home/state/.lock" 2>/dev/null)" != "$pid" ] \
+      || [ "$(fm_pid_start_time "$pid" 2>/dev/null)" != "$inc" ]; then
+      pid='' inc='' page='' ctx=''
+      [ -z "$word" ] || word=unknown
+    fi
   fi
-  python3 -I - "$home/state" "$mate" "$state" "$reason" "$since" "$word" "$pid" "$ctx" <<'PY'
+  python3 -I - "$home/state" "$mate" "$state" "$reason" "$since" "$word" "$pid" "$ctx" "$inc" "$page" <<'PY'
 import calendar, json, os, sys, tempfile, time
-state_dir, mate, state, reason, since, word, pid, ctx = sys.argv[1:9]
+state_dir, mate, state, reason, since, word, pid, ctx, inc, page = sys.argv[1:11]
 now = int(time.time())
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
@@ -520,25 +691,25 @@ conversation = None
 if pid.isdigit():
     began = read_page = tokens = percent = None
     try:
-        with open(os.path.join(state_dir, "start-page.json")) as fh:
-            record = json.load(fh)
-        # Only a version 1 record of this very lock owner counts, and only
-        # fields of the right shape: a time in the past as ISO 8601 UTC, and
+        record = json.loads(page)
+        # Only a version 1 record (the integer 1) of this very lock owner -
+        # the same pid and the same process start time - counts, and only
+        # fields of the right shape: a time not after now as ISO 8601 UTC, and
         # a true or false read. Anything else reads as not known.
-        lp = record.get("lock_pid")
-        if (record.get("v") == 1 and isinstance(lp, int) and not isinstance(lp, bool)
-                and lp == int(pid)):
+        v, lp = record.get("v"), record.get("lock_pid")
+        if (type(v) is int and v == 1 and type(lp) is int and lp == int(pid)
+                and inc and record.get("lock_start") == inc):
             b = record.get("began_at")
             if isinstance(b, str) and len(b) == 20:
                 try:
                     bt = calendar.timegm(time.strptime(b, "%Y-%m-%dT%H:%M:%SZ"))
-                    if bt <= now + 60:
+                    if bt <= now:
                         began = b
                 except ValueError:
                     pass
             rp = record.get("read_page")
             read_page = rp if isinstance(rp, bool) else None
-    except (OSError, ValueError, AttributeError, OverflowError):
+    except (OSError, ValueError, AttributeError, OverflowError, TypeError):
         pass
     try:
         row = json.loads(ctx) if ctx else {}
@@ -607,7 +778,7 @@ mate_status() {
     gone) state=down reason="no session holds its lock; main restarts its second mates" ;;
     *) state=not-listening reason="its session lock is held by a process that could not be identified" ;;
   esac
-  write_status "$home" "$lead" "$state" "$reason" "$word" "$pid" "$STATE/$id.meta"
+  write_status "$home" "$lead" "$state" "$reason" "$word" "$pid" "$OWNER_INC" "$STATE/$id.meta"
 }
 
 mates_status() {
@@ -630,7 +801,7 @@ mates_status() {
 # alive_pass: main's lock has a live owner (lock_owner just said so). Sets
 # state, reason, pid, json, and word.
 alive_pass() {
-  local where
+  local where sampled
   pid=$OWNER_PID
   printf '%s\n' "$t" > "$DIR/.alive-at.tmp" && mv -f "$DIR/.alive-at.tmp" "$DIR/alive-at"
   ready_for "$FM_HOME" "$OWNER_PID"
@@ -644,16 +815,19 @@ alive_pass() {
   fi
   word=$(ready_word "$json")
   if [ -f "$DIR/pending" ]; then
+    [ -n "$(kv "$DIR/pending" target)" ] || pending_resolve || true
     target=$(kv "$DIR/pending" target)
     pending_at=$(kv "$DIR/pending" at)
     where=unknown
-    ! rex_load || where=$(owner_in_block "$OWNER_PID" "$target")
+    if [ -n "$target" ] && rex_load; then
+      where=$(bounded_op where "$OWNER_PID" "$target") || where=unknown
+    fi
     case "$where" in
       in)
         if [ "$word" = can_receive ]; then
           log_event ok "pid $OWNER_PID"
           printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
-          rm -f "$DIR/pending"
+          rm -f -- "$DIR/pending"
           state=working reason=
         elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
           state=starting reason=
@@ -662,9 +836,21 @@ alive_pass() {
         fi
         ;;
       out)
-        close_block "$target" || true
-        log_event lost-to-other "pid $OWNER_PID holds the lock"
-        rm -f "$DIR/pending"
+        # Another session won. Under the fence the lock cannot change hands,
+        # so the owner and where it runs are read once more there, and the
+        # keeper's window is closed only while both still hold.
+        sampled=$OWNER_PID
+        if fence_take; then
+          lock_owner "$FM_HOME"
+          if [ "$OWNER_STATE" = alive ] && [ "$OWNER_PID" = "$sampled" ] \
+            && [ "$(fenced_op where "$OWNER_PID" "$target")" = out ] \
+            && fenced_op close "$target" >/dev/null 2>&1; then
+            log_event lost-to-other "pid $OWNER_PID holds the lock"
+            rm -f -- "$DIR/pending"
+          fi
+          fence_release
+          OWNER_PID=$sampled
+        fi
         ;;
       *)
         # Which window the owner runs in could not be read: keep the pending
@@ -697,8 +883,65 @@ still_no_owner() {
   return 1
 }
 
+# pending_no_owner: a start of the keeper's is pending and main's lock has no
+# live owner. Every close happens under the fence, with the window's state
+# read again there; a failed start is counted only once its window is gone.
+pending_no_owner() {
+  local block_state prc=0
+  target=$(kv "$DIR/pending" target)
+  pending_at=$(kv "$DIR/pending" at)
+  if [ -z "$target" ]; then
+    pending_resolve || prc=$?
+    target=$(kv "$DIR/pending" target)
+    if [ -z "$target" ]; then
+      if [ "$prc" -eq 1 ] && [ $((t - ${pending_at:-0})) -ge "$LAUNCH_GRACE_SECONDS" ]; then
+        log_event failed "${pending_at:-$t} Rex did not open a window for it"
+        rm -f -- "$DIR/pending"
+      else
+        state=starting reason=
+      fi
+      return 0
+    fi
+  fi
+  if rex_load; then
+    block_state=$(bounded_op state "$target") || block_state=unreadable
+  else
+    block_state=unreadable
+  fi
+  case "$block_state" in
+    missing|dead)
+      still_no_owner || return 0
+      block_state=$(fenced_op state "$target") || block_state=unreadable
+      case "$block_state" in
+        missing)
+          log_event failed "${pending_at:-$t} its window closed before its session started"
+          rm -f -- "$DIR/pending"
+          ;;
+        dead)
+          if fenced_op close "$target" >/dev/null 2>&1; then
+            log_event failed "${pending_at:-$t} Claude exited before its session started"
+            rm -f -- "$DIR/pending"
+          fi
+          ;;
+      esac
+      fence_release
+      ;;
+    *)
+      if [ $((t - ${pending_at:-0})) -lt "$START_SECONDS" ]; then
+        state=starting reason=
+      elif still_no_owner; then
+        if fenced_op close "$target" >/dev/null 2>&1; then
+          log_event failed "${pending_at:-$t} no session took the lock within $START_SECONDS seconds"
+          rm -f -- "$DIR/pending"
+        fi
+        fence_release
+      fi
+      ;;
+  esac
+}
+
 cmd_tick() {
-  local ok_at ok_pid limit block_state rc down note
+  local ok_at ok_pid limit rc down note
   local t json='' word='' state='' reason='' pid='' target='' pending_at=''
   t=$(now)
   DOWN_REASON=
@@ -714,11 +957,11 @@ cmd_tick() {
         [ "$down" -ge "${ok_at:-0}" ] || down=${ok_at:-0}
         log_event short "$down its session ended $((t - ${ok_at:-0})) seconds after it started"
       fi
-      rm -f "$DIR/last-ok"
+      rm -f -- "$DIR/last-ok"
     elif [ "$OWNER_STATE" = alive ] && [ "$OWNER_PID" != "$ok_pid" ]; then
-      rm -f "$DIR/last-ok"
+      rm -f -- "$DIR/last-ok"
     elif [ $((t - ${ok_at:-0})) -ge "$SHORT_SECONDS" ]; then
-      rm -f "$DIR/last-ok"
+      rm -f -- "$DIR/last-ok"
     fi
   fi
 
@@ -737,42 +980,12 @@ cmd_tick() {
     # session that publishes its lock meanwhile waits for the fence, and one
     # that published it first is seen.
     if [ -f "$DIR/pending" ]; then
-      target=$(kv "$DIR/pending" target)
-      pending_at=$(kv "$DIR/pending" at)
-      if rex_load; then
-        block_state=$(fm_backend_rex_agent_state "$target")
-      else
-        block_state=unreadable
-      fi
-      case "$block_state" in
-        missing|dead)
-          if still_no_owner; then
-            if [ "$block_state" = missing ]; then
-              log_event failed "${pending_at:-$t} its window closed before its session started"
-            else
-              log_event failed "${pending_at:-$t} Claude exited before its session started"
-              close_block "$target" || true
-            fi
-            rm -f "$DIR/pending"
-            fence_release
-          fi
-          ;;
-        *)
-          if [ $((t - ${pending_at:-0})) -lt "$START_SECONDS" ]; then
-            state=starting reason=
-          elif still_no_owner; then
-            log_event failed "${pending_at:-$t} no session took the lock within $START_SECONDS seconds"
-            close_block "$target" || true
-            rm -f "$DIR/pending"
-            fence_release
-          fi
-          ;;
-      esac
+      pending_no_owner
       if [ -z "$state" ] && [ -f "$DIR/pending" ]; then
         case "$OWNER_STATE" in
           alive) alive_pass ;;
           unclear) state=not-listening reason="its session lock is held by a process that could not be identified" ;;
-          *) state=starting reason= ;;  # the fence stayed busy; next pass
+          *) state=starting reason= ;;  # the fence stayed busy, or a close failed; next pass
         esac
       fi
     fi
@@ -799,17 +1012,19 @@ cmd_tick() {
   local lead
   if lead=$(home_lead "$FM_HOME") && [ -n "$lead" ]; then
     [ -n "$pid" ] || [ "$READY_SPLIT" -eq 1 ] || word=$(ready_word "$(ready_json "$FM_HOME")")
-    write_status "$FM_HOME" "$lead" "$state" "$reason" "$word" "$pid" "$STATE/supervisor-clear/main.endpoint"
+    write_status "$FM_HOME" "$lead" "$state" "$reason" "$word" "$pid" "$OWNER_INC" "$STATE/supervisor-clear/main.endpoint"
   fi
   mates_status
   return 0
 }
 
-# with_pass_lock <wait|skip> <command...>: run under state/main-keeper/.lock,
-# taken and released through the same owner-checked helpers as the fence: a
-# holder is reaped only once its recorded process is gone (or its pid now
-# names a newer process), never for being slow, and only the holder removes
-# it. A pass skips when another holds it; stop and resume wait up to a minute.
+# with_pass_lock <wait|skip> <command...>: run the command in this very process
+# under state/main-keeper/.lock, taken and released through the same
+# owner-checked helpers as the fence, so the lock names the process doing the
+# work for as long as it can change anything: a holder is reaped only once
+# its recorded process is gone (or its pid now names a newer process), never
+# for being slow, and only the holder removes it. A pass skips when another
+# holds it; stop and resume wait up to a minute.
 PASS_LOCK="$DIR/.lock"
 PASS_LOCK_HELD=0
 with_pass_lock() {
@@ -828,9 +1043,10 @@ with_pass_lock() {
 }
 
 # timed_pass: one pass in a child bounded by FM_KEEPER_PASS_SECONDS (300), so
-# a pass that hangs (a Rex call that never answers) ends and frees the pass
-# lock for the next one. A fence the child held is then reaped as its owner
-# is gone.
+# a pass that hangs (a Rex call that never answers) ends. The child takes the
+# pass lock itself, so ending only this outer process leaves the lock with the
+# pass still running; a lock or fence the child held when its bound ended it
+# is reaped as its owner is gone.
 timed_pass() {
   fm_run_timed "${FM_KEEPER_PASS_SECONDS:-300}" env FM_KEEPER_IN_PASS=1 "$SCRIPT_DIR/fm-main-keeper.sh" __pass
   case $? in
@@ -860,6 +1076,7 @@ cmd_stop() {
   # Ending main on purpose is not a short start.
   rm -f "$DIR/last-ok"
   if [ -f "$DIR/pending" ] && rex_load; then
+    pending_resolve || true
     close_block "$(kv "$DIR/pending" target)" || true
     rm -f "$DIR/pending"
   fi
@@ -912,15 +1129,50 @@ cmd_status() {
 
 plist_dir() { printf '%s' "${1:-$HOME/Library/LaunchAgents}"; }
 
+# job_state: loaded, absent, or unknown for the LaunchAgent, from
+# `launchctl print`: only its "could not find service" answer (exit 113) is
+# absence; any other failure is unknown, and nothing is changed on it.
+job_state() {
+  local err rc=0
+  err=$("${FM_KEEPER_LAUNCHCTL:-launchctl}" print "gui/$(id -u)/$LABEL" 2>&1 >/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf 'loaded'
+  elif [ "$rc" -eq 113 ] || printf '%s' "$err" | grep -qi 'could not find service'; then
+    printf 'absent'
+  else
+    printf 'unknown'
+  fi
+}
+
+# job_bootout: unload a loaded job and prove it is gone; prints why not.
+job_bootout() {
+  local lc=${FM_KEEPER_LAUNCHCTL:-launchctl}
+  case "$(job_state)" in
+    absent) return 0 ;;
+    unknown) printf 'launchctl could not say whether %s is loaded' "$LABEL"; return 1 ;;
+  esac
+  "$lc" bootout "gui/$(id -u)/$LABEL" >/dev/null || { printf 'launchctl could not unload %s' "$LABEL"; return 1; }
+  case "$(job_state)" in
+    absent) return 0 ;;
+    loaded) printf '%s is still loaded after launchctl bootout' "$LABEL" ;;
+    *) printf 'launchctl could not say whether %s is unloaded after bootout' "$LABEL" ;;
+  esac
+  return 1
+}
+
+# install: the new plist is written beside the old one first, and replaces it
+# only once any loaded job is proven unloaded, so a failure leaves the old
+# plist and the job that runs it as they were.
 cmd_install() {
-  local dir plist uid
+  local dir plist uid tmp why
   dir=$(plist_dir "${1:-}")
   plist="$dir/$LABEL.plist"
   uid=$(id -u)
   mkdir -p "$dir" "$DIR" || exit 1
-  python3 -I - "$plist" "$LABEL" "$SCRIPT_DIR/fm-main-keeper.sh" "$FM_HOME" "$PATH" "$DIR/launchd.log" \
-    "${REX_SERVER:-}" "${REX_BIN_DIR:-}" <<'PY' || exit 1
-import os, plistlib, sys, tempfile
+  tmp=$(mktemp "$dir/.$LABEL.XXXXXX") || exit 1
+  python3 -I - "$tmp" "$LABEL" "$SCRIPT_DIR/fm-main-keeper.sh" "$FM_HOME" "$PATH" "$DIR/launchd.log" \
+    "${REX_SERVER:-}" "${REX_BIN_DIR:-}" <<'PY' || { rm -f -- "$tmp"; exit 1; }
+import os, plistlib, sys
 path, label, script, home, path_env, log, rex_server, rex_bin_dir = sys.argv[1:9]
 env = {"FM_HOME": home, "PATH": path_env}
 # Which Rex server and which rex the installing shell uses, when it chose one.
@@ -937,39 +1189,34 @@ doc = {
     "StandardOutPath": log,
     "StandardErrorPath": log,
 }
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-with os.fdopen(fd, "wb") as fh:
+with open(path, "wb") as fh:
     plistlib.dump(doc, fh)
-os.chmod(tmp, 0o644)
-os.replace(tmp, path)
+os.chmod(path, 0o644)
 PY
-  "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootout "gui/$uid/$LABEL" >/dev/null 2>&1 || true
+  if ! why=$(job_bootout); then
+    rm -f -- "$tmp"
+    echo "error: $why; the installed plist and job are unchanged" >&2
+    exit 1
+  fi
+  mv -f "$tmp" "$plist" || { rm -f -- "$tmp"; echo "error: could not write $plist" >&2; exit 1; }
   "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootstrap "gui/$uid" "$plist" || {
-    echo "error: launchctl could not load $plist" >&2
+    echo "error: launchctl could not load $plist; it is written but not loaded, so run install again" >&2
     exit 1
   }
   echo "installed: $LABEL runs at login and every 2 minutes"
 }
 
 cmd_unload() {
-  local dir plist lc=${FM_KEEPER_LAUNCHCTL:-launchctl} job
+  local dir plist why
   dir=$(plist_dir "${1:-}")
   plist="$dir/$LABEL.plist"
-  job="gui/$(id -u)/$LABEL"
-  # Unloaded means launchd no longer has the job: one that is not loaded is
-  # already there; one whose bootout fails, or that is still loaded after it,
-  # is an error, and its plist is kept.
-  if "$lc" print "$job" >/dev/null 2>&1; then
-    if ! "$lc" bootout "$job" >/dev/null; then
-      echo "error: launchctl could not unload $LABEL; its plist is kept" >&2
-      exit 1
-    fi
-    if "$lc" print "$job" >/dev/null 2>&1; then
-      echo "error: $LABEL is still loaded after launchctl bootout; its plist is kept" >&2
-      exit 1
-    fi
+  # Unloaded means launchd is proven not to have the job; when that cannot be
+  # shown, the plist is kept.
+  if ! why=$(job_bootout); then
+    echo "error: $why; its plist is kept" >&2
+    exit 1
   fi
-  rm -f "$plist"
+  rm -f -- "$plist"
   if [ -e "$plist" ]; then
     echo "error: $LABEL is unloaded, but $plist could not be removed" >&2
     exit 1
@@ -994,8 +1241,9 @@ if [ -e "$FM_HOME/.fm-secondmate-home" ]; then
   exit 0
 fi
 case "${1:-}" in
-  tick) with_pass_lock skip timed_pass ;;
-  __pass) [ "${FM_KEEPER_IN_PASS:-}" = 1 ] || { usage >&2; exit 2; }; trap 'fence_release' EXIT; cmd_tick ;;
+  tick) timed_pass ;;
+  __pass) [ "${FM_KEEPER_IN_PASS:-}" = 1 ] || { usage >&2; exit 2; }; with_pass_lock skip cmd_tick ;;
+  __op) [ "${FM_KEEPER_IN_PASS:-}" = 1 ] || { usage >&2; exit 2; }; shift; op_dispatch "$@" ;;
   install) shift; cmd_install "$(dir_arg "$@")" ;;
   unload) shift; cmd_unload "$(dir_arg "$@")" ;;
   stop)

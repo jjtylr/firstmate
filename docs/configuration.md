@@ -2756,8 +2756,8 @@ It is a per-user macOS LaunchAgent, `com.firstmate.main.keep`, that runs `bin/fm
 
 | Command | What it does |
 | --- | --- |
-| `FM_HOME=<main home> bin/fm-main-keeper.sh install` | Writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` with this home, the current shell's `PATH`, and its `REX_SERVER` and `REX_BIN_DIR` when set, and loads it |
-| `bin/fm-main-keeper.sh unload` | Unloads the LaunchAgent and removes its plist; it fails, keeping the plist, when the job stays loaded |
+| `FM_HOME=<main home> bin/fm-main-keeper.sh install` | Writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` with this home, the current shell's `PATH`, and its `REX_SERVER` and `REX_BIN_DIR` when set, and loads it; when a loaded job cannot be shown unloaded first, it fails and leaves the old plist and job as they were |
+| `bin/fm-main-keeper.sh unload` | Unloads the LaunchAgent and removes its plist; it fails, keeping the plist, when the job stays loaded or `launchctl` cannot say whether it is |
 | `bin/fm-main-keeper.sh stop [--reason <text>]` | Stops main on purpose: it ends main's session, and no pass starts it until `resume` |
 | `bin/fm-main-keeper.sh resume` | Ends a stop on purpose; the next pass starts main if it is gone |
 | `bin/fm-main-keeper.sh status` | Prints whether main is alive, a pending start, any limit holding it back, and recent events |

@@ -315,7 +315,10 @@
 # different lock owner, otherwise the recorded one, so a compaction keeps its
 # conversation's start), "read_page" (true when the page was printed whole,
 # false when it could not be read, null when the home has no Bridge chat),
-# "source", "lock_pid", and "session_id" (null when unknown).
+# "source", "lock_pid", "lock_start" (that pid's process start time, from
+# fm_pid_start_time, so a reader can tell the same process from a later one
+# reusing its pid), and "session_id" (null when unknown). A compaction keeps
+# "began_at" only for the same pid and start time.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -422,11 +425,14 @@ print_read_check() {
   [ -n "${FM_SESSION_START_READ_CODES:-}" ] || return 0
   read -r -a words <<< "$FM_SESSION_START_READ_CODES"
   [ "$n" -ge 1 ] && [ "$n" -le "${#words[@]}" ] || return 0
-  printf '\nread-check word: %s\n' "${words[$((n - 1))]}"
   # The words the session must give back are the ones the writer records
-  # here as it prints them, never words scanned out of the report.
-  [ -z "${FM_SESSION_START_WORDS_FILE:-}" ] \
-    || printf '%s\n' "${words[$((n - 1))]}" >> "$FM_SESSION_START_WORDS_FILE" 2>/dev/null || true
+  # here, never words scanned out of the report. The word is recorded first
+  # and printed only once recorded, so the report never shows a word the
+  # confirmation does not know; the parent drops a recorded word whose line
+  # never reached the report.
+  [ -n "${FM_SESSION_START_WORDS_FILE:-}" ] || return 0
+  { printf '%s\n' "${words[$((n - 1))]}" >> "$FM_SESSION_START_WORDS_FILE"; } 2>/dev/null || return 0
+  printf '\nread-check word: %s\n' "${words[$((n - 1))]}"
 }
 
 print_reemit_cue() {
@@ -542,8 +548,10 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
   READ_CODES=
   WORDS_FILE=
   if [ -n "$REPORT_FILE" ]; then
-    READ_CODES="$(read_check_word) $(read_check_word) $(read_check_word) $(read_check_word)"
+    # Without a file to record them in, the digest prints no words of its own.
     WORDS_FILE=$(mktemp "${TMPDIR:-/tmp}/fm-session-start-words.XXXXXX" 2>/dev/null) || WORDS_FILE=
+    [ -z "$WORDS_FILE" ] \
+      || READ_CODES="$(read_check_word) $(read_check_word) $(read_check_word) $(read_check_word)"
     exec 3>&1 1>"$REPORT_FILE"
   fi
   # Step 0, the start page, on its own 5-second bound before the digest's
@@ -624,13 +632,17 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
   LAST_WORD=$(read_check_word)
   printf '\nread-check word: %s\n' "$LAST_WORD"
   exec 1>&3 3>&-
-  # Record exactly the words the writers printed, in order - the page's, the
-  # digest's as it recorded them, and the last - so a truncated digest is still
-  # confirmable from what it did print, and nothing else in the report (the
-  # page, a note, a status line) can add or change one.
+  # Record exactly the words the writers recorded, in order - the page's, the
+  # digest's, and the last - keeping only those whose own line is in the
+  # report, so a truncated digest is still confirmable from what it did print,
+  # a word recorded but cut before its line was written asks for nothing the
+  # session could not see, and nothing else in the report (the page, a note,
+  # a status line) can add or change one.
   WRITTEN_CODES=$({ [ -z "$PAGE_WORD" ] || printf '%s\n' "$PAGE_WORD"
     [ -z "$WORDS_FILE" ] || grep -E '^[0-9a-f]+$' "$WORDS_FILE" 2>/dev/null
-    printf '%s\n' "$LAST_WORD"; } | tr '\n' ' ')
+    printf '%s\n' "$LAST_WORD"; } | while IFS= read -r w; do
+      grep -qxF "read-check word: $w" "$REPORT_FILE" 2>/dev/null && printf '%s ' "$w"
+    done)
   WRITTEN_CODES=${WRITTEN_CODES% }
   [ -z "$WORDS_FILE" ] || rm -f "$WORDS_FILE" 2>/dev/null || true
   WORD_COUNT=$(printf '%s\n' "$WRITTEN_CODES" | wc -w | tr -d ' ')
@@ -648,10 +660,13 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     cat "$REPORT_FILE"
     exit 0
   fi
+  CHECK_RECORDED=1
   if ! printf 'session=%s\nreport=%s\ncodes=%s\n' "$POINTER_SESSION_ID" "$REPORT_FILE" "$WRITTEN_CODES" \
     > "$READ_CHECK_FILE" 2>/dev/null; then
-    # No record means no reminder; the pointer itself still says what to do.
+    # No record means nothing to confirm and no reminder, and the pointer
+    # says so rather than asking for a confirmation nothing can accept.
     rm -f "$READ_CHECK_FILE" 2>/dev/null || true
+    CHECK_RECORDED=0
   fi
   printf 'SESSION START - %s\n' "$FM_HOME"
   if [ -n "$LOCK_NOTE" ]; then
@@ -672,11 +687,17 @@ line 1 to the end, in consecutive parts if it is long. Do not search it or read
 slices of it with grep, sed, head, tail, or awk: it carries this turn's queued
 wakes and open decisions, the fleet state, and the captain's preferences and
 learnings, and all of it applies to this session.
+EOF
+  if [ "$CHECK_RECORDED" -eq 1 ]; then
+    cat <<EOF
 It holds $WORD_COUNT read-check words spread through it. Once you have read it all,
 confirm with every word in order:
   $FM_ROOT/bin/fm-session-start.sh --confirm-read <word> ...
 Until that is confirmed, this session's first turn end is held once to remind you.
 EOF
+  else
+    printf 'Its read-check record could not be written, so there is nothing to confirm; read it all the same.\n'
+  fi
   exit 0
 fi
 
@@ -1044,16 +1065,19 @@ EOF
 
 # write_start_page_record: state/start-page.json (see this file's header).
 write_start_page_record() {
-  local record="$STATE/start-page.json" lock_pid now began source session tmp
+  local record="$STATE/start-page.json" lock_pid lock_start now began source session tmp
   lock_pid=$(cat "$STATE/.lock" 2>/dev/null || true)
   fm_session_pid_valid "$lock_pid" || return 0
+  lock_start=$(fm_pid_start_time "$lock_pid" 2>/dev/null | tr -cd 'A-Za-z0-9 :=.-' | cut -c1-80) || lock_start=
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   began=$now
   case "$SESSION_SOURCE" in
     startup|new|clear|'') ;;
     *)
       if [ -f "$record" ] && [ ! -L "$record" ] \
-        && [ "$(sed -n 's/^  "lock_pid": \([0-9][0-9]*\),*$/\1/p' "$record" 2>/dev/null)" = "$lock_pid" ]; then
+        && [ "$(sed -n 's/^  "lock_pid": \([0-9][0-9]*\),*$/\1/p' "$record" 2>/dev/null)" = "$lock_pid" ] \
+        && [ -n "$lock_start" ] \
+        && [ "$(sed -n 's/^  "lock_start": "\(.*\)",*$/\1/p' "$record" 2>/dev/null)" = "$lock_start" ]; then
         began=$(sed -n 's/^  "began_at": "\([0-9TZ:-]*\)",*$/\1/p' "$record" 2>/dev/null)
         [ -n "$began" ] || began=$now
       fi
@@ -1067,8 +1091,9 @@ write_start_page_record() {
   session=$(printf '%s' "${FM_SESSION_START_SESSION_ID:-}" | tr -cd 'A-Za-z0-9-' | cut -c1-64)
   if [ -n "$session" ]; then session="\"$session\""; else session=null; fi
   tmp=$(mktemp "$STATE/.start-page.json.XXXXXX" 2>/dev/null) || return 0
-  if printf '{\n  "v": 1,\n  "written_at": "%s",\n  "began_at": "%s",\n  "read_page": %s,\n  "source": %s,\n  "lock_pid": %s,\n  "session_id": %s\n}\n' \
-    "$now" "$began" "$START_PAGE_READ" "$source" "$lock_pid" "$session" > "$tmp" 2>/dev/null \
+  if [ -n "$lock_start" ]; then lock_start="\"$lock_start\""; else lock_start=null; fi
+  if printf '{\n  "v": 1,\n  "written_at": "%s",\n  "began_at": "%s",\n  "read_page": %s,\n  "source": %s,\n  "lock_pid": %s,\n  "lock_start": %s,\n  "session_id": %s\n}\n' \
+    "$now" "$began" "$START_PAGE_READ" "$source" "$lock_pid" "$lock_start" "$session" > "$tmp" 2>/dev/null \
     && mv -f "$tmp" "$record" 2>/dev/null; then
     return 0
   fi

@@ -210,10 +210,11 @@ test_compaction_keeps_the_conversation_start() {
   local home
   printf 'ok\n' > "$BRIDGE/mode"
   home=$(new_home compacted main)
-  # Between its startup and its compaction, the record says the conversation
-  # began long ago.
+  # Between its startup and its compaction, the startup's own record (same
+  # pid, same process start) says the conversation began long ago.
   cat > "$home/before.sess-compact" <<SH
-printf '{\\n  "v": 1,\\n  "written_at": "2026-01-01T00:00:00Z",\\n  "began_at": "2026-01-01T00:00:00Z",\\n  "read_page": true,\\n  "source": "startup",\\n  "lock_pid": %s,\\n  "session_id": null\\n}\\n' "\$(cat "$home/state/.lock")" > "$home/state/start-page.json"
+f="$home/state/start-page.json"
+sed 's/"began_at": "[^"]*"/"began_at": "2026-01-01T00:00:00Z"/' "\$f" > "\$f.tmp" && mv "\$f.tmp" "\$f"
 SH
   session "$home" startup:sess-one compact:sess-compact
   assert_fresh_start "$home" sess-compact main "a compaction"
@@ -311,8 +312,30 @@ test_home_without_a_bridge_starts_as_today() {
   pass "a home with no Bridge chat starts exactly as before, with no start-page line"
 }
 
+# The digest (the child the parent runs, selected by its stage file) prints a
+# read-check word only once it has recorded it, so the report never shows a
+# word the confirmation does not know.
+test_a_read_check_word_is_printed_only_once_recorded() {
+  local home out words
+  home=$(new_home words-record none)
+  mkdir -p "$TMP_ROOT/words-dir"
+  out=$(env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" PATH="$BASE_PATH" \
+    FM_SESSION_START_STAGE_FILE="$TMP_ROOT/words-stage" FM_SESSION_START_READ_CODES="aaa111 bbb222 ccc333 ddd444" FM_SESSION_START_WORDS_FILE="$TMP_ROOT/words-dir" \
+    "$home/bin/fm-session-start.sh" --source startup 2>&1)
+  assert_not_contains "$out" "read-check word:" "the digest printed a read-check word it could not record"
+  : > "$TMP_ROOT/words-file"
+  out=$(env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" PATH="$BASE_PATH" \
+    FM_SESSION_START_STAGE_FILE="$TMP_ROOT/words-stage" FM_SESSION_START_READ_CODES="aaa111 bbb222 ccc333 ddd444" FM_SESSION_START_WORDS_FILE="$TMP_ROOT/words-file" \
+    "$home/bin/fm-session-start.sh" --source startup 2>&1)
+  words=$(printf '%s\n' "$out" | sed -n 's/^read-check word: //p' | tr '\n' ' ')
+  assert_equals "aaa111 bbb222 ccc333 ddd444 " "$words" "the digest did not print its words"
+  assert_equals "$words" "$(tr '\n' ' ' < "$TMP_ROOT/words-file")" "the words printed and the words recorded differ"
+  pass "a read-check word is printed only once it is recorded"
+}
+
 fm_test_run \
   test_every_fresh_start_reads_the_page_first \
   test_compaction_keeps_the_conversation_start \
   test_failing_bridge_leaves_one_line_and_starts_as_before \
-  test_home_without_a_bridge_starts_as_today
+  test_home_without_a_bridge_starts_as_today \
+  test_a_read_check_word_is_printed_only_once_recorded

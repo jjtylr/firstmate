@@ -46,16 +46,30 @@ Findings of the first review, numbered as the review numbers them.
 Findings of the second review, numbered as the review numbers them.
 
 - [x] R2.1. A file timestamp is not a process identity for the session lock
-- [ ] R2.2. Empty Rex process view taken as evidence the owner is outside
-- [ ] R2.3. Restored-shell and lost-to-other closes not fenced and rechecked
-- [ ] R2.4. Pass lock held by the wrapper, not by the process doing the pass
+- [x] R2.2. Empty Rex process view taken as evidence the owner is outside
+- [x] R2.3. Restored-shell and lost-to-other closes not fenced and rechecked
+- [x] R2.4. Pass lock held by the wrapper, not by the process doing the pass
 - [x] R2.5. Reused pid after a fast restart still accepted as the lock owner
-- [ ] R2.6. Torn start-log rows still counted
-- [ ] R2.7. Read-check report and word record can diverge
-- [ ] R2.8. Conversation record not bound to the readiness observation; version and future-time checks loose
-- [ ] R2.9. Failed launchctl print taken as absence; reinstall replaces the plist before bootout
-- [ ] R2.10. Keeper can hold the claim lock across unbounded Rex calls
-- [ ] R2.11. Rex launch not recoverable between creation and the pending record
+- [x] R2.6. Torn start-log rows still counted
+- [x] R2.7. Read-check report and word record can diverge
+- [x] R2.8. Conversation record not bound to the readiness observation; version and future-time checks loose
+- [x] R2.9. Failed launchctl print taken as absence; reinstall replaces the plist before bootout
+- [x] R2.10. Keeper can hold the claim lock across unbounded Rex calls
+- [x] R2.11. Rex launch not recoverable between creation and the pending record
+
+### Round 2 decisions
+
+- R2.2 to R2.4 and R2.6 to R2.11 are tangled (the bounded Rex calls, the fence, the launch record, and the status record share `bin/fm-main-keeper.sh` and `bin/fm-session-start.sh`), so they were done and committed together.
+- R2.1 and R2.5 (fixed together): `bin/fm-lock.sh` writes `state/.lock-incarnation` (`<pid> <process start time>`, from `fm_pid_start_time`) under the claim lock before line 1 names that pid. `fm_session_lock_pid_other_incarnation` calls a live pid stale only when that record names the same pid with a different start time. The lock file's time is no longer read. A lock with no record, a record for another pid, or a start time that cannot be read keeps today's verdict, so a lock written before this change is never taken from a live owner; the cost is that such a legacy lock whose pid was reused by another harness still blocks until its next acquisition writes the record.
+- R2.2: `owner_in_block` reads the window's processes itself and says `out` only when Rex says the window is gone, or the view lists at least one process and the harness search below a shell succeeded, and the owner's ancestry was walked without meeting them. An empty view or a failed search below a shell is `unknown`.
+- R2.3: every destructive close now takes the fence and reads its facts again there: the restored-shell scan and its close run after the fence is taken (each window's state is read under it just before its close), and a lost start's close re-reads the lock owner (same pid, still alive) and where it runs (`out`) under the fence.
+- R2.4: the pass lock is taken by the `__pass` process itself, the one that does the pass, not by the outer `tick`. Every Rex call that opens, closes, or relabels a window runs in a child bounded by `FM_KEEPER_REX_OP_SECONDS` (15) through `fm_exec_timed` with the pass as its owner, so it ends when the pass ends.
+- R2.6: the start log keeps a row only when it is a whole record of its own event (each event's fields are checked) and lies before the file's last newline.
+- R2.7: a digest read-check word is recorded first and printed only once recorded; the parent keeps a recorded word only when its own line is in the report; no words file means the digest prints no words of its own; when the read record cannot be written, the pointer says there is nothing to confirm.
+- R2.8: `state/start-page.json` now carries `lock_start`, the lock pid's process start time. The status file reads the record once, with readiness and context size, and reports the conversation only when, after all of them, the lock still names the same pid with the same start time and the record names both; otherwise the conversation is null and readiness unknown. A version must be the integer 1, and `began_at` must not be after now.
+- R2.9: only `launchctl print`'s "could not find service" (exit 113) means not loaded; any other failure changes nothing. `install` writes the new plist beside the old one and moves it into place only after a loaded job is proven unloaded. The flags part: the brief defines "main's account, model and start flags stay as they are" as the keeper starting main through `bin/fm-claude-main.sh`, which it does; carrying over flags once typed by hand would mean parsing Claude's own options (some take several values), so it is left as documented.
+- R2.10: the fence is held at most `FM_KEEPER_FENCE_HOLD_SECONDS` (45), well inside a start's 120-second budget: each Rex call under it is bounded, and one that would not fit in what is left is not made and waits for the next pass.
+- R2.11: before Rex is asked for a window, `pending` is written and read back with a launch id; the window is created labeled `firstmate-k<id>` and relabeled `firstmate` once its ids are known. A pass that finds a record with no window looks for that label: found, the record is completed; read in full and not found after `FM_KEEPER_LAUNCH_GRACE_SECONDS` (60), it is a failed start. A record that cannot be written means no window is asked for. The test safety guard for Rex now allows `window rename` inside the test's own sessions.
 
 ### Round 1 decisions
 

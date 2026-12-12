@@ -11,10 +11,11 @@
 #   - killed, main is back once, and a wake queued before the kill is handled;
 #     its first prompt is operational input, never the captain's
 #   - a start by hand at the same moment leaves one session and one window;
-#     a window whose processes cannot be read is no proof another start won;
+#     a window whose processes cannot be read, or read as none, is no proof
+#     another start won;
 #     a session taking the lock while a pass decides is neither closed nor
 #     doubled
-#   - a lock whose pid now names a newer, unrelated harness is not main
+#   - a lock whose pid now names another process incarnation is not main
 #   - a restored window holding only a shell is not taken for main; one with
 #     something else running in it stops the start
 #   - Rex's server stopped is started again
@@ -67,6 +68,17 @@ while [ -e "$W/hang-rex" ]; do sleep 0.2; done
 case " \$* " in
   *" block call "*" process "*)
     [ ! -e "$W/fail-process-read" ] || { echo "error: test: process read refused" >&2; exit 1; }
+    # A read that succeeds with an empty process view.
+    [ ! -e "$W/empty-process-read" ] || { printf '{"foreground": null, "ancestors": []}\n'; exit 0; }
+    # Whether main's claim lock (the keeper's fence) is held at each read.
+    if probe=\$(cat "$W/fence-probe" 2>/dev/null); then
+      if [ -d "\$probe/state/.lock.acquire" ]; then echo fenced; else echo open; fi >>"$W/fence-probe.log"
+    fi
+    # One read ends a named process first, as if it exited at that moment.
+    if victim=\$(cat "$W/kill-on-read" 2>/dev/null) && rm -f "$W/kill-on-read"; then
+      kill "\$victim" 2>/dev/null
+      while kill -0 "\$victim" 2>/dev/null; do sleep 0.1; done
+    fi
     # One read of a window's processes lets a waiting stand-in take its lock
     # first, and returns once the lock names it.
     if race=\$(cat "$W/race-on-read" 2>/dev/null) && rm -f "$W/race-on-read"; then
@@ -75,6 +87,16 @@ case " \$* " in
         [ -s "\$race/state/.lock" ] && break
         sleep 0.1
       done
+    fi ;;
+esac
+case " \$* " in
+  *" window new "*)
+    # A launch that hangs before Rex sees it, or whose answer is lost after
+    # Rex opened the window.
+    while [ -e "$W/hang-launch" ]; do sleep 0.2; done
+    if [ -e "$W/lose-launch-reply" ]; then
+      "$W/guard/rex" "\$@" >/dev/null 2>&1
+      exit 1
     fi ;;
 esac
 case " \$* " in
@@ -194,6 +216,10 @@ main_blocks() {  # <home>: blocks labeled as main in its Rex session
   name=$(FM_HOME="$1" FM_ROOT="$1" bash -c '. "$0/bin/fm-backend-hometag-lib.sh"; printf "fm-%s-firstmate" "$(fm_backend_hometag)"' "$ROOT")
   rex_test_cli api call -s "$sid" session.view | jq -r --arg n "$name" '[(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n)] | length'
 }
+launch_windows() {  # <home>: windows in its Rex session labeled firstmate or firstmate-k<launch>
+  rex_test_cli api call -s "$(cat "$1/.rex-session")" session.view \
+    | jq -r '[(.windows // [])[]? | select((.label // "") | test("^firstmate(-k[0-9]+)?$"))] | length'
+}
 kill_standins() {
   local f pid
   for f in "$W"/*/standin.log; do
@@ -284,25 +310,34 @@ test_killed_main_is_back_once_and_handles_a_queued_wake() {
 }
 
 test_the_conversation_is_read_only_from_a_sound_record() {
-  local home pid rec
+  local home pid rec st soon
   home=$(new_home record)
   start_and_settle "$home"
   pid=$(lock_pid "$home")
   rec="$home/state/start-page.json"
+  # The record main's own start wrote names its process, not only its pid.
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lock_pid"])' "$rec")" = "$pid" ] \
+    || fail "main's start did not record its lock pid"
+  st=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lock_start"] or "")' "$rec")
+  [ -n "$st" ] || fail "main's start did not record its process start time"
+  soon=$(date -u -r $(( $(date +%s) + 30 )) +%Y-%m-%dT%H:%M:%SZ)
   check() {  # <json> <expected began_at> <what>
     printf '%s\n' "$1" >"$rec"
     keeper "$home" tick
     assert_equals "$2" "$(status_field "$home" 'd["conversation"]["began_at"]')" "$3"
   }
-  check "{\"v\": 2, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" None "a record of an unknown version was trusted"
-  check "{\"v\": 1, \"began_at\": \"yesterday\", \"read_page\": true, \"lock_pid\": $pid}" None "a began_at that is not a time was trusted"
-  check "{\"v\": 1, \"began_at\": \"2999-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" None "a began_at in the future was trusted"
-  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": \"yes\", \"lock_pid\": \"$pid\"}" None "a record naming its owner as a string was trusted"
-  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" 2026-01-01T00:00:00Z "a sound record was not read"
+  check "{\"v\": 2, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"$st\"}" None "a record of an unknown version was trusted"
+  check "{\"v\": true, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"$st\"}" None "a record whose version is true was trusted"
+  check "{\"v\": 1, \"began_at\": \"yesterday\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"$st\"}" None "a began_at that is not a time was trusted"
+  check "{\"v\": 1, \"began_at\": \"$soon\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"$st\"}" None "a began_at seconds in the future was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": \"yes\", \"lock_pid\": \"$pid\", \"lock_start\": \"$st\"}" None "a record naming its owner as a string was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" None "a record without its owner's start time was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"Thu Jan  1 00:00:00 2026\"}" None "a record of an earlier process with the same pid was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid, \"lock_start\": \"$st\"}" 2026-01-01T00:00:00Z "a sound record was not read"
   assert_equals True "$(status_field "$home" 'd["conversation"]["read_page"]')" "a sound record's read was not reported"
   kill "$pid" 2>/dev/null
   rex_test_wait_for 100 lock_gone "$home" || true
-  pass "the conversation is reported only from a version 1 record of the same owner, with a well-formed past start"
+  pass "the conversation is reported only from a version 1 record of the same process, with a well-formed start not in the future"
 }
 
 test_a_start_by_hand_at_the_same_moment_leaves_one_session() {
@@ -344,12 +379,18 @@ test_an_unreadable_window_is_not_proof_another_start_won() {
   assert_equals 0 "$(events "$home" lost-to-other)" "a failed read of the keeper's window was taken as proof another start won"
   assert_equals 1 "$(main_blocks "$home")" "the keeper closed its window on a failed read"
   [ -f "$home/state/main-keeper/pending" ] || fail "a failed read discarded the pending start"
+  : >"$W/empty-process-read"
+  keeper "$home" tick
+  rm -f "$W/empty-process-read"
+  assert_equals 0 "$(events "$home" lost-to-other)" "an empty process view of the keeper's window was taken as proof another start won"
+  assert_equals 1 "$(main_blocks "$home")" "the keeper closed its window on an empty process view"
+  [ -f "$home/state/main-keeper/pending" ] || fail "an empty process view discarded the pending start"
   keeper "$home" tick
   assert_equals 1 "$(events "$home" lost-to-other)" "once the window could be read, the lost start was not seen"
   assert_equals 0 "$(main_blocks "$home")" "once the window could be read, the keeper did not close it"
   kill "$hand" 2>/dev/null
   wait "$hand" 2>/dev/null || true
-  pass "a window whose processes cannot be read is never taken as proof another start won"
+  pass "a window whose processes cannot be read, or read as none, is never taken as proof another start won"
 }
 
 test_a_session_taking_the_lock_mid_pass_is_not_closed() {
@@ -376,17 +417,19 @@ test_a_session_taking_the_lock_mid_pass_is_not_closed() {
 test_a_recycled_pid_of_another_harness_is_not_main() {
   local home other
   home=$(new_home recycled)
-  # After a reboot main's recorded pid names another, newer harness.
+  # Main's recorded pid now names another harness, started seconds after the
+  # lock was written (a fast restart): the file's time proves nothing, and the
+  # incarnation recorded with the lock is a different process.
   "$W/interp/claude" -c 'while :; do sleep 1; done' &
   other=$!
   printf '%s\n' "$other" >"$home/state/.lock"
-  touch -t "$(date -r $(( $(date +%s) - 3600 )) +%Y%m%d%H%M.%S)" "$home/state/.lock"
+  printf '%s Thu Jan  1 00:00:00 2026\n' "$other" >"$home/state/.lock-incarnation"
   start_and_settle "$home"
   assert_not_equals "$other" "$(lock_pid "$home")" "main's new session did not take the lock from the recycled pid"
   kill -0 "$other" 2>/dev/null || fail "the keeper or main's start ended the unrelated harness"
   kill "$other" 2>/dev/null
   wait "$other" 2>/dev/null || true
-  pass "a lock whose pid now names a newer, unrelated harness reads as gone, and main starts and takes it"
+  pass "a lock whose pid now names another incarnation, even with a fresh file, reads as gone, and main starts and takes it"
 }
 
 test_a_restored_shell_window_is_not_taken_for_main() {
@@ -398,8 +441,17 @@ test_a_restored_shell_window_is_not_taken_for_main() {
   bid=$(printf '%s' "$out" | jq -r '.block_ids[0]')
   rex_test_cli block rename -s "$sid" "$bid" "$name" >/dev/null || fail "could not label the shell window"
   rex_test_wait_for 50 block_is_shell "$(fm_backend_rex_target "$sid" "$bid")" || fail "the labeled shell window never read as a bare shell"
-  start_and_settle "$home"
+  printf '%s\n' "$home" >"$W/fence-probe"
+  : >"$W/fence-probe.log"
+  keeper "$home" tick
+  rm -f "$W/fence-probe"
+  # The window's state is read again, with main's claim lock held, before
+  # anything is closed: no session can take the lock between that read and the
+  # close.
+  assert_equals fenced "$(tail -n 1 "$W/fence-probe.log")" "the shell window was read last without the claim lock held"
   assert_equals 1 "$(events "$home" closed-shell)" "the shell window labeled as main was not closed"
+  rex_test_wait_for 150 lock_live "$home" || fail "the started stand-in never took main's lock"
+  settle "$home"
   assert_equals 1 "$(main_blocks "$home")" "the shell window was taken for main, or main got no window"
   lock_live "$home" || fail "main is not running after the shell window was cleared"
   pass "a restored window holding only a shell is closed and not taken for main"
@@ -486,6 +538,111 @@ test_the_pass_lock_is_never_taken_from_a_live_holder() {
   pass "the pass lock is never taken from a live holder, and a hanging pass ends at its bound"
 }
 
+test_a_lost_start_is_closed_only_while_the_other_owner_holds() {
+  local home hand
+  home=$(new_home recheck)
+  printf 'slow\n' >"$home/standin-mode"
+  keeper "$home" tick
+  [ -f "$home/state/main-keeper/pending" ] || fail "the keeper did not start main"
+  env FM_HOME="$home" PATH="$TEST_PATH" "$W/standin/claude" by-hand >/dev/null 2>&1 &
+  hand=$!
+  rex_test_wait_for 150 lock_live "$home" || fail "the start by hand did not take the lock"
+  # The hand-started session ends right after the pass first reads where it
+  # runs, so under the claim lock the owner it saw is gone.
+  printf '%s\n' "$hand" >"$W/kill-on-read"
+  keeper "$home" tick
+  rm -f "$W/kill-on-read"
+  wait "$hand" 2>/dev/null || true
+  assert_equals 0 "$(events "$home" lost-to-other)" "the keeper closed its window after the owner it saw had gone"
+  assert_equals 1 "$(main_blocks "$home")" "the keeper's window was closed although its start could still win"
+  rex_test_wait_for 150 lock_live "$home" || fail "the keeper's own start never took the lock"
+  settle "$home"
+  assert_equals 1 "$(events "$home" ok)" "the keeper's own start was not recorded once its session took the lock"
+  assert_equals 1 "$(events "$home" started)" "the keeper started main twice"
+  pass "a start that seemed lost is closed only while the other owner still holds the lock"
+}
+
+test_the_pass_lock_belongs_to_the_process_doing_the_pass() {
+  local home tick holder
+  home=$(new_home passowner)
+  : >"$W/hang-rex"
+  env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" PATH="$TEST_PATH" "$KEEPER" tick &
+  tick=$!
+  rex_test_wait_for 100 test -s "$home/state/main-keeper/.lock/pid" || fail "the pass never took its lock"
+  holder=$(cat "$home/state/main-keeper/.lock/pid")
+  assert_not_equals "$tick" "$holder" "the pass lock names the outer tick, not the pass"
+  # Only the outer tick ends; the pass it started is still at work.
+  kill -KILL "$tick"
+  wait "$tick" 2>/dev/null || true
+  kill -0 "$holder" 2>/dev/null || fail "the pass ended with its outer tick"
+  keeper "$home" tick
+  assert_equals "$holder" "$(cat "$home/state/main-keeper/.lock/pid" 2>/dev/null)" "another pass took the lock while the first still ran"
+  assert_equals 0 "$(events "$home" started)" "another pass ran while the first still ran"
+  rm -f "$W/hang-rex"
+  # shellcheck disable=SC2016 # $1 expands in the child shell.
+  rex_test_wait_for 300 bash -c '! kill -0 "$1" 2>/dev/null' _ "$holder" || fail "the first pass never finished"
+  assert_equals 1 "$(events "$home" started)" "the first pass did not finish its start"
+  [ ! -e "$home/state/main-keeper/.lock" ] || fail "the pass did not release its lock"
+  rex_test_wait_for 150 lock_live "$home" || fail "main did not start"
+  pass "the pass lock belongs to the process doing the pass, so ending the outer tick never lets a second pass in"
+}
+
+test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch() {
+  local home started held=0
+  home=$(new_home hanglaunch)
+  : >"$W/hang-launch"
+  started=$(date +%s)
+  FM_KEEPER_REX_OP_SECONDS=3 FM_KEEPER_LAUNCH_GRACE_SECONDS=0 keeper "$home" tick &
+  local tick=$!
+  rex_test_wait_for 100 test -d "$home/state/.lock.acquire" || fail "the keeper never took main's claim lock"
+  while [ -d "$home/state/.lock.acquire" ]; do
+    held=$(( $(date +%s) - started ))
+    [ "$held" -lt 30 ] || break
+    sleep 0.2
+  done
+  [ "$held" -lt 12 ] || fail "the claim lock was held ${held}s around a launch that hung, past its bound"
+  wait "$tick" 2>/dev/null || true
+  rm -f "$W/hang-launch"
+  [ -f "$home/state/main-keeper/pending" ] || fail "a launch whose answer never came lost its record"
+  assert_equals 0 "$(launch_windows "$home")" "a launch that hung before Rex saw it opened a window"
+  # Rex never saw it: the next pass finds no window, counts the failed start,
+  # and starts again.
+  FM_KEEPER_LAUNCH_GRACE_SECONDS=0 keeper "$home" tick
+  assert_equals 1 "$(events "$home" failed)" "a launch Rex never saw was not counted as a failed start"
+  assert_equals 2 "$(events "$home" started)" "the keeper did not start again after a launch Rex never saw"
+  rex_test_wait_for 150 lock_live "$home" || fail "main did not start after the hung launch"
+  pass "main's claim lock is held only for a bounded time around a launch that hangs, and the launch is accounted for"
+}
+
+test_a_launch_whose_answer_is_lost_is_found_not_repeated() {
+  local home
+  home=$(new_home lostreply)
+  : >"$W/lose-launch-reply"
+  keeper "$home" tick
+  rm -f "$W/lose-launch-reply"
+  [ -f "$home/state/main-keeper/pending" ] || fail "a launch whose answer was lost left no record"
+  [ -z "$(sed -n 's/^target=//p' "$home/state/main-keeper/pending")" ] || fail "a lost answer still named a window"
+  rex_test_wait_for 150 lock_live "$home" || fail "the window Rex opened never ran main"
+  settle "$home"
+  assert_equals 1 "$(events "$home" started)" "a lost answer led to a second start"
+  assert_equals 1 "$(launch_windows "$home")" "a lost answer led to a second window"
+  assert_equals 1 "$(main_blocks "$home")" "the found window was not labeled as main"
+  assert_equals 1 "$(events "$home" ok)" "the found start was not recorded as a success"
+  pass "a launch whose answer is lost is found by its label, never repeated"
+}
+
+test_no_launch_without_its_record() {
+  local home
+  home=$(new_home norecord)
+  # Something that is not a file stands where the record goes.
+  mkdir -p "$home/state/main-keeper/pending"
+  keeper "$home" tick
+  assert_equals 0 "$(launch_windows "$home")" "a window was opened although its start could not be recorded"
+  assert_equals down "$(status_field "$home" 'd["start"]["state"]')" "an unrecorded start should read as down"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "could not record the start" "the reason did not say why"
+  pass "no window is asked for when the start cannot first be recorded"
+}
+
 age_log() {  # <home> <seconds>: move every event back by <seconds>
   local f="$1/state/main-keeper/starts.log"
   awk -v d="$2" '{ $1 = $1 - d; print }' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
@@ -551,7 +708,7 @@ test_failed_starts_and_their_limits() {
   mkdir -p "$home/state/main-keeper"
   t=$(date +%s)
   for i in 1 2 3 4 5 6; do
-    printf '%s failed stand-in\n' "$((t - 3700 - i * 600))" >>"$home/state/main-keeper/starts.log"
+    printf '%s failed %s stand-in\n' "$((t - 3700 - i * 600))" "$((t - 3700 - i * 600))" >>"$home/state/main-keeper/starts.log"
   done
   keeper "$home" tick
   assert_equals 0 "$(events "$home" started)" "the keeper started past the day's limit"
@@ -572,8 +729,10 @@ test_a_damaged_start_log_is_ignored_and_dropped() {
   mkdir -p "$home/state/main-keeper"
   t=$(date +%s)
   # Rows that are not whole: stamps that are not numbers, a clock far ahead,
-  # and a torn last line with no newline.
-  printf 'x failed a\nnow failed b\n12ab failed c\n%s failed ahead\n%s fail' "$((t + 86400))" "$t" >"$f"
+  # failures cut before their fields (enough to trip the hour's limit), and a
+  # torn last line with no newline that is otherwise a whole failure.
+  printf 'x failed a\nnow failed b\n12ab failed c\n%s failed ahead\n%s failed\n%s failed\n%s failed\n%s failed %s Claude exited' \
+    "$((t + 86400))" "$t" "$t" "$t" "$t" "$t" >"$f"
   start_and_settle "$home"
   assert_equals 1 "$(events "$home" started)" "a damaged log held the keeper back"
   assert_equals 0 "$(grep -cv '^[0-9][0-9]* [a-z][a-z-]*' "$f")" "the next write kept a damaged row: $(cat "$f")"
@@ -641,7 +800,9 @@ test_install_and_unload() {
 #!/bin/sh
 printf '%s\n' "\$*" >>"$W/launchctl.log"
 case "\$1" in
-  print) [ -e "$W/launchd-loaded" ] || exit 113 ;;
+  print)
+    [ ! -e "$W/launchd-print-broken" ] || { echo "Could not read: 5: Input/output error" >&2; exit 5; }
+    [ -e "$W/launchd-loaded" ] || { echo "Bad request. Could not find service" >&2; exit 113; } ;;
   bootstrap) : >"$W/launchd-loaded" ;;
   bootout)
     [ ! -e "$W/launchd-stuck" ] || { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
@@ -660,17 +821,34 @@ SH
   assert_equals "$W/chosen.sock" "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"].get("REX_SERVER"))' "$plist")" "the plist dropped the Rex server the installing shell chose"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "unload failed"
   [ ! -e "$plist" ] || fail "unload left the plist"
-  assert_equals 2 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unload did not unload the agent"
+  assert_equals 1 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unload did not unload the agent"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "a second unload failed"
-  assert_equals 2 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unloading a job that is not loaded ran bootout"
+  assert_equals 1 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unloading a job that is not loaded ran bootout"
   # A bootout that fails is an error, and the plist stays.
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null || fail "install failed"
   : >"$W/launchd-stuck"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null 2>&1 && fail "unload said it worked when the job stayed loaded"
   [ -f "$plist" ] || fail "a failed unload removed the plist"
   rm -f "$W/launchd-stuck"
+  # A state launchctl cannot read is no proof the job is gone: unload keeps
+  # the plist, and an install over a loaded job changes nothing.
+  : >"$W/launchd-print-broken"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null 2>&1 && fail "unload said it worked when the job's state could not be read"
+  [ -f "$plist" ] || fail "an unload that could not read the job's state removed the plist"
+  cp "$plist" "$W/plist-before"
+  REX_SERVER="$W/other.sock" FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null 2>&1 \
+    && fail "install said it worked when the loaded job's state could not be read"
+  cmp -s "$plist" "$W/plist-before" || fail "a failed install replaced the plist of the job still loaded"
+  rm -f "$W/launchd-print-broken"
+  : >"$W/launchd-stuck"
+  REX_SERVER="$W/other.sock" FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null 2>&1 \
+    && fail "install said it worked when the loaded job would not unload"
+  cmp -s "$plist" "$W/plist-before" || fail "an install whose bootout failed replaced the plist of the job still loaded"
+  rm -f "$W/launchd-stuck"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "unload failed once bootout worked"
-  pass "install and unload write and remove the plist and call launchctl; a failed unload says so and keeps the plist"
+  [ ! -e "$plist" ] || fail "unload left the plist"
+  [ -z "$(find "$dir" -name '.com.firstmate.main.keep.*')" ] || fail "a failed install left its new plist behind"
+  pass "install and unload write and remove the plist and call launchctl; a failed or unreadable unload says so and keeps the plist, and a failed install keeps the old one"
 }
 
 test_killed_main_is_back_once_and_handles_a_queued_wake
@@ -683,6 +861,11 @@ test_a_restored_shell_window_is_not_taken_for_main
 test_a_labeled_window_running_something_else_stops_the_start
 test_busy_main_is_left_alone
 test_the_pass_lock_is_never_taken_from_a_live_holder
+test_a_lost_start_is_closed_only_while_the_other_owner_holds
+test_the_pass_lock_belongs_to_the_process_doing_the_pass
+test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch
+test_a_launch_whose_answer_is_lost_is_found_not_repeated
+test_no_launch_without_its_record
 test_failed_starts_and_their_limits
 test_a_damaged_start_log_is_ignored_and_dropped
 test_stop_and_resume
