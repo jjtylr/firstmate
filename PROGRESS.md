@@ -28,7 +28,7 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.10. D5 fixture lacks a verified harness ancestry
 - [x] R1.11. Keeper launch prompt not marked operational
 - [x] R1.12. Status trusts unvalidated start-page record and mixed samples
-- [ ] R1.13. Plist drops Rex server choice; unload hides bootout errors
+- [x] R1.13. Plist drops Rex server choice; unload hides bootout errors
 - [x] R1.14. D5 gaps: real hook paths, placement, timing, outage
 - [x] R1.15. Every fresh-start path through the real hook
 - [x] R1.16. Whole page byte for byte in the named report

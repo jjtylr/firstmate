@@ -15,10 +15,13 @@
 #
 # THE LAUNCHAGENT. `install` writes <dir>/com.firstmate.main.keep.plist
 # (default dir ~/Library/LaunchAgents) running `<this script> tick` at login
-# and every 120 seconds, with FM_HOME and the installing shell's PATH, and its
-# output in state/main-keeper/launchd.log, then loads it with `launchctl
-# bootstrap gui/<uid>`. `unload` runs `launchctl bootout` and removes the
-# plist. Both are idempotent. FM_KEEPER_LAUNCHCTL names the launchctl to run.
+# and every 120 seconds, with FM_HOME, the installing shell's PATH, and its
+# REX_SERVER and REX_BIN_DIR when set, and its output in
+# state/main-keeper/launchd.log, then loads it with `launchctl bootstrap
+# gui/<uid>`. `unload` runs `launchctl bootout` when `launchctl print` shows
+# the job loaded, fails when that bootout fails or leaves it loaded, and then
+# removes the plist. Both are idempotent. FM_KEEPER_LAUNCHCTL names the
+# launchctl to run.
 #
 # A PASS (`tick`), under state/main-keeper/.lock so two passes never overlap,
 # and bounded by FM_KEEPER_PASS_SECONDS (300):
@@ -54,7 +57,9 @@
 #      recorded endpoint (state/supervisor-clear/main.endpoint) while that
 #      session exists, else in this home's labeled Rex session; it runs
 #      bin/fm-claude-main.sh in main's home with the PATH captured at install,
-#      the Claude account main last ran on, and one first prompt, sent as an
+#      the Claude account main last ran on (state/supervisor-clear/main.endpoint),
+#      the wrapper's own model and flags (one given to the wrapper by hand
+#      before is not carried over), and one first prompt, sent as an
 #      operational-input doorbell so it never reads as typed by the captain. Before it
 #      opens, a block carrying main's label that holds only a shell (as Rex
 #      restores one) is closed; one with anything else in it stops the start.
@@ -913,15 +918,22 @@ cmd_install() {
   plist="$dir/$LABEL.plist"
   uid=$(id -u)
   mkdir -p "$dir" "$DIR" || exit 1
-  python3 -I - "$plist" "$LABEL" "$SCRIPT_DIR/fm-main-keeper.sh" "$FM_HOME" "$PATH" "$DIR/launchd.log" <<'PY' || exit 1
+  python3 -I - "$plist" "$LABEL" "$SCRIPT_DIR/fm-main-keeper.sh" "$FM_HOME" "$PATH" "$DIR/launchd.log" \
+    "${REX_SERVER:-}" "${REX_BIN_DIR:-}" <<'PY' || exit 1
 import os, plistlib, sys, tempfile
-path, label, script, home, path_env, log = sys.argv[1:7]
+path, label, script, home, path_env, log, rex_server, rex_bin_dir = sys.argv[1:9]
+env = {"FM_HOME": home, "PATH": path_env}
+# Which Rex server and which rex the installing shell uses, when it chose one.
+if rex_server:
+    env["REX_SERVER"] = rex_server
+if rex_bin_dir:
+    env["REX_BIN_DIR"] = rex_bin_dir
 doc = {
     "Label": label,
     "ProgramArguments": [script, "tick"],
     "RunAtLoad": True,
     "StartInterval": 120,
-    "EnvironmentVariables": {"FM_HOME": home, "PATH": path_env},
+    "EnvironmentVariables": env,
     "StandardOutPath": log,
     "StandardErrorPath": log,
 }
@@ -940,11 +952,28 @@ PY
 }
 
 cmd_unload() {
-  local dir plist
+  local dir plist lc=${FM_KEEPER_LAUNCHCTL:-launchctl} job
   dir=$(plist_dir "${1:-}")
   plist="$dir/$LABEL.plist"
-  "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  job="gui/$(id -u)/$LABEL"
+  # Unloaded means launchd no longer has the job: one that is not loaded is
+  # already there; one whose bootout fails, or that is still loaded after it,
+  # is an error, and its plist is kept.
+  if "$lc" print "$job" >/dev/null 2>&1; then
+    if ! "$lc" bootout "$job" >/dev/null; then
+      echo "error: launchctl could not unload $LABEL; its plist is kept" >&2
+      exit 1
+    fi
+    if "$lc" print "$job" >/dev/null 2>&1; then
+      echo "error: $LABEL is still loaded after launchctl bootout; its plist is kept" >&2
+      exit 1
+    fi
+  fi
   rm -f "$plist"
+  if [ -e "$plist" ]; then
+    echo "error: $LABEL is unloaded, but $plist could not be removed" >&2
+    exit 1
+  fi
   echo "unloaded: $LABEL"
 }
 

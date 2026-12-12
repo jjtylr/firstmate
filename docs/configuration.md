@@ -2756,15 +2756,16 @@ It is a per-user macOS LaunchAgent, `com.firstmate.main.keep`, that runs `bin/fm
 
 | Command | What it does |
 | --- | --- |
-| `FM_HOME=<main home> bin/fm-main-keeper.sh install` | Writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` with this home and the current shell's `PATH`, and loads it |
-| `bin/fm-main-keeper.sh unload` | Unloads the LaunchAgent and removes its plist |
+| `FM_HOME=<main home> bin/fm-main-keeper.sh install` | Writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` with this home, the current shell's `PATH`, and its `REX_SERVER` and `REX_BIN_DIR` when set, and loads it |
+| `bin/fm-main-keeper.sh unload` | Unloads the LaunchAgent and removes its plist; it fails, keeping the plist, when the job stays loaded |
 | `bin/fm-main-keeper.sh stop [--reason <text>]` | Stops main on purpose: it ends main's session, and no pass starts it until `resume` |
 | `bin/fm-main-keeper.sh resume` | Ends a stop on purpose; the next pass starts main if it is gone |
 | `bin/fm-main-keeper.sh status` | Prints whether main is alive, a pending start, any limit holding it back, and recent events |
 
 A pass starts main only when no live session holds main's session lock.
 It never kills or types into a main that is alive, and a secondmate home is never kept, because main restarts its second mates.
-It starts main through `bin/fm-claude-main.sh` with no account, model, or flag of its own, in a `firstmate` tab of Rex, in the session main last ran in or else this home's Rex session, starting Rex's server first if it is stopped.
+It starts main through `bin/fm-claude-main.sh` with the wrapper's own model and flags and the Claude account main last ran on, in a `firstmate` tab of Rex, in the session main last ran in or else this home's Rex session, starting Rex's server first if it is stopped.
+A model or flag once given to the wrapper by hand is not carried over to a keeper's start.
 A start succeeds once the new session holds the lock and `fm-inbox.sh ready` says it can receive; a start that loses the lock to another, such as one typed by hand, closes the window it opened.
 Three failed or short starts in an hour, or six in a day, stop the keeper and show main as down with the reason; the hour or the day passing, or a message from the Bridge in main's inbox, lets it try again.
 The count lives in `state/main-keeper/starts.log`, so it survives a restart of the Mac.

@@ -640,21 +640,37 @@ test_install_and_unload() {
   cat >"$W/fakebin/launchctl" <<SH
 #!/bin/sh
 printf '%s\n' "\$*" >>"$W/launchctl.log"
+case "\$1" in
+  print) [ -e "$W/launchd-loaded" ] || exit 113 ;;
+  bootstrap) : >"$W/launchd-loaded" ;;
+  bootout)
+    [ ! -e "$W/launchd-stuck" ] || { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
+    rm -f "$W/launchd-loaded" ;;
+esac
 exit 0
 SH
   chmod +x "$W/fakebin/launchctl"
   plist="$dir/com.firstmate.main.keep.plist"
-  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null || fail "install failed"
+  REX_SERVER="$W/chosen.sock" FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null || fail "install failed"
   [ -f "$plist" ] || fail "install wrote no plist"
   plutil -lint "$plist" >/dev/null 2>&1 || ! command -v plutil >/dev/null || fail "the plist is not valid"
   assert_equals "$KEEPER tick" "$(python3 -c 'import plistlib,sys; print(" ".join(plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]))' "$plist")" "the plist does not run a pass"
   assert_equals "120 True $home" "$(python3 -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); print(d["StartInterval"], d["RunAtLoad"], d["EnvironmentVariables"]["FM_HOME"])' "$plist")" "the plist does not run at login and every two minutes in this home"
   assert_equals 1 "$(grep -c '^bootstrap gui/' "$W/launchctl.log")" "install did not load the agent once"
+  assert_equals "$W/chosen.sock" "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"].get("REX_SERVER"))' "$plist")" "the plist dropped the Rex server the installing shell chose"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "unload failed"
   [ ! -e "$plist" ] || fail "unload left the plist"
   assert_equals 2 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unload did not unload the agent"
   FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "a second unload failed"
-  pass "install and unload write and remove the plist and call launchctl"
+  assert_equals 2 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unloading a job that is not loaded ran bootout"
+  # A bootout that fails is an error, and the plist stays.
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null || fail "install failed"
+  : >"$W/launchd-stuck"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null 2>&1 && fail "unload said it worked when the job stayed loaded"
+  [ -f "$plist" ] || fail "a failed unload removed the plist"
+  rm -f "$W/launchd-stuck"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "unload failed once bootout worked"
+  pass "install and unload write and remove the plist and call launchctl; a failed unload says so and keeps the plist"
 }
 
 test_killed_main_is_back_once_and_handles_a_queued_wake
