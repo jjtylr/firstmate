@@ -12,6 +12,35 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 - [x] 3. Start page first in every fresh start's digest
 - [x] 4. Main keeper and the Bridge status file
 
+## Review round 1
+
+Findings of the first review, numbered as the review numbers them.
+
+- [ ] R1.1. Keeper closes its own main when the Rex read fails
+- [ ] R1.2. Keeper can close a main that takes the lock mid-pass
+- [ ] R1.3. Pass lock stolen from a live holder
+- [ ] R1.4. Recycled pid of another harness blocks recovery
+- [ ] R1.5. Start log trusted without validation
+- [ ] R1.6. Chat note sent before the failure is recorded is ignored
+- [ ] R1.7. stop and resume report success when the marker write fails
+- [ ] R1.8. Page text can forge digest sections and read-check words
+- [ ] R1.9. Page fetch spends the lock path budget
+- [ ] R1.10. D5 fixture lacks a verified harness ancestry
+- [ ] R1.11. Keeper launch prompt not marked operational
+- [ ] R1.12. Status trusts unvalidated start-page record and mixed samples
+- [ ] R1.13. Plist drops Rex server choice; unload hides bootout errors
+- [ ] R1.14. D5 gaps: real hook paths, placement, timing, outage
+- [ ] R1.15. Every fresh-start path through the real hook
+- [ ] R1.16. Whole page byte for byte in the named report
+- [ ] R1.17. Read confirmation required and covers the page
+- [ ] R1.18. Digest names who is right and to correct a note
+- [ ] R1.19. Five-second fetch bound proved
+- [ ] R1.20. Fallback line wording and unconfigured silence
+- [ ] R1.21. Outage starts complete with lock and wakes as normal
+- [ ] R1.22. Hold reason recorded and cleared
+- [ ] R1.23. Card outcome posted when done
+- [ ] R1.24. AGENTS.md states both rules
+
 ## Plan
 
 Read before building either item: the contract section named above (about 150 lines), and the headers of the scripts each item names.
