@@ -1009,6 +1009,32 @@ test_run_timed_perl_timeout_ignores_wall_clock_changes() {
   pass "fm_run_timed perl bounds its deadline and cleanup despite wall-clock changes"
 }
 
+# A wall clock that steps backward while the command runs must not stretch
+# fm_exec_timed's bound: the perl watchdog measures it on the monotonic clock.
+test_exec_timed_bound_ignores_a_backward_wall_clock() {
+  local dir rc=0 started elapsed
+  dir="$TMP_ROOT/exec-backward-clock"
+  mkdir -p "$dir"
+  cat > "$dir/BackwardClock.pm" <<'PERL'
+package BackwardClock;
+use Time::HiRes ();
+my $real = \&Time::HiRes::clock_gettime;
+my $start = $real->(Time::HiRes::CLOCK_MONOTONIC());
+no warnings 'redefine';
+*Time::HiRes::time = sub { 1e12 - 1000 * ($real->(Time::HiRes::CLOCK_MONOTONIC()) - $start) };
+*main::time = \&Time::HiRes::time;
+1;
+PERL
+  started=$SECONDS
+  PERL5LIB="$dir" PERL5OPT=-MBackwardClock \
+    exec_timed "$PERL_ONLY" 1 1 sleep 30 || rc=$?
+  elapsed=$((SECONDS - started))
+  [ "$rc" -eq 124 ] || fail "a bound under a backward wall clock did not report 124 (rc=$rc, ${elapsed}s)"
+  [ "$elapsed" -lt 10 ] || fail "a backward wall clock stretched the bound to ${elapsed}s"
+  pass "fm_exec_timed's bound ignores a wall clock stepping backward"
+}
+
+test_exec_timed_bound_ignores_a_backward_wall_clock
 test_run_timed_perl_interrupt_wins_during_timeout_cleanup
 test_run_timed_perl_timeout_ignores_wall_clock_changes
 test_run_timed_perl_interrupt_cleanup

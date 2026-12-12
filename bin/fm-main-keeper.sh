@@ -261,7 +261,9 @@ lock_owner() {
 # FM_KEEPER_FENCE_HOLD_SECONDS (45), well inside a start's own deadline: every
 # Rex call made while it is held runs bounded (fenced_op), and one that would
 # not fit in what is left is not made - that close or start waits for the
-# next pass.
+# next pass. Both the hold and each call's bound are measured on the
+# monotonic clock (fence_clock, fm_exec_timed), so a wall-clock step cannot
+# stretch them.
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
@@ -272,11 +274,18 @@ FENCE_HELD=0
 FENCE_AT=0
 FENCE_HOLD_SECONDS=${FM_KEEPER_FENCE_HOLD_SECONDS:-45}
 OP_SECONDS=${FM_KEEPER_REX_OP_SECONDS:-15}
+# fence_clock: whole seconds on the monotonic clock, so a wall-clock step
+# while the fence is held never stretches its hold; it fails when there is no
+# monotonic clock to read, and then no fenced operation is made.
+fence_clock() {
+  perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+    -e 'printf "%d\n", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null
+}
 fence_take() {
   [ "$FENCE_HELD" -eq 0 ] || return 0
   fm_lock_acquire_wait_max "$FENCE" "${FM_KEEPER_FENCE_SECONDS:-20}" || return 1
   FENCE_HELD=1
-  FENCE_AT=$(now)
+  FENCE_AT=$(fence_clock) || FENCE_AT=
 }
 fence_release() {
   [ "$FENCE_HELD" -eq 1 ] || return 0
@@ -296,8 +305,13 @@ bounded_op() {
 # fenced_op <op> <args...>: bounded_op while the fence is held, only when it
 # fits in what is left of the fence's hold; returns 125 when it does not.
 fenced_op() {
+  local at
   [ "$FENCE_HELD" -eq 1 ] || return 125
-  [ $(( $(now) - FENCE_AT + OP_SECONDS )) -le "$FENCE_HOLD_SECONDS" ] || return 125
+  case "$FENCE_AT" in ''|*[!0-9]*) return 125 ;; esac
+  at=$(fence_clock) || return 125
+  case "$at" in ''|*[!0-9]*) return 125 ;; esac
+  [ "$at" -ge "$FENCE_AT" ] || return 125
+  [ $(( at - FENCE_AT + OP_SECONDS )) -le "$FENCE_HOLD_SECONDS" ] || return 125
   bounded_op "$@"
 }
 

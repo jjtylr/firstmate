@@ -353,6 +353,11 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
   if command -v perl >/dev/null 2>&1; then
     exec perl -MPOSIX=WNOHANG,setpgid -MTime::HiRes=time -e '
       my ($bound, $grace, $owner, $shell_parent) = (shift, shift, shift, shift);
+      # Every bound is measured on the monotonic clock where perl has one,
+      # so a wall-clock step (backward or forward) never stretches or cuts
+      # the bound; otherwise Time::HiRes wall time, as before.
+      my $mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 };
+      sub elapsed_clock { $mono ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : time }
       # exec preserves the shell PID, including in Bash 3.2 subshells where
       # BASHPID is unavailable. Keep the pre-exec parent for startup races.
       $owner = $shell_parent if $owner == $$;
@@ -361,7 +366,7 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
       for my $sig (qw(TERM INT HUP)) {
         $SIG{$sig} = sub {
           if ($pid) { kill $sig, -$pid } else { $pending = $sig }
-          $kill_at ||= time + $grace;
+          $kill_at ||= elapsed_clock() + $grace;
         };
       }
       my $child = fork;
@@ -375,7 +380,7 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
       setpgid($child, $child);
       $pid = $child;
       kill $pending, -$pid if $pending;
-      my $deadline = time + $bound;
+      my $deadline = elapsed_clock() + $bound;
       sub finish {
         my $status = shift;
         kill "KILL", -$pid if $kill_at;
@@ -387,17 +392,17 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
         finish($?) if $done == $pid;
         exit 127 if $done == -1;
         if ($kill_at) {
-          if (time >= $kill_at) {
+          if (elapsed_clock() >= $kill_at) {
             kill "KILL", -$pid;
             waitpid $pid, 0;
             finish($?);
           }
-        } elsif (time >= $deadline) {
+        } elsif (elapsed_clock() >= $deadline) {
           $timed_out = 1;
-          $kill_at = time + $grace;
+          $kill_at = elapsed_clock() + $grace;
           kill "TERM", -$pid;
         } elsif (getppid() != $parent || !kill(0, $owner)) {
-          $kill_at = time + $grace;
+          $kill_at = elapsed_clock() + $grace;
           kill "TERM", -$pid;
         }
         select undef, undef, undef, 0.05;

@@ -614,6 +614,40 @@ test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch() {
   pass "main's claim lock is held only for a bounded time around a launch that hangs, and the launch is accounted for"
 }
 
+# The same hanging launch under a wall clock that steps backward the whole
+# time: the fence's hold and the launch call's bound are measured on the
+# monotonic clock, so the claim lock is still let go within its bound.
+test_a_backward_wall_clock_does_not_stretch_the_claim_lock() {
+  local home started held=0 tick
+  home=$(new_home backclock)
+  cat > "$W/BackwardClock.pm" <<'PERL'
+package BackwardClock;
+use Time::HiRes ();
+my $real = \&Time::HiRes::clock_gettime;
+my $start = $real->(Time::HiRes::CLOCK_MONOTONIC());
+no warnings 'redefine';
+*Time::HiRes::time = sub { 1e12 - 1000 * ($real->(Time::HiRes::CLOCK_MONOTONIC()) - $start) };
+*main::time = \&Time::HiRes::time;
+1;
+PERL
+  : >"$W/hang-launch"
+  started=$SECONDS
+  PERL5LIB="$W" PERL5OPT=-MBackwardClock FM_KEEPER_REX_OP_SECONDS=3 FM_KEEPER_LAUNCH_GRACE_SECONDS=0 \
+    keeper "$home" tick &
+  tick=$!
+  rex_test_wait_for 100 test -d "$home/state/.lock.acquire" || fail "the keeper never took main's claim lock"
+  while [ -d "$home/state/.lock.acquire" ]; do
+    held=$(( SECONDS - started ))
+    [ "$held" -lt 30 ] || break
+    sleep 0.2
+  done
+  [ "$held" -lt 12 ] || fail "under a backward wall clock the claim lock was held ${held}s around a hanging launch"
+  wait "$tick" 2>/dev/null || true
+  rm -f "$W/hang-launch"
+  [ -f "$home/state/main-keeper/pending" ] || fail "a launch whose answer never came lost its record"
+  pass "a wall clock stepping backward does not stretch the claim lock's hold around a hanging launch"
+}
+
 test_a_launch_whose_answer_is_lost_is_found_not_repeated() {
   local home
   home=$(new_home lostreply)
@@ -864,6 +898,7 @@ test_the_pass_lock_is_never_taken_from_a_live_holder
 test_a_lost_start_is_closed_only_while_the_other_owner_holds
 test_the_pass_lock_belongs_to_the_process_doing_the_pass
 test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch
+test_a_backward_wall_clock_does_not_stretch_the_claim_lock
 test_a_launch_whose_answer_is_lost_is_found_not_repeated
 test_no_launch_without_its_record
 test_failed_starts_and_their_limits
