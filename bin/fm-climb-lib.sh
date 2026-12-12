@@ -146,9 +146,10 @@
 # chart of the score per round (shapes and words, never colour alone), the
 # Report fields, and a table of rounds. Firstmate's runner publishes it, never
 # a worker: with both board keys set, `<board command> publish
-# climb-<repo>-<issue> <page> --as <speaker> --json`, --new with --repo the
-# first time and --expect-revision after, whenever the page changed. A failed
-# publish is kept as board_error in the run record and never stops the climb.
+# climb-<repo>-<issue> <page> --as <speaker> --your-part <key|nothing> --json`,
+# --new with --repo the first time and --expect-revision after, whenever the
+# page changed. A finished climb with a Spec issue adds --finishes <repo>#<n>.
+# A failed publish is kept as board_error in the run record and never stops it.
 # The private folder's path never reaches the page.
 
 # fm_climb_config <config-dir>: read the climb's keys.
@@ -1814,6 +1815,7 @@ _fm_climb_board_slug() {
 # nothing before the dry run passes, prints nothing, and never fails.
 fm_climb_board() {
   local state=$1 data=$2 id=$3 dir climb page sum repo issue slug status out err rc=0 rev url sn su sd look=''
+  local your_part=nothing
   local -a how
   dir=$(fm_session_runner_get "$state" "$id" climb_dir)
   [ -n "$(fm_session_runner_get "$state" "$id" best)" ] && [ -f "$dir/spec.md" ] || return 0
@@ -1832,6 +1834,8 @@ fm_climb_board() {
     su="the judges' score out of 10"
   fi
   [ "$(fm_session_runner_get "$state" "$id" look)" != asked ] || [ "$(fm_session_runner_get "$state" "$id" look_shown)" = over ] || look=$(fm_session_runner_get "$state" "$id" look_note)
+  # The Bridge accepts the key before the card is asked; the page places it.
+  [ -z "$look" ] || your_part=workshop-look
   mkdir -p "$data/$id"
   jq -rs --arg dir "$dir" --arg repo "$repo" --arg issue "$issue" --arg task "$id" --arg status "$status" \
     --arg goal "$(_fm_sr_kv "$climb" goal)" --arg score_name "$sn" --arg score_unit "$su" --arg score_dir "$sd" --arg look "$look" \
@@ -1850,9 +1854,14 @@ fm_climb_board() {
   fi
   rev=$(fm_session_runner_get "$state" "$id" board_rev)
   if [ -n "$rev" ]; then how=(--expect-revision "$rev"); else how=(--new --repo "$repo"); fi
+  # Without a Spec issue, the climb folder ends in the task id instead.
+  if [ "$(fm_session_runner_get "$state" "$id" outcome)" = finished ] &&
+    _fm_sr_plain < "$dir/spec.md" | grep -iqE '^spec:.*https://github\.com/[^/ ]+/[^/ ]+/issues/[1-9][0-9]*'; then
+    how+=(--finishes "$repo#$issue")
+  fi
   err=$(mktemp "${TMPDIR:-/tmp}/fm-climb-board.XXXXXX") || return 0
   out=$(fm_run_timed 120 "$FM_CLIMB_BOARD" publish "$slug" "$page" --as "$FM_CLIMB_BOARD_AS" \
-    --note "$(printf '%s' "$status" | cut -c 1-300)" --json "${how[@]}" < /dev/null 2> "$err") || rc=$?
+    --note "$(printf '%s' "$status" | cut -c 1-300)" --your-part "$your_part" --json "${how[@]}" < /dev/null 2> "$err") || rc=$?
   if [ "$rc" = 0 ] && rev=$(printf '%s' "$out" | jq -er '.revision' 2>/dev/null); then
     url=$(printf '%s' "$out" | jq -r '.url // empty' 2>/dev/null)
     fm_session_runner_set "$state" "$id" "board_rev=$rev" "board_url=$url" "board_sha=$sum" board_error=

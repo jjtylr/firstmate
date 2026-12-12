@@ -1276,8 +1276,10 @@ test_climb_caps_are_hard() {
 }
 
 test_climb_target_then_heldback_improves_delivers() {
-  local note
+  local note log=$TMP_ROOT/board-delivery-calls
   round_task w2
+  local -x FM_TEST_BOARD_LOG=$log
+  printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
   : > "$CALLS"
   assert_equals "$(printf 'round-kept\ntarget-met')" "$(climb_round w2 "printf '10\n' > n.txt")" 'a kept round that meets the target'
   assert_equals climb-heldback "$(crec w2 phase)" 'moves on to the held-back cases'
@@ -1303,6 +1305,9 @@ test_climb_target_then_heldback_improves_delivers() {
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$NOW" >> "$STATE/w2.status"
   assert_equals finished "$(FM_CLIMB_INLINE=1 fm_climb_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$NOW")" 'the done line finishes the run'
   assert_equals finished "$(crec w2 outcome)" 'it is finished'
+  assert_contains "$(tail -n 1 "$log")" '--your-part nothing' 'a finished climb with no card says nothing is needed'
+  assert_contains "$(tail -n 1 "$log")" '--finishes widgets#7' 'its final publish names the spec it finishes'
+  rm -f "$CONFIG/session-runner"
   assert_equals '{"phase":"climb-deliver","item":"deliver","ended_by":"pr"}' "$(jq -c 'select(.phase == "climb-deliver") | {phase, item, ended_by}' "$DATA/w2/sessions.jsonl")" \
     'the delivery session is recorded'
   assert_present "$DATA/w2/session-runner-report.md" 'with the report'
@@ -1605,7 +1610,7 @@ test_climb_board() {
   assert_absent "$log" 'nothing is published without the board keys'
   printf 'climb-board=%s\nclimb-board-as=main\n' "$BOARD" > "$CONFIG/session-runner"
   assert_equals round-kept "$(climb_round w2 "printf '25\n' > n.txt")" 'a kept round'
-  assert_equals "publish climb-widgets-7 $page --as main --note Climbing: 1 rounds run so far, round 2 next. --json --new --repo widgets" \
+  assert_equals "publish climb-widgets-7 $page --as main --note Climbing: 1 rounds run so far, round 2 next. --your-part nothing --json --new --repo widgets" \
     "$(cat "$log")" 'is published by the runner, new the first time, under the spec issue'
   assert_equals "$(printf '1\nhttps://bridge.test/boards/climb-widgets-7')" \
     "$(printf '%s\n' "$(crec w2 board_rev)" "$(crec w2 board_url)")" 'and its revision and address are kept'
@@ -1655,6 +1660,16 @@ test_climb_board() {
   assert_contains "$(wakes | tail -n 1)" 'the climb board is https://bridge.test/boards/climb-widgets-7' 'so firstmate can open it'
   assert_contains "$(cat "$page")" 'Stopped after 2 rounds: 2 void rounds in a row' 'and the board says it stopped'
   assert_not_contains "$(cat "$page")" 'the climb board is' 'without pointing at itself'
+  assert_not_contains "$(tail -n 1 "$log")" '--finishes' 'a stopped climb does not finish its spec'
+  : > "$log"
+  fm_session_runner_set "$STATE" w2 look=asked look_shown=1 look_card= 'look_note=Look at the best version in the Workshop.'
+  fm_climb_config "$CONFIG"
+  fm_climb_board "$STATE" "$DATA" w2
+  assert_contains "$(head -n 1 "$log")" '--your-part workshop-look' 'the publish names the look card before it is asked'
+  assert_contains "$(tail -n 1 "$log")" 'card climb-widgets-7 workshop-look ' 'the runner asks that card after publishing'
+  fm_session_runner_set "$STATE" w2 look=given
+  fm_climb_board "$STATE" "$DATA" w2
+  assert_contains "$(tail -n 1 "$log")" '--your-part nothing' 'a completed look is no longer requested'
   rm -f "$CONFIG/session-runner"
   unset FM_TEST_BOARD_LOG
   pass 'the runner writes the climb board after every step and publishes it when the board keys are set'
