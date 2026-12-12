@@ -23,20 +23,20 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.5. Start log trusted without validation
 - [x] R1.6. Chat note sent before the failure is recorded is ignored
 - [x] R1.7. stop and resume report success when the marker write fails
-- [ ] R1.8. Page text can forge digest sections and read-check words
-- [ ] R1.9. Page fetch spends the lock path budget
-- [ ] R1.10. D5 fixture lacks a verified harness ancestry
+- [x] R1.8. Page text can forge digest sections and read-check words
+- [x] R1.9. Page fetch spends the lock path budget
+- [x] R1.10. D5 fixture lacks a verified harness ancestry
 - [ ] R1.11. Keeper launch prompt not marked operational
 - [ ] R1.12. Status trusts unvalidated start-page record and mixed samples
 - [ ] R1.13. Plist drops Rex server choice; unload hides bootout errors
-- [ ] R1.14. D5 gaps: real hook paths, placement, timing, outage
-- [ ] R1.15. Every fresh-start path through the real hook
-- [ ] R1.16. Whole page byte for byte in the named report
-- [ ] R1.17. Read confirmation required and covers the page
-- [ ] R1.18. Digest names who is right and to correct a note
-- [ ] R1.19. Five-second fetch bound proved
-- [ ] R1.20. Fallback line wording and unconfigured silence
-- [ ] R1.21. Outage starts complete with lock and wakes as normal
+- [x] R1.14. D5 gaps: real hook paths, placement, timing, outage
+- [x] R1.15. Every fresh-start path through the real hook
+- [x] R1.16. Whole page byte for byte in the named report
+- [x] R1.17. Read confirmation required and covers the page
+- [x] R1.18. Digest names who is right and to correct a note
+- [x] R1.19. Five-second fetch bound proved
+- [x] R1.20. Fallback line wording and unconfigured silence
+- [x] R1.21. Outage starts complete with lock and wakes as normal
 - [ ] R1.22. Hold reason recorded and cleared
 - [ ] R1.23. Card outcome posted when done
 - [ ] R1.24. AGENTS.md states both rules

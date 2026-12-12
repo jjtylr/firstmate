@@ -127,11 +127,11 @@ The `bin/fm-session-start.sh` header is the single owner of those mechanics.
 ## Start page
 
 A home whose `config/bridge-chat` names the Bridge and its mate (`url=` and `lead=`, [Bridge chat](configuration.md#bridge-chat-configbridge-chat)) starts every fresh conversation from the Bridge's record rather than from its own notes.
-The digest's first section is that mate's start page, `GET <url>/api/mates/<lead>/start-page`, printed whole, followed by a read-check word.
+The digest's first section is that mate's start page, `GET <url>/api/mates/<lead>/start-page`, printed whole between `BEGIN START PAGE` and `END START PAGE` with every line marked, so no page text can pass for a section or a read-check word, followed by a read-check word.
 It runs for every digest kind: a new session, a `/clear` or compaction re-emit, and a secondmate's start in its own home, and in a read-only session too, since reading it changes nothing.
 The page says who is right about what: the Bridge about the captain's cards, answers, outcomes, and what merged and closed; the home about its workers and its holds; the inbox about the messages to act on; a note that disagrees with it is corrected.
 On a Claude primary the page always goes to the report file the session must read and confirm, never to the hook's printed output.
-The read gets 5 seconds; a page that hangs, fails, is down, or carries no version the home knows leaves one line instead, saying it could not be read and to check the Bridge before asking the captain for anything, and the start goes on as before.
+The read gets its own 5 seconds before the digest's runtime bound starts, so it spends none of that budget; a page that hangs, fails, is down, or carries no version the home knows leaves one line instead, saying it could not be read and to check the Bridge before asking the captain for anything, and the start goes on as before.
 A home without that file, or without `lead=`, makes no request and prints no line.
 A session that holds the lock records the conversation's start and whether it read the page in `state/start-page.json`.
 `bin/fm-bridge-chat.py start-page` owns the request and what counts as a page, and `bin/fm-session-start.sh`'s header owns the section, the bound, and the record; the page's format is the Bridge's contract.
@@ -147,8 +147,8 @@ So `bin/fm-session-start.sh` bounds itself rather than betting on an unbounded p
 
 ### Network work stays off the blocking path
 
-The digest makes one external-network call, the [start page](#start-page), bounded to 5 seconds and made only by a home with a Bridge chat.
-Every other network call it owes runs off the blocking path, in the separately bounded deferred stage owned by `bin/fm-startup-network.sh`.
+The digest makes no external-network call: the [start page](#start-page) is read before the bound starts, on its own 5 seconds, and only by a home with a Bridge chat.
+Every network call the digest owes runs off the blocking path, in the separately bounded deferred stage owned by `bin/fm-startup-network.sh`.
 So an unreachable host can no longer consume this budget.
 
 ### Digest timeout
@@ -416,8 +416,9 @@ So a compacted Cursor session keeps whatever context survived rather than receiv
 
 ### Start page suite
 
-`tests/fm-session-start-page.test.sh` runs the real hook entry point and digest against scratch homes and a stand-in Bridge.
-It proves that a new session, a `/clear` re-emit, and a secondmate's start each put the page whole as the report's first section with a read-check word, never in the hook output; that a Bridge that hangs, fails, serves no version, or is down leaves the one line while the lock and wake queue work as before; and that a home with no Bridge prints nothing new.
+`tests/fm-session-start-page.test.sh` runs the real hook entry point inside a stand-in harness against scratch homes and a stand-in Bridge.
+It proves that a new session, a `/clear`, a compaction, and a secondmate's start, restart, and `/clear` each put the whole page, byte for byte, in the first section of the exact report the hook names and none of it in the hook output, and that the read is confirmed only with the words the writers printed, never one the page forges.
+It proves that a Bridge that hangs, fails, serves no version, or is down leaves the one line, that the read stops at about 5 seconds outside the digest's budget, and that the lock and wake queue read as in a start with no Bridge; and that a home with no Bridge prints nothing new.
 
 ### Wrapper and Pi extension suite
 
