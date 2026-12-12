@@ -135,7 +135,7 @@ Risk: none.
 ## Done when
 
 - [x] 1. A finished session's pause gets its next session
-- [ ] 2. Build sessions start on the dispatch file's model
+- [x] 2. Build sessions start on the dispatch file's model
 - [ ] 3. A stop only a plan can fix goes to the architect
 
 ## Decisions
@@ -149,10 +149,21 @@ Risk: none.
   - Held time: `_fm_sr_blocked_note` takes an optional start (the held turn's end) and keeps `blocked_last` (the last settle) so a span is never counted twice when a pass settles and a later check holds in the same pass (spec-copy decisions). A busy pass or a background wait settles any held time, so time worked is never left out. Held while the turn still runs is counted, as today.
   - Review-phase sessions never close a pause (the spec names only an item ticked or a plan complete).
 
+- Item 2 (session 3, Opus 5.5 medium):
+  - `_fm_sr_start_profile` reads the first profile of the first `whole-spec` rule; it prints `-` for no file, unreadable JSON, no rule, a non-`claude` harness, or a non-Claude model. The run record keeps it as `start_model` for planned runs when the run begins; a record with no key (a run begun before this) keeps today's rule to its end.
+  - `_fm_sr_start_applies` gates the new rule: a start model recorded, no range, not `Models: firstmate's rules`, and a Claude builder ranked above the start model. Everything else falls through to the old `_fm_sr_item_model` code unchanged.
+  - `vital` is read only from a session-by-session shape's tags (words before the first colon), case-insensitive, whole word; `fm_session_runner_spec` prints `vital=1`. The spec-copy baseline compares the raw shape line, so it is unaffected.
+  - The step-up for an item whose session ran on the start model (the task's recorded model equals the start model) goes to the spec's builder with the builder's effort, not to `_fm_sr_next_up` (which in a no-range spec would pick the planning model). The stop after it and the next item's start model come from the existing code paths.
+  - `model_why` is recorded for build sessions only when the run's start model is a real model (not `-`), so homes without the rule, and every existing test, keep `model_why` null for build sessions as today. The relaunch note already carried the reason.
+  - The brief asks every plan entry for a `Risk:` line; `Size:` and `Model:` stay range-only.
+  - Tests: `test_build_sessions_start_on_the_dispatch_files_model`, `test_start_model_item_steps_up_to_the_builder`, `test_start_model_unchanged_cases`. `planned_brief` takes its Build shape from `$SHAPE` (default unchanged).
+
 ## Tried and failed
 
 - Nothing failed for item 1.
+- Nothing failed for item 2.
 
 ## Last good commit
 
 - Item 1: the commit "Close a finished session's own pause and leave held time out of the hour cap" (see `git log`).
+- Item 2: the commit "Start build items on the dispatch file's whole-spec model and step up to the builder" (see `git log`).

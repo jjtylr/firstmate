@@ -711,9 +711,15 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 - Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
 - Otherwise each session builds the one item its note names, on the spec's builder, starting through `bin/fm-control.sh <task-id> relaunch --model <model> --effort <effort> --fresh-conversation` with a short note.
   When no `config/crew-dispatch.json` profile names that model on the harness the task is on, and one names it on another, the relaunch adds `--harness <name>` for the first such profile, so a builder model another harness runs is not started on the planning session's harness; a model no profile names stays on the task's harness.
-- With a range, the plan gives each item `Size:`, `Model:`, and `Risk:` lines, and its session starts on the plan's pick when the range holds it, otherwise on the builder.
+- The plan gives every item a `Risk:` line (`data`, `concurrency`, or `none`).
+- Without a range, an item starts on the home's start model when one applies: the first profile of the first `config/crew-dispatch.json` rule whose `facts` hold `whole-spec`, with that profile's effort, kept in the run's record (`start_model`) when the run begins.
+  It applies when that profile is a Claude model on the `claude` harness and the spec's builder is a Claude model ranked above it.
+  The item starts on the spec's builder instead when the Build shape's tags (its words before the first colon) include `vital`, when the plan marks its `Risk:` `data` or `concurrency`, or when the project is on the Opus floor and the plan does not mark it `Risk: none`; a missing `Risk:` line counts as `none` outside the floor projects.
+  With `Models: firstmate's rules`, a builder that is not Claude's or ranks no higher, a dispatch file that is missing, unreadable, without such a rule, or naming another harness's model there, and a run whose record has no `start_model` (begun before this rule), each session runs on the builder as before.
+  Each session's record, the report, and the relaunch note say why the session had its model.
+- With a range, the plan also gives each item `Size:` and `Model:` lines, and its session starts on the plan's pick when the range holds it, otherwise on the builder.
   In darkpoolz, and any project `floor-projects` adds, an item the plan does not mark `Risk: none` runs on Opus or above whatever the plan picks, and the run stops if the range names no such model.
-- Two sessions in a row that pass no new item give the stuck item one session on the next model up the Models line names (within the range when there is one, else the planning model), and the run stops if that session fails too or there is none.
+- Two sessions in a row that pass no new item give the stuck item one session on the next model up: the spec's builder, with its effort, for an item on the start model, else the next the Models line names (within the range when there is one, else the planning model); the run stops if that session fails too or there is none, and the next item starts on its own model again.
 - Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
 - A cap stops the run before the next session starts.
 

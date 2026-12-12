@@ -29,7 +29,8 @@
 #   Planned: <n> items, <s> sessions, about <h> hours
 # A build with the spec build section is PLANNED: session 1 only plans, later
 # sessions build one item each on the spec's builder (or, with a range, the
-# plan's pick), a stuck item moves one model up before the build stops, and
+# plan's pick, or, without one, the home's start model when it applies:
+# _fm_sr_item_model), a stuck item moves one model up before the build stops, and
 # the session limit is <s> and the hour limit twice <h>. A brief with only
 # FM_SESSION_RUNNER_LINE runs as before this existed. Each session starts on
 # the harness that runs its model (_fm_sr_relaunch).
@@ -41,8 +42,8 @@
 # R<n>.<k> (F<n>.<k> for a fix check's, bin/fm-fix-check-lib.sh) or its
 # leading number when it has one, else its whole text with
 # commas read as semicolons. A planned build's plan is the `## Plan` section:
-# one `### <n>. name` entry per item with `Test:`, and with a range `Size:`,
-# `Model:`, and `Risk:` lines.
+# one `### <n>. name` entry per item with `Test:` and `Risk:`, and with a range
+# `Size:` and `Model:` lines.
 #
 # A PASS (fm_session_runner_task) acts on a session only when it has stopped:
 # its busy record reads idle with a turn ended in this session at least
@@ -298,6 +299,8 @@ _fm_sr_model_effort() {
 # key=value each:
 #   shape     session-by-session, one-session, tickets, climb, or the line's
 #             own text
+#   vital     1 when a session-by-session shape's tags (its words before the
+#             first colon) hold the word vital, any case
 #   climb     script or judged, from a climb's Build shape (its kind after an
 #             em dash, en dash, or hyphen)
 #   models    rules, when the Models line defers to firstmate's rules
@@ -325,6 +328,10 @@ fm_session_runner_spec() {
       *) shape=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//') ;;
     esac
     printf 'shape=%s\n' "$shape"
+    # Its tags are the words before the line's first colon after the label.
+    if [ "$shape" = session-by-session ] && printf '%s' "${low%%:*}" | grep -qiw vital; then
+      printf 'vital=1\n'
+    fi
     if [ "$shape" = climb ]; then
       # The architect writes an em dash before the kind; an en dash or a hyphen
       # reads the same, since specs are typed by hand.
@@ -1363,14 +1370,76 @@ _fm_sr_floored_project() {  # <meta>
   return 1
 }
 
-# _fm_sr_item_model <spec> <plan-lines> <meta> <key> prints "<model>\t<why>"
-# for the item's build sessions, without effort: the plan's pick when the
-# spec's range holds it, else the spec's builder. In a floored project an item
-# the plan does not mark `Risk: none` runs on Opus or above. Fails, printing
-# why, when the line names no such model.
-_fm_sr_item_model() {
-  local spec=$1 plan=$2 meta=$3 key=$4 build suggested risk chosen why c best_r=99 r floor=''
+# _fm_sr_start_profile <config> prints the START MODEL, "<model>:<effort>" (or
+# "<model>" with no effort): the first profile of the first
+# config/crew-dispatch.json rule whose `facts` hold `whole-spec`, when it is a
+# Claude model on the claude harness. Prints "-" when there is no file, it
+# cannot be read, no rule holds the fact, or its profile is another harness's
+# or not a Claude model. A run keeps what this printed when it began
+# (start_model in its record).
+_fm_sr_start_profile() {
+  local rules=$1/crew-dispatch.json out m
+  [ -f "$rules" ] || { printf -- '-\n'; return 0; }
+  out=$(jq -r '
+    def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
+    [(.rules // [])[] | select(any((.facts // [])[]; . == "whole-spec"))] | first // empty
+    | profiles(.use) | first // empty | "\(.harness // "")\t\(.model // "")\t\(.effort // "")"' "$rules" 2>/dev/null) || out=
+  m=$(printf '%s' "$out" | cut -f2)
+  if [ "$(printf '%s' "$out" | cut -f1)" != claude ] || [ "$(_fm_sr_claude_rank "$m")" = 0 ] \
+    || ! _fm_sr_model_ok "$m" || case "$m" in *:*) true ;; *) false ;; esac; then
+    printf -- '-\n'
+    return 0
+  fi
+  _fm_sr_with_effort "$m" "$(printf '%s' "$out" | cut -f3)"
+}
+
+# _fm_sr_start_applies <spec> <start-model>: the start model governs this
+# build's items: the run recorded one, the spec names its builder without a
+# range or firstmate's rules, and that builder is a Claude model ranked above
+# the start model.
+_fm_sr_start_applies() {
+  local spec=$1 start=$2 build
+  [ -n "$start" ] && [ "$start" != - ] || return 1
+  [ -z "$(_fm_sr_kv "$spec" low)" ] && [ "$(_fm_sr_kv "$spec" models)" != rules ] || return 1
   build=$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")
+  [ "$(_fm_sr_claude_rank "$build")" -gt "$(_fm_sr_claude_rank "$(_fm_sr_model "$start")")" ]
+}
+
+# _fm_sr_item_model <spec> <plan-lines> <meta> <key> [start-model] prints
+# "<model>\t<why>[\t<effort>]" for the item's build sessions; the effort is
+# printed only when it is not the spec builder's. When the start model governs
+# (_fm_sr_start_applies), an item starts on it with its profile's effort,
+# unless the Build shape is vital, the plan marks the item's `Risk:` data or
+# concurrency, or the project is floored and the plan does not mark it
+# `Risk: none`; those start on the spec's builder. Otherwise: the plan's pick
+# when the spec's range holds it, else the spec's builder. In a floored
+# project an item the plan does not mark `Risk: none` runs on Opus or above.
+# Fails, printing why, when the line names no such model.
+_fm_sr_item_model() {
+  local spec=$1 plan=$2 meta=$3 key=$4 start=${5:-} build suggested risk chosen why c best_r=99 r floor=''
+  build=$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")
+  if _fm_sr_start_applies "$spec" "$start"; then
+    risk=$(_fm_sr_plan_field "$plan" "$key" risk | tr '[:upper:]' '[:lower:]')
+    if [ "$(_fm_sr_kv "$spec" vital)" = 1 ]; then
+      why="the spec's Build shape is vital, so the spec's builder"
+    else
+      case "$risk" in
+        data* | concurrency*) why="the plan marks its risk ${risk%%[!a-z]*}, so the spec's builder" ;;
+        none | 'none '* | none[.,-]*) why= ;;
+        *)
+          why=
+          ! _fm_sr_floored_project "$meta" \
+            || why="$(basename "$(fm_meta_get "$meta" project)") is on the Opus floor and the plan marks its risk ${risk:-unstated}, so the spec's builder"
+          ;;
+      esac
+    fi
+    if [ -n "$why" ]; then
+      printf '%s\t%s\n' "$build" "$why"
+    else
+      printf '%s\t%s\t%s\n' "$(_fm_sr_model "$start")" "an ordinary item starts on the dispatch file's whole-spec model" "$(_fm_sr_effort "$start")"
+    fi
+    return 0
+  fi
   if [ -z "$(_fm_sr_kv "$spec" low)" ]; then
     printf '%s\t%s\n' "$build" "the spec's builder"
     return 0
@@ -1702,7 +1771,8 @@ After your PR opens, a review may find problems, and there are two review rounds
 This part applies when the spec's \`Build shape:\` line starts with "session by session", or when this brief says this build runs session by session.
 Each session is a fresh conversation: firstmate ends it when you end your turn and starts the next one on this branch with these same instructions and a short note naming what that session does.
 Your first session only plans: write the plan fully enough that a fresh session can build each item from it alone, commit it with every item unchecked, and end your turn without building anything.
-When the spec's \`Models:\` line has a range, give each plan entry three more lines: \`Size:\` (routine, standard, or hard), \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it), and \`Risk:\`: \`data\` when the item could quietly corrupt data, \`concurrency\` when it runs several things at once, otherwise \`none\`.
+Give every plan entry a \`Risk:\` line: \`data\` when the item could quietly corrupt data, \`concurrency\` when it runs several things at once, otherwise \`none\`.
+When the spec's \`Models:\` line has a range, give each plan entry two more lines: \`Size:\` (routine, standard, or hard) and \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it).
 Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
 When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
 When these instructions list open quick-check gaps, fix those first, tick each one in \`PROGRESS.md\` as that list says, and then build your own item.
@@ -2003,7 +2073,7 @@ fm_session_runner_task() {
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode
-  local ref snap=0 specfile newspec='' k pause but pdone
+  local ref snap=0 specfile newspec='' k pause but pdone start=''
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -2072,7 +2142,8 @@ fm_session_runner_task() {
     _fm_sr_ledger "$state" phase "$id" "$phase" "${started:-$now}"
     if [ "$planned" = 1 ]; then
       fm_session_runner_set "$state" "$id" "max_sessions=$(_fm_sr_kv "$spec" sessions)" \
-        "max_hours=$(h=$(_fm_sr_kv "$spec" hours); [ -z "$h" ] || printf '%s' $((h * 2)))"
+        "max_hours=$(h=$(_fm_sr_kv "$spec" hours); [ -z "$h" ] || printf '%s' $((h * 2)))" \
+        "start_model=$(_fm_sr_start_profile "$config")"
     fi
     if [ -n "$(_fm_sr_kv "$spec" error)" ]; then
       _fm_sr_stop "$state" "$data" "$id" "$(_fm_sr_kv "$spec" error)"
@@ -2342,12 +2413,19 @@ fm_session_runner_task() {
     fi
     effort=$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")
     if [ "$planned" = 1 ] && [ "$phase" = build ]; then
-      why=$(_fm_sr_item_model "$spec" "$plan_lines" "$meta" "$next") || {
+      start=$(fm_session_runner_get "$state" "$id" start_model)
+      why=$(_fm_sr_item_model "$spec" "$plan_lines" "$meta" "$next" "$start") || {
         _fm_sr_stop "$state" "$data" "$id" "$why"
         printf 'floor-unmet\n'; return 0
       }
       model=${why%%$'\t'*}
       why=${why#*$'\t'}
+      case "$why" in
+        *$'\t'*)
+          [ -z "${why#*$'\t'}" ] || effort=${why#*$'\t'}
+          why=${why%%$'\t'*}
+          ;;
+      esac
       [ -z "$model" ] || model=$(_fm_sr_with_effort "$model" "$effort")
     elif [ "$planned" = 1 ]; then
       model=$(fm_session_runner_get "$state" "$id" review_model)
@@ -2359,7 +2437,14 @@ fm_session_runner_task() {
       [ -n "$stuck" ] || stuck=$next
       up=
       if [ "$phase" = build ] && [ "$planned" = 1 ] && [ "$stepped" != "$stuck" ]; then
-        up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")") || up=
+        # An item on the start model steps up to the spec's builder.
+        if _fm_sr_start_applies "$spec" "$start" \
+          && [ "$(_fm_sr_model "$(fm_meta_get "$meta" model)")" = "$(_fm_sr_model "$start")" ]; then
+          up=$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")
+          effort=$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")
+        else
+          up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")") || up=
+        fi
       fi
       if [ -z "$up" ]; then
         if [ "$planned" = 1 ] && [ "$stepped" = "$stuck" ]; then
@@ -2403,7 +2488,8 @@ fm_session_runner_task() {
     note="$note Session $n ended with this pause, which the runner closed: \"$(status_line_note "$pause" | cut -c1-500)\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag."
   fi
   mwhy=
-  [ "$phase" != review ] || mwhy=$why
+  # A run that began with a start model records why each build session had its model.
+  if [ "$phase" = review ] || { [ "$phase" = build ] && [ -n "$start" ] && [ "$start" != - ]; }; then mwhy=$why; fi
   _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$newspec"
 }
 

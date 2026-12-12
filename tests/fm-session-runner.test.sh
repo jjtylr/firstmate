@@ -535,7 +535,7 @@ SPEC_URL=https://github.com/acme/widgets/issues/77
 planned_brief() {
   {
     printf "# Task\n## Captain's intent\nThe spec, quoted:\n\n"
-    printf '> Area: uploads\n> Build shape: session by session — long, vital: three items that each fit one session\n'
+    printf '> Area: uploads\n> Build shape: %s\n' "${SHAPE:-session by session — long, vital: three items that each fit one session}"
     printf '> %s\n' "${1:-Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium}"
     printf '> %s\n' "${2:-Planned: 3 items, 6 sessions, about 5 hours}"
     printf '> Spec: %s\n>\n> ## Done when\n>\n' "$SPEC_URL"
@@ -2278,6 +2278,163 @@ test_held_time_is_not_counted_against_the_hour_cap() {
   pass 'time held after a session ends is not counted against the hour cap'
 }
 
+# --- the start model (config/crew-dispatch.json's whole-spec rule) ---
+
+START_RULES='{"rules":[{"when":"whole specs","facts":["whole-spec"],"use":[{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"},{"harness":"claude","model":"claude-opus-5-5","effort":"high"}]}]}'
+ORDINARY_SHAPE='session by session — long, seam: three items that each fit one session'
+ORDINARY_WHY="an ordinary item starts on the dispatch file's whole-spec model"
+
+# start_build <rules-json|-> <models-line> [plan-session-one args...]: a fresh
+# planned build whose home has these dispatch rules when its run begins (none
+# for -), planned and moved on to its first build session.
+start_build() {
+  local rules=$1 models=$2
+  shift 2
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  [ "$rules" = - ] || printf '%s\n' "$rules" > "$CONFIG/crew-dispatch.json"
+  planned_brief "$models"
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one "$@"
+  run_task $((T0 + HOUR + 300)) >/dev/null
+}
+
+test_build_sessions_start_on_the_dispatch_files_model() {
+  local models='Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium'
+  SHAPE=$ORDINARY_SHAPE
+  start_build "$START_RULES" "$models" '' '' '' none
+  assert_equals claude-sonnet-5-5:medium "$(rec start_model)" "the run keeps the whole-spec rule's first profile as its start model"
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'an ordinary item starts on the start model with its effort'
+  assert_contains "$(last_call)" "on claude-sonnet-5-5 ($ORDINARY_WHY)" 'and the note says why'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_equals "$ORDINARY_WHY" "$(session_json 2 | jq -r .model_why)" "the session's record says why it had its model"
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'an item whose Risk line is missing counts as none outside the floor'
+
+  # Each reason an item starts on the spec's builder.
+  SHAPE='session by session — Vital, long: three items'
+  start_build "$START_RULES" "$models" '' '' '' none
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "a vital Build shape starts every item on the spec's builder"
+  assert_contains "$(last_call)" "the spec's Build shape is vital" 'and says so'
+  SHAPE='session by session — long: three items, each vital to the release'
+  start_build "$START_RULES" "$models" '' '' '' none
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5' 'vital after the first colon is not a tag'
+  SHAPE=$ORDINARY_SHAPE
+  start_build "$START_RULES" "$models" '' '' '' data concurrency
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'Risk: data starts on the builder'
+  assert_contains "$(last_call)" 'the plan marks its risk data' 'and says so'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'Risk: concurrency starts on the builder'
+  assert_contains "$(last_call)" 'the plan marks its risk concurrency' 'and says so'
+  PROJECT=$TMP_ROOT/projects/darkpoolz
+  start_build "$START_RULES" "$models" '' '' '' none '' standard
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'on the Opus floor, Risk: none starts on the start model'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'on the Opus floor, an item with no Risk line starts on the builder'
+  assert_contains "$(last_call)" 'darkpoolz is on the Opus floor and the plan marks its risk unstated' 'and says so'
+  next_session 3 'item 2' '- [x] 1. pieces' '- [x] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'on the Opus floor, any risk but none starts on the builder'
+  PROJECT=$TMP_ROOT/projects/widgets
+  SHAPE=
+  pass "build sessions start on the dispatch file's model, and on the builder where it matters"
+}
+
+test_start_model_item_steps_up_to_the_builder() {
+  local models='Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium'
+  SHAPE=$ORDINARY_SHAPE
+  MODEL0=claude-fable-5-2
+  start_build "$START_RULES" "$models"
+  ledger_on
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'item 1 starts on the start model'
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'one session without progress tries again'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'on the start model'
+  next_session 3 ''
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'the second in a row moves the item up'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "to the spec's builder with its effort, not the planning model"
+  assert_contains "$(last_call)" 'one model up, for item 1 alone' 'recorded as a step-up'
+  assert_equals 1 "$(rec stepped)" 'the step is recorded'
+  assert_equals '["1","claude-sonnet-5-5","claude-opus-5-5"]' "$(ledger_rows 'select(.event == "build.step_up") | [.item, .from, .to]')" \
+    'the ledger records the step-up from the start model to the builder'
+  # The stepped item passes; the next item starts on the start model again.
+  next_session 4 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 300)))" 'the stepped item passed'
+  assert_contains "$(last_call)" "Build item 2 (2. resume) and nothing else, on claude-sonnet-5-5 ($ORDINARY_WHY)" \
+    'the next item starts on the start model again'
+  ledger_off
+  # A stepped item that passes nothing on the builder either stops the run.
+  start_build "$START_RULES" "$models"
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'stepped up to the builder'
+  next_session 4 ''
+  assert_equals no-progress "$(run_task $((T0 + 4 * HOUR + 300)))" 'failing there too stops the build'
+  assert_contains "$(wakes)" 'item 1 did not pass on the next model up either' 'firstmate is told, as today'
+  # An item already on the builder steps up as it does today.
+  SHAPE='session by session — long, vital: three items'
+  start_build "$START_RULES" "$models"
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'a vital item starts on the builder'
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort medium' 'and steps up to the next model the line names, as today'
+  SHAPE=
+  MODEL0=
+  pass 'an item on the start model steps up to the builder once, and the next item starts on the start model'
+}
+
+test_start_model_unchanged_cases() {
+  local opus='Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium'
+  SHAPE=$ORDINARY_SHAPE
+  start_build "$START_RULES" 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  assert_contains "$(last_call)" "--model claude-opus-5-5 --effort medium" 'a spec with a range chooses as today'
+  assert_contains "$(last_call)" "no pick in the plan, so the spec's builder" 'with its own reason'
+  start_build "$START_RULES" "Models: firstmate's rules"
+  assert_not_contains "$(last_call)" '--model' "Models: firstmate's rules names no model, as today"
+  start_build "$START_RULES" 'Models: plan claude-fable-5-2 xhigh; build openai-codex/gpt-6.2-sol high'
+  assert_contains "$(last_call)" '--model openai-codex/gpt-6.2-sol --effort high' "a builder that isn't Claude's runs as today"
+  start_build "$START_RULES" 'Models: plan claude-fable-5-2 xhigh; build claude-sonnet-5-5 high'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort high' 'a builder ranked no higher than the start model runs as today, with its effort'
+  assert_contains "$(last_call)" "(the spec's builder)" 'and its reason'
+  start_build - "$opus"
+  assert_equals - "$(rec start_model)" 'no dispatch file: no start model'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'and the builder, as today'
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_equals null "$(session_json 2 | jq -r .model_why)" 'and no reason is recorded for a build session, as today'
+  start_build '{"rules": [' "$opus"
+  assert_equals - "$(rec start_model)" 'an unreadable dispatch file: no start model'
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'and the builder'
+  start_build '{"rules":[{"when":"x","facts":["review:claude"],"use":{"harness":"claude","model":"claude-sonnet-5-5"}}]}' "$opus"
+  assert_equals - "$(rec start_model)" 'no whole-spec rule: no start model'
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'and the builder'
+  start_build '{"rules":[{"when":"x","facts":["whole-spec"],"use":[{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"high"}]}]}' "$opus"
+  assert_equals - "$(rec start_model)" "a whole-spec rule naming another harness's model: no start model"
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'and the builder'
+  start_build '{"rules":[{"when":"x","facts":["whole-spec"],"use":[{"harness":"pi","model":"claude-sonnet-5-5"}]}]}' "$opus"
+  assert_equals - "$(rec start_model)" 'a Claude model on another harness: no start model'
+  # A run begun before this has no start_model in its record and keeps today's
+  # rule to its end, even once the home has the rule.
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief "$opus"
+  run_task $((T0 + 120)) >/dev/null
+  sed -i.bak '/^start_model=/d' "$STATE/w1.session-runner" && rm -f "$STATE/w1.session-runner.bak"
+  printf '%s\n' "$START_RULES" > "$CONFIG/crew-dispatch.json"
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_equals '' "$(rec start_model)" 'the older run gains no start model'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "and its items run on the spec's builder"
+  SHAPE=
+  pass 'a range, firstmate rules, a non-Claude or lower builder, and a home without the rule choose as today'
+}
+
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
@@ -2332,3 +2489,6 @@ test_pi_session_reads_pi_usage
 test_finished_session_pause_gets_next_session
 test_genuine_pause_holds
 test_held_time_is_not_counted_against_the_hour_cap
+test_build_sessions_start_on_the_dispatch_files_model
+test_start_model_item_steps_up_to_the_builder
+test_start_model_unchanged_cases
