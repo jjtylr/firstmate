@@ -20,7 +20,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 - [x] R1.6. `bin/backends/bridge.sh:479,500`, `bin/fm-watch.sh:2584` — A matching process and a saved `needs-you` state count as proof of a current wait, so a hung runner reads as waiting on Josh for ever and never as a wedge; and an unreadable state file counts as no ask, which closes a real wait in the ledger. Tell apart a healthy waiting runner (its state or frames still fresh by the runner's own contract), an unreadable state, and an ended wait. Test the wedge threshold branch itself while an ask waits, with a short threshold: the PR lists it as never exercised.
 - [x] R1.7. `bin/fm-spawn.sh:5753,8387,8569` — A relaunch without `--fresh-conversation` reads the session id from the mutable state file, after the old record's `bridge_sdk_session_id` has been dropped. Where the two disagree it resumes the wrong session. Take the recorded id before the new record is published.
 - [x] R1.8. `docs/bridge-backend.md` — A task id longer than eight characters cannot register with the Bridge today: the runner's registration (ripplez `scripts/builder_sdk.py:548`) redacts every long value in its environment, `task` and the worktree included. The real start used `brl1`, so it did not show. The fix is in ripplez and is with its architect: change nothing in ripplez and do not work around it by dropping variables. Say it in the docs and the PR description as a limit that must clear before run C, and correct the description's claim for D10's real start to say the id was short.
-- [ ] R1.9. `tests/fm-backend-bridge.test.sh:338,382` and `tests/fm-backend-bridge-token-live.test.sh:52` — Close D10's real test gaps, as a few strong checks: the Bridge-unreachable case compares firstmate's view with the Bridge up and down, with the fake runner really trying to register; the fresh relaunch records a nonempty session id that differs from the old one; a remote second mate is refused before any sync or launch; one ordinary `fm-send.sh` steer and one Escape go through the normal entry points; and the bad-reference test says which refusal it saw, a missing Keychain item or a bad reference read, instead of accepting either as proof. Quick-check lines for item 7 not named here were reviewed and need no work: tick them with "reviewed, no change needed". In the PR description, say which computer the two real checks ran on and what shows both sleeps were gone before the slot was returned.
+- [x] R1.9. `tests/fm-backend-bridge.test.sh:338,382` and `tests/fm-backend-bridge-token-live.test.sh:52` — Close D10's real test gaps, as a few strong checks: the Bridge-unreachable case compares firstmate's view with the Bridge up and down, with the fake runner really trying to register; the fresh relaunch records a nonempty session id that differs from the old one; a remote second mate is refused before any sync or launch; one ordinary `fm-send.sh` steer and one Escape go through the normal entry points; and the bad-reference test says which refusal it saw, a missing Keychain item or a bad reference read, instead of accepting either as proof. Quick-check lines for item 7 not named here were reviewed and need no work: tick them with "reviewed, no change needed". In the PR description, say which computer the two real checks ran on and what shows both sleeps were gone before the slot was returned.
 - [x] R1.10. Quick check, item 7: Exclusive selection: the test exercises `--backend bridge`, resolves `FM_BACKEND=bridge`, and checks one no-selection environment. It does not rule out selection through `config/backend` or other auto-detection conditions. - done with R1.3: config/backend=bridge is refused, and every runtime marker the detector reads, alone and together, is tested never to select bridge.
 - [x] R1.11. Quick check, item 7: Refusals: it tests Codex, raw launch, and a local secondmate, but not the full non-Claude harness restriction or the remote-secondmate entry point. The capability row is not a runtime refusal test. - the remote-secondmate entry point is tested in R1.9; the rest reviewed, no change needed.
 - [x] R1.12. Quick check, item 7: Account selection: the fixture supplies one default 1Password reference. It does not prove that normal account-selection precedence is preserved or that the pilot’s actual config contains exactly one 1Password reference and makes it the default. - reviewed, no change needed.
@@ -262,6 +262,19 @@ Checks:
 - **R1.8.** ripplez already merged the registration fix (jjtylr/ripplez#682, "a registration's named fields keep environment values they equal") on ripplez main before this session, so the docs state it as the runner version a long task id needs, not as an open limit; D11's task id is now twelve characters, so its ask proves a long id registers.
 - **R1.9.** Tests added as listed in the finding; the bad-reference test now counts only a real `op read` failure and skips, naming why, on a missing Keychain item.
 
+Checks for round 1 (at ca8b705d or later; logs under the task's data folder, `runs/s4/`):
+
+- `bash tests/fm-backend-bridge.test.sh`: 17 of 17 pass (332 s).
+- `bash tests/fm-backend-bridge-token-live.test.sh`: passes on a real `op read` failure, in 2 s.
+- `FM_BRIDGE_TEST_RIPPLEZ=<clone at 1744042b> bash tests/fm-backend-bridge-supervision-live-e2e.test.sh` (D11): both checks pass with task id `svbridge51ba`.
+- Existing suites by name, all pass: `fm-backend`, `fm-backend-t3code`, `fm-bootstrap`, `fm-teardown-endpoint-safety`, `fm-spawn-pool-base-freshen`, `fm-spawn-worktree-settle`, `fm-control`.
+  `fm-teardown` stopped at its 25-minute limit after 130 cases (133 results) passed; its 42 remaining cases then passed alone from a temporary, uncommitted copy (651 s), as firstmate's steer asked.
+- `bin/fm-lint.sh --fast` on every changed script and test: clean.
+
+## Last good commit
+
+Round 1 fixed through the commit that carries this note.
+
 ## Judgment calls so far
 
 - Task folder `state/<id>.bridge/`, not `data/<id>/`: runtime records cleanup owns, apart from never-removed proof.
@@ -283,6 +296,6 @@ Checks:
 - Session 3 (build item 8, Opus 5.5): the ask's ledger wait, crew state and wedge deferral, the bridge interrupt's idle record, the fake runner's ask, D11's live comparison, and the docs.
 - Session 4 (review round 1, Opus 5.5): findings R1.1 to R1.21.
 
-## Last good commit
+## Last good commit (before round 1)
 
 e946b3b8 (items 7 and 8 pass).
