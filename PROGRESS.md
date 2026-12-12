@@ -1,0 +1,193 @@
+# Run B of jjtylr/ripplez#612: firstmate's `bridge` backend
+
+This branch builds run B of the spec (Done-when items 7 and 8) in `jjtylr/firstmate`.
+Run A (the runner `scripts/builder_sdk.py` and the Bridge's build routes) is merged in ripplez main (29e2381a or later; read at 3a20e5bb).
+Item 9 (run C, the real build) is a later task and is not planned here.
+This file stays on the branch through the reviews; firstmate asks for its removal in one last commit before the merge.
+
+## Done when
+
+- [ ] 7. Firstmate's `bridge` backend
+- [ ] 8. Firstmate supervises a runner as it does any builder
+
+## What run A gives us (read before building)
+
+These are facts read from ripplez at 3a20e5bb; every later step depends on them.
+
+- **Runner CLI.** `scripts/builder_sdk.py --contract` prints the contract (`ripplez/builds/contract.py`: `CONTRACT = "1"`).
+  A run takes `--task --home --worktree --folder --cli` (all required), plus `--model --effort --bridge --account --repo --spec --resume <sdk session id>`.
+  It exits 2 with one `builder: ...` stderr line for a missing argument, a socket path over 103 characters, a `PermissionRequest` hook in any settings file, an unusable policy, or another runner holding `<folder>/runner.lock`.
+- **Token.** It reads the per-build token from `RIPPLEZ_BUILD_TOKEN` and pops it before anything else; `--bridge` without the token exits 2.
+  It also drops from its own environment every variable whose value has a token or key shape, so the launch shim must add the account credential itself (the token launcher does).
+- **Files in `--folder`.** `runner.sock` (mode 600, one JSON object a line, verbs `send {text}`, `interrupt`, `close`, `state`), `state.json` (atomic, mode 600), `capture.log`, `runner.log`, `policy.log`, `controls.log`, `not-mine.log`, `runner.lock` (flock, holds the runner pid).
+- **`state.json` keys.** `contract task home pid incarnation sdk_session_id turn step on ask last_frame_at context limits cli_pid processes close left bridge updated_at`.
+  `turn` is one of `starting idle working needs-you stopped closing closed failed`.
+  `ask` is null or `{id, tool_use_id, since, card}`; while it is open `turn=needs-you` and `on=josh`.
+  `close` is null, `clean` or `uncertain`; `left` lists the pids still alive after an uncertain close.
+  `bridge` is `none`, `registering`, `registered`, or `refused...`.
+- **Socket answers.** `send` answers `{ok, uuid}`; `interrupt` `{ok, was}`; `close` answers only once the close is over, `{ok, close: clean|uncertain, left: [...]}`; while `turn=starting` or closing, `send` and `interrupt` answer `{ok: false, error: "the session is <turn>"}`.
+- **Exit codes.** 0 clean close, 3 uncertain close, 1 session ended by itself or a refused permission mode, 2 refused start.
+- **Registration.** The Bridge accepts `POST /api/builds/register` only when `home` is a roster mate with `placement=local` whose home holds `state/<task>.meta`, changed within seven days, with `backend=bridge` and `bridge_token_sha256=<sha256 hex of the token>` (lowercase, 64 hex).
+  The roster comes from `~/code/jeeves/bin/fm-roster.sh --json` in production, or a fixture file (`RIPPLEZ_PLANE_ROSTER_SOURCE=fixture`, `RIPPLEZ_PLANE_ROSTER_FIXTURE=<file>`); the primary home's roster id is `main`.
+  Runner routes take loopback, so a disposable plane on `127.0.0.1:<spare port>` accepts a local runner.
+- **The policy** (`config/builder-policy.toml`) already lets a build write `*/state/{task}.status`, `*/state/{task}.inbox/*` and `*/data/{task}/*`, and run firstmate's status, ledger and inbox commands; `RIPPLEZ_BUILDER_POLICY` names another policy file (a `test = true` one for tests).
+- **D8a's ledger lines** (`tests/test_builds_work_record.py`): `{"v":2,"ts":<t>,"at":<t>,"event":"task.waiting","task":<task>,"spec":<spec>,"key":"bridge:ask:<tool-use id>","on":"josh"}`, then the same with `"on":null`.
+  The Bridge links a wait to its card by the `bridge:ask:` prefix (`ripplez/plane/builds/asks.py` `WAIT_KEY`).
+- **Test helpers in a ripplez clone.** `tests/stand_in_api.py` is a stand-in Messages API driven by the prompt text (`SLEEP<n>` makes a `Bash sleep <n>` call, `TOOL <name> <json>` any call, otherwise `ok`), used with a synthetic `ANTHROPIC_API_KEY`; `tests/builds_bridge_stand_in.py` answers register, readings, poll and ack (no asks).
+  An ask needs the real plane: `ripplez/plane` from the clone with the memory store and a roster fixture.
+
+## Plan
+
+### 7. Firstmate's `bridge` backend
+
+**Approach.** Add a tenth runtime backend, `bridge`, modelled on `t3code` (the nearest: no terminal, a leased Treehouse worktree, the first prompt delivered as a message rather than typed).
+The adapter is `bin/backends/bridge.sh`; every primitive talks to the runner's socket or reads its files.
+It is chosen only by `--backend bridge` or `FM_BACKEND=bridge` (and `config/backend`, which is the same explicit choice), never by `fm_backend_detect`.
+
+**Configuration** (`config/bridge-backend`, one `key=value` per line, gitignored like every `config/` file; documented in `docs/configuration.md`):
+
+- `runner=<absolute path of a ripplez checkout>`: the adapter runs `uv run --project <runner> --frozen python <runner>/scripts/builder_sdk.py`.
+- `url=<the Bridge's address>`: passed as `--bridge`. Absent means the runner starts without a Bridge (firstmate's view is the same; asks are refused with "the Bridge can't take asks").
+- `home=<roster id>`: passed as `--home`; default `main`.
+- Decision: one file with three keys rather than three files, because the three always travel together and a missing `runner=` must refuse spawn with one line naming the file.
+- Test seams (env, documented in the adapter header only): `FM_BRIDGE_RUNNER_COMMAND` replaces the whole runner command (a fake runner, or a clone's real one); `FM_BRIDGE_LAUNCHER` replaces the token launcher inside the shim (used only to run the real CLI against the stand-in API with a synthetic key, so no real token ever reaches a stand-in).
+
+**The task folder.** `$STATE/<id>.bridge/` (mode 700), beside `<id>.inbox`.
+Decision: the runner's files are runtime records firstmate owns and cleanup removes, while `data/<id>/` holds proof and is never removed.
+Spawn refuses, before any mutation, when `<folder>/runner.sock` would exceed 103 characters or the folder path holds `:` or whitespace (the target string must be one atom; see below).
+
+**Capability row** in `fm_backend_capability` (`bin/fm-backend.sh`):
+`visible-capture=no push=no keys='Escape C-c' state-verified=yes exit=yes relaunch=yes secondmate=no remote-secondmate=no supervisor=no required-tools='uv jq treehouse'`.
+Decision: `jq` because the adapter reads `state.json` with it and `jq` is not in bootstrap's common list; `treehouse` because spawn leases the worktree through it as `t3code` does.
+Add `bridge` to `FM_BACKEND_KNOWN` and `FM_BACKEND_SPAWN`, to `fm_backend_source` (siblings `fm-composer-lib.sh`), and an arm in every per-op dispatcher in `bin/fm-backend.sh`: `capture`, `rendered_capture` (none), `send_key`, `send_text_submit`, `kill`, `busy_state`, `composer_state`, `target_exists`, `agent_state`, `agent_alive`, `has_push` (no), `events_capable` (no), `runtime_check`, `validate_harness`.
+
+**Target and endpoint validation.**
+The target string is the task folder's absolute path.
+`fm_backend_target_of_meta` returns `bridge_folder=` for `backend=bridge`.
+`fm_backend_validate_task_endpoint` gains a `bridge` arm: `endpoint_task_id` equals the id, `window=fm-<id>`, `bridge_folder` is exactly one absolute path equal to `$STATE/<id>.bridge` (resolved), `bridge_pid` is digits; the validated target is the folder.
+`fm_backend_resolve_selector` needs no change (an exact task id routes through meta); `fm_backend_meta_for_window` must find the meta by folder path (check `fm_backend_meta_index_build` indexes the target).
+
+**Adapter primitives** (`bin/backends/bridge.sh`):
+
+- Socket calls go through one helper, `bin/backends/bridge-socket.py` (stdlib only, run as `uv run --no-project --quiet python <helper> <socket> <json>`, prints the answer line, exits 1 on no answer within its timeout; `close` gets a timeout above the runner's 30 s close).
+  Decision: `uv` is already required and avoids depending on a system `python3`; `nc -U` differs across platforms.
+- `send_text_submit` sends `{"verb":"send","text":...}`; success is `ok: true`.
+- `send_key` maps `Escape` and `C-c` to `{"verb":"interrupt"}`; any other key is refused.
+- `capture <folder> <lines>` is `tail -n <lines> capture.log`.
+- `busy_state` and `agent_state` read `state.json` plus the runner's pid: alive when `pid` is alive with the start time recorded in meta (`bridge_pid_started`, from `ps -o lstart=`; guards pid reuse) and `turn` is not `closed`/`failed`; dead when the pid is gone or `turn` is `closed`/`failed`; missing when the folder or `state.json` is absent.
+  Busy is `working` or `needs-you`; idle is `idle` or `stopped`; `starting` is busy.
+  Decision: the runner's state file is the native source, as T3's session status is for `t3code`, so `fm_busy_classify` accepts both native busy and idle for `bridge` (extend its `t3code` arm in `bin/fm-busy-lib.sh`); the hooks still write the busy generation the watcher's turn-ended wakes use.
+- `composer_state` is `empty` ("ready") when `turn=idle`, otherwise `unknown`.
+- `kill` (exit and cleanup) sends `close`, then confirms: the answer says `clean`, `state.json` says `close=clean`, the runner pid is gone, and no pid from `processes` or `left` is alive.
+  An `uncertain` close, or any recorded process still alive, returns 1 with one line: `task <id>: the builder's close was uncertain; pids <...> may still hold <worktree>; refusing cleanup` so Treehouse never gets the worktree back.
+  A runner already dead with `close=clean` is a success; dead with no clean close checks the recorded processes and refuses if any lives.
+
+**Spawn** (`bin/fm-spawn.sh`), in the order spawn already runs:
+
+1. Refusals before any mutation, in one block beside `t3code`'s: harness not `claude`; `--secondmate` (capability `secondmate=no`) and remote secondmates; a raw launch command; `config/claude-permission-mode` other than bypass (the runner runs `bypassPermissions` only); `config/launch-env-allowlist` (decide while building whether it can apply to the runner's environment; if it can, apply it, else refuse like `t3code`).
+   `bridge` is never auto-detected, so `fm_backend_detect` is untouched.
+2. Account: `fm_worker_account_select` as today (it runs the real `fm-claude-token-launch.sh check` under `FM_WORKER_ACCOUNT_CHECK_SECONDS`); then refuse unless the declared account is a `op://` reference: `error: backend=bridge needs a 1Password-reference Claude account in this pilot; <ordinary|folder> account '<name>' is refused`.
+   With no declared account at all, refuse the same way.
+3. Contract: run the runner with `--contract` (bounded) and compare with the pinned `FM_BRIDGE_CONTRACT=1` in the adapter; a mismatch or no answer refuses: `error: the builder runner at <runner> speaks contract <x>; firstmate's bridge backend speaks 1; refusing to start`.
+4. Worktree: lease with `treehouse get --lease --lease-holder <id>`, validate, freshen the base: the `t3code` branch's steps, shared rather than copied (factor the lease into a function both call).
+5. Hooks and settings: the Claude branch already writes `.claude/settings.local.json` with the busy hooks; for `bridge` add the keys a pane launch passes through inline `--settings`, since the SDK owns the CLI's arguments: `disableClaudeAiConnectors`, `feedbackDrafts: off`, the attribution policy unless `config/keep-ai-trailers`, the builder skills (`BUILDER_SKILLS_CLAUDE`, as `t3code`), and `permissions.additionalDirectories` for the task channels `claude_add_dirs_flag` grants.
+   Write no `PermissionRequest` hook (the runner refuses to start on one).
+6. Trust: skip the trust step for `bridge` (an SDK session has no trust prompt); extend the `$BACKEND != t3code` condition.
+7. Launch shim: `<folder>/claude` (mode 700): `#!/bin/sh` then `exec <FM_ROOT>/bin/fm-claude-token-launch.sh launch '<op ref>' "$@"`; `FM_BRIDGE_LAUNCHER` replaces the launcher path in tests.
+8. Token: 32 random bytes as hex (`od -An -tx1 -N32 /dev/urandom`), its SHA-256 (`shasum -a 256`); the token lives only in a shell variable and the runner's environment (exported in the launching subshell, never on an argv), and only `bridge_token_sha256=<hex>` reaches meta.
+   The meta is written (mode 600) before the runner starts, so the Bridge can check the registration.
+9. Start: in a subshell with the task's launch environment (the same facts the pane path exports: `GOTMPDIR`, `COMPACT_ADVISER_DISABLE=1`, `FM_TASK_INBOX`, `FM_TASK_ID`, `FM_HOME`, the Git hooks override, `LAVISH_AXI_HOST` when configured, `TRACEPARENT` once recorded, `CLAUDE_CODE_SEND_FEEDBACK=0`; build the list from one place shared with the pane path rather than copying it), `cd` into the worktree, `export RIPPLEZ_BUILD_TOKEN`, and start the runner detached in its own process group (`perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV'`, stdin `/dev/null`, stdout and stderr to `<folder>/runner.out`), with `--task <id> --home <home> --worktree <wt> --folder <folder> --cli <folder>/claude --model --effort --account <op ref> --repo --spec` and `--bridge <url>` when configured.
+10. Wait (bounded, about 60 s) for `state.json` with this start's pid and `turn=idle`; on exit or timeout, read `runner.out`'s last lines into one error, close whatever started, release the lease, and fail.
+11. Record `backend=bridge`, `endpoint_task_id=<id>`, `window=fm-<id>`, `bridge_folder`, `bridge_socket`, `bridge_pid`, `bridge_pid_started`, `bridge_incarnation`, `bridge_token_sha256` (step 8), and, once the first turn reports it, `bridge_sdk_session_id`.
+12. First prompt: `send` the encoded launch brief (`fm-operational-input.sh encode launch-brief`), as `t3code` sends it as the thread's first message.
+    Then wait (bounded) for `sdk_session_id` in `state.json` and append it to meta; the relaunch path below also falls back to `state.json` when meta lacks it.
+13. Abort cleanup on any failure after the runner started: `close` it, then release the lease, as `t3code`'s abort path does.
+
+**Relaunch** (`fm-spawn.sh <id> --relaunch`, reached from `fm-control.sh relaunch`, which first runs `do_exit`):
+with `--fresh-conversation` (the session runner's `_fm_sr_relaunch` always passes it) start a new runner with no `--resume`; without it, start one with `--resume <bridge_sdk_session_id>`.
+Each relaunch gets a new token and hash and a new incarnation; the folder, worktree and lease stay.
+
+**Control** (`bin/fm-control.sh`, verbs unchanged, `resume` stays refused): `interrupt` goes through `send_key` like every backend; `do_exit` gets a `bridge` arm before the harness exit command: `close` through the adapter's kill confirmation, `stopped` on a clean close, `die` with the uncertain line otherwise.
+
+**Teardown** (`bin/fm-teardown.sh`): `fm_backend_kill bridge` as above; the leased worktree returns as `t3code`'s does, only after the kill succeeded; the task folder is removed after the worktree returns.
+
+**Docs**, where the neighbours are documented: `docs/bridge-backend.md` (like `docs/t3code-backend.md`: what it is, setup, the contract version, what crosses, limits), its row in `docs/documentation-audiences.json`, the backend list and `config/bridge-backend` in `docs/configuration.md`, the `bridge` lines in `docs/agent-control.md`, and the dated real-check result in `docs/verification/runtime-backends.md`.
+Run `bin/fm-doc-audience-check.sh`.
+No `AGENTS.md` change (the backend is opt-in and the skills already route by capability); check `harness-adapters` for a backend list that must name it.
+
+**Test:** `tests/fm-backend-bridge.test.sh` (D10), against a fake runner `tests/bridge-fake-runner.py` that speaks the socket verbs and writes `state.json` and `capture.log` like the real one, with knobs for its contract, an uncertain close, a refused start and the Bridge unreachable:
+
+- spawn through `fm-spawn.sh --backend bridge` on the fake runner: the meta fields, the shim's content, the token absent from meta, argv (`ps` while it runs) and every file under the folder, its hash present; the brief arrives as the first `send`;
+- the capability row, every key; `fm_backend_detect` never answers `bridge`;
+- refusals: harness `codex`, `--secondmate`, a raw command, an ordinary account and a folder account (the restriction), a contract mismatch, a missing `runner=`, a too-long folder path; each starts nothing and leases nothing;
+- control: `fm-control.sh interrupt` (Escape and C-c reach the socket as `interrupt`), `exit` (clean), `relaunch` with and without `--fresh-conversation` (the fake records whether it got `--resume <id>`);
+- the watcher's poll and `fm-crew-state.sh` on the fake's states;
+- teardown: clean; uncertain close refuses with the line and keeps the worktree leased;
+- the Bridge unreachable: spawn, control and teardown read the same;
+- the real `fm-claude-token-launch.sh check` with a bad `op://` reference (through spawn, real `op`): a readable error within `FM_WORKER_ACCOUNT_CHECK_SECONDS`, nothing started, no model call (gated with `fm_live_gate`, token-free, skipped where `op` is absent).
+
+Plus the two real checks, run once by hand and recorded on the PR (script under `data/612-bridge-backend/`, not committed):
+
+- **Real start:** an isolated firstmate home (its own `FM_HOME`, state, config, ledger, a scratch project with its own Treehouse pool), a disposable plane from my own ripplez clone on `127.0.0.1:<spare port>` with the memory store and a roster fixture naming the isolated home `main`; `fm-spawn.sh --backend bridge` with the account `default`, the real launcher, the real CLI and the real API; the brief is one short prompt ("Reply with the word ready.") so the turn ends with no tool call; evidence: the answer in `capture.log`, the plane's `GET /api/builds` showing the registration, the meta.
+  Run any other `op` command with `env -u FM_CLAUDE_ACCOUNT`.
+- **Real teardown:** the same home, the real CLI on the clone's stand-in API (`FM_BRIDGE_LAUNCHER` execs `claude` with the stand-in's base URL and a synthetic key), a test policy that allows `sleep`, and a project command hook that starts its own session (`perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", 600'` in the background); prompt `SLEEP300`; once both are running, `fm-teardown.sh`; evidence: the worktree returned only after `ps` shows neither alive.
+
+Also run, by name, the existing suites for each script changed (at least `fm-backend.test.sh`, `fm-backend-t3code.test.sh`, `fm-spawn-*.test.sh` touched by the lease refactor, `fm-control.test.sh`, `fm-control-relaunch.test.sh`, `fm-teardown.test.sh`, `fm-teardown-endpoint-safety.test.sh`, `fm-watch-triage.test.sh`, `fm-crew-state.test.sh`, `fm-busy-adapter-wiring.test.sh`), and `shellcheck` on the changed files; not the full suite or the full `bin/fm-lint.sh`.
+
+**Build order across sessions** (item 7 is the bulk of run B; each step is a commit):
+(a) the dispatcher: capability row, lists, target, validation, adapter with its socket helper, and the fake runner with the adapter-level cases;
+(b) spawn, relaunch, control and teardown with their D10 cases;
+(c) the two real checks and the docs.
+
+Size: hard. Risk: concurrency (a detached runner and every process it starts must be gone before a worktree is reused).
+
+### 8. Firstmate supervises a runner as it does any builder
+
+**Approach.** Most of this comes from item 7: the hooks spawn writes fire under the SDK because the runner loads the project and local settings.
+Item 8 adds the ask's ledger wait, the crew-state reading, and the proof.
+
+- **Ledger key.** `bin/fm-fleet-ledger.sh waiting` accepts only `fm:<name>` keys today; widen it to also accept `bridge:ask:<id>` with `<id>` in `[A-Za-z0-9_-]` (a tool-use id such as `toolu_01Ab...`), nothing else.
+  Status-line keys cannot hold `:`, so `bridge:` is as safe from collisions as `fm:`.
+  Add one row to `docs/fleet-ledger.md`'s *Waits firstmate's scripts know* table (`bridge:ask:<tool-use id>`, `josh`, opens when a Bridge build's runner shows an ask, closes when it ends) and update the usage line in the script header.
+- **Writing the wait.** A new adapter function `fm_backend_bridge_ask_sync <state-dir> <id> <folder>` reads `state.json`'s `ask.tool_use_id`; it keeps the last written key in `$STATE/<id>.bridge-ask` and, on a change, clears the old key (`waiting <id> <old> clear`) and opens the new one (`waiting <id> bridge:ask:<used> josh`); with no ask and a remembered key, it clears it.
+  The watcher calls it once per poll for each `bridge` task, beside its busy read; teardown clears an open one first (the ledger's `cleaned_up` already closes every open wait, so this only keeps the remembered file honest).
+  Decision: the remembered file rather than reading the ledger's waits file, so the adapter never parses another script's private state.
+- **The watcher.** A task whose runner shows an ask open is waiting on Josh by design, not wedged: defer the wedge ladder for it as `wedge_defer_t3code_running` does for T3 (one function, `wedge_defer_bridge_ask`, true while `turn=needs-you` and `on=josh`).
+- **Crew-state.** For `bridge`, before the busy verdict: when `state.json` shows an ask open, emit `blocked` with source `pane` and detail `waiting on josh: the builder asks to run a command (ask <id>)`.
+  Decision: `pane` because the runner's state file is this backend's endpoint reading, and a new source word would change the line's documented vocabulary.
+- **Trust.** Already skipped in item 7; the test proves the first prompt runs.
+- `.status` stays the builder's own report: nothing here writes to it.
+
+**Test:** `tests/fm-backend-bridge-supervision-live-e2e.test.sh` (D11), token-free so `fm_live_gate` runs it wherever its tools are present (the real `claude` CLI, `uv`, a ripplez clone named by `FM_BRIDGE_TEST_RIPPLEZ`), and skips naming what is absent:
+
+- an isolated firstmate home with its own ledger (`config/fleet-ledger` on), a real `fm-spawn.sh --backend bridge` whose hooks are the ones spawn really writes, the real `builder_sdk.py` from the clone on the stand-in API (`FM_BRIDGE_LAUNCHER`), and the clone's plane on a spare loopback port (memory store, roster fixture) so asks can open;
+- the scenario: the first prompt (proves no trust step), a prompt, a `Stop` (an interrupt from `fm-control.sh`), a mid-turn interrupt, a failed turn (`StopFailure`, from the stand-in answering 401 with `refuse`), an ask (a test policy that asks for one command) seen by the watcher and then ended by an interrupt, and the close (`SessionEnd`) through teardown; background work recorded as the `Stop` hook records it today;
+- at each step, record by meaning: `fm-crew-state.sh`'s state word, the watcher's wake reason (one poll of `fm-watch.sh` in the isolated home), and the ledger's transition (event and `on`), ignoring session ids, times and backend wording;
+- the default-backend half: the same steps on tmux through the suites' fake route (the real `fm-spawn` on a fake pane, as `tests/fm-busy-adapter-wiring.test.sh` does, with Claude's hook commands from the written `settings.local.json` run for each event as Claude would run them); the ask step has no default-backend counterpart and is compared with D8a instead;
+- assert the two step tables equal; assert the ask's two ledger lines carry exactly D8a's members (`v ts at event task spec key on`, `key=bridge:ask:<id>`, `on` `josh` then null) and nothing else; assert `fm-crew-state.sh` printed `blocked` on Josh while the ask was open.
+
+Also `tests/fm-fleet-ledger.test.sh` gains cases for the widened key (accepted shape, refused shapes) and the existing suite passes.
+
+Size: standard. Risk: none (reads the runner's files, writes only the ledger through its own script).
+
+## Judgment calls so far
+
+- Task folder `state/<id>.bridge/`, not `data/<id>/`: runtime records cleanup owns, apart from never-removed proof.
+- `config/bridge-backend` with `runner=`, `url=`, `home=` (default `main`).
+- `required-tools='uv jq treehouse'`.
+- `config/claude-permission-mode` other than bypass is refused for `bridge`, since the runner runs `bypassPermissions` only.
+- Crew-state reports an open ask as `blocked`, source `pane`.
+- Test seams `FM_BRIDGE_RUNNER_COMMAND` and `FM_BRIDGE_LAUNCHER`, so the real teardown and D11 run the real CLI on the stand-in API without a real token reaching a stand-in.
+
+## Open questions for the build sessions
+
+- Whether the SDK fires Claude's `Stop` hook after an interrupt (a pane's does not); D11 shows it, and the busy reading takes the runner's state file as native either way.
+- Whether `config/launch-env-allowlist` can apply to the runner's environment (decide in step 1 of spawn; refuse if not).
+
+## Sessions
+
+- Session 1 (plan, Opus 5.5 high): read the spec, run A at 3a20e5bb and firstmate's backend, spawn, control, watcher, teardown and ledger code; wrote this plan.
+
+## Last good commit
+
+None yet (plan only).
