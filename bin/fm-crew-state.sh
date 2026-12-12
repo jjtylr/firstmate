@@ -1626,6 +1626,15 @@ if ! pane_readable "$BACKEND_TARGET"; then
   esac
 fi
 
+# A Bridge build whose runner shows a permission ask open is blocked on the
+# captain's answer to the ask's card, which the runner's state file says
+# (turn needs-you, on josh) and the watcher records as the ledger wait
+# bridge:ask:<tool-use id>; its native busy reading would otherwise say working.
+if [ "$TASK_BACKEND" = bridge ] && fm_backend_source bridge \
+  && BRIDGE_ASK=$(fm_backend_bridge_open_ask "$BACKEND_TARGET"); then
+  emit blocked pane "waiting on the captain (on=josh): permission ask $BRIDGE_ASK is open as a card"
+fi
+
 # Secondmates idle on their own watcher (idle pane = healthy), so the busy
 # state is not meaningful for them; read their state from the status log only.
 # Only an exact busy verdict reports working here, and only an exact idle

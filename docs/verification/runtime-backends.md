@@ -3183,6 +3183,86 @@ FM_TASK_ID=[lab10] FM_TASK_INBOX=[<lab>/home/state/lab10.inbox] GIT_CONFIG_VALUE
 Codex's own `config/read` on a leased worktree, through `codex app-server` with an isolated `CODEX_HOME`, gives the same split: the project layer is listed either way, but its values apply only when the worktree, or the main checkout it belongs to, is trusted; a trusted parent directory does not count.
 Write order is not the cause: T3 starts a thread's Codex session with `thread/start` at the thread's first turn (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:656` calling `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts:6571` at tag v0.1.0), after spawn has written the file.
 
+## Bridge
+
+The `bridge` backend ([`bridge-backend.md`](../bridge-backend.md)) was verified on 2026-12-11 on macOS arm64 with Claude Code 2.1.346, claude-agent-sdk 0.2.190, treehouse 3.1.2, and the builder runner from ripplez at 3a20e5bb (contract `1`).
+Both checks ran on the Mac that runs the live Bridge, in an isolated Firstmate home with its own state, config, fleet ledger, scratch project, and Treehouse pool, against a disposable Bridge: the ripplez plane from a private clone under uvicorn on a spare loopback port, with the memory board store, no database, and a roster fixture naming that home `main`.
+Nothing registered with, posted to, or restarted a live Bridge.
+
+### Real start
+
+A `fm-spawn.sh --backend bridge` with the home's 1Password-reference default account, the real `bin/fm-claude-token-launch.sh`, the real CLI, and the real API, on a brief asking for the single word `ready`:
+
+```sh
+FM_HOME=<isolated home> bin/fm-spawn.sh brl1 <scratch project> claude --scout --backend bridge --model haiku
+```
+
+```text
+spawned brl1 harness=claude kind=scout window=fm-brl1 worktree=<leased slot> account=op://<ref>
+```
+
+The runner's state read `"turn":"idle","bridge":"registered"` with the SDK session id, its transcript ended `[assistant] ready` then `[result] success (completed)`, and the disposable Bridge's `GET /api/builds` held one record for `brl1` in home `main` with the same SDK session id, incarnation, and an `idle` reading.
+The task id `brl1` is four characters: the runner at 3a20e5bb redacted every environment value longer than eight characters from its registration, the task id and worktree included, so a real-length id would not have registered there; ripplez fixed that in jjtylr/ripplez#682, and the supervision check below registers a twelve-character id.
+The runner's own log named one inherited token-shaped variable it left out of the session's environment.
+Teardown closed the runner and the CLI; neither pid was running afterwards.
+
+### Real teardown
+
+The real runner and the real CLI on ripplez's stand-in Messages API (`tests/stand_in_api.py`, a synthetic key, through `FM_BRIDGE_LAUNCHER`), an allow-all test policy (`RIPPLEZ_BUILDER_POLICY`), and a project `PreToolUse` command hook, `async`, that runs `exec perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "600"'`.
+Claude Code 2.1.346 refuses a bare `sleep 300` tool call ("Blocked: standalone sleep 300"), so the call ran `sh -c 'sleep 300'`.
+While the call ran, the runner recorded the CLI, the hook's `sleep 600` (its own session leader, a child of the CLI), the tool's shell, and its `sleep 300`:
+
+```text
+18853 17813 17778 claude --output-format stream-json ... --permission-mode=bypassPermissions --setting-sources=user,project,local ...
+83297 18853 83297 sleep 600
+83513 18853 83513 /opt/homebrew/bin/bash -c ... eval 'sh -c '"'"'sleep 300'"'"'' ...
+83524 83513 83513 sleep 300
+```
+
+`fm-teardown.sh brl2 --force` took 31 s; it reaped nothing, because the runner's close had already ended every process, and it then returned the slot (`Worktree returned to pool.`).
+Teardown returns the slot only after the adapter's close proof passes, and that proof requires every recorded process, both `sleep`s included, to be gone; the reaper that runs between the two printed no `reaping leaked worktree process(es)` line, so nothing of the build was left in the worktree when the slot went back.
+A `ps` afterwards found none of the runner, the CLI, the shell, or either `sleep`.
+`tests/fm-backend-bridge.test.sh` pins the same order portably: its Treehouse stub records, at the return itself, that the runner and a child in a session of its own are both gone.
+`tests/fm-backend-bridge.test.sh` pins the refusal path: an uncertain close names the pids left and keeps the lease and the record, even under `--force`.
+
+### Bad 1Password reference
+
+`tests/fm-backend-bridge-token-live.test.sh` runs a bridge spawn whose account names a reference that does not exist through the real token launcher, `op`, and `security`; it is token-free and runs wherever both are installed.
+
+```text
+ok - fm-spawn --backend bridge with a bad 1Password reference: the 1Password read of the bad reference (op read) failed; the real token launcher refused in 2s (deadline 20s), readably, with no Claude call, no runner, no lease and no record
+```
+
+It passes only on a real bad-reference read: a missing service-account Keychain item stops the launcher before it reads the reference, so that is reported as a skip, not a pass.
+
+### Supervision
+
+`tests/fm-backend-bridge-supervision-live-e2e.test.sh` last ran on 2026-12-12 with the same Claude Code, SDK and Treehouse versions and the builder runner from ripplez at 1744042b (after the registration fix, jjtylr/ripplez#682), in two isolated Firstmate homes with their own fleet ledgers, with a twelve-character task id (`svbridge51ba`).
+In one, a real `fm-spawn.sh --backend bridge`, the hooks it wrote, the real runner, and the real CLI on ripplez's stand-in Messages API (a synthetic key, no account, retries off), with a disposable Bridge so a permission ask could open; in the other, the real `fm-spawn.sh` on the default backend's fake pane, with Claude's hook commands from the written settings run for each event.
+After each step it read the busy reading, the hook record (state, source, event, and whether its generation was the one armed), the turn-ended notification, the background record, one `fm-watch.sh` run's wake (drained and acknowledged as firstmate does), and the ledger records the step added.
+Both homes read the same at every step:
+
+```text
+first-prompt | busy=idle | record=idle claude-hook stop gen-current | turn-ended=yes | background=0 | wake=signal: <endpoint> | ledger=task.dispatched
+prompt-running | busy=busy | record=busy claude-hook user-prompt-submit gen-current | turn-ended=no | background=0 | wake=none | ledger=
+prompt-ended | busy=idle | record=idle claude-hook stop gen-current | turn-ended=yes | background=0 | wake=signal: <endpoint> | ledger=
+background-left | busy=idle | record=idle claude-hook stop gen-current | turn-ended=yes | background=1 | wake=signal: <endpoint> | ledger=
+interrupt-running | busy=busy | record=busy claude-hook user-prompt-submit gen-current | turn-ended=no | background=1 | wake=none | ledger=
+interrupted | busy=idle | record=idle fm-interrupt interrupt gen-current | turn-ended=no | background=1 | wake=stale: <endpoint> | ledger=
+failed-turn | busy=idle | record=idle claude-hook stop-failure gen-current | turn-ended=no | background=1 | wake=stale: <endpoint> | ledger=
+closed | busy=idle | record=idle claude-hook session-end gen-current | turn-ended=no | background=none | wake=none | ledger=
+```
+
+The first prompt ran with no trust step.
+The SDK fired no `Stop` hook for the interrupt, as a pane fires none for Escape; the interrupt's idle record is firstmate's own, as `fm-send.sh`'s Claude Escape path writes it.
+The ask opened, so the disposable Bridge took the twelve-character id's registration.
+While the ask was open, crew state read `blocked` on the captain (`on=josh`), the watcher woke nobody, and it wrote the ask's two ledger lines with exactly the members, in the order, the Bridge's own work-record test writes as firstmate's:
+
+```text
+{"v":2,"ts":1797073511,"at":1797073511,"event":"task.waiting","task":"svbridge51ba","spec":"acme/sample#7","key":"bridge:ask:toolu_afcd3fa9c49c41f29dc7","on":"josh"}
+{"v":2,"ts":1797073551,"at":1797073551,"event":"task.waiting","task":"svbridge51ba","spec":"acme/sample#7","key":"bridge:ask:toolu_afcd3fa9c49c41f29dc7","on":null}
+```
+
 ## tern
 
 The compatibility floor documented with this adapter is Tern 0.9.4.

@@ -54,8 +54,8 @@
 # treats that as `tmux` (fm_backend_of_meta), and fm-spawn.sh does not write
 # `backend=tmux` for a default-backend task, so existing and newly spawned
 # default-path metas stay byte-identical. Only a task spawned on a non-tmux
-# spawn-capable backend, currently herdr, zellij, orca, cmux, paseo, rex, or
-# t3code, tern, or hc, carries an explicit `backend=` line.
+# spawn-capable backend, currently herdr, zellij, orca, cmux, paseo, rex,
+# t3code, tern, hc, or bridge, carries an explicit `backend=` line.
 #
 # Event-source framing (herdr-addendum "Events as the core abstraction"): a
 # backend's supervision surface is conceptually an EVENT SOURCE - it produces
@@ -100,8 +100,11 @@ FM_BACKEND_CONFIG_DIR="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # codex-app remains deliberately absent; see docs/codex-app-backend.md.
 # hc is EXPERIMENTAL and spawn-capable, session-provider-only like tmux
 # (docs/hc-backend.md).
-FM_BACKEND_KNOWN="tmux herdr zellij orca cmux paseo rex t3code tern hc"
-FM_BACKEND_SPAWN="tmux herdr zellij orca cmux paseo rex t3code tern hc"
+# bridge is EXPERIMENTAL and spawn-capable, explicit-only, Claude ships and
+# scouts only: a detached builder runner owns one Agent SDK session while
+# Treehouse keeps the worktree (docs/bridge-backend.md).
+FM_BACKEND_KNOWN="tmux herdr zellij orca cmux paseo rex t3code tern hc bridge"
+FM_BACKEND_SPAWN="tmux herdr zellij orca cmux paseo rex t3code tern hc bridge"
 
 # fm_backend_list_contains: whitespace-delimited membership without relying on
 # shell word splitting. fm-backend.sh is normally sourced by bash scripts, but
@@ -418,6 +421,9 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # fm_backend_explicit_name: the explicitly selected backend, FM_BACKEND env
 # then config/backend; returns 1 when neither selects one. fm_backend_resolve and
 # the away-mode t3code discovery gate (bin/fm-supervisor-target-lib.sh) share it.
+# bridge is chosen per task only (`--backend bridge` or FM_BACKEND=bridge), never
+# as a home's standing default: config/backend=bridge prints a readable refusal
+# and returns 2, so no caller silently falls back to another backend.
 fm_backend_explicit_name() {
   local line v
   if [ -n "${FM_BACKEND:-}" ]; then
@@ -428,6 +434,10 @@ fm_backend_explicit_name() {
   while IFS= read -r line || [ -n "$line" ]; do
     v=$(printf '%s' "$line" | tr -d '[:space:]')
     if [ -n "$v" ]; then
+      if [ "$v" = bridge ]; then
+        echo "error: $FM_BACKEND_CONFIG_DIR/backend names bridge, which is chosen per task only: pass --backend bridge or set FM_BACKEND=bridge for that spawn, and remove bridge from config/backend (docs/bridge-backend.md)" >&2
+        return 2
+      fi
       printf '%s' "$v"
       return 0
     fi
@@ -460,7 +470,12 @@ fm_backend_resolve() {
   local marker toolchain
   FM_BACKEND_DETECTED=""
   FM_BACKEND_DETECT_SIGNAL=""
-  FM_BACKEND_RESOLVED=$(fm_backend_explicit_name) && return 0
+  local explicit_rc=0
+  FM_BACKEND_RESOLVED=$(fm_backend_explicit_name) || explicit_rc=$?
+  case "$explicit_rc" in
+    0) return 0 ;;
+    2) FM_BACKEND_RESOLVED=; return 1 ;;
+  esac
   if fm_backend_detect >/dev/null; then
     FM_BACKEND_RESOLVED=$FM_BACKEND_DETECTED
     case "$FM_BACKEND_RESOLVED" in
@@ -493,8 +508,10 @@ fm_backend_resolve() {
 
 # fm_backend_name: fm_backend_resolve for callers that only need the name.
 fm_backend_name() {
-  fm_backend_resolve
+  local rc=0
+  fm_backend_resolve || rc=$?
   printf '%s' "$FM_BACKEND_RESOLVED"
+  return "$rc"
 }
 
 # fm_backend_validate: refuse an unknown backend LOUDLY. Silent on success.
@@ -614,6 +631,12 @@ fm_backend_capability() {  # <backend> <cap>
       cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
       cap_required_tools='hc jq treehouse'
       ;;
+    bridge)
+      cap_visible_capture=no cap_push=no cap_keys='Escape C-c'
+      cap_state_verified=yes cap_exit=yes cap_relaunch=yes
+      cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
+      cap_required_tools='uv jq treehouse'
+      ;;
     *)
       echo "error: backend '$backend' has no capability answers (known: $FM_BACKEND_KNOWN)" >&2
       return 1
@@ -693,7 +716,9 @@ fm_backend_capable() {  # <backend> <cap> [word]
 #     (tmux, herdr, zellij, cmux, paseo, rex, t3code, tern); orca owns its own task worktree and
 #     terminal, so it drops both treehouse and any other backend's session CLI;
 #   - node for t3code, whose adapter speaks MCP to the T3 server through
-#     bin/fm-t3-mcp.mjs.
+#     bin/fm-t3-mcp.mjs;
+#   - uv for bridge, which runs the builder runner from its ripplez checkout,
+#     with jq for the runner's state file and treehouse for the leased slot.
 # Prints a single space-separated line and returns 0 for a known backend; an
 # unknown backend is refused there, printing nothing on stdout and returning 1.
 fm_backend_required_tools() {  # <backend>
@@ -758,8 +783,30 @@ fm_backend_target_of_meta() {  # <meta-file>
     terminal=$(fm_meta_get "$meta" t3_thread_id)
     [ -n "$terminal" ] && { printf '%s' "$terminal"; return 0; }
   fi
+  if [ "$backend" = bridge ]; then
+    # Only the task's own canonical folder: a misplaced pointer resolves to
+    # no target (never the window name), so nothing steers or probes another
+    # home's runner through it.
+    fm_backend_bridge_folder_of_meta "$meta" || true
+    return 0
+  fi
   window=$(fm_meta_get "$meta" window)
   [ -n "$window" ] && printf '%s' "$window"
+}
+
+# fm_backend_bridge_folder_of_meta <meta-file> [task-id]: print a bridge
+# record's runner folder only when it is exactly <id>.bridge beside the record,
+# in the record's own resolved directory, and not a symlink; otherwise print
+# nothing and return 1. The task id defaults to the record's file name. Both
+# the shared target resolver and endpoint validation use this one check.
+fm_backend_bridge_folder_of_meta() {  # <meta-file> [task-id]
+  local meta=$1 id=${2-} folder dir
+  [ -n "$id" ] || { id=${meta##*/}; id=${id%.meta}; }
+  [ -n "$id" ] || return 1
+  folder=$(fm_backend_meta_exact_value "$meta" bridge_folder) || return 1
+  dir=$(cd "$(dirname -- "$meta")" 2>/dev/null && pwd -P) || return 1
+  [ -n "$dir" ] && [ "$folder" = "$dir/$id.bridge" ] && [ ! -L "$folder" ] || return 1
+  printf '%s' "$folder"
 }
 
 # fm_backend_validate_task_endpoint: validate a task cleanup record entirely
@@ -1041,6 +1088,21 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
       fi
       window=$thread
       ;;
+    bridge)
+      [ "$binding" = "$id" ] || {
+        echo "REFUSED: Bridge endpoint metadata for task $id lacks an exact task binding; preserving task state." >&2
+        return 1
+      }
+      # The runner's task folder is exactly <id>.bridge beside this record, in
+      # this home's own state directory (resolved), and never a symlink: a
+      # pointer anywhere else could close or steer another home's runner.
+      thread=$(fm_backend_bridge_folder_of_meta "$meta" "$id") || thread=
+      if [ "$window" != "fm-$id" ] || [ -z "$thread" ]; then
+        echo "REFUSED: Bridge endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
+        return 1
+      fi
+      window=$thread
+      ;;
     tern)
       [ "$binding" = "$id" ] || {
         echo "REFUSED: legacy tern endpoint metadata for task $id lacks an exact task binding; preserving task state." >&2
@@ -1114,8 +1176,9 @@ FM_BACKEND_META_INDEX_STAMP=''
 FM_BACKEND_META_INDEX_SCANNED=()
 
 # fm_meta_last_target_fields: sets FM_META_LAST_WINDOW and FM_META_LAST_TERMINAL
-# to the last window= and terminal= (else t3_thread_id=) values of <meta-file>, in one read,
-# and FM_META_LAST_THREAD to its own last t3_thread_id=.
+# to the last window= and terminal= (else t3_thread_id= or bridge_folder=) values
+# of <meta-file>, in one read, and FM_META_LAST_THREAD to its own last
+# t3_thread_id= or bridge_folder=.
 fm_meta_last_target_fields() {  # <meta-file>
   local line thread=''
   FM_META_LAST_WINDOW=''
@@ -1128,6 +1191,7 @@ fm_meta_last_target_fields() {  # <meta-file>
         window=*) FM_META_LAST_WINDOW=${line#window=} ;;
         terminal=*) FM_META_LAST_TERMINAL=${line#terminal=} ;;
         t3_thread_id=*) thread=${line#t3_thread_id=} ;;
+        bridge_folder=*) thread=${line#bridge_folder=} ;;
       esac
     done < "$1"
   } 2>/dev/null
@@ -1241,7 +1305,7 @@ fm_backend_meta_for_window() {  # <target> <state-dir>
         case "$line" in
           window=*) window=${line#*=} ;;
           terminal=*) terminal=${line#*=} ;;
-          t3_thread_id=*) thread=${line#*=} ;;
+          t3_thread_id=*|bridge_folder=*) thread=${line#*=} ;;
         esac
       done < "$meta" 2>/dev/null || true
     fi
@@ -1337,6 +1401,9 @@ fm_backend_source() {  # <name>
     t3code)
       set -- fm-composer-lib.sh fm-transition-lib.sh
       ;;
+    bridge)
+      set -- fm-composer-lib.sh fm-timeout-lib.sh
+      ;;
     tern)
       set -- fm-backend-hometag-lib.sh fm-composer-lib.sh fm-timeout-lib.sh fm-agent-process-lib.sh fm-session-lock-lib.sh fm-agy-process-lib.sh fm-gemini-lib.sh fm-hermes-process-lib.sh fm-cursor-lib.sh
       ;;
@@ -1423,6 +1490,13 @@ fm_backend_source() {  # <name>
         _FM_BACKEND_HC_SOURCED=1
       fi
       ;;
+    bridge)
+      if [ -z "${_FM_BACKEND_BRIDGE_SOURCED:-}" ]; then
+        # shellcheck source=/dev/null
+        . "$adapter" || return 1
+        _FM_BACKEND_BRIDGE_SOURCED=1
+      fi
+      ;;
   esac
 }
 
@@ -1432,7 +1506,8 @@ fm_backend_source() {  # <name>
 #                      this firstmate home) - backend-independent, a literal string.
 #   exact task id      routed through <state-dir>/<id>.meta's backend target
 #                      (`window=` normally, `terminal=` for Orca,
-#                      `t3_thread_id=` for T3 Code) -
+#                      `t3_thread_id=` for T3 Code, `bridge_folder=` for
+#                      bridge, only the task's own canonical folder) -
 #                      backend-independent, a stored value, NOT re-verified
 #                      against a live backend inventory (matches today's
 #                      behavior: tmux window names can be trusted from meta
@@ -1500,6 +1575,7 @@ fm_backend_capture() {  # <backend> <target> <lines> [expected-label]
     t3code) fm_backend_t3code_capture "$@" ;;
     tern) fm_backend_tern_capture "$@" ;;
     hc) fm_backend_hc_capture "$@" ;;
+    bridge) fm_backend_bridge_capture "$@" ;;
     *) echo "error: no capture implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1566,6 +1642,7 @@ fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
     t3code) fm_backend_t3code_send_key "$@" ;;
     tern) fm_backend_tern_send_key "$@" ;;
     hc) fm_backend_hc_send_key "$@" ;;
+    bridge) fm_backend_bridge_send_key "$@" ;;
     *) echo "error: no send-key implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1611,6 +1688,7 @@ fm_backend_send_text_submit() {  # <backend> <target> <text> <retries> <enter-sl
     t3code) fm_backend_t3code_send_text_submit "$@" || rc=$? ;;
     tern) fm_backend_tern_send_text_submit "$@" || rc=$? ;;
     hc) fm_backend_hc_send_text_submit "$@" || rc=$? ;;
+    bridge) fm_backend_bridge_send_text_submit "$@" || rc=$? ;;
     *) echo "error: no send-text implementation for backend '$backend'" >&2; rc=1 ;;
   esac
   fm_composer_dialog_sink_release
@@ -1648,6 +1726,7 @@ fm_backend_kill() {  # <backend> <target>
     t3code) fm_backend_t3code_kill "$1" ;;
     tern) fm_backend_tern_kill "$@" ;;
     hc) fm_backend_hc_kill "$@" ;;
+    bridge) fm_backend_bridge_kill "$1" ;;
     *) echo "error: no kill implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1689,6 +1768,7 @@ fm_backend_busy_state() {  # <backend> <target>
     t3code) fm_backend_t3code_busy_state "$@" ;;
     tern) fm_backend_tern_busy_state "$@" ;;
     hc) fm_backend_hc_busy_state "$@" ;;
+    bridge) fm_backend_bridge_busy_state "$1" ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -1720,6 +1800,7 @@ fm_backend_composer_state() {  # <backend> <target> [expected-label] -> empty|pe
     t3code) fm_backend_t3code_composer_state "$@" ;;
     tern) fm_backend_tern_composer_state "$@" ;;
     hc) fm_backend_hc_composer_state "$@" ;;
+    bridge) fm_backend_bridge_composer_state "$@" ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -1794,6 +1875,10 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
       fm_backend_source hc || return 1
       fm_backend_hc_target_ready "$target" "$expected_label"
       ;;
+    bridge)
+      fm_backend_source bridge || return 1
+      fm_backend_bridge_target_exists "$target"
+      ;;
     *)
       return 1
       ;;
@@ -1830,6 +1915,9 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
 # no control-plane verb treats a Tern verdict as proof that an agent stopped.
 # hc classifies the one foreground process `hc get` reports through the same
 # classifier and is likewise absent from fm_control_backend_state_verified.
+# bridge reads the builder runner's own state file and proves the runner's pid
+# by its argv (bin/backends/bridge.sh's status table): a runner that is gone
+# while a process it recorded still runs reads `ambiguous`.
 fm_backend_agent_state() {  # <backend> <target>
   local backend=$1 target=$2
   fm_backend_source "$backend" || { printf 'unverified'; return 0; }
@@ -1840,6 +1928,7 @@ fm_backend_agent_state() {  # <backend> <target>
     t3code) fm_backend_t3code_agent_state "$target" ;;
     tern) fm_backend_tern_agent_state "$target" ;;
     hc) fm_backend_hc_agent_state "$target" ;;
+    bridge) fm_backend_bridge_agent_state "$target" ;;
     *) printf 'unverified' ;;
   esac
 }
@@ -1971,6 +2060,7 @@ fm_backend_runtime_check() {  # <backend>
   case "$1" in
     orca) fm_backend_orca_runtime_check ;;
     t3code) fm_backend_t3code_runtime_check ;;
+    bridge) fm_backend_bridge_runtime_check ;;
     *) return 0 ;;
   esac
 }
@@ -1979,6 +2069,7 @@ fm_backend_validate_harness() {  # <backend> <harness>
   fm_backend_source "$1" || return 1
   case "$1" in
     t3code) fm_backend_t3code_validate_harness "$2" ;;
+    bridge) fm_backend_bridge_validate_harness "$2" ;;
     *) return 0 ;;
   esac
 }

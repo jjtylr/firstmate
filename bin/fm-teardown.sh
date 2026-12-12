@@ -4062,6 +4062,18 @@ if [ "$BACKEND" = hc ] && [ "$TEARDOWN_WINDOWLESS" != 1 ] &&
   HC_KEEP_CLOSED=1
 fi
 
+# A Bridge build's runner is closed, and every process it recorded proven gone,
+# before anything in its worktree is reaped or its slot goes back to the pool.
+# The adapter claims that only on positive proof (a clean close recorded by the
+# recorded runner, which is gone, with nothing it recorded still running);
+# anything less, an uncertain close, a runner killed without one, or a missing
+# state file, refuses with its reason, even under --force, so Treehouse never
+# hands on a copy a builder or anything it started (a hook in a session of its
+# own included) may still use.
+if [ "$BACKEND" = bridge ]; then
+  fm_backend_kill bridge "$T" || { endpoint_close_refusal "$ID" bridge "$T" 0; exit 1; }
+fi
+
 if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
 elif [ "$KIND" != secondmate ]; then
@@ -4212,6 +4224,9 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
     "$SCRIPT_DIR/fm-t3code-codex-env.sh" cleanup "$WT" || exit 1
     git -C "$WT" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1 || rm -f "$WT/CLAUDE.local.md"
   fi
+  if [ "$BACKEND" = bridge ]; then
+    git -C "$WT" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1 || rm -f "$WT/CLAUDE.local.md"
+  fi
   # Kills remaining processes in the worktree (including the agent), resets, returns
   # to pool. treehouse resolves the pool from the working directory, so run it from
   # the project. teardown_treehouse_return tolerates transient and stale git locks
@@ -4244,7 +4259,7 @@ if [ "$BACKEND" = rex ] && [ "$KIND" = secondmate ] && [ "$TEARDOWN_WINDOWLESS" 
   ( unset FM_ROOT_OVERRIDE; FM_HOME="$HOME_PATH" FM_ROOT="$HOME_PATH" STATE="$HOME_PATH/state" \
     fm_backend_kill "$BACKEND" "$T" "" "fm-$ID" ) \
     || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
-elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr ] &&
+elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != bridge ] && [ "$BACKEND" != herdr ] &&
      [ "$TEARDOWN_WINDOWLESS" != 1 ] && [ "$HC_KEEP_CLOSED" = 0 ]; then
   # Undo Firstmate's own opt-in Rex attention mark, progress, and tint first
   # (bin/fm-rex-marks.sh), so a pane the close cannot reach is not left showing
@@ -4376,6 +4391,14 @@ rm -rf "$STATE/$ID.inbox" "$STATE/$ID.git-hooks" "$STATE/$ID.push-guard" \
   "$STATE/$ID.cortex-plugin" "$STATE/$ID.hermes-hooks" \
   "$STATE/$ID.polytoken-config" \
   "$STATE/$ID.polytoken-sessions" "$STATE/$ID.polytoken-sessions-v1"
+# A Bridge build's runner folder (its socket, state, transcript and launch
+# shim) holds the proof of its clean close, so it goes only now, once the slot
+# is back and the outcome reported: a rerun after an earlier failure still
+# finds that proof. The path is the one endpoint validation proved is this
+# task's own folder beside its record.
+if [ "$BACKEND" = bridge ] && [ "$T" = "$(cd "$STATE" && pwd -P)/$ID.bridge" ] && [ -d "$T" ] && [ ! -L "$T" ]; then
+  rm -rf -- "$T" || echo "warning: could not remove $ID's runner folder $T" >&2
+fi
 # A presentation journal the close path left behind is orphaned once the
 # recorded pane is proven gone (the Herdr gate above) unless it still names a
 # live projected workspace - a version 2 binding of some other pane, or a

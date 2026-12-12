@@ -120,6 +120,9 @@
 #                          classification still reads running resets the timer
 #                          while its latest turn boundary is under
 #                          BUSY_TURN_MAX_SECS old (wedge_defer_t3code_running).
+#                          A Bridge build whose runner shows a permission ask
+#                          open resets the timer while the ask waits
+#                          (wedge_defer_bridge_ask).
 #   stale: <window> (unread firstmate instruction: ...)
 #   stale: <window> (steering-inbox ladder bookkeeping unwritable: ...)
 #   stale: <window> (steering-inbox busy bookkeeping unwritable: ...)
@@ -2282,7 +2285,9 @@ wedge_write_escalation_count() {  # <window> <window-key> <escalation-file> <sin
 # because its deferral restarts the idle timer. A T3 Code window gets one more
 # consult after that (wedge_defer_t3code_running): its transcript can stay
 # byte-identical through a long tool call, so the shared thread classification
-# is rechecked before active work is reported as a wedge. The opt-in operator
+# is rechecked before active work is reported as a wedge. A Bridge build gets
+# its own (wedge_defer_bridge_ask): an open permission ask is a wait on the
+# captain, never a wedge. The opt-in operator
 # guard consult (wedge_guard_evidence) runs after all of these, so a dead or
 # missing endpoint is never deferred by a guard, and a home without
 # config/wedge-evidence-guards never reaches it. An opted-in foreground Pi
@@ -2403,6 +2408,9 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
           return 0
         fi
         if wedge_defer_t3code_running "$win" "$since_file" "$label" "$age"; then
+          return 0
+        fi
+        if wedge_defer_bridge_ask "$win" "$since_file" "$label" "$age"; then
           return 0
         fi
         guard_note=''
@@ -2565,6 +2573,34 @@ wedge_defer_t3code_running() {  # <window> <since-file> <triage-label> <idle-age
   date +%s > "$since_file"
   triage_log "absorbed $label (T3 session still running, turn ${turn_age}s, idle ${age}s), timer reset: $win"
   return 0
+}
+
+# wedge_defer_bridge_ask: the Bridge build consult of the wedge ladder. A
+# healthy runner with a permission ask open (fm_backend_bridge_open_ask: its
+# state file shows the ask and the runner answers a state call showing it too)
+# is waiting on the captain's answer to its card, by design and for as long as
+# that takes, so its unchanged transcript is never reported as a wedge;
+# bridge_ask_sync has already recorded the wait in the fleet ledger. A runner
+# that does not answer, or any other turn, escalates unchanged, so a hung
+# runner is never read as a wait. Returns 0 when it has handled the window, 1
+# otherwise.
+wedge_defer_bridge_ask() {  # <window> <since-file> <triage-label> <idle-age>
+  local win=$1 since_file=$2 label=$3 age=$4 used
+  [ "$(window_backend "$win")" = bridge ] || return 1
+  fm_backend_source bridge || return 1
+  used=$(fm_backend_bridge_open_ask "$win") || return 1
+  clear_write_tracking "$(window_key "$win")"
+  date +%s > "$since_file"
+  triage_log "absorbed $label (Bridge build waiting on the captain's answer to ask $used, idle ${age}s), timer reset: $win"
+  return 0
+}
+
+# bridge_ask_sync: once a poll, keep a Bridge build's open permission ask in
+# the fleet ledger as its wait on the captain (bin/backends/bridge.sh owns the
+# reading and the key). A failed ledger write is retried on the next poll.
+bridge_ask_sync() {  # <window> <task>
+  fm_backend_source bridge || return 0
+  fm_backend_bridge_ask_sync "$STATE" "$CONFIG" "$2" "$1" || true
 }
 
 # busy_turn_over_age: 0 iff current opted-in stream silence crosses its bound,
@@ -5098,6 +5134,7 @@ EOF
     # Steering-inbox loss detection runs before the secondmate stale
     # exemption below, because a mate's steers land in an inbox too.
     [ -z "$task" ] || inbox_steer_check "$w" "$task"
+    [ -z "$task" ] || [ "$(window_backend "$w")" != bridge ] || bridge_ask_sync "$w" "$task"
     key=$(window_key "$w")
     last=$(status_declared_wait_line "$STATE/$task.status")
     if ! status_is_paused_or_captain_held "$last" && [ -e "$STATE/.paused-$key" ]; then

@@ -202,6 +202,14 @@
 #   endpoint instead of typing into a pane; only claude and codex harnesses.
 #   The exports a pane would receive before launch travel as per-directory
 #   harness config instead (spawn_t3code_env_install).
+#   bridge is experimental, explicit-only, and for Claude ships and scouts on a
+#   1Password-reference account only (docs/bridge-backend.md): the spawn
+#   leases a treehouse slot durably, writes the worktree's hooks and settings,
+#   a per-task launch shim, and a per-build token whose SHA-256 alone reaches
+#   the task record, checks the builder runner's contract version, starts the
+#   runner detached in its own process group, and sends the launch brief over
+#   the runner's socket. Spawn's trust step is skipped: an SDK session has no
+#   trust prompt.
 #   A backend spawn refusal (missing dependency, version gate, unauthenticated
 #   socket, or unsupported secondmate mode) is terminal for that selected backend;
 #   callers must surface it instead of silently retrying another backend.
@@ -1894,6 +1902,15 @@ T3CODE_PROJECT_ID=
 T3CODE_MODEL_SELECTION=
 HERDR_LEASED=0
 HC_KEEP_LEASED=0
+BRIDGE_LEASED=0
+BRIDGE_RUNNER_STARTED=0
+BRIDGE_LAUNCHED_PID=
+BRIDGE_OLD_INC=
+BRIDGE_RESUME_ID=
+BRIDGE_PRIOR_INC=
+BRIDGE_TOKEN=
+BRIDGE_TOKEN_SHA=
+BRIDGE_ENV=()
 HERDR_PROJECTION_ABORT_CLEANUP=0
 HERDR_PROJECTION_ABORT_SESSION=
 HERDR_PROJECTION_ABORT_TASK_PANE=
@@ -2128,6 +2145,19 @@ spawn_abort_cleanup() {
     SPAWN_TASK_LOCK_HELD=0
     fm_lock_release "$SPAWN_TASK_LOCK" || true
   fi
+  # A Bridge runner this spawn launched is closed, and the close proven, before
+  # the provisional record is rolled back, so the record goes (and the lease
+  # with it, below) only when nothing the runner started can still be running.
+  # One that cannot be proven closed keeps the record, naming its incarnation,
+  # and the lease, so supervision, exit, and teardown can still reach it.
+  if [ "$BRIDGE_RUNNER_STARTED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${T:-}" ]; then
+    BRIDGE_RUNNER_STARTED=0
+    if ! spawn_bridge_abort_close; then
+      BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
+      echo "warning: the builder runner for $ID in $T could not be proven closed after the failed spawn; its task record and ${WT:+the lease on $WT }stay so it can be inspected and closed with bin/fm-control.sh $ID exit, then torn down" >&2
+    fi
+  fi
   if [ "$SPAWN_FRESH_COMMIT_PENDING" = 1 ]; then
     if ! spawn_fresh_commit_rollback; then
       status=1
@@ -2221,6 +2251,18 @@ spawn_abort_cleanup() {
       SPAWN_ENDPOINT_CLOSED=1
     else
       echo "warning: $WT stays leased to $ID after the failed spawn; inspect the copy and close any kept terminal for $W before returning the slot" >&2
+    fi
+  fi
+  if [ "$BRIDGE_LEASED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${WT:-}" ] &&
+    [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
+    BRIDGE_LEASED=0
+    local bridge_slot_status
+    if bridge_slot_status=$(git -C "$WT" status --porcelain --untracked-files=all 2>/dev/null) &&
+      [ -z "$bridge_slot_status" ] &&
+      (cd "$PROJ_ABS" && spawn_treehouse return --force "$WT") >/dev/null 2>&1; then
+      :
+    else
+      echo "warning: the worktree $WT stays leased to $ID after the failed spawn; once inspected, run 'treehouse return --force $WT' from $PROJ_ABS" >&2
     fi
   fi
   # A spawn that aborts after claiming its slot but before its record survives
@@ -2629,10 +2671,16 @@ if [ "$RELAUNCH" -eq 0 ]; then
     # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
     if [ -n "$BUILDER_PROBE" ]; then
       # An unattended probe must not identify a live pane by inspecting it.
-      BACKEND=$(fm_backend_explicit_name) || BACKEND=tmux
+      probe_explicit_rc=0
+      BACKEND=$(fm_backend_explicit_name) || probe_explicit_rc=$?
+      case "$probe_explicit_rc" in
+        0) ;;
+        2) exit 1 ;;
+        *) BACKEND=tmux ;;
+      esac
       FM_BACKEND_DETECT_SIGNAL=
     else
-      fm_backend_resolve
+      fm_backend_resolve || exit 1
       BACKEND=$FM_BACKEND_RESOLVED
     fi
   fi
@@ -2643,7 +2691,7 @@ if [ "$RELAUNCH" -eq 0 ]; then
     exit 1
   fi
   if [ -n "$BUILDER_PROBE" ]; then
-    if [ "$BACKEND" = t3code ] || { [ "$BACKEND" = orca ] && [ "$LAUNCH_ENV_ENABLED" = 1 ]; }; then
+    if [ "$BACKEND" = t3code ] || [ "$BACKEND" = bridge ] || { [ "$BACKEND" = orca ] && [ "$LAUNCH_ENV_ENABLED" = 1 ]; }; then
       echo "error: cannot probe the $BACKEND provider's private launch environment" >&2
       exit 1
     fi
@@ -3878,6 +3926,33 @@ if [ "$BACKEND" = t3code ]; then
   fi
   if [ -n "$WORKER_ACCOUNT" ]; then
     echo "error: backend=t3code cannot apply the $HARNESS worker account pin because T3's provider instance owns the account; select that instance in config/t3code-instances instead" >&2
+    exit 1
+  fi
+fi
+# A Bridge build runs the runner's one permission mode, and the account's
+# credential reaches only the CLI, through the token launcher the launch shim
+# runs, so this pilot takes a 1Password-reference account only.
+if [ "$BACKEND" = bridge ]; then
+  if [ "$RAW_LAUNCH" = 1 ]; then
+    echo "error: backend=bridge cannot run a raw launch command because the builder runner starts the CLI itself; pass --harness claude or choose another backend" >&2
+    exit 1
+  fi
+  if [ "$CLAUDE_PERMISSION_MODE" != bypass ]; then
+    echo "error: backend=bridge runs claude in the builder runner's one permission mode (bypassPermissions, under its builder policy) and cannot honor config/claude-permission-mode=$CLAUDE_PERMISSION_MODE; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ "$LAUNCH_ENV_ENABLED" = 1 ]; then
+    echo "error: backend=bridge cannot apply config/launch-env-allowlist because the builder runner, not a pane shell, hands the CLI its environment; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ -z "$WORKER_ACCOUNT" ]; then
+    echo "error: backend=bridge needs a 1Password-reference Claude account in this pilot; this home declares no Claude account (config/claude-accounts or config/claude-account)" >&2
+    exit 1
+  fi
+  if ! fm_worker_account_is_op_ref "$WORKER_ACCOUNT_DECLARED"; then
+    bridge_account_kind=folder
+    [ "$WORKER_ACCOUNT_DECLARED" != ordinary ] || bridge_account_kind=ordinary
+    echo "error: backend=bridge needs a 1Password-reference Claude account in this pilot; $bridge_account_kind account '$WORKER_ACCOUNT_DECLARED' is refused" >&2
     exit 1
   fi
 fi
@@ -5551,6 +5626,259 @@ spawn_lease_task_slot() {
   [ -n "$WT" ] || { echo "error: treehouse get --lease did not report a worktree for $ID" >&2; exit 1; }
 }
 
+# --- bridge (docs/bridge-backend.md) ----------------------------------------
+# spawn_bridge_folder_prepare: the runner's private task folder beside the
+# task's inbox, the runner's contract version, and this start's per-build
+# token. Prints the folder. Refuses before any lease or record when the folder
+# cannot carry the runner's socket or the runner speaks another contract.
+spawn_bridge_folder_prepare() {
+  local state_real folder
+  state_real=$(cd "$STATE" && pwd -P) || return 1
+  folder="$state_real/$ID.bridge"
+  fm_backend_bridge_folder_valid "$folder" || {
+    echo "error: backend=bridge: the task folder $folder is too long for the runner's socket (limit $FM_BACKEND_BRIDGE_SOCKET_MAX characters with /runner.sock) or holds whitespace or ':'; use a shorter firstmate home path" >&2
+    return 1
+  }
+  fm_backend_bridge_contract_check || return 1
+  if [ -L "$folder" ] || { [ -e "$folder" ] && { [ ! -d "$folder" ] || [ ! -O "$folder" ]; }; }; then
+    echo "error: backend=bridge: $folder exists and is not a directory this user owns; refusing to start a runner there" >&2
+    return 1
+  fi
+  if ! { (umask 077 && mkdir -p "$folder") && chmod 700 "$folder"; }; then
+    echo "error: backend=bridge: could not create the task folder $folder" >&2
+    return 1
+  fi
+  printf '%s' "$folder"
+}
+
+# spawn_bridge_token_new: this start's per-build token, held only in this
+# shell, and its SHA-256 for the task record.
+spawn_bridge_token_new() {
+  BRIDGE_TOKEN=$(fm_backend_bridge_token_new)
+  [ "${#BRIDGE_TOKEN}" -eq 64 ] || { echo "error: backend=bridge: could not make a per-build token" >&2; return 1; }
+  BRIDGE_TOKEN_SHA=$(printf '%s' "$BRIDGE_TOKEN" | fm_backend_bridge_sha256)
+  [ "${#BRIDGE_TOKEN_SHA}" -eq 64 ] || { echo "error: backend=bridge: could not hash the per-build token" >&2; return 1; }
+}
+
+# spawn_bridge_settings_keys: the session keys a pane launch passes through
+# --settings and --add-dir, as JSON members ending in a comma, for the
+# worktree's .claude/settings.local.json (the runner loads that source).
+spawn_bridge_settings_keys() {
+  local state_real data_real root_real keys dirs d
+  state_real=$(cd "$STATE" && pwd -P) || return 1
+  mkdir -p "$state_real/operational-inbox" "$state_real/$ID.inbox/handled" "$DATA/$ID" || return 1
+  data_real=$(cd "$DATA" && pwd -P) || return 1
+  root_real=$(cd "$FM_ROOT" && pwd -P) || return 1
+  dirs=
+  for d in "$state_real/operational-inbox" "$state_real/$ID.inbox" "$data_real/$ID" "$root_real/.agents/skills"; do
+    dirs="$dirs${dirs:+,}\"$(json_escape "$d")\""
+  done
+  keys='"disableClaudeAiConnectors":true,"feedbackDrafts":"off",'
+  [ "$KEEP_AI_TRAILERS" = 1 ] || keys="$keys"'"attribution":{"commit":"","pr":"","sessionUrl":false},'
+  printf '%s"permissions":{"additionalDirectories":[%s]},' "$keys" "$dirs"
+}
+
+# spawn_bridge_env_build: the facts a pane shell exports before launch, as
+# NAME=VALUE words the runner's environment carries to the CLI and every hook
+# it runs. TRACEPARENT is delivered only once its record exists.
+spawn_bridge_env_build() {
+  BRIDGE_ENV=("GOTMPDIR=$TASK_TMP/gotmp" COMPACT_ADVISER_DISABLE=1 "FM_TASK_INBOX=$STATE_REAL/$ID.inbox"
+    "FM_TASK_ID=$ID" "FM_HOME=$SPAWN_WORKER_FM_HOME"
+    CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0)
+  if [ "$GIT_HOOKS_INSTALLED" = 1 ]; then
+    BRIDGE_ENV+=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath "GIT_CONFIG_VALUE_0=$GIT_HOOKS_DIR")
+  fi
+  if [ "$LAVISH_AXI_HOST_CONFIG_PRESENT" = 1 ]; then
+    BRIDGE_ENV+=("LAVISH_AXI_HOST=$LAVISH_AXI_HOST")
+  fi
+  if [ -n "$SPAWN_TRACEPARENT" ] && spawn_record_traceparent; then
+    BRIDGE_ENV+=("TRACEPARENT=$SPAWN_TRACEPARENT")
+  fi
+  # The runner owns the system prompt, so the Claude task-worker channel
+  # statement rides the launch directory's CLAUDE.local.md, as for T3.
+  # A relaunch replaces the statement its own earlier launch wrote.
+  if [ "$RELAUNCH" -eq 1 ] && [ -f "$WT/CLAUDE.local.md" ] && [ ! -L "$WT/CLAUDE.local.md" ] &&
+    ! git -C "$WT" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1; then
+    rm -f "$WT/CLAUDE.local.md"
+  fi
+  spawn_claude_channel_file_install "" || {
+    echo "error: could not write the Claude task-worker channel statement for $ID into $WT" >&2
+    exit 1
+  }
+}
+
+# spawn_bridge_record <key=value>...: rewrite those keys in the published task
+# record, under its lock, kept private.
+spawn_bridge_record() {
+  local meta="$STATE/$ID.meta" status=0 acquired=0 keys='' kv
+  for kv in "$@"; do keys="$keys ${kv%%=*}"; done
+  if [ "$SPAWN_META_LOCK_HELD" != 1 ]; then
+    SPAWN_META_LOCK=$(fm_meta_lock_path "$meta") || return 1
+    fm_lock_acquire_wait "$SPAWN_META_LOCK"
+    SPAWN_META_LOCK_HELD=1
+    acquired=1
+  fi
+  SPAWN_META_TMP="$STATE/.$ID.meta.bridge.${BASHPID:-$$}"
+  if [ ! -f "$meta" ] || [ ! -w "$meta" ] ||
+    ! (umask 077 && spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" "${keys# }" "$@") ||
+    ! chmod 600 "$SPAWN_META_TMP" ||
+    ! fm_backlog_atomic_transition publish "$SPAWN_META_TMP" "$meta" "task record" "$STATE"; then
+    status=1
+    rm -f "$SPAWN_META_TMP" 2>/dev/null || true
+  fi
+  SPAWN_META_TMP=
+  if [ "$acquired" = 1 ]; then
+    fm_lock_release "$SPAWN_META_LOCK" || status=1
+    SPAWN_META_LOCK_HELD=0
+  fi
+  return "$status"
+}
+
+# spawn_bridge_start_runner <runner-args...>: start the runner with the task's
+# launch environment and the per-build token. Prints the launched pid.
+spawn_bridge_start_runner() {
+  local var
+  (
+    # The same credentials a pinned pane launch sheds, and the store root a
+    # 1Password account leaves unset; the token launcher adds the account's own.
+    for var in CLAUDE_CONFIG_DIR CURSOR_AGENT CURSOR_INVOKED_AS GEMINI_CLI TRACEPARENT $(fm_worker_account_shed_vars claude); do
+      unset "$var"
+    done
+    for var in "${BRIDGE_ENV[@]}"; do
+      export "${var?}"
+    done
+    FM_BACKEND_BRIDGE_TOKEN=$BRIDGE_TOKEN fm_backend_bridge_start "$T" "$WT" "$@"
+  )
+}
+
+# spawn_bridge_abort_close: close the runner this spawn launched and prove it.
+# A runner that has written this start's state is closed through the adapter's
+# proof against that incarnation. One that has not (still starting, or timed
+# out before its first state file) is sent SIGTERM by the launched pid, which
+# the runner answers with its own close; when it then never wrote this start's
+# state and no runner holds the folder's lock, it started nothing (the runner
+# writes its state before it starts the CLI). A relaunch's replacement whose
+# close is proven is recorded as the record's runner, since its state file now
+# describes it; one that never wrote state leaves the prior binding the
+# replacement record kept. On a close that cannot be proven, records this
+# start's incarnation, when it has one, and returns 1.
+spawn_bridge_abort_close() {
+  local inc i
+  inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || inc=
+  if [ -z "$inc" ] || [ "$inc" = "$BRIDGE_OLD_INC" ]; then
+    if fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T"; then
+      kill -TERM "$BRIDGE_LAUNCHED_PID" 2>/dev/null || true
+      for i in $(seq 1 "${FM_BRIDGE_ABORT_POLLS:-250}"); do
+        fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T" || break
+        sleep 0.2
+      done
+      if fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T"; then
+        echo "error: the builder runner $ID launched (pid $BRIDGE_LAUNCHED_PID) did not stop when asked" >&2
+        return 1
+      fi
+    fi
+    if [ -n "$(fm_backend_bridge_lock_holder "$T")" ]; then
+      echo "error: a builder runner still holds $T after the failed spawn" >&2
+      return 1
+    fi
+    inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || inc=
+    if [ -z "$inc" ] || [ "$inc" = "$BRIDGE_OLD_INC" ]; then
+      return 0
+    fi
+  fi
+  if fm_backend_bridge_kill "$T" "$inc"; then
+    # A relaunch's record outlives this abort: bind it to the replacement
+    # whose close was just proven, which is what its state file now describes.
+    if [ "$RELAUNCH" -eq 1 ] && [ -f "$STATE/$ID.meta" ]; then
+      spawn_bridge_record "bridge_incarnation=$inc" ||
+        echo "warning: could not record runner incarnation $inc for $ID after its proven close; set bridge_incarnation=$inc in its task record before exit or teardown" >&2
+    fi
+    return 0
+  fi
+  [ ! -f "$STATE/$ID.meta" ] || spawn_bridge_record "bridge_incarnation=$inc" || true
+  return 1
+}
+
+# spawn_bridge_launch: write the launch shim, start the runner, wait for it to
+# report idle, record it, and send the launch brief as its first message. A
+# relaunch without --fresh-conversation carries on the recorded SDK session.
+spawn_bridge_launch() {
+  local resume='' old_inc launched pid inc url verdict brief_text sid i
+  local -a args=()
+  fm_backend_bridge_shim_write "$T" "$WORKER_ACCOUNT_DECLARED" || {
+    echo "error: could not write the launch shim for $ID in $T" >&2
+    exit 1
+  }
+  if [ "$RELAUNCH" -eq 1 ] && [ "$FRESH_CONVERSATION" -eq 0 ]; then
+    resume=$BRIDGE_RESUME_ID
+    case "$resume" in
+      '')
+        echo "error: task $ID records no SDK session to resume; relaunch it with --fresh-conversation to start a new one" >&2
+        exit 1
+        ;;
+      *[!A-Za-z0-9_-]*)
+        echo "error: task $ID's recorded SDK session id is malformed; relaunch it with --fresh-conversation to start a new one" >&2
+        exit 1
+        ;;
+    esac
+  fi
+  old_inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || old_inc=
+  BRIDGE_OLD_INC=$old_inc
+  args=(--task "$ID" --home "$(fm_backend_bridge_home_id)" --worktree "$WT" --folder "$T"
+    --cli "$T/claude" --account "$WORKER_ACCOUNT_DECLARED" --repo "${PROJ_ABS##*/}")
+  [ "${MODEL:-default}" = default ] || args+=(--model "$MODEL")
+  [ "${EFFORT:-default}" = default ] || args+=(--effort "$EFFORT")
+  [ -z "${SPEC:-}" ] || args+=(--spec "$SPEC")
+  url=$(fm_backend_bridge_config url)
+  [ -z "$url" ] || args+=(--bridge "$url")
+  [ -z "$resume" ] || args+=(--resume "$resume")
+  # From here a failure closes what this start launched (spawn_abort_cleanup).
+  BRIDGE_RUNNER_STARTED=1
+  launched=$(spawn_bridge_start_runner "${args[@]}") || {
+    echo "error: could not start the builder runner for $ID" >&2
+    exit 1
+  }
+  BRIDGE_LAUNCHED_PID=$launched
+  pid=$(fm_backend_bridge_wait_ready "$T" "$launched" "$old_inc" "${FM_BRIDGE_READY_SECONDS:-90}") || exit 1
+  inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty') || inc=
+  if [ -n "$resume" ]; then
+    spawn_bridge_record "bridge_pid=$pid" "bridge_incarnation=$inc" "bridge_sdk_session_id=$resume" || exit 1
+  else
+    spawn_bridge_record "bridge_pid=$pid" "bridge_incarnation=$inc" || exit 1
+  fi
+  brief_text=$("$FM_ROOT/bin/fm-operational-input.sh" encode launch-brief < "$BRIEF") || exit 1
+  SPAWN_LAUNCH_SENT=1
+  verdict=$(fm_backend_bridge_send_text_submit "$T" "$brief_text")
+  case "$verdict" in
+    empty) ;;
+    unconfirmed)
+      # The brief may have landed: keep the runner, the record, and the lease
+      # for an operator to inspect rather than starting the build a second time.
+      BRIDGE_RUNNER_STARTED=0
+      BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
+      echo "error: the launch brief for $ID was sent to its builder runner but no answer came back, so it may already be running; the task record and runner are kept; read $T/capture.log before resending" >&2
+      exit 1
+      ;;
+    *)
+      echo "error: the builder runner for $ID refused its launch brief" >&2
+      exit 1
+      ;;
+  esac
+  BRIDGE_TOKEN=
+  # The SDK session id arrives with the session's first frame.
+  for i in $(seq 1 "${FM_BRIDGE_SESSION_POLLS:-150}"); do
+    sid=$(fm_backend_bridge_state_get "$T" '.sdk_session_id // empty' 2>/dev/null) || sid=
+    [ -z "$sid" ] || break
+    sleep 0.2
+  done
+  case "$sid" in
+    ''|"$resume") ;;
+    *[!A-Za-z0-9_-]*) echo "warning: task $ID's runner reported a malformed SDK session id; not recorded" >&2 ;;
+    *) spawn_bridge_record "bridge_sdk_session_id=$sid" || echo "warning: could not record task $ID's SDK session id; a relaunch reads it from $T/state.json" >&2 ;;
+  esac
+}
+
 W="fm-$ID"
 if [ -n "$BUILDER_PROBE" ]; then
   T=
@@ -5565,7 +5893,27 @@ elif [ "$RELAUNCH" -eq 1 ]; then
   # uncommitted changes are exactly as the previous agent left them, and nothing
   # below may touch them.
   [ "$KIND" = secondmate ] || WT=$RELAUNCH_WT
-  if [ "$RELAUNCH_REBIND" -eq 0 ]; then
+  if [ "$BACKEND" = bridge ]; then
+    # A Bridge build's endpoint is its task folder, prepared again in place
+    # (the replacement runner re-creates what it needs), with a new token.
+    T=$(spawn_bridge_folder_prepare) || exit 1
+    [ "$T" = "$RELAUNCH_TARGET" ] || {
+      echo "error: task $ID's recorded task folder '$RELAUNCH_TARGET' is not this home's $T; refusing to relaunch" >&2
+      exit 1
+    }
+    spawn_bridge_token_new || exit 1
+    # The session to carry on is taken now, from the record as it stands,
+    # before the replacement record drops its bridge_ keys; the old runner's
+    # state file speaks only when the record names none.
+    BRIDGE_RESUME_ID=$(fm_meta_get "$RELAUNCH_META" bridge_sdk_session_id)
+    # The runner incarnation the record binds stays bound in the replacement
+    # record until a new runner is recorded in its place, so a replacement
+    # that fails before then leaves exit and teardown the binding they prove
+    # a close against.
+    BRIDGE_PRIOR_INC=$(fm_meta_get "$RELAUNCH_META" bridge_incarnation)
+    [ -n "$BRIDGE_RESUME_ID" ] || BRIDGE_RESUME_ID=$(fm_backend_bridge_state_get "$T" '.sdk_session_id // empty' 2>/dev/null) || BRIDGE_RESUME_ID=
+    WT_TARGET=$T
+  elif [ "$RELAUNCH_REBIND" -eq 0 ]; then
     # Adopt the recorded endpoint instead of creating one. This is what keeps a
     # relaunch a REPLACEMENT rather than a second copy of the task: no new
     # terminal, no second worktree, and every uncommitted change left exactly
@@ -6071,6 +6419,12 @@ EOF
     fi
     T3CODE_ABORT_CLEANUP=1
     ;;
+  bridge)
+    # The runner's task folder is the endpoint; the slot is leased below as
+    # Herdr's is.
+    T=$(spawn_bridge_folder_prepare) || exit 1
+    spawn_bridge_token_new || exit 1
+    ;;
   esac
   # Orca and the Herdr projection own their own abort cleanup above; every other
   # endpoint a fresh polytoken spawn opened is closed by spawn_abort_cleanup when
@@ -6107,6 +6461,7 @@ spawn_send_text_line() { # <target> <text>
   paseo) fm_backend_paseo_send_text_line "$1" "$text" "$W" ;;
   rex) fm_backend_rex_send_text_line "$1" "$text" "$W" ;;
   t3code) fm_backend_t3code_send_literal "$1" "$2" ;;
+  bridge) fm_backend_bridge_send_literal "$1" "$2" ;;
   tern) fm_backend_tern_send_text_line "$1" "$text" "$W" ;;
   hc) fm_backend_hc_send_text_line "$1" "$text" "$W" ;;
   esac
@@ -6133,6 +6488,7 @@ spawn_send_literal() { # <target> <text>
   paseo) fm_backend_paseo_send_literal "$1" "$2" "$W" ;;
   rex) fm_backend_rex_send_literal "$1" "$2" "$W" ;;
   t3code) fm_backend_t3code_send_literal "$1" "$2" ;;
+  bridge) fm_backend_bridge_send_literal "$1" "$2" ;;
   tern) fm_backend_tern_send_literal "$1" "$2" "$W" ;;
   # hc has no paste without submit, and its keys cannot type the launch line's
   # `+` or `_`, so the line is pasted and submitted here and the Enter that
@@ -6151,6 +6507,7 @@ spawn_send_key() { # <target> <key>
   paseo) fm_backend_paseo_send_key "$1" "$2" "$W" ;;
   rex) fm_backend_rex_send_key "$1" "$2" "$W" ;;
   t3code) fm_backend_t3code_send_literal "$1" "$2" ;;
+  bridge) fm_backend_bridge_send_literal "$1" "$2" ;;
   tern) fm_backend_tern_send_key "$1" "$2" "$W" ;;
   hc)
     if [ "$2" = Enter ] && [ "$SPAWN_HC_LINE_SUBMITTED" = 1 ]; then
@@ -6169,9 +6526,10 @@ spawn_send_key() { # <target> <key>
 # launch boundary and makes a dropped or ignored cwd change a refusal.
 spawn_enter_recorded_worktree() {
   [ "$KIND" = secondmate ] && return 0
-  # T3 starts the agent in the leased worktree its thread launch bound;
-  # there is no shell endpoint to receive a cd command.
+  # T3 starts the agent in the leased worktree its thread launch bound, and
+  # the bridge runner starts in it; there is no shell endpoint to receive a cd.
   [ "$BACKEND" = t3code ] && return 0
+  [ "$BACKEND" = bridge ] && return 0
   spawn_send_text_line "$WT_TARGET" "cd -- $(shell_quote "$WT")" || {
     echo "error: task $ID's endpoint could not be moved into its recorded worktree '$WT'; refusing to launch outside the copy holding its work" >&2
     exit 1
@@ -6184,7 +6542,7 @@ spawn_enter_recorded_worktree() {
 spawn_assert_agent_worktree() {
   local expected seen i last_poll=19 agent_status
   [ "$KIND" = secondmate ] && return 0
-  case "$BACKEND" in orca|t3code) return 0 ;; esac
+  case "$BACKEND" in orca|t3code|bridge) return 0 ;; esac
   expected=$(real_path_or_raw "$WT")
   # The out-of-pane Herdr lease no longer waits for the new shell to process
   # treehouse get. Allow its former minute of startup tolerance here, and
@@ -6732,6 +7090,9 @@ if [ -n "$BUILDER_PROBE" ]; then
   : # The private clone has no endpoint or pool lease.
 elif [ "$RELAUNCH" -eq 1 ] && [ "$BACKEND" = orca ]; then
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
+elif [ "$RELAUNCH" -eq 1 ] && [ "$BACKEND" = bridge ]; then
+  # No shell to check: the replacement runner starts in the recorded worktree.
+  validate_spawn_worktree "relaunch" "$WT"
 elif [ "$RELAUNCH" -eq 1 ]; then
   # No worktree is acquired: the recorded one is reused as-is. What must be
   # proven instead is that the adopted endpoint's shell is actually sitting in
@@ -6769,9 +7130,9 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # A t3code slot was leased and validated in its target branch above.
   if [ "$BACKEND" = t3code ]; then
     :
-  elif [ "$BACKEND" = herdr ]; then
+  elif [ "$BACKEND" = herdr ] || [ "$BACKEND" = bridge ]; then
     spawn_lease_task_slot
-    HERDR_LEASED=1
+    if [ "$BACKEND" = bridge ]; then BRIDGE_LEASED=1; else HERDR_LEASED=1; fi
     validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS)"
   elif [ "$HC_KEEP_LEASED" = 0 ]; then
     if [ -n "$SPAWN_TREEHOUSE_ROOT" ]; then
@@ -6900,7 +7261,8 @@ fi
 # answers the dialog itself and, on a path that was not pre-registered, refuses
 # to count a busy turn as ready until it has done so.
 AGY_TRUST_PREREGISTERED=0
-if [ -z "$BUILDER_PROBE" ]; then
+# An Agent SDK session has no trust dialog, so a bridge launch registers none.
+if [ -z "$BUILDER_PROBE" ] && [ "$BACKEND" != bridge ]; then
 case "$HARNESS" in
 claude*)
   if [ "$KIND" = secondmate ]; then
@@ -6998,6 +7360,15 @@ exclude_path() {
 # Claude session on a pre-V2 build; Firstmate records the PR from the worker's
 # `done: PR <url>` status line either way.
 spawn_t3code_claude_channel_install() {
+  local clause=''
+  fm_backend_t3code_claude_pr_tools_verified \
+    || clause=" This T3 Code server predates T3 $FM_BACKEND_T3CODE_PR_TOOLS_VERIFIED_FROM, the first build whose link_pull_request, list_thread_pull_requests, and unlink_pull_request tools were verified not to crash a Claude session, so do not call them even if host instructions tell you to; Firstmate records your PR from the done: PR <url> status line."
+  spawn_claude_channel_file_install "$clause" || return 1
+  T3CODE_CLAUDE_CHANNEL_WRITTEN=1
+}
+# spawn_claude_channel_file_install <clause>: the statement, then <clause>, in
+# the worktree's git-excluded CLAUDE.local.md (t3code and bridge).
+spawn_claude_channel_file_install() {
   local channel="$WT/CLAUDE.local.md" tmp
   if git -C "$WT" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1 || [ -e "$channel" ] || [ -L "$channel" ]; then
     echo "error: $channel already exists or is tracked; refusing to overwrite project instructions" >&2
@@ -7006,14 +7377,9 @@ spawn_t3code_claude_channel_install() {
   tmp=$(mktemp "$WT/.CLAUDE.local.md.XXXXXX") || return 1
   {
     spawn_claude_task_channel_statement
-    if fm_backend_t3code_claude_pr_tools_verified; then
-      printf '\n'
-    else
-      printf '%s\n' " This T3 Code server predates T3 $FM_BACKEND_T3CODE_PR_TOOLS_VERIFIED_FROM, the first build whose link_pull_request, list_thread_pull_requests, and unlink_pull_request tools were verified not to crash a Claude session, so do not call them even if host instructions tell you to; Firstmate records your PR from the done: PR <url> status line."
-    fi
+    printf '%s\n' "$1"
   } > "$tmp" || { rm -f "$tmp"; return 1; }
   mv "$tmp" "$channel" || { rm -f "$tmp"; return 1; }
-  T3CODE_CLAUDE_CHANNEL_WRITTEN=1
   exclude_path 'CLAUDE.local.md'
 }
 spawn_t3code_env_install() {
@@ -7332,8 +7698,12 @@ BUSY_GEN=
       # --settings and takes the connector cut from this file instead.
       connectors_key=
       [ "$BACKEND" != t3code ] || connectors_key='"disableClaudeAiConnectors":true,'
+      # The builder runner owns the CLI's arguments too, so a bridge worker
+      # takes every key the pane launch passes through --settings and
+      # --add-dir from this file instead.
+      [ "$BACKEND" != bridge ] || connectors_key=$(spawn_bridge_settings_keys) || exit 1
       builder_local=
-      [ "$BACKEND" != t3code ] || builder_local=$BUILDER_SKILLS_CLAUDE
+      case "$BACKEND" in t3code|bridge) builder_local=$BUILDER_SKILLS_CLAUDE ;; esac
       printf '{%s%s%s}\n' "$connectors_key" "$hooks_json" "$builder_local" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
@@ -8067,6 +8437,7 @@ fi
 META_WINDOW=$T
 [ "$BACKEND" = orca ] && META_WINDOW=$W
 [ "$BACKEND" = t3code ] && META_WINDOW=$W
+[ "$BACKEND" = bridge ] && META_WINDOW=$W
 SPAWN_GEN="s$(date +%s).${BASHPID:-$$}.$RANDOM"
 SPAWN_META_PATH="$STATE/$ID.meta"
 if [ "$SPAWN_META_LOCK_HELD" != 1 ]; then
@@ -8081,10 +8452,15 @@ else
   SPAWN_FRESH_COMMIT_PENDING=1
 fi
 SPAWN_META_PATH=$SPAWN_META_TMP
+# A Bridge build's record is private from its first byte.
+if [ "$BACKEND" = bridge ] && ! (umask 077 && : > "$SPAWN_META_PATH"); then
+  echo "error: task record for $ID could not be prepared at $SPAWN_META_PATH" >&2
+  exit 1
+fi
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version abacusai_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential claude_session_id", keys, " ")
+      split("window endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version abacusai_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal bridge_folder bridge_socket bridge_contract bridge_token_sha256 bridge_pid bridge_incarnation bridge_sdk_session_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential claude_session_id", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)
@@ -8187,6 +8563,13 @@ preserve_relaunch_meta() {
     echo "t3_thread_id=$T"
     echo "t3_project_id=$T3CODE_PROJECT_ID"
   fi
+  if [ "$meta_backend" = bridge ]; then
+    echo "bridge_folder=$T"
+    echo "bridge_socket=$T/runner.sock"
+    echo "bridge_contract=$FM_BACKEND_BRIDGE_CONTRACT"
+    echo "bridge_token_sha256=$BRIDGE_TOKEN_SHA"
+    [ "$RELAUNCH" -eq 0 ] || [ -z "$BRIDGE_PRIOR_INC" ] || echo "bridge_incarnation=$BRIDGE_PRIOR_INC"
+  fi
   if [ "$meta_backend" = tern ]; then
     echo "tern_session_id=$TERN_SESSION_ID"
     echo "tern_tab_id=$TERN_TAB_ID"
@@ -8214,6 +8597,12 @@ preserve_relaunch_meta() {
   echo "error: task record for $ID could not be prepared at $SPAWN_META_PATH" >&2
   exit 1
 }
+# A Bridge build's record carries its token's hash, which the Bridge checks a
+# registration against, so only this user may read it.
+if [ "$BACKEND" = bridge ] && ! chmod 600 "$SPAWN_META_PATH"; then
+  echo "error: task record for $ID could not be made private at $SPAWN_META_PATH" >&2
+  exit 1
+fi
 if [ "$RELAUNCH" -eq 0 ]; then
   if ! fm_backlog_atomic_transition publish "$SPAWN_META_TMP" "$STATE/$ID.meta" "task record" "$STATE"; then
     echo "error: task record for $ID could not be published ($FM_BACKLOG_TRANSITION_ERROR)" >&2
@@ -8685,9 +9074,16 @@ spawn_record_traceparent() {
     acquired=1
   fi
   SPAWN_META_TMP="$STATE/.$ID.meta.trace.${BASHPID:-$$}"
+  # A Bridge build's record carries its token's hash and stays private
+  # through every rewrite (spawn_bridge_record writes it the same way).
   if [ ! -f "$meta" ] || [ ! -w "$meta" ] ||
-    ! spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
-      "traceparent=$SPAWN_TRACEPARENT" ||
+    ! { if [ "$BACKEND" = bridge ]; then
+          (umask 077 && spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
+            "traceparent=$SPAWN_TRACEPARENT") && chmod 600 "$SPAWN_META_TMP"
+        else
+          spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
+            "traceparent=$SPAWN_TRACEPARENT"
+        fi; } ||
     ! fm_backlog_atomic_transition publish "$SPAWN_META_TMP" "$meta" "task record" "$STATE"; then
     status=1
     rm -f "$SPAWN_META_TMP" 2>/dev/null || true
@@ -8700,7 +9096,9 @@ spawn_record_traceparent() {
   return "$status"
 }
 
-if [ "$BACKEND" = t3code ]; then
+if [ "$BACKEND" = bridge ]; then
+  spawn_bridge_env_build
+elif [ "$BACKEND" = t3code ]; then
   # No pane to export into: the same facts, under the same conditions as the
   # pane path below, become the launch directory's harness config
   # (spawn_t3code_env_install). TRACEPARENT is delivered only once its meta
@@ -8846,7 +9244,9 @@ if [ -n "$BUILDER_PROBE" ]; then
     '{brief: $brief, expected: $expected, skills: $skills, tools: $tools}'
   exit 0
 fi
-if [ "$BACKEND" = t3code ]; then
+if [ "$BACKEND" = bridge ]; then
+  spawn_bridge_launch
+elif [ "$BACKEND" = t3code ]; then
   # No pane: the launch is the thread's first message, carrying the same
   # encoded brief the LAUNCH template embeds; MODEL/EFFORT were fixed as the
   # thread's model selection at launch instead of CLI flags, so nothing is
@@ -9116,7 +9516,27 @@ else
   fi
 fi
 if [ "$SPAWN_BACKLOG_COMMIT_STATUS" -ne 0 ]; then
-  if [ "$RELAUNCH" -eq 0 ]; then
+  # A fresh Bridge runner that already took its brief is closed, and the close
+  # proven, before its record is rolled back: an unproven close keeps the
+  # record and the lease, so the recovery the message names can find the task.
+  SPAWN_BRIDGE_KEPT=0
+  if [ "$RELAUNCH" -eq 0 ] && [ "$BACKEND" = bridge ] && [ "$BRIDGE_RUNNER_STARTED" = 1 ]; then
+    BRIDGE_RUNNER_STARTED=0
+    if ! spawn_bridge_abort_close; then
+      SPAWN_BRIDGE_KEPT=1
+      BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
+    fi
+  fi
+  if [ "$SPAWN_BRIDGE_KEPT" = 1 ]; then
+    echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR), and its builder runner in $T could not be proven closed; its task record and the lease on $WT stay so it can be inspected and closed with bin/fm-control.sh $ID exit, then torn down" >&2
+  elif [ "$RELAUNCH" -eq 0 ] && [ "$BACKEND" = bridge ]; then
+    if spawn_fresh_commit_rollback; then
+      echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its builder runner was closed and the close proven, and its record removed, so no worker is left that the backlog does not own; fix the backlog, then re-run the spawn" >&2
+    else
+      echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its builder runner was closed and the close proven, but failed-dispatch cleanup is incomplete; the provisional record may remain at $STATE/$ID.meta - remove it and its busy state, return local copy $WT, then re-run the spawn" >&2
+    fi
+  elif [ "$RELAUNCH" -eq 0 ]; then
     if spawn_fresh_commit_rollback; then
       echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its record was removed so no worker is left that the backlog does not own - close out endpoint $T and local copy $WT by hand, then re-run the spawn" >&2
     else
@@ -9130,6 +9550,9 @@ trap - HUP INT TERM
 if [ "$SPAWN_BACKLOG_COMMIT_STATUS" -ne 0 ]; then
   exit "$SPAWN_BACKLOG_COMMIT_STATUS"
 fi
+# The spawn is committed: a Bridge runner and its lease now belong to the task.
+BRIDGE_RUNNER_STARTED=0
+BRIDGE_LEASED=0
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
   case "$SPAWN_DEFERRED_SIGNAL" in
   HUP) SPAWN_DEFERRED_SIGNAL_STATUS=129 ;;

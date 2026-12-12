@@ -132,7 +132,7 @@ The record's `at` is the line's own stamp.
 
 ### Waits firstmate's scripts know
 
-These use keys beginning `fm:`, which a status line's key can never be.
+These use keys beginning `fm:` or `bridge:ask:`, which a status line's key can never be.
 
 | `key`         | `on`                 | Opens                                                                 | Closes |
 | ------------- | -------------------- | --------------------------------------------------------------------- | ------ |
@@ -140,6 +140,7 @@ These use keys beginning `fm:`, which a status line's key can never be.
 | `fm:merge`    | `josh`               | A PR is recorded as ready in a task whose merges need the captain      | The merge is recorded |
 | `fm:run`      | `firstmate`          | A session-by-session build stops                                       | The run goes on or finishes |
 | `fm:capacity` | `capacity`           | A launch is deferred because the project or the machine is at capacity | The task is launched |
+| `bridge:ask:<tool-use id>` | `josh` | A [Bridge build](bridge-backend.md)'s runner shows a permission ask open, as the watcher reads its state file | The ask ends: answered, refused, interrupted, or the runner closed |
 
 A captain hold is a backlog task with its own id, which is the record's `task`.
 Its `origin` member names the task it was raised from, when the hold named one, and its `spec` is that task's spec; `until` is the deferral date, `YYYY-MM-DD`.
