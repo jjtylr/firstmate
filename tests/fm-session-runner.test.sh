@@ -2338,6 +2338,7 @@ test_closed_pause_can_be_reasserted() {
 }
 
 test_brief_says_finished_sessions_end_without_a_pause() {
+  # shellcheck disable=SC2016 # the backticks are literal Markdown
   assert_contains "$(fm_session_runner_brief_section fm/w1)" \
     'End a finished session by ending your turn, with no `paused` line: a pause is only for something the next session cannot start without, and carries its `[on=…]` tag.' \
     "the brief's Session by session part says how a finished session ends"
@@ -2350,11 +2351,18 @@ BOARD=$TMP_ROOT/board-standin
 BOARD_CALLS=$TMP_ROOT/board-calls
 cat > "$BOARD" <<'EOF'
 #!/usr/bin/env bash
+sleep "${FM_TEST_BOARD_SLEEP:-0}"
 { printf 'CALL\n'; printf '%s\n' "$@"; } >> "$FM_TEST_BOARD_CALLS"
 exit "${FM_TEST_BOARD_RC:-0}"
 EOF
 chmod +x "$BOARD"
 export FM_TEST_BOARD_CALLS=$BOARD_CALLS
+# The detached step that sends a stop's question runs inside the pass here, so
+# a case reads what it sent at once; test_stop_question_is_sent_detached runs
+# the real one.
+REAL_ASK_LAUNCH=$(declare -f _fm_sr_ask_launch)
+# shellcheck disable=SC2329 # the pass calls the stand-in.
+_fm_sr_ask_launch() { fm_session_runner_ask "$@" >/dev/null 2>&1 || true; }
 
 # board_on [extra config lines...]: this home names the board stand-in and its
 # roster id, beside the given session-runner lines.
@@ -2535,6 +2543,130 @@ EOF
   pass "a question that cannot be sent puts the wait on firstmate, with its text, once"
 }
 
+ask_state() { fm_session_runner_ask_get "$STATE" w1 state; }
+
+test_stop_question_is_sent_detached() {
+  local now=$((T0 + HOUR + 300)) began i
+  stop_case session-cap >/dev/null
+  eval "$REAL_ASK_LAUNCH"
+  began=$SECONDS
+  assert_equals max-sessions "$(FM_TEST_BOARD_SLEEP=4 run_task "$now")" 'the cap stops the run'
+  [ $((SECONDS - began)) -lt 4 ] || fail 'the pass waited for the Bridge'
+  assert_equals "[\"architect\",$now]" "$(run_waits)" 'the wait is on the architect while the question goes'
+  for i in $(seq 1 60); do
+    [ "$(ask_state)" != sent ] || break
+    sleep 0.5
+  done
+  assert_equals sent "$(ask_state)" 'the detached step sent the question'
+  assert_equals 1 "$(board_asks)" 'once'
+  assert_equals 0 "$(wakes | grep -c .)" 'firstmate is not told before a pass reads it'
+  assert_equals stopped "$(run_task $((now + 60)))" 'the next pass reads the stop'
+  assert_contains "$(wakes)" 'architect-widgets was asked (question fm-stop-w1-s1)' 'and tells firstmate whom it waits on'
+  assert_equals stopped "$(run_task $((now + 120)))" 'a later pass'
+  assert_equals 1 "$(wakes | grep -c .)" 'tells firstmate nothing more'
+  assert_equals 1 "$(board_asks)" 'and asks nothing more'
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { fm_session_runner_ask "$@" >/dev/null 2>&1 || true; }
+  ledger_off
+  pass "a stop's question is sent by a detached step, so a slow Bridge does not hold up the pass"
+}
+
+test_stop_question_lost_on_the_way_goes_to_firstmate() {
+  local now=$((T0 + HOUR + 300)) dead
+  # The step that sends the question never starts.
+  stop_case session-cap >/dev/null
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { :; }
+  assert_equals max-sessions "$(run_task "$now")" 'the cap stops the run'
+  assert_equals pending "$(ask_state)" 'the question waits to be sent'
+  assert_equals stopped "$(run_task $((now + 60)))" 'a pass inside the grace'
+  assert_equals "[\"architect\",$now]" "$(run_waits)" 'leaves the wait on the architect'
+  assert_equals 0 "$(wakes | grep -c .)" 'and tells firstmate nothing yet'
+  assert_equals stopped "$(run_task $((now + 180)))" 'a pass after the grace'
+  assert_equals "[\"architect\",$now] [\"firstmate\",$now]" "$(run_waits)" "moves the wait to firstmate with the stop's time"
+  assert_contains "$(wakes)" 'could not be sent (the step that sends it never started)' 'and tells firstmate why'
+  assert_contains "$(wakes)" 'Answer with one of: go on, N more sessions' 'with the question'
+  assert_equals 0 "$(board_asks)" 'nothing was sent'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 && fail 'a sending step that starts late sends anyway'
+  assert_equals 0 "$(board_asks)" 'a late sending step sends nothing'
+  assert_equals stopped "$(run_task $((now + 600)))" 'a later pass'
+  assert_equals 1 "$(wakes | grep -c .)" 'tells firstmate nothing more'
+  ledger_off
+  # The step dies while sending.
+  stop_case session-cap >/dev/null
+  ( exit 0 ) &
+  dead=$!
+  wait "$dead"
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { fm_session_runner_ask_set "$2" "$4" state=sending "pid=$dead"; }
+  assert_equals max-sessions "$(run_task "$now")" 'the cap stops the run'
+  assert_equals "[\"architect\",$now] [\"firstmate\",$now]" "$(run_waits)" 'a sending step found gone moves the wait to firstmate'
+  assert_contains "$(wakes)" 'it may or may not have reached the Bridge' 'saying it may have been sent'
+  ledger_off
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { fm_session_runner_ask "$@" >/dev/null 2>&1 || true; }
+  pass "a question whose sending step never started or died goes to firstmate with its text, once"
+}
+
+test_go_on_after_a_missing_model_waits_for_the_spec() {
+  local snap now
+  PROJECT=$TMP_ROOT/projects/darkpoolz
+  stop_case floor-unmet >/dev/null
+  now=$(stop_now floor-unmet)
+  assert_equals floor-unmet "$(run_task "$now")" 'the spec names no model the item needs'
+  PROJECT=$TMP_ROOT/projects/widgets
+  snap=$(cat "$STATE/w1.session-runner")
+  assert_contains "$(go_on 1 1 2>&1)" 'w1 cannot go on yet:' 'go-on on an unchanged spec is refused'
+  assert_equals "$snap" "$(cat "$STATE/w1.session-runner")" 'and changes nothing'
+  assert_equals "[\"architect\",$now]" "$(run_waits)" 'the wait stays on the architect'
+  sed 's/^Models: .*/Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium/' "$ISSUE_DIR/body" > "$ISSUE_DIR/body.new"
+  mv "$ISSUE_DIR/body.new" "$ISSUE_DIR/body"
+  go_on 1 1 >/dev/null || fail 'go-on was refused after the spec changed'
+  FM_TEST_NEXT_START=$((now + 900))
+  assert_equals relaunched "$(run_task $((now + 900)))" 'once the spec names the model, the next pass starts the session'
+  assert_contains "$(last_call)" '--model claude-opus-5-5' 'on that model'
+  ledger_off
+  # A run that stops again before the session go-on granted starts is
+  # firstmate's, and the old answer cannot set it going again.
+  PROJECT=$TMP_ROOT/projects/darkpoolz
+  stop_case floor-unmet >/dev/null
+  run_task "$now" >/dev/null
+  fm_session_runner_set "$STATE" w1 go_on=1
+  assert_equals floor-unmet "$(run_task $((now + 900)))" 'the pass meets the same stop'
+  PROJECT=$TMP_ROOT/projects/widgets
+  assert_equals '' "$(rec stop_kind)" "the stop is firstmate's"
+  assert_contains "$(rec reason)" "the architect's go-on after session 1 could not start a session" 'saying why'
+  assert_contains "$(run_waits)" "[\"firstmate\",$((now + 900))]" 'its wait is on firstmate'
+  assert_equals 1 "$(board_asks)" 'and the architect is not asked again'
+  assert_contains "$(go_on 1 1 2>&1)" 'stopped where firstmate must act' 'the same answer is refused'
+  ledger_off
+  pass "go-on after a spec naming no model waits for the spec to name one, and a stop before the granted session is firstmate's"
+}
+
+test_cap_without_a_model_above_promises_no_step_up() {
+  reset
+  ledger_on
+  board_on quick-check=0
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium' 'Planned: 3 items, 4 sessions, about 5 hours'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  next_session 4 ''
+  assert_equals max-sessions "$(run_task $((T0 + 4 * HOUR + 300)))" 'the cap is reached with item 2 stuck'
+  assert_equals '' "$(rec due_step)" 'no step-up is due when no model is above'
+  assert_not_contains "$(board_text)" 'due its step-up' 'and the question promises none'
+  go_on 4 1 >/dev/null || fail 'go-on was refused'
+  FM_TEST_NEXT_START=$((T0 + 4 * HOUR + 900))
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 900)))" 'the session after go-on starts'
+  assert_equals 5 "$(rec session)" 'session 5'
+  ledger_off
+  pass 'a cap with no model above promises no step-up, and go-on starts the session'
+}
+
 test_question_keeps_reason_and_answers_within_its_length() {
   local text i lines='' tried=''
   # A stop before any item has started: the planning session meets the cap.
@@ -2645,9 +2777,12 @@ test_go_on_gives_at_most_n_sessions_and_refuses_stale_answers() {
   assert_contains "$(go_on 2 2 2>&1)" 'w1 last stopped after session 1, not session 2; nothing changed' 'a wrong --stop is refused'
   assert_equals "$snap" "$(cat "$recfile")" 'and changes nothing'
   go_on 1 2 >/dev/null || fail 'go-on was refused'
-  assert_contains "$(go_on 1 2 2>&1)" 'w1 is not stopped (it is running); nothing changed' 'a repeated answer is refused while the run goes on'
+  assert_contains "$(go_on 1 2 2>&1)" 'w1 is already going on after its stop after session 1; nothing changed' 'a repeated answer is refused before the session starts'
+  assert_equals stopped "$(rec outcome)" 'the record says stopped until the granted session starts'
   FM_TEST_NEXT_START=$((now + 900))
   assert_equals relaunched "$(run_task $((now + 900)))" 'session 2 starts'
+  assert_equals running "$(rec outcome)" 'and the run is running again'
+  assert_contains "$(go_on 1 2 2>&1)" 'w1 is not stopped (it is running); nothing changed' 'a repeated answer is refused while the run goes on'
   next_session 3 ''
   assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'session 3 starts: two in all'
   next_session 4 ''
@@ -2746,8 +2881,8 @@ test_held_time_is_not_counted_against_the_hour_cap() {
   printf 'resolved [at=%s]: develop is rebuilt\n' $((T0 + 9 * HOUR + 30)) >> "$STATE/w1.status"
   FM_TEST_NEXT_START=$((T0 + 9 * HOUR + 60))
   assert_equals relaunched "$(run_task $((T0 + 9 * HOUR + 60)))" 'held 8 hours of an 8-hour cap, it starts its next session'
-  assert_equals $((8 * HOUR + 60)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
-    "from the session's turn end to the pass that went on is left out"
+  assert_equals $((8 * HOUR + 30)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    "from the session's turn end to the line that lifted the pause is left out"
   # The same for a decision, a blocker and a captain hold raised before the
   # turn ended.
   local kind orig
@@ -2756,10 +2891,10 @@ test_held_time_is_not_counted_against_the_hour_cap() {
     reset
     printf 'max-hours=8\n' > "$CONFIG/session-runner"
     session_one
+    # shellcheck disable=SC2329 # run_task's pass calls the stand-in.
     case "$kind" in
       decision) printf 'needs-decision [key=pick] [at=%s]: which store?\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status" ;;
       blocker) printf 'blocked [key=db] [at=%s]: the test database is down\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status" ;;
-      # shellcheck disable=SC2329 # run_task's pass calls the stand-in.
       captain) _fm_sr_captain_held() { return 0; } ;;
     esac
     for t in $((T0 + HOUR + 300)) $((T0 + 5 * HOUR)) $((T0 + 9 * HOUR)); do
@@ -2772,8 +2907,13 @@ test_held_time_is_not_counted_against_the_hour_cap() {
     esac
     FM_TEST_NEXT_START=$((T0 + 9 * HOUR + 60))
     assert_equals relaunched "$(run_task $((T0 + 9 * HOUR + 60)))" "held 8 hours of an 8-hour cap by a $kind, it starts its next session"
-    assert_equals $((8 * HOUR + 60)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
-      "the time held by a $kind after the turn ended is left out"
+    if [ "$kind" = captain ]; then
+      assert_equals $((8 * HOUR + 60)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+        "the time held by a $kind after the turn ended is left out"
+    else
+      assert_equals $((8 * HOUR + 30)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+        "the time held by a $kind after the turn ended is left out, up to the line that lifted it"
+    fi
   done
   # Held while the turn still runs is counted.
   reset
@@ -2807,6 +2947,70 @@ start_build() {
   run_task $((T0 + 120)) >/dev/null
   planned_session_one "$@"
   run_task $((T0 + HOUR + 300)) >/dev/null
+}
+
+test_closable_pause_keeps_its_held_time_and_words() {
+  local words='waiting for develop to be rebuilt before the next session'
+  # Three hours worked, then eight paused: the pause's time is not worked time.
+  pause_build
+  session_three_pauses 1 paused "$words"
+  fm_session_runner_set "$STATE" w1 max_hours=4
+  FM_TEST_NEXT_START=$((T0 + 11 * HOUR + 300))
+  assert_equals relaunched "$(run_task $((T0 + 11 * HOUR + 300)))" 'the first pass after an 8-hour pause starts the next session'
+  assert_equals $((8 * HOUR + 300)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    'the time the pause held the run is left out, though this pass released it'
+  assert_contains "$(last_call)" "\"$words\"" "the next session's note carries the pause's words"
+  ledger_off
+  # A cap reached on the pass that closes the pause keeps its words for the
+  # session the architect's go-on starts.
+  pause_build
+  board_on quick-check=0
+  session_three_pauses 1 paused "$words"
+  fm_session_runner_set "$STATE" w1 max_hours=3
+  assert_equals max-hours "$(run_task $((T0 + 3 * HOUR + 300)))" 'the hour cap stops the run'
+  assert_equals "$words" "$(rec pause_words)" "the pause's words are kept"
+  go_on 3 1 >/dev/null || fail 'go-on was refused'
+  FM_TEST_NEXT_START=$((T0 + 4 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR)))" 'the session after go-on starts'
+  assert_contains "$(last_call)" "Session 3 ended with this pause, which the runner closed: \"$words\"." "and its note carries the pause's words"
+  assert_equals '' "$(rec pause_words)" 'which are dropped once a session has them'
+  ledger_off
+  pass "a closable pause's time is left out of the hour cap, and its words reach the next session across a stop"
+}
+
+test_pause_closes_only_while_it_is_still_the_open_pause() {
+  local orig
+  pause_build
+  session_three_pauses 1 paused 'waiting for the next session, which builds item 3'
+  orig=$(declare -f _fm_sr_limits_low)
+  # A genuine pause arrives while the pass reads the limits gate.
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_limits_low() {
+    printf 'paused [on=external] [at=%s]: the store is down\n' $((T0 + 3 * HOUR + 200)) >> "$STATE/w1.status"
+    return 1
+  }
+  assert_equals held "$(run_task $((T0 + 3 * HOUR + 300)))" 'a pause that arrived during the pass holds it'
+  eval "$orig"
+  assert_equals 3 "$(rec session)" 'no session starts'
+  assert_equals 0 "$(runner_closes)" 'and nothing is closed'
+  assert_contains "$(status_declared_wait_line "$STATE/w1.status")" 'the store is down' 'the new pause stays open'
+  ledger_off
+  pass 'the runner closes a pause only while it is still the open one'
+}
+
+test_held_time_ends_where_the_hold_did() {
+  reset
+  printf 'max-hours=2\n' > "$CONFIG/session-runner"
+  session_one
+  printf 'paused [at=%s]: waiting for develop to be rebuilt\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status"
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'the pause holds the run'
+  printf 'resolved [at=%s]: develop is rebuilt\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
+  # The worker went on working until hour 5, and no pass saw it busy.
+  idle_at $((T0 + 5 * HOUR))
+  assert_equals max-hours "$(run_task $((T0 + 5 * HOUR + 300)))" 'the work after the pause lifted counts against the cap'
+  assert_equals $((2 * HOUR)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    'held time ends at the line that lifted the pause'
+  pass 'held time ends where the hold ended, not at the next pass'
 }
 
 test_build_sessions_start_on_the_dispatch_files_model() {
@@ -2917,7 +3121,7 @@ test_start_model_unchanged_cases() {
   assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'and the builder, as today'
   next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
   run_task $((T0 + 2 * HOUR + 300)) >/dev/null
-  assert_equals null "$(session_json 2 | jq -r .model_why)" 'and no reason is recorded for a build session, as today'
+  assert_equals "the spec's builder" "$(session_json 2 | jq -r .model_why)" 'and the session record says why, as every planned build session does'
   start_build '{"rules": [' "$opus"
   assert_equals - "$(rec start_model)" 'an unreadable dispatch file: no start model'
   assert_contains "$(last_call)" '--model claude-opus-5-5' 'and the builder'
@@ -2943,6 +3147,134 @@ test_start_model_unchanged_cases() {
   assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "and its items run on the spec's builder"
   SHAPE=
   pass 'a range, firstmate rules, a non-Claude or lower builder, and a home without the rule choose as today'
+}
+
+test_start_model_quick_check_cases() {
+  local models='Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium'
+  local low='{"rules":[{"when":"reviews","facts":["review:claude"],"use":{"harness":"claude","model":"claude-haiku-5-5","effort":"low"}},{"when":"whole specs","facts":["whole-spec"],"use":[{"harness":"claude","model":"claude-sonnet-5-5","effort":"low"}]}]}'
+  local rules review_profile f
+  SHAPE=$ORDINARY_SHAPE
+  # An earlier rule without the whole-spec fact is skipped, and an ordinary
+  # item takes the start profile's effort, not the builder's.
+  start_build "$low" "$models" '' '' '' none
+  assert_equals claude-sonnet-5-5:low "$(rec start_model)" 'the first whole-spec rule, past an earlier rule without the fact'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort low' "with the dispatch profile's effort, not the builder's medium"
+  # The stored start model is kept when the dispatch file changes mid-run.
+  printf '%s\n' '{"rules":[{"when":"x","facts":["whole-spec"],"use":[{"harness":"claude","model":"claude-haiku-5-5","effort":"high"}]}]}' > "$CONFIG/crew-dispatch.json"
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort low' 'the run keeps the start model it began with'
+  # The reasons: every build session record and the report.
+  next_session 3 'item 2' '- [x] 1. pieces' '- [x] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_equals "$(printf '%s\n' "$ORDINARY_WHY" "$ORDINARY_WHY")" "$(jq -r 'select(.phase == "build") | .model_why' "$DATA/w1/sessions.jsonl")" \
+    'every build session record says why it had its model'
+  assert_contains "$(fm_session_runner_report "$DATA" "$STATE" w1)" "$ORDINARY_WHY" 'and so does the report'
+  # A tag holding vital inside a word is not vital; an unreadable Risk is none.
+  SHAPE='session by session — nonvital, long: three items'
+  start_build "$START_RULES" "$models" '' '' '' none
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5' 'nonvital is not the word vital'
+  SHAPE=$ORDINARY_SHAPE
+  start_build "$START_RULES" "$models" '' '' '' 'maybe, who knows'
+  assert_contains "$(last_call)" "--model claude-sonnet-5-5 --effort medium" 'an unreadable Risk counts as none outside the floor'
+  # The step-up's own launch, and the next item's.
+  start_build "$START_RULES" "$models"
+  next_session 2 'tried 1' '- [ ] 1. pieces (tried once)' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "the step-up launches on the builder with the builder's effort"
+  next_session 4 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'and the next item launches on the start model with its effort'
+  # Unchanged: a range with a valid pick, a lower builder, a file that cannot
+  # be read, and a Claude model on another harness choose as today.
+  start_build "$START_RULES" 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5' claude-sonnet-5-5
+  assert_contains "$(last_call)" "--model claude-sonnet-5-5 --effort medium" "a range with the plan's pick runs the pick"
+  assert_contains "$(last_call)" "(the plan's pick)" 'for its own reason'
+  start_build "$START_RULES" 'Models: plan claude-fable-5-2 xhigh; build claude-haiku-5-5 high'
+  assert_contains "$(last_call)" '--model claude-haiku-5-5 --effort high' 'a builder ranked below the start model runs as today'
+  f=$CONFIG/crew-dispatch.json
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  printf '%s\n' "$START_RULES" > "$f"
+  chmod 000 "$f"
+  planned_brief "$models"
+  run_task $((T0 + 120)) >/dev/null
+  chmod 644 "$f"
+  if [ -r "$f" ] && [ "$(id -u)" != 0 ]; then
+    assert_equals - "$(rec start_model)" 'a dispatch file that cannot be read: no start model'
+  fi
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'and the builder'
+  start_build '{"rules":[{"when":"x","facts":["whole-spec"],"use":[{"harness":"pi","model":"claude-sonnet-5-5"}]}]}' "$models"
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'a Claude model on another harness: the builder, as today'
+  # A run begun before this keeps today's rule to its end.
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief "$models"
+  run_task $((T0 + 120)) >/dev/null
+  sed -i.bak '/^start_model=/d' "$STATE/w1.session-runner" && rm -f "$STATE/w1.session-runner.bak"
+  printf '%s\n' "$START_RULES" > "$CONFIG/crew-dispatch.json"
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 'item 2' '- [x] 1. pieces' '- [x] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_equals 3 "$(grep -c -- '--model claude-opus-5-5 --effort medium' "$CALLS")" "every build item of the older run runs on the spec's builder"
+  assert_equals 0 "$(grep -c -- 'claude-sonnet-5-5' "$CALLS")" 'and none on the start model'
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 4 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 4 * HOUR))
+  assert_equals finished "$(run_task $((T0 + 4 * HOUR + 300)))" 'to its end'
+  # Planning, review, and fix-check sessions keep their models with the rule.
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  printf '%s\n' "$START_RULES" > "$CONFIG/crew-dispatch.json"
+  planned_brief "$models"
+  run_task $((T0 + 120)) >/dev/null
+  PLAN="$(plan_entry 1 'tests/test_pieces.py')"
+  progress 'part of the plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 1 ''
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort xhigh' "a planning session runs on the spec's planner with the rule present"
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  printf '%s\n' "$START_RULES" > "$CONFIG/crew-dispatch.json"
+  planned_brief "$models"
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  printf '%s\n' '- the sweep log line names the wrong bucket' > "$TMP_ROOT/findings.md"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$ROOT/bin/fm-session-runner.sh" review w1 "$TMP_ROOT/findings.md" >/dev/null 2>&1 || fail 'round 1 was refused'
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR)))" 'the review round starts'
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "a review round runs on the spec's builder with the rule present"
+  rules=$(jq -c --argjson s "$START_RULES" '.rules += $s.rules' <<< "$REVIEW_RULES")
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  review_profile=$(_fm_sr_review_profile "$CONFIG" claude claude-sonnet-5-5)
+  printf '%s\n' "$rules" > "$CONFIG/crew-dispatch.json"
+  assert_equals "$review_profile" "$(_fm_sr_review_profile "$CONFIG" claude claude-sonnet-5-5)" \
+    'the fix check takes the same reviewer with the whole-spec rule present'
+  SHAPE=
+  pass "the start model's quick-check cases: rule order, effort, tags, Risk, step-up launches, the unchanged cases, the stored model, and the reasons"
+}
+
+test_brief_asks_risk_on_every_plan_entry() {
+  local brief
+  brief=$(fm_session_runner_brief_section fm/w1)
+  # shellcheck disable=SC2016 # the backticks are literal Markdown
+  assert_contains "$brief" 'Give every plan entry a `Risk:` line: `data` when the item could quietly corrupt data, `concurrency` when it runs several things at once, otherwise `none`.' \
+    'every plan entry is asked for a Risk line'
+  assert_not_contains "$(printf '%s\n' "$brief" | grep "has a range")" 'Risk:' 'and not only when the Models line has a range'
+  pass 'the brief asks for a Risk line on every plan entry, range or not'
 }
 
 test_fresh_session_starts_while_items_fail
@@ -3003,12 +3335,21 @@ test_pause_reads_only_the_committed_progress
 test_closed_pause_can_be_reasserted
 test_brief_says_finished_sessions_end_without_a_pause
 test_held_time_is_not_counted_against_the_hour_cap
+test_closable_pause_keeps_its_held_time_and_words
+test_pause_closes_only_while_it_is_still_the_open_pause
+test_held_time_ends_where_the_hold_did
 test_build_sessions_start_on_the_dispatch_files_model
 test_start_model_item_steps_up_to_the_builder
 test_start_model_unchanged_cases
+test_start_model_quick_check_cases
+test_brief_asks_risk_on_every_plan_entry
 test_stop_only_a_plan_can_fix_asks_the_architect
 test_firstmates_stops_stay_with_firstmate
 test_question_that_cannot_be_sent_goes_to_firstmate
+test_stop_question_is_sent_detached
+test_stop_question_lost_on_the_way_goes_to_firstmate
+test_go_on_after_a_missing_model_waits_for_the_spec
+test_cap_without_a_model_above_promises_no_step_up
 test_question_keeps_reason_and_answers_within_its_length
 test_go_on_starts_the_next_session
 test_go_on_gives_at_most_n_sessions_and_refuses_stale_answers

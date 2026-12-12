@@ -731,6 +731,9 @@ The pass closes that pause itself, with one `resolved` line of its own that the 
 - its words ask for a session to come: "next session", "fresh session" or "fresh sessions", or "session <n+1>" in session `<n>`, in any case;
 - the committed `PROGRESS.md` shows the session's own job done: the item its note named is ticked, or after a planning session the plan is complete.
 
+The pass reads the pause again just before closing it, and holds when another pause, a decision, a blocker, or a steer arrived meanwhile.
+The time the pause held the run after the turn ended is left out of the hour cap, even when the pass releases it at once.
+The pause's words are kept in the run record until a session starts, so a cap reached on the same pass does not lose them.
 The next session's note quotes the pause and tells the builder to pause again, saying what it is on, if those words name something not done yet, so a real wait costs at most one session.
 Any other pause, a decision, a blocker, a failure, an unread steer, and a captain hold hold the run as before, and the brief tells the builder to end a finished session by ending its turn, keeping a pause for something the next session cannot start without.
 
@@ -782,6 +785,7 @@ The optional home-local `config/session-runner` file may hold these lines:
 
 - `max-sessions=<n>` is the number of sessions after which the run stops (default 8), unless the spec's Planned line gives one.
 - `max-hours=<n>` is the wall time since the first session started (default 12), unless the spec's Planned line gives hours, less the time spent waiting on the Claude limits gate and the time the run was held after a session's turn ended (a pause, a decision, a blocker, or a captain hold).
+  Held time ends at the first status line written after the hold began, such as the `resolved` line that lifted it, or when the worker's turn started again, when either comes before the pass that sees the hold gone.
 - `max-tokens=<n>` is the input, output, and cache-write tokens of all sessions together (default 20000000); cache reads are recorded but not counted, because they grow with every call in a long conversation and would reach any useful cap within one session.
 - `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
 - `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
@@ -797,20 +801,25 @@ A stop only the spec's plan can fix is its architect's: a session, hour, or toke
 Its `fm:run` wait in the [fleet activity ledger](fleet-ledger.md) is on `architect`, and the runner asks the spec's architect once per stop with `<board command> ask --from <roster id> --to architect-<repo> --id fm-stop-<task-id>-s<session> <question>`.
 The board command is `config/builder-skills` `board=`, else `config/session-runner` `climb-board=`, and the roster id is `config/session-runner` `climb-board-as=`, the same lines a climb publishes its board with.
 The question, at most 2000 characters, gives the build and its spec's link, why it stopped, the items passing, the item it was on and what `PROGRESS.md` says was tried, the sessions so far with their models, and the full report's path, and asks for one of three answers; a long question loses what was tried first, never the reason or the answers.
-When the home names no board command or roster id, or the Bridge refuses the question, the wait moves to `firstmate` and the notification carries the question to send; nothing retries it.
+A detached step sends the question with a 60-second limit (`bin/fm-session-runner.sh ask`), so a slow Bridge holds up no build, and the next pass tells firstmate it was sent.
+When the home names no board command or roster id, the Bridge refuses the question, the sending step does not start within two minutes, or it dies while sending, the wait moves to `firstmate` with the stop's time and the notification carries the question to send; nothing retries it.
+The stop's sending is kept in `state/<task-id>.session-runner-ask` until a pass has told firstmate.
 The answer comes to the home's mailbox, and the notification says what to do with each:
 
 - Go on, N more sessions: run `bin/fm-session-runner.sh go-on <task-id> --stop <session> --sessions <n>`, the line the question gives.
   It gives the run at most N more sessions, two more hours for each from now, and a share of the token cap for each (the cap over the sessions first planned), counts sessions passing nothing from none, and closes the wait, and the next pass starts the session.
-  It refuses, changing nothing, a run that is not stopped, one stopped where firstmate must act, and a stop that is not the run's latest, so a late or repeated answer does nothing.
+  It refuses, changing nothing, a run that is not stopped, one stopped where firstmate must act, a stop that is not the run's latest, and a run already going on, so a late or repeated answer does nothing.
+  After a stop for a spec naming no model an item needs, it reads the spec once and refuses until the spec names one.
+  The run record keeps `outcome=stopped`, with the grant in `go_on`, until that session starts, so a runner from before `go-on` reads the run as stopped.
+  A run that stops again before the granted session starts is firstmate's to look at, and the old answer is refused.
 - The spec must change: pass the change to the architect with `tell --ask`, and once the spec is changed on its issue run `spec-accept` if its Build shape or numbering changed, then `go-on`.
 - Leave it stopped: nothing; the branch is kept and nothing merges, because part of a build lands only once its spec is cut down to that part.
 
-A cap reached when the stuck item was due its step-up still stops the run, the question says so, and the session after `go-on` takes the step-up.
+A cap reached when the stuck item was due a step-up to a model above it still stops the run, the question says so, and the session after `go-on` takes the step-up; with no model above, no step-up is promised.
 Every other stop (a failed relaunch, every item passing without a pull request or a fresh done line, no checklist) waits on firstmate as before.
 When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first error line, and its whole output is in `data/<task-id>/session-runner-relaunch.log`.
 
-Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and, for a round two with partly done fixes, why (`model_why`), when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
+Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and why (`model_why`) for a planned build session or a round two with partly done fixes, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, and how it ended.
 An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
 `bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).

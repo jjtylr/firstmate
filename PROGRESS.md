@@ -172,6 +172,17 @@ Risk: none.
   - `fm-fleet-ledger.sh waiting` takes `--at <at>`; other commands' clears keep "now".
   - The old ledger case that expected one `firstmate` wait now expects the `architect` wait moved to `firstmate` (no board in that case).
 
+- Review round 1 (session 5, Opus 5.5 medium):
+  - R1.1: the item title is cut to 160 characters, and the question is built from a kept end (report path and answers) and a head cut only past the reason; what was tried goes first, then the sessions list.
+  - R1.2 and R1.3 (done together): the question is sent by a detached step (`fm-session-runner.sh ask`), and the stop keeps an ask record (`state/<id>.session-runner-ask`) until a pass settles it: sent wakes firstmate; refused, never started within 120 seconds, or died while sending moves the wait to firstmate with the stop's time and the text. Nothing retries. Tests run the step inside the pass through a stand-in launcher; one case runs the real detached step with a slow board.
+  - R1.4 and R1.5 (done together, both in go-on): go-on keeps `outcome=stopped` with the grant in `go_on` until the granted session starts, so the runner before this change reads the run as stopped (checked on a scratch copy against 75474e97: `r1-4-revert-check.txt` in the task folder). A repeated go-on is refused while the grant waits. After a `floor-unmet` stop go-on reads the spec once and refuses until it names a model. A stop before the granted session starts is firstmate's, so the old answer cannot set it going again.
+  - R1.6: a closable pause's held time is counted before the pass releases it, and its words are kept in the run record (`pause_words`) until a session starts.
+  - R1.7: the pause is read again just before the close and must still be the open, closable pause. Workers append without a lock, so this is the closest check there is.
+  - R1.8: a due step-up is recorded only when `_fm_sr_up_for` finds a model above.
+  - R1.9: a settle ends held time at the first status line after the mark, or the worker's turn restarting, when earlier than the pass.
+  - R1.10 to R1.18: `test_start_model_quick_check_cases` and `test_brief_asks_risk_on_every_plan_entry`. Every planned build session now records `model_why`, not only runs with a start model (the spec asks each session's record to say why). The three homes' dispatch files were read read-only with `_fm_sr_start_profile`: each gives Sonnet 5.5 at medium.
+  - R1.19: D3 is firstmate's live check after the merge, as the brief says; nothing to build here.
+
 ## Tried and failed
 
 - Nothing failed for item 1.
@@ -199,21 +210,21 @@ Risk: none.
 ## Review round 1
 
 - [x] R1.1. Bounded item title in the architect question
-- [ ] R1.2. Board ask does not hold up the pass
-- [ ] R1.3. Stop is not terminal until the question is delivered or moved to firstmate
-- [ ] R1.4. A revert reads a resumed record safely
-- [ ] R1.5. A new stop before a launch is a new stop
-- [ ] R1.6. A closable pause keeps its held time and stays open until launch
-- [ ] R1.7. Close only the pause that is still current
-- [ ] R1.8. Promise a step-up only when one exists
-- [ ] R1.9. Held time ends at the hold's recorded end
-- [ ] R1.10. Test: an earlier nonmatching rule is skipped; the homes' dispatch files
-- [ ] R1.11. Test: ordinary item takes the dispatch profile's effort
-- [ ] R1.12. Test: nonvital tag and unreadable Risk
-- [ ] R1.13. Test: step-up launch arguments
-- [ ] R1.14. Test: range with a pick, lower builder, unreadable file, other-harness relaunch
-- [ ] R1.15. Test: stored start model kept after a dispatch change; legacy run to completion
-- [ ] R1.16. Test: plan, review and fix-check models unchanged with the rule
-- [ ] R1.17. Test: brief asks Risk on every entry
-- [ ] R1.18. Test: model reasons in the report and every build session record
-- [ ] R1.19. D3 is firstmate's post-merge check
+- [x] R1.2. Board ask does not hold up the pass
+- [x] R1.3. Stop is not terminal until the question is delivered or moved to firstmate
+- [x] R1.4. A revert reads a resumed record safely
+- [x] R1.5. A new stop before a launch is a new stop
+- [x] R1.6. A closable pause keeps its held time and stays open until launch
+- [x] R1.7. Close only the pause that is still current
+- [x] R1.8. Promise a step-up only when one exists
+- [x] R1.9. Held time ends at the hold's recorded end
+- [x] R1.10. Test: an earlier nonmatching rule is skipped; the homes' dispatch files
+- [x] R1.11. Test: ordinary item takes the dispatch profile's effort
+- [x] R1.12. Test: nonvital tag and unreadable Risk
+- [x] R1.13. Test: step-up launch arguments
+- [x] R1.14. Test: range with a pick, lower builder, unreadable file, other-harness relaunch
+- [x] R1.15. Test: stored start model kept after a dispatch change; legacy run to completion
+- [x] R1.16. Test: plan, review and fix-check models unchanged with the rule
+- [x] R1.17. Test: brief asks Risk on every entry
+- [x] R1.18. Test: model reasons in the report and every build session record
+- [x] R1.19. D3 is firstmate's post-merge check

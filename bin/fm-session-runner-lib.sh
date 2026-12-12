@@ -149,23 +149,28 @@
 # (_fm_sr_stop_architect): a session, hour, or token cap, no item moving (two
 # sessions passing nothing with no step-up left, or a step-up that passed
 # nothing), a plan never complete, or a spec naming no model an item needs. Its
-# fm:run wait is on architect, and the runner asks the architect once per stop
-# (asked=<session>) with `<board command> ask --from <climb-board-as> --to
-# architect-<repo> --id fm-stop-<id>-s<session>` (fm_board_command,
-# _fm_fc_architect), a question of at most FM_SR_QUESTION_MAX characters
-# (_fm_sr_stop_question). A question that cannot be sent moves the wait to
-# firstmate, with the stop's time, and the wake carries its text; nothing
-# retries it. Every other stop is firstmate's (_fm_sr_stop). The stopped record
-# and its wait carry one time. bin/fm-session-runner.sh go-on
+# fm:run wait is on architect, and a detached step (fm_session_runner_ask)
+# asks the architect once per stop with `<board command> ask --from
+# <climb-board-as> --to architect-<repo> --id fm-stop-<id>-s<session>`
+# (fm_board_command, _fm_fc_architect), a question of at most
+# FM_SR_QUESTION_MAX characters (_fm_sr_stop_question). The stop's ask record
+# (state/<id>.session-runner-ask) keeps how far the sending got until a pass
+# settles it (_fm_sr_ask_settle): a question that cannot be sent, whose step
+# never started within FM_SR_ASK_GRACE seconds, or whose step died moves the
+# wait to firstmate, with the stop's time, and the wake carries its text;
+# nothing retries it. Every other stop is firstmate's (_fm_sr_stop). The
+# stopped record and its wait carry one time. bin/fm-session-runner.sh go-on
 # (fm_session_runner_go_on) answers "go on, N more sessions": it sets
 # max_sessions, max_hours from hours_from (less held time since, hours_held),
-# and max_tokens, and resumed, so the next pass starts the session without
-# closing one again. A cap reached when an item was due its step-up records
+# max_tokens, and go_on, and keeps outcome=stopped until the granted session
+# starts, so the next pass starts it without closing one again and a runner
+# without go-on does nothing. A stop before that session starts is firstmate's.
+# A cap reached when an item was due a step-up there is to give records
 # due_step, which the session after go-on takes.
 #
 # RECORDS. state/<id>.session-runner holds the run's current state (key=value).
 # data/<id>/sessions.jsonl gets one JSON object per closed session: number,
-# phase, item, model, why it ran on that model when a round two moved it
+# phase, item, model, why it ran on that model for a planned build session or a round two
 # (model_why, else null), started, ended, tokens {input, output, cache_read,
 # cache_write} or null, passed and reopened item keys, the items passing and
 # failing at its end, the items whose quick-check gaps it was given to fix
@@ -1113,7 +1118,7 @@ _fm_sr_stop() {
   local state=$1 data=$2 id=$3 reason=$4 at=${5:-} n
   case "$at" in '' | *[!0-9]*) at=$(date +%s) ;; esac
   n=$(fm_session_runner_get "$state" "$id" session)
-  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind=
+  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind= go_on= stop_cause=
   _fm_sr_write_report "$data" "$state" "$id"
   _fm_sr_ledger "$state" stopped "$id" "$reason" "$at"
   _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$at"
@@ -1212,24 +1217,31 @@ _fm_sr_stop_question() {
 
 # _fm_sr_stop_architect <config> <state> <data> <meta> <id> <now> <reason>
 # [due-item]: end the run at a stop only the spec's plan can fix ("STOPS"):
-# the fm:run wait is on architect, and the architect is asked once per stop.
-# A question that cannot be sent moves the wait to firstmate, with the stop's
-# time, and wakes firstmate with its text. A climb's stop stays firstmate's.
+# the fm:run wait is on architect, and the architect is asked once per stop by
+# a detached step (fm_session_runner_ask), so a slow Bridge never holds up the
+# pass. Until a pass settles the ask (_fm_sr_ask_settle), the stop's ask
+# record keeps it in hand: a question that cannot be sent, or whose sending
+# step died, moves the wait to firstmate, with the stop's time, and wakes
+# firstmate with its text. A climb's stop stays firstmate's.
 _fm_sr_stop_architect() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 reason=$7 due=${8:-} n text cmd as repo qid why=''
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 reason=$7 due=${8:-} cause=${9:-} n text cmd as repo qid why=''
   # A climb's review round stops as climbs always have.
   if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
     _fm_sr_stop "$state" "$data" "$id" "$reason" "$now"
     return 0
   fi
   n=$(fm_session_runner_get "$state" "$id" session)
-  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind=architect "due_step=$due"
+  # Stopping again before the session go-on granted has started is not a new
+  # stop the architect can answer with the same session number: firstmate
+  # looks at why the architect's answer could not be carried out.
+  if [ -n "$(fm_session_runner_get "$state" "$id" go_on)" ]; then
+    _fm_sr_stop "$state" "$data" "$id" "the architect's go-on after session $n could not start a session: $reason" "$now"
+    return 0
+  fi
+  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind=architect "due_step=$due" "stop_cause=$cause"
   _fm_sr_write_report "$data" "$state" "$id"
   _fm_sr_ledger "$state" stopped "$id" "$reason" "$now"
   _fm_sr_ledger "$state" waiting "$id" fm:run architect --at "$now"
-  [ "$(fm_session_runner_get "$state" "$id" asked)" != "$n" ] || return 0
-  # Recorded before the send, so no pass ever asks twice about one stop.
-  fm_session_runner_set "$state" "$id" "asked=$n"
   text=$(_fm_sr_stop_question "$state" "$data" "$meta" "$id" "$n" "$reason" "$due")
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
   cmd=$(fm_board_command "$config")
@@ -1239,33 +1251,119 @@ _fm_sr_stop_architect() {
     why='this home names no board command'
   elif [ -z "$as" ]; then
     why='this home names no roster id (climb-board-as)'
-  elif ! fm_run_timed 60 "$cmd" ask --from "$as" --to "architect-$repo" --id "$qid" "$text" >/dev/null 2>&1; then
-    why="the Bridge refused it ($cmd ask)"
   fi
-  if [ -z "$why" ]; then
+  mkdir -p "$data/$id"
+  printf '%s\n' "$text" > "$data/$id/stop-question.txt"
+  # One record per stop: the stop's session and time, the question's id and
+  # addressee, and how far its sending got.
+  rm -f "$(_fm_sr_ask_rec "$state" "$id")"
+  _fm_sr_kv_write "$(_fm_sr_ask_rec "$state" "$id")" "stop=$n" "at=$now" "qid=$qid" "repo=$repo" \
+    "cmd=$cmd" "as=$as" "state=${why:+failed}" "why=$why" pid=
+  [ -n "$why" ] || { fm_session_runner_ask_set "$state" "$id" state=pending; _fm_sr_ask_launch "$config" "$state" "$data" "$id"; }
+  _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
+}
+
+_fm_sr_ask_rec() { printf '%s/%s.session-runner-ask' "$1" "$2"; }
+fm_session_runner_ask_get() { sed -n "s/^$3=//p" "$(_fm_sr_ask_rec "$1" "$2")" 2>/dev/null | head -n 1; }  # <state> <id> <key>
+fm_session_runner_ask_set() { local f; f=$(_fm_sr_ask_rec "$1" "$2"); shift 2; _fm_sr_kv_write "$f" "$@"; }  # <state> <id> <key=value>...
+
+# _fm_sr_ask_launch <config> <state> <data> <id>: start the detached step that
+# sends a stop's question (fm-session-runner.sh ask).
+_fm_sr_ask_launch() {
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$2 FM_CONFIG_OVERRIDE=$1 FM_DATA_OVERRIDE=$3 \
+    nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" ask "$4" </dev/null >/dev/null 2>&1 &
+}
+
+# fm_session_runner_ask <config> <state> <data> <id>: the detached step that
+# sends a stopped run's question to the spec's architect, once, with the
+# Bridge's `board ask` and a 60-second limit. It writes only the stop's ask
+# record: "sending" with its own pid first, then "sent" or "failed", and
+# nothing when a pass has already settled the ask. A pass then tells
+# firstmate. Exits 1 when there is no question waiting to be sent.
+fm_session_runner_ask() {
+  local state=$2 data=$3 id=$4 n qid repo cmd as text pid
+  [ "$(fm_session_runner_ask_get "$state" "$id" state)" = pending ] || return 1
+  n=$(fm_session_runner_ask_get "$state" "$id" stop)
+  qid=$(fm_session_runner_ask_get "$state" "$id" qid)
+  repo=$(fm_session_runner_ask_get "$state" "$id" repo)
+  cmd=$(fm_session_runner_ask_get "$state" "$id" cmd)
+  as=$(fm_session_runner_ask_get "$state" "$id" as)
+  text=$(cat "$data/$id/stop-question.txt" 2>/dev/null) || return 1
+  pid=${BASHPID:-$$}
+  fm_session_runner_ask_set "$state" "$id" state=sending "pid=$pid" || return 1
+  if fm_run_timed 60 "$cmd" ask --from "$as" --to "architect-$repo" --id "$qid" "$text" >/dev/null 2>&1; then
+    set -- state=sent
+  else
+    set -- state=failed "why=the Bridge refused it ($cmd ask)"
+  fi
+  # A pass that found this step gone has settled the ask; write nothing then.
+  [ "$(fm_session_runner_ask_get "$state" "$id" stop)" = "$n" ] \
+    && [ "$(fm_session_runner_ask_get "$state" "$id" state)" = sending ] \
+    && [ "$(fm_session_runner_ask_get "$state" "$id" pid)" = "$pid" ] || return 0
+  fm_session_runner_ask_set "$state" "$id" "$@" pid=
+}
+
+FM_SR_ASK_GRACE=${FM_SR_ASK_GRACE:-120}
+
+# _fm_sr_ask_settle <config> <state> <data> <id> <now>: act on how far a
+# stopped run's question got, once. Sent: one wake saying whom the run waits
+# on and what to do with each answer. Failed, never started within
+# FM_SR_ASK_GRACE seconds, or its sending step gone: the wait moves to
+# firstmate with the stop's time, and one wake carries the question. Nothing
+# is sent again.
+_fm_sr_ask_settle() {
+  local config=$1 state=$2 data=$3 id=$4 now=$5 st n at qid repo why text pid
+  st=$(fm_session_runner_ask_get "$state" "$id" state)
+  case "$st" in sent | failed | pending | sending) ;; *) return 0 ;; esac
+  n=$(fm_session_runner_ask_get "$state" "$id" stop)
+  [ "$(fm_session_runner_get "$state" "$id" outcome)" = stopped ] \
+    && [ "$(fm_session_runner_get "$state" "$id" stop_kind)" = architect ] \
+    && [ "$(fm_session_runner_get "$state" "$id" stop_session)" = "$n" ] || return 0
+  at=$(fm_session_runner_ask_get "$state" "$id" at)
+  qid=$(fm_session_runner_ask_get "$state" "$id" qid)
+  repo=$(fm_session_runner_ask_get "$state" "$id" repo)
+  why=$(fm_session_runner_ask_get "$state" "$id" why)
+  pid=$(fm_session_runner_ask_get "$state" "$id" pid)
+  case "$st" in
+    pending)
+      [ $((now - at)) -ge "$FM_SR_ASK_GRACE" ] || return 0
+      why='the step that sends it never started'
+      ;;
+    sending)
+      case "$pid" in '' | *[!0-9]*) ;; *) ! kill -0 "$pid" 2>/dev/null || return 0 ;; esac
+      why='the step sending it stopped before it finished, so it may or may not have reached the Bridge'
+      ;;
+  esac
+  fm_session_runner_ask_set "$state" "$id" state=told pid= || return 0
+  if [ "$st" = sent ]; then
     fm_wake_append check "session-runner:$id:$n" \
-      "check: session-runner $id stopped after session $n: $reason; no further session starts; only its plan can fix this, so architect-$repo was asked (question $qid) and its answer comes to this home's mailbox: for go on, N more sessions, run bin/fm-session-runner.sh go-on $id --stop $n --sessions N; for the spec must change, pass the change to architect-$repo with tell --ask, and once the spec is changed on its issue run spec-accept if its shape or numbering changed, then go-on; for leave it stopped, do nothing, the branch is kept and nothing merges; summary: bin/fm-session-runner.sh report $id" \
+      "check: session-runner $id stopped after session $n: $(fm_session_runner_get "$state" "$id" reason); no further session starts; only its plan can fix this, so architect-$repo was asked (question $qid) and its answer comes to this home's mailbox: for go on, N more sessions, run bin/fm-session-runner.sh go-on $id --stop $n --sessions N; for the spec must change, pass the change to architect-$repo with tell --ask, and once the spec is changed on its issue run spec-accept if its shape or numbering changed, then go-on; for leave it stopped, do nothing, the branch is kept and nothing merges; summary: bin/fm-session-runner.sh report $id" \
       2>/dev/null || true
     return 0
   fi
+  text=$(cat "$data/$id/stop-question.txt" 2>/dev/null) || text=
   fm_session_runner_set "$state" "$id" stop_on=firstmate
-  _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$now"
+  FM_SR_CONFIG=$config _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$at"
   fm_wake_append check "session-runner:$id:$n" \
-    "check: session-runner $id stopped after session $n: $reason; no further session starts; only its plan can fix this, but the question to architect-$repo could not be sent ($why), so send it yourself with board ask --to architect-$repo --id $qid, and act on its answer as bin/fm-session-runner.sh go-on's help says: $text; summary: bin/fm-session-runner.sh report $id" \
+    "check: session-runner $id stopped after session $n: $(fm_session_runner_get "$state" "$id" reason); no further session starts; only its plan can fix this, but the question to architect-$repo could not be sent ($why), so send it yourself with board ask --to architect-$repo --id $qid, and act on its answer as bin/fm-session-runner.sh go-on's help says: $text; summary: bin/fm-session-runner.sh report $id" \
     2>/dev/null || true
 }
 
 # fm_session_runner_go_on <config> <state> <data> <id> <stop-session> <n> <now>:
 # the architect's "go on, N more sessions" for a run stopped where only its
-# plan can fix it ("STOPS"). It starts nothing: it sets the run going with at
-# most <n> more sessions, two more hours for each from now, a share of the
-# token cap for each (the cap over the sessions first planned), the count of
-# sessions passing nothing from none, and its phase and item as they were, and
-# closes the fm:run wait; the next pass starts the session. It refuses,
+# plan can fix it ("STOPS"). It starts nothing: it grants at most <n> more
+# sessions, two more hours for each from now, a share of the token cap for
+# each (the cap over the sessions first planned), the count of sessions
+# passing nothing from none, and its phase and item as they were, and closes
+# the fm:run wait; the next pass starts the session. The run record keeps
+# outcome=stopped, with the grant in go_on, until that session starts, so a
+# runner without go-on reads a stopped run and does nothing. It refuses,
 # changing nothing, when the run is not stopped, its stop is not one its
-# architect is asked about, or <stop-session> is not its latest stop.
+# architect is asked about, <stop-session> is not its latest stop, it is
+# already going on, or the stop was a spec naming no model the next item
+# needs and the spec as it reads now still names none.
 fm_session_runner_go_on() {
-  local config=$1 state=$2 data=$3 id=$4 stop=$5 more=$6 now=$7 n planned tokens share outcome kind last
+  local config=$1 state=$2 data=$3 id=$4 stop=$5 more=$6 now=$7 n planned tokens share outcome kind last why
   [ -f "$(_fm_sr_rec "$state" "$id")" ] || { printf '%s has no session-by-session run in this home; nothing changed\n' "$id"; return 1; }
   [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ] || { printf '%s is a climb, which go-on does not take; nothing changed\n' "$id"; return 1; }
   outcome=$(fm_session_runner_get "$state" "$id" outcome)
@@ -1274,6 +1372,12 @@ fm_session_runner_go_on() {
   [ "$kind" = architect ] || { printf "%s stopped where firstmate must act, not where only its plan can fix it; nothing changed\n" "$id"; return 1; }
   last=$(fm_session_runner_get "$state" "$id" stop_session)
   [ "$last" = "$stop" ] || { printf '%s last stopped after session %s, not session %s; nothing changed\n' "$id" "$last" "$stop"; return 1; }
+  [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] \
+    || { printf '%s is already going on after its stop after session %s; nothing changed\n' "$id" "$stop"; return 1; }
+  if [ "$(fm_session_runner_get "$state" "$id" stop_cause)" = floor-unmet ]; then
+    why=$(_fm_sr_go_on_model "$config" "$state" "$data" "$id") \
+      || { printf '%s cannot go on yet: %s; change the spec first; nothing changed\n' "$id" "$why"; return 1; }
+  fi
   fm_session_runner_config "$config" || true
   n=$(fm_session_runner_get "$state" "$id" session)
   planned=$(fm_session_runner_get "$state" "$id" planned_sessions)
@@ -1282,15 +1386,54 @@ fm_session_runner_go_on() {
   tokens=$(fm_session_runner_get "$state" "$id" tokens)
   case "$tokens" in '' | *[!0-9]*) tokens=0 ;; esac
   share=$((FM_SR_MAX_TOKENS * more / planned))
+  [ "$share" -gt 0 ] || share=1
   _fm_sr_blocked_note "$state" "$id" "$now" 0
-  fm_session_runner_set "$state" "$id" outcome=running reason= "resumed=$more" \
+  fm_session_runner_set "$state" "$id" "go_on=$more" \
     "resumed_why=$(fm_session_runner_get "$state" "$id" reason)" "planned_sessions=$planned" \
     "max_sessions=$((n + more))" "max_hours=$((2 * more))" "hours_from=$now" \
     "hours_held=$(_fm_sr_blocked_secs "$state" "$id")" "max_tokens=$((tokens + share))" \
     idle_streak=0 stepped= stop_on= || return 1
+  rm -f "$(_fm_sr_ask_rec "$state" "$id")"
   _fm_sr_ledger "$state" waiting "$id" fm:run clear --at "$now"
   printf '%s goes on from session %s: at most %s more session(s), %s more hours, and %s more tokens; the next pass starts session %s\n' \
     "$id" "$n" "$more" "$((2 * more))" "$share" "$((n + 1))"
+}
+
+# _fm_sr_go_on_model <config> <state> <data> <id>: succeed when the spec as it
+# reads now names a model for the run's next item; else print why not and
+# fail. A spec build of a tracker issue reads the issue once, as the pass will
+# (nothing is kept); any other reads the spec copy or brief it has.
+_fm_sr_go_on_model() {
+  local config=$1 state=$2 data=$3 id=$4 meta brief ref specfile spec tmp wt branch tip lines next due
+  meta=$state/$id.meta
+  brief=$(fm_session_runner_brief "$data" "$id") || { printf 'its brief cannot be read\n'; return 1; }
+  ref=$(fm_meta_get "$meta" spec)
+  specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
+  tmp=
+  if fm_spec_snapshot_applies "$brief" "$ref"; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/fm-sr-go-on.XXXXXX") || { printf 'no room to read the spec\n'; return 1; }
+    if ! fm_spec_snapshot_read "$ref" "$tmp.json" || ! jq -r .body "$tmp.json" > "$tmp.md" 2>/dev/null; then
+      rm -f "$tmp" "$tmp.json" "$tmp.md"
+      printf '%s could not be read from its tracker, so whether it now names a model could not be checked\n' "$ref"
+      return 1
+    fi
+    specfile=$tmp.md
+  fi
+  spec=$(fm_session_runner_spec "$specfile")
+  [ -z "$tmp" ] || rm -f "$tmp" "$tmp.json" "$tmp.md"
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  lines=
+  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
+  due=$(fm_session_runner_get "$state" "$id" due_step)
+  next=${due:-$(_fm_sr_first "$lines")}
+  [ -n "$next" ] || return 0
+  if ! why=$(_fm_sr_item_model "$spec" "$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan)" "$meta" "$next" \
+    "$(fm_session_runner_get "$state" "$id" start_model)"); then
+    printf '%s\n' "$why"
+    return 1
+  fi
 }
 
 # fm_session_runner_held <state> <id> [but-spec]: succeed when a worker
@@ -1397,13 +1540,18 @@ _fm_sr_held_note() {
   fi
 }
 
-# _fm_sr_pause_close <config> <state> <id> <session> <now> <pause-line> <how>:
+# _fm_sr_pause_close <config> <state> <id> <session> <now> <pause-line> <how>
+# [but-spec]: when <pause-line> is still the open pause and still closable,
 # one status line of the runner's own closing the finished session's pause,
 # under the pause's own key, appended without waking firstmate when firstmate
 # already read the pause (fm_wake_status_append_self_announced), and recorded
 # in the fleet ledger. Fails, writing nothing, when the line cannot be appended.
 _fm_sr_pause_close() {
-  local key rc=0
+  local key rc=0 cur
+  # Workers append without a lock, so the pause is read again just before the
+  # close: a pause, decision, blocker, or steer that arrived since holds.
+  cur=$(_fm_sr_pause_closable "$2" "$3" "$4" "$(fm_session_runner_get "$2" "$3" started)" ${8:+"$8"}) || return 1
+  [ "$cur" = "$6" ] || return 1
   key=$(_fm_decision_key "$6" '') || key=
   fm_wake_status_append_self_announced "$2" "$2/$3.status" \
     "resolved${key:+ [key=$key]} [at=$5]: the session runner closed this pause: session $4 finished its job ($7), so session $(($4 + 1)) starts" \
@@ -1553,6 +1701,22 @@ _fm_sr_next_up() {
   fi
   [ -n "$best" ] || return 1
   printf '%s\n' "$best"
+}
+
+# _fm_sr_up_for <spec-kv> <start-model> <meta>: the model a stuck build item
+# steps up to from the model its session ran on, as "<model>\t<effort>" (the
+# effort empty to keep the session's): an item on the start model goes to the
+# spec's builder with the builder's effort, any other one model up
+# (_fm_sr_next_up). Fails when there is none above.
+_fm_sr_up_for() {
+  local spec=$1 start=$2 cur up
+  cur=$(_fm_sr_model "$(fm_meta_get "$3" model)")
+  if _fm_sr_start_applies "$spec" "$start" && [ "$cur" = "$(_fm_sr_model "$start")" ]; then
+    printf '%s\t%s\n' "$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")" "$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")"
+    return 0
+  fi
+  up=$(_fm_sr_next_up "$spec" "$cur") || return 1
+  printf '%s\t\n' "$up"
 }
 
 _fm_sr_floored_project() {  # <meta>
@@ -2060,7 +2224,10 @@ _fm_sr_relaunch() {
   fi
   rm -f "$log"
   fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
-    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy"
+    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy" pause_words=
+  # A run going on after its architect's answer runs again from here.
+  [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] \
+    || fm_session_runner_set "$state" "$id" outcome=running reason= go_on= resumed_why= stop_cause=
   [ -z "$specfile" ] || fm_spec_snapshot_set_current "$data" "$id" "$specfile"
   printf 'relaunched\n'
 }
@@ -2115,7 +2282,7 @@ _fm_sr_blocked_secs() {
 # and the ledger as they were, and a runner restart in the middle of a wait
 # still counts the gap.
 _fm_sr_blocked_note() {
-  local rec secs mark last from=${5:-}
+  local rec secs mark last from=${5:-} end hint
   rec=$(_fm_sr_blocked_rec "$1" "$2")
   mark=$(sed -n 's/^blocked_mark=//p' "$rec" 2>/dev/null | head -n 1)
   last=$(sed -n 's/^blocked_last=//p' "$rec" 2>/dev/null | head -n 1)
@@ -2128,7 +2295,18 @@ _fm_sr_blocked_note() {
     [ -z "$last" ] || [ "$mark" -ge "$last" ] || mark=$last
   fi
   secs=$(_fm_sr_blocked_secs "$1" "$2")
-  [ -z "$mark" ] || [ "$3" -le "$mark" ] || secs=$((secs + $3 - mark))
+  end=$3
+  # A settle ends the held span where the hold ended, when that is on record:
+  # the first status line after the mark (the line that lifted it), or the
+  # worker's turn starting again, not this later pass.
+  if [ "$4" = 0 ] && [ -n "$mark" ]; then
+    hint=$(sed -n 's/^[^:]*\[at=\([0-9][0-9]*\)\][^:]*:.*/\1/p' "$1/$2.status" 2>/dev/null \
+      | awk -v m="$mark" '$1 > m' | sort -n | head -n 1)
+    [ -z "$hint" ] || [ "$hint" -ge "$end" ] || end=$hint
+    hint=$(sed -n 's/.* state=busy .* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$1" "$2" 2>/dev/null)" 2>/dev/null | head -n 1)
+    [ -z "$hint" ] || [ "$hint" -le "$mark" ] || [ "$hint" -ge "$end" ] || end=$hint
+  fi
+  [ -z "$mark" ] || [ "$end" -le "$mark" ] || secs=$((secs + end - mark))
   mark=
   if [ "$4" = 1 ]; then mark=$3; else last=$3; fi
   _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark" ${last:+"blocked_last=$last"}
@@ -2266,7 +2444,7 @@ fm_session_runner_task() {
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode
-  local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held
+  local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -2402,7 +2580,11 @@ fm_session_runner_task() {
     printf 'finished\n'
     return 0
   fi
-  [ "$outcome" != stopped ] || { printf 'stopped\n'; return 0; }
+  if [ "$outcome" = stopped ] && [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ]; then
+    _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
+    printf 'stopped\n'
+    return 0
+  fi
   _fm_sr_ledger_resumed "$state" "$id"
   # A relaunch someone else made starts the next session.
   rgen=$(fm_session_runner_get "$state" "$id" gen)
@@ -2425,6 +2607,8 @@ fm_session_runner_task() {
   if fm_session_runner_held "$state" "$id" ${but:+"$but"}; then
     pause=$(_fm_sr_pause_closable "$state" "$id" "$n" "$(fm_session_runner_get "$state" "$id" started)" ${but:+"$but"}) \
       || { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
+    # The pause held the run until this pass, even when this pass releases it.
+    _fm_sr_held_note "$state" "$id" "$now"
   fi
   busy=$(_fm_sr_idle "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" started)" "$now") \
     || { [ "$busy" != busy ] || _fm_sr_blocked_note "$state" "$id" "$now" 0; printf '%s\n' "$busy"; return 0; }
@@ -2476,9 +2660,10 @@ fm_session_runner_task() {
   fi
   # The runner closes the finished session's pause itself, by the status
   # reader's own rule, so the ledger's fm:pause wait closes with it.
-  if [ -n "$pause" ] && ! _fm_sr_pause_close "$config" "$state" "$id" "$n" "$now" "$pause" "$pdone"; then
-    printf 'held\n'
-    return 0
+  if [ -n "$pause" ]; then
+    _fm_sr_pause_close "$config" "$state" "$id" "$n" "$now" "$pause" "$pdone" ${but:+"$but"} || { printf 'held\n'; return 0; }
+    # Kept until a session starts, so a stop in between never loses them.
+    fm_session_runner_set "$state" "$id" "pause_words=$(status_line_note "$pause")"
   fi
 
   lines=
@@ -2515,7 +2700,7 @@ fm_session_runner_task() {
   fi
 
   # A run set going again by go-on has no open session to close.
-  resumed=$(fm_session_runner_get "$state" "$id" resumed)
+  resumed=$(fm_session_runner_get "$state" "$id" go_on)
   if [ -z "$lines" ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" no-progress-file >/dev/null
@@ -2582,6 +2767,8 @@ fm_session_runner_task() {
     due=$(fm_session_runner_get "$state" "$id" item)
     [ -n "$due" ] || due=$(_fm_sr_first "$lines")
     [ "$stepped" != "$due" ] || due=
+    # Only a step-up there is to give is promised.
+    [ -z "$due" ] || _fm_sr_up_for "$spec" "$(fm_session_runner_get "$state" "$id" start_model)" "$meta" >/dev/null || due=
   fi
   # After go-on, hours count from it, less the time held since.
   hfrom=$(fm_session_runner_get "$state" "$id" hours_from)
@@ -2631,7 +2818,7 @@ fm_session_runner_task() {
     if [ "$planned" = 1 ] && [ "$phase" = build ]; then
       start=$(fm_session_runner_get "$state" "$id" start_model)
       why=$(_fm_sr_item_model "$spec" "$plan_lines" "$meta" "$next" "$start") || {
-        _fm_sr_stop_architect "$config" "$state" "$data" "$meta" "$id" "$now" "$why"
+        _fm_sr_stop_architect "$config" "$state" "$data" "$meta" "$id" "$now" "$why" '' floor-unmet
         printf 'floor-unmet\n'; return 0
       }
       model=${why%%$'\t'*}
@@ -2655,13 +2842,11 @@ fm_session_runner_task() {
       [ -z "$due" ] || stuck=$due
       up=
       if [ "$phase" = build ] && [ "$planned" = 1 ] && [ "$stepped" != "$stuck" ]; then
-        # An item on the start model steps up to the spec's builder.
-        if _fm_sr_start_applies "$spec" "$start" \
-          && [ "$(_fm_sr_model "$(fm_meta_get "$meta" model)")" = "$(_fm_sr_model "$start")" ]; then
-          up=$(_fm_sr_model "$(_fm_sr_kv "$spec" build)")
-          effort=$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")
+        if up=$(_fm_sr_up_for "$spec" "$start" "$meta"); then
+          [ -z "${up#*$'\t'}" ] || effort=${up#*$'\t'}
+          up=${up%%$'\t'*}
         else
-          up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")") || up=
+          up=
         fi
       fi
       if [ -z "$up" ]; then
@@ -2709,14 +2894,14 @@ fm_session_runner_task() {
   if [ -n "$resumed" ]; then
     note="The run stopped after session $n ($(fm_session_runner_get "$state" "$id" resumed_why)), and its architect said to go on for at most $resumed more session(s). $note"
   fi
-  if [ -n "$pause" ] && [ "$phase" != review ]; then
-    note="$note Session $n ended with this pause, which the runner closed: \"$(status_line_note "$pause" | cut -c1-500)\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag."
+  pw=$(fm_session_runner_get "$state" "$id" pause_words)
+  if [ -n "$pw" ] && [ "$phase" != review ]; then
+    note="$note Session $n ended with this pause, which the runner closed: \"$pw\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag."
   fi
   mwhy=
-  # A run that began with a start model records why each build session had its model.
-  if [ "$phase" = review ] || { [ "$phase" = build ] && [ -n "$start" ] && [ "$start" != - ]; }; then mwhy=$why; fi
+  # A planned build records why each build session had its model.
+  if [ "$phase" = review ] || { [ "$phase" = build ] && [ "$planned" = 1 ]; }; then mwhy=$why; fi
   out=$(_fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$newspec")
-  [ "$out" != relaunched ] || [ -z "$resumed" ] || fm_session_runner_set "$state" "$id" resumed= resumed_why=
   printf '%s\n' "$out"
 }
 
