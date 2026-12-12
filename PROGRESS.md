@@ -175,10 +175,10 @@ Nothing in this test touches the live home, the live Rex server, launchd, or any
 
 - `bash tests/fm-session-start-page.test.sh`: 5 of 5 ok (D5).
 - `bash tests/fm-bridge-chat.test.sh`: 22 ok. `bash tests/fm-sessionstart-nudge.test.sh`: 25 ok.
-- `bash tests/fm-session-start.test.sh`: first run stopped at `concurrent session-lock acquisition produced 2 winners`, a test of `bin/fm-lock.sh` alone, which this change does not touch; rerun recorded in the PR.
+- `bash tests/fm-session-start.test.sh`: first run stopped at `concurrent session-lock acquisition produced 2 winners`, a test of `bin/fm-lock.sh` alone, which this change does not touch (a timing failure on the busy Mac); run again alone: 71 of 71 ok, rc 0.
 - `shellcheck -x` on the changed scripts: clean.
 - `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, which goes before the merge.
 
 ## Last good commit
 
-Item 3: see the branch tip commit "Start page first in every fresh start's digest".
+Item 3: e52c6fdb "Start page first in every fresh start's digest", with its notes in the commit after it.
