@@ -620,11 +620,28 @@ fm_backend_bridge_wait_ready() {  # <folder> <launched-pid> <old-incarnation> <s
 #   2  unknown: the state file is unreadable, or the runner did not answer its
 #      socket in time or answered otherwise (it may be hung). Callers change
 #      nothing on this answer.
+# A task folder whose state file is absent proves nothing by itself: the
+# runner's own answer on its socket decides (an ask it shows is open, none
+# shown is none), and no answer is unknown.
 fm_backend_bridge_open_ask() {  # <folder>
   local folder=$1 probe used answer said
   probe=$(fm_backend_bridge_probe "$folder")
   case "$probe" in
     needs-you) ;;
+    missing)
+      [ -d "$folder" ] || return 1
+      answer=$(fm_backend_bridge_call "$folder" '{"verb":"state"}' "$FM_BACKEND_BRIDGE_PROBE_SECONDS") || return 2
+      said=$(printf '%s' "$answer" | jq -r '
+        if .ok != true or (.state | type) != "object" then ""
+        elif .state.turn == "needs-you" and .state.on == "josh" then (.state.ask.tool_use_id // "")
+        else "-" end' 2>/dev/null) || return 2
+      case "$said" in
+        -) return 1 ;;
+        ''|*[!A-Za-z0-9_-]*) return 2 ;;
+      esac
+      printf '%s' "$said"
+      return 0
+      ;;
     unreadable|lingering) return 2 ;;
     *) return 1 ;;
   esac

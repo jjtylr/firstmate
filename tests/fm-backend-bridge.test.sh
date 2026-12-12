@@ -956,8 +956,24 @@ test_ask_wait_against_the_wedge_threshold() {
     || fail "an unreadable state file must not close the wait"
   assert_present "$folder/ledger-ask" "the remembered wait stays"
   cp "$C/state.keep" "$folder/state.json"
-  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit"
-  pass "bridge: past the wedge threshold, a healthy runner's open ask is deferred as a wait on the captain, a frozen one escalates as a possible wedge, and neither a frozen runner nor an unreadable state file closes the wait"
+  # A missing state file is no proof either: the runner's own socket answer,
+  # still showing the ask, keeps the wait; a runner that does not answer is
+  # unknown and changes nothing.
+  mv "$folder/state.json" "$C/state.moved"
+  [ "$(br_run 'fm_backend_bridge_open_ask "$1"; echo "rc=$?"' "$folder")" = "toolu_01Wedgerc=0" ] \
+    || fail "with the state file gone, the runner's socket answer shows the ask open"
+  br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || fail "a read with no state file fails nothing"
+  [ "$(jq -c 'select(.event == "task.waiting")' "$STATE/fleet-ledger.jsonl" | wc -l | tr -d ' ')" = 1 ] \
+    || fail "a missing state file must not close a wait the runner still shows"
+  kill -STOP "$pid"
+  out=$(FM_BRIDGE_PROBE_SECONDS=1 br_run 'fm_backend_bridge_open_ask "$1"; echo "rc=$?"' "$folder")
+  kill -CONT "$pid"
+  [ "$out" = "rc=2" ] || fail "with no state file and no socket answer, the ask is unknown, got '$out'"
+  FM_BRIDGE_PROBE_SECONDS=1 br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || true
+  assert_present "$folder/ledger-ask" "an unknown reading keeps the remembered wait"
+  mv "$C/state.moved" "$folder/state.json"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1) || fail "exit: $out"
+  pass "bridge: past the wedge threshold, a healthy runner's open ask is deferred as a wait on the captain, a frozen one escalates as a possible wedge, and neither a frozen runner nor an unreadable or missing state file closes the wait"
 }
 
 BR_TESTS=(
