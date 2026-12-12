@@ -16,6 +16,7 @@ Knobs (environment):
                             lie: a close leaves that child running but reports clean and drops it
                             from its process list
   FM_BRIDGE_FAKE_REFUSE_SEND 1: every send answers {ok: false}
+  FM_BRIDGE_FAKE_NEVER_READY 1: write the first state file but stay `starting`
   FM_BRIDGE_FAKE_START_DELAY seconds to wait, holding the lock, before the first state file
   FM_BRIDGE_FAKE_SESSION    the SDK session id a fresh start reports (default fake-session-<n>)
 
@@ -267,7 +268,8 @@ class Fake:
             self.children.append(child)
             self.write(cli_pid=child.pid, processes=[{"pid": child.pid, "started": lstart(child.pid)}])
         await asyncio.sleep(0.2)
-        self.write(turn="idle")
+        if os.environ.get("FM_BRIDGE_FAKE_NEVER_READY") != "1":
+            self.write(turn="idle")
         await self.closed.wait()
         if bridge is not None:
             bridge.cancel()

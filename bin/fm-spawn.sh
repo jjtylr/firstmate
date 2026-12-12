@@ -5782,7 +5782,7 @@ spawn_bridge_abort_close() {
       return 0
     fi
   fi
-  fm_backend_kill bridge "$T" "$inc" && return 0
+  fm_backend_bridge_kill "$T" "$inc" && return 0
   [ ! -f "$STATE/$ID.meta" ] || spawn_bridge_record "bridge_incarnation=$inc" || true
   return 1
 }

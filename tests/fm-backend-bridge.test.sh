@@ -303,6 +303,17 @@ test_failed_start_cleans_up() {
   assert_absent "$STATE/$ID.meta" "a failed start leaves no record"
   assert_grep "treehouse return --force $WT" "$C/treehouse.log" "the clean lease goes back"
 
+  # The runner wrote this start's state but never became ready: it is closed
+  # through the close proof against the incarnation it wrote, though the
+  # record never named one.
+  br_case never-ready nr
+  out=$(FM_BRIDGE_FAKE_NEVER_READY=1 FM_BRIDGE_READY_SECONDS=2 br_spawn); rc=$?
+  br_track
+  expect_code 1 "$rc" "a runner never ready fails the spawn"$'\n'"$out"
+  [ "$(br_state .close)" = clean ] || fail "the runner that never became ready was closed cleanly: $out"
+  assert_absent "$STATE/$ID.meta" "its proven close undoes the record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
+
   # The runner was ready and its record published, then the start failed: a
   # proven close undoes the record and the lease.
   br_case refused-brief rb
