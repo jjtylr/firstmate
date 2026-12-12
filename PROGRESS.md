@@ -303,3 +303,14 @@ Last good commit: the commit that adds this section.
 - [x] F2.1. Session lock owner: a sidecar with the live pid and a garbage start value must read as indeterminate, not reclaimable
 - [x] F2.10. Keeper fence: bound the fence and the Rex call watchdog by a clock that cannot step backward
 - [x] F2.11. Keeper launch: a failed post-launch pending write must not rename away the label that recovers the window
+
+## Review round 2 fix check: checks (session 6)
+
+- F2.1: `bash tests/fm-session-lock-ancestry.test.sh`: 35 ok, rc 0. The incarnation case now also writes the live pid with start values `garbage`, `x`, `0`, a Linux-shaped `proc-starttime=12` on a ps-shaped host, a truncated date, and a date with trailing text: each reads `held blocks`, and `fm-lock.sh` refuses to take the lock on a garbage value. A start value is compared only when it is a well-formed start time of the same shape as the one read now.
+- F2.10: `bash tests/fm-timeout-lib.test.sh`: 33 ok, rc 0. New case: under a Perl wall clock that steps backward, `fm_exec_timed 1 1 sleep 30` ends at its bound; on the previous library it ran the full 30 seconds. The keeper's fence hold is measured on the monotonic clock too, and no fenced call is made when that clock cannot be read.
+- F2.10 and F2.11: `FM_TEST_RIPPLEZ=<private ripplez clone> bash tests/fm-main-keeper.test.sh`: 27 ok, rc 0, every status file through the Bridge's reader. New cases: the claim lock is let go within its bound around a hanging launch under a backward wall clock (held 30 seconds with the previous keeper and library); a launch record that cannot be written after Rex answers leaves the window with its launch label, the next pass finds it, and there is one start and one window (the previous keeper renamed it away).
+- `shellcheck -x` on every changed file: clean.
+- Main had no new commits to take in.
+- Run by name: `tests/fm-session-start.test.sh` 71 ok, rc 0; `tests/fm-pi-bash-timeout.test.sh` 1 ok, rc 0.
+
+Last good commit: the commit that adds this section.
