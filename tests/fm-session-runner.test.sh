@@ -2580,6 +2580,25 @@ test_question_keeps_reason_and_answers_within_its_length() {
   assert_contains "$text" '...' 'cut to fit'
   assert_contains "$text" 'Answer with one of: go on, N more sessions (firstmate then runs: bin/fm-session-runner.sh go-on w1 --stop 1 --sessions N); the spec must change: what; leave it stopped (the branch is kept and nothing is merged).' \
     'and every answer kept whole'
+  # An item whose title alone is longer than the question may be.
+  reset
+  board_on max-sessions=1
+  printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=%s\n' $((T0 + 60)) > "$STATE/w1.busy-state"
+  run_task $((T0 + 120)) >/dev/null
+  fm_session_runner_set "$STATE" w1 item=1
+  printf '# Progress\n\n## Done when\n\n- [ ] 1. %s\n- [ ] 2. resume\n\n## Tried and failed\n\n- item 1: tried the short path\n' \
+    "$(printf 'a very long title %.0s' $(seq 1 150))" > "$WORKTREE/PROGRESS.md"
+  git -C "$WORKTREE" add PROGRESS.md
+  git -C "$WORKTREE" commit -q -m 'a long title'
+  transcript s1 $((T0 + 600)) 100 2000 50000 30000
+  idle_at $((T0 + HOUR))
+  assert_equals max-sessions "$(run_task $((T0 + HOUR + 300)))" 'the cap stops a build whose item has a 2,500-character title'
+  text=$(board_text)
+  [ "${#text}" -le 2000 ] || fail "the question is ${#text} characters"
+  assert_contains "$text" 'stopped after session 1: the 1-session cap is reached with items 1,2 still failing.' 'the reason is kept'
+  assert_contains "$text" "Full report: $DATA/w1/session-runner-report.md." 'and the report path'
+  assert_contains "$text" 'Answer with one of: go on, N more sessions (firstmate then runs: bin/fm-session-runner.sh go-on w1 --stop 1 --sessions N); the spec must change: what; leave it stopped (the branch is kept and nothing is merged).' \
+    'and every answer, after a title longer than the question'
   pass 'the question keeps the reason and the answers within 2,000 characters'
 }
 

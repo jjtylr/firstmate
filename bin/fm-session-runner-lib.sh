@@ -1158,7 +1158,7 @@ FM_SR_QUESTION_MAX=2000
 # answers.
 _fm_sr_stop_question() {
   local state=$1 data=$2 meta=$3 id=$4 n=$5 reason=$6 due=${7:-} LC_ALL=C
-  local link wt branch tip progress items total pass item phase name tried sessions head tail answers room
+  local link wt branch tip progress items total pass item phase name tried sessions head answers room
   link=$(_fm_sr_spec_link "$meta" "$data" "$id")
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
@@ -1175,6 +1175,7 @@ _fm_sr_stop_question() {
     head="$head It was still planning, so no item had started."
   elif [ -n "$item" ]; then
     name=$(_fm_sr_name "$(printf '%s\n' "$progress" | _fm_sr_item_lines)" "$item")
+    [ "${#name}" -le 160 ] || name="${name:0:160}..."
     head="$head It was on item $item${name:+ ($name)}."
   fi
   [ -z "$due" ] || head="$head Item $due was due its step-up to the next model up when the cap was reached; going on gives it that step-up."
@@ -1191,16 +1192,22 @@ _fm_sr_stop_question() {
   sessions=$(jq -r '"\(.session) \(.phase // "build")\(if .item then " item \(.item)" else "" end) on \(.model // "an unrecorded model")"' \
     "$data/$id/sessions.jsonl" 2>/dev/null | paste -sd ';' - | sed 's/;/; /g')
   answers="Answer with one of: go on, N more sessions (firstmate then runs: bin/fm-session-runner.sh go-on $id --stop $n --sessions N); the spec must change: what; leave it stopped (the branch is kept and nothing is merged)."
-  tail="Sessions so far: ${sessions:-none recorded}. Full report: $data/$id/session-runner-report.md."
-  room=$((FM_SR_QUESTION_MAX - ${#head} - ${#tail} - ${#answers} - 60))
-  if [ "$room" -lt 0 ]; then
-    tail="Full report: $data/$id/session-runner-report.md."
-    room=$((FM_SR_QUESTION_MAX - ${#head} - ${#tail} - ${#answers} - 60))
+  # The report's path and the answers are the kept end; the head is cut only
+  # past its reason, which a stop keeps short, and never into the end.
+  answers="Full report: $data/$id/session-runner-report.md. $answers"
+  sessions="Sessions so far: ${sessions:-none recorded}."
+  tried="What its last sessions tried, from PROGRESS.md: $tried"
+  room=$((FM_SR_QUESTION_MAX - ${#answers} - 1))
+  [ "${#head}" -le "$room" ] || head="${head:0:$((room - 3))}..."
+  room=$((room - ${#head} - 1))
+  if [ $((${#tried} + 1 + ${#sessions})) -le "$room" ]; then
+    head="$head $tried $sessions"
+  elif [ $((${#sessions} + 5)) -lt "$room" ]; then
+    head="$head ${tried:0:$((room - ${#sessions} - 5))}... $sessions"
+  elif [ "$room" -gt 4 ]; then
+    head="$head ${tried:0:$((room - 4))}..."
   fi
-  [ "$room" -ge 0 ] || room=0
-  [ "${#tried}" -le "$room" ] || tried="${tried:0:$room}..."
-  head="$head What its last sessions tried, from PROGRESS.md: $tried $tail $answers"
-  printf '%s\n' "${head:0:$FM_SR_QUESTION_MAX}"
+  printf '%s %s\n' "$head" "$answers"
 }
 
 # _fm_sr_stop_architect <config> <state> <data> <meta> <id> <now> <reason>

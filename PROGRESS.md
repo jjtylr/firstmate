@@ -198,7 +198,7 @@ Risk: none.
 
 ## Review round 1
 
-- [ ] R1.1. Bounded item title in the architect question
+- [x] R1.1. Bounded item title in the architect question
 - [ ] R1.2. Board ask does not hold up the pass
 - [ ] R1.3. Stop is not terminal until the question is delivered or moved to firstmate
 - [ ] R1.4. A revert reads a resumed record safely
