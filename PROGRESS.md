@@ -293,6 +293,12 @@ Checks for round 1 (at ca8b705d or later; logs under the task's data folder, `ru
   A missing task folder still reads as none, as before (teardown's `cleaned_up` closes any wait).
 - Each new test was checked to fail against the code before its fix.
 
+Checks for round 2 (logs under the task's data folder, `runs/s5/`):
+
+- `bash tests/fm-backend-bridge.test.sh`: 20 of 20 pass (284 s).
+- Existing suites by name, all pass: `fm-backend` (44, 64 s), `fm-backlog-atomicity` (103, 563 s), `fm-spawn-worktree-settle` (5, 39 s).
+- `shellcheck -x` and `bin/fm-lint.sh --fast` on every changed script and test: clean.
+
 ## Last good commit
 
 Round 1 fixed through the commit that carries this note.
