@@ -19,7 +19,7 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.1. Keeper closes its own main when the Rex read fails
 - [x] R1.2. Keeper can close a main that takes the lock mid-pass
 - [x] R1.3. Pass lock stolen from a live holder
-- [ ] R1.4. Recycled pid of another harness blocks recovery
+- [x] R1.4. Recycled pid of another harness blocks recovery
 - [ ] R1.5. Start log trusted without validation
 - [ ] R1.6. Chat note sent before the failure is recorded is ignored
 - [ ] R1.7. stop and resume report success when the marker write fails
