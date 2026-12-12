@@ -54,7 +54,8 @@
 #      recorded endpoint (state/supervisor-clear/main.endpoint) while that
 #      session exists, else in this home's labeled Rex session; it runs
 #      bin/fm-claude-main.sh in main's home with the PATH captured at install,
-#      the Claude account main last ran on, and one first prompt. Before it
+#      the Claude account main last ran on, and one first prompt, sent as an
+#      operational-input doorbell so it never reads as typed by the captain. Before it
 #      opens, a block carrying main's label that holds only a shell (as Rex
 #      restores one) is closed; one with anything else in it stops the start.
 #
@@ -322,7 +323,7 @@ alive_at() {
 # took main's lock first (read again under the fence just before opening).
 DOWN_REASON=
 start_main() {
-  local endpoint sid='' label name view husk state out wid bid target cmd account rc
+  local endpoint sid='' label name view husk state out wid bid target cmd account rc prompt
   rex_load || { DOWN_REASON="the Rex adapter could not be loaded"; return 1; }
   fm_backend_rex_tool_check >/dev/null 2>&1 || { DOWN_REASON="the rex command or jq was not found"; return 1; }
   if ! fm_backend_rex_read api call server.status >/dev/null 2>&1; then
@@ -400,9 +401,22 @@ EOF
     DOWN_REASON="its session lock is held by a process that could not be identified"
     return 1
   fi
+  # The first prompt is Firstmate's operational input, not the captain's:
+  # Claude drops the invisible envelope mark from a launch prompt, so it goes
+  # as the constant doorbell naming a record in this home's operational inbox
+  # (bin/fm-operational-input.sh record), which the dialog mirror and the
+  # Bridge chat recognize and never show as typed by the captain.
+  if ! prompt=$(printf '%s' "$FIRST_PROMPT" \
+    | env FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-operational-input.sh" record session-start 2>/dev/null) \
+    || [ -z "$prompt" ]; then
+    fence_release
+    fm_backend_rex_session_unlock
+    DOWN_REASON="the keeper could not record main's first prompt as operational input"
+    return 1
+  fi
   cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
   case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
-  cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$FIRST_PROMPT")
+  cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$prompt")
   rc=0
   if [ -n "$sid" ]; then
     out=$(fm_backend_rex_cli window new -s "$sid" "$TAB" --focus=false --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?

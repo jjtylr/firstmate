@@ -26,7 +26,7 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.8. Page text can forge digest sections and read-check words
 - [x] R1.9. Page fetch spends the lock path budget
 - [x] R1.10. D5 fixture lacks a verified harness ancestry
-- [ ] R1.11. Keeper launch prompt not marked operational
+- [x] R1.11. Keeper launch prompt not marked operational
 - [ ] R1.12. Status trusts unvalidated start-page record and mixed samples
 - [ ] R1.13. Plist drops Rex server choice; unload hides bootout errors
 - [x] R1.14. D5 gaps: real hook paths, placement, timing, outage

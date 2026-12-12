@@ -8,7 +8,8 @@
 # and the real session start see a verified harness. Nothing here touches a
 # live home, the user's Rex server, launchd, or a process this test did not
 # start. Covered:
-#   - killed, main is back once, and a wake queued before the kill is handled
+#   - killed, main is back once, and a wake queued before the kill is handled;
+#     its first prompt is operational input, never the captain's
 #   - a start by hand at the same moment leaves one session and one window;
 #     a window whose processes cannot be read is no proof another start won;
 #     a session taking the lock while a pass decides is neither closed nor
@@ -246,12 +247,17 @@ READER_CHECKED=
 # ---------------------------------------------------------------- cases
 
 test_killed_main_is_back_once_and_handles_a_queued_wake() {
-  local home first second key=queued-before-kill
+  local home first second prompt key=queued-before-kill
   home=$(new_home killed)
   start_and_settle "$home"
   check_with_reader "$home" working
   assert_equals 1 "$(main_blocks "$home")" "one window should be labeled as main"
   first=$(lock_pid "$home")
+  # Its first prompt is Firstmate's operational input, never text the captain
+  # typed: the doorbell names a record in this home's operational inbox.
+  prompt=$(sed -n "s/^$first //p" "$home/standin.log")
+  assert_equals session-start "$(printf '%s' "$prompt" | FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" \
+    "the keeper's first prompt is not operational input: $prompt"
   status_field "$home" 'd["conversation"]["began_at"] is not None' | grep -qx True \
     || fail "a working main's conversation did not give when it began"
   append_wake "$home/state" check "$key" "$key"
