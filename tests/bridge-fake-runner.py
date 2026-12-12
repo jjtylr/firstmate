@@ -15,6 +15,7 @@ Knobs (environment):
   FM_BRIDGE_FAKE_CLOSE      uncertain: a close leaves that child running and reports it (exit 3);
                             lie: a close leaves that child running but reports clean and drops it
                             from its process list
+  FM_BRIDGE_FAKE_EXIT_DELAY seconds to stay alive after replying to close (default 0)
   FM_BRIDGE_FAKE_REFUSE_SEND 1: every send answers {ok: false}
   FM_BRIDGE_FAKE_NEVER_READY 1: write the first state file but stay `starting`
   FM_BRIDGE_FAKE_START_DELAY seconds to wait, holding the lock, before the first state file
@@ -273,7 +274,10 @@ class Fake:
         await self.closed.wait()
         if bridge is not None:
             bridge.cancel()
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # Let the close reply flush before delaying exit.
+        delay = float(os.environ.get("FM_BRIDGE_FAKE_EXIT_DELAY") or 0)
+        if delay:
+            await asyncio.sleep(delay)
         server.close()
         if sock.exists():
             sock.unlink()
