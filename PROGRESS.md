@@ -245,3 +245,13 @@ Nothing in this test touches the live home, the live Rex server, launchd, or any
 Item 3: e52c6fdb "Start page first in every fresh start's digest", with its notes in the commit after it.
 
 Item 4: 0d864843 "Main keeper: start main again when it is gone, and write the Bridge status file", with its notes in the commit after it.
+
+## Review round 1 checks (session 4)
+
+- `FM_TEST_RIPPLEZ=<private ripplez clone> bash tests/fm-main-keeper.test.sh`: 20 of 20 ok in 313s, every written status file through ripplez `mate_status.read_file`.
+- `bash tests/fm-session-start-page.test.sh`: 4 of 4 ok. The budget check fails on the previous digest code ("a hanging Bridge spent the digest's budget"); the new keeper tests for R1.1, R1.2, and R1.3 each fail on the previous keeper.
+- Run by name: `tests/fm-session-start.test.sh` 71 ok; `tests/fm-sessionstart-nudge.test.sh` 25 ok; `tests/fm-bridge-chat.test.sh` 22 ok; `tests/fm-watcher-lock.test.sh` 72 ok; `tests/fm-session-lock-ancestry.test.sh` 34 ok; `tests/fm-session-lock-windows-consumers.test.sh` 4 ok; `tests/fm-claude-main.test.sh` 4 ok.
+- `tests/fm-session-lock-ps-denied.test.sh`: 22 ok, 1 failing (`control-byte routes disagree`, a ps rendering check); it fails the same way with this branch's lock change taken out, so it is not this change.
+- `shellcheck -x` on every changed script: clean. `bin/fm-doc-audience-check.sh`: only `unclassified: PROGRESS.md`.
+
+Last good commit: the commit that adds this section.
