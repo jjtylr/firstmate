@@ -16,6 +16,8 @@
 #   - a restored window holding only a shell is not taken for main; one with
 #     something else running in it stops the start
 #   - Rex's server stopped is started again
+#   - the pass lock is never taken from a live holder, and a hanging pass
+#     ends at its bound
 #   - main alive and busy for an hour: nothing is started or typed
 #   - Claude failing before its session starts is a failed start
 #   - three failures in an hour, and six in a day, stop it as down with the
@@ -56,6 +58,7 @@ W=$REX_TEST_WORK
 mkdir -p "$W/rexbin"
 cat >"$W/rexbin/rex" <<SH
 #!/usr/bin/env bash
+while [ -e "$W/hang-rex" ]; do sleep 0.2; done
 case " \$* " in
   *" block call "*" process "*)
     [ ! -e "$W/fail-process-read" ] || { echo "error: test: process read refused" >&2; exit 1; }
@@ -403,6 +406,38 @@ test_busy_main_is_left_alone() {
   pass "main alive and busy for an hour: nothing is started, killed, or typed"
 }
 
+test_the_pass_lock_is_never_taken_from_a_live_holder() {
+  local home holder started
+  home=$(new_home passlock)
+  mkdir -p "$home/state/main-keeper"
+  # A live holder of the pass lock, twenty minutes old.
+  # shellcheck disable=SC2016 # Positional parameters expand in the child shell.
+  env STATE="$home/state" FM_HOME="$home" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_try_acquire "$2" || exit 1; : >"$3"; exec sleep 300' \
+    _ "$ROOT" "$home/state/main-keeper/.lock" "$home/held" &
+  holder=$!
+  rex_test_wait_for 50 test -e "$home/held" || fail "the test could not take the pass lock"
+  touch -t "$(date -r $(( $(date +%s) - 1200 )) +%Y%m%d%H%M.%S)" "$home/state/main-keeper/.lock"
+  keeper "$home" tick
+  assert_equals 0 "$(events "$home" started)" "a pass ran while a live holder had the pass lock"
+  [ -e "$home/state/main-keeper/.lock" ] || fail "a pass removed a live holder's pass lock"
+  kill "$holder"
+  wait "$holder" 2>/dev/null || true
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" started)" "once its holder was gone, the pass lock was not reaped"
+  rex_test_wait_for 150 lock_live "$home" || fail "main did not start"
+  # A pass that hangs ends at its bound and frees the lock for the next.
+  kill "$(lock_pid "$home")"
+  rex_test_wait_for 100 lock_gone "$home" || fail "the stand-in did not stop"
+  : >"$W/hang-rex"
+  started=$(date +%s)
+  FM_KEEPER_PASS_SECONDS=3 keeper "$home" tick
+  rm -f "$W/hang-rex"
+  [ $(( $(date +%s) - started )) -lt 15 ] || fail "a hanging pass was not stopped at its bound"
+  keeper "$home" tick
+  assert_equals 2 "$(events "$home" started)" "the pass after a hanging one did not run"
+  pass "the pass lock is never taken from a live holder, and a hanging pass ends at its bound"
+}
+
 age_log() {  # <home> <seconds>: move every event back by <seconds>
   local f="$1/state/main-keeper/starts.log"
   awk -v d="$2" '{ $1 = $1 - d; print }' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
@@ -535,6 +570,7 @@ test_a_session_taking_the_lock_mid_pass_is_not_closed
 test_a_restored_shell_window_is_not_taken_for_main
 test_a_labeled_window_running_something_else_stops_the_start
 test_busy_main_is_left_alone
+test_the_pass_lock_is_never_taken_from_a_live_holder
 test_failed_starts_and_their_limits
 test_stop_and_resume
 test_second_mate_gets_its_own_file

@@ -20,7 +20,8 @@
 # bootstrap gui/<uid>`. `unload` runs `launchctl bootout` and removes the
 # plist. Both are idempotent. FM_KEEPER_LAUNCHCTL names the launchctl to run.
 #
-# A PASS (`tick`), under state/main-keeper/.lock so two passes never overlap:
+# A PASS (`tick`), under state/main-keeper/.lock so two passes never overlap,
+# and bounded by FM_KEEPER_PASS_SECONDS (300):
 #   1. Main's session lock (bin/fm-session-lock-lib.sh fm_session_lock_inspect)
 #      held by a live verified harness means main is alive: the keeper never
 #      starts, kills, or types into it. If a start of the keeper's is pending
@@ -177,6 +178,8 @@ lock_owner() {
 # the lock between the keeper's last read of it and that close or start.
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
 STATE="$FM_HOME/state"
 FENCE="$STATE/.lock.acquire"
 FENCE_HELD=0
@@ -683,29 +686,39 @@ cmd_tick() {
   return 0
 }
 
-# with_pass_lock <wait|skip> <command...>: run under state/main-keeper/.lock
-# (stale after 10 minutes). A pass skips when another holds it; stop and
-# resume wait up to a minute for it.
+# with_pass_lock <wait|skip> <command...>: run under state/main-keeper/.lock,
+# taken and released through the same owner-checked helpers as the fence: a
+# holder is reaped only once its recorded process is gone (or its pid now
+# names a newer process), never for being slow, and only the holder removes
+# it. A pass skips when another holds it; stop and resume wait up to a minute.
+PASS_LOCK="$DIR/.lock"
+PASS_LOCK_HELD=0
 with_pass_lock() {
-  local mode=$1 lock="$DIR/.lock" age n=0
+  local mode=$1
   shift
   mkdir -p "$DIR" || exit 1
-  while ! mkdir "$lock" 2>/dev/null; do
-    age=$(( $(now) - $(stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || now) ))
-    if [ "$age" -ge 600 ]; then
-      rm -rf "$lock"
-      continue
-    fi
-    [ "$mode" = wait ] && [ "$n" -lt 60 ] || {
-      [ "$mode" = skip ] && exit 0
-      echo "error: another keeper pass is still running; try again" >&2
-      exit 1
-    }
-    sleep 1
-    n=$((n + 1))
-  done
-  trap 'fence_release; rm -rf "$DIR/.lock"' EXIT
+  if [ "$mode" = skip ]; then
+    fm_lock_try_acquire "$PASS_LOCK" || exit 0
+  elif ! fm_lock_acquire_wait_max "$PASS_LOCK" 60; then
+    echo "error: another keeper pass is still running; try again" >&2
+    exit 1
+  fi
+  PASS_LOCK_HELD=1
+  trap 'fence_release; [ "$PASS_LOCK_HELD" -eq 0 ] || fm_lock_release "$PASS_LOCK"' EXIT
   "$@"
+}
+
+# timed_pass: one pass in a child bounded by FM_KEEPER_PASS_SECONDS (300), so
+# a pass that hangs (a Rex call that never answers) ends and frees the pass
+# lock for the next one. A fence the child held is then reaped as its owner
+# is gone.
+timed_pass() {
+  fm_run_timed "${FM_KEEPER_PASS_SECONDS:-300}" env FM_KEEPER_IN_PASS=1 "$SCRIPT_DIR/fm-main-keeper.sh" __pass
+  case $? in
+    0) ;;
+    124) printf '%s pass stopped after %s seconds\n' "$(now)" "${FM_KEEPER_PASS_SECONDS:-300}" >&2 ;;
+  esac
+  return 0
 }
 
 # ------------------------------------------------------------------ stop, resume, status
@@ -824,7 +837,8 @@ if [ -e "$FM_HOME/.fm-secondmate-home" ]; then
   exit 0
 fi
 case "${1:-}" in
-  tick) with_pass_lock skip cmd_tick ;;
+  tick) with_pass_lock skip timed_pass ;;
+  __pass) [ "${FM_KEEPER_IN_PASS:-}" = 1 ] || { usage >&2; exit 2; }; trap 'fence_release' EXIT; cmd_tick ;;
   install) shift; cmd_install "$(dir_arg "$@")" ;;
   unload) shift; cmd_unload "$(dir_arg "$@")" ;;
   stop)
