@@ -2589,7 +2589,7 @@ test_stop_question_lost_on_the_way_goes_to_firstmate() {
   assert_contains "$(wakes)" 'could not be sent (the step that sends it never started)' 'and tells firstmate why'
   assert_contains "$(wakes)" 'Answer with one of: go on, N more sessions' 'with the question'
   assert_equals 0 "$(board_asks)" 'nothing was sent'
-  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 && fail 'a sending step that starts late sends anyway'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 1 && fail 'a sending step that starts late sends anyway'
   assert_equals 0 "$(board_asks)" 'a late sending step sends nothing'
   assert_equals stopped "$(run_task $((now + 600)))" 'a later pass'
   assert_equals 1 "$(wakes | grep -c .)" 'tells firstmate nothing more'
@@ -2609,6 +2609,76 @@ test_stop_question_lost_on_the_way_goes_to_firstmate() {
   _fm_sr_ask_launch() { fm_session_runner_ask "$@" >/dev/null 2>&1 || true; }
   pass "a question whose sending step never started or died goes to firstmate with its text, once"
 }
+
+test_ask_cannot_claim_a_later_stop() (
+  local now=$((T0 + HOUR + 300))
+  stop_case session-cap >/dev/null
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { :; }
+  assert_equals max-sessions "$(run_task "$now")" 'session 1 stops'
+  go_on 1 1 >/dev/null || fail 'go-on was refused'
+  FM_TEST_NEXT_START=$((now + 900))
+  assert_equals relaunched "$(run_task "$FM_TEST_NEXT_START")" 'the runner starts session 2'
+  idle_at $((T0 + 2 * HOUR))
+  assert_equals max-sessions "$(run_task $((T0 + 2 * HOUR + 300)))" 'session 2 stops'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 1 || true
+  assert_equals 0 "$(board_asks)" 'the delayed session 1 step sends nothing for session 2'
+  assert_equals pending "$(ask_state)" 'session 2 still has its own question waiting'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 2 || fail 'the session 2 step could not send'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 2 || true
+  assert_equals 1 "$(board_asks)" 'session 2 sends once despite a second try'
+  assert_contains "$(board_args)" '--id fm-stop-w1-s2' 'the question belongs to session 2'
+  ledger_off
+  pass 'an ask step can send once, and only for the stop it was launched for'
+)
+
+test_ask_claim_excludes_settlement() (
+  local now=$((T0 + HOUR + 300))
+  stop_case session-cap >/dev/null
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { :; }
+  assert_equals max-sessions "$(run_task "$now")" 'the run stops with an ask pending'
+  # Interleave a real tick (wall clock is past the grace period) as the
+  # sender reads the question, before it would send to the Bridge.
+  # shellcheck disable=SC2329 # the ask step calls the stand-in.
+  cat() {
+    if [ "$1" = "$DATA/w1/stop-question.txt" ]; then
+      touch "$TMP_ROOT/ask-read"
+      "$ROOT/bin/fm-session-runner.sh" tick
+    fi
+    command cat "$@"
+  }
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 1 || fail 'the ask step could not send'
+  [ -f "$TMP_ROOT/ask-read" ] || fail 'the competing tick did not run'
+  assert_equals 1 "$(board_asks)" 'the Bridge was asked once'
+  assert_equals "[\"architect\",$now]" "$(run_waits)" 'the competing tick did not tell firstmate to send it too'
+  assert_equals sent "$(ask_state)" 'the ask is sent, not prematurely settled'
+  ledger_off
+  pass 'a tick cannot hand off a question while the ask step claims it'
+)
+
+test_ask_cannot_send_after_interrupted_handoff() (
+  local now=$((T0 + HOUR + 300)) real_set
+  stop_case session-cap >/dev/null
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  _fm_sr_ask_launch() { :; }
+  assert_equals max-sessions "$(run_task "$now")" 'the run stops with an ask pending'
+  real_set=$(declare -f fm_session_runner_ask_set)
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  fm_session_runner_ask_set() {
+    case " $* " in *' state=told '*) exit 1 ;; esac
+    _fm_sr_kv_write "$(_fm_sr_ask_rec "$1" "$2")" "${@:3}"
+  }
+  ( run_task $((now + 180)) >/dev/null )
+  eval "$real_set"
+  assert_contains "$(wakes)" 'the step that sends it never started' 'firstmate has already been asked to send it'
+  fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" w1 1 || true
+  assert_equals 0 "$(board_asks)" 'the late step sends nothing even before the told write'
+  assert_equals stopped "$(run_task $((now + 240)))" 'the next pass finishes settling the stop'
+  assert_equals told "$(ask_state)" 'the handoff is marked told'
+  ledger_off
+  pass 'a late ask cannot send after a pass handed it off but did not mark it told'
+)
 
 # A pass that ends part way through a stop, at each step from the ask record
 # to telling firstmate: the next pass settles it, with one stop record and
@@ -2826,6 +2896,26 @@ step-up-failed
 plan-incomplete
 EOF
   pass 'go-on after each kind of stop starts one session at the next pass'
+}
+
+test_go_on_is_used_by_an_outside_relaunch() {
+  local now=$((T0 + HOUR + 300)) started
+  stop_case session-cap >/dev/null
+  assert_equals max-sessions "$(run_task "$now")" 'session 1 reaches its cap'
+  go_on 1 1 >/dev/null || fail 'go-on was refused'
+  started=$((now + 900))
+  sed "s/^spawn_gen=.*/spawn_gen=s$started.9.9/" "$STATE/w1.meta" > "$STATE/w1.meta.tmp" && mv "$STATE/w1.meta.tmp" "$STATE/w1.meta"
+  assert_equals busy "$(run_task "$started")" 'the runner adopts the already-started session'
+  assert_equals 2 "$(rec session)" 'the outside relaunch starts session 2'
+  assert_equals running "$(rec outcome)" 'the run is running again'
+  assert_equals '' "$(rec go_on)" 'the grant was used'
+  assert_equals 0 "$(relaunches)" 'the runner did not launch another session'
+  idle_at $((T0 + 2 * HOUR))
+  assert_equals max-sessions "$(run_task $((T0 + 2 * HOUR + 300)))" 'session 2 reaches the new cap'
+  assert_equals architect "$(rec stop_kind)" 'this is a new architect stop, not a failed grant'
+  assert_equals 2 "$(board_asks)" 'the architect is asked again'
+  ledger_off
+  pass 'an outside relaunch uses the go-on grant and the next cap asks the architect'
 }
 
 test_go_on_gives_at_most_n_sessions_and_refuses_stale_answers() {
@@ -3482,11 +3572,15 @@ test_firstmates_stops_stay_with_firstmate
 test_question_that_cannot_be_sent_goes_to_firstmate
 test_stop_question_is_sent_detached
 test_stop_question_lost_on_the_way_goes_to_firstmate
+test_ask_cannot_claim_a_later_stop
+test_ask_claim_excludes_settlement
+test_ask_cannot_send_after_interrupted_handoff
 test_stop_left_part_way_is_settled_by_the_next_pass
 test_go_on_after_a_missing_model_waits_for_the_spec
 test_cap_without_a_model_above_promises_no_step_up
 test_question_keeps_reason_and_answers_within_its_length
 test_go_on_starts_the_next_session
+test_go_on_is_used_by_an_outside_relaunch
 test_go_on_gives_at_most_n_sessions_and_refuses_stale_answers
 test_go_on_sets_hours_and_tokens
 test_cap_on_a_due_step_up_gives_it_after_go_on
