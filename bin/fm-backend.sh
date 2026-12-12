@@ -1507,7 +1507,7 @@ fm_backend_source() {  # <name>
 #   exact task id      routed through <state-dir>/<id>.meta's backend target
 #                      (`window=` normally, `terminal=` for Orca,
 #                      `t3_thread_id=` for T3 Code, `bridge_folder=` for
-#                      bridge) -
+#                      bridge, only the task's own canonical folder) -
 #                      backend-independent, a stored value, NOT re-verified
 #                      against a live backend inventory (matches today's
 #                      behavior: tmux window names can be trusted from meta

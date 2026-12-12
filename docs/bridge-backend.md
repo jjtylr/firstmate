@@ -58,6 +58,7 @@ It then starts the runner detached in its own session and process group, in the 
 A runner that refuses to start, exits, or misses the wait fails the spawn with its last words.
 Any failure after the runner was launched closes it first: a runner that has not yet written this start's state is stopped by the pid spawn launched (the runner answers SIGTERM with its own close, and it starts nothing before its first state file).
 Once that close is proven, the provisional record is undone and a clean lease goes back; when it cannot be proven, the record, naming the runner's incarnation, and the lease stay, so exit and teardown can still reach it.
+The same holds when the backlog refuses to move the item to In flight after the runner took its brief: the runner is closed, and the close proven, before the record is rolled back.
 
 **Steering.** A message (`fm-send.sh`) is a socket `send`; sent mid-turn it joins the turn.
 Escape and Ctrl+C are both the runner's `interrupt`, which ends the turn and keeps the session; the backend has no other keys.
@@ -67,19 +68,21 @@ The composer reads ready when the runner is `idle` or `stopped`.
 **Exit and teardown.** `exit` is the runner's `close`, which ends the session and every process the CLI started.
 Exit and teardown each claim a build closed only on positive proof, all of it:
 
-- the task folder is a real directory holding a state file that parses and lists the processes the runner started;
+- the task folder is a real directory holding a state file that parses and lists the processes the runner started, every entry a process (a pid and its start time);
 - that state file belongs to the runner incarnation the task record names;
 - that runner is gone, and no runner holds the folder's lock;
-- its close is recorded `clean` (an orderly exit always records one; a runner killed without its close records none);
+- its close is recorded `clean` (an orderly exit always records one; a runner killed without its close records none), and the record holds together: the turn ended and nothing is left in its list;
 - no process it recorded, before or after this or any earlier close, still runs as the same process (firstmate keeps what the runner recorded before each close in the folder's `close-watch`, since the runner rewrites its list at the close).
 
-Anything less, an uncertain close, a runner killed without one, a missing state file, or a clean report while a recorded process still runs, refuses with one line saying why, and teardown refuses the same way, even under `--force`, before anything in the worktree is reaped, so Treehouse never hands on a worktree a builder or anything it started may still hold.
+Anything less, an uncertain close, a runner killed without one, a missing state file, a process list that does not read whole after the close, or a clean report while a recorded process still runs, refuses with one line saying why, and teardown refuses the same way, even under `--force`, before anything in the worktree is reaped, so Treehouse never hands on a worktree a builder or anything it started may still hold.
+An absent `close-watch` means no earlier close; one that is unreadable, damaged, or a symlink refuses, since it may be the only record of a process an earlier close left.
 The record and the lease stay until a person inspects the worktree and decides; nothing clears such a refusal on its own.
 Teardown removes the task folder last, once the slot is back and the outcome reported, so a rerun after a later failure still finds the proof.
 
 **Relaunch.** `fm-control.sh relaunch --fresh-conversation`, which the session runner asks for at each new build or review session, starts a new runner on a new SDK session.
 Without it, the replacement runner carries on the recorded session with `--resume <bridge_sdk_session_id>`, memory kept; the id is taken from the task record before the record is rewritten, and the old runner's state file speaks only when the record names none.
 Either way the task folder, the worktree, and the lease stay, and the record gets the new runner's pid, incarnation, and token hash.
+Until the new runner is ready the replacement record keeps the old runner's incarnation, so a replacement that fails before writing its state leaves exit and teardown the close they prove against; one that wrote its state and was closed with proof is recorded in its place.
 `fm-control.sh`'s verbs are unchanged; `resume` stays refused there.
 
 ## Liveness and busy state
@@ -111,6 +114,7 @@ The runner writes its state file only on change, so its file's age says nothing 
 - The watcher, once a poll, writes the fleet ledger's `task.waiting` with key `bridge:ask:<tool-use id>` and `on` `josh`, and the closing record (`on` null) when the ask ends ([`fleet-ledger.md`](fleet-ledger.md#waits-firstmates-scripts-know)); the key last written is kept in the task folder's `ledger-ask`.
 - The wedge ladder treats the wait as a wait and never reports the quiet transcript as a wedge.
 - A runner that does not answer is never read as waiting: the wedge ladder escalates it as a possible wedge, and an unreadable state file or a silent runner neither opens nor closes the ledger's wait.
+- A missing state file is no proof the ask ended: the runner's own answer on its socket decides, and with no answer the wait stays as it was.
 
 `state/<id>.status` stays the builder's own report; nothing here writes it.
 
