@@ -416,6 +416,25 @@ EOF
   pass "flag on: a script's wait is recorded once, clearing one that is not open writes nothing, and cleanup closes every wait still open before its own record"
 }
 
+test_script_wait_takes_its_time() {
+  local rc=0
+  make_case on-wait-at on
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" stopped "$TASK" 'the cap is reached' 1790000500 || fail "could not record a stop"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run architect --at 1790000500 || fail "could not open a timed wait"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run firstmate --at 1790000500 || fail "could not move a timed wait"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run clear --at 1790000900 || fail "could not close a timed wait"
+  assert_equals "$(cat <<EOF
+["build.stopped",null,null,1790000500]
+["task.waiting","fm:run","architect",1790000500]
+["task.waiting","fm:run","firstmate",1790000500]
+["task.waiting","fm:run",null,1790000900]
+EOF
+)" "$(ledger_rows '[.event, .key, .on, .at]')" "a script's wait opens, moves, and closes at the times it names"
+  in_home "$ROOT/bin/fm-fleet-ledger.sh" waiting "$TASK" fm:run firstmate --at soon 2>/dev/null || rc=$?
+  assert_equals 2 "$rc" 'a time that is not a number is a usage error'
+  pass "flag on: waiting --at records the wait at the time it names, as a stop's own time"
+}
+
 test_bridge_ask_wait_key() {
   local out rc key
   make_case on-bridge-ask on
@@ -553,6 +572,7 @@ test_worker_status_line_with_the_flag_absent
 test_flag_off_writes_nothing
 test_tagged_worker_status_lines_open_and_close_waits
 test_cleanup_closes_waits_left_open
+test_script_wait_takes_its_time
 test_bridge_ask_wait_key
 test_review_worker_takes_the_spec_of_what_it_reviews
 test_review_worker_reads_the_spec_a_pull_request_closes
