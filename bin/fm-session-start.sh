@@ -26,6 +26,22 @@
 # ORDERING, and why LOCK now runs before BOOTSTRAP (the old AGENTS.md order
 # was bootstrap-then-lock):
 #
+#   0. start page   - the Bridge's start page for this home's mate, printed
+#                      whole as the digest's first section, on every digest
+#                      kind (a new session, a /clear or compaction re-emit, a
+#                      secondmate's own start) and in a read-only session too,
+#                      because reading it changes nothing. It is the record of
+#                      the captain's cards, answers, outcomes, and what merged
+#                      and closed, so a fresh conversation starts from it rather
+#                      than from its own notes. bin/fm-bridge-chat.py start-page
+#                      owns the request and what counts as a page; this script
+#                      bounds the call to 5 seconds. A home with no Bridge chat
+#                      (config/bridge-chat with url= and lead=) prints nothing at
+#                      all. A page that could not be read leaves one line saying
+#                      so and telling the session to check the Bridge before
+#                      asking the captain for anything; the start goes on as
+#                      without it. A session that holds the lock then records
+#                      the conversation's start in state/start-page.json (below).
 #   1. lock          - acquire the per-home session lock FIRST, before any
 #                       mutating step runs.
 #   1b. home role    - the resolved firstmate-repository role line
@@ -70,7 +86,7 @@
 #                       script points back to the emitted harness supervision
 #                       block and deliberately never arms the watcher itself.
 #
-# Those ten names are also the runtime-bound stage list below, so a truncated
+# Those eleven names are also the runtime-bound stage list below, so a truncated
 # startup can name exactly which of them never ran - and the parent banners
 # EVERY nonzero child exit, not only the bound: a child that dies or is killed
 # mid-stage must never truncate the digest silently.
@@ -82,7 +98,9 @@
 # entire FM_SESSION_START_TIMEOUT and truncate the digest, so a slow network
 # could cost the work queue itself.
 # So no step between here and the last line below makes an external-network
-# call. The five that did - `gh auth status`, secondmate liveness, secondmate
+# call, with one bounded exception: the start page (step 0), which a fresh
+# conversation must read before anything else, gets 5 seconds and never more,
+# and is never requested by a home without a Bridge chat. The five that did - `gh auth status`, secondmate liveness, secondmate
 # convergence, pending remote handoff delivery, and the fleet-sync fetch - are
 # started as one detached bounded worker right after the lock (step 1) and
 # harvested at step 7 without ever blocking on it. The bounded inactive-outcome
@@ -255,8 +273,10 @@
 #             lock was refused), any truncation notice, the file's path and size,
 #             and the instruction to read the whole file before acting. A digest
 #             that fits in FM_SESSION_START_POINTER_MIN characters (default 9000)
-#             is printed whole as before. Read check: the digest carries
-#             read-check words spread through it - after the fleet state, after
+#             is printed whole as before, unless it holds the start page, which
+#             always goes to the file. Read check: the digest carries
+#             read-check words spread through it - after the start page, when one
+#             was printed, after the fleet state, after
 #             each of data/captain.md, data/captain-shared.md, and
 #             data/learnings.md, and at the end - and the words actually written
 #             are recorded with the session id in
@@ -281,6 +301,15 @@
 #             current AGENTS.md to print before the bulky digest. The baseline
 #             remains immutable so every later drifted compaction refreshes
 #             again, while an equal baseline emits no instruction refresh.
+#
+# state/start-page.json: written atomically by a session that holds the lock,
+# right after the lock step, for the Bridge status file the main keeper writes.
+# One JSON object: "v" 1, "written_at" (now), "began_at" (when this
+# conversation began: now for a startup, new, clear, or unnamed source or for a
+# different lock owner, otherwise the recorded one, so a compaction keeps its
+# conversation's start), "read_page" (true when the page was printed whole,
+# false when it could not be read, null when the home has no Bridge chat),
+# "source", "lock_pid", and "session_id" (null when unknown).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -394,7 +423,9 @@ print_read_check() {
 # The ordered stage list is the contract behind the truncation banner: the child
 # names the stage it is entering, and the parent reports every stage at or after
 # that one as never emitted. Keep it in the exact order the digest prints.
-SESSION_START_STAGES='lock role bootstrap wake-queue supervision-instructions read-once fleet-state network-checks context next-step'
+START_PAGE_VERSION_LINE='<!-- ripplez-start-page v1 -->'
+START_PAGE_TIMEOUT=5
+SESSION_START_STAGES='start-page lock role bootstrap wake-queue supervision-instructions read-once fleet-state network-checks context next-step'
 
 stage() {  # <stage-name>: breadcrumb for the parent's truncation banner
   [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] || return 0
@@ -438,11 +469,12 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
   fi
   READ_CODES=
   if [ -n "$REPORT_FILE" ]; then
-    READ_CODES="$(read_check_word) $(read_check_word) $(read_check_word) $(read_check_word)"
+    READ_CODES="$(read_check_word) $(read_check_word) $(read_check_word) $(read_check_word) $(read_check_word)"
     exec 3>&1 1>"$REPORT_FILE"
   fi
   export FM_SESSION_START_READ_CODES="$READ_CODES"
   export FM_SESSION_START_LOCK_NOTE="$LOCK_NOTE_FILE"
+  export FM_SESSION_START_SESSION_ID="$POINTER_SESSION_ID"
   if [ "$REEMIT" -eq 1 ]; then
     if [ -n "$SESSION_SOURCE" ]; then
       fm_run_timed "$SESSION_START_BUDGET" \
@@ -514,7 +546,10 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
   READ_CHECK_FILE="$READ_CHECK_PREFIX$POINTER_KEY"
   LOCK_NOTE=$(cat "$LOCK_NOTE_FILE" 2>/dev/null || true)
   rm -f "$LOCK_NOTE_FILE" 2>/dev/null || true
-  if [ "$REPORT_CHARS" -le "$POINTER_MIN" ]; then
+  # The start page always goes through the file the session must read and
+  # confirm, never through the hook's printed output, whatever its size.
+  if [ "$REPORT_CHARS" -le "$POINTER_MIN" ] \
+    && ! grep -qxF "$START_PAGE_VERSION_LINE" "$REPORT_FILE" 2>/dev/null; then
     rm -f "$READ_CHECK_FILE" 2>/dev/null || true
     cat "$REPORT_FILE"
     exit 0
@@ -908,6 +943,39 @@ EOF
   fi
 }
 
+# write_start_page_record: state/start-page.json (see this file's header).
+write_start_page_record() {
+  local record="$STATE/start-page.json" lock_pid now began source session tmp
+  lock_pid=$(cat "$STATE/.lock" 2>/dev/null || true)
+  fm_session_pid_valid "$lock_pid" || return 0
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  began=$now
+  case "$SESSION_SOURCE" in
+    startup|new|clear|'') ;;
+    *)
+      if [ -f "$record" ] && [ ! -L "$record" ] \
+        && [ "$(sed -n 's/^  "lock_pid": \([0-9][0-9]*\),*$/\1/p' "$record" 2>/dev/null)" = "$lock_pid" ]; then
+        began=$(sed -n 's/^  "began_at": "\([0-9TZ:-]*\)",*$/\1/p' "$record" 2>/dev/null)
+        [ -n "$began" ] || began=$now
+      fi
+      ;;
+  esac
+  source=null
+  case "$SESSION_SOURCE" in
+    ''|*[!A-Za-z0-9_-]*) ;;
+    *) source="\"$SESSION_SOURCE\"" ;;
+  esac
+  session=$(printf '%s' "${FM_SESSION_START_SESSION_ID:-}" | tr -cd 'A-Za-z0-9-' | cut -c1-64)
+  if [ -n "$session" ]; then session="\"$session\""; else session=null; fi
+  tmp=$(mktemp "$STATE/.start-page.json.XXXXXX" 2>/dev/null) || return 0
+  if printf '{\n  "v": 1,\n  "written_at": "%s",\n  "began_at": "%s",\n  "read_page": %s,\n  "source": %s,\n  "lock_pid": %s,\n  "session_id": %s\n}\n' \
+    "$now" "$began" "$START_PAGE_READ" "$source" "$lock_pid" "$session" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$record" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+}
+
 AGENTS_START_HASH=
 if [ "$REEMIT" -eq 0 ] && [ "$SESSION_SOURCE" = startup ]; then
   AGENTS_START_HASH=$(hash_file_sha256 "$FM_ROOT/AGENTS.md" 2>/dev/null || true)
@@ -932,6 +1000,51 @@ if [ "$REEMIT" -eq 1 ]; then
 else
   section "SESSION START - $FM_HOME"
 fi
+
+# --- 0. start page -------------------------------------------------------
+# See this file's ORDERING note. Read-only safe, so it runs before the lock.
+stage start-page
+START_PAGE_READ=null
+if [ -e "$CONFIG/bridge-chat" ]; then
+  START_PAGE_OUT=$(mktemp "${TMPDIR:-/tmp}/fm-start-page.XXXXXX" 2>/dev/null) || START_PAGE_OUT=
+  START_PAGE_ERR=$(mktemp "${TMPDIR:-/tmp}/fm-start-page-err.XXXXXX" 2>/dev/null) || START_PAGE_ERR=
+  START_PAGE_RC=1
+  if [ -n "$START_PAGE_OUT" ] && [ -n "$START_PAGE_ERR" ]; then
+    START_PAGE_RC=0
+    fm_run_timed "$START_PAGE_TIMEOUT" env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+      FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-bridge-chat.py" start-page \
+      < /dev/null > "$START_PAGE_OUT" 2> "$START_PAGE_ERR" || START_PAGE_RC=$?
+  fi
+  START_PAGE_REASON=
+  case "$START_PAGE_RC" in
+    0|3) ;;
+    124) START_PAGE_REASON="the Bridge did not answer within $START_PAGE_TIMEOUT seconds" ;;
+    *)
+      [ -z "$START_PAGE_ERR" ] || START_PAGE_REASON=$(head -n 1 "$START_PAGE_ERR" 2>/dev/null | cut -c1-200)
+      [ -n "$START_PAGE_REASON" ] || START_PAGE_REASON="its reader stopped with exit $START_PAGE_RC"
+      ;;
+  esac
+  if [ "$START_PAGE_RC" -eq 0 ]; then
+    START_PAGE_READ=true
+    section "START PAGE (from the Bridge)"
+    cat <<'PAGE_INTRO'
+Read this first. Where a note of yours disagrees with this page, the note is wrong:
+correct it. The Bridge is right about the captain's cards, the captain's answers and
+their outcomes, and what merged and closed; this home is right about what its
+workers are doing and the holds it applied; the inbox is right about the messages to
+act on. The page was read once for this start: do not fetch it again.
+
+PAGE_INTRO
+    cat "$START_PAGE_OUT"
+    print_read_check 1
+  elif [ "$START_PAGE_RC" -ne 3 ]; then
+    START_PAGE_READ=false
+    printf "\nSTART PAGE: the Bridge's start page could not be read (%s), so check the Bridge before asking the captain for anything.\n" \
+      "$START_PAGE_REASON"
+  fi
+  rm -f "$START_PAGE_OUT" "$START_PAGE_ERR" 2>/dev/null || true
+fi
+
 # --- 1. lock -----------------------------------------------------------
 stage lock
 subsection "LOCK"
@@ -962,6 +1075,7 @@ if [ "$LOCK_RC" -ne 0 ]; then
   } | tee "$LOCK_NOTE_OUT"
 fi
 REBUILDING_SESSION_PID=$(fm_harness_ancestry_pid 2>/dev/null || true)
+[ "$READ_ONLY" -eq 1 ] || write_start_page_record
 print_agents_refresh_if_required "$REBUILDING_SESSION_PID"
 
 # --- 1b. home role -------------------------------------------------------
@@ -1154,6 +1268,10 @@ fi
 # a stage that never ran, which the truncation banner names by stage.
 stage read-once
 section "READ-ONCE CONTRACT"
+if [ "$START_PAGE_READ" = true ]; then
+  printf 'The START PAGE section at the top was read from the Bridge for this start: do not\n'
+  printf 'fetch it again. Where a note disagrees with it, correct the note.\n'
+fi
 if [ "$COMPACT_REEMIT" -eq 1 ]; then
   cat <<'EOF'
 This context re-emit prints the lock, wake queue, away posture, and network
@@ -1253,7 +1371,7 @@ for status in "$STATE"/*.status; do
   print_status_tail "$status"
 done
 [ "$ORPHAN_STATUS_FOUND" -eq 1 ] || printf '(none)\n'
-print_read_check 1
+print_read_check 2
 
 subsection "AFK"
 # The away posture is the record (bin/fm-afk-contract.sh); the legacy flag
@@ -1334,11 +1452,11 @@ section "CONTEXT"
 print_file_or_absent "$DATA/projects.md" "data/projects.md"
 print_file_or_absent "$DATA/secondmates.md" "data/secondmates.md"
 print_file_or_absent "$DATA/captain.md" "data/captain.md"
-print_read_check 2
-print_file_or_absent "$DATA/captain-shared.md" "data/captain-shared.md (shared, main-authoritative, read-only in secondmate homes)"
 print_read_check 3
-print_file_or_absent "$DATA/learnings.md" "data/learnings.md"
+print_file_or_absent "$DATA/captain-shared.md" "data/captain-shared.md (shared, main-authoritative, read-only in secondmate homes)"
 print_read_check 4
+print_file_or_absent "$DATA/learnings.md" "data/learnings.md"
+print_read_check 5
 if [ -e "$CONFIG/pr-follow" ]; then
   printf 'PR following is enabled: for follow or unfollow requests, read %s/docs/configuration.md (Explicit PR follows).\n' "$FM_ROOT"
 fi

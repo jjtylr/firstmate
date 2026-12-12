@@ -68,6 +68,14 @@ behaves exactly as before and an inbox reply to a Bridge note is recorded but re
 A line this file does not know, or a malformed value, turns the sink off and is reported by
 `status`.
 
+START PAGE. `start-page` reads this home's start page, GET <url>/api/mates/<lead>/start-page,
+for the session-start digest (bin/fm-session-start.sh, which bounds the whole call to 5 seconds).
+The page is printed only when the Bridge answered 200 with UTF-8 text of at most 64 KiB whose
+first line is the version it knows, `<!-- ripplez-start-page v1 -->`; anything else is a failure
+with a short reason, and what was read is not shown, because a page of an unknown version reads
+as not known. A home with no config/bridge-chat, a file the sink does not take, or no `lead=`
+has no start page: the command prints nothing and exits 3.
+
 STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
 sender.lock, last-error, sent (the message ids this sender posted, newest 500), sent-keys (the
 keys of the keyed notices it delivered, every one, never trimmed), notice.lock, turn.json, and writing (the mirror state the chat was last told). Every record is written beside its target
@@ -81,10 +89,12 @@ Usage:
   fm-bridge-chat.py notice --key <key>             text on stdin
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
+  fm-bridge-chat.py start-page
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
 on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
 (KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
-post that may clear; status prints the sink's configuration, queue and last error.
+post that may clear; status prints the sink's configuration, queue and last error; start-page
+exits 0 with the page on stdout, 1 with the reason on stderr, or 3 when no Bridge chat is named.
 
 Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
 FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`);
@@ -113,6 +123,9 @@ NOTE_LIMIT = 20000
 PART_ROOM = NOTE_LIMIT - 40
 SENT_KEEP = 500
 TIMEOUT = 10
+# The session start bounds the whole call to 5 seconds; this per-read limit only stops a
+# call made by hand from waiting for ever.
+START_PAGE_TIMEOUT = 10
 SKEW = 1.0
 BACKOFF_FIRST = int(os.environ.get("FM_BRIDGE_CHAT_BACKOFF_SECONDS") or 15)
 BACKOFF_MAX = 300
@@ -479,6 +492,42 @@ def request(base: str, method: str, path: str, body: dict | None = None) -> obje
     return payload
 
 
+START_PAGE_VERSION = "<!-- ripplez-start-page v1 -->"
+START_PAGE_MAX_BYTES = 64 * 1024
+
+
+def cmd_start_page() -> int:
+    """Print this home's start page from the Bridge (START PAGE in the docstring)."""
+    settings, problem = read_config()
+    if problem or not settings.get("lead"):
+        return 3
+    url = f"{settings['url']}/api/mates/{settings['lead']}/start-page"
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "text/markdown"})
+    try:
+        with urllib.request.urlopen(req, timeout=START_PAGE_TIMEOUT) as response:  # noqa: S310
+            raw = response.read(START_PAGE_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        print(f"the Bridge answered {exc.code}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        print(f"the Bridge could not be reached: {reason}", file=sys.stderr)
+        return 1
+    if len(raw) > START_PAGE_MAX_BYTES:
+        print("the page was longer than 64 KiB", file=sys.stderr)
+        return 1
+    try:
+        page = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        print("the page was not UTF-8 text", file=sys.stderr)
+        return 1
+    if page.split("\n", 1)[0].rstrip("\r") != START_PAGE_VERSION:
+        print("the page carried no version this home knows", file=sys.stderr)
+        return 1
+    sys.stdout.write(page if page.endswith("\n") else page + "\n")
+    return 0
+
+
 def messages(base: str, slug: str) -> list[dict] | None:
     """A board's messages, or None when it cannot be read (a missing chat has none yet)."""
     try:
@@ -710,6 +759,8 @@ def main(argv: list[str]) -> int:
         return cmd_send(bool(args))
     elif command == "status" and not args:
         cmd_status()
+    elif command == "start-page" and not args:
+        return cmd_start_page()
     elif command in ("-h", "--help"):
         print(__doc__)
     else:

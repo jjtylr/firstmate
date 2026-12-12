@@ -9,7 +9,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 
 ## Done when
 
-- [ ] 3. Start page first in every fresh start's digest
+- [x] 3. Start page first in every fresh start's digest
 - [ ] 4. Main keeper and the Bridge status file
 
 ## Plan
@@ -160,11 +160,25 @@ Nothing in this test touches the live home, the live Rex server, launchd, or any
 - `stop` really stops main (SIGTERM to the verified lock owner); passes never do.
 - The keeper pins `PATH`, keeps main's recorded account, and passes one first prompt so the new session takes a first turn.
 
+- Item 3 (built in session 2): the request lives in `bin/fm-bridge-chat.py start-page`, not a new shell library with curl, because that script already owns `config/bridge-chat`'s parser; one owner for the address. `bin/fm-session-start.sh` bounds the whole call to 5 seconds with `fm_run_timed`, and the Python per-read timeout is 10 seconds so the outer bound alone decides (a 5-second inner timeout raced it and gave an unstable reason).
+- Item 3: the read-once line about the page is printed only when a page was printed, so a home with no Bridge prints no new text at all.
+- Item 3: in Claude pointer mode a digest holding the page always goes to the report file, even when it would fit the hook output, so the page is never in the hook's printed output.
+- Item 3: `state/start-page.json` keeps `began_at` across a compaction by the same lock owner; a startup, new, clear, or unnamed source starts a new conversation.
+- Item 3: on non-Claude primaries a compact re-emit prints the page whole too (at most 6,000 characters by contract); this can push a compact re-emit past 10,000 characters on those harnesses.
+
 ## Open questions for the build
 
 - Whether `rex server start` honors `REX_SERVER` for a private socket; if it does not, the D6 server-restart case uses a stand-in `rex` wrapper for that one call and the plan's note says so.
 - How the stand-in `claude` keeps `fm-inbox.sh ready` at `can_receive` without a real watcher (a fresh `.last-watcher-beat` and `FM_SUPERVISION_MODEL` in the test), to be settled against `fm_watcher_supervision_verdict`.
 
+## Item 3 checks (session 2)
+
+- `bash tests/fm-session-start-page.test.sh`: 5 of 5 ok (D5).
+- `bash tests/fm-bridge-chat.test.sh`: 22 ok. `bash tests/fm-sessionstart-nudge.test.sh`: 25 ok.
+- `bash tests/fm-session-start.test.sh`: first run stopped at `concurrent session-lock acquisition produced 2 winners`, a test of `bin/fm-lock.sh` alone, which this change does not touch; rerun recorded in the PR.
+- `shellcheck -x` on the changed scripts: clean.
+- `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, which goes before the merge.
+
 ## Last good commit
 
-None yet (plan only).
+Item 3: see the branch tip commit "Start page first in every fresh start's digest".
