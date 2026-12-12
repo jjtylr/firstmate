@@ -279,6 +279,20 @@ Checks for round 1 (at ca8b705d or later; logs under the task's data folder, `ru
   `fm-teardown` stopped at its 25-minute limit after 130 cases (133 results) passed; its 42 remaining cases then passed alone from a temporary, uncommitted copy (651 s), as firstmate's steer asked.
 - `bin/fm-lint.sh --fast` on every changed script and test: clean.
 
+## Review round 2 as fixed (session 5)
+
+- **R2.1.** `fm_backend_bridge_process_lines` reads a state file's process list whole or fails: every entry an object with a positive integer pid and a one-line start time.
+  `fm_backend_bridge_close_watch` tells an absent journal (no earlier close) from a symlinked, unreadable or damaged one, which refuses; it is read (and so checked) before it is written to.
+  The final state must read whole after the close (a failed read is never an empty list), and a clean close must hold together: turn `closed` or `failed`, `left` and `processes` empty, as the runner writes it.
+  The close result now comes from the state file only for that check; the socket answer is still read for the refusal's wording.
+- **R2.2.** One check, `fm_backend_bridge_folder_of_meta`, serves both `fm_backend_target_of_meta` and endpoint validation.
+  Decision: a misplaced pointer resolves to no target, never to the `window=` alias, so fm-send.sh, the watcher and crew state never reach another home's runner; the resolver returns 0 with nothing printed, since `fm-send.sh` runs under `set -e` and its callers already test for an empty target.
+- **R2.3.** When the backlog refuses the In flight move after the brief, spawn closes the runner and proves it before the rollback; an unproven close keeps the record and lease with a message naming `fm-control.sh <id> exit`.
+- **R2.4.** The replacement record keeps the old `bridge_incarnation` until the new runner is recorded; an abort that proves a relaunch replacement's close records that replacement's incarnation.
+- **R2.5.** With the task folder present and no state file, `fm_backend_bridge_open_ask` asks the runner's socket: an ask it shows is open (0), none shown is none (1), no answer is unknown (2).
+  A missing task folder still reads as none, as before (teardown's `cleaned_up` closes any wait).
+- Each new test was checked to fail against the code before its fix.
+
 ## Last good commit
 
 Round 1 fixed through the commit that carries this note.
@@ -303,6 +317,7 @@ Round 1 fixed through the commit that carries this note.
 - Session 2 (build item 7, Opus 5.5): built the adapter, dispatcher arms, spawn, control and teardown paths, the fake runner and D10's suite, the live bad-reference test, the docs, and ran the two real checks.
 - Session 3 (build item 8, Opus 5.5): the ask's ledger wait, crew state and wedge deferral, the bridge interrupt's idle record, the fake runner's ask, D11's live comparison, and the docs.
 - Session 4 (review round 1, Opus 5.5): findings R1.1 to R1.21.
+- Session 5 (review round 2, Opus 5.5): findings R2.1 to R2.5.
 
 ## Last good commit (before round 1)
 
