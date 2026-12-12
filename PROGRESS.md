@@ -285,3 +285,15 @@ Item 4: 0d864843 "Main keeper: start main again when it is gone, and write the B
 - `shellcheck -x` on every changed script: clean. `bin/fm-doc-audience-check.sh`: only `unclassified: PROGRESS.md`.
 
 Last good commit: the commit that adds this section.
+
+## Review round 2 checks (session 5)
+
+- `FM_TEST_RIPPLEZ=<private ripplez clone> bash tests/fm-main-keeper.test.sh`: 25 of 25 ok, rc 0, every written status file through ripplez `mate_status.read_file`. New cases: an empty process view is no proof (R2.2); the restored shell is read under the claim lock, and a lost start is closed only while the other owner still holds (R2.3); the pass lock names the pass, so killing the outer tick lets no second pass in (R2.4); the claim lock is held only seconds around a hanging launch (R2.10); a lost launch answer is found by its label, and no window is asked for without its record (R2.11); torn failure rows do not count (R2.6); the conversation record must be the same process (R2.8); install and unload with an unreadable or stuck launchctl (R2.9).
+- `bash tests/fm-session-lock-ancestry.test.sh`: 35 ok, rc 0, including the new incarnation case (R2.1, R2.5).
+- `bash tests/fm-session-start-page.test.sh`: 5 of 5 ok, including a read-check word printed only once recorded (R2.7).
+- Run by name: `fm-session-start` 71 ok; `fm-sessionstart-nudge` 25 ok; `fm-backend-rex` 42 ok (the Rex test guard now allows `window rename` in test sessions); `fm-bridge-chat` 22 ok; `fm-claude-main` 4 ok; `fm-watcher-lock` 72 ok; `fm-session-lock-windows-consumers` 4 ok.
+- `tests/fm-session-lock-ps-denied.test.sh`: 22 ok, 1 failing (`control-byte routes disagree`), the same ps rendering failure as round 1, which fails without this branch's change too.
+- `shellcheck -x` on every changed script: clean.
+- Main had no new commits to take in.
+
+Last good commit: the commit that adds this section.
