@@ -90,6 +90,12 @@ case " \$* " in
     fi ;;
 esac
 case " \$* " in
+  *" session.view "*)
+    # A session view that answers, with exit 0, something other than a sound
+    # view: cut short, empty, HTML, or JSON with no windows list.
+    if [ -f "$W/view-reply" ]; then cat "$W/view-reply"; exit 0; fi ;;
+esac
+case " \$* " in
   *" window new "*)
     # A launch that hangs before Rex sees it, or whose answer is lost after
     # Rex opened the window.
@@ -719,6 +725,42 @@ test_a_launch_whose_answer_is_lost_is_found_not_repeated() {
   pass "a launch whose answer is lost is found by its label, never repeated"
 }
 
+# Whether a lost launch opened a window has three answers, not two: "no such
+# window" only from a view Rex returned with exit 0 that parsed and had its
+# windows list without the label. A reply cut short, empty, HTML, or JSON with
+# no windows list is "not known": past the grace period the record stays, no
+# second window opens, and the status file says why.
+test_an_unparsable_window_list_is_not_proof_the_launch_failed() {
+  local home reply n=0
+  home=$(new_home badview)
+  printf 'late\n' >"$home/standin-mode"
+  : >"$W/lose-launch-reply"
+  keeper "$home" tick
+  rm -f "$W/lose-launch-reply"
+  [ -f "$home/state/main-keeper/pending" ] || fail "a launch whose answer was lost left no record"
+  for reply in '{"session_id": "x", "windows": [' '' '<html><body>502 Bad Gateway</body></html>' '{"session_id": "x"}'; do
+    n=$((n + 1))
+    printf '%s' "$reply" >"$W/view-reply"
+    FM_KEEPER_LAUNCH_GRACE_SECONDS=0 keeper "$home" tick
+    rm -f "$W/view-reply"
+    [ -f "$home/state/main-keeper/pending" ] || fail "view reply $n dropped the launch record"
+    [ -z "$(sed -n 's/^target=//p' "$home/state/main-keeper/pending")" ] || fail "view reply $n named a window"
+    assert_equals 0 "$(events "$home" failed)" "view reply $n counted the launch as failed"
+    assert_equals 1 "$(events "$home" started)" "view reply $n led to a second start"
+    assert_equals 1 "$(launch_windows "$home")" "view reply $n led to a second window"
+    assert_equals starting "$(status_field "$home" 'd["start"]["state"]')" "view reply $n: the start should still read as starting"
+    assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "could not be read" "view reply $n: the status file did not say why"
+    check_with_reader "$home" starting
+  done
+  : >"$home/go"
+  rex_test_wait_for 150 lock_live "$home" || fail "the window Rex opened never ran main"
+  settle "$home"
+  assert_equals 1 "$(events "$home" started)" "the found launch was started again"
+  assert_equals 1 "$(launch_windows "$home")" "the found launch has a second window"
+  assert_equals 1 "$(events "$home" ok)" "the found start was not recorded as a success"
+  pass "a window list that is cut short, empty, HTML, or has no windows is not known, never proof the launch failed"
+}
+
 launch_labeled() {  # <home>: windows still carrying a launch label firstmate-k<launch>
   rex_test_cli api call -s "$(cat "$1/.rex-session")" session.view \
     | jq -r '[(.windows // [])[]? | select((.label // "") | test("^firstmate-k[0-9]+$"))] | length'
@@ -979,6 +1021,7 @@ test_a_backward_wall_clock_does_not_stretch_the_claim_lock
 test_a_hanging_cleanup_never_holds_the_claim_lock
 test_a_launch_whose_answer_is_lost_is_found_not_repeated
 test_a_failed_record_after_launch_keeps_the_window_findable
+test_an_unparsable_window_list_is_not_proof_the_launch_failed
 test_no_launch_without_its_record
 test_failed_starts_and_their_limits
 test_a_damaged_start_log_is_ignored_and_dropped

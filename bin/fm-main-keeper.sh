@@ -470,9 +470,13 @@ alive_at() {
 # (`session=`, empty for a new session of this home's label). Once Rex's
 # answer names the block, `target=` and `window=` are added and, only once
 # that is recorded, the window is relabeled `firstmate`. A pass that finds a record with no target looks for
-# that label (pending_resolve): found, the record is completed; read in full
-# and not found once LAUNCH_GRACE_SECONDS have passed, Rex made no window and
-# it is a failed start; a read that fails decides nothing. So a lost or late
+# that label (pending_resolve), and gets one of three answers: found, the
+# record is completed; no such window - every view Rex returned with exit 0,
+# parsed, had its windows list, and the label is not in it - once
+# LAUNCH_GRACE_SECONDS have passed, Rex made no window and it is a failed
+# start; anything else (a failed call, or a reply cut short, empty, not JSON,
+# or with no windows list) is not known, past the grace period too: the record
+# stays, no window is asked for, and the status file says why. So a lost or late
 # answer never leads to a second window, and a record that cannot be written
 # means no window is asked for.
 LAUNCH_GRACE_SECONDS=${FM_KEEPER_LAUNCH_GRACE_SECONDS:-60}
@@ -495,7 +499,10 @@ finish_window() {
 
 # pending_resolve: for a launch record with no target, look for its window.
 # Returns 0 when the record has (or now has) a target, 1 when every candidate
-# session was read and none holds it, and 2 when that could not be read.
+# session was read and none holds it, and 2 when that is not known. Only a
+# view Rex returned with exit 0 that parsed and has its windows list counts
+# as read; a reply cut short, empty, not JSON, or with no windows list is not
+# known, so it never lets a lost launch be taken for one that failed.
 pending_resolve() {
   local launch session at sessions sid view found wid bid unread=0
   [ -z "$(kv "$DIR/pending" target)" ] || return 0
@@ -514,9 +521,18 @@ pending_resolve() {
       unread=1
       continue
     fi
-    found=$(printf '%s' "$view" | jq -r --arg l "$TAB-k$launch" \
-      '[(.windows // [])[]? | select(.label == $l) | [.window_id, ([.layers[]?.blocks[]?.block_id][0] // "")] | join(" ")][0] // empty' 2>/dev/null)
-    [ -n "$found" ] || continue
+    if ! found=$(printf '%s' "$view" | jq -er --arg l "$TAB-k$launch" '
+        if type == "object" and (.windows | type) == "array" then
+          ([.windows[] | select(type == "object" and .label == $l)
+            | [(.window_id // ""), ([.layers[]?.blocks[]?.block_id][0] // "")] | join(" ")][0]
+           // "none") | "window \(.)"
+        else error("no windows list") end' 2>/dev/null) \
+      || [ "$(printf '%s\n' "$found" | grep -c .)" -ne 1 ]; then
+      unread=1
+      continue
+    fi
+    found=${found#window }
+    [ "$found" != none ] || continue
     read -r wid bid <<<"$found"
     [ -n "$bid" ] || { unread=1; continue; }
     write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s\ntarget=%s\nwindow=%s' \
@@ -974,6 +990,9 @@ pending_no_owner() {
       if [ "$prc" -eq 1 ] && [ $((t - ${pending_at:-0})) -ge "$LAUNCH_GRACE_SECONDS" ]; then
         log_event failed "${pending_at:-$t} Rex did not open a window for it"
         rm -f -- "$DIR/pending"
+      elif [ "$prc" -eq 2 ]; then
+        state=starting
+        reason="whether Rex opened a window for its start could not be read, so the keeper waits rather than open a second"
       else
         state=starting reason=
       fi
