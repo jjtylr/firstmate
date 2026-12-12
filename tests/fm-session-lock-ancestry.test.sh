@@ -1847,7 +1847,13 @@ test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
   got=$(inspect)
   [ "$got" = 'held blocks' ] || fail "a live owner whose record matches, with a backdated file, read as '$got'"
   touch "$dir/state/.lock"
-  printf '%s Thu Jan  1 00:00:00 2026\n' "$holder" > "$dir/state/.lock-incarnation"
+  # A real start time of this host's kind that is not the holder's.
+  local other_start
+  case "$start" in
+    proc-starttime=*) other_start="proc-starttime=$(( ${start#proc-starttime=} + 1 ))" ;;
+    *) other_start='Thu Jan  1 00:00:00 2026' ;;
+  esac
+  printf '%s %s\n' "$holder" "$other_start" > "$dir/state/.lock-incarnation"
   got=$(inspect)
   [ "$got" = 'stale reclaimable' ] || fail "a reused pid whose start differs from the record, with a fresh file, read as '$got'"
   printf '%s %s\n' "$(( holder + 1 ))" "$start" > "$dir/state/.lock-incarnation"
@@ -1856,12 +1862,30 @@ test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
   # A record naming the live pid with a start value that is not a well-formed
   # start time of the same shape proves nothing, so the live owner still holds.
   local garbage
-  for garbage in 'garbage' 'x' '0' 'proc-starttime=12' 'Sat Dec 12 13:06:41' 'Thu Jan  1 00:00:00 2026 extra'; do
-    printf '%s %s
-' "$holder" "$garbage" > "$dir/state/.lock-incarnation"
+  # The rule is that both values must parse as real start times of the same
+  # kind (ps dates: a real calendar day and clock time with its own weekday;
+  # Linux ticks: whole numbers), so the table holds impossible, empty, cut
+  # short, rolled-over and other-kind values, whichever kind this host reads.
+  local other_kind
+  case "$start" in
+    proc-starttime=*) other_kind='Thu Jan  1 00:00:00 2026' ;;
+    *) other_kind='proc-starttime=12' ;;
+  esac
+  for garbage in 'garbage' 'x' '0' '' "$other_kind" 'proc-starttime=' 'proc-starttime=1.5' \
+    'Thu Jan 99 99:99:99 2026' 'Thu Jan  1 24:00:00 2026' 'Thu Jan  1 00:60:00 2026' \
+    'Mon Feb 30 00:00:00 2026' 'Sun Feb 29 00:00:00 2026' 'Thu Jan  0 00:00:00 2026' \
+    'Mon Jan  1 00:00:00 2026' 'Thu Jan  1 00:00' 'Thu Jan  1' 'Sat Dec 12 13:06:41' \
+    'Xyz Jan  1 00:00:00 2026' 'Thu Foo  1 00:00:00 2026' 'Thu Jan  1 00:00:00 2026 extra'; do
+    printf '%s %s\n' "$holder" "$garbage" > "$dir/state/.lock-incarnation"
     got=$(inspect)
     [ "$got" = 'held blocks' ] || fail "a record with the live pid and start value '$garbage' was taken as proof of reuse: '$got'"
   done
+  # An unreadable record proves nothing either.
+  printf '%s %s\n' "$holder" "$other_start" > "$dir/state/.lock-incarnation"
+  chmod 000 "$dir/state/.lock-incarnation"
+  got=$(inspect)
+  chmod 600 "$dir/state/.lock-incarnation"
+  [ "$got" = 'held blocks' ] || fail "an unreadable incarnation record was taken as proof of reuse: '$got'"
   # A real acquisition: refused against the matching record, taken against a
   # record of another incarnation, and it records its own incarnation first.
   printf '%s %s\n' "$holder" "$start" > "$dir/state/.lock-incarnation"
@@ -1874,7 +1898,12 @@ test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
   env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
     "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
   expect_code 1 "$rc" "fm-lock.sh took a lock from its live owner on a garbage start value: $(cat "$dir/state/acquire.out")"
-  printf '%s Thu Jan  1 00:00:00 2026\n' "$holder" > "$dir/state/.lock-incarnation"
+  printf '%s Thu Jan 99 99:99:99 2026\n' "$holder" > "$dir/state/.lock-incarnation"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
+  expect_code 1 "$rc" "fm-lock.sh took a lock from its live owner on an impossible start date: $(cat "$dir/state/acquire.out")"
+  printf '%s %s\n' "$holder" "$other_start" > "$dir/state/.lock-incarnation"
   rc=0
   env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
     "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1; printf "%s\n" "$$" > "$FM_HOME/state/me"' || rc=$?

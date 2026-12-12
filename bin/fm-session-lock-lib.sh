@@ -906,7 +906,7 @@ fm_session_lock_pid_other_incarnation() {  # <pid> <lock-file>
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   declare -F fm_pid_start_time >/dev/null || return 1
   [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
-  IFS= read -r line < "$rec" 2>/dev/null || return 1
+  { IFS= read -r line < "$rec"; } 2>/dev/null || return 1
   rec_pid=${line%% *}
   rec_start=${line#* }
   [ "$rec_pid" = "$pid" ] && [ "$rec_start" != "$line" ] || return 1
@@ -918,22 +918,47 @@ fm_session_lock_pid_other_incarnation() {  # <pid> <lock-file>
   [ "$now" != "$rec_start" ]
 }
 
-# Classify a start-time value as one of the two shapes fm_pid_start_time
-# prints: "proc" for Linux's "proc-starttime=<ticks>", "lstart" for ps's
-# "Www Mmm dd hh:mm:ss yyyy". Anything else - empty, garbage, truncated - is
-# not a process identity and returns 1, so a record holding it is
-# indeterminate rather than proof of a different process. Two values are
-# compared only when they are the same shape, because the two sources never
-# agree on the same process.
+# Classify a start-time value as one of the two kinds fm_pid_start_time
+# prints: "proc" for Linux's "proc-starttime=<ticks>" (a whole number), "lstart"
+# for ps's "Www Mmm dd hh:mm:ss yyyy" when it names a real moment - a day that
+# exists in that month and year, a time of 00:00:00 to 23:59:60, and the
+# weekday that date falls on. The calendar is checked here in bash, never by
+# `date`, because BSD and GNU `date` parse differently and some versions roll an
+# impossible day over into the next month. Anything else - empty, garbage, cut
+# short, impossible - is not a process identity and returns 1, so a record
+# holding it is indeterminate rather than proof of a different process. Two
+# values are compared only when they are the same kind, because the two sources
+# never agree on the same process.
 fm_session_lock_start_kind() {  # <value>; sets FM_SESSION_LOCK_START_KIND
   FM_SESSION_LOCK_START_KIND=
+  local wd mon d hh mm ss y m dim w
   if [[ $1 =~ ^proc-starttime=[0-9]{1,20}$ ]]; then
     FM_SESSION_LOCK_START_KIND=proc
-  elif [[ $1 =~ ^[A-Z][a-z]{2}\ [A-Z][a-z]{2}\ {1,2}[0-9]{1,2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [0-9]{4}$ ]]; then
-    FM_SESSION_LOCK_START_KIND=lstart
-  else
-    return 1
+    return 0
   fi
+  [[ $1 =~ ^([A-Z][a-z]{2})\ ([A-Z][a-z]{2})\ {1,2}([0-9]{1,2})\ ([0-9]{2}):([0-9]{2}):([0-9]{2})\ ([0-9]{4})$ ]] || return 1
+  wd=${BASH_REMATCH[1]} mon=${BASH_REMATCH[2]}
+  d=$((10#${BASH_REMATCH[3]})) hh=$((10#${BASH_REMATCH[4]})) mm=$((10#${BASH_REMATCH[5]}))
+  ss=$((10#${BASH_REMATCH[6]})) y=$((10#${BASH_REMATCH[7]}))
+  case $mon in
+    Jan) m=1 ;; Feb) m=2 ;; Mar) m=3 ;; Apr) m=4 ;; May) m=5 ;; Jun) m=6 ;;
+    Jul) m=7 ;; Aug) m=8 ;; Sep) m=9 ;; Oct) m=10 ;; Nov) m=11 ;; Dec) m=12 ;;
+    *) return 1 ;;
+  esac
+  case $m in
+    2) if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; else dim=28; fi ;;
+    4|6|9|11) dim=30 ;;
+    *) dim=31 ;;
+  esac
+  (( y >= 1970 && d >= 1 && d <= dim && hh <= 23 && mm <= 59 && ss <= 60 )) || return 1
+  # Sakamoto's day of the week, 0 = Sunday.
+  local -a t=(0 3 2 5 0 3 5 1 4 6 2 4)
+  local wy=$y
+  (( m < 3 )) && wy=$(( y - 1 ))
+  w=$(( (wy + wy / 4 - wy / 100 + wy / 400 + t[m - 1] + d) % 7 ))
+  local -a names=(Sun Mon Tue Wed Thu Fri Sat)
+  [ "${names[w]}" = "$wd" ] || return 1
+  FM_SESSION_LOCK_START_KIND=lstart
 }
 
 # --- trusted same-session identity -------------------------------------------

@@ -314,3 +314,9 @@ Last good commit: the commit that adds this section.
 - Run by name: `tests/fm-session-start.test.sh` 71 ok, rc 0; `tests/fm-pi-bash-timeout.test.sh` 1 ok, rc 0.
 
 Last good commit: the commit that adds this section.
+
+## Review round 2 fix check, second time
+
+- [x] F3.1. Session lock: a live lock is taken only when both start times parse as real dates (or both as whole-number ticks), are of the same kind, and differ
+- [ ] F3.2. Keeper claim: nothing unbounded runs under the claim on the lock
+- [ ] F3.3. Keeper lost launch: "no such window" only from a clean, parsed Rex list without the label; any other reply is "not known"
