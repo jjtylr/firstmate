@@ -9498,7 +9498,27 @@ else
   fi
 fi
 if [ "$SPAWN_BACKLOG_COMMIT_STATUS" -ne 0 ]; then
-  if [ "$RELAUNCH" -eq 0 ]; then
+  # A fresh Bridge runner that already took its brief is closed, and the close
+  # proven, before its record is rolled back: an unproven close keeps the
+  # record and the lease, so the recovery the message names can find the task.
+  SPAWN_BRIDGE_KEPT=0
+  if [ "$RELAUNCH" -eq 0 ] && [ "$BACKEND" = bridge ] && [ "$BRIDGE_RUNNER_STARTED" = 1 ]; then
+    BRIDGE_RUNNER_STARTED=0
+    if ! spawn_bridge_abort_close; then
+      SPAWN_BRIDGE_KEPT=1
+      BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
+    fi
+  fi
+  if [ "$SPAWN_BRIDGE_KEPT" = 1 ]; then
+    echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR), and its builder runner in $T could not be proven closed; its task record and the lease on $WT stay so it can be inspected and closed with bin/fm-control.sh $ID exit, then torn down" >&2
+  elif [ "$RELAUNCH" -eq 0 ] && [ "$BACKEND" = bridge ]; then
+    if spawn_fresh_commit_rollback; then
+      echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its builder runner was closed and the close proven, and its record removed, so no worker is left that the backlog does not own; fix the backlog, then re-run the spawn" >&2
+    else
+      echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its builder runner was closed and the close proven, but failed-dispatch cleanup is incomplete; the provisional record may remain at $STATE/$ID.meta - remove it and its busy state, return local copy $WT, then re-run the spawn" >&2
+    fi
+  elif [ "$RELAUNCH" -eq 0 ]; then
     if spawn_fresh_commit_rollback; then
       echo "error: task $ID's backlog item could not be moved to In flight ($FM_BACKLOG_TRANSITION_ERROR); its record was removed so no worker is left that the backlog does not own - close out endpoint $T and local copy $WT by hand, then re-run the spawn" >&2
     else

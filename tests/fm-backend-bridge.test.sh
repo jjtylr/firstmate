@@ -340,6 +340,59 @@ test_failed_start_cleans_up() {
   pass "fm-spawn --backend bridge: a failed start stops what it launched, undoes a proven-closed start's record and lease, and keeps a usable record when the close is unproven"
 }
 
+# br_backlog_refuses_start: give the case's home a real markdown backlog
+# holding its task, and a tasks-axi that refuses the move to In flight.
+br_backlog_refuses_start() {
+  local real
+  real=$(command -v tasks-axi)
+  printf '%s\n' 'backend = "markdown"' '' '[markdown]' 'path = "d/backlog.md"' > "$C/.tasks.toml"
+  printf '%s\n' '# Backlog' '' '## In flight' '' '## Queued' '' '## Done' > "$DATA/backlog.md"
+  ( cd "$C" && "$real" add "$ID" "item for $ID" --kind scout --file "$DATA/backlog.md" >/dev/null ) || fail "add the backlog item"
+  cat > "$FB/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = start ]; then
+  echo 'error: "backlog is unwritable"' >&2
+  exit 1
+fi
+exec '$real' "\$@"
+SH
+  chmod +x "$FB/tasks-axi"
+}
+
+test_backlog_failure_closes_before_rollback() {
+  local out rc
+  command -v tasks-axi >/dev/null 2>&1 || { pass "skipped: tasks-axi is not installed"; return 0; }
+  # The backlog refuses the move after the runner took its brief, and the
+  # runner's close cannot be proven: the record stays for the recovery the
+  # message names, with the lease.
+  br_case backlog-uncertain bu
+  br_backlog_refuses_start
+  out=$(FM_BRIDGE_FAKE_CHILD=1 FM_BRIDGE_FAKE_CLOSE=uncertain br_spawn); rc=$?
+  br_track
+  [ "$rc" -ne 0 ] || fail "a refused backlog move fails the spawn: $out"
+  assert_contains "$out" "could not be moved to In flight" "the backlog failure is named"
+  assert_contains "$out" "could not be proven closed; its task record and the lease on $WT stay" "the kept record is explained"
+  assert_present "$STATE/$ID.meta" "an unproven close keeps the task record"
+  assert_grep "bridge_incarnation=$(br_state .incarnation)" "$STATE/$ID.meta" "the kept record names the runner"
+  ! grep -q 'treehouse return' "$C/treehouse.log" || fail "an unproven close keeps the lease"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 1 "$rc" "the recovery command finds the task and refuses the uncertain close"$'\n'"$out"
+  assert_contains "$out" "the builder's close was uncertain" "exit reaches the kept record"
+  kill -9 "$(br_state '.left[0]')" 2>/dev/null || true
+
+  # The same failure with a close that is proven undoes the record and lease.
+  br_case backlog-clean bk
+  br_backlog_refuses_start
+  out=$(FM_BRIDGE_FAKE_CHILD=1 br_spawn); rc=$?
+  br_track
+  [ "$rc" -ne 0 ] || fail "a refused backlog move fails the spawn: $out"
+  assert_contains "$out" "its builder runner was closed and the close proven, and its record removed" "the proven close is named"
+  [ "$(br_state .close)" = clean ] || fail "the runner was closed cleanly"
+  assert_absent "$STATE/$ID.meta" "a proven close undoes the record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
+  pass "fm-spawn --backend bridge: a backlog failure after the brief closes the runner before the rollback, keeping the record and lease when the close is unproven"
+}
+
 test_record_private_with_tracing() {
   local out rc
   br_case tracing tr
@@ -882,6 +935,7 @@ BR_TESTS=(
   test_spawn_records_and_hides_the_token
   test_refusals_start_nothing
   test_failed_start_cleans_up
+  test_backlog_failure_closes_before_rollback
   test_record_private_with_tracing
   test_secondmate_refused
   test_remote_secondmate_refused
