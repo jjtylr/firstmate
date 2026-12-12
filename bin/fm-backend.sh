@@ -421,6 +421,9 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # fm_backend_explicit_name: the explicitly selected backend, FM_BACKEND env
 # then config/backend; returns 1 when neither selects one. fm_backend_resolve and
 # the away-mode t3code discovery gate (bin/fm-supervisor-target-lib.sh) share it.
+# bridge is chosen per task only (`--backend bridge` or FM_BACKEND=bridge), never
+# as a home's standing default: config/backend=bridge prints a readable refusal
+# and returns 2, so no caller silently falls back to another backend.
 fm_backend_explicit_name() {
   local line v
   if [ -n "${FM_BACKEND:-}" ]; then
@@ -431,6 +434,10 @@ fm_backend_explicit_name() {
   while IFS= read -r line || [ -n "$line" ]; do
     v=$(printf '%s' "$line" | tr -d '[:space:]')
     if [ -n "$v" ]; then
+      if [ "$v" = bridge ]; then
+        echo "error: $FM_BACKEND_CONFIG_DIR/backend names bridge, which is chosen per task only: pass --backend bridge or set FM_BACKEND=bridge for that spawn, and remove bridge from config/backend (docs/bridge-backend.md)" >&2
+        return 2
+      fi
       printf '%s' "$v"
       return 0
     fi
@@ -463,7 +470,12 @@ fm_backend_resolve() {
   local marker toolchain
   FM_BACKEND_DETECTED=""
   FM_BACKEND_DETECT_SIGNAL=""
-  FM_BACKEND_RESOLVED=$(fm_backend_explicit_name) && return 0
+  local explicit_rc=0
+  FM_BACKEND_RESOLVED=$(fm_backend_explicit_name) || explicit_rc=$?
+  case "$explicit_rc" in
+    0) return 0 ;;
+    2) FM_BACKEND_RESOLVED=; return 1 ;;
+  esac
   if fm_backend_detect >/dev/null; then
     FM_BACKEND_RESOLVED=$FM_BACKEND_DETECTED
     case "$FM_BACKEND_RESOLVED" in
@@ -496,8 +508,10 @@ fm_backend_resolve() {
 
 # fm_backend_name: fm_backend_resolve for callers that only need the name.
 fm_backend_name() {
-  fm_backend_resolve
+  local rc=0
+  fm_backend_resolve || rc=$?
   printf '%s' "$FM_BACKEND_RESOLVED"
+  return "$rc"
 }
 
 # fm_backend_validate: refuse an unknown backend LOUDLY. Silent on success.
@@ -1061,13 +1075,16 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
         echo "REFUSED: Bridge endpoint metadata for task $id lacks an exact task binding; preserving task state." >&2
         return 1
       }
-      # The runner's task folder, beside the task's inbox in this home's state.
+      # The runner's task folder is exactly <id>.bridge beside this record, in
+      # this home's own state directory (resolved), and never a symlink: a
+      # pointer anywhere else could close or steer another home's runner.
       thread=$(fm_backend_meta_exact_value "$meta" bridge_folder) || thread=
-      case "$thread" in
-        /*/"$id".bridge) ;;
-        *) thread= ;;
-      esac
-      case "$thread" in *[[:space:]:]*|*/../*|*/./*) thread= ;; esac
+      if [ -n "$thread" ]; then
+        recorded_session=$(cd "$(dirname -- "$meta")" 2>/dev/null && pwd -P) || recorded_session=
+        if [ -z "$recorded_session" ] || [ "$thread" != "$recorded_session/$id.bridge" ] || [ -L "$thread" ]; then
+          thread=
+        fi
+      fi
       if [ "$window" != "fm-$id" ] || [ -z "$thread" ]; then
         echo "REFUSED: Bridge endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
         return 1

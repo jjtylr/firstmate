@@ -2576,11 +2576,14 @@ wedge_defer_t3code_running() {  # <window> <since-file> <triage-label> <idle-age
 }
 
 # wedge_defer_bridge_ask: the Bridge build consult of the wedge ladder. A
-# runner whose state file shows a permission ask open is waiting on the
-# captain's answer to its card, by design and for as long as that takes, so
-# its unchanged transcript is never reported as a wedge; bridge_ask_sync has
-# already recorded the wait in the fleet ledger. Any other turn escalates
-# unchanged. Returns 0 when it has handled the window, 1 otherwise.
+# healthy runner with a permission ask open (fm_backend_bridge_open_ask: its
+# state file shows the ask and the runner answers a state call showing it too)
+# is waiting on the captain's answer to its card, by design and for as long as
+# that takes, so its unchanged transcript is never reported as a wedge;
+# bridge_ask_sync has already recorded the wait in the fleet ledger. A runner
+# that does not answer, or any other turn, escalates unchanged, so a hung
+# runner is never read as a wait. Returns 0 when it has handled the window, 1
+# otherwise.
 wedge_defer_bridge_ask() {  # <window> <since-file> <triage-label> <idle-age>
   local win=$1 since_file=$2 label=$3 age=$4 used
   [ "$(window_backend "$win")" = bridge ] || return 1

@@ -122,7 +122,7 @@ br_no_start() {  # <label>
 }
 
 test_capability_row() {
-  local out
+  local out marker
   out=$(bash -c '. "$0/bin/fm-backend.sh"
     for c in visible-capture push keys state-verified exit relaunch secondmate remote-secondmate supervisor required-tools; do
       printf "%s=%s\n" "$c" "$(fm_backend_capability bridge "$c")"
@@ -143,8 +143,23 @@ required-tools=uv jq treehouse" ] || fail "bridge capability row differs: $out"
   out=$(env -u TMUX -u HERDR_ENV -u CMUX_WORKSPACE_ID -u TERM_PROGRAM -u REX_BLOCK \
     bash -c '. "$0/bin/fm-backend.sh"; FM_BACKEND_CONFIG_DIR=/nonexistent; unset FM_BACKEND; fm_backend_resolve; printf %s "$FM_BACKEND_RESOLVED"' "$ROOT")
   [ "$out" != bridge ] || fail "bridge must never be auto-detected"
+  # Every runtime marker the detector reads, set at once and one at a time,
+  # never selects it.
+  for marker in TMUX=/tmp/x,1,0 HERDR_ENV=1 CMUX_WORKSPACE_ID=w TERM_PROGRAM=tmux REX_BLOCK=b HC_SESSION=s HC_TERMINAL_ID=t \
+    "TMUX=/tmp/x,1,0 HERDR_ENV=1 CMUX_WORKSPACE_ID=w REX_BLOCK=b HC_SESSION=s HC_TERMINAL_ID=t"; do
+    # shellcheck disable=SC2086  # each marker word is one NAME=VALUE.
+    out=$(env -u FM_BACKEND $marker bash -c '. "$0/bin/fm-backend.sh"; FM_BACKEND_CONFIG_DIR=/nonexistent; fm_backend_resolve 2>/dev/null; printf %s "$FM_BACKEND_RESOLVED"' "$ROOT")
+    [ "$out" != bridge ] || fail "runtime marker(s) $marker must never select bridge"
+  done
   out=$(FM_BACKEND=bridge bash -c '. "$0/bin/fm-backend.sh"; fm_backend_resolve; printf %s "$FM_BACKEND_RESOLVED"' "$ROOT")
   [ "$out" = bridge ] || fail "FM_BACKEND=bridge must select it, got '$out'"
+  # A home's standing config/backend cannot choose it.
+  mkdir -p "$TMP_ROOT/cfgsel"
+  printf 'bridge\n' > "$TMP_ROOT/cfgsel/backend"
+  out=$(env -u FM_BACKEND bash -c '. "$0/bin/fm-backend.sh"; FM_BACKEND_CONFIG_DIR=$1; fm_backend_resolve; printf "rc=%s resolved=%s" "$?" "$FM_BACKEND_RESOLVED"' "$ROOT" "$TMP_ROOT/cfgsel" 2>&1)
+  assert_contains "$out" "names bridge, which is chosen per task only: pass --backend bridge or set FM_BACKEND=bridge" "config/backend=bridge is refused with a readable line"
+  assert_contains "$out" "rc=1 resolved=" "and resolves to nothing rather than another backend"
+  case "$out" in *"resolved=tmux"*|*"resolved=bridge"*) fail "config/backend=bridge must resolve to nothing: $out" ;; esac
   bash -c '. "$0/bin/fm-control-lib.sh"; fm_control_backend_supports_key bridge Escape && fm_control_backend_supports_key bridge C-c && ! fm_control_backend_supports_key bridge Enter && ! fm_control_backend_supports_key bridge C-u && fm_control_backend_state_verified bridge && fm_control_backend_exit_supported bridge && fm_control_backend_relaunch_supported bridge' "$ROOT" \
     || fail "control-lib must read bridge's keys (Escape, C-c), state-verified, exit and relaunch answers"
   pass "bridge: capability row answers every capability, is spawn-capable, and is selected only explicitly"
@@ -211,6 +226,13 @@ test_refusals_start_nothing() {
   assert_contains "$out" "backend=bridge runs only the claude harness" "the refusal names the harness"
   br_no_start codex
 
+  br_case refuse-config-backend rb
+  printf 'bridge\n' > "$CFG/backend"
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout 2>&1); rc=$?
+  expect_code 1 "$rc" "config/backend=bridge must refuse a spawn with no --backend"$'\n'"$out"
+  assert_contains "$out" "names bridge, which is chosen per task only" "the config refusal is readable"
+  br_no_start config-backend
+
   br_case refuse-raw rr
   out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" "claude --model x" --scout --backend bridge 2>&1); rc=$?
   expect_code 1 "$rc" "a raw-command bridge spawn must refuse"$'\n'"$out"
@@ -267,6 +289,62 @@ test_refusals_start_nothing() {
   pass "fm-spawn --backend bridge: refuses codex, raw commands, ordinary, folder and missing accounts, a contract mismatch, a missing runner, and a non-bypass mode before starting anything"
 }
 
+test_failed_start_cleans_up() {
+  local out rc lockpid
+  # The runner never writes its state before the deadline: the launched
+  # process is stopped, nothing stays recorded, and the clean lease goes back.
+  br_case slow-start ss
+  out=$(FM_BRIDGE_FAKE_START_DELAY=60 FM_BRIDGE_READY_SECONDS=2 br_spawn); rc=$?
+  expect_code 1 "$rc" "a runner not ready by the deadline fails the spawn"$'\n'"$out"
+  assert_contains "$out" "did not become ready" "the failure is readable"
+  lockpid=$(tr -d '[:space:]' < "$STATE/$ID.bridge/runner.lock")
+  printf '%s\n' "$lockpid" >> "$C/pids"
+  ! kill -0 "$lockpid" 2>/dev/null || fail "the runner launched before its state file must be stopped (pid $lockpid)"
+  assert_absent "$STATE/$ID.meta" "a failed start leaves no record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "the clean lease goes back"
+
+  # The runner was ready and its record published, then the start failed: a
+  # proven close undoes the record and the lease.
+  br_case refused-brief rb
+  out=$(FM_BRIDGE_FAKE_REFUSE_SEND=1 br_spawn); rc=$?
+  br_track
+  expect_code 1 "$rc" "a refused launch brief fails the spawn"$'\n'"$out"
+  assert_contains "$out" "refused its launch brief" "the failure is readable"
+  [ "$(br_state .close)" = clean ] || fail "the runner was closed cleanly"
+  assert_absent "$STATE/$ID.meta" "a proven close undoes the published record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
+
+  # The same failure with a close that cannot be proven keeps a record that
+  # names the runner, and the lease, so exit and teardown still reach it.
+  br_case refused-uncertain ru
+  out=$(FM_BRIDGE_FAKE_REFUSE_SEND=1 FM_BRIDGE_FAKE_CHILD=1 FM_BRIDGE_FAKE_CLOSE=uncertain br_spawn); rc=$?
+  br_track
+  expect_code 1 "$rc" "a refused launch brief fails the spawn"$'\n'"$out"
+  assert_contains "$out" "could not be proven closed after the failed spawn" "the kept record is explained"
+  assert_grep "bridge_incarnation=$(br_state .incarnation)" "$STATE/$ID.meta" "the kept record names the runner's incarnation"
+  ! grep -q 'treehouse return' "$C/treehouse.log" || fail "an unproven close keeps the lease"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 1 "$rc" "exit reaches the kept record and refuses the uncertain close"$'\n'"$out"
+  assert_contains "$out" "the builder's close was uncertain" "exit names the uncertain close"
+  pass "fm-spawn --backend bridge: a failed start stops what it launched, undoes a proven-closed start's record and lease, and keeps a usable record when the close is unproven"
+}
+
+test_record_private_with_tracing() {
+  local out rc
+  br_case tracing tr
+  # This home's frozen session decision turns tracing on (bin/fm-trace-context-lib.sh).
+  printf '%s\n' "$$" > "$STATE/.lock"
+  printf '%s on\n' "$$" > "$STATE/.trace-context-effective"
+  out=$( (umask 022; br_spawn) ); rc=$?
+  br_track
+  expect_code 0 "$rc" "a traced bridge spawn$'\n'$out"
+  grep -Eq '^traceparent=00-[0-9a-f]{32}-[0-9a-f]{16}-01$' "$STATE/$ID.meta" || fail "the record carries the trace: $(cat "$STATE/$ID.meta")"
+  [ "$(jq -r .env.TRACEPARENT "$C/fake.log")" != null ] || fail "the runner's environment carries the trace"
+  [ "$(jq -r .meta_mode "$C/fake.log")" = 0o600 ] || fail "the record is mode 600 as the runner starts, tracing on: $(jq -r .meta_mode "$C/fake.log")"
+  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit"
+  pass "fm-spawn --backend bridge: with tracing on, the record is mode 600 when the runner starts"
+}
+
 test_secondmate_refused() {
   local out rc
   br_case refuse-mate rm
@@ -294,7 +372,7 @@ test_control_and_crew_state() {
   br_case control ct
   out=$(br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   out=$(br_run 'printf "%s %s %s" "$(fm_backend_busy_state bridge "$1")" "$(fm_backend_agent_state bridge "$1")" "$(fm_backend_composer_state bridge "$1")"' "$STATE/$ID.bridge")
   [ "$out" = "idle alive empty" ] || fail "an idle runner reads idle, alive, ready; got '$out'"
   out=$(br_run 'fm_backend_send_text_submit bridge "$1" "HOLD this turn" 1 0 0' "$STATE/$ID.bridge")
@@ -327,7 +405,7 @@ test_relaunch_fresh_and_resume() {
   br_case relaunch rl
   out=$(br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   first=$(br_state .sdk_session_id)
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "carry on" 2>&1); rc=$?
   br_track
@@ -351,7 +429,7 @@ test_teardown_clean_and_uncertain() {
   br_case teardown td
   out=$(br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   folder="$STATE/$ID.bridge"
   out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
   expect_code 0 "$rc" "teardown$'\n'$out"
@@ -363,7 +441,7 @@ test_teardown_clean_and_uncertain() {
   br_case teardown-uncertain tu
   out=$(FM_BRIDGE_FAKE_CHILD=1 FM_BRIDGE_FAKE_CLOSE=uncertain br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   child=$(br_state '.processes[0].pid')
   out=$(FM_BRIDGE_FAKE_CLOSE=uncertain br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
   expect_code 1 "$rc" "an uncertain close must refuse teardown, even forced$'\n'$out"
@@ -373,10 +451,67 @@ test_teardown_clean_and_uncertain() {
   kill -0 "$child" 2>/dev/null || fail "the child the close left is the case's to clean"
   kill -9 "$child" 2>/dev/null || true
   for _ in $(seq 1 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+  # The pid is gone now, but nothing proves the close was clean: the record
+  # and lease stay for a person to inspect.
   out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
-  expect_code 0 "$rc" "once nothing the runner recorded still runs, teardown goes on$'\n'$out"
-  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
-  pass "fm-teardown.sh on bridge: a clean close returns the worktree; an uncertain one refuses with the pids until they are gone"
+  expect_code 1 "$rc" "an uncertain close stays refused once its pids are gone$'\n'$out"
+  assert_contains "$out" "the builder's close was uncertain" "the refusal still names the uncertain close"
+  ! grep -q 'treehouse return' "$C/treehouse.log" || fail "the lease stays"
+  pass "fm-teardown.sh on bridge: a clean close returns the worktree; an uncertain one refuses, naming the pids, and stays refused"
+}
+
+# br_refused <label> <out> <rc> <expected line>: exit or teardown refused and
+# kept the record and the lease.
+br_refused() {
+  expect_code 1 "$3" "$1 must refuse"$'\n'"$2"
+  assert_contains "$2" "$4" "$1: the refusal says why"
+  assert_present "$STATE/$ID.meta" "$1: the record stays"
+  ! grep -q 'treehouse return' "$C/treehouse.log" || fail "$1: the lease stays"
+}
+
+test_close_needs_positive_proof() {
+  local out rc pid child folder
+  # A runner killed without its close: no close recorded, nothing left running.
+  br_case killed kl
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  pid=$(br_state .pid)
+  kill -9 "$pid" 2>/dev/null
+  for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  [ "$(br_state .close)" = null ] || fail "a killed runner records no close"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit of a runner killed without a close" "$out" "$rc" "ended without recording a clean close"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  br_refused "forced teardown of a runner killed without a close" "$out" "$rc" "ended without recording a clean close"
+
+  # A missing state file proves nothing.
+  br_case nostate ns
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  folder="$STATE/$ID.bridge"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1) || fail "a clean exit: $out"
+  rm -f "$folder/state.json"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit with no state file" "$out" "$rc" "state.json is missing"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  br_refused "forced teardown with no state file" "$out" "$rc" "state.json is missing"
+
+  # A runner that reports clean while a process it recorded still runs.
+  br_case lie li
+  out=$(FM_BRIDGE_FAKE_CHILD=1 FM_BRIDGE_FAKE_CLOSE=lie br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  child=$(br_state '.processes[0].pid')
+  out=$(FM_BRIDGE_FAKE_CLOSE=lie br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit after a clean report with a recorded process alive" "$out" "$rc" "reported a clean close, but pids $child it recorded still run"
+  [ "$(br_state .close)" = clean ] || fail "the fake did report clean"
+  kill -0 "$child" 2>/dev/null || fail "the recorded child is still running"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  br_refused "forced teardown after a clean report with a recorded process alive" "$out" "$rc" "pids $child it recorded still run"
+  kill -9 "$child" 2>/dev/null || true
+  pass "bridge exit and teardown each refuse without positive proof: a runner killed without a close, a missing state file, a clean report while a recorded process runs"
 }
 
 test_bridge_unreachable_same_view() {
@@ -395,18 +530,30 @@ test_bridge_unreachable_same_view() {
 }
 
 test_endpoint_validation() {
-  local meta="$TMP_ROOT/v.meta" out
-  mkdir -p "$TMP_ROOT/vs"
-  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$TMP_ROOT/vs/v1.bridge"
-  out=$(bash -c '. "$0/bin/fm-backend.sh"; fm_backend_validate_task_endpoint "$1" v1 && printf "%s|%s" "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET"' "$ROOT" "$meta" 2>&1) \
-    || fail "a well-formed bridge record validates: $out"
-  [ "$out" = "bridge|$TMP_ROOT/vs/v1.bridge" ] || fail "the validated target is the folder, got '$out'"
-  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$TMP_ROOT/vs/other.bridge"
-  bash -c '. "$0/bin/fm-backend.sh"; fm_backend_validate_task_endpoint "$1" v1' "$ROOT" "$meta" 2>/dev/null \
-    && fail "a folder that is not the task's own must refuse"
-  out=$(bash -c '. "$0/bin/fm-backend.sh"; fm_backend_meta_for_window "$1" "$2"' "$ROOT" "$TMP_ROOT/vs/other.bridge" "$TMP_ROOT")
+  local meta out real
+  mkdir -p "$TMP_ROOT/vs" "$TMP_ROOT/elsewhere/v1.bridge"
+  meta="$TMP_ROOT/vs/v1.meta"
+  real=$(cd "$TMP_ROOT/vs" && pwd -P)
+  br_validate() {
+    bash -c '. "$0/bin/fm-backend.sh"; fm_backend_validate_task_endpoint "$1" v1 && printf "%s|%s" "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET"' "$ROOT" "$meta" 2>&1
+  }
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$real/v1.bridge"
+  out=$(br_validate) || fail "a well-formed bridge record validates: $out"
+  [ "$out" = "bridge|$real/v1.bridge" ] || fail "the validated target is the folder, got '$out'"
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$real/other.bridge"
+  br_validate >/dev/null && fail "a folder that is not the task's own must refuse"
+  # Another home's folder for the same task id: the basename matches, the place does not.
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$(cd "$TMP_ROOT/elsewhere" && pwd -P)/v1.bridge"
+  out=$(br_validate) && fail "a same-named folder in another place must refuse: $out"
+  assert_contains "$out" "Bridge endpoint metadata for task v1 is malformed or inconsistent" "the foreign folder refusal is readable"
+  # The task's own place, but a symlink to elsewhere.
+  ln -s "$TMP_ROOT/elsewhere/v1.bridge" "$real/v1.bridge"
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$real/v1.bridge"
+  br_validate >/dev/null && fail "a symlinked task folder must refuse"
+  rm -f "$real/v1.bridge"
+  out=$(bash -c '. "$0/bin/fm-backend.sh"; fm_backend_meta_for_window "$1" "$2"' "$ROOT" "$real/v1.bridge" "$TMP_ROOT/vs")
   [ "$out" = "$meta" ] || fail "a recorded folder maps back to its record, got '$out'"
-  pass "fm-backend.sh: validates a bridge record against its own task folder and maps the folder back to it"
+  pass "fm-backend.sh: validates a bridge record only against its own canonical task folder beside it, never another place or a symlink, and maps the folder back"
 }
 
 test_watcher_reports_a_dead_runner() {
@@ -414,7 +561,7 @@ test_watcher_reports_a_dead_runner() {
   br_case watcher wt
   out=$(br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   folder="$STATE/$ID.bridge"
   pid=$(br_state .pid)
   # The runner dies without a close: its state file still says idle.
@@ -443,7 +590,7 @@ test_open_ask_is_a_wait_on_the_captain() {
   : > "$CFG/fleet-ledger"
   out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout --backend bridge --spec acme/sample#7 2>&1); rc=$?
   br_track
-  expect_code 0 "$rc" "spawn$'\n'$out"
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
   folder="$STATE/$ID.bridge"
   out=$(br_run 'fm_backend_send_text_submit bridge "$1" "ASK toolu_01Fake-ask_9" 1 0 0' "$folder")
   [ "$out" = empty ] || fail "the message reaches the runner, got '$out'"
@@ -485,16 +632,102 @@ test_open_ask_is_a_wait_on_the_captain() {
   pass "bridge: an open ask is crew state blocked on josh and the ledger wait bridge:ask:<id>, closed once when it ends"
 }
 
-fm_test_run \
-  test_capability_row \
-  test_endpoint_validation \
-  test_spawn_records_and_hides_the_token \
-  test_refusals_start_nothing \
-  test_secondmate_refused \
-  test_long_folder_refused \
-  test_control_and_crew_state \
-  test_relaunch_fresh_and_resume \
-  test_watcher_reports_a_dead_runner \
-  test_open_ask_is_a_wait_on_the_captain \
-  test_teardown_clean_and_uncertain \
+# br_watch_once <out-file> [env...]: one bounded watcher run in the case's
+# home, with the wedge threshold crossed at once: the window's stale timer is
+# old and its record untouched for years.
+br_watch_once() {
+  local out=$1 key wpid i
+  shift
+  key=$(bash -c '. "$0/bin/fm-watch-key-lib.sh"; window_key "$1"' "$ROOT" "$STATE/$ID.bridge")
+  printf '1\n' > "$STATE/.stale-since-$key"
+  touch -t 200001010000 "$STATE/$ID.meta"
+  br_env env FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_STALE_ESCALATE_SECS=1 \
+    FM_BRIDGE_PROBE_SECONDS=2 "$@" "$ROOT/bin/fm-watch.sh" > "$out" 2>&1 &
+  wpid=$!
+  printf '%s\n' "$wpid" >> "$C/pids"
+  for i in $(seq 1 "${BR_WATCH_POLLS:-300}"); do kill -0 "$wpid" 2>/dev/null || break; sleep 0.1; done
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+}
+
+# br_drain_ack: what firstmate does with each wake: drain the home's wake
+# queue and run the acknowledgement it asks for, so the next watcher run
+# starts from a handled queue.
+br_drain_ack() {
+  local out seq gen
+  out=$(br_env "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail "the wake drain: $out"
+  seq=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\).*/\1/p' | tail -n 1)
+  gen=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' | tail -n 1)
+  [ -n "$seq" ] || return 0
+  br_env "$ROOT/bin/fm-wake-drain.sh" --ack-through "$seq" ${gen:+--recovery-generation "$gen"} >/dev/null 2>&1 \
+    || fail "the wake acknowledgement: $out"
+}
+
+test_ask_wait_against_the_wedge_threshold() {
+  local out rc folder pid
+  br_case ask-wedge aw
+  : > "$CFG/fleet-ledger"
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout --backend bridge --spec acme/sample#7 2>&1); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  folder="$STATE/$ID.bridge"
+  pid=$(br_state .pid)
+  [ "$(br_run 'fm_backend_send_text_submit bridge "$1" "ASK toolu_01Wedge" 1 0 0' "$folder")" = empty ] || fail "the ask message lands"
+  # A healthy runner waiting on its ask, past the wedge threshold: the
+  # deferral takes it, so firstmate is not woken about a wedge.
+  br_watch_once "$C/watch-healthy.out"
+  assert_contains "$(cat "$STATE/.watch-triage.log" 2>/dev/null)" "waiting on the captain's answer to ask toolu_01Wedge" \
+    "the wedge threshold's deferral absorbs a healthy runner's open ask"
+  case "$(cat "$C/watch-healthy.out")" in *"possible wedge"*) fail "a healthy waiting runner is not a wedge: $(cat "$C/watch-healthy.out")" ;; esac
+  [ "$(jq -c 'select(.event == "task.waiting") | .on' "$STATE/fleet-ledger.jsonl")" = '"josh"' ] || fail "the wait is recorded on josh"
+  # The same runner frozen (it still runs, its file still says needs-you, but
+  # it answers nothing): never a wait, so the threshold escalates a wedge, and
+  # the open wait stays as it was rather than closing.
+  kill -STOP "$pid"
+  : > "$STATE/.watch-triage.log"
+  # Each run wakes once and exits; a wake unrelated to the window (a rearm)
+  # is handled as firstmate would before the next run.
+  for _ in 1 2 3; do
+    br_drain_ack
+    br_watch_once "$C/watch-hung.out"
+    grep -q "possible wedge" "$C/watch-hung.out" && break
+  done
+  kill -CONT "$pid"
+  [ "$(br_run 'fm_backend_bridge_open_ask "$1"; echo "rc=$?"' "$folder")" = "toolu_01Wedgerc=0" ] || fail "the thawed runner reads healthy again"
+  case "$(cat "$STATE/.watch-triage.log" 2>/dev/null)" in *"answer to ask toolu_01Wedge"*) fail "a frozen runner must not be absorbed as a wait" ;; esac
+  assert_contains "$(cat "$C/watch-hung.out")" "possible wedge" "the threshold escalates a frozen runner as a possible wedge"
+  [ "$(jq -c 'select(.event == "task.waiting")' "$STATE/fleet-ledger.jsonl" | wc -l | tr -d ' ')" = 1 ] \
+    || fail "a frozen runner neither closes nor reopens the wait"
+  # An unreadable state file is no proof the ask ended: the wait stays open.
+  cp "$folder/state.json" "$C/state.keep"
+  printf '{not json' > "$folder/state.json"
+  br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || fail "an unreadable read fails nothing"
+  [ "$(jq -c 'select(.event == "task.waiting")' "$STATE/fleet-ledger.jsonl" | wc -l | tr -d ' ')" = 1 ] \
+    || fail "an unreadable state file must not close the wait"
+  assert_present "$folder/ledger-ask" "the remembered wait stays"
+  cp "$C/state.keep" "$folder/state.json"
+  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit"
+  pass "bridge: past the wedge threshold, a healthy runner's open ask is deferred as a wait on the captain, a frozen one escalates as a possible wedge, and neither a frozen runner nor an unreadable state file closes the wait"
+}
+
+BR_TESTS=(
+  test_capability_row
+  test_endpoint_validation
+  test_spawn_records_and_hides_the_token
+  test_refusals_start_nothing
+  test_failed_start_cleans_up
+  test_record_private_with_tracing
+  test_secondmate_refused
+  test_long_folder_refused
+  test_control_and_crew_state
+  test_relaunch_fresh_and_resume
+  test_watcher_reports_a_dead_runner
+  test_open_ask_is_a_wait_on_the_captain
+  test_ask_wait_against_the_wedge_threshold
+  test_teardown_clean_and_uncertain
+  test_close_needs_positive_proof
   test_bridge_unreachable_same_view
+)
+# BR_ONLY="test_a test_b" runs only those cases.
+[ -z "${BR_ONLY:-}" ] || read -ra BR_TESTS <<< "$BR_ONLY"
+fm_test_run "${BR_TESTS[@]}"

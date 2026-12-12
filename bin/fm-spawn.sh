@@ -1904,6 +1904,9 @@ HERDR_LEASED=0
 HC_KEEP_LEASED=0
 BRIDGE_LEASED=0
 BRIDGE_RUNNER_STARTED=0
+BRIDGE_LAUNCHED_PID=
+BRIDGE_OLD_INC=
+BRIDGE_RESUME_ID=
 BRIDGE_TOKEN=
 BRIDGE_TOKEN_SHA=
 BRIDGE_ENV=()
@@ -2141,6 +2144,19 @@ spawn_abort_cleanup() {
     SPAWN_TASK_LOCK_HELD=0
     fm_lock_release "$SPAWN_TASK_LOCK" || true
   fi
+  # A Bridge runner this spawn launched is closed, and the close proven, before
+  # the provisional record is rolled back, so the record goes (and the lease
+  # with it, below) only when nothing the runner started can still be running.
+  # One that cannot be proven closed keeps the record, naming its incarnation,
+  # and the lease, so supervision, exit, and teardown can still reach it.
+  if [ "$BRIDGE_RUNNER_STARTED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${T:-}" ]; then
+    BRIDGE_RUNNER_STARTED=0
+    if ! spawn_bridge_abort_close; then
+      BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
+      echo "warning: the builder runner for $ID in $T could not be proven closed after the failed spawn; its task record and ${WT:+the lease on $WT }stay so it can be inspected and closed with bin/fm-control.sh $ID exit, then torn down" >&2
+    fi
+  fi
   if [ "$SPAWN_FRESH_COMMIT_PENDING" = 1 ]; then
     if ! spawn_fresh_commit_rollback; then
       status=1
@@ -2234,17 +2250,6 @@ spawn_abort_cleanup() {
       SPAWN_ENDPOINT_CLOSED=1
     else
       echo "warning: $WT stays leased to $ID after the failed spawn; inspect the copy and close any kept terminal for $W before returning the slot" >&2
-    fi
-  fi
-  # A Bridge runner that started but never took its brief holds nothing yet:
-  # close it and prove nothing it started still runs. Its durable lease goes
-  # back only once that close is proven, no record survives, and the copy is
-  # clean, as Herdr's does.
-  if [ "$BRIDGE_RUNNER_STARTED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${T:-}" ]; then
-    BRIDGE_RUNNER_STARTED=0
-    if ! fm_backend_kill bridge "$T"; then
-      BRIDGE_LEASED=0
-      echo "warning: the builder runner for $ID in $T could not be proven closed after the failed spawn; ${WT:+$WT stays leased; }close it with bin/fm-control.sh $ID exit or by its pid in $T/state.json, then return the slot" >&2
     fi
   fi
   if [ "$BRIDGE_LEASED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${WT:-}" ] &&
@@ -2665,10 +2670,16 @@ if [ "$RELAUNCH" -eq 0 ]; then
     # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
     if [ -n "$BUILDER_PROBE" ]; then
       # An unattended probe must not identify a live pane by inspecting it.
-      BACKEND=$(fm_backend_explicit_name) || BACKEND=tmux
+      probe_explicit_rc=0
+      BACKEND=$(fm_backend_explicit_name) || probe_explicit_rc=$?
+      case "$probe_explicit_rc" in
+        0) ;;
+        2) exit 1 ;;
+        *) BACKEND=tmux ;;
+      esac
       FM_BACKEND_DETECT_SIGNAL=
     else
-      fm_backend_resolve
+      fm_backend_resolve || exit 1
       BACKEND=$FM_BACKEND_RESOLVED
     fi
   fi
@@ -5739,6 +5750,43 @@ spawn_bridge_start_runner() {
   )
 }
 
+# spawn_bridge_abort_close: close the runner this spawn launched and prove it.
+# A runner that has written this start's state is closed through the adapter's
+# proof against that incarnation. One that has not (still starting, or timed
+# out before its first state file) is sent SIGTERM by the launched pid, which
+# the runner answers with its own close; when it then never wrote this start's
+# state and no runner holds the folder's lock, it started nothing (the runner
+# writes its state before it starts the CLI). On a close that cannot be
+# proven, records this start's incarnation, when it has one, and returns 1.
+spawn_bridge_abort_close() {
+  local inc i
+  inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || inc=
+  if [ -z "$inc" ] || [ "$inc" = "$BRIDGE_OLD_INC" ]; then
+    if fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T"; then
+      kill -TERM "$BRIDGE_LAUNCHED_PID" 2>/dev/null || true
+      for i in $(seq 1 "${FM_BRIDGE_ABORT_POLLS:-250}"); do
+        fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T" || break
+        sleep 0.2
+      done
+      if fm_backend_bridge_pid_is_runner "$BRIDGE_LAUNCHED_PID" "$T"; then
+        echo "error: the builder runner $ID launched (pid $BRIDGE_LAUNCHED_PID) did not stop when asked" >&2
+        return 1
+      fi
+    fi
+    if [ -n "$(fm_backend_bridge_lock_holder "$T")" ]; then
+      echo "error: a builder runner still holds $T after the failed spawn" >&2
+      return 1
+    fi
+    inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || inc=
+    if [ -z "$inc" ] || [ "$inc" = "$BRIDGE_OLD_INC" ]; then
+      return 0
+    fi
+  fi
+  fm_backend_kill bridge "$T" "$inc" && return 0
+  [ ! -f "$STATE/$ID.meta" ] || spawn_bridge_record "bridge_incarnation=$inc" || true
+  return 1
+}
+
 # spawn_bridge_launch: write the launch shim, start the runner, wait for it to
 # report idle, record it, and send the launch brief as its first message. A
 # relaunch without --fresh-conversation carries on the recorded SDK session.
@@ -5750,8 +5798,7 @@ spawn_bridge_launch() {
     exit 1
   }
   if [ "$RELAUNCH" -eq 1 ] && [ "$FRESH_CONVERSATION" -eq 0 ]; then
-    resume=$(fm_meta_get "$RELAUNCH_META" bridge_sdk_session_id)
-    [ -n "$resume" ] || resume=$(fm_backend_bridge_state_get "$T" '.sdk_session_id // empty' 2>/dev/null) || resume=
+    resume=$BRIDGE_RESUME_ID
     case "$resume" in
       '')
         echo "error: task $ID records no SDK session to resume; relaunch it with --fresh-conversation to start a new one" >&2
@@ -5764,6 +5811,7 @@ spawn_bridge_launch() {
     esac
   fi
   old_inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty' 2>/dev/null) || old_inc=
+  BRIDGE_OLD_INC=$old_inc
   args=(--task "$ID" --home "$(fm_backend_bridge_home_id)" --worktree "$WT" --folder "$T"
     --cli "$T/claude" --account "$WORKER_ACCOUNT_DECLARED" --repo "${PROJ_ABS##*/}")
   [ "${MODEL:-default}" = default ] || args+=(--model "$MODEL")
@@ -5772,11 +5820,13 @@ spawn_bridge_launch() {
   url=$(fm_backend_bridge_config url)
   [ -z "$url" ] || args+=(--bridge "$url")
   [ -z "$resume" ] || args+=(--resume "$resume")
+  # From here a failure closes what this start launched (spawn_abort_cleanup).
+  BRIDGE_RUNNER_STARTED=1
   launched=$(spawn_bridge_start_runner "${args[@]}") || {
     echo "error: could not start the builder runner for $ID" >&2
     exit 1
   }
-  BRIDGE_RUNNER_STARTED=1
+  BRIDGE_LAUNCHED_PID=$launched
   pid=$(fm_backend_bridge_wait_ready "$T" "$launched" "$old_inc" "${FM_BRIDGE_READY_SECONDS:-90}") || exit 1
   inc=$(fm_backend_bridge_state_get "$T" '.incarnation // empty') || inc=
   if [ -n "$resume" ]; then
@@ -5790,10 +5840,11 @@ spawn_bridge_launch() {
   case "$verdict" in
     empty) ;;
     unconfirmed)
-      # The brief may have landed: keep the runner and the record for an
-      # operator to inspect rather than starting the build a second time.
+      # The brief may have landed: keep the runner, the record, and the lease
+      # for an operator to inspect rather than starting the build a second time.
       BRIDGE_RUNNER_STARTED=0
       BRIDGE_LEASED=0
+      SPAWN_FRESH_COMMIT_PENDING=0
       echo "error: the launch brief for $ID was sent to its builder runner but no answer came back, so it may already be running; the task record and runner are kept; read $T/capture.log before resending" >&2
       exit 1
       ;;
@@ -5802,8 +5853,6 @@ spawn_bridge_launch() {
       exit 1
       ;;
   esac
-  BRIDGE_RUNNER_STARTED=0
-  BRIDGE_LEASED=0
   BRIDGE_TOKEN=
   # The SDK session id arrives with the session's first frame.
   for i in $(seq 1 "${FM_BRIDGE_SESSION_POLLS:-150}"); do
@@ -5841,6 +5890,11 @@ elif [ "$RELAUNCH" -eq 1 ]; then
       exit 1
     }
     spawn_bridge_token_new || exit 1
+    # The session to carry on is taken now, from the record as it stands,
+    # before the replacement record drops its bridge_ keys; the old runner's
+    # state file speaks only when the record names none.
+    BRIDGE_RESUME_ID=$(fm_meta_get "$RELAUNCH_META" bridge_sdk_session_id)
+    [ -n "$BRIDGE_RESUME_ID" ] || BRIDGE_RESUME_ID=$(fm_backend_bridge_state_get "$T" '.sdk_session_id // empty' 2>/dev/null) || BRIDGE_RESUME_ID=
     WT_TARGET=$T
   elif [ "$RELAUNCH_REBIND" -eq 0 ]; then
     # Adopt the recorded endpoint instead of creating one. This is what keeps a
@@ -8381,6 +8435,11 @@ else
   SPAWN_FRESH_COMMIT_PENDING=1
 fi
 SPAWN_META_PATH=$SPAWN_META_TMP
+# A Bridge build's record is private from its first byte.
+if [ "$BACKEND" = bridge ] && ! (umask 077 && : > "$SPAWN_META_PATH"); then
+  echo "error: task record for $ID could not be prepared at $SPAWN_META_PATH" >&2
+  exit 1
+fi
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
@@ -8997,9 +9056,16 @@ spawn_record_traceparent() {
     acquired=1
   fi
   SPAWN_META_TMP="$STATE/.$ID.meta.trace.${BASHPID:-$$}"
+  # A Bridge build's record carries its token's hash and stays private
+  # through every rewrite (spawn_bridge_record writes it the same way).
   if [ ! -f "$meta" ] || [ ! -w "$meta" ] ||
-    ! spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
-      "traceparent=$SPAWN_TRACEPARENT" ||
+    ! { if [ "$BACKEND" = bridge ]; then
+          (umask 077 && spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
+            "traceparent=$SPAWN_TRACEPARENT") && chmod 600 "$SPAWN_META_TMP"
+        else
+          spawn_meta_rewrite_before_pr "$meta" "$SPAWN_META_TMP" traceparent \
+            "traceparent=$SPAWN_TRACEPARENT"
+        fi; } ||
     ! fm_backlog_atomic_transition publish "$SPAWN_META_TMP" "$meta" "task record" "$STATE"; then
     status=1
     rm -f "$SPAWN_META_TMP" 2>/dev/null || true
@@ -9446,6 +9512,9 @@ trap - HUP INT TERM
 if [ "$SPAWN_BACKLOG_COMMIT_STATUS" -ne 0 ]; then
   exit "$SPAWN_BACKLOG_COMMIT_STATUS"
 fi
+# The spawn is committed: a Bridge runner and its lease now belong to the task.
+BRIDGE_RUNNER_STARTED=0
+BRIDGE_LEASED=0
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
   case "$SPAWN_DEFERRED_SIGNAL" in
   HUP) SPAWN_DEFERRED_SIGNAL_STATUS=129 ;;

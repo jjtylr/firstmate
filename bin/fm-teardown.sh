@@ -4063,10 +4063,13 @@ if [ "$BACKEND" = hc ] && [ "$TEARDOWN_WINDOWLESS" != 1 ] &&
 fi
 
 # A Bridge build's runner is closed, and every process it recorded proven gone,
-# before anything in its worktree is reaped or its slot goes back to the pool:
-# an uncertain close names the pids that may still hold the worktree and
-# refuses, even under --force, so Treehouse never hands on a copy a builder or
-# anything it started (a hook in a session of its own included) may still use.
+# before anything in its worktree is reaped or its slot goes back to the pool.
+# The adapter claims that only on positive proof (a clean close recorded by the
+# recorded runner, which is gone, with nothing it recorded still running);
+# anything less, an uncertain close, a runner killed without one, or a missing
+# state file, refuses with its reason, even under --force, so Treehouse never
+# hands on a copy a builder or anything it started (a hook in a session of its
+# own included) may still use.
 if [ "$BACKEND" = bridge ]; then
   fm_backend_kill bridge "$T" || { endpoint_close_refusal "$ID" bridge "$T" 0; exit 1; }
 fi
@@ -4267,12 +4270,6 @@ elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != bridg
   fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
     || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
 fi
-# The runner's task folder (its socket, state, transcript and launch shim)
-# goes once the runner is proven closed and the slot is back. The path is the
-# one endpoint validation proved is this task's own folder in this home.
-if [ "$BACKEND" = bridge ] && [ "$T" = "$(cd "$STATE" && pwd -P)/$ID.bridge" ] && [ -d "$T" ] && [ ! -L "$T" ]; then
-  rm -rf -- "$T" || echo "warning: could not remove $ID's runner folder $T" >&2
-fi
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
@@ -4394,6 +4391,14 @@ rm -rf "$STATE/$ID.inbox" "$STATE/$ID.git-hooks" "$STATE/$ID.push-guard" \
   "$STATE/$ID.cortex-plugin" "$STATE/$ID.hermes-hooks" \
   "$STATE/$ID.polytoken-config" \
   "$STATE/$ID.polytoken-sessions" "$STATE/$ID.polytoken-sessions-v1"
+# A Bridge build's runner folder (its socket, state, transcript and launch
+# shim) holds the proof of its clean close, so it goes only now, once the slot
+# is back and the outcome reported: a rerun after an earlier failure still
+# finds that proof. The path is the one endpoint validation proved is this
+# task's own folder beside its record.
+if [ "$BACKEND" = bridge ] && [ "$T" = "$(cd "$STATE" && pwd -P)/$ID.bridge" ] && [ -d "$T" ] && [ ! -L "$T" ]; then
+  rm -rf -- "$T" || echo "warning: could not remove $ID's runner folder $T" >&2
+fi
 # A presentation journal the close path left behind is orphaned once the
 # recorded pane is proven gone (the Herdr gate above) unless it still names a
 # live projected workspace - a version 2 binding of some other pane, or a

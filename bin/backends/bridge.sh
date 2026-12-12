@@ -50,6 +50,9 @@ FM_BACKEND_BRIDGE_SOCKET_MAX=103
 # runner's own close is over, which it bounds at 30 s.
 FM_BACKEND_BRIDGE_CALL_SECONDS=${FM_BRIDGE_CALL_SECONDS:-15}
 FM_BACKEND_BRIDGE_CLOSE_SECONDS=${FM_BRIDGE_CLOSE_SECONDS:-60}
+# How long a health probe (a `state` call) waits before reading the runner as
+# not answering.
+FM_BACKEND_BRIDGE_PROBE_SECONDS=${FM_BRIDGE_PROBE_SECONDS:-5}
 
 # Sourced only through fm_backend_source in bin/fm-backend.sh, which owns
 # FM_BACKEND_CONFIG_DIR.
@@ -206,18 +209,8 @@ fm_backend_bridge_pid_is_runner() {  # <pid> <folder>
 # (state.json processes, each with its start time) that still run as that same
 # process. Prints nothing when none is left.
 fm_backend_bridge_lingering() {  # <folder>
-  local folder=$1 pid started now stat
-  [ -f "$folder/state.json" ] || return 0
-  while IFS=$'\t' read -r pid started; do
-    case "$pid" in ''|*[!0-9]*) continue ;; esac
-    stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]') || continue
-    [ -n "$stat" ] || continue
-    case "$stat" in Z*) continue ;; esac
-    now=$(ps -o lstart= -p "$pid" 2>/dev/null) || continue
-    now=$(printf '%s' "$now" | sed 's/^ *//; s/ *$//')
-    [ "$now" = "$started" ] || continue
-    printf '%s\n' "$pid"
-  done < <(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$folder/state.json" 2>/dev/null)
+  [ -f "$1/state.json" ] || return 0
+  fm_backend_bridge_still_alive "$(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$1/state.json" 2>/dev/null)"
 }
 
 # fm_backend_bridge_probe <folder>: one word for the runner's state.
@@ -339,25 +332,102 @@ fm_backend_bridge_send_key() {  # <folder> <key>
   esac
 }
 
-# fm_backend_bridge_kill <folder>: close the session and confirm it. Success
-# only when the runner has gone, its state says the close was clean (or it is
-# already dead), and no process it recorded still runs. An uncertain close
-# returns 1 with one line naming the pids still alive, so cleanup never hands
-# the worktree on while anything the builder started may still hold it.
-# Idempotent: a folder with no runner and nothing lingering is the end state.
-fm_backend_bridge_kill() {  # <folder>
-  local folder=$1 probe pid answer i close left id
+# fm_backend_bridge_expected_incarnation <folder>: the runner incarnation this
+# home's record names for the folder (<state>/<id>.meta beside <state>/<id>.bridge),
+# or empty.
+fm_backend_bridge_expected_incarnation() {  # <folder>
+  local meta line value=''
+  meta="${1%.bridge}.meta"
+  [ -f "$meta" ] && [ ! -L "$meta" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in bridge_incarnation=*) value=${line#*=} ;; esac
+  done < "$meta"
+  printf '%s' "$value"
+}
+
+# fm_backend_bridge_lock_holder <folder>: the pid in runner.lock when it is
+# still a runner for this folder; empty otherwise. A runner writes its pid there
+# as it takes the lock, before its state file, so this sees one still starting.
+fm_backend_bridge_lock_holder() {  # <folder>
+  local pid=''
+  { IFS= read -r pid < "$1/runner.lock"; } 2>/dev/null || return 0
+  pid=$(printf '%s' "$pid" | tr -d '[:space:]')
+  fm_backend_bridge_pid_is_runner "$pid" "$1" && printf '%s' "$pid"
+  return 0
+}
+
+# fm_backend_bridge_still_alive <pid-started-lines>: print each "<pid>\t<lstart>"
+# line's pid that still runs as that same process.
+fm_backend_bridge_still_alive() {  # <lines>
+  local pid started now stat
+  while IFS=$'\t' read -r pid started; do
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]') || continue
+    [ -n "$stat" ] || continue
+    case "$stat" in Z*) continue ;; esac
+    now=$(ps -o lstart= -p "$pid" 2>/dev/null) || continue
+    now=$(printf '%s' "$now" | sed 's/^ *//; s/ *$//')
+    [ "$now" = "$started" ] || continue
+    printf '%s\n' "$pid"
+  done <<< "$1"
+}
+
+# fm_backend_bridge_kill <folder> [incarnation]: close the session and prove it
+# closed. Success needs positive proof, all of it:
+#   - the folder is a real directory (never a symlink) holding a state file
+#     that parses and records the processes the runner started (an array);
+#   - the state file belongs to the expected runner incarnation: the one named,
+#     else the one this home's task record names;
+#   - that runner is gone, and no runner holds the folder's lock;
+#   - its close is recorded `clean` (an orderly exit always records one; a
+#     runner killed without its close records none);
+#   - nothing it recorded, before or after this or any earlier close (kept in
+#     <folder>/close-watch), still runs.
+# Anything else returns 1 with one readable line, so cleanup never hands the
+# worktree on while anything the builder started may still hold it. A runner
+# already closed cleanly passes again, so a rerun is idempotent.
+fm_backend_bridge_kill() {  # <folder> [incarnation]
+  local folder=$1 expected=${2-} probe pid answer i close left id inc before='' after holder
   id=${folder##*/}
   id=${id%.bridge}
+  if [ -L "$folder" ] || [ ! -d "$folder" ]; then
+    echo "error: task $id: the builder's task folder $folder is missing or not a real directory; refusing to claim its session closed" >&2
+    return 1
+  fi
   probe=$(fm_backend_bridge_probe "$folder")
   case "$probe" in
-    missing) return 0 ;;
+    missing)
+      echo "error: task $id: the builder's state file $folder/state.json is missing, so nothing proves its session closed; refusing cleanup" >&2
+      return 1
+      ;;
     unreadable)
       echo "error: task $id: the builder's state file $folder/state.json is unreadable; refusing to claim its session closed" >&2
       return 1
       ;;
   esac
+  [ -n "$expected" ] || expected=$(fm_backend_bridge_expected_incarnation "$folder")
+  inc=$(fm_backend_bridge_state_get "$folder" '.incarnation // empty') || inc=
+  if [ -z "$expected" ] || [ "$inc" != "$expected" ]; then
+    echo "error: task $id: the builder's state file describes runner incarnation '${inc:-none}', not the recorded '${expected:-none}'; refusing to claim the recorded runner closed" >&2
+    return 1
+  fi
+  if ! fm_backend_bridge_state_get "$folder" '.processes | type == "array"' | grep -qx true; then
+    echo "error: task $id: the builder's state file records no process list; refusing to claim its session closed" >&2
+    return 1
+  fi
+  before=$(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$folder/state.json" 2>/dev/null) || before=
+  # The runner rewrites its process list at the close, so what it recorded
+  # before is kept in firstmate's own file in the folder, and every later
+  # close checks it too: a refused close stays refused on a rerun.
+  if [ -n "$before" ]; then
+    printf '%s\n' "$before" >> "$folder/close-watch" || {
+      echo "error: task $id: could not record the builder's processes before its close; refusing cleanup" >&2
+      return 1
+    }
+  fi
+  before="$before"$'\n'$(cat "$folder/close-watch" 2>/dev/null)
   pid=$(fm_backend_bridge_state_get "$folder" '.pid // empty') || pid=
+  answer=
   if fm_backend_bridge_pid_is_runner "$pid" "$folder"; then
     answer=$(fm_backend_bridge_call "$folder" '{"verb":"close"}' "$FM_BACKEND_BRIDGE_CLOSE_SECONDS") || answer=
     # The runner exits once its answer is out; give it a moment.
@@ -369,18 +439,32 @@ fm_backend_bridge_kill() {  # <folder>
       echo "error: task $id: the builder runner (pid $pid) did not exit after close; refusing cleanup while it may still hold its worktree" >&2
       return 1
     fi
-    close=$(printf '%s' "$answer" | jq -r '.close // empty' 2>/dev/null) || close=
-    [ -n "$close" ] || close=$(fm_backend_bridge_state_get "$folder" '.close // empty') || close=
-    if [ "$close" = uncertain ]; then
-      left=$(fm_backend_bridge_state_get "$folder" '(.left // []) | map(tostring) | join(" ")') || left=
-      echo "error: task $id: the builder's close was uncertain; pids ${left:-unknown} may still hold its worktree; refusing cleanup" >&2
-      return 1
-    fi
   fi
-  left=$(fm_backend_bridge_lingering "$folder" | tr '\n' ' ')
+  holder=$(fm_backend_bridge_lock_holder "$folder")
+  if [ -n "$holder" ]; then
+    echo "error: task $id: another builder runner (pid $holder) holds $folder; refusing cleanup while it may still hold its worktree" >&2
+    return 1
+  fi
+  inc=$(fm_backend_bridge_state_get "$folder" '.incarnation // empty') || inc=
+  if [ "$inc" != "$expected" ]; then
+    echo "error: task $id: the builder's state file changed to runner incarnation '${inc:-none}' during the close; refusing cleanup" >&2
+    return 1
+  fi
+  close=$(fm_backend_bridge_state_get "$folder" '.close // empty') || close=
+  [ -n "$close" ] || close=$(printf '%s' "$answer" | jq -r '.close // empty' 2>/dev/null) || close=
+  after=$(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$folder/state.json" 2>/dev/null) || after=
+  left=$(fm_backend_bridge_still_alive "$before"$'\n'"$after" | sort -un | tr '\n' ' ')
   left=${left% }
+  if [ "$close" != clean ]; then
+    [ -n "$left" ] || left=$(fm_backend_bridge_state_get "$folder" '(.left // []) | map(tostring) | join(" ")') || left=
+    case "$close" in
+      uncertain) echo "error: task $id: the builder's close was uncertain; pids ${left:-unknown} may still hold its worktree; refusing cleanup" >&2 ;;
+      *) echo "error: task $id: the builder runner ended without recording a clean close, so what it started may still hold its worktree${left:+ (pids $left)}; refusing cleanup" >&2 ;;
+    esac
+    return 1
+  fi
   if [ -n "$left" ]; then
-    echo "error: task $id: the builder's close was uncertain; pids $left may still hold its worktree; refusing cleanup" >&2
+    echo "error: task $id: the builder reported a clean close, but pids $left it recorded still run and may hold its worktree; refusing cleanup" >&2
     return 1
   fi
   return 0
@@ -472,16 +556,35 @@ fm_backend_bridge_wait_ready() {  # <folder> <launched-pid> <old-incarnation> <s
   return 1
 }
 
-# fm_backend_bridge_open_ask <folder>: print the tool-use id of the permission
-# ask the runner shows open, and succeed, only while the runner runs, its turn
-# is needs-you, its wait is on josh, and the id is one ledger key can carry
-# ([A-Za-z0-9_-]). A runner gone with an ask still in its file has none open.
+# fm_backend_bridge_open_ask <folder>: whether the runner has a permission
+# ask open, read so that a hung runner never passes for one waiting on a
+# person. Prints the ask's tool-use id on 0.
+#   0  open, and the runner is healthy: it runs, its state file shows the ask
+#      (turn needs-you, on josh, an id a ledger key can carry), and the runner
+#      itself answers a `state` call on its socket, within
+#      FM_BRIDGE_PROBE_SECONDS, showing the same ask. The runner writes its
+#      state file only on change, so that answer, not the file's age, is the
+#      proof it is alive and waiting.
+#   1  none: the runner shows no ask, or it is gone (a runner gone with an ask
+#      still in its file has none open).
+#   2  unknown: the state file is unreadable, or the runner did not answer its
+#      socket in time or answered otherwise (it may be hung). Callers change
+#      nothing on this answer.
 fm_backend_bridge_open_ask() {  # <folder>
-  local folder=$1 used
-  [ "$(fm_backend_bridge_probe "$folder")" = needs-you ] || return 1
+  local folder=$1 probe used answer said
+  probe=$(fm_backend_bridge_probe "$folder")
+  case "$probe" in
+    needs-you) ;;
+    unreadable|lingering) return 2 ;;
+    *) return 1 ;;
+  esac
   used=$(fm_backend_bridge_state_get "$folder" \
-    'if .on == "josh" and (.ask | type) == "object" then (.ask.tool_use_id // empty) else empty end') || return 1
-  case "$used" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    'if .on == "josh" and (.ask | type) == "object" then (.ask.tool_use_id // empty) else empty end') || return 2
+  case "$used" in ''|*[!A-Za-z0-9_-]*) return 2 ;; esac
+  answer=$(fm_backend_bridge_call "$folder" '{"verb":"state"}' "$FM_BACKEND_BRIDGE_PROBE_SECONDS") || return 2
+  said=$(printf '%s' "$answer" | jq -r \
+    'if .ok == true and .state.turn == "needs-you" and .state.on == "josh" then (.state.ask.tool_use_id // empty) else empty end' 2>/dev/null) || return 2
+  [ "$said" = "$used" ] || return 2
   printf '%s' "$used"
 }
 
@@ -491,13 +594,18 @@ fm_backend_bridge_open_ask() {  # <folder>
 # that opens writes task.waiting bridge:ask:<tool-use id> on josh; one that
 # ends, or is replaced by another, writes its closing record. The key last
 # written is kept in <folder>/ledger-ask, so a change is written once and
-# nothing else is read from the ledger's own files. bin/fm-watch.sh calls this
+# nothing else is read from the ledger's own files. An unknown reading
+# (fm_backend_bridge_open_ask's 2) changes nothing. bin/fm-watch.sh calls this
 # once a poll for each bridge task; with config/fleet-ledger absent the ledger
 # writes nothing.
 fm_backend_bridge_ask_sync() {  # <state-dir> <config-dir> <id> <folder>
-  local state=$1 config=$2 id=$3 folder=$4 now='' was='' ledger
+  local state=$1 config=$2 id=$3 folder=$4 now='' was='' ledger rc=0
   [ -d "$folder" ] || return 0
-  now=$(fm_backend_bridge_open_ask "$folder") || now=
+  now=$(fm_backend_bridge_open_ask "$folder") || rc=$?
+  # Only a proven reading moves the ledger: an unreadable state file or a
+  # runner that does not answer leaves an open wait open and opens none.
+  [ "$rc" -ne 2 ] || return 0
+  [ "$rc" -eq 0 ] || now=
   { IFS= read -r was < "$folder/ledger-ask"; } 2>/dev/null || was=
   [ "$now" != "$was" ] || return 0
   ledger="$FM_BACKEND_LIB_DIR/fm-fleet-ledger.sh"

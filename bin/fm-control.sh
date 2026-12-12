@@ -904,6 +904,21 @@ do_exit() {
   fm_control_backend_exit_supported "$BACKEND" \
     || die "task $ID runs on the $BACKEND backend, whose T3 Orchestrator V2 tools have no session stop, so 'exit' cannot stop its agent; 'interrupt' ends the running turn and teardown archives the thread"
   state=$(agent_state)
+  # A Bridge build has no exit command to type: the runner's close ends the
+  # session and every process the CLI started. Whatever the runner reads now,
+  # running, gone, or never started, exit claims it stopped only on the
+  # adapter's positive proof of a clean close by the recorded runner with
+  # nothing it recorded still running; anything else refuses, naming why.
+  if [ "$BACKEND" = bridge ]; then
+    fm_backend_kill bridge "$T" || die "exit-refused $ID: the builder's session could not be proven closed (above); its worktree may still be held"
+    if [ "$state" = alive ]; then
+      retire_busy_incarnation
+      printf 'stopped'
+    else
+      printf 'already-stopped'
+    fi
+    return 0
+  fi
   case "$state" in
     dead)
       printf 'already-stopped'
@@ -947,15 +962,6 @@ do_exit() {
       esac
       ;;
   esac
-  # A Bridge build has no exit command to type: the runner's close ends the
-  # session and every process the CLI started, and the adapter confirms that
-  # nothing it recorded still runs. An uncertain close refuses, naming the pids.
-  if [ "$BACKEND" = bridge ]; then
-    fm_backend_kill bridge "$T" || die "exit-refused $ID: the builder's session could not be proven closed (above); its worktree may still be held"
-    retire_busy_incarnation
-    printf 'stopped'
-    return 0
-  fi
   # A busy agent is interrupted first before the exit command is submitted.
   case "$(busy_verdict)" in
     busy*)
