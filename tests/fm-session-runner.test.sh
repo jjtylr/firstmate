@@ -1016,7 +1016,8 @@ test_round_two_partial_fix_moves_up_a_model() {
   assert_equals null "$(session_json 3 | jq -r .model_why)" 'round one records no reason'
   report=$(fm_session_runner_report "$DATA" "$STATE" w1)
   assert_contains "$report" "round 2: 2 to fix (2 partly done fixes from round one), 1 filed as bugs" 'the report counts the partly done fixes'
-  assert_contains "$report" "- Model reasons: session 4 on claude-fable-5-2: one model up, for round one's partly done fixes" 'and gives the model and why'
+  assert_contains "$report" "- Model reasons: session 2 on claude-opus-5-5: the spec's builder" 'and gives each planned build session its reason'
+  assert_contains "$report" "; session 4 on claude-fable-5-2: one model up, for round one's partly done fixes" 'and the model and why for the round'
   # With nothing named above the builder, round two stays on it and says so.
   round_one_done 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium'
   printf '%s\n' '- partial: R1.1 resume still retries forever' > "$findings"
@@ -2550,10 +2551,11 @@ test_stop_question_is_sent_detached() {
   stop_case session-cap >/dev/null
   eval "$REAL_ASK_LAUNCH"
   began=$SECONDS
-  assert_equals max-sessions "$(FM_TEST_BOARD_SLEEP=4 run_task "$now")" 'the cap stops the run'
-  [ $((SECONDS - began)) -lt 4 ] || fail 'the pass waited for the Bridge'
+  # The Bridge takes 20 seconds to answer; the pass does not wait for it.
+  assert_equals max-sessions "$(FM_TEST_BOARD_SLEEP=20 run_task "$now")" 'the cap stops the run'
+  [ $((SECONDS - began)) -lt 20 ] || fail 'the pass waited for the Bridge'
   assert_equals "[\"architect\",$now]" "$(run_waits)" 'the wait is on the architect while the question goes'
-  for i in $(seq 1 60); do
+  for i in $(seq 1 120); do
     [ "$(ask_state)" != sent ] || break
     sleep 0.5
   done

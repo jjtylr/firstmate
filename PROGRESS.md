@@ -187,6 +187,7 @@ Risk: none.
 
 - Nothing failed for item 1.
 - Nothing failed for item 2.
+- Review round 1: the detached-ask case first allowed a whole pass 4 seconds against a 4-second Bridge, which a busy machine exceeded in the full run; it now uses a 20-second Bridge.
 - Item 3: the first draft of the hour case could not tell hours counted from go-on from hours counted from the first session (the session cap stopped it first); the case now raises the session limit by hand to isolate the hour cap.
 
 ## Last good commit
@@ -194,6 +195,7 @@ Risk: none.
 - Item 1: the commit "Close a finished session's own pause and leave held time out of the hour cap" (see `git log`).
 - Item 2: the commit "Start build items on the dispatch file's whole-spec model and step up to the builder" (see `git log`).
 - Item 3: the commit "Ask the spec's architect about a stop only its plan can fix, and go on at its word" (see `git log`).
+- Review round 1: the commit "Send the architect question detached, keep a granted run stopped until it starts, and keep pause time and words", and the test follow-up after it (see `git log`).
 
 ## Quick-check gaps
 
