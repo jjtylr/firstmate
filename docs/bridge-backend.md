@@ -96,3 +96,4 @@ The busy classifier takes the runner's busy and idle as native (`bridge-native`)
 ## Verification
 
 - `tests/fm-backend-bridge.test.sh` - spawn, control, crew state, relaunch, and teardown through their normal entry points against `tests/bridge-fake-runner.py`, the capability row, every refusal, the account restriction, a contract mismatch, the Bridge unreachable, and an uncertain close.
+- [`verification/runtime-backends.md`](verification/runtime-backends.md#bridge) records the real start, the real teardown, and the bad-reference refusal.

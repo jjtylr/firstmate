@@ -5632,10 +5632,10 @@ spawn_bridge_folder_prepare() {
     echo "error: backend=bridge: $folder exists and is not a directory this user owns; refusing to start a runner there" >&2
     return 1
   fi
-  (umask 077 && mkdir -p "$folder") && chmod 700 "$folder" || {
+  if ! { (umask 077 && mkdir -p "$folder") && chmod 700 "$folder"; }; then
     echo "error: backend=bridge: could not create the task folder $folder" >&2
     return 1
-  }
+  fi
   printf '%s' "$folder"
 }
 

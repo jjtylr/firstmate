@@ -109,6 +109,10 @@
       "target": "docs/verification/runtime-backends.md"
     },
     {
+      "source": "docs/bridge-backend.md",
+      "target": "docs/verification/runtime-backends.md"
+    },
+    {
       "source": "docs/tern-backend.md",
       "target": "docs/verification/runtime-backends.md"
     },
