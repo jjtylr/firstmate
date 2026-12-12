@@ -409,6 +409,34 @@ test_endpoint_validation() {
   pass "fm-backend.sh: validates a bridge record against its own task folder and maps the folder back to it"
 }
 
+test_watcher_reports_a_dead_runner() {
+  local out rc key folder pid wpid i
+  br_case watcher wt
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  folder="$STATE/$ID.bridge"
+  pid=$(br_state .pid)
+  # The runner dies without a close: its state file still says idle.
+  kill -9 "$pid" 2>/dev/null
+  for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  [ "$(br_run 'fm_backend_agent_state bridge "$1"' "$folder")" = dead ] || fail "a runner gone without a close reads dead"
+  key=$(bash -c '. "$0/bin/fm-watch-key-lib.sh"; window_key "$1"' "$ROOT" "$folder")
+  printf '1\n' > "$STATE/.stale-since-$key"
+  touch -t 200001010000 "$STATE/$ID.meta"
+  out="$C/watch.out"
+  br_env env FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_STALE_ESCALATE_SECS=1 \
+    "$ROOT/bin/fm-watch.sh" > "$out" 2>&1 &
+  wpid=$!
+  printf '%s\n' "$wpid" >> "$C/pids"
+  for i in $(seq 1 300); do kill -0 "$wpid" 2>/dev/null || break; sleep 0.1; done
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  assert_contains "$(cat "$out")" "agent dead - the endpoint is still there with no agent running in it, so this is not a wedge" \
+    "the watcher reports a dead runner once, as a dead agent rather than a wedge"
+  pass "fm-watch.sh on bridge: a runner gone without a close wakes firstmate once as a dead agent, not a wedge"
+}
+
 fm_test_run \
   test_capability_row \
   test_endpoint_validation \
@@ -418,5 +446,6 @@ fm_test_run \
   test_long_folder_refused \
   test_control_and_crew_state \
   test_relaunch_fresh_and_resume \
+  test_watcher_reports_a_dead_runner \
   test_teardown_clean_and_uncertain \
   test_bridge_unreachable_same_view
