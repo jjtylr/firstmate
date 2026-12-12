@@ -10,7 +10,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 ## Done when
 
 - [x] 3. Start page first in every fresh start's digest
-- [ ] 4. Main keeper and the Bridge status file
+- [x] 4. Main keeper and the Bridge status file
 
 ## Plan
 
@@ -166,10 +166,17 @@ Nothing in this test touches the live home, the live Rex server, launchd, or any
 - Item 3: `state/start-page.json` keeps `began_at` across a compaction by the same lock owner; a startup, new, clear, or unnamed source starts a new conversation.
 - Item 3: on non-Claude primaries a compact re-emit prints the page whole too (at most 6,000 characters by contract); this can push a compact re-emit past 10,000 characters on those harnesses.
 
+- Item 4 (built in session 3): the mate id comes from a new read-only `bin/fm-bridge-chat.py lead`, so `config/bridge-chat` keeps one parser.
+- Item 4: the keeper opens main's tab with `rex window new ... --shell none -- /usr/bin/env PATH=<install PATH> FM_HOME=<home> [CLAUDE_CONFIG_DIR=<recorded account>] bin/fm-claude-main.sh '<first prompt>'`, so the window closes when Claude exits and a closed window reads as a failed start; it never types into a tab.
+- Item 4: a lock whose recorded pid is now a live process that is not a harness (pid reuse after a reboot) reads as no live owner, so main is started; a lock that cannot be classified at all is left alone and reads as `not-listening`.
+- Item 4: a block labeled as main holding anything other than a bare shell (or unreadable) stops the start, with `down` and the reason, rather than risk a second main.
+- Item 4: a stop on purpose clears the last success, so it never counts as a short start.
+- Item 4: a start that cannot open a window counts as a failed start; Rex's server failing to start does not count (no main was launched), and the keeper simply tries again next pass with `down` and the reason.
+
 ## Open questions for the build
 
-- Whether `rex server start` honors `REX_SERVER` for a private socket; if it does not, the D6 server-restart case uses a stand-in `rex` wrapper for that one call and the plan's note says so.
-- How the stand-in `claude` keeps `fm-inbox.sh ready` at `can_receive` without a real watcher (a fresh `.last-watcher-beat` and `FM_SUPERVISION_MODEL` in the test), to be settled against `fm_watcher_supervision_verdict`.
+- Answered in session 3: `rex server start` is not reachable through the test's safety guard, so D6 puts a small wrapper in front of the guard that restarts the test's own private server on that one call.
+- Answered in session 3: the stand-in `claude` (a bash script whose interpreter is a symlink named `claude`, so `ps` names it claude) runs the real session start and then touches `state/.last-watcher-beat` every second; `ready` resolves its supervision model from the lock holder (claude, autoarm), so a fresh beacon gives `can_receive`.
 
 ## Item 3 checks (session 2)
 
@@ -179,6 +186,16 @@ Nothing in this test touches the live home, the live Rex server, launchd, or any
 - `shellcheck -x` on the changed scripts: clean.
 - `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, which goes before the merge.
 
+## Item 4 checks (session 3)
+
+- `FM_TEST_RIPPLEZ=<private ripplez clone> bash tests/fm-main-keeper.test.sh`: 12 of 12 ok (D6), including every written status file through ripplez `plane/work/mate_status.py` `read_file` in a private clone (working, down, not-listening, stopped, starting).
+- `shellcheck -x bin/fm-main-keeper.sh tests/fm-main-keeper.test.sh`: clean.
+- `bin/fm-doc-audience-check.sh` reports only `unclassified: PROGRESS.md`, which goes before the merge.
+- Run by name: `tests/fm-backend-rex.test.sh` 42 ok; `tests/fm-bridge-chat.test.sh` 22 ok; `tests/fm-claude-main.test.sh` 4 ok; `tests/fm-supervisor-clear.test.sh` 19 ok.
+- `tests/fm-test-run.test.sh` (the change there is one family line, checked with `bin/fm-test-run.sh --list --family rex`): 28 ok and none failing when its 10-minute timeout stopped it; it is a 92-case suite, left to CI.
+
 ## Last good commit
 
 Item 3: e52c6fdb "Start page first in every fresh start's digest", with its notes in the commit after it.
+
+Item 4: 0d864843 "Main keeper: start main again when it is gone, and write the Bridge status file", with its notes in the commit after it.
