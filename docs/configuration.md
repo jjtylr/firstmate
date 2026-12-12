@@ -732,8 +732,9 @@ The pass closes that pause itself, with one `resolved` line of its own that the 
 - the committed `PROGRESS.md` shows the session's own job done: the item its note named is ticked, or after a planning session the plan is complete.
 
 The pass reads the pause again just before closing it, and holds when another pause, a decision, a blocker, or a steer arrived meanwhile.
+Workers append without a lock, so one under the same key can still land just before the runner's own line; the runner then appends that line again after its own, so it stays open, and holds.
 The time the pause held the run after the turn ended is left out of the hour cap, even when the pass releases it at once.
-The pause's words are kept in the run record until a session starts, so a cap reached on the same pass does not lose them.
+The pause's words are kept in the run record before the close and until a session starts, so a cap reached on the same pass, or a pass that ends after the close, does not lose them; a pause whose words cannot be kept stays open.
 The next session's note quotes the pause and tells the builder to pause again, saying what it is on, if those words name something not done yet, so a real wait costs at most one session.
 Any other pause, a decision, a blocker, a failure, an unread steer, and a captain hold hold the run as before, and the brief tells the builder to end a finished session by ending its turn, keeping a pause for something the next session cannot start without.
 
@@ -785,7 +786,8 @@ The optional home-local `config/session-runner` file may hold these lines:
 
 - `max-sessions=<n>` is the number of sessions after which the run stops (default 8), unless the spec's Planned line gives one.
 - `max-hours=<n>` is the wall time since the first session started (default 12), unless the spec's Planned line gives hours, less the time spent waiting on the Claude limits gate and the time the run was held after a session's turn ended (a pause, a decision, a blocker, or a captain hold).
-  Held time ends at the first status line written after the hold began, such as the `resolved` line that lifted it, or when the worker's turn started again, when either comes before the pass that sees the hold gone.
+  Held time ends when the hold ended, when that comes before the pass that sees the hold gone: for a hold by the worker's status (a pause, a decision, or a blocker), at the first status line after which the status no longer holds the run, so a line that releases nothing does not end it; and for any hold, when the worker's turn started again.
+  A captain hold or a Claude limits wait is not lifted by a status line, so its time runs to the pass that finds it gone.
 - `max-tokens=<n>` is the input, output, and cache-write tokens of all sessions together (default 20000000); cache reads are recorded but not counted, because they grow with every call in a long conversation and would reach any useful cap within one session.
 - `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
 - `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
@@ -802,7 +804,7 @@ Its `fm:run` wait in the [fleet activity ledger](fleet-ledger.md) is on `archite
 The board command is `config/builder-skills` `board=`, else `config/session-runner` `climb-board=`, and the roster id is `config/session-runner` `climb-board-as=`, the same lines a climb publishes its board with.
 The question, at most 2000 characters, gives the build and its spec's link, why it stopped, the items passing, the item it was on and what `PROGRESS.md` says was tried, the sessions so far with their models, and the full report's path, and asks for one of three answers; a long question loses what was tried first, never the reason or the answers.
 A detached step sends the question with a 60-second limit (`bin/fm-session-runner.sh ask`), so a slow Bridge holds up no build, and the next pass tells firstmate it was sent.
-When the home names no board command or roster id, the Bridge refuses the question, the sending step does not start within two minutes, or it dies while sending, the wait moves to `firstmate` with the stop's time and the notification carries the question to send; nothing retries it.
+When the home names no board command or roster id, the Bridge refuses the question, the sending step does not start within two minutes, it dies while sending, or the pass that stopped the run ended before handing the question on, the wait moves to `firstmate` with the stop's time and the notification carries the question to send; nothing retries it.
 The stop's sending is kept in `state/<task-id>.session-runner-ask` until a pass has told firstmate.
 The answer comes to the home's mailbox, and the notification says what to do with each:
 
