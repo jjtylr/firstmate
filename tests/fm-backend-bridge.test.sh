@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# tests/fm-backend-bridge.test.sh - the bridge backend (bin/backends/bridge.sh)
+# at its dispatcher seam, against tests/bridge-fake-runner.py, a stand-in for
+# ripplez's builder runner that speaks its socket verbs and writes its state and
+# capture files. Spawn, control, the watcher's busy read, crew state, and
+# teardown run through their normal entry points. No model, no CLI, no Bridge:
+# the 1Password and Keychain reads the token launcher's sign-in check makes are
+# stubs on PATH, so nothing reaches a real account.
+# shellcheck disable=SC2016  # $1 inside single quotes belongs to the bash -c snippet br_run forwards.
+set -u
+
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_PARAMETERS FM_BACKEND FM_CLAUDE_ACCOUNT
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+command -v python3 >/dev/null 2>&1 || { echo "skip: python3 absent"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "skip: jq absent"; exit 0; }
+command -v perl >/dev/null 2>&1 || { echo "skip: perl absent"; exit 0; }
+
+# The runner's socket path must fit 103 characters, so the fixture lives under
+# a short temp root rather than a long per-user TMPDIR.
+TMPDIR=/tmp
+export TMPDIR
+TMP_ROOT=$(fm_test_tmproot fmbr)
+FAKE_RUNNER="$ROOT/tests/bridge-fake-runner.py"
+RUN_TAG=$(printf '%04x' "$(( ($$ + RANDOM) % 65536 ))")
+TASK_IDS="$TMP_ROOT/task-ids"
+cleanup() {
+  local pidfile pid id
+  # Every runner and child a case started, by its own recorded pid.
+  for pidfile in "$TMP_ROOT"/*/pids; do
+    [ -f "$pidfile" ] || continue
+    while IFS= read -r pid; do
+      [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+    done < "$pidfile"
+  done
+  if [ -f "$TASK_IDS" ]; then
+    while IFS= read -r id; do
+      [ -z "$id" ] || rm -rf "/tmp/fm-$id"
+    done < "$TASK_IDS"
+  fi
+  fm_test_cleanup
+}
+trap cleanup EXIT
+
+# br_case <name> <id-base>: a fresh home with a project, a worktree the fake
+# treehouse leases, a brief, a 1Password-reference default account, and stubs
+# for the token launcher's Keychain, 1Password, and Claude sign-in reads.
+# Sets C (case dir), ID, PROJ, WT, DATA, STATE, CFG, HOMEDIR, FB.
+br_case() {
+  C="$TMP_ROOT/$1"
+  ID="$2$RUN_TAG"
+  printf '%s\n' "$ID" >> "$TASK_IDS"
+  PROJ="$C/p"; WT="$C/wt"; DATA="$C/d"; STATE="$C/s"; CFG="$C/c"; HOMEDIR="$C/h"; FB="$C/fb"
+  mkdir -p "$C"
+  fm_git_worktree "$PROJ" "$WT" "fm/$ID" >/dev/null 2>&1
+  mkdir -p "$DATA/$ID" "$STATE" "$CFG" "$HOMEDIR/state" "$FB" "$C/uh"
+  cat > "$DATA/$ID/brief.md" <<'EOF'
+# Task
+## Captain's intent
+Exercise Bridge dispatch.
+
+## Firstmate spec
+Verify the bridge lifecycle under test.
+EOF
+  touch "$STATE/.last-watcher-beat"
+  printf 'default op://vault/item/field\n' > "$CFG/claude-accounts"
+  cat > "$FB/treehouse" <<SH
+#!/usr/bin/env bash
+printf 'treehouse %s\n' "\$*" >> '$C/treehouse.log'
+case "\$1" in get) printf '%s\n' '$WT' ;; esac
+exit 0
+SH
+  printf '#!/usr/bin/env bash\necho fake-service-key\n' > "$FB/security"
+  printf '#!/usr/bin/env bash\necho fake-oauth-value\n' > "$FB/op"
+  cat > "$FB/claude" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "auth status" ] && { echo '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0; }
+exit 0
+SH
+  chmod +x "$FB/treehouse" "$FB/security" "$FB/op" "$FB/claude"
+}
+
+# br_env <command...>: run a firstmate entry point in the case's home.
+br_env() {
+  HOME="$C/uh" PATH="$FB:$PATH" FM_BRIDGE_RUNNER_COMMAND="${BR_RUNNER-$FAKE_RUNNER}" \
+    FM_BRIDGE_FAKE_LOG="$C/fake.log" FM_BRIDGE_FAKE_TOKEN_FILE="$C/fake.token" \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOMEDIR" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+    FM_CONFIG_OVERRIDE="$CFG" FM_PROJECTS_OVERRIDE="$C/unused" FM_SPAWN_NO_GUARD=1 \
+    FM_GUARD_DONE=1 FM_TEARDOWN_GUARD_DONE=1 FM_CONTROL_POLL=0.05 \
+    "$@"
+}
+
+br_spawn() {
+  br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout --backend bridge 2>&1
+}
+
+# Record every pid the case's runner and its child hold, for cleanup.
+br_track() {
+  local folder="$STATE/$ID.bridge"
+  [ -f "$folder/state.json" ] || return 0
+  jq -r '.pid, (.processes // [])[].pid' "$folder/state.json" 2>/dev/null >> "$C/pids"
+}
+
+br_state() {  # <jq filter>
+  jq -r "$1" "$STATE/$ID.bridge/state.json"
+}
+
+# br_run <snippet> [args...]: a snippet run with bin/fm-backend.sh and the
+# bridge adapter loaded, in the case's home.
+br_run() {
+  local snippet=$1
+  shift
+  br_env bash -c '. "$0/bin/fm-backend.sh"; fm_backend_source bridge || exit 1; '"$snippet" "$ROOT" "$@"
+}
+
+br_no_start() {  # <label>
+  assert_absent "$STATE/$ID.meta" "$1: a refused spawn records nothing"
+  [ ! -s "$C/fake.log" ] || fail "$1: a refused spawn must start no runner: $(cat "$C/fake.log")"
+  ! grep -q 'treehouse get' "$C/treehouse.log" 2>/dev/null || fail "$1: a refused spawn must lease nothing"
+}
+
+test_capability_row() {
+  local out
+  out=$(bash -c '. "$0/bin/fm-backend.sh"
+    for c in visible-capture push keys state-verified exit relaunch secondmate remote-secondmate supervisor required-tools; do
+      printf "%s=%s\n" "$c" "$(fm_backend_capability bridge "$c")"
+    done' "$ROOT") || fail "every capability must answer for bridge: $out"
+  [ "$out" = "visible-capture=no
+push=no
+keys=Escape C-c
+state-verified=yes
+exit=yes
+relaunch=yes
+secondmate=no
+remote-secondmate=no
+supervisor=no
+required-tools=uv jq treehouse" ] || fail "bridge capability row differs: $out"
+  bash -c '. "$0/bin/fm-backend.sh"; fm_backend_is_known bridge && fm_backend_validate_spawn bridge' "$ROOT" \
+    || fail "bridge must be a known, spawn-capable backend"
+  # Nothing the runtime carries selects it: only an explicit choice does.
+  out=$(env -u TMUX -u HERDR_ENV -u CMUX_WORKSPACE_ID -u TERM_PROGRAM -u REX_BLOCK \
+    bash -c '. "$0/bin/fm-backend.sh"; FM_BACKEND_CONFIG_DIR=/nonexistent; unset FM_BACKEND; fm_backend_resolve; printf %s "$FM_BACKEND_RESOLVED"' "$ROOT")
+  [ "$out" != bridge ] || fail "bridge must never be auto-detected"
+  out=$(FM_BACKEND=bridge bash -c '. "$0/bin/fm-backend.sh"; fm_backend_resolve; printf %s "$FM_BACKEND_RESOLVED"' "$ROOT")
+  [ "$out" = bridge ] || fail "FM_BACKEND=bridge must select it, got '$out'"
+  bash -c '. "$0/bin/fm-control-lib.sh"; fm_control_backend_supports_key bridge Escape && fm_control_backend_supports_key bridge C-c && ! fm_control_backend_supports_key bridge Enter && ! fm_control_backend_supports_key bridge C-u && fm_control_backend_state_verified bridge && fm_control_backend_exit_supported bridge && fm_control_backend_relaunch_supported bridge' "$ROOT" \
+    || fail "control-lib must read bridge's keys (Escape, C-c), state-verified, exit and relaunch answers"
+  pass "bridge: capability row answers every capability, is spawn-capable, and is selected only explicitly"
+}
+
+test_spawn_records_and_hides_the_token() {
+  local out rc meta folder sha token
+  br_case spawn sp
+  printf 'url=http://127.0.0.1:9/\nhome=main\n' > "$CFG/bridge-backend"
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "a bridge spawn on the fake runner should succeed"$'\n'"$out"
+  assert_contains "$out" "spawned $ID harness=claude kind=scout" "spawn reports the task"
+  meta="$STATE/$ID.meta"; folder=$(cd "$STATE" && pwd -P)/$ID.bridge
+  assert_grep "backend=bridge" "$meta" "the record names the backend"
+  assert_grep "endpoint_task_id=$ID" "$meta" "the record binds the task"
+  assert_grep "window=fm-$ID" "$meta" "the record keeps the task label"
+  assert_grep "bridge_folder=$folder" "$meta" "the record names the task folder"
+  assert_grep "bridge_socket=$folder/runner.sock" "$meta" "the record names the socket"
+  assert_grep "bridge_pid=$(br_state .pid)" "$meta" "the record names the runner's own pid"
+  assert_grep "bridge_sdk_session_id=$(br_state .sdk_session_id)" "$meta" "the record names the SDK session"
+  assert_grep "bridge_incarnation=$(br_state .incarnation)" "$meta" "the record names the runner's incarnation"
+  assert_grep "account=op://vault/item/field" "$meta" "the record names the 1Password account"
+  [ "$(stat -f %Lp "$meta" 2>/dev/null || stat -c %a "$meta")" = 600 ] || fail "the task record must be mode 600"
+  [ "$(stat -f %Lp "$folder" 2>/dev/null || stat -c %a "$folder")" = 700 ] || fail "the task folder must be mode 700"
+  sha=$(jq -r .token_sha256 "$C/fake.log")
+  [ "${#sha}" -eq 64 ] || fail "the runner must get a per-build token: $(cat "$C/fake.log")"
+  assert_grep "bridge_token_sha256=$sha" "$meta" "the record carries the token's SHA-256"
+  token=$(cat "$C/fake.token")
+  [ "${#token}" -eq 64 ] || fail "the token is 32 bytes as hex"
+  if grep -rlF --exclude=fake.token --exclude=fake.log -- "$token" "$C" "/tmp/fm-$ID" 2>/dev/null; then
+    fail "the token itself must reach no file"
+  fi
+  case "$(jq -r '.argv | join(" ")' "$C/fake.log")" in *"$token"*) fail "the token must never ride the runner's argv" ;; esac
+  [ "$(jq -r .token_left_in_env "$C/fake.log")" = false ] || fail "nothing else in the runner's environment may carry the token"
+  [ "$(jq -r .pgid_is_pid "$C/fake.log")" = true ] || fail "the runner must lead its own process group"
+  [ "$(jq -r .cwd "$C/fake.log")" = "$WT" ] || [ "$(jq -r .cwd "$C/fake.log")" = "$(cd "$WT" && pwd -P)" ] \
+    || fail "the runner must start in the worktree"
+  assert_contains "$(jq -r '.argv | join(" ")' "$C/fake.log")" \
+    "--task $ID --home main --worktree $WT --folder $folder --cli $folder/claude --account op://vault/item/field --repo p --bridge http://127.0.0.1:9/" \
+    "the runner gets the task, home, worktree, folder, shim, account, repo and Bridge"
+  [ "$(jq -r '.env.FM_TASK_ID' "$C/fake.log")" = "$ID" ] || fail "the runner's environment carries FM_TASK_ID"
+  [ "$(jq -r '.env.CLAUDE_CONFIG_DIR' "$C/fake.log")" = null ] || fail "a 1Password account runs with CLAUDE_CONFIG_DIR unset"
+  [ "$(jq -r '.env.CLAUDE_CODE_SEND_FEEDBACK' "$C/fake.log")" = 0 ] || fail "the feedback flow is off for the CLI"
+  [ "$(sed -n 3p "$folder/claude")" = "exec '$ROOT/bin/fm-claude-token-launch.sh' launch 'op://vault/item/field' \"\$@\"" ] \
+    || fail "the launch shim runs the token launcher with the SDK's arguments: $(cat "$folder/claude")"
+  [ -x "$folder/claude" ] || fail "the launch shim is executable"
+  head -n 1 "$folder/fake-sends.log" | jq -e '.text | contains("FIRSTMATE_OP: v1 launch-brief") and contains("Exercise Bridge dispatch.")' >/dev/null \
+    || fail "the launch brief must arrive as the runner's first message"
+  jq -e '.disableClaudeAiConnectors == true and .feedbackDrafts == "off" and (.permissions.additionalDirectories | length) == 4 and (.hooks.Stop | length) == 1 and (.hooks | has("PermissionRequest") | not)' \
+    "$WT/.claude/settings.local.json" >/dev/null || fail "the worktree settings carry the launch's session keys and busy hooks, and no PermissionRequest hook: $(cat "$WT/.claude/settings.local.json")"
+  assert_present "$WT/CLAUDE.local.md" "the task-worker channel statement rides CLAUDE.local.md"
+  [ "$(git -C "$WT" status --porcelain)" = "" ] || fail "every per-task file is git-excluded"
+  # The trust step is skipped: no trust store was written for the worktree.
+  [ ! -e "$C/uh/.claude.json" ] || ! grep -qF "$WT" "$C/uh/.claude.json" || fail "a bridge spawn registers no workspace trust"
+  pass "fm-spawn --backend bridge: records the runner, its folder, session, and token hash (mode 600), never the token, and sends the brief first"
+}
+
+test_refusals_start_nothing() {
+  local out rc
+  br_case refuse-codex rc
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" codex --scout --backend bridge 2>&1); rc=$?
+  expect_code 1 "$rc" "a codex bridge spawn must refuse"$'\n'"$out"
+  assert_contains "$out" "backend=bridge runs only the claude harness" "the refusal names the harness"
+  br_no_start codex
+
+  br_case refuse-raw rr
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" "claude --model x" --scout --backend bridge 2>&1); rc=$?
+  expect_code 1 "$rc" "a raw-command bridge spawn must refuse"$'\n'"$out"
+  br_no_start raw
+
+  br_case refuse-ordinary ro
+  printf 'default ordinary\n' > "$CFG/claude-accounts"
+  printf '{"oauthAccount":{}}' > /dev/null
+  out=$(br_spawn); rc=$?
+  expect_code 1 "$rc" "an ordinary account must refuse"$'\n'"$out"
+  assert_contains "$out" "needs a 1Password-reference Claude account in this pilot; ordinary account 'ordinary' is refused" "the ordinary refusal is readable"
+  br_no_start ordinary
+
+  br_case refuse-folder rf
+  mkdir -p "$C/acct"
+  printf 'default %s\n' "$C/acct" > "$CFG/claude-accounts"
+  out=$(br_spawn); rc=$?
+  expect_code 1 "$rc" "a folder account must refuse"$'\n'"$out"
+  assert_contains "$out" "folder account '$C/acct' is refused" "the folder refusal is readable"
+  br_no_start folder
+
+  br_case refuse-none rn
+  rm -f "$CFG/claude-accounts"
+  out=$(br_spawn); rc=$?
+  expect_code 1 "$rc" "no account must refuse"$'\n'"$out"
+  assert_contains "$out" "declares no Claude account" "the missing-account refusal is readable"
+  br_no_start none
+
+  br_case refuse-contract rk
+  out=$(FM_BRIDGE_FAKE_CONTRACT=2 br_spawn); rc=$?
+  expect_code 1 "$rc" "a contract mismatch must refuse"$'\n'"$out"
+  assert_contains "$out" "the builder runner speaks contract 2; firstmate's bridge backend speaks contract 1; refusing to start" "the contract refusal is readable"
+  br_no_start contract
+
+  br_case refuse-config rg
+  out=$(BR_RUNNER='' br_spawn); rc=$?
+  expect_code 1 "$rc" "a home with no runner= must refuse"$'\n'"$out"
+  assert_contains "$out" "needs runner=<absolute path of a ripplez checkout>" "the config refusal names the file's key"
+  br_no_start config
+
+  br_case refuse-permission rp
+  printf 'auto\n' > "$CFG/claude-permission-mode"
+  out=$(br_spawn); rc=$?
+  expect_code 1 "$rc" "a non-bypass permission mode must refuse"$'\n'"$out"
+  assert_contains "$out" "cannot honor config/claude-permission-mode=auto" "the permission refusal is readable"
+  br_no_start permission
+
+  br_case refuse-runner rs
+  out=$(FM_BRIDGE_FAKE_REFUSE='another runner holds the lock' br_spawn); rc=$?
+  expect_code 1 "$rc" "a runner that refuses to start fails the spawn"$'\n'"$out"
+  assert_contains "$out" "builder: another runner holds the lock" "the runner's own refusal line reaches the operator"
+  assert_absent "$STATE/$ID.meta" "a failed start leaves no record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "a failed start returns the clean lease"
+  pass "fm-spawn --backend bridge: refuses codex, raw commands, ordinary, folder and missing accounts, a contract mismatch, a missing runner, and a non-bypass mode before starting anything"
+}
+
+test_secondmate_refused() {
+  local out rc
+  br_case refuse-mate rm
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "$ID" "$C/matehome" claude --secondmate --backend bridge 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "a bridge secondmate must refuse"
+  assert_contains "$out" "backend=bridge does not support --secondmate" "the secondmate refusal is readable"
+  assert_absent "$STATE/$ID.meta" "a refused secondmate records nothing"
+  pass "fm-spawn --backend bridge --secondmate: refused by the capability row"
+}
+
+test_long_folder_refused() {
+  local out rc long
+  br_case long-folder lf
+  long=$(printf 'x%.0s' $(seq 1 90))
+  mkdir -p "$C/$long/s"
+  out=$(br_env env FM_STATE_OVERRIDE="$C/$long/s" "$ROOT/bin/fm-spawn.sh" "$ID" "$PROJ" claude --scout --backend bridge 2>&1); rc=$?
+  expect_code 1 "$rc" "a task folder too long for the socket must refuse"$'\n'"$out"
+  assert_contains "$out" "too long for the runner's socket" "the refusal names the socket limit"
+  [ ! -s "$C/fake.log" ] || fail "nothing starts"
+  pass "fm-spawn --backend bridge: refuses a task folder whose socket path would not fit"
+}
+
+test_control_and_crew_state() {
+  local out rc
+  br_case control ct
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  out=$(br_run 'printf "%s %s %s" "$(fm_backend_busy_state bridge "$1")" "$(fm_backend_agent_state bridge "$1")" "$(fm_backend_composer_state bridge "$1")"' "$STATE/$ID.bridge")
+  [ "$out" = "idle alive empty" ] || fail "an idle runner reads idle, alive, ready; got '$out'"
+  out=$(br_run 'fm_backend_send_text_submit bridge "$1" "HOLD this turn" 1 0 0' "$STATE/$ID.bridge")
+  [ "$out" = empty ] || fail "a message reaches the runner, got '$out'"
+  [ "$(br_state .turn)" = working ] || fail "a held turn is working"
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  assert_contains "$out" "state: working" "crew state reads a working runner as working"
+  assert_contains "$out" "bridge-native" "crew state names the runner's own state as its source"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" interrupt 2>&1); rc=$?
+  expect_code 0 "$rc" "interrupt$'\n'$out"
+  assert_contains "$out" "cancel=was=working" "the interrupt reaches the socket and ends the working turn"
+  [ "$(br_state .turn)" = stopped ] || fail "the interrupted turn is stopped"
+  br_run 'fm_backend_send_text_submit bridge "$1" "HOLD again" 1 0 0 >/dev/null; fm_backend_send_key bridge "$1" C-c' "$STATE/$ID.bridge" \
+    || fail "C-c is an interrupt too"
+  [ "$(br_state .turn)" = stopped ] || fail "C-c ends the turn"
+  br_run 'fm_backend_send_key bridge "$1" Enter' "$STATE/$ID.bridge" 2>/dev/null && fail "no other key is delivered"
+  assert_contains "$(br_run 'fm_backend_capture bridge "$1" 5' "$STATE/$ID.bridge")" "[user] HOLD again" "capture reads the transcript"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 0 "$rc" "exit$'\n'$out"
+  assert_contains "$out" "stopped $ID" "exit stops the runner"
+  [ "$(br_state .close)" = clean ] || fail "exit is the runner's clean close"
+  [ "$(br_run 'fm_backend_agent_state bridge "$1"' "$STATE/$ID.bridge")" = dead ] || fail "a closed runner reads dead"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 0 "$rc" "a second exit$'\n'$out"
+  pass "fm-control.sh on bridge: Escape and C-c interrupt through the socket, exit is a confirmed close, crew state reads the runner"
+}
+
+test_relaunch_fresh_and_resume() {
+  local out rc first
+  br_case relaunch rl
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  first=$(br_state .sdk_session_id)
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "carry on" 2>&1); rc=$?
+  br_track
+  expect_code 0 "$rc" "a relaunch without --fresh-conversation$'\n'$out"
+  assert_contains "$(tail -n 1 "$C/fake.log" | jq -r '.argv | join(" ")')" "--resume $first" "it carries on the recorded SDK session"
+  assert_grep "bridge_sdk_session_id=$first" "$STATE/$ID.meta" "the session stays recorded"
+  [ "$(tail -n 2 "$C/fake.log" | jq -sr '.[0].token_sha256 != .[1].token_sha256')" = true ] || fail "each start gets a new token"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "fresh" --fresh-conversation 2>&1); rc=$?
+  br_track
+  expect_code 0 "$rc" "a relaunch with --fresh-conversation$'\n'$out"
+  case "$(tail -n 1 "$C/fake.log" | jq -r '.argv | join(" ")')" in *--resume*) fail "a fresh conversation starts a new SDK session" ;; esac
+  ! grep -q "bridge_sdk_session_id=$first" "$STATE/$ID.meta" || fail "the fresh session replaces the recorded one"
+  assert_grep "bridge_token_sha256=$(tail -n 1 "$C/fake.log" | jq -r .token_sha256)" "$STATE/$ID.meta" "the record carries the newest token's hash"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" resume 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "fm-control resume stays refused"
+  pass "fm-control.sh relaunch on bridge: resumes the recorded SDK session, or starts a new one with --fresh-conversation"
+}
+
+test_teardown_clean_and_uncertain() {
+  local out rc child folder
+  br_case teardown td
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  folder="$STATE/$ID.bridge"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  expect_code 0 "$rc" "teardown$'\n'$out"
+  assert_absent "$folder" "teardown removes the runner's folder"
+  assert_absent "$STATE/$ID.meta" "teardown removes the record"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "teardown returns the lease"
+  case "$out" in *"reaping leaked"*) fail "the runner closes before any reaping: $out" ;; esac
+
+  br_case teardown-uncertain tu
+  out=$(FM_BRIDGE_FAKE_CHILD=1 FM_BRIDGE_FAKE_CLOSE=uncertain br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn$'\n'$out"
+  child=$(br_state '.processes[0].pid')
+  out=$(FM_BRIDGE_FAKE_CLOSE=uncertain br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  expect_code 1 "$rc" "an uncertain close must refuse teardown, even forced$'\n'$out"
+  assert_contains "$out" "the builder's close was uncertain; pids $child may still hold its worktree; refusing cleanup" "the refusal names the pid left"
+  assert_present "$STATE/$ID.meta" "an uncertain close keeps the record"
+  ! grep -q 'treehouse return' "$C/treehouse.log" || fail "an uncertain close keeps the lease"
+  kill -0 "$child" 2>/dev/null || fail "the child the close left is the case's to clean"
+  kill -9 "$child" 2>/dev/null || true
+  for _ in $(seq 1 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  expect_code 0 "$rc" "once nothing the runner recorded still runs, teardown goes on$'\n'$out"
+  assert_grep "treehouse return --force $WT" "$C/treehouse.log" "and returns the lease"
+  pass "fm-teardown.sh on bridge: a clean close returns the worktree; an uncertain one refuses with the pids until they are gone"
+}
+
+test_bridge_unreachable_same_view() {
+  local out rc
+  br_case unreachable ur
+  printf 'url=http://127.0.0.1:1/\n' > "$CFG/bridge-backend"
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "a spawn with the Bridge down still runs$'\n'$out"
+  assert_contains "$(jq -r '.argv | join(" ")' "$C/fake.log")" "--bridge http://127.0.0.1:1/" "the runner is told where the Bridge is"
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  case "$out" in *"backend unreachable"*|*"target gone"*) fail "firstmate's view does not need the Bridge: $out" ;; esac
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 0 "$rc" "exit with the Bridge down$'\n'$out"
+  pass "bridge: with the Bridge unreachable, spawn, crew state and exit read as they do with it up"
+}
+
+test_endpoint_validation() {
+  local meta="$TMP_ROOT/v.meta" out
+  mkdir -p "$TMP_ROOT/vs"
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$TMP_ROOT/vs/v1.bridge"
+  out=$(bash -c '. "$0/bin/fm-backend.sh"; fm_backend_validate_task_endpoint "$1" v1 && printf "%s|%s" "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET"' "$ROOT" "$meta" 2>&1) \
+    || fail "a well-formed bridge record validates: $out"
+  [ "$out" = "bridge|$TMP_ROOT/vs/v1.bridge" ] || fail "the validated target is the folder, got '$out'"
+  fm_write_meta "$meta" "window=fm-v1" "endpoint_task_id=v1" "worktree=/w" "project=/p" "backend=bridge" "bridge_folder=$TMP_ROOT/vs/other.bridge"
+  bash -c '. "$0/bin/fm-backend.sh"; fm_backend_validate_task_endpoint "$1" v1' "$ROOT" "$meta" 2>/dev/null \
+    && fail "a folder that is not the task's own must refuse"
+  out=$(bash -c '. "$0/bin/fm-backend.sh"; fm_backend_meta_for_window "$1" "$2"' "$ROOT" "$TMP_ROOT/vs/other.bridge" "$TMP_ROOT")
+  [ "$out" = "$meta" ] || fail "a recorded folder maps back to its record, got '$out'"
+  pass "fm-backend.sh: validates a bridge record against its own task folder and maps the folder back to it"
+}
+
+fm_test_run \
+  test_capability_row \
+  test_endpoint_validation \
+  test_spawn_records_and_hides_the_token \
+  test_refusals_start_nothing \
+  test_secondmate_refused \
+  test_long_folder_refused \
+  test_control_and_crew_state \
+  test_relaunch_fresh_and_resume \
+  test_teardown_clean_and_uncertain \
+  test_bridge_unreachable_same_view

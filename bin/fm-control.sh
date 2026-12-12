@@ -65,6 +65,10 @@
 #              Refused on t3code before anything is sent: T3's `/mcp` tools
 #              have no session stop (bin/fm-control-lib.sh
 #              fm_control_backend_exit_supported); interrupt ends its turn.
+#              On bridge, exit is the builder runner's close, confirmed only
+#              when the runner reports a clean close and no process it
+#              recorded is still alive; an uncertain close refuses with the
+#              pids it left (docs/bridge-backend.md).
 #   relaunch   Transactionally replace the running agent with a new one, in the
 #              SAME worktree - and the same endpoint whenever that endpoint
 #              still exists - on the same or a newly chosen
@@ -490,9 +494,9 @@ fm_control_harness_supported "$HARNESS" \
 FM_COMPOSER_HARNESS=$HARNESS
 
 fm_backend_validate "$BACKEND" || exit 1
-if [ "$BACKEND" = t3code ]; then
-  fm_backend_runtime_check t3code || exit 1
-fi
+case "$BACKEND" in
+  t3code|bridge) fm_backend_runtime_check "$BACKEND" || exit 1 ;;
+esac
 
 # --- shared helpers ---------------------------------------------------------
 
@@ -768,6 +772,16 @@ deliver_interrupt() {
     printf '%s' "${cancel:-unconfirmed}"
     return 0
   fi
+  # A Bridge build's runner ends the turn itself and answers which turn it
+  # interrupted (working, needs-you, idle).
+  if [ "$BACKEND" = bridge ]; then
+    cancel=$(fm_backend_bridge_native_interrupt "$T") \
+      || die "interrupt was not delivered to task $ID on $BACKEND"
+    INTERRUPT_ARMED=yes
+    INTERRUPT_HAZARD=none
+    printf 'was=%s' "${cancel:-unknown}"
+    return 0
+  fi
   prepare_interrupt_ack
   send_interrupt_keys
   if [ "$INTERRUPT_ARMED" = no ]; then
@@ -922,6 +936,15 @@ do_exit() {
       esac
       ;;
   esac
+  # A Bridge build has no exit command to type: the runner's close ends the
+  # session and every process the CLI started, and the adapter confirms that
+  # nothing it recorded still runs. An uncertain close refuses, naming the pids.
+  if [ "$BACKEND" = bridge ]; then
+    fm_backend_kill bridge "$T" || die "exit-refused $ID: the builder's session could not be proven closed (above); its worktree may still be held"
+    retire_busy_incarnation
+    printf 'stopped'
+    return 0
+  fi
   # A busy agent is interrupted first before the exit command is submitted.
   case "$(busy_verdict)" in
     busy*)

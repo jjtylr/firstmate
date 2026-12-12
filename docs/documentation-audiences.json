@@ -36,6 +36,7 @@
     "docs/t3code-backend.md",
     "docs/tern-backend.md",
     "docs/hc-backend.md",
+    "docs/bridge-backend.md",
     "docs/remote-secondmates.md"
   ],
   "requiredOwnerPointers": [
@@ -348,6 +349,10 @@
     {
       "path": "docs/arm-pretool-check.md",
       "audience": "maintainer-architecture"
+    },
+    {
+      "path": "docs/bridge-backend.md",
+      "audience": "operator-current"
     },
     {
       "path": "docs/calm-mode-feasibility.md",
