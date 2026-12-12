@@ -1238,10 +1238,6 @@ _fm_sr_stop_architect() {
     _fm_sr_stop "$state" "$data" "$id" "the architect's go-on after session $n could not start a session: $reason" "$now"
     return 0
   fi
-  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind=architect "due_step=$due" "stop_cause=$cause"
-  _fm_sr_write_report "$data" "$state" "$id"
-  _fm_sr_ledger "$state" stopped "$id" "$reason" "$now"
-  _fm_sr_ledger "$state" waiting "$id" fm:run architect --at "$now"
   text=$(_fm_sr_stop_question "$state" "$data" "$meta" "$id" "$n" "$reason" "$due")
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
   cmd=$(fm_board_command "$config")
@@ -1255,11 +1251,22 @@ _fm_sr_stop_architect() {
   mkdir -p "$data/$id"
   printf '%s\n' "$text" > "$data/$id/stop-question.txt"
   # One record per stop: the stop's session and time, the question's id and
-  # addressee, and how far its sending got.
+  # addressee, and how far its sending got. It is written "staged" before the
+  # stop is, so a pass that ends anywhere between here and "pending" leaves a
+  # record the next pass settles (_fm_sr_ask_settle).
   rm -f "$(_fm_sr_ask_rec "$state" "$id")"
   _fm_sr_kv_write "$(_fm_sr_ask_rec "$state" "$id")" "stop=$n" "at=$now" "qid=$qid" "repo=$repo" \
-    "cmd=$cmd" "as=$as" "state=${why:+failed}" "why=$why" pid=
-  [ -n "$why" ] || { fm_session_runner_ask_set "$state" "$id" state=pending; _fm_sr_ask_launch "$config" "$state" "$data" "$id"; }
+    "cmd=$cmd" "as=$as" state=staged "why=$why" pid=
+  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind=architect "due_step=$due" "stop_cause=$cause"
+  _fm_sr_write_report "$data" "$state" "$id"
+  _fm_sr_ledger "$state" stopped "$id" "$reason" "$now"
+  _fm_sr_ledger "$state" waiting "$id" fm:run architect --at "$now"
+  if [ -n "$why" ]; then
+    fm_session_runner_ask_set "$state" "$id" state=failed
+  else
+    fm_session_runner_ask_set "$state" "$id" state=pending
+    _fm_sr_ask_launch "$config" "$state" "$data" "$id"
+  fi
   _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
 }
 
@@ -1308,13 +1315,17 @@ FM_SR_ASK_GRACE=${FM_SR_ASK_GRACE:-120}
 # _fm_sr_ask_settle <config> <state> <data> <id> <now>: act on how far a
 # stopped run's question got, once. Sent: one wake saying whom the run waits
 # on and what to do with each answer. Failed, never started within
-# FM_SR_ASK_GRACE seconds, or its sending step gone: the wait moves to
-# firstmate with the stop's time, and one wake carries the question. Nothing
-# is sent again.
+# FM_SR_ASK_GRACE seconds, its sending step gone, or still "staged" because
+# the pass that stopped the run ended before handing the question on: the
+# wait moves to firstmate with the stop's time (with the stop's own record
+# first when the ledger lacks it), and one wake carries the question. The ask
+# is marked "told" only after the wait has moved and the wake is queued, so a
+# pass that ends between them repeats that step rather than losing it.
+# Nothing is sent again.
 _fm_sr_ask_settle() {
-  local config=$1 state=$2 data=$3 id=$4 now=$5 st n at qid repo why text pid
+  local config=$1 state=$2 data=$3 id=$4 now=$5 st n at qid repo why text pid reason
   st=$(fm_session_runner_ask_get "$state" "$id" state)
-  case "$st" in sent | failed | pending | sending) ;; *) return 0 ;; esac
+  case "$st" in sent | failed | pending | sending | staged) ;; *) return 0 ;; esac
   n=$(fm_session_runner_ask_get "$state" "$id" stop)
   [ "$(fm_session_runner_get "$state" "$id" outcome)" = stopped ] \
     && [ "$(fm_session_runner_get "$state" "$id" stop_kind)" = architect ] \
@@ -1324,6 +1335,7 @@ _fm_sr_ask_settle() {
   repo=$(fm_session_runner_ask_get "$state" "$id" repo)
   why=$(fm_session_runner_ask_get "$state" "$id" why)
   pid=$(fm_session_runner_ask_get "$state" "$id" pid)
+  reason=$(fm_session_runner_get "$state" "$id" reason)
   case "$st" in
     pending)
       [ $((now - at)) -ge "$FM_SR_ASK_GRACE" ] || return 0
@@ -1333,20 +1345,41 @@ _fm_sr_ask_settle() {
       case "$pid" in '' | *[!0-9]*) ;; *) ! kill -0 "$pid" 2>/dev/null || return 0 ;; esac
       why='the step sending it stopped before it finished, so it may or may not have reached the Bridge'
       ;;
+    staged)
+      # Settles run under the runner's lock, so a staged record here is one
+      # the stopping pass left behind: it may have ended before the report or
+      # the stop's ledger record.
+      [ -f "$data/$id/session-runner-report.md" ] || _fm_sr_write_report "$data" "$state" "$id"
+      FM_SR_CONFIG=$config _fm_sr_ledger_has_stop "$state" "$id" "$at" \
+        || FM_SR_CONFIG=$config _fm_sr_ledger "$state" stopped "$id" "$reason" "$at"
+      why='the pass that stopped the run ended before handing the question on'
+      ;;
   esac
-  fm_session_runner_ask_set "$state" "$id" state=told pid= || return 0
   if [ "$st" = sent ]; then
     fm_wake_append check "session-runner:$id:$n" \
-      "check: session-runner $id stopped after session $n: $(fm_session_runner_get "$state" "$id" reason); no further session starts; only its plan can fix this, so architect-$repo was asked (question $qid) and its answer comes to this home's mailbox: for go on, N more sessions, run bin/fm-session-runner.sh go-on $id --stop $n --sessions N; for the spec must change, pass the change to architect-$repo with tell --ask, and once the spec is changed on its issue run spec-accept if its shape or numbering changed, then go-on; for leave it stopped, do nothing, the branch is kept and nothing merges; summary: bin/fm-session-runner.sh report $id" \
-      2>/dev/null || true
+      "check: session-runner $id stopped after session $n: $reason; no further session starts; only its plan can fix this, so architect-$repo was asked (question $qid) and its answer comes to this home's mailbox: for go on, N more sessions, run bin/fm-session-runner.sh go-on $id --stop $n --sessions N; for the spec must change, pass the change to architect-$repo with tell --ask, and once the spec is changed on its issue run spec-accept if its shape or numbering changed, then go-on; for leave it stopped, do nothing, the branch is kept and nothing merges; summary: bin/fm-session-runner.sh report $id" \
+      2>/dev/null || return 0
+    fm_session_runner_ask_set "$state" "$id" state=told pid= || true
     return 0
   fi
   text=$(cat "$data/$id/stop-question.txt" 2>/dev/null) || text=
   fm_session_runner_set "$state" "$id" stop_on=firstmate
   FM_SR_CONFIG=$config _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$at"
   fm_wake_append check "session-runner:$id:$n" \
-    "check: session-runner $id stopped after session $n: $(fm_session_runner_get "$state" "$id" reason); no further session starts; only its plan can fix this, but the question to architect-$repo could not be sent ($why), so send it yourself with board ask --to architect-$repo --id $qid, and act on its answer as bin/fm-session-runner.sh go-on's help says: $text; summary: bin/fm-session-runner.sh report $id" \
-    2>/dev/null || true
+    "check: session-runner $id stopped after session $n: $reason; no further session starts; only its plan can fix this, but the question to architect-$repo could not be sent ($why), so send it yourself with board ask --to architect-$repo --id $qid, and act on its answer as bin/fm-session-runner.sh go-on's help says: $text; summary: bin/fm-session-runner.sh report $id" \
+    2>/dev/null || return 0
+  fm_session_runner_ask_set "$state" "$id" state=told pid= || true
+}
+
+# _fm_sr_ledger_has_stop <state> <id> <at>: whether this home's ledger already
+# holds the task's build.stopped record at <at>; true when the ledger is off,
+# so nothing is written then.
+_fm_sr_ledger_has_stop() {
+  local config=${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}
+  [ -e "$config/fleet-ledger" ] || return 0
+  [ -f "$1/fleet-ledger.jsonl" ] || return 1
+  jq -e --arg task "$2" --argjson at "$3" \
+    'select(.event == "build.stopped" and .task == $task and .at == $at)' "$1/fleet-ledger.jsonl" >/dev/null 2>&1
 }
 
 # fm_session_runner_go_on <config> <state> <data> <id> <stop-session> <n> <now>:

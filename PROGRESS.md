@@ -183,6 +183,9 @@ Risk: none.
   - R1.10 to R1.18: `test_start_model_quick_check_cases` and `test_brief_asks_risk_on_every_plan_entry`. Every planned build session now records `model_why`, not only runs with a start model (the spec asks each session's record to say why). The three homes' dispatch files were read read-only with `_fm_sr_start_profile`: each gives Sonnet 5.5 at medium.
   - R1.19: D3 is firstmate's live check after the merge, as the brief says; nothing to build here.
 
+- Review round 2 (session 6, Opus 5.5 medium):
+  - R2.1: the ask record is written `staged` before the stop is, and becomes `pending` (or `failed`) only after the report and the stop's ledger records. A later pass that finds it still `staged` writes the report if missing and the stop's ledger record if the ledger lacks one at that time (`_fm_sr_ledger_has_stop`, so the Bridge never sees two stops), and moves the wait to firstmate with the stop's time and the question. Passes hold the runner's lock, so `staged` seen by a later pass always means the stopping pass ended. `told` is written only after the wait has moved and the wake is queued, so a pass that ends between them repeats that step (a second wake at worst) instead of losing it. Test: `test_stop_left_part_way_is_settled_by_the_next_pass`, which fails on the round-one code.
+
 ## Tried and failed
 
 - Nothing failed for item 1.
@@ -233,7 +236,7 @@ Risk: none.
 
 ## Review round 2
 
-- [ ] R2.1. partial: The ask record exists before the stop and wait are durable, and the told state follows the wait move
+- [x] R2.1. partial: The ask record exists before the stop and wait are durable, and the told state follows the wait move
 - [ ] R2.2. partial: The pause's words are saved before its close, and a failed save keeps the pause open
 - [ ] R2.3. partial: Close only the pause that is still current, with no gap for a same-key pause
 - [ ] R2.4. partial: Held time ends at the line that releases the hold

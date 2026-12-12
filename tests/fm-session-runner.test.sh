@@ -2610,6 +2610,65 @@ test_stop_question_lost_on_the_way_goes_to_firstmate() {
   pass "a question whose sending step never started or died goes to firstmate with its text, once"
 }
 
+# A pass that ends part way through a stop, at each step from the ask record
+# to telling firstmate: the next pass settles it, with one stop record and
+# the wait on firstmate at the stop's time (or the architect's when sent).
+test_stop_left_part_way_is_settled_by_the_next_pass() {
+  local now=$((T0 + HOUR + 300)) where real_set real_report real_wake
+  real_set=$(declare -f fm_session_runner_ask_set)
+  real_report=$(declare -f _fm_sr_write_report)
+  real_wake=$(declare -f fm_wake_append)
+  for where in report pending; do
+    stop_case session-cap >/dev/null
+    case "$where" in
+      # shellcheck disable=SC2329 # the pass calls the stand-in.
+      report) _fm_sr_write_report() { exit 1; } ;;
+      # shellcheck disable=SC2329 # the pass calls the stand-in.
+      pending) fm_session_runner_ask_set() { case " $* " in *' state=pending '*) exit 1 ;; esac; _fm_sr_kv_write "$(_fm_sr_ask_rec "$1" "$2")" "${@:3}"; } ;;
+    esac
+    # The pass runs in a subshell, as a pass that ends ends only itself.
+    ( run_task "$now" >/dev/null )
+    eval "$real_set"
+    eval "$real_report"
+    assert_equals staged "$(ask_state)" "the pass ended with the ask staged: $where"
+    assert_equals stopped "$(rec outcome)" "the run is stopped: $where"
+    assert_equals stopped "$(run_task $((now + 60)))" "the next pass reads the stop: $where"
+    assert_equals 1 "$(ledger_rows 'select(.event == "build.stopped") | .at' | grep -c "^$now\$")" \
+      "the ledger holds the stop once, at its time: $where"
+    assert_equals "[\"firstmate\",$now]" "$(run_waits | awk '{ print $NF }')" "the wait is on firstmate at the stop's time: $where"
+    assert_contains "$(wakes)" 'the pass that stopped the run ended before handing the question on' "firstmate is told why: $where"
+    assert_contains "$(wakes)" 'Answer with one of: go on, N more sessions' "with the question: $where"
+    [ -f "$DATA/w1/session-runner-report.md" ] || fail "the report was written: $where"
+    assert_equals 0 "$(board_asks)" "nothing was sent: $where"
+    assert_equals stopped "$(run_task $((now + 600)))" "a later pass: $where"
+    assert_equals 1 "$(wakes | grep -c .)" "tells firstmate nothing more: $where"
+    ledger_off
+  done
+  # The pass ends after reading a sent or failed ask but before queuing the
+  # wake: the next pass tells firstmate, once.
+  for where in sent failed; do
+    stop_case session-cap >/dev/null
+    [ "$where" = sent ] || printf 'max-sessions=1\nclimb-board-as=mate-main\n' > "$CONFIG/session-runner"
+    # shellcheck disable=SC2329 # the pass calls the stand-in.
+    fm_wake_append() { exit 1; }
+    # The pass runs in a subshell, as a pass that ends ends only itself.
+    ( run_task "$now" >/dev/null )
+    eval "$real_wake"
+    assert_equals "$where" "$(ask_state)" "the ask is not marked told: $where"
+    assert_equals 0 "$(wakes | grep -c .)" "no wake was queued: $where"
+    assert_equals stopped "$(run_task $((now + 60)))" "the next pass reads the stop: $where"
+    assert_equals told "$(ask_state)" "and marks it told: $where"
+    assert_equals 1 "$(wakes | grep -c .)" "after telling firstmate, once: $where"
+    if [ "$where" = sent ]; then
+      assert_equals "[\"architect\",$now]" "$(run_waits)" 'the wait stays on the architect'
+    else
+      assert_contains "$(run_waits)" "[\"firstmate\",$now]" "the wait is on firstmate at the stop's time"
+    fi
+    ledger_off
+  done
+  pass 'a pass that ends part way through a stop leaves it for the next pass, which settles it once'
+}
+
 test_go_on_after_a_missing_model_waits_for_the_spec() {
   local snap now
   PROJECT=$TMP_ROOT/projects/darkpoolz
@@ -3350,6 +3409,7 @@ test_firstmates_stops_stay_with_firstmate
 test_question_that_cannot_be_sent_goes_to_firstmate
 test_stop_question_is_sent_detached
 test_stop_question_lost_on_the_way_goes_to_firstmate
+test_stop_left_part_way_is_settled_by_the_next_pass
 test_go_on_after_a_missing_model_waits_for_the_spec
 test_cap_without_a_model_above_promises_no_step_up
 test_question_keeps_reason_and_answers_within_its_length
