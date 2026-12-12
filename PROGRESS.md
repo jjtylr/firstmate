@@ -8,7 +8,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 ## Done when
 
 - [x] 7. Firstmate's `bridge` backend
-- [ ] 8. Firstmate supervises a runner as it does any builder
+- [x] 8. Firstmate supervises a runner as it does any builder
 
 ## What run A gives us (read before building)
 
@@ -194,6 +194,30 @@ Checks (all at commit d1d5916d or later):
 
 Observed, for run A's owners (not changed here): the SDK warns at start that `can_use_tool` "will not be invoked" under `bypassPermissions`; run A's D4 is what proves the ask order, so this is only noted. Claude Code 2.1.346 also refuses a bare `sleep 300` Bash call ("Blocked: standalone sleep"), so the real teardown check ran `sh -c 'sleep 300'`.
 
+## Item 8 as built (session 3)
+
+What changed from the plan, and why:
+
+- **Ledger key.** `fm-fleet-ledger.sh waiting` takes `bridge:ask:<id>` (id `[A-Za-z0-9_-]`) beside `fm:<name>`; other `bridge:` shapes are a usage error. `docs/fleet-ledger.md` has the row.
+- **The remembered key lives in the task folder** (`<folder>/ledger-ask`), not `state/<id>.bridge-ask`: the folder is the runner's runtime record cleanup already removes, and the ledger's `cleaned_up` closes any wait still open.
+- **An open ask is read only from a live runner** (`fm_backend_bridge_open_ask`: probe `needs-you`, `on` `josh`, an id the key can carry), so a runner gone with an ask in its file reads as none.
+- **The watcher** calls `bridge_ask_sync` once a poll for each bridge window at the top of its stale loop, and `wedge_defer_bridge_ask` keeps the wedge ladder off a build waiting on an ask.
+- **Crew state** reports an open ask `blocked`, source `pane`, `waiting on the captain (on=josh): permission ask <id> is open as a card`, before the busy verdict.
+- **Interrupt record (new, not in the plan).** The real runner showed the SDK fires no `Stop` hook for an interrupt, as a pane fires none for Escape, which left the hook record busy. `fm-control.sh interrupt` on bridge now records the ended turn idle (`--current-gen --source fm-interrupt --event interrupt`), as `fm-send.sh`'s Claude Escape path does, so the record reads as it does on a pane. The open question in the plan is answered: no `Stop` after an interrupt.
+- **D11's shape.** The default-backend half runs the real `fm-spawn` on the suites' fake tmux pane and runs Claude's hook commands from the `settings.local.json` spawn wrote; its pane is a wrapper over the suites' stub whose `capture-pane` prints a screen the test paints per step, so the watcher sees a pane change where the runner's transcript changes (the stub's empty screen never repaints, which made the stale wakes differ). Its interrupt records what `fm-send.sh --key Escape` records for Claude.
+- **The failed turn** uses `CLAUDE_CODE_MAX_RETRIES=0` in the test launcher: with retries on, the CLI retried a 401 for over two minutes before the turn failed.
+- **The watcher in the test** is drained and acknowledged after each wake (`fm-wake-drain.sh` and its `--ack-through`), as firstmate does, or its next run wakes on `check: rearm-resurface`. Each run takes up to about 35 s to start on this Mac, so the ask's records are awaited with a bounded run that stops once the record lands.
+
+Checks:
+
+- `FM_BRIDGE_TEST_RIPPLEZ=<ripplez clone> bash tests/fm-backend-bridge-supervision-live-e2e.test.sh` (D11): the bridge and default runs' rows equal at every step (first prompt, prompt running and ended, background left, interrupt running and interrupted, failed turn, closed); the ask's two ledger lines carry D8a's members in D8a's order; crew state blocked on josh; no wake while the ask waited; no `.status` written.
+- `bash tests/fm-backend-bridge.test.sh`: adds the open-ask case against the fake runner (crew state, the watcher's ledger write, once only, the closing record).
+- `bash tests/fm-fleet-ledger.test.sh`: adds the `bridge:ask:` key case.
+- Existing suites for every changed script, run by name, pass: `fm-backend-bridge` (98 s), `fm-crew-state` (576 s), `fm-control` (245 s), `fm-control-relaunch` (1016 s), `fm-watch-triage` (1728 s), `fm-watch-meta-index` (9 s), `fm-busy-adapter-wiring` (259 s), `fm-fleet-ledger` (170 s).
+- `shellcheck -x` and `bin/fm-lint.sh --fast` on every changed script and test: clean.
+- D11 took 5 to 6 minutes a run here; the rows are recorded in `docs/verification/runtime-backends.md` ("Supervision").
+- Not exercised live: `wedge_defer_bridge_ask` needs the wedge timer to cross its threshold while an ask waits; the D11 run shows the watcher does not wake while the ask is open, and the deferral reads the same `fm_backend_bridge_open_ask` the tests prove.
+
 ## Judgment calls so far
 
 - Task folder `state/<id>.bridge/`, not `data/<id>/`: runtime records cleanup owns, apart from never-removed proof.
@@ -205,14 +229,15 @@ Observed, for run A's owners (not changed here): the SDK warns at start that `ca
 
 ## Open questions for the build sessions
 
-- Whether the SDK fires Claude's `Stop` hook after an interrupt (a pane's does not); D11 shows it, and the busy reading takes the runner's state file as native either way.
+- Answered in session 3: the SDK fires no `Stop` hook after an interrupt, as a pane fires none; the bridge interrupt records the idle turn as the pane's Escape path does.
 - Whether `config/launch-env-allowlist` can apply to the runner's environment (decide in step 1 of spawn; refuse if not).
 
 ## Sessions
 
 - Session 1 (plan, Opus 5.5 high): read the spec, run A at 3a20e5bb and firstmate's backend, spawn, control, watcher, teardown and ledger code; wrote this plan.
 - Session 2 (build item 7, Opus 5.5): built the adapter, dispatcher arms, spawn, control and teardown paths, the fake runner and D10's suite, the live bad-reference test, the docs, and ran the two real checks.
+- Session 3 (build item 8, Opus 5.5): the ask's ledger wait, crew state and wedge deferral, the bridge interrupt's idle record, the fake runner's ask, D11's live comparison, and the docs.
 
 ## Last good commit
 
-9dc78a66 (item 7 passes; item 8 not started).
+e946b3b8 (items 7 and 8 pass).
