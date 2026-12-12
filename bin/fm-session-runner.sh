@@ -10,7 +10,7 @@
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
 #        fm-session-runner.sh go-on <task-id> --stop <session> --sessions <n>
-#        fm-session-runner.sh ask <task-id>
+#        fm-session-runner.sh ask <task-id> <stop-session>
 #
 # tick is one pass: the watcher (bin/fm-watch.sh) starts one detached pass at
 # most every FM_SESSION_RUNNER_TICK_SECS (default 60) seconds, and a pass that
@@ -89,7 +89,7 @@
 # stopped" needs nothing, the branch is kept and nothing merges.
 #
 # ask is the detached step a pass starts when it stops a build where only its
-# plan can fix it: it sends the stop's question to the spec's architect once,
+# plan can fix it: it sends only that stop's question to the spec's architect,
 # with a 60-second limit, and records whether it was sent; the next pass tells
 # firstmate, and moves the wait to firstmate when it was not sent or the step
 # died (bin/fm-session-runner-lib.sh "STOPS").
@@ -108,13 +108,13 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> --sessions <n> | ask <task-id>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> --sessions <n> | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2 | ask:2) ;;
+  report:2 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
@@ -190,8 +190,9 @@ case "$1" in
     exit 0
     ;;
   ask)
+    case "$3" in '' | *[!0-9]*) usage ;; esac
     [ -f "$STATE/$2.meta" ] || exit 0
-    fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" "$2" || true
+    fm_session_runner_ask "$CONFIG" "$STATE" "$DATA" "$2" "$3" || true
     exit 0
     ;;
   climb)

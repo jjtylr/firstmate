@@ -809,15 +809,15 @@ The stop's sending is kept in `state/<task-id>.session-runner-ask` until a pass 
 The answer comes to the home's mailbox, and the notification says what to do with each:
 
 - Go on, N more sessions: run `bin/fm-session-runner.sh go-on <task-id> --stop <session> --sessions <n>`, the line the question gives.
-  It gives the run at most N more sessions, two more hours for each from now, and a share of the token cap for each (the cap over the sessions first planned), counts sessions passing nothing from none, and closes the wait, and the next pass starts the session.
+  It gives the run at most N more sessions, two more hours for each from now, and a share of the token cap for each (the cap over the sessions first planned), counts sessions passing nothing from none, and closes the wait.
   It refuses, changing nothing, a run that is not stopped, one stopped where firstmate must act, a stop that is not the run's latest, and a run already going on, so a late or repeated answer does nothing.
   After a stop for a spec naming no model an item needs, it reads the spec once and refuses until the spec names one.
-  The run record keeps `outcome=stopped`, with the grant in `go_on`, until that session starts, so a runner from before `go-on` reads the run as stopped.
+  The run record keeps `outcome=stopped`, with the grant in `go_on`, until a pass starts the next session or adopts one already started outside the runner, so a runner from before `go-on` reads the run as stopped.
   A run that stops again before the granted session starts is firstmate's to look at, and the old answer is refused.
 - The spec must change: pass the change to the architect with `tell --ask`, and once the spec is changed on its issue run `spec-accept` if its Build shape or numbering changed, then `go-on`.
 - Leave it stopped: nothing; the branch is kept and nothing merges, because part of a build lands only once its spec is cut down to that part.
 
-A cap reached when the stuck item was due a step-up to a model above it still stops the run, the question says so, and the session after `go-on` takes the step-up; with no model above, no step-up is promised.
+A cap reached when the stuck item was due a step-up to a model above it still stops the run, the question says so, and the session the runner launches after `go-on` takes the step-up; with no model above, no step-up is promised.
 Every other stop (a failed relaunch, every item passing without a pull request or a fresh done line, no checklist) waits on firstmate as before.
 When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first error line, and its whole output is in `data/<task-id>/session-runner-relaunch.log`.
 

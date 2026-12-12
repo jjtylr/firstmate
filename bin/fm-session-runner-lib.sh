@@ -1266,7 +1266,7 @@ _fm_sr_stop_architect() {
     fm_session_runner_ask_set "$state" "$id" state=failed
   else
     fm_session_runner_ask_set "$state" "$id" state=pending
-    _fm_sr_ask_launch "$config" "$state" "$data" "$id"
+    _fm_sr_ask_launch "$config" "$state" "$data" "$id" "$n"
   fi
   _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
 }
@@ -1275,40 +1275,48 @@ _fm_sr_ask_rec() { printf '%s/%s.session-runner-ask' "$1" "$2"; }
 fm_session_runner_ask_get() { sed -n "s/^$3=//p" "$(_fm_sr_ask_rec "$1" "$2")" 2>/dev/null | head -n 1; }  # <state> <id> <key>
 fm_session_runner_ask_set() { local f; f=$(_fm_sr_ask_rec "$1" "$2"); shift 2; _fm_sr_kv_write "$f" "$@"; }  # <state> <id> <key=value>...
 
-# _fm_sr_ask_launch <config> <state> <data> <id>: start the detached step that
-# sends a stop's question (fm-session-runner.sh ask).
+# _fm_sr_ask_launch <config> <state> <data> <id> <stop>: start the detached
+# step that sends a stop's question (fm-session-runner.sh ask).
 _fm_sr_ask_launch() {
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$2 FM_CONFIG_OVERRIDE=$1 FM_DATA_OVERRIDE=$3 \
-    nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" ask "$4" </dev/null >/dev/null 2>&1 &
+    nohup "${FM_SESSION_RUNNER_ENTRY:-$FM_SR_BIN/fm-session-runner.sh}" ask "$4" "$5" </dev/null >/dev/null 2>&1 &
 }
 
-# fm_session_runner_ask <config> <state> <data> <id>: the detached step that
-# sends a stopped run's question to the spec's architect, once, with the
-# Bridge's `board ask` and a 60-second limit. It writes only the stop's ask
-# record: "sending" with its own pid first, then "sent" or "failed", and
-# nothing when a pass has already settled the ask. A pass then tells
-# firstmate. Exits 1 when there is no question waiting to be sent.
+# fm_session_runner_ask <config> <state> <data> <id> <stop>: claim only this
+# stop's pending question under the same lock as the pass and go-on. Drop the
+# lock for the 60-second Bridge call, then record the result only if this
+# step still owns the ask. A pass tells firstmate (_fm_sr_ask_settle).
 fm_session_runner_ask() {
-  local state=$2 data=$3 id=$4 n qid repo cmd as text pid
-  [ "$(fm_session_runner_ask_get "$state" "$id" state)" = pending ] || return 1
-  n=$(fm_session_runner_ask_get "$state" "$id" stop)
+  local state=$2 data=$3 id=$4 n=$5 qid repo cmd as text pid lock rc=0
+  lock="$state/.session-runner.lock"
+  fm_current_pid pid || return 1
+  fm_lock_acquire_wait_bounded "$lock" 120 || return 1
+  if [ "$(fm_session_runner_ask_get "$state" "$id" stop)" != "$n" ] \
+    || [ "$(fm_session_runner_ask_get "$state" "$id" state)" != pending ]; then
+    fm_lock_release "$lock"
+    return 1
+  fi
   qid=$(fm_session_runner_ask_get "$state" "$id" qid)
   repo=$(fm_session_runner_ask_get "$state" "$id" repo)
   cmd=$(fm_session_runner_ask_get "$state" "$id" cmd)
   as=$(fm_session_runner_ask_get "$state" "$id" as)
-  text=$(cat "$data/$id/stop-question.txt" 2>/dev/null) || return 1
-  pid=${BASHPID:-$$}
-  fm_session_runner_ask_set "$state" "$id" state=sending "pid=$pid" || return 1
+  text=$(cat "$data/$id/stop-question.txt" 2>/dev/null) \
+    && fm_session_runner_ask_set "$state" "$id" state=sending "pid=$pid" || rc=1
+  fm_lock_release "$lock" || return 1
+  [ "$rc" = 0 ] || return 1
   if fm_run_timed 60 "$cmd" ask --from "$as" --to "architect-$repo" --id "$qid" "$text" >/dev/null 2>&1; then
     set -- state=sent
   else
     set -- state=failed "why=the Bridge refused it ($cmd ask)"
   fi
-  # A pass that found this step gone has settled the ask; write nothing then.
-  [ "$(fm_session_runner_ask_get "$state" "$id" stop)" = "$n" ] \
+  fm_lock_acquire_wait_bounded "$lock" 120 || return 1
+  if [ "$(fm_session_runner_ask_get "$state" "$id" stop)" = "$n" ] \
     && [ "$(fm_session_runner_ask_get "$state" "$id" state)" = sending ] \
-    && [ "$(fm_session_runner_ask_get "$state" "$id" pid)" = "$pid" ] || return 0
-  fm_session_runner_ask_set "$state" "$id" "$@" pid=
+    && [ "$(fm_session_runner_ask_get "$state" "$id" pid)" = "$pid" ]; then
+    fm_session_runner_ask_set "$state" "$id" "$@" pid= || rc=1
+  fi
+  fm_lock_release "$lock" || return 1
+  return "$rc"
 }
 
 FM_SR_ASK_GRACE=${FM_SR_ASK_GRACE:-120}
@@ -1341,6 +1349,8 @@ _fm_sr_ask_settle() {
     pending)
       [ $((now - at)) -ge "$FM_SR_ASK_GRACE" ] || return 0
       why='the step that sends it never started'
+      # Close the claim before handing off, even if this pass ends before told.
+      fm_session_runner_ask_set "$state" "$id" state=failed "why=$why" || return 0
       ;;
     sending)
       case "$pid" in '' | *[!0-9]*) ;; *) ! kill -0 "$pid" 2>/dev/null || return 0 ;; esac
@@ -2278,13 +2288,20 @@ _fm_sr_relaunch() {
     return 0
   fi
   rm -f "$log"
-  fm_session_runner_set "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
+  _fm_sr_start_session "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
     "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy" pause_words=
-  # A run going on after its architect's answer runs again from here.
-  [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] \
-    || fm_session_runner_set "$state" "$id" outcome=running reason= go_on= resumed_why= stop_cause=
   [ -z "$specfile" ] || fm_spec_snapshot_set_current "$data" "$id" "$specfile"
   printf 'relaunched\n'
+}
+
+# Commit the new session and consume any go-on grant in the same record write.
+_fm_sr_start_session() {
+  local state=$1 id=$2
+  shift 2
+  if [ -n "$(fm_session_runner_get "$state" "$id" go_on)" ]; then
+    set -- "$@" outcome=running reason= go_on= resumed_why= stop_cause=
+  fi
+  fm_session_runner_set "$state" "$id" "$@"
 }
 
 # _fm_sr_idle <state> <meta> <id> <since> <now>: succeed when the task's
@@ -2682,7 +2699,7 @@ fm_session_runner_task() {
     started=$(_fm_sr_gen_epoch "$gen")
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "${started:-$now}" relaunched-by-firstmate >/dev/null
-    fm_session_runner_set "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
+    _fm_sr_start_session "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
   fi
   # A captain hold on the build's work-list item starts no new session; a
