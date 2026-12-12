@@ -41,6 +41,22 @@ Findings of the first review, numbered as the review numbers them.
 - [x] R1.23. Card outcome posted when done - answered without a new test, see below
 - [x] R1.24. AGENTS.md states both rules - answered without a new test, see below
 
+## Review round 2
+
+Findings of the second review, numbered as the review numbers them.
+
+- [ ] R2.1. A file timestamp is not a process identity for the session lock
+- [ ] R2.2. Empty Rex process view taken as evidence the owner is outside
+- [ ] R2.3. Restored-shell and lost-to-other closes not fenced and rechecked
+- [ ] R2.4. Pass lock held by the wrapper, not by the process doing the pass
+- [ ] R2.5. Reused pid after a fast restart still accepted as the lock owner
+- [ ] R2.6. Torn start-log rows still counted
+- [ ] R2.7. Read-check report and word record can diverge
+- [ ] R2.8. Conversation record not bound to the readiness observation; version and future-time checks loose
+- [ ] R2.9. Failed launchctl print taken as absence; reinstall replaces the plist before bootout
+- [ ] R2.10. Keeper can hold the claim lock across unbounded Rex calls
+- [ ] R2.11. Rex launch not recoverable between creation and the pending record
+
 ### Round 1 decisions
 
 - R1.1: which window the lock's owner runs in is `in`, `out`, or `unknown`; only `out` (the window is gone, or its processes were read and the owner's whole ancestry walked without meeting them) closes the keeper's window. `unknown` keeps the pending start.
