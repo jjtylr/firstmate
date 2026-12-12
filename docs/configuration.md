@@ -2749,6 +2749,30 @@ With `lead=`, every session start also reads that mate's start page from the Bri
 Other scripts post to the chat through `bin/fm-bridge-chat.py notice --key`, which the [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson) uses for its open and close messages, once per key.
 `bin/fm-bridge-chat.py` owns what is posted where, the queue, and the reply states.
 
+## Main keeper (com.firstmate.main.keep)
+
+The optional main keeper starts the main firstmate again when its session has ended, and only then, and tells the Bridge whether each mate is up.
+It is a per-user macOS LaunchAgent, `com.firstmate.main.keep`, that runs `bin/fm-main-keeper.sh tick` in main's home at login and every two minutes.
+
+| Command | What it does |
+| --- | --- |
+| `FM_HOME=<main home> bin/fm-main-keeper.sh install` | Writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` with this home and the current shell's `PATH`, and loads it |
+| `bin/fm-main-keeper.sh unload` | Unloads the LaunchAgent and removes its plist |
+| `bin/fm-main-keeper.sh stop [--reason <text>]` | Stops main on purpose: it ends main's session, and no pass starts it until `resume` |
+| `bin/fm-main-keeper.sh resume` | Ends a stop on purpose; the next pass starts main if it is gone |
+| `bin/fm-main-keeper.sh status` | Prints whether main is alive, a pending start, any limit holding it back, and recent events |
+
+A pass starts main only when no live session holds main's session lock.
+It never kills or types into a main that is alive, and a secondmate home is never kept, because main restarts its second mates.
+It starts main through `bin/fm-claude-main.sh` with no account, model, or flag of its own, in a `firstmate` tab of Rex, in the session main last ran in or else this home's Rex session, starting Rex's server first if it is stopped.
+A start succeeds once the new session holds the lock and `fm-inbox.sh ready` says it can receive; a start that loses the lock to another, such as one typed by hand, closes the window it opened.
+Three failed or short starts in an hour, or six in a day, stop the keeper and show main as down with the reason; the hour or the day passing, or a message from the Bridge in main's inbox, lets it try again.
+The count lives in `state/main-keeper/starts.log`, so it survives a restart of the Mac.
+
+Each pass also writes `state/bridge-status.json` in main's home and in each local second mate's home whose `config/bridge-chat` names a `lead=`, for the Bridge's In flight row.
+Its fields are the ripplez contract's, `docs/BOARDS.md` "Firstmate and the Bridge: who is right about what", version 1.
+`bin/fm-main-keeper.sh`'s header owns each step of a pass, the waits, and how every field is worked out.
+
 ## Lavish URL domain map (config/lavish-url-domains)
 
 The optional local, gitignored `config/lavish-url-domains` maps captured website hosts to registered projects for `/lavish-url` feedback routing.

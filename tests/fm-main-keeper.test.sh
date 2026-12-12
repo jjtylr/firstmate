@@ -1,0 +1,480 @@
+#!/usr/bin/env bash
+# tests/fm-main-keeper.test.sh - the main keeper (bin/fm-main-keeper.sh): main
+# started again when it is gone, and only then, and the Bridge status file.
+#
+# Every case runs the real keeper directly against scratch homes, a private Rex
+# server (tests/rex-test-safety.sh, its own socket and state), and a stand-in
+# `claude` first on PATH whose process name is claude, so the real session lock
+# and the real session start see a verified harness. Nothing here touches a
+# live home, the user's Rex server, launchd, or a process this test did not
+# start. Covered:
+#   - killed, main is back once, and a wake queued before the kill is handled
+#   - a start by hand at the same moment leaves one session and one window
+#   - a restored window holding only a shell is not taken for main; one with
+#     something else running in it stops the start
+#   - Rex's server stopped is started again
+#   - main alive and busy for an hour: nothing is started or typed
+#   - Claude failing before its session starts is a failed start
+#   - three failures in an hour, and six in a day, stop it as down with the
+#     reason; the hour or the day passing, and a note from the Bridge, end that
+#   - stop on purpose ends main and holds it; resume ends that
+#   - install and unload write and remove the plist and call launchctl once each
+#   - each status file written passes the Bridge's reader (ripplez
+#     plane/work/mate_status.py) when FM_TEST_RIPPLEZ names a private ripplez
+#     clone; a local second mate gets its own file
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/wake-helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wake-helpers.sh"
+# shellcheck source=tests/rex-test-safety.sh
+. "$(dirname "${BASH_SOURCE[0]}")/rex-test-safety.sh"
+
+command -v python3 >/dev/null 2>&1 || { printf 'skip: python3 absent\n'; exit 0; }
+command -v jq >/dev/null 2>&1 || { printf 'skip: jq absent\n'; exit 0; }
+
+# A clean environment: nothing of the session running this test leaks into the
+# private server or the stand-in.
+for v in $(env | sed -n 's/^\(CLAUDE[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+unset FM_HOME FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE \
+  FM_TASK_ID FM_TASK_INBOX FM_SUPERVISION_MODEL FM_CLAUDE_ACCOUNT TMUX TMUX_PANE
+
+KEEPER="$ROOT/bin/fm-main-keeper.sh"
+trap rex_test_cleanup EXIT
+rc=0
+rex_test_prepare || rc=$?
+[ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && exit 0; exit 1; }
+W=$REX_TEST_WORK
+
+# A wrapper in front of the safety guard: `server start` restarts this run's own
+# private server (the guard refuses every server command), and everything else
+# goes through the guard.
+mkdir -p "$W/rexbin"
+cat >"$W/rexbin/rex" <<SH
+#!/usr/bin/env bash
+case " \$* " in
+  *" server start "*)
+    "$REX_TEST_REAL" --autostart=false server run --listen "$REX_TEST_ENDPOINT" \
+      --state-dir "$W/server-state" --config "$W/rex-config.lua" --exit-empty \
+      >>"$W/server.log" 2>&1 </dev/null &
+    printf '%s\n' "\$!" >>"$W/restarted-pids"
+    for _ in \$(seq 1 100); do
+      "$REX_TEST_REAL" --autostart=false -S "$REX_TEST_ENDPOINT" api call server.status >/dev/null 2>&1 && exit 0
+      sleep 0.1
+    done
+    exit 1 ;;
+esac
+exec "$W/guard/rex" "\$@"
+SH
+chmod +x "$W/rexbin/rex"
+export REX_BIN_DIR="$W/rexbin"
+stop_restarted_servers() {
+  local pid
+  [ -f "$W/restarted-pids" ] || return 0
+  while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$W/restarted-pids"
+  rm -f "$W/restarted-pids"
+}
+trap 'stop_restarted_servers; kill_standins; sleep 2; rex_test_cleanup' EXIT
+
+# The stand-in claude: an interpreter whose own name is claude runs the script,
+# so ps names the process claude, as the session lock requires.
+mkdir -p "$W/interp" "$W/standin"
+ln -s /bin/bash "$W/interp/claude"
+cat >"$W/standin/claude" <<SH
+#!$W/interp/claude
+# Stand-in for claude. Modes (\$FM_HOME/standin-mode): run, exit, slow, deaf.
+for v in \$(env | sed -n 's/^\\(CLAUDE[A-Z_]*\\)=.*/\\1/p'); do unset "\$v"; done
+mode=\$(cat "\$FM_HOME/standin-mode" 2>/dev/null || echo run)
+last=
+for a in "\$@"; do last=\$a; done
+[ "\$last" = by-hand ] && [ "\$mode" = slow ] && mode=run
+printf '%s %s\n' "\$\$" "\$last" >>"\$FM_HOME/standin.log"
+case "\$mode" in exit) exit 1 ;; slow) sleep 4 ;; esac
+"\$FM_HOME/bin/fm-session-start.sh" --source startup >"\$FM_HOME/standin.digest.\$\$" 2>&1
+FM_STATE_OVERRIDE="\$FM_HOME/state" "\$FM_HOME/bin/fm-wake-drain.sh" >"\$FM_HOME/standin.drain.\$\$" 2>"\$FM_HOME/standin.drain-err.\$\$"
+seq=\$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \\([0-9][0-9]*\\) --recovery-generation .*\$/\\1/p' "\$FM_HOME/standin.drain-err.\$\$")
+gen=\$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \\([A-Za-z0-9._-][A-Za-z0-9._-]*\\)\$/\\1/p' "\$FM_HOME/standin.drain-err.\$\$")
+if [ -n "\$seq" ] && [ -n "\$gen" ]; then
+  FM_STATE_OVERRIDE="\$FM_HOME/state" "\$FM_HOME/bin/fm-wake-drain.sh" --ack-through "\$seq" --recovery-generation "\$gen" >/dev/null 2>&1
+fi
+trap 'exit 0' TERM
+while :; do
+  [ "\$mode" = deaf ] || touch "\$FM_HOME/state/.last-watcher-beat"
+  sleep 1
+done
+SH
+chmod +x "$W/standin/claude"
+
+PYTHON_DIR=$(dirname "$(command -v python3)")
+JQ_DIR=$(dirname "$(command -v jq)")
+GIT_DIR_BIN=$(dirname "$(command -v git)")
+TEST_PATH="$W/standin:/usr/bin:/bin:/usr/sbin:/sbin:$PYTHON_DIR:$JQ_DIR:$GIT_DIR_BIN"
+
+# new_home <name> [lead] [secondmate-id]: a firstmate root that is its own home,
+# with a Bridge chat named (an address nothing answers) and, for main, a Rex
+# session of this test recorded as main's last endpoint. Prints the home.
+new_home() {
+  local name=$1 lead=${2:-main} mate=${3:-} home pair sid bid
+  home="$W/$name"
+  mkdir -p "$home/state" "$home/data" "$home/config"
+  git init -q -b main "$home"
+  git -C "$home" -c user.name=fmtest -c user.email=fmtest@example.invalid commit -q --allow-empty -m init
+  : >"$home/AGENTS.md"
+  ln -s "$ROOT/bin" "$home/bin"
+  printf 'url=http://127.0.0.1:1\nlead=%s\n' "$lead" >"$home/config/bridge-chat"
+  if [ -n "$mate" ]; then
+    printf '%s\n' "$mate" >"$home/.fm-secondmate-home"
+  else
+    pair=$(FM_HOME="$home" FM_ROOT="$home" rex_test_new_session "$name") || fail "could not create the test Rex session"
+    read -r sid bid <<<"$pair"
+    mkdir -p "$home/state/supervisor-clear"
+    printf 'backend=rex\ntarget=%s\nharness=claude\nworktree=%s\naccount=ordinary\nrecorded_at=%s\n' \
+      "$(fm_backend_rex_target "$sid" "$bid")" "$home" "$(date +%s)" >"$home/state/supervisor-clear/main.endpoint"
+    printf '%s\n' "$sid" >"$home/.rex-session"
+  fi
+  printf '%s\n' "$home"
+}
+
+keeper() {  # <home> <args...>
+  local home=$1
+  shift
+  env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" PATH="$TEST_PATH" \
+    FM_KEEPER_START_SECONDS="${START_SECONDS:-300}" FM_KEEPER_SHORT_SECONDS="${SHORT_SECONDS:-600}" \
+    FM_KEEPER_STOP_SECONDS=15 "$KEEPER" "$@"
+}
+
+block_is_shell() { [ "$(fm_backend_rex_agent_state "$1")" = dead ]; }
+lock_pid() { cat "$1/state/.lock" 2>/dev/null; }
+lock_live() {  # <home>: the lock is held by a live stand-in
+  local pid
+  pid=$(lock_pid "$1")
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q "^$pid " "$1/standin.log" 2>/dev/null
+}
+lock_gone() { ! lock_live "$1"; }
+events() {  # <home> <event>: how many times the keeper logged <event>
+  [ -f "$1/state/main-keeper/starts.log" ] || { printf '0'; return 0; }
+  awk -v e="$2" '$2 == e { n++ } END { print n + 0 }' "$1/state/main-keeper/starts.log"
+}
+status_field() {  # <home> <python expression on d>
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1/state/bridge-status.json" "$2"
+}
+main_blocks() {  # <home>: blocks labeled as main in its Rex session
+  local sid name
+  sid=$(cat "$1/.rex-session")
+  name=$(FM_HOME="$1" FM_ROOT="$1" bash -c '. "$0/bin/fm-backend-hometag-lib.sh"; printf "fm-%s-firstmate" "$(fm_backend_hometag)"' "$ROOT")
+  rex_test_cli api call -s "$sid" session.view | jq -r --arg n "$name" '[(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n)] | length'
+}
+kill_standins() {
+  local f pid
+  for f in "$W"/*/standin.log; do
+    [ -f "$f" ] || continue
+    while read -r pid _; do kill "$pid" 2>/dev/null || true; done <"$f"
+  done
+}
+
+# settle <home>: passes until main reads as working, or about 20 seconds.
+settle() {
+  local i
+  for i in $(seq 1 20); do
+    keeper "$1" tick || fail "a keeper pass failed"
+    [ "$(status_field "$1" 'd["start"]["state"]')" != working ] || return 0
+    sleep 1
+  done
+}
+
+# start_and_settle <home>: one pass starts main; once its session holds the
+# lock, the next pass records the start as a success.
+start_and_settle() {
+  local home=$1
+  keeper "$home" tick || fail "a keeper pass failed"
+  [ -f "$home/state/main-keeper/pending" ] || fail "the keeper did not start main: $(tail -n 3 "$home/state/main-keeper/starts.log" 2>/dev/null)"
+  rex_test_wait_for 150 lock_live "$home" || fail "the started stand-in never took main's lock"
+  settle "$home"
+  [ "$(status_field "$home" 'd["start"]["state"]')" = working ] \
+    || fail "main did not read as working once its session took the lock: $(cat "$home/state/bridge-status.json"; FM_HOME="$home" PATH="$TEST_PATH" "$home/bin/fm-inbox.sh" ready; tail -n 5 "$home/state/main-keeper/starts.log")"
+}
+
+# ---------------------------------------------------------------- the Bridge's reader
+
+RIPPLEZ=${FM_TEST_RIPPLEZ:-}
+check_with_reader() {  # <home> <expected state>
+  local out
+  [ -n "$RIPPLEZ" ] || return 0
+  out=$(python3 -I - "$RIPPLEZ/ripplez/plane/work/mate_status.py" "$1/state/bridge-status.json" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("mate_status", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["mate_status"] = mod
+spec.loader.exec_module(mod)
+print(json.dumps(mod.read_file(json.load(open(sys.argv[2]))), default=str))
+PY
+  ) || fail "the Bridge's reader raised on $1/state/bridge-status.json"
+  assert_not_contains "$out" '"error"' "the Bridge's reader refused the file ($2): $out"
+  assert_contains "$out" "\"$2\"" "the Bridge's reader did not read state $2: $out"
+  READER_CHECKED="$READER_CHECKED $2"
+}
+READER_CHECKED=
+
+# ---------------------------------------------------------------- cases
+
+test_killed_main_is_back_once_and_handles_a_queued_wake() {
+  local home first second key=queued-before-kill
+  home=$(new_home killed)
+  start_and_settle "$home"
+  check_with_reader "$home" working
+  assert_equals 1 "$(main_blocks "$home")" "one window should be labeled as main"
+  first=$(lock_pid "$home")
+  status_field "$home" 'd["conversation"]["began_at"] is not None' | grep -qx True \
+    || fail "a working main's conversation did not give when it began"
+  append_wake "$home/state" check "$key" "$key"
+  kill "$first"
+  rex_test_wait_for 100 lock_gone "$home" || fail "the killed stand-in still holds the lock"
+  # Rex's server ending too: the keeper starts it again.
+  rex_test_stop_server
+  keeper "$home" tick || fail "a keeper pass failed"
+  assert_equals 1 "$(events "$home" short)" "a session ending minutes after its start was not a short start"
+  [ -s "$W/restarted-pids" ] || fail "the keeper did not start Rex's server again"
+  rex_test_wait_for 150 lock_live "$home" || fail "main was not started again after it was killed"
+  second=$(lock_pid "$home")
+  assert_not_equals "$first" "$second" "the lock still names the killed session"
+  settle "$home"
+  keeper "$home" tick
+  assert_equals 2 "$(events "$home" started)" "main was not started exactly once after the kill"
+  assert_equals 1 "$(events "$home" short)" "the short start was counted more than once"
+  assert_equals 1 "$(main_blocks "$home")" "one window should be labeled as main after the restart"
+  rex_test_wait_for 150 grep -qs "$key" "$home/standin.drain.$second" \
+    || fail "the new session did not handle the wake queued before the kill"
+  assert_not_contains "$(cat "$home/standin.drain.$first" 2>/dev/null)" "$key" "the killed session had already seen the wake"
+  pass "killed, main is back once (Rex's server too) and handles the wake queued before the kill"
+}
+
+test_a_start_by_hand_at_the_same_moment_leaves_one_session() {
+  local home hand
+  home=$(new_home byhand)
+  printf 'slow\n' >"$home/standin-mode"
+  keeper "$home" tick
+  [ -f "$home/state/main-keeper/pending" ] || fail "the keeper did not start main"
+  env FM_HOME="$home" PATH="$TEST_PATH" "$W/standin/claude" by-hand >/dev/null 2>&1 &
+  hand=$!
+  rex_test_wait_for 150 lock_live "$home" || fail "the start by hand did not take the lock"
+  assert_equals "$hand" "$(lock_pid "$home")" "the start by hand should hold the lock"
+  sleep 5
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" lost-to-other)" "the keeper did not see its start lose to another"
+  assert_equals 0 "$(main_blocks "$home")" "the keeper did not close the window it opened"
+  kill -0 "$hand" 2>/dev/null || fail "the keeper ended the session started by hand"
+  assert_equals "$hand" "$(lock_pid "$home")" "the session started by hand lost the lock"
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" started)" "the keeper started main again while the hand-started one was alive"
+  kill "$hand" 2>/dev/null
+  wait "$hand" 2>/dev/null || true
+  pass "a start by hand at the same moment leaves one session and one window"
+}
+
+test_a_restored_shell_window_is_not_taken_for_main() {
+  local home sid out bid name
+  home=$(new_home restored)
+  sid=$(cat "$home/.rex-session")
+  name=$(FM_HOME="$home" FM_ROOT="$home" bash -c '. "$0/bin/fm-backend-hometag-lib.sh"; printf "fm-%s-firstmate" "$(fm_backend_hometag)"' "$ROOT")
+  out=$(rex_test_cli window new -s "$sid" firstmate --focus=false --cwd "$W" --json) || fail "could not open a shell window"
+  bid=$(printf '%s' "$out" | jq -r '.block_ids[0]')
+  rex_test_cli block rename -s "$sid" "$bid" "$name" >/dev/null || fail "could not label the shell window"
+  rex_test_wait_for 50 block_is_shell "$(fm_backend_rex_target "$sid" "$bid")" || fail "the labeled shell window never read as a bare shell"
+  start_and_settle "$home"
+  assert_equals 1 "$(events "$home" closed-shell)" "the shell window labeled as main was not closed"
+  assert_equals 1 "$(main_blocks "$home")" "the shell window was taken for main, or main got no window"
+  lock_live "$home" || fail "main is not running after the shell window was cleared"
+  pass "a restored window holding only a shell is closed and not taken for main"
+}
+
+test_a_labeled_window_running_something_else_stops_the_start() {
+  local home sid out bid name
+  home=$(new_home occupied)
+  sid=$(cat "$home/.rex-session")
+  name=$(FM_HOME="$home" FM_ROOT="$home" bash -c '. "$0/bin/fm-backend-hometag-lib.sh"; printf "fm-%s-firstmate" "$(fm_backend_hometag)"' "$ROOT")
+  out=$(rex_test_cli window new -s "$sid" firstmate --focus=false --cwd "$W" --shell none --json -- /bin/sleep 300) \
+    || fail "could not open a window running sleep"
+  bid=$(printf '%s' "$out" | jq -r '.block_ids[0]')
+  rex_test_cli block rename -s "$sid" "$bid" "$name" >/dev/null || fail "could not label the sleep window"
+  keeper "$home" tick
+  assert_equals 0 "$(events "$home" started)" "main was started beside a labeled window running something else"
+  assert_equals down "$(status_field "$home" 'd["start"]["state"]')" "a refused start should read as down"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "will not start a second" "the refusal gave no reason"
+  check_with_reader "$home" down
+  rex_test_cli block close -s "$sid" "$bid" >/dev/null 2>&1 || true
+  pass "a window labeled as main with something other than a shell in it stops the start"
+}
+
+test_busy_main_is_left_alone() {
+  local home pid i before
+  home=$(new_home busy)
+  start_and_settle "$home"
+  pid=$(lock_pid "$home")
+  # An hour of passes: the success is an hour old, and the watcher stops beating.
+  printf 'at=%s\npid=%s\n' "$(( $(date +%s) - 3600 ))" "$pid" >"$home/state/main-keeper/last-ok"
+  before=$(wc -l <"$W/calls")
+  touch -t 202001010000 "$home/state/.last-watcher-beat"
+  printf 'deaf\n' >"$home/standin-mode"
+  kill "$pid"
+  rex_test_wait_for 100 lock_gone "$home" || fail "the stand-in did not stop"
+  keeper "$home" tick
+  rex_test_wait_for 150 lock_live "$home" || fail "main was not started"
+  pid=$(lock_pid "$home")
+  before=$(wc -l <"$W/calls")
+  touch -t 202001010000 "$home/state/.last-watcher-beat"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    START_SECONDS=0 SHORT_SECONDS=0 FM_KEEPER_LISTEN_SECONDS=0 keeper "$home" tick
+  done
+  assert_equals "$pid" "$(lock_pid "$home")" "a busy main was replaced"
+  kill -0 "$pid" 2>/dev/null || fail "a busy main was ended"
+  assert_equals 2 "$(events "$home" started)" "a pass started main while it was alive"
+  if sed -n "$((before + 1)),\$p" "$W/calls" | grep -Eq $'\t''(send|send-key|do) '; then
+    fail "a pass typed into a live main"
+  fi
+  assert_equals not-listening "$(status_field "$home" 'd["start"]["state"]')" "an alive main whose watcher stopped should read as not listening"
+  check_with_reader "$home" not-listening
+  pass "main alive and busy for an hour: nothing is started, killed, or typed"
+}
+
+age_log() {  # <home> <seconds>: move every event back by <seconds>
+  local f="$1/state/main-keeper/starts.log"
+  awk -v d="$2" '{ $1 = $1 - d; print }' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+
+pass_and_wait() {  # <home>: one pass, then time for an exiting stand-in to go
+  keeper "$1" tick
+  sleep 2
+}
+
+test_failed_starts_and_their_limits() {
+  local home t i
+  home=$(new_home failing)
+  printf 'exit\n' >"$home/standin-mode"
+  for i in 1 2 3 4; do pass_and_wait "$home"; done
+  assert_equals 3 "$(events "$home" failed)" "Claude exiting before its session started was not a failed start"
+  assert_equals 3 "$(events "$home" started)" "the keeper did not try exactly three times"
+  assert_equals down "$(status_field "$home" 'd["start"]["state"]')" "three failures in an hour should read as down"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "3 times in the last hour" "the hour's limit gave no reason"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "write anything in its chat and it tries again" "the limit did not say how to end it"
+  check_with_reader "$home" down
+  pass_and_wait "$home"
+  assert_equals 3 "$(events "$home" started)" "the keeper started a fourth time inside the hour"
+
+  # The hour passing.
+  age_log "$home" 3700
+  for i in 1 2 3 4; do pass_and_wait "$home"; done
+  assert_equals 6 "$(events "$home" started)" "the hour passing did not let it try again"
+  assert_equals 6 "$(events "$home" failed)" "the next hour's failures were not counted"
+  assert_equals down "$(status_field "$home" 'd["start"]["state"]')" "three more failures should read as down again"
+  pass_and_wait "$home"
+  assert_equals 6 "$(events "$home" started)" "the keeper started past the limit"
+
+  # A note from the Bridge.
+  mkdir -p "$home/state/inbox"
+  printf 'request_id=bridge-4242\n--\nhello\n' >"$home/state/inbox/20260101-000000-1.note"
+  pass_and_wait "$home"
+  assert_equals 1 "$(events "$home" reset)" "a note from the Bridge did not reset the count"
+  assert_equals 7 "$(events "$home" started)" "a note from the Bridge did not let it try again"
+  pass_and_wait "$home"
+  assert_equals 1 "$(events "$home" reset)" "the same note reset the count twice"
+  pass "a failed start counts; three in an hour stop it, and the hour passing or a Bridge note ends that"
+
+  # Six in a day, none in the last hour, and the day passing.
+  home=$(new_home failing-day)
+  mkdir -p "$home/state/main-keeper"
+  t=$(date +%s)
+  for i in 1 2 3 4 5 6; do
+    printf '%s failed stand-in\n' "$((t - 3700 - i * 600))" >>"$home/state/main-keeper/starts.log"
+  done
+  keeper "$home" tick
+  assert_equals 0 "$(events "$home" started)" "the keeper started past the day's limit"
+  assert_equals down "$(status_field "$home" 'd["start"]["state"]')" "six failures in a day should read as down"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "6 times in the last day" "the day's limit gave no reason"
+  age_log "$home" 86400
+  keeper "$home" tick
+  rex_test_wait_for 150 lock_live "$home" || fail "the day passing did not let it start main"
+  settle "$home"
+  assert_equals working "$(status_field "$home" 'd["start"]["state"]')" "main did not read as working after the day passed"
+  pass "six failed starts in a day stop it, and the day passing ends that"
+}
+
+test_stop_and_resume() {
+  local home pid
+  home=$(new_home stopping)
+  start_and_settle "$home"
+  pid=$(lock_pid "$home")
+  keeper "$home" stop --reason "maintenance" >/dev/null || fail "stop failed"
+  kill -0 "$pid" 2>/dev/null && fail "stop did not end main"
+  keeper "$home" tick
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" started)" "the keeper started main while it was stopped on purpose"
+  assert_equals stopped "$(status_field "$home" 'd["start"]["state"]')" "a stop on purpose should read as stopped"
+  assert_contains "$(status_field "$home" 'd["start"]["reason"]')" "maintenance" "the stop's reason was not shown"
+  assert_equals None "$(status_field "$home" 'd["conversation"]')" "a stopped main has no conversation"
+  check_with_reader "$home" stopped
+  assert_equals 0 "$(events "$home" short)" "a stop on purpose counted as a short start"
+  keeper "$home" resume >/dev/null || fail "resume failed"
+  keeper "$home" tick
+  assert_equals 2 "$(events "$home" started)" "resume did not let the keeper start main"
+  check_with_reader "$home" starting
+  rex_test_wait_for 150 lock_live "$home" || fail "main did not start after resume"
+  pass "stop ends main and holds it until resume"
+}
+
+test_second_mate_gets_its_own_file() {
+  local main mate
+  main=$(new_home mates)
+  mate=$(new_home mate-ui ui fmtest-ui)
+  printf -- '- fmtest-ui - test mate (home: %s; scope: tests; projects: none; added 2026-01-01)\n' "$mate" >"$main/data/secondmates.md"
+  start_and_settle "$main"
+  assert_equals ui "$(status_field "$mate" 'd["mate"]')" "the second mate's file does not name its own mate"
+  assert_equals down "$(status_field "$mate" 'd["start"]["state"]')" "a second mate with no session should read as down"
+  assert_contains "$(status_field "$mate" 'd["start"]["reason"]')" "main restarts its second mates" "the mate's reason is missing"
+  check_with_reader "$mate" down
+  keeper "$mate" tick
+  assert_equals 0 "$(events "$mate" started)" "a second mate's home started itself"
+  pass "a local second mate gets its own status file, and its home is never kept"
+}
+
+test_install_and_unload() {
+  local home dir plist
+  home=$(new_home installing)
+  dir="$W/LaunchAgents"
+  mkdir -p "$W/fakebin"
+  cat >"$W/fakebin/launchctl" <<SH
+#!/bin/sh
+printf '%s\n' "\$*" >>"$W/launchctl.log"
+exit 0
+SH
+  chmod +x "$W/fakebin/launchctl"
+  plist="$dir/com.firstmate.main.keep.plist"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" install --dir "$dir" >/dev/null || fail "install failed"
+  [ -f "$plist" ] || fail "install wrote no plist"
+  plutil -lint "$plist" >/dev/null 2>&1 || ! command -v plutil >/dev/null || fail "the plist is not valid"
+  assert_equals "$KEEPER tick" "$(python3 -c 'import plistlib,sys; print(" ".join(plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]))' "$plist")" "the plist does not run a pass"
+  assert_equals "120 True $home" "$(python3 -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); print(d["StartInterval"], d["RunAtLoad"], d["EnvironmentVariables"]["FM_HOME"])' "$plist")" "the plist does not run at login and every two minutes in this home"
+  assert_equals 1 "$(grep -c '^bootstrap gui/' "$W/launchctl.log")" "install did not load the agent once"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "unload failed"
+  [ ! -e "$plist" ] || fail "unload left the plist"
+  assert_equals 2 "$(grep -c '^bootout gui/.*/com.firstmate.main.keep$' "$W/launchctl.log")" "unload did not unload the agent"
+  FM_KEEPER_LAUNCHCTL="$W/fakebin/launchctl" keeper "$home" unload --dir "$dir" >/dev/null || fail "a second unload failed"
+  pass "install and unload write and remove the plist and call launchctl"
+}
+
+test_killed_main_is_back_once_and_handles_a_queued_wake
+test_a_start_by_hand_at_the_same_moment_leaves_one_session
+test_a_restored_shell_window_is_not_taken_for_main
+test_a_labeled_window_running_something_else_stops_the_start
+test_busy_main_is_left_alone
+test_failed_starts_and_their_limits
+test_stop_and_resume
+test_second_mate_gets_its_own_file
+test_install_and_unload
+kill_standins
+rex_test_assert_isolated
+if [ -n "$RIPPLEZ" ]; then
+  pass "the Bridge's reader took the files written as:$READER_CHECKED"
+else
+  printf 'note: FM_TEST_RIPPLEZ is not set, so no status file was run through the Bridge reader\n'
+fi

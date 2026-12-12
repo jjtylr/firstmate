@@ -173,6 +173,7 @@ Naming `rex` in `config/wedge-alarm` adds an opt-in wedge alarm on Firstmate's o
 ## Supervisor clear
 
 Claude main on Rex supports automatic `/clear` under the [supervisor clear policy](configuration.md#supervisor-clear-policy-configsupervisor-clear).
+The [main keeper](configuration.md#main-keeper-comfirstmatemainkeep) starts main again in a Rex tab when its session has ended, starting Rex's server first if it is stopped.
 
 ## Active limits
 

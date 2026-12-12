@@ -75,6 +75,8 @@ first line is the version it knows, `<!-- ripplez-start-page v1 -->`; anything e
 with a short reason, and what was read is not shown, because a page of an unknown version reads
 as not known. A home with no config/bridge-chat, a file the sink does not take, or no `lead=`
 has no start page: the command prints nothing and exits 3.
+`lead` prints the home's `lead=` id, or nothing with exit 3 under the same rule; the main keeper
+(bin/fm-main-keeper.sh) names each home's status file with it.
 
 STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
 sender.lock, last-error, sent (the message ids this sender posted, newest 500), sent-keys (the
@@ -90,6 +92,7 @@ Usage:
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
   fm-bridge-chat.py start-page
+  fm-bridge-chat.py lead
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
 on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
 (KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
@@ -761,6 +764,11 @@ def main(argv: list[str]) -> int:
         cmd_status()
     elif command == "start-page" and not args:
         return cmd_start_page()
+    elif command == "lead" and not args:
+        settings, problem = read_config()
+        if problem or not settings.get("lead"):
+            return 3
+        print(settings["lead"])
     elif command in ("-h", "--help"):
         print(__doc__)
     else:

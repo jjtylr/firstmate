@@ -1,0 +1,736 @@
+#!/usr/bin/env bash
+# fm-main-keeper.sh - start the main firstmate again when it is gone, and only
+# then; write each local home's Bridge status file.
+#
+# Usage:
+#   fm-main-keeper.sh tick                    one pass (what launchd runs)
+#   fm-main-keeper.sh install [--dir <dir>]   write and load the LaunchAgent
+#   fm-main-keeper.sh unload [--dir <dir>]    unload and remove the LaunchAgent
+#   fm-main-keeper.sh stop [--reason <text>]  stop main on purpose
+#   fm-main-keeper.sh resume                  end a stop on purpose
+#   fm-main-keeper.sh status                  print the keeper's state
+#
+# Run it in main's home (FM_HOME). A secondmate home is never kept: every
+# command there exits 0 doing nothing, because main restarts its second mates.
+#
+# THE LAUNCHAGENT. `install` writes <dir>/com.firstmate.main.keep.plist
+# (default dir ~/Library/LaunchAgents) running `<this script> tick` at login
+# and every 120 seconds, with FM_HOME and the installing shell's PATH, and its
+# output in state/main-keeper/launchd.log, then loads it with `launchctl
+# bootstrap gui/<uid>`. `unload` runs `launchctl bootout` and removes the
+# plist. Both are idempotent. FM_KEEPER_LAUNCHCTL names the launchctl to run.
+#
+# A PASS (`tick`), under state/main-keeper/.lock so two passes never overlap:
+#   1. Main's session lock (bin/fm-session-lock-lib.sh fm_session_lock_inspect)
+#      held by a live verified harness means main is alive: the keeper never
+#      starts, kills, or types into it. If a start of the keeper's is pending
+#      and the lock's owner does not run inside the window the keeper opened,
+#      another start won (one typed by hand, say): the keeper closes its own
+#      window and records `lost-to-other`. If the owner is the keeper's, the
+#      start succeeds once `fm-inbox.sh ready` says can_receive.
+#      A lock this pass cannot classify is left alone, and nothing is started.
+#   2. state/main-keeper/stopped (from `stop`) means do nothing.
+#   3. A pending start whose session has not taken the lock waits while its
+#      window's agent is alive, up to FM_KEEPER_START_SECONDS (300); a window
+#      that closed or holds only a shell, or the time passing, is a failed
+#      start (Claude exiting before its session starts is one).
+#   4. A session that ends within FM_KEEPER_SHORT_SECONDS (600) of its
+#      successful start is recorded once as a short start.
+#   5. Three failed or short starts in the last hour, or six in the last 24
+#      hours, counted after the latest `reset`, stop the keeper: main is
+#      `down` with the reason. The hour (or the day) passing ages them out;
+#      a note from the Bridge in main's inbox (request id bridge-*) newer than
+#      the latest counted start records a `reset` and lets it try again.
+#   6. Otherwise it starts main: Rex's server is started if it is stopped; a
+#      tab labeled `firstmate` opens in the Rex session of main's last
+#      recorded endpoint (state/supervisor-clear/main.endpoint) while that
+#      session exists, else in this home's labeled Rex session; it runs
+#      bin/fm-claude-main.sh in main's home with the PATH captured at install,
+#      the Claude account main last ran on, and one first prompt. Before it
+#      opens, a block carrying main's label that holds only a shell (as Rex
+#      restores one) is closed; one with anything else in it stops the start.
+#
+# THE STATUS FILE. Each pass writes state/bridge-status.json, whole and by
+# rename, in main's home and in each local second mate's home
+# (data/secondmates.md, no host:) whose config/bridge-chat names a `lead=`.
+# The contract is ripplez docs/BOARDS.md "Firstmate and the Bridge: who is
+# right about what", version 1: every field is written, null where it has no
+# value. `ready` is can_receive, cannot_receive, or unknown from `fm-inbox.sh
+# ready`, or null when that failed. `conversation` comes from the lock,
+# state/start-page.json (bin/fm-session-start.sh) for the same lock owner, and
+# bin/fm-context-size.sh on main's own endpoint record or on main's record of
+# the second mate (state/<id>.meta). A second mate is never `starting` or
+# `stopped`: the keeper does not start mates.
+#
+# `stop` writes state/main-keeper/stopped first, closes a pending start of the
+# keeper's, then sends SIGTERM to the lock's verified live harness pid and
+# waits up to FM_KEEPER_STOP_SECONDS (30) for it to go. Only `stop` ever
+# signals main, and it is only ever run by hand. `resume` removes the marker;
+# the next pass starts main if it is still gone.
+#
+# State in state/main-keeper/: starts.log (`<epoch> <event> <detail>`, events
+# started, ok, failed, short, lost-to-other, reset, stopped, resumed; newest
+# 500 lines), pending, last-ok, stopped, since.<mate>, .lock.
+# docs/configuration.md "Main keeper" owns the operator contract.
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+FM_HOME="${FM_HOME:-$FM_ROOT}"
+STATE="$FM_HOME/state"
+export FM_HOME FM_ROOT STATE
+DIR="$STATE/main-keeper"
+LOG="$DIR/starts.log"
+LABEL=com.firstmate.main.keep
+TAB=firstmate
+START_SECONDS=${FM_KEEPER_START_SECONDS:-300}
+SHORT_SECONDS=${FM_KEEPER_SHORT_SECONDS:-600}
+LISTEN_SECONDS=${FM_KEEPER_LISTEN_SECONDS:-600}
+STOP_SECONDS=${FM_KEEPER_STOP_SECONDS:-30}
+FIRST_PROMPT='The main keeper started this session because the last one had ended. Take the helm from the session-start report.'
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+
+now() { date +%s; }
+iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+log_event() {  # <event> [detail]
+  local tmp
+  mkdir -p "$DIR" || return 1
+  printf '%s %s %s\n' "$(now)" "$1" "${2:-}" >> "$LOG"
+  if [ "$(wc -l < "$LOG")" -gt 500 ]; then
+    tmp=$(mktemp "$DIR/.log.XXXXXX") && tail -n 500 "$LOG" > "$tmp" && mv -f "$tmp" "$LOG"
+  fi
+}
+
+kv() {  # <file> <key>
+  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+}
+
+# ------------------------------------------------------------------ lock and readiness
+
+# shellcheck source=bin/fm-session-lock-lib.sh
+. "$SCRIPT_DIR/fm-session-lock-lib.sh"
+
+# ready_json <home>: `fm-inbox.sh ready` for that home, or nothing on failure.
+ready_json() {
+  env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_SUPERVISION_MODEL \
+    FM_HOME="$1" "$SCRIPT_DIR/fm-inbox.sh" ready 2>/dev/null
+}
+
+# ready_word <json>: can_receive | cannot_receive | unknown, or empty.
+ready_word() {
+  printf '%s' "$1" | python3 -I -c '
+import json, sys
+try:
+    v = json.load(sys.stdin).get("can_receive")
+except Exception:
+    sys.exit(0)
+print("can_receive" if v is True else "cannot_receive" if v is False else "unknown")' 2>/dev/null
+}
+
+# not_listening_reason <json>: plain words for why a live session can't take work.
+not_listening_reason() {
+  printf '%s' "$1" | python3 -I -c '
+import json, sys
+try:
+    row = json.load(sys.stdin)
+except Exception:
+    row = {}
+reason = (row.get("wake_consumer") or {}).get("reason")
+words = {
+    "stale-beacon": "its session is alive, but its watcher has not checked in for over five minutes",
+    "no-beacon": "its session is alive, but no watcher has started",
+    "no-watcher": "its session is alive, but no watcher is running",
+    "supervision-model-unknown-for-home": "its session is alive, but how it is supervised could not be read",
+}
+print(words.get(reason, "its session is alive, but whether it can take work is not known"))' 2>/dev/null \
+    || printf 'its session is alive, but whether it can take work is not known'
+}
+
+# lock_owner <home>: sets OWNER_STATE to alive|gone|unclear and OWNER_PID.
+OWNER_STATE=unclear
+OWNER_PID=
+lock_owner() {
+  fm_session_lock_inspect "$1/state"
+  OWNER_PID=$FM_LOCK_INSPECT_PID
+  if [ "$FM_LOCK_INSPECT_STATE" = held ]; then
+    OWNER_STATE=alive
+  elif [ "$FM_LOCK_INSPECT_LIVE_HARNESS" = false ]; then
+    # free, stale, or a recorded pid now reused by something that is not a harness.
+    OWNER_STATE=gone
+  else
+    OWNER_STATE=unclear
+  fi
+}
+
+# ------------------------------------------------------------------ Rex
+
+rex_loaded=0
+rex_load() {
+  [ "$rex_loaded" -eq 0 ] || return 0
+  unset REX_SESSION REX_BLOCK
+  # shellcheck source=bin/fm-backend.sh
+  . "$SCRIPT_DIR/fm-backend.sh" || return 1
+  fm_backend_source rex || return 1
+  rex_loaded=1
+}
+
+# owner_in_block <pid> <target>: true when <pid> or one of its ancestors is a
+# process of the block.
+owner_in_block() {
+  local pid=$1 live n=0
+  live=$(fm_backend_rex_live_pids "$2") || return 1
+  while [ "$n" -lt 16 ]; do
+    case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    jq -en --argjson live "$live" --argjson pid "$pid" '$live | index($pid) != null' >/dev/null 2>&1 && return 0
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    n=$((n + 1))
+  done
+  return 1
+}
+
+close_block() {  # <target>
+  fm_backend_rex_kill "$1" >/dev/null 2>&1
+}
+
+# ------------------------------------------------------------------ limits
+
+# counted_since: the epoch of the latest reset, or 0.
+counted_since() {
+  awk '$2 == "reset" { t = $1 } END { print t + 0 }' "$LOG" 2>/dev/null || printf '0'
+}
+
+# limit_reason: prints why the keeper is held back, or nothing.
+limit_reason() {
+  local t since hour day
+  [ -f "$LOG" ] || return 0
+  t=$(now)
+  since=$(counted_since)
+  hour=$(awk -v s="$since" -v c=$((t - 3600)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }' "$LOG")
+  day=$(awk -v s="$since" -v c=$((t - 86400)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }' "$LOG")
+  if [ "$hour" -ge 3 ]; then
+    printf 'it failed to start %s times in the last hour, so the keeper stopped trying until the hour passes; write anything in its chat and it tries again' "$hour"
+  elif [ "$day" -ge 6 ]; then
+    printf 'it failed to start %s times in the last day, so the keeper stopped trying until the day passes; write anything in its chat and it tries again' "$day"
+  fi
+}
+
+# bridge_note_since <epoch>: true when main's inbox holds a note from the
+# Bridge written after <epoch>.
+bridge_note_since() {
+  local f
+  for f in "$STATE"/inbox/*.note "$STATE"/inbox/handled/*.note; do
+    [ -f "$f" ] || continue
+    case "$(sed -n '/^--$/q;s/^request_id=//p' "$f" | head -n 1)" in bridge-*) ;; *) continue ;; esac
+    [ "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)" -gt "$1" ] && return 0
+  done
+  return 1
+}
+
+last_counted() {
+  awk -v s="$(counted_since)" '($2 == "failed" || $2 == "short") && $1 > s { t = $1 } END { print t + 0 }' "$LOG" 2>/dev/null || printf '0'
+}
+
+# ------------------------------------------------------------------ starting main
+
+# start_main: open main's tab and record the pending start. Sets DOWN_REASON
+# and returns 1 when it could not start.
+DOWN_REASON=
+start_main() {
+  local endpoint sid='' label name view husk state out wid bid target cmd account rc
+  rex_load || { DOWN_REASON="the Rex adapter could not be loaded"; return 1; }
+  fm_backend_rex_tool_check >/dev/null 2>&1 || { DOWN_REASON="the rex command or jq was not found"; return 1; }
+  if ! fm_backend_rex_read api call server.status >/dev/null 2>&1; then
+    fm_backend_rex_cli server start >/dev/null 2>&1 || true
+    fm_backend_rex_read api call server.status >/dev/null 2>&1 \
+      || { DOWN_REASON="Rex's server was stopped and could not be started"; return 1; }
+    log_event rex-server-started
+  fi
+  endpoint="$STATE/supervisor-clear/main.endpoint"
+  account=ordinary
+  if [ -f "$endpoint" ]; then
+    account=$(kv "$endpoint" account)
+    if [ "$(kv "$endpoint" backend)" = rex ]; then
+      target=$(kv "$endpoint" target)
+      sid="session:${target%%:*}"
+      fm_backend_rex_session_view "$sid" >/dev/null 2>&1 || sid=
+    fi
+  fi
+  fm_backend_rex_session_lock || { DOWN_REASON="the Rex session lock could not be taken"; return 1; }
+  if [ -z "$sid" ]; then
+    label=$(fm_backend_rex_home_label)
+    out=$(fm_backend_rex_home_sessions "$label") || {
+      fm_backend_rex_session_unlock
+      DOWN_REASON="Rex's sessions could not be read"
+      return 1
+    }
+    case "$(printf '%s' "$out" | grep -c .)" in
+      0) ;;
+      1) sid=$out ;;
+      *)
+        fm_backend_rex_session_unlock
+        DOWN_REASON="several Rex sessions carry this home's label, so the keeper will not guess which"
+        return 1
+        ;;
+    esac
+  fi
+  name=$(fm_backend_rex_scoped_name "$TAB")
+  if [ -n "$sid" ]; then
+    view=$(fm_backend_rex_session_view "$sid") || {
+      fm_backend_rex_session_unlock
+      DOWN_REASON="Rex session $sid could not be read"
+      return 1
+    }
+    while IFS= read -r husk; do
+      [ -n "$husk" ] || continue
+      state=$(fm_backend_rex_agent_state "$(fm_backend_rex_target "$sid" "$husk")")
+      case "$state" in
+        missing) continue ;;
+        dead)
+          fm_backend_rex_cli block close -s "$sid" "$husk" >/dev/null 2>&1 || true
+          [ "$(fm_backend_rex_block_presence "$(fm_backend_rex_target "$sid" "$husk")")" = missing ] || {
+            fm_backend_rex_session_unlock
+            DOWN_REASON="a leftover window labeled as main could not be closed"
+            return 1
+          }
+          log_event closed-shell "$husk"
+          ;;
+        *)
+          fm_backend_rex_session_unlock
+          DOWN_REASON="a window labeled as main is open with something other than a shell in it ($state), so the keeper will not start a second"
+          return 1
+          ;;
+      esac
+    done <<EOF
+$(printf '%s' "$view" | jq -r --arg n "$name" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id' 2>/dev/null)
+EOF
+  fi
+  cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
+  case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
+  cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$FIRST_PROMPT")
+  rc=0
+  if [ -n "$sid" ]; then
+    out=$(fm_backend_rex_cli window new -s "$sid" "$TAB" --focus=false --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+    wid=$(printf '%s' "$out" | jq -r '.window_id // empty' 2>/dev/null)
+    bid=$(printf '%s' "$out" | jq -r '.block_ids[0] // empty' 2>/dev/null)
+  else
+    out=$(fm_backend_rex_cli new "$(fm_backend_rex_home_label)" --window "$TAB" --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+    sid=$(printf '%s' "$out" | jq -r '.session_id // empty' 2>/dev/null)
+    wid=$(printf '%s' "$out" | jq -r '.initial_windows[0].window_id // empty' 2>/dev/null)
+    bid=$(printf '%s' "$out" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
+  fi
+  fm_backend_rex_session_unlock
+  if [ "$rc" -ne 0 ] || [ -z "$bid" ]; then
+    DOWN_REASON="Rex could not open a window for main"
+    log_event failed "rex could not open a window"
+    return 1
+  fi
+  fm_backend_rex_finish_tab "$sid" "$wid" "$bid" "$TAB" >/dev/null 2>&1 || true
+  {
+    printf 'at=%s\n' "$(now)"
+    printf 'target=%s\n' "$(fm_backend_rex_target "$sid" "$bid")"
+    printf 'window=%s\n' "$wid"
+  } > "$DIR/pending.tmp" && mv -f "$DIR/pending.tmp" "$DIR/pending"
+  log_event started "$(fm_backend_rex_target "$sid" "$bid")"
+  return 0
+}
+
+# ------------------------------------------------------------------ the status file
+
+# since_for <mate> <state>: the epoch the mate came into <state>.
+since_for() {
+  local f="$DIR/since.$1" old_state old_at
+  if [ -f "$f" ]; then
+    read -r old_state old_at < "$f" || true
+    if [ "$old_state" = "$2" ] && [ -n "${old_at:-}" ]; then
+      printf '%s' "$old_at"
+      return 0
+    fi
+  fi
+  old_at=$(now)
+  printf '%s %s\n' "$2" "$old_at" > "$f"
+  printf '%s' "$old_at"
+}
+
+# write_status <home> <mate> <state> <reason> <ready-word> <lock-pid|''> <context-record|''>
+write_status() {
+  local home=$1 mate=$2 state=$3 reason=$4 word=$5 pid=$6 record=$7 since ctx=''
+  [ -d "$home/state" ] && [ ! -L "$home/state" ] || return 0
+  [ ! -L "$home/state/bridge-status.json" ] || return 0
+  since=$(since_for "$mate" "$state")
+  if [ -n "$pid" ] && [ -n "$record" ] && [ -f "$record" ]; then
+    ctx=$("$SCRIPT_DIR/fm-context-size.sh" "$record" 2>/dev/null || true)
+  fi
+  python3 -I - "$home/state" "$mate" "$state" "$reason" "$since" "$word" "$pid" "$ctx" <<'PY'
+import json, os, sys, tempfile, time
+state_dir, mate, state, reason, since, word, pid, ctx = sys.argv[1:9]
+now = int(time.time())
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+since_t = min(int(since), now) if since.isdigit() else now
+conversation = None
+if pid.isdigit():
+    began = read_page = tokens = percent = None
+    try:
+        with open(os.path.join(state_dir, "start-page.json")) as fh:
+            record = json.load(fh)
+        if record.get("lock_pid") == int(pid):
+            began = record.get("began_at") if isinstance(record.get("began_at"), str) else None
+            rp = record.get("read_page")
+            read_page = rp if isinstance(rp, bool) else None
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        row = json.loads(ctx) if ctx else {}
+        t, p = row.get("tokens"), row.get("percentage")
+        if row.get("status") == "read" and isinstance(t, int) and not isinstance(t, bool) and t >= 0:
+            tokens = t
+        if row.get("status") == "read" and isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 100:
+            percent = p
+    except (ValueError, AttributeError):
+        pass
+    conversation = {"began_at": began, "read_page": read_page,
+                    "context_tokens": tokens, "context_percent": percent}
+doc = {
+    "v": 1,
+    "mate": mate,
+    "written_at": iso(now),
+    "start": {"state": state, "reason": reason or None, "since": iso(since_t)},
+    "ready": word or None,
+    "conversation": conversation,
+}
+fd, tmp = tempfile.mkstemp(prefix=".bridge-status.", dir=state_dir)
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(state_dir, "bridge-status.json"))
+except OSError:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+PY
+}
+
+home_lead() {  # <home>
+  env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE FM_HOME="$1" python3 -I "$SCRIPT_DIR/fm-bridge-chat.py" lead 2>/dev/null
+}
+
+# mate_status <id> <home>: one local second mate's status file.
+mate_status() {
+  local id=$1 home=$2 lead json word state reason pid=''
+  lead=$(home_lead "$home") || return 0
+  [ -n "$lead" ] || return 0
+  lock_owner "$home"
+  json=$(ready_json "$home")
+  word=$(ready_word "$json")
+  case "$OWNER_STATE" in
+    alive)
+      pid=$OWNER_PID
+      if [ "$word" = can_receive ]; then
+        state=working reason=
+      else
+        state=not-listening reason=$(not_listening_reason "$json")
+      fi
+      ;;
+    gone) state=down reason="no session holds its lock; main restarts its second mates" ;;
+    *) state=not-listening reason="its session lock is held by a process that could not be identified" ;;
+  esac
+  write_status "$home" "$lead" "$state" "$reason" "$word" "$pid" "$STATE/$id.meta"
+}
+
+mates_status() {
+  local reg="$FM_HOME/data/secondmates.md" line
+  [ -f "$reg" ] && [ ! -L "$reg" ] || return 0
+  # shellcheck source=bin/fm-secondmate-registry-lib.sh
+  . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "- "*) ;; *) continue ;; esac
+    secondmate_registry_parse_line "$line" || continue
+    [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || continue
+    case "$SECONDMATE_REGISTRY_HOME" in /*) ;; *) continue ;; esac
+    [ -d "$SECONDMATE_REGISTRY_HOME/state" ] || continue
+    mate_status "$SECONDMATE_REGISTRY_ID" "$SECONDMATE_REGISTRY_HOME"
+  done < "$reg"
+}
+
+# ------------------------------------------------------------------ one pass
+
+cmd_tick() {
+  local t pending_at target json word state='' reason='' pid='' ok_at ok_pid limit block_state
+  t=$(now)
+  json=
+  word=
+  DOWN_REASON=
+  lock_owner "$FM_HOME"
+
+  # A session that ended soon after its start is a short start, once.
+  if [ -f "$DIR/last-ok" ]; then
+    ok_at=$(kv "$DIR/last-ok" at)
+    ok_pid=$(kv "$DIR/last-ok" pid)
+    if [ "$OWNER_STATE" = gone ]; then
+      if [ $((t - ${ok_at:-0})) -lt "$SHORT_SECONDS" ]; then
+        log_event short "its session ended $((t - ${ok_at:-0})) seconds after it started"
+      fi
+      rm -f "$DIR/last-ok"
+    elif [ "$OWNER_STATE" = alive ] && [ "$OWNER_PID" != "$ok_pid" ]; then
+      rm -f "$DIR/last-ok"
+    elif [ $((t - ${ok_at:-0})) -ge "$SHORT_SECONDS" ]; then
+      rm -f "$DIR/last-ok"
+    fi
+  fi
+
+  if [ "$OWNER_STATE" = alive ]; then
+    pid=$OWNER_PID
+    json=$(ready_json "$FM_HOME")
+    word=$(ready_word "$json")
+    if [ -f "$DIR/pending" ]; then
+      target=$(kv "$DIR/pending" target)
+      pending_at=$(kv "$DIR/pending" at)
+      rex_load || true
+      if [ "$rex_loaded" -eq 1 ] && owner_in_block "$OWNER_PID" "$target"; then
+        if [ "$word" = can_receive ]; then
+          log_event ok "pid $OWNER_PID"
+          printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
+          rm -f "$DIR/pending"
+          state=working reason=
+        elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
+          state=starting reason=
+        else
+          state=not-listening reason=$(not_listening_reason "$json")
+        fi
+      else
+        [ "$rex_loaded" -eq 0 ] || close_block "$target" || true
+        log_event lost-to-other "pid $OWNER_PID holds the lock"
+        rm -f "$DIR/pending"
+      fi
+    fi
+    if [ -z "${state:-}" ]; then
+      if [ "$word" = can_receive ]; then
+        state=working reason=
+      else
+        state=not-listening reason=$(not_listening_reason "$json")
+      fi
+    fi
+  elif [ "$OWNER_STATE" = unclear ]; then
+    state=not-listening reason="its session lock is held by a process that could not be identified"
+  elif [ -f "$DIR/stopped" ]; then
+    state=stopped
+    reason=$(kv "$DIR/stopped" reason)
+    [ -n "$reason" ] || reason="stopped on purpose"
+    reason="stopped on purpose: $reason; fm-main-keeper.sh resume ends that"
+  else
+    # No live owner.
+    if [ -f "$DIR/pending" ]; then
+      target=$(kv "$DIR/pending" target)
+      pending_at=$(kv "$DIR/pending" at)
+      if rex_load; then
+        block_state=$(fm_backend_rex_agent_state "$target")
+      else
+        block_state=unreadable
+      fi
+      case "$block_state" in
+        missing)
+          log_event failed "its window closed before its session started"
+          rm -f "$DIR/pending"
+          ;;
+        dead)
+          log_event failed "Claude exited before its session started"
+          close_block "$target" || true
+          rm -f "$DIR/pending"
+          ;;
+        *)
+          if [ $((t - ${pending_at:-0})) -ge "$START_SECONDS" ]; then
+            log_event failed "no session took the lock within $START_SECONDS seconds"
+            close_block "$target" || true
+            rm -f "$DIR/pending"
+          else
+            state=starting reason=
+          fi
+          ;;
+      esac
+    fi
+    if [ -z "${state:-}" ]; then
+      limit=$(limit_reason)
+      if [ -n "$limit" ] && bridge_note_since "$(last_counted)"; then
+        log_event reset "a note from the Bridge arrived"
+        limit=
+      fi
+      if [ -n "$limit" ]; then
+        state=down reason=$limit
+      elif start_main; then
+        state=starting reason=
+      else
+        state=down reason=$DOWN_REASON
+      fi
+    fi
+  fi
+
+  local lead
+  if lead=$(home_lead "$FM_HOME") && [ -n "$lead" ]; then
+    [ -n "$pid" ] || word=$(ready_word "$(ready_json "$FM_HOME")")
+    write_status "$FM_HOME" "$lead" "$state" "$reason" "$word" "$pid" "$STATE/supervisor-clear/main.endpoint"
+  fi
+  mates_status
+  return 0
+}
+
+# with_pass_lock <wait|skip> <command...>: run under state/main-keeper/.lock
+# (stale after 10 minutes). A pass skips when another holds it; stop and
+# resume wait up to a minute for it.
+with_pass_lock() {
+  local mode=$1 lock="$DIR/.lock" age n=0
+  shift
+  mkdir -p "$DIR" || exit 1
+  while ! mkdir "$lock" 2>/dev/null; do
+    age=$(( $(now) - $(stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || now) ))
+    if [ "$age" -ge 600 ]; then
+      rm -rf "$lock"
+      continue
+    fi
+    [ "$mode" = wait ] && [ "$n" -lt 60 ] || {
+      [ "$mode" = skip ] && exit 0
+      echo "error: another keeper pass is still running; try again" >&2
+      exit 1
+    }
+    sleep 1
+    n=$((n + 1))
+  done
+  trap 'rm -rf "$DIR/.lock"' EXIT
+  "$@"
+}
+
+# ------------------------------------------------------------------ stop, resume, status
+
+cmd_stop() {
+  local reason=${1:-} n=0
+  mkdir -p "$DIR" || exit 1
+  printf 'at=%s\nreason=%s\n' "$(now)" "$(printf '%s' "$reason" | tr '\n' ' ')" > "$DIR/stopped"
+  log_event stopped "$reason"
+  # Ending main on purpose is not a short start.
+  rm -f "$DIR/last-ok"
+  if [ -f "$DIR/pending" ] && rex_load; then
+    close_block "$(kv "$DIR/pending" target)" || true
+    rm -f "$DIR/pending"
+  fi
+  lock_owner "$FM_HOME"
+  if [ "$OWNER_STATE" = alive ]; then
+    kill -TERM "$OWNER_PID" 2>/dev/null || true
+    while [ "$n" -lt "$STOP_SECONDS" ]; do
+      lock_owner "$FM_HOME"
+      [ "$OWNER_STATE" = alive ] || break
+      sleep 1
+      n=$((n + 1))
+    done
+    if [ "$OWNER_STATE" = alive ]; then
+      echo "stopped: marked, but main (pid $OWNER_PID) was still running after ${STOP_SECONDS}s" >&2
+      exit 1
+    fi
+  fi
+  echo "stopped: main is not started again until fm-main-keeper.sh resume"
+}
+
+cmd_resume() {
+  if [ -f "$DIR/stopped" ]; then
+    rm -f "$DIR/stopped"
+    log_event resumed
+  fi
+  echo "resumed: the next pass starts main if it is gone"
+}
+
+cmd_status() {
+  local limit
+  lock_owner "$FM_HOME"
+  printf 'main: %s%s\n' "$OWNER_STATE" "${OWNER_PID:+ (lock pid $OWNER_PID)}"
+  [ ! -f "$DIR/stopped" ] || printf 'stopped on purpose: %s\n' "$(kv "$DIR/stopped" reason)"
+  [ ! -f "$DIR/pending" ] || printf 'start pending since %s in %s\n' "$(iso "$(kv "$DIR/pending" at)")" "$(kv "$DIR/pending" target)"
+  limit=$(limit_reason)
+  [ -z "$limit" ] || printf 'held back: %s\n' "$limit"
+  if [ -f "$LOG" ]; then
+    printf 'recent events:\n'
+    tail -n 10 "$LOG" | while read -r at event detail; do
+      printf '  %s %s %s\n' "$(iso "$at")" "$event" "$detail"
+    done
+  fi
+}
+
+# ------------------------------------------------------------------ install, unload
+
+plist_dir() { printf '%s' "${1:-$HOME/Library/LaunchAgents}"; }
+
+cmd_install() {
+  local dir plist uid
+  dir=$(plist_dir "${1:-}")
+  plist="$dir/$LABEL.plist"
+  uid=$(id -u)
+  mkdir -p "$dir" "$DIR" || exit 1
+  python3 -I - "$plist" "$LABEL" "$SCRIPT_DIR/fm-main-keeper.sh" "$FM_HOME" "$PATH" "$DIR/launchd.log" <<'PY' || exit 1
+import os, plistlib, sys, tempfile
+path, label, script, home, path_env, log = sys.argv[1:7]
+doc = {
+    "Label": label,
+    "ProgramArguments": [script, "tick"],
+    "RunAtLoad": True,
+    "StartInterval": 120,
+    "EnvironmentVariables": {"FM_HOME": home, "PATH": path_env},
+    "StandardOutPath": log,
+    "StandardErrorPath": log,
+}
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "wb") as fh:
+    plistlib.dump(doc, fh)
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+  "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootout "gui/$uid/$LABEL" >/dev/null 2>&1 || true
+  "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootstrap "gui/$uid" "$plist" || {
+    echo "error: launchctl could not load $plist" >&2
+    exit 1
+  }
+  echo "installed: $LABEL runs at login and every 2 minutes"
+}
+
+cmd_unload() {
+  local dir plist
+  dir=$(plist_dir "${1:-}")
+  plist="$dir/$LABEL.plist"
+  "${FM_KEEPER_LAUNCHCTL:-launchctl}" bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$plist"
+  echo "unloaded: $LABEL"
+}
+
+# ------------------------------------------------------------------ main
+
+dir_arg() {  # parses an optional --dir <dir>
+  case "${1:-}" in
+    '') printf '' ;;
+    --dir) [ -n "${2:-}" ] || { usage >&2; exit 2; }; printf '%s' "$2" ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+if [ -e "$FM_HOME/.fm-secondmate-home" ]; then
+  exit 0
+fi
+case "${1:-}" in
+  tick) with_pass_lock skip cmd_tick ;;
+  install) shift; cmd_install "$(dir_arg "$@")" ;;
+  unload) shift; cmd_unload "$(dir_arg "$@")" ;;
+  stop)
+    shift
+    case "${1:-}" in
+      '') with_pass_lock wait cmd_stop "" ;;
+      --reason) with_pass_lock wait cmd_stop "${2:-}" ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    ;;
+  resume) with_pass_lock wait cmd_resume ;;
+  status) cmd_status ;;
+  *) usage >&2; exit 2 ;;
+esac
