@@ -2123,6 +2123,161 @@ test_limits_wait_leaves_running_and_codex_tasks_alone() {
   pass 'a running task, a Codex or Pi task, and an ok, unknown, stale, or undeclared gate are not held'
 }
 
+# --- a finished session's pause (FINISHED SESSIONS) -----------------------------
+
+PAUSE_AT=
+# pause_build: a planned build whose session 3 builds item 2 (started at
+# T0 + 2h + 300), with the ledger on.
+pause_build() {
+  reset
+  ledger_on
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  next_session 2 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  [ "$(rec session)/$(rec item)" = 3/2 ] || fail "the build did not reach session 3 on item 2: $(rec session)/$(rec item)"
+}
+
+# session_three_pauses <ticked:1|0> <status-line-head> <words>: session 3 commits
+# item 2 ticked or not, appends one status line stamped a minute before its
+# turn ends, and ends its turn.
+session_three_pauses() {
+  if [ "$1" = 1 ]; then
+    next_session 3 'item 2' '- [x] 1. pieces' '- [x] 2. resume' '- [ ] 3. sweep'
+  else
+    next_session 3 'tried 2' '- [x] 1. pieces' '- [ ] 2. resume (tried)' '- [ ] 3. sweep'
+  fi
+  PAUSE_AT=$((T0 + 3 * HOUR - 60))
+  printf '%s [at=%s]: %s\n' "$2" "$PAUSE_AT" "$3" >> "$STATE/w1.status"
+}
+
+runner_closes() { grep -c 'the session runner closed this pause' "$STATE/w1.status" | tr -d ' '; }
+
+test_finished_session_pause_gets_next_session() {
+  local head words
+  # Real pause lines from builds that waited hours on themselves, and the
+  # other words that ask for a session to come.
+  while IFS='|' read -r head words; do
+    pause_build
+    session_three_pauses 1 "$head" "$words"
+    assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" "a finished session's pause gets its next session: $words"
+    assert_equals 3 "$(relaunches)" 'one relaunch, in the same pass'
+    assert_equals 4 "$(rec session)" 'the run moves to session 4'
+    assert_contains "$(tail -n 1 "$STATE/w1.status")" "resolved [at=$((T0 + 3 * HOUR + 300))]: the session runner closed this pause: session 3 finished its job (item 2 is ticked), so session 4 starts" \
+      'the runner closes the pause with one line of its own'
+    assert_equals '' "$(status_declared_wait_line "$STATE/w1.status")" 'and the pause reads as closed'
+    assert_contains "$(last_call)" "Session 3 ended with this pause, which the runner closed: \"$words\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag." \
+      "the next session's note carries the pause's words"
+    assert_contains "$(last_call)" 'Build item 3 (3. sweep)' 'and builds the next item'
+    assert_equals 2 "$(ledger_rows 'select(.event == "task.waiting" and .key == "fm:pause")' | grep -c .)" \
+      "the ledger's pause wait opens and closes"
+    assert_equals $((T0 + 3 * HOUR + 300)) "$(ledger_rows 'select(.event == "task.waiting" and .key == "fm:pause" and .on == null) | .at')" \
+      'closing when the runner closed it'
+    assert_equals '' "$(wakes)" 'firstmate is not woken for it'
+    ledger_off
+  done <<'EOF'
+paused|waiting for the next session, which builds item 2
+paused [on=other-work]|item 11 is the next session
+paused [on=other-work]|ready for session 4 to build item 3
+paused|Item 2 is done; Fresh Sessions build the rest
+EOF
+  # After a planning session, a complete plan is its job done.
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  printf 'paused [at=%s]: plan committed, waiting for session 2 to build item 1\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status"
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" "a planning session's pause gets the first build session"
+  assert_contains "$(tail -n 1 "$STATE/w1.status")" 'session 1 finished its job (the plan is complete), so session 2 starts' 'once the plan is complete'
+  reset
+  printf 'quick-check=0\n' > "$CONFIG/session-runner"
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  PLAN="$(plan_entry 1 'tests/test_pieces.py')"
+  progress 'part of the plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 1 ''
+  printf 'paused [at=%s]: waiting for the next session\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status"
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'an incomplete plan keeps its pause'
+  assert_equals 0 "$(runner_closes)" 'and the runner closes nothing'
+  pass "a finished session's pause, written in that session and asking for the next, gets its next session"
+}
+
+test_genuine_pause_holds() {
+  local head words ticked why
+  # One case for each hold; every one ends a session whose item is ticked
+  # unless the case says otherwise.
+  while IFS='|' read -r ticked head words why; do
+    pause_build
+    session_three_pauses "$ticked" "$head" "$words"
+    case "$why" in
+      older) sed -i.bak "s/\[at=$PAUSE_AT\]/[at=$((T0 + 2 * HOUR))]/" "$STATE/w1.status" ;;
+      decision) printf 'needs-decision [key=pick] [at=%s]: which store?\n' "$PAUSE_AT" >> "$STATE/w1.status" ;;
+      blocker) printf 'blocked [key=stuck] [at=%s]: the test database is down\n' "$PAUSE_AT" >> "$STATE/w1.status" ;;
+      failure) printf 'failed [at=%s]: the build broke\n' "$PAUSE_AT" >> "$STATE/w1.status" ;;
+      steer) printf 'steer\n' > "$STATE/w1.inbox/1.msg" ;;
+      session-11) fm_session_runner_set "$STATE" w1 session=11 ;;
+      review) fm_session_runner_set "$STATE" w1 phase=review ;;
+    esac
+    if [ "$why" = captain ]; then
+      # shellcheck disable=SC2329 # run_task's pass calls the stand-in.
+      assert_equals held "$(_fm_sr_captain_held() { return 0; }; run_task $((T0 + 3 * HOUR + 300)))" 'a captain hold holds the run'
+    else
+      assert_equals held "$(run_task $((T0 + 3 * HOUR + 300)))" "this holds the run: $why"
+    fi
+    assert_equals 2 "$(relaunches)" "no session starts: $why"
+    assert_equals 0 "$(runner_closes)" "and the runner closes nothing: $why"
+    rm -f "$STATE/w1.inbox/1.msg"
+    ledger_off
+  done <<'EOF'
+1|paused|waiting for develop to be rebuilt|a genuine wait with the item ticked
+1|paused [on=external]|waiting for the next session|another tag
+1|paused [on=reviewer]|ready for session 4|another tag
+1|paused [wait=job]|waiting for the next session|a job wait
+1|paused|waiting for the next session|older
+0|paused|waiting for the next session, which builds item 2|the item not ticked
+1|paused|waiting for the next session|decision
+1|paused|waiting for the next session|blocker
+1|paused|waiting for the next session|failure
+1|paused|waiting for the next session|steer
+1|paused|waiting for the next session|captain
+1|paused|session 11 was given item 7, which cannot pass yet|session-11
+1|paused|waiting for session 41|a later session that is not the next
+1|paused|waiting for the next session|review
+EOF
+  pass 'a genuine pause, another tag, an older pause, an item not ticked, a decision, a blocker, a failure, a steer, a captain hold, and a review session all hold the run'
+}
+
+test_held_time_is_not_counted_against_the_hour_cap() {
+  local t
+  reset
+  printf 'max-hours=8\n' > "$CONFIG/session-runner"
+  session_one
+  printf 'paused [at=%s]: waiting for develop to be rebuilt\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status"
+  for t in $((T0 + HOUR + 300)) $((T0 + 5 * HOUR)) $((T0 + 9 * HOUR)); do
+    assert_equals held "$(run_task "$t")" 'the run is held'
+  done
+  printf 'resolved [at=%s]: develop is rebuilt\n' $((T0 + 9 * HOUR + 30)) >> "$STATE/w1.status"
+  FM_TEST_NEXT_START=$((T0 + 9 * HOUR + 60))
+  assert_equals relaunched "$(run_task $((T0 + 9 * HOUR + 60)))" 'held 8 hours of an 8-hour cap, it starts its next session'
+  assert_equals $((8 * HOUR + 60)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    "from the session's turn end to the pass that went on is left out"
+  # Held while the turn still runs is counted.
+  reset
+  printf 'max-hours=8\n' > "$CONFIG/session-runner"
+  session_one
+  printf 'v1 gen=g1 seq=5 state=busy source=claude-hook event=prompt ts=%s\n' $((T0 + HOUR)) > "$STATE/w1.busy-state"
+  printf 'needs-decision [key=pick] [at=%s]: which store?\n' $((T0 + HOUR)) >> "$STATE/w1.status"
+  assert_equals held "$(run_task $((T0 + 5 * HOUR)))" 'a decision raised mid-turn holds'
+  printf 'resolved [key=pick] [at=%s]: postgres\n' $((T0 + 9 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 9 * HOUR))
+  assert_equals max-hours "$(run_task $((T0 + 9 * HOUR + 300)))" 'time held while the turn still ran counts against the cap'
+  pass 'time held after a session ends is not counted against the hour cap'
+}
+
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
@@ -2174,3 +2329,6 @@ test_ledger_records_quick_checks_and_review_rounds
 test_ledger_follows_a_one_conversation_spec_build
 test_ledger_off_writes_nothing
 test_pi_session_reads_pi_usage
+test_finished_session_pause_gets_next_session
+test_genuine_pause_holds
+test_held_time_is_not_counted_against_the_hour_cap

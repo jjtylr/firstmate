@@ -57,6 +57,21 @@
 # A relaunch made by someone else (a new spawn_gen) closes the open session
 # and opens the next one without a relaunch of the runner's own.
 #
+# FINISHED SESSIONS (_fm_sr_pause_closable). A worker that ends a finished
+# session with a pause asking for the next one does not hold its own build. A
+# pass closes the worker's open `paused` line itself and goes on in the same
+# pass when the session's turn has ended as above, the line was written in this
+# session with no `[on=]` tag or `[on=other-work]`, its words ask for a session
+# to come ("next session", "fresh session(s)", or "session <n+1>" in session
+# <n>, any case), and the committed PROGRESS.md shows this session's job done
+# (_fm_sr_job_done: its item ticked, or the plan complete after a planning
+# session). The close is one `resolved` line of the runner's own, under the
+# pause's key (_fm_sr_pause_close), and the next session's note quotes the
+# pause and asks for a fresh pause if its words name something not done yet.
+# Anything else holds as before. Time held after a session's turn ended (a
+# pause, decision, blocker, captain hold, or spec decision) is counted in the
+# limits-wait record below and left out of the hour cap.
+#
 # CLAUDE LIMITS (bin/fm-claude-limits.sh owns the gate). Once a Claude task's
 # session has stopped, and before anything for the next session is written, a
 # pass reads the home's limits gate once. While it reads low the pass prints
@@ -110,7 +125,8 @@
 #                                 build whose spec has a Planned line takes its
 #                                 session count instead
 #   max-hours=<n>           (12)  wall time since the first session started,
-#                                 less time waited on the Claude limits gate; a
+#                                 less time waited on the Claude limits gate or
+#                                 held after a session's turn ended; a
 #                                 planned build whose spec has a Planned line
 #                                 takes twice its hours instead
 #   max-tokens=<n>          (20000000) input + output + cache-write tokens of
@@ -1093,6 +1109,109 @@ fm_session_runner_held() {
   return 1
 }
 
+# _fm_sr_pause_closable <state> <id> <session> <started> [but-spec]: print the
+# worker's open pause line and succeed when that pause is all that holds the
+# run and it asks only for the next session ("FINISHED SESSIONS"): a `paused`
+# line stamped at or after <started>, with no `[on=]` tag or `[on=other-work]`
+# and no `[wait=job]`, whose words hold "next session", "fresh session", or
+# "session <session+1>" in any case. A decision or blocker (but-spec as in
+# fm_session_runner_held), a failure, or an unread steer fails it.
+_fm_sr_pause_closable() {
+  local f=$1/$2.status n=$3 started=$4 open line on head at words
+  open=$(status_own_open_decisions "$f" 2>/dev/null)
+  [ -z "${5:-}" ] || open=$(printf '%s\n' "$open" | _fm_sr_not_spec_keys)
+  [ -z "$open" ] || return 1
+  ! compgen -G "$1/$2.inbox/*.msg" >/dev/null || return 1
+  line=$(status_declared_wait_line "$f" 2>/dev/null)
+  status_is_paused "$line" || return 1
+  ! status_is_job_wait "$line" || return 1
+  head=${line%%:*}
+  case "$head" in
+    *\[on=*)
+      status_line_on "$line" on || return 1
+      [ "$on" = other-work ] || return 1
+      ;;
+  esac
+  at=$(status_line_at_epoch "$line") || return 1
+  case "$started" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$at" -ge "$started" ] || return 1
+  words=$(status_line_note "$line" | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$words" | grep -Eq "next session|fresh session|(^|[^a-z])session $((n + 1))([^0-9]|\$)" || return 1
+  printf '%s\n' "$line"
+}
+
+# _fm_sr_plan_missing <items> <plan-lines>: the item keys with no plan entry
+# holding a Test line, comma-joined; empty when the plan is complete.
+_fm_sr_plan_missing() {
+  local k
+  printf '%s\n' "$1" | awk -F '\t' 'NF >= 2 { print $1 }' | while IFS= read -r k; do
+    [ -n "$(_fm_sr_plan_field "$2" "$k" test)" ] || printf '%s\n' "$k"
+  done | _fm_sr_csv
+}
+
+# _fm_sr_job_done <state> <id> <worktree> <tip>: succeed, printing how, when
+# the committed PROGRESS.md at <tip> shows the open session's own job done: in
+# a build session the item its note named is ticked, and after a planning
+# session the plan is complete. A review session's job is never read as done.
+_fm_sr_job_done() {
+  local state=$1 id=$2 wt=$3 tip=$4 progress items item
+  [ -n "$tip" ] || return 1
+  progress=$(_fm_sr_progress_at "$wt" "$tip") || return 1
+  items=$(printf '%s\n' "$progress" | _fm_sr_item_lines | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
+  [ -n "$items" ] || return 1
+  case "$(fm_session_runner_get "$state" "$id" phase)" in
+    build)
+      item=$(fm_session_runner_get "$state" "$id" item)
+      [ -n "$item" ] && _fm_sr_keys "$items" 1 | grep -qxF -- "$item" || return 1
+      printf 'item %s is ticked\n' "$item"
+      ;;
+    plan)
+      [ -z "$(_fm_sr_plan_missing "$items" "$(printf '%s\n' "$progress" | fm_session_runner_plan)")" ] || return 1
+      printf 'the plan is complete\n'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# _fm_sr_turn_end <state> <id> <since>: print the epoch the task's turn ended
+# when its busy record reads idle with a turn ended at or after <since>.
+_fm_sr_turn_end() {
+  local busy ts
+  busy=$(fm_busy_record_read "$1" "$2" 2>/dev/null) || return 1
+  case "$busy" in idle\ *) ;; *) return 1 ;; esac
+  ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$1" "$2")" 2>/dev/null | head -n 1)
+  case "$ts" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$ts" -ge "${3:-0}" ] || return 1
+  printf '%s\n' "$ts"
+}
+
+# _fm_sr_held_note <state> <id> <now>: count a held pass against the hour cap
+# once the open session's turn has ended, from that turn's end; a held pass
+# while the turn still runs settles any held time instead.
+_fm_sr_held_note() {
+  local ts
+  if ts=$(_fm_sr_turn_end "$1" "$2" "$(fm_session_runner_get "$1" "$2" started)"); then
+    _fm_sr_blocked_note "$1" "$2" "$3" 1 "$ts"
+  else
+    _fm_sr_blocked_note "$1" "$2" "$3" 0
+  fi
+}
+
+# _fm_sr_pause_close <config> <state> <id> <session> <now> <pause-line> <how>:
+# one status line of the runner's own closing the finished session's pause,
+# under the pause's own key, appended without waking firstmate when firstmate
+# already read the pause (fm_wake_status_append_self_announced), and recorded
+# in the fleet ledger. Fails, writing nothing, when the line cannot be appended.
+_fm_sr_pause_close() {
+  local key rc=0
+  key=$(_fm_decision_key "$6" '') || key=
+  fm_wake_status_append_self_announced "$2" "$2/$3.status" \
+    "resolved${key:+ [key=$key]} [at=$5]: the session runner closed this pause: session $4 finished its job ($7), so session $(($4 + 1)) starts" \
+    >/dev/null 2>&1 || rc=$?
+  [ "$rc" != 2 ] || return 1
+  FM_SR_CONFIG=$1 _fm_sr_ledger "$2" appended "$1" "$2/$3.status"
+}
+
 # _fm_sr_captain_held <id>: succeed when the task's work-list item is held for
 # the captain (bin/fm-captain-hold.sh open). A hold that cannot be read counts as
 # not held, so a broken work list never stops a build on its own.
@@ -1590,6 +1709,7 @@ When these instructions list open quick-check gaps, fix those first, tick each o
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
 Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
+End a finished session by ending your turn, with no \`paused\` line: a pause is only for something the next session cannot start without, and carries its \`[on=…]\` tag.
 
 ## Climb build
 This part applies when the spec's \`Build shape:\` line starts with "climb", and then the Notes and Session by session parts above do not: firstmate's runner builds a climb round by round with workers of its own, and commits each kept change to \`$branch\` itself.
@@ -1722,23 +1842,33 @@ _fm_sr_blocked_secs() {
   case "$v" in '' | *[!0-9]*) printf '0\n' ;; *) printf '%s\n' "$v" ;; esac
 }
 
-# _fm_sr_blocked_note <state> <id> <now> <1|0>: count a pass against the
-# limits wait. A blocked pass (1) adds the time since the mark and sets the
-# mark to now; an unblocked pass (0) adds the last gap and clears the mark, and
-# writes nothing when no mark is set. The record sits beside the run record, so
-# a blocked pass leaves the run record and the ledger as they were, and a
-# runner restart in the middle of a wait still counts the gap.
+# _fm_sr_blocked_note <state> <id> <now> <1|0> [from]: count a pass against
+# the limits wait or a hold. A blocked pass (1) adds the time since the mark
+# and sets the mark to now; with no mark set it starts from <from> when given
+# (a held turn's end), but never before the last settle (blocked_last), so no
+# span is counted twice. An unblocked pass (0) adds the last gap, clears the
+# mark, and records the settle, and writes nothing when no mark is set. The
+# record sits beside the run record, so a blocked pass leaves the run record
+# and the ledger as they were, and a runner restart in the middle of a wait
+# still counts the gap.
 _fm_sr_blocked_note() {
-  local rec secs mark
+  local rec secs mark last from=${5:-}
   rec=$(_fm_sr_blocked_rec "$1" "$2")
   mark=$(sed -n 's/^blocked_mark=//p' "$rec" 2>/dev/null | head -n 1)
+  last=$(sed -n 's/^blocked_last=//p' "$rec" 2>/dev/null | head -n 1)
   case "$mark" in *[!0-9]*) mark= ;; esac
+  case "$last" in *[!0-9]*) last= ;; esac
   [ "$4" = 1 ] || [ -n "$mark" ] || return 0
+  case "$from" in *[!0-9]*) from= ;; esac
+  if [ -z "$mark" ] && [ "$4" = 1 ] && [ -n "$from" ]; then
+    mark=$from
+    [ -z "$last" ] || [ "$mark" -ge "$last" ] || mark=$last
+  fi
   secs=$(_fm_sr_blocked_secs "$1" "$2")
   [ -z "$mark" ] || [ "$3" -le "$mark" ] || secs=$((secs + $3 - mark))
   mark=
-  [ "$4" != 1 ] || mark=$3
-  _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark"
+  if [ "$4" = 1 ]; then mark=$3; else last=$3; fi
+  _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark" ${last:+"blocked_last=$last"}
 }
 
 # _fm_sr_spec_copy <state> <data> <id> <spec-ref> <now>: the spec copy for the
@@ -1873,7 +2003,7 @@ fm_session_runner_task() {
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode
-  local ref snap=0 specfile newspec='' k
+  local ref snap=0 specfile newspec='' k pause but pdone
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -2021,19 +2151,24 @@ fm_session_runner_task() {
   fi
   # A captain hold on the build's work-list item starts no new session; a
   # session already running finishes (docs/configuration.md "Bridge hold notes").
-  _fm_sr_captain_held "$id" && { printf 'held\n'; return 0; }
-  if [ "$snap" = 1 ]; then
-    fm_session_runner_held "$state" "$id" but-spec && { printf 'held\n'; return 0; }
-  else
-    fm_session_runner_held "$state" "$id" && { printf 'held\n'; return 0; }
+  # Held time after the session's turn ended is not counted against the hour
+  # cap ("FINISHED SESSIONS").
+  _fm_sr_captain_held "$id" && { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
+  n=$(fm_session_runner_get "$state" "$id" session)
+  pause=
+  but=
+  [ "$snap" != 1 ] || but='but-spec'
+  if fm_session_runner_held "$state" "$id" ${but:+"$but"}; then
+    pause=$(_fm_sr_pause_closable "$state" "$id" "$n" "$(fm_session_runner_get "$state" "$id" started)" ${but:+"$but"}) \
+      || { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
   fi
   busy=$(_fm_sr_idle "$state" "$meta" "$id" "$(fm_session_runner_get "$state" "$id" started)" "$now") \
-    || { printf '%s\n' "$busy"; return 0; }
+    || { [ "$busy" != busy ] || _fm_sr_blocked_note "$state" "$id" "$now" 0; printf '%s\n' "$busy"; return 0; }
   ts=$(sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$state" "$id")" 2>/dev/null | head -n 1)
-  n=$(fm_session_runner_get "$state" "$id" session)
   # A turn that left background work behind is not the end of the session: the
   # worker will be re-invoked, and a relaunch would only open its exit picker.
   if left=$(fm_busy_background_count "$state" "$id") && [ "$left" -gt 0 ]; then
+    _fm_sr_blocked_note "$state" "$id" "$now" 0
     if [ $((now - ts)) -ge "$FM_SR_BACKGROUND_SECS" ] \
       && [ "$(fm_session_runner_get "$state" "$id" background_told)" != "$n" ]; then
       fm_wake_append check "session-runner:$id:$n:background" \
@@ -2042,6 +2177,15 @@ fm_session_runner_task() {
     fi
     printf 'background\n'
     return 0
+  fi
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  # A pause the session ended with is closed only once its own job is done.
+  pdone=
+  if [ -n "$pause" ]; then
+    pdone=$(_fm_sr_job_done "$state" "$id" "$wt" "$tip") \
+      || { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
   fi
   # The one read of the Claude limits gate, before anything for the next
   # session is written: while it reads low a Claude task waits here with its
@@ -2054,15 +2198,23 @@ fm_session_runner_task() {
     return 0
   fi
   _fm_sr_blocked_note "$state" "$id" "$now" 0
-  wt=$(fm_meta_get "$meta" worktree)
-  branch=$(fm_meta_get "$meta" branch)
-  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
 
   # The one read of the spec for the session about to start, before the open
-  # session is closed, so a held pass records nothing.
+  # session is closed, so a held pass records nothing. A spec decision holds
+  # the run like any other, so its time is not counted against the hour cap.
   if [ "$snap" = 1 ]; then
-    newspec=$(_fm_sr_spec_copy "$state" "$data" "$id" "$ref" "$now") || { printf '%s\n' "$newspec"; return 0; }
+    newspec=$(_fm_sr_spec_copy "$state" "$data" "$id" "$ref" "$now") || {
+      [ "$newspec" != held ] || _fm_sr_held_note "$state" "$id" "$now"
+      printf '%s\n' "$newspec"
+      return 0
+    }
     spec=$(fm_session_runner_spec "$newspec")
+  fi
+  # The runner closes the finished session's pause itself, by the status
+  # reader's own rule, so the ledger's fm:pause wait closes with it.
+  if [ -n "$pause" ] && ! _fm_sr_pause_close "$config" "$state" "$id" "$n" "$now" "$pause" "$pdone"; then
+    printf 'held\n'
+    return 0
   fi
 
   lines=
@@ -2125,9 +2277,7 @@ fm_session_runner_task() {
   plan_lines=
   [ "$planned" != 1 ] || plan_lines=$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan)
   if [ "$phase" = plan ]; then
-    missing=$(printf '%s\n' "$items" | awk -F '\t' 'NF >= 2 { print $1 }' | while IFS= read -r next; do
-      [ -n "$(_fm_sr_plan_field "$plan_lines" "$next" test)" ] || printf '%s\n' "$next"
-    done | _fm_sr_csv)
+    missing=$(_fm_sr_plan_missing "$items" "$plan_lines")
     if [ -z "$missing" ]; then
       phase=build
       fm_session_runner_set "$state" "$id" phase=build idle_streak=0
@@ -2248,6 +2398,9 @@ fm_session_runner_task() {
     else
       note="$note Read the spec and the committed PROGRESS.md, then take the next item that is not passing."
     fi
+  fi
+  if [ -n "$pause" ] && [ "$phase" != review ]; then
+    note="$note Session $n ended with this pause, which the runner closed: \"$(status_line_note "$pause" | cut -c1-500)\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag."
   fi
   mwhy=
   [ "$phase" != review ] || mwhy=$why

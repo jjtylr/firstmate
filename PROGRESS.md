@@ -134,14 +134,25 @@ Risk: none.
 
 ## Done when
 
-- [ ] 1. A finished session's pause gets its next session
+- [x] 1. A finished session's pause gets its next session
 - [ ] 2. Build sessions start on the dispatch file's model
 - [ ] 3. A stop only a plan can fix goes to the architect
 
 ## Decisions
 
 - See each plan entry. No departure from the spec so far.
+- Item 1 (session 2, Opus 5.5 medium):
+  - The pause check sits where `fm_session_runner_held` holds today; `fm_session_runner_held` itself is unchanged, so climbs are unchanged.
+  - The job-done read (`_fm_sr_job_done`) runs after the idle and background checks and before the limits gate, so the limits gate, captain hold and spec-copy stops keep their order; a pass that is not done returns `held` and writes nothing.
+  - The close (`_fm_sr_pause_close`) is appended after the spec copy reads clean, just before the open session is closed, under the pause's own key (keyless for a keyless pause), through `fm_wake_status_append_self_announced`, then the ledger's `appended`. A failed append returns `held`, so the pause is never left open behind a new session.
+  - A pause tag that does not read (`[on=<unknown>]`) holds, since it is not "missing".
+  - Held time: `_fm_sr_blocked_note` takes an optional start (the held turn's end) and keeps `blocked_last` (the last settle) so a span is never counted twice when a pass settles and a later check holds in the same pass (spec-copy decisions). A busy pass or a background wait settles any held time, so time worked is never left out. Held while the turn still runs is counted, as today.
+  - Review-phase sessions never close a pause (the spec names only an item ticked or a plan complete).
+
+## Tried and failed
+
+- Nothing failed for item 1.
 
 ## Last good commit
 
-- none yet (plan only)
+- Item 1: the commit "Close a finished session's own pause and leave held time out of the hour cap" (see `git log`).

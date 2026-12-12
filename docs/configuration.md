@@ -717,6 +717,17 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 - Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
 - A cap stops the run before the next session starts.
 
+A worker that ends a finished session with a `paused` line asking for the next session does not hold its own build.
+The pass closes that pause itself, with one `resolved` line of its own that the fleet activity ledger reads as the pause's end and that wakes firstmate only when firstmate had not yet read the pause, and goes on in the same pass, when all of these hold:
+
+- the session's turn has ended as above;
+- the pause was written in this session, with no `[on=]` tag or `[on=other-work]`, and no `[wait=job]`;
+- its words ask for a session to come: "next session", "fresh session" or "fresh sessions", or "session <n+1>" in session `<n>`, in any case;
+- the committed `PROGRESS.md` shows the session's own job done: the item its note named is ticked, or after a planning session the plan is complete.
+
+The next session's note quotes the pause and tells the builder to pause again, saying what it is on, if those words name something not done yet, so a real wait costs at most one session.
+Any other pause, a decision, a blocker, a failure, an unread steer, and a captain hold hold the run as before, and the brief tells the builder to end a finished session by ending its turn, keeping a pause for something the next session cannot start without.
+
 A Claude worker that ends its turn while a background task is running or a wake-up is scheduled will be re-invoked, and Claude Code answers `/exit` with a picker until none is left.
 Its `Stop` hook records that count (`state/<task-id>.background`, owned by `bin/fm-busy-lib.sh`), and the pass waits while it is above zero.
 After `background-seconds` firstmate gets one `check: session-runner <task-id>: ... the next session waits for them` notification, and the run goes on once the work ends.
@@ -764,7 +775,7 @@ Caps are checked each time a session ends; a session at work is never interrupte
 The optional home-local `config/session-runner` file may hold these lines:
 
 - `max-sessions=<n>` is the number of sessions after which the run stops (default 8), unless the spec's Planned line gives one.
-- `max-hours=<n>` is the wall time since the first session started (default 12), unless the spec's Planned line gives hours.
+- `max-hours=<n>` is the wall time since the first session started (default 12), unless the spec's Planned line gives hours, less the time spent waiting on the Claude limits gate and the time the run was held after a session's turn ended (a pause, a decision, a blocker, or a captain hold).
 - `max-tokens=<n>` is the input, output, and cache-write tokens of all sessions together (default 20000000); cache reads are recorded but not counted, because they grow with every call in a long conversation and would reach any useful cap within one session.
 - `max-idle-sessions=<n>` is the number of sessions in a row that pass no new item (default 2).
 - `settle-seconds=<n>` is how long a session's turn must have ended before it is acted on (default 120).
