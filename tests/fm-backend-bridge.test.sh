@@ -568,8 +568,40 @@ test_close_needs_positive_proof() {
   kill -0 "$child" 2>/dev/null || fail "the recorded child is still running"
   out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
   br_refused "forced teardown after a clean report with a recorded process alive" "$out" "$rc" "pids $child it recorded still run"
+  # The runner's final list is empty now, so firstmate's close-watch is the
+  # only record of that child: a journal that cannot be read whole refuses.
+  folder="$STATE/$ID.bridge"
+  [ "$(br_state '.processes | length')" = 0 ] || fail "the lying close dropped the child from its list"
+  assert_grep "$child"$'\t' "$folder/close-watch" "close-watch keeps the child the close dropped"
+  cp "$folder/close-watch" "$C/close-watch.keep"
+  chmod 000 "$folder/close-watch"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  chmod 600 "$folder/close-watch"
+  br_refused "exit with an unreadable close-watch" "$out" "$rc" "close-watch) is unreadable or damaged"
+  printf 'not a pid line\n' >> "$folder/close-watch"
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  br_refused "forced teardown with a damaged close-watch" "$out" "$rc" "close-watch) is unreadable or damaged"
+  rm -f "$folder/close-watch"
+  ln -s "$C/close-watch.keep" "$folder/close-watch"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit with a symlinked close-watch" "$out" "$rc" "close-watch) is unreadable or damaged"
+  rm -f "$folder/close-watch"
+  cp "$C/close-watch.keep" "$folder/close-watch"
+  # A process list with an entry that is not a process proves nothing.
+  cp "$folder/state.json" "$C/state.keep"
+  jq '.processes = ["sleep"]' "$C/state.keep" > "$folder/state.json"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit with a malformed process entry" "$out" "$rc" "holds no valid process list"
   kill -9 "$child" 2>/dev/null || true
-  pass "bridge exit and teardown each refuse without positive proof: a runner killed without a close, a missing state file, a clean report while a recorded process runs"
+  for _ in $(seq 1 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+  # A clean close must hold together: its turn ended and nothing listed.
+  jq '.turn = "idle"' "$C/state.keep" > "$folder/state.json"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  br_refused "exit with a clean close whose turn never ended" "$out" "$rc" "records a clean close that does not hold together"
+  # With the child gone and the files whole, the same close is proven.
+  cp "$C/state.keep" "$folder/state.json"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1) || fail "a whole, clean close with nothing left passes: $out"
+  pass "bridge exit and teardown each refuse without positive proof: a runner killed without a close, a missing state file, a clean report while a recorded process runs, an unreadable, damaged or symlinked close-watch, a malformed process entry, and a clean close that does not hold together"
 }
 
 # br_view <label>: firstmate's view of the case's build through its normal

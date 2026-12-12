@@ -356,6 +356,40 @@ fm_backend_bridge_lock_holder() {  # <folder>
   return 0
 }
 
+# fm_backend_bridge_process_lines <state-file>: print the state file's process
+# list as "<pid>\t<lstart>" lines. Fails, printing nothing, when the file does
+# not parse, has no `processes` array, or holds any entry that is not an object
+# with a positive integer pid and a one-line start time: a list that cannot be
+# read whole proves nothing about what still runs.
+fm_backend_bridge_process_lines() {  # <state-file>
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  jq -r '
+    if (.processes | type) == "array"
+       and all(.processes[];
+         type == "object"
+         and (.pid | type) == "number" and .pid > 0 and .pid == (.pid | floor)
+         and (.started | type) == "string" and (.started | test("^[^\t\n]+$")))
+    then .processes[] | "\(.pid)\t\(.started)"
+    else error("not a valid process list") end' "$1" 2>/dev/null
+}
+
+# fm_backend_bridge_close_watch <folder>: print the folder's close-watch lines.
+# An absent journal prints nothing; one that is a symlink, not a regular file,
+# unreadable, or holding a line that is not "<pid>\t<lstart>" fails, since it
+# may be the only record of a process an earlier close left running.
+fm_backend_bridge_close_watch() {  # <folder>
+  local file=$1/close-watch body
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    return 0
+  fi
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  body=$(cat "$file" 2>/dev/null) || return 1
+  if [ -n "$body" ] && printf '%s\n' "$body" | grep -qvE $'^[1-9][0-9]*\t[^\t]+$'; then
+    return 1
+  fi
+  printf '%s' "$body"
+}
+
 # fm_backend_bridge_still_alive <pid-started-lines>: print each "<pid>\t<lstart>"
 # line's pid that still runs as that same process.
 fm_backend_bridge_still_alive() {  # <lines>
@@ -387,7 +421,7 @@ fm_backend_bridge_still_alive() {  # <lines>
 # worktree on while anything the builder started may still hold it. A runner
 # already closed cleanly passes again, so a rerun is idempotent.
 fm_backend_bridge_kill() {  # <folder> [incarnation]
-  local folder=$1 expected=${2-} probe pid answer i close left id inc before='' after holder
+  local folder=$1 expected=${2-} probe pid answer i close left id inc before='' after holder watched
   id=${folder##*/}
   id=${id%.bridge}
   if [ -L "$folder" ] || [ ! -d "$folder" ]; then
@@ -411,11 +445,15 @@ fm_backend_bridge_kill() {  # <folder> [incarnation]
     echo "error: task $id: the builder's state file describes runner incarnation '${inc:-none}', not the recorded '${expected:-none}'; refusing to claim the recorded runner closed" >&2
     return 1
   fi
-  if ! fm_backend_bridge_state_get "$folder" '.processes | type == "array"' | grep -qx true; then
-    echo "error: task $id: the builder's state file records no process list; refusing to claim its session closed" >&2
+  if ! before=$(fm_backend_bridge_process_lines "$folder/state.json"); then
+    echo "error: task $id: the builder's state file holds no valid process list; refusing to claim its session closed" >&2
     return 1
   fi
-  before=$(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$folder/state.json" 2>/dev/null) || before=
+  # Read (and so check) the journal before writing to it.
+  if ! watched=$(fm_backend_bridge_close_watch "$folder"); then
+    echo "error: task $id: firstmate's record of the builder's earlier processes ($folder/close-watch) is unreadable or damaged; refusing to claim its session closed" >&2
+    return 1
+  fi
   # The runner rewrites its process list at the close, so what it recorded
   # before is kept in firstmate's own file in the folder, and every later
   # close checks it too: a refused close stays refused on a rerun.
@@ -425,7 +463,7 @@ fm_backend_bridge_kill() {  # <folder> [incarnation]
       return 1
     }
   fi
-  before="$before"$'\n'$(cat "$folder/close-watch" 2>/dev/null)
+  before="$before"$'\n'"$watched"
   pid=$(fm_backend_bridge_state_get "$folder" '.pid // empty') || pid=
   answer=
   if fm_backend_bridge_pid_is_runner "$pid" "$folder"; then
@@ -450,9 +488,14 @@ fm_backend_bridge_kill() {  # <folder> [incarnation]
     echo "error: task $id: the builder's state file changed to runner incarnation '${inc:-none}' during the close; refusing cleanup" >&2
     return 1
   fi
+  # The final state must read whole: a list that fails to read is never an
+  # empty one.
+  if ! after=$(fm_backend_bridge_process_lines "$folder/state.json"); then
+    echo "error: task $id: the builder's state file after the close holds no valid process list; refusing to claim its session closed" >&2
+    return 1
+  fi
   close=$(fm_backend_bridge_state_get "$folder" '.close // empty') || close=
   [ -n "$close" ] || close=$(printf '%s' "$answer" | jq -r '.close // empty' 2>/dev/null) || close=
-  after=$(jq -r '(.processes // [])[] | select(type == "object") | "\(.pid)\t\(.started)"' "$folder/state.json" 2>/dev/null) || after=
   left=$(fm_backend_bridge_still_alive "$before"$'\n'"$after" | sort -un | tr '\n' ' ')
   left=${left% }
   if [ "$close" != clean ]; then
@@ -461,6 +504,13 @@ fm_backend_bridge_kill() {  # <folder> [incarnation]
       uncertain) echo "error: task $id: the builder's close was uncertain; pids ${left:-unknown} may still hold its worktree; refusing cleanup" >&2 ;;
       *) echo "error: task $id: the builder runner ended without recording a clean close, so what it started may still hold its worktree${left:+ (pids $left)}; refusing cleanup" >&2 ;;
     esac
+    return 1
+  fi
+  # A clean close as the runner writes it: the turn ended (closed, or failed
+  # for a session that ended on its own), and nothing left in its list.
+  if ! fm_backend_bridge_state_get "$folder" \
+      '.close == "clean" and (.turn == "closed" or .turn == "failed") and .left == [] and .processes == []' | grep -qx true; then
+    echo "error: task $id: the builder's state file records a clean close that does not hold together (its turn has not ended, or it still lists processes); refusing to claim its session closed" >&2
     return 1
   fi
   if [ -n "$left" ]; then
