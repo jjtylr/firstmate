@@ -3085,6 +3085,26 @@ test_pause_closes_only_while_it_is_still_the_open_pause() {
   assert_equals 0 "$(runner_closes)" 'and nothing is closed'
   assert_contains "$(status_declared_wait_line "$STATE/w1.status")" 'the store is down' 'the new pause stays open'
   ledger_off
+  # A pause under the same key lands after the last read, just before the
+  # runner's own line: it is appended again after that line, so it stays open.
+  pause_build
+  session_three_pauses 1 paused 'waiting for the next session, which builds item 3'
+  orig=$(declare -f fm_wake_status_append_self_announced)
+  eval "$(printf '%s\n' "$orig" | sed '1s/fm_wake_status_append_self_announced/_real_self_announced/')"
+  # shellcheck disable=SC2329 # the pass calls the stand-in.
+  fm_wake_status_append_self_announced() {
+    printf 'paused [at=%s]: database down\n' $((T0 + 3 * HOUR + 250)) >> "$2"
+    _real_self_announced "$@"
+  }
+  assert_equals held "$(run_task $((T0 + 3 * HOUR + 300)))" 'a same-key pause that arrived at the close holds the pass'
+  eval "$orig"
+  assert_equals 3 "$(rec session)" 'no session starts'
+  assert_contains "$(status_declared_wait_line "$STATE/w1.status")" 'database down' 'the new pause is open'
+  assert_contains "$(tail -n 1 "$STATE/w1.status")" 'database down' "appended again after the runner's line"
+  assert_equals '[["fm:pause","unstated"]]' "$(ledger_capture >/dev/null 2>&1; ledger_rows 'select(.event == "task.waiting" and .key == "fm:pause") | [.key, .on]' | tail -n 1 | jq -c '[.]')" \
+    "the ledger's pause wait is open again"
+  assert_equals held "$(run_task $((T0 + 3 * HOUR + 900)))" 'and later passes hold'
+  ledger_off
   pass 'the runner closes a pause only while it is still the open one'
 }
 

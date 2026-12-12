@@ -1579,18 +1579,38 @@ _fm_sr_held_note() {
 # under the pause's own key, appended without waking firstmate when firstmate
 # already read the pause (fm_wake_status_append_self_announced), and recorded
 # in the fleet ledger. Fails, writing nothing, when the line cannot be appended.
+# Workers append without a lock, so a pause, decision, or blocker under the
+# same key can land between the last read and the close, and the close would
+# close it too. After the close the runner reads what landed between the
+# pause and its own line, and appends the latest such line again after it,
+# so that wait stays open; it then fails, so no session starts.
 _fm_sr_pause_close() {
-  local key rc=0 cur
-  # Workers append without a lock, so the pause is read again just before the
-  # close: a pause, decision, blocker, or steer that arrived since holds.
+  local key rc=0 cur mark between line again='' k
+  # A pause, decision, blocker, or steer that arrived since the pass first
+  # read the pause holds.
   cur=$(_fm_sr_pause_closable "$2" "$3" "$4" "$(fm_session_runner_get "$2" "$3" started)" ${8:+"$8"}) || return 1
   [ "$cur" = "$6" ] || return 1
   key=$(_fm_decision_key "$6" '') || key=
+  mark="the session runner closed this pause: session $4 finished its job ($7), so session $(($4 + 1)) starts"
   fm_wake_status_append_self_announced "$2" "$2/$3.status" \
-    "resolved${key:+ [key=$key]} [at=$5]: the session runner closed this pause: session $4 finished its job ($7), so session $(($4 + 1)) starts" \
-    >/dev/null 2>&1 || rc=$?
+    "resolved${key:+ [key=$key]} [at=$5]: $mark" >/dev/null 2>&1 || rc=$?
   [ "$rc" != 2 ] || return 1
+  between=$(awk -v pause="$6" -v mark="$mark" '
+    $0 == pause { n = 0; seen = 1; next }
+    seen && $1 == "resolved" && index($0, mark) { found = 1; exit }
+    seen { kept[++n] = $0 }
+    END { if (found) for (i = 1; i <= n; i++) print kept[i] }' "$2/$3.status" 2>/dev/null) || between=
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$(status_line_verb "$line" 2>/dev/null)" in paused | needs-decision | blocked) ;; *) continue ;; esac
+    k=$(_fm_decision_key "$line" '') || continue
+    [ "$k" = "$key" ] && again=$line
+  done <<EOF
+$between
+EOF
+  [ -z "$again" ] || printf '%s\n' "$again" >> "$2/$3.status" || true
   FM_SR_CONFIG=$1 _fm_sr_ledger "$2" appended "$1" "$2/$3.status"
+  [ -z "$again" ]
 }
 
 # _fm_sr_captain_held <id>: succeed when the task's work-list item is held for
