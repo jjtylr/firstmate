@@ -154,11 +154,12 @@
 # <climb-board-as> --to architect-<repo> --id fm-stop-<id>-s<session>`
 # (fm_board_command, _fm_fc_architect), a question of at most
 # FM_SR_QUESTION_MAX characters (_fm_sr_stop_question). The stop's ask record
-# (state/<id>.session-runner-ask) keeps how far the sending got until a pass
-# settles it (_fm_sr_ask_settle): a question that cannot be sent, whose step
-# never started within FM_SR_ASK_GRACE seconds, or whose step died moves the
-# wait to firstmate, with the stop's time, and the wake carries its text;
-# nothing retries it. Every other stop is firstmate's (_fm_sr_stop). The
+# (state/<id>.session-runner-ask), written before the stop itself, keeps how
+# far the stop and the sending got until a pass settles it
+# (_fm_sr_ask_settle): a question that cannot be sent, whose step never
+# started within FM_SR_ASK_GRACE seconds, whose step died, or whose stopping
+# pass ended before handing it on moves the wait to firstmate, with the
+# stop's time, and the wake carries its text; nothing retries it. Every other stop is firstmate's (_fm_sr_stop). The
 # stopped record and its wait carry one time. bin/fm-session-runner.sh go-on
 # (fm_session_runner_go_on) answers "go on, N more sessions": it sets
 # max_sessions, max_hours from hours_from (less held time since, hours_held),
@@ -1561,13 +1562,14 @@ _fm_sr_turn_end() {
   printf '%s\n' "$ts"
 }
 
-# _fm_sr_held_note <state> <id> <now>: count a held pass against the hour cap
-# once the open session's turn has ended, from that turn's end; a held pass
-# while the turn still runs settles any held time instead.
+# _fm_sr_held_note <state> <id> <now> [kind]: count a held pass against the
+# hour cap once the open session's turn has ended, from that turn's end; a
+# held pass while the turn still runs settles any held time instead. <kind>
+# is what holds it, as _fm_sr_blocked_note takes it (default status).
 _fm_sr_held_note() {
   local ts
   if ts=$(_fm_sr_turn_end "$1" "$2" "$(fm_session_runner_get "$1" "$2" started)"); then
-    _fm_sr_blocked_note "$1" "$2" "$3" 1 "$ts"
+    _fm_sr_blocked_note "$1" "$2" "$3" 1 "$ts" "${4:-status}"
   else
     _fm_sr_blocked_note "$1" "$2" "$3" 0
   fi
@@ -2325,19 +2327,23 @@ _fm_sr_blocked_secs() {
   case "$v" in '' | *[!0-9]*) printf '0\n' ;; *) printf '%s\n' "$v" ;; esac
 }
 
-# _fm_sr_blocked_note <state> <id> <now> <1|0> [from]: count a pass against
-# the limits wait or a hold. A blocked pass (1) adds the time since the mark
-# and sets the mark to now; with no mark set it starts from <from> when given
-# (a held turn's end), but never before the last settle (blocked_last), so no
-# span is counted twice. An unblocked pass (0) adds the last gap, clears the
-# mark, and records the settle, and writes nothing when no mark is set. The
+# _fm_sr_blocked_note <state> <id> <now> <1|0> [from] [kind]: count a pass
+# against the limits wait or a hold. A blocked pass (1) adds the time since
+# the mark and sets the mark to now; with no mark set it starts from <from>
+# when given (a held turn's end), but never before the last settle
+# (blocked_last), so no span is counted twice. It keeps <kind>, what holds the
+# run: `status` (the worker's status lines) or anything else (the Claude
+# limits gate, a captain hold), which status lines never release. An
+# unblocked pass (0) adds the last gap, clears the mark, and records the
+# settle, and writes nothing when no mark is set. The
 # record sits beside the run record, so a blocked pass leaves the run record
 # and the ledger as they were, and a runner restart in the middle of a wait
 # still counts the gap.
 _fm_sr_blocked_note() {
-  local rec secs mark last from=${5:-} end hint
+  local rec secs mark last from=${5:-} kind=${6:-} end hint
   rec=$(_fm_sr_blocked_rec "$1" "$2")
   mark=$(sed -n 's/^blocked_mark=//p' "$rec" 2>/dev/null | head -n 1)
+  [ "$4" = 1 ] || kind=$(sed -n 's/^blocked_kind=//p' "$rec" 2>/dev/null | head -n 1)
   last=$(sed -n 's/^blocked_last=//p' "$rec" 2>/dev/null | head -n 1)
   case "$mark" in *[!0-9]*) mark= ;; esac
   case "$last" in *[!0-9]*) last= ;; esac
@@ -2350,19 +2356,50 @@ _fm_sr_blocked_note() {
   secs=$(_fm_sr_blocked_secs "$1" "$2")
   end=$3
   # A settle ends the held span where the hold ended, when that is on record:
-  # the first status line after the mark (the line that lifted it), or the
-  # worker's turn starting again, not this later pass.
+  # for a hold by status lines, the first line after the mark after which the
+  # status no longer holds the run (_fm_sr_status_release); and the worker's
+  # turn starting again; not this later pass.
   if [ "$4" = 0 ] && [ -n "$mark" ]; then
-    hint=$(sed -n 's/^[^:]*\[at=\([0-9][0-9]*\)\][^:]*:.*/\1/p' "$1/$2.status" 2>/dev/null \
-      | awk -v m="$mark" '$1 > m' | sort -n | head -n 1)
-    [ -z "$hint" ] || [ "$hint" -ge "$end" ] || end=$hint
+    if [ "$kind" = status ]; then
+      hint=$(_fm_sr_status_release "$1" "$2" "$mark") || hint=
+      [ -z "$hint" ] || [ "$hint" -ge "$end" ] || end=$hint
+    fi
     hint=$(sed -n 's/.* state=busy .* ts=\([0-9][0-9]*\).*/\1/p' "$(fm_busy_record_path "$1" "$2" 2>/dev/null)" 2>/dev/null | head -n 1)
     [ -z "$hint" ] || [ "$hint" -le "$mark" ] || [ "$hint" -ge "$end" ] || end=$hint
   fi
   [ -z "$mark" ] || [ "$end" -le "$mark" ] || secs=$((secs + end - mark))
   mark=
-  if [ "$4" = 1 ]; then mark=$3; else last=$3; fi
-  _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark" ${last:+"blocked_last=$last"}
+  if [ "$4" = 1 ]; then mark=$3; else last=$3 kind=; fi
+  _fm_sr_kv_write "$rec" "blocked_secs=$secs" "blocked_mark=$mark" "blocked_kind=$kind" ${last:+"blocked_last=$last"}
+}
+
+# _fm_sr_status_release <state> <id> <mark>: print the time of the first
+# status line stamped after <mark> after which the worker's status no longer
+# holds the run (no open decision or blocker, no declared wait, not failed),
+# reading the status file as it stood after each such line. A line that
+# releases nothing, such as one resolving another key, is not the end of the
+# hold. Fails when no line after <mark> releases it.
+_fm_sr_status_release() {
+  local f=$1/$2.status tmp at line part verb
+  [ -f "$f" ] || return 1
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-sr-release.XXXXXX") || return 1
+  part=$tmp/$2.status
+  : > "$part"
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line" >> "$part" || break
+    at=$(status_line_at_epoch "$line" 2>/dev/null) || continue
+    [ "$at" -gt "$3" ] || continue
+    rm -f "$(_fm_open_decisions_cursor_path "$part")"
+    [ -n "$(status_own_open_decisions "$part" 2>/dev/null)" ] && continue
+    [ -z "$(status_declared_wait_line "$part" 2>/dev/null)" ] || continue
+    status_line_verb "$(last_status_line "$part" 2>/dev/null)" verb 2>/dev/null || verb=
+    [ "$verb" != failed ] || continue
+    rm -rf "$tmp"
+    printf '%s\n' "$at"
+    return 0
+  done < "$f"
+  rm -rf "$tmp"
+  return 1
 }
 
 # _fm_sr_spec_copy <state> <data> <id> <spec-ref> <now>: the spec copy for the
@@ -2652,7 +2689,7 @@ fm_session_runner_task() {
   # session already running finishes (docs/configuration.md "Bridge hold notes").
   # Held time after the session's turn ended is not counted against the hour
   # cap ("FINISHED SESSIONS").
-  _fm_sr_captain_held "$id" && { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
+  _fm_sr_captain_held "$id" && { _fm_sr_held_note "$state" "$id" "$now" captain; printf 'held\n'; return 0; }
   n=$(fm_session_runner_get "$state" "$id" session)
   pause=
   but=
@@ -2694,7 +2731,7 @@ fm_session_runner_task() {
   # same intent. The wait is not counted against the hour cap.
   if _fm_sr_limits_low "$config" "$state" "$meta" "$now"; then
     mkdir -p "$state/claude-limits-blocked" && touch "$state/claude-limits-blocked/$id"
-    _fm_sr_blocked_note "$state" "$id" "$now" 1
+    _fm_sr_blocked_note "$state" "$id" "$now" 1 '' limits
     printf 'limits-wait\n'
     return 0
   fi

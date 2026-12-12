@@ -3120,7 +3120,31 @@ test_held_time_ends_where_the_hold_did() {
   assert_equals max-hours "$(run_task $((T0 + 5 * HOUR + 300)))" 'the work after the pause lifted counts against the cap'
   assert_equals $((2 * HOUR)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
     'held time ends at the line that lifted the pause'
-  pass 'held time ends where the hold ended, not at the next pass'
+  # A line that releases nothing does not end the hold: here one resolving
+  # another key, an hour into the pause.
+  reset
+  printf 'max-hours=2\n' > "$CONFIG/session-runner"
+  session_one
+  printf 'paused [at=%s]: waiting for develop to be rebuilt\n' $((T0 + HOUR - 60)) >> "$STATE/w1.status"
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'the pause holds the run'
+  printf 'resolved [key=store] [at=%s]: the store is back\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'resolved [at=%s]: develop is rebuilt\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 5 * HOUR))
+  assert_equals max-hours "$(run_task $((T0 + 5 * HOUR + 300)))" 'the work after the pause lifted counts against the cap'
+  assert_equals $((2 * HOUR)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    'held time ends at the line that lifted the pause, not at a line that released nothing'
+  # A captain hold is not lifted by a status line: its time ends at the pass
+  # that finds it gone.
+  reset
+  printf 'max-hours=3\n' > "$CONFIG/session-runner"
+  session_one
+  assert_equals held "$(_fm_sr_captain_held() { return 0; }; run_task $((T0 + HOUR + 300)))" 'a captain hold holds the run'
+  printf 'working [at=%s]: still here\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  FM_TEST_NEXT_START=$((T0 + 3 * HOUR + 300))
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'the hold lifted, the next session starts'
+  assert_equals $((2 * HOUR + 300)) "$(sed -n 's/^blocked_secs=//p' "$STATE/w1.session-runner-blocked")" \
+    "a captain hold's time runs to the pass that found it lifted, past a status line"
+  pass 'held time ends where the hold ended, not at the next pass or at a line that released nothing'
 }
 
 test_build_sessions_start_on_the_dispatch_files_model() {
