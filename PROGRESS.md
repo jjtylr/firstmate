@@ -7,7 +7,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 
 ## Done when
 
-- [ ] 7. Firstmate's `bridge` backend
+- [x] 7. Firstmate's `bridge` backend
 - [ ] 8. Firstmate supervises a runner as it does any builder
 
 ## What run A gives us (read before building)
@@ -170,6 +170,30 @@ Also `tests/fm-fleet-ledger.test.sh` gains cases for the widened key (accepted s
 
 Size: standard. Risk: none (reads the runner's files, writes only the ledger through its own script).
 
+## Item 7 as built (session 2)
+
+What changed from the plan, and why:
+
+- **Socket client in Perl, not a Python helper.** `bin/backends/bridge.sh` speaks the socket with core Perl (`IO::Socket::UNIX`), which `bin/` already uses widely and which starts in milliseconds; a `uv run` Python helper on every send, key and probe would have been slow and is one more file. Answers are read with `jq`.
+- **Runner identity by argv.** The adapter counts the runner's pid as the runner only while `ps` shows `--folder <this folder>` in its argv, so a reused pid never reads as it; no start time needs recording in meta. Recorded processes are checked by pid and the `lstart` the runner wrote.
+- **Lease like Herdr.** Spawn leases through the existing `spawn_lease_task_slot` with a `BRIDGE_LEASED` abort flag, so the existing fresh-base freshen and slot claim run unchanged; no lease refactor was needed.
+- **Teardown closes before reaping.** The close runs beside hc's kept-terminal close, before `reap_task_worktree_processes`, so the runner (not the reaper) ends everything and an uncertain close refuses even under `--force`.
+- **Settings and channel.** The runner owns the CLI's arguments, so the session keys a pane passes inline (connectors off, feedback drafts off, attribution, builder skills, `permissions.additionalDirectories` for the task channels) go into the worktree's `.claude/settings.local.json`; the task-worker channel statement rides `CLAUDE.local.md` through a shared `spawn_claude_channel_file_install` that t3code now also uses.
+- **`config/launch-env-allowlist` is refused** for bridge, as for t3code: the runner, not a pane shell, hands the CLI its environment (the plan's open question).
+- **Lookups.** `bridge_folder=` answers window-to-task, meta-for-window and the meta index the way `t3_thread_id=` does, so the watcher, peek and send resolve a folder target.
+- **Busy.** `fm_busy_classify` takes the runner's native busy and idle first (`bridge-native`), falling through to the hook record only when the state file is unreadable.
+
+Checks (all at commit d1d5916d or later):
+
+- `bash tests/fm-backend-bridge.test.sh` (D10's suite, fake runner): capability row, endpoint validation, spawn (meta, mode 600, token absent everywhere but the runner's environment, hash recorded, brief first, settings, no trust), every refusal (codex, raw, ordinary, folder and missing account, contract mismatch, missing runner, non-bypass mode, runner refusing to start, secondmate, long folder), control (interrupt by Escape and C-c, exit as a confirmed close), crew state, relaunch with and without `--fresh-conversation`, the watcher on a dead runner, teardown clean and uncertain, the Bridge unreachable.
+- `bash tests/fm-backend-bridge-token-live.test.sh`: the real token launcher with a bad `op://` reference refuses in 3 s, starting and spending nothing.
+- Existing suites for every changed script, run by name, pass: `fm-backend`, `fm-backend-t3code`, `fm-bootstrap`, `fm-busy-adapter-wiring`, `fm-busy-state`, `fm-crew-state`, `fm-control`, `fm-control-relaunch`, `fm-teardown`, `fm-teardown-endpoint-safety`, `fm-watch-meta-index`, `fm-watch-triage`, `fm-spawn-pool-base-freshen`, `fm-spawn-worktree-settle`.
+  `fm-spawn-herdr-lease` fails one case ("the herdr pane did not receive an explicit FM_HOME export before launch"), and fails the same way on an unmodified copy of main, so it predates this branch.
+- `bin/fm-lint.sh --fast` on every changed script and test: clean.
+- Real start and real teardown in an isolated home against a disposable Bridge from a private ripplez clone (recorded in `docs/verification/runtime-backends.md` "Bridge"; scripts and outputs under the task's data folder, `real/`).
+
+Observed, for run A's owners (not changed here): the SDK warns at start that `can_use_tool` "will not be invoked" under `bypassPermissions`; run A's D4 is what proves the ask order, so this is only noted. Claude Code 2.1.346 also refuses a bare `sleep 300` Bash call ("Blocked: standalone sleep"), so the real teardown check ran `sh -c 'sleep 300'`.
+
 ## Judgment calls so far
 
 - Task folder `state/<id>.bridge/`, not `data/<id>/`: runtime records cleanup owns, apart from never-removed proof.
@@ -187,7 +211,8 @@ Size: standard. Risk: none (reads the runner's files, writes only the ledger thr
 ## Sessions
 
 - Session 1 (plan, Opus 5.5 high): read the spec, run A at 3a20e5bb and firstmate's backend, spawn, control, watcher, teardown and ledger code; wrote this plan.
+- Session 2 (build item 7, Opus 5.5): built the adapter, dispatcher arms, spawn, control and teardown paths, the fake runner and D10's suite, the live bad-reference test, the docs, and ran the two real checks.
 
 ## Last good commit
 
-None yet (plan only).
+9dc78a66 (item 7 passes; item 8 not started).
