@@ -44,6 +44,9 @@
 #      `down` with the reason. The hour (or the day) passing ages them out;
 #      a note from the Bridge in main's inbox (request id bridge-*) newer than
 #      the latest counted start records a `reset` and lets it try again.
+#   Steps 3 and 6 close the keeper's window or open a new one only while
+#   holding state/.lock.acquire (the fence below), after reading main's lock
+#   once more; a session that took the lock meanwhile is left alone.
 #   6. Otherwise it starts main: Rex's server is started if it is stopped; a
 #      tab labeled `firstmate` opens in the Rex session of main's last
 #      recorded endpoint (state/supervisor-clear/main.endpoint) while that
@@ -167,6 +170,27 @@ lock_owner() {
   fi
 }
 
+# THE FENCE. state/.lock.acquire is the session lock's own claim lock: every
+# session takes it before it writes state/.lock (bin/fm-lock.sh). The keeper
+# holds it, through the same owner-checked lock helpers, around closing a
+# window it opened and around opening a new one, so no session can publish
+# the lock between the keeper's last read of it and that close or start.
+# shellcheck source=bin/fm-wake-lib.sh
+. "$SCRIPT_DIR/fm-wake-lib.sh"
+STATE="$FM_HOME/state"
+FENCE="$STATE/.lock.acquire"
+FENCE_HELD=0
+fence_take() {
+  [ "$FENCE_HELD" -eq 0 ] || return 0
+  fm_lock_acquire_wait_max "$FENCE" "${FM_KEEPER_FENCE_SECONDS:-20}" || return 1
+  FENCE_HELD=1
+}
+fence_release() {
+  [ "$FENCE_HELD" -eq 1 ] || return 0
+  fm_lock_release "$FENCE"
+  FENCE_HELD=0
+}
+
 # ------------------------------------------------------------------ Rex
 
 rex_loaded=0
@@ -255,7 +279,8 @@ last_counted() {
 # ------------------------------------------------------------------ starting main
 
 # start_main: open main's tab and record the pending start. Sets DOWN_REASON
-# and returns 1 when it could not start.
+# and returns 1 when it could not start, and returns 2 when a live session
+# took main's lock first (read again under the fence just before opening).
 DOWN_REASON=
 start_main() {
   local endpoint sid='' label name view husk state out wid bid target cmd account rc
@@ -326,6 +351,16 @@ start_main() {
 $(printf '%s' "$view" | jq -r --arg n "$name" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id' 2>/dev/null)
 EOF
   fi
+  if ! still_no_owner; then
+    fm_backend_rex_session_unlock
+    if [ "$FENCE_FAILED" -eq 1 ]; then
+      DOWN_REASON="the session lock's claim stayed busy, so the keeper did not start main"
+      return 1
+    fi
+    [ "$OWNER_STATE" = alive ] && return 2
+    DOWN_REASON="its session lock is held by a process that could not be identified"
+    return 1
+  fi
   cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
   case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
   cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$FIRST_PROMPT")
@@ -342,17 +377,19 @@ EOF
   fi
   fm_backend_rex_session_unlock
   if [ "$rc" -ne 0 ] || [ -z "$bid" ]; then
+    fence_release
     DOWN_REASON="Rex could not open a window for main"
     log_event failed "rex could not open a window"
     return 1
   fi
-  fm_backend_rex_finish_tab "$sid" "$wid" "$bid" "$TAB" >/dev/null 2>&1 || true
   {
     printf 'at=%s\n' "$(now)"
     printf 'target=%s\n' "$(fm_backend_rex_target "$sid" "$bid")"
     printf 'window=%s\n' "$wid"
   } > "$DIR/pending.tmp" && mv -f "$DIR/pending.tmp" "$DIR/pending"
   log_event started "$(fm_backend_rex_target "$sid" "$bid")"
+  fence_release
+  fm_backend_rex_finish_tab "$sid" "$wid" "$bid" "$TAB" >/dev/null 2>&1 || true
   return 0
 }
 
@@ -479,11 +516,71 @@ mates_status() {
 
 # ------------------------------------------------------------------ one pass
 
+# alive_pass: main's lock has a live owner (lock_owner just said so). Sets
+# state, reason, pid, json, and word.
+alive_pass() {
+  local where
+  pid=$OWNER_PID
+  json=$(ready_json "$FM_HOME")
+  word=$(ready_word "$json")
+  if [ -f "$DIR/pending" ]; then
+    target=$(kv "$DIR/pending" target)
+    pending_at=$(kv "$DIR/pending" at)
+    where=unknown
+    ! rex_load || where=$(owner_in_block "$OWNER_PID" "$target")
+    case "$where" in
+      in)
+        if [ "$word" = can_receive ]; then
+          log_event ok "pid $OWNER_PID"
+          printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
+          rm -f "$DIR/pending"
+          state=working reason=
+        elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
+          state=starting reason=
+        else
+          state=not-listening reason=$(not_listening_reason "$json")
+        fi
+        ;;
+      out)
+        close_block "$target" || true
+        log_event lost-to-other "pid $OWNER_PID holds the lock"
+        rm -f "$DIR/pending"
+        ;;
+      *)
+        # Which window the owner runs in could not be read: keep the pending
+        # start, close nothing, and decide on a later pass.
+        if [ "$word" != can_receive ] && [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
+          state=starting reason=
+        fi
+        ;;
+    esac
+  fi
+  if [ -z "${state:-}" ]; then
+    if [ "$word" = can_receive ]; then
+      state=working reason=
+    else
+      state=not-listening reason=$(not_listening_reason "$json")
+    fi
+  fi
+}
+
+# still_no_owner: take the fence and read main's lock again. True, with the
+# fence held, only when the lock still has no live owner; otherwise the fence
+# is released (FENCE_FAILED=1 when it could not be taken at all).
+FENCE_FAILED=0
+still_no_owner() {
+  FENCE_FAILED=0
+  fence_take || { FENCE_FAILED=1; return 1; }
+  lock_owner "$FM_HOME"
+  [ "$OWNER_STATE" = gone ] && return 0
+  fence_release
+  return 1
+}
+
 cmd_tick() {
-  local t pending_at target json word state='' reason='' pid='' ok_at ok_pid limit block_state where
+  local ok_at ok_pid limit block_state rc
+  local t json='' word='' state='' reason='' pid='' target='' pending_at=''
   t=$(now)
-  json=
-  word=
   DOWN_REASON=
   lock_owner "$FM_HOME"
 
@@ -504,48 +601,7 @@ cmd_tick() {
   fi
 
   if [ "$OWNER_STATE" = alive ]; then
-    pid=$OWNER_PID
-    json=$(ready_json "$FM_HOME")
-    word=$(ready_word "$json")
-    if [ -f "$DIR/pending" ]; then
-      target=$(kv "$DIR/pending" target)
-      pending_at=$(kv "$DIR/pending" at)
-      where=unknown
-      ! rex_load || where=$(owner_in_block "$OWNER_PID" "$target")
-      case "$where" in
-        in)
-          if [ "$word" = can_receive ]; then
-            log_event ok "pid $OWNER_PID"
-            printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
-            rm -f "$DIR/pending"
-            state=working reason=
-          elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
-            state=starting reason=
-          else
-            state=not-listening reason=$(not_listening_reason "$json")
-          fi
-          ;;
-        out)
-          close_block "$target" || true
-          log_event lost-to-other "pid $OWNER_PID holds the lock"
-          rm -f "$DIR/pending"
-          ;;
-        *)
-          # Which window the owner runs in could not be read: keep the pending
-          # start, close nothing, and decide on a later pass.
-          if [ "$word" != can_receive ] && [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
-            state=starting reason=
-          fi
-          ;;
-      esac
-    fi
-    if [ -z "${state:-}" ]; then
-      if [ "$word" = can_receive ]; then
-        state=working reason=
-      else
-        state=not-listening reason=$(not_listening_reason "$json")
-      fi
-    fi
+    alive_pass
   elif [ "$OWNER_STATE" = unclear ]; then
     state=not-listening reason="its session lock is held by a process that could not be identified"
   elif [ -f "$DIR/stopped" ]; then
@@ -554,7 +610,10 @@ cmd_tick() {
     [ -n "$reason" ] || reason="stopped on purpose"
     reason="stopped on purpose: $reason; fm-main-keeper.sh resume ends that"
   else
-    # No live owner.
+    # No live owner. Every close of the keeper's own window and every new
+    # start happens under the fence, after reading the lock once more: a
+    # session that publishes its lock meanwhile waits for the fence, and one
+    # that published it first is seen.
     if [ -f "$DIR/pending" ]; then
       target=$(kv "$DIR/pending" target)
       pending_at=$(kv "$DIR/pending" at)
@@ -564,27 +623,38 @@ cmd_tick() {
         block_state=unreadable
       fi
       case "$block_state" in
-        missing)
-          log_event failed "its window closed before its session started"
-          rm -f "$DIR/pending"
-          ;;
-        dead)
-          log_event failed "Claude exited before its session started"
-          close_block "$target" || true
-          rm -f "$DIR/pending"
+        missing|dead)
+          if still_no_owner; then
+            if [ "$block_state" = missing ]; then
+              log_event failed "its window closed before its session started"
+            else
+              log_event failed "Claude exited before its session started"
+              close_block "$target" || true
+            fi
+            rm -f "$DIR/pending"
+            fence_release
+          fi
           ;;
         *)
-          if [ $((t - ${pending_at:-0})) -ge "$START_SECONDS" ]; then
+          if [ $((t - ${pending_at:-0})) -lt "$START_SECONDS" ]; then
+            state=starting reason=
+          elif still_no_owner; then
             log_event failed "no session took the lock within $START_SECONDS seconds"
             close_block "$target" || true
             rm -f "$DIR/pending"
-          else
-            state=starting reason=
+            fence_release
           fi
           ;;
       esac
+      if [ -z "$state" ] && [ -f "$DIR/pending" ]; then
+        case "$OWNER_STATE" in
+          alive) alive_pass ;;
+          unclear) state=not-listening reason="its session lock is held by a process that could not be identified" ;;
+          *) state=starting reason= ;;  # the fence stayed busy; next pass
+        esac
+      fi
     fi
-    if [ -z "${state:-}" ]; then
+    if [ -z "$state" ]; then
       limit=$(limit_reason)
       if [ -n "$limit" ] && bridge_note_since "$(last_counted)"; then
         log_event reset "a note from the Bridge arrived"
@@ -592,10 +662,14 @@ cmd_tick() {
       fi
       if [ -n "$limit" ]; then
         state=down reason=$limit
-      elif start_main; then
-        state=starting reason=
       else
-        state=down reason=$DOWN_REASON
+        rc=0
+        start_main || rc=$?
+        case "$rc" in
+          0) state=starting reason= ;;
+          2) alive_pass ;;
+          *) state=down reason=$DOWN_REASON ;;
+        esac
       fi
     fi
   fi
@@ -630,7 +704,7 @@ with_pass_lock() {
     sleep 1
     n=$((n + 1))
   done
-  trap 'rm -rf "$DIR/.lock"' EXIT
+  trap 'fence_release; rm -rf "$DIR/.lock"' EXIT
   "$@"
 }
 

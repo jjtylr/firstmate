@@ -10,7 +10,9 @@
 # start. Covered:
 #   - killed, main is back once, and a wake queued before the kill is handled
 #   - a start by hand at the same moment leaves one session and one window;
-#     a window whose processes cannot be read is no proof another start won
+#     a window whose processes cannot be read is no proof another start won;
+#     a session taking the lock while a pass decides is neither closed nor
+#     doubled
 #   - a restored window holding only a shell is not taken for main; one with
 #     something else running in it stops the start
 #   - Rex's server stopped is started again
@@ -56,7 +58,16 @@ cat >"$W/rexbin/rex" <<SH
 #!/usr/bin/env bash
 case " \$* " in
   *" block call "*" process "*)
-    [ ! -e "$W/fail-process-read" ] || { echo "error: test: process read refused" >&2; exit 1; } ;;
+    [ ! -e "$W/fail-process-read" ] || { echo "error: test: process read refused" >&2; exit 1; }
+    # One read of a window's processes lets a waiting stand-in take its lock
+    # first, and returns once the lock names it.
+    if race=\$(cat "$W/race-on-read" 2>/dev/null) && rm -f "$W/race-on-read"; then
+      : >"\$race/go"
+      for _ in \$(seq 1 150); do
+        [ -s "\$race/state/.lock" ] && break
+        sleep 0.1
+      done
+    fi ;;
 esac
 case " \$* " in
   *" server start "*)
@@ -88,14 +99,19 @@ mkdir -p "$W/interp" "$W/standin"
 ln -s /bin/bash "$W/interp/claude"
 cat >"$W/standin/claude" <<SH
 #!$W/interp/claude
-# Stand-in for claude. Modes (\$FM_HOME/standin-mode): run, exit, slow, deaf.
+# Stand-in for claude. Modes (\$FM_HOME/standin-mode): run, exit, slow, deaf,
+# late (waits for \$FM_HOME/go before its session starts).
 for v in \$(env | sed -n 's/^\\(CLAUDE[A-Z_]*\\)=.*/\\1/p'); do unset "\$v"; done
 mode=\$(cat "\$FM_HOME/standin-mode" 2>/dev/null || echo run)
 last=
 for a in "\$@"; do last=\$a; done
 [ "\$last" = by-hand ] && [ "\$mode" = slow ] && mode=run
 printf '%s %s\n' "\$\$" "\$last" >>"\$FM_HOME/standin.log"
-case "\$mode" in exit) exit 1 ;; slow) sleep 4 ;; esac
+case "\$mode" in
+  exit) exit 1 ;;
+  slow) sleep 4 ;;
+  late) while [ ! -e "\$FM_HOME/go" ]; do sleep 0.2; done ;;
+esac
 "\$FM_HOME/bin/fm-session-start.sh" --source startup >"\$FM_HOME/standin.digest.\$\$" 2>&1
 FM_STATE_OVERRIDE="\$FM_HOME/state" "\$FM_HOME/bin/fm-wake-drain.sh" >"\$FM_HOME/standin.drain.\$\$" 2>"\$FM_HOME/standin.drain-err.\$\$"
 seq=\$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \\([0-9][0-9]*\\) --recovery-generation .*\$/\\1/p' "\$FM_HOME/standin.drain-err.\$\$")
@@ -301,6 +317,27 @@ test_an_unreadable_window_is_not_proof_another_start_won() {
   pass "a window whose processes cannot be read is never taken as proof another start won"
 }
 
+test_a_session_taking_the_lock_mid_pass_is_not_closed() {
+  local home pid
+  home=$(new_home midpass)
+  printf 'late\n' >"$home/standin-mode"
+  keeper "$home" tick
+  [ -f "$home/state/main-keeper/pending" ] || fail "the keeper did not start main"
+  # The start has run out of time, and its session takes the lock while the
+  # pass is reading its window, after the pass found the lock free.
+  printf '%s\n' "$home" >"$W/race-on-read"
+  START_SECONDS=0 keeper "$home" tick
+  [ ! -e "$W/race-on-read" ] || fail "the pass never read its window"
+  rex_test_wait_for 150 lock_live "$home" || fail "the late session never took the lock"
+  pid=$(lock_pid "$home")
+  START_SECONDS=0 keeper "$home" tick
+  assert_equals 0 "$(events "$home" failed)" "a start whose session took the lock mid-pass was counted as failed"
+  assert_equals 1 "$(main_blocks "$home")" "the keeper closed a window whose session had just taken the lock"
+  kill -0 "$pid" 2>/dev/null || fail "the keeper ended a session that had just taken the lock"
+  assert_equals 1 "$(events "$home" started)" "the keeper started a second main"
+  pass "a session that takes the lock while a pass is deciding is neither closed nor doubled"
+}
+
 test_a_restored_shell_window_is_not_taken_for_main() {
   local home sid out bid name
   home=$(new_home restored)
@@ -494,6 +531,7 @@ SH
 test_killed_main_is_back_once_and_handles_a_queued_wake
 test_a_start_by_hand_at_the_same_moment_leaves_one_session
 test_an_unreadable_window_is_not_proof_another_start_won
+test_a_session_taking_the_lock_mid_pass_is_not_closed
 test_a_restored_shell_window_is_not_taken_for_main
 test_a_labeled_window_running_something_else_stops_the_start
 test_busy_main_is_left_alone
