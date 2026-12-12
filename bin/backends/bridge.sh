@@ -421,7 +421,7 @@ fm_backend_bridge_still_alive() {  # <lines>
 # worktree on while anything the builder started may still hold it. A runner
 # already closed cleanly passes again, so a rerun is idempotent.
 fm_backend_bridge_kill() {  # <folder> [incarnation]
-  local folder=$1 expected=${2-} probe pid answer i close left id inc before='' after holder watched
+  local folder=$1 expected=${2-} probe pid answer exit_deadline close left id inc before='' after holder watched
   id=${folder##*/}
   id=${id%.bridge}
   if [ -L "$folder" ] || [ ! -d "$folder" ]; then
@@ -468,8 +468,10 @@ fm_backend_bridge_kill() {  # <folder> [incarnation]
   answer=
   if fm_backend_bridge_pid_is_runner "$pid" "$folder"; then
     answer=$(fm_backend_bridge_call "$folder" '{"verb":"close"}' "$FM_BACKEND_BRIDGE_CLOSE_SECONDS") || answer=
-    # The runner exits once its answer is out; give it a moment.
-    for i in $(seq 1 50); do
+    # After replying, the builder SDK can spend up to 15 seconds withdrawing asks.
+    # Give it 25 seconds to exit so that cleanup has 10 seconds of headroom.
+    exit_deadline=$((SECONDS + 25))
+    while (( SECONDS < exit_deadline )); do
       fm_backend_bridge_pid_is_runner "$pid" "$folder" || break
       sleep 0.2
     done

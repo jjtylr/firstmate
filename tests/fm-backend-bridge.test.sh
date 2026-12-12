@@ -580,6 +580,34 @@ br_refused() {
   ! grep -q 'treehouse return' "$C/treehouse.log" || fail "$1: the lease stays"
 }
 
+test_close_waits_for_runner_exit() {
+  local out rc
+  br_case slow-close sc
+  out=$(FM_BRIDGE_FAKE_EXIT_DELAY=15 br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
+  expect_code 0 "$rc" "exit waits for a runner that replies to close and takes 15 seconds to exit"$'\n'"$out"
+  assert_contains "$out" "stopped $ID" "exit reports the confirmed stop"
+  pass "bridge exit waits for a runner that takes 15 seconds to exit after its close reply"
+}
+
+test_close_refuses_runner_still_alive() {
+  local out rc pid
+  br_case stuck-close sk
+  out=$(FM_BRIDGE_FAKE_EXIT_DELAY=60 br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "spawn"$'\n'"$out"
+  pid=$(br_state .pid)
+
+  out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
+  br_refused "teardown of a runner still alive after close" "$out" "$rc" "the builder runner (pid $pid) did not exit after close"
+  [ "$(br_state .close)" = clean ] || fail "the still-live runner reported a clean close"
+  kill -0 "$pid" 2>/dev/null || fail "the refused runner is still alive"
+  pass "bridge teardown refuses cleanup when the runner stays alive after its close reply"
+}
+
 test_close_needs_positive_proof() {
   local out rc pid child folder
   # A runner killed without its close: no close recorded, nothing left running.
@@ -996,6 +1024,8 @@ BR_TESTS=(
   test_ask_wait_against_the_wedge_threshold
   test_teardown_clean_and_uncertain
   test_close_needs_positive_proof
+  test_close_waits_for_runner_exit
+  test_close_refuses_runner_still_alive
   test_bridge_unreachable_same_view
 )
 # BR_ONLY="test_a test_b" runs only those cases.
