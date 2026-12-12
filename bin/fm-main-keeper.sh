@@ -43,8 +43,9 @@
 #   5. Three failed or short starts in the last hour, or six in the last 24
 #      hours, counted after the latest `reset`, stop the keeper: main is
 #      `down` with the reason. The hour (or the day) passing ages them out;
-#      a note from the Bridge in main's inbox (request id bridge-*) newer than
-#      the latest counted start records a `reset` and lets it try again.
+#      a note from the Bridge in main's inbox (request id bridge-*) written
+#      since main was last known up before the latest counted start records a
+#      `reset` naming that note, and lets it try again; a note is used once.
 #   Steps 3 and 6 close the keeper's window or open a new one only while
 #   holding state/.lock.acquire (the fence below), after reading main's lock
 #   once more; a session that took the lock meanwhile is left alone.
@@ -77,7 +78,8 @@
 #
 # State in state/main-keeper/: starts.log (`<epoch> <event> <detail>`, events
 # started, ok, failed, short, lost-to-other, reset, stopped, resumed; newest
-# 500 lines), pending, last-ok, stopped, since.<mate>, .lock.
+# 500 lines; a line that is not whole is ignored and dropped, see valid_log),
+# pending, last-ok, alive-at, stopped, since.<mate>, .lock.
 # docs/configuration.md "Main keeper" owns the operator contract.
 set -u
 
@@ -101,13 +103,27 @@ usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
 now() { date +%s; }
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
+# The start log is the keeper's retry state. A line counts only when it is
+# whole: an epoch of digits no later than five minutes from now, an event word,
+# and an optional detail. Anything else (a torn append, a hand edit, a clock
+# that ran ahead) is ignored by every reader and dropped by the next write,
+# which rewrites the whole log to a temporary file and renames it over the
+# old one, so a reader never sees half a line.
+valid_log() {
+  [ -f "$LOG" ] || return 0
+  awk -v now="$(now)" '$1 ~ /^[0-9]+$/ && $1 <= now + 300 && $2 ~ /^[a-z][a-z-]*$/' "$LOG" 2>/dev/null
+}
+
 log_event() {  # <event> [detail]
   local tmp
   mkdir -p "$DIR" || return 1
-  printf '%s %s %s\n' "$(now)" "$1" "${2:-}" >> "$LOG"
-  if [ "$(wc -l < "$LOG")" -gt 500 ]; then
-    tmp=$(mktemp "$DIR/.log.XXXXXX") && tail -n 500 "$LOG" > "$tmp" && mv -f "$tmp" "$LOG"
+  tmp=$(mktemp "$DIR/.log.XXXXXX") || return 1
+  if { valid_log; printf '%s %s %s\n' "$(now)" "$1" "$(printf '%s' "${2:-}" | tr '\n' ' ')"; } \
+    | tail -n 500 > "$tmp" && mv -f "$tmp" "$LOG"; then
+    return 0
   fi
+  rm -f "$tmp"
+  return 1
 }
 
 kv() {  # <file> <key>
@@ -164,7 +180,8 @@ lock_owner() {
   if [ "$FM_LOCK_INSPECT_STATE" = held ]; then
     OWNER_STATE=alive
   elif [ "$FM_LOCK_INSPECT_LIVE_HARNESS" = false ]; then
-    # free, stale, or a recorded pid now reused by something that is not a harness.
+    # free, stale (the pid is gone, or names a process newer than the lock),
+    # or a recorded pid now reused by something that is not a harness.
     OWNER_STATE=gone
   else
     OWNER_STATE=unclear
@@ -245,7 +262,7 @@ close_block() {  # <target>
 
 # counted_since: the epoch of the latest reset, or 0.
 counted_since() {
-  awk '$2 == "reset" { t = $1 } END { print t + 0 }' "$LOG" 2>/dev/null || printf '0'
+  valid_log | awk '$2 == "reset" { t = $1 } END { print t + 0 }'
 }
 
 # limit_reason: prints why the keeper is held back, or nothing.
@@ -254,8 +271,8 @@ limit_reason() {
   [ -f "$LOG" ] || return 0
   t=$(now)
   since=$(counted_since)
-  hour=$(awk -v s="$since" -v c=$((t - 3600)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }' "$LOG")
-  day=$(awk -v s="$since" -v c=$((t - 86400)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }' "$LOG")
+  hour=$(valid_log | awk -v s="$since" -v c=$((t - 3600)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }')
+  day=$(valid_log | awk -v s="$since" -v c=$((t - 86400)) '($2 == "failed" || $2 == "short") && $1 > s && $1 > c { n++ } END { print n + 0 }')
   if [ "$hour" -ge 3 ]; then
     printf 'it failed to start %s times in the last hour, so the keeper stopped trying until the hour passes; write anything in its chat and it tries again' "$hour"
   elif [ "$day" -ge 6 ]; then
@@ -263,20 +280,39 @@ limit_reason() {
   fi
 }
 
-# bridge_note_since <epoch>: true when main's inbox holds a note from the
-# Bridge written after <epoch>.
+# A failed or short start is logged as `<epoch> failed|short <down> <detail>`,
+# where <down> is when main was last known to be up: the start's own time for
+# a start that never took the lock, and the last pass that saw the session
+# alive (state/main-keeper/alive-at) for a short start. A note the captain
+# sent after that moment is a request to try again, even when the pass that
+# counted the failure ran later.
+
+# last_down: <down> of the latest failed or short start after the latest
+# reset, or 0.
+last_down() {
+  valid_log | awk -v s="$(counted_since)" '($2 == "failed" || $2 == "short") && $1 > s { t = ($3 ~ /^[0-9]+$/) ? $3 : $1 } END { print t + 0 }'
+}
+
+# bridge_note_since <epoch>: prints the name of a note from the Bridge in
+# main's inbox written at or after <epoch> that no earlier reset used.
 bridge_note_since() {
-  local f
+  local f name
   for f in "$STATE"/inbox/*.note "$STATE"/inbox/handled/*.note; do
     [ -f "$f" ] || continue
+    name=${f##*/}
     case "$(sed -n '/^--$/q;s/^request_id=//p' "$f" | head -n 1)" in bridge-*) ;; *) continue ;; esac
-    [ "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)" -gt "$1" ] && return 0
+    [ "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$1" ] || continue
+    valid_log | awk -v n="$name" '$2 == "reset" && $3 == n { found = 1 } END { exit !found }' && continue
+    printf '%s' "$name"
+    return 0
   done
   return 1
 }
 
-last_counted() {
-  awk -v s="$(counted_since)" '($2 == "failed" || $2 == "short") && $1 > s { t = $1 } END { print t + 0 }' "$LOG" 2>/dev/null || printf '0'
+alive_at() {
+  local a
+  a=$(cat "$DIR/alive-at" 2>/dev/null)
+  case "$a" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$a" ;; esac
 }
 
 # ------------------------------------------------------------------ starting main
@@ -382,7 +418,7 @@ EOF
   if [ "$rc" -ne 0 ] || [ -z "$bid" ]; then
     fence_release
     DOWN_REASON="Rex could not open a window for main"
-    log_event failed "rex could not open a window"
+    log_event failed "$(now) rex could not open a window"
     return 1
   fi
   {
@@ -524,6 +560,7 @@ mates_status() {
 alive_pass() {
   local where
   pid=$OWNER_PID
+  printf '%s\n' "$t" > "$DIR/.alive-at.tmp" && mv -f "$DIR/.alive-at.tmp" "$DIR/alive-at"
   json=$(ready_json "$FM_HOME")
   word=$(ready_word "$json")
   if [ -f "$DIR/pending" ]; then
@@ -581,7 +618,7 @@ still_no_owner() {
 }
 
 cmd_tick() {
-  local ok_at ok_pid limit block_state rc
+  local ok_at ok_pid limit block_state rc down note
   local t json='' word='' state='' reason='' pid='' target='' pending_at=''
   t=$(now)
   DOWN_REASON=
@@ -593,7 +630,9 @@ cmd_tick() {
     ok_pid=$(kv "$DIR/last-ok" pid)
     if [ "$OWNER_STATE" = gone ]; then
       if [ $((t - ${ok_at:-0})) -lt "$SHORT_SECONDS" ]; then
-        log_event short "its session ended $((t - ${ok_at:-0})) seconds after it started"
+        down=$(alive_at)
+        [ "$down" -ge "${ok_at:-0}" ] || down=${ok_at:-0}
+        log_event short "$down its session ended $((t - ${ok_at:-0})) seconds after it started"
       fi
       rm -f "$DIR/last-ok"
     elif [ "$OWNER_STATE" = alive ] && [ "$OWNER_PID" != "$ok_pid" ]; then
@@ -629,9 +668,9 @@ cmd_tick() {
         missing|dead)
           if still_no_owner; then
             if [ "$block_state" = missing ]; then
-              log_event failed "its window closed before its session started"
+              log_event failed "${pending_at:-$t} its window closed before its session started"
             else
-              log_event failed "Claude exited before its session started"
+              log_event failed "${pending_at:-$t} Claude exited before its session started"
               close_block "$target" || true
             fi
             rm -f "$DIR/pending"
@@ -642,7 +681,7 @@ cmd_tick() {
           if [ $((t - ${pending_at:-0})) -lt "$START_SECONDS" ]; then
             state=starting reason=
           elif still_no_owner; then
-            log_event failed "no session took the lock within $START_SECONDS seconds"
+            log_event failed "${pending_at:-$t} no session took the lock within $START_SECONDS seconds"
             close_block "$target" || true
             rm -f "$DIR/pending"
             fence_release
@@ -659,8 +698,8 @@ cmd_tick() {
     fi
     if [ -z "$state" ]; then
       limit=$(limit_reason)
-      if [ -n "$limit" ] && bridge_note_since "$(last_counted)"; then
-        log_event reset "a note from the Bridge arrived"
+      if [ -n "$limit" ] && note=$(bridge_note_since "$(last_down)"); then
+        log_event reset "$note"
         limit=
       fi
       if [ -n "$limit" ]; then
@@ -724,9 +763,19 @@ timed_pass() {
 # ------------------------------------------------------------------ stop, resume, status
 
 cmd_stop() {
-  local reason=${1:-} n=0
+  local reason=${1:-} n=0 at
   mkdir -p "$DIR" || exit 1
-  printf 'at=%s\nreason=%s\n' "$(now)" "$(printf '%s' "$reason" | tr '\n' ' ')" > "$DIR/stopped"
+  # The marker first, and only once it is surely written does anything end:
+  # without it the next pass would start main again.
+  at=$(now)
+  if [ -d "$DIR/stopped" ] || [ -L "$DIR/stopped" ] \
+    || ! { printf 'at=%s\nreason=%s\n' "$at" "$(printf '%s' "$reason" | tr '\n' ' ')" > "$DIR/.stopped.tmp" \
+      && mv -f "$DIR/.stopped.tmp" "$DIR/stopped"; } 2>/dev/null \
+    || [ "$(kv "$DIR/stopped" at)" != "$at" ]; then
+    rm -f "$DIR/.stopped.tmp" 2>/dev/null
+    echo "error: could not write $DIR/stopped, so main was left running" >&2
+    exit 1
+  fi
   log_event stopped "$reason"
   # Ending main on purpose is not a short start.
   rm -f "$DIR/last-ok"
@@ -752,8 +801,12 @@ cmd_stop() {
 }
 
 cmd_resume() {
-  if [ -f "$DIR/stopped" ]; then
-    rm -f "$DIR/stopped"
+  if [ -e "$DIR/stopped" ] || [ -L "$DIR/stopped" ]; then
+    rm -f "$DIR/stopped" 2>/dev/null
+    if [ -e "$DIR/stopped" ] || [ -L "$DIR/stopped" ]; then
+      echo "error: could not remove $DIR/stopped, so main is still stopped on purpose" >&2
+      exit 1
+    fi
     log_event resumed
   fi
   echo "resumed: the next pass starts main if it is gone"
@@ -769,7 +822,7 @@ cmd_status() {
   [ -z "$limit" ] || printf 'held back: %s\n' "$limit"
   if [ -f "$LOG" ]; then
     printf 'recent events:\n'
-    tail -n 10 "$LOG" | while read -r at event detail; do
+    valid_log | tail -n 10 | while read -r at event detail; do
       printf '  %s %s %s\n' "$(iso "$at")" "$event" "$detail"
     done
   fi

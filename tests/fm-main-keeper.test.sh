@@ -13,6 +13,7 @@
 #     a window whose processes cannot be read is no proof another start won;
 #     a session taking the lock while a pass decides is neither closed nor
 #     doubled
+#   - a lock whose pid now names a newer, unrelated harness is not main
 #   - a restored window holding only a shell is not taken for main; one with
 #     something else running in it stops the start
 #   - Rex's server stopped is started again
@@ -21,7 +22,9 @@
 #   - main alive and busy for an hour: nothing is started or typed
 #   - Claude failing before its session starts is a failed start
 #   - three failures in an hour, and six in a day, stop it as down with the
-#     reason; the hour or the day passing, and a note from the Bridge, end that
+#     reason; the hour or the day passing, and a note from the Bridge (sent
+#     any time after main went down), end that
+#   - a damaged start log is ignored and dropped by the next write
 #   - stop on purpose ends main and holds it; resume ends that
 #   - install and unload write and remove the plist and call launchctl once each
 #   - each status file written passes the Bridge's reader (ripplez
@@ -341,6 +344,22 @@ test_a_session_taking_the_lock_mid_pass_is_not_closed() {
   pass "a session that takes the lock while a pass is deciding is neither closed nor doubled"
 }
 
+test_a_recycled_pid_of_another_harness_is_not_main() {
+  local home other
+  home=$(new_home recycled)
+  # After a reboot main's recorded pid names another, newer harness.
+  "$W/interp/claude" -c 'while :; do sleep 1; done' &
+  other=$!
+  printf '%s\n' "$other" >"$home/state/.lock"
+  touch -t "$(date -r $(( $(date +%s) - 3600 )) +%Y%m%d%H%M.%S)" "$home/state/.lock"
+  start_and_settle "$home"
+  assert_not_equals "$other" "$(lock_pid "$home")" "main's new session did not take the lock from the recycled pid"
+  kill -0 "$other" 2>/dev/null || fail "the keeper or main's start ended the unrelated harness"
+  kill "$other" 2>/dev/null
+  wait "$other" 2>/dev/null || true
+  pass "a lock whose pid now names a newer, unrelated harness reads as gone, and main starts and takes it"
+}
+
 test_a_restored_shell_window_is_not_taken_for_main() {
   local home sid out bid name
   home=$(new_home restored)
@@ -481,6 +500,23 @@ test_failed_starts_and_their_limits() {
   assert_equals 1 "$(events "$home" reset)" "the same note reset the count twice"
   pass "a failed start counts; three in an hour stop it, and the hour passing or a Bridge note ends that"
 
+  # A note sent after main went down, before a pass noticed and counted it.
+  home=$(new_home note-before-count)
+  mkdir -p "$home/state/main-keeper" "$home/state/inbox"
+  t=$(date +%s)
+  printf '%s failed %s stand-in\n%s failed %s stand-in\n' "$((t - 900))" "$((t - 960))" "$((t - 600))" "$((t - 660))" \
+    >"$home/state/main-keeper/starts.log"
+  start_and_settle "$home"
+  kill "$(lock_pid "$home")"
+  rex_test_wait_for 100 lock_gone "$home" || fail "the stand-in did not stop"
+  sleep 1
+  printf 'request_id=bridge-5151\n--\nare you there?\n' >"$home/state/inbox/20260101-000000-2.note"
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" short)" "the session ending was not a short start"
+  assert_equals 1 "$(events "$home" reset)" "a note sent after main went down, before the pass counted it, did not let it try again"
+  assert_equals 2 "$(events "$home" started)" "the note did not let the keeper start main again"
+  pass "a note sent after main went down lets it try again, even when the pass that counted the failure ran later"
+
   # Six in a day, none in the last hour, and the day passing.
   home=$(new_home failing-day)
   mkdir -p "$home/state/main-keeper"
@@ -498,6 +534,22 @@ test_failed_starts_and_their_limits() {
   settle "$home"
   assert_equals working "$(status_field "$home" 'd["start"]["state"]')" "main did not read as working after the day passed"
   pass "six failed starts in a day stop it, and the day passing ends that"
+}
+
+test_a_damaged_start_log_is_ignored_and_dropped() {
+  local home f t
+  home=$(new_home damaged)
+  f="$home/state/main-keeper/starts.log"
+  mkdir -p "$home/state/main-keeper"
+  t=$(date +%s)
+  # Rows that are not whole: stamps that are not numbers, a clock far ahead,
+  # and a torn last line with no newline.
+  printf 'x failed a\nnow failed b\n12ab failed c\n%s failed ahead\n%s fail' "$((t + 86400))" "$t" >"$f"
+  start_and_settle "$home"
+  assert_equals 1 "$(events "$home" started)" "a damaged log held the keeper back"
+  assert_equals 0 "$(grep -cv '^[0-9][0-9]* [a-z][a-z-]*' "$f")" "the next write kept a damaged row: $(cat "$f")"
+  assert_equals 0 "$(events "$home" failed)" "a damaged or future row still counts as a failed start"
+  pass "a damaged start log neither holds the keeper back nor survives the next write"
 }
 
 test_stop_and_resume() {
@@ -521,6 +573,19 @@ test_stop_and_resume() {
   check_with_reader "$home" starting
   rex_test_wait_for 150 lock_live "$home" || fail "main did not start after resume"
   pass "stop ends main and holds it until resume"
+
+  # A marker that cannot be written or removed: nothing ends, and nothing
+  # claims it worked.
+  pid=$(lock_pid "$home")
+  mkdir -p "$home/state/main-keeper/stopped"
+  : >"$home/state/main-keeper/stopped/keep"
+  keeper "$home" stop --reason "cannot write" >/dev/null 2>&1 && fail "stop said it worked when its marker could not be written"
+  kill -0 "$pid" 2>/dev/null || fail "stop ended main though its marker could not be written"
+  keeper "$home" resume >/dev/null 2>&1 && fail "resume said it worked when the marker could not be removed"
+  rm -rf "$home/state/main-keeper/stopped"
+  kill "$pid" 2>/dev/null
+  rex_test_wait_for 100 lock_gone "$home" || true
+  pass "stop and resume refuse, and end nothing, when their marker cannot be changed"
 }
 
 test_second_mate_gets_its_own_file() {
@@ -567,11 +632,13 @@ test_killed_main_is_back_once_and_handles_a_queued_wake
 test_a_start_by_hand_at_the_same_moment_leaves_one_session
 test_an_unreadable_window_is_not_proof_another_start_won
 test_a_session_taking_the_lock_mid_pass_is_not_closed
+test_a_recycled_pid_of_another_harness_is_not_main
 test_a_restored_shell_window_is_not_taken_for_main
 test_a_labeled_window_running_something_else_stops_the_start
 test_busy_main_is_left_alone
 test_the_pass_lock_is_never_taken_from_a_live_holder
 test_failed_starts_and_their_limits
+test_a_damaged_start_log_is_ignored_and_dropped
 test_stop_and_resume
 test_second_mate_gets_its_own_file
 test_install_and_unload
