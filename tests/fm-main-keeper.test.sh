@@ -165,6 +165,21 @@ done
 SH
 chmod +x "$W/standin/claude"
 
+# A stand-in find: inside a keeper pass, while $W/hang-find exists, a walk of
+# the operational inbox (its clean-up of old records) hangs.
+cat >"$W/standin/find" <<SH
+#!/bin/bash
+if [ "\${FM_KEEPER_IN_PASS:-}" = 1 ]; then
+  case " \$* " in
+    *operational-inbox*)
+      : >"$W/find-hung"
+      while [ -e "$W/hang-find" ]; do sleep 0.2; done ;;
+  esac
+fi
+exec /usr/bin/find "\$@"
+SH
+chmod +x "$W/standin/find"
+
 PYTHON_DIR=$(dirname "$(command -v python3)")
 JQ_DIR=$(dirname "$(command -v jq)")
 GIT_DIR_BIN=$(dirname "$(command -v git)")
@@ -622,6 +637,37 @@ test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch() {
   pass "main's claim lock is held only for a bounded time around a launch that hangs, and the launch is accounted for"
 }
 
+# Nothing unbounded runs under main's claim lock: the clean-up of the
+# operational inbox, which walks every old record, hangs here, and a real start
+# made meanwhile still gets the claim and the session lock inside its own
+# start-up limit; the keeper then sees it and starts nothing.
+test_a_hanging_cleanup_never_holds_the_claim_lock() {
+  local home tick hand
+  home=$(new_home hangclean)
+  : >"$W/hang-find"
+  rm -f "$W/find-hung"
+  keeper "$home" tick &
+  tick=$!
+  rex_test_wait_for 150 test -e "$W/find-hung" || { rm -f "$W/hang-find"; fail "the keeper never cleaned the operational inbox"; }
+  env FM_HOME="$home" PATH="$TEST_PATH" "$W/standin/claude" by-hand >/dev/null 2>&1 &
+  hand=$!
+  if ! rex_test_wait_for 150 lock_live "$home"; then
+    rm -f "$W/hang-find"
+    wait "$tick" 2>/dev/null || true
+    kill "$hand" 2>/dev/null
+    fail "a start made while the clean-up hung did not get main's lock within 30 seconds"
+  fi
+  [ -e "$W/hang-find" ] || fail "the clean-up stopped hanging before the start was checked"
+  assert_equals "$hand" "$(lock_pid "$home")" "the start by hand should hold the lock"
+  rm -f "$W/hang-find"
+  wait "$tick" 2>/dev/null || true
+  assert_equals 0 "$(events "$home" started)" "the keeper started main beside a live session"
+  assert_equals 0 "$(launch_windows "$home")" "the keeper opened a window beside a live session"
+  kill "$hand" 2>/dev/null
+  wait "$hand" 2>/dev/null || true
+  pass "a hanging clean-up of the operational inbox never holds main's claim lock, so a real start gets in"
+}
+
 # The same hanging launch under a wall clock that steps backward the whole
 # time: the fence's hold and the launch call's bound are measured on the
 # monotonic clock, so the claim lock is still let go within its bound.
@@ -930,6 +976,7 @@ test_a_lost_start_is_closed_only_while_the_other_owner_holds
 test_the_pass_lock_belongs_to_the_process_doing_the_pass
 test_the_claim_lock_is_held_only_briefly_around_a_hanging_launch
 test_a_backward_wall_clock_does_not_stretch_the_claim_lock
+test_a_hanging_cleanup_never_holds_the_claim_lock
 test_a_launch_whose_answer_is_lost_is_found_not_repeated
 test_a_failed_record_after_launch_keeps_the_window_findable
 test_no_launch_without_its_record

@@ -374,10 +374,17 @@ close_block() {  # <target>
 #                           already holding the Rex session lock, which
 #                           retiring an emptied session takes)
 #   view <session>          the session's view
+#   labeled <session> <name> ids of the session's blocks labeled <name>
 #   rex <args...>           one rex CLI call
+#   owner <home>            lock_owner's state, pid and start time, a line each
 op_dispatch() {
-  local op=${1:-}
+  local op=${1:-} out
   shift || true
+  if [ "$op" = owner ]; then
+    lock_owner "$1"
+    printf '%s\n%s\n%s\n' "$OWNER_STATE" "$OWNER_PID" "$OWNER_INC"
+    return 0
+  fi
   rex_load || return 1
   case "$op" in
     state) fm_backend_rex_agent_state "$1" ;;
@@ -389,6 +396,10 @@ op_dispatch() {
       [ "$(fm_backend_rex_block_presence "$1")" = missing ]
       ;;
     view) fm_backend_rex_session_view "$1" ;;
+    labeled)
+      out=$(fm_backend_rex_session_view "$1") || return 1
+      printf '%s' "$out" | jq -r --arg n "$2" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id'
+      ;;
     rex) fm_backend_rex_cli "$@" ;;
     *) return 2 ;;
   esac
@@ -517,12 +528,19 @@ pending_resolve() {
   return 1
 }
 
+# log_closed <block ids>: log each leftover shell window start_main closed,
+# once the fence is released.
+log_closed() {
+  local husk
+  for husk in $1; do log_event closed-shell "$husk"; done
+}
+
 # start_main: open main's tab and record the pending start. Sets DOWN_REASON
 # and returns 1 when it could not start, and returns 2 when a live session
 # took main's lock first (read again under the fence just before opening).
 DOWN_REASON=
 start_main() {
-  local endpoint sid='' label name view husk state out wid bid target cmd account rc prompt launch
+  local endpoint sid='' label name husks husk closed='' state out wid bid target cmd account rc prompt launch pending
   rex_load || { DOWN_REASON="the Rex adapter could not be loaded"; return 1; }
   fm_backend_rex_tool_check >/dev/null 2>&1 || { DOWN_REASON="the rex command or jq was not found"; return 1; }
   if ! fm_backend_rex_read api call server.status >/dev/null 2>&1; then
@@ -530,6 +548,19 @@ start_main() {
     fm_backend_rex_read api call server.status >/dev/null 2>&1 \
       || { DOWN_REASON="Rex's server was stopped and could not be started"; return 1; }
     log_event rex-server-started
+  fi
+  # The first prompt is Firstmate's operational input, not the captain's:
+  # Claude drops the invisible envelope mark from a launch prompt, so it goes
+  # as the constant doorbell naming a record in this home's operational inbox
+  # (bin/fm-operational-input.sh record), which the dialog mirror and the
+  # Bridge chat recognize and never show as typed by the captain. Writing the
+  # record also cleans out old ones, a walk with no bound, so it is written
+  # here, before any lock is taken; a record left unused is cleaned out later.
+  if ! prompt=$(printf '%s' "$FIRST_PROMPT" \
+    | env FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-operational-input.sh" record session-start 2>/dev/null) \
+    || [ -z "$prompt" ]; then
+    DOWN_REASON="the keeper could not record main's first prompt as operational input"
+    return 1
   fi
   endpoint="$STATE/supervisor-clear/main.endpoint"
   account=ordinary
@@ -559,6 +590,19 @@ start_main() {
         ;;
     esac
   fi
+  # Everything the start needs is worked out before the fence is taken, so
+  # that under it only bounded steps run: the lock's re-read and every Rex
+  # call as fenced_ops, and the few-byte write of the launch record into this
+  # home's own state folder, the same kind of step as taking the fence itself.
+  # Logging, which reads the whole start log, and parsing Rex's answers wait
+  # until the fence is released.
+  name=$(fm_backend_rex_scoped_name "$TAB")
+  label=$(fm_backend_rex_home_label)
+  cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
+  case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
+  cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$prompt")
+  launch="$(now)$$${RANDOM}"
+  pending=$(printf 'at=%s\nlaunch=%s\nsession=%s' "$(now)" "$launch" "$sid")
   if ! still_no_owner; then
     fm_backend_rex_session_unlock
     if [ "$FENCE_FAILED" -eq 1 ]; then
@@ -566,14 +610,17 @@ start_main() {
       return 1
     fi
     [ "$OWNER_STATE" = alive ] && return 2
+    if [ "$OWNER_READ_FAILED" -eq 1 ]; then
+      DOWN_REASON="main's session lock could not be read in time under its claim, so the keeper did not start main"
+      return 1
+    fi
     DOWN_REASON="its session lock is held by a process that could not be identified"
     return 1
   fi
   # Under the fence no session can take main's lock. A block carrying main's
   # label is read here, and closed only while it still holds a bare shell.
-  name=$(fm_backend_rex_scoped_name "$TAB")
   if [ -n "$sid" ]; then
-    view=$(fenced_op view "$sid") || {
+    husks=$(fenced_op labeled "$sid" "$name") || {
       fence_release
       fm_backend_rex_session_unlock
       DOWN_REASON="Rex session $sid could not be read"
@@ -588,59 +635,49 @@ start_main() {
           fenced_op shut "$(fm_backend_rex_target "$sid" "$husk")" >/dev/null 2>&1 || {
             fence_release
             fm_backend_rex_session_unlock
+            log_closed "$closed"
             DOWN_REASON="a leftover window labeled as main could not be closed"
             return 1
           }
-          log_event closed-shell "$husk"
+          closed="$closed $husk"
           ;;
         *)
           fence_release
           fm_backend_rex_session_unlock
+          log_closed "$closed"
           DOWN_REASON="a window labeled as main is open with something other than a shell in it ($state), so the keeper will not start a second"
           return 1
           ;;
       esac
     done <<EOF
-$(printf '%s' "$view" | jq -r --arg n "$name" '(.windows // [])[]?.layers[]?.blocks[]? | select(.label == $n) | .block_id' 2>/dev/null)
+$husks
 EOF
   fi
-  # The first prompt is Firstmate's operational input, not the captain's:
-  # Claude drops the invisible envelope mark from a launch prompt, so it goes
-  # as the constant doorbell naming a record in this home's operational inbox
-  # (bin/fm-operational-input.sh record), which the dialog mirror and the
-  # Bridge chat recognize and never show as typed by the captain.
-  if ! prompt=$(printf '%s' "$FIRST_PROMPT" \
-    | env FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-operational-input.sh" record session-start 2>/dev/null) \
-    || [ -z "$prompt" ]; then
+  if ! write_pending "$pending"; then
     fence_release
     fm_backend_rex_session_unlock
-    DOWN_REASON="the keeper could not record main's first prompt as operational input"
-    return 1
-  fi
-  cmd=(/usr/bin/env "PATH=$PATH" "FM_HOME=$FM_HOME")
-  case "$account" in ordinary|'') ;; *) cmd+=("CLAUDE_CONFIG_DIR=$account") ;; esac
-  cmd+=("$FM_ROOT/bin/fm-claude-main.sh" "$prompt")
-  launch="$(now)$$${RANDOM}"
-  if ! write_pending "$(printf 'at=%s\nlaunch=%s\nsession=%s' "$(now)" "$launch" "$sid")"; then
-    fence_release
-    fm_backend_rex_session_unlock
+    log_closed "$closed"
     DOWN_REASON="the keeper could not record the start it was about to make, so it made none"
     return 1
   fi
-  log_event started "launch:$launch"
   rc=0
   if [ -n "$sid" ]; then
     out=$(fenced_op rex window new -s "$sid" "$TAB-k$launch" --focus=false --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+  else
+    out=$(fenced_op rex new "$label" --window "$TAB-k$launch" --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
+  fi
+  fence_release
+  fm_backend_rex_session_unlock
+  log_closed "$closed"
+  log_event started "launch:$launch"
+  if [ -n "$sid" ]; then
     wid=$(printf '%s' "$out" | jq -r '.window_id // empty' 2>/dev/null)
     bid=$(printf '%s' "$out" | jq -r '.block_ids[0] // empty' 2>/dev/null)
   else
-    out=$(fenced_op rex new "$(fm_backend_rex_home_label)" --window "$TAB-k$launch" --cwd "$FM_HOME" --shell none --json -- "${cmd[@]}" 2>/dev/null) || rc=$?
     sid=$(printf '%s' "$out" | jq -r '.session_id // empty' 2>/dev/null)
     wid=$(printf '%s' "$out" | jq -r '.initial_windows[0].window_id // empty' 2>/dev/null)
     bid=$(printf '%s' "$out" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
   fi
-  fence_release
-  fm_backend_rex_session_unlock
   if [ "$rc" -ne 0 ] || [ -z "$bid" ] || [ -z "$sid" ]; then
     # Rex's answer was lost or refused: the launch record stays, and a later
     # pass finds the window by its label or counts the failed start.
@@ -816,7 +853,7 @@ mates_status() {
 # alive_pass: main's lock has a live owner (lock_owner just said so). Sets
 # state, reason, pid, json, and word.
 alive_pass() {
-  local where sampled
+  local where sampled lost
   pid=$OWNER_PID
   printf '%s\n' "$t" > "$DIR/.alive-at.tmp" && mv -f "$DIR/.alive-at.tmp" "$DIR/alive-at"
   ready_for "$FM_HOME" "$OWNER_PID"
@@ -854,17 +891,23 @@ alive_pass() {
         # Another session won. Under the fence the lock cannot change hands,
         # so the owner and where it runs are read once more there, and the
         # keeper's window is closed only while both still hold.
+        # The log is written, and the record dropped, after the fence is
+        # released: logging reads the whole start log.
         sampled=$OWNER_PID
         if fence_take; then
-          lock_owner "$FM_HOME"
+          lost=0
+          fenced_lock_owner "$FM_HOME"
           if [ "$OWNER_STATE" = alive ] && [ "$OWNER_PID" = "$sampled" ] \
             && [ "$(fenced_op where "$OWNER_PID" "$target")" = out ] \
             && fenced_op close "$target" >/dev/null 2>&1; then
-            log_event lost-to-other "pid $OWNER_PID holds the lock"
-            rm -f -- "$DIR/pending"
+            lost=1
           fi
           fence_release
           OWNER_PID=$sampled
+          if [ "$lost" -eq 1 ]; then
+            log_event lost-to-other "pid $OWNER_PID holds the lock"
+            rm -f -- "$DIR/pending"
+          fi
         fi
         ;;
       *)
@@ -892,9 +935,28 @@ FENCE_FAILED=0
 still_no_owner() {
   FENCE_FAILED=0
   fence_take || { FENCE_FAILED=1; return 1; }
-  lock_owner "$FM_HOME"
+  fenced_lock_owner "$FM_HOME"
   [ "$OWNER_STATE" = gone ] && return 0
   fence_release
+  return 1
+}
+
+# fenced_lock_owner <home>: lock_owner, read under the fence as a fenced_op
+# (it reads processes, which can stall), so it is bounded like a Rex call.
+# A read that fails or does not fit leaves OWNER_STATE unclear and
+# OWNER_READ_FAILED=1, which never counts as a lock with no owner.
+OWNER_READ_FAILED=0
+fenced_lock_owner() {
+  local out st pid inc
+  OWNER_READ_FAILED=0
+  OWNER_STATE=unclear OWNER_PID='' OWNER_INC=''
+  if out=$(fenced_op owner "$1"); then
+    { IFS= read -r st; IFS= read -r pid; IFS= read -r inc; } <<<"$out"
+    case "$st" in
+      alive|gone|unclear) OWNER_STATE=$st OWNER_PID=$pid OWNER_INC=$inc; return 0 ;;
+    esac
+  fi
+  OWNER_READ_FAILED=1
   return 1
 }
 
@@ -902,7 +964,7 @@ still_no_owner() {
 # live owner. Every close happens under the fence, with the window's state
 # read again there; a failed start is counted only once its window is gone.
 pending_no_owner() {
-  local block_state prc=0
+  local block_state prc=0 failed
   target=$(kv "$DIR/pending" target)
   pending_at=$(kv "$DIR/pending" at)
   if [ -z "$target" ]; then
@@ -925,31 +987,39 @@ pending_no_owner() {
   fi
   case "$block_state" in
     missing|dead)
+      # Under the fence only the window is read and closed; the failure is
+      # logged, and the record dropped, once the fence is released, so a pass
+      # ended in between leaves the record for the next pass to count.
       still_no_owner || return 0
+      failed=
       block_state=$(fenced_op state "$target") || block_state=unreadable
       case "$block_state" in
-        missing)
-          log_event failed "${pending_at:-$t} its window closed before its session started"
-          rm -f -- "$DIR/pending"
-          ;;
+        missing) failed="its window closed before its session started" ;;
         dead)
           if fenced_op close "$target" >/dev/null 2>&1; then
-            log_event failed "${pending_at:-$t} Claude exited before its session started"
-            rm -f -- "$DIR/pending"
+            failed="Claude exited before its session started"
           fi
           ;;
       esac
       fence_release
+      if [ -n "$failed" ]; then
+        log_event failed "${pending_at:-$t} $failed"
+        rm -f -- "$DIR/pending"
+      fi
       ;;
     *)
       if [ $((t - ${pending_at:-0})) -lt "$START_SECONDS" ]; then
         state=starting reason=
       elif still_no_owner; then
+        failed=
         if fenced_op close "$target" >/dev/null 2>&1; then
-          log_event failed "${pending_at:-$t} no session took the lock within $START_SECONDS seconds"
-          rm -f -- "$DIR/pending"
+          failed="no session took the lock within $START_SECONDS seconds"
         fi
         fence_release
+        if [ -n "$failed" ]; then
+          log_event failed "${pending_at:-$t} $failed"
+          rm -f -- "$DIR/pending"
+        fi
       fi
       ;;
   esac
