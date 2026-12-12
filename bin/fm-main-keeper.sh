@@ -65,8 +65,11 @@
 # The contract is ripplez docs/BOARDS.md "Firstmate and the Bridge: who is
 # right about what", version 1: every field is written, null where it has no
 # value. `ready` is can_receive, cannot_receive, or unknown from `fm-inbox.sh
-# ready`, or null when that failed. `conversation` comes from the lock,
-# state/start-page.json (bin/fm-session-start.sh) for the same lock owner, and
+# ready`, read for the same lock owner the pass observed (an owner change
+# between the two reads reads as not-listening, with no conversation), or null
+# when that failed. `conversation` comes from the lock, a version 1
+# state/start-page.json (bin/fm-session-start.sh) of the same lock owner with
+# a well-formed past `began_at` (any other record reads as not known), and
 # bin/fm-context-size.sh on main's own endpoint record or on main's record of
 # the second mate (state/<id>.meta). A second mate is never `starting` or
 # `stopped`: the keeper does not start mates.
@@ -140,6 +143,35 @@ kv() {  # <file> <key>
 ready_json() {
   env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_SUPERVISION_MODEL \
     FM_HOME="$1" "$SCRIPT_DIR/fm-inbox.sh" ready 2>/dev/null
+}
+
+# ready_for <home> <owner-pid>: sets READY_JSON to `fm-inbox.sh ready` for
+# that home, read for the same lock owner this pass observed. When its own lock
+# read names another owner it is read once more, and if it still does,
+# READY_JSON is empty and READY_SPLIT=1: readiness from one owner is never
+# reported for another.
+READY_SPLIT=0
+READY_JSON=
+ready_for() {
+  local json n
+  READY_SPLIT=0
+  READY_JSON=
+  for n in 1 2; do
+    json=$(ready_json "$1")
+    if printf '%s' "$json" | python3 -I -c '
+import json, sys
+try:
+    row = json.load(sys.stdin)
+    pid = row["lock"]["pid"]
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(pid, int) and not isinstance(pid, bool) and str(pid) == sys.argv[1] else 1)' "$2" 2>/dev/null; then
+      READY_JSON=$json
+      return 0
+    fi
+    [ "$n" -eq 2 ] || sleep 1
+  done
+  READY_SPLIT=1
 }
 
 # ready_word <json>: can_receive | cannot_receive | unknown, or empty.
@@ -473,7 +505,7 @@ write_status() {
     ctx=$("$SCRIPT_DIR/fm-context-size.sh" "$record" 2>/dev/null || true)
   fi
   python3 -I - "$home/state" "$mate" "$state" "$reason" "$since" "$word" "$pid" "$ctx" <<'PY'
-import json, os, sys, tempfile, time
+import calendar, json, os, sys, tempfile, time
 state_dir, mate, state, reason, since, word, pid, ctx = sys.argv[1:9]
 now = int(time.time())
 def iso(t):
@@ -485,11 +517,23 @@ if pid.isdigit():
     try:
         with open(os.path.join(state_dir, "start-page.json")) as fh:
             record = json.load(fh)
-        if record.get("lock_pid") == int(pid):
-            began = record.get("began_at") if isinstance(record.get("began_at"), str) else None
+        # Only a version 1 record of this very lock owner counts, and only
+        # fields of the right shape: a time in the past as ISO 8601 UTC, and
+        # a true or false read. Anything else reads as not known.
+        lp = record.get("lock_pid")
+        if (record.get("v") == 1 and isinstance(lp, int) and not isinstance(lp, bool)
+                and lp == int(pid)):
+            b = record.get("began_at")
+            if isinstance(b, str) and len(b) == 20:
+                try:
+                    bt = calendar.timegm(time.strptime(b, "%Y-%m-%dT%H:%M:%SZ"))
+                    if bt <= now + 60:
+                        began = b
+                except ValueError:
+                    pass
             rp = record.get("read_page")
             read_page = rp if isinstance(rp, bool) else None
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, OverflowError):
         pass
     try:
         row = json.loads(ctx) if ctx else {}
@@ -535,12 +579,21 @@ mate_status() {
   lead=$(home_lead "$home") || return 0
   [ -n "$lead" ] || return 0
   lock_owner "$home"
-  json=$(ready_json "$home")
+  READY_SPLIT=0
+  if [ "$OWNER_STATE" = alive ]; then
+    ready_for "$home" "$OWNER_PID"
+    json=$READY_JSON
+  else
+    json=$(ready_json "$home")
+  fi
   word=$(ready_word "$json")
   case "$OWNER_STATE" in
     alive)
       pid=$OWNER_PID
-      if [ "$word" = can_receive ]; then
+      if [ "$READY_SPLIT" -eq 1 ]; then
+        pid='' word=unknown
+        state=not-listening reason="its session lock changed hands while it was being read"
+      elif [ "$word" = can_receive ]; then
         state=working reason=
       else
         state=not-listening reason=$(not_listening_reason "$json")
@@ -575,7 +628,15 @@ alive_pass() {
   local where
   pid=$OWNER_PID
   printf '%s\n' "$t" > "$DIR/.alive-at.tmp" && mv -f "$DIR/.alive-at.tmp" "$DIR/alive-at"
-  json=$(ready_json "$FM_HOME")
+  ready_for "$FM_HOME" "$OWNER_PID"
+  json=$READY_JSON
+  if [ "$READY_SPLIT" -eq 1 ]; then
+    # The lock changed hands while it was being read: report nothing about a
+    # conversation or readiness that may belong to another owner.
+    word=unknown pid=
+    state=not-listening reason="its session lock changed hands while it was being read"
+    return 0
+  fi
   word=$(ready_word "$json")
   if [ -f "$DIR/pending" ]; then
     target=$(kv "$DIR/pending" target)
@@ -732,7 +793,7 @@ cmd_tick() {
 
   local lead
   if lead=$(home_lead "$FM_HOME") && [ -n "$lead" ]; then
-    [ -n "$pid" ] || word=$(ready_word "$(ready_json "$FM_HOME")")
+    [ -n "$pid" ] || [ "$READY_SPLIT" -eq 1 ] || word=$(ready_word "$(ready_json "$FM_HOME")")
     write_status "$FM_HOME" "$lead" "$state" "$reason" "$word" "$pid" "$STATE/supervisor-clear/main.endpoint"
   fi
   mates_status

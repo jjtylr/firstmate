@@ -25,6 +25,7 @@
 #   - three failures in an hour, and six in a day, stop it as down with the
 #     reason; the hour or the day passing, and a note from the Bridge (sent
 #     any time after main went down), end that
+#   - the conversation is read only from a sound start-page record
 #   - a damaged start log is ignored and dropped by the next write
 #   - stop on purpose ends main and holds it; resume ends that
 #   - install and unload write and remove the plist and call launchctl once each
@@ -280,6 +281,28 @@ test_killed_main_is_back_once_and_handles_a_queued_wake() {
     || fail "the new session did not handle the wake queued before the kill"
   assert_not_contains "$(cat "$home/standin.drain.$first" 2>/dev/null)" "$key" "the killed session had already seen the wake"
   pass "killed, main is back once (Rex's server too) and handles the wake queued before the kill"
+}
+
+test_the_conversation_is_read_only_from_a_sound_record() {
+  local home pid rec
+  home=$(new_home record)
+  start_and_settle "$home"
+  pid=$(lock_pid "$home")
+  rec="$home/state/start-page.json"
+  check() {  # <json> <expected began_at> <what>
+    printf '%s\n' "$1" >"$rec"
+    keeper "$home" tick
+    assert_equals "$2" "$(status_field "$home" 'd["conversation"]["began_at"]')" "$3"
+  }
+  check "{\"v\": 2, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" None "a record of an unknown version was trusted"
+  check "{\"v\": 1, \"began_at\": \"yesterday\", \"read_page\": true, \"lock_pid\": $pid}" None "a began_at that is not a time was trusted"
+  check "{\"v\": 1, \"began_at\": \"2999-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" None "a began_at in the future was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": \"yes\", \"lock_pid\": \"$pid\"}" None "a record naming its owner as a string was trusted"
+  check "{\"v\": 1, \"began_at\": \"2026-01-01T00:00:00Z\", \"read_page\": true, \"lock_pid\": $pid}" 2026-01-01T00:00:00Z "a sound record was not read"
+  assert_equals True "$(status_field "$home" 'd["conversation"]["read_page"]')" "a sound record's read was not reported"
+  kill "$pid" 2>/dev/null
+  rex_test_wait_for 100 lock_gone "$home" || true
+  pass "the conversation is reported only from a version 1 record of the same owner, with a well-formed past start"
 }
 
 test_a_start_by_hand_at_the_same_moment_leaves_one_session() {
@@ -635,6 +658,7 @@ SH
 }
 
 test_killed_main_is_back_once_and_handles_a_queued_wake
+test_the_conversation_is_read_only_from_a_sound_record
 test_a_start_by_hand_at_the_same_moment_leaves_one_session
 test_an_unreadable_window_is_not_proof_another_start_won
 test_a_session_taking_the_lock_mid_pass_is_not_closed
