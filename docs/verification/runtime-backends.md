@@ -3186,7 +3186,7 @@ Write order is not the cause: T3 starts a thread's Codex session with `thread/st
 ## Bridge
 
 The `bridge` backend ([`bridge-backend.md`](../bridge-backend.md)) was verified on 2026-12-11 on macOS arm64 with Claude Code 2.1.346, claude-agent-sdk 0.2.190, treehouse 3.1.2, and the builder runner from ripplez at 3a20e5bb (contract `1`).
-Both checks ran in an isolated Firstmate home with its own state, config, fleet ledger, scratch project, and Treehouse pool, against a disposable Bridge: the ripplez plane from a private clone under uvicorn on a spare loopback port, with the memory board store, no database, and a roster fixture naming that home `main`.
+Both checks ran on the Mac that runs the live Bridge, in an isolated Firstmate home with its own state, config, fleet ledger, scratch project, and Treehouse pool, against a disposable Bridge: the ripplez plane from a private clone under uvicorn on a spare loopback port, with the memory board store, no database, and a roster fixture naming that home `main`.
 Nothing registered with, posted to, or restarted a live Bridge.
 
 ### Real start
@@ -3202,6 +3202,7 @@ spawned brl1 harness=claude kind=scout window=fm-brl1 worktree=<leased slot> acc
 ```
 
 The runner's state read `"turn":"idle","bridge":"registered"` with the SDK session id, its transcript ended `[assistant] ready` then `[result] success (completed)`, and the disposable Bridge's `GET /api/builds` held one record for `brl1` in home `main` with the same SDK session id, incarnation, and an `idle` reading.
+The task id `brl1` is four characters: the runner at 3a20e5bb redacted every environment value longer than eight characters from its registration, the task id and worktree included, so a real-length id would not have registered there; ripplez fixed that in jjtylr/ripplez#682, and the supervision check below registers a twelve-character id.
 The runner's own log named one inherited token-shaped variable it left out of the session's environment.
 Teardown closed the runner and the CLI; neither pid was running afterwards.
 
@@ -3219,7 +3220,9 @@ While the call ran, the runner recorded the CLI, the hook's `sleep 600` (its own
 ```
 
 `fm-teardown.sh brl2 --force` took 31 s; it reaped nothing, because the runner's close had already ended every process, and it then returned the slot (`Worktree returned to pool.`).
-Afterwards none of the runner, the CLI, the shell, or either `sleep` was running.
+Teardown returns the slot only after the adapter's close proof passes, and that proof requires every recorded process, both `sleep`s included, to be gone; the reaper that runs between the two printed no `reaping leaked worktree process(es)` line, so nothing of the build was left in the worktree when the slot went back.
+A `ps` afterwards found none of the runner, the CLI, the shell, or either `sleep`.
+`tests/fm-backend-bridge.test.sh` pins the same order portably: its Treehouse stub records, at the return itself, that the runner and a child in a session of its own are both gone.
 `tests/fm-backend-bridge.test.sh` pins the refusal path: an uncertain close names the pids left and keeps the lease and the record, even under `--force`.
 
 ### Bad 1Password reference
@@ -3227,8 +3230,10 @@ Afterwards none of the runner, the CLI, the shell, or either `sleep` was running
 `tests/fm-backend-bridge-token-live.test.sh` runs a bridge spawn whose account names a reference that does not exist through the real token launcher, `op`, and `security`; it is token-free and runs wherever both are installed.
 
 ```text
-ok - fm-spawn --backend bridge with a bad 1Password reference: the real token launcher refuses in 3s, readably, starting and spending nothing
+ok - fm-spawn --backend bridge with a bad 1Password reference: the 1Password read of the bad reference (op read) failed; the real token launcher refused in 2s (deadline 20s), readably, with no Claude call, no runner, no lease and no record
 ```
+
+It passes only on a real bad-reference read: a missing service-account Keychain item stops the launcher before it reads the reference, so that is reported as a skip, not a pass.
 
 ### Supervision
 

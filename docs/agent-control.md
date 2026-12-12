@@ -199,7 +199,7 @@ The worktree and the task's records are unaffected either way.
 - `exit` and `relaunch` require a backend with a recovery-grade agent-state classifier - tmux, herdr, rex, t3code, and bridge - because without one the "the agent stopped" postcondition cannot be proven.
   zellij, orca, cmux, and paseo are refused rather than reported as successful blind.
 - On t3code, `exit` refuses before anything is sent: a T3 thread has no composer for a typed exit command, and T3's `/mcp` tools offer no session stop.
-- On bridge, `exit` is the builder runner's `close`, confirmed only when the runner reports a clean close and no process it recorded still runs; an uncertain close refuses with the pids it left ([`bridge-backend.md`](bridge-backend.md#lifecycle)).
+- On bridge, `exit` is the builder runner's `close`, and it claims the agent stopped only on positive proof of a clean close by the recorded runner with nothing it recorded still running, whether the runner was running or already gone; anything less, an uncertain close, a runner killed without one, or a missing state file, refuses saying why ([`bridge-backend.md`](bridge-backend.md#lifecycle)).
 - `relaunch` additionally requires a backend that can host a replacement agent - tmux, herdr, rex, and bridge.
   On bridge, `--fresh-conversation` starts the replacement runner on a new SDK session, and a relaunch without it resumes the recorded one.
   t3code is refused before anything is stopped: a T3 thread keeps its conversation, so a new turn or a provider change on it continues the same agent rather than launching a fresh one.
@@ -238,4 +238,4 @@ The empirical basis for each adapter's value is the `harness-adapters` skill's v
 - `tests/fm-control-herdr-smoke.test.sh` - the second state-verified backend against the real herdr binary, on an isolated throwaway lab session.
 - `tests/fm-backend-rex.test.sh` and `tests/fm-backend-rex-smoke.test.sh` - the Rex classifier and absence proof against a stateful fake CLI and a private test server; [`docs/verification/runtime-backends.md`](verification/runtime-backends.md#rex) records the live `interrupt`, `exit`, endpoint-gone, and reclaim runs.
 - `tests/fm-backend-t3code.test.sh` - the t3code exit and relaunch refusals and the native interrupt against a fake T3 server.
-- `tests/fm-backend-bridge.test.sh` - the bridge interrupt, confirmed close, uncertain-close refusal, and fresh and resumed relaunch against a fake builder runner.
+- `tests/fm-backend-bridge.test.sh` - the bridge interrupt, the close proof and each of its refusals, and fresh and resumed relaunch against a fake builder runner.

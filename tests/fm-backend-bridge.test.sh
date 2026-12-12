@@ -337,7 +337,7 @@ test_record_private_with_tracing() {
   printf '%s on\n' "$$" > "$STATE/.trace-context-effective"
   out=$( (umask 022; br_spawn) ); rc=$?
   br_track
-  expect_code 0 "$rc" "a traced bridge spawn$'\n'$out"
+  expect_code 0 "$rc" "a traced bridge spawn"$'\n'"$out"
   grep -Eq '^traceparent=00-[0-9a-f]{32}-[0-9a-f]{16}-01$' "$STATE/$ID.meta" || fail "the record carries the trace: $(cat "$STATE/$ID.meta")"
   [ "$(jq -r .env.TRACEPARENT "$C/fake.log")" != null ] || fail "the runner's environment carries the trace"
   [ "$(jq -r .meta_mode "$C/fake.log")" = 0o600 ] || fail "the record is mode 600 as the runner starts, tracing on: $(jq -r .meta_mode "$C/fake.log")"
@@ -353,6 +353,23 @@ test_secondmate_refused() {
   assert_contains "$out" "backend=bridge does not support --secondmate" "the secondmate refusal is readable"
   assert_absent "$STATE/$ID.meta" "a refused secondmate records nothing"
   pass "fm-spawn --backend bridge --secondmate: refused by the capability row"
+}
+
+test_remote_secondmate_refused() {
+  local out rc
+  br_case refuse-remote rm
+  printf '%s\n' "- rmate$RUN_TAG - a remote mate (host: farhost; root: /r; home: /r/h; scope: tests; projects: none; added 2026-12-12)" > "$DATA/secondmates.md"
+  for tool in ssh scp rsync; do
+    printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" %s "$*" >> %q\nexit 0\n' "$tool" "$C/remote.log" > "$FB/$tool"
+    chmod +x "$FB/$tool"
+  done
+  out=$(br_env "$ROOT/bin/fm-spawn.sh" "rmate$RUN_TAG" --secondmate --backend bridge 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "a remote bridge secondmate must refuse"$'\n'"$out"
+  assert_contains "$out" "a remote secondmate runs only on the herdr or rex backend, not 'bridge'" "the remote refusal is readable"
+  [ ! -s "$C/remote.log" ] || fail "a refused remote secondmate makes no remote call, sync or launch: $(cat "$C/remote.log")"
+  [ ! -s "$C/fake.log" ] || fail "no runner starts"
+  assert_absent "$STATE/rmate$RUN_TAG.meta" "a refused remote secondmate records nothing"
+  pass "fm-spawn --backend bridge on a remote secondmate: refused by the capability row before any remote call, sync or launch"
 }
 
 test_long_folder_refused() {
@@ -382,57 +399,87 @@ test_control_and_crew_state() {
   assert_contains "$out" "state: working" "crew state reads a working runner as working"
   assert_contains "$out" "bridge-native" "crew state names the runner's own state as its source"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" interrupt 2>&1); rc=$?
-  expect_code 0 "$rc" "interrupt$'\n'$out"
+  expect_code 0 "$rc" "interrupt"$'\n'"$out"
   assert_contains "$out" "cancel=was=working" "the interrupt reaches the socket and ends the working turn"
   [ "$(br_state .turn)" = stopped ] || fail "the interrupted turn is stopped"
   br_run 'fm_backend_send_text_submit bridge "$1" "HOLD again" 1 0 0 >/dev/null; fm_backend_send_key bridge "$1" C-c' "$STATE/$ID.bridge" \
     || fail "C-c is an interrupt too"
   [ "$(br_state .turn)" = stopped ] || fail "C-c ends the turn"
   br_run 'fm_backend_send_key bridge "$1" Enter' "$STATE/$ID.bridge" 2>/dev/null && fail "no other key is delivered"
+  # The ordinary steer: fm-send.sh records the message in the task's inbox and
+  # rings the idle runner (its composer verdict reads ready) with the doorbell.
+  out=$(br_env "$ROOT/bin/fm-send.sh" "$ID" "please also check the docs" 2>&1); rc=$?
+  expect_code 0 "$rc" "an fm-send steer to an idle runner"$'\n'"$out"
+  ls "$STATE/$ID.inbox"/*.msg >/dev/null 2>&1 || fail "the steer is a durable inbox record"
+  grep -q 'please also check the docs' "$STATE/$ID.inbox"/*.msg || fail "the inbox record holds the steer"
+  tail -n 1 "$STATE/$ID.bridge/fake-sends.log" | jq -e '.text | contains("instruction") or contains("inbox")' >/dev/null \
+    || fail "the runner got the doorbell line: $(tail -n 1 "$STATE/$ID.bridge/fake-sends.log")"
+  # Escape through fm-send's key path is the runner's interrupt.
+  for _ in $(seq 1 50); do [ "$(br_state .turn)" = idle ] && break; sleep 0.1; done
+  br_run 'fm_backend_send_text_submit bridge "$1" "HOLD for escape" 1 0 0 >/dev/null' "$STATE/$ID.bridge"
+  [ "$(br_state .turn)" = working ] || fail "a held turn is working"
+  out=$(br_env "$ROOT/bin/fm-send.sh" "$ID" --key Escape 2>&1); rc=$?
+  expect_code 0 "$rc" "fm-send --key Escape"$'\n'"$out"
+  [ "$(br_state .turn)" = stopped ] || fail "Escape through fm-send ends the turn: $(br_state .turn)"
   assert_contains "$(br_run 'fm_backend_capture bridge "$1" 5' "$STATE/$ID.bridge")" "[user] HOLD again" "capture reads the transcript"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
-  expect_code 0 "$rc" "exit$'\n'$out"
+  expect_code 0 "$rc" "exit"$'\n'"$out"
   assert_contains "$out" "stopped $ID" "exit stops the runner"
   [ "$(br_state .close)" = clean ] || fail "exit is the runner's clean close"
   [ "$(br_run 'fm_backend_agent_state bridge "$1"' "$STATE/$ID.bridge")" = dead ] || fail "a closed runner reads dead"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
-  expect_code 0 "$rc" "a second exit$'\n'$out"
-  pass "fm-control.sh on bridge: Escape and C-c interrupt through the socket, exit is a confirmed close, crew state reads the runner"
+  expect_code 0 "$rc" "a second exit"$'\n'"$out"
+  pass "fm-control.sh and fm-send.sh on bridge: Escape and C-c interrupt through the socket, an ordinary steer rings an idle runner, exit is a confirmed close, crew state reads the runner"
 }
 
 test_relaunch_fresh_and_resume() {
-  local out rc first
+  local out rc first fresh
   br_case relaunch rl
   out=$(br_spawn); rc=$?
   br_track
   expect_code 0 "$rc" "spawn"$'\n'"$out"
   first=$(br_state .sdk_session_id)
+  [ -n "$first" ] && [ "$first" != null ] || fail "the first start records a session"
+  # The record is the authority for the session to carry on: make it differ
+  # from what the runner's own state file says, as after a session the record
+  # kept while the state file moved on.
+  sed -i.bak "s/^bridge_sdk_session_id=.*/bridge_sdk_session_id=recorded-session-1/" "$STATE/$ID.meta" && rm -f "$STATE/$ID.meta.bak"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "carry on" 2>&1); rc=$?
   br_track
-  expect_code 0 "$rc" "a relaunch without --fresh-conversation$'\n'$out"
-  assert_contains "$(tail -n 1 "$C/fake.log" | jq -r '.argv | join(" ")')" "--resume $first" "it carries on the recorded SDK session"
-  assert_grep "bridge_sdk_session_id=$first" "$STATE/$ID.meta" "the session stays recorded"
+  expect_code 0 "$rc" "a relaunch without --fresh-conversation"$'\n'"$out"
+  assert_contains "$(tail -n 1 "$C/fake.log" | jq -r '.argv | join(" ")')" "--resume recorded-session-1" \
+    "it carries on the session the record names, not the state file's $first"
+  assert_grep "bridge_sdk_session_id=recorded-session-1" "$STATE/$ID.meta" "the session stays recorded"
   [ "$(tail -n 2 "$C/fake.log" | jq -sr '.[0].token_sha256 != .[1].token_sha256')" = true ] || fail "each start gets a new token"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" relaunch --note "fresh" --fresh-conversation 2>&1); rc=$?
   br_track
-  expect_code 0 "$rc" "a relaunch with --fresh-conversation$'\n'$out"
+  expect_code 0 "$rc" "a relaunch with --fresh-conversation"$'\n'"$out"
   case "$(tail -n 1 "$C/fake.log" | jq -r '.argv | join(" ")')" in *--resume*) fail "a fresh conversation starts a new SDK session" ;; esac
-  ! grep -q "bridge_sdk_session_id=$first" "$STATE/$ID.meta" || fail "the fresh session replaces the recorded one"
+  fresh=$(sed -n 's/^bridge_sdk_session_id=//p' "$STATE/$ID.meta" | tail -n 1)
+  [ -n "$fresh" ] || fail "the fresh session is recorded: $(cat "$STATE/$ID.meta")"
+  [ "$fresh" = "$(br_state .sdk_session_id)" ] || fail "the record names the new runner's session"
+  [ "$fresh" != recorded-session-1 ] && [ "$fresh" != "$first" ] || fail "the fresh session differs from every earlier one, got '$fresh'"
   assert_grep "bridge_token_sha256=$(tail -n 1 "$C/fake.log" | jq -r .token_sha256)" "$STATE/$ID.meta" "the record carries the newest token's hash"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" resume 2>&1); rc=$?
   [ "$rc" -ne 0 ] || fail "fm-control resume stays refused"
-  pass "fm-control.sh relaunch on bridge: resumes the recorded SDK session, or starts a new one with --fresh-conversation"
+  br_env "$ROOT/bin/fm-control.sh" "$ID" exit >/dev/null 2>&1 || fail "exit"
+  pass "fm-control.sh relaunch on bridge: resumes the session the record names, or records a new, different one with --fresh-conversation"
 }
 
 test_teardown_clean_and_uncertain() {
   local out rc child folder
   br_case teardown td
-  out=$(br_spawn); rc=$?
+  out=$(FM_BRIDGE_FAKE_CHILD=1 br_spawn); rc=$?
   br_track
   expect_code 0 "$rc" "spawn"$'\n'"$out"
   folder="$STATE/$ID.bridge"
+  # The runner and a child it started in a session of its own: both must be
+  # gone by the time Treehouse gets the slot back.
+  br_state '.pid, .processes[0].pid' > "$C/watch-pids"
+  [ "$(wc -l < "$C/watch-pids" | tr -d ' ')" = 2 ] || fail "the runner and its child are recorded"
   out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
-  expect_code 0 "$rc" "teardown$'\n'$out"
+  expect_code 0 "$rc" "teardown"$'\n'"$out"
+  ! grep -q 'alive at return' "$C/treehouse.log" || fail "the runner and its child must be gone before the slot returns: $(cat "$C/treehouse.log")"
   assert_absent "$folder" "teardown removes the runner's folder"
   assert_absent "$STATE/$ID.meta" "teardown removes the record"
   assert_grep "treehouse return --force $WT" "$C/treehouse.log" "teardown returns the lease"
@@ -444,7 +491,7 @@ test_teardown_clean_and_uncertain() {
   expect_code 0 "$rc" "spawn"$'\n'"$out"
   child=$(br_state '.processes[0].pid')
   out=$(FM_BRIDGE_FAKE_CLOSE=uncertain br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
-  expect_code 1 "$rc" "an uncertain close must refuse teardown, even forced$'\n'$out"
+  expect_code 1 "$rc" "an uncertain close must refuse teardown, even forced"$'\n'"$out"
   assert_contains "$out" "the builder's close was uncertain; pids $child may still hold its worktree; refusing cleanup" "the refusal names the pid left"
   assert_present "$STATE/$ID.meta" "an uncertain close keeps the record"
   ! grep -q 'treehouse return' "$C/treehouse.log" || fail "an uncertain close keeps the lease"
@@ -454,10 +501,10 @@ test_teardown_clean_and_uncertain() {
   # The pid is gone now, but nothing proves the close was clean: the record
   # and lease stay for a person to inspect.
   out=$(br_env "$ROOT/bin/fm-teardown.sh" "$ID" --force 2>&1); rc=$?
-  expect_code 1 "$rc" "an uncertain close stays refused once its pids are gone$'\n'$out"
+  expect_code 1 "$rc" "an uncertain close stays refused once its pids are gone"$'\n'"$out"
   assert_contains "$out" "the builder's close was uncertain" "the refusal still names the uncertain close"
   ! grep -q 'treehouse return' "$C/treehouse.log" || fail "the lease stays"
-  pass "fm-teardown.sh on bridge: a clean close returns the worktree; an uncertain one refuses, naming the pids, and stays refused"
+  pass "fm-teardown.sh on bridge: a clean close ends the runner and a child in its own session before the slot returns; an uncertain one refuses, naming the pids, and stays refused"
 }
 
 # br_refused <label> <out> <rc> <expected line>: exit or teardown refused and
@@ -514,19 +561,62 @@ test_close_needs_positive_proof() {
   pass "bridge exit and teardown each refuse without positive proof: a runner killed without a close, a missing state file, a clean report while a recorded process runs"
 }
 
+# br_view <label>: firstmate's view of the case's build through its normal
+# entry points, with the task id and times taken out: crew state, then the
+# busy, agent and composer readings, then exit's outcome.
+br_view() {
+  local out
+  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
+  printf '%s\n' "$out" | sed -e "s/$ID/<id>/g" -e 's/[0-9][0-9]*s\b/<n>s/g' -e 's/[0-9]\{4\}-[0-9-]*T[0-9:.+Z-]*/<t>/g' \
+    -e "s#$C/#<case>/#g" -e "s#$(cd "$C" && pwd -P)/#<case>/#g"
+  br_run 'printf "%s %s %s\n" "$(fm_backend_busy_state bridge "$1")" "$(fm_backend_agent_state bridge "$1")" "$(fm_backend_composer_state bridge "$1")"' "$STATE/$ID.bridge"
+  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1) || out="refused: $out"
+  printf '%s\n' "$out" | sed -e "s/$ID/<id>/g" -e "s#$C/#<case>/#g" -e "s#$(cd "$C" && pwd -P)/#<case>/#g"
+}
+
 test_bridge_unreachable_same_view() {
-  local out rc
-  br_case unreachable ur
+  local out rc port spid up down
+  # The Bridge up: a stand-in that answers every runner route.
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  python3 - "$port" > "$TMP_ROOT/bridge-up.log" 2>&1 <<'PY' &
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b'{"ok": true, "acked": 0}')
+    def log_message(self, *a):
+        sys.stdout.write(self.path + "\n"); sys.stdout.flush()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  spid=$!
+  mkdir -p "$TMP_ROOT/bridge-up-server"
+  echo "$spid" >> "$TMP_ROOT/bridge-up-server/pids"
+  for _ in $(seq 1 50); do grep -q . "$TMP_ROOT/bridge-up.log" 2>/dev/null && break; python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $port), 0.2)" 2>/dev/null && break; sleep 0.1; done
+
+  br_case bridge-up bu
+  printf 'url=http://127.0.0.1:%s/\n' "$port" > "$CFG/bridge-backend"
+  out=$(br_spawn); rc=$?
+  br_track
+  expect_code 0 "$rc" "a spawn with the Bridge up"$'\n'"$out"
+  for _ in $(seq 1 50); do grep -q '"register' "$STATE/$ID.bridge/fake-bridge.log" 2>/dev/null && break; sleep 0.1; done
+  assert_contains "$(cat "$STATE/$ID.bridge/fake-bridge.log")" '"route": "/api/builds/register", "said": "http 200"' "the runner registers with the Bridge up"
+  up=$(br_view)
+
+  br_case bridge-down bd
   printf 'url=http://127.0.0.1:1/\n' > "$CFG/bridge-backend"
   out=$(br_spawn); rc=$?
   br_track
-  expect_code 0 "$rc" "a spawn with the Bridge down still runs$'\n'$out"
-  assert_contains "$(jq -r '.argv | join(" ")' "$C/fake.log")" "--bridge http://127.0.0.1:1/" "the runner is told where the Bridge is"
-  out=$(br_env "$ROOT/bin/fm-crew-state.sh" "$ID" 2>&1)
-  case "$out" in *"backend unreachable"*|*"target gone"*) fail "firstmate's view does not need the Bridge: $out" ;; esac
-  out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" exit 2>&1); rc=$?
-  expect_code 0 "$rc" "exit with the Bridge down$'\n'$out"
-  pass "bridge: with the Bridge unreachable, spawn, crew state and exit read as they do with it up"
+  expect_code 0 "$rc" "a spawn with the Bridge down still runs"$'\n'"$out"
+  for _ in $(seq 1 50); do grep -q '"register' "$STATE/$ID.bridge/fake-bridge.log" 2>/dev/null && break; sleep 0.1; done
+  assert_contains "$(cat "$STATE/$ID.bridge/fake-bridge.log")" '"route": "/api/builds/register", "said": "unreachable' "the runner really tries to register with the Bridge down"
+  down=$(br_view)
+  kill "$spid" 2>/dev/null || true
+  wait "$spid" 2>/dev/null || true
+
+  assert_equals "$up" "$down" "firstmate's view is the same with the Bridge up and down"
+  assert_contains "$up" "stopped <id>" "and exit closes the runner either way"
+  pass "bridge: firstmate's view (crew state, busy, agent and composer readings, exit) is the same with the Bridge up and down, while the runner really registers or fails to"
 }
 
 test_endpoint_validation() {
@@ -619,7 +709,7 @@ test_open_ask_is_a_wait_on_the_captain() {
   [ "$(jq -c 'select(.event == "task.waiting")' "$STATE/fleet-ledger.jsonl" | wc -l | tr -d ' ')" = 1 ] \
     || fail "an ask still open is recorded once"
   out=$(br_env "$ROOT/bin/fm-control.sh" "$ID" interrupt 2>&1); rc=$?
-  expect_code 0 "$rc" "interrupt$'\n'$out"
+  expect_code 0 "$rc" "interrupt"$'\n'"$out"
   assert_contains "$out" "cancel=was=needs-you" "the interrupt ends the waiting turn"
   br_run 'fm_backend_bridge_ask_sync "$2" "$3" "$4" "$1"' "$folder" "$STATE" "$CFG" "$ID" || fail "the closing read failed"
   assert_equals "{\"event\":\"task.waiting\",\"task\":\"$ID\",\"spec\":\"acme/sample#7\",\"key\":\"bridge:ask:toolu_01Fake-ask_9\",\"on\":null}" \
@@ -718,6 +808,7 @@ BR_TESTS=(
   test_failed_start_cleans_up
   test_record_private_with_tracing
   test_secondmate_refused
+  test_remote_secondmate_refused
   test_long_folder_refused
   test_control_and_crew_state
   test_relaunch_fresh_and_resume

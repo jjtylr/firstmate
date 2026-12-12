@@ -55,7 +55,10 @@ TMPDIR=/tmp
 export TMPDIR
 TMP_ROOT=$(fm_test_tmproot fmsv)
 TMP_ROOT=$(cd "$TMP_ROOT" && pwd -P)
-ID="sv$(printf '%04x' "$(( ($$ + RANDOM) % 65536 ))")"
+# Longer than eight characters, as a real task id is: the runner's redaction
+# replaces any environment value that long, and its registration must still
+# carry the task id whole for the Bridge to take the ask below.
+ID="svbridge$(printf '%04x' "$(( ($$ + RANDOM) % 65536 ))")"
 SPEC='acme/sample#7'
 SERVERS="$TMP_ROOT/servers"
 cleanup() {
