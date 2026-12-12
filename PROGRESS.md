@@ -1,0 +1,170 @@
+# Progress: ripplez #649 run B (items 3 and 4)
+
+Spec: https://github.com/jjtylr/ripplez/issues/649 (read 2026-12-12T07:52:52Z).
+Contract: ripplez `docs/BOARDS.md`, section "Firstmate and the Bridge: who is right about what", at ripplez 0c469d18.
+Build to that text alone.
+The status-file reader is `ripplez/plane/work/mate_status.py`; check a written file with it in a private ripplez clone, never in the live ripplez folder.
+Branch: `fm/649-keep-main`, direct PR to jjtylr/firstmate main, saying `Part of jjtylr/ripplez#649`.
+This file stays on the branch through the reviews; firstmate asks for its removal in one last commit before the merge.
+
+## Done when
+
+- [ ] 3. Start page first in every fresh start's digest
+- [ ] 4. Main keeper and the Bridge status file
+
+## Plan
+
+Read before building either item: the contract section named above (about 150 lines), and the headers of the scripts each item names.
+Shared rules for both items:
+
+- The Bridge's address and the mate's id come from the home's existing `config/bridge-chat` (`url=` and `lead=`; `docs/configuration.md` "Bridge chat" owns the format).
+  Decision: reuse it rather than add a second file holding the same address, so the address has one owner.
+  A home whose `config/bridge-chat` is absent, malformed, or has no `lead=` has no Bridge for these purposes: its start is exactly as today with no new line, and the keeper writes no status file for it.
+  Parse it with the same rules `bin/fm-bridge-chat.py` uses (a line it does not take turns the whole file off); if that parser is reachable as a subcommand, call it rather than parse twice (for example add a read-only `bin/fm-bridge-chat.py address` printing `url` and `lead`, or reuse an existing one).
+- Nothing tracked names a private hostname, a home path, an account, or a person.
+  Captain-facing text in the digest says "the captain", never a name.
+- Tests run only on scratch homes (`FM_HOME`, `state/`, `config/` under a temp dir), a stub HTTP server on 127.0.0.1, a private Rex server through `tests/rex-test-safety.sh`, and a stand-in `claude`.
+  Never the live home, the live Rex server, launchd, or a real model call.
+
+### 3. Start page first in every fresh start's digest
+
+What it does: on a fresh conversation (new session, `/clear`, a second mate's restart) `bin/fm-session-start.sh` fetches `GET <url>/api/mates/<lead>/start-page` and prints it whole as the digest's first section, so the conversation starts from the Bridge's record instead of its own notes.
+
+Approach:
+
+- New small library `bin/fm-start-page-lib.sh` (sourced by `fm-session-start.sh`; the keeper in item 4 reads only the record it leaves):
+  - `fm_start_page_address <config-dir>`: prints `url` and `lead`, or returns 1 when no Bridge is configured (rule above).
+  - `fm_start_page_fetch <url> <lead> <out-file>`: one GET with `curl -sS --max-time 5 --connect-timeout 5`, wrapped in `fm_run_timed 6` from `bin/fm-timeout-lib.sh` so a hung resolver cannot outlive the bound.
+    Read at most 64 KiB.
+    Success only when the status is 200 and the first line is exactly `<!-- ripplez-start-page v1 -->`.
+    Anything else (timeout, refused, non-200, no version, an unknown version, empty body) returns 1 with a short plain reason (`timed out after 5 seconds`, `the Bridge answered 503`, `the page carried no version it knows`), and what was read is not shown: the contract says an unknown version reads as not known.
+- In `bin/fm-session-start.sh`:
+  - New first stage `start-page`, added at the front of `SESSION_START_STAGES` so a truncation banner names it, and run in the child before `lock`.
+    Decision: the page is printed before the lock section because the spec says it is the digest's first section; the fetch is the only network call on the blocking path and the spec gives it 5 seconds, so the header's "no network on the blocking path" paragraph must be patched to name this one bounded exception and why.
+  - It runs for every digest kind: full startup, `--reemit` (a `/clear` or compaction), and a second mate's startup in its own home, because each is a fresh conversation reading the digest.
+    It does not run under `--confirm-read`.
+    A lock-refused (read-only) session still prints the page, since reading it changes nothing.
+  - Section heading `START PAGE (from the Bridge)`, then one framing line: where the captain's notes or this home's notes disagree with the page, the Bridge is right about the captain's cards, answers, outcomes, and what merged and closed; this home is right about its workers and the holds it applied; the inbox is right about messages to act on; correct the note that disagrees.
+    Then the page verbatim.
+  - When the fetch fails: one line only, `START PAGE: the Bridge's start page could not be read (<reason>), so check the Bridge before asking the captain for anything.`
+    When no Bridge is configured: nothing at all.
+  - In `--pointer` mode the page lands in the report file like every other section, never in the hook's printed pointer (Claude cuts hook output).
+    Add one read-check word right after the page (raise the parent's word count from 4 to 5 and give `print_read_check` the new position), so confirming the read covers the page.
+  - In a compact re-emit (no pointer, non-Claude primary) the page is still printed whole: it is at most 6,000 characters by contract and is the point of a fresh start.
+  - Add the page to the read-once contract text so the conversation does not fetch it again.
+  - After the digest, when this session holds the lock, write `state/start-page.json` atomically (temp file, rename): `{"v":1,"at":<epoch>,"source":"<startup|clear|compact|...>","read_page":true|false,"lock_pid":<pid or null>,"session_id":<id or null>}`.
+    `read_page` is true only when the page was printed whole.
+    Item 4 reads it for `conversation.began_at` and `conversation.read_page`.
+    Written only by a lock-holding session, so a refused session never claims the conversation.
+- `AGENTS.md`: two short lines, placed where they belong (section 7 intake and section 10 decisions), patching existing language rather than adding a paragraph:
+  - a released spec firstmate cannot start yet gets its reason recorded when firstmate decides that (`bin/fm-captain-hold.sh hold <id> --on firstmate --reason ...`), and the hold is released when the work starts;
+  - a card's outcome is posted on its board when the thing it asked about is done.
+  Check `bin/fm-captain-hold.sh` help for the exact `--on` values before writing (today `josh|parked|firstmate`).
+- Docs: `docs/configuration.md` "Bridge chat" gains one or two sentences saying the same file names where the start page comes from, with a link to a new short subsection (or `docs/sessionstart-nudge.md`, whichever owns the digest's sections today; check `docs/documentation-audiences.json` before choosing) describing the page section, the 5-second bound, the failure line, and `state/start-page.json`.
+  The script header of `bin/fm-session-start.sh` owns the mechanics; docs point to it.
+
+Test: `tests/fm-session-start-page.test.sh` (new; D5), against a scratch home and a Python stub server on 127.0.0.1 with modes `ok`, `hang` (accepts, never answers), `fail` (500), `noversion`, and `down` (closed port).
+It asserts, by running the real scripts:
+
+- a new session (`bin/fm-sessionstart-run.sh` with a `startup` payload and `FM_SESSIONSTART_POINTER=1`), a `/clear` (`clear` payload after a completed startup, the `--reemit` path), and a second mate's restart (a scratch home carrying `.fm-secondmate-home` and its own `config/bridge-chat` with another `lead=`) each put the page whole, byte for byte, as the first section of the report file, with a read-check word after it, and never in the hook's printed output;
+- `hang`, `fail`, `noversion`, and `down` each give the one fallback line, the start finishes within its bound plus 5 seconds, the lock is acquired exactly as without a Bridge, and a wake queued before the start is presented by the wake-queue section as before;
+- a home with no `config/bridge-chat` prints no page section and no fallback line (the digest has no `START PAGE` text);
+- `state/start-page.json` records `read_page` true after `ok` and false after `hang`.
+Also run by name: `tests/fm-session-start.test.sh`, `tests/fm-sessionstart-nudge.test.sh`, any `tests/fm-sessionstart-run*.test.sh`, and `shellcheck` on every changed script.
+
+### 4. Main keeper and the Bridge status file
+
+What it does: a per-user LaunchAgent, `com.firstmate.main.keep`, runs one firstmate script at login and every two minutes.
+When main's session lock has no live owner, it starts main through `bin/fm-claude-main.sh` in a Rex window and keeps a durable count of failed starts.
+Each run also writes `state/bridge-status.json` for every local home, so the Bridge's In flight row shows whether each mate is up.
+
+New script `bin/fm-main-keeper.sh` (one owner; its header owns the mechanics and `--help`), state under `state/main-keeper/` in main's home:
+
+- `tick`: one pass (what launchd runs).
+  Takes `state/main-keeper/.lock` (mkdir lock, stale after 10 minutes) so two passes never overlap; a pass that cannot take it exits 0.
+  Exits at once in a home carrying `.fm-secondmate-home` (only main is kept).
+- `install [--dir <LaunchAgents dir>]`: writes `~/Library/LaunchAgents/com.firstmate.main.keep.plist` (`ProgramArguments` = this script and `tick`; `RunAtLoad` true; `StartInterval` 120; `EnvironmentVariables` `FM_HOME` and the installing shell's `PATH`; stdout and stderr to `state/main-keeper/launchd.log`), then `launchctl bootstrap gui/<uid> <plist>`.
+  `unload`: `launchctl bootout gui/<uid>/com.firstmate.main.keep` and removes the plist.
+  `FM_KEEPER_LAUNCHCTL` names the `launchctl` to run, so tests use a stand-in; both commands are idempotent.
+- `stop [--reason <text>]`: stops main on purpose.
+  Writes `state/main-keeper/stopped` (time and reason) first, then, only when `bin/fm-session-lock-lib.sh`'s `fm_session_lock_inspect` reads the lock as `held` by a live verified harness, sends that one pid SIGTERM and waits up to 30 seconds for the lock to lose its live owner.
+  Decision: the spec's "one command stops main on purpose" is read as really stopping it; the keeper's own passes never kill or type into a live main, and this command is only ever run by hand.
+  `resume`: removes the marker; the next pass starts main if it is still gone.
+- `status`: prints the keeper's state, the recent start log, and the limit window, for an operator.
+
+What a `tick` decides for main (in this order):
+
+1. Read the lock with `fm_session_lock_inspect "$STATE"`.
+   `held` by a live harness means main is alive: never start, never kill, never type.
+   If a start of ours is pending and the owner is not inside the block we opened (the block's process chain from `fm_backend_rex_live_pids` does not hold the lock pid), close our block (`block close` by its exact recorded id) and record `lost-to-other`: this is "a start that loses the lock to another, such as one typed by hand, closes the window it opened".
+   If the owner is ours, the pending start becomes a success once `fm-inbox.sh ready` says `can_receive` true; a start whose owner holds the lock but is not `can_receive` after 10 minutes is left running (it is alive) and the state reads `not-listening`.
+2. `stopped` marker present: do nothing.
+3. A pending start of ours with no live owner yet: wait while the block's harness is alive and the start is under 5 minutes old; when the block is gone, its harness is gone, or 5 minutes pass, record a failed start (closing our block if it still exists).
+   Claude exiting before its session starts is therefore a failed start.
+4. A success whose session lost its live owner within 10 minutes of starting is recorded once as a short start.
+5. Limits: three failed or short starts within the last hour, or six within the last 24 hours, counted only after the latest `reset` line, mean `down` with the reason, and no start.
+   The way out: the hour (or the day) passing, which ages the records out; or a note from the Bridge in main's inbox (`state/inbox/`, a pending note whose request id starts `bridge-`, newer than the latest counted start), which appends a `reset` line.
+   The log is `state/main-keeper/starts.log`, one line per event (`<epoch> <event> <detail>`), so the count survives a restart of the Mac.
+6. Otherwise, with no live owner: start main.
+   - Rex server: `rex --autostart=false api call server.status`; when unreachable, `rex server start` (the adapter's `fm_backend_rex_bin` finds the CLI; `REX_SERVER` in the environment selects a non-default server, which is how tests point at their private one).
+   - Window: in the Rex session of main's last recorded endpoint (`state/supervisor-clear/main.endpoint`, `backend=rex`, `target=<session>:<block>`) when that session still exists, else in the home's labeled session through the adapter's existing adopt-or-create path (`fm_backend_rex_create_task`).
+     The tab is labeled `firstmate`, and its block gets the home-scoped label (`fm_backend_rex_scoped_name main`).
+     Before opening, an existing block with that label whose agent state is a bare shell (`fm_backend_rex_agent_state` = `dead`, as after Rex restores a session) is closed; one that is alive or ambiguous is left alone and nothing is started this pass.
+     So a restored window holding only a shell is never taken for main.
+   - Command: `rex window new -s <session> firstmate --focus=false --cwd <home> --json -- /usr/bin/env PATH=<keeper's PATH> FM_HOME=<home> [CLAUDE_CONFIG_DIR=<recorded account>] <root>/bin/fm-claude-main.sh '<first prompt>'`.
+     Decision: `PATH` is pinned to the keeper's own (captured at install) so the `claude` that runs is the one the operator's shell found, and so a test's stand-in `claude` cannot be bypassed by the login shell's path order.
+     Decision: `CLAUDE_CONFIG_DIR` is passed only when `main.endpoint` recorded an account other than `ordinary`, so main keeps the account it last ran on; model and flags are whatever `bin/fm-claude-main.sh` gives with no arguments, unchanged.
+     Decision: one short first prompt is passed through (`fm-claude-main.sh` passes arguments to `claude`), saying the keeper started this session after the last one ended and to take the helm from the start-up report.
+     Without a first turn, main reads nothing, arms no watcher, and never reaches `can_receive`.
+     A prompt is an argument, not an account, model, or start flag.
+   - Record the pending start: `state/main-keeper/pending` with the epoch, session, window and block ids.
+
+The status file, written each pass for main's home and each local second mate's home (`data/secondmates.md` entries with a home and no `host:`; a remote mate is skipped), for a home with a Bridge `lead=` only:
+
+- Written whole, atomically (temp file in the same `state/`, then rename), never through a symlinked `state/` or file.
+- `v` 1; `mate` the home's `lead=`; `written_at` now as ISO 8601 UTC with `Z`.
+- `start.state` and `start.reason`:
+  - main: `stopped` (marker, with its reason) when the marker is set and no live owner; `working` when held and `can_receive` is true; `starting` while a start of ours is pending; `not-listening` when held but not `can_receive`, with the reason from `ready`'s `wake_consumer.reason` or posture in plain words; `down` when there is no live owner and the keeper is not starting it (a limit, with "write anything in its chat and it tries again"; or the last start's failure).
+  - a second mate: `working`, `not-listening`, or `down` ("no session holds its lock; main restarts its second mates"), from that home's lock and `ready`; never `starting` or `stopped`, since the keeper does not start mates.
+  - `reason` is always a non-empty string for `down`, `stopped`, `not-listening`, and `null` otherwise.
+- `start.since`: kept in `state/main-keeper/status-since.<mate>` and changed only when `start.state` changes; never after `written_at`.
+- `ready`: from `FM_HOME=<home> bin/fm-inbox.sh ready`'s `can_receive`: `can_receive` for true, `cannot_receive` for false, `unknown` for its unknown, and `null` when the command fails.
+  Decision: the contract says "the word `fm-inbox.sh ready` printed", but `ready` prints JSON; the example's `can_receive` is used for true and the other two words are chosen to match. The Bridge does not show this field.
+- `conversation`: `null` when no live session holds the lock.
+  Otherwise all four fields, each `null` when unknown: `began_at` and `read_page` from `state/start-page.json` (item 3) when its `lock_pid` equals the current lock pid; `context_tokens` (integer) and `context_percent` (0 to 100) from `bin/fm-context-size.sh` on `state/supervisor-clear/main.endpoint` for main, and on main's own record of the mate for a second mate (the same record `bin/fm-supervisor-clear.sh` measures).
+- Every field always written, `null` where it has no value; check one file of each state with `mate_status.read_file` in a private ripplez clone.
+
+Docs: a "Main keeper" subsection in `docs/configuration.md` next to "Bridge signals", with the install, unload, stop, and resume commands, what a pass does, the limits and their way out, and the status file (pointing at the ripplez contract for its fields rather than restating them); one row in `docs/scripts.md`; `docs/rex-backend.md` "Supervisor clear" neighbour gets one line pointing to it.
+`docs/documentation-audiences.json` is updated only if a new prose file is added (none planned).
+
+Test: `tests/fm-main-keeper.test.sh` (new; D6), on a scratch home, a private Rex server from `tests/rex-test-safety.sh` (capability-skip when Rex is absent; the guard's session-label rule may need the test to pre-create an `fm-test-`labeled session recorded as main's last endpoint), and a stand-in `claude` first on the pinned `PATH` that runs the real session start in the scratch home, stays alive, and keeps the watcher beacon fresh so `ready` can say `can_receive`.
+It runs `bin/fm-main-keeper.sh tick` directly (with environment knobs to shorten the 5- and 10-minute waits) and asserts:
+
+- killed (the stand-in's pid ended), the next passes start it again exactly once, and a wake queued before the kill is presented and acknowledged by the new session;
+- a start by hand in the same moment (a second stand-in started outside the keeper that wins the lock) leaves one lock holder and one window: the keeper closes the block it opened;
+- a restored window holding only a shell, carrying main's label, is not taken for main: it is closed and a new start is made;
+- main alive and busy for an hour (time knobs, many passes) starts nothing and never types into its block;
+- a stand-in that exits before its session starts counts as a failed start;
+- three failed starts in an hour give `down` with the reason and no fourth start; an hour passing (a log with older stamps) lets it try again; a Bridge note in the inbox lets it try again; six in a day the same, with the day passing;
+- `stop` ends the stand-in by its pid and no pass starts it; the status file says `stopped`; `resume` lets the next pass start it;
+- `install` and `unload` against a scratch LaunchAgents folder and a stand-in `launchctl` write and remove the plist and call `bootstrap` and `bootout` once each;
+- each status file written passes `mate_status.read_file` from a private ripplez clone (skipped with a note when no clone is available), and a second mate's home gets its own file.
+Also run by name: `tests/fm-backend-rex.test.sh`, `tests/fm-supervisor-clear.test.sh`, `tests/fm-claude-main.test.sh`, and `shellcheck` on every changed script.
+Nothing in this test touches the live home, the live Rex server, launchd, or any process it did not start.
+
+## Decisions
+
+- Reuse `config/bridge-chat` for the Bridge address and mate id (one owner for the address).
+- The page prints before the lock section, as the spec's "first section"; its 5-second fetch is the one network call on the blocking start path.
+- `ready` words: `can_receive`, `cannot_receive`, `unknown`, or null.
+- `stop` really stops main (SIGTERM to the verified lock owner); passes never do.
+- The keeper pins `PATH`, keeps main's recorded account, and passes one first prompt so the new session takes a first turn.
+
+## Open questions for the build
+
+- Whether `rex server start` honors `REX_SERVER` for a private socket; if it does not, the D6 server-restart case uses a stand-in `rex` wrapper for that one call and the plan's note says so.
+- How the stand-in `claude` keeps `fm-inbox.sh ready` at `can_receive` without a real watcher (a fresh `.last-watcher-beat` and `FM_SUPERVISION_MODEL` in the test), to be settled against `fm_watcher_supervision_verdict`.
+
+## Last good commit
+
+None yet (plan only).
