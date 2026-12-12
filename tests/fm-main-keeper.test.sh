@@ -9,7 +9,8 @@
 # live home, the user's Rex server, launchd, or a process this test did not
 # start. Covered:
 #   - killed, main is back once, and a wake queued before the kill is handled
-#   - a start by hand at the same moment leaves one session and one window
+#   - a start by hand at the same moment leaves one session and one window;
+#     a window whose processes cannot be read is no proof another start won
 #   - a restored window holding only a shell is not taken for main; one with
 #     something else running in it stops the start
 #   - Rex's server stopped is started again
@@ -53,6 +54,10 @@ W=$REX_TEST_WORK
 mkdir -p "$W/rexbin"
 cat >"$W/rexbin/rex" <<SH
 #!/usr/bin/env bash
+case " \$* " in
+  *" block call "*" process "*)
+    [ ! -e "$W/fail-process-read" ] || { echo "error: test: process read refused" >&2; exit 1; } ;;
+esac
 case " \$* " in
   *" server start "*)
     "$REX_TEST_REAL" --autostart=false server run --listen "$REX_TEST_ENDPOINT" \
@@ -272,6 +277,30 @@ test_a_start_by_hand_at_the_same_moment_leaves_one_session() {
   pass "a start by hand at the same moment leaves one session and one window"
 }
 
+test_an_unreadable_window_is_not_proof_another_start_won() {
+  local home hand
+  home=$(new_home unreadable)
+  printf 'slow\n' >"$home/standin-mode"
+  keeper "$home" tick
+  [ -f "$home/state/main-keeper/pending" ] || fail "the keeper did not start main"
+  env FM_HOME="$home" PATH="$TEST_PATH" "$W/standin/claude" by-hand >/dev/null 2>&1 &
+  hand=$!
+  rex_test_wait_for 150 lock_live "$home" || fail "the start by hand did not take the lock"
+  : >"$W/fail-process-read"
+  keeper "$home" tick
+  keeper "$home" tick
+  rm -f "$W/fail-process-read"
+  assert_equals 0 "$(events "$home" lost-to-other)" "a failed read of the keeper's window was taken as proof another start won"
+  assert_equals 1 "$(main_blocks "$home")" "the keeper closed its window on a failed read"
+  [ -f "$home/state/main-keeper/pending" ] || fail "a failed read discarded the pending start"
+  keeper "$home" tick
+  assert_equals 1 "$(events "$home" lost-to-other)" "once the window could be read, the lost start was not seen"
+  assert_equals 0 "$(main_blocks "$home")" "once the window could be read, the keeper did not close it"
+  kill "$hand" 2>/dev/null
+  wait "$hand" 2>/dev/null || true
+  pass "a window whose processes cannot be read is never taken as proof another start won"
+}
+
 test_a_restored_shell_window_is_not_taken_for_main() {
   local home sid out bid name
   home=$(new_home restored)
@@ -464,6 +493,7 @@ SH
 
 test_killed_main_is_back_once_and_handles_a_queued_wake
 test_a_start_by_hand_at_the_same_moment_leaves_one_session
+test_an_unreadable_window_is_not_proof_another_start_won
 test_a_restored_shell_window_is_not_taken_for_main
 test_a_labeled_window_running_something_else_stops_the_start
 test_busy_main_is_left_alone

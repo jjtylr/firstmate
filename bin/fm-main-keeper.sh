@@ -24,10 +24,13 @@
 #   1. Main's session lock (bin/fm-session-lock-lib.sh fm_session_lock_inspect)
 #      held by a live verified harness means main is alive: the keeper never
 #      starts, kills, or types into it. If a start of the keeper's is pending
-#      and the lock's owner does not run inside the window the keeper opened,
-#      another start won (one typed by hand, say): the keeper closes its own
-#      window and records `lost-to-other`. If the owner is the keeper's, the
-#      start succeeds once `fm-inbox.sh ready` says can_receive.
+#      and Rex shows the lock's owner does not run inside the window the
+#      keeper opened (the window is gone, or its processes were read and the
+#      owner's ancestry never meets them), another start won (one typed by
+#      hand, say): the keeper closes its own window and records
+#      `lost-to-other`. A read that fails proves nothing: the pending start is
+#      kept and nothing is closed. If the owner is the keeper's, the start
+#      succeeds once `fm-inbox.sh ready` says can_receive.
 #      A lock this pass cannot classify is left alone, and nothing is started.
 #   2. state/main-keeper/stopped (from `stop`) means do nothing.
 #   3. A pending start whose session has not taken the lock waits while its
@@ -176,18 +179,35 @@ rex_load() {
   rex_loaded=1
 }
 
-# owner_in_block <pid> <target>: true when <pid> or one of its ancestors is a
-# process of the block.
+# owner_in_block <pid> <target>: prints `in` when <pid> or one of its
+# ancestors is a process of the block, `out` only on positive evidence that it
+# is not (the block is gone, or its processes were read and the pid's whole
+# ancestry was walked without meeting one), and `unknown` when either read
+# failed. Only `out` lets a pass close the block it opened.
 owner_in_block() {
-  local pid=$1 live n=0
-  live=$(fm_backend_rex_live_pids "$2") || return 1
-  while [ "$n" -lt 16 ]; do
-    case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
-    jq -en --argjson live "$live" --argjson pid "$pid" '$live | index($pid) != null' >/dev/null 2>&1 && return 0
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  local pid=$1 live n=0 parent
+  if ! live=$(fm_backend_rex_live_pids "$2") || [ -z "$live" ]; then
+    # fm_backend_rex_live_pids runs in a subshell, so read the class again here.
+    fm_backend_rex_process_chain "$2" >/dev/null 2>&1 || true
+    if [ "${FM_BACKEND_REX_READ_CLASS:-}" = missing ]; then
+      printf 'out'
+    else
+      printf 'unknown'
+    fi
+    return 0
+  fi
+  while [ "$n" -lt 32 ]; do
+    case "$pid" in ''|*[!0-9]*) printf 'unknown'; return 0 ;; 0|1) printf 'out'; return 0 ;; esac
+    if jq -en --argjson live "$live" --argjson pid "$pid" '$live | index($pid) != null' >/dev/null 2>&1; then
+      printf 'in'
+      return 0
+    fi
+    parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    case "$parent" in ''|*[!0-9]*) printf 'unknown'; return 0 ;; esac
+    pid=$parent
     n=$((n + 1))
   done
-  return 1
+  printf 'unknown'
 }
 
 close_block() {  # <target>
@@ -460,7 +480,7 @@ mates_status() {
 # ------------------------------------------------------------------ one pass
 
 cmd_tick() {
-  local t pending_at target json word state='' reason='' pid='' ok_at ok_pid limit block_state
+  local t pending_at target json word state='' reason='' pid='' ok_at ok_pid limit block_state where
   t=$(now)
   json=
   word=
@@ -490,23 +510,34 @@ cmd_tick() {
     if [ -f "$DIR/pending" ]; then
       target=$(kv "$DIR/pending" target)
       pending_at=$(kv "$DIR/pending" at)
-      rex_load || true
-      if [ "$rex_loaded" -eq 1 ] && owner_in_block "$OWNER_PID" "$target"; then
-        if [ "$word" = can_receive ]; then
-          log_event ok "pid $OWNER_PID"
-          printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
+      where=unknown
+      ! rex_load || where=$(owner_in_block "$OWNER_PID" "$target")
+      case "$where" in
+        in)
+          if [ "$word" = can_receive ]; then
+            log_event ok "pid $OWNER_PID"
+            printf 'at=%s\npid=%s\n' "$t" "$OWNER_PID" > "$DIR/last-ok"
+            rm -f "$DIR/pending"
+            state=working reason=
+          elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
+            state=starting reason=
+          else
+            state=not-listening reason=$(not_listening_reason "$json")
+          fi
+          ;;
+        out)
+          close_block "$target" || true
+          log_event lost-to-other "pid $OWNER_PID holds the lock"
           rm -f "$DIR/pending"
-          state=working reason=
-        elif [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
-          state=starting reason=
-        else
-          state=not-listening reason=$(not_listening_reason "$json")
-        fi
-      else
-        [ "$rex_loaded" -eq 0 ] || close_block "$target" || true
-        log_event lost-to-other "pid $OWNER_PID holds the lock"
-        rm -f "$DIR/pending"
-      fi
+          ;;
+        *)
+          # Which window the owner runs in could not be read: keep the pending
+          # start, close nothing, and decide on a later pass.
+          if [ "$word" != can_receive ] && [ $((t - ${pending_at:-0})) -lt "$LISTEN_SECONDS" ]; then
+            state=starting reason=
+          fi
+          ;;
+      esac
     fi
     if [ -z "${state:-}" ]; then
       if [ "$word" = can_receive ]; then

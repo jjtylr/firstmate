@@ -16,7 +16,7 @@ This file stays on the branch through the reviews; firstmate asks for its remova
 
 Findings of the first review, numbered as the review numbers them.
 
-- [ ] R1.1. Keeper closes its own main when the Rex read fails
+- [x] R1.1. Keeper closes its own main when the Rex read fails
 - [ ] R1.2. Keeper can close a main that takes the lock mid-pass
 - [ ] R1.3. Pass lock stolen from a live holder
 - [ ] R1.4. Recycled pid of another harness blocks recovery
