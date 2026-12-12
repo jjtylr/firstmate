@@ -57,6 +57,7 @@ A runner that refuses to start, exits, or misses the wait fails the spawn with i
 
 **Steering.** A message (`fm-send.sh`) is a socket `send`; sent mid-turn it joins the turn.
 Escape and Ctrl+C are both the runner's `interrupt`, which ends the turn and keeps the session; the backend has no other keys.
+The Agent SDK fires no `Stop` hook for an interrupt, as a Claude pane fires none for Escape, so `fm-control.sh interrupt` records an ended turn idle the way `fm-send.sh`'s Claude Escape path does (source `fm-interrupt`, no turn-ended notification).
 The composer reads ready when the runner is `idle` or `stopped`.
 
 **Exit and teardown.** `exit` is the runner's `close`, which ends the session and every process the CLI started.
@@ -86,6 +87,19 @@ The runner's pid counts as the runner only while its argument list names this ta
 
 The busy classifier takes the runner's busy and idle as native (`bridge-native`); the worktree's Claude hooks still write the busy generation the watcher's turn-ended notifications use.
 
+## Supervision
+
+Firstmate supervises a Bridge build as it supervises a Claude builder in a pane.
+The hooks spawn writes fire inside the SDK session, because the runner loads the user, project, and local settings: `UserPromptSubmit` opens a busy turn, `Stop` closes it with a turn-ended notification and records background work left running, `StopFailure` closes a failed turn, and `SessionEnd` closes the session.
+
+**An open ask.** While the runner shows a permission ask open (turn `needs-you`, `on` `josh`), the build waits on the captain's answer to the ask's card, not on firstmate:
+
+- `fm-crew-state.sh` reports it `blocked`, source `pane`, naming the ask.
+- The watcher, once a poll, writes the fleet ledger's `task.waiting` with key `bridge:ask:<tool-use id>` and `on` `josh`, and the closing record (`on` null) when the ask ends ([`fleet-ledger.md`](fleet-ledger.md#waits-firstmates-scripts-know)); the key last written is kept in the task folder's `ledger-ask`.
+- The wedge ladder treats the wait as a wait and never reports the quiet transcript as a wedge.
+
+`state/<id>.status` stays the builder's own report; nothing here writes it.
+
 ## Active limits
 
 - Claude ships and scouts only; no secondmates, local or remote, and no other harness.
@@ -95,5 +109,6 @@ The busy classifier takes the runner's busy and idle as native (`bridge-native`)
 
 ## Verification
 
-- `tests/fm-backend-bridge.test.sh` - spawn, control, crew state, relaunch, and teardown through their normal entry points against `tests/bridge-fake-runner.py`, the capability row, every refusal, the account restriction, a contract mismatch, the Bridge unreachable, and an uncertain close.
+- `tests/fm-backend-bridge.test.sh` - spawn, control, crew state, relaunch, and teardown through their normal entry points against `tests/bridge-fake-runner.py`, the capability row, every refusal, the account restriction, a contract mismatch, the Bridge unreachable, an uncertain close, and an open ask's crew state and ledger wait.
+- `tests/fm-backend-bridge-supervision-live-e2e.test.sh` - the hooks spawn really writes, under ripplez's real runner and the real CLI on ripplez's stand-in Messages API, with a disposable Bridge for the ask, compared step by step with the same scenario on the default backend's fake pane; it runs where `FM_BRIDGE_TEST_RIPPLEZ` names a ripplez checkout, spends no tokens, and takes about six minutes.
 - [`verification/runtime-backends.md`](verification/runtime-backends.md#bridge) records the real start, the real teardown, and the bad-reference refusal.

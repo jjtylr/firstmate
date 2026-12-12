@@ -773,10 +773,21 @@ deliver_interrupt() {
     return 0
   fi
   # A Bridge build's runner ends the turn itself and answers which turn it
-  # interrupted (working, needs-you, idle).
+  # interrupted (working, needs-you, idle). The Agent SDK fires no Stop hook
+  # for an interrupt, as a Claude pane fires none for Escape, so an ended turn
+  # is recorded idle the way fm-send's Claude Escape path records it
+  # (source fm-interrupt, no turn-ended notification).
   if [ "$BACKEND" = bridge ]; then
     cancel=$(fm_backend_bridge_native_interrupt "$T") \
       || die "interrupt was not delivered to task $ID on $BACKEND"
+    case "$cancel" in
+      working|needs-you)
+        if [ -f "$STATE/$ID.busy-gen" ]; then
+          "$SCRIPT_DIR/fm-busy-event.sh" apply "$STATE" "$ID" idle \
+            --current-gen --source fm-interrupt --event interrupt >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
     INTERRUPT_ARMED=yes
     INTERRUPT_HAZARD=none
     printf 'was=%s' "${cancel:-unknown}"

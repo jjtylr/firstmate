@@ -397,7 +397,11 @@ fm_backend_bridge_shim_write() {  # <folder> <op-ref>
     printf '#!/bin/sh\n'
     printf '# The launch shim firstmate wrote for this Bridge build (bin/backends/bridge.sh).\n'
     printf 'exec %s launch %s "$@"\n' "$(fm_backend_bridge_quote "$launcher")" "$(fm_backend_bridge_quote "$ref")"
-  } > "$tmp" && chmod 700 "$tmp" && mv -f "$tmp" "$folder/claude" || { rm -f "$tmp"; return 1; }
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! chmod 700 "$tmp" || ! mv -f "$tmp" "$folder/claude"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 fm_backend_bridge_quote() {  # <word>
@@ -484,12 +488,12 @@ fm_backend_bridge_open_ask() {  # <folder>
 # fm_backend_bridge_ask_sync <state-dir> <config-dir> <id> <folder>: keep the
 # fleet ledger's wait for a Bridge build's open ask in step with the runner's
 # state file (docs/fleet-ledger.md, "Waits firstmate's scripts know"). An ask
-# that opens
-# writes task.waiting bridge:ask:<tool-use id> on josh; one that ends, or is
-# replaced by another, writes its closing record. The key last written is kept
-# in <folder>/ledger-ask, so a change is written once and nothing else is read
-# from the ledger's own files. bin/fm-watch.sh calls this once a poll for each
-# bridge task; with config/fleet-ledger absent the ledger writes nothing.
+# that opens writes task.waiting bridge:ask:<tool-use id> on josh; one that
+# ends, or is replaced by another, writes its closing record. The key last
+# written is kept in <folder>/ledger-ask, so a change is written once and
+# nothing else is read from the ledger's own files. bin/fm-watch.sh calls this
+# once a poll for each bridge task; with config/fleet-ledger absent the ledger
+# writes nothing.
 fm_backend_bridge_ask_sync() {  # <state-dir> <config-dir> <id> <folder>
   local state=$1 config=$2 id=$3 folder=$4 now='' was='' ledger
   [ -d "$folder" ] || return 0

@@ -195,6 +195,7 @@ The worktree and the task's records are unaffected either way.
   Orca's terminal API exposes only an interrupt and an Enter, so it can deliver neither Escape nor Ctrl+U.
   T3 Code has no composer, so Escape and Ctrl+C are both a turn interrupt and Ctrl+U is refused.
   A bridge build's runner has no composer either: Escape and Ctrl+C are both its socket `interrupt`, and every other key is refused.
+  The SDK fires no hook for an interrupt, so an ended turn is recorded idle as `fm-send.sh`'s Claude Escape path records it.
 - `exit` and `relaunch` require a backend with a recovery-grade agent-state classifier - tmux, herdr, rex, t3code, and bridge - because without one the "the agent stopped" postcondition cannot be proven.
   zellij, orca, cmux, and paseo are refused rather than reported as successful blind.
 - On t3code, `exit` refuses before anything is sent: a T3 thread has no composer for a typed exit command, and T3's `/mcp` tools offer no session stop.
