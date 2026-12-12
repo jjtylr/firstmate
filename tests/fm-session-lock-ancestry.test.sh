@@ -1820,6 +1820,61 @@ SH
   pass "session-lock: an omp daemon worker is never the session, and a lock pinned to one is stale"
 }
 
+# The owner of a lock is the process incarnation recorded when it was
+# published, never the lock file's time: a backdated or touched file changes
+# nothing, and a pid whose recorded start time differs is a newer process.
+test_lock_owner_is_its_recorded_incarnation_not_the_file_time() {
+  local dir holder start got rc
+  dir="$TMP_ROOT/incarnation"
+  mkdir -p "$dir/state"
+  "$NAMED_CLAUDE" -c 'while :; do sleep 1; done' &
+  holder=$!
+  inspect() {
+    env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID bash -c '
+      . "$0/bin/fm-wake-lib.sh"; . "$0/bin/fm-session-lock-lib.sh"
+      fm_session_lock_inspect "$1"
+      printf "%s " "$FM_LOCK_INSPECT_STATE"
+      if fm_session_lock_pid_blocks_reclaim "$2" "$1/.lock"; then printf blocks; else printf reclaimable; fi
+    ' "$ROOT" "$dir/state" "$holder"
+  }
+  printf '%s\n' "$holder" > "$dir/state/.lock"
+  touch -t 202001010000 "$dir/state/.lock"
+  got=$(inspect)
+  [ "$got" = 'held blocks' ] || fail "a live owner with no incarnation record and an old file read as '$got'"
+  start=$(bash -c '. "$0/bin/fm-wake-lib.sh"; fm_pid_start_time "$1"' "$ROOT" "$holder") \
+    || fail "could not read the holder's start time"
+  printf '%s %s\n' "$holder" "$start" > "$dir/state/.lock-incarnation"
+  got=$(inspect)
+  [ "$got" = 'held blocks' ] || fail "a live owner whose record matches, with a backdated file, read as '$got'"
+  touch "$dir/state/.lock"
+  printf '%s Thu Jan  1 00:00:00 2026\n' "$holder" > "$dir/state/.lock-incarnation"
+  got=$(inspect)
+  [ "$got" = 'stale reclaimable' ] || fail "a reused pid whose start differs from the record, with a fresh file, read as '$got'"
+  printf '%s %s\n' "$(( holder + 1 ))" "$start" > "$dir/state/.lock-incarnation"
+  got=$(inspect)
+  [ "$got" = 'held blocks' ] || fail "a record naming another pid was taken as proof of reuse: '$got'"
+  # A real acquisition: refused against the matching record, taken against a
+  # record of another incarnation, and it records its own incarnation first.
+  printf '%s %s\n' "$holder" "$start" > "$dir/state/.lock-incarnation"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
+  expect_code 1 "$rc" "fm-lock.sh took a lock from its live recorded owner: $(cat "$dir/state/acquire.out")"
+  printf '%s Thu Jan  1 00:00:00 2026\n' "$holder" > "$dir/state/.lock-incarnation"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1; printf "%s\n" "$$" > "$FM_HOME/state/me"' || rc=$?
+  expect_code 0 "$rc" "fm-lock.sh refused a lock whose pid names another incarnation: $(cat "$dir/state/acquire.out")"
+  [ "$(cat "$dir/state/.lock")" = "$(cat "$dir/state/me")" ] || fail "the acquisition did not take line 1"
+  case "$(cat "$dir/state/.lock-incarnation")" in
+    "$(cat "$dir/state/me") "?*) ;;
+    *) fail "the acquisition did not record its own incarnation: $(cat "$dir/state/.lock-incarnation")" ;;
+  esac
+  kill "$holder" 2>/dev/null
+  wait "$holder" 2>/dev/null || true
+  pass "session-lock: the owner is its recorded process incarnation, never the lock file's time"
+}
+
 # The same shape through the real bin/fm-lock.sh, in a real process tree. The
 # fake worker is invoked exactly as omp starts one - `omp __omp_worker_daemon_broker`
 # - by running a script of that name from its own directory. Under it the
@@ -1898,3 +1953,4 @@ test_reanchor_keeps_task_leases_live
 test_reanchor_keeps_autoarm_midturn_healthy
 test_omp_daemon_worker_is_never_the_session
 test_e2e_fm_lock_under_omp_daemon_worker
+test_lock_owner_is_its_recorded_incarnation_not_the_file_time

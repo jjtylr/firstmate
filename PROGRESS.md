@@ -45,11 +45,11 @@ Findings of the first review, numbered as the review numbers them.
 
 Findings of the second review, numbered as the review numbers them.
 
-- [ ] R2.1. A file timestamp is not a process identity for the session lock
+- [x] R2.1. A file timestamp is not a process identity for the session lock
 - [ ] R2.2. Empty Rex process view taken as evidence the owner is outside
 - [ ] R2.3. Restored-shell and lost-to-other closes not fenced and rechecked
 - [ ] R2.4. Pass lock held by the wrapper, not by the process doing the pass
-- [ ] R2.5. Reused pid after a fast restart still accepted as the lock owner
+- [x] R2.5. Reused pid after a fast restart still accepted as the lock owner
 - [ ] R2.6. Torn start-log rows still counted
 - [ ] R2.7. Read-check report and word record can diverge
 - [ ] R2.8. Conversation record not bound to the readiness observation; version and future-time checks loose

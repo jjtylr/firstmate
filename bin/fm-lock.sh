@@ -20,6 +20,11 @@
 # the path to inspect for contents or permission problems. Live contention has no new
 # deadline. tests/fm-watcher-lock.test.sh covers recovery and refusal.
 #
+# Before line 1 names a pid, state/.lock-incarnation records that pid with its
+# process start time, so readers tell the owner from a later process reusing its
+# pid (fm_session_lock_pid_other_incarnation in bin/fm-session-lock-lib.sh); a
+# lock with no such record keeps the ordinary verdict.
+#
 # The trusted id itself is recorded beside the lock in state/.lock-session, a
 # sidecar written only here and only under the claim lock: refreshed on every
 # confirmed-own acquisition, including the early already-mine exit that waits
@@ -201,6 +206,35 @@ publish_lock_session() {
   return 0
 }
 
+# Record which process incarnation owns line 1 (state/.lock-incarnation, one
+# line "<pid> <start time>"), so a later reader can tell a reused pid from the
+# owner (fm_session_lock_pid_other_incarnation in bin/fm-session-lock-lib.sh).
+# Called under the claim lock and before line 1 names <pid>, so a reader never
+# pairs a new line 1 with an older process's record of the same pid. A pid
+# whose start time cannot be read gets no record. A record that can be neither
+# written nor removed could make the new owner read as a reused pid, so that
+# stops the acquisition.
+publish_lock_incarnation_or_die() {  # <pid>
+  local rec="$LOCK-incarnation" start tmp line
+  if start=$(fm_pid_start_time "$1" 2>/dev/null) && [ -n "$start" ]; then
+    if [ -f "$rec" ] && [ ! -L "$rec" ] && IFS= read -r line < "$rec" 2>/dev/null \
+      && [ "$line" = "$1 $start" ]; then
+      return 0
+    fi
+    if tmp=$(mktemp "$STATE/.lock-incarnation.XXXXXX" 2>/dev/null) \
+      && { printf '%s %s\n' "$1" "$start" > "$tmp" && mv -f "$tmp" "$rec"; } 2>/dev/null; then
+      return 0
+    fi
+    [ -z "${tmp:-}" ] || rm -f "$tmp" 2>/dev/null
+  fi
+  if [ ! -e "$rec" ] && [ ! -L "$rec" ]; then
+    return 0
+  fi
+  rm -f "$rec" 2>/dev/null && return 0
+  echo "error: cannot record the session lock's process identity; operate read-only until resolved" >&2
+  exit 1
+}
+
 publish_lock_session_or_die() {
   publish_lock_session && return 0
   echo "error: cannot record the session identity beside the lock; operate read-only until resolved" >&2
@@ -237,6 +271,7 @@ confirm_own_lock() {  # <recorded-pid>
     fi
     publish_lock_session_or_die
     commit_lock_session
+    publish_lock_incarnation_or_die "$recorded"
     release_claim_lock
     echo "lock acquired: harness pid $recorded"
     exit 0
@@ -319,6 +354,7 @@ if [ -f "$LOCK" ]; then
     exit 1
   fi
 fi
+publish_lock_incarnation_or_die "$me"
 LOCK_SESSION_PHASE=2
 if ! { printf '%s\n' "$me" > "$LOCK"; } 2>/dev/null; then
   lock_unchanged=0

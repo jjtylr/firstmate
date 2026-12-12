@@ -884,36 +884,34 @@ fm_session_lock_pid_blocks_reclaim() {  # <pid> [lock-file]
     unknown) return 1 ;;
     readable)
       fm_harness_process_matches "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0" || return 1
-      [ -z "${2:-}" ] || ! fm_session_lock_pid_postdates "$1" "$2"
+      [ -z "${2:-}" ] || ! fm_session_lock_pid_other_incarnation "$1" "$2"
       ;;
   esac
 }
 
-# True when process <pid> started more than a minute after <lock-file> was
-# last written, so it cannot be the session that wrote it: the recorded owner
-# is gone and its pid now names a newer process - after a reboot, possibly
-# another harness, which the identity match alone would take for the owner.
-# An owner always starts before it writes line 1, and a re-anchor rewrites the
-# file. Anything it cannot read (a tagged Windows pid, ps, the file's time)
-# answers false and leaves the ordinary verdict.
-fm_session_lock_pid_postdates() {  # <pid> <lock-file>
-  local pid=$1 lock=$2 mtime et days=0 rest h=0 m=0 sec elapsed v
+# True only when <lock-file>'s incarnation record proves process <pid> is a
+# different process from the one that published the lock: the record
+# (<lock-file>-incarnation, one line "<pid> <start>", written by bin/fm-lock.sh
+# before line 1) names this same pid with a start time, and the pid's start time
+# read now (fm_pid_start_time in bin/fm-wake-lib.sh) is a different one. Then
+# the owner is gone and its pid names a newer process - after a reboot,
+# possibly another harness, which the identity match alone would take for the
+# owner. A start time is fixed for a process's whole life, unlike the file's
+# time. Anything indeterminate - no record (a lock published before the record
+# existed), a record naming another pid, a tagged Windows pid, a start time it
+# cannot read - answers false and leaves the ordinary verdict.
+fm_session_lock_pid_other_incarnation() {  # <pid> <lock-file>
+  local pid=$1 rec=$2-incarnation line rec_pid rec_start now
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  [ -f "$lock" ] || return 1
-  mtime=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null) || return 1
-  case "$mtime" in ''|*[!0-9]*) return 1 ;; esac
-  et=$(LC_ALL=C ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ') || return 1
-  case "$et" in *-*) days=${et%%-*}; rest=${et#*-} ;; *) rest=$et ;; esac
-  case "$rest" in
-    *:*:*) h=${rest%%:*}; rest=${rest#*:} ;;
-  esac
-  m=${rest%%:*}
-  sec=${rest#*:}
-  for v in "$days" "$h" "$m" "$sec"; do
-    case "$v" in ''|*[!0-9]*) return 1 ;; esac
-  done
-  elapsed=$(( 10#$days * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$sec ))
-  [ $(( $(date +%s) - elapsed )) -gt $(( mtime + 60 )) ]
+  declare -F fm_pid_start_time >/dev/null || return 1
+  [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+  IFS= read -r line < "$rec" 2>/dev/null || return 1
+  rec_pid=${line%% *}
+  rec_start=${line#* }
+  [ "$rec_pid" = "$pid" ] && [ "$rec_start" != "$line" ] && [ -n "$rec_start" ] || return 1
+  now=$(fm_pid_start_time "$pid") || return 1
+  [ -n "$now" ] || return 1
+  [ "$now" != "$rec_start" ]
 }
 
 # --- trusted same-session identity -------------------------------------------
@@ -1117,8 +1115,8 @@ fm_session_lock_foreign_owner_live() {
 #   FM_LOCK_INSPECT_LIVE_HARNESS  true|false|unknown
 #
 # held: the recorded pid is a live verified harness.
-# stale: the recorded pid is gone, or now names a process that started after
-# the lock was written (fm_session_lock_pid_postdates).
+# stale: the recorded pid is gone, or its incarnation record proves it now
+# names a different process (fm_session_lock_pid_other_incarnation).
 # unknown: the file or pid cannot be classified without guessing, including a
 # live process that is not a verified harness. Existence of a lock file, a
 # session record, or a pane is never treated as liveness.
@@ -1165,7 +1163,7 @@ fm_session_lock_inspect() {  # <state>
       FM_LOCK_INSPECT_LIVE_HARNESS=false
       ;;
     readable)
-      if fm_session_lock_pid_postdates "$pid" "$lock"; then
+      if fm_session_lock_pid_other_incarnation "$pid" "$lock"; then
         # shellcheck disable=SC2034 # Output globals, read by lock status and inbox ready.
         FM_LOCK_INSPECT_STATE=stale
         # shellcheck disable=SC2034 # Output globals, read by lock status and inbox ready.
