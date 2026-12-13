@@ -14,6 +14,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [supervisor clear policy](#supervisor-clear-policy-configsupervisor-clear), [idle worker compaction](#idle-worker-compaction-configidle-worker-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [quiet parent channel](#quiet-parent-channel-configparent-channel-quiet) |
 | Telling the Bridge whether each home's mate is up | [Mate status job](#mate-status-job-statebridge-statusjson) |
+| Giving one home one exact firstmate version | [Versions](#versions-stateversionsjson) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
@@ -132,6 +133,7 @@ Each effective `FM_HOME` contains private operational directories.
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
 - The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
 - The mate status file `state/bridge-status.json` and its job's records under `state/mate-status/` ([Mate status job](#mate-status-job-statebridge-statusjson)).
+- In main's home, the version record `state/versions.json`, its lock `state/versions.lock`, and each move's watch snapshot under `state/versions-moves/` ([Versions](#versions-stateversionsjson)).
 - The home summary `state/home-summary.json` (`bin/fm-home-summary-refresh.sh`), the holds file `state/holds.json` ([Holds file](#holds-file-stateholdsjson)), and the heartbeat `state/heartbeat.json` ([Bridge signals](#bridge-signals-configbridge-signals)).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
@@ -280,6 +282,25 @@ Away and quiet mode are not a fault.
 For main `down`, the reason says nothing starts main by itself and gives the line to type; for a second mate `down`, it says whether main's watcher is still starting it again.
 Each reading is also kept for two days in `state/mate-status/readings.log`, with the commit checked out and the session.
 `bin/fm-mate-status.sh`'s header owns the pass, the clocks, the files and the LaunchAgent.
+
+### Versions (state/versions.json)
+
+`bin/fm-version.sh` gives one home one exact firstmate version, so a new version reaches one trial mate first and the others only after it has worked there.
+It runs from a clone of firstmate of its own, outside every home, with main's home and code root named explicitly, so it still works when the new version is the fault.
+
+- `give <mate> <commit>` moves that home (main, or a local second mate) to that commit, forward or back, restarts its mate, and keeps the move only once a fresh session on the commit is seen working; otherwise it puts the home back.
+  Main's home is moved but never restarted: main reads its instructions again and must answer a note sent through the Bridge.
+- `check <mate> <commit>` says passed, failed or can't tell: passed is an hour working in one session on the commit, with a Bridge note answered and a worker started and finished in it.
+- Any second mate other than the trial mate (`config/version-trial-mate`, default `rz`) needs the trial mate's check to pass first, and main needs every local second mate on the commit and working; a version a home ran before is always allowed, and `--anyway "<reason>"` skips the check for one home with the reason recorded.
+- `back <mate>` gives the version before, `status` prints each home's version, the one before and the move under way, and `resume` finishes a move a killed command left.
+- `pass <commit>` moves the `live` branch forward to a commit every local home runs, then gives each remote mate that commit, its code root and its home.
+- `advance-self <commit>` moves the command's own clone, once every local home has run that commit for a day.
+
+The record `state/versions.json` in main's home holds each home's version, the one before, the versions it ran and when, and the move under way, written before anything moves.
+**While the record exists, nothing else moves a firstmate home:** `bin/fm-update.sh` moves nothing and prints `status`; the sweep at main's start, a launch, relaunch or liveness recovery, the project refresh after a merged pull request and a firstmate build's cleanup leave each home at its version; and `bin/fm-merge-local.sh` refuses to land into one.
+`bin/fm-version-lib.sh` owns that rule; without the record everything behaves as before, and a record that cannot be read holds every home.
+A version leaves the home's records readable by the version before it (`AGENTS.md`, "How we work").
+`bin/fm-version.sh`'s header owns the commands, the steps, the try-gate and the exit codes.
 
 ### Session-start references
 
@@ -2217,6 +2238,7 @@ The optional local, gitignored `config/self-update-source` changes where `/updat
 It suits a home that runs its own fixes before upstream merges them, by following a branch that holds upstream's default branch plus those fixes, for example a `carry` branch on a fork.
 It holds one line, `<remote> <branch>`, for example `fork carry`, naming a remote that already exists in this repository and a branch on that remote.
 When the file is absent, `/updatefirstmate` fast-forwards from `origin` exactly as before.
+Once main's home holds a version record ([Versions](#versions-stateversionsjson)), the update moves nothing and this file no longer applies to it; a remote host's code root still reads its own copy when an older parent updates it.
 
 When it is present, [`bin/fm-update.sh`](../bin/fm-update.sh) fetches only that branch and fast-forwards the primary to it under the same guards as the origin path: a dirty, off-default, or diverged primary is skipped and left untouched, so the named branch must only ever move forward.
 Local secondmate homes then advance to the primary's resulting default-branch commit, the same commit the startup secondmate sync follows, and a standalone-clone home that lacks that commit imports it from the primary first.

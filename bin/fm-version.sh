@@ -133,7 +133,8 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 case "${1:-}" in
-  -h|--help|'') sed -n '2,/^set -u$/{/^#/{s/^# \{0,1\}//;p;};}' "$0"; [ -n "${1:-}" ]; exit $? ;;
+  -h|--help) sed -n '2,/^set -u$/{/^#/{s/^# \{0,1\}//;p;};}' "$0"; exit 0 ;;
+  '') sed -n '2,/^set -u$/{/^#/{s/^# \{0,1\}//;p;};}' "$0" >&2; exit 2 ;;
 esac
 
 exec python3 -I "$SCRIPT_DIR/fm-version.py" "$@"

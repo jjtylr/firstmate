@@ -36,6 +36,19 @@ Every other dirty, diverged, offline, or wrong-branch target is skipped and repo
 A tracked-files fast-forward leaves the gitignored operational dirs (data/, state/, config/, projects/, .no-mistakes/) untouched, so a secondmate's in-flight work is never disrupted.
 This touches only the firstmate repo and its own worktrees, never anything under `projects/`.
 
+## With a version record
+
+When main's home holds `state/versions.json`, versions move only through `bin/fm-version.sh`, run from its own clone outside every home, and `bin/fm-update.sh` moves nothing and prints `fm-version.sh status`.
+[`docs/configuration.md`](../../../docs/configuration.md#versions-stateversionsjson) owns that contract; the steps for a new version are:
+
+1. `fm-version.sh --home <main-home> --root <main-code-root> status`, to see each home's version and any move under way.
+2. `give <trial-mate> <commit>`, then `check <trial-mate> <commit>` until it says passed; where no build is due, ask the trial mate for one small read-only job.
+3. `give` each other local second mate in turn, each working before the next, then `give main` in the background and answer a note sent through the Bridge once you have read `AGENTS.md` again.
+4. `pass <commit>`, which moves `live` and gives each remote mate the commit.
+
+A home that went wrong goes back with `back <mate>`; a killed command finishes with `resume`.
+Without the record, the steps below apply.
+
 ## What it does
 
 1. **Run the updater:**

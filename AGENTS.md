@@ -440,6 +440,8 @@ Private details such as people, accounts, money, and project specifics stay in t
   Reason: long-running workers carry stale context and drift.
 - **Test proportionately:** a change gets its own test, the tests covering what it changed, lint, format and types, then it merges, deploys and is seen working; heavier checking is only for what a revert cannot undo, and then only the check for that risk; a builder judges its long checks, stating each one's expected time and stopping it when it runs well past that, and no approval-before-long-tests rule goes into a builder's brief; never re-test identical code.
   Reason: a revert is cheap and an agent fixes a break in minutes, yet a 3-hour cost-measurement run once started on a change a revert would undo.
+- **A version leaves the home's records readable by the version before it, always:** a change that cannot do that is not given by `bin/fm-version.sh`; it gets a spec and a rollout of its own.
+  Reason: `fm-version.sh back` puts a home on the version before, which must then handle the notes, workers and records the newer version wrote.
 - **Quality is part of correctness:** consistency, accessibility, and workflow quality are requirements, so verify contrast, never encode meaning by colour alone, and avoid red/green opposition.
   Reason: generic or inconsistent work gets redone.
 
