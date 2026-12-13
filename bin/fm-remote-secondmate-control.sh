@@ -13,6 +13,7 @@
 #   fm-remote-secondmate-control.sh observe <id>
 #   fm-remote-secondmate-control.sh sync <id> [<parent-commit>]
 #   fm-remote-secondmate-control.sh update <id>
+#   fm-remote-secondmate-control.sh give-version <id> <commit>
 #   fm-remote-secondmate-control.sh retire <id> [--force]
 #
 # Remote placement ends here, but the second-mate agent runs only on a session
@@ -35,6 +36,13 @@
 # code root from origin. Because this home is a standalone clone, the target
 # commit is imported here first and the fast-forward itself is the shared one in
 # bin/fm-ff-lib.sh, so the clean, ancestry, and branch guards have a single owner.
+# give-version is how bin/fm-version.sh's `pass` gives this host one exact
+# commit: it moves this host's code root, then the home, to <commit>, forward or
+# back, with fm-version's own move rule (clean tracked files; a branch moves
+# back only when a remote branch still holds what it leaves), and prints
+# `given: <commit>`. A host older than this verb answers `unknown command`, and
+# fm-version then uses `update`, which follows the code root's
+# config/self-update-source.
 # A private parent-route state directory stores only the remote secondmate
 # agent's endpoint record; the home's own
 # state/*.meta remains reserved for workers the secondmate supervises.
@@ -69,7 +77,7 @@ REMOTE_HERDR_SESSION=
 export FM_BACKEND_REX_NO_AUTOSTART=1
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 validate_id() { case "$1" in ''|*[!A-Za-z0-9._-]*) die "invalid secondmate id: $1" ;; esac; }
 
 # Sourcing fm-wake-lib.sh through the libraries below creates "$FM_HOME/state",
@@ -510,6 +518,21 @@ cmd_sync() {
   esac
 }
 
+cmd_give_version() {
+  local id=$1 commit=$2 out
+  validate_id "$id"
+  validate_home "$id"
+  case "$commit" in *[!0-9a-f]*) die "give-version needs a full 40-character commit id" ;; esac
+  [ "${#commit}" -eq 40 ] || die "give-version needs a full 40-character commit id"
+  out=$(python3 -I "$SCRIPT_DIR/fm-version.py" _move "$FM_ROOT" "$commit" origin 2>&1) \
+    || die "remote code root was not moved to $commit: $out"
+  import_home_commit "$TARGET_HOME" "$commit" \
+    || die "remote home could not import $commit from this host's code root or the home's origin"
+  out=$(python3 -I "$SCRIPT_DIR/fm-version.py" _move "$TARGET_HOME" "$commit" "$FM_ROOT" origin 2>&1) \
+    || die "remote home was not moved to $commit: $out"
+  printf 'given: %s\n' "$commit"
+}
+
 cmd_update() {
   local id=$1 update_out root_status
   validate_id "$id"
@@ -573,6 +596,7 @@ case "${1:-}" in
   observe) shift; [ "$#" -eq 1 ] || usage; cmd_observe "$@" ;;
   sync) shift; [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage; cmd_sync "$@" ;;
   update) shift; [ "$#" -eq 1 ] || usage; cmd_update "$@" ;;
+  give-version) shift; [ "$#" -eq 2 ] || usage; cmd_give_version "$@" ;;
   retire) shift; [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage; cmd_retire "$@" ;;
   ''|-h|--help|help) usage ;;
   *) die "unknown command: $1" ;;

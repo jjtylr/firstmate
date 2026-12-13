@@ -57,7 +57,7 @@ cat >"$W/stub/look" <<'SH'
 #!/bin/bash
 home=$1; f="$home/state/fake"
 commit=$(git -C "$home" rev-parse HEAD)
-mate=main; [ -f "$home/.fm-secondmate-home" ] && mate=$(sed -n 's/^id=//p' "$home/.fm-secondmate-home")
+mate=main; [ -f "$home/.fm-secondmate-home" ] && mate=$(head -n 1 "$home/.fm-secondmate-home")
 if [ ! -s "$f/session" ]; then state=down; session=none
 else
   session=$(cat "$f/session"); n=$(( $(cat "$f/looks" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f/looks"
@@ -68,7 +68,7 @@ SH
 cat >"$W/stub/up" <<'SH'
 #!/bin/bash
 # restart or start <mate>: a new session, unless the checked-out tree is BROKEN.
-mate=$1; home=$(sed -n "s/^- $mate - .*(home: \([^;]*\);.*/\1/p" "$FM_HOME/data/secondmates.md")
+mate=$1; home=$(sed -n "/^- $mate - /s/.*home: \([^;]*\);.*/\1/p" "$FM_HOME/data/secondmates.md")
 f="$home/state/fake"; mkdir -p "$f"
 printf '%s %s\n' "$(basename "$0")" "$mate" >>"$FM_HOME/state/stub-calls"
 n=$(( $(cat "$f/count" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f/count"
@@ -122,7 +122,7 @@ fresh_fleet() {
   for m in rz dpz ui; do
     git -C "$MAIN" worktree add --quiet --detach "$F/$m" "$BASE" || fail "worktree $m"
     mkdir -p "$F/$m/state/fake" "$F/$m/data"
-    printf 'id=%s\n' "$m" >"$F/$m/.fm-secondmate-home"
+    printf '%s\n' "$m" >"$F/$m/.fm-secondmate-home"
     printf 'parent_home=%s\n' "$MAIN" >"$F/$m/.fm-secondmate-parent"
     echo s0 >"$F/$m/state/fake/session"
     printf -- '- %s - the %s mate. (home: %s; scope: %s work; projects: none; added 2026-12-13)\n' "$m" "$m" "$F/$m" "$m" >>"$MAIN/data/secondmates.md"
@@ -433,8 +433,12 @@ t_dpz_after_a_passing_check() {
 }
 
 # --- main's home: moved, never restarted, kept only when main answers --------
-bridge_answer_later() {  # <home> <id>: a note through the Bridge and its reply, a moment from now
-  ( sleep 1.2
+bridge_answer_later() {  # <home> <id>: a note through the Bridge and its reply, once give main waits for one
+  ( for _ in $(seq 1 200); do
+      grep -q '"step": "waiting-for-main"' "$1/state/versions.json" 2>/dev/null && break
+      sleep 0.1
+    done
+    sleep 1.1
     mkdir -p "$1/state/inbox/handled" "$1/state/inbox/.replies"
     at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     printf 'id=%s\nat=%s\nsource=bridge\nannounce_marker=1\nrequest_id=bridge-%s\n--\nare you there\n' "$2" "$at" "$2" >"$1/state/inbox/handled/$2.note"
@@ -525,4 +529,55 @@ t_nothing_else_moves_a_home() {
   pass "the update, the start sweep, a launch's sync, the refresh, a build's cleanup and a local-only landing leave a recorded home where it is"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home}
+# --- two passes to a stand-in bliss, the first from an old copy ---------------
+# bliss's code root on its host is a clone of the stand-in GitHub following
+# `live` (config/self-update-source), at BASE - the old copy, which has no
+# give-version verb. fm-on.sh is replaced by a stand-in that runs the host
+# root's own copy of the named command with the home as FM_HOME, as fm-on does.
+t_two_passes_to_bliss() {
+  fresh_fleet
+  git clone --quiet "$F/github.git" "$F/host-root"
+  git -C "$F/host-root" reset --quiet --keep "$BASE"
+  mkdir -p "$F/host-root/config"; echo 'origin live' >"$F/host-root/config/self-update-source"
+  git clone --quiet "$F/host-root" "$F/bliss"; git -C "$F/bliss" checkout --quiet --detach "$BASE"
+  mkdir -p "$F/bliss/state/fake" "$F/bliss/data"; echo s0 >"$F/bliss/state/fake/session"
+  printf 'bliss\n' >"$F/bliss/.fm-secondmate-home"
+  printf -- '- bliss - the remote mate. (host: stojack; root: %s; home: %s; scope: bliss work; projects: none; added 2026-12-13)\n' "$F/host-root" "$F/bliss" >>"$MAIN/data/secondmates.md"
+  cat >"$W/stub/on" <<'SH'
+#!/bin/bash
+mate=$1; shift; script=$1; shift
+line=$(grep "^- $mate - " "$FM_HOME/data/secondmates.md")
+root=$(printf '%s' "$line" | sed 's/.*root: \([^;]*\);.*/\1/'); home=$(printf '%s' "$line" | sed 's/.*home: \([^;]*\);.*/\1/')
+env -u FM_ROOT_OVERRIDE FM_HOME="$home" "$root/bin/$script" "$@" </dev/null
+SH
+  chmod +x "$W/stub/on"
+  export FM_VERSION_ON="$W/stub/on"
+  out=$(v pass "$GOOD" 2>&1); expect_code 1 $? "pass refused before the local homes run it: $out"
+  has "$out" "pass needs every local home"
+  assert_equals "$BASE" "$(git -C "$F/github.git" rev-parse live)" "live not moved"
+  for m in rz dpz ui; do v give "$m" "$GOOD" --anyway "bliss test" >/dev/null 2>&1 || fail "give $m"; done
+  bridge_answer_later "$MAIN" n5
+  FM_VERSION_MAIN_ANSWER_SECONDS=10 v give main "$GOOD" >/dev/null 2>&1 || fail "give main"; wait
+  out=$(v pass "$GOOD" 2>&1); expect_code 0 $? "first pass, through the old copy's update: $out"
+  has "$out" "live: moved to ${GOOD:0:12}"
+  has "$out" "through update (an older copy on the host)"
+  assert_equals "$GOOD" "$(git -C "$F/github.git" rev-parse live)" "live moved"
+  assert_equals "$GOOD" "$(head_of "$F/host-root")" "bliss's code root on good"
+  assert_equals "$GOOD" "$(head_of "$F/bliss")" "bliss's home on good"
+  assert_equals "$GOOD" "$(rec 'r["homes"]["bliss"]["version"]')" "record: bliss on good"
+  for m in rz dpz ui; do v give "$m" "$SLOW" --anyway "bliss test" >/dev/null 2>&1 || fail "give $m slow"; done
+  bridge_answer_later "$MAIN" n6
+  out=$(FM_VERSION_MAIN_ANSWER_SECONDS=10 v give main "$SLOW" 2>&1) || fail "give main slow: $out"; wait
+  out=$(v pass "$SLOW" 2>&1); expect_code 0 $? "second pass, through give-version: $out"
+  has "$out" "through give-version"
+  assert_equals "$SLOW" "$(head_of "$F/host-root")" "bliss's code root on slow"
+  assert_equals "$SLOW" "$(head_of "$F/bliss")" "bliss's home on slow"
+  assert_equals "$GOOD" "$(rec 'r["homes"]["bliss"]["before"]')" "record: bliss before"
+  # live never moves back.
+  out=$(v pass "$GOOD" 2>&1); expect_code 1 $? "pass back refused"
+  assert_equals "$SLOW" "$(git -C "$F/github.git" rev-parse live)" "live not moved back"
+  unset FM_VERSION_ON
+  pass "two passes to a stand-in bliss: the first through an old copy's update, the second through give-version; live only moves forward"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss}

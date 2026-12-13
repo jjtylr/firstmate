@@ -106,8 +106,8 @@
 # A new session starts the hour again, and starting never counts.
 #
 # PASS refuses unless every local home runs the commit (record and HEAD), moves
-# `live` with `git push origin <commit>:refs/heads/live` from this clone (no
-# force, so live only moves forward), then for each remote mate runs the host's
+# `live` with `git push origin <commit>:refs/heads/live` from main's code root
+# (no force, so live only moves forward), then for each remote mate runs the host's
 # `fm-remote-secondmate-control.sh give-version <id> <commit>` through fm-on.sh;
 # a host older than this command answers `unknown command`, and gets the old
 # `update` verb instead, which follows `live` there (its code root's

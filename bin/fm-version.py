@@ -1206,7 +1206,7 @@ def do_pass(fleet, commit):
             missing.append(mate)
     if missing:
         raise Refused("pass needs every local home on %s first; not yet: %s" % (commit[:12], ", ".join(missing)))
-    rc, out = git(CLONE, "push", "--quiet", "origin", "%s:refs/heads/live" % commit)
+    rc, out = git(fleet.root, "push", "--quiet", "origin", "%s:refs/heads/live" % commit)
     if rc != 0:
         raise Refused("live could not be moved to %s (it only moves forward): %s" % (commit[:12], first_line(out)))
     say("live: moved to %s" % commit[:12])
@@ -1260,6 +1260,16 @@ def init(fleet):
 
 
 def main(argv):
+    if argv[:1] == ["_move"] and len(argv) >= 3:
+        # Internal: one checkout moved with this command's move rule, for a
+        # remote host's give-version (bin/fm-remote-secondmate-control.sh).
+        try:
+            frm = move_checkout(argv[1], argv[2], argv[3:])
+        except Refused as e:
+            print("refused: %s" % e, file=sys.stderr)
+            return 1
+        say("moved: %s %s..%s" % (argv[1], (frm or "")[:12], argv[2][:12]))
+        return 0
     home = root = None
     args = []
     i = 0
