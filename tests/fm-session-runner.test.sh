@@ -952,6 +952,24 @@ test_plan_picks_models_within_range() {
   pass 'plan-suggested models are honoured within the range and refused outside it'
 }
 
+test_plan_pick_keeps_its_id_without_trailing_punctuation() {
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one 'claude-sonnet-5-5.'
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'the build starts'
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'a pick followed by a full stop runs on the bare id'
+  assert_contains "$(last_call)" "(the plan's pick)" 'and the note says the plan pick was taken'
+  # An inner full stop is part of the id, so a name that ends a range is kept whole.
+  reset
+  planned_brief 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium; range gpt-6.2-sol–claude-opus-5-5'
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one 'gpt-6.2-sol.'
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model gpt-6.2-sol ' 'a pick with an inner full stop, ended by one, keeps the whole id'
+  pass 'a plan pick loses trailing punctuation and keeps an inner full stop'
+}
+
 test_floor_keeps_risky_items_on_opus() {
   reset
   PROJECT=$TMP_ROOT/projects/darkpoolz
@@ -3722,6 +3740,7 @@ test_planned_sessions_and_hours_set_no_limit
 test_stuck_item_moves_up_one_model_then_stops
 test_relaunch_moves_to_the_harness_that_runs_the_model
 test_plan_picks_models_within_range
+test_plan_pick_keeps_its_id_without_trailing_punctuation
 test_floor_keeps_risky_items_on_opus
 test_quick_check_gap_goes_to_the_next_session
 test_gap_stays_until_recorded_fixed
