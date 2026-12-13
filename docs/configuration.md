@@ -188,6 +188,8 @@ A hold on Josh made before this change has no card; `classify` still records it 
 It is each `state/holds.json` entry's `on` and the `on` of the hold's [ledger wait](fleet-ledger.md#waits-firstmates-scripts-know).
 An entry's `spec` is then also the spec of the task the hold was raised from, when the held item records none of its own.
 `bin/fm-holds-refresh.sh` owns how an entry's `on` and `spec` are read.
+`bin/fm-captain-hold.sh hold` refuses, and holds nothing, a task whose `Spec <issue URL>` line names a shipped spec: one whose issue is closed, or that a merged pull request closed with `Closes`, `Fixes` or `Resolves` (`Part of` and `Refs` do not count).
+The refusal says to close the spec's issue with a one-line shipped note and leave anything after launch to health monitoring; when GitHub cannot be reached the hold goes ahead with a warning.
 After creating the flag, run `bin/fm-captain-hold.sh classify` once to record who the already open holds wait on, then re-hold each of firstmate's own follow-ups with `--on firstmate`.
 
 The heartbeat is `state/heartbeat.json`, `{"v": 1, "at": <ISO 8601 UTC>, "next_by": <ISO 8601 UTC>}`, written atomically, and the newest `at` wins.
