@@ -154,7 +154,7 @@ class Fleet:
             raise Refused("the code root is not a firstmate checkout (no bin/fm-update.sh): %s" % self.root)
         if os.path.exists(os.path.join(self.home, ".fm-secondmate-home")):
             raise Refused("the home is a second mate's home, not main's: %s" % self.home)
-        if self.home != self.root:
+        if self.home != self.root and git_out(self.home, "rev-parse", "--show-toplevel") is not None:
             hc = git_out(self.home, "rev-parse", "--path-format=absolute", "--git-common-dir")
             rcd = git_out(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")
             if not hc or not rcd or real(hc) != real(rcd):
@@ -167,6 +167,10 @@ class Fleet:
         self.moves_dir = os.path.join(self.state, "versions-moves")
         self.mates = self.read_registry()
         self.check_clone()
+        recorded = self.load()
+        if recorded is not None and recorded.get("root") and real(recorded["root"]) != self.root:
+            raise Refused("the home and the code root do not belong together: the record in %s names the code root %s"
+                          % (self.home, recorded["root"]))
 
     def env(self, extra=None):
         e = {"FM_HOME": self.home, "FM_ROOT_OVERRIDE": self.root}

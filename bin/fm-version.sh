@@ -20,8 +20,9 @@
 # RUN IT FROM A CLONE OF ITS OWN, outside every home, so it still works when the
 # new version is the fault. Main's home and its code root are named explicitly
 # and checked to belong together (the root is the top of a firstmate checkout;
-# the home is the root or a checkout of the same repository; it is not a second
-# mate's home); the clone may be neither and may be inside no home in main's
+# the home is the root, a checkout of the same repository, or a home that is no
+# checkout at all, and once the record exists, the root must be the one it
+# names; the home is not a second mate's home); the clone may be neither and may be inside no home in main's
 # registry. Every helper it runs is the clone's own (fm-mate-status.sh look,
 # fm-secondmate-restart.sh, fm-spawn.sh, fm-inbox.sh, fm-on.sh), with
 # FM_HOME=<main-home> and FM_ROOT_OVERRIDE=<main-code-root>; only a home's own

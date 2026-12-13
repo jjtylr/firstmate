@@ -580,4 +580,63 @@ SH
   pass "two passes to a stand-in bliss: the first through an old copy's update, the second through give-version; live only moves forward"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss}
+# --- back: the mate killed, a broken new version, records the new one wrote ---
+t_back_in_hard_cases() {
+  fresh_fleet
+  # A new version whose own helpers are broken: back runs the clone's helpers.
+  git -C "$F/work" checkout --quiet --detach "$GOOD"
+  for f in fm-procevent-when.sh fm-inbox.sh fm-mate-status.sh fm-secondmate-restart.sh fm-spawn.sh; do
+    printf '#!/bin/sh\nexit 3\n' >"$F/work/bin/$f"
+  done
+  git -C "$F/work" commit -qam "broken helpers"
+  BADBIN=$(git -C "$F/work" rev-parse HEAD)
+  git -C "$F/work" push --quiet "$F/github.git" "$BADBIN:refs/heads/badbin"
+  git -C "$MAIN" fetch --quiet origin
+  out=$(v give rz "$BADBIN" --anyway "broken helpers test" 2>&1); expect_code 0 $? "give badbin: $out"
+  # The new version leaves a queued note and a worker's record behind.
+  mkdir -p "$F/rz/state/inbox"
+  printf 'id=q1\nat=%s\nsource=test\nannounce_marker=1\n--\nqueued under the new version\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$F/rz/state/inbox/q1.note"
+  printf 'kind=ship\nproject=%s\nwindow=w9\n' "$F/rz" >"$F/rz/state/w9.meta"
+  printf 'working [at=%s]: started under the new version\n' "$(date +%s)" >"$F/rz/state/w9.status"
+  # And the mate is killed.
+  : >"$F/rz/state/fake/session"
+  : >"$MAIN/state/stub-calls"
+  out=$(v back rz 2>&1); expect_code 0 $? "back with the mate killed and a broken new version: $out"
+  assert_equals "$BASE" "$(head_of "$F/rz")" "rz back on base"
+  assert_grep "start rz" "$MAIN/state/stub-calls" "a mate that is down is started, not restarted"
+  # The old version handles what the new one wrote.
+  out=$(FM_HOME="$F/rz" "$F/rz/bin/fm-inbox.sh" receipts 2>&1)
+  has "$out" '"id":"q1"' "the old version reads the queued note"
+  there "$F/rz/state/w9.meta" "the worker's record stays"
+  assert_equals w9 "$(FM_HOME="$F/rz" bash -c '. "$1/bin/fm-backend.sh" >/dev/null 2>&1; fm_meta_get "$2" window' x "$F/rz" "$F/rz/state/w9.meta")" "the old version reads the worker's record"
+  pass "back works with the mate killed, a new version whose helpers are broken, and records the new version wrote"
+}
+
+# --- advance-self: this command's clone moves only after a day everywhere -----
+t_advance_self() {
+  fresh_fleet
+  git clone --quiet "$REPO" "$W/clone" 2>/dev/null || fail "clone"
+  ( cd "$REPO" && tar -cf - bin tests ) | tar -C "$W/clone" -xf -
+  git -C "$W/clone" add -A && git -C "$W/clone" commit -qm "this build" --allow-empty
+  # The clone's branch must be held by a remote branch before it may move back.
+  git -C "$W/clone" push --quiet "$W/clone/.git" HEAD:refs/remotes/origin/held
+  for m in rz dpz ui; do v give "$m" "$GOOD" --anyway "advance test" >/dev/null 2>&1 || fail "give $m"; done
+  bridge_answer_later "$MAIN" n7
+  out=$(FM_VERSION_MAIN_ANSWER_SECONDS=10 v give main "$GOOD" 2>&1) || fail "give main: $out"; wait
+  cv() { "$W/clone/bin/fm-version.sh" --home "$MAIN" --root "$MAIN" "$@"; }
+  out=$(cv advance-self "$GOOD" 2>&1); expect_code 1 $? "a version not run for a day refuses: $out"
+  has "$out" "for a day"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p))
+for e in r["homes"].values():
+    for h in e["history"]:
+        if h["commit"]==sys.argv[2]: h["from"]-=90000
+json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
+  out=$(cv status 2>&1)
+  has "$out" "this command's clone: $W/clone"
+  out=$(cv advance-self "$GOOD" 2>&1); expect_code 0 $? "a day everywhere: $out"
+  assert_equals "$GOOD" "$(head_of "$W/clone")" "the clone moved"
+  rm -rf "$W/clone"
+  pass "advance-self moves this command's clone only once every local home has run the commit for a day"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_advance_self}

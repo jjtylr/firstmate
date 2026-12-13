@@ -145,6 +145,28 @@ run_update() {
     FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>/dev/null
 }
 
+# --- T0: a version record in the home: the update moves nothing ---------------
+# bin/fm-version.sh's record makes that command the only one that moves a home
+# (bin/fm-version-lib.sh); the update then prints each home's version instead.
+test_version_record_holds_every_home() {
+  local w out main_before sm_before
+  w=$(new_world t0)
+  add_sm "$w" sm1
+  bump_origin "$w" instr
+  main_before=$(git -C "$w/main" rev-parse HEAD)
+  sm_before=$(git -C "$w/sm1" rev-parse HEAD)
+  printf '{"schema":"fm-versions.v1","root":"%s","homes":{},"move":null}\n' "$w/main" > "$w/home/state/versions.json"
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "held at its recorded version" "the update says the homes are held"
+  assert_contains "$out" "restart-secondmates: none" "nothing is restarted"
+  assert_contains "$out" "nudge-secondmates: none" "nothing is nudged"
+  assert_equals "$main_before" "$(git -C "$w/main" rev-parse HEAD)" "firstmate not moved"
+  assert_equals "$sm_before" "$(git -C "$w/sm1" rev-parse HEAD)" "secondmate not moved"
+  pass "T0 with a version record the update moves nothing and restarts no one"
+}
+
 # --- T1: main + secondmate behind, instruction change; FF, not a merge ------
 # Combines the former T1 (fast-forward + reread + nudge signalling) and T2
 # (the advance is a single-parent fast-forward, never a merge commit) into one
@@ -692,6 +714,7 @@ test_self_update_source_rewrite_is_skipped() {
 }
 
 test_updates_main_and_secondmate
+test_version_record_holds_every_home
 test_reread_gate_is_instruction_only
 test_bin_only_advance_restarts
 test_unprovable_runtime_gets_fallback_nudge
