@@ -29,6 +29,31 @@ EOF
   printf '%s\n' "$home"
 }
 
+# A stand-in for the Bridge's board reader, named in the home's config/board-read.
+# Each <board>/<key>:<status>[:steps] says one card; `show <board> --json`
+# prints that board's cards the way the Bridge does.
+fake_board() {  # <home> <board>/<key>:<status>[:steps]...
+  local home=$1 spec board key status kind cards tool="$1/board-tool"
+  shift
+  : > "$home/board-cards.tsv"
+  for spec in "$@"; do
+    board=${spec%%/*}; key=${spec#*/}; key=${key%%:*}
+    status=${spec#*:}; kind=decision
+    case "$status" in *:steps) kind=steps; status=${status%:steps} ;; esac
+    printf '%s\t%s\t%s\t%s\n' "$board" "$key" "$status" "$kind" >> "$home/board-cards.tsv"
+  done
+  cards="$home/board-cards.tsv"
+  cat > "$tool" <<EOF2
+#!/usr/bin/env bash
+[ "\$1" = show ] && [ "\${3:-}" = --json ] || exit 2
+awk -F'\t' -v b="\$2" 'BEGIN{n=0} \$1==b{n++; print \$2"\t"\$3"\t"\$4} END{exit n==0}' "$cards" > /dev/null || { echo "no such board" >&2; exit 1; }
+awk -F'\t' -v b="\$2" '\$1==b' "$cards" | jq -Rsc '{board:{}, cards: (split("\n") | map(select(. != "") | split("\t")
+  | {key: .[1], status: .[2]} + (if .[3] == "steps" then {steps: [{text: "x"}]} else {} end)))}'
+EOF2
+  chmod +x "$tool"
+  printf '%s\n' "$tool" > "$home/config/board-read"
+}
+
 # The Lavish review adapter, run against this suite's isolated home. The
 # machine-wide process-event claim root is redirected into the fixture so arming
 # a review here can never contend with a real one on this machine.

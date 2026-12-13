@@ -157,7 +157,10 @@
 #   may run only while idle; a mid-turn, ambiguous or unreadable gateway is
 #   refused without changing it. No profile config or SOUL is edited.
 #   --model <name> and --effort <low|medium|high|xhigh|max|ultra> are concrete profile
-#   axes chosen by firstmate at intake. They are only threaded into harnesses whose
+#   axes chosen by firstmate at intake. A model or account the Bridge's moves
+#   set on the job's spec (bin/fm-moves.sh launch) replaces --model and
+#   --account on every launch of that spec, relaunches included, and a setting
+#   the launch cannot carry refuses it. They are only threaded into harnesses whose
 #   installed CLIs were verified to support that axis; unsupported axes are omitted
 #   from that harness's launch rather than guessed. Ultra is the explicit
 #   exception: bin/fm-harness.sh validate-native-effort owns its model scope;
@@ -3611,6 +3614,42 @@ if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ]
       || { [ -n "$selected_effort" ] && [ "${EFFORT:-}" != "$selected_effort" ]; }; }; then
     echo "error: launch flags do not match the clear dispatch selection --harness $selected_harness${selected_model:+ --model $selected_model}${selected_effort:+ --effort $selected_effort} recorded in $DISPATCH_RECORD; pass those flags with no raw launch command, or record this task's override with --dispatch-override <reason>" >&2
     exit 1
+  fi
+fi
+
+# The model and account the Bridge's moves set on this job's spec hold for
+# every launch of it, fresh or relaunched (bin/fm-moves.sh launch owns the
+# rules and refuses a setting this launch cannot carry). They are applied after
+# the dispatch match above, because a move is the captain's own later choice.
+if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && [ -f "$STATE/moves.json" ]; then
+  MOVES_SPEC=
+  if [ "$RELAUNCH" -eq 1 ]; then
+    MOVES_SPEC=$(fm_meta_get "$RELAUNCH_META" spec 2>/dev/null) || MOVES_SPEC=
+  elif [ "$SPEC_SET" -eq 1 ]; then
+    [ "$SPEC_ARG" = none ] || MOVES_SPEC=$SPEC_ARG
+  else
+    MOVES_SPEC=$(fm_facts_brief_spec "$DATA/$ID/brief.md") || MOVES_SPEC=
+  fi
+  [ -z "$MOVES_SPEC" ] || MOVES_SPEC=$(fm_facts_spec_norm "$MOVES_SPEC") || MOVES_SPEC=
+  if [ -n "$MOVES_SPEC" ]; then
+    MOVES_LAUNCH=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}") || {
+      echo "error: task $ID was not launched: the Bridge's moves for $MOVES_SPEC cannot apply to this launch (reason above)" >&2
+      exit 1
+    }
+    MOVES_MODEL=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^model=//p')
+    MOVES_ACCOUNT=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^account=//p')
+    if [ -n "$MOVES_MODEL" ] && [ "$MOVES_MODEL" != "${MODEL:-}" ]; then
+      [ "$RAW_LAUNCH" -eq 0 ] || { echo "error: a move sets model $MOVES_MODEL for $MOVES_SPEC, and a raw launch command cannot carry it; launch with --harness" >&2; exit 1; }
+      echo "note: the Bridge's model move for $MOVES_SPEC sets $MOVES_MODEL; launching on it${MODEL:+ instead of $MODEL}" >&2
+      MODEL=$MOVES_MODEL
+      MODEL_SET=1
+    fi
+    if [ -n "$MOVES_ACCOUNT" ] && [ "$MOVES_ACCOUNT" != "${ACCOUNT_ARG:-}" ]; then
+      echo "note: the Bridge's account move for $MOVES_SPEC sets $MOVES_ACCOUNT; launching on it" >&2
+      ACCOUNT_ARG=$MOVES_ACCOUNT
+      ACCOUNT_SET=1
+    fi
   fi
 fi
 

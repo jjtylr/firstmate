@@ -27,6 +27,8 @@ signals_home() {  # <name> <on|off>: a home with the ledger on, and bridge signa
   home=$(make_home "$1")
   : > "$home/config/fleet-ledger"
   [ "$2" = off ] || : > "$home/config/bridge-signals"
+  # A hold on Josh names a card open on the Bridge (D9); these are the open cards.
+  fake_board "$home" b/c1:open b/c2:open b/c3:open
   printf '%s\n' "$home"
 }
 
@@ -73,18 +75,18 @@ test_each_hold_says_who_it_waits_on_and_its_spec() {
   add_item "$home" parked-task
   add_item "$home" mine-task
 
-  run_captain "$home" hold spec-task --reason "pick one" >/dev/null || fail "hold failed"
+  run_captain "$home" hold spec-task --reason "pick one" --on josh --card b/c1 >/dev/null || fail "hold failed"
   assert_equals '["josh","acme/widgets#7"]' "$(entry "$home" spec-task)" "a captain hold on josh in holds.json"
   assert_equals '["josh","acme/widgets#7"]' "$(wait_on "$home" spec-task)" "a captain hold on josh in the ledger"
 
-  run_captain "$home" hold call-task --origin scout --reason "pick" >/dev/null || fail "origin hold failed"
+  run_captain "$home" hold call-task --origin scout --reason "pick" --on josh --card b/c2 >/dev/null || fail "origin hold failed"
   assert_equals '["josh","acme/widgets#8"]' "$(entry "$home" call-task)" "the origin's spec in holds.json"
   assert_equals '["josh","acme/widgets#8"]' "$(wait_on "$home" call-task)" "the origin's spec in the ledger"
   rm -f "$home/state/scout.meta"
   refresh_in "$home"
   assert_equals '["josh","acme/widgets#8"]' "$(entry "$home" call-task)" "the spec outlives the origin's task record"
 
-  run_captain "$home" hold plain-task --reason "pick" >/dev/null || fail "plain hold failed"
+  run_captain "$home" hold plain-task --reason "pick" --on josh --card b/c3 >/dev/null || fail "plain hold failed"
   assert_equals '["josh",null]' "$(entry "$home" plain-task)" "a hold whose task has no spec"
   run_captain "$home" hold dated-task --reason "later" --until 2999-01-01 >/dev/null || fail "dated hold failed"
   assert_equals '["parked",null]' "$(entry "$home" dated-task)" "a dated hold in holds.json"
@@ -93,6 +95,7 @@ test_each_hold_says_who_it_waits_on_and_its_spec() {
   assert_equals '["parked",null]' "$(entry "$home" parked-task)" "an undated --on parked hold in holds.json"
   assert_equals '["parked",null]' "$(wait_on "$home" parked-task)" "an undated --on parked hold in the ledger"
   run_captain "$home" hold mine-task --reason "follow up" >/dev/null || fail "follow-up hold failed"
+  assert_equals '["firstmate",null]' "$(entry "$home" mine-task)" "a hold with no --on is firstmate's own"
   run_captain "$home" hold mine-task --reason "follow up" --on firstmate >/dev/null || fail "re-mark failed"
   assert_equals '["firstmate",null]' "$(entry "$home" mine-task)" "a re-marked follow-up in holds.json"
   assert_equals '["firstmate",null]' "$(wait_on "$home" mine-task)" "a re-marked follow-up in the ledger"
@@ -273,7 +276,7 @@ test_classify_leaves_a_hold_released_meanwhile() {
   home=$(signals_home classify-race on)
   add_item "$home" build-one
   printf 'spec=acme/widgets#42\n' > "$home/state/build-one.meta"
-  run_captain "$home" hold build-one --reason "pick one" >/dev/null || fail "hold failed"
+  run_captain "$home" hold build-one --reason "pick one" --on josh --card b/c1 >/dev/null || fail "hold failed"
   printf 'Go.\n' > "$home/decision.md"
   real_jq=$(command -v jq)
   cat > "$home/release.sh" <<EOF
@@ -307,7 +310,7 @@ test_a_re_hold_moves_the_wait_to_the_new_spec() {
   home=$(signals_home spec-move on)
   add_item "$home" build-one
   printf 'spec=acme/widgets#41\n' > "$home/state/source.meta"
-  run_captain "$home" hold build-one --reason "pick one" --origin source >/dev/null || fail "hold failed"
+  run_captain "$home" hold build-one --reason "pick one" --origin source --on josh --card b/c1 >/dev/null || fail "hold failed"
   printf 'spec=acme/widgets#42\n' > "$home/state/build-one.meta"
   run_captain "$home" hold build-one --reason "follow up" --on firstmate >/dev/null || fail "re-hold failed"
   assert_equals '["firstmate","acme/widgets#42"]' "$(entry "$home" build-one)" "the new spec in holds.json"
@@ -323,7 +326,7 @@ test_classify_keeps_a_recorded_spec_when_the_origin_changes() {
   home=$(signals_home classify-origin on)
   add_item "$home" build-one
   printf 'spec=acme/widgets#41\n' > "$home/state/source.meta"
-  run_captain "$home" hold build-one --reason "pick one" --origin source >/dev/null || fail "hold failed"
+  run_captain "$home" hold build-one --reason "pick one" --origin source --on josh --card b/c1 >/dev/null || fail "hold failed"
   assert_equals '["josh","acme/widgets#41"]' "$(entry "$home" build-one)" "the hold records its origin's spec"
   printf 'spec=acme/widgets#42\n' > "$home/state/source.meta"
   run_captain "$home" classify >/dev/null || fail "first classify failed"

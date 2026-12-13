@@ -223,6 +223,8 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
         my $rec = hold_on_record($id, $held_at // "");
         $extra{on} = ($kind ne "captain" || defined $until) ? "parked"
           : $rec->{on} // ($reason =~ /^Bridge Hold:/ ? "parked" : "josh");
+        # The Bridge card a hold on Josh asks him through, as this lifecycle recorded it.
+        $extra{card} = $rec->{card} if $extra{on} eq "josh" && defined $rec->{card} && $rec->{card} ne "";
         my @origins = $body =~ /^Captain hold origin: (\S+)$/mg;
         $spec = meta_field($id, "spec") // $rec->{spec};
         $spec //= meta_field($origins[-1], "spec") if @origins;
@@ -231,6 +233,7 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       push @holds, {
         item => $id, spec => $spec // spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,
         hold_until => $until, held_at => $held_at, %extra,
+        ($reason =~ /\[move ([A-Za-z0-9._:-]+)\]/ ? (move => $1) : ()),
       };
     }
     print $json->encode({written_at => $now, holds => [@holds, @limits]}), "\n";
@@ -288,10 +291,12 @@ holds_refresh_once() {
   HOLDS_TMP=
 }
 
-if (holds_refresh_once); then
-  exit 0
-else
-  rc=$?
-fi
+rc=0
+(holds_refresh_once) || rc=$?
+# state/moves.json carries its own written_at, which the Bridge reads as
+# freshness, and its presence tells the Bridge this home takes moves, so every
+# refresh writes it, creating the empty record in a home that has none.
+FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-moves.sh" touch >/dev/null 2>&1 \
+  || { [ "$BEST_EFFORT" -eq 1 ] || echo "fm-holds-refresh: could not write $STATE/moves.json" >&2; [ "$rc" -ne 0 ] || rc=1; }
 [ "$BEST_EFFORT" -eq 1 ] && exit 0
 exit "$rc"

@@ -100,6 +100,10 @@
 #              keeps the account its record names, and
 #              only an explicit --account <entry> moves it to another
 #              declared one, checked here the same way.
+#              A model or account the Bridge's moves set on the task's spec
+#              (bin/fm-moves.sh launch) replaces the relaunch's model and
+#              account, and a setting it cannot carry refuses here, before the
+#              old agent stops.
 #              A ship or scout relaunched onto Claude in a home that declares
 #              config/claude-accounts reads the Claude limits gate
 #              (bin/fm-claude-limits-lib.sh) after those checks: while it reads
@@ -1297,6 +1301,20 @@ resolve_relaunch_profile() {
   # signed out must refuse here, while nothing has changed yet.
   # Under a declared Claude or Codex account list, the replacement stays on
   # the account the task records unless --account explicitly moves it.
+  # The model and account the Bridge's moves set on the task's spec hold for
+  # every launch of it (bin/fm-moves.sh launch); a setting this relaunch
+  # cannot carry refuses here, before the running agent is stopped.
+  local moves_spec moves_launch moves_model moves_account
+  moves_spec=$(fm_meta_get "$META" spec 2>/dev/null) || moves_spec=
+  if [ -n "$moves_spec" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -f "$STATE/moves.json" ]; then
+    moves_launch=$(FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
+      "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT") \
+      || die "task $ID stays as it is: the Bridge's moves for $moves_spec cannot apply to this relaunch (reason above)"
+    moves_model=$(printf '%s\n' "$moves_launch" | sed -n 's/^model=//p')
+    moves_account=$(printf '%s\n' "$moves_launch" | sed -n 's/^account=//p')
+    [ -z "$moves_model" ] || TARGET_MODEL=$moves_model
+    [ -z "$moves_account" ] || NEW_ACCOUNT=$moves_account
+  fi
   local account_model=$TARGET_MODEL account_mate=
   [ "$account_model" != default ] || account_model=
   [ "$KIND" != secondmate ] || account_mate=$ID

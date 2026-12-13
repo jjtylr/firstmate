@@ -24,6 +24,21 @@
 #        held it changes nothing and appends one `check: bridge-hold` wake that
 #        says so.
 #
+# The same handler takes the Bridge's other In flight moves (docs/configuration.md
+# "Bridge move notes"), each signed `bridge`, its first line ending in the move
+# id as ` move <id>` (a note without it is not taken):
+#   order <owner>/<repo> #a,#b,... rev N      the project's standing order
+#   sooner <owner>/<repo>#N                   start this spec first among eligible specs
+#   park <owner>/<repo>#N / unpark <owner>/<repo>#N
+#   model <owner>/<repo>#N <model>            account <owner>/<repo>#N <account>
+# Each is recorded `received` in state/moves.json (bin/fm-moves.sh owns the
+# file) and main is woken with one `check: bridge-move` line; nothing is
+# started. Main's dispatch marks it made or refused. Park and unpark are made
+# here at once: park holds the spec's released item with `--on parked`, the
+# reason tagged `[move <id>]`, and unpark lifts only the hold that tag names.
+# A move id already recorded changes nothing, except a park or unpark still
+# `received`, which was interrupted and is finished by the redelivered note.
+#
 # Each Bridge message id is applied once: applied ids are recorded in
 # state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines), and a note
 # whose id is already there, or older than a later note already applied for the
@@ -60,11 +75,17 @@ message=$(printf '%s' "$text" | jq -r 'select(type == "object" and .kind == "not
 mid=$(printf '%s' "$text" | jq -r '.id // empty | tostring' 2>/dev/null) || mid=
 [ -n "$message" ] || exit "$NOT_MINE"
 first=$(printf '%s\n' "$message" | sed -n 1p)
-if ! [[ $first =~ ^[[:space:]]*(hold|resume)[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\#([0-9]+)([[:space:]].*)?$ ]]; then
+MOVE_RE='^[[:space:]]*(order|sooner|park|unpark|model|account)[[:space:]]+'
+move_verb=
+verb='' spec='' extra=''
+if [[ $first =~ $MOVE_RE ]]; then
+  move_verb=${BASH_REMATCH[1]}
+elif ! [[ $first =~ ^[[:space:]]*(hold|resume)[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\#([0-9]+)([[:space:]].*)?$ ]]; then
   exit "$NOT_MINE"
+else
+  verb=${BASH_REMATCH[1]} spec="${BASH_REMATCH[2]}#${BASH_REMATCH[3]}" extra=${BASH_REMATCH[4]:-}
+  extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200)
 fi
-verb=${BASH_REMATCH[1]} spec="${BASH_REMATCH[2]}#${BASH_REMATCH[3]}" extra=${BASH_REMATCH[4]:-}
-extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200)
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
@@ -113,6 +134,150 @@ items_for_spec() {  # <spec>
 captain_open() {  # <id>: succeed when the item is held for the captain
   "$SCRIPT_DIR/fm-captain-hold.sh" open "$1" >/dev/null 2>&1
 }
+
+# ---- Bridge moves other than hold and resume ---------------------------------
+MOVES="$SCRIPT_DIR/fm-moves.sh"
+CAPTAIN="$SCRIPT_DIR/fm-captain-hold.sh"
+
+move_wake() {  # <move-id> <kind> <spec-or-project>
+  fm_wake_append check "bridge-move:$1" \
+    "check: bridge-move - the Bridge sent move $1 ($2 $3); recorded in state/moves.json, nothing started - read it at the next dispatch (bin/fm-moves.sh)" \
+    2>/dev/null || true
+}
+
+move_state() {  # <move-id>: the move's recorded state, or nothing
+  "$MOVES" list | jq -r --arg id "$1" 'select(.id == $id) | .state'
+}
+
+# A move note's first line is exactly `<verb> <arguments> move <id>`: the id is
+# the one anchored tail, and a note without it is not taken.
+move_note() {  # <verb> <first line>
+  local verb=$1 line=${2%$'\r'} id rest target value='' rev specs res
+  local -a words=()
+  if [[ $line =~ ^(.*[^[:space:]])[[:space:]]+move[[:space:]]+([A-Za-z0-9._:-]{1,64})[[:space:]]*$ ]]; then
+    rest=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]}
+  else
+    echo "fm-bridge-hold-note: a $verb move must end with ' move <id>': $line" >&2
+    return 1
+  fi
+  read -r -a words <<< "$rest"
+  case "$verb" in
+    order)
+      # order <owner>/<repo> #a,#b,... rev N
+      [ "${#words[@]}" -eq 5 ] && [ "${words[3]}" = rev ] \
+        && [[ ${words[2]} =~ ^\#[0-9]+(,\#[0-9]+)*$ ]] && [[ ${words[4]} =~ ^[0-9]+$ ]] \
+        || { echo "fm-bridge-hold-note: bad order note: $line" >&2; return 1; }
+      target=${words[1]} specs=${words[2]} rev=${words[4]}
+      res=$("$MOVES" record "$id" order "$target" --rev "$rev" --specs "$specs") || return 1
+      ;;
+    sooner|park|unpark)
+      [ "${#words[@]}" -eq 2 ] || { echo "fm-bridge-hold-note: bad $verb note: $line" >&2; return 1; }
+      target=${words[1]}
+      res=$("$MOVES" record "$id" "$verb" "$target") || return 1
+      ;;
+    model|account)
+      [ "${#words[@]}" -eq 3 ] || { echo "fm-bridge-hold-note: bad $verb note: $line" >&2; return 1; }
+      target=${words[1]} value=${words[2]}
+      res=$("$MOVES" record "$id" "$verb" "$target" --value "$value") || return 1
+      ;;
+  esac
+  case "$res" in
+    duplicate)
+      # A park or unpark still `received` was interrupted before its hold was
+      # placed or lifted: the redelivered note finishes it.
+      case "$verb" in park|unpark) ;; *) return 0 ;; esac
+      [ "$(move_state "$id")" = received ] || return 0
+      ;;
+    refused*) move_wake "$id" "$verb" "$target"; return 0 ;;
+    received) ;;
+    *) echo "fm-bridge-hold-note: unexpected answer from fm-moves.sh: $res" >&2; return 1 ;;
+  esac
+  case "$verb" in
+    park) move_park "$id" "$target" || return 1 ;;
+    unpark) move_unpark "$id" "$target" || return 1 ;;
+  esac
+  move_wake "$id" "$verb" "$target"
+  return 0
+}
+
+# Park: hold the released spec's item for later. A spec with no open item has
+# merged or never been released; one whose worker has started is past the
+# point a park can reach; one already held for a decision is already stopped,
+# so the park is made without a second hold and its unpark lifts nothing.
+# Each step can be repeated: a hold this park already placed is found by its
+# tag, so a park interrupted after holding is only marked made.
+move_park() {  # <move-id> <spec>
+  local id=$1 spec=$2 items item kind
+  items=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; return 1; }
+  item=$(printf '%s\n' "$items" | sed -n 1p)
+  if [ -z "$item" ]; then
+    "$MOVES" refused "$id" "no open work item for $spec: it has merged, or has not been released" >/dev/null || return 1
+    return 0
+  fi
+  if ! "$CAPTAIN" tagged "$item" "[move $id]" >/dev/null 2>&1; then
+    if [ -f "$STATE/$item.meta" ]; then
+      kind=$(sed -n 's/^kind=//p' "$STATE/$item.meta" | head -n 1)
+      if [ "$kind" = ship ]; then
+        "$MOVES" refused "$id" "$spec has already started building, so a park no longer applies" >/dev/null || return 1
+        return 0
+      fi
+    fi
+    if captain_open "$item"; then
+      "$MOVES" made "$id" >/dev/null || return 1
+      return 0
+    fi
+    "$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked >/dev/null \
+      || { echo "fm-bridge-hold-note: could not hold $item" >&2; return 1; }
+  fi
+  "$MOVES" made "$id" --hold-item "$item" >/dev/null || return 1
+  "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
+}
+
+# Unpark: lift the hold the spec's latest live park placed, and only if its
+# reason still carries that park's tag; the tag check and the release are one
+# step under the task's lock (fm-captain-hold.sh answer --if-tagged). A park on
+# the spec still in progress is finished first, so park and unpark apply in the
+# order they were made.
+move_unpark() {  # <move-id> <spec>
+  local id=$1 spec=$2 park item decision pending rc=0 err
+  pending=$("$MOVES" list --kind park --state received | jq -r --arg s "$spec" 'select(.spec == $s) | .id') || return 1
+  while IFS= read -r park; do
+    [ -n "$park" ] || continue
+    move_park "$park" "$spec" || return 1
+  done <<< "$pending"
+  park=$("$MOVES" list --kind park --state made | jq -rs --arg s "$spec" \
+    '[.[] | select(.spec == $s and (.hold_item // "") != "" and (.unparked // false | not))] | sort_by(.seq) | last // empty | "\(.id) \(.hold_item)"') \
+    || return 1
+  if [ -n "$park" ]; then
+    item=${park#* } park=${park%% *}
+    decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-unpark.XXXXXX") || return 1
+    printf 'unpark %s (from the Bridge, move %s)\n' "$spec" "$id" > "$decision"
+    err=$("$CAPTAIN" answer "$item" --decision-file "$decision" --release --if-tagged "[move $park]" 2>&1 >/dev/null) || rc=$?
+    rm -f "$decision"
+    case "$rc" in
+      0) rm -f "$STATE/$item.hold-stop" ;;
+      3) ;;  # the park's hold is gone or was replaced: nothing of the park's to lift
+      *)
+        "$MOVES" refused "$id" "the hold could not be lifted: $(printf '%s' "$err" | tail -n 1)" >/dev/null || return 1
+        return 0
+        ;;
+    esac
+    # The park is retired before the unpark is marked made, so a redelivered
+    # unpark never finds that park live again.
+    "$MOVES" retire-park "$park" >/dev/null || return 1
+  fi
+  "$MOVES" made "$id" >/dev/null || return 1
+  "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
+}
+
+if [ -n "$move_verb" ]; then
+  # One move at a time per home, so a park and an unpark never interleave.
+  mkdir -p "$STATE" || exit 1
+  fm_lock_acquire_wait "$STATE/.bridge-moves.lock" || { echo "fm-bridge-hold-note: cannot lock the moves" >&2; exit 1; }
+  trap 'fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
+  move_note "$move_verb" "$first"
+  exit $?
+fi
 
 # Apply each Bridge message id once, in the order the notes were stored.
 APPLIED_DIR="$STATE/bridge-hold-applied"

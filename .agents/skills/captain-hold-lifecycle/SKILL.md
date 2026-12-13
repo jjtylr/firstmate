@@ -21,7 +21,7 @@ Prefer holding the work item the question gates over minting a new row; create a
 The originating investigation or review is never its own inventory entry, so hold a separate task for the call and pass `--origin <origin-id>` so `complete` can check it.
 Put the question and its options in the hold reason, and keep one held task per genuine gate: a multi-question review is one held task pointing at its report, not a row per question. Represent that task with exactly one board card that consolidates its questions and options; never fan one task id into duplicate same-key cards.
 Register or re-hold through `bin/fm-captain-hold.sh hold`, which is idempotent per task id.
-In a home with [`config/bridge-signals`](../../../docs/configuration.md#bridge-signals-configbridge-signals), say who the hold waits on: firstmate's own follow-up takes `--on firstmate`, work the captain set aside takes `--on parked`, and a call the captain owes takes the default.
+In a home with [`config/bridge-signals`](../../../docs/configuration.md#bridge-signals-configbridge-signals), say who the hold waits on: a hold with no `--on` is firstmate's own follow-up, work the captain set aside takes `--on parked`, and a call the captain owes takes `--on josh --card <board>/<key>` naming the question open on the Bridge (add `--steps` for a steps card), so write the card first; `bin/fm-captain-hold.sh` refuses a hold on the captain that names none, and answering the card lifts that hold and no other.
 After inventorying the whole report and review surface, firstmate runs `bin/fm-captain-hold.sh complete` with every captain-held task id, or with `--none` when nothing waits on the captain.
 A scout may attest its own empty inventory only through the narrow command exception in its generated brief's Definition of done.
 For a non-empty inventory or a refused command, the scout reports to firstmate rather than writing metadata or backlog records.
@@ -74,7 +74,7 @@ The absence of a routed work item is not a divergence and the guard never requir
 4. Attest the full inventory for that review pass under the caller authority in Policy above.
 5. When the home enables [answer words](../../../docs/configuration.md#answer-words-confighold-answer-words), use this interview sequence.
    Register one keyed task before presenting the questions, feed each answer with that task id and its displayed option words, then verify that the task closed and retains its selected answer.
-   Example for task `sample-start-state`, whose question shows the options `A: Off until checks pass.` and `B: On now.`, when the captain picks A:
+   Example for task `sample-start-state`, whose question shows the options `A: Off until checks pass.` and `B: On now.`, when the captain picks A (in a home with `config/bridge-signals` the hold also takes `--on josh --card <board>/<key>`):
 
    ```sh
    bin/fm-captain-hold.sh hold sample-start-state --title "Choose the start state" \

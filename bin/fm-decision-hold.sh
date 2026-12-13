@@ -213,6 +213,19 @@ command_hold() {
   [ "$#" -ge 2 ] || { usage >&2; exit 2; }
   id=$(compose "$origin" "$key")
   shift 2
+  # In a home that tracks who a hold waits on, a hold with no --on is
+  # firstmate's own, which a legacy captain call never meant: it names its
+  # owner, and a hold on Josh names the card he can answer.
+  if [ -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/bridge-signals" ]; then
+    local has_on=0 has_until=0 a
+    for a in "$@"; do
+      case "$a" in --on) has_on=1 ;; --until) has_until=1 ;; esac
+    done
+    if [ "$has_on" = 0 ] && [ "$has_until" = 0 ]; then
+      echo "fm-decision-hold: this home tracks who a hold waits on; hold the call with --on josh --card <board>/<key> (the card open on the Bridge), --on parked or --until <date>, or --on firstmate for your own follow-up" >&2
+      exit 2
+    fi
+  fi
   exec "$CAPTAIN_HOLD" hold "$id" --origin "$origin" "$@"
 }
 
