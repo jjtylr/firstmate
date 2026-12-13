@@ -184,7 +184,7 @@ result = subprocess.run([str(reader), '--usage', str(usage_meta), str(int(now - 
                         env=env, text=True, capture_output=True, timeout=40, check=True)
 row = json.loads(result.stdout)
 assert row == dict(status='read', requests=3, input=14, output=14, cache_read=303, cache_write=24), row
-result = subprocess.run([str(reader), '--usage', str(meta('usage-pi', harness='pi', worktree=usage_cwd)), '0', '1'],
+result = subprocess.run([str(reader), '--usage', str(meta('usage-codex', harness='codex', worktree=usage_cwd)), '0', '1'],
                         env=env, text=True, capture_output=True, timeout=40, check=True)
 assert json.loads(result.stdout)['status'] == 'not_read', result.stdout
 print('PASS: bounded Claude/Pi usage, windows, pins, absence and selected-home remote reads')
