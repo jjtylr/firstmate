@@ -467,4 +467,62 @@ t_main_moved_and_put_back() {
   pass "main's home is moved without a restart, kept when main answers a Bridge note, put back when not"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back}
+# --- nothing else moves a home -------------------------------------------------
+# With rz on GOOD and main's home at BASE, while the stand-in GitHub's main is at
+# BROKEN (ahead of both), every other path that moves a firstmate checkout runs
+# from this checkout's scripts against the scratch fleet and moves nothing.
+heads() { printf '%s %s %s %s' "$(head_of "$MAIN")" "$(head_of "$F/rz")" "$(head_of "$F/dpz")" "$(head_of "$F/ui")"; }
+t_nothing_else_moves_a_home() {
+  fresh_fleet
+  v give rz "$GOOD" >/dev/null 2>&1 || fail "give rz"
+  git -C "$MAIN" fetch --quiet origin
+  before=$(heads)
+  # The update.
+  out=$(FM_HOME="$MAIN" FM_ROOT_OVERRIDE="$MAIN" "$REPO/bin/fm-update.sh" 2>&1); expect_code 0 $? "update: $out"
+  has "$out" "held at its recorded version"
+  has "$out" "restart-secondmates: none"
+  has "$out" "rz (local): version ${GOOD:0:12}"
+  assert_equals "$before" "$(heads)" "the update moved nothing"
+  # The sweep at main's start and a launch's local sync (a relaunch and the
+  # liveness recovery reach the same sync): both go through ff_target.
+  out=$(FM_HOME="$MAIN" FM_ROOT="$MAIN" bash -c '. "$1/bin/fm-ff-lib.sh"; FF_SEEN_HOMES=""; process_secondmate rz "$2" "" "$3" yes; ff_target "$2" "secondmate rz" "$3" yes yes rz "$4/state"; echo "status=$FF_STATUS"' x "$REPO" "$F/rz" "$BROKEN" "$MAIN" 2>&1)
+  has "$out" "secondmate rz: held at its recorded version"
+  has "$out" "status=held"
+  assert_absent "$MAIN/state/.secondmate-update-reconcile-rz" "no divergence record"
+  assert_equals "$before" "$(heads)" "the sweep and the launch sync moved nothing"
+  # The refresh after a merged pull request, and a firstmate build's cleanup
+  # (fm-teardown.sh runs fm-fleet-sync.sh on the task's project, main's home),
+  # with main's home behind origin/main.
+  out=$(FM_HOME="$MAIN" FM_ROOT_OVERRIDE="$MAIN" "$REPO/bin/fm-fleet-sync.sh" "$MAIN" 2>&1)
+  has "$out" "held at its recorded version"
+  out=$(FM_HOME="$F/rz" FM_ROOT_OVERRIDE="$F/rz" "$REPO/bin/fm-fleet-sync.sh" "$F/rz" 2>&1)
+  has "$out" "held at its recorded version"
+  assert_equals "$before" "$(heads)" "the refresh moved nothing; main's home stays behind origin/main"
+  # A local-only landing into main's home is refused with nothing moved.
+  git -C "$MAIN" branch --quiet fm/local-task "$BROKEN"
+  printf 'kind=ship\nmode=local-only\nbranch=fm/local-task\nproject=%s\nworktree=%s\nspawn_gen=fixture-1\nlocal_done_head=%s\n' \
+    "$MAIN" "$MAIN" "$BROKEN" >"$MAIN/state/local-task.meta"
+  tree_before=$(git -C "$MAIN" status --porcelain --untracked-files=no)
+  out=$(FM_HOME="$MAIN" FM_ROOT_OVERRIDE="$MAIN" "$REPO/bin/fm-merge-local.sh" local-task 2>&1); expect_code 1 $? "landing refused: $out"
+  has "$out" "fm-version.sh give"
+  assert_equals "$before" "$(heads)" "the landing moved nothing"
+  assert_equals main "$(git -C "$MAIN" symbolic-ref --short HEAD)" "main's home on its branch"
+  assert_equals "$tree_before" "$(git -C "$MAIN" status --porcelain --untracked-files=no)" "working tree unchanged"
+  # After a back, the same paths leave rz on BASE.
+  v back rz >/dev/null 2>&1 || fail "back rz"
+  FM_HOME="$MAIN" FM_ROOT_OVERRIDE="$MAIN" "$REPO/bin/fm-update.sh" >/dev/null 2>&1
+  FM_HOME="$MAIN" FM_ROOT="$MAIN" bash -c '. "$1/bin/fm-ff-lib.sh"; ff_target "$2" "secondmate rz" "$3" yes yes rz "$4/state"' x "$REPO" "$F/rz" "$BROKEN" "$MAIN" >/dev/null 2>&1
+  assert_equals "$BASE" "$(head_of "$F/rz")" "rz stays on base after a back"
+  # Without the record, the same sync moves rz as before.
+  mv "$MAIN/state/versions.json" "$MAIN/state/versions.json.off"
+  out=$(FM_HOME="$MAIN" FM_ROOT="$MAIN" bash -c '. "$1/bin/fm-ff-lib.sh"; ff_target "$2" "secondmate rz" "$3" yes yes rz "$4/state"' x "$REPO" "$F/rz" "$GOOD" "$MAIN" 2>&1)
+  assert_equals "$GOOD" "$(head_of "$F/rz")" "without the record the sync moves rz as before: $out"
+  # A record that cannot be read holds every path.
+  echo '{not json' >"$MAIN/state/versions.json"
+  out=$(FM_HOME="$MAIN" FM_ROOT="$MAIN" bash -c '. "$1/bin/fm-ff-lib.sh"; ff_target "$2" "secondmate rz" "$3" yes yes rz "$4/state"' x "$REPO" "$F/rz" "$BASE" "$MAIN" 2>&1)
+  has "$out" "held at its recorded version"
+  assert_equals "$GOOD" "$(head_of "$F/rz")" "an unreadable record holds rz"
+  pass "the update, the start sweep, a launch's sync, the refresh, a build's cleanup and a local-only landing leave a recorded home where it is"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home}
