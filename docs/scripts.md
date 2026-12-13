@@ -29,7 +29,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-secondmate-restart.sh` | Persist open conversational work, then restart eligible second mates or report the fallback outcome |
 | `fm-secondmate-restart-lib.sh` | Shared second-mate restart capability and persistence-request contract |
 | `fm-supervisor-clear.sh` | Give main and each second mate a fresh conversation once theirs passes the set size, after it saves its open work |
-| `fm-session-runner.sh` | Run session-by-session spec builds (planning session, one item per session, quick checks, review rounds), stopping at the caps, and print a run's summary |
+| `fm-session-runner.sh` | Run session-by-session spec builds (planning session, one item per session, quick checks, review rounds), stopping a build at its third empty session or its token limit, and print a run's summary |
 | `fm-session-runner-lib.sh` | Session-by-session build rules, spec-line and `PROGRESS.md` reading, model choice, quick checks, review rounds, and session records |
 | `fm-spec-snapshot-lib.sh` | The one read of a spec build's tracker issue per session start: its copies, the build's expected shape and numbering, and the cases that start no session |
 | `fm-standing.sh` | Add, resolve, or list a task's standing instructions, which every later launch of the task gives its worker until each is resolved |
