@@ -9,7 +9,7 @@
 #        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
-#        fm-session-runner.sh go-on <task-id> --stop <session> --sessions <n>
+#        fm-session-runner.sh go-on <task-id> --stop <session> [--sessions <n>]
 #        fm-session-runner.sh ask <task-id> <stop-session>
 #
 # tick is one pass: the watcher (bin/fm-watch.sh) starts one detached pass at
@@ -17,7 +17,7 @@
 # finds another still running exits at once. For each ship task opted in by
 # the line bin/fm-brief.sh --session-by-session writes, it closes a stopped
 # session and starts the next fresh one through bin/fm-control.sh relaunch, or
-# stops the run at a cap and appends one `check: session-runner` wake.
+# stops the run at its stop rule and appends one `check: session-runner` wake.
 # bin/fm-session-runner-lib.sh owns the rules and records;
 # docs/configuration.md "Session-by-session builds" owns the opt-in, the spec
 # lines, and the caps, and "Climbs" there owns a climb's.
@@ -71,22 +71,22 @@
 # preview down and finishes a delivered run, so its pull request can merge. It
 # exits 1 with the reason when the task's climb is not waiting for a look.
 #
-# go-on is the answer "go on, N more sessions" from the spec's architect to a
-# build stopped where only its plan can fix it (a session, hour, or token cap,
-# no item moving, a plan never complete, or a spec naming no model an item
-# needs); the question the runner sent carries this line to paste. Under the
-# runner's lock it sets the run going and starts nothing itself: the next pass
-# starts the session after the same limits gate, holds, and spec read. The run
-# gets at most <n> more sessions, two more hours for each from now, and a share
-# of the token cap for each (the cap over the sessions first planned); the
-# count of sessions passing nothing starts again, so the stuck item may step up
-# again, and a cap reached when an item was due its step-up gives it. It exits
-# 1 with the reason, changing nothing, when the run is not stopped, stopped
-# where firstmate must act, or <session> is not its latest stop, so a late or
-# repeated answer does nothing. The other answers: "the spec must change"
-# goes to the architect with `tell --ask`, and once the issue is changed,
-# spec-accept takes a changed shape or numbering, then go-on; "leave it
-# stopped" needs nothing, the branch is kept and nothing merges.
+# go-on is the answer "go on" from the spec's architect to a build stopped
+# where only its plan can fix it (three empty sessions, the token limit, a plan
+# never complete, or a spec naming no model an item needs); the question the
+# runner sent carries this line to paste. Under the runner's lock it sets the
+# run going and starts nothing itself: the next pass starts the session after
+# the same limits gate, holds, and spec read. The count of sessions that
+# finished nothing starts again, so the step-up is renewed (a step-up a token
+# stop kept is given by the next session), and the token limit becomes the
+# tokens used so far plus max-tokens. No session or hours limit remains, so no
+# number is needed; a `--sessions <n>` still given is accepted and ignored. It
+# exits 1 with the reason, changing nothing, when the run is not stopped,
+# stopped where firstmate must act, a climb, or <session> is not its latest
+# stop, so a late or repeated answer does nothing. The other answers: "the
+# spec must change" goes to the architect with `tell --ask`, and once the issue
+# is changed, spec-accept takes a changed shape or numbering, then go-on;
+# "leave it stopped" needs nothing, the branch is kept and nothing merges.
 #
 # ask is the detached step a pass starts when it stops a build where only its
 # plan can fix it: it sends only that stop's question to the spec's architect,
@@ -108,13 +108,13 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> --sessions <n> | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
+  report:2 | go-on:4 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
@@ -177,7 +177,8 @@ case "$1" in
       esac
     done
     case "$stop" in '' | *[!0-9]*) usage ;; esac
-    case "$more" in '' | 0 | 0* | *[!0-9]*) usage ;; esac
+    case "$more" in '' | [1-9]*) ;; *) usage ;; esac
+    case "$more" in *[!0-9]*) usage ;; esac
     [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }
     LOCK="$STATE/.session-runner.lock"
     fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }
