@@ -1941,6 +1941,11 @@ _fm_sr_item_model() {
   fi
   suggested=$(_fm_sr_plan_field "$plan" "$key" model | _fm_sr_claude_names)
   suggested=${suggested%%[[:space:]]*}
+  # Sentence punctuation after the id is not part of it: "claude-sonnet-5-5."
+  # is "claude-sonnet-5-5". An inner full stop ("gpt-6.2-sol") stays.
+  while :; do
+    case $suggested in *[.,\;:\)]) suggested=${suggested%?} ;; *) break ;; esac
+  done
   if [ -n "$suggested" ] && _fm_sr_in_range "$spec" "$suggested"; then
     chosen=$suggested
     why="the plan's pick"
