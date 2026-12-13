@@ -177,7 +177,11 @@ It is off by default and is not inherited by secondmate homes, so create it in e
 With the file absent, `state/holds.json` and the ledger waits are unchanged, and no heartbeat is written.
 
 Who a hold waits on is `josh`, `parked`, or `firstmate`.
-`bin/fm-captain-hold.sh hold --on` states it, `josh` when omitted, and a dated hold is `parked`; a [Bridge Hold](#bridge-hold-notes) states `parked`.
+`bin/fm-captain-hold.sh hold --on` states it, `firstmate` when omitted, and a dated hold is `parked`; a [Bridge Hold](#bridge-hold-notes) states `parked`.
+A hold on Josh states `--on josh --card <board>/<key>` and names a card open on the Bridge, read with the home's board tool (`config/board-tool`, else `board.py`); a hold on steps adds `--steps` and names a steps card.
+The card is recorded with the hold in `data/<task-id>/hold-on.json`, one card to one hold, and a card that is not open, is already another hold's, or cannot be read refuses the hold and holds nothing.
+`bin/fm-captain-hold.sh card-answer <board>/<key> --decision-file <path>` records the answer on the one open hold that names the card, and lifts that hold and no other.
+A hold on Josh made before this change has no card; `classify` still records it as `josh`.
 It is each `state/holds.json` entry's `on` and the `on` of the hold's [ledger wait](fleet-ledger.md#waits-firstmates-scripts-know).
 An entry's `spec` is then also the spec of the task the hold was raised from, when the held item records none of its own.
 `bin/fm-holds-refresh.sh` owns how an entry's `on` and `spec` are read.
@@ -204,6 +208,31 @@ A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not me
 Each Bridge message id is applied once, in the order stored: applied ids are recorded in `state/bridge-hold-applied/ids`, and a note already applied, or older than a later note applied for the same spec, changes nothing, so a Hold delivered again after a Resume cannot re-hold.
 Every applied note rewrites `state/holds.json`.
 A hold on a spec whose build has a running worker also leaves `state/<id>.hold-stop`; the session-runner pass then exits that worker with `bin/fm-control.sh <id> exit` once its turn has ended, keeping its worktree and every change, and a resume drops the marker and relaunches through the normal path.
+
+### Bridge move notes
+
+The Bridge's In flight board sends this home the rest of Josh's moves as mailbox notes from sender `bridge`, on the channel the hold notes use, each ending in its move id as ` move <id>` (or `move=<id>`; else the note's own `move` field, else `m<message id>`).
+`bin/fm-inbox.sh` hands them to the same no-model handler, `bin/fm-bridge-hold-note.sh`, which records each in `state/moves.json`, wakes firstmate with one `check: bridge-move` line, acknowledges the note, and starts nothing.
+
+- `order <owner>/<repo> #a,#b,... rev N` sets the project's standing order (Planned and Queued specs, first to last).
+  An order whose revision is not newer than the standing one is refused as old, so a late note never replaces a newer order.
+- `sooner <owner>/<repo>#N` asks that the spec start first among the eligible specs of its project.
+- `park <owner>/<repo>#N` and `unpark <owner>/<repo>#N` act at once.
+  Park holds the spec's work item with `--on parked` and a reason tagged `[move <id>]`; unpark lifts only the hold that tag names.
+  A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
+- `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.
+  A Fable model is refused, and an account must be one in [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts); a newer move of one kind on one spec supersedes the older.
+
+`bin/fm-moves.sh` owns the file and its commands.
+`state/moves.json` is `{"v":1,"written_at":<UTC>,"moves":[...],"order":{"<owner>/<repo>":{"rev":N,"specs":[N,...],"move":"<id>","used_rev":N|null}}}`, and every holds refresh rewrites it with a fresh `written_at`.
+Each move has `id`, `kind`, `repo`, `spec` (or null), `state` (`received`, `made` or `refused`), `at` (when it last changed), `received_at`, `applied_at`, `reason`, and its kind's fields (`value`, `rev`, `specs`, `hold_item`); a move id already recorded changes nothing when the note comes again.
+The Bridge reads `state/moves.json` to show whether each move was made, except park and unpark, which it settles from `state/holds.json`, where a hold a park placed carries `move`.
+
+Main's dispatch acts on the moves at its next dispatch.
+For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the rest.
+That records the order's revision used and marks a Sooner made when it comes out first, and a Sooner the gates defer stays received with its reason.
+Before every launch main reads `bin/fm-moves.sh setting <spec> model|account`, passes any value to the spawn, and marks the move `made` (`fm-moves.sh made <id>`) or `refused` with a reason (`fm-moves.sh refused <id> <reason>`).
+A Sooner is a priority, not a capacity rule: whether it runs beside a big build is the existing capacity and lane rules.
 
 ### Session-start references
 

@@ -22,9 +22,10 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on josh|parked|firstmate]
+#     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
@@ -59,11 +60,21 @@
 # replaces them. The reason may hold parentheses and line breaks:
 # tasks-axi refuses them, so `hold` escapes them where it writes the reason and
 # readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
-# `--on` says who the hold waits on: `josh` (the default), `parked`, or
-# `firstmate`; a dated hold is always `parked`. It takes effect only in a home
-# with config/bridge-signals (docs/configuration.md "Bridge signals"), where
-# `hold` records it with the task's spec in data/<task-id>/hold-on.json, and
-# state/holds.json and the ledger wait carry it. `classify` is the one-time
+# `--on` says who the hold waits on: `josh`, `parked`, or `firstmate`; a dated
+# hold is always `parked`. It takes effect only in a home with
+# config/bridge-signals (docs/configuration.md "Bridge signals"), where `hold`
+# records it with the task's spec in data/<task-id>/hold-on.json, and
+# state/holds.json and the ledger wait carry it. There, no `--on` makes
+# firstmate's own hold, and a hold on Josh needs the question he can answer:
+# `--on josh --card <board>/<key>` names a card open on the Bridge (read with
+# the home's board tool, `config/board-tool`, else `board.py`) and records it
+# with the hold. A hold on steps adds `--steps` and names a steps card; a
+# decision hold names a card that is not one. A card that is not open, is
+# already named by another open hold, or cannot be read is refused, and the
+# refusal is the caller's mistake: nothing is held. `card-answer` is the
+# answer to that card: it records the answer on the one open hold that names
+# the card, lifting that hold and no other (`--release` as `answer` has it).
+# In a home without the flag `--on` is recorded nowhere and `--card` is refused. `classify` is the one-time
 # step for holds already open when that flag is set: it records each open
 # captain hold the way bin/fm-holds-refresh.sh reads an unrecorded one (dated or
 # from a Bridge Hold is `parked`, the rest `josh`), rewrites its ledger wait and
@@ -328,6 +339,7 @@ HOLD_LEDGER_ORIGIN=
 # it; both set only with config/bridge-signals.
 HOLD_ON=
 HOLD_SPEC=
+HOLD_CARD=
 ledger_hold() {  # <task-id> <verb> [until-date]
   local on=josh
   local -a args
@@ -1346,15 +1358,18 @@ hold_on_record() {  # <task-id> <set-stamp> <jq filter>: a field of this lifecyc
 }
 
 write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
-  local id=$1 set=$2 on=$3 origin=$4 spec file="$DATA/$1/hold-on.json"
+  local id=$1 set=$2 on=$3 origin=$4 spec file="$DATA/$1/hold-on.json" card=${HOLD_CARD:-}
+  [ -n "$card" ] || card=$(hold_on_record "$id" "$set" .card)
+  [ "$on" = josh ] || card=
   # The task's own spec, else the spec this lifecycle already recorded, else
   # its origin's current spec; a recorded hold never re-reads a changed origin.
   spec=$(meta_value "$STATE/$id.meta" spec)
   [ -n "$spec" ] || spec=$(hold_on_record "$id" "$set" .spec)
   [ -n "$spec" ] || [ -z "$origin" ] || spec=$(meta_value "$STATE/$origin.meta" spec)
   if ! { mkdir -p "$DATA/$id" \
-    && jq -cn --arg set "$set" --arg on "$on" --arg spec "$spec" \
-      '{set: $set, on: $on, spec: (if $spec == "" then null else $spec end)}' > "$file.tmp" \
+    && jq -cn --arg set "$set" --arg on "$on" --arg spec "$spec" --arg card "$card" \
+      '{set: $set, on: $on, spec: (if $spec == "" then null else $spec end)}
+        + (if $card == "" then {} else {card: $card} end)' > "$file.tmp" \
     && mv -f "$file.tmp" "$file"; }; then
     fail "could not record who task $id waits on"
   fi
@@ -1406,8 +1421,76 @@ command_classify() {
     "$STATE/holds.json"
 }
 
+# The Bridge card a hold on Josh asks him through. A hold on Josh names a card
+# open on the Bridge: the question he can answer, not a hold with nothing to
+# answer. Only a home with config/bridge-signals has holds that say who they
+# wait on; there no --on is firstmate's own hold.
+board_tool() {
+  local tool=${FM_BOARD_TOOL:-}
+  if [ -z "$tool" ] && [ -f "$CONFIG/board-tool" ]; then
+    tool=$(sed -n '1p' "$CONFIG/board-tool")
+  fi
+  printf '%s' "${tool:-board.py}"
+}
+
+card_holders() {  # <card>: ids of open captain holds whose record names the card
+  local file id
+  for file in "$DATA"/*/hold-on.json; do
+    [ -f "$file" ] || continue
+    [ "$(jq -r '.card // empty' "$file" 2>/dev/null)" = "$1" ] || continue
+    id=${file%/hold-on.json}
+    id=${id##*/}
+    ( command_open "$id" ) >/dev/null 2>&1 && printf '%s\n' "$id"
+  done
+}
+
+check_hold_card() {  # <task-id> <on> <until> <card> <steps>
+  local id=$1 on=$2 until=$3 card=$4 steps=$5 board key tool detail found other
+  if [ ! -e "$CONFIG/bridge-signals" ]; then
+    [ -z "$card" ] && [ "$steps" = 0 ] || fail "--card and --steps need config/bridge-signals in this home"
+    return 0
+  fi
+  if [ "$on" != josh ] || [ -n "$until" ]; then
+    [ -z "$card" ] && [ "$steps" = 0 ] || fail "--card names the question for a hold on Josh; this hold is not --on josh"
+    return 0
+  fi
+  [ -n "$card" ] || fail "a hold on Josh needs --card <board>/<card-key>: the question he can answer; without one, hold it with no --on (firstmate's own) or --on parked"
+  case "$card" in
+    */*) board=${card%%/*} key=${card#*/} ;;
+    *) fail "--card is <board>/<card-key>: $card" ;;
+  esac
+  [[ $board =~ ^[A-Za-z0-9._-]+$ ]] && [[ $key =~ ^[A-Za-z0-9._-]+$ ]] || fail "--card is <board>/<card-key>: $card"
+  tool=$(board_tool)
+  detail=$("$tool" show "$board" --json 2>/dev/null) \
+    || fail "could not read board $board from the Bridge, so card $card is not known to be open; nothing held"
+  found=$(printf '%s' "$detail" | jq -r --arg k "$key" \
+    '[.cards[]? | select(.key == $k)] | first // empty | "\(.status)\t\(if (.steps // null) == null then "decision" else "steps" end)"' 2>/dev/null) \
+    || fail "board $board came back unreadable; nothing held"
+  [ -n "$found" ] || fail "board $board has no card $key; nothing held"
+  [ "${found%%$'\t'*}" = open ] || fail "card $card is ${found%%$'\t'*}, not open on the Bridge; nothing held"
+  if [ "$steps" = 1 ]; then
+    [ "${found#*$'\t'}" = steps ] || fail "card $card is not a steps card; a hold on steps names one"
+  else
+    [ "${found#*$'\t'}" = decision ] || fail "card $card is a steps card; hold it with --steps"
+  fi
+  other=$(card_holders "$card" | grep -vxF "$id" | head -n 1 || true)
+  [ -z "$other" ] || fail "card $card is already the question of $other; one card releases one hold"
+}
+
+command_card_answer() {
+  local card=${1:-} holders id count
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  holders=$(card_holders "$card")
+  count=$(printf '%s\n' "$holders" | grep -c . || true)
+  [ "$count" -ge 1 ] || fail "no open hold names card $card; nothing lifted"
+  [ "$count" -eq 1 ] || fail "card $card names $count open holds; nothing lifted"
+  id=$holders
+  command_answer "$id" "$@"
+}
+
 command_hold() {
-  local id=${1:-} title='' reason='' repo='' origin='' until='' on='' show state existing_title body='' hold_kind hold_set occurrence
+  local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
@@ -1420,11 +1503,14 @@ command_hold() {
       --until) shift; until=${1:-} ;;
       --on) shift; on=${1:-}
         case "$on" in josh|parked|firstmate) ;; *) fail "--on must be josh, parked, or firstmate: $on" ;; esac ;;
+      --card) shift; card=${1:-} ;;
+      --steps) steps=1 ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  check_hold_card "$id" "$on" "$until" "$card" "$steps"
   [ -n "$reason" ] || fail "reason must not be empty"
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
   stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
@@ -1500,8 +1586,9 @@ command_hold() {
     || fail "task $id did not retain its hold-set stamp"
   # Recorded before the hold, which rewrites state/holds.json.
   if [ -e "$CONFIG/bridge-signals" ]; then
-    HOLD_ON=${on:-josh}
+    HOLD_ON=${on:-firstmate}
     [ -z "$until" ] || HOLD_ON=parked
+    HOLD_CARD=$card
     write_hold_on "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" "$HOLD_ON" "$origin"
   fi
   if [ -n "$until" ]; then
@@ -2728,6 +2815,7 @@ case "${1:-}" in
   hold) shift; command_hold "$@" ;;
   classify) shift; command_classify "$@" ;;
   answer) shift; command_answer "$@" ;;
+  card-answer) shift; command_card_answer "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;

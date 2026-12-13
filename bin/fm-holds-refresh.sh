@@ -231,6 +231,7 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       push @holds, {
         item => $id, spec => $spec // spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,
         hold_until => $until, held_at => $held_at, %extra,
+        ($reason =~ /\[move ([A-Za-z0-9._:-]+)\]/ ? (move => $1) : ()),
       };
     }
     print $json->encode({written_at => $now, holds => [@holds, @limits]}), "\n";
@@ -293,5 +294,7 @@ if (holds_refresh_once); then
 else
   rc=$?
 fi
+# state/moves.json carries its own written_at, which the Bridge reads as freshness.
+[ ! -s "$STATE/moves.json" ] || FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-moves.sh" touch >/dev/null 2>&1 || true
 [ "$BEST_EFFORT" -eq 1 ] && exit 0
 exit "$rc"
