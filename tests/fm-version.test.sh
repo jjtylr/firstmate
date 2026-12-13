@@ -326,4 +326,110 @@ SH
   pass "a watch coming due during a give and a back is armed again; a calm one is rebound; a lost one becomes a note"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b}
+# --- check: each reason it fails or cannot tell, alone ------------------------
+# make_hour <home> <commit> [mutation...] writes an hour that passes - a reading
+# every minute for 62 minutes in one working session, a note from the Bridge and
+# its reply, and a worker started and finished, all inside it - then applies each
+# mutation: gap, away, allowance, noworker, nonote, down, notlistening, crashy,
+# starting.
+make_hour() {
+  python3 -I - "$@" <<'PY'
+import os, sys, time, json
+home, commit, muts = sys.argv[1], sys.argv[2], set(sys.argv[3:])
+now = int(time.time())
+t0 = now - 3900
+st = os.path.join(home, "state")
+os.makedirs(os.path.join(st, "mate-status"), exist_ok=True)
+rows = []
+for i in range(63):
+    t = t0 + 60 * i
+    state, session, away = "working", "pid/42/Mon", 0
+    if "gap" in muts and 20 <= i < 27:
+        continue
+    if "away" in muts and i == 30:
+        away = 1
+    if "down" in muts and i == 40:
+        state = "down"
+    if "notlistening" in muts and i == 41:
+        state = "not-listening"
+    if "crashy" in muts:
+        session = "pid/%d/Mon" % (100 + i // 4)
+        if i % 4 == 0:
+            state = "starting"
+    if "starting" in muts and i < 30:
+        state = "starting"
+    rows.append("%d\t%s\t%s\t%s\taway=%d\tready=%s" % (t, state, session, commit, away, "can_receive"))
+with open(os.path.join(st, "mate-status", "readings.log"), "w") as f:
+    f.write("\n".join(rows) + "\n")
+iso = lambda e: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e))
+inbox = os.path.join(st, "inbox")
+os.makedirs(os.path.join(inbox, "handled"), exist_ok=True)
+os.makedirs(os.path.join(inbox, ".replies"), exist_ok=True)
+if "nonote" not in muts:
+    with open(os.path.join(inbox, "handled", "n1.note"), "w") as f:
+        f.write("id=n1\nat=%s\nsource=bridge\nannounce_marker=1\nrequest_id=bridge-77\n--\nare you there\n" % iso(t0 + 600))
+    with open(os.path.join(inbox, ".replies", "n1"), "w") as f:
+        f.write("id=n1\nat=%s\nseq=1\n--\nyes\n" % iso(t0 + 660))
+if "noworker" not in muts:
+    with open(os.path.join(st, "w1.status"), "w") as f:
+        f.write("working [at=%d]: started\ndone [at=%d]: PR none\n" % (t0 + 900, t0 + 2400))
+if "allowance" in muts:
+    with open(os.path.join(st, "fleet-ledger.jsonl"), "w") as f:
+        f.write(json.dumps({"v": 2, "ts": t0 + 1200, "at": t0 + 1200, "event": "task.status", "task": "w1",
+                            "state": "paused", "key": None, "text": "waiting for the usage limit to reset"}) + "\n")
+PY
+}
+t_check_each_reason_alone() {
+  fresh_fleet
+  v init >/dev/null 2>&1 || fail "init"
+  out=$(v check rz "$GOOD" 2>&1); expect_code 3 $? "no readings: $out"
+  has "$out" "can't tell"
+  make_hour "$F/rz" "$GOOD"
+  out=$(v check rz "$GOOD" 2>&1); expect_code 0 $? "a passing hour: $out"
+  has "$out" "passed: one hour working"
+  for m in gap away allowance noworker nonote crashy starting; do
+    rm -rf "$F/rz/state/inbox" "$F/rz/state/w1.status" "$F/rz/state/fleet-ledger.jsonl"
+    make_hour "$F/rz" "$GOOD" "$m"
+    out=$(v check rz "$GOOD" 2>&1); expect_code 3 $? "$m alone cannot tell: $out"
+    has "$out" "can't tell" "$m"
+    case $m in
+      gap) has "$out" "gap in the readings" ;;
+      away) has "$out" "away mode" ;;
+      allowance) has "$out" "allowance ran out" ;;
+      noworker) has "$out" "no worker started and finished"; has "$out" "small read-only job" ;;
+      nonote) has "$out" "no note main sent through the Bridge" ;;
+      crashy|starting) has "$out" "no hour of working readings in one session" ;;
+    esac
+  done
+  for m in down notlistening; do
+    rm -rf "$F/rz/state/inbox" "$F/rz/state/w1.status"
+    make_hour "$F/rz" "$GOOD" "$m"
+    out=$(v check rz "$GOOD" 2>&1); expect_code 1 $? "$m alone fails: $out"
+    has "$out" "failed:"
+  done
+  # A worker live before the move, now neither there nor finished, fails it.
+  rm -rf "$F/rz/state/inbox" "$F/rz/state/w1.status"
+  make_hour "$F/rz" "$GOOD"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["homes"]["rz"]["last_move"]={"to":sys.argv[2],"from":"x","at":0,"workers":["w0"]}; json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
+  out=$(v check rz "$GOOD" 2>&1); expect_code 1 $? "a lost worker fails: $out"
+  has "$out" "neither there nor finished: w0"
+  printf 'kind=worker\n' >"$F/rz/state/w0.meta"
+  out=$(v check rz "$GOOD" 2>&1); expect_code 0 $? "a worker still there passes: $out"
+  pass "check: each reason it fails or cannot tell, alone; a crashing mate and starting never pass"
+}
+
+# --- dpz is allowed once rz's check passes -----------------------------------
+t_dpz_after_a_passing_check() {
+  fresh_fleet
+  v init >/dev/null 2>&1 || fail "init"
+  make_hour "$F/rz" "$GOOD" nonote
+  out=$(v give dpz "$GOOD" 2>&1); expect_code 1 $? "dpz refused while rz's check cannot tell: $out"
+  has "$out" "check rz"
+  rm -rf "$F/rz/state/inbox" "$F/rz/state/w1.status"
+  make_hour "$F/rz" "$GOOD"
+  out=$(v give dpz "$GOOD" 2>&1); expect_code 0 $? "dpz given once rz passed: $out"
+  assert_equals "$GOOD" "$(head_of "$F/dpz")" "dpz moved"
+  pass "dpz is refused until rz's check passes, then given"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check}

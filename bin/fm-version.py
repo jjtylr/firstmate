@@ -13,6 +13,7 @@ to main's home and FM_ROOT_OVERRIDE to main's code root. The one exception is
 a home's own fm-procevent-when.sh, which owns that home's watches.
 """
 
+import calendar
 import json
 import os
 import shutil
@@ -628,7 +629,7 @@ def iso_epoch(v):
     if s.isdigit():
         return int(s)
     try:
-        return int(time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone)
+        return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
     except ValueError:
         return None
 
