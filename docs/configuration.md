@@ -13,6 +13,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [supervisor clear policy](#supervisor-clear-policy-configsupervisor-clear), [idle worker compaction](#idle-worker-compaction-configidle-worker-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [quiet parent channel](#quiet-parent-channel-configparent-channel-quiet) |
+| Telling the Bridge whether each home's mate is up | [Mate status job](#mate-status-job-statebridge-statusjson) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
@@ -130,6 +131,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
 - The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
+- The mate status file `state/bridge-status.json` and its job's records under `state/mate-status/` ([Mate status job](#mate-status-job-statebridge-statusjson)).
 - The home summary `state/home-summary.json` (`bin/fm-home-summary-refresh.sh`), the holds file `state/holds.json` ([Holds file](#holds-file-stateholdsjson)), and the heartbeat `state/heartbeat.json` ([Bridge signals](#bridge-signals-configbridge-signals)).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
@@ -259,6 +261,25 @@ That records the order's revision used and marks a Sooner made when it comes out
 Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`.
 Main marks any other move `refused` with a reason with `fm-moves.sh refused <id> <reason>`.
 A Sooner is a priority, not a capacity rule: whether it runs beside a big build is the existing capacity and lane rules.
+
+### Mate status job (state/bridge-status.json)
+
+Each local home (main and each local second mate) can run a small job that writes its `state/bridge-status.json` every minute, the file the Bridge reads to show whether that home's mate is up.
+Its contract is ripplez `docs/BOARDS.md`, *The status file*, version 1.
+The job only looks: it never starts, stops, signals or types into anything, and takes none of the locks a session, the watcher or a delivery uses.
+
+- `bin/fm-mate-status.sh install <home>` writes and loads the LaunchAgent `com.firstmate.<mate>.status`, where `<mate>` is the home's roster id (`main`, or the id in `.fm-secondmate-home`).
+  It runs the home's own copy of the script, so a version given to the home brings its own job.
+- `bin/fm-mate-status.sh remove <home>` unloads it and removes its plist and the home's `state/bridge-status.json`, leaving the home as before; the readings log stays.
+- `bin/fm-mate-status.sh show <home>` prints the last reading, the plist, the program the job runs, and whether launchd has it loaded.
+- `bin/fm-mate-status.sh look <home>` prints one reading and writes nothing.
+
+The states are `working`, `starting`, `not-listening` and `down`, from the session lock's owner and `fm-inbox.sh ready`; `stopped` is never written.
+`starting` covers the first five minutes with no session, or with a live session not yet `can_receive`, and up to 30 minutes for a live session still in its first turn, so a restart or a `/clear` never shows as down.
+Away and quiet mode are not a fault.
+For main `down`, the reason says nothing starts main by itself and gives the line to type; for a second mate `down`, it says whether main's watcher is still starting it again.
+Each reading is also kept for two days in `state/mate-status/readings.log`, with the commit checked out and the session.
+`bin/fm-mate-status.sh`'s header owns the pass, the clocks, the files and the LaunchAgent.
 
 ### Session-start references
 

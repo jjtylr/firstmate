@@ -7,7 +7,7 @@ Delivery: direct-PR to jjtylr/firstmate main from `fm/767-one-mate-first`.
 
 ## Done when
 
-- [ ] 1. Each home says whether its mate is up
+- [x] 1. Each home says whether its mate is up
 - [ ] 2. One command gives one home one exact version, and nothing else moves it
 
 ## Checked before building
@@ -249,6 +249,31 @@ An old script reaching a home ahead of its target (main's installed scripts whil
 
 - **`fm-merge-local.sh` and main's home:** the architect chose option (a), refuse to land into a home with a recorded version and say to use `give`; it is now in item 2 and D2 on the issue, and in the plan above.
 
+### Item 1, as built (session 2)
+
+Built: `bin/fm-mate-status.sh` (`tick`, `look`, `install`, `remove`, `show`), `tests/fm-mate-status.test.sh` (D1, 16 cases), `docs/configuration.md` "Mate status job", and a row in `docs/scripts.md`.
+Check: `FM_TEST_RIPPLEZ=<ripplez checkout> bash tests/fm-mate-status.test.sh` passes all 16, and ripplez's `mate_status.read_file` read 37 written files with the state meant.
+Two deliberate breaks were caught: the five-minute edge moved to 301 seconds, and the first-turn limit moved to 1900 seconds.
+No existing script was changed, so no other suite's behavior moved; `tests/fm-inbox.test.sh` still passes.
+
+Decisions, each with its reason:
+
+- A session seen `working` that stops being `can_receive` reads `not-listening` at once, not five more minutes of `starting`.
+  `starting` names a session coming up, and the Bridge already waits ten minutes before a not-listening row reaches the Inbox, so a short lapse raises no row.
+  The first-five-minutes and first-turn windows apply only to a session not yet seen working.
+- A `ready` that hangs, fails or prints something that is not its JSON counts as not read: `ready` is null, and after the windows the mate is `not-listening` with a reason saying ready could not be read.
+  Only a `ready` whose own lock read names another pid, twice, means the owner changed, and then the pass writes nothing.
+- `ready` runs under its own 8-second bound and `fm-context-size.sh` under 5 seconds, both inside the 30-second pass deadline (28 seconds, then TERM to the group and KILL two seconds later).
+  Every bounded step runs through `fm_exec_timed` in the pass's own process group, so the pass deadline also ends it.
+- A live harness whose process start time cannot be read counts as an owner that cannot be identified, so its readings are never tied to a later process reusing its pid.
+- Away and quiet mode count only for a live session that `ready` calls unready: it reads `working` and the log says `away=1`.
+- The readings log line has six tab-separated fields: `<epoch> <state> <session> <commit> away=<0|1> ready=<word|->`, where the session is `none`, `pid/<pid>/<start time>` or `unclear/<pid>`.
+  Item 2's `check` reads it.
+- `look <home>` prints `key=value` lines (`mate`, `state`, `reason`, `since`, `ready`, `session`, `commit`, `away`, `owner_changed`) and writes nothing; item 2's `give` runs it from its own clone.
+- `remove` keeps everything under `state/mate-status/` (the readings log and the clocks) and removes only the plist and `state/bridge-status.json`.
+- The test-only clock `FM_MATE_STATUS_NOW` and deadline `FM_MATE_STATUS_PASS_SECONDS` are read only under `FM_TEST_SEAM=1`, so neither can leak into a live job.
+- The tests run the real `fm-inbox.sh ready` against a stand-in session (a process named claude), with a wrapper only for the hang, fail, rubbish, other-owner and take-the-lock cases.
+
 ### Last good commit
 
-None yet (plan only).
+Item 1: the commit that ticks it in this file, on `fm/767-one-mate-first`.
