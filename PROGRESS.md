@@ -276,4 +276,4 @@ Decisions, each with its reason:
 
 ### Last good commit
 
-Item 1: the commit that ticks it in this file, on `fm/767-one-mate-first`.
+Item 1: `cba75862` on `fm/767-one-mate-first`.
