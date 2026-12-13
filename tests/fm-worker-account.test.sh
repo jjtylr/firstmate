@@ -603,7 +603,7 @@ test_bridge_moves_set_the_launch_model_and_account() {
   signed_in_claude_root "$CASE/first"
   signed_in_claude_root "$CASE/second"
   declare_accounts "$CASE/first" "$CASE/second"
-  bridge_moves claude-opus-5-5 "$CASE/second"
+  bridge_moves claude-opus-5-5 second
   resolved_off "$id"
   out=$(spawn_ship "$id" --spec acme/widgets#42 --harness claude --model claude-sonnet-5-5 --account "$CASE/first" --dispatch-override test); rc=$?
   expect_code 0 "$rc" "a spawn of a spec with model and account moves should launch: $out"
