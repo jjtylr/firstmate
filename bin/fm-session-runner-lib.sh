@@ -329,6 +329,50 @@ _fm_sr_model_effort() {
   printf '%s\n' "$model${effort:+:$effort}"
 }
 
+# fm_session_runner_spec_model <spec-file> <plan|build>: the model the spec's
+# Models line names for that session role, without its effort, Claude's spoken
+# names written as ids ("Opus 5.5" -> claude-opus-5-5) and any other name kept
+# in the spec's own words ("GPT 6.2 Sol"); nothing when the spec has no Models
+# line, the line defers to firstmate's rules, or it names no model for the
+# role. The fleet ledger's spec_model reads it (bin/fm-spawn.sh), so unlike
+# fm_session_runner_spec it takes a name of several words.
+fm_session_runner_spec_model() {
+  local line rest part role value
+  line=$(_fm_sr_plain < "$1" 2>/dev/null | grep -i -m 1 '^models:') || return 0
+  rest=${line#*:}
+  case "$(printf '%s' "$rest" | tr '[:upper:]' '[:lower:]')" in *firstmate*) return 0 ;; esac
+  while [ -n "$rest" ]; do
+    part=${rest%%;*}
+    [ "$part" != "$rest" ] && rest=${rest#*;} || rest=
+    part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    role=$(printf '%s' "${part%%[[:space:]]*}" | tr '[:upper:]' '[:lower:]')
+    case "${role%:}" in
+      plan | planning | planner) [ "$2" = plan ] || continue ;;
+      build | builder) [ "$2" = build ] || continue ;;
+      *) continue ;;
+    esac
+    value=$(printf '%s' "${part#"${part%%[[:space:]]*}"}" | _fm_sr_claude_names \
+      | sed -E 's/^[[:space:]]+//; s/[[:space:]]+(low|medium|high|xhigh|max)$//I; s/:(low|medium|high|xhigh|max)$//I')
+    [ -z "$value" ] || printf '%s\n' "$value"
+    return 0
+  done
+}
+
+# fm_model_same <model> <model>: succeed when the two name the same model by
+# name and version, ignoring case, a provider prefix ("openai-codex/"), an
+# effort suffix, Claude's "claude-" prefix, and whether words are joined by
+# spaces, dots, dashes or underscores ("GPT 6.2 Sol" is openai-codex/gpt-6.2-sol).
+fm_model_same() {
+  local a b
+  a=$(_fm_model_key "$1") b=$(_fm_model_key "$2")
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+_fm_model_key() {
+  printf '%s' "$1" | _fm_sr_claude_names | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's#^.*/##; s/:.*$//; s/\[[^]]*\]$//; s/[[:space:]._-]+/-/g; s/^-+//; s/-+$//; s/^claude-//'
+}
+
 # fm_session_runner_spec <brief-file> prints the spec lines it reads, one
 # key=value each:
 #   shape     session-by-session, one-session, tickets, climb, or the line's
@@ -2309,7 +2353,10 @@ _fm_sr_relaunch() {
   # A file, never a pipe: a process the relaunch leaves behind cannot hold it.
   log="$data/$id/session-runner-relaunch.log"
   mkdir -p "$data/$id"
-  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
+  # The launch records the session's role and why it runs on its model in the
+  # fleet ledger (bin/fm-spawn.sh), before this run's record below holds them.
+  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile FM_SPAWN_SESSION_ROLE=$phase FM_SPAWN_MODEL_WHY=$mwhy \
+    "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
     why=$(grep -m 1 -E '^(error|REFUSED):' "$log") || why=$(grep . "$log" | tail -n 1)
     why=$(printf '%s' "$why" | tr '\t\r' '  ' | cut -c1-300)
     _fm_sr_stop "$state" "$data" "$id" "the relaunch for session $((n + 1)) failed (bin/fm-control.sh $id relaunch${why:+: $why}); full output in data/$id/session-runner-relaunch.log" "$now"

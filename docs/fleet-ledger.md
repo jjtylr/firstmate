@@ -48,8 +48,8 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 
 | Event              | Extra members                                               | Written when |
 | ------------------ | ----------------------------------------------------------- | ------------ |
-| `task.dispatched`  | `kind`, `project`, `harness`, `model`                       | A new worker or second mate is launched. |
-| `task.relaunched`  | `harness`, `model`, `via`                                   | An existing task's worker is launched again, by firstmate or by a session-by-session build starting its next session. |
+| `task.dispatched`  | `kind`, `project`, `harness`, `model`, and sometimes `spec_model`, `model_why` | A new worker or second mate is launched. |
+| `task.relaunched`  | `harness`, `model`, `via`, and sometimes `spec_model`, `model_why` | An existing task's worker is launched again, by firstmate or by a session-by-session build starting its next session. |
 | `task.status`      | `state`, `key`, `text`                                      | A complete, nonblank line in the task's status log is captured. |
 | `task.waiting`     | `key`, `on`, and sometimes `origin`, `until`                | A wait of the task opens, changes whom it is on, or closes; see [Waits](#waits). |
 | `task.pr_ready`    | `pr`                                                        | Firstmate records the task's PR as ready for review. |
@@ -68,6 +68,13 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 `task.dispatched` members: `kind` is `ship`, `scout`, or `secondmate`; `project` is the project directory name, or `null` for a remote second mate; `harness` names the agent tool; `model` is the requested model, or `null` for the tool's default.
 
 `task.relaunched` members: `harness` and `model` are those of the new worker, and `via` is `control` for a relaunch through `bin/fm-control.sh` and `spawn` otherwise.
+
+Both launch records of a ship or scout may carry two optional members, and a reader must accept a record without either.
+`spec_model` is the model the spec's `Models:` line names for the session's role, `plan` for a session-by-session build's planning session and `build` otherwise, written as the line names it with Claude's spoken names as ids, such as `claude-opus-5-5` or `GPT 6.2 Sol`; it is absent when the spec has no such line or the line leaves the models to firstmate's rules.
+`model_why` is present only beside a `spec_model` that differs from `model`, comparing name and version and ignoring case, a provider prefix such as `openai-codex/`, and an effort.
+It says what decided the launched model, the first of these that applies: a Bridge Move, the `--dispatch-override` text, a tier step-up and its reason, the session runner's own reason for that session, or the dispatch rule whose clear resolution chose the model.
+It is absent when none of those applies, and also when the launch named no model.
+A launch that fails writes neither record, so a failed step-up adds nothing.
 
 `task.pr_ready` members: `pr` is the PR's full URL.
 It is written each time firstmate records a PR for the task, so registering a replacement PR, or the same PR again, writes another record; recording the PR again as part of merging it writes none.

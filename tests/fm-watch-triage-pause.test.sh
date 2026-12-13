@@ -1400,6 +1400,76 @@ test_pause_ceiling_dated_overdue_pause_opens_one_decision() {
   pass "with config/pause-ceiling, a dated pause past its ceiling opens one keyed decision that a worker event closes"
 }
 
+# A stalled session: an untagged pause in an open session-by-session run opens
+# the overdue decision once 15 minutes old, on every home (no config/pause-ceiling).
+stall_fixture() {  # <name> <status-line> [no-run] -> dir
+  local dir state statusf now
+  dir=$(paused_until_fixture "$1" "" 60); state="$dir/state"; statusf="$state/until.status"
+  now=$(date +%s)
+  printf 'window=%s\nkind=ship\n' test:fm-until > "$state/until.meta"
+  printf '%s\n' "$2" > "$statusf"
+  printf '%s' "$(seen_sig "$statusf")" > "$state/.seen-until_status"
+  [ -n "${3:-}" ] || printf 'session=2\nstarted=%s\nopen=1\noutcome=running\n' "$((now - 3600))" > "$state/until.session-runner"
+  printf '%s\n' "$dir"
+}
+
+stall_polls() {  # <dir> -> runs the watcher for two polls or until it wakes
+  local dir=$1
+  UNTIL_AGENT_CMD=claude until_watch "$dir" 240
+  wait_poll_cycle "$dir/state" "$UNTIL_PID" && wait_poll_cycle "$dir/state" "$UNTIL_PID"
+  reap "$UNTIL_PID"
+}
+
+stall_decisions() {  # <status-file> -> count of open overdue decisions
+  status_open_decisions "$1" | grep -c 'paused-overdue-until' || true
+}
+
+test_stalled_session_pause_opens_one_decision() {
+  local dir state statusf now n
+  now=$(date +%s)
+  dir=$(stall_fixture stall-14m "paused [at=$((now - 840))]: waiting for the build tool"); statusf="$dir/state/until.status"
+  stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "an untagged pause 14 minutes old opened a decision: $(cat "$statusf")"
+
+  dir=$(stall_fixture stall-16m "paused [at=$((now - 960))]: waiting for the build tool"); state="$dir/state"; statusf="$state/until.status"
+  stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 1 ] || fail "an untagged pause 16 minutes old in a running session opened no decision: $(cat "$statusf")"
+  grep -F 'stalled' "$dir/watch.out" >/dev/null || fail "the stall did not wake the mate: $(cat "$dir/watch.out")"
+  ack_stopped_cycle "$state" || true
+  stall_polls "$dir"
+  n=$(grep -c 'blocked \[key=paused-overdue-until\]' "$statusf")
+  [ "$n" = 1 ] || fail "the same pause line opened $n decisions"
+
+  printf 'paused [at=%s]: waiting for the build tool again\n' "$((now - 960))" >> "$statusf"
+  FM_STATE_OVERRIDE="$state" FM_HOME="$dir" bash -c '. "$1"; pause_overdue_reconcile until "$2"' _ "$WATCH" "$statusf" \
+    && fail "replacing the pause line did not clear the stall decision"
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "replacing the pause line left the decision open: $(cat "$statusf")"
+  printf '%s' "$(seen_sig "$statusf")" > "$state/.seen-until_status"
+  ack_stopped_cycle "$state" || true
+  stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 1 ] || fail "a second untagged pause opened no fresh decision: $(cat "$statusf")"
+  n=$(grep -c 'blocked \[key=paused-overdue-until\]' "$statusf")
+  [ "$n" = 2 ] || fail "a second untagged pause wrote $n decisions in all, not 2"
+  [ ! -e "$dir/config/pause-ceiling" ] || fail "the stall case armed config/pause-ceiling"
+  pass "an untagged pause in a running session opens one decision at 16 minutes, none at 14, clears on replacement, and reopens for a new pause"
+}
+
+test_stalled_session_rule_leaves_tagged_pauses_and_other_tasks() {
+  local dir statusf now line
+  now=$(date +%s)
+  for line in "paused [wait=job] [at=$((now - 3600))]: tests running" \
+      "paused [on=josh] [at=$((now - 3600))]: waiting for the captain" \
+      "paused [at=$((now - 1800))]: done with item 2, ready for the next session"; do
+    dir=$(stall_fixture "stall-tagged-$RANDOM" "$line"); statusf="$dir/state/until.status"
+    stall_polls "$dir"
+    [ "$(stall_decisions "$statusf")" = 0 ] || fail "a pause the stall rule must leave opened a decision: $line"
+  done
+  dir=$(stall_fixture stall-no-run "paused [at=$((now - 3600))]: waiting for the build tool" no-run); statusf="$dir/state/until.status"
+  stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "an untagged pause outside a session run opened a decision"
+  pass "tagged pauses, a pause the runner closes itself, and tasks outside a session run open no stall decision"
+}
+
 test_pending_park_record_still_rechecks_an_overdue_declared_wait() {
   local dir state
   dir=$(paused_until_fixture until-pending-park "$(( $(date +%s) - 30 ))" 60); state="$dir/state"
@@ -2104,6 +2174,8 @@ fm_test_run \
   test_paused_until_that_passed_is_rechecked_before_the_cadence \
   test_pause_ceiling_dated_overdue_pause_opens_one_decision \
   test_pause_ceiling_absent_keeps_old_pauses_on_the_recheck \
+  test_stalled_session_pause_opens_one_decision \
+  test_stalled_session_rule_leaves_tagged_pauses_and_other_tasks \
   test_pending_park_record_still_rechecks_an_overdue_declared_wait \
   test_confirmed_park_record_keeps_an_overdue_declared_wait_quiet \
   test_overdue_resume_race_uses_pause_snapshot \

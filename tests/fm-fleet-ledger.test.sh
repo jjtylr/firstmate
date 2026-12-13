@@ -24,6 +24,7 @@ make_fakebin() {  # <dir>
 window_file="$(dirname "$0")/.spawn-window"
 case "$*" in
   *"#{pane_current_path}"*) printf '%s\n' "${FM_FAKE_PANE_PATH:-}"; exit 0 ;;
+  *"#{pane_current_command}"*) [ -z "${FM_FAKE_PANE_COMMAND:-}" ] || { printf '%s\n' "$FM_FAKE_PANE_COMMAND"; exit 0; } ;;
 esac
 case "${1:-}" in
   display-message) printf 'firstmate\n' ;;
@@ -457,6 +458,88 @@ test_bridge_ask_wait_key() {
   pass "flag on: a Bridge build's ask wait (bridge:ask:<tool-use id>) opens and closes once, and other bridge: shapes are refused"
 }
 
+# --- the spec's model and what decided the launched one ----------------------
+
+# A case whose brief carries a Models line (none with an empty argument), and a
+# dispatch rules file whose rule_2 runs claude-sonnet-5-5, resolved clear.
+model_case() {  # <name> <models-line|''>
+  make_case "$1" on
+  [ -z "$2" ] || printf '%s\n' "$2" >> "$HOME_DIR/data/$TASK/brief.md"
+  cat > "$HOME_DIR/config/crew-dispatch.json" <<'JSON'
+{"rules":[{"when":"Docs only.","use":{"harness":"claude","model":"claude-haiku-5-5","effort":"low"}},
+          {"when":"Small code change.","use":{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"}}],
+ "default":{"harness":"claude","model":"claude-opus-5-5","effort":"medium"}}
+JSON
+  printf '{"task":"%s","status":"clear","profile":{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"},"tier":null}\n' \
+    "$TASK" > "$HOME_DIR/data/$TASK/dispatch-resolution.json"
+  printf '{"v":1,"ts":1,"event":"dispatch.resolved","task":"%s","status":"clear","rule":"rule_2"}\n' "$TASK" \
+    > "$HOME_DIR/data/dispatch-record.jsonl"
+}
+
+model_spawn() {  # <extra spawn arguments...>
+  local out
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --mode local-only --yolo off "$@" 2>&1) \
+    || fail "spawn failed: $out"
+}
+
+model_fields() {  # <event>: [spec_model, model_why] of the task's last such record, null when absent
+  ledger_rows "select(.event == \"$1\") | [.spec_model, .model_why]" | tail -n 1
+}
+
+model_keys() {  # <event>: whether the last such record has each member
+  ledger_rows "select(.event == \"$1\") | [has(\"spec_model\"), has(\"model_why\")]" | tail -n 1
+}
+
+test_launch_records_the_spec_model_and_why() {
+  model_case model-rule 'Models: build Opus 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '["claude-opus-5-5","dispatch rule rule_2"]' "$(model_fields task.dispatched)" \
+    "a dispatch rule running another model than the line names both, the rule as the reason"
+
+  model_case model-override 'Models: build Opus 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-haiku-5-5 --effort low --dispatch-override 'docs only, cheap model'
+  assert_equals '["claude-opus-5-5","dispatch override: docs only, cheap model"]' "$(model_fields task.dispatched)" \
+    "an override writes its text"
+
+  model_case model-move 'Models: build Opus 5.5 medium'
+  in_home "$ROOT/bin/fm-moves.sh" record mv-1 model acme/sample#7 --value claude-haiku-5-5 >/dev/null || fail "could not record the move"
+  model_spawn --spec acme/sample#7 --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '["claude-opus-5-5","a Bridge Move set claude-haiku-5-5 for acme/sample#7"]' "$(model_fields task.dispatched)" \
+    "a Bridge Move wins over the dispatch rule"
+
+  model_case model-match 'Models: build Sonnet 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '[true,false]' "$(model_keys task.dispatched)" "a matching model writes spec_model only"
+
+  model_case model-none ''
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '[false,false]' "$(model_keys task.dispatched)" "no Models line writes neither"
+
+  model_case model-provider 'Models: build GPT 6.2 Sol medium'
+  rm -f "$HOME_DIR/config/crew-dispatch.json"
+  model_spawn --spec none --harness claude --model openai-codex/gpt-6.2-sol
+  assert_equals '["GPT 6.2 Sol",null]' "$(model_fields task.dispatched)" \
+    "openai-codex/gpt-6.2-sol matches a line naming GPT 6.2 Sol"
+  pass "flag on: a launch records the model the spec's Models line names, and what decided a different one, in the spec's order"
+}
+
+test_relaunch_records_a_step_up_reason_and_a_failed_one_nothing() {
+  local out before
+  model_case model-relaunch 'Models: build Sonnet 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh FM_SPAWN_STEP_UP_WHY='from the mid tier to the high tier, because the worker reported failed' \
+    "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 --effort high 2>&1) \
+    || fail "relaunch failed: $out"
+  assert_equals '["claude-sonnet-5-5","step-up: from the mid tier to the high tier, because the worker reported failed"]' \
+    "$(model_fields task.relaunched)" "a successful relaunch after a step-up carries its reason"
+  before=$(ledger_rows . | grep -c .)
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh FM_SPAWN_STEP_UP_WHY='from the high tier to the top tier, because the worker reported failed' \
+    "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 --effort bogus 2>&1) \
+    && fail "a relaunch with a bad effort launched: $out"
+  assert_equals "$before" "$(ledger_rows . | grep -c .)" "a failed step-up writes nothing new"
+  pass "flag on: a relaunch after a step-up records its reason, and a failed one writes nothing"
+}
+
 # A brief for another task of the case's home, with extra lines in its spec.
 write_brief() {  # <task> <firstmate-spec-line>...
   local task=$1
@@ -578,3 +661,5 @@ test_review_worker_takes_the_spec_of_what_it_reviews
 test_review_worker_reads_the_spec_a_pull_request_closes
 test_spawn_reads_and_requires_a_spec
 test_flag_off_spawn_still_records_the_spec
+test_launch_records_the_spec_model_and_why
+test_relaunch_records_a_step_up_reason_and_a_failed_one_nothing

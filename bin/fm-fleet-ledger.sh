@@ -34,7 +34,9 @@
 #
 # Usage:
 #   fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model>
+#                      [--spec-model <model>] [--model-why <why>]
 #   fm-fleet-ledger.sh relaunched <task> <harness> <model> <via>
+#                      [--spec-model <model>] [--model-why <why>]
 #   fm-fleet-ledger.sh pr_ready <task> <url>
 #   fm-fleet-ledger.sh merged <task> pr <url> [detected]
 #   fm-fleet-ledger.sh merged <task> local
@@ -56,6 +58,8 @@
 # bin/fm-spawn.sh writes; waiting --spec names it for a task with no record yet.
 # <at> is the Unix time the thing happened: absent means now, and `detected`
 # on a merge means the producer only noticed it, so the record's at is null.
+# dispatched and relaunched take the spec_model and model_why members
+# bin/fm-spawn.sh works out, and leave out either one that is not given.
 # dispatched and relaunched are timed by the launch the task record names
 # (the epoch in its spawn_gen= line), which is the time a session-by-session
 # build's first phase and session start from, so neither is timed after them.
@@ -119,7 +123,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> | relaunched <task> <harness> <model> <via> | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -150,14 +154,30 @@ at_arg() {
   AT=$3
 }
 
+# launch_opts <option arguments...>: sets SPEC_MODEL and MODEL_WHY from the
+# optional --spec-model and --model-why pairs of dispatched and relaunched.
+SPEC_MODEL=''
+MODEL_WHY=''
+launch_opts() {
+  while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] && [ -n "$2" ] || return 1
+    case "$1" in
+      --spec-model) SPEC_MODEL=$2 ;;
+      --model-why) MODEL_WHY=$2 ;;
+      *) return 1 ;;
+    esac
+    shift 2
+  done
+}
+
 cmd=${1:-}
 SPEC_OVERRIDE=''
 WAIT_ORIGIN=''
 WAIT_UNTIL=''
 WAIT_AT=now
 case "$cmd" in
-  dispatched) { [ "$#" -eq 6 ] && task_ok "$2"; } || usage ;;
-  relaunched) { [ "$#" -eq 5 ] && task_ok "$2"; } || usage ;;
+  dispatched) { [ "$#" -ge 6 ] && task_ok "$2" && launch_opts "${@:7}"; } || usage ;;
+  relaunched) { [ "$#" -ge 5 ] && task_ok "$2" && launch_opts "${@:6}"; } || usage ;;
   pr_ready) { [ "$#" -eq 3 ] && task_ok "$2" && [ -n "$3" ]; } || usage ;;
   merged)
     task_ok "${2:-}" || usage
@@ -328,6 +348,12 @@ append() {
         event: \$event, task: \$task, spec: (\$spec | n)} + ($extra)") \
     || return 1
   printf '%s\n' "$line" >> "$LEDGER"
+}
+
+# The optional launch members as one JSON object: {} when neither was given.
+launch_members() {
+  jq -cn --arg sm "$SPEC_MODEL" --arg why "$MODEL_WHY" \
+    '(if $sm == "" then {} else {spec_model: $sm} end) + (if $why == "" then {} else {model_why: $why[0:'"$TEXT_MAX_CHARS"']} end)'
 }
 
 # --- waits a firstmate script knows -------------------------------------------
@@ -630,8 +656,8 @@ case "$cmd" in
     rm -f -- "$STATE/.$2".fleet-ledger-*
     launch_at "$2" AT
     append task.dispatched "$2" "$AT" \
-      '{kind: ($kind | n), project: ($project | n), harness: ($harness | n), model: ($model | n)}' \
-      --arg kind "$3" --arg project "$4" --arg harness "$5" --arg model "$6" || rc=1
+      '{kind: ($kind | n), project: ($project | n), harness: ($harness | n), model: ($model | n)} + $launch' \
+      --arg kind "$3" --arg project "$4" --arg harness "$5" --arg model "$6" --argjson launch "$(launch_members)" || rc=1
     if [ -n "$capacity" ]; then
       spec_of "$2" spec
       # A task record without a spec keeps the one its deferral named.
@@ -643,8 +669,8 @@ case "$cmd" in
   relaunched)
     launch_at "$2" AT
     append task.relaunched "$2" "$AT" \
-      '{harness: ($harness | n), model: ($model | n), via: ($via | n)}' \
-      --arg harness "$3" --arg model "$4" --arg via "$5" || rc=1
+      '{harness: ($harness | n), model: ($model | n), via: ($via | n)} + $launch' \
+      --arg harness "$3" --arg model "$4" --arg via "$5" --argjson launch "$(launch_members)" || rc=1
     ;;
   pr_ready)
     capture_task "$2" || rc=1

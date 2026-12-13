@@ -368,7 +368,9 @@ cmd_step_up() {
     return 0
   fi
 
-  if ! "$CONTROL_BIN" "$TASK" relaunch --harness "$h" --model "$m" --effort "$e" --note-file "$note"; then
+  # The launch's fleet ledger record carries this reason (bin/fm-spawn.sh model_why).
+  if ! FM_SPAWN_STEP_UP_WHY="from the $T_TIER tier to the $T_NEXT tier, because $(trigger_text "$trigger")${detail:+ ($detail)}" \
+    "$CONTROL_BIN" "$TASK" relaunch --harness "$h" --model "$m" --effort "$e" --note-file "$note"; then
     rm -f "$note"
     printf 'tier step-up failed: the relaunch of %s did not complete; nothing was recorded\n' "$TASK" >&2
     exit 1
