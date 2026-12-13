@@ -156,10 +156,10 @@ test_model_and_account_moves_hold_per_spec() {
   printf 'default ordinary\nop://firstmate/claude-account-2/credential\n' > "$home/config/claude-accounts"
   dispatch_rules "$home"
   bridge_note "$home" 1 "model acme/widgets#42 claude-sonnet-5-5 move mv-m1" >/dev/null || fail "model failed"
-  bridge_note "$home" 2 "account acme/widgets#42 op://firstmate/claude-account-2/credential move mv-a1" >/dev/null || fail "account failed"
+  bridge_note "$home" 2 "account acme/widgets#42 claude-account-2 move mv-a1" >/dev/null || fail "account failed"
   assert_equals received "$(field "$home" mv-m1 .state)" "a model move is received"
   assert_equals claude-sonnet-5-5 "$(moves "$home" setting acme/widgets#42 model)" "and holds for the spec's next launch"
-  assert_equals op://firstmate/claude-account-2/credential "$(moves "$home" setting acme/widgets#42 account)" "an account too"
+  assert_equals claude-account-2 "$(moves "$home" setting acme/widgets#42 account)" "an account too, held by its id"
   assert_equals "" "$(moves "$home" setting acme/widgets#43 model)" "another spec is unaffected"
   bridge_note "$home" 3 "model acme/widgets#42 claude-fable-5-2 move mv-m2" >/dev/null || fail "fable failed"
   assert_equals refused "$(field "$home" mv-m2 .state)" "a Fable model is refused"
@@ -299,6 +299,112 @@ test_other_senders_and_unknown_notes_are_left_alone() {
   pass "only the Bridge's notes are taken as moves"
 }
 
+# A home with two accounts and rules that run two Claude models and one Codex model.
+choices_home() {  # <name>
+  local home
+  home=$(make_home "$1")
+  printf 'default ordinary\nop://firstmate/claude-account-3/credential\n' > "$home/config/claude-accounts"
+  dispatch_rules "$home"
+  printf '%s\n' "$home"
+}
+
+test_choices_name_what_a_move_may_choose() {
+  local home
+  home=$(choices_home choices)
+  moves "$home" touch || fail "touch failed"
+  assert_equals '{"models":["claude-opus-5-5","claude-sonnet-5-5","gpt-5.5"],"accounts":[{"id":"ordinary","name":"ordinary","models":["claude-opus-5-5","claude-sonnet-5-5"]},{"id":"claude-account-3","name":"claude-account-3","models":["claude-opus-5-5","claude-sonnet-5-5"]}]}' \
+    "$(jq -c .choices "$home/state/moves.json")" "a refresh writes the models and the accounts, each with the models it runs"
+  jq -e '.v == 1 and .written_at' "$home/state/moves.json" >/dev/null || fail "the existing fields are kept"
+  cat > "$home/config/crew-dispatch.json" <<'JSON'
+{"rules": [{"when": "x", "use": [{"harness": "claude", "model": "claude-fable-5-2"}, {"harness": "claude", "model": "claude-opus-5-5"}]}]}
+JSON
+  moves "$home" touch || fail "touch failed"
+  assert_equals '["claude-opus-5-5"]' "$(jq -c .choices.models "$home/state/moves.json")" "a Fable model is never offered, and a config change shows at the next refresh"
+  pass "choices lists the models a move may name and each account with the models it runs"
+}
+
+test_an_account_id_reaches_the_launch_as_the_lists_own_entry() {
+  local home out
+  home=$(choices_home launch)
+  bridge_note "$home" 1 "account acme/widgets#42 claude-account-3 move mv-a" >/dev/null || fail "account note failed"
+  assert_equals received "$(field "$home" mv-a .state)" "an id from choices is taken by the handler"
+  assert_equals claude-account-3 "$(field "$home" mv-a .value)" "and recorded as the id"
+  bridge_note "$home" 2 "model acme/widgets#42 claude-opus-5-5 move mv-m" >/dev/null || fail "model note failed"
+  assert_equals received "$(field "$home" mv-m .state)" "a model the account runs goes with it"
+  out=$(moves "$home" launch acme/widgets#42 claude claude-sonnet-5-5 ordinary) || fail "launch refused: $out"
+  assert_equals "model=claude-opus-5-5
+account=op://firstmate/claude-account-3/credential" "$out" "the launch is handed the list's own entry"
+  assert_equals "made made" "$(jq -r '[.moves[] | .state] | join(" ")' "$home/state/moves.json")" "and marks the moves made"
+  bridge_note "$home" 3 "account acme/widgets#43 ordinary move mv-p" >/dev/null || fail "plain note failed"
+  assert_equals "model=m
+account=ordinary" "$(moves "$home" launch acme/widgets#43 claude m x)" "a plain name is its own id and entry"
+  assert_equals 0 "$(grep -c 'op://' "$home/state/moves.json")" "no op:// text is in the file after a record and a launch"
+  pass "an account id is resolved to the list's own entry for the launch"
+}
+
+test_a_model_an_account_cannot_run_and_a_raw_reference_are_refused_without_the_reference() {
+  local home
+  home=$(choices_home refuse)
+  bridge_note "$home" 1 "account acme/widgets#42 claude-account-3 move mv-a" >/dev/null || fail "note failed"
+  bridge_note "$home" 2 "model acme/widgets#42 gpt-5.5 move mv-g" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-g .state)" "a model the account cannot run is refused"
+  assert_contains "$(field "$home" mv-g .reason)" "takes no Claude account" "with the reason"
+  bridge_note "$home" 3 "account acme/widgets#44 op://firstmate/claude-account-3/credential move mv-r" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-r .state)" "a raw reference is not an id and is refused"
+  bridge_note "$home" 4 "model acme/widgets#44 op://x/y/z move mv-r2" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-r2 .state)" "a reference named as a model is refused"
+  bridge_note "$home" 5 "account acme/widgets#44 nobody move mv-n" >/dev/null || fail "note failed"
+  assert_contains "$(field "$home" mv-n .reason)" "nobody is not an account id" "an unknown id says so"
+  assert_equals 0 "$(grep -c 'op://' "$home/state/moves.json")" "no op:// text is in the file after a refusal"
+  pass "a model an account cannot run is refused, and no refusal carries a secret reference"
+}
+
+test_two_entries_with_one_id_are_offered_under_neither() {
+  local home
+  home=$(choices_home clash)
+  printf 'default ordinary\nop://firstmate/ordinary/credential\nop://firstmate/claude-account-3/credential\n' > "$home/config/claude-accounts"
+  moves "$home" touch || fail "touch failed"
+  assert_equals '["claude-account-3"]' "$(jq -c '[.choices.accounts[].id]' "$home/state/moves.json")" "neither entry that would share an id is offered"
+  bridge_note "$home" 1 "account acme/widgets#42 ordinary move mv-c" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-c .state)" "a note naming the shared id is refused"
+  assert_contains "$(field "$home" mv-c .reason)" "more than one account" "with the reason"
+  pass "an id two entries would share resolves to neither"
+}
+
+test_a_home_without_its_lists_has_no_choices_and_other_moves_work() {
+  local home
+  home=$(make_home nolists)
+  moves "$home" touch || fail "touch failed"
+  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with no lists"
+  dispatch_rules "$home"
+  moves "$home" touch || fail "touch failed"
+  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with no accounts"
+  printf 'ordinary\n' > "$home/config/claude-accounts"
+  moves "$home" touch || fail "touch failed"
+  jq -e '.choices.accounts[0].id == "ordinary"' "$home/state/moves.json" >/dev/null || fail "choices missing once both lists exist"
+  : > "$home/config/claude-accounts"
+  moves "$home" touch || fail "touch failed"
+  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with an empty list"
+  printf 'not json' > "$home/config/crew-dispatch.json"
+  printf 'ordinary\n' > "$home/config/claude-accounts"
+  moves "$home" touch || fail "touch failed"
+  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written from an unreadable list"
+  bridge_note "$home" 1 "sooner acme/widgets#42 move mv-s" >/dev/null || fail "note failed"
+  assert_equals received "$(field "$home" mv-s .state)" "the other moves keep working"
+  pass "a home with a missing, empty or unreadable list writes no choices"
+}
+
+test_a_record_from_before_choices_still_loads_and_loses_its_reference() {
+  local home
+  home=$(choices_home legacy)
+  printf '%s\n' '{"v":1,"moves":[{"id":"old","kind":"account","spec":"acme/widgets#42","project":"acme/widgets","state":"received","received_at":"2026-01-01T00:00:00Z","applied_at":null,"reason":null,"seq":1,"value":"op://firstmate/claude-account-3/credential"}],"order":{}}' > "$home/state/moves.json"
+  assert_equals "account=op://firstmate/claude-account-3/credential" "$(moves "$home" launch acme/widgets#42 claude m x | sed -n 2p)" "an old move still launches on its entry"
+  assert_equals claude-account-3 "$(field "$home" old .value)" "and the file now holds its id"
+  assert_equals 0 "$(grep -c 'op://' "$home/state/moves.json")" "with no reference left"
+  pass "a moves.json written before choices loads and is rewritten without its reference"
+}
+
+
 test_order_is_recorded_kept_and_old_revisions_ignored
 test_dispatch_picks_in_order_and_records_the_revision
 test_sooner_goes_first_and_in_the_order_made
@@ -313,3 +419,9 @@ test_a_move_that_cannot_be_saved_is_not_acknowledged
 test_an_interrupted_park_or_unpark_is_finished_on_redelivery
 test_unpark_lifts_only_a_hold_still_tagged
 test_a_note_without_its_move_tail_is_not_taken
+test_choices_name_what_a_move_may_choose
+test_an_account_id_reaches_the_launch_as_the_lists_own_entry
+test_a_model_an_account_cannot_run_and_a_raw_reference_are_refused_without_the_reference
+test_two_entries_with_one_id_are_offered_under_neither
+test_a_home_without_its_lists_has_no_choices_and_other_moves_work
+test_a_record_from_before_choices_still_loads_and_loses_its_reference

@@ -227,11 +227,30 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
   A park or unpark interrupted before its hold was placed or lifted stays `received`, and the redelivered note finishes it.
   A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
 - `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.
-  The model must be one a profile in [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson) names, and never a Fable model; an account must be one in [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts), and a model and an account set on one spec must go together (the model runs on `claude`); anything else is refused with the reason, and a newer move of one kind on one spec supersedes the older.
+  The model must be one a profile in [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson) names, and never a Fable model; an account is named by the id `choices` gives it (below), which `bin/fm-moves.sh` resolves to a line of [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts), and a model and an account set on one spec must go together (the model runs on `claude`); anything else is refused with the reason, and a newer move of one kind on one spec supersedes the older.
 
 `bin/fm-moves.sh` owns the file and its commands.
 `state/moves.json` is `{"v":1,"written_at":<UTC>,"moves":[...],"order":{"<owner>/<repo>":{"rev":N,"specs":[N,...],"move":"<id>","used_rev":N|null}}}`, and every holds refresh rewrites it with a fresh `written_at`, creating the empty record in a home that has none, so its presence tells the Bridge the home takes moves; a move is acknowledged only once it is saved.
 Each move has `id`, `kind`, `repo`, `spec` (or null), `state` (`received`, `made` or `refused`), `at` (when it last changed), `received_at`, `applied_at`, `reason`, and its kind's fields (`value`, `rev`, `specs`, `hold_item`); a move id already recorded changes nothing when the note comes again.
+`state/moves.json` also carries `choices`, what a model or account move may name, built on every write (a holds refresh included) from the same lists and checks a move is judged by, so nothing is offered that would be refused:
+
+```json
+"choices": {
+  "models": ["example-opus", "example-sonnet"],
+  "accounts": [
+    {"id": "ordinary", "name": "ordinary", "models": ["example-opus", "example-sonnet"]},
+    {"id": "claude-account-3", "name": "claude-account-3", "models": ["example-opus", "example-sonnet"]}
+  ]
+}
+```
+
+`models` are the models `config/crew-dispatch.json` names that a move may set, never a Fable one.
+Each account's `id` is letters, digits, dots and dashes: a plain line of `config/claude-accounts` is its own id, an `op://<vault>/<item>/<field>` line takes its item name, and a folder path takes its last component.
+`name` is the display name, the same as the id, and `models` are the models the dispatch rules run on `claude`, the only ones that can go with an account.
+Two lines that would get one id are offered under neither, and a note naming that id is refused, so a note never lands on a guessed account.
+The Bridge sends `account <owner>/<repo>#N <id>`; recording, the pair check and every launch resolve the id through one function to the list's own line, and `bin/fm-moves.sh launch` still hands that real line to `bin/fm-spawn.sh` and `bin/fm-control.sh`.
+No `op://` reference is written to `state/moves.json`, in `choices`, a move's `value`, or a refusal reason; an account move recorded before ids existed is rewritten to its id at the next write.
+A home whose `config/crew-dispatch.json` or `config/claude-accounts` is missing, unreadable or empty, or runs no listed model on `claude`, writes no `choices`, and its other moves work as before.
 The Bridge reads `state/moves.json` to show whether each move was made, except park and unpark, which it settles from `state/holds.json`, where a hold a park placed carries `move`.
 
 Main's dispatch acts on the moves at its next dispatch.

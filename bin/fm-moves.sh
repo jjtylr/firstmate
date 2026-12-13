@@ -14,8 +14,11 @@
 #       recorded changes nothing. An order for a project whose standing
 #       revision is the same or newer is refused as old. A model is allowed
 #       when a profile in config/crew-dispatch.json names it, and never a Fable
-#       model; an account must be in config/claude-accounts; a model and an
-#       account set on one spec must go together (the model runs on claude).
+#       model; an account is named by the safe id state/moves.json's `choices`
+#       gives it (resolve_account turns it into config/claude-accounts' own
+#       entry; an op:// reference is never recorded, shown or refused with its
+#       text); a model and an account set on one spec must go together (the
+#       model runs on claude).
 #   fm-moves.sh made <move-id> [--hold-item <task-id>]
 #   fm-moves.sh refused <move-id> <reason>
 #       Mark a move. Both are idempotent for a move already in that state, and
@@ -30,9 +33,9 @@
 #       revision used, marks the Sooner `made` when its spec comes out first,
 #       and notes the reason beside a Sooner whose spec was skipped.
 #   fm-moves.sh touch
-#       Rewrite the file with a fresh written_at, creating the empty record
-#       when the home has none (the holds refresh calls it, so every home that
-#       refreshes its holds tells the Bridge it takes moves).
+#       Rewrite the file with a fresh written_at and `choices`, creating the
+#       empty record when the home has none (the holds refresh calls it, so
+#       every home that refreshes its holds tells the Bridge it takes moves).
 #   fm-moves.sh retire-park <park-move-id>
 #       Note that a park's hold has been lifted, so a later unpark leaves it alone.
 #   fm-moves.sh setting <owner/repo#N> <model|account>
@@ -44,7 +47,7 @@
 #       spec's moves set, else the ones given (either may be empty). Refuses
 #       (exit 1, reason on stderr) a set model the dispatch rules do not run on
 #       <harness>, a set account on a harness other than claude, and a setting
-#       that is no longer allowed. Marks the open setting moves made.
+#       that is no longer allowed. The account printed is the list's own entry. Marks the open setting moves made.
 #   fm-moves.sh list [--state received|made|refused] [--kind <kind>]
 #       The moves, one JSON object per line.
 #   fm-moves.sh order <owner/repo>
@@ -54,7 +57,10 @@
 # "specs":[...],"move":"<id>","used_rev":N|null}}}. Each move has id, kind,
 # spec, project, state (received, made or refused), repo, at (when it last changed), received_at, applied_at (or
 # null), reason (or null), seq, and its kind's fields (value, rev, specs,
-# hold_item). Written atomically under a lock, so a handler and main's dispatch
+# hold_item). When the home's lists give something to choose, the document also
+# carries "choices":{"models":[...],"accounts":[{"id","name","models":[...]}]}
+# (docs/configuration.md "Bridge move notes"); every write refreshes it, and a
+# home with a missing, unreadable or empty list has none. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
 # Exit status: 0 done; 1 the operation was refused or failed (reason on stderr); 2 usage.
@@ -99,9 +105,18 @@ load() {  # print the current document
 # store <document>: replace the file atomically. It runs in the caller's shell
 # and dies on any failure, so no caller reports a move it did not save.
 store() {
-  local tmp="$FILE.tmp.$$"
+  local tmp="$FILE.tmp.$$" choices ids
   [ -n "${1:-}" ] || die "refusing to write an empty document to $FILE"
-  if ! { printf '%s' "$1" | jq -c --arg at "$(now)" '.written_at = $at | .moves |= map(.repo = .project | .at = (.applied_at // .received_at))' > "$tmp" \
+  choices=$(choices_json)
+  # An account move recorded before ids existed holds the list's own entry;
+  # the file keeps only the id.
+  ids=$(account_table | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | {key: .[1], value: .[0]}) | from_entries')
+  [ -n "$ids" ] || ids='{}'
+  if ! { printf '%s' "$1" | jq -c --arg at "$(now)" --arg choices "$choices" --argjson ids "$ids" '
+        .written_at = $at
+        | .moves |= map(.repo = .project | .at = (.applied_at // .received_at)
+                        | if .kind == "account" and (.value | type) == "string" and $ids[.value] != null then .value = $ids[.value] else . end)
+        | if $choices == "" then del(.choices) else .choices = ($choices | fromjson) end' > "$tmp" \
       && mv -f "$tmp" "$FILE"; }; then
     rm -f "$tmp"
     die "cannot write $FILE"
@@ -127,7 +142,7 @@ model_harnesses() {  # <model>
 refuse_model() {  # <value> -> reason on stdout when refused
   local harnesses
   case "$1" in
-    ''|*[!A-Za-z0-9._:/-]*) printf 'not a model name'; return 0 ;;
+    ''|*[!A-Za-z0-9._:/-]*|*://*) printf 'not a model name'; return 0 ;;
   esac
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
     *fable*) printf 'a Fable model is never set by a move; the captain approves Fable in the spec'"'"'s Models line'; return 0 ;;
@@ -140,29 +155,94 @@ refuse_model() {  # <value> -> reason on stdout when refused
   [ -n "$harnesses" ] || printf '%s is not a model this home'"'"'s dispatch rules (config/crew-dispatch.json) allow builds' "$1"
 }
 
-# An account a move may set: one declared in config/claude-accounts.
-refuse_account() {  # <value> -> reason on stdout when refused
-  local list="$CONFIG/claude-accounts" line entry
-  if [ ! -f "$list" ]; then printf 'this home declares no config/claude-accounts'; return 0; fi
+# The accounts a move may name. Each entry of config/claude-accounts is offered
+# under one safe id (letters, digits, dots and dashes): a plain name is its own
+# id, and an op://<vault>/<item>/<field> reference takes its item name, so the
+# reference itself never leaves the home, and a folder path takes its last
+# component.
+account_rows() {  # every entry that has an id: <id> TAB <entry>, one per line
+  local list="$CONFIG/claude-accounts" line entry id rest
+  [ -f "$list" ] && [ -r "$list" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     entry=${line#default }
-    [ -n "$entry" ] && [ "$entry" = "$1" ] && return 0
+    id=''
+    case "$entry" in
+      '') continue ;;
+      op://*) rest=${entry#op://}; case "$rest" in */*) rest=${rest#*/}; id=${rest%%/*} ;; esac ;;
+      /*) rest=${entry%/}; id=${rest##*/} ;;
+      *) id=$entry ;;
+    esac
+    [[ $id =~ ^[A-Za-z0-9.-]+$ ]] && printf '%s\t%s\n' "$id" "$entry"
   done < "$list"
-  printf '%s is not an account in config/claude-accounts' "$1"
+}
+
+# account_rows without any id that two entries would share: neither is offered,
+# so a note can never land on the wrong account.
+account_table() {
+  account_rows | awk -F'\t' '{ n[$1]++; id[NR] = $1; row[NR] = $0 } END { for (i = 1; i <= NR; i++) if (n[id[i]] == 1) print row[i] }'
+}
+
+# The one place an account a move names is resolved to the list's own entry.
+# Prints the entry and returns 0, or prints the refusal reason (never an op://
+# reference) and returns 1. With `legacy`, an exact list entry also resolves,
+# for an account move recorded before ids existed.
+resolve_account() {  # <id> [legacy]
+  local value=$1 rid rentry shown list="$CONFIG/claude-accounts"
+  if [[ $value =~ ^[A-Za-z0-9.-]{1,64}$ ]]; then shown=$value; else shown='that account'; fi
+  if [ ! -f "$list" ]; then printf 'this home declares no config/claude-accounts'; return 1; fi
+  if [ ! -r "$list" ]; then printf 'config/claude-accounts is unreadable, so %s is not known to be an account' "$shown"; return 1; fi
+  while IFS=$'\t' read -r rid rentry; do
+    if [ "$rid" = "$value" ]; then printf '%s' "$rentry"; return 0; fi
+  done < <(account_table)
+  if account_rows | cut -f1 | grep -qxF -- "$value"; then
+    printf '%s names more than one account in config/claude-accounts, so it is not offered' "$shown"; return 1
+  fi
+  if [ "${2:-}" = legacy ]; then
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "${line#default }" ] && [ "${line#default }" = "$value" ] && { printf '%s' "$value"; return 0; }
+    done < "$list"
+  fi
+  printf '%s is not an account id this home offers' "$shown"; return 1
+}
+
+# What a move may name, from the same lists and checks a move is judged by: the
+# build models config/crew-dispatch.json allows (never a Fable one) and each
+# account with the models the dispatch rules run on claude. Prints nothing when
+# either list is missing, unreadable or empty, so no partial promise is made.
+choices_json() {
+  local m models='' claude='' rows
+  [ -f "$CONFIG/crew-dispatch.json" ] || return 0
+  while IFS= read -r m; do
+    [ -n "$m" ] && [ -z "$(refuse_model "$m")" ] || continue
+    models+="$m"$'\n'
+    if model_harnesses "$m" | grep -qx claude; then claude+="$m"$'\n'; fi
+  done < <(jq -r '
+    ([(.rules // [])[] | .use] + [.default // empty] + [(.tiers // {})[] | .use])
+    | map(if type == "array" then .[] else . end)
+    | map(select(type == "object") | .model | select(type == "string")) | unique | .[]' "$CONFIG/crew-dispatch.json" 2>/dev/null)
+  rows=$(account_table | cut -f1)
+  [ -n "$models" ] && [ -n "$claude" ] && [ -n "$rows" ] || return 0
+  jq -nc --arg models "$models" --arg claude "$claude" --arg ids "$rows" '
+    def lines: split("\n") | map(select(. != ""));
+    {models: ($models | lines),
+     accounts: ($ids | lines | map({id: ., name: ., models: ($claude | lines)}))}' 2>/dev/null
 }
 
 # A Claude account and a model go together only when the dispatch rules run
 # that model on Claude.
-refuse_pair() {  # <model> <account> -> reason on stdout when refused
+refuse_pair() {  # <model> <account id> -> reason on stdout when refused
+  local why
   [ -n "$1" ] && [ -n "$2" ] || return 0
   [ -f "$CONFIG/crew-dispatch.json" ] || return 0
+  why=$(resolve_account "$2" legacy) || { printf '%s' "$why"; return 0; }
   model_harnesses "$1" | grep -qx claude \
     || printf 'model %s runs on %s, which takes no Claude account, so account %s cannot apply to it' \
       "$1" "$(model_harnesses "$1" | paste -sd, -)" "$2"
 }
 
 cmd_record() {
-  local id=${1:-} kind=${2:-} target=${3:-} value='' rev='' specs='' project spec='' reason='' doc out
+  local id=${1:-} kind=${2:-} target=${3:-} value='' rev='' specs='' project spec='' reason='' doc out got
   [ "$#" -ge 3 ] || { usage >&2; exit 2; }
   shift 3
   while [ "$#" -gt 0 ]; do
@@ -189,7 +269,11 @@ cmd_record() {
   esac
   case "$kind" in
     model) reason=$(refuse_model "$value") ;;
-    account) reason=$(refuse_account "$value") ;;
+    account) got=$(resolve_account "$value") || reason=$got ;;
+  esac
+  # A value that could be a secret reference is never kept in the record.
+  case "$kind:$value" in
+    account:*[!A-Za-z0-9.-]*|model:*://*) value='' ;;
   esac
   lock
   doc=$(load) || exit 1
@@ -357,7 +441,7 @@ cmd_setting() {
 # The launch of a spec's worker, fresh or relaunched, applies the model and
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
 cmd_launch() {  # <spec> <harness> <model> <account>
-  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} doc set_model set_account harnesses reason out ids
+  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} doc set_model set_account harnesses reason out ids entry
   [ "$#" -eq 4 ] || { usage >&2; exit 2; }
   valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
   [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
@@ -377,9 +461,8 @@ cmd_launch() {  # <spec> <harness> <model> <account>
   fi
   if [ -n "$set_account" ]; then
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
-    reason=$(refuse_account "$set_account")
-    [ -z "$reason" ] || die "the account move for $spec set $set_account, which no longer applies: $reason; launch refused"
-    account=$set_account
+    entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
+    account=$entry
   fi
   # The setting is in force from this launch on, so its open move is made.
   ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
