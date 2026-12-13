@@ -482,6 +482,74 @@ status_pause_is_overdue() {  # <status-line> <age-seconds> <now-epoch> -> succes
   fi
 }
 
+# A STALLED SESSION opens the same keyed overdue decision on every home, with or
+# without config/pause-ceiling: a worker in an open session of a
+# session-by-session build (bin/fm-session-runner-lib.sh) whose declared pause
+# names no owner or wait (no `[on=]` and no `[wait=]` tag), is
+# FM_PAUSE_STALL_SECS old, is not one the session runner closes itself
+# (_fm_sr_pause_closable), and whose crew shows no proof it is still working
+# (crew_is_provably_working). The watcher raises it while attended and the
+# away-mode daemon under an away or quiet record, each from this predicate.
+# The checks run cheapest first, so the ordinary poll pays a few string tests
+# and the runner's lib and the crew-state read run only for an aged untagged
+# pause in an open run. A stall's marker carries `:stall` after its offset, so
+# it reconciles whether or not the run is still open or the ceiling is armed,
+# and a pause line is the same pause only when it matches whole, stamp included.
+FM_PAUSE_STALL_SECS=900
+
+fm_pause_stall_run_open() {  # <state> <task> -> success while its run has a session open
+  local rec="$1/$2.session-runner"
+  [ -f "$rec" ] && grep -qx 'outcome=running' "$rec" && grep -qx 'open=1' "$rec"
+}
+
+fm_pause_is_stalled() {  # <state> <task> <status-line> <age-seconds>
+  local state=$1 task=$2 line=$3 age=$4
+  status_is_paused "$line" || return 1
+  case "${line%%:*}" in *\[on=*|*\[wait=*) return 1 ;; esac
+  ! status_is_job_wait "$line" || return 1
+  case "$age" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$age" -ge "$FM_PAUSE_STALL_SECS" ] || return 1
+  fm_pause_stall_run_open "$state" "$task" || return 1
+  # shellcheck disable=SC2016 # the script is single-quoted for the child bash
+  ! FM_SR_BIN=$_FM_CLASSIFY_LIB_DIR bash -c '
+    . "$1/fm-classify-lib.sh" && . "$1/fm-session-runner-lib.sh" || exit 1
+    _fm_sr_pause_closable "$2" "$3" "$(fm_session_runner_get "$2" "$3" session)" "$(fm_session_runner_get "$2" "$3" started)"
+  ' _ "$_FM_CLASSIFY_LIB_DIR" "$state" "$task" >/dev/null 2>&1 || return 1
+  ! crew_is_provably_working "$task"
+}
+
+# The kind of a task's overdue marker: `stall` for a stalled session's, else
+# `ceiling`; fails when there is no marker.
+fm_pause_overdue_marker_kind() {  # <state> <task>
+  local head
+  [ -f "$1/.paused-overdue-$2" ] || return 1
+  IFS= read -r head < "$1/.paused-overdue-$2" || [ -n "$head" ] || head=
+  case "$head" in *:stall) printf 'stall\n' ;; *) printf 'ceiling\n' ;; esac
+}
+
+# Whether a task's overdue marker is live: a stall's always, a ceiling's only
+# while config/pause-ceiling is armed.
+fm_pause_overdue_marker_live() {  # <state> <task>
+  local kind
+  kind=$(fm_pause_overdue_marker_kind "$1" "$2") || return 1
+  [ "$kind" = stall ] || fm_pause_ceiling_enabled
+}
+
+# Whether a pause line appended after an overdue decision repeats the pause it
+# decided: under a stall's marker the whole line, stamp included, so a fresh
+# pause with the same words starts a fresh window; under the ceiling's, the
+# line without its stamp, as before.
+fm_pause_overdue_same_pause() {  # <marker-kind> <prior-pause-line> <new-pause-line>
+  local prior new
+  if [ "$1" = stall ]; then
+    [ "$2" = "$3" ]
+  else
+    _fm_status_unstamped "$2" prior
+    _fm_status_unstamped "$3" new
+    [ "$prior" = "$new" ]
+  fi
+}
+
 status_paused_until() {  # <status-line> -> epoch on stdout
   local line=$1 token
   status_is_paused "$line" || return 1

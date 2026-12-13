@@ -72,7 +72,7 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 Both launch records of a ship or scout may carry two optional members, and a reader must accept a record without either.
 `spec_model` is the model the spec's `Models:` line names for the session's role, `plan` for a session-by-session build's planning session and `build` otherwise, written as the line names it with Claude's spoken names as ids, such as `claude-opus-5-5` or `GPT 6.2 Sol`; it is absent when the spec has no such line or the line leaves the models to firstmate's rules.
 `model_why` is present only beside a `spec_model` that differs from `model`, comparing name and version and ignoring case, a provider prefix such as `openai-codex/`, and an effort.
-It says what decided the launched model, the first of these that applies: a Bridge Move, the `--dispatch-override` text, a tier step-up and its reason, the session runner's own reason for that session, or the dispatch rule whose clear resolution chose the model.
+It says what decided the launched model, the first of these that applies: a Bridge Move, the `--dispatch-override` text, a tier step-up and its reason, the session runner's own reason for that session, or, on a fresh launch that took its clear dispatch resolution's profile, where that profile came from (`dispatch rule rule_<n>` or `dispatch default profile`, from the resolution's `source`).
 It is absent when none of those applies, and also when the launch named no model.
 A launch that fails writes neither record, so a failed step-up adds nothing.
 

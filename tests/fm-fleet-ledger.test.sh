@@ -462,7 +462,7 @@ test_bridge_ask_wait_key() {
 
 # A case whose brief carries a Models line (none with an empty argument), and a
 # dispatch rules file whose rule_2 runs claude-sonnet-5-5, resolved clear.
-model_case() {  # <name> <models-line|''>
+model_case() {  # <name> <models-line|''> [resolution-source]
   make_case "$1" on
   [ -z "$2" ] || printf '%s\n' "$2" >> "$HOME_DIR/data/$TASK/brief.md"
   cat > "$HOME_DIR/config/crew-dispatch.json" <<'JSON'
@@ -470,8 +470,8 @@ model_case() {  # <name> <models-line|''>
           {"when":"Small code change.","use":{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"}}],
  "default":{"harness":"claude","model":"claude-opus-5-5","effort":"medium"}}
 JSON
-  printf '{"task":"%s","status":"clear","profile":{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"},"tier":null}\n' \
-    "$TASK" > "$HOME_DIR/data/$TASK/dispatch-resolution.json"
+  printf '{"task":"%s","status":"clear","profile":{"harness":"claude","model":"claude-sonnet-5-5","effort":"medium"},"tier":null,"source":"%s"}\n' \
+    "$TASK" "${3:-rule_2}" > "$HOME_DIR/data/$TASK/dispatch-resolution.json"
   printf '{"v":1,"ts":1,"event":"dispatch.resolved","task":"%s","status":"clear","rule":"rule_2"}\n' "$TASK" \
     > "$HOME_DIR/data/dispatch-record.jsonl"
 }
@@ -495,6 +495,13 @@ test_launch_records_the_spec_model_and_why() {
   model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
   assert_equals '["claude-opus-5-5","dispatch rule rule_2"]' "$(model_fields task.dispatched)" \
     "a dispatch rule running another model than the line names both, the rule as the reason"
+
+  # A rule whose floor fell through: the history still names the rule, but the
+  # default profiles chose the model, and the record says so.
+  model_case model-default 'Models: build Opus 5.5 medium' default
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '["claude-opus-5-5","dispatch default profile"]' "$(model_fields task.dispatched)" \
+    "a default fallback names the default profile, not the bypassed rule"
 
   model_case model-override 'Models: build Opus 5.5 medium'
   model_spawn --spec none --harness claude --model claude-haiku-5-5 --effort low --dispatch-override 'docs only, cheap model'
@@ -537,7 +544,16 @@ test_relaunch_records_a_step_up_reason_and_a_failed_one_nothing() {
     "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 --effort bogus 2>&1) \
     && fail "a relaunch with a bad effort launched: $out"
   assert_equals "$before" "$(ledger_rows . | grep -c .)" "a failed step-up writes nothing new"
-  pass "flag on: a relaunch after a step-up records its reason, and a failed one writes nothing"
+  # An explicit relaunch that happens to use the old dispatch model: the old
+  # resolution did not govern it, so no rule is named.
+  model_case model-relaunch-old 'Models: build Opus 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  assert_equals '["claude-opus-5-5","dispatch rule rule_2"]' "$(model_fields task.dispatched)" "the fresh launch names its rule"
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude \
+    --model claude-sonnet-5-5 --effort medium 2>&1) || fail "explicit relaunch failed: $out"
+  assert_equals '["claude-opus-5-5",null]' "$(model_fields task.relaunched)" \
+    "an explicit relaunch on the old dispatch model names no dispatch rule"
+  pass "flag on: a relaunch after a step-up records its reason, a failed one writes nothing, and an explicit relaunch credits no old rule"
 }
 
 # A brief for another task of the case's home, with extra lines in its spec.

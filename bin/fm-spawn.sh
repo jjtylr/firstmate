@@ -9629,11 +9629,12 @@ SPAWN_ACCOUNT=
 # for a fresh session-by-session build, and build otherwise. The first of these that
 # applies is the reason: a Bridge Move's model, --dispatch-override, a tier
 # step-up (FM_SPAWN_STEP_UP_WHY, from bin/fm-tier.sh), the session runner's
-# own model_why (FM_SPAWN_MODEL_WHY), then the dispatch rule whose clear
-# resolution chose this model (data/dispatch-record.jsonl). None leaves the
-# reason out. Prints the ledger options.
+# own model_why (FM_SPAWN_MODEL_WHY), then, on a fresh launch whose clear
+# dispatch resolution this spawn matched, where that resolution took its
+# profile (its record's source: a rule, or the default profiles). None leaves
+# the reason out. Prints the ledger options.
 spawn_ledger_model_opts() {
-  local src=${SPEC_COPY:-${SOURCE_BRIEF:-}} role=${FM_SPAWN_SESSION_ROLE:-} spec_model why='' res rule tier
+  local src=${SPEC_COPY:-${SOURCE_BRIEF:-}} role=${FM_SPAWN_SESSION_ROLE:-} spec_model why='' res source tier
   [ -n "$src" ] && [ -f "$src" ] || return 0
   if [ -z "$role" ] && [ "$RELAUNCH" -eq 1 ]; then
     role=$(fm_session_runner_get "$STATE" "$ID" phase 2>/dev/null) || role=
@@ -9653,12 +9654,15 @@ spawn_ledger_model_opts() {
     why="step-up: $FM_SPAWN_STEP_UP_WHY"
   elif [ -n "${FM_SPAWN_MODEL_WHY:-}" ]; then
     why=$FM_SPAWN_MODEL_WHY
-  elif res=$(jq -r --arg id "$ID" 'select(.task == $id and .status == "clear") | [(.profile.model // ""), (.tier // "")] | @tsv' \
-      "$DATA/$ID/dispatch-resolution.json" 2>/dev/null) && [ -n "$res" ] && [ "${res%%$'\t'*}" = "$MODEL" ]; then
+  elif [ "$RELAUNCH" -eq 0 ] && [ "${dispatch_status:-}" = clear ] && [ "${selected_model:-}" = "$MODEL" ] \
+    && res=$(jq -r --arg id "$ID" 'select(.task == $id and .status == "clear") | [(.source // ""), (.tier // "")] | @tsv' \
+      "$DISPATCH_RECORD" 2>/dev/null) && [ -n "${res%%$'\t'*}" ]; then
+    source=${res%%$'\t'*}
     tier=${res#*$'\t'}
-    rule=$(jq -r --arg id "$ID" 'select(.event == "dispatch.resolved" and .task == $id and .status == "clear") | .rule // empty' \
-      "$DATA/dispatch-record.jsonl" 2>/dev/null | tail -n 1) || rule=
-    [ -z "$rule" ] || why="dispatch rule $rule${tier:+, tier $tier}"
+    case "$source" in
+      default) why="dispatch default profile${tier:+, tier $tier}" ;;
+      *) why="dispatch rule $source${tier:+, tier $tier}" ;;
+    esac
   fi
   [ -z "$why" ] || printf '%s\n%s\n' --model-why "$why"
 }

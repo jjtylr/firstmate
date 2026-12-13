@@ -89,6 +89,7 @@ cat > "$FAKEBIN/fake-control" <<'SH'
 set -u
 id=$1; shift
 printf '%s\n' "$id $*" >> "${FAKE_LOG:?}/control.calls"
+printf '%s\t%s\n' "$id" "${FM_SPAWN_STEP_UP_WHY:-}" >> "$FAKE_LOG/control.why"
 [ "${FAKE_CONTROL_FAIL:-0}" = 1 ] && exit 1
 h='' m='' e='' note=''
 while [ $# -gt 0 ]; do
@@ -381,6 +382,8 @@ test_each_trigger_steps_once() {
   assert_contains "$(cat "$LOG/note.t-blocked")" 'moved from the standard tier (claude claude-sonnet-5-5 high) to the strong tier, because the worker reported blocked' \
     "the note names the step and its trigger"
   assert_contains "$(cat "$LOG/note.t-blocked")" 'first worker notes: parser half done' "the note carries the first worker's reports"
+  assert_equals "$(printf 't-blocked\tfrom the standard tier to the strong tier, because the worker reported blocked (from the test)')" \
+    "$(grep '^t-blocked' "$LOG/control.why")" "the relaunch hands its launch the step's reason for the fleet ledger"
   pass "step-up: each trigger restarts the job exactly once, one tier up, and records it"
 }
 

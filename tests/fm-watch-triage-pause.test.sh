@@ -1440,9 +1440,10 @@ test_stalled_session_pause_opens_one_decision() {
   n=$(grep -c 'blocked \[key=paused-overdue-until\]' "$statusf")
   [ "$n" = 1 ] || fail "the same pause line opened $n decisions"
 
-  printf 'paused [at=%s]: waiting for the build tool again\n' "$((now - 960))" >> "$statusf"
+  # The same words with a new stamp are a new pause: the old decision closes.
+  printf 'paused [at=%s]: waiting for the build tool\n' "$((now - 961))" >> "$statusf"
   FM_STATE_OVERRIDE="$state" FM_HOME="$dir" bash -c '. "$1"; pause_overdue_reconcile until "$2"' _ "$WATCH" "$statusf" \
-    && fail "replacing the pause line did not clear the stall decision"
+    && fail "a pause with the same words and a new stamp did not clear the stall decision"
   [ "$(stall_decisions "$statusf")" = 0 ] || fail "replacing the pause line left the decision open: $(cat "$statusf")"
   printf '%s' "$(seen_sig "$statusf")" > "$state/.seen-until_status"
   ack_stopped_cycle "$state" || true
@@ -1452,6 +1453,31 @@ test_stalled_session_pause_opens_one_decision() {
   [ "$n" = 2 ] || fail "a second untagged pause wrote $n decisions in all, not 2"
   [ ! -e "$dir/config/pause-ceiling" ] || fail "the stall case armed config/pause-ceiling"
   pass "an untagged pause in a running session opens one decision at 16 minutes, none at 14, clears on replacement, and reopens for a new pause"
+}
+
+test_stalled_session_rule_yields_to_proof_of_work_and_closes_after_the_run() {
+  local dir state statusf now
+  now=$(date +%s)
+  # A stale-looking pane whose crew state proves it is working opens no stall.
+  dir=$(stall_fixture stall-working "paused [at=$((now - 960))]: waiting for the build tool"); state="$dir/state"; statusf="$state/until.status"
+  UNTIL_CREW_STATE='state: working · source: run-step · validating' stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "proof of work did not veto the stall in the watcher: $(cat "$statusf")"
+  PATH="$dir/fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_HOME="$dir" \
+    FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" FM_FAKE_CREW_STATE='state: working · source: run-step · validating' \
+    bash -c '. "$1"; handle_paused_stale test:fm-until until somehash' _ "$WATCH" >/dev/null 2>&1 || true
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "proof of work did not veto the stall in handle_paused_stale: $(cat "$statusf")"
+
+  # A stall decision still closes on a worker event after the run has stopped.
+  dir=$(stall_fixture stall-run-closed "paused [at=$((now - 960))]: waiting for the build tool"); state="$dir/state"; statusf="$state/until.status"
+  stall_polls "$dir"
+  [ "$(stall_decisions "$statusf")" = 1 ] || fail "the stall decision did not open: $(cat "$statusf")"
+  printf 'session=2\nstarted=%s\nopen=0\noutcome=stopped\n' "$((now - 3600))" > "$state/until.session-runner"
+  printf 'working [at=%s]: resumed\n' "$now" >> "$statusf"
+  FM_STATE_OVERRIDE="$state" FM_HOME="$dir" bash -c '. "$1"; pause_overdue_reconcile until "$2"' _ "$WATCH" "$statusf" \
+    && fail "a worker event after the run stopped did not reconcile the stall decision"
+  [ "$(stall_decisions "$statusf")" = 0 ] || fail "the stall decision stayed open after the run stopped: $(cat "$statusf")"
+  [ ! -e "$state/.paused-overdue-until" ] || fail "the stall marker outlived its decision"
+  pass "proof of work vetoes a stall, and a stall decision closes on a worker event after its run stopped"
 }
 
 test_stalled_session_rule_leaves_tagged_pauses_and_other_tasks() {
@@ -2176,6 +2202,7 @@ fm_test_run \
   test_pause_ceiling_absent_keeps_old_pauses_on_the_recheck \
   test_stalled_session_pause_opens_one_decision \
   test_stalled_session_rule_leaves_tagged_pauses_and_other_tasks \
+  test_stalled_session_rule_yields_to_proof_of_work_and_closes_after_the_run \
   test_pending_park_record_still_rechecks_an_overdue_declared_wait \
   test_confirmed_park_record_keeps_an_overdue_declared_wait_quiet \
   test_overdue_resume_race_uses_pause_snapshot \

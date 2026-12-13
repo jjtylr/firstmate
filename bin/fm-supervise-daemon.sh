@@ -1376,16 +1376,16 @@ _oldest_line_age() {  # <buf> -> seconds since the oldest buffered item first ar
 #  3) heartbeat scan: every HEARTBEAT_SCAN_SECS, run the catch-all status scan in
 #     the block below and escalate what it finds; that block owns its file set.
 reconcile_overdue_pause() {  # <state> <task> -> reconcile worker events after overdue decision
-  local state=$1 task=$2 statusf="$1/$2.status" marker="$1/.paused-overdue-$2" identity marker_identity offset size added line verb key resume=0 rc prior_pause new_pause pause_verb=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT} resolve_verb=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT} legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
-  fm_pause_ceiling_enabled || return 1
-  [ -f "$marker" ] || return 1
+  local state=$1 task=$2 statusf="$1/$2.status" marker="$1/.paused-overdue-$2" identity marker_identity offset kind size added line verb key resume=0 rc pause_verb=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT} resolve_verb=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT} legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
+  fm_pause_overdue_marker_live "$state" "$task" || return 1
+  kind=$(fm_pause_overdue_marker_kind "$state" "$task") || return 1
   [ -f "$statusf" ] || return 2
   if [ "$(uname)" = Darwin ]; then
     identity=$(/usr/bin/stat -f '%d %i' "$statusf" 2>/dev/null) || return 2
   else
     identity=$(stat -c '%d %i' "$statusf" 2>/dev/null) || return 2
   fi
-  IFS=: read -r marker_identity offset < "$marker" || [ -n "$offset" ] || { rm -f "$marker"; return 1; }
+  IFS=: read -r marker_identity offset _ < "$marker" || [ -n "$offset" ] || { rm -f "$marker"; return 1; }
   size=$(_fm_status_file_size "$statusf") || return 2
   case "$offset:$size" in *[!0-9:]*) rm -f "$marker"; return 1 ;; esac
   if [ "$identity" != "$marker_identity" ] || [ "$size" -lt "$offset" ]; then
@@ -1394,7 +1394,6 @@ reconcile_overdue_pause() {  # <state> <task> -> reconcile worker events after o
   [ "$size" -gt "$offset" ] || return 0
   added=$(_fm_status_read_span "$statusf" "$offset" "$((size - offset))") || return 2
   pause_line=$(_fm_status_read_span "$statusf" 0 "$offset" | grep -E "^$pause_verb([[:space:]]|:)" | tail -n 1)
-  _fm_status_unstamped "$pause_line" prior_pause
   while IFS= read -r line || [ -n "$line" ]; do
     verb=$(status_line_verb "$line")
     _fm_status_line_is_event "$line" "$legacy_re" || continue
@@ -1405,8 +1404,7 @@ reconcile_overdue_pause() {  # <state> <task> -> reconcile worker events after o
         [ "$key" = "paused-overdue-$task" ] && { rm -f "$marker"; return 1; }
         ;;
       "$pause_verb")
-        _fm_status_unstamped "$line" new_pause
-        [ "$new_pause" = "$prior_pause" ] || resume=1
+        fm_pause_overdue_same_pause "$kind" "$pause_line" "$line" || resume=1
         ;;
       *) resume=1 ;;
     esac
@@ -1425,12 +1423,12 @@ EOF
 # that hides the blocker from wake classification: a marker without it is the
 # watcher's, or an enqueue that failed, and either way the supervisor heard nothing.
 overdue_delivered_key() {  # <state> <task>
-  fm_pause_ceiling_enabled || return 0
+  fm_pause_overdue_marker_live "$1" "$2" || return 0
   [ -z "$(sed -n 2p "$1/.paused-overdue-$2" 2>/dev/null)" ] || printf 'paused-overdue-%s' "$2"
 }
 
 housekeeping() {  # <state>
-  local state=$1 now due f key task win marker age last max_defer oldest pause_secs marker_epoch until bounded_until pause_reason dialog_name persisted append_rc size seen_identity overdue_marker overdue_task pause_identity pause_size record
+  local state=$1 now due f key task win marker age last max_defer oldest pause_secs marker_epoch until bounded_until pause_reason dialog_name persisted append_rc size seen_identity overdue_marker overdue_task pause_identity pause_size record overdue_kind
   now=$(_now)
   for overdue_marker in "$state"/.paused-overdue-*; do
     [ -f "$overdue_marker" ] || continue
@@ -1537,7 +1535,8 @@ housekeeping() {  # <state>
       rm -f "$marker"; continue
     fi
     task=$(window_to_task "$win" "$state")
-    if fm_pause_ceiling_enabled; then
+    pause_identity=
+    if fm_pause_ceiling_enabled || fm_pause_stall_run_open "$state" "$task"; then
       if [ "$(uname)" = Darwin ]; then
         pause_identity=$(/usr/bin/stat -f '%d %i' "$state/$task.status" 2>/dev/null) || continue
       else
@@ -1561,20 +1560,31 @@ housekeeping() {  # <state>
     fi
     status_mtime=$(_stat_file_mtime "$state/$task.status" 2>/dev/null || echo "$now")
     status_age=$(status_pause_age "$last" "$(( now - status_mtime ))" "$now")
-    if fm_afk_contract_present "$state" && status_is_paused "$last" && status_pause_is_overdue "$last" "$status_age" "$now"; then
+    overdue_kind=
+    if fm_afk_contract_present "$state" && status_is_paused "$last"; then
+      if status_pause_is_overdue "$last" "$status_age" "$now"; then
+        overdue_kind=ceiling
+        pause_reason="paused ${status_age}s, wait overdue - decide or release"
+      elif [ "$(fm_pause_overdue_marker_kind "$state" "$task" 2>/dev/null)" = stall ] \
+        || { [ -n "${pause_identity:-}" ] && fm_pause_is_stalled "$state" "$task" "$last" "$status_age"; }; then
+        overdue_kind=stall
+        pause_reason="paused ${status_age}s in a running session, naming no owner or wait - stalled, decide or release"
+      fi
+    fi
+    if [ -n "$overdue_kind" ]; then
       overdue_marker="$state/.paused-overdue-$task"
       if [ ! -e "$overdue_marker" ] && ! status_open_decisions "$state/$task.status" | grep -Fq "paused-overdue-$task"; then
-        blocked_line="blocked [key=paused-overdue-$task]: paused ${status_age}s, wait overdue - decide or release"
+        blocked_line="blocked [key=paused-overdue-$task]: $pause_reason"
         fm_wake_status_append_self_announced "$state" "$state/$task.status" "$blocked_line"; append_rc=$?
         [ "$append_rc" -eq 0 ] || [ "$append_rc" -eq 1 ] || continue
         size=$(LC_ALL=C awk -v prefix="blocked [key=paused-overdue-$task]" '
           { end = offset + length($0) + 1; if (index($0, prefix) == 1) found = end; offset = end }
           END { if (found) print found; else exit 1 }
         ' "$state/$task.status") || continue
-        printf '%s:%s\n' "$pause_identity" "$pause_size" > "$overdue_marker" || continue
+        printf '%s:%s%s\n' "$pause_identity" "$pause_size" "$([ "$overdue_kind" = stall ] && printf ':stall')" > "$overdue_marker" || continue
         reconcile_overdue_pause "$state" "$task" || continue
         # A failed enqueue leaves the decision open for the next scan to raise.
-        if escalate_add "$state" "stale: $win (paused ${status_age}s, wait overdue - decide or release)"; then
+        if escalate_add "$state" "stale: $win ($pause_reason)"; then
           printf 'delivered\n' >> "$overdue_marker"
           record=$(status_span_first_actionable_record "$state/$task.status" \
             "$(status_seen_offset "$state" "$task")" '' '' "paused-overdue-$task")
