@@ -432,4 +432,39 @@ t_dpz_after_a_passing_check() {
   pass "dpz is refused until rz's check passes, then given"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check}
+# --- main's home: moved, never restarted, kept only when main answers --------
+bridge_answer_later() {  # <home> <id>: a note through the Bridge and its reply, a moment from now
+  ( sleep 1.2
+    mkdir -p "$1/state/inbox/handled" "$1/state/inbox/.replies"
+    at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf 'id=%s\nat=%s\nsource=bridge\nannounce_marker=1\nrequest_id=bridge-%s\n--\nare you there\n' "$2" "$at" "$2" >"$1/state/inbox/handled/$2.note"
+    printf 'id=%s\nat=%s\nseq=1\n--\nyes\n' "$2" "$at" >"$1/state/inbox/.replies/$2" ) &
+}
+t_main_moved_and_put_back() {
+  fresh_fleet
+  for m in rz dpz ui; do v give "$m" "$GOOD" --anyway "main's test" >/dev/null 2>&1 || fail "give $m"; done
+  : >"$MAIN/state/stub-calls"
+  out=$(v give main "$GOOD" 2>&1); rc=$?
+  assert_equals 3 "$rc" "main not answering is put back: $out"
+  has "$out" "main: read your instructions again"
+  has "$out" "putting main's home back"
+  assert_equals "$BASE" "$(head_of "$MAIN")" "main's home back on base"
+  assert_equals main "$(git -C "$MAIN" symbolic-ref --short HEAD)" "main's home still on its branch"
+  [ ! -s "$MAIN/state/stub-calls" ] || fail "nothing restarts main: $(cat "$MAIN/state/stub-calls")"
+  bridge_answer_later "$MAIN" n9
+  out=$(FM_VERSION_MAIN_ANSWER_SECONDS=10 v give main "$GOOD" 2>&1); rc=$?
+  wait
+  assert_equals 0 "$rc" "main answering keeps it: $out"
+  has "$out" "given: main answered the Bridge note n9"
+  assert_equals "$GOOD" "$(head_of "$MAIN")" "main's home on good"
+  if git -C "$MAIN" diff --quiet "$BASE" "$GOOD" -- bin/fm-claude-main.sh; then
+    assert_not_contains "$out" "changes how main is launched" "no launch change claimed"
+  else
+    has "$out" "changes how main is launched"
+  fi
+  out=$(v back main 2>&1); rc=$?
+  has "$out" "moved: main ${GOOD:0:12}..${BASE:0:12}"
+  pass "main's home is moved without a restart, kept when main answers a Bridge note, put back when not"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back}
