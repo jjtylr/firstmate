@@ -47,7 +47,7 @@ pending_notes() { find "$1/state/inbox" -maxdepth 1 -name '*.note' 2>/dev/null |
 test_order_is_recorded_kept_and_old_revisions_ignored() {
   local home
   home=$(make_home order)
-  bridge_note "$home" 1 "order acme/widgets #7,#3,#9 rev 2 move=mv-o2" >/dev/null || fail "order note failed"
+  bridge_note "$home" 1 "order acme/widgets #7,#3,#9 rev 2 move mv-o2" >/dev/null || fail "order note failed"
   assert_equals received "$(field "$home" mv-o2 .state)" "an order is received"
   assert_equals '["acme/widgets#7","acme/widgets#3","acme/widgets#9"]' "$(moves "$home" list | jq -sc '.[0].specs')" "its specs, in order"
   assert_equals "rev 2
@@ -56,15 +56,15 @@ acme/widgets#3
 acme/widgets#9" "$(moves "$home" order acme/widgets)" "the standing order"
   assert_equals 1 "$(wakes "$home")" "main is woken once"
   assert_equals 0 "$(pending_notes "$home")" "the note is acknowledged, not left to wake as a captain note"
-  bridge_note "$home" 2 "order acme/widgets #3,#7 rev 1 move=mv-o1" >/dev/null || fail "old order note failed"
+  bridge_note "$home" 2 "order acme/widgets #3,#7 rev 1 move mv-o1" >/dev/null || fail "old order note failed"
   assert_equals refused "$(field "$home" mv-o1 .state)" "an order for an old revision is not taken"
   assert_contains "$(field "$home" mv-o1 .reason)" "not newer" "and says why"
   assert_equals 2 "$(moves "$home" order acme/widgets | sed -n 1p | cut -d' ' -f2)" "the standing order is the newer revision"
-  bridge_note "$home" 3 "order acme/widgets #9 rev 3 move=mv-o3" >/dev/null || fail "newer order note failed"
+  bridge_note "$home" 3 "order acme/widgets #9 rev 3 move mv-o3" >/dev/null || fail "newer order note failed"
   assert_equals refused "$(field "$home" mv-o2 .state)" "an older order that never reached dispatch is replaced"
   assert_equals "rev 3
 acme/widgets#9" "$(moves "$home" order acme/widgets)" "the newer order stands"
-  bridge_note "$home" 4 "order acme/widgets #9 rev 3 move=mv-o3" >/dev/null || fail "redelivered order failed"
+  bridge_note "$home" 4 "order acme/widgets #9 rev 3 move mv-o3" >/dev/null || fail "redelivered order failed"
   assert_equals 1 "$(jq '[.moves[] | select(.id == "mv-o3")] | length' "$home/state/moves.json")" "a redelivered move makes no second record"
   bridge_note "$home" 5 "sooner acme/widgets#7 move mv-tail" >/dev/null || fail "tail-form note failed"
   assert_equals received "$(field "$home" mv-tail .state)" "the Bridge's trailing ' move <id>' form is read"
@@ -77,7 +77,7 @@ acme/widgets#9" "$(moves "$home" order acme/widgets)" "the newer order stands"
 test_dispatch_picks_in_order_and_records_the_revision() {
   local home out
   home=$(make_home pick)
-  bridge_note "$home" 1 "order acme/widgets #7,#3,#9 rev 4 move=mv-o" >/dev/null || fail "order note failed"
+  bridge_note "$home" 1 "order acme/widgets #7,#3,#9 rev 4 move mv-o" >/dev/null || fail "order note failed"
   out=$(moves "$home" pick acme/widgets --skip "acme/widgets#7=start-when not reached" -- acme/widgets#9 acme/widgets#3) || fail "pick failed"
   assert_equals "acme/widgets#3
 acme/widgets#9" "$out" "the first eligible spec in the order comes first, the skipped one is left out"
@@ -89,9 +89,9 @@ acme/widgets#9" "$out" "the first eligible spec in the order comes first, the sk
 test_sooner_goes_first_and_in_the_order_made() {
   local home out
   home=$(make_home sooner)
-  bridge_note "$home" 1 "order acme/widgets #1,#2 rev 1 move=mv-o" >/dev/null || fail "order failed"
-  bridge_note "$home" 2 "sooner acme/widgets#8 move=mv-s8" >/dev/null || fail "sooner failed"
-  bridge_note "$home" 3 "sooner acme/widgets#5 move=mv-s5" >/dev/null || fail "second sooner failed"
+  bridge_note "$home" 1 "order acme/widgets #1,#2 rev 1 move mv-o" >/dev/null || fail "order failed"
+  bridge_note "$home" 2 "sooner acme/widgets#8 move mv-s8" >/dev/null || fail "sooner failed"
+  bridge_note "$home" 3 "sooner acme/widgets#5 move mv-s5" >/dev/null || fail "second sooner failed"
   assert_equals 3 "$(wakes "$home")" "each move wakes main once"
   out=$(moves "$home" pick acme/widgets --skip "acme/widgets#5=blocked by acme/widgets#4" -- acme/widgets#1 acme/widgets#2 acme/widgets#8) || fail "pick failed"
   assert_equals "acme/widgets#8
@@ -111,12 +111,12 @@ test_park_and_unpark_hold_only_their_own_hold() {
   home=$(make_home park)
   file="$home/state/holds.json"
   tasks_in "$home" add build-one "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
-  bridge_note "$home" 1 "park acme/widgets#42 move=mv-p" >/dev/null || fail "park failed"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-p" >/dev/null || fail "park failed"
   assert_equals made "$(field "$home" mv-p .state)" "a park is made at once"
   jq -e '.holds[0].move == "mv-p"' "$file" >/dev/null || fail "holds.json does not carry the park's move id"
   jq -e '(.holds | length) == 1 and (.holds[0].hold_reason | test("move mv-p"))' "$file" >/dev/null \
     || fail "the hold is not tagged with the move id: $(cat "$file")"
-  bridge_note "$home" 2 "unpark acme/widgets#42 move=mv-u" >/dev/null || fail "unpark failed"
+  bridge_note "$home" 2 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
   jq -e '.holds | length == 0' "$file" >/dev/null || fail "unpark left the hold"
   assert_equals made "$(field "$home" mv-u .state)" "an unpark is made"
   assert_equals 0 "$(pending_notes "$home")" "both notes are acknowledged"
@@ -128,9 +128,9 @@ test_unpark_leaves_a_decision_hold_in_place() {
   home=$(make_home park-decision)
   tasks_in "$home" add build-one "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
   run_captain "$home" hold build-one --reason "which database?" >/dev/null || fail "decision hold failed"
-  bridge_note "$home" 1 "park acme/widgets#42 move=mv-p" >/dev/null || fail "park failed"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-p" >/dev/null || fail "park failed"
   assert_equals made "$(field "$home" mv-p .state)" "a park on a held spec is made"
-  bridge_note "$home" 2 "unpark acme/widgets#42 move=mv-u" >/dev/null || fail "unpark failed"
+  bridge_note "$home" 2 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
   run_captain "$home" open build-one || fail "unpark lifted a hold it did not place"
   pass "unpark leaves a decision hold in place"
 }
@@ -140,11 +140,11 @@ test_park_after_start_or_merge_is_refused() {
   home=$(make_home park-late)
   tasks_in "$home" add w1 "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
   printf 'kind=ship\nbackend=herdr\nwindow=s:w1\nharness=claude\nspec=acme/widgets#42\n' > "$home/state/w1.meta"
-  bridge_note "$home" 1 "park acme/widgets#42 move=mv-started" >/dev/null || fail "park failed"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-started" >/dev/null || fail "park failed"
   assert_equals refused "$(field "$home" mv-started .state)" "a park after the build started is refused"
   assert_contains "$(field "$home" mv-started .reason)" "already started" "with the reason"
   run_captain "$home" open w1 && fail "the started build was held"
-  bridge_note "$home" 2 "park acme/widgets#99 move=mv-merged" >/dev/null || fail "park failed"
+  bridge_note "$home" 2 "park acme/widgets#99 move mv-merged" >/dev/null || fail "park failed"
   assert_equals refused "$(field "$home" mv-merged .state)" "a park on a spec with no open item is refused"
   assert_contains "$(field "$home" mv-merged .reason)" "merged" "with the reason"
   pass "a park that arrives after the spec started or merged is refused with the reason"
@@ -154,19 +154,20 @@ test_model_and_account_moves_hold_per_spec() {
   local home
   home=$(make_home settings)
   printf 'default ordinary\nop://firstmate/claude-account-2/credential\n' > "$home/config/claude-accounts"
-  bridge_note "$home" 1 "model acme/widgets#42 claude-sonnet-5-5 move=mv-m1" >/dev/null || fail "model failed"
-  bridge_note "$home" 2 "account acme/widgets#42 op://firstmate/claude-account-2/credential move=mv-a1" >/dev/null || fail "account failed"
+  dispatch_rules "$home"
+  bridge_note "$home" 1 "model acme/widgets#42 claude-sonnet-5-5 move mv-m1" >/dev/null || fail "model failed"
+  bridge_note "$home" 2 "account acme/widgets#42 op://firstmate/claude-account-2/credential move mv-a1" >/dev/null || fail "account failed"
   assert_equals received "$(field "$home" mv-m1 .state)" "a model move is received"
   assert_equals claude-sonnet-5-5 "$(moves "$home" setting acme/widgets#42 model)" "and holds for the spec's next launch"
   assert_equals op://firstmate/claude-account-2/credential "$(moves "$home" setting acme/widgets#42 account)" "an account too"
   assert_equals "" "$(moves "$home" setting acme/widgets#43 model)" "another spec is unaffected"
-  bridge_note "$home" 3 "model acme/widgets#42 claude-fable-5-2 move=mv-m2" >/dev/null || fail "fable failed"
+  bridge_note "$home" 3 "model acme/widgets#42 claude-fable-5-2 move mv-m2" >/dev/null || fail "fable failed"
   assert_equals refused "$(field "$home" mv-m2 .state)" "a Fable model is refused"
   assert_contains "$(field "$home" mv-m2 .reason)" "Fable" "with the reason"
   assert_equals claude-sonnet-5-5 "$(moves "$home" setting acme/widgets#42 model)" "the refused move changes nothing"
-  bridge_note "$home" 4 "account acme/widgets#42 op://other/entry move=mv-a2" >/dev/null || fail "undeclared account failed"
+  bridge_note "$home" 4 "account acme/widgets#42 op://other/entry move mv-a2" >/dev/null || fail "undeclared account failed"
   assert_equals refused "$(field "$home" mv-a2 .state)" "an account not in config/claude-accounts is refused"
-  bridge_note "$home" 5 "model acme/widgets#42 claude-opus-5-5 move=mv-m3" >/dev/null || fail "newer model failed"
+  bridge_note "$home" 5 "model acme/widgets#42 claude-opus-5-5 move mv-m3" >/dev/null || fail "newer model failed"
   assert_equals refused "$(field "$home" mv-m1 .state)" "a newer model move supersedes the older one"
   assert_equals claude-opus-5-5 "$(moves "$home" setting acme/widgets#42 model)" "and is the value in force"
   moves "$home" made mv-m3 >/dev/null || fail "made failed"
@@ -175,10 +176,124 @@ test_model_and_account_moves_hold_per_spec() {
   pass "a model or account move holds for the spec, a Fable model and an undeclared account are refused"
 }
 
+dispatch_rules() {  # <home>: rules that run two Claude models and one Codex model
+  cat > "$1/config/crew-dispatch.json" <<'JSON'
+{"rules": [{"when": "big work", "use": [{"harness": "claude", "model": "claude-opus-5-5"}, {"harness": "codex", "model": "gpt-5.5"}]}],
+ "default": {"harness": "claude", "model": "claude-sonnet-5-5"}}
+JSON
+}
+
+test_a_model_must_be_one_the_dispatch_rules_allow() {
+  local home
+  home=$(make_home models)
+  printf 'default ordinary\nop://firstmate/claude-account-2/credential\n' > "$home/config/claude-accounts"
+  bridge_note "$home" 1 "model acme/widgets#42 nonexistent-model move mv-x" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-x .state)" "a model with no dispatch rules is refused"
+  assert_contains "$(field "$home" mv-x .reason)" "crew-dispatch.json" "with the reason"
+  dispatch_rules "$home"
+  bridge_note "$home" 2 "model acme/widgets#42 nonexistent-model move mv-y" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-y .state)" "a model the dispatch rules never name is refused"
+  assert_contains "$(field "$home" mv-y .reason)" "allow builds" "with the reason"
+  assert_equals "" "$(moves "$home" setting acme/widgets#42 model)" "and sets nothing"
+  bridge_note "$home" 3 "account acme/widgets#42 ordinary move mv-a" >/dev/null || fail "note failed"
+  bridge_note "$home" 4 "model acme/widgets#42 gpt-5.5 move mv-g" >/dev/null || fail "note failed"
+  assert_equals refused "$(field "$home" mv-g .state)" "a model off claude cannot join a Claude account set on the spec"
+  assert_contains "$(field "$home" mv-g .reason)" "takes no Claude account" "with the reason"
+  bridge_note "$home" 5 "model acme/widgets#43 gpt-5.5 move mv-g2" >/dev/null || fail "note failed"
+  assert_equals received "$(field "$home" mv-g2 .state)" "a model the rules run on codex is allowed alone"
+  pass "a model move must name a model the dispatch rules allow, and a Claude account only with a Claude model"
+}
+
+test_a_refresh_creates_the_moves_record() {
+  local home
+  home=$(make_home fresh)
+  [ ! -e "$home/state/moves.json" ] || fail "the fixture started with a moves record"
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-holds-refresh.sh" >/dev/null 2>&1 \
+    || fail "the holds refresh failed"
+  jq -e '.v == 1 and .moves == [] and .order == {} and (.written_at | type == "string")' "$home/state/moves.json" >/dev/null \
+    || fail "a refresh in a freshly upgraded home did not create the empty moves record: $(cat "$home/state/moves.json" 2>&1)"
+  pass "a holds refresh creates the empty moves record, so the Bridge sees the home takes moves"
+}
+
+test_a_move_that_cannot_be_saved_is_not_acknowledged() {
+  local home rc
+  home=$(make_home unsaved)
+  cat > "$home/fakebin/mv" <<'SH'
+#!/usr/bin/env bash
+for a in "$@"; do last=$a; done
+case "$last" in */moves.json) echo "mv: refused by the test" >&2; exit 1 ;; esac
+exec /bin/mv "$@"
+SH
+  chmod +x "$home/fakebin/mv"
+  rc=0
+  PATH="$home/fakebin:$PATH" FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-1 sooner acme/widgets#1 >/dev/null 2>&1 || rc=$?
+  assert_equals 1 "$rc" "a record that cannot be written fails"
+  bridge_note "$home" 1 "sooner acme/widgets#7 move mv-s" >/dev/null 2>&1
+  assert_equals 1 "$(pending_notes "$home")" "the unsaved move's note is left for firstmate, not acknowledged"
+  jq -e '[.moves[]? | select(.id == "mv-s")] | length == 0' "$home/state/moves.json" >/dev/null 2>&1 \
+    || [ ! -s "$home/state/moves.json" ] || fail "the unsaved move appears saved"
+  pass "a move that cannot be saved fails and its note is not acknowledged"
+}
+
+test_an_interrupted_park_or_unpark_is_finished_on_redelivery() {
+  local home file
+  home=$(make_home resume)
+  file="$home/state/holds.json"
+  tasks_in "$home" add build-one "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
+  # The handler recorded the park and stopped before holding.
+  moves "$home" record mv-p park acme/widgets#42 >/dev/null || fail "record"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-p" >/dev/null || fail "redelivered park failed"
+  assert_equals made "$(field "$home" mv-p .state)" "the redelivered park is finished"
+  run_captain "$home" open build-one || fail "the redelivered park placed no hold"
+  assert_equals build-one "$(field "$home" mv-p .hold_item)" "and names its hold"
+  bridge_note "$home" 2 "park acme/widgets#42 move mv-p" >/dev/null || fail "repeat park failed"
+  assert_equals 1 "$(jq '[.holds[] | select(.item == "build-one")] | length' "$file")" "a finished park redelivered places nothing more"
+  # The handler recorded the unpark and stopped before lifting.
+  moves "$home" record mv-u unpark acme/widgets#42 >/dev/null || fail "record"
+  bridge_note "$home" 3 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "redelivered unpark failed"
+  assert_equals made "$(field "$home" mv-u .state)" "the redelivered unpark is finished"
+  run_captain "$home" open build-one && fail "the redelivered unpark left the park's hold"
+  pass "a park or unpark interrupted before its hold changed is finished when the note comes again"
+}
+
+test_unpark_lifts_only_a_hold_still_tagged() {
+  local home decision rc
+  home=$(make_home tagged)
+  tasks_in "$home" add build-one "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-p" >/dev/null || fail "park failed"
+  run_captain "$home" hold build-one --reason "which database?" >/dev/null || fail "replacing hold failed"
+  decision="$home/decision"
+  printf 'unpark\n' > "$decision"
+  rc=0
+  run_captain "$home" answer build-one --decision-file "$decision" --release --if-tagged "[move mv-p]" >/dev/null 2>&1 || rc=$?
+  assert_equals 3 "$rc" "a conditional answer on a hold that lost the tag lifts nothing"
+  bridge_note "$home" 2 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
+  assert_equals made "$(field "$home" mv-u .state)" "the unpark is made"
+  run_captain "$home" open build-one || fail "unpark lifted the hold that replaced the park's"
+  pass "unpark lifts a hold only while it still carries the park's tag"
+}
+
+test_a_note_without_its_move_tail_is_not_taken() {
+  local home
+  home=$(make_home tail)
+  bridge_note "$home" 1 "sooner acme/widgets#42" >/dev/null 2>&1
+  bridge_note "$home" 2 "sooner acme/widgets#42 move mv-1 extra" >/dev/null 2>&1
+  bridge_note "$home" 3 "order acme/widgets #7,x rev 2 move mv-2" >/dev/null 2>&1
+  bridge_note "$home" 4 "order acme/widgets * rev 2 move mv-3" >/dev/null 2>&1
+  assert_equals 4 "$(pending_notes "$home")" "each malformed move note is left for firstmate"
+  jq -e '.moves | length == 0' "$home/state/moves.json" >/dev/null 2>&1 || [ ! -e "$home/state/moves.json" ] \
+    || fail "a malformed note was recorded: $(cat "$home/state/moves.json")"
+  bridge_note "$home" 5 "sooner acme/widgets#42 move mv-ok" >/dev/null || fail "well-formed note failed"
+  assert_equals received "$(field "$home" mv-ok .state)" "the exact Bridge form is taken"
+  pass "a move note is taken only in its exact form, ending in ' move <id>'"
+}
+
 test_other_senders_and_unknown_notes_are_left_alone() {
   local home
   home=$(make_home others)
-  bridge_note "$home" 1 "sooner acme/widgets#42 move=mv-x" someone-else >/dev/null || fail "note failed"
+  bridge_note "$home" 1 "sooner acme/widgets#42 move mv-x" someone-else >/dev/null || fail "note failed"
   assert_equals 1 "$(pending_notes "$home")" "a move note from another sender is left for firstmate"
   [ ! -f "$home/state/moves.json" ] || fail "a note from another sender was recorded as a move"
   pass "only the Bridge's notes are taken as moves"
@@ -192,3 +307,9 @@ test_unpark_leaves_a_decision_hold_in_place
 test_park_after_start_or_merge_is_refused
 test_model_and_account_moves_hold_per_spec
 test_other_senders_and_unknown_notes_are_left_alone
+test_a_model_must_be_one_the_dispatch_rules_allow
+test_a_refresh_creates_the_moves_record
+test_a_move_that_cannot_be_saved_is_not_acknowledged
+test_an_interrupted_park_or_unpark_is_finished_on_redelivery
+test_unpark_lifts_only_a_hold_still_tagged
+test_a_note_without_its_move_tail_is_not_taken

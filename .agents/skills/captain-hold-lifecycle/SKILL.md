@@ -74,7 +74,7 @@ The absence of a routed work item is not a divergence and the guard never requir
 4. Attest the full inventory for that review pass under the caller authority in Policy above.
 5. When the home enables [answer words](../../../docs/configuration.md#answer-words-confighold-answer-words), use this interview sequence.
    Register one keyed task before presenting the questions, feed each answer with that task id and its displayed option words, then verify that the task closed and retains its selected answer.
-   Example for task `sample-start-state`, whose question shows the options `A: Off until checks pass.` and `B: On now.`, when the captain picks A:
+   Example for task `sample-start-state`, whose question shows the options `A: Off until checks pass.` and `B: On now.`, when the captain picks A (in a home with `config/bridge-signals` the hold also takes `--on josh --card <board>/<key>`):
 
    ```sh
    bin/fm-captain-hold.sh hold sample-start-state --title "Choose the start state" \

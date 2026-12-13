@@ -12,8 +12,10 @@
 #       kind is order, sooner, park, unpark, model or account. Prints
 #       `received`, `refused <reason>`, or `duplicate`. A move id already
 #       recorded changes nothing. An order for a project whose standing
-#       revision is the same or newer is refused as old; a model that is not
-#       allowed or an account not in config/claude-accounts is refused.
+#       revision is the same or newer is refused as old. A model is allowed
+#       when a profile in config/crew-dispatch.json names it, and never a Fable
+#       model; an account must be in config/claude-accounts; a model and an
+#       account set on one spec must go together (the model runs on claude).
 #   fm-moves.sh made <move-id> [--hold-item <task-id>]
 #   fm-moves.sh refused <move-id> <reason>
 #       Mark a move. Both are idempotent for a move already in that state, and
@@ -28,12 +30,21 @@
 #       revision used, marks the Sooner `made` when its spec comes out first,
 #       and notes the reason beside a Sooner whose spec was skipped.
 #   fm-moves.sh touch
-#       Rewrite the file with a fresh written_at (the holds refresh calls it).
+#       Rewrite the file with a fresh written_at, creating the empty record
+#       when the home has none (the holds refresh calls it, so every home that
+#       refreshes its holds tells the Bridge it takes moves).
 #   fm-moves.sh retire-park <park-move-id>
 #       Note that a park's hold has been lifted, so a later unpark leaves it alone.
 #   fm-moves.sh setting <owner/repo#N> <model|account>
 #       The value in force for every later launch of that spec, the first
 #       included (the latest move that was not refused), or nothing.
+#   fm-moves.sh launch <owner/repo#N> <harness> <model> <account>
+#       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
+#       relaunched). Prints `model=<m>` and `account=<a>`: the values the
+#       spec's moves set, else the ones given (either may be empty). Refuses
+#       (exit 1, reason on stderr) a set model the dispatch rules do not run on
+#       <harness>, a set account on a harness other than claude, and a setting
+#       that is no longer allowed. Marks the open setting moves made.
 #   fm-moves.sh list [--state received|made|refused] [--kind <kind>]
 #       The moves, one JSON object per line.
 #   fm-moves.sh order <owner/repo>
@@ -85,23 +96,48 @@ load() {  # print the current document
   fi
 }
 
-store() {  # read the new document on stdin
+# store <document>: replace the file atomically. It runs in the caller's shell
+# and dies on any failure, so no caller reports a move it did not save.
+store() {
   local tmp="$FILE.tmp.$$"
-  if ! { jq -c --arg at "$(now)" '.written_at = $at | .moves |= map(.repo = .project | .at = (.applied_at // .received_at))' > "$tmp" && mv -f "$tmp" "$FILE"; }; then rm -f "$tmp"; die "cannot write $FILE"; fi
+  [ -n "${1:-}" ] || die "refusing to write an empty document to $FILE"
+  if ! { printf '%s' "$1" | jq -c --arg at "$(now)" '.written_at = $at | .moves |= map(.repo = .project | .at = (.applied_at // .received_at))' > "$tmp" \
+      && mv -f "$tmp" "$FILE"; }; then
+    rm -f "$tmp"
+    die "cannot write $FILE"
+  fi
 }
 
 valid_spec() { [[ $1 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]; }
 valid_project() { [[ $1 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; }
 valid_id() { [[ $1 =~ ^[A-Za-z0-9._:-]{1,64}$ ]]; }
 
-# A model a move may set: a plain model id, and never a Fable model.
+# The harnesses this home's dispatch rules run <model> on: every profile in
+# config/crew-dispatch.json (rules, default and tiers) that names it, one
+# harness per line. Fails when the file is unreadable.
+model_harnesses() {  # <model>
+  jq -r --arg m "$1" '
+    ([(.rules // [])[] | .use] + [.default // empty] + [(.tiers // {})[] | .use])
+    | map(if type == "array" then .[] else . end)
+    | map(select(type == "object" and .model == $m) | .harness) | unique | .[]' "$CONFIG/crew-dispatch.json" 2>/dev/null
+}
+
+# A model a move may set: one this home's dispatch rules allow builds, and
+# never a Fable model.
 refuse_model() {  # <value> -> reason on stdout when refused
+  local harnesses
   case "$1" in
-    ''|*[!A-Za-z0-9._:-]*) printf 'not a model name'; return 0 ;;
+    ''|*[!A-Za-z0-9._:/-]*) printf 'not a model name'; return 0 ;;
   esac
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    *fable*) printf 'a Fable model is never set by a move; the captain approves Fable in the spec'"'"'s Models line' ;;
+    *fable*) printf 'a Fable model is never set by a move; the captain approves Fable in the spec'"'"'s Models line'; return 0 ;;
   esac
+  if [ ! -f "$CONFIG/crew-dispatch.json" ]; then
+    printf 'this home has no config/crew-dispatch.json, so no model is allowed for builds by a move'
+    return 0
+  fi
+  harnesses=$(model_harnesses "$1") || { printf 'config/crew-dispatch.json is unreadable, so %s is not known to be allowed' "$1"; return 0; }
+  [ -n "$harnesses" ] || printf '%s is not a model this home'"'"'s dispatch rules (config/crew-dispatch.json) allow builds' "$1"
 }
 
 # An account a move may set: one declared in config/claude-accounts.
@@ -113,6 +149,16 @@ refuse_account() {  # <value> -> reason on stdout when refused
     [ -n "$entry" ] && [ "$entry" = "$1" ] && return 0
   done < "$list"
   printf '%s is not an account in config/claude-accounts' "$1"
+}
+
+# A Claude account and a model go together only when the dispatch rules run
+# that model on Claude.
+refuse_pair() {  # <model> <account> -> reason on stdout when refused
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  [ -f "$CONFIG/crew-dispatch.json" ] || return 0
+  model_harnesses "$1" | grep -qx claude \
+    || printf 'model %s runs on %s, which takes no Claude account, so account %s cannot apply to it' \
+      "$1" "$(model_harnesses "$1" | paste -sd, -)" "$2"
 }
 
 cmd_record() {
@@ -146,7 +192,13 @@ cmd_record() {
     account) reason=$(refuse_account "$value") ;;
   esac
   lock
-  doc=$(load)
+  doc=$(load) || exit 1
+  if [ -z "$reason" ]; then
+    case "$kind" in
+      model) reason=$(refuse_pair "$value" "$(setting_of "$doc" "$spec" account)") ;;
+      account) reason=$(refuse_pair "$(setting_of "$doc" "$spec" model)" "$value") ;;
+    esac
+  fi
   if printf '%s' "$doc" | jq -e --arg id "$id" '.moves | any(.id == $id)' >/dev/null; then
     printf 'duplicate\n'
     return 0
@@ -180,7 +232,7 @@ cmd_record() {
                       then .state = "refused" | .applied_at = $at | .reason = "replaced by revision " + $rev else . end)
         | .order[$project] = {rev: ($rev | tonumber), specs: ($list | map(sub("^.*#"; "") | tonumber)), move: $id, used_rev: null}
       else . end') || die "could not record the move"
-  printf '%s' "$out" | store
+  store "$out"
   if [ -n "$reason" ]; then printf 'refused %s\n' "$reason"; else printf 'received\n'; fi
 }
 
@@ -188,7 +240,7 @@ mark() {  # <id> <made|refused> <reason> <hold-item>
   local id=$1 to=$2 reason=$3 hold=$4 doc cur out
   valid_id "$id" || die "bad move id: $id"
   lock
-  doc=$(load)
+  doc=$(load) || exit 1
   cur=$(printf '%s' "$doc" | jq -r --arg id "$id" '.moves[] | select(.id == $id) | .state')
   [ -n "$cur" ] || die "no move $id"
   if [ "$cur" = "$to" ]; then printf '%s\n' "$to"; return 0; fi
@@ -198,7 +250,7 @@ mark() {  # <id> <made|refused> <reason> <hold-item>
         .state = $to | .applied_at = $at | .reason = (if $reason == "" then null else $reason end)
         | (if $hold != "" then .hold_item = $hold else . end)
       else . end)') || die "could not mark the move"
-  printf '%s' "$out" | store
+  store "$out"
   printf '%s\n' "$to"
 }
 
@@ -239,7 +291,7 @@ cmd_pick() {
   local s
   for s in "${eligible[@]+"${eligible[@]}"}"; do valid_spec "$s" || die "not a spec: $s"; done
   lock
-  doc=$(load)
+  doc=$(load) || exit 1
   # Sooners ahead, the standing order next, then the rest as given.
   local elig_json skip_json
   elig_json=$(printf '%s\n' "${eligible[@]+"${eligible[@]}"}" | jq -R . | jq -sc 'map(select(. != ""))')
@@ -264,32 +316,82 @@ cmd_pick() {
              | (.order[$p].move) as $mid
              | .moves |= map(if .id == $mid and .state == "received" then .state = "made" | .applied_at = $at else . end)
            else . end))}') || die "could not rank the eligible specs"
-  first=$(printf '%s' "$out" | jq -r '.ranked[]')
-  [ "$record" -eq 0 ] || printf '%s' "$out" | jq -c .doc | store
+  first=$(printf '%s' "$out" | jq -r '.ranked[]') || die "could not rank the eligible specs"
+  if [ "$record" -eq 1 ]; then
+    out=$(printf '%s' "$out" | jq -c .doc) || die "could not rank the eligible specs"
+    store "$out"
+  fi
   [ -z "$first" ] || printf '%s\n' "$first"
 }
 
-cmd_touch() {  # refresh written_at so the Bridge reads the file as current
+cmd_touch() {  # refresh written_at, creating the empty record when there is none
   local doc
-  [ -s "$FILE" ] || return 0
   lock
-  doc=$(load)
-  printf '%s' "$doc" | store
+  doc=$(load) || exit 1
+  store "$doc"
 }
 
 cmd_retire_park() {  # <park-move-id>: its hold is lifted, so no later unpark lifts it again
   local doc
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   lock
-  doc=$(load)
-  printf '%s' "$doc" | jq -c --arg id "$1" '.moves |= map(if .id == $id then .unparked = true else . end)' | store
+  doc=$(load) || exit 1
+  doc=$(printf '%s' "$doc" | jq -c --arg id "$1" '.moves |= map(if .id == $id then .unparked = true else . end)') \
+    || die "could not note the park's lifted hold"
+  store "$doc"
+}
+
+setting_of() {  # <document> <spec> <model|account>: the value in force, or nothing
+  printf '%s' "$1" | jq -r --arg s "$2" --arg k "$3" \
+    '[.moves[] | select(.kind == $k and .spec == $s and .state != "refused")] | sort_by(.seq) | last | .value // empty'
 }
 
 cmd_setting() {
   [ "$#" -eq 2 ] || { usage >&2; exit 2; }
   case "$2" in model|account) ;; *) die "setting is model or account: $2" ;; esac
-  load | jq -r --arg s "$1" --arg k "$2" \
-    '[.moves[] | select(.kind == $k and .spec == $s and .state != "refused")] | sort_by(.seq) | last | .value // empty'
+  local doc
+  doc=$(load) || exit 1
+  setting_of "$doc" "$1" "$2"
+}
+
+# The launch of a spec's worker, fresh or relaunched, applies the model and
+# account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
+cmd_launch() {  # <spec> <harness> <model> <account>
+  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} doc set_model set_account harnesses reason out ids
+  [ "$#" -eq 4 ] || { usage >&2; exit 2; }
+  valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
+  [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
+  lock
+  doc=$(load) || exit 1
+  set_model=$(setting_of "$doc" "$spec" model)
+  set_account=$(setting_of "$doc" "$spec" account)
+  if [ -n "$set_model" ]; then
+    reason=$(refuse_model "$set_model")
+    [ -z "$reason" ] || die "the model move for $spec set $set_model, which no longer applies: $reason; launch refused"
+    if [ -f "$CONFIG/crew-dispatch.json" ]; then
+      harnesses=$(model_harnesses "$set_model") || die "config/crew-dispatch.json is unreadable; launch refused"
+      printf '%s\n' "$harnesses" | grep -qxF "$harness" \
+        || die "the model move for $spec set $set_model, which this home's dispatch rules run on $(printf '%s' "$harnesses" | paste -sd, -), not $harness; launch it with --harness $(printf '%s\n' "$harnesses" | sed -n 1p)"
+    fi
+    model=$set_model
+  fi
+  if [ -n "$set_account" ]; then
+    [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
+    reason=$(refuse_account "$set_account")
+    [ -z "$reason" ] || die "the account move for $spec set $set_account, which no longer applies: $reason; launch refused"
+    account=$set_account
+  fi
+  # The setting is in force from this launch on, so its open move is made.
+  ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
+    [["model", "account"][] as $k | [.moves[] | select(.kind == $k and .spec == $s and .state != "refused")]
+     | sort_by(.seq) | last // empty | select(.state == "received") | .id]')
+  if [ "$ids" != '[]' ]; then
+    out=$(printf '%s' "$doc" | jq -c --argjson ids "$ids" --arg at "$(now)" '
+      .moves |= map(if (.id as $i | $ids | index($i)) then .state = "made" | .applied_at = $at | .reason = null else . end)') \
+      || die "could not mark the settings made"
+    store "$out"
+  fi
+  printf 'model=%s\naccount=%s\n' "$model" "$account"
 }
 
 cmd_list() {
@@ -302,13 +404,17 @@ cmd_list() {
     esac
     shift
   done
-  load | jq -c --arg st "$state" --arg k "$kind" \
+  local doc
+  doc=$(load) || exit 1
+  printf '%s' "$doc" | jq -c --arg st "$state" --arg k "$kind" \
     '.moves[] | select(($st == "" or .state == $st) and ($k == "" or .kind == $k))'
 }
 
 cmd_order() {
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
-  load | jq -r --arg p "$1" '.order[$p] // empty | "rev \(.rev)", (.specs[] | $p + "#" + tostring)'
+  local doc
+  doc=$(load) || exit 1
+  printf '%s' "$doc" | jq -r --arg p "$1" '.order[$p] // empty | "rev \(.rev)", (.specs[] | $p + "#" + tostring)'
 }
 
 case "${1:-}" in
@@ -319,6 +425,7 @@ case "${1:-}" in
   touch) shift; cmd_touch ;;
   retire-park) shift; cmd_retire_park "$@" ;;
   setting) shift; cmd_setting "$@" ;;
+  launch) shift; cmd_launch "$@" ;;
   list) shift; cmd_list "$@" ;;
   order) shift; cmd_order "$@" ;;
   -h|--help) usage ;;

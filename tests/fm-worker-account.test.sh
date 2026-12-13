@@ -577,6 +577,51 @@ test_account_list_launches_the_named_entry() {
   pass "a declared account named with --account is checked, launched, and recorded like a pin"
 }
 
+# bridge_moves <model> <account>: the spec acme/widgets#42 carries a model and
+# an account move (bin/fm-moves.sh), under dispatch rules that run the model on
+# claude, and the spawn's dispatch resolution for <id> is recorded.
+bridge_moves() {
+  local model=$1 account=$2
+  cat > "$HOME_DIR/config/crew-dispatch.json" <<JSON
+{"rules": [{"when": "big work", "use": [{"harness": "claude", "model": "claude-opus-5-5"}, {"harness": "codex", "model": "gpt-5.5"}]}],
+ "default": {"harness": "claude", "model": "claude-sonnet-5-5"}}
+JSON
+  FM_STATE_OVERRIDE="$HOME_DIR/state" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-m model acme/widgets#42 --value "$model" >/dev/null || fail "model move not recorded"
+  FM_STATE_OVERRIDE="$HOME_DIR/state" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-a account acme/widgets#42 --value "$account" >/dev/null || fail "account move not recorded"
+}
+
+resolved_off() {  # <id>: the dispatch resolution a spawn under crew-dispatch.json needs
+  mkdir -p "$HOME_DIR/data/$1"
+  printf '{"task":"%s","status":"off"}\n' "$1" > "$HOME_DIR/data/$1/dispatch-resolution.json"
+}
+
+test_bridge_moves_set_the_launch_model_and_account() {
+  local out rc id=moves-launch
+  new_case moves claude
+  signed_in_claude_root "$CASE/first"
+  signed_in_claude_root "$CASE/second"
+  declare_accounts "$CASE/first" "$CASE/second"
+  bridge_moves claude-opus-5-5 "$CASE/second"
+  resolved_off "$id"
+  out=$(spawn_ship "$id" --spec acme/widgets#42 --harness claude --model claude-sonnet-5-5 --account "$CASE/first" --dispatch-override test); rc=$?
+  expect_code 0 "$rc" "a spawn of a spec with model and account moves should launch: $out"
+  assert_grep "model=claude-opus-5-5" "$HOME_DIR/state/$id.meta" "the launch takes the model the move set"
+  assert_grep "account=$CASE/second" "$HOME_DIR/state/$id.meta" "and the account the move set"
+  assert_contains "$(cat "$CASE/launch.log")" "claude-opus-5-5" "the worker is launched on the move's model"
+  assert_equals "made made" "$(jq -r '[.moves[] | select(.id == "mv-m" or .id == "mv-a") | .state] | join(" ")' "$HOME_DIR/state/moves.json")" \
+    "the launch marks the setting moves made"
+  # A spec whose model the dispatch rules run only on codex cannot launch on claude.
+  FM_STATE_OVERRIDE="$HOME_DIR/state" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-m2 model acme/widgets#43 --value gpt-5.5 >/dev/null || fail "codex model move not recorded"
+  resolved_off moves-off
+  out=$(spawn_ship moves-off --spec acme/widgets#43 --harness claude --dispatch-override test); rc=$?
+  expect_code 1 "$rc" "a launch that cannot carry the move's model is refused: $out"
+  assert_refused_before_launch moves-off "$out" "launch it with --harness codex"
+  pass "the Bridge's model and account moves hold for the spec's launch, and one it cannot carry is refused"
+}
+
 # The canaries are assembled at runtime so the fixture scripts themselves
 # do not contain the strings sought by the file and output scan.
 make_token_fakes() {
@@ -955,6 +1000,7 @@ test_raw_claude_account_override_is_kept_without_a_pin
 test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
+test_bridge_moves_set_the_launch_model_and_account
 test_claude_default_and_explicit_token
 test_local_secondmate_token_pin
 test_claude_token_refusals

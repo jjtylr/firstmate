@@ -24,7 +24,8 @@
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
 #     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]]
 #   fm-captain-hold.sh classify
-#   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
+#   fm-captain-hold.sh tagged <task-id> <text>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
@@ -67,13 +68,17 @@
 # state/holds.json and the ledger wait carry it. There, no `--on` makes
 # firstmate's own hold, and a hold on Josh needs the question he can answer:
 # `--on josh --card <board>/<key>` names a card open on the Bridge (read with
-# the home's board tool, `config/board-tool`, else `board.py`) and records it
-# with the hold. A hold on steps adds `--steps` and names a steps card; a
+# the board reader: the absolute executable path in `config/board-read`, else
+# `board.py` on PATH; `config/board-tool` is an instruction and is never run)
+# and records it with the hold. A hold on steps adds `--steps` and names a steps card; a
 # decision hold names a card that is not one. A card that is not open, is
 # already named by another open hold, or cannot be read is refused, and the
 # refusal is the caller's mistake: nothing is held. `card-answer` is the
 # answer to that card: it records the answer on the one open hold that names
-# the card, lifting that hold and no other (`--release` as `answer` has it).
+# the card, lifting that hold and no other (`--release` as `answer` has it);
+# the card, the hold's owner, and its hold-set stamp are matched again under
+# the task's lock before anything is written. A hold that fails after it began
+# leaves the previous hold's card and PR policy as they were.
 # In a home without the flag `--on` is recorded nowhere and `--card` is refused. `classify` is the one-time
 # step for holds already open when that flag is set: it records each open
 # captain hold the way bin/fm-holds-refresh.sh reads an unrecorded one (dated or
@@ -103,6 +108,10 @@
 # posture. An exact retry also completes unfinished ordering normalization and
 # is idempotent only when its requested close mode matches the newest record;
 # a changed decision or a mode mismatch is rejected.
+# `--if-tagged <text>` lifts nothing unless the open hold's reason still
+# carries <text>, checked under the task's lock, and exits 3 when it does not;
+# `tagged <task-id> <text>` exits 0 when the open captain hold's reason carries
+# it (a Bridge Unpark lifts only the hold its Park tagged).
 # A re-held task may record a new answer on top. On a task already closed outside this script,
 # `answer` records the missing resolution block (the old `repair` path) only
 # when the task still carries the captain-hold provenance tasks-axi preserves
@@ -381,7 +390,32 @@ CAPTAIN_META_LOCK=
 CAPTAIN_META_LOCK_HELD=0
 CAPTAIN_CONTROL_LOCK=
 CAPTAIN_CONTROL_LOCK_HELD=0
+CAPTAIN_CLAIM_LOCK=
+CAPTAIN_CLAIM_LOCK_HELD=0
+# A hold that fails after it began leaves the hold's sidecars (who it waits on,
+# its card, its PR settlement policy) exactly as they were: the previous
+# lifecycle's record must never name a card the hold did not take.
+HOLD_SAVED_DIR=
+HOLD_SAVED_ID=
+restore_hold_sidecars() {
+  local f dir=$DATA/${HOLD_SAVED_ID:-}
+  [ -n "$HOLD_SAVED_DIR" ] && [ -n "$HOLD_SAVED_ID" ] || return 0
+  for f in hold-on.json hold-pr-policy.json; do
+    if [ -f "$HOLD_SAVED_DIR/$f" ]; then
+      mkdir -p "$dir" && cp -p "$HOLD_SAVED_DIR/$f" "$dir/$f.restore.$$" && mv -f "$dir/$f.restore.$$" "$dir/$f" || true
+    else
+      rm -f -- "$dir/$f"
+    fi
+  done
+  rm -rf -- "$HOLD_SAVED_DIR"
+  HOLD_SAVED_DIR='' HOLD_SAVED_ID=''
+}
 captain_hold_cleanup() {
+  restore_hold_sidecars || true
+  if [ "$CAPTAIN_CLAIM_LOCK_HELD" = 1 ]; then
+    fm_lock_release "$CAPTAIN_CLAIM_LOCK" || true
+    CAPTAIN_CLAIM_LOCK_HELD=0
+  fi
   if [ "$CAPTAIN_META_LOCK_HELD" = 1 ]; then
     fm_lock_release "$CAPTAIN_META_LOCK" || true
     CAPTAIN_META_LOCK_HELD=0
@@ -433,6 +467,20 @@ release_task_control_lock() {
   fm_lock_release "$CAPTAIN_CONTROL_LOCK"
   CAPTAIN_CONTROL_LOCK_HELD=0
   CAPTAIN_CONTROL_LOCK=
+}
+
+# Claims on Bridge cards are serialized, so two holds registered at once on
+# different tasks cannot both pass the one-card-one-hold check.
+acquire_card_claim_lock() {
+  CAPTAIN_CLAIM_LOCK="$STATE/.card-claims.lock"
+  fm_lock_acquire_wait "$CAPTAIN_CLAIM_LOCK" || fail "cannot lock card claims"
+  CAPTAIN_CLAIM_LOCK_HELD=1
+}
+
+release_card_claim_lock() {
+  [ "$CAPTAIN_CLAIM_LOCK_HELD" = 1 ] || return 0
+  fm_lock_release "$CAPTAIN_CLAIM_LOCK"
+  CAPTAIN_CLAIM_LOCK_HELD=0
 }
 
 sha256_text() {  # <text>
@@ -1425,22 +1473,46 @@ command_classify() {
 # open on the Bridge: the question he can answer, not a hold with nothing to
 # answer. Only a home with config/bridge-signals has holds that say who they
 # wait on; there no --on is firstmate's own hold.
-board_tool() {
-  local tool=${FM_BOARD_TOOL:-}
-  if [ -z "$tool" ] && [ -f "$CONFIG/board-tool" ]; then
-    tool=$(sed -n '1p' "$CONFIG/board-tool")
+board_reader() {  # the executable that reads a board; never config/board-tool
+  # config/board-tool is the publication instruction workers follow, not a
+  # program (docs/configuration.md "Board tool"). The reader is its own setting:
+  # FM_BOARD_READ, else the one absolute path in config/board-read, else board.py
+  # on PATH.
+  local tool=${FM_BOARD_READ:-}
+  if [ -z "$tool" ] && [ -f "$CONFIG/board-read" ]; then
+    tool=$(sed -n '1p' "$CONFIG/board-read")
   fi
-  printf '%s' "${tool:-board.py}"
+  if [ -n "$tool" ]; then
+    case "$tool" in /*) ;; *) return 1 ;; esac
+    [ -f "$tool" ] && [ -x "$tool" ] || return 1
+    printf '%s' "$tool"
+    return 0
+  fi
+  command -v board.py
 }
 
-card_holders() {  # <card>: ids of open captain holds whose record names the card
+# The live hold on <task-id> names <card> on Josh: the task is held for the
+# captain and its hold-on.json is this lifecycle's (its stamp is the hold's).
+hold_names_card() {  # <task-id> <card>
+  local id=$1 card=$2 file="$DATA/$1/hold-on.json" stamp
+  [ -f "$file" ] || return 1
+  [ "$(jq -r 'select(.on == "josh") | .card // empty' "$file" 2>/dev/null)" = "$card" ] || return 1
+  require_tasks_axi
+  task_show "$id" || return 1
+  [ "$(show_field_value "$TASK_SHOW_OUTPUT" hold_kind)" = captain ] || return 1
+  [ "$(show_field "$TASK_SHOW_OUTPUT" state)" != "done" ] || return 1
+  stamp=$(body_hold_set_timestamp "$(show_field_value "$TASK_SHOW_OUTPUT" body)")
+  [ -n "$stamp" ] && [ "$(jq -r '.set // empty' "$file" 2>/dev/null)" = "$stamp" ]
+}
+
+card_holders() {  # <card>: ids of live holds on Josh whose record names the card
   local file id
   for file in "$DATA"/*/hold-on.json; do
     [ -f "$file" ] || continue
     [ "$(jq -r '.card // empty' "$file" 2>/dev/null)" = "$1" ] || continue
     id=${file%/hold-on.json}
     id=${id##*/}
-    ( command_open "$id" ) >/dev/null 2>&1 && printf '%s\n' "$id"
+    ( hold_names_card "$id" "$1" ) >/dev/null 2>&1 && printf '%s\n' "$id"
   done
 }
 
@@ -1460,7 +1532,8 @@ check_hold_card() {  # <task-id> <on> <until> <card> <steps>
     *) fail "--card is <board>/<card-key>: $card" ;;
   esac
   [[ $board =~ ^[A-Za-z0-9._-]+$ ]] && [[ $key =~ ^[A-Za-z0-9._-]+$ ]] || fail "--card is <board>/<card-key>: $card"
-  tool=$(board_tool)
+  tool=$(board_reader) \
+    || fail "no board reader: set config/board-read to the absolute path of an executable that answers \`show <board> --json\` (config/board-tool is an instruction, never run), or put board.py on PATH; nothing held"
   detail=$("$tool" show "$board" --json 2>/dev/null) \
     || fail "could not read board $board from the Bridge, so card $card is not known to be open; nothing held"
   found=$(printf '%s' "$detail" | jq -r --arg k "$key" \
@@ -1486,12 +1559,12 @@ command_card_answer() {
   [ "$count" -ge 1 ] || fail "no open hold names card $card; nothing lifted"
   [ "$count" -eq 1 ] || fail "card $card names $count open holds; nothing lifted"
   id=$holders
-  command_answer "$id" "$@"
+  CARD_ANSWER_CARD=$card command_answer "$id" "$@"
 }
 
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
-  local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
+  local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1510,6 +1583,9 @@ command_hold() {
     shift
   done
   validate_slug task-id "$id"
+  if [ -n "$card" ] && [ -e "$CONFIG/bridge-signals" ]; then
+    mkdir -p "$STATE" && acquire_card_claim_lock
+  fi
   check_hold_card "$id" "$on" "$until" "$card" "$steps"
   [ -n "$reason" ] || fail "reason must not be empty"
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
@@ -1569,6 +1645,12 @@ command_hold() {
     fi
   fi
   # A repeated hold may ask a different question even if it keeps its timestamp.
+  HOLD_SAVED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-captain-hold-sidecars.XXXXXX") \
+    || fail "cannot stage the hold's sidecars"
+  HOLD_SAVED_ID=$id
+  for f in hold-on.json hold-pr-policy.json; do
+    [ ! -f "$DATA/$id/$f" ] || cp -p "$DATA/$id/$f" "$HOLD_SAVED_DIR/$f" || fail "cannot stage $f for $id"
+  done
   rm -f -- "$DATA/$id/hold-pr-policy.json"
   # Publish the timestamp before the captain-hold annotation. A concurrent
   # snapshot may see the harmless stamp by itself, but can never see a newly
@@ -1604,6 +1686,8 @@ command_hold() {
     restore_hold_body "$id" "$original_body" || true
     fail "could not hold task $id for the captain"
   fi
+  rm -rf -- "$HOLD_SAVED_DIR"
+  HOLD_SAVED_DIR='' HOLD_SAVED_ID=''
   task_show "$id" || fail "task $id disappeared while holding it"
   show=$TASK_SHOW_OUTPUT
   hold_kind=$(show_field_value "$show" hold_kind)
@@ -1725,14 +1809,33 @@ remove_interrupted_answer_stamp() {  # <task-id>
   rm -f -- "$tmp"
 }
 
+# The open captain hold on <task-id> carries <text> in its reason, as the
+# backlog holds it now.
+hold_reason_has() {  # <show-output> <text>
+  local r
+  [ "$(show_field_value "$1" hold_kind)" = captain ] && [ "$(show_field "$1" state)" != "done" ] || return 1
+  r=$(show_field_value "$(printf '%s\n' "$1" | fm_hold_reason_decode_stream)" hold_reason)
+  case "$r" in *"$2"*) return 0 ;; esac
+  return 1
+}
+
+command_tagged() {  # <task-id> <text>
+  [ "$#" -eq 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
+  validate_slug task-id "$1"
+  require_tasks_axi
+  task_show "$1" || return 1
+  hold_reason_has "$TASK_SHOW_OUTPUT" "$2"
+}
+
 command_answer() {
-  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence
+  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged=''
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --decision-file) shift; decision_file=${1:-} ;;
       --release) release=1 ;;
+      --if-tagged) shift; if_tagged=${1:-}; [ -n "$if_tagged" ] || { usage >&2; exit 2; } ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1753,6 +1856,18 @@ command_answer() {
   state=$(show_field "$show" state)
   hold_kind=$(show_field_value "$show" hold_kind)
   body=$(show_field "$show" body)
+  # An answer to a card is matched against the hold as it stands under this
+  # lock: a re-hold that moved the question since the lookup lifts nothing.
+  if [ -n "${CARD_ANSWER_CARD:-}" ]; then
+    hold_names_card "$id" "$CARD_ANSWER_CARD" \
+      || fail "card $CARD_ANSWER_CARD no longer names task $id's open hold; nothing lifted"
+  fi
+  # A conditional answer lifts only the hold whose reason still carries the
+  # tag, checked under the same lock as the answer.
+  if [ -n "$if_tagged" ] && ! hold_reason_has "$show" "$if_tagged"; then
+    printf 'fm-captain-hold: task %s has no open hold tagged %s; nothing lifted\n' "$id" "$if_tagged" >&2
+    exit 3
+  fi
   if [ "$release" = 1 ]; then outcome=released; else outcome=answered; fi
   # The occurrence the parent line names: the record about to be written is
   # one past those already in the body, and a retry names the newest one.
@@ -2816,6 +2931,7 @@ case "${1:-}" in
   classify) shift; command_classify "$@" ;;
   answer) shift; command_answer "$@" ;;
   card-answer) shift; command_card_answer "$@" ;;
+  tagged) shift; command_tagged "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;

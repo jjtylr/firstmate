@@ -1493,6 +1493,24 @@ test_account_list_relaunch_reuses_the_recorded_account() {
   pass "fm-control relaunch: a declared account list keeps the account the task records"
 }
 
+test_bridge_moves_hold_for_a_relaunch() {
+  local dir out rc id=rl-moves
+  dir=$(new_case moves "$id")
+  add_listed_task "$dir" "$id" "$dir/first"
+  echo "spec=acme/widgets#42" >> "$dir/home/state/$id.meta"
+  printf '%s\n' '{"default": [{"harness": "claude", "model": "claude-opus-5-5"}]}' > "$dir/home/config/crew-dispatch.json"
+  FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-a account acme/widgets#42 --value "$dir/second" >/dev/null || fail "account move not recorded"
+  FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-m model acme/widgets#42 --value claude-opus-5-5 >/dev/null || fail "model move not recorded"
+  out=$(run_control "$dir" "$id" relaunch --note "moves"); rc=$?
+  expect_code 0 "$rc" "a relaunch of a spec with moves should succeed"$'\n'"$out"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/second" ] || fail "the relaunch should take the account the move set"
+  [ "$(meta_field "$dir" "$id" model)" = claude-opus-5-5 ] || fail "the relaunch should take the model the move set"
+  assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/second'" "the replacement launches under the move's account"
+  pass "fm-control relaunch: the model and account the Bridge's moves set hold for the relaunch"
+}
+
 test_account_list_relaunch_moves_only_on_explicit_account() {
   local dir out rc id=rl-list-move
   dir=$(new_case list-move "$id")
@@ -4147,6 +4165,7 @@ test_signed_out_worker_account_pin_refuses_before_stop
 test_worker_account_pin_follows_the_relaunch
 test_account_list_relaunch_reuses_the_recorded_account
 test_account_list_relaunch_moves_only_on_explicit_account
+test_bridge_moves_hold_for_a_relaunch
 test_account_list_relaunch_refusals_happen_before_stop
 test_codex_account_list_relaunch_keeps_or_moves_the_recorded_account
 test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop

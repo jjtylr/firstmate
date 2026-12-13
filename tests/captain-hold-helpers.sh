@@ -29,7 +29,7 @@ EOF
   printf '%s\n' "$home"
 }
 
-# A stand-in for the Bridge's board tool, named in the home's config/board-tool.
+# A stand-in for the Bridge's board reader, named in the home's config/board-read.
 # Each <board>/<key>:<status>[:steps] says one card; `show <board> --json`
 # prints that board's cards the way the Bridge does.
 fake_board() {  # <home> <board>/<key>:<status>[:steps]...
@@ -51,7 +51,7 @@ awk -F'\t' -v b="\$2" '\$1==b' "$cards" | jq -Rsc '{board:{}, cards: (split("\n"
   | {key: .[1], status: .[2]} + (if .[3] == "steps" then {steps: [{text: "x"}]} else {} end)))}'
 EOF2
   chmod +x "$tool"
-  printf '%s\n' "$tool" > "$home/config/board-tool"
+  printf '%s\n' "$tool" > "$home/config/board-read"
 }
 
 # The Lavish review adapter, run against this suite's isolated home. The
