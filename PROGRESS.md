@@ -183,10 +183,12 @@ The first run, with no record yet, is the one exception, since no home has run a
 - `fm-fleet-sync.sh` leaves a home at its version: the gate is in the script itself, refusing to fast-forward or re-attach a path that is main's home, main's code root, or any home in the record, and printing that it is held.
   That holds every caller: the cleanup of a firstmate build (`fm-teardown.sh:4448`), the refresh after a merged pull request (`AGENTS.md`, section 8), and the start sweep's `projects/` pass.
 - The host verbs `sync` and `update` are no longer called for bliss by a parent that has the record.
-- The gate is one small library, `bin/fm-version-lib.sh` (`fm_version_record_present`, `fm_version_holds_path`), sourced by `fm-ff-lib.sh` (`process_secondmate`, which covers the start sweep and the update's local mates), `fm-spawn.sh` (the local sync at `:4705` and the remote sync at `:1710`), `fm-bootstrap.sh` (the remote sync at `:680`), `fm-update.sh` and `fm-fleet-sync.sh`, so the rule has one owner.
+- The gate is one small library, `bin/fm-version-lib.sh` (`fm_version_record_present`, `fm_version_holds_path`), sourced by `fm-ff-lib.sh` (`process_secondmate`, which covers the start sweep and the update's local mates), `fm-spawn.sh` (the local sync at `:4705` and the remote sync at `:1710`), `fm-bootstrap.sh` (the remote sync at `:680`), `fm-update.sh`, `fm-fleet-sync.sh` and `fm-merge-local.sh`, so the rule has one owner.
 - Without the record (a home that has never used `fm-version.sh`, such as any other firstmate user's), everything behaves exactly as today; a record that is present but unreadable refuses every move rather than falling back.
 - The exact call sites are under "Paths that move a firstmate checkout" below.
-- `fm-merge-local.sh` landing a local-only firstmate build into main's home is not in the spec; it is open as a decision for the architect (below) and is not built until answered.
+- `fm-merge-local.sh` refuses to land into a home that has a recorded version (main's home, main's code root, or any home in the record), before anything moves, and says to use `fm-version.sh give` instead (the architect's answer, now in item 2).
+  The check runs before the clean-tree check and the two-tree checkout, through `fm_version_holds_path`, so a refused landing moves nothing.
+- The list of every script that can move a firstmate checkout, posted on the spec issue, is the list to hold (below, under "Paths that move a firstmate checkout").
 
 **It works when the new version is the fault**: the clone runs only its own helpers, reads the mate with its own `look`, and puts the home back with its own move function.
 
@@ -201,11 +203,11 @@ The first run, with no record yet, is the one exception, since no home has run a
 3. Watches: snapshot, rebind, re-arm, note.
 4. `check` and the try-gate, `--anyway`.
 5. Main's home.
-6. Nothing else moves a home: `fm-version-lib.sh` and its callers in `fm-ff-lib.sh`, `fm-update.sh`, `fm-bootstrap.sh`, `fm-spawn.sh` (which carries the liveness recovery and a relaunch) and `fm-fleet-sync.sh`, and the `tests/fm-update.test.sh` changes.
+6. Nothing else moves a home: `fm-version-lib.sh` and its callers in `fm-ff-lib.sh`, `fm-update.sh`, `fm-bootstrap.sh`, `fm-spawn.sh` (which carries the liveness recovery and a relaunch), `fm-fleet-sync.sh` and `fm-merge-local.sh` (its refusal), and the `tests/fm-update.test.sh` changes.
 7. `pass`, the host verb `give-version`, and the old-copy fallback.
 8. `advance-self`, `AGENTS.md`, docs and the skill.
 
-Test: `tests/fm-version.test.sh` (D2), on scratch clones laid out as on X (main's checkout cloned from a stand-in GitHub bare repository, the mates' homes linked worktrees of main's, bliss a standalone clone reached through a fake `ssh` via `FM_SSH_BIN`), with stand-in mates (scratch session-lock holders, stand-in `fm-inbox.sh ready`, a stand-in relaunch) and a worker in each: `give rz` moves only `rz`; every other path run during the trial and after a `back` (update, startup sweep, relaunch, liveness recovery) leaves it there; each reason `check` can fail or not tell, alone; a firstmate build cleaned up while main's home is behind `origin/main`, which stays there (through `fm-teardown.sh`'s call of `fm-fleet-sync.sh`, and through `fm-fleet-sync.sh` named directly as after a merged pull request); dpz and main refused before their time; `give` killed at each step and run again; a new version whose mate never comes up, which ends with the old one running; one whose first turn lasts 12 minutes, which is not put back; a mate that crashes and comes back every few minutes, which never passes; a watch coming due during a `give` and a `back`; two passes to a stand-in for bliss, the first from an old copy (a clone at `a36a387b`, before this build); `back` with the mate killed, with a broken new version, and with a queued note and a worker's record written by the new version, which the old one then handles; a changed tracked file refuses.
+Test: `tests/fm-version.test.sh` (D2), on scratch clones laid out as on X (main's checkout cloned from a stand-in GitHub bare repository, the mates' homes linked worktrees of main's, bliss a standalone clone reached through a fake `ssh` via `FM_SSH_BIN`), with stand-in mates (scratch session-lock holders, stand-in `fm-inbox.sh ready`, a stand-in relaunch) and a worker in each: `give rz` moves only `rz`; every other path run during the trial and after a `back` (update, startup sweep, relaunch, liveness recovery) leaves it there; each reason `check` can fail or not tell, alone; a firstmate build cleaned up while main's home is behind `origin/main`, which stays there (through `fm-teardown.sh`'s call of `fm-fleet-sync.sh`, and through `fm-fleet-sync.sh` named directly as after a merged pull request); a local-only landing into a home with a recorded version, refused by `fm-merge-local.sh` with nothing moved (branch, HEAD and working tree the same before and after) and a message naming `give`; dpz and main refused before their time; `give` killed at each step and run again; a new version whose mate never comes up, which ends with the old one running; one whose first turn lasts 12 minutes, which is not put back; a mate that crashes and comes back every few minutes, which never passes; a watch coming due during a `give` and a `back`; two passes to a stand-in for bliss, the first from an old copy (a clone at `a36a387b`, before this build); `back` with the mate killed, with a broken new version, and with a queued note and a worker's record written by the new version, which the old one then handles; a changed tracked file refuses.
 `tests/fm-update.test.sh` changes only where the update now moves nothing.
 Time is driven by injectable clocks and short test bounds rather than real waiting.
 Evidence: the command and its output in the pull request.
@@ -222,7 +224,7 @@ Item 2 must cover these (each ends in `ff_target`, `bin/fm-ff-lib.sh:503` and `:
 - `bin/fm-spawn.sh:1710` (bliss before its launch, host `sync`).
 - `bin/fm-fleet-sync.sh:319` (`merge --ff-only`) and `:498` (`checkout <default>`), reached from `fm-teardown.sh:4448`, from firstmate after a merged pull request, and from `fm-bootstrap.sh:376`.
 
-Not in the spec, open as a decision: `bin/fm-merge-local.sh:211`-`212` (`read-tree -m -u` and `update-ref`), landing a local-only firstmate build into main's home.
+- `bin/fm-merge-local.sh:211`-`212` (`read-tree -m -u` and `update-ref`), landing a local-only firstmate build into main's home: refused when the home has a recorded version (added to the spec on the architect's answer).
 
 Only a worker's copy, another project's clone, or a scratch copy (no change): `fm-spawn.sh:5521`, `fm-teardown.sh:4194` and `:4213`, `fm-climb-lib.sh:1292`-`1293`, `:1362`, `:1457`, `fm-live-lab.sh:555`, and `fm-home-seed.sh`/`fm-remote-home-provision.sh`, which create new homes.
 A remote restart moves nothing (`fm-remote-secondmate-control.sh:307`, `:364` set `FM_SKIP_SECONDMATE_SYNC=1`).
@@ -241,11 +243,11 @@ An old script reaching a home ahead of its target (main's installed scripts whil
 - The mate id comes from the home's `.fm-secondmate-home` marker, or `main`, not from `config/bridge-chat`, since the marker is in every seeded home.
 - `conversation.read_page` is written null: no record today says whether a start read the page whole.
 - The fleet-sync gate sits in `fm-fleet-sync.sh` itself, so every caller is held, not only the cleanup.
+- `fm-merge-local.sh`'s refusal applies to any home in the record, not only main's, since any of them can be a task's project path.
 
-### Open decisions
+### Decisions answered
 
-- **`fm-merge-local.sh` and main's home** (raised to the architect, not built until answered): landing a local-only firstmate build moves main's home (`bin/fm-merge-local.sh:211`-`212`), and the spec does not name it.
-  Options: (a) cover it like the rest: with a version record, refuse to land into any recorded home and say to give the version instead (recommended, because otherwise a local-only firstmate build reaches main's home without `give`); (b) leave it, since landing is approved by hand each time and firstmate builds ship by pull request today; (c) let it land onto the branch without touching main's checkout, so the version still moves only by `give`.
+- **`fm-merge-local.sh` and main's home:** the architect chose option (a), refuse to land into a home with a recorded version and say to use `give`; it is now in item 2 and D2 on the issue, and in the plan above.
 
 ### Last good commit
 
