@@ -91,8 +91,11 @@ git -C "$REPO" archive "$OLD_COMMIT" bin .gitignore AGENTS.md | tar -C "$W/snap-
 rm -rf "$W/snap-new/bin/__pycache__"
 # Two test actions for watches: one whose bytes differ between the versions,
 # and one the new version no longer has.
+# shellcheck disable=SC2016 # $1 belongs to the written script
 printf '#!/bin/sh\necho old >>"$1"\n' >"$W/snap-old/bin/fm-test-action.sh"
+# shellcheck disable=SC2016
 printf '#!/bin/sh\necho new >>"$1"\n' >"$W/snap-new/bin/fm-test-action.sh"
+# shellcheck disable=SC2016
 printf '#!/bin/sh\necho gone >>"$1"\n' >"$W/snap-old/bin/fm-test-gone.sh"
 chmod +x "$W/snap-old/bin/fm-test-action.sh" "$W/snap-new/bin/fm-test-action.sh" "$W/snap-old/bin/fm-test-gone.sh"
 F=$W/f
@@ -309,7 +312,7 @@ SH
   there "$F/rz/state/when/when-due-again.spec"
   there "$F/rz/state/when/when-calm.spec"
   has "$out" "watches: when-lost handed to rz as a note"
-  assert_grep "the watch when-lost could not be armed again" "$(ls "$F/rz/state/inbox/"*.note | head -1)" "the note names the watch"
+  assert_grep "the watch when-lost could not be armed again" "$(find "$F/rz/state/inbox" -maxdepth 1 -name '*.note' | head -1)" "the note names the watch"
   # The calm watch was rebound to the new bytes: its own runner accepts it now.
   outrun=$(FM_HOME="$F/rz" FM_ROOT_OVERRIDE="$F/rz" "$F/rz/bin/fm-procevent-when.sh" run when-calm 2>&1)
   has "$outrun" "status: fired"
@@ -639,4 +642,6 @@ json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
   pass "advance-self moves this command's clone only once every local home has run the commit for a day"
 }
 
-fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_advance_self}
+ALL_TESTS="t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_advance_self"
+read -r -a RUN <<<"${FM_VERSION_TESTS:-$ALL_TESTS}"
+fm_test_run "${RUN[@]}"
