@@ -19,6 +19,9 @@
 # directory the way bin/fm-backlog-transition-lib.sh does, which keeps main-home
 # and secondmate-home ownership aligned with the work that discovered the call.
 #
+# `hold` refuses, holding nothing, a task whose `Spec <issue URL>` line names a spec
+# that has shipped (see refuse_shipped_spec); a spec it cannot check is held anyway.
+#
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
@@ -1562,6 +1565,50 @@ command_card_answer() {
   CARD_ANSWER_CARD=$card command_answer "$id" "$@"
 }
 
+# A hold never parks a spec's work once the spec has shipped: the spec's issue is
+# closed, or a pull request that closes it (Closes/Fixes/Resolves, not Part of
+# or Refs) has merged. The spec is the task's own `Spec <issue URL>` line, else
+# its record's spec. A spec that cannot be checked never blocks the hold.
+refuse_shipped_spec() {  # <task-id>
+  local id=$1 body='' spec='' owner_repo n out state merged
+  if task_show "$id"; then
+    body=$(decode_shown_value "$(show_field "$TASK_SHOW_OUTPUT" body)")
+  fi
+  spec=$(printf '%s\n' "$body" | sed -n 's|^.*Spec:\{0,1\}[[:space:]]\{1,\}https://github\.com/\([A-Za-z0-9_.-]\{1,\}/[A-Za-z0-9_.-]\{1,\}\)/issues/\([0-9]\{1,\}\).*$|\1#\2|p' | head -1)
+  if [ -z "$spec" ]; then
+    spec=$(meta_value "$STATE/$id.meta" spec)
+    case "$spec" in
+      https://github.com/*/issues/*)
+        spec=${spec#https://github.com/}
+        spec="${spec%%/issues/*}#${spec##*/issues/}" ;;
+    esac
+  fi
+  case "$spec" in
+    [A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*"#"[0-9]*) ;;
+    *) return 0 ;;
+  esac
+  owner_repo=${spec%%#*}
+  n=${spec##*#}
+  # shellcheck disable=SC2016 # the $-variables are GraphQL's, not the shell's
+  out=$(gh api graphql -f query='
+    query($o: String!, $r: String!, $n: Int!) {
+      repository(owner: $o, name: $r) { issue(number: $n) {
+        state
+        closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { nodes { merged } }
+      } }
+    }' -f o="${owner_repo%%/*}" -f r="${owner_repo##*/}" -F n="$n" \
+    --jq '.data.repository.issue | "\(.state) \([.closedByPullRequestsReferences.nodes[] | select(.merged)] | length)"' 2>/dev/null) \
+    || out=''
+  state=${out%% *}
+  merged=${out##* }
+  case "$state:$merged" in
+    CLOSED:*|OPEN:[1-9]*)
+      fail "spec $owner_repo#$n has shipped; close its issue with a one-line shipped note and leave anything after launch to health monitoring" ;;
+    OPEN:0) ;;
+    *) printf 'fm-captain-hold: warning: could not check whether spec %s#%s has shipped; holding anyway\n' "$owner_repo" "$n" >&2 ;;
+  esac
+}
+
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
@@ -1606,6 +1653,7 @@ command_hold() {
   esac
   acquire_task_control_lock "$id"
   require_tasks_axi
+  refuse_shipped_spec "$id"
   if task_show "$id"; then
     show=$TASK_SHOW_OUTPUT
     state=$(show_field "$show" state)
