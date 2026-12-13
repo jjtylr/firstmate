@@ -772,6 +772,7 @@ Workers append without a lock, so one under the same key can still land just bef
 The pause's words are kept in the run record before the close and until a session starts, so a stop on the same pass, or a pass that ends after the close, does not lose them; a pause whose words cannot be kept stays open.
 The next session's note quotes the pause and tells the builder to pause again, saying what it is on, if those words name something not done yet, so a real wait costs at most one session.
 Any other pause, a decision, a blocker, a failure, an unread steer, and a captain hold hold the run as before, and the brief tells the builder to end a finished session by ending its turn, keeping a pause for something the next session cannot start without.
+Such a pause that names no owner or wait opens a decision for firstmate once it is 15 minutes old ([Pause ceiling](#pause-ceiling-configpause-ceiling)).
 
 A Claude worker that ends its turn while a background task is running or a wake-up is scheduled will be re-invoked, and Claude Code answers `/exit` with a picker until none is left.
 Its `Stop` hook records that count (`state/<task-id>.background`, owned by `bin/fm-busy-lib.sh`), and the pass waits while it is above zero.
@@ -2000,9 +2001,16 @@ The decision then stays quiet through pane churn and through resolutions of othe
 The watcher raises it, and under an away or quiet posture record the away-mode daemon raises it and reports it once.
 Teardown removes the task's `state/.paused-overdue-<task>` record.
 
-With the flag absent no pause is ever overdue, no such decision opens, and declared waits keep the unchanged `FM_PAUSE_RESURFACE_SECS` recheck cadence.
+With the flag absent no pause is overdue but a stalled session's, below, and declared waits keep the unchanged `FM_PAUSE_RESURFACE_SECS` recheck cadence.
+
+A stalled session opens the same decision in every home, with or without the flag.
+That is a worker in an open session of a [session-by-session build](#session-by-session-builds-configsession-runner) whose latest `paused:` line names no owner or wait, with no `[on=]` and no `[wait=]` tag, and which the session runner will not close itself as a finished session's pause.
+Once that line is 15 minutes old, at the next poll, the `blocked [key=paused-overdue-<task>]` decision opens with a wake, raised by the watcher while attended and by the away-mode daemon under an away or quiet posture record.
+A crew whose current state proves it is still working, such as an active validation run, opens none.
+The decision closes as above when the worker replaces or closes the line, also after the run has stopped; a pause line counts as the same one only when it matches whole, its `[at=]` stamp included, so a fresh pause with the same words opens a fresh window.
+A pause that names an owner or a job, and a task outside an open session, keep the handling above.
 The flag is a home-local supervision preference and is not inherited by secondmate homes.
-`bin/fm-classify-lib.sh`'s `status_pause_is_overdue` owns the thresholds, and `bin/fm-watch.sh`'s `pause_overdue_reconcile` and `bin/fm-supervise-daemon.sh`'s `reconcile_overdue_pause` own when the decision closes.
+`bin/fm-classify-lib.sh`'s `status_pause_is_overdue` owns the thresholds, `bin/fm-classify-lib.sh`'s `fm_pause_is_stalled` owns the stalled-session rule, and `bin/fm-watch.sh`'s `pause_overdue_reconcile` and `bin/fm-supervise-daemon.sh`'s `reconcile_overdue_pause` own when the decision closes.
 
 ## Spawn base from the primary checkout (config/spawn-base-primary-checkout)
 
@@ -3312,9 +3320,10 @@ Firstmate passes its profile line unless it states a reason to override, such as
 **Task record (data/<id>/dispatch-resolution.json)**
 
 For a brief at `data/<id>/brief.md`, or `<FM_DATA_OVERRIDE>/<id>/brief.md` when that override is set, each run first removes that task's `dispatch-resolution.json`, so a decision never outlives a later run.
-Every outcome that exits 0, including off, then writes one JSON object there: `task` (the `<id>`), `status` (`clear`, `ambiguous`, `escalate`, `error`, or `off`), `profile`, and `tier`.
+Every outcome that exits 0, including off, then writes one JSON object there: `task` (the `<id>`), `status` (`clear`, `ambiguous`, `escalate`, `error`, or `off`), `profile`, `tier`, and `source`.
 On `clear`, `profile` holds `harness`, `model`, and `effort`, each `null` when the chosen profile leaves it unset; otherwise `profile` is `null`.
 `tier` names the tier a `clear` job resolved through, and is `null` otherwise.
+`source` names where a `clear` profile came from: the rule (`rule_<n>`) whose profiles it took, or `default`, which includes a matched rule whose quota floor fell through to the default profiles; it is `null` otherwise.
 A usage or configuration error (exit 2) writes no record.
 `fm-spawn.sh` reads this record as the task's decision, as "Per-launch overrides and inherited defaults" describes.
 

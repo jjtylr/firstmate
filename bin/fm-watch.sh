@@ -2727,7 +2727,7 @@ paused_recheck_silent() {  # <window> <statusf> <key> <declaration> <status-age>
 # wording; a caller that reached the bounded cadence off pause tracking alone, with
 # no declaring verb left on the log, keeps the external-wait wording it always had.
 handle_paused_stale() {  # <window> <task> <hash>
-  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age rc snapshot pause_age silent=0
+  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age rc snapshot pause_age silent=0 overdue_kind=
   if paused_wait_superseded "$win" "$task"; then return 0; fi
   key=$(window_key "$win")
   pause_overdue_reconcile "$task" "$STATE/$task.status"; rc=$?
@@ -2759,6 +2759,12 @@ handle_paused_stale() {  # <window> <task> <hash>
   if status_is_paused "$last" && status_pause_is_overdue "$last" "$pause_age" "$now"; then
     detail="paused, wait overdue"
     reason="paused ${pause_age}s, wait overdue - decide or release"
+    declaration="$declaration:overdue"
+    min_age=0
+  elif fm_pause_is_stalled "$STATE" "$task" "$last" "$pause_age"; then
+    overdue_kind=stall
+    detail="paused, wait overdue"
+    reason="paused ${pause_age}s in a running session, naming no owner or wait - stalled, decide or release"
     declaration="$declaration:overdue"
     min_age=0
   elif status_is_captain_held "$last"; then
@@ -2794,7 +2800,7 @@ handle_paused_stale() {  # <window> <task> <hash>
     return 0
   fi
   if [ "$detail" = "paused, wait overdue" ]; then
-    resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" "$declaration" "$min_age" "$statusf" "blocked [key=paused-overdue-$task]: paused ${pause_age}s, wait overdue - decide or release" "$STATE/.paused-overdue-$task" "$snapshot"
+    resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" "$declaration" "$min_age" "$statusf" "blocked [key=paused-overdue-$task]: $reason" "$STATE/.paused-overdue-$task" "$snapshot${overdue_kind:+:$overdue_kind}"
   else
     resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" "$declaration" "$min_age"
   fi
@@ -2952,15 +2958,28 @@ clear_pause_tracking() {  # <window-key>
   clear_stale_hash_tracking "$key"
 }
 
+# The overdue decision path: the opt-in ceiling, or a stalled session
+# (fm_pause_is_stalled in bin/fm-classify-lib.sh owns that rule). Prints which.
+pause_overdue_kind() {  # <task> <status-line> <age-seconds> <now-epoch>
+  if status_pause_is_overdue "$2" "$3" "$4"; then
+    printf 'ceiling\n'
+  elif fm_pause_is_stalled "$STATE" "$1" "$2" "$3"; then
+    printf 'stall\n'
+  else
+    return 1
+  fi
+}
+
 # Keep the overdue decision open until the worker appends another status event.
-# Without config/pause-ceiling every marker reads as absent.
+# Without config/pause-ceiling every ceiling marker reads as absent; a stalled
+# session's marker reads always (fm_pause_overdue_marker_live).
 pause_overdue_reconcile() {  # <task> <status-file> -> 0 unchanged, 1 cleared or absent
-  local task=$1 statusf=$2 marker="$STATE/.paused-overdue-$1" identity marker_identity offset actual added line verb key append_rc resume=0 prior_pause new_pause pause_line pause_verb=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT} resolve_verb=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT} legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
-  fm_pause_ceiling_enabled || return 1
-  [ -f "$marker" ] || return 1
+  local task=$1 statusf=$2 marker="$STATE/.paused-overdue-$1" identity marker_identity offset kind actual added line verb key append_rc resume=0 pause_line pause_verb=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT} resolve_verb=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT} legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
+  fm_pause_overdue_marker_live "$STATE" "$task" || return 1
+  kind=$(fm_pause_overdue_marker_kind "$STATE" "$task") || return 1
   [ -f "$statusf" ] || { rm -f "$marker"; return 1; }
   identity=$(stat_devino "$statusf") || return 0
-  IFS=: read -r marker_identity offset < "$marker" || [ -n "$offset" ] || { rm -f "$marker"; return 1; }
+  IFS=: read -r marker_identity offset _ < "$marker" || [ -n "$offset" ] || { rm -f "$marker"; return 1; }
   actual=$(_fm_status_file_size "$statusf") || return 0
   case "$offset:$actual" in *[!0-9:]*) rm -f "$marker"; return 1 ;; esac
   if [ "$identity" != "$marker_identity" ] || [ "$actual" -lt "$offset" ]; then
@@ -2970,7 +2989,6 @@ pause_overdue_reconcile() {  # <task> <status-file> -> 0 unchanged, 1 cleared or
   [ "$actual" -gt "$offset" ] || return 0
   added=$(_fm_status_read_span "$statusf" "$offset" "$((actual - offset))") || return 0
   pause_line=$(_fm_status_read_span "$statusf" 0 "$offset" | grep -E "^$pause_verb([[:space:]]|:)" | tail -n 1)
-  _fm_status_unstamped "$pause_line" prior_pause
   while IFS= read -r line || [ -n "$line" ]; do
     verb=$(status_line_verb "$line")
     _fm_status_line_is_event "$line" "$legacy_re" || continue
@@ -2981,8 +2999,7 @@ pause_overdue_reconcile() {  # <task> <status-file> -> 0 unchanged, 1 cleared or
         [ "$key" = "paused-overdue-$task" ] && { rm -f "$marker"; return 1; }
         ;;
       "$pause_verb")
-        _fm_status_unstamped "$line" new_pause
-        [ "$new_pause" = "$prior_pause" ] || resume=1
+        fm_pause_overdue_same_pause "$kind" "$pause_line" "$line" || resume=1
         ;;
       *) resume=1 ;;
     esac
@@ -3024,7 +3041,7 @@ pause_state_class() {  # <window> <task>
     mtime=$(stat_mtime "$statusf"); now=$(date +%s)
     case "$mtime" in ''|*[!0-9]*) mtime=$now ;; esac
     age=$(status_pause_age "$last" "$(( now - mtime ))" "$now")
-    status_pause_is_overdue "$last" "$age" "$now" && { printf 'paused'; return; }
+    pause_overdue_kind "$task" "$last" "$age" "$now" >/dev/null && { printf 'paused'; return; }
   fi
   if ! status_is_paused_or_captain_held "$last"; then
     rm -f "$recheck_file"
@@ -5195,7 +5212,7 @@ EOF
             _wedge_cap_markers_clear "$key"
             wake "$stale_reason"
           fi
-        elif fm_pause_ceiling_enabled && [ -e "$STATE/.paused-overdue-$task" ]; then
+        elif [ -e "$STATE/.paused-overdue-$task" ] && fm_pause_overdue_marker_live "$STATE" "$task"; then
           printf '%s' "$h" > "$sf"
         elif stale_is_terminal "$w" "$STATE"; then
           # The log's latest status event is captain-relevant - but that alone is not

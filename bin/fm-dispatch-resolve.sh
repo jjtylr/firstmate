@@ -143,8 +143,11 @@
 #   else $FM_HOME/data, every run first removes
 #   <data>/<id>/dispatch-resolution.json, then every outcome except exit 2 writes
 #   {"task", "status" (clear, ambiguous, escalate, error, or off), "profile",
-#   "tier"} there; profile holds harness, model, and effort on clear and is null
-#   otherwise, and tier names the tier the job resolved through, or null.
+#   "tier", "source"} there; profile holds harness, model, and effort on clear and is null
+#   otherwise, tier names the tier the job resolved through, or null, and source
+#   names where a clear profile came from: the rule (rule_<n>) whose profiles it
+#   took, or default, including a rule whose floor fell through to the default
+#   profiles; null otherwise.
 #   fm-spawn.sh reads it as the task's dispatch decision.
 #   Dispatch record: for the same task briefs, every outcome except exit 2 also
 #   appends one dispatch.resolved line to <data>/dispatch-record.jsonl
@@ -219,7 +222,8 @@ die() { printf 'error: %s\n' "$1" >&2; exit 2; }
 record_task() {
   [ -n "$TASK_RECORD" ] || return 0
   if ! { jq -cn --arg task "$TASK_ID" --arg status "$1" --argjson profile "${2:-null}" --argjson tier "${3:-null}" \
-      '{task: $task, status: $status, profile: $profile, tier: $tier}' > "$TASK_RECORD.tmp.$$" \
+      --arg source "${4:-}" \
+      '{task: $task, status: $status, profile: $profile, tier: $tier, source: (if $source == "" then null else $source end)}' > "$TASK_RECORD.tmp.$$" \
       && mv -f -- "$TASK_RECORD.tmp.$$" "$TASK_RECORD"; } 2>/dev/null; then
     rm -f -- "$TASK_RECORD.tmp.$$"
     echo "dispatch-resolve: could not write $TASK_RECORD" >&2
@@ -1029,6 +1033,7 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
       reason: "declared fact \($fact_name) matches \($fact_rule)"} else {} end)
   + (if $jev_error != "" then {jev_error: $jev_error} else {} end)
   + (if $tp != null and $sel.source == "default" then {tier: $tp.tier, tier_why: $tp.why} else {} end)
+  + (if $sel.source then {profile_source: $sel.source} else {} end)
   + (if $fb.to then {fallback: "\($choice) (\(when_of($choice))) probability \($fb.p) clears its floor \($fb.to_floor); \($picked) probability \($a.probabilities[$picked]) is below its floor \($picked_floor)"} else {} end)
   as $ev |
   if $sel.invalid then $ev + {status: "error", reason: $sel.invalid}
@@ -1048,7 +1053,8 @@ STATUS=$(jq -r '.status' <<<"$RESULT") || emit_error "status rendering failed"
 PROFILE=$(jq -c 'if .chosen then .chosen.profile | {harness, model: (.model // null), effort: (.effort // null)} else null end' <<<"$RESULT") \
   || emit_error "profile rendering failed"
 TIER_RESOLVED=$(jq -c 'if .status == "clear" and .tier then .tier else null end' <<<"$RESULT") || TIER_RESOLVED=null
-record_task "$STATUS" "$PROFILE" "$TIER_RESOLVED" || emit_error "could not record the dispatch resolution"
+PROFILE_SOURCE=$(jq -r 'if .status == "clear" then .profile_source // "" else "" end' <<<"$RESULT") || PROFILE_SOURCE=
+record_task "$STATUS" "$PROFILE" "$TIER_RESOLVED" "$PROFILE_SOURCE" || emit_error "could not record the dispatch resolution"
 dispatch_log "$STATUS"
 printf '%s\n' "$TEXT"
 exit 0

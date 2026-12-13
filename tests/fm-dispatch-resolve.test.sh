@@ -1394,6 +1394,7 @@ assert_contains "$out" "  profile: --harness 'cursor' --model 'cursor-grok-4.6-m
 assert_equals '{"task":"pager-fix","status":"clear","profile":{"harness":"cursor","model":"cursor-grok-4.6-medium","effort":null}}' \
   "$(jq -c '{task, status, profile: (.profile | {harness, model, effort})}' "$TASK_RECORD")" \
   "a clear run records the task, status, and the printed profile with an unset effort as null"
+assert_equals rule_4 "$(jq -r .source "$TASK_RECORD")" "a clear rule match records the rule its profile came from"
 reset_log
 write_response "$RESPONSE" rule_4 0.41
 TYPESAFE_API_KEY=$KEY run code out err "$TASK_BRIEF" --project pager
@@ -1698,6 +1699,13 @@ assert_contains "$out" '  status: clear' "rule floor fall-through still resolves
 assert_contains "$out" '  note: rule rule_1 floor model:fable below 20%: fall through to default' "rule floor fall-through is explained"
 assert_contains "$out" "  profile: --harness 'cursor' --model 'cursor-grok-4.6-high'" "fall-through resolves among the default profiles"
 assert_not_contains "$out" 'candidate: claude:fable' "the floored rule's own profile is not a candidate"
+reset_log
+write_response "$RESPONSE" rule_1 0.97
+TYPESAFE_API_KEY=$KEY run code out err "$TASK_BRIEF" --project pager
+assert_equals 'clear default' "$(jq -r '"\(.status) \(.source)"' "$TASK_RECORD")" \
+  "a rule floor fall-through records the default profiles as the source, not the classified rule"
+assert_equals rule_1 "$(jq -r 'select(.event == "dispatch.resolved" and .task == "pager-fix") | .rule' "$HOME_DIR/data/dispatch-record.jsonl" | tail -n 1)" \
+  "while the history still names the classified rule"
 
 MISSING_RULE_FLOOR="$TMP_ROOT/missing-rule-floor.json"
 jq '(.providers[] | select(.provider == "claude") | .quotaSemantics.effectiveAvailability) |= map(select(.scope != "model:fable"))' "$QUOTA" > "$MISSING_RULE_FLOOR"

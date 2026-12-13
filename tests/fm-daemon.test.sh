@@ -1499,6 +1499,59 @@ test_housekeeping_pause_ceiling_absent_keeps_the_pause_recheck() {
   pass "without config/pause-ceiling an old away-mode pause keeps the plain pause recheck"
 }
 
+# A stalled session raises the same decision under the away posture with no
+# config/pause-ceiling, and a pause with the same words and a new stamp closes it
+# and opens a fresh one.
+test_housekeeping_stalled_session_opens_the_decision_without_the_flag() {
+  local dir state fakebin task win pane key statusf stall_now crewbin
+  dir=$(make_supercase stalled-session-away)
+  state="$dir/state"; fakebin="$dir/fakebin"
+  task=stall-away; win="sess:fm-$task"; pane="$dir/pane.txt"; statusf="$state/$task.status"
+  key=$(printf '%s' "$task" | tr ':/.' '___')
+  stall_now=$(date +%s)
+  crewbin="$dir/crew-state.sh"
+  cat > "$crewbin" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${FM_FAKE_CREW_STATE:-state: unknown · source: none · none}"
+SH
+  chmod +x "$crewbin"
+  printf 'paused [at=%s]: waiting for the build tool\n' "$((stall_now - 840))" > "$statusf"
+  printf 'session=2\nstarted=%s\nopen=1\noutcome=running\n' "$((stall_now - 3600))" > "$state/$task.session-runner"
+  printf 'idle prompt $\n' > "$pane"
+  fm_write_meta "$state/$task.meta" "window=$win" "worktree=$dir/wt" "kind=ship" "harness=pi"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-afk-contract.sh" enter --words 'fixture words' >/dev/null 2>&1 \
+    || fail "fixture: could not record the away posture"
+  printf '%s\n' "$(( stall_now - 60 ))" > "$state/.subsuper-paused-$key"
+  FM_STATE_OVERRIDE="$state" . "$ROOT/bin/fm-wake-lib.sh"
+  stall_tick() {
+    PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$win" FM_FAKE_TMUX_CAPTURE="$pane" FM_CREW_STATE_BIN="$crewbin" \
+      FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_PAUSE_RESURFACE_SECS=999999 \
+      FM_ESCALATE_BATCH_SECS=999999 housekeeping "$state"
+  }
+  stall_tick
+  ! grep -Fq "blocked [key=paused-overdue-$task]" "$statusf" || fail "a 14-minute pause opened a stall decision"
+
+  printf 'paused [at=%s]: waiting for the build tool\n' "$((stall_now - 960))" > "$statusf"
+  FM_FAKE_CREW_STATE='state: working · source: run-step · validating' stall_tick
+  ! grep -Fq "blocked [key=paused-overdue-$task]" "$statusf" || fail "proof of work did not veto the stall in the daemon"
+  stall_tick
+  [ "$(grep -cF "blocked [key=paused-overdue-$task]" "$statusf")" -eq 1 ] \
+    || fail "away-mode housekeeping did not open exactly one stall decision: $(cat "$statusf")"
+  grep -Fq 'stalled' "$state/.subsuper-escalations" || fail "the stall was not escalated: $(cat "$state/.subsuper-escalations" 2>/dev/null)"
+  case "$(head -n 1 "$state/.paused-overdue-$task")" in *:stall) ;; *) fail "the stall marker is not tagged" ;; esac
+  stall_tick
+  [ "$(grep -cF "blocked [key=paused-overdue-$task]" "$statusf")" -eq 1 ] || fail "a second tick opened a second stall decision"
+
+  printf 'paused [at=%s]: waiting for the build tool\n' "$((stall_now - 961))" >> "$statusf"
+  stall_tick
+  [ "$(grep -cF "blocked [key=paused-overdue-$task]" "$statusf")" -eq 2 ] \
+    || fail "a pause with the same words and a new stamp did not open a fresh decision: $(cat "$statusf")"
+  [ "$(status_open_decisions "$statusf" | grep -cF "paused-overdue-$task")" -eq 1 ] \
+    || fail "the replaced pause's decision did not close: $(cat "$statusf")"
+  [ ! -e "$dir/config/pause-ceiling" ] || fail "the stall case armed config/pause-ceiling"
+  pass "away-mode housekeeping opens a stalled session's decision without config/pause-ceiling, yields to proof of work, and reopens for a replaced pause"
+}
+
 test_housekeeping_overdue_queue_failure_leaves_decision_open() {
   local dir state fakebin task win pane statusf
   dir=$(make_supercase overdue-queue-retry)
@@ -3970,6 +4023,7 @@ test_housekeeping_paused_resumed_cleared
 test_housekeeping_busy_declared_wait_matures_its_window
 test_housekeeping_overdue_pause_opens_one_decision_in_away_mode
 test_housekeeping_pause_ceiling_absent_keeps_the_pause_recheck
+test_housekeeping_stalled_session_opens_the_decision_without_the_flag
 test_housekeeping_overdue_queue_failure_leaves_decision_open
 test_housekeeping_overdue_queue_failure_resume_discards
 test_watcher_overdue_marker_does_not_hide_blocker_from_daemon

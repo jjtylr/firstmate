@@ -51,6 +51,7 @@ cat > "$CONTROL" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
 printf '%s\n' "${FM_SPAWN_SPEC_SNAPSHOT:-}" >> "$FM_TEST_CALLS.spec"
+printf '%s\t%s\n' "${FM_SPAWN_SESSION_ROLE:-}" "${FM_SPAWN_MODEL_WHY:-}" >> "$FM_TEST_CALLS.why"
 if [ -n "${FM_TEST_LATE_CHECK:-}" ]; then
   cp "$FM_TEST_LATE_CHECK" "$FM_HOME/data/w1/quick-checks/late.json"
 fi
@@ -121,6 +122,7 @@ reset() {  # [harness]
   GAP_LINES=
   : > "$CALLS"
   : > "$CALLS.spec"
+  : > "$CALLS.why"
   mkdir -p "$WORKTREE" "$DATA/w1" "$STATE/w1.inbox/handled"
   git -C "$WORKTREE" init -q -b main
   fm_git_identity
@@ -333,6 +335,27 @@ test_two_empty_sessions_step_up_once_and_the_third_stops() {
   assert_equals no-progress "$(d1_end 4 '')" 'the stepped session is empty too, and the build stops'
   assert_contains "$(wakes)" 'three sessions finished nothing: sessions 2, 3 and 4; items 1,2,3 still failing' 'firstmate is told'
   pass 'two empty sessions step the next one up, and a third empty session stops the build'
+}
+
+# The launch writes the fleet ledger's task.relaunched record before this run's
+# record holds the session, so the relaunch hands it the session's role and the
+# run's model_why (bin/fm-spawn.sh spec_model and model_why).
+test_a_step_up_relaunch_hands_its_reason_to_the_launch_and_a_failed_one_nothing() {
+  d1_build
+  assert_equals "$(printf "build\tthe spec's builder")" "$(tail -n 1 "$CALLS.why")" 'a building session hands its role and its reason'
+  d1_end 2 '' >/dev/null
+  d1_end 3 '' >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'session 4 runs one model up'
+  assert_equals "$(printf 'build\tone model up, for item 1 alone; if it passes nothing, the build stops')" "$(tail -n 1 "$CALLS.why")" \
+    "the step-up's relaunch hands its reason to the launch"
+  ledger_on
+  : > "$CALLS.why"
+  next_session 4 'item 1' '- [x] 1. item1' '- [ ] 2. item2' '- [ ] 3. item3'
+  FM_TEST_RELAUNCH_FAIL=1 run_task $((T0 + 4 * HOUR + 300)) >/dev/null
+  assert_equals 0 "$(ledger_rows 'select(.event == "task.relaunched" or has("spec_model") or has("model_why"))' | grep -c .)" \
+    'a failed relaunch writes no launch record and no model fields'
+  ledger_off
+  pass "a step-up's relaunch hands its reason and role to the launch, and a failed relaunch records no launch"
 }
 
 test_a_step_up_session_that_passes_leaves_the_count_at_two() {
@@ -3671,6 +3694,7 @@ test_tokens_cap
 test_three_empty_sessions_stop_an_unplanned_build
 test_empty_passed_empty_passed_empty_stops_at_the_fifth_building_session
 test_two_empty_sessions_step_up_once_and_the_third_stops
+test_a_step_up_relaunch_hands_its_reason_to_the_launch_and_a_failed_one_nothing
 test_a_step_up_session_that_passes_leaves_the_count_at_two
 test_a_step_up_is_not_spent_on_an_item_that_has_passed
 test_a_build_passing_every_session_is_never_stopped_by_sessions_or_hours

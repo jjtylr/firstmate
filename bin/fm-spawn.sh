@@ -9622,14 +9622,65 @@ SPAWN_ACCOUNT=
 [ -z "$WORKER_ACCOUNT" ] || SPAWN_ACCOUNT=" account=$WORKER_ACCOUNT_DECLARED"
 [ -z "$WORKER_ACCOUNT_PROVIDER" ] || SPAWN_ACCOUNT="$SPAWN_ACCOUNT account_provider=$WORKER_ACCOUNT_PROVIDER"
 [ -z "$OMP_PROFILE_PIN" ] || SPAWN_ACCOUNT="$SPAWN_ACCOUNT omp_profile=$OMP_PROFILE_PIN"
+# The model the spec's Models line names for this session, and, when the
+# launched model differs, what decided it (docs/fleet-ledger.md spec_model and
+# model_why). The session role is the one the session runner hands over
+# (FM_SPAWN_SESSION_ROLE), else on a relaunch its record's phase, else plan
+# for a fresh session-by-session build, and build otherwise. The first of these that
+# applies is the reason: a Bridge Move's model, --dispatch-override, a tier
+# step-up (FM_SPAWN_STEP_UP_WHY, from bin/fm-tier.sh), the session runner's
+# own model_why (FM_SPAWN_MODEL_WHY), then, on a fresh launch whose clear
+# dispatch resolution this spawn matched, where that resolution took its
+# profile (its record's source: a rule, or the default profiles). None leaves
+# the reason out. Prints the ledger options.
+spawn_ledger_model_opts() {
+  local src=${SPEC_COPY:-${SOURCE_BRIEF:-}} role=${FM_SPAWN_SESSION_ROLE:-} spec_model why='' res source tier
+  [ -n "$src" ] && [ -f "$src" ] || return 0
+  if [ -z "$role" ] && [ "$RELAUNCH" -eq 1 ]; then
+    role=$(fm_session_runner_get "$STATE" "$ID" phase 2>/dev/null) || role=
+  elif [ -z "$role" ] && [ "${BRIEF_SHAPE:-}" = session-by-session ]; then
+    role=plan
+  fi
+  [ "$role" = plan ] || role=build
+  spec_model=$(fm_session_runner_spec_model "$src" "$role") || spec_model=
+  [ -n "$spec_model" ] || return 0
+  printf '%s\n%s\n' --spec-model "$spec_model"
+  [ -n "${MODEL:-}" ] && ! fm_model_same "$MODEL" "$spec_model" || return 0
+  if [ -n "${MOVES_MODEL:-}" ]; then
+    why="a Bridge Move set $MOVES_MODEL for ${MOVES_SPEC:-this spec}"
+  elif [ -n "$DISPATCH_OVERRIDE" ]; then
+    why="dispatch override: $DISPATCH_OVERRIDE"
+  elif [ -n "${FM_SPAWN_STEP_UP_WHY:-}" ]; then
+    why="step-up: $FM_SPAWN_STEP_UP_WHY"
+  elif [ -n "${FM_SPAWN_MODEL_WHY:-}" ]; then
+    why=$FM_SPAWN_MODEL_WHY
+  elif [ "$RELAUNCH" -eq 0 ] && [ "${dispatch_status:-}" = clear ] && [ "${selected_model:-}" = "$MODEL" ] \
+    && res=$(jq -r --arg id "$ID" 'select(.task == $id and .status == "clear") | [(.source // ""), (.tier // "")] | @tsv' \
+      "$DISPATCH_RECORD" 2>/dev/null) && [ -n "${res%%$'\t'*}" ]; then
+    source=${res%%$'\t'*}
+    tier=${res#*$'\t'}
+    case "$source" in
+      default) why="dispatch default profile${tier:+, tier $tier}" ;;
+      *) why="dispatch rule $source${tier:+, tier $tier}" ;;
+    esac
+  fi
+  [ -z "$why" ] || printf '%s\n%s\n' --model-why "$why"
+}
+
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
 if [ -e "$CONFIG/fleet-ledger" ]; then
+  spawn_ledger_opts=()
+  if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
+    while IFS= read -r spawn_ledger_line; do
+      spawn_ledger_opts+=("$spawn_ledger_line")
+    done < <(spawn_ledger_model_opts 2>/dev/null)
+  fi
   if [ "$RELAUNCH" -eq 1 ]; then
     spawn_ledger_via=spawn
     [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ] || spawn_ledger_via=control
-    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" relaunched "$ID" "$HARNESS" "$MODEL" "$spawn_ledger_via" || true
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" relaunched "$ID" "$HARNESS" "$MODEL" "$spawn_ledger_via" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
   else
-    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" || true
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
     # A fresh worker whose instructions carry "Review of:" starts a review
     # round: one more than the rounds already handed to the reviewed task
     # (data/<task>/review-<n>.md), when this home holds that task.
