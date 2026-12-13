@@ -35,6 +35,9 @@ set -u
 
 command -v python3 >/dev/null 2>&1 || { printf 'skip: python3 absent\n'; exit 0; }
 
+has() { assert_contains "$1" "$2" "${3:-expected in the output}"; }
+there() { assert_present "$1" "${2:-$1 should exist}"; }
+
 unset FM_HOME FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE TMUX TMUX_PANE
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -86,6 +89,12 @@ mkdir -p "$W/snap-old" "$W/snap-new"
 git -C "$REPO" archive "$OLD_COMMIT" bin .gitignore AGENTS.md | tar -C "$W/snap-old" -xf - || fail "old snapshot"
 ( cd "$REPO" && tar -cf - bin .gitignore AGENTS.md ) | tar -C "$W/snap-new" -xf - || fail "new snapshot"
 rm -rf "$W/snap-new/bin/__pycache__"
+# Two test actions for watches: one whose bytes differ between the versions,
+# and one the new version no longer has.
+printf '#!/bin/sh\necho old >>"$1"\n' >"$W/snap-old/bin/fm-test-action.sh"
+printf '#!/bin/sh\necho new >>"$1"\n' >"$W/snap-new/bin/fm-test-action.sh"
+printf '#!/bin/sh\necho gone >>"$1"\n' >"$W/snap-old/bin/fm-test-gone.sh"
+chmod +x "$W/snap-old/bin/fm-test-action.sh" "$W/snap-new/bin/fm-test-action.sh" "$W/snap-old/bin/fm-test-gone.sh"
 F=$W/f
 commit_tree() {  # <work> <snapshot-dir> <message> [marker...]
   local work=$1 snap=$2 msg=$3 m
@@ -126,122 +135,195 @@ head_of() { git -C "$1" rev-parse HEAD; }
 rec() { python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$MAIN/state/versions.json" "$1"; }
 
 # --- give rz moves only rz ---------------------------------------------------
-fresh_fleet
-out=$(v give rz "$GOOD" 2>&1); rc=$?
-assert_equals 0 "$rc" "give rz exits 0: $out"
-assert_contains "$out" "given: rz is working on ${GOOD:0:12}"
-assert_equals "$GOOD" "$(head_of "$F/rz")" "rz moved"
-for m in dpz ui; do assert_equals "$BASE" "$(head_of "$F/$m")" "$m not moved"; done
-assert_equals "$BASE" "$(head_of "$MAIN")" "main not moved"
-assert_equals "$GOOD" "$(rec 'r["homes"]["rz"]["version"]')" "record: rz version"
-assert_equals "$BASE" "$(rec 'r["homes"]["rz"]["before"]')" "record: rz before"
-assert_equals None "$(rec 'r["move"]')" "record: no move under way"
-out=$(v status 2>&1)
-assert_contains "$out" "rz (local): version ${GOOD:0:12}, before ${BASE:0:12}"
-assert_contains "$out" "move under way: none"
-pass "give rz moves only rz, and status says so"
+t_give_rz_moves_only_rz() {
+  fresh_fleet
+  out=$(v give rz "$GOOD" 2>&1); rc=$?
+  assert_equals 0 "$rc" "give rz exits 0: $out"
+  has "$out" "given: rz is working on ${GOOD:0:12}"
+  assert_equals "$GOOD" "$(head_of "$F/rz")" "rz moved"
+  for m in dpz ui; do assert_equals "$BASE" "$(head_of "$F/$m")" "$m not moved"; done
+  assert_equals "$BASE" "$(head_of "$MAIN")" "main not moved"
+  assert_equals "$GOOD" "$(rec 'r["homes"]["rz"]["version"]')" "record: rz version"
+  assert_equals "$BASE" "$(rec 'r["homes"]["rz"]["before"]')" "record: rz before"
+  assert_equals None "$(rec 'r["move"]')" "record: no move under way"
+  out=$(v status 2>&1)
+  has "$out" "rz (local): version ${GOOD:0:12}, before ${BASE:0:12}"
+  has "$out" "move under way: none"
+  pass "give rz moves only rz, and status says so"
+
+}
 
 # --- a short commit id, an unknown mate, a changed tracked file -------------
-out=$(v give rz "${GOOD:0:12}" 2>&1); expect_code 1 $? "short id refused"
-assert_contains "$out" "full id"
-out=$(v give nobody "$GOOD" 2>&1); expect_code 1 $? "unknown mate refused"
-echo changed >>"$F/ui/AGENTS.md"
-out=$(v give ui "$GOOD" --anyway "test" 2>&1); expect_code 1 $? "changed tracked file refused"
-assert_contains "$out" "changed tracked file"
-assert_equals "$BASE" "$(head_of "$F/ui")" "ui not moved"
-git -C "$F/ui" checkout --quiet -- AGENTS.md
-pass "a short id, an unknown mate and a changed tracked file refuse with nothing moved"
+t_a_short_commit_id_an_unknown_mate_a_chan() {
+  out=$(v give rz "${GOOD:0:12}" 2>&1); expect_code 1 $? "short id refused"
+  has "$out" "full id"
+  out=$(v give nobody "$GOOD" 2>&1); expect_code 1 $? "unknown mate refused"
+  echo changed >>"$F/ui/AGENTS.md"
+  out=$(v give ui "$GOOD" --anyway "test" 2>&1); expect_code 1 $? "changed tracked file refused"
+  has "$out" "changed tracked file"
+  assert_equals "$BASE" "$(head_of "$F/ui")" "ui not moved"
+  git -C "$F/ui" checkout --quiet -- AGENTS.md
+  pass "a short id, an unknown mate and a changed tracked file refuse with nothing moved"
+
+}
 
 # --- dpz and main refused before their time; --anyway records -------------
-out=$(v give dpz "$GOOD" 2>&1); expect_code 1 $? "dpz refused before rz's check"
-assert_contains "$out" "check rz"
-assert_equals "$BASE" "$(head_of "$F/dpz")" "dpz not moved"
-out=$(v give main "$GOOD" 2>&1); expect_code 1 $? "main refused before the mates"
-assert_contains "$out" "main needs every local second mate"
-assert_equals "$BASE" "$(head_of "$MAIN")" "main not moved"
-out=$(v give dpz "$GOOD" --anyway "urgent fix for dpz" 2>&1); expect_code 0 $? "dpz given anyway: $out"
-assert_equals "urgent fix for dpz" "$(rec 'r["homes"]["dpz"]["anyway"][0]["reason"]')" "anyway reason recorded"
-out=$(v back dpz 2>&1); expect_code 0 $? "dpz back: $out"
-assert_equals "$BASE" "$(head_of "$F/dpz")" "dpz back on base"
-out=$(v give dpz "$GOOD" 2>&1); expect_code 0 $? "a version dpz ran before is always allowed: $out"
-pass "dpz and main refused before their time; --anyway records; a version run before is allowed"
+t_dpz_and_main_refused_before_their_time_a() {
+  out=$(v give dpz "$GOOD" 2>&1); expect_code 1 $? "dpz refused before rz's check"
+  has "$out" "check rz"
+  assert_equals "$BASE" "$(head_of "$F/dpz")" "dpz not moved"
+  out=$(v give main "$GOOD" 2>&1); expect_code 1 $? "main refused before the mates"
+  has "$out" "main needs every local second mate"
+  assert_equals "$BASE" "$(head_of "$MAIN")" "main not moved"
+  out=$(v give dpz "$GOOD" --anyway "urgent fix for dpz" 2>&1); expect_code 0 $? "dpz given anyway: $out"
+  assert_equals "urgent fix for dpz" "$(rec 'r["homes"]["dpz"]["anyway"][0]["reason"]')" "anyway reason recorded"
+  out=$(v back dpz 2>&1); expect_code 0 $? "dpz back: $out"
+  assert_equals "$BASE" "$(head_of "$F/dpz")" "dpz back on base"
+  out=$(v give dpz "$GOOD" 2>&1); expect_code 0 $? "a version dpz ran before is always allowed: $out"
+  pass "dpz and main refused before their time; --anyway records; a version run before is allowed"
+
+}
 
 # --- a version whose mate never comes up ends with the old one running -------
-fresh_fleet
-out=$(v give rz "$BROKEN" 2>&1); rc=$?
-assert_equals 3 "$rc" "broken version put back: $out"
-assert_contains "$out" "put back: rz is running ${BASE:0:12} again"
-assert_equals "$BASE" "$(head_of "$F/rz")" "rz back on base"
-assert_present "$F/rz/state/fake/session"
-[ -s "$F/rz/state/fake/session" ] || fail "rz has a running session after the put-back"
-assert_equals "$BASE" "$(rec 'r["homes"]["rz"]["version"]')" "record keeps base"
-pass "a new version whose mate never comes up ends with the old one running"
+t_a_version_whose_mate_never_comes_up_ends() {
+  fresh_fleet
+  out=$(v give rz "$BROKEN" 2>&1); rc=$?
+  assert_equals 3 "$rc" "broken version put back: $out"
+  has "$out" "put back: rz is running ${BASE:0:12} again"
+  assert_equals "$BASE" "$(head_of "$F/rz")" "rz back on base"
+  there "$F/rz/state/fake/session"
+  [ -s "$F/rz/state/fake/session" ] || fail "rz has a running session after the put-back"
+  assert_equals "$BASE" "$(rec 'r["homes"]["rz"]["version"]')" "record keeps base"
+  pass "a new version whose mate never comes up ends with the old one running"
+
+}
 
 # --- a 12-minute first turn is not put back ----------------------------------
-fresh_fleet
-out=$(v give rz "$SLOW" 2>&1); rc=$?
-assert_equals 0 "$rc" "slow first turn given: $out"
-assert_equals "$SLOW" "$(head_of "$F/rz")" "rz stays on slow"
-pass "a long first turn (starting) is waited for, not put back"
+t_a_12_minute_first_turn_is_not_put_back() {
+  fresh_fleet
+  out=$(v give rz "$SLOW" 2>&1); rc=$?
+  assert_equals 0 "$rc" "slow first turn given: $out"
+  assert_equals "$SLOW" "$(head_of "$F/rz")" "rz stays on slow"
+  pass "a long first turn (starting) is waited for, not put back"
+
+}
 
 # --- no mate on either version -----------------------------------------------
-fresh_fleet
-v give rz "$BROKEN" --anyway "x" >/dev/null 2>&1 <<<'' || true
-# rz is back on BASE; now make BASE's start fail too by making every start fail.
-cat >"$W/stub/never" <<'SH'
+t_no_mate_on_either_version() {
+  fresh_fleet
+  v give rz "$BROKEN" --anyway "x" >/dev/null 2>&1 <<<'' || true
+  # rz is back on BASE; now make BASE's start fail too by making every start fail.
+  cat >"$W/stub/never" <<'SH'
 #!/bin/bash
 mate=$1; home=$(sed -n "s/^- $mate - .*(home: \([^;]*\);.*/\1/p" "$FM_HOME/data/secondmates.md"); : >"$home/state/fake/session"
 SH
-chmod +x "$W/stub/never"
-out=$(FM_VERSION_RESTART="$W/stub/never" FM_VERSION_START="$W/stub/never" v give rz "$GOOD" 2>&1); rc=$?
-assert_equals 4 "$rc" "no mate on either version: $out"
-assert_contains "$out" "no mate: No rz is running"
-assert_contains "$(cat "$F/rz/state/bridge-status.json")" '"state": "down"'
-assert_equals no-mate "$(rec 'r["move"]["step"]')" "the move stays recorded"
-pass "no mate on either version is said on the status file and to main"
+  chmod +x "$W/stub/never"
+  out=$(FM_VERSION_RESTART="$W/stub/never" FM_VERSION_START="$W/stub/never" v give rz "$GOOD" 2>&1); rc=$?
+  assert_equals 4 "$rc" "no mate on either version: $out"
+  has "$out" "no mate: No rz is running"
+  assert_contains "$(cat "$F/rz/state/bridge-status.json")" '"state": "down"'
+  assert_equals no-mate "$(rec 'r["move"]["step"]')" "the move stays recorded"
+  pass "no mate on either version is said on the status file and to main"
+
+}
 
 # --- give killed at each step and run again ----------------------------------
-for step in checked snapshotted moved restarted; do
-  fresh_fleet
-  out=$(FM_VERSION_KILL_AT=$step v give rz "$GOOD" 2>&1); rc=$?
-  assert_equals 137 "$rc" "killed after $step"
-  assert_equals "$step" "$(rec 'r["move"]["step"]')" "step $step recorded"
-  out=$(v give rz "$GOOD" 2>&1); rc=$?
-  assert_equals 0 "$rc" "run again after $step finishes: $out"
-  assert_equals "$GOOD" "$(head_of "$F/rz")" "rz on good after $step"
-  assert_equals None "$(rec 'r["move"]')" "move cleared after $step"
-  calls=$(grep -c "rz" "$MAIN/state/stub-calls" 2>/dev/null || echo 0)
-  [ "$calls" -le 1 ] || fail "after $step the mate was restarted $calls times"
-done
-for step in put-back put-back-moved put-back-restarted; do
-  fresh_fleet
-  out=$(FM_VERSION_KILL_AT=$step v give rz "$BROKEN" 2>&1); rc=$?
-  assert_equals 137 "$rc" "killed after $step"
-  out=$(v resume 2>&1); rc=$?
-  assert_equals 3 "$rc" "resume after $step finishes the put-back: $out"
-  assert_equals "$BASE" "$(head_of "$F/rz")" "rz on base after $step"
-  assert_equals None "$(rec 'r["move"]')" "move cleared after $step"
-done
-pass "give killed at each step and run again finishes, or finishes the put-back"
+t_give_killed_at_each_step_and_run_again() {
+  for step in checked snapshotted moved restarted; do
+    fresh_fleet
+    out=$(FM_VERSION_KILL_AT=$step v give rz "$GOOD" 2>&1); rc=$?
+    assert_equals 137 "$rc" "killed after $step"
+    assert_equals "$step" "$(rec 'r["move"]["step"]')" "step $step recorded"
+    out=$(v give rz "$GOOD" 2>&1); rc=$?
+    assert_equals 0 "$rc" "run again after $step finishes: $out"
+    assert_equals "$GOOD" "$(head_of "$F/rz")" "rz on good after $step"
+    assert_equals None "$(rec 'r["move"]')" "move cleared after $step"
+    calls=$(grep -c "rz" "$MAIN/state/stub-calls" 2>/dev/null || echo 0)
+    [ "$calls" -le 1 ] || fail "after $step the mate was restarted $calls times"
+  done
+  for step in put-back put-back-moved put-back-restarted; do
+    fresh_fleet
+    out=$(FM_VERSION_KILL_AT=$step v give rz "$BROKEN" 2>&1); rc=$?
+    assert_equals 137 "$rc" "killed after $step"
+    out=$(v resume 2>&1); rc=$?
+    assert_equals 3 "$rc" "resume after $step finishes the put-back: $out"
+    assert_equals "$BASE" "$(head_of "$F/rz")" "rz on base after $step"
+    assert_equals None "$(rec 'r["move"]')" "move cleared after $step"
+  done
+  pass "give killed at each step and run again finishes, or finishes the put-back"
+
+}
 
 # --- two commands at once ----------------------------------------------------
-fresh_fleet
-sleep 30 & holder=$!
-mkdir "$MAIN/state/versions.lock"
-printf '%s %s\n' "$holder" "$(LC_ALL=C TZ=UTC0 ps -p "$holder" -o lstart= | sed 's/^ *//')" >"$MAIN/state/versions.lock/owner"
-out=$(v give rz "$GOOD" 2>&1); expect_code 1 $? "second command refused"
-assert_contains "$out" "another fm-version command is running"
-assert_equals "$BASE" "$(head_of "$F/rz")" "nothing moved"
-kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-out=$(v give rz "$GOOD" 2>&1); expect_code 0 $? "a gone holder is taken over: $out"
-assert_contains "$out" "is gone; taking it over"
-pass "two commands at once: the second refuses; a gone holder is taken over"
+t_two_commands_at_once() {
+  fresh_fleet
+  sleep 30 & holder=$!
+  mkdir "$MAIN/state/versions.lock"
+  printf '%s %s\n' "$holder" "$(LC_ALL=C TZ=UTC0 ps -p "$holder" -o lstart= | sed 's/^ *//')" >"$MAIN/state/versions.lock/owner"
+  out=$(v give rz "$GOOD" 2>&1); expect_code 1 $? "second command refused"
+  has "$out" "another fm-version command is running"
+  assert_equals "$BASE" "$(head_of "$F/rz")" "nothing moved"
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  out=$(v give rz "$GOOD" 2>&1); expect_code 0 $? "a gone holder is taken over: $out"
+  has "$out" "is gone; taking it over"
+  pass "two commands at once: the second refuses; a gone holder is taken over"
+
+}
 
 # --- a move under way refuses another move --------------------------------
-fresh_fleet
-FM_VERSION_KILL_AT=moved v give rz "$GOOD" >/dev/null 2>&1
-out=$(v give dpz "$GOOD" --anyway x 2>&1); expect_code 1 $? "another move refused while one is under way"
-assert_contains "$out" "is under way"
-pass "a move under way refuses another until it is finished"
+t_a_move_under_way_refuses_another_move() {
+  fresh_fleet
+  FM_VERSION_KILL_AT=moved v give rz "$GOOD" >/dev/null 2>&1
+  out=$(v give dpz "$GOOD" --anyway x 2>&1); expect_code 1 $? "another move refused while one is under way"
+  has "$out" "is under way"
+  pass "a move under way refuses another until it is finished"
 
-printf 'fm-version: all checks passed\n'
+
+}
+
+# --- a watch coming due during a give and a back -----------------------------
+t_a_watch_coming_due_during_a_give_and_a_b() {
+  # The hook stands in for the generic runner firing a watch whose condition holds
+  # while bin/ is changing: its fire is refused for the binding, captured, and the
+  # watch retired, as fm-procevent.sh does.
+  cat >"$W/stub/due" <<'SH'
+#!/bin/bash
+home=$1; sid=when-due
+[ -f "$home/state/when/$sid.spec" ] || exit 0
+mkdir -p "$home/state/procevent-inbox"
+FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$home/bin/fm-procevent-when.sh" run "$sid" >"$home/state/procevent-inbox/$sid.1.result" 2>/dev/null
+FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$home/bin/fm-procevent-when.sh" retire due >/dev/null 2>&1
+SH
+  chmod +x "$W/stub/due"
+  arm() {  # <home> <name> <action>
+    FM_HOME="$1" FM_ROOT_OVERRIDE="$1" "$1/bin/fm-procevent-when.sh" arm "$2" --interval 1 --stable 1 \
+      --condition /usr/bin/true --action "$1/bin/$3" "$1/state/action-ran" >/dev/null 2>&1 || fail "arm $2: $(FM_HOME="$1" FM_ROOT_OVERRIDE="$1" "$1/bin/fm-procevent-when.sh" arm "$2" --condition /usr/bin/true --action "$1/bin/$3" 2>&1)"
+  }
+  fresh_fleet
+  arm "$F/rz" due fm-test-action.sh
+  arm "$F/rz" calm fm-test-action.sh
+  arm "$F/rz" lost fm-test-gone.sh
+  out=$(FM_VERSION_AFTER_CHECKOUT="$W/stub/due" v give rz "$GOOD" 2>&1); expect_code 0 $? "give with watches: $out"
+  assert_contains "$(cat "$F/rz/state/procevent-inbox/when-due.1.result")" "status: rejected"
+  has "$out" "watches: when-due armed again on rz"
+  there "$F/rz/state/when/when-due-again.spec"
+  there "$F/rz/state/when/when-calm.spec"
+  has "$out" "watches: when-lost handed to rz as a note"
+  assert_grep "the watch when-lost could not be armed again" "$(ls "$F/rz/state/inbox/"*.note | head -1)" "the note names the watch"
+  # The calm watch was rebound to the new bytes: its own runner accepts it now.
+  outrun=$(FM_HOME="$F/rz" FM_ROOT_OVERRIDE="$F/rz" "$F/rz/bin/fm-procevent-when.sh" run when-calm 2>&1)
+  has "$outrun" "status: fired"
+  assert_equals new "$(tail -1 "$F/rz/state/action-ran")" "the calm watch ran the new action"
+  # And back: the re-armed watch comes due during the back, and is armed again.
+  rm -f "$F/rz/state/procevent-inbox/when-due.1.result"
+  FM_HOME="$F/rz" FM_ROOT_OVERRIDE="$F/rz" "$F/rz/bin/fm-procevent-when.sh" retire due-again >/dev/null 2>&1
+  arm "$F/rz" due fm-test-action.sh
+  out=$(FM_VERSION_AFTER_CHECKOUT="$W/stub/due" v back rz 2>&1); expect_code 0 $? "back with a watch due: $out"
+  has "$out" "watches: when-due armed again on rz"
+  outrun=$(FM_HOME="$F/rz" FM_ROOT_OVERRIDE="$F/rz" "$F/rz/bin/fm-procevent-when.sh" run when-due-again 2>&1)
+  has "$outrun" "status: fired"
+  assert_equals old "$(tail -1 "$F/rz/state/action-ran")" "after back the old action runs"
+  pass "a watch coming due during a give and a back is armed again; a calm one is rebound; a lost one becomes a note"
+}
+
+fm_test_run ${FM_VERSION_TESTS:-t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b}

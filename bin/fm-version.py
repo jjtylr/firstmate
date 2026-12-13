@@ -524,6 +524,13 @@ def result_status(home, sid, since):
     return found
 
 
+def after_checkout(home):
+    """Test seam: run a command between the checkout and the rebind (a watch coming due)."""
+    hook = seam("FM_VERSION_AFTER_CHECKOUT", "")
+    if hook:
+        run([hook, home], timeout=120)
+
+
 def restore_watches(fleet, mate, home, folder, since):
     """Rebind with the home's own copy, then arm again any watch the move broke."""
     when = os.path.join(home, "bin", "fm-procevent-when.sh")
@@ -539,7 +546,13 @@ def restore_watches(fleet, mate, home, folder, since):
         if not n.endswith(".spec"):
             continue
         sid = n[:-5]
-        if os.path.exists(os.path.join(home, "state", "when", n)):
+        live = os.path.join(home, "state", "when", n)
+        if os.path.exists(live):
+            now_spec = parse_when_spec(live)
+            act = (now_spec or {}).get("action") or [""]
+            if now_spec is None or os.access(act[0], os.X_OK):
+                continue
+            hand_over(mate, home, sid, now_spec, "its action %s is not in this version" % act[0])
             continue
         status = result_status(home, sid, since)
         if status and status != "rejected":
@@ -567,13 +580,18 @@ def restore_watches(fleet, mate, home, folder, since):
             else:
                 say("watches: %s could not be armed again on %s: %s" % (sid, mate, first_line(out)))
         if not again:
-            body = ("Firstmate moved this home to a new version and the watch %s could not be armed again. "
-                    "Arm it again by hand if it is still wanted." % sid)
-            if spec is not None:
-                body += " Condition: %s. Action: %s." % (" ".join(spec["condition"]), " ".join(spec["action"]))
-            inbox = os.path.join(home, "bin", "fm-inbox.sh")
-            rc, out = run([inbox, "note", "--", body], env=env, timeout=60)
-            say("watches: %s handed to %s as a note%s" % (sid, mate, "" if rc == 0 else " (the note failed: %s)" % first_line(out)))
+            hand_over(mate, home, sid, spec, "it could not be armed again")
+
+
+def hand_over(mate, home, sid, spec, why):
+    """Give the mate a watch firstmate cannot keep, as a note through the home's own inbox."""
+    body = ("Firstmate moved this home to a new version and the watch %s could not be armed again: %s. "
+            "Arm it again by hand if it is still wanted." % (sid, why))
+    if spec is not None:
+        body += " Condition: %s. Action: %s." % (" ".join(spec["condition"]), " ".join(spec["action"]))
+    inbox = os.path.join(home, "bin", "fm-inbox.sh")
+    rc, out = run([inbox, "note", "--", body], env={"FM_HOME": home, "FM_ROOT_OVERRIDE": home}, timeout=60)
+    say("watches: %s handed to %s as a note%s" % (sid, mate, "" if rc == 0 else " (the note failed: %s)" % first_line(out)))
 
 
 # --------------------------------------------------------------------------
@@ -989,6 +1007,7 @@ def resume(fleet, rec):
     if head != target:
         move_checkout(home, target, sources)
         say("moved: %s %s..%s" % (mate, head[:12], target[:12]))
+        after_checkout(home)
         restore_watches(fleet, mate, home, mv["folder"], mv["started"])
         set_step(fleet, rec, "put-back-moved" if putting_back else "moved")
     elif mv["step"] in ("snapshotted",):
@@ -1074,6 +1093,7 @@ def resume_main(fleet, rec):
                     "started by hand" % ", ".join(changed.split()))
         move_checkout(home, target, [fleet.root])
         say("moved: main %s..%s" % (head[:12], target[:12]))
+        after_checkout(home)
         restore_watches(fleet, "main", home, mv["folder"], mv["started"])
         set_step(fleet, rec, "put-back-moved" if putting_back else "moved")
     if putting_back:

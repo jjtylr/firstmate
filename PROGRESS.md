@@ -274,6 +274,40 @@ Decisions, each with its reason:
 - The test-only clock `FM_MATE_STATUS_NOW` and deadline `FM_MATE_STATUS_PASS_SECONDS` are read only under `FM_TEST_SEAM=1`, so neither can leak into a live job.
 - The tests run the real `fm-inbox.sh ready` against a stand-in session (a process named claude), with a wrapper only for the hang, fail, rubbish, other-owner and take-the-lock cases.
 
+### Item 2, in progress (session 3)
+
+Session 3 was moved to another account part-way through; item 2 does not pass yet.
+Built and committed so far (build order steps 1 to 3 of item 2's plan, and part of 6):
+
+- `bin/fm-version.sh` (the command and its operator contract in the header), `bin/fm-version.py` (the implementation: the record `state/versions.json`, the lock `state/versions.lock`, the move function, `init`, `status`, `give`, `back`, `resume`, the confirm and put-back, the no-mate status file, the watch snapshot, rebind, re-arm and note, `check`, the try-gate with `--anyway`, main's home with its wait for a Bridge note, `pass` with the `give-version` and old-copy `update` paths, `advance-self`).
+  Written, but only `give`, `back`, `resume`, put-back, the lock and the watches are tested so far.
+- `bin/fm-version-lib.sh`: the hold (`fm_version_record_present`, `fm_version_holds_path`, `fm_version_main_home`, `fm_version_held_line`).
+- `bin/fm-update.sh`: with the record present it moves nothing and prints `fm-version.sh status` (not yet tested; `tests/fm-update.test.sh` not yet updated).
+- `tests/fm-version.test.sh` (D2, as named functions; run one with `FM_VERSION_TESTS=<name>`): 10 cases pass - give rz moves only rz; short id, unknown mate and changed tracked file refuse; dpz and main refused before their time, `--anyway` recorded, a version run before allowed; a broken version put back; a slow first turn not put back; no mate on either version; killed at each step and run again (seven steps); two commands at once; a move under way refuses another; a watch coming due during a give and a back.
+  The whole file takes about two minutes.
+
+Decisions made in this session, each with its reason:
+
+- The command is a thin `bin/fm-version.sh` in front of `bin/fm-version.py`: the record is JSON and the move is a small state machine, which Python keeps short and testable; `bin/` already holds Python helpers.
+- Test fleets are built from snapshots of `bin/`, `.gitignore` and `AGENTS.md`: the base commit is the old copy from `a36a387b` and the new versions are this build's `bin/`, so every fleet is small and the old-copy cases run real old scripts.
+- Mates in the D2 test are stand-ins through test seams (`FM_VERSION_LOOK`, `FM_VERSION_RESTART`, `FM_VERSION_START`, read only under `FM_TEST_SEAM=1`) that decide from the checked-out tree whether the mate comes up.
+- `FM_VERSION_AFTER_CHECKOUT` (test only) runs between the checkout and the rebind, so a test can make a watch come due mid-move.
+- A watch whose action is gone from the new version stays registered and is handed to the mate as a note, not retired.
+- A watch re-armed after a refused fire takes the name `<name>-again`, because `arm` refuses while the refused fire's captured result is unhandled.
+- The try-gate for main asks for every local second mate on the commit and working, a superset of the spec's dpz and ui.
+- `check` reads workers from the home's fleet ledger and its status logs, and a spent allowance from ledger lines naming a usage limit, allowance or rate limit; with neither record it says can't tell.
+
+Next, in this order (the rest of item 2's build order):
+
+1. Tests for `check`: each reason it fails or can't tell, alone (gap, away, spent allowance, no worker, no answered note, a down reading, a worker from before lost), a crash-every-few-minutes mate that never passes, and a passing hour; then dpz allowed after a passing check.
+2. Main's home: tests for give main (answered, not answered and put back, launch-file warning).
+3. The hold in `fm-ff-lib.sh` (`process_secondmate`), `fm-bootstrap.sh` (remote sync), `fm-spawn.sh` (local and remote sync), `fm-fleet-sync.sh` and `fm-merge-local.sh` (refusal), with D2 cases for each path and the cleanup case; update `tests/fm-update.test.sh` for the held update and test it.
+4. The host verb `fm-remote-secondmate-control.sh give-version`, and the two-pass bliss test (first from the old copy).
+5. `back` with the mate killed and with a queued note and a worker record written by the new version; `advance-self` refusal.
+6. `AGENTS.md` rule, `docs/configuration.md` "Versions" section, `docs/scripts.md`, `.agents/skills/updatefirstmate/SKILL.md`, `bin/fm-lint.sh` and `bin/fm-doc-audience-check.sh`.
+
+Last good commit for item 2's work so far: the commit that adds this note.
+
 ### Last good commit
 
 Item 1: `cba75862` on `fm/767-one-mate-first`.

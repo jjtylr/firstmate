@@ -5,6 +5,11 @@
 # firstmate repo's default branch from origin, then fast-forwards every
 # registered secondmate home.
 #
+# Version record. Once main's home holds state/versions.json, written by
+# bin/fm-version.sh, this command moves nothing and prints `fm-version.sh status`;
+# a version reaches a home only through `fm-version.sh give` (and `pass` for a
+# remote mate). Everything below describes a home without that record.
+#
 # Self-update source. The optional local, gitignored, not-inherited
 # $FM_HOME/config/self-update-source replaces origin as the source for this
 # command ONLY. It holds one line, "<remote> <branch>", naming a remote that
@@ -96,6 +101,8 @@ SECONDMATES_MD="$FM_HOME/data/secondmates.md"
 . "$SCRIPT_DIR/fm-ff-lib.sh"
 # shellcheck source=bin/fm-secondmate-restart-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
+# shellcheck source=bin/fm-version-lib.sh
+. "$SCRIPT_DIR/fm-version-lib.sh"
 
 "$SCRIPT_DIR/fm-guard.sh" || true
 
@@ -152,6 +159,18 @@ EOF
   SELF_UPDATE_REMOTE=$remote
   SELF_UPDATE_BRANCH=$branch
 }
+
+# A version record in main's home means only bin/fm-version.sh moves a home
+# (bin/fm-version-lib.sh owns that rule): this pass moves nothing, restarts and
+# nudges no one, and prints each home's version instead.
+if fm_version_record_present "$FM_HOME"; then
+  fm_version_held_line "firstmate and every second mate"
+  "$SCRIPT_DIR/fm-version.sh" --home "$FM_HOME" --root "$FM_ROOT" status || true
+  echo "reread-firstmate: no"
+  echo "restart-secondmates: none"
+  echo "nudge-secondmates: none"
+  exit 0
+fi
 
 read_self_update_source
 

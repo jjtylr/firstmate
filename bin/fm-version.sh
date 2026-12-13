@@ -123,6 +123,7 @@
 #
 # Test seams, read only under FM_TEST_SEAM=1: FM_VERSION_LOOK, FM_VERSION_RESTART,
 # FM_VERSION_START, FM_VERSION_ON (commands run in place of the clone's helpers),
+# FM_VERSION_AFTER_CHECKOUT (run between a checkout and the rebind),
 # FM_VERSION_POLL, FM_VERSION_CONFIRM_SECONDS, FM_VERSION_MAIN_ANSWER_SECONDS,
 # FM_VERSION_NOW, and FM_VERSION_KILL_AT=<step> (end the command as a kill would).
 # bin/fm-version.py is the implementation.
