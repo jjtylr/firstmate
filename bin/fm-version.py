@@ -377,6 +377,18 @@ def ensure_commit(path, commit, sources):
     return False
 
 
+def held(path, commit, sources):
+    """True when a remote branch holds commit: one of the home's own, or one of the
+    first source's (main's code root, where a given commit is fetched from). A
+    second mate cloned from main's home has main's home's branches as its remote
+    branches, so while main's home is still on the old version only main's code
+    root (its origin, GitHub) holds the new one."""
+    if git_out(path, "branch", "-r", "--contains", commit):
+        return True
+    src = sources[0] if sources else ""
+    return bool(src) and os.path.isdir(src) and bool(git_out(src, "branch", "-r", "--contains", commit))
+
+
 def move_checkout(path, commit, sources):
     """Move one checkout to commit, forward or back, losing nothing; raise Refused otherwise."""
     if not os.path.isdir(path):
@@ -400,8 +412,7 @@ def move_checkout(path, commit, sources):
     if git(path, "merge-base", "--is-ancestor", head, commit)[0] == 0:
         rc, out = git(path, "merge", "--quiet", "--ff-only", commit)
     else:
-        kept = git_out(path, "branch", "-r", "--contains", head)
-        if not kept:
+        if not held(path, head, sources):
             raise Refused("%s is on %s at %s, which no remote branch holds; moving it back would lose that commit"
                           % (path, branch, head[:12]))
         rc, out = git(path, "reset", "--quiet", "--keep", commit)
@@ -910,12 +921,16 @@ def bring_up(fleet, mate, was_down):
     return rc
 
 
-def write_no_mate(fleet, mate, home, frm, to, why):
+def write_no_mate(fleet, mate, home, frm, to, why, refused=None):
     """Tell main and the Bridge there is no running mate, through the status file."""
-    reason = ("No %s is running: firstmate tried version %s, then put back %s, and neither came up (%s). "
-              "Main must start it by hand." % (mate, to[:12], frm[:12], why))
+    if refused:
+        reason = ("No %s is running: firstmate tried version %s, which did not come up (%s), and %s. "
+                  "It is left on %s; main must start it by hand." % (mate, to[:12], why, refused, to[:12]))
+    else:
+        reason = ("No %s is running: firstmate tried version %s, then put back %s, and neither came up (%s). "
+                  "Main must start it by hand." % (mate, to[:12], frm[:12], why))
     path = os.path.join(home, "state", "bridge-status.json")
-    data = {"version": 1, "mate": mate, "written_at": now(), "commit": frm,
+    data = {"version": 1, "mate": mate, "written_at": now(), "commit": to if refused else frm,
             "start": {"state": "down", "since": now(), "reason": reason}, "conversation": None}
     try:
         if os.path.isfile(path) and not os.path.islink(path):
@@ -929,6 +944,14 @@ def write_no_mate(fleet, mate, home, frm, to, why):
     except (OSError, ValueError):
         pass
     say("no mate: " + reason)
+
+
+def drop_move(fleet, rec):
+    """A move refused before anything moved is no move: clear it, so it holds nothing up."""
+    mv = rec["move"]
+    say("record: the move of %s to %s is cleared; nothing was moved" % (mv["mate"], mv["to"][:12]))
+    rec["move"] = None
+    fleet.save(rec)
 
 
 def finish(fleet, rec, mate, commit, frm):
@@ -1010,7 +1033,20 @@ def resume(fleet, rec):
         snapshot_watches(home, mv["folder"])
         set_step(fleet, rec, "snapshotted")
     if head != target:
-        move_checkout(home, target, sources)
+        try:
+            move_checkout(home, target, sources)
+        except Refused as e:
+            if git_out(home, "rev-parse", "HEAD") != head:
+                raise
+            if not putting_back:
+                drop_move(fleet, rec)
+                raise
+            why = "putting it back on %s was refused: %s" % (frm[:12], e)
+            say("refused: " + why)
+            write_no_mate(fleet, mate, home, frm, to, mv.get("why", ""), refused=why)
+            rec["move"]["step"] = "no-mate"
+            fleet.save(rec)
+            return 4
         say("moved: %s %s..%s" % (mate, head[:12], target[:12]))
         after_checkout(home)
         restore_watches(fleet, mate, home, mv["folder"], mv["started"])
@@ -1096,7 +1132,12 @@ def resume_main(fleet, rec):
             if rc == 0 and changed.strip():
                 say("note: this version changes how main is launched (%s); that takes effect when main is next "
                     "started by hand" % ", ".join(changed.split()))
-        move_checkout(home, target, [fleet.root])
+        try:
+            move_checkout(home, target, [fleet.root])
+        except Refused:
+            if not putting_back and git_out(home, "rev-parse", "HEAD") == head:
+                drop_move(fleet, rec)
+            raise
         say("moved: main %s..%s" % (head[:12], target[:12]))
         after_checkout(home)
         restore_watches(fleet, "main", home, mv["folder"], mv["started"])

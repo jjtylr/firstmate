@@ -44,9 +44,12 @@
 # MOVING A CHECKOUT, for any home: a changed tracked file refuses with nothing
 # moved; a missing commit is fetched from main's code root (and for a home, its
 # origin); a detached home moves with `checkout --detach`; a home on a branch
-# (main's) moves that branch with `merge --ff-only` forward and `reset --keep`
-# back, and back only when a remote branch still holds the commit it leaves, so
-# no commit is ever lost. Gitignored operational folders are never touched.
+# (main's, or a second mate cloned from main's home) moves that branch with
+# `merge --ff-only` forward and `reset --keep` back, and back only when a remote
+# branch still holds the commit it leaves - one of the home's own, or one of main's
+# code root's, where a given commit came from - so no commit is ever lost. A move
+# refused before anything moved is cleared from the record, so it holds nothing
+# up. Gitignored operational folders are never touched.
 #
 # GIVE, step by step, each written to the record before it is taken:
 #   checked      the mate is main or in main's registry; the commit is a full
@@ -67,8 +70,9 @@
 #   its first turn, and gives up at 35 minutes. Down or not-listening on the
 #   new commit, or no fresh session by then, puts the home back (put-back,
 #   put-back-moved, put-back-restarted) and exits 3 saying so. If no mate comes
-#   up on the old version either, it writes state/bridge-status.json as down
-#   with a reason naming both versions, prints the same, and exits 4.
+#   up on the old version either, or the put-back itself is refused, it writes
+#   state/bridge-status.json as down with a reason naming both versions, prints
+#   the same, and exits 4.
 #   Finished, the record gets the version, the one before and its history.
 # MAIN'S HOME is moved the same way, but nothing restarts main's session: give
 # prints that main must read its instructions again, records the step
@@ -118,7 +122,8 @@
 # THIS CLONE moves only by advance-self, once every local home's history shows
 # the commit run for a day; with no record yet, the first move is allowed.
 #
-# Exit status: 0 done; 1 refused (nothing moved, or the move stays recorded);
+# Exit status: 0 done; 1 refused (nothing moved and no move recorded, or a move
+# left part done stays recorded);
 # 2 invalid use; 3 put back, or check could not tell, or a remote mate was not
 # given; 4 no mate is running on either version.
 #
