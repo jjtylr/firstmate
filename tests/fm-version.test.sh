@@ -4,7 +4,9 @@
 #
 # Scratch clones laid out as on X: a stand-in GitHub (a bare repository), main's
 # home cloned from it on its default branch, and the second mates rz, dpz and ui
-# as detached linked worktrees of main's home, each in main's registry. Commits
+# as detached linked worktrees of main's home, each in main's registry; or, as
+# the homes on X really are, as standalone clones of main's home on branch main
+# (fresh_fleet clones). Commits
 # GOOD, SLOW (its mate's first turn lasts a while) and BROKEN (its mate never
 # comes up) sit on the stand-in GitHub. The command runs from this checkout,
 # which is outside every scratch home. Mates are stand-ins: the clone's `look`,
@@ -28,6 +30,9 @@
 #     note and a worker's record written by the new version
 #   - two passes to a stand-in bliss, the first from an old copy
 #   - a changed tracked file refuses; main's home moved and put back
+#   - mates cloned from main's home, on branch main: give, back and a put-back
+#     while main's home is still on the old version; a refused move is cleared,
+#     and a refused put-back writes the mate down and exits 4
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -108,7 +113,8 @@ commit_tree() {  # <work> <snapshot-dir> <message> [marker...]
   git -C "$work" add -A && git -C "$work" commit -qm "$msg"
   git -C "$work" rev-parse HEAD
 }
-fresh_fleet() {
+fresh_fleet() {  # [clones]
+  local layout=${1:-worktrees}
   rm -rf "$F"; mkdir -p "$F"
   git init --quiet --bare -b main "$F/github.git"
   git init --quiet -b main "$F/work"
@@ -123,7 +129,11 @@ fresh_fleet() {
   mkdir -p "$MAIN/state" "$MAIN/data" "$MAIN/config"
   : >"$MAIN/data/secondmates.md"
   for m in rz dpz ui; do
-    git -C "$MAIN" worktree add --quiet --detach "$F/$m" "$BASE" || fail "worktree $m"
+    if [ "$layout" = clones ]; then
+      git clone --quiet -b main "$MAIN" "$F/$m" || fail "clone $m"
+    else
+      git -C "$MAIN" worktree add --quiet --detach "$F/$m" "$BASE" || fail "worktree $m"
+    fi
     mkdir -p "$F/$m/state/fake" "$F/$m/data"
     printf '%s\n' "$m" >"$F/$m/.fm-secondmate-home"
     printf 'parent_home=%s\n' "$MAIN" >"$F/$m/.fm-secondmate-parent"
@@ -615,6 +625,47 @@ t_back_in_hard_cases() {
   pass "back works with the mate killed, a new version whose helpers are broken, and records the new version wrote"
 }
 
+# --- mates cloned from main's home, on branch main, as on X -------------------
+# A clone's remote branches are main's home's branches, which stay on BASE until
+# main is given the new version; only main's code root (its origin) holds GOOD.
+t_real_layout_back_and_put_back() {
+  fresh_fleet clones
+  assert_equals main "$(git -C "$F/rz" symbolic-ref --short HEAD)" "rz is a clone on branch main"
+  out=$(v give rz "$GOOD" 2>&1); expect_code 0 $? "give rz: $out"
+  assert_equals "$GOOD" "$(head_of "$F/rz")" "rz on good"
+  out=$(v back rz 2>&1); expect_code 0 $? "back rz while main's home is on base: $out"
+  assert_equals "$BASE" "$(head_of "$F/rz")" "rz back on base"
+  assert_equals main "$(git -C "$F/rz" symbolic-ref --short HEAD)" "rz still on branch main"
+  assert_equals None "$(rec 'r["move"]')" "no move under way after back"
+  # A version whose mate never comes up is put back.
+  out=$(v give rz "$BROKEN" 2>&1); expect_code 3 $? "broken version put back: $out"
+  has "$out" "put back: rz is running ${BASE:0:12} again"
+  assert_equals "$BASE" "$(head_of "$F/rz")" "rz on base after the put-back"
+  assert_equals None "$(rec 'r["move"]')" "no move under way after the put-back"
+  assert_equals "$BASE" "$(head_of "$MAIN")" "main's home never moved"
+  # A commit only rz has is never lost: the move is refused, cleared, and holds nothing up.
+  echo local >"$F/rz/LOCAL" && git -C "$F/rz" add LOCAL && git -C "$F/rz" commit -qm local
+  mine=$(head_of "$F/rz")
+  out=$(v give rz "$GOOD" 2>&1); expect_code 1 $? "a move that would lose rz's own commit refuses: $out"
+  has "$out" "which no remote branch holds"
+  has "$out" "is cleared; nothing was moved"
+  assert_equals "$mine" "$(head_of "$F/rz")" "rz keeps its own commit"
+  assert_equals None "$(rec 'r["move"]')" "the refused move is not left recorded"
+  out=$(v give dpz "$GOOD" --anyway "after a refused move" 2>&1); expect_code 0 $? "the next give goes ahead: $out"
+  git -C "$F/rz" reset --quiet --keep "$BASE"
+  # A put-back that is refused: SIDE is a broken commit main's code root has only
+  # on a local branch, so no remote branch holds it.
+  SIDE=$(commit_tree "$F/work" "$W/snap-new" side GOOD BROKEN SIDE)
+  git -C "$MAIN" fetch --quiet "$F/work" "$SIDE:refs/heads/side"
+  out=$(v give rz "$SIDE" 2>&1); expect_code 4 $? "a refused put-back says no mate: $out"
+  has "$out" "refused: putting it back on ${BASE:0:12} was refused"
+  has "$out" "no mate: No rz is running"
+  assert_equals "$SIDE" "$(head_of "$F/rz")" "rz is left on the new version, its commit kept"
+  assert_contains "$(cat "$F/rz/state/bridge-status.json")" '"state": "down"'
+  assert_equals no-mate "$(rec 'r["move"]["step"]')" "the move stays recorded for main"
+  pass "mates cloned from main's home: back and the put-back work while main's home is on the old version; a refused move is cleared; a refused put-back writes the mate down"
+}
+
 # --- advance-self: this command's clone moves only after a day everywhere -----
 t_advance_self() {
   fresh_fleet
@@ -642,6 +693,6 @@ json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
   pass "advance-self moves this command's clone only once every local home has run the commit for a day"
 }
 
-ALL_TESTS="t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_advance_self"
+ALL_TESTS="t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
 read -r -a RUN <<<"${FM_VERSION_TESTS:-$ALL_TESTS}"
 fm_test_run "${RUN[@]}"
