@@ -8,7 +8,7 @@ Delivery: direct-PR to jjtylr/firstmate main from `fm/767-one-mate-first`.
 ## Done when
 
 - [x] 1. Each home says whether its mate is up
-- [ ] 2. One command gives one home one exact version, and nothing else moves it
+- [x] 2. One command gives one home one exact version, and nothing else moves it
 
 ## Checked before building
 
@@ -285,8 +285,10 @@ Built:
 - `fm-remote-secondmate-control.sh give-version <id> <commit>`: moves the host's code root, then the home, to the exact commit and prints `given: <commit>`.
 - `AGENTS.md` gets the rule that a version leaves the home's records readable by the version before it; `docs/configuration.md` gets "Versions (state/versions.json)"; `docs/scripts.md` gets the row; `/updatefirstmate` says the new steps.
 
-Check: `tests/fm-version.test.sh` (D2, 16 named cases; run one with `FM_VERSION_TESTS=<name>`), and `tests/fm-update.test.sh` with one new case (T0, the update moves nothing with a record).
-The suites of the scripts the hold touches pass unchanged: `fm-update` (20), `fm-fleet-sync` (32), `fm-merge-local` (11), and the session's results for `fm-secondmate-sync`, `fm-bootstrap`, `fm-remote-secondmate-lifecycle-e2e` and `fm-secondmate-liveness` are in the pull request.
+Check: `tests/fm-version.test.sh` (D2, 17 named cases; run one with `FM_VERSION_TESTS=<name>`), and `tests/fm-update.test.sh` with one new case (T0, the update moves nothing with a record).
+`tests/fm-version.test.sh` passes all 17 in 299 seconds; `bin/fm-lint.sh` on the 13 changed scripts is clean.
+The suites of the scripts the change touches pass unchanged: `fm-update` (20), `fm-fleet-sync` (32), `fm-merge-local` (11), `fm-secondmate-sync` (33), `fm-bootstrap` (43) and `fm-secondmate-liveness` (29).
+`fm-remote-secondmate-lifecycle-e2e` passes 22 cases and then fails "fleet snapshot projects mixed local and remote structured state" on a timeout ("structured home ledger collection timed out"), in the fleet snapshot, which this change does not touch; whether it fails on the base commit too is in the pull request.
 
 Decisions, each with its reason:
 
@@ -308,4 +310,4 @@ Left for main, as the spec says, and not run here: every step of "How it goes li
 
 ### Last good commit
 
-Item 1: `cba75862` on `fm/767-one-mate-first`.
+Item 1: `cba75862`; item 2: the commit that ticks it in this file, on `fm/767-one-mate-first`.
