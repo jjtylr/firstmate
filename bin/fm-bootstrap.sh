@@ -540,6 +540,7 @@ secondmate_sync() {
   while IFS= read -r line; do
     case "$line" in
       secondmate\ *': skipped:'*) echo "SECONDMATE_SYNC: $line" ;;
+      secondmate\ *': held at its recorded version'*) echo "BOOTSTRAP_INFO: $line" ;;
       BOOTSTRAP_INFO:\ *) echo "$line" ;;
       NUDGE_SECONDMATES:\ *) echo "$line" ;;
     esac
@@ -675,7 +676,10 @@ secondmate_sync() {
     converged=1
     sync_rc=0
     left=$(( deadline - $(date +%s) ))
-    if [ "$left" -lt 1 ]; then
+    if fm_version_record_present "$FM_HOME"; then
+      sync_out=''
+      echo "BOOTSTRAP_INFO: $(fm_version_held_line "remote secondmate $id")"
+    elif [ "$left" -lt 1 ]; then
       sync_rc=124
     elif sync_out=$(fm_run_timed "$left" "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh sync "$id" \
       "$primary_head" < /dev/null 2>&1); then

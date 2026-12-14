@@ -43,6 +43,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
+# shellcheck source=bin/fm-version-lib.sh
+. "$SCRIPT_DIR/fm-version-lib.sh"
 if [ "$#" -ne 1 ] || ! fm_pr_task_id_valid "$1"; then
   echo "error: invalid local merge request" >&2
   exit 2
@@ -112,6 +114,12 @@ MERGE_HEAD=$(fm_dod_local_done_head "$META") || {
 PROJ=$(grep '^project=' "$META" | cut -d= -f2-)
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ "$MODE" = local-only ] || { echo "error: task $ID is mode=$MODE, not local-only; merge PR tasks with bin/fm-pr-merge.sh <id> <PR url> after approval" >&2; exit 1; }
+# A firstmate home with a recorded version gets a new version only through
+# bin/fm-version.sh give, so a landing into one is refused before anything moves.
+if [ -n "$PROJ" ] && fm_version_holds_path "$FM_HOME" "$PROJ"; then
+  echo "error: $PROJ is a firstmate home with a recorded version (state/versions.json); land the branch elsewhere and give the home its commit with fm-version.sh give" >&2
+  exit 1
+fi
 
 default_branch() {
   local ref branch

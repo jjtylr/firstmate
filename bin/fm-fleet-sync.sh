@@ -29,6 +29,8 @@
 # killed mid-write - e.g. a timed-out bootstrap sync or a teardown process kill),
 # it is retried with a bounded wait and removed only when provably stale; see
 # fetch_with_packed_refs_lock_guard and the FM_FLEET_SYNC_PACKED_REFS_LOCK_* knobs.
+# A firstmate home held by a version record (bin/fm-version-lib.sh) is never
+# moved here; it prints that it is held.
 # Usage: fm-fleet-sync.sh [<project-dir-or-name>]
 # The single-project form accepts either a path (absolute, or relative to the
 # caller's cwd) or a bare "<name>"/"projects/<name>" form, resolved against
@@ -45,6 +47,8 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 # shellcheck source=bin/fm-lock-lib.sh
 . "$SCRIPT_DIR/fm-lock-lib.sh"
+# shellcheck source=bin/fm-version-lib.sh
+. "$SCRIPT_DIR/fm-version-lib.sh"
 # Inert unless FM_TIMING_LOG names a file; only the deferred network stage sets it.
 # shellcheck source=bin/fm-timing-lib.sh
 . "$SCRIPT_DIR/fm-timing-lib.sh"
@@ -419,6 +423,13 @@ sync_project() {
 
   if [ ! -d "$PROJ" ]; then
     echo "$label: skipped: not a directory"
+    return 0
+  fi
+  # A firstmate home the version record holds (main's home, its code root, a
+  # second mate's home) moves only through bin/fm-version.sh, so a firstmate
+  # build's cleanup or a refresh after a merged pull request leaves it as it is.
+  if fm_version_holds_path "$FM_HOME" "$PROJ"; then
+    fm_version_held_line "$label"
     return 0
   fi
   # Git repository discovery walks UP from $PROJ, so a plain directory merely

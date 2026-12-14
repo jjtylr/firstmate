@@ -43,6 +43,8 @@
 SUB_HOME_MARKER="${SUB_HOME_MARKER:-.fm-secondmate-home}"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-secondmate-registry-lib.sh"
+# shellcheck source=bin/fm-version-lib.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-version-lib.sh"
 
 # --- helpers ---------------------------------------------------------------
 
@@ -396,6 +398,14 @@ ff_target() {
   local secondmate_id=${6:-} reconciliation_state=${7:-}
   FF_STATUS="skipped"
   FF_INSTR=""
+
+  # A home the version record holds moves only through bin/fm-version.sh: it is
+  # not moved, marked diverged, or reset here (bin/fm-version-lib.sh).
+  if [ -n "${FM_HOME:-}" ] && fm_version_holds_path "$FM_HOME" "$dir"; then
+    FF_STATUS="held"
+    fm_version_held_line "$label"
+    return 0
+  fi
 
   if [ ! -d "$dir" ]; then
     echo "$label: skipped: not a directory"
