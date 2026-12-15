@@ -5,6 +5,9 @@
 #   fm-claude-token-launch.sh check <op://ref> <claude> <probe-dir>
 #   fm-claude-token-launch.sh launch <op://ref> [Claude arguments...]
 #   fm-claude-token-launch.sh limits <op://ref>
+# A private ~/.config/op/service-account-token file takes precedence over the
+# login Keychain. A Background job account requires the file; it never falls
+# back to the Keychain. See fm-remote-job-lib.sh for the Background opt-in.
 # `check` runs under the calling library's deadline in a clean environment;
 # `launch` runs in the pane after ambient credentials are shed, and exports
 # FM_CLAUDE_ACCOUNT=<op://ref> so the session's usage capture names its account.
@@ -32,12 +35,27 @@ unset OP_SERVICE_ACCOUNT_TOKEN CLAUDE_CODE_OAUTH_TOKEN service_key oauth
 # Never put either value on an env(1) command line or export it into this
 # shell. Vendor stdout is captured in memory; raw errors may contain secrets.
 command -v op >/dev/null 2>&1 || fail '1Password CLI (op) is missing from PATH'
-command -v security >/dev/null 2>&1 || fail 'macOS security CLI is missing from PATH'
-account=${USER:-$(id -un)}
-keychain="$HOME/Library/Keychains/login.keychain-db"
-if ! service_key=$(security find-generic-password -s firstmate-op-service-account -a "$account" -w "$keychain" 2>/dev/null </dev/null) || [ -z "$service_key" ]; then
-  fail 'login Keychain item firstmate-op-service-account is missing, empty, or inaccessible'
+service_file="$HOME/.config/op/service-account-token"
+if [ -e "$service_file" ] || [ -L "$service_file" ] || [ -f "$HOME/.firstmate/remote-job-background" ]; then
+  [ -f "$service_file" ] && [ ! -L "$service_file" ] || fail 'expected a regular ~/.config/op/service-account-token file'
+  uid=$(id -u)
+  if ! metadata=$(/usr/bin/stat -f '%u:%OLp:%l' "$service_file" 2>/dev/null) || [ "$metadata" != "$uid:600:1" ]; then
+    fail 'service-account-token must be owned by this account, mode 600, and not hard-linked'
+  fi
+  if ! acl=$(/bin/ls -lde "$service_file" 2>/dev/null) || [[ "$acl" == *$'\n'* ]]; then
+    fail 'service-account-token must not grant access through an ACL'
+  fi
+  service_key=$(<"$service_file") || fail 'service-account-token is unreadable'
+else
+  command -v security >/dev/null 2>&1 || fail 'macOS security CLI is missing from PATH'
+  account=${USER:-$(id -un)}
+  keychain="$HOME/Library/Keychains/login.keychain-db"
+  service_key=$(security find-generic-password -s firstmate-op-service-account -a "$account" -w "$keychain" 2>/dev/null </dev/null) ||
+    fail 'login Keychain item firstmate-op-service-account is missing or inaccessible'
 fi
+case "$service_key" in
+  '' | *[[:space:][:cntrl:]]*) fail 'the service-account credential must contain a single token' ;;
+esac
 if ! oauth=$(OP_SERVICE_ACCOUNT_TOKEN=$service_key op read "$ref" 2>/dev/null </dev/null); then
   fail '1Password CLI (op read) failed; verify the reference and service account vault access'
 fi

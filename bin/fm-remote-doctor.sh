@@ -18,7 +18,7 @@
 # rex, so a host offering both is still verified for the default backend. On
 # the Herdr backend the account needs the Firstmate-owned Aqua Herdr agent plus
 # the sibling dev.firstmate.remote-job worker that runs normal fm-on commands
-# through the Aqua or Linux job-worker path. On darwin, that Herdr agent runs
+# through the remote job worker. On darwin, the separate Herdr agent still runs
 # bin/fm-remote-herdr-guard.sh through the remote account's login shell
 # (`-l -c`) so the server inherits the account's own environment; the
 # gui/<uid> launchd domain it is bootstrapped into, not the shell, is what
@@ -513,7 +513,7 @@ remote_job_identity_ok() {
 }
 
 check_remote_job_worker() {
-  local worker
+  local worker session domain
   worker="$FM_ROOT/bin/fm-remote-job-worker.sh"
   if [ ! -f "$worker" ] || [ -L "$worker" ] || [ ! -x "$worker" ]; then
     record remote-job-worker "human: the configured Firstmate code root has no safe remote job worker" \
@@ -524,23 +524,28 @@ check_remote_job_worker() {
   fi
   if [ "$PLATFORM" = darwin ]; then
     fm_remote_job_launchagent_paths "${HOME:-}"
+    session=$(fm_remote_job_launchagent_session "${HOME:-}")
+    domain=$(fm_remote_job_launchagent_domain "${HOME:-}" "$UID_NUM")
     if fm_remote_job_launchagent_contract_matches "$FM_ROOT" "${HOME:-}"; then
-      record remote-job-worker "ok: $FM_REMOTE_JOB_LAUNCH_AGENT_PLIST matches the Firstmate-owned Aqua worker contract"
+      record remote-job-worker "ok: $FM_REMOTE_JOB_LAUNCH_AGENT_PLIST matches the Firstmate-owned $session worker contract"
     else
-      record remote-job-worker "fixable: $FM_REMOTE_JOB_LAUNCH_AGENT_PLIST does not match the Firstmate-owned Aqua worker contract" \
+      record remote-job-worker "fixable: $FM_REMOTE_JOB_LAUNCH_AGENT_PLIST does not match the Firstmate-owned $session worker contract" \
         "rerun this command with --fix to write dev.firstmate.remote-job"
     fi
     if [ -z "$UID_NUM" ] || ! command -v launchctl >/dev/null 2>&1; then
       record remote-job-worker-loaded "human: the remote job worker cannot be inspected without launchctl and an account uid" \
         "restore launchctl and a readable account uid, then rerun this command"
     elif fm_remote_job_launchagent_loaded "$FM_ROOT" "${HOME:-}" "$UID_NUM"; then
-      record remote-job-worker-loaded "ok: $FM_REMOTE_JOB_LABEL is loaded in gui/$UID_NUM"
-    elif check_is_ok gui-session; then
-      record remote-job-worker-loaded "fixable: $FM_REMOTE_JOB_LABEL is not loaded in gui/$UID_NUM" \
+      record remote-job-worker-loaded "ok: $FM_REMOTE_JOB_LABEL is loaded in $domain"
+    elif fm_remote_job_launchagent_domain_available "$domain"; then
+      record remote-job-worker-loaded "fixable: $FM_REMOTE_JOB_LABEL is not loaded in $domain" \
         "rerun this command with --fix to bootstrap the worker"
-    else
-      record remote-job-worker-loaded "human: $FM_REMOTE_JOB_LABEL cannot be loaded because gui/$UID_NUM has no login session" \
+    elif [ "$session" = Aqua ]; then
+      record remote-job-worker-loaded "human: $FM_REMOTE_JOB_LABEL cannot be loaded because $domain has no login session" \
         "close the login-session gap first; SSH cannot create an Aqua session"
+    else
+      record remote-job-worker-loaded "human: Background launchd domain $domain is unavailable" \
+        "connect directly over SSH as the remote account and check launchctl print $domain"
     fi
   else
     local pid

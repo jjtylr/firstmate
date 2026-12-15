@@ -9,10 +9,9 @@
 #
 # The readiness-owning fm-remote-doctor.sh runs in this plain SSH bootstrap so
 # check mode can inspect worker gaps without changing them and --fix can repair
-# them. Every other command is staged after the worker is ready. On Darwin, a
-# missing Aqua session fails before staging with the doctor-actionable
-# console-login diagnostic. Linux uses the same queue and worker shape without
-# an Aqua requirement.
+# them. Every other command is staged after the worker is ready. On Darwin,
+# the worker must be ready in the account's configured launchd domain (Aqua
+# by default, Background on an opted-in headless account).
 #
 # stdin is captured as bounded job input. The completed worker result is relayed
 # with stdout and stderr kept separate and its exit status preserved. An SSH
@@ -31,7 +30,7 @@
 set -eu
 
 PROTOCOL=1
-DOCTOR_SHA256=d2db6ef88c0e99e626443e8b2aeb6cfcef414f832453acb3de8ed9327982380c
+DOCTOR_SHA256=482ca829bb2bf8ab8170cdc4260ff64766fc4b1a30f609ebc93942fa487c4dfc
 REAL_SOURCE=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}" 2>/dev/null) ||
   REAL_SOURCE=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null) ||
   REAL_SOURCE=${BASH_SOURCE[0]}
