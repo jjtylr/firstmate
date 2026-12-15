@@ -2762,8 +2762,10 @@ Create a 1Password service account with read access only to the vault that holds
 On the Mac that will run the workers, use **Keychain Access** to create a password item in the **login** keychain named `firstmate-op-service-account`, with the local macOS username (`$USER`) as the account name and the 1Password service-account token as the password.
 Enter the secret in the Keychain Access password field, not in chat, a shell command, a Firstmate file, or a shell profile.
 The login keychain must be unlocked and allow the macOS `security` CLI to read that item from the launch context.
+For a dedicated [Background remote worker](remote-secondmates.md#the-remote-job-worker), provision an account-owned mode-600 `~/.config/op/service-account-token` instead.
+The launcher prefers that credential file if present and never falls back to the Keychain on a Background worker account.
 
-Before creating an endpoint, local copy, or task record, and before stopping a running agent on relaunch, Firstmate reads the Keychain item and uses it only as `OP_SERVICE_ACCOUNT_TOKEN` for `op read`.
+Before creating an endpoint, local copy, or task record, and before stopping a running agent on relaunch, Firstmate reads the service-account credential and uses it only as `OP_SERVICE_ACCOUNT_TOKEN` for `op read`.
 In a scratch profile, `claude auth status` must report that Claude is signed in using the environment OAuth token; an ordinary login cannot answer for it.
 This checks local credential selection without spending quota, not whether Anthropic accepts the token for inference.
 The pane resolves the reference again for launch and execs Claude with `CLAUDE_CODE_OAUTH_TOKEN` after shedding ambient credentials.

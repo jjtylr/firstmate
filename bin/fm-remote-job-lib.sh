@@ -80,10 +80,13 @@
 # of a multi-version tool wins is fixed by this composition rather than by the
 # order the filesystem happens to return.
 #
-# On macOS the worker is Firstmate's Aqua LaunchAgent
-# dev.firstmate.remote-job at ~/Library/LaunchAgents/dev.firstmate.remote-job.plist
-# with logs under ~/Library/Logs. Linux starts the same worker process without
-# an Aqua requirement. The launch-agent renderer and repair helpers here are
+# On macOS the worker is Firstmate's LaunchAgent dev.firstmate.remote-job
+# at ~/Library/LaunchAgents/dev.firstmate.remote-job.plist with logs under
+# ~/Library/Logs. It defaults to Aqua (gui/<uid>). On a dedicated headless
+# account, create ~/.firstmate/remote-job-background before the first job to
+# opt into Background (user/<uid>). The first SSH job can bootstrap it, even
+# after a reboot. This is not a system service or a Herdr setting.
+# Linux starts the same worker process without a LaunchAgent. The launch-agent renderer and repair helpers here are
 # shared by the entrypoint and remote doctor so their ownership cannot drift.
 #
 # The Linux start path puts the worker tree in its own process group, so
@@ -895,6 +898,18 @@ fm_remote_job_launchagent_paths() { # <account-home>
   FM_REMOTE_JOB_LAUNCH_AGENT_LOG="$FM_REMOTE_JOB_LAUNCH_AGENT_LOG_DIR/$FM_REMOTE_JOB_LABEL.log"
 }
 
+fm_remote_job_launchagent_session() { # <account-home>
+  local marker="$1/.firstmate/remote-job-background"
+  if [ -f "$marker" ] && [ ! -L "$marker" ]; then printf 'Background\n'; else printf 'Aqua\n'; fi
+}
+
+fm_remote_job_launchagent_domain() { # <account-home> <uid>
+  case "$(fm_remote_job_launchagent_session "$1")" in
+    Background) printf 'user/%s\n' "$2" ;;
+    Aqua) printf 'gui/%s\n' "$2" ;;
+  esac
+}
+
 fm_remote_job_plist_safe_path() {
   case "$1" in *'&'*|*'<'*|*'>'*|*'"'*|*"'"*) return 1 ;; esac
 }
@@ -924,7 +939,7 @@ fm_remote_job_render_launchagent() { # <remote-root> <account-home>
 		<string>$root</string>
 	</dict>
 	<key>LimitLoadToSessionType</key>
-	<string>Aqua</string>
+	<string>$(fm_remote_job_launchagent_session "$account_home")</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -947,16 +962,16 @@ fm_remote_job_launchagent_contract_matches() { # <remote-root> <account-home>
   [ "$actual" = "$expected" ]
 }
 
-fm_remote_job_gui_available() { # <uid>
-  local uid=$1
-  command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$uid" >/dev/null 2>&1
+fm_remote_job_launchagent_domain_available() { # <domain>
+  command -v launchctl >/dev/null 2>&1 && launchctl print "$1" >/dev/null 2>&1
 }
 
 fm_remote_job_launchagent_loaded() { # <remote-root> <account-home> <uid>
-  local root=$1 account_home=$2 uid=$3 worker loaded compact
+  local root=$1 account_home=$2 uid=$3 worker loaded compact domain
   fm_remote_job_launchagent_paths "$account_home"
   worker="$root/bin/fm-remote-job-worker.sh"
-  loaded=$(launchctl print "gui/$uid/$FM_REMOTE_JOB_LABEL" 2>/dev/null) || return 1
+  domain=$(fm_remote_job_launchagent_domain "$account_home" "$uid")
+  loaded=$(launchctl print "$domain/$FM_REMOTE_JOB_LABEL" 2>/dev/null) || return 1
   compact=$(printf '%s' "$loaded" | tr -d ' \t\r\n') || return 1
   [[ "$compact" == *"$FM_REMOTE_JOB_LABEL"* ]] || return 1
   [[ "$compact" == *"$worker"* ]] || return 1
@@ -1326,9 +1341,10 @@ fm_remote_job_reload_lock_release() { # <lock-link>
 # launchd's own record of the process it runs for the agent, so a verified lock
 # owner that launchd lost track of is never mistaken for the current worker.
 fm_remote_job_launchagent_pid() { # <remote-root> <account-home> <uid>
-  local root=$1 account_home=$2 uid=$3 pid
+  local root=$1 account_home=$2 uid=$3 pid domain
   fm_remote_job_launchagent_loaded "$root" "$account_home" "$uid" || return 1
-  pid=$(launchctl print "gui/$uid/$FM_REMOTE_JOB_LABEL" 2>/dev/null | awk '
+  domain=$(fm_remote_job_launchagent_domain "$account_home" "$uid")
+  pid=$(launchctl print "$domain/$FM_REMOTE_JOB_LABEL" 2>/dev/null | awk '
     $1 == "pid" && $2 == "=" { print $3; exit }
   ')
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
@@ -1354,10 +1370,12 @@ fm_remote_job_launchagent_owner_current() { # <remote-root> <account-home> <uid>
 }
 
 fm_remote_job_reload_launchagent() { # <account-home> <uid>
-  local account_home=$1 uid=$2 out i=0
+  local account_home=$1 uid=$2 out i=0 domain service
   fm_remote_job_launchagent_paths "$account_home"
-  launchctl bootout "gui/$uid/$FM_REMOTE_JOB_LABEL" >/dev/null 2>&1 || true
-  while launchctl print "gui/$uid/$FM_REMOTE_JOB_LABEL" >/dev/null 2>&1; do
+  domain=$(fm_remote_job_launchagent_domain "$account_home" "$uid")
+  service="$domain/$FM_REMOTE_JOB_LABEL"
+  launchctl bootout "$service" >/dev/null 2>&1 || true
+  while launchctl print "$service" >/dev/null 2>&1; do
     if [ "$i" -ge 100 ]; then
       FM_REMOTE_JOB_ERROR="timed out waiting for launchd to finish removing $FM_REMOTE_JOB_LABEL after bootout"
       return 1
@@ -1365,12 +1383,14 @@ fm_remote_job_reload_launchagent() { # <account-home> <uid>
     i=$((i + 1))
     sleep 0.1
   done
-  if ! out=$(launchctl bootstrap "gui/$uid" "$FM_REMOTE_JOB_LAUNCH_AGENT_PLIST" 2>&1); then
-    FM_REMOTE_JOB_ERROR="launchctl bootstrap gui/$uid refused: ${out:-no diagnostic}"
+  if ! out=$(launchctl bootstrap "$domain" "$FM_REMOTE_JOB_LAUNCH_AGENT_PLIST" 2>&1); then
+    FM_REMOTE_JOB_ERROR="launchctl bootstrap $domain refused: ${out:-no diagnostic}"
     return 1
   fi
-  if ! out=$(launchctl kickstart -k "gui/$uid/$FM_REMOTE_JOB_LABEL" 2>&1); then
-    FM_REMOTE_JOB_ERROR="launchctl kickstart gui/$uid/$FM_REMOTE_JOB_LABEL refused: ${out:-no diagnostic}"
+  # Background bootstrap already starts the RunAtLoad job; do not kill it
+  # just as it is beginning to serve. Preserve Aqua's existing startup path.
+  if [ "$domain" = "gui/$uid" ] && ! out=$(launchctl kickstart -k "$service" 2>&1); then
+    FM_REMOTE_JOB_ERROR="launchctl kickstart $service refused: ${out:-no diagnostic}"
     return 1
   fi
 }
@@ -1481,7 +1501,7 @@ fm_remote_job_start_linux_worker() { # <remote-root> <account-home>
 }
 
 fm_remote_job_ensure_worker() { # <remote-root> <account-home>
-  local root=$1 account_home=$2 platform uid
+  local root=$1 account_home=$2 platform uid domain
   FM_REMOTE_JOB_ERROR=
   FM_REMOTE_JOB_REPAIRED=0
   root=$(fm_remote_job_canonical_existing_dir "$root") || {
@@ -1501,8 +1521,12 @@ fm_remote_job_ensure_worker() { # <remote-root> <account-home>
   if [ "$platform" = darwin ]; then
     uid=$(id -u 2>/dev/null || true)
     case "$uid" in ''|*[!0-9]*) FM_REMOTE_JOB_ERROR="remote account uid is unavailable; run fm-on.sh <route> fm-remote-doctor.sh --fix"; return 1 ;; esac
-    if ! fm_remote_job_gui_available "$uid"; then
-      FM_REMOTE_JOB_ERROR="no Aqua login session exists for uid $uid; log that account in at the console, then run fm-on.sh <route> fm-remote-doctor.sh --fix"
+    domain=$(fm_remote_job_launchagent_domain "$account_home" "$uid")
+    if ! fm_remote_job_launchagent_domain_available "$domain"; then
+      case "$domain" in
+        gui/*) FM_REMOTE_JOB_ERROR="no Aqua login session exists for uid $uid; log that account in at the console, then run fm-on.sh <route> fm-remote-doctor.sh --fix" ;;
+        user/*) FM_REMOTE_JOB_ERROR="Background launchd domain $domain is unavailable; connect directly over SSH as the remote account and check launchctl print $domain" ;;
+      esac
       return 1
     fi
     fm_remote_job_ensure_launchagent "$root" "$account_home" "$uid"

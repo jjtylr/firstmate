@@ -712,6 +712,33 @@ test_claude_default_and_explicit_token() {
   pass 'declared defaults and explicit token selection work; the pane fetches fresh credentials without leaking them'
 }
 
+test_claude_background_token_file() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  local ref='op://firstmate/claude-account-2/credential' account file out
+  new_case background-token claude
+  make_token_fakes "$ref"
+  account="$HOME_DIR/user-home"
+  mkdir -p "$account/.firstmate" "$account/.config/op" "$CASE/probe"
+  : > "$account/.firstmate/remote-job-background"
+  file="$account/.config/op/service-account-token"
+  out=$(HOME="$account" PATH="$FAKEBIN:$PATH" "$ROOT/bin/fm-claude-token-launch.sh" check "$ref" "$FAKEBIN/claude" "$CASE/probe" 2>&1) &&
+    fail 'a Background account without the service token file accepted a Keychain credential'
+  assert_contains "$out" 'expected a regular' 'a missing file is actionable'
+  (umask 077; printf '%s\n' fm-test-service-"canary" > "$file")
+  chmod 644 "$file"
+  out=$(HOME="$account" PATH="$FAKEBIN:$PATH" "$ROOT/bin/fm-claude-token-launch.sh" check "$ref" "$FAKEBIN/claude" "$CASE/probe" 2>&1) &&
+    fail 'a Background account accepted a world-readable service token'
+  assert_contains "$out" 'mode 600' 'an unsafe file is actionable'
+  assert_absent "$CASE/token.argv" 'neither refusal starts op, Claude, or security'
+  chmod 600 "$file"
+  HOME="$account" PATH="$FAKEBIN:$PATH" "$ROOT/bin/fm-claude-token-launch.sh" check "$ref" "$FAKEBIN/claude" "$CASE/probe" ||
+    fail 'an account-owned private service token did not reach Claude as an OAuth credential'
+  assert_no_grep '^security ' "$CASE/token.argv" 'the file-backed path must never call security'
+  rm "$file"
+  assert_no_token_leak
+  pass 'a Background account requires a private file and passes only the OAuth token to Claude'
+}
+
 test_local_secondmate_token_pin() {
   local out rc id=acct-sm-token ref='op://firstmate/claude-account-2/oauth token' pin mate settings
   new_case secondmate-token claude
@@ -1002,6 +1029,7 @@ test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_bridge_moves_set_the_launch_model_and_account
 test_claude_default_and_explicit_token
+test_claude_background_token_file
 test_local_secondmate_token_pin
 test_claude_token_refusals
 test_account_list_refusals

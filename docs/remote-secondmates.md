@@ -82,8 +82,9 @@ Each such command takes these steps:
 3. It waits for its result.
 4. It relays stdout, stderr, and the exit status separately.
 
-On macOS the worker is `dev.firstmate.remote-job`, an Aqua-scoped LaunchAgent at `~/Library/LaunchAgents/dev.firstmate.remote-job.plist` with logs under `~/Library/Logs/`.
-After that bootstrap, every non-doctor `fm-on.sh` target runs through that worker in the remote account's GUI session.
+On macOS the worker is `dev.firstmate.remote-job`, a LaunchAgent at `~/Library/LaunchAgents/dev.firstmate.remote-job.plist` with logs under `~/Library/Logs/`.
+It defaults to the remote account's GUI session; dedicated headless accounts can opt into the Background session before their first job using the [worker library's setup instructions](../bin/fm-remote-job-lib.sh).
+The first SSH job can start the Background worker after reboot; it does not start at boot independently of SSH.
 It never runs in the SSH process or a Herdr pane.
 Linux uses the same queue and worker protocol without the Aqua-session requirement.
 Linux ownership records use the clock-stable `/proc` starttime when it is available, because `ps` start times can drift on hosts such as WSL2 and would otherwise make a healthy worker look dead.
@@ -269,7 +270,7 @@ Over the plain SSH doctor bootstrap, it writes and reloads the applicable Firstm
 - `dev.firstmate.remote-job`.
 - The code root's Herdr agent, resolved as described below.
 
-Both are scoped with `LimitLoadToSessionType=Aqua` and bootstrapped in `gui/<uid>`.
+The Herdr agent remains Aqua-scoped and requires a GUI login even when the job worker is configured for Background.
 The Herdr agent applies only to the herdr backend; a rex-verified host needs only the remote-job worker there.
 The primary Firstmate code root keeps the `fm-remote` session and `dev.firstmate.herdr.fm-remote` launch-agent label.
 The doctor records that root as the service owner, and a different code root on the same account receives a separate, root-derived Herdr session and launch-agent label.

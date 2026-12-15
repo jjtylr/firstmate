@@ -109,13 +109,13 @@ start_worker() {
 case "${1:-}" in
   print)
     case "${2:-}" in
-      gui/*/dev.firstmate.remote-job)
+      "${FM_TEST_DOMAIN:-gui}"/*/dev.firstmate.remote-job)
         [ -f "$FM_TEST_LOADED" ] || exit 113
         printf 'path = %s\nprogram = %s\n' "$FM_TEST_PLIST" "$FM_TEST_WORKER"
         if pid=$(tracked_pid); then printf '\tpid = %s\n' "$pid"; fi
         printf 'label = dev.firstmate.remote-job\n'
         ;;
-      gui/[0-9]*) exit 0 ;;
+      "${FM_TEST_DOMAIN:-gui}"/[0-9]*) exit 0 ;;
       *) exit 113 ;;
     esac
     ;;
@@ -131,6 +131,7 @@ case "${1:-}" in
     fi
     ;;
   bootstrap)
+    [[ "$2" == "${FM_TEST_DOMAIN:-gui}"/* ]] || exit 113
     [ ! -f "$FM_TEST_LOADED" ] && [ ! -f "$FM_TEST_REMOVING" ] || { printf 'Bootstrap failed: 5: Input/output error\n' >&2; exit 5; }
     : > "$FM_TEST_LOADED"
     start_worker
@@ -433,5 +434,22 @@ fm_remote_job_wait_for_probe "$REMOTE_ROOT" "$ACCOUNT_HOME" \
   || fail 'launchd tracking and worker ownership diverged after async bootout cleanup'
 [ ! -e "$FM_TEST_REMOVING" ] || fail 'launchd removal remained pending after successful bootstrap'
 pass "Darwin reload waits for asynchronous bootout cleanup before bootstrap (${ELAPSED}s)"
+
+# In a fresh Background domain, bootstrap starts the worker without Aqua.
+uid=$(id -u)
+FM_TEST_ASYNC_BOOTOUT=0 launchctl bootout "gui/$uid/dev.firstmate.remote-job"
+mkdir -p "$ACCOUNT_HOME/.firstmate"
+: > "$ACCOUNT_HOME/.firstmate/remote-job-background"
+export FM_TEST_DOMAIN=user
+: > "$LAUNCH_LOG"
+fm_remote_job_ensure_worker "$REMOTE_ROOT" "$ACCOUNT_HOME" || fail "$FM_REMOTE_JOB_ERROR"
+fm_remote_job_launchagent_tracks "$REMOTE_ROOT" "$ACCOUNT_HOME" "$uid" "$(lock_owner)" \
+  || fail 'Background launchd does not track the serving worker'
+[ "$(/usr/libexec/PlistBuddy -c 'Print :LimitLoadToSessionType' "$FM_TEST_PLIST" 2>/dev/null ||
+  python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["LimitLoadToSessionType"])' "$FM_TEST_PLIST")" = Background ] \
+  || fail 'the installed plist does not select the Background session'
+assert_contains "$(<"$LAUNCH_LOG")" "bootstrap user/$uid " 'Background service bootstraps into the user domain'
+[ "$(launch_count kickstart)" -eq 0 ] || fail 'Background RunAtLoad was interrupted by kickstart'
+pass 'an opted-in account starts its worker with no Aqua domain'
 
 printf 'ALL TESTS PASSED\n'
