@@ -270,8 +270,9 @@ Over the plain SSH doctor bootstrap, it writes and reloads the applicable Firstm
 - `dev.firstmate.remote-job`.
 - The code root's Herdr agent, resolved as described below.
 
-The Herdr agent remains Aqua-scoped and requires a GUI login even when the job worker is configured for Background.
-The Herdr agent applies only to the herdr backend; a rex-verified host needs only the remote-job worker there.
+On macOS both agents use Aqua in `gui/<uid>` by default and require a GUI login.
+For a headless machine login, create `~/.firstmate/remote-job-background` as a regular file before the first job to run both agents in Background in `user/<uid>` without a GUI login.
+The Herdr agent applies only to the Herdr backend; with Rex the opt-in skips the GUI requirement for the job worker and does not change how the Rex server runs.
 The primary Firstmate code root keeps the `fm-remote` session and `dev.firstmate.herdr.fm-remote` launch-agent label.
 The doctor records that root as the service owner, and a different code root on the same account receives a separate, root-derived Herdr session and launch-agent label.
 [`bin/fm-remote-herdr-identity-lib.sh`](../bin/fm-remote-herdr-identity-lib.sh) owns that resolution, so readiness, launch, relaunch, and endpoint validation all name the same session for a code root.
@@ -297,8 +298,8 @@ It resolves that shell in this order, so the server inherits the account's own e
 3. `/bin/sh`.
 
 The `gui/<uid>` domain, not the login shell, is what gives that server and every pane it spawns the Aqua audit session and login-keychain access.
-A server born in any other session cannot read the login keychain.
-Every claude pane under such a server falls back to a stale plaintext credentials file and reports "Login expired".
+The login keychain is not reachable from Background.
+A mate running there must get every credential from files or from an explicit credential reference passed at launch, such as a Claude 1Password reference, never from the login keychain.
 
 ### How the guard converges on one server
 
@@ -329,7 +330,7 @@ Its limits:
 
 These steps are never automated and are always reported rather than silently attempted, because SSH cannot create a GUI session from nothing:
 
-- The first console login on that Mac, and automatic login in System Settings > Users & Groups when the machine runs headless and must come back on its own after a reboot.
+- For accounts using Aqua, the first console login on that Mac and, if needed after a reboot, automatic login in System Settings > Users & Groups.
 - FileVault, which holds a reboot at pre-boot authentication before any login session exists.
 - Installing any missing required tool that no safe wrapper can resolve.
 - Each worker runtime's own `/login`, and any keychain password prompt that login needs.

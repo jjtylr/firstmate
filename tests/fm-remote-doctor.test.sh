@@ -112,14 +112,14 @@ set -u
 printf '%s\n' "$*" >> "$FM_FAKE_LAUNCHCTL_LOG"
 domain=${2:-}
 label=${domain##*/}
-loaded="$FM_FAKE_STATE/loaded-$label"
+prefix=loaded
+case "$domain" in user/*) prefix=user-loaded ;; esac
+loaded="$FM_FAKE_STATE/$prefix-$label"
 case "${1:-}" in
   print)
     case "$domain" in
-      user/*/*)
-        [ -f "$FM_FAKE_STATE/user-loaded-$label" ] || exit 113
-        cat "$FM_FAKE_STATE/user-loaded-$label"
-        ;;
+      user/*/*) [ -f "$loaded" ] || exit 113; cat "$loaded" ;;
+      user/*) [ -f "$FM_FAKE_STATE/user-domain" ] || exit 113 ;;
       */dev.firstmate.herdr.fm-remote)
         [ -f "$loaded" ] || exit 113
         cat "$loaded"
@@ -143,13 +143,17 @@ case "${1:-}" in
     exit 0
     ;;
   bootstrap)
-    # launchd refuses a gui/<uid> domain that has no login session.
-    [ -f "$FM_FAKE_STATE/gui-session" ] || { printf 'Bootstrap failed: 5: Input/output error\n' >&2; exit 5; }
+    case "$domain" in
+      gui/*) domain_file=gui-session ;;
+      user/*) domain_file=user-domain ;;
+      *) exit 5 ;;
+    esac
+    [ -f "$FM_FAKE_STATE/$domain_file" ] || { printf 'Bootstrap failed: 5: Input/output error\n' >&2; exit 5; }
     [ ! -f "$loaded" ] || { printf 'Bootstrap failed: service already loaded\n' >&2; exit 5; }
     plist=${3:-}
     label=${plist##*/}
     label=${label%.plist}
-    loaded="$FM_FAKE_STATE/loaded-$label"
+    loaded="$FM_FAKE_STATE/$prefix-$label"
     [ ! -f "$loaded" ] || { printf 'Bootstrap failed: service already loaded\n' >&2; exit 5; }
     case "$label" in
       dev.firstmate.remote-job)
@@ -186,7 +190,7 @@ properties = runatload | inferred program
 EOF
         # A mate launch racing the repair lands its pane in the fresh server.
         [ ! -f "$FM_FAKE_STATE/panes-after-bootstrap" ] || cp "$FM_FAKE_STATE/panes-after-bootstrap" "$FM_FAKE_STATE/panes.json"
-        if [ ! -f "$FM_FAKE_STATE/bootstrap-does-not-start" ]; then
+        if [ "$prefix" = loaded ] && [ ! -f "$FM_FAKE_STATE/bootstrap-does-not-start" ]; then
           printf 'true\n' > "$FM_FAKE_STATE/herdr.running.$session"
           if [ "$session" = fm-remote ]; then printf 'true\n' > "$FM_FAKE_HERDR_RUNNING"; fi
           printf '%s\n' "$FM_FAKE_AQUA_PID" > "$FM_FAKE_STATE/socket-owner"
@@ -214,7 +218,7 @@ EOF
       dev.firstmate.remote-job) : ;;
       *)
         # The real job execs the guard, which stops a foreign server and
-        # becomes the Aqua-born owner; the fixture models that outcome. A
+        # becomes the launchd owner; the fixture models that outcome. A
         # forced kickstart kills the running server, and every pane with it.
         [ "$forced" -eq 0 ] || rm -f "$FM_FAKE_STATE/panes.json"
         case "$label" in
@@ -223,6 +227,10 @@ EOF
           *) session=fm-remote ;;
         esac
         printf '%s\n' "$FM_FAKE_AQUA_PID" > "$FM_FAKE_STATE/socket-owner"
+        if [ "$prefix" = user-loaded ]; then
+          [ -f "$loaded" ] || exit 113
+          printf 'pid = %s\n' "$FM_FAKE_AQUA_PID" >> "$loaded"
+        fi
         if [ -f "$FM_FAKE_STATE/kickstart-delay" ]; then
           cp "$FM_FAKE_STATE/kickstart-delay" "$FM_FAKE_STATE/herdr-delay"
         else
@@ -422,8 +430,8 @@ plist_first_value() { # <plist> <array-key>
   python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))[sys.argv[2]][0])' "$1" "$2"
 }
 
-assert_herdr_launch_agent_contract() { # <plist> <herdr-bin> [login-shell]
-  local plist=$1 herdr_bin=$2 expected_shell=${3:-$CASE_LOGIN_SHELL} json argv0 argv1 argv2 cmd
+assert_herdr_launch_agent_contract() { # <plist> <herdr-bin> [login-shell] [scope]
+  local plist=$1 herdr_bin=$2 expected_shell=${3:-$CASE_LOGIN_SHELL} scope=${4:-Aqua} json argv0 argv1 argv2 cmd
   json=$(python3 -c 'import json,plistlib,sys; print(json.dumps(plistlib.load(open(sys.argv[1], "rb"))))' "$plist") \
     || fail "could not parse $plist as a plist"
   argv0=$(printf '%s' "$json" | jq -r '.ProgramArguments[0]')
@@ -435,8 +443,8 @@ assert_herdr_launch_agent_contract() { # <plist> <herdr-bin> [login-shell]
   [ "$argv2" = -c ] || fail "ProgramArguments[2] is $argv2, not -c"
   [ "$cmd" = "exec '$GUARD' '$herdr_bin' 'fm-remote'" ] \
     || fail "ProgramArguments[3] is not exec of the guard with $herdr_bin for session fm-remote: $cmd"
-  [ "$(printf '%s' "$json" | jq -r '.LimitLoadToSessionType')" = Aqua ] \
-    || fail "LimitLoadToSessionType is not Aqua"
+  [ "$(printf '%s' "$json" | jq -r '.LimitLoadToSessionType')" = "$scope" ] \
+    || fail "LimitLoadToSessionType is not $scope"
   [ "$(printf '%s' "$json" | jq -r '.RunAtLoad')" = true ] \
     || fail "RunAtLoad is not true"
   [ "$(printf '%s' "$json" | jq -r '.KeepAlive.SuccessfulExit')" = false ] \
@@ -555,7 +563,57 @@ assert_not_contains "$DOCTOR_OUT" 'fix launchagent-loaded=applied:' "a second --
   "a second --fix re-bootstrapped a loaded launch agent"
 pass "--fix is idempotent once the host is ready"
 
+# --- a dedicated account can opt into Background without a GUI login --------
+
+new_case Darwin with-herdr no-gui
+touch "$CASE_STATE/user-domain"
+doctor --backend herdr
+expect_code 1 "$DOCTOR_RC" "a headless account without the opt-in passed"
+assert_contains "$DOCTOR_OUT" 'check gui-session=human: no Aqua login session' \
+  "a headless account without the opt-in did not require Aqua"
+: > "$CASE_HOME/.firstmate/remote-job-background"
+: > "$CASE_LAUNCHCTL_LOG"
+doctor --fix --automatic --backend herdr
+expect_code 0 "$DOCTOR_RC" "automatic repair did not ready the opted-in account: $DOCTOR_OUT"
+assert_contains "$DOCTOR_OUT" 'check gui-session=skip: the account opted into Background' \
+  "Background did not skip the GUI requirement"
+assert_contains "$DOCTOR_OUT" "check launchagent-loaded=ok: user/$(id -u)/$LABEL" \
+  "the doctor did not validate the loaded Background agent"
+assert_contains "$DOCTOR_OUT" 'check herdr-server=ok: session fm-remote is running in the Background launchd domain' \
+  "the doctor did not prove Background ownership"
+assert_herdr_launch_agent_contract "$CASE_PLIST" "$CASE_BIN/herdr" "$CASE_LOGIN_SHELL" Background
+[ "$(plist_value "$CASE_JOB_PLIST" LimitLoadToSessionType)" = Background ] \
+  || fail "the job worker and Herdr do not use the same scope"
+grep -Fxq "bootstrap user/$(id -u) $CASE_PLIST" "$CASE_LAUNCHCTL_LOG" \
+  || fail "the Herdr job was not bootstrapped into the user domain"
+grep -Fxq "kickstart user/$(id -u)/$LABEL" "$CASE_LAUNCHCTL_LOG" \
+  || fail "the repair relied on bootstrap alone"
+assert_no_regex ' gui/' "$CASE_LAUNCHCTL_LOG" "Background repair queried or changed the GUI domain"
+
+: > "$CASE_LAUNCHCTL_LOG"
+printf 'false\n' > "$CASE_HERDR_RUNNING"
+doctor --fix --automatic --backend herdr
+expect_code 0 "$DOCTOR_RC" "the stopped Background Herdr server was not restarted"
+grep -Fxq "kickstart user/$(id -u)/$LABEL" "$CASE_LAUNCHCTL_LOG" \
+  || fail "the restart did not use the loaded Background job"
+assert_no_regex '^(bootstrap|bootout) ' "$CASE_LAUNCHCTL_LOG" \
+  "automatic repair replaced a loaded Background job"
+pass "Background Herdr uses the same user domain as the worker for install, validation, and restart"
+
+new_case Darwin with-herdr no-gui
+: > "$CASE_HOME/.firstmate/remote-job-background"
+doctor --fix --backend herdr
+expect_code 1 "$DOCTOR_RC" "Background was reported ready without a user domain"
+assert_contains "$DOCTOR_OUT" 'check launchagent-domain=human: Background launchd domain' \
+  "the unavailable domain was not reported"
+[ "$(cat "$CASE_HERDR_RUNNING")" = false ] || fail "a stray Herdr server was started outside launchd"
+pass "without a user domain Background readiness refuses to start a stray server"
+
 # --- a non-session-leader server is a note, never a gap or a restart ---------
+
+new_case Darwin with-herdr gui
+doctor --fix
+expect_code 0 "$DOCTOR_RC" "could not set up the Aqua fixture: $DOCTOR_OUT"
 
 printf 'false\n' > "$CASE_STATE/detached-server-daemon"
 : > "$CASE_LAUNCHCTL_LOG"
@@ -1341,6 +1399,23 @@ assert_no_grep 'dev.firstmate.herdr' "$CASE_LAUNCHCTL_LOG" \
   "--fix bootstrapped a herdr launch agent on the rex backend"
 assert_no_dangerous_calls "the rex repair reached for auto-login, FileVault, or the keychain"
 pass "a rex-verified host checks rex, its persistent server, and the backend-independent worker"
+
+new_case Darwin no-herdr no-gui
+install_case_rex
+touch "$CASE_STATE/user-domain"
+doctor --backend rex
+expect_code 1 "$DOCTOR_RC" "headless Rex was ready without the opt-in"
+assert_contains "$DOCTOR_OUT" 'check gui-session=human: no Aqua login session' \
+  "Rex did not gate on Aqua by default"
+: > "$CASE_HOME/.firstmate/remote-job-background"
+: > "$CASE_LAUNCHCTL_LOG"
+doctor --backend rex --fix
+expect_code 0 "$DOCTOR_RC" "Rex did not skip Aqua with the opt-in: $DOCTOR_OUT"
+assert_contains "$DOCTOR_OUT" 'check gui-session=skip: the account opted into Background' \
+  "Rex did not report skipping the GUI check"
+assert_no_regex ' gui/|dev\.firstmate\.herdr' "$CASE_LAUNCHCTL_LOG" \
+  "Background Rex touched the GUI domain or the Herdr service"
+pass "headless Rex skips Aqua only with the opt-in and leaves Herdr alone"
 
 # A host offering both backends still verifies the default under `any`.
 new_case Darwin with-herdr gui

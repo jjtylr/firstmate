@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # launchd exec target for a Firstmate-owned remote Herdr agent: make the
-# Aqua login session own its configured Herdr server session.
+# configured launchd domain own its Herdr server session.
 # The primary root uses dev.firstmate.herdr.fm-remote and fm-remote; additional
 # roots receive root-derived labels and session names.
 #
@@ -9,11 +9,9 @@
 #
 # bin/fm-remote-doctor.sh renders the launch agent as the account's login
 # shell running `exec <this script> <herdr> <session>` with
-# LimitLoadToSessionType=Aqua, RunAtLoad, KeepAlive={SuccessfulExit=false},
-# and ThrottleInterval=10, then bootstraps it into gui/<uid>. That domain, not
-# the login shell, is what gives this process and every server it execs the
-# Aqua audit session and login-keychain access; the login shell only gives the
-# server the account's own environment.
+# RunAtLoad, KeepAlive={SuccessfulExit=false}, and ThrottleInterval=10.
+# The doctor owns the session scope; the guard uses the same account opt-in
+# to decide which domain may own the server.
 # `herdr server` stays in the foreground under launchd, as verified in
 # docs/verification/runtime-backends.md under "fm-remote server birth and login-keychain access", so the final exec provides the complete supervision lifecycle.
 #
@@ -22,8 +20,8 @@
 # for a retry after the throttle interval):
 #   no server owns the session socket  -> exec `herdr server --session <s>`
 #                                          (foreground, launchd-supervised)
-#   the owner was born in the Aqua session (launchd or the Aqua remote-job
-#   worker)                            -> exit 0, leave it alone
+#   the owner was born in the configured domain
+#                                       -> exit 0, leave it alone
 #   the owner was born anywhere else (an SSH remote attach, a shell over
 #   ssh/mosh, or a birth it cannot prove), and the operator's
 #   fm-remote-doctor.sh --fix authorized this start
@@ -63,6 +61,18 @@ SESSION=$2
 [ -n "$SESSION" ] || usage
 command -v jq >/dev/null 2>&1 || { printf 'fm-remote-herdr-guard: jq does not resolve on the launch agent PATH\n' >&2; exit 1; }
 STOP_WAIT_TENTHS=${FM_REMOTE_HERDR_GUARD_STOP_WAIT_TENTHS:-50}
+SCOPE=$(fm_remote_job_launchagent_session "${HOME:-}")
+BIRTH_SESSION='the Aqua login session'
+FOREIGN_NOTE='; its panes cannot reach the login keychain'
+BACKGROUND_JOB=
+if [ "$SCOPE" = Background ]; then
+  BIRTH_SESSION='the Background launchd domain'
+  FOREIGN_NOTE=
+  uid=$(id -u 2>/dev/null) || uid=
+  if [ -n "$uid" ]; then
+    BACKGROUND_JOB="user/$uid/dev.firstmate.herdr.$SESSION"
+  fi
+fi
 
 log() { printf 'fm-remote-herdr-guard: %s\n' "$*"; }
 
@@ -94,11 +104,11 @@ elif [ -z "$OWNER" ]; then
   log "session $SESSION is running but no herdr process could be proven to own ${SOCKET:-its socket}"
   BIRTH=unknown
 else
-  BIRTH=$(fm_remote_herdr_owner_birth "$OWNER")
+  BIRTH=$(fm_remote_herdr_owner_birth "$OWNER" "$BACKGROUND_JOB")
 fi
 
-if fm_remote_herdr_birth_is_aqua "$BIRTH"; then
-  log "session $SESSION is served by pid $OWNER born in the Aqua login session ($BIRTH); nothing to do"
+if fm_remote_herdr_birth_matches "$BIRTH" "$SCOPE"; then
+  log "session $SESSION is served by pid $OWNER born in $BIRTH_SESSION ($BIRTH); nothing to do"
   exit 0
 fi
 
@@ -115,11 +125,11 @@ takeover_authorized() {
 }
 
 if ! takeover_authorized; then
-  log "session $SESSION is served by ${OWNER:+pid }${OWNER:-an unproven process} born outside the Aqua login session ($BIRTH); leaving it alone, because only the operator's fm-remote-doctor.sh --fix authorizes a takeover"
+  log "session $SESSION is served by ${OWNER:+pid }${OWNER:-an unproven process} born outside $BIRTH_SESSION ($BIRTH); leaving it alone, because only the operator's fm-remote-doctor.sh --fix authorizes a takeover"
   exit 0
 fi
 
-log "session $SESSION is served by ${OWNER:+pid }${OWNER:-an unproven process} born outside the Aqua login session ($BIRTH); its panes cannot reach the login keychain, taking the session over"
+log "session $SESSION is served by ${OWNER:+pid }${OWNER:-an unproven process} born outside $BIRTH_SESSION ($BIRTH)$FOREIGN_NOTE, taking the session over"
 HERDR_SESSION="$SESSION" "$HERDR_BIN" server stop --session "$SESSION" >/dev/null 2>&1 \
   || log "herdr server stop for session $SESSION did not succeed; waiting for the socket anyway"
 i=0

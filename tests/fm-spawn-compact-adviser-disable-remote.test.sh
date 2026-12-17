@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tests/fm-spawn-compact-adviser-disable-remote.test.sh - the compact-adviser
-# kill switch must reach a second mate that Firstmate launches on another host.
+# kill switch must reach a second mate that Firstmate launches on another host,
+# but spawn must not launch at all if remote readiness refuses it.
 #
 # A remote second mate never reaches the local spawn path covered by
 # tests/fm-spawn-compact-adviser-disable.test.sh: bin/fm-spawn.sh routes it
@@ -77,6 +78,10 @@ cd "$FM_FAKE_REMOTE_CWD" || exit 93
 # would inspect the RUNNER's own account; tests/fm-remote-doctor.test.sh owns
 # the doctor's behavior against controlled account fixtures.
 if printf '%s' "$4" | base64 --decode 2>/dev/null | tr '\0' '\n' | head -1 | grep -q '^fm-remote-doctor.sh$'; then
+  if [ "${FM_FAKE_DOCTOR_NO_GUI:-0}" = 1 ]; then
+    printf 'check gui-session=human: no Aqua login session exists\n'
+    exit 1
+  fi
   printf 'ok: remote second-mate readiness confirmed on this host\n'
   exit 0
 fi
@@ -154,6 +159,16 @@ replay_remote_launch() {  # <full|bare>
     /bin/sh -c "$launch
 printf 'pane-shell=%s\\n' \"\$COMPACT_ADVISER_DISABLE\""
 }
+
+# The launch path must honor the doctor's Aqua refusal, not bypass it.
+: > "$HERDR_LOG"
+if FM_FAKE_DOCTOR_NO_GUI=1 remote_env "$ROOT/bin/fm-spawn.sh" ios --secondmate --backend herdr \
+  >"$TMP_ROOT/spawn-no-gui.out" 2>&1; then
+  fail "remote spawn proceeded when the doctor still required Aqua"
+fi
+assert_grep 'no Aqua login session' "$TMP_ROOT/spawn-no-gui.out" "spawn discarded the doctor's refusal"
+[ ! -s "$HERDR_LOG" ] || fail "remote spawn reached Herdr after readiness refused it"
+pass "remote spawn refuses when the doctor still requires an Aqua session"
 
 # --- the remote route delivers the switch, allowlist absent -----------------
 run_remote_launch 'allowlist absent'
