@@ -16,29 +16,23 @@
 # 2ndmate-<id>-<hash> session. --backend names the one to verify; the default
 # `any` resolves herdr when its CLI is present, then
 # rex, so a host offering both is still verified for the default backend. On
-# the Herdr backend the account needs the Firstmate-owned Aqua Herdr agent plus
-# the sibling dev.firstmate.remote-job worker that runs normal fm-on commands
-# through the remote job worker. On darwin, the separate Herdr agent still runs
-# bin/fm-remote-herdr-guard.sh through the remote account's login shell
-# (`-l -c`) so the server inherits the account's own environment; the
-# gui/<uid> launchd domain it is bootstrapped into, not the shell, is what
-# gives the server and its panes the Aqua audit session and login-keychain
-# access. The guard execs the server in the foreground under launchd, leaves an
-# Aqua-born server alone, and takes the session over from a server born
-# outside that session (an SSH remote attach wins the socket at boot) only when
-# the operator's --fix authorizes it, because such a server's panes cannot read
-# the login keychain;
+# the Herdr backend the account needs the Firstmate-owned Herdr agent plus
+# the sibling dev.firstmate.remote-job worker that runs normal fm-on commands.
+# On macOS both agents use Aqua in gui/<uid> by default. The remote-job
+# Background opt-in selects user/<uid> for both and skips the GUI check on
+# either backend. Only Aqua provides login-keychain access. The Herdr agent
+# runs bin/fm-remote-herdr-guard.sh through the account's login shell (-l -c).
+# The guard execs the server in the foreground under launchd and takes over
+# from a foreign server only when the operator's --fix authorizes it;
 # bin/fm-remote-herdr-owner-lib.sh owns that birth test. On the Rex backend the
 # account instead needs a rex CLI and a persistent `rex server start` server on
 # the account's personal unix socket, which is detached from every SSH session;
 # --fix may run `rex server start` when no server answers, but never installs
 # the CLI and never stops or restarts an answering server: an exit-when-empty
-# server is a human gap that needs an operator-scheduled restart. The remote job
-# worker is backend-independent, so its Aqua login-session requirement is
-# checked under either backend. Doctor remains invokable over the plain-SSH
-# bootstrap path to inspect and repair that worker. SSH cannot create an Aqua
-# session, so a host with no GUI login is a human gap rather than something
-# --fix attempts to bypass.
+# server is a human gap that needs an operator-scheduled restart. Doctor
+# remains invokable over the plain-SSH bootstrap path to inspect and repair
+# the worker. Without the opt-in, no GUI login is a human gap: SSH cannot
+# create an Aqua session.
 #
 # Line protocol, one fact per line, stable for script consumers:
 #   mode=check|fix
@@ -75,7 +69,7 @@
 # reports everything else as an operator action. It may adopt a legacy owner
 # only when its launch-agent guard proves the current root, and that adoption
 # writes metadata without restarting the service. It also writes and reloads
-# the owned Aqua agents,
+# the owned launch agents,
 # starts the Linux workers where no Aqua agent applies, starts a persistent rex
 # server when that backend needs one and none answers, recreates the entrypoint
 # symlink, and may add an owned ~/.local/bin wrapper for a required tool it can
@@ -181,6 +175,22 @@ LAUNCH_AGENT_LOG="$LAUNCH_AGENT_LOG_DIR/$LAUNCH_AGENT_LABEL.log"
 
 PLATFORM=$(fm_remote_job_platform)
 UID_NUM=$(id -u 2>/dev/null) || UID_NUM=
+LAUNCH_AGENT_SCOPE=Aqua
+LAUNCH_AGENT_DOMAIN="gui/$UID_NUM"
+LAUNCH_DOMAIN_CHECK=gui-session
+HERDR_BIRTH_SESSION='the Aqua login session'
+HERDR_FOREIGN_NOTE=', so its panes cannot reach the login keychain'
+HERDR_BACKGROUND_JOB=
+if [ "$PLATFORM" = darwin ] && [ "$(fm_remote_job_launchagent_session "${HOME:-}")" = Background ]; then
+  LAUNCH_AGENT_SCOPE=Background
+  LAUNCH_AGENT_DOMAIN="user/$UID_NUM"
+  LAUNCH_DOMAIN_CHECK=launchagent-domain
+  HERDR_BIRTH_SESSION='the Background launchd domain'
+  HERDR_FOREIGN_NOTE=
+  if [ -n "$UID_NUM" ]; then
+    HERDR_BACKGROUND_JOB="$LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL"
+  fi
+fi
 
 CHECK_NAMES=()
 CHECK_VALUES=()
@@ -296,7 +306,7 @@ herdr_service_mutation_blocked() {
 
 launch_agent_job_loaded() {
   [ -n "$UID_NUM" ] && command -v launchctl >/dev/null 2>&1 \
-    && launchctl print "gui/$UID_NUM/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1
+    && launchctl print "$LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1
 }
 
 # Replacing the launch agent boots out a loaded job, which launchd may restart
@@ -319,7 +329,7 @@ herdr_blocked_action() {
 }
 
 # Birth of the process serving the session, as the guard classifies it:
-# prints "<birth> <pid>" (launchd, worker, ssh, or unknown), "unproven" when
+# prints "<birth> <pid>", "unproven" when
 # no herdr process can be shown to hold the socket, or "nolsof" when lsof does
 # not resolve. bin/fm-remote-herdr-owner-lib.sh owns the markers.
 herdr_server_birth() {
@@ -334,26 +344,26 @@ herdr_server_birth() {
     printf 'unproven\n'
     return 0
   fi
-  birth=$(fm_remote_herdr_owner_birth "$owner")
+  birth=$(fm_remote_herdr_owner_birth "$owner" "$HERDR_BACKGROUND_JOB")
   printf '%s %s\n' "$birth" "$owner"
 }
 
-# On darwin the session is ready only when its server was born in the Aqua
-# login session; elsewhere any running server is.
-herdr_server_aqua_owned() {
+# On darwin require birth in the configured domain; elsewhere any running
+# server suffices.
+herdr_server_expected_birth() {
   local birth
   herdr_server_running || return 1
   [ "$PLATFORM" = darwin ] || return 0
   birth=$(herdr_server_birth)
-  fm_remote_herdr_birth_is_aqua "${birth%% *}"
+  fm_remote_herdr_birth_matches "${birth%% *}" "$LAUNCH_AGENT_SCOPE"
 }
 
-launch_agent_is_aqua() {
+launch_agent_scope_matches() {
   local stripped
   [ -f "$LAUNCH_AGENT_PLIST" ] && [ ! -L "$LAUNCH_AGENT_PLIST" ] || return 1
   stripped=$(tr -d ' \t\r\n' < "$LAUNCH_AGENT_PLIST" 2>/dev/null) || return 1
   case "$stripped" in
-    *'<key>LimitLoadToSessionType</key><string>Aqua</string>'*) return 0 ;;
+    *"<key>LimitLoadToSessionType</key><string>$LAUNCH_AGENT_SCOPE</string>"*) return 0 ;;
   esac
   return 1
 }
@@ -398,8 +408,8 @@ resolve_launch_agent_shell() {
 }
 
 # Login-shell command that execs the Firstmate-owned guard, which in turn execs
-# the resolved herdr so launchd keeps one foreground process in the Aqua
-# session, or exits 0 when an Aqua-born server already owns the session.
+# the resolved herdr so launchd keeps one foreground process, or exits 0
+# when an owner born in the configured domain already serves the session.
 # KeepAlive={SuccessfulExit=false} is load-bearing for that exit: an
 # unconditional KeepAlive would respawn the job every throttle interval
 # forever while a foreign server holds the socket, exactly the loop this guard
@@ -434,7 +444,7 @@ render_launch_agent() { # <resolved-herdr-path> <resolved-login-shell>
 		<string>$exec_cmd</string>
 	</array>
 	<key>LimitLoadToSessionType</key>
-	<string>Aqua</string>
+	<string>$LAUNCH_AGENT_SCOPE</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -465,7 +475,7 @@ launch_agent_contract_matches() { # <resolved-login-shell>
 launch_agent_loaded_contract_matches() { # <resolved-login-shell>
   local shell=$1 loaded herdr_bin exec_compact shell_compact plist_compact log_compact args
   herdr_bin=$(command -v herdr 2>/dev/null) || return 1
-  loaded=$(launchctl print "gui/$UID_NUM/$LAUNCH_AGENT_LABEL" 2>/dev/null) || return 1
+  loaded=$(launchctl print "$LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL" 2>/dev/null) || return 1
   loaded=$(printf '%s' "$loaded" | tr -d ' \t\r\n') || return 1
   exec_compact=$(launch_agent_exec_command "$herdr_bin" | tr -d ' \t\r\n') || return 1
   shell_compact=$(printf '%s' "$shell" | tr -d ' \t\r\n') || return 1
@@ -868,6 +878,10 @@ start_rex_server() {
 }
 
 check_gui_session() {
+  if [ "$LAUNCH_AGENT_SCOPE" = Background ] && { [ "$DOCTOR_BACKEND" = herdr ] || [ "$DOCTOR_BACKEND" = rex ]; }; then
+    record gui-session "skip: the account opted into Background"
+    return 0
+  fi
   if [ "$PLATFORM" != darwin ]; then
     record gui-session "skip: no Aqua login session applies on $PLATFORM"
     return 0
@@ -898,6 +912,14 @@ check_launch_agent() { # <resolved-login-shell>
     record launchagent-loaded "skip: launch agents apply only on darwin"
     return 0
   fi
+  if [ "$LAUNCH_AGENT_SCOPE" = Background ]; then
+    if [ -n "$UID_NUM" ] && fm_remote_job_launchagent_domain_available "$LAUNCH_AGENT_DOMAIN"; then
+      record launchagent-domain "ok: $LAUNCH_AGENT_DOMAIN"
+    else
+      record launchagent-domain "human: Background launchd domain $LAUNCH_AGENT_DOMAIN is unavailable" \
+        "connect directly over SSH as the remote account and check launchctl print user/<uid>"
+    fi
+  fi
   if [ -f "$LAUNCH_AGENT_PLIST" ] && [ ! -L "$LAUNCH_AGENT_PLIST" ]; then
     if launch_agent_contract_matches "$shell"; then
       record launchagent "ok: $LAUNCH_AGENT_PLIST matches the Firstmate-owned contract"
@@ -908,14 +930,14 @@ check_launch_agent() { # <resolved-login-shell>
       record launchagent "fixable: $LAUNCH_AGENT_PLIST does not match the current Firstmate-owned contract" \
         "rerun this command with --fix to rewrite its label, program arguments, session scope, restart policy, and log paths"
     fi
-    if launch_agent_is_aqua; then
-      record launchagent-scope "ok: LimitLoadToSessionType=Aqua"
+    if launch_agent_scope_matches; then
+      record launchagent-scope "ok: LimitLoadToSessionType=$LAUNCH_AGENT_SCOPE"
     elif launch_agent_replace_blocked; then
       record launchagent-scope "human: cannot repair the session scope because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
         "$(herdr_blocked_action)"
     else
-      record launchagent-scope "fixable: $LAUNCH_AGENT_PLIST is not scoped to the Aqua login session" \
-        "rerun this command with --fix to rewrite it with LimitLoadToSessionType=Aqua"
+      record launchagent-scope "fixable: $LAUNCH_AGENT_PLIST is not scoped to $HERDR_BIRTH_SESSION" \
+        "rerun this command with --fix to rewrite it with LimitLoadToSessionType=$LAUNCH_AGENT_SCOPE"
     fi
   elif launch_agent_replace_blocked; then
     record launchagent "human: no launch agent at $LAUNCH_AGENT_PLIST; cannot claim or reload session $HERDR_SESSION_NAME because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
@@ -932,30 +954,34 @@ check_launch_agent() { # <resolved-login-shell>
 check_launch_agent_loaded() { # <resolved-login-shell>
   local shell=$1
   if [ -z "$UID_NUM" ] || ! command -v launchctl >/dev/null 2>&1; then
-    record launchagent-loaded "human: the launch agent domain gui/<uid> cannot be inspected on this account" \
+    record launchagent-loaded "human: the launch agent domain ${LAUNCH_AGENT_DOMAIN%%/*}/<uid> cannot be inspected on this account" \
       "restore launchctl and a readable account uid, then rerun this command"
     return 0
   fi
-  if launchctl print "gui/$UID_NUM/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1; then
+  if launch_agent_job_loaded; then
     if launch_agent_loaded_contract_matches "$shell"; then
-      record launchagent-loaded "ok: gui/$UID_NUM/$LAUNCH_AGENT_LABEL matches the effective contract"
+      record launchagent-loaded "ok: $LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL matches the effective contract"
     elif launch_agent_replace_blocked; then
-      record launchagent-loaded "human: cannot reload gui/$UID_NUM/$LAUNCH_AGENT_LABEL because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
+      record launchagent-loaded "human: cannot reload $LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
         "$(herdr_blocked_action)"
     else
-      record launchagent-loaded "fixable: gui/$UID_NUM/$LAUNCH_AGENT_LABEL does not match the effective Firstmate-owned contract" \
+      record launchagent-loaded "fixable: $LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL does not match the effective Firstmate-owned contract" \
         "rerun this command with --fix to replace the loaded job with the current launch-agent contract"
     fi
     return 0
   fi
-  if check_is_ok gui-session; then
+  if check_is_ok "$LAUNCH_DOMAIN_CHECK"; then
     if herdr_service_mutation_blocked; then
       record launchagent-loaded "human: cannot load $LAUNCH_AGENT_LABEL because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
         "$(herdr_blocked_action)"
     else
-      record launchagent-loaded "fixable: $LAUNCH_AGENT_LABEL is not loaded into gui/$UID_NUM" \
+      record launchagent-loaded "fixable: $LAUNCH_AGENT_LABEL is not loaded into $LAUNCH_AGENT_DOMAIN" \
         "rerun this command with --fix to bootstrap and start it"
     fi
+    return 0
+  fi
+  if [ "$LAUNCH_AGENT_SCOPE" = Background ]; then
+    record launchagent-loaded "skip: the Background launchd domain is unavailable"
     return 0
   fi
   record launchagent-loaded "human: $LAUNCH_AGENT_LABEL cannot be loaded because gui/$UID_NUM has no login session" \
@@ -968,7 +994,7 @@ check_launch_agent_loaded() { # <resolved-login-shell>
 # never needs a saved machine, so this is a note rather than a gap. Its only
 # repair keeps every pane: a live handoff, whose replacement herdr starts as a
 # session leader, held behind the replacement marker that
-# fm_backend_herdr_server_ensure honors; never a stop. On darwin the Aqua launch
+# fm_backend_herdr_server_ensure honors; never a stop. On darwin the launch
 # agent's job owns the server, and launchd keeps its jobs in launchd's own
 # session, so no Firstmate repair applies there.
 check_herdr_detached() {
@@ -978,7 +1004,7 @@ check_herdr_detached() {
   [ "$detached" = false ] || return 0
   if [ "$PLATFORM" = darwin ]; then
     record herdr-detached "note: session $HERDR_SESSION_NAME's server does not lead its own session (detached_server_daemon=false), so herdr machine add refuses this host as a saved SSH machine; second-mate readiness is unaffected" \
-      "none for second mates; launchd keeps the Aqua launch agent's server in its own session, and a live handoff would move the server out of that job, so Firstmate offers no repair here"
+      "none for second mates; launchd keeps the $LAUNCH_AGENT_SCOPE launch agent's server in its own session, and a live handoff would move the server out of that job, so Firstmate offers no repair here"
     return 0
   fi
   socket=$(printf '%s' "$status" | jq -r '.server.socket // empty' 2>/dev/null) || socket=
@@ -1018,13 +1044,14 @@ check_herdr_server() {
     fi
     local birth
     birth=$(herdr_server_birth)
+    if fm_remote_herdr_birth_matches "${birth%% *}" "$LAUNCH_AGENT_SCOPE"; then
+      record herdr-server "ok: session $HERDR_SESSION_NAME is running in $HERDR_BIRTH_SESSION (pid ${birth#* }, ${birth%% *})"
+      return 0
+    fi
     case "$birth" in
-      launchd\ *|worker\ *)
-        record herdr-server "ok: session $HERDR_SESSION_NAME is running in the Aqua login session (pid ${birth#* }, ${birth%% *})"
-        ;;
       nolsof)
         record herdr-server "human: session $HERDR_SESSION_NAME is running but lsof does not resolve, so its server's birth cannot be proven" \
-          "install lsof on that account so the launch agent and this check can tell an Aqua-born server from one started over SSH"
+          "install lsof on that account so the launch agent and this check can tell a server born in $HERDR_BIRTH_SESSION from one started over SSH"
         ;;
       unproven)
         if herdr_service_mutation_blocked; then
@@ -1037,19 +1064,23 @@ check_herdr_server() {
         ;;
       *)
         if herdr_service_mutation_blocked; then
-          record herdr-server "human: session $HERDR_SESSION_NAME is served by pid ${birth#* } born outside the Aqua login session (${birth%% *}), so its panes cannot reach the login keychain; takeover is refused because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
+          record herdr-server "human: session $HERDR_SESSION_NAME is served by pid ${birth#* } born outside $HERDR_BIRTH_SESSION (${birth%% *})$HERDR_FOREIGN_NOTE; takeover is refused because $HERDR_SERVICE_BLOCK_REASON (owner: ${HERDR_OWNER_ROOT:-unknown})" \
             "$(herdr_blocked_action)"
         else
-          record herdr-server "fixable: session $HERDR_SESSION_NAME is served by pid ${birth#* } born outside the Aqua login session (${birth%% *}), so its panes cannot reach the login keychain" \
+          record herdr-server "fixable: session $HERDR_SESSION_NAME is served by pid ${birth#* } born outside $HERDR_BIRTH_SESSION (${birth%% *})$HERDR_FOREIGN_NOTE" \
             "rerun this command with --fix so the launch agent takes the session over"
         fi
         ;;
     esac
     return 0
   fi
-  if [ "$PLATFORM" = darwin ] && ! check_is_ok gui-session; then
-    record herdr-server "human: the herdr server for session $HERDR_SESSION_NAME is not running and there is no GUI login session to start it in" \
-      "close the login-session gap first; a server started over SSH would not belong to an Aqua session"
+  if [ "$PLATFORM" = darwin ] && ! check_is_ok "$LAUNCH_DOMAIN_CHECK"; then
+    if [ "$LAUNCH_AGENT_SCOPE" = Background ]; then
+      record herdr-server "skip: the Background launchd domain is unavailable"
+    else
+      record herdr-server "human: the herdr server for session $HERDR_SESSION_NAME is not running and there is no GUI login session to start it in" \
+        "close the login-session gap first; a server started over SSH would not belong to an Aqua session"
+    fi
     return 0
   fi
   record herdr-server "fixable: the herdr server for session $HERDR_SESSION_NAME is not running" \
@@ -1105,7 +1136,7 @@ run_checks() { # <resolved-login-shell>
   check_gui_session
   check_remote_job_worker
   # Backend infrastructure is checked only for the selected backend: herdr
-  # needs the Aqua-owned fm-remote server, rex needs a persistent personal rex
+  # needs the launchd-owned fm-remote server, rex needs a persistent personal rex
   # server, and the no-backend gap has nothing further to prove.
   case "$DOCTOR_BACKEND" in
     herdr)
@@ -1200,7 +1231,7 @@ write_launch_agent() { # <resolved-login-shell>
     fix_report launchagent failed "cannot publish $LAUNCH_AGENT_PLIST"
     return 1
   fi
-  fix_report launchagent applied "wrote the Aqua-scoped $LAUNCH_AGENT_LABEL launch agent running $(launch_agent_guard_path) for $herdr_bin via $shell -l -c"
+  fix_report launchagent applied "wrote the $LAUNCH_AGENT_SCOPE-scoped $LAUNCH_AGENT_LABEL launch agent running $(launch_agent_guard_path) for $herdr_bin via $shell -l -c"
 }
 
 # Reload rather than plain bootstrap so a rewritten plist replaces a stale
@@ -1229,12 +1260,12 @@ reload_launch_agent() { # <check-to-report-under>
     return 1
   fi
   authorize_guard_takeover
-  [ "$AUTOMATIC" -eq 1 ] || launchctl bootout "gui/$UID_NUM/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 || true
-  if ! out=$(launchctl bootstrap "gui/$UID_NUM" "$LAUNCH_AGENT_PLIST" 2>&1); then
-    fix_report "$report" failed "launchctl bootstrap gui/$UID_NUM refused: ${out:-no diagnostic}"
+  [ "$AUTOMATIC" -eq 1 ] || launchctl bootout "$LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 || true
+  if ! out=$(launchctl bootstrap "$LAUNCH_AGENT_DOMAIN" "$LAUNCH_AGENT_PLIST" 2>&1); then
+    fix_report "$report" failed "launchctl bootstrap $LAUNCH_AGENT_DOMAIN refused: ${out:-no diagnostic}"
     rc=1
   else
-    kickstart_launch_agent "$report" "bootstrapped and started $LAUNCH_AGENT_LABEL in gui/$UID_NUM" || rc=1
+    kickstart_launch_agent "$report" "bootstrapped and started $LAUNCH_AGENT_LABEL in $LAUNCH_AGENT_DOMAIN" || rc=1
   fi
   revoke_guard_takeover
   return "$rc"
@@ -1257,19 +1288,19 @@ start_launch_agent() { # <check-to-report-under>
     return 1
   fi
   authorize_guard_takeover
-  kickstart_launch_agent "$report" "started the loaded $LAUNCH_AGENT_LABEL in gui/$UID_NUM" || rc=1
+  kickstart_launch_agent "$report" "started the loaded $LAUNCH_AGENT_LABEL in $LAUNCH_AGENT_DOMAIN" || rc=1
   revoke_guard_takeover
   return "$rc"
 }
 
 kickstart_launch_agent() { # <check-to-report-under> <applied-text>
   local report=$1 out
-  if ! out=$(launchctl kickstart "gui/$UID_NUM/$LAUNCH_AGENT_LABEL" 2>&1); then
-    fix_report "$report" failed "launchctl kickstart gui/$UID_NUM/$LAUNCH_AGENT_LABEL refused: ${out:-no diagnostic}"
+  if ! out=$(launchctl kickstart "$LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL" 2>&1); then
+    fix_report "$report" failed "launchctl kickstart $LAUNCH_AGENT_DOMAIN/$LAUNCH_AGENT_LABEL refused: ${out:-no diagnostic}"
     return 1
   fi
   if ! wait_for_herdr_server; then
-    fix_report "$report" failed "the herdr server for session $HERDR_SESSION_NAME did not come up inside the Aqua launch agent within 10s"
+    fix_report "$report" failed "the herdr server for session $HERDR_SESSION_NAME did not come up inside the $LAUNCH_AGENT_SCOPE launch agent within 10s"
     return 1
   fi
   fix_report "$report" applied "$2"
@@ -1278,7 +1309,7 @@ kickstart_launch_agent() { # <check-to-report-under> <applied-text>
 wait_for_herdr_server() {
   local i=0
   while [ "$i" -lt 20 ]; do
-    herdr_server_aqua_owned && return 0
+    herdr_server_expected_birth && return 0
     i=$((i + 1))
     sleep 0.5
   done
@@ -1339,8 +1370,8 @@ apply_fixes() { # <resolved-login-shell>
         launch_agent_written=1
         write_launch_agent "$shell" || continue
         # A freshly written plist runs nothing until it is (re)loaded, and only
-        # an existing GUI session can hold it.
-        check_is_ok gui-session || continue
+        # an existing launchd domain can hold it.
+        check_is_ok "$LAUNCH_DOMAIN_CHECK" || continue
         launch_agent_reloaded=1
         reload_launch_agent launchagent-loaded || true
         ;;
@@ -1351,9 +1382,9 @@ apply_fixes() { # <resolved-login-shell>
         ;;
       herdr-server)
         # On darwin the launch agent owns the server, so restart it through
-        # launchd rather than starting a stray one outside the Aqua session. A
+        # launchd rather than starting a stray one outside its domain. A
         # reload earlier in this same pass has already done that.
-        if [ "$PLATFORM" = darwin ] && [ -f "$LAUNCH_AGENT_PLIST" ] && check_is_ok gui-session; then
+        if [ "$PLATFORM" = darwin ] && [ -f "$LAUNCH_AGENT_PLIST" ] && check_is_ok "$LAUNCH_DOMAIN_CHECK"; then
           [ "$launch_agent_reloaded" -eq 0 ] || continue
           launch_agent_reloaded=1
           if check_is_ok launchagent-loaded; then
@@ -1363,6 +1394,7 @@ apply_fixes() { # <resolved-login-shell>
           fi
           continue
         fi
+        [ "$LAUNCH_AGENT_SCOPE" != Background ] || continue
         start_herdr_server || true
         ;;
       herdr-owner)

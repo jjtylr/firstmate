@@ -139,7 +139,9 @@ CASE_N=0
 new_case() { # [running|stopped]
   CASE_N=$((CASE_N + 1))
   CASE_STATE="$TMP_ROOT/case$CASE_N"
-  mkdir -p "$CASE_STATE"
+  CASE_HOME="$CASE_STATE/home"
+  mkdir -p "$CASE_HOME/.firstmate"
+  TAKEOVER_MARKER="$CASE_HOME/.firstmate/remote-herdr-takeover-$SESSION"
   CASE_LOG="$CASE_STATE/herdr.log"
   : > "$CASE_LOG"
   CASE_RUNNING="$CASE_STATE/running"
@@ -160,7 +162,7 @@ load_job() { # <gui|user> <label> [pid]
 guard() { # [extra env assignments...]
   set +e
   GUARD_OUT=$(
-    env -i PATH="$CASE_PATH" HOME="$TMP_ROOT" \
+    env -i PATH="$CASE_PATH" HOME="$CASE_HOME" \
       FM_FAKE_STATE="$CASE_STATE" FM_FAKE_HERDR_LOG="$CASE_LOG" FM_FAKE_HERDR_RUNNING="$CASE_RUNNING" \
       FM_FAKE_SOCKET_OWNER="$CASE_OWNER" FM_FAKE_HERDR_SOCKET="$CASE_SOCKET" \
       FM_HOLDER_JQ="$HOLDER_JQ" \
@@ -172,7 +174,6 @@ guard() { # [extra env assignments...]
 }
 
 herdr_calls() { cat "$CASE_LOG"; }
-TAKEOVER_MARKER="$TMP_ROOT/.firstmate/remote-herdr-takeover-$SESSION"
 # authorize [pid]: construct the doctor/guard two-line authorization protocol.
 # shellcheck source=bin/fm-remote-job-lib.sh
 . "$ROOT/bin/fm-remote-job-lib.sh"
@@ -261,6 +262,32 @@ assert_not_contains "$(herdr_calls)" 'server stop' "the guard stopped a gui-doma
 assert_contains "$GUARD_OUT" "pid $WORKER_PID born in the Aqua login session (worker)" \
   "the guard did not name the worker owner"
 pass "launchd and worker markers require gui-domain launchctl proof"
+
+# Keep the same PID and launchd job, and vary only the account's opt-in.
+new_case running
+printf '%s\n' "$BACKGROUND_PID" > "$CASE_OWNER"
+load_job user dev.firstmate.herdr.fm-remote "$BACKGROUND_PID"
+guard
+expect_code 0 "$GUARD_RC" "the guard did not leave an unauthorized foreign owner alone"
+assert_contains "$GUARD_OUT" 'born outside the Aqua login session' "a Background job was trusted without the opt-in"
+: > "$CASE_HOME/.firstmate/remote-job-background"
+authorize
+guard
+expect_code 0 "$GUARD_RC" "the guard failed for a proven Background owner"
+assert_contains "$GUARD_OUT" "pid $BACKGROUND_PID born in the Background launchd domain (background)" \
+  "the guard did not accept the user-domain owner with the opt-in"
+assert_present "$TAKEOVER_MARKER" "the guard tried to take over a proven Background owner"
+assert_not_started "the guard started a second server over a proven Background owner"
+assert_not_contains "$(herdr_calls)" 'server stop' "the guard stopped a proven Background owner"
+
+load_job user dev.firstmate.herdr.fm-remote "$LAUNCHD_PID"
+load_job gui dev.firstmate.herdr.fm-remote "$BACKGROUND_PID"
+guard
+expect_code 0 "$GUARD_RC" "the guard failed to take over from the wrong domain"
+assert_contains "$GUARD_OUT" 'born outside the Background launchd domain' \
+  "the guard accepted a user job with a mismatched PID or fell back to Aqua"
+assert_stop_before_start
+pass "Background requires the opt-in and the exact socket-owner PID in the configured user-domain job"
 
 # --- a foreign owner is stopped, then the guard becomes the server -----------
 
