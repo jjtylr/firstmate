@@ -2410,6 +2410,105 @@ SH
   chmod +x "$case_dir/fakebin/treehouse"
 }
 
+test_successful_teardown_trims_generated_output() {
+  local case_dir wt task rc=0 item
+  case_dir=$(make_case bulk-trim)
+  wt=$(move_case_to_pool_slot "$case_dir" 12)
+  task="$case_dir/data/task-x1"
+  write_meta "$case_dir" local-only scout "$wt"
+  prepare_scout_teardown "$case_dir"
+  add_treehouse_clean_fd "$case_dir"
+  # Per-worktree ignore rules committed in the fixture, with a tracked file
+  # inside a generated-looking ignored directory to exercise the Git guard.
+  printf '%s\n' 'target*' '.pytest_cache/' 'node_modules/' '.venv/' '.uv-cache/' > "$wt/.gitignore"
+  mkdir -p "$wt/.uv-cache" "$wt/target-debug" "$wt/target-source" "$wt/.pytest_cache" \
+    "$wt/node_modules" "$wt/.venv" "$wt/manual.xcresult"
+  printf 'tracked\n' > "$wt/.uv-cache/keep"
+  git -C "$wt" add .gitignore
+  git -C "$wt" add -f .uv-cache/keep
+  git -C "$wt" commit -qm 'Fixture ignore rules'
+  printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$wt/target-debug/CACHEDIR.TAG"
+  printf 'source\n' > "$wt/target-source/notes.txt"
+  # Exempt the non-ignored result from the existing scratch clean by tracking it.
+  printf 'tracked\n' > "$wt/manual.xcresult/keep"
+  git -C "$wt" add manual.xcresult/keep
+  git -C "$wt" commit -qm 'Fixture tracked result'
+  mkdir -p "$task/build" "$task/node_modules" "$task/.venv" "$task/run.xcresult" \
+    "$task/fixtures" "$task/review/build" "$case_dir/outside/build"
+  git init -q "$task/review"
+  ln -s "$case_dir/outside/build" "$task/dist"
+  for item in brief.md launch-brief.md notes.txt build/output; do
+    printf 'keep or trim by path\n' > "$task/$item"
+  done
+  printf 'outside\n' > "$case_dir/outside/build/keep"
+  perl -e 'for (@ARGV) { open my $f, ">", $_ or die $!; truncate $f, 17*1024*1024 or die $! }' \
+    "$task/map.pmtiles" "$task/fixtures/data.sqlite"
+
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "bulk trim failed: $(cat "$case_dir/stderr")"
+  for item in "$wt/target-debug" "$wt/.pytest_cache" "$task/build" "$task/node_modules" \
+      "$task/.venv" "$task/run.xcresult" "$task/map.pmtiles" "$task/fixtures/data.sqlite"; do
+    assert_absent "$item" "generated output survived: $item $(cat "$case_dir/stderr")"
+  done
+  for item in "$wt/.uv-cache/keep" "$wt/manual.xcresult/keep" "$wt/target-source/notes.txt" \
+      "$wt/node_modules" "$wt/.venv" "$task/brief.md" "$task/launch-brief.md" "$task/notes.txt" \
+      "$task/report.md" "$task/review/build" "$task/dist" "$case_dir/outside/build/keep"; do
+    assert_present "$item" "non-artifact removed: $item"
+  done
+  pass 'a returned copy and its task folder lose generated output but keep records, tracked files and dependencies in the copy'
+}
+
+test_unlanded_refusal_keeps_generated_output() {
+  local case_dir wt rc=0
+  case_dir=$(make_case bulk-unlanded)
+  wt=$(move_case_to_pool_slot "$case_dir" 13)
+  write_meta "$case_dir" local-only ship "$wt"
+  printf '.pytest_cache/\n' >> "$case_dir/project/.git/info/exclude"
+  mkdir -p "$wt/.pytest_cache" "$case_dir/data/task-x1/build"
+  printf 'unlanded\n' > "$wt/new-work"
+  git -C "$wt" add new-work
+  git -C "$wt" commit -qm unlanded
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" 'unlanded teardown did not refuse'
+  assert_grep 'REFUSED' "$case_dir/stderr" 'no refusal diagnostic'
+  assert_present "$wt/.pytest_cache" 'refusal trimmed the copy'
+  assert_present "$case_dir/data/task-x1/build" 'refusal trimmed task data'
+  pass 'unlanded teardown leaves both kinds of output untouched'
+}
+
+test_bulk_trim_skips_unavailable_paths() {
+  local case_dir wt task rc=0
+  case_dir=$(make_case bulk-unavailable)
+  wt=$(move_case_to_pool_slot "$case_dir" 14)
+  task="$case_dir/data/task-x1"
+  write_meta "$case_dir" local-only scout "$wt"
+  prepare_scout_teardown "$case_dir"
+  printf '.pytest_cache/\n' >> "$case_dir/project/.git/info/exclude"
+  mkdir -p "$wt/.pytest_cache" "$task/build"
+  # Simulate a separate allocator taking a lease as the slot returns.
+  printf '{"worktrees":[{"path":"%s","leased":true,"lease_id":"new-lease"}]}\n' "$wt" \
+    > "$case_dir/leased-state.json"
+  cat > "$case_dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+[ "$1" != return ] || cp "$BULK_CASE/leased-state.json" "$BULK_CASE/pool/treehouse-state.json"
+SH
+  cat > "$case_dir/fakebin/lsof" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *"+D $BULK_CASE/data/task-x1") printf 'p4321\nn%s/build/output\n' "${*: -1}" ;;
+  *) exit 0 ;; # No cwd holders for the existing worker reaper.
+esac
+SH
+  chmod +x "$case_dir/fakebin/treehouse" "$case_dir/fakebin/lsof"
+  FM_HOME="$case_dir" BULK_CASE="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "skipping bulk paths must only warn: $(cat "$case_dir/stderr")"
+  assert_present "$wt/.pytest_cache" 'newly leased slot was trimmed'
+  assert_present "$task/build" 'in-use task folder was trimmed'
+  assert_grep "could not safely trim all generated output from $wt" "$case_dir/stderr" 'missing leased-slot warning'
+  assert_grep "could not safely trim all generated output from $task" "$case_dir/stderr" 'missing in-use warning'
+  pass 'a newly leased slot and an in-use task folder are left intact'
+}
+
 test_returned_pool_slot_is_destroyed_when_opted_in() {
   local case_dir wt rc
   case_dir=$(make_case pool-slot-destroyed)
@@ -7020,6 +7119,9 @@ test_forced_secondmate_dirty_child_return_warns_and_completes
 test_secondmate_teardown_removes_its_pool_root_and_leaves_a_sibling
 test_return_that_removes_copy_warns_cannot_verify
 test_scout_ignored_files_survive_scratch_clean
+test_successful_teardown_trims_generated_output
+test_unlanded_refusal_keeps_generated_output
+test_bulk_trim_skips_unavailable_paths
 test_gh_error_and_content_absent_refuses
 test_legacy_record_without_the_flag_refuses
 test_windowless_legacy_record_with_gone_worktree_tears_down

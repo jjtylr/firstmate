@@ -96,7 +96,8 @@
 # git repository, so the pool slot stays dirty and later checkouts skip it.
 # Before that return, teardown runs `git clean -ffdq` in the copy, and a forced
 # secondmate teardown does the same in each child copy it returns.
-# The second -f removes nested repositories, and -x stays off so ignored files remain.
+# The second -f removes nested repositories, and -x stays off so this pre-return
+# clean never removes ignored files.
 # A ship teardown without --force does not run that clean: it refuses untracked
 # entries, except those under the .claude/ allowance, so a nested repository
 # there can still survive the return.
@@ -124,8 +125,8 @@
 # session-start sweep could still close, while a journal bound to any other pane
 # - or a version 1 attempt whose workspace is still present or unreadable - may
 # name a live quarantined space and is retained for that sweep.
-# data/<id>/ is deliberately left in place: a successor spawn reads brief.md
-# from it.
+# After successful cleanup, trim generated output from the returned slot and
+# task folder, keeping records a successor reads (docs/configuration.md).
 # Worktree-slot ownership (teardown-slot-collision): a treehouse pool slot is
 # reused across tasks, so a stale, duplicated, or drifted worktree= record can
 # name a slot a DIFFERENT live task now holds. Cleanup kills every process under
@@ -404,6 +405,7 @@ for _teardown_source in \
   fm-classify-lib.sh \
   fm-gate-refuse-lib.sh \
   fm-pr-lib.sh \
+  fm-teardown-bulk-lib.sh \
   fm-public-followup-lib.sh \
   fm-x-lib.sh \
   fm-env-lib.sh \
@@ -440,6 +442,8 @@ unset _teardown_source
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-teardown-bulk-lib.sh
+. "$SCRIPT_DIR/fm-teardown-bulk-lib.sh"
 # shellcheck source=bin/fm-public-followup-lib.sh
 . "$SCRIPT_DIR/fm-public-followup-lib.sh"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
@@ -2181,9 +2185,8 @@ teardown_note_dirty_return() {
   printf '%s\n' "$residue" | sed 's/^/  /' >&2
 }
 
-# Reclaim a returned pool slot's disk: `treehouse return` resets tracked state
-# but leaves every git-ignored build artifact (node_modules, .next, dist,
-# Electron builds) behind, so pools only ever grow across finished tasks. Runs
+# Optionally reclaim the whole returned pool slot rather than trimming only
+# recognized generated output. Runs
 # only after a successful return of a slot this task actually held
 # ($wt_pool_slot = 1 at the call site), never on a slot that was not a
 # Treehouse pool slot to begin with. `treehouse destroy` is safe by default -
@@ -4183,6 +4186,7 @@ if [ "$BACKEND" = t3code ]; then
   }
 fi
 # Best-effort: drop the local task branch so the shared repo does not accumulate refs.
+wt_pool_slot=0
 if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
   if [ "$ORCA_PATH_MATCH_VERIFIED" != 1 ]; then
     require_orca_worktree_path_match_if_present "$ORCA_WORKTREE_ID" "$WT" || exit 1
@@ -4238,7 +4242,6 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
   if [ "$KIND" = scout ] || [ "$FORCE" = "--force" ]; then
     teardown_scrub_scratch_copy "$WT" || exit 1
   fi
-  wt_pool_slot=0
   fm_treehouse_pool_slot "$PROJ" "$WT" && wt_pool_slot=1
   teardown_treehouse_return "$WT" "$PROJ" "worktree" "$post_lock_cleanup_check" || {
     echo "error: treehouse return failed for worktree $WT; teardown aborted" >&2
@@ -4441,6 +4444,14 @@ else
     echo "error: $ID's endpoint and local copy are cleaned up, but its task record could not be removed ($FM_BACKLOG_TRANSITION_ERROR)" >&2
     exit 1
   fi
+fi
+# All refusal paths have passed. The project lock still excludes Firstmate
+# allocation and the task locks still exclude a new launch of this id.
+if [ "$TEARDOWN_POOL_SLOT_LOST" = 0 ] && [ "$KIND" != secondmate ]; then
+  if [ "$wt_pool_slot" = 1 ] && [ "$TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
+    fm_teardown_trim_bulk slot "$WT" || echo "warning: could not safely trim all generated output from $WT" >&2
+  fi
+  fm_teardown_trim_bulk task "$DATA/$ID" || echo "warning: could not safely trim all generated output from $DATA/$ID" >&2
 fi
 fm_lock_release "$META_LOCK"
 META_LOCK_HELD=0
