@@ -1630,8 +1630,17 @@ The [captain-hold policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#poli
 
 ## Pool slot reclaim (config/reclaim-pool-slots)
 
-Returning a Treehouse pool slot resets its tracked git state but leaves every git-ignored build artifact behind (`node_modules`, `.next`, `dist`, Electron builds, and the like), so a pool only ever grows across finished tasks.
-The optional local, gitignored `config/reclaim-pool-slots` presence flag opts this home into reclaiming that disk: after a ship or scout task's own worktree slot is successfully returned, `bin/fm-teardown.sh` then runs `treehouse destroy <slot> --yes` on that same slot.
+After successful ship or scout cleanup, Firstmate trims recognized generated output in both the returned Treehouse pool slot and that home's `data/<task-id>/` folder.
+The slot must be idle and unleased, and Firstmate holds its project allocation lock until the trim finishes.
+Only ignored `target` or `target-*` directories with a cache directory tag, `.xcresult` bundles, and `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and `.uv-cache` directories are eligible in the slot.
+The slot keeps `node_modules` and `.venv` rather than disrupting previews or other tools that may need them later.
+The task folder uses the same directory allowlist and additionally trims `build`, `dist`, `node_modules`, and `.venv` directories.
+It also trims `.pmtiles` files larger than 16 MiB, and database files (`.db`, `.sqlite`, `.sqlite3`) larger than 16 MiB inside `fixtures/` directories.
+Keep instructions, reports, notes and other records outside generated directories; the trim does not delete other files by size alone.
+It does not follow symlinks or cross filesystems, and leaves nested Git repositories and worktrees intact because they can contain unique local Git history or changes.
+If the trim cannot verify that a folder is safe to clean, or removal fails, it warns without failing cleanup.
+
+The optional local, gitignored `config/reclaim-pool-slots` presence flag asks Firstmate to reclaim the whole slot instead: after a ship or scout task's own worktree slot is successfully returned, `bin/fm-teardown.sh` runs `treehouse destroy <slot> --yes` on that same slot.
 Destroy is safe by default - it removes only a merged, clean, idle, unleased worktree and otherwise skips it - so teardown adds no extra landed-work check of its own, and a skip or failure only warns rather than failing an otherwise-successful teardown.
 Create an empty file to enable the flag.
 With the flag absent (the default), teardown never destroys a returned slot, exactly as before this feature existed.
