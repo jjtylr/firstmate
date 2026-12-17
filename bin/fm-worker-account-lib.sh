@@ -64,7 +64,8 @@
 # Each entry uses the pin syntax (Codex accepts `ordinary` or an absolute
 # path). A Claude list may prefix one entry with `default ` for fresh ships
 # and scouts without --account. Otherwise an explicit choice is required;
-# file order and the ambient account are never a fallback. The named
+# file order and the ambient account are never a fallback. The typed resolver chooses an
+# entry at intake when active, and the quota helper measures each entry. The named
 # entry passes the same root, raw-command, and sign-in refusals as a pin and is
 # recorded as account=, which a ship or scout relaunch reuses unless an
 # explicit --account moves it. config/claude-accounts replaces the home-wide
