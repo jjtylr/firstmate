@@ -31,7 +31,7 @@ RULES="$HOME_DIR/config/crew-dispatch.json"
 QUOTA="$TMP_ROOT/quota.json"
 BASE_PATH=$PATH
 mkdir -p "$HOME_DIR/config" "$LOG" "$NO_CURL_BIN" "$NO_SECURITY_BIN" "$NO_JQ_BIN"
-for command_name in bash chmod cp dirname jq mktemp rm; do
+for command_name in awk basename bash cat chmod cp dirname jq mktemp perl rm; do
   ln -s "$(command -v "$command_name")" "$NO_CURL_BIN/$command_name"
   ln -s "$(command -v "$command_name")" "$NO_SECURITY_BIN/$command_name"
 done
@@ -2006,7 +2006,7 @@ run_without_curl code out err "$BRIEF"
 expect_code 0 "$code" "missing curl exits 0"
 assert_contains "$out" '  status: error' "missing curl is a structured error outcome"
 assert_contains "$out" '  reason: curl not installed' "missing curl is named in the TOON block"
-assert_contains "$err" 'dispatch-resolve: error (curl not installed)' "missing curl is also reported on stderr"
+assert_equals 'dispatch-resolve: error (curl not installed)' "$err" "only curl is missing from the fixture"
 reset_log
 TYPESAFE_API_KEY=$KEY FAKE_CURL_HTTP=429 run code out err "$BRIEF"
 expect_code 0 "$code" "http 429 exits 0"
