@@ -112,5 +112,5 @@ No home was enabled.
 ## Review round 1
 
 - [x] R1.1. Protect active builds from a rollback past the scoped reader
-- [ ] R1.2. Commit the repeatable merge rehearsal and timings
+- [x] R1.2. Commit the repeatable merge rehearsal and timings
 - [ ] R1.3. Report an invalid notes binding only once
