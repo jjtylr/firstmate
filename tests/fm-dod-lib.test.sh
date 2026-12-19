@@ -730,6 +730,16 @@ test_worker_role_names_skill_and_fallback_file() {
   pass "worker role names the skill and its fallback skill file"
 }
 
+test_worker_role_routes_heavy_jobs_off_x() {
+  local role_file="$TMP_ROOT/worker-role-offload.txt"
+  fm_brief_worker_role "$TMP_ROOT/state" offload "$ROOT" >"$role_file"
+  assert_grep 'Never run phone simulators, full app builds' "$role_file" 'missing heavy-job routing rule'
+  assert_grep 'phone checks go to smoak; builds and long tests go to stojack' "$role_file" 'missing offload targets'
+  assert_grep 'bin/fm-offload.sh' "$role_file" 'missing offload command'
+  assert_grep 'defer phone checks rather than running them on X' "$role_file" 'missing no-fallback rule'
+  pass 'worker role sends heavy jobs off X and gates phone checks on Xcode'
+}
+
 # The role contract is the first thing every ship and scout worker reads, on
 # every harness. It ends with the four base rules, so they follow its identity
 # lines and come before any section of the brief that follows it.
@@ -857,6 +867,7 @@ test_external_review_done_without_backup_is_accepted_on_the_url
 test_external_review_done_with_backup_needs_the_copy
 
 test_worker_role_names_skill_and_fallback_file
+test_worker_role_routes_heavy_jobs_off_x
 test_worker_role_ends_with_the_four_base_rules
 
 echo "all fm-dod-lib tests passed"
