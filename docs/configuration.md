@@ -799,7 +799,8 @@ New spec-build briefs for a listed project name a unique file under `.firstmate-
 The original brief binds the path for all sessions and review fixes; the runner never falls back to root notes for a scoped build.
 Existing briefs keep their assigned path, including legacy briefs that use the root file.
 To stop the trial, remove the project line; new briefs use the root again and active builds keep resuming from their committed files.
-Stay on a reader-capable version while scoped builds are active; a version from before the scoped reader cannot resume them.
+For the first rollout, deploy a version with the scoped reader without enabling it, then deploy a later version before opting in, so the recorded rollback version can also resume scoped builds.
+`bin/fm-version.sh` refuses to move a home to a version without the scoped reader while the project list is nonempty or an active task still has a scoped binding, even after opt-out.
 
 ### One spec copy per session
 

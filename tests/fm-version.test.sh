@@ -693,6 +693,29 @@ json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
   pass "advance-self moves this command's clone only once every local home has run the commit for a day"
 }
 
-ALL_TESTS="t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
+t_scoped_progress_rollback() {
+  fresh_fleet clones
+  local home=$F/rz out
+  v give rz "$GOOD" >/dev/null 2>&1 || fail 'deploy the reader with the feature off'
+  mkdir -p "$home/config"
+  printf 'widgets\n' > "$home/config/spec-progress-projects"
+  out=$(v back rz 2>&1); expect_code 1 $? 'back refuses the readerless version when configured'
+  has "$out" 'lacks the scoped progress notes reader'
+  assert_equals "$GOOD" "$(head_of "$home")" 'refusal keeps the reader'
+
+  FM_HOME="$home" "$REPO/bin/fm-brief.sh" build widgets --spec-build --mode local-only >/dev/null || fail 'scaffold scoped build'
+  printf 'kind=ship\n' > "$home/state/build.meta"
+  rm "$home/config/spec-progress-projects"
+  out=$(v back rz 2>&1); expect_code 1 $? 'back still refuses after opt-out with a bound task'
+  has "$out" 'lacks the scoped progress notes reader'
+  assert_equals "$GOOD" "$(head_of "$home")" 'active binding keeps the reader'
+
+  out=$(v give rz "$SLOW" 2>&1); expect_code 0 $? "deploy a later reader: $out"
+  out=$(v back rz 2>&1); expect_code 0 $? "roll back to a reader with a bound task: $out"
+  assert_equals "$GOOD" "$(head_of "$home")" 'back reaches the previous reader-capable version'
+  pass 'version rollback preserves a scoped reader while opted in or an active build needs it'
+}
+
+ALL_TESTS="t_scoped_progress_rollback t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
 read -r -a RUN <<<"${FM_VERSION_TESTS:-$ALL_TESTS}"
 fm_test_run "${RUN[@]}"

@@ -862,6 +862,8 @@ _fm_sr_item_lines() {
     }'
 }
 
+# fm-version.py checks this capability marker in a target tree before moving a home.
+# fm-version-capability: scoped-progress-notes-v1
 # fm_session_runner_notes_path <data> <id> [project]: the original scaffold owns the
 # binding. Neither a new spec copy nor a change in opt-in can change it.
 fm_session_runner_notes_path() {

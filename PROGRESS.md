@@ -108,3 +108,9 @@ The legacy comparison conflicted only on `PROGRESS.md`; its resolution changed t
 The fixture observed 505 ms of repeat check and review execution and 5,894 ms of repeat gate handling, excluding check execution.
 These are local measurements, not production queue time estimates.
 No home was enabled.
+
+## Review round 1
+
+- [x] R1.1. Protect active builds from a rollback past the scoped reader
+- [ ] R1.2. Commit the repeatable merge rehearsal and timings
+- [ ] R1.3. Report an invalid notes binding only once
