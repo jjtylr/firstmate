@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Usage: fm-offload.sh [--target SSH_ALIAS] [--output NEW_DIR [--result REL_PATH]...]
-#                      [--simulator DEVICE_TYPE RUNTIME] -- COMMAND [ARG...]
+#                      [--simulator DEVICE_TYPE RUNTIME]
+#                      [--run ID --project NAME --jobs SUMMARY --duration ESTIMATE]
+#                      -- COMMAND [ARG...]
 # Run from a worker's isolated Git copy. See --help for the scratch contract.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: fm-offload.sh [--target SSH_ALIAS] [--output NEW_DIR [--result REL_PATH]...]
-                     [--simulator DEVICE_TYPE RUNTIME] -- COMMAND [ARG...]
+                     [--simulator DEVICE_TYPE RUNTIME]
+                     [--run ID --project NAME --jobs SUMMARY --duration ESTIMATE]
+                     -- COMMAND [ARG...]
 
 Run a trusted, noninteractive command from your isolated Git worktree over
 SSH. Builds and tests default to stojack-agentz; simulator jobs default to
@@ -16,6 +20,17 @@ OpenSSH Host entries with their own HostName, User, and IdentityFile. The
 built-in smoak target uses ~/.ssh/agentz_smoak and requires a trusted host key.
 A battery refusal prints "unavailable: smoak on battery" and returns 75
 without starting a job or falling back to another host.
+
+Smoak requires a fresh run ID and a one-line project, jobs summary, and rough
+length. Put a batch of jobs in one COMMAND to request a single approval.
+The first call records one paused status and returns 75 without contacting
+smoak. Wait for Firstmate to obtain Bridge approval, then repeat the exact
+invocation from the same worktree without changing HEAD. Approval is single
+use, including if SSH fails. Stojack does not require approval.
+
+Approval handoff: the paused status names the run key and its binding. Only
+after a yes, Firstmate atomically writes the line `fm-offload-approve-v1 BINDING`
+to `$FM_TASK_INBOX/smoak-run-ID/approved` and resolves the matching key.
 
 Tracked and nonignored untracked files are copied as they are on disk,
 including edits and deletions. Git metadata, ignored files, and submodule
@@ -42,11 +57,21 @@ EOF
 die() { printf 'fm-offload: %s\n' "$*" >&2; exit 1; }
 output='' device='' runtime='' option_end=0
 target=${FM_OFFLOAD_TARGET:-}
+run='' project='' jobs='' duration=''
 results=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --target) [ "$#" -ge 2 ] && [ -n "$2" ] || die '--target needs an SSH alias'; target=$2; shift 2 ;;
+    --run|--project|--jobs|--duration)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ ! $2 =~ [[:cntrl:]] ]] || die "$1 needs a nonempty, single-line value"
+      case "$1" in
+        --run) run=$2 ;;
+        --project) project=$2 ;;
+        --jobs) jobs=$2 ;;
+        --duration) duration=$2 ;;
+      esac
+      shift 2 ;;
     --output) [ "$#" -ge 2 ] && [ -n "$2" ] || die '--output needs a new directory'; output=$2; shift 2 ;;
     --result)
       [ "$#" -ge 2 ] || die '--result needs a relative path'
@@ -75,6 +100,46 @@ if [ -n "$device" ]; then
   done
 fi
 root=$(git rev-parse --show-toplevel) || die 'run this from the job Git worktree'
+
+require_smoak_approval() {
+  local inbox=${FM_TASK_INBOX:-} key record status_file head binding
+  [[ $run =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] && [ -n "$project" ] && [ -n "$jobs" ] && [ -n "$duration" ] ||
+    die 'smoak needs --run ID, --project NAME, --jobs SUMMARY, and --duration ESTIMATE'
+  [[ $inbox == /*.inbox && -d $inbox && ! -L $inbox ]] || die 'smoak approval requires the worker FM_TASK_INBOX'
+  key=smoak-run-$run
+  record=$inbox/$key
+  status_file=${inbox%.inbox}.status
+  [ ! -L "$status_file" ] || die 'worker status path is a symlink'
+  head=$(git -C "$root" rev-parse --verify HEAD) || die 'smoak approval needs a committed HEAD'
+  # Bind the approval to this invocation, not only the human-readable card.
+  # Do not put the command arguments in the status or approval record.
+  binding=$(printf '%s\0' fm-offload-v1 "$root" "$head" "$key" "$project" "$jobs" "$duration" \
+    "$output" "$device" "$runtime" "${#results[@]}" ${results[@]+"${results[@]}"} "$@" | shasum -a 256)
+  binding=${binding%% *}
+  if mkdir -m 700 -- "$record" 2>/dev/null; then
+    printf '%s\n' "$binding" > "$record/binding"
+    printf 'paused [key=%s] [at=%s]: smoak approval requested for %s: %s (about %s); binding=%s\n' \
+      "$key" "$(date +%s)" "$project" "$jobs" "$duration" "$binding" >> "$status_file"
+  fi
+  [ -d "$record" ] && [ ! -L "$record" ] && [ -f "$record/binding" ] && [ ! -L "$record/binding" ] ||
+    die "invalid or incomplete smoak request record: $key"
+  cmp -s "$record/binding" <(printf '%s\n' "$binding") || die "smoak request changed: use a new run ID ($key)"
+  if [ ! -f "$record/approved" ]; then
+    printf 'fm-offload: waiting for Firstmate to confirm Bridge approval (%s)\n' "$key" >&2
+    exit 75
+  fi
+  if [ -L "$record/approved" ] || ! cmp -s "$record/approved" <(printf 'fm-offload-approve-v1 %s\n' "$binding"); then
+    die "approval does not match $key"
+  fi
+  mkdir -m 700 -- "$record/started" 2>/dev/null || die "smoak approval already used: $key"
+}
+
+case "$(printf '%s' "$target" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+  smoak|smoak-agentz|smoak.siberian-alewife.ts.net|smoak.siberian-alewife.ts.net.)
+    target=smoak
+    require_smoak_approval "$@"
+    ;;
+esac
 if [ -n "$output" ]; then mkdir -m 700 -- "$output" || die '--output must be a new directory'; fi
 
 # One non-PTY SSH session owns the whole job. A forced SSH wrapper can deny
@@ -190,10 +255,8 @@ ssh_host=$target label=$target
 case "$target" in
   stojack-agentz) label=stojack ;;
   smoak)
-    # NOTICE HOOK: before first use by a builder, surface project, kind and
-    # rough duration once. No notification destination is configured yet.
     ssh_host=smoak.siberian-alewife.ts.net
-    ssh_options+=(-l agentz -o IdentitiesOnly=yes -i "$HOME/.ssh/agentz_smoak")
+    ssh_options+=(-l agentz -o HostKeyAlias=smoak -o IdentitiesOnly=yes -i "$HOME/.ssh/agentz_smoak")
     ;;
 esac
 
