@@ -3,7 +3,7 @@
 ## Done when
 
 - [x] 1. Resume the right work
-- [ ] 2. Merge without a notes conflict
+- [x] 2. Merge without a notes conflict
 
 ## Plan
 
@@ -91,6 +91,20 @@ The round-two review and fix-check retry also passed with legacy and scoped note
 The standard targeted runner command reached its four-minute bound after the scoped reader test and the preceding cases passed; it did not finish the suite.
 The focused invocation of the reader and both fix-check cases completed successfully, as did pinned lint for the changed shell files.
 
-The writer remains disabled everywhere and no production brief code selects the new path yet.
+At the reader handoff, no production brief code selected the new path yet.
 The previous root notes remain in the base commit `79d1cbf8`.
 No live configuration, project checkout or endpoint was changed.
+
+## State at delivery
+
+The writer, handoffs, tests and operator documentation are committed at `b952c533`.
+The full brief suite and the focused reader, gap and review/fix cases passed.
+Pinned lint passed on the changed scripts, with fast lint on the large spawn script after full analysis reached the local timeout.
+The documentation audit reports the already-tracked root notes as unclassified on both the base and the branch; the maintained documentation passed in a temporary index excluding only those task notes.
+
+The isolated replay exercised the real runner, fresh fix-check subprocesses, the real merge gate and local Git merges with fixture forge and reviewer boundaries.
+Both scoped merge orders preserved both notes byte for byte and left the root unchanged, with no repeated checks or gate wait from notes.
+The legacy comparison conflicted only on `PROGRESS.md`; its resolution changed the branch head, so the merge gate refused the old proof and accepted only after checks and review ran again.
+The fixture observed 505 ms of repeat check and review execution and 5,894 ms of repeat gate handling, excluding check execution.
+These are local measurements, not production queue time estimates.
+No home was enabled.
