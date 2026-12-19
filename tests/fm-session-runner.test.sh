@@ -447,7 +447,7 @@ test_a_usage_limited_session_that_passes_nothing_is_one_empty_session() {
 
 test_an_empty_review_session_before_its_checklist_stops_for_the_missing_file() {
   reset
-  fm_session_runner_set "$STATE" w1 session=4 "gen=$(fm_meta_get "$STATE/w1.meta" spawn_gen)" started=$T0 base=- phase=review round=1 empty_sessions=2,3 open=1 outcome=running planned=0 review_pending=0
+  fm_session_runner_set "$STATE" w1 session=4 "gen=$(fm_meta_get "$STATE/w1.meta" spawn_gen)" started="$T0" base=- phase=review round=1 empty_sessions=2,3 open=1 outcome=running planned=0 review_pending=0
   idle_at $((T0 + HOUR))
   assert_equals no-progress-file "$(run_task $((T0 + HOUR + 300)))" 'a review session with no committed checklist stops as it did'
   assert_contains "$(wakes)" 'session 4 stopped with no Done-when checklist in a committed PROGRESS.md' 'naming the missing file, not three empty sessions'
@@ -833,6 +833,25 @@ test_scoped_progress_readers() (
   assert_equals invalid-notes-binding "$(run_task "$FM_TEST_NEXT_START")" 'an unsafe binding does not fall back to the root notes'
   rm -f "$CONFIG/spec-progress-projects"
   pass 'scoped reader isolates plans, checks, current items and reopen history across rollback and main updates'
+)
+
+test_invalid_progress_binding_notifies_once() (
+  reset
+  planned_brief
+  scoped_notes_fixture '../PROGRESS.md'
+  printf 'enabled=0\n' > "$CONFIG/session-runner"
+  assert_equals invalid-notes-binding "$(run_task "$T0")" 'a damaged binding refuses even with the runner off'
+  assert_contains "$(wakes)" 'invalid progress notes binding' 'first pass alerts firstmate'
+  : > "$STATE/.wake-queue" # Model the notice having been consumed.
+  assert_equals invalid-notes-binding "$(run_task $((T0 + 60)))" 'second pass still refuses'
+  assert_not_contains "$(wakes)" 'invalid progress notes binding' 'a consumed notice does not repeat'
+  planned_brief
+  rm "$DATA/w1/brief.md"
+  assert_equals off "$(run_task $((T0 + 120)))" 'a repaired brief proceeds normally'
+  scoped_notes_fixture '../PROGRESS.md'
+  assert_equals invalid-notes-binding "$(run_task $((T0 + 180)))" 'a new episode still refuses'
+  assert_contains "$(wakes)" 'invalid progress notes binding' 'a new episode alerts firstmate again'
+  pass 'damaged progress binding wakes once until repaired'
 )
 
 test_spec_lines_are_read() {
@@ -3801,6 +3820,12 @@ test_brief_asks_risk_on_every_plan_entry() {
   pass 'the brief asks for a Risk line on every plan entry, range or not'
 }
 
+if [ "${FM_SR_PROGRESS_ONLY:-0}" = 1 ]; then
+  test_invalid_progress_binding_notifies_once
+  test_scoped_progress_readers
+  exit $?
+fi
+
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
@@ -3820,6 +3845,7 @@ test_an_empty_review_session_before_its_checklist_stops_for_the_missing_file
 test_empty_review_sessions_count_with_the_building_ones
 test_progress_resets_the_streak
 test_reopened_item_is_counted
+test_invalid_progress_binding_notifies_once
 test_open_work_is_left_alone
 test_only_opted_in_local_ship_builds
 test_missing_progress_file_stops

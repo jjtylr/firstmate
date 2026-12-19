@@ -113,4 +113,8 @@ No home was enabled.
 
 - [x] R1.1. Protect active builds from a rollback past the scoped reader
 - [x] R1.2. Commit the repeatable merge rehearsal and timings
-- [ ] R1.3. Report an invalid notes binding only once
+- [x] R1.3. Report an invalid notes binding only once
+
+The version fixture refused a readerless rollback both before and after opt-out, then rolled back to a reader-capable version with an active binding.
+The committed merge rehearsal preserves both notes in both orders and measures only the repeat proof and gate overhead attributable to the root-file conflict.
+The runner regression consumes the invalid-binding alert, runs another pass, and verifies there is no duplicate until the binding has been repaired and becomes invalid again.

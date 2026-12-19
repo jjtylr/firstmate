@@ -2686,6 +2686,7 @@ fm_session_runner_task() {
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode climb empties ecount carried third
   local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw path
+  local binding_notice=$state/$id.progress-binding-notified
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -2700,11 +2701,14 @@ fm_session_runner_task() {
   fi
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
   if ! path=$(fm_session_runner_notes_path "$data" "$id"); then
-    fm_wake_append check "session-runner:$id:notes-binding" \
-      "check: session-runner $id: invalid progress notes binding in the original brief" 2>/dev/null || true
+    if [ ! -e "$binding_notice" ] && fm_wake_append check "session-runner:$id:notes-binding" \
+      "check: session-runner $id: invalid progress notes binding in the original brief" 2>/dev/null; then
+      : > "$binding_notice"
+    fi
     printf 'invalid-notes-binding\n'
     return 0
   fi
+  [ ! -e "$binding_notice" ] || rm -f -- "$binding_notice"
   # The spec's lines are those of the copy the open session was given; a task
   # with no copy keeps the text its brief carries.
   specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
