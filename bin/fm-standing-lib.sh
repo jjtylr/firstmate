@@ -74,13 +74,13 @@ fm_standing_open() {
   jq -c --arg k "${3:-}" 'select(.resolved == null and ($k == "" or .kind == $k))' "$file" 2>/dev/null
 }
 
-# fm_standing_render <data> <id>: the launch-brief section naming every open
+# fm_standing_render <data> <id> [notes-path]: the launch-brief section naming every open
 # entry, or nothing when none is open.
 fm_standing_render() {
   local open
   open=$(fm_standing_open "$1" "$2")
   [ -n "$open" ] || return 0
-  printf '%s\n' "$open" | jq -rs '
+  printf '%s\n' "$open" | jq -rs --arg path "${3:-PROGRESS.md}" '
     def day: .added | strftime("%Y-%m-%d");
     (map(select(.kind == "instruction"))) as $ins | (map(select(.kind == "gap"))) as $gaps
     | "",
@@ -95,7 +95,7 @@ fm_standing_render() {
       (if ($gaps | length) > 0 then
         "",
         "## Open quick-check gaps",
-        "A quick check found each of these in an item that had passed. Fix them first, before your own item, and record each fix in `PROGRESS.md` under a `## Quick-check gaps` heading as `- [x] G<n>. <what you did>`: a gap is handed to every later session until that line is committed.",
+        "A quick check found each of these in an item that had passed. Fix them first, before your own item, and record each fix in `\($path)` under a `## Quick-check gaps` heading as `- [x] G<n>. <what you did>`: a gap is handed to every later session until that line is committed.",
         ($gaps[] | "- \(.id) (item \(.item)): \(.text)")
        else empty end)'
 }

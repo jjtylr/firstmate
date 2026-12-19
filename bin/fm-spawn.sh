@@ -4981,6 +4981,10 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   # Use the existing launch-brief overlay for every worker kind, including
   # pre-scope briefs and relaunches. Charters never enter this worker path.
   SOURCE_BRIEF=$BRIEF
+  NOTES_PATH=$(fm_session_runner_notes_path "$DATA" "$ID" "$(basename "$PROJ_ABS")") || {
+    echo "error: $SOURCE_BRIEF has an invalid progress notes binding or names a different project" >&2
+    exit 1
+  }
   BRIEF="$DATA/$ID/launch-brief.md"
   BRIEF_TMP="$DATA/$ID/.launch-brief.md.${BASHPID:-$$}"
   # A spec build of a tracker issue starts each session from one fresh read of
@@ -5065,7 +5069,7 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
       printf '\n' &&
       cat "$SOURCE_RENDERED" &&
-      fm_standing_render "$DATA" "$ID" &&
+      fm_standing_render "$DATA" "$ID" "$NOTES_PATH" &&
       if [ "$RELAUNCH" -eq 1 ] && [ -f "$DATA/$ID/progress-note.md" ]; then
         printf '\n' && cat "$DATA/$ID/progress-note.md"
       fi &&

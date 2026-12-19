@@ -42,12 +42,23 @@ REAL_MV=$(command -v mv) || fail "these tests need mv to simulate a failed poll 
 
 # Build a fresh sandbox for one test case: a state dir with task metadata and a
 # directory for its forge-command mocks. Echoes the case directory.
+# make_case <name> [shared-base-repo [scoped|legacy]]
 make_case() {
-  local name=$1 case_dir fakebin
+  local name=$1 seed=${2:-} flavor=${3:-} case_dir fakebin
   case_dir="$TMP_ROOT/$name"
   fakebin="$case_dir/fakebin"
   mkdir -p "$case_dir/state" "$case_dir/home/data" "$case_dir/home/config" "$fakebin"
-  fm_git_init_commit "$case_dir/wt"
+  if [ -n "$seed" ]; then
+    git clone -q "$seed" "$case_dir/wt" || fail 'clone shared fixture base'
+    if [ "$flavor" = scoped ]; then
+      printf 'widgets\n' > "$case_dir/home/config/spec-progress-projects"
+    fi
+    FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
+      FM_DATA_OVERRIDE="$case_dir/home/data" "$ROOT/bin/fm-brief.sh" task-x1 widgets --mode local-only --spec-build >/dev/null \
+      || fail 'scaffold the build before registering metadata'
+  else
+    fm_git_init_commit "$case_dir/wt"
+  fi
   git -C "$case_dir/wt" update-ref refs/remotes/origin/main "$(git -C "$case_dir/wt" rev-parse HEAD)"
   fm_test_tasks_toml "$case_dir/home/.tasks.toml"
   printf '%s\n' '## In flight' '' '## Queued' '' '## Done' \
@@ -2878,14 +2889,17 @@ test_climb_merge_pins_the_scored_head() {
 # driven through the real review and fix-check commands of
 # bin/fm-session-runner.sh with a stand-in reviewer (pi) and Bridge command,
 # then the real merge gate.
-# fix_case <name> <run|conversation> [answer...]: a task whose build is done,
+# fix_case <name> <run|conversation|scoped|legacy> [answer...]: a task whose build is done,
 # whose review round one is behind it, and whose round two has one critical
 # finding and one partly done fix; each answer is what the reviewer says to
 # one fix check, in order.
 fix_case() {
   local name=$1 kind=$2 case_dir n=0 a
   shift 2
-  case_dir=$(make_case "$name")
+  case "$kind" in
+    scoped|legacy) case_dir=$(make_case "$name" "$TMP_ROOT/notes-base" "$kind") ;;
+    *) case_dir=$(make_case "$name") ;;
+  esac || fail "make fix fixture $name"
   mkdir -p "$case_dir/home/data/task-x1" "$case_dir/answers"
   for a in "$@"; do n=$((n + 1)); printf '%s\n' "$a" > "$case_dir/answers/$n"; done
   fm_write_meta "$case_dir/state/task-x1.meta" \
@@ -2896,6 +2910,9 @@ fix_case() {
     printf '# Task\nSpec: https://github.com/acme/widgets/issues/77\n\n'
     printf 'This is a spec build: keep its notes and sessions as this section says.\n'
   } > "$case_dir/home/data/task-x1/launch-brief.md"
+  case "$kind" in
+    scoped|legacy) cp "$case_dir/home/data/task-x1/brief.md" "$case_dir/home/data/task-x1/launch-brief.md" ;;
+  esac
   printf '%s\n' '{"rules":[{"when":"review","use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol","effort":"xhigh","provider":"codex"},"facts":["review:claude"]}]}' \
     > "$case_dir/home/config/crew-dispatch.json"
   printf 'board=%s\nalert-project=Firstmate\n' "$case_dir/fakebin/board" > "$case_dir/home/config/builder-skills"
@@ -2959,6 +2976,134 @@ fix_merge() {  # <case_dir> <pr-number>; sets rc
   rc=$?
   set -e
 }
+
+# Run only this case with FM_PR_MERGE_PROGRESS_ONLY=1 bin/fm-test-run.sh tests/fm-pr-merge.test.sh.
+progress_fixture_head() {
+  local dir=$1 head
+  head=$(git -C "$dir/wt" rev-parse HEAD)
+  git -C "$dir/wt" update-ref refs/remotes/origin/main "$head"
+  add_gh_mocks "$dir" "$head"
+  write_github_required "$dir" classic:ci
+  write_github_red_json "$dir" "$head" ci
+}
+
+progress_fixture_check() {
+  local dir=$1 lane=$2 head
+  head=$(git -C "$dir/wt" rev-parse HEAD)
+  assert_equals "verified-$lane" "$(git -C "$dir/wt" show "$head:outcome-$lane.txt")" 'required check reads the exact head'
+  write_github_live_json "$dir" "$head"
+  printf 'required check passed %s %s\n' "$lane" "$head"
+}
+
+progress_fixture_notes() {
+  awk '/^Progress notes: / {print $3}' "$1/home/data/task-x1/brief.md"
+}
+
+progress_fixture_ms() { python3 -I -c 'import time; print(time.monotonic_ns() // 1000000)'; }
+
+test_progress_notes_merge_rehearsal() (
+  set -e
+  local seed=$TMP_ROOT/notes-base flavor lane dir note head order landed old new rc
+  local started checking checked finished
+  fm_git_init_commit "$seed"
+  printf '# Prior build\n\n## Done when\n- [x] 1. prior build\n' > "$seed/PROGRESS.md"
+  git -C "$seed" add PROGRESS.md
+  git -C "$seed" commit -qm 'shared notes from a prior build'
+
+  for flavor in scoped legacy; do
+    for lane in a b; do
+      dir=$(fix_case "notes-$flavor-$lane" "$flavor")
+      note=$(progress_fixture_notes "$dir")
+      if [ "$flavor" = scoped ]; then
+        [ -n "$note" ] || fail 'scoped brief must bind a file'
+      else
+        assert_equals '' "$note" 'legacy brief has no binding'
+        note=PROGRESS.md
+      fi
+      mkdir -p "$dir/wt/$(dirname "$note")"
+      assert_contains "$(< "$dir/home/data/task-x1/brief.md")" "Keep your notes in \`$note\`" 'scaffold names the notes for this build'
+      assert_contains "$(< "$dir/home/data/task-x1/review-2.md")" "as $note lines under" 'review handoff names the same notes'
+      # A fresh fixture reviewer bases its verdict only on the diff it receives.
+      cat > "$dir/fakebin/pi" <<'SH'
+#!/usr/bin/env bash
+n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
+printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
+for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
+if grep -Fqx -- "+verified-${FM_TEST_CASE##*-}" "$FM_TEST_CASE/prompt.$n"; then
+  printf 'R2.1: FIXED\nVERDICT: pass\n'
+else
+  printf 'R2.1: NOT FIXED - fixture assertion does not pass\nVERDICT: fail\n'
+fi
+SH
+      printf '## Plan\n### 1. %s\nTest: verify-%s\n## Done when\n- [x] 1. %s\n## Review round 2\n- [x] R2.1. fixture %s\n' \
+        "$lane" "$lane" "$lane" "$lane" > "$dir/wt/$note"
+      printf 'pending-%s\n' "$lane" > "$dir/wt/outcome-$lane.txt"
+      git -C "$dir/wt" add -- "$note" "outcome-$lane.txt"
+      git -C "$dir/wt" commit -qm 'initial review fix'
+      progress_fixture_head "$dir"
+      fix_runner "$dir" fix-check task-x1
+      assert_contains "$(< "$dir/home/data/task-x1/fix-check-1.md")" "Fix them as $note lines" 'failed fix check names the same notes'
+      printf '\n## Review round 2 fix check\n- [x] F2.1. verified %s\n' "$lane" >> "$dir/wt/$note"
+      printf 'verified-%s\n' "$lane" > "$dir/wt/outcome-$lane.txt"
+      git -C "$dir/wt" add -- "$note" "outcome-$lane.txt"
+      git -C "$dir/wt" commit -qm 'fix review finding'
+      progress_fixture_head "$dir"
+      progress_fixture_check "$dir" "$lane"
+      fix_runner "$dir" fix-check task-x1
+      fix_merge "$dir" 301
+      expect_code 0 "$rc" 'initial gate requires the check and independent fixture review'
+      head=$(git -C "$dir/wt" rev-parse HEAD)
+      assert_grep "match-head-commit $head" "$dir/gh.log" 'initial merge accepts only the checked head'
+    done
+  done
+
+  for order in ab ba; do
+    landed="$TMP_ROOT/notes-landed-$order"
+    git clone -q "$seed" "$landed"
+    for lane in "${order:0:1}" "${order:1:1}"; do
+      dir="$TMP_ROOT/notes-scoped-$lane"
+      git -C "$landed" fetch -q "$dir/wt" HEAD
+      git -C "$landed" merge -q --no-edit FETCH_HEAD
+    done
+    for lane in a b; do
+      dir="$TMP_ROOT/notes-scoped-$lane"
+      note=$(progress_fixture_notes "$dir")
+      assert_equals "$(git -C "$dir/wt" rev-parse "HEAD:$note")" "$(git -C "$landed" rev-parse "HEAD:$note")" 'both committed records survive intact'
+      assert_equals 2 "$(< "$dir/answers.n")" 'no repeat review was needed for scoped notes'
+    done
+    assert_equals "$(git -C "$seed" rev-parse HEAD:PROGRESS.md)" \
+      "$(git -C "$landed" rev-parse HEAD:PROGRESS.md)" 'the shared root notes stay unchanged'
+    printf 'scoped merge %s: both records and shared root preserved, no repeat check or gate wait\n' "$order"
+  done
+
+  dir=$TMP_ROOT/notes-legacy-b
+  git -C "$dir/wt" fetch -q "$TMP_ROOT/notes-legacy-a/wt" HEAD
+  old=$(git -C "$dir/wt" rev-parse HEAD)
+  if git -C "$dir/wt" merge --no-edit FETCH_HEAD; then fail 'legacy notes did not conflict'; fi
+  assert_equals PROGRESS.md "$(git -C "$dir/wt" diff --name-only --diff-filter=U)" 'shared notes are the only conflict'
+  git -C "$dir/wt" checkout --ours -- PROGRESS.md
+  git -C "$dir/wt" add PROGRESS.md
+  git -C "$dir/wt" commit -qm 'resolve the legacy notes conflict'
+  progress_fixture_head "$dir"
+  new=$(git -C "$dir/wt" rev-parse HEAD)
+  [ "$old" != "$new" ] || fail 'conflict resolution must change the head'
+  started=$(progress_fixture_ms)
+  fix_merge "$dir" 301
+  expect_code 1 "$rc" 'old proof is not valid for the changed head'
+  assert_grep 'again for the new head' "$dir/merge.err" 'merge gate calls for fresh fix proof'
+  checking=$(progress_fixture_ms)
+  progress_fixture_check "$dir" b
+  fix_runner "$dir" fix-check task-x1
+  checked=$(progress_fixture_ms)
+  fix_merge "$dir" 301
+  expect_code 0 "$rc" 'fresh proof unlocks the new head'
+  finished=$(progress_fixture_ms)
+  assert_grep "match-head-commit $new" "$dir/gh.log" 'fresh merge is pinned to the new head'
+  assert_equals 3 "$(< "$dir/answers.n")" 'legacy notes required a third review'
+  printf 'legacy repeat: required check and fresh fix review %sms; gate wait/overhead excluding checks %sms\n' \
+    "$((checked - checking))" "$((checking - started + finished - checked))"
+  pass 'scoped builds merge in either order without repeating proof for either head'
+)
 
 FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
 FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
@@ -3865,6 +4010,12 @@ test_github_updated_head_other_refusals_stop_waiting() {
   pass "fm-pr-merge immediately refuses draft, closed, conflicting, or unreadable updated heads despite pending or missing checks"
 }
 
+if [ "${FM_PR_MERGE_PROGRESS_ONLY:-0}" = 1 ]; then
+  test_progress_notes_merge_rehearsal
+  exit $?
+fi
+
+test_progress_notes_merge_rehearsal
 test_github_updated_head_other_refusals_stop_waiting
 test_github_behind_update_refuses_concurrent_head_change
 test_github_zero_exit_queue_required_refuses_with_exact_retry

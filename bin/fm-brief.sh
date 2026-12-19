@@ -56,7 +56,7 @@
 #   --spec-build (ship only) marks a build of a whole spec: it adds the
 #   "Spec build" section bin/fm-session-runner-lib.sh's
 #   fm_session_runner_brief_section prints, carrying the notes rules every
-#   spec build follows (PROGRESS.md on the branch, the plan, the Done-when
+#   spec build follows (committed notes on the branch, the plan, the Done-when
 #   checklist, two review rounds), the session rules that apply when the
 #   spec's Build shape line starts with "session by session", and the climb
 #   part that replaces both when it starts with "climb". The runner reads
@@ -918,7 +918,21 @@ if [ "$SPEC_BUILD" -eq 1 ]; then
   . "$SCRIPT_DIR/fm-session-runner-lib.sh"
   forced=
   [ "$SESSION_BY_SESSION" -eq 0 ] || forced=forced
-  SESSION_SECTION=$(fm_session_runner_brief_section "$BRANCH" "$forced")$'\n\n'
+  notes_path=PROGRESS.md
+  # This list is deliberately local to the home and read only at scaffold time.
+  if grep -qxF -- "$REPO" "$CONFIG/spec-progress-projects" 2>/dev/null; then
+    if [ -e "$STATE/$ID.meta" ]; then
+      echo "error: cannot change the progress notes binding of existing task $ID" >&2
+      exit 1
+    fi
+    if ! [[ "$REPO" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo "error: spec-progress-projects entries must be project directory names" >&2
+      exit 1
+    fi
+    notes_id=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex)') || exit 1
+    notes_path=".firstmate-progress/$notes_id.md"
+  fi
+  SESSION_SECTION=$(fm_session_runner_brief_section "$BRANCH" "$forced" "$notes_path" "$REPO")$'\n\n'
 fi
 
 cat > "$BRIEF" <<EOF

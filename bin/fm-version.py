@@ -389,6 +389,35 @@ def held(path, commit, sources):
     return bool(src) and os.path.isdir(src) and bool(git_out(src, "branch", "-r", "--contains", commit))
 
 
+def require_progress_reader(home, commit):
+    """Keep both configured and already-bound builds off readerless versions."""
+    config = os.path.join(home, "config", "spec-progress-projects")
+    try:
+        with open(config, "rb") as f:
+            needed = any(line.strip() for line in f)
+    except FileNotFoundError:
+        needed = False
+    except OSError as e:
+        raise Refused("cannot read %s: %s" % (config, e)) from e
+    if not needed:
+        # Conservatively protect any binding in a live task's original brief,
+        # even a damaged binding that a modern runner would refuse to read.
+        for task in live_workers(home):
+            brief = os.path.join(home, "data", task, "brief.md")
+            try:
+                with open(brief, "rb") as f:
+                    needed = any(line.startswith(b"Progress notes:") for line in f)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                raise Refused("cannot read %s: %s" % (brief, e)) from e
+            if needed:
+                break
+    if needed and git(home, "grep", "-q", "^# fm-version-capability: scoped-progress-notes-v1$",
+                      commit, "--", "bin/fm-session-runner-lib.sh")[0] != 0:
+        raise Refused("%s lacks the scoped progress notes reader required by %s" % (commit[:12], home))
+
+
 def move_checkout(path, commit, sources):
     """Move one checkout to commit, forward or back, losing nothing; raise Refused otherwise."""
     if not os.path.isdir(path):
@@ -403,6 +432,7 @@ def move_checkout(path, commit, sources):
         raise Refused("%s has a changed tracked file; nothing was moved:\n%s" % (path, dirty))
     if not ensure_commit(path, commit, sources):
         raise Refused("%s cannot get commit %s" % (path, commit))
+    require_progress_reader(path, commit)
     branch = git_out(path, "symbolic-ref", "--quiet", "--short", "HEAD")
     if not branch:
         rc, out = git(path, "checkout", "--quiet", "--detach", commit)

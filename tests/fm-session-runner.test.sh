@@ -94,8 +94,8 @@ progress() {
     for line in "$@"; do printf '%s\n' "$line"; done
     printf '\n## Decisions\n\n- none yet\n'
     [ -z "${GAP_LINES:-}" ] || printf '\n## Quick-check gaps\n\n%s\n' "$GAP_LINES"
-  } > "$WORKTREE/PROGRESS.md"
-  git -C "$WORKTREE" add PROGRESS.md
+  } > "$WORKTREE/${NOTES_FILE:-PROGRESS.md}"
+  git -C "$WORKTREE" add -- "${NOTES_FILE:-PROGRESS.md}"
   git -C "$WORKTREE" commit -q -m "$msg"
 }
 
@@ -447,7 +447,7 @@ test_a_usage_limited_session_that_passes_nothing_is_one_empty_session() {
 
 test_an_empty_review_session_before_its_checklist_stops_for_the_missing_file() {
   reset
-  fm_session_runner_set "$STATE" w1 session=4 "gen=$(fm_meta_get "$STATE/w1.meta" spawn_gen)" started=$T0 base=- phase=review round=1 empty_sessions=2,3 open=1 outcome=running planned=0 review_pending=0
+  fm_session_runner_set "$STATE" w1 session=4 "gen=$(fm_meta_get "$STATE/w1.meta" spawn_gen)" started="$T0" base=- phase=review round=1 empty_sessions=2,3 open=1 outcome=running planned=0 review_pending=0
   idle_at $((T0 + HOUR))
   assert_equals no-progress-file "$(run_task $((T0 + HOUR + 300)))" 'a review session with no committed checklist stops as it did'
   assert_contains "$(wakes)" 'session 4 stopped with no Done-when checklist in a committed PROGRESS.md' 'naming the missing file, not three empty sessions'
@@ -742,6 +742,117 @@ next_session() {
 }
 
 last_call() { tail -n 1 "$CALLS"; }
+
+scoped_notes_fixture() {
+  printf '\n# Spec build\n%s\nProgress notes: %s\n\n## Notes\n' \
+    "$FM_SESSION_RUNNER_SPEC_LINE" "$1" > "$DATA/w1/brief.md"
+}
+
+test_scoped_progress_readers() (
+  local a=.firstmate-progress/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.md
+  local b=.firstmate-progress/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.md
+  local own other completed next line1 line2 tip prompt passed_at gap
+  export FM_TEST_GAPS='GAPS: none'
+  for own in "$a" "$b"; do
+    reset
+    planned_brief
+    other=$b completed=1 next=2 line1=x line2=' '
+    [ "$own" = "$a" ] || { other=$a; completed=2 next=1 line1=' '; line2=x; }
+    mkdir -p "$WORKTREE/.firstmate-progress"
+    PLAN=$(plan_entry 1 root-test)
+    progress 'shared notes' '- [x] 1. shared item' '- [ ] 2. shared item'
+    NOTES_FILE=$other progress 'unrelated notes' '- [x] 1. foreign item' '- [ ] 2. foreign item'
+    git -C "$WORKTREE" branch -f main HEAD
+    scoped_notes_fixture "$own"
+    assert_equals busy "$(run_task $((T0 + 120)))" 'the real reader opens a scoped planning session'
+    if [ "$own" = "$a" ]; then
+      (
+        idle_at $((T0 + HOUR))
+        assert_equals no-progress-file "$(run_task $((T0 + HOUR + 300)))" 'scoped build with no notes ignores committed root and foreign notes'
+      )
+      reset
+      planned_brief
+      mkdir -p "$WORKTREE/.firstmate-progress"
+      progress 'shared notes' '- [x] 1. shared item' '- [ ] 2. shared item'
+      NOTES_FILE=$other progress 'unrelated notes' '- [x] 1. foreign item' '- [ ] 2. foreign item'
+      git -C "$WORKTREE" branch -f main HEAD
+      scoped_notes_fixture "$own"
+      assert_equals busy "$(run_task $((T0 + 120)))" 'open a fresh planning session with its own notes'
+    fi
+    : > "$CONFIG/spec-progress-projects"
+    printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+    PLAN="$(plan_entry 1 "own-$completed-item-1")$(plan_entry 2 "own-$completed-item-2")"
+    NOTES_FILE=$own progress plan '- [ ] 1. scoped one' '- [ ] 2. scoped two'
+    NOTES_FILE=$own next_session 1 ''
+    assert_equals relaunched "$(run_task "$FM_TEST_NEXT_START")" 'only the scoped committed plan advances planning'
+    NOTES_FILE=$own progress pass "- [$line1] 1. scoped one" "- [$line2] 2. scoped two"
+    NOTES_FILE=$own progress reopen '- [ ] 1. scoped one' '- [ ] 2. scoped two'
+    gap=$(fm_standing_add "$DATA" w1 gap "$completed" 'check the scoped assertion' fixture)
+    GAP_LINES="- [x] $gap. scoped fix" GIT_COMMITTER_DATE='2025-01-02T03:04:05Z' \
+      NOTES_FILE=$own progress pass-again "- [$line1] 1. scoped one" "- [$line2] 2. scoped two"
+    passed_at=$(git -C "$WORKTREE" show -s --format=%ct HEAD)
+    : > "$CONFIG/fleet-ledger"
+    git -C "$WORKTREE" checkout -q main
+    PLAN=$(plan_entry 1 foreign-test)
+    progress 'reopen foreign root' '- [ ] 1. shared item' '- [x] 2. shared item'
+    NOTES_FILE=$other progress 'reopen other scoped notes' '- [ ] 1. foreign item' '- [x] 2. foreign item'
+    git -C "$WORKTREE" checkout -q fm/w1
+    git -C "$WORKTREE" merge -q --no-edit main || fail 'independent fixture notes should merge'
+    tip=$(git -C "$WORKTREE" rev-parse HEAD)
+    rm -f "$CONFIG/spec-progress-projects"
+    printf '\n## Done when\n- [x] 2. dirty copy\n' > "$WORKTREE/$own"
+    next_session 2 ''
+    assert_equals relaunched "$(PATH="$STANDIN_BIN:$PATH" run_task "$FM_TEST_NEXT_START")" 'config rollback and main update leave the active binding intact'
+    assert_contains "$(last_call)" "Build item $next (" 'only this build decides which item resumes'
+    assert_equals "{\"passed\":[\"$completed\"],\"reopened\":[\"$completed\"]}" \
+      "$(session_json 2 | jq -c '{passed,reopened}')" 'history ignores dirty edits, root and foreign reopens'
+    assert_equals '' "$(fm_standing_open "$DATA" w1 gap)" 'the tick from this build resolves its quick-check gap'
+    assert_equals "[$passed_at,1,2]" "$(ledger_rows 'select(.event == "build.progress") | [.at, .passing, .total]' | tail -1)" \
+      'ledger progress uses the timestamp and count from the scoped commit, not main'
+    ledger_off
+    wait_for "$DATA/w1/quick-checks/s2-$completed.json"
+    assert_equals clear "$(jq -r .status "$DATA/w1/quick-checks/s2-$completed.json")" 'the item just passed gets its own check'
+    PATH="$STANDIN_BIN:$PATH" FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+      bash "$ROOT/bin/fm-session-runner.sh" check w1 90 "$completed" main "$tip"
+    prompt="$DATA/w1/quick-checks/s90-$completed.prompt.md"
+    assert_contains "$(<"$prompt")" "The builder's plan names this test: own-$completed-item-$completed" \
+      'the executable reads the test plan from its scoped committed notes'
+  done
+  reset
+  planned_brief
+  printf 'widgets\n' > "$CONFIG/spec-progress-projects"
+  PLAN="$(plan_entry 1 legacy-test)$(plan_entry 2 legacy-next)"
+  progress 'legacy plan' '- [x] 1. legacy passed' '- [ ] 2. legacy next'
+  mkdir -p "$WORKTREE/.firstmate-progress"
+  NOTES_FILE=$a progress 'foreign plan' '- [ ] 1. foreign pending' '- [x] 2. foreign passed'
+  printf 'uncommitted legacy edits\n' > "$WORKTREE/PROGRESS.md"
+  next_session 1 ''
+  assert_equals relaunched "$(run_task "$FM_TEST_NEXT_START")" 'a legacy task still resumes from committed root notes after activation'
+  assert_contains "$(last_call)" 'Build item 2 (2. legacy next)' 'the unrelated scoped file and dirty root do not substitute for committed legacy notes'
+  scoped_notes_fixture '../PROGRESS.md'
+  assert_equals invalid-notes-binding "$(run_task "$FM_TEST_NEXT_START")" 'an unsafe binding does not fall back to the root notes'
+  rm -f "$CONFIG/spec-progress-projects"
+  pass 'scoped reader isolates plans, checks, current items and reopen history across rollback and main updates'
+)
+
+test_invalid_progress_binding_notifies_once() (
+  reset
+  planned_brief
+  scoped_notes_fixture '../PROGRESS.md'
+  printf 'enabled=0\n' > "$CONFIG/session-runner"
+  assert_equals invalid-notes-binding "$(run_task "$T0")" 'a damaged binding refuses even with the runner off'
+  assert_contains "$(wakes)" 'invalid progress notes binding' 'first pass alerts firstmate'
+  : > "$STATE/.wake-queue" # Model the notice having been consumed.
+  assert_equals invalid-notes-binding "$(run_task $((T0 + 60)))" 'second pass still refuses'
+  assert_not_contains "$(wakes)" 'invalid progress notes binding' 'a consumed notice does not repeat'
+  planned_brief
+  rm "$DATA/w1/brief.md"
+  assert_equals off "$(run_task $((T0 + 120)))" 'a repaired brief proceeds normally'
+  scoped_notes_fixture '../PROGRESS.md'
+  assert_equals invalid-notes-binding "$(run_task $((T0 + 180)))" 'a new episode still refuses'
+  assert_contains "$(wakes)" 'invalid progress notes binding' 'a new episode alerts firstmate again'
+  pass 'damaged progress binding wakes once until repaired'
+)
 
 test_spec_lines_are_read() {
   local spec f=$TMP_ROOT/spec.md
@@ -1150,6 +1261,10 @@ round_one_done() {
   : > "$FM_TEST_GH_CALLS"
   : > "$FM_TEST_GH_CALLS.n"
   planned_brief "${1:-}"
+  if [ -n "${NOTES_FILE:-}" ]; then
+    mkdir -p "$WORKTREE/.firstmate-progress"
+    scoped_notes_fixture "$NOTES_FILE"
+  fi
   run_task $((T0 + 120)) >/dev/null
   planned_session_one
   run_task $((T0 + HOUR + 300)) >/dev/null
@@ -1268,6 +1383,7 @@ test_round_two_fix_check() {
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: resume can double-count a piece' 'the reviewer reads the critical finding'
   assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'retry test is missing' 'and not the others'
   assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece still counts twice)' 'the failed fix goes back'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" "Fix them as ${NOTES_FILE:-PROGRESS.md} lines" 'the review repair targets the assigned file'
   FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
   assert_equals relaunched "$(run_task $((T0 + 7 * HOUR)))" 'one more fix session starts'
   assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." 'its note points at what the check found'
@@ -2976,7 +3092,7 @@ test_cap_without_a_model_above_promises_no_step_up() {
 }
 
 test_question_keeps_reason_and_answers_within_its_length() {
-  local text i lines='' tried=''
+  local text i checklist='' tried=''
   # A stop before any item has started: the planning session meets the cap.
   reset
   board_on
@@ -3002,12 +3118,12 @@ test_question_keeps_reason_and_answers_within_its_length() {
   assert_equals busy "$(run_task $((T0 + 120)))" 'the first pass records session 1 while it works'
   fm_session_runner_set "$STATE" w1 item=2
   for i in $(seq 1 31); do
-    if [ "$i" = 1 ]; then lines="$lines- [x] $i. item $i"$'\n'; else lines="$lines- [ ] $i. item $i"$'\n'; fi
+    if [ "$i" = 1 ]; then checklist="$checklist- [x] $i. item $i"$'\n'; else checklist="$checklist- [ ] $i. item $i"$'\n'; fi
   done
   for i in $(seq 1 60); do
     tried="$tried- item 2: try $i put the resume offset in a header and the test still read zero bytes back,$(printf ' because the store rounds the offset down to its block size%.0s' 1 2 3 4 5 6)"$'\n'
   done
-  printf '# Progress\n\n## Done when\n\n%s\n## Tried and failed\n\n%s' "$lines" "$tried" > "$WORKTREE/PROGRESS.md"
+  printf '# Progress\n\n## Done when\n\n%s\n## Tried and failed\n\n%s' "$checklist" "$tried" > "$WORKTREE/PROGRESS.md"
   git -C "$WORKTREE" add PROGRESS.md
   git -C "$WORKTREE" commit -q -m 'item 1, and tries at item 2'
   transcript s1 $((T0 + 600)) 100 2000 50000 30000
@@ -3704,6 +3820,12 @@ test_brief_asks_risk_on_every_plan_entry() {
   pass 'the brief asks for a Risk line on every plan entry, range or not'
 }
 
+if [ "${FM_SR_PROGRESS_ONLY:-0}" = 1 ]; then
+  test_invalid_progress_binding_notifies_once
+  test_scoped_progress_readers
+  exit $?
+fi
+
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
@@ -3723,6 +3845,7 @@ test_an_empty_review_session_before_its_checklist_stops_for_the_missing_file
 test_empty_review_sessions_count_with_the_building_ones
 test_progress_resets_the_streak
 test_reopened_item_is_counted
+test_invalid_progress_binding_notifies_once
 test_open_work_is_left_alone
 test_only_opted_in_local_ship_builds
 test_missing_progress_file_stops
@@ -3734,6 +3857,7 @@ test_entry_script_and_tick
 test_brief_flag
 test_spec_lines_are_read
 test_planning_session_then_build_sessions
+test_scoped_progress_readers
 test_incomplete_plan_is_planned_again
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first
 test_planned_sessions_and_hours_set_no_limit
@@ -3754,6 +3878,7 @@ test_review_rounds
 test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
 test_round_two_fix_check
+NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
 test_spec_build_opt_in
 test_limits_wait_at_an_item_boundary
 test_limits_wait_at_a_review_handoff

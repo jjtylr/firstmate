@@ -6,7 +6,7 @@
 # there owns a climb's.
 #
 # WHY. A long build that keeps one conversation drifts as its context fills.
-# A session-by-session build keeps its memory in PROGRESS.md on its own branch
+# A session-by-session build keeps its notes on its own branch
 # instead, so each item can start from a fresh conversation that reads the spec
 # and that file.
 #
@@ -862,11 +862,52 @@ _fm_sr_item_lines() {
     }'
 }
 
-_fm_sr_progress_at() { git -C "$1" show "$2:PROGRESS.md" 2>/dev/null; }  # <worktree> <rev>
+# fm-version.py checks this capability marker in a target tree before moving a home.
+# fm-version-capability: scoped-progress-notes-v1
+# fm_session_runner_notes_path <data> <id> [project]: the original scaffold owns the
+# binding. Neither a new spec copy nor a change in opt-in can change it.
+fm_session_runner_notes_path() {
+  local brief=$1/$2/brief.md binding path project=${3:-}
+  if [ -e "$brief" ] || [ -L "$brief" ]; then
+    binding=$(FM_SR_NOTES_PROJECT=$project LC_ALL=C awk -v marker="$FM_SESSION_RUNNER_SPEC_LINE" '
+      /^# / { section = ($0 == "# Spec build"); next }
+      /^## / { section = 0; next }
+      section && $0 == marker { section = 2; next }
+      section == 2 && /^Progress notes:/ {
+        if (++count > 1 || $0 !~ /^Progress notes: /) bad = 1
+        print $0
+      }
+      section == 2 && /^Progress project:/ {
+        if (++projects > 1 || $0 !~ /^Progress project: /) bad = 1
+        project = substr($0, length("Progress project: ") + 1)
+      }
+      END {
+        expected = ENVIRON["FM_SR_NOTES_PROJECT"]
+        if (bad || (count && expected != "" && project != expected)) exit 1
+      }
+    ' "$brief") || return 1
+  fi
+  if [ -z "${binding:-}" ]; then
+    printf 'PROGRESS.md\n'
+    return 0
+  fi
+  path=${binding#Progress notes: }
+  [[ "$path" =~ ^\.firstmate-progress/[a-f0-9]{32}\.md$ ]] || return 1
+  printf '%s\n' "$path"
+}
 
-# fm_session_runner_items_at <worktree> <rev>: the items of PROGRESS.md at rev.
+_fm_sr_progress_at() {  # <worktree> <rev> [notes-path]
+  local path=${3:-PROGRESS.md} entry
+  if [ "$path" != PROGRESS.md ]; then
+    entry=$(git -C "$1" ls-tree "$2" -- "$path" 2>/dev/null) || return 1
+    case "$entry" in '100644 blob '* | '100755 blob '*) ;; *) return 1 ;; esac
+  fi
+  git -C "$1" show "$2:$path" 2>/dev/null
+}
+
+# fm_session_runner_items_at <worktree> <rev> [notes-path]: the items at rev.
 fm_session_runner_items_at() {
-  _fm_sr_progress_at "$1" "$2" | fm_session_runner_items
+  _fm_sr_progress_at "$1" "$2" "${3:-PROGRESS.md}" | fm_session_runner_items
 }
 
 # fm_session_runner_plan: PROGRESS.md on stdin -> "<key>\t<field>\t<value>"
@@ -904,17 +945,17 @@ _fm_sr_minus() {  # <list-a> <list-b> -> keys in a and not in b
 
 _fm_sr_csv() { grep . | paste -sd, - ; }
 
-# fm_session_runner_history <worktree> <base-rev|-> <tip-rev> prints
+# fm_session_runner_history <worktree> <base-rev|-> <tip-rev> [notes-path] prints
 #   passed=<keys>  reopened=<keys>  passing=<keys>  failing=<keys>
 # (comma-joined, one per line). passed is passing at tip and not at base;
 # reopened is every item a PROGRESS.md commit after base turned from passing to
 # not passing. Fails when the tip lists no items.
 fm_session_runner_history() {
-  local wt=$1 base=$2 tip=$3 items start_pass prev cur commit reopened='' range
-  items=$(fm_session_runner_items_at "$wt" "$tip") || return 1
+  local wt=$1 base=$2 tip=$3 path=${4:-PROGRESS.md} items start_pass prev cur commit reopened='' range
+  items=$(fm_session_runner_items_at "$wt" "$tip" "$path") || return 1
   start_pass=
   if [ "$base" != - ]; then
-    start_pass=$(_fm_sr_keys "$(fm_session_runner_items_at "$wt" "$base")" 1)
+    start_pass=$(_fm_sr_keys "$(fm_session_runner_items_at "$wt" "$base" "$path")" 1)
     range="$base..$tip"
   else
     range=$tip
@@ -922,11 +963,11 @@ fm_session_runner_history() {
   prev=$start_pass
   while IFS= read -r commit; do
     [ -n "$commit" ] || continue
-    cur=$(fm_session_runner_items_at "$wt" "$commit") || continue
+    cur=$(fm_session_runner_items_at "$wt" "$commit" "$path") || continue
     cur=$(_fm_sr_keys "$cur" 1)
     reopened=$(printf '%s\n%s\n' "$reopened" "$(_fm_sr_minus "$prev" "$cur")")
     prev=$cur
-  done < <(git -C "$wt" log --reverse --format=%H "$range" -- PROGRESS.md 2>/dev/null)
+  done < <(git -C "$wt" log --reverse --format=%H "$range" -- "$path" 2>/dev/null)
   printf 'passed=%s\n' "$(_fm_sr_minus "$(_fm_sr_keys "$items" 1)" "$start_pass" | _fm_sr_csv)"
   printf 'reopened=%s\n' "$(printf '%s\n' "$reopened" | grep . | LC_ALL=C sort -u | _fm_sr_csv)"
   printf 'passing=%s\n' "$(_fm_sr_keys "$items" 1 | _fm_sr_csv)"
@@ -988,20 +1029,20 @@ _fm_sr_ledger() {
     "${FM_SESSION_RUNNER_LEDGER:-$FM_SR_BIN/fm-fleet-ledger.sh}" "$@" >/dev/null 2>&1 || true
 }
 
-# _fm_sr_ledger_progress <state> <id> <worktree> <tip>: record the items passing
-# in the committed PROGRESS.md at <tip> when their count differs from the last
+# _fm_sr_ledger_progress <state> <id> <worktree> <tip> [notes-path]: record the
+# items passing in the committed notes at <tip> when their count differs from the last
 # one recorded, timed by the commit that last changed the file. The tip and
 # count last seen are kept in state/.<id>.fleet-ledger-progress.
 _fm_sr_ledger_progress() {
   local state=$1 id=$2 wt=$3 tip=$4 config=${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}
-  local memo="$1/.$2.fleet-ledger-progress" items n m at
+  local memo="$1/.$2.fleet-ledger-progress" path=${5:-PROGRESS.md} items n m at
   [ -e "$config/fleet-ledger" ] && [ -n "$tip" ] || return 0
   [ "$(sed -n 1p "$memo" 2>/dev/null)" != "$tip" ] || return 0
-  if items=$(fm_session_runner_items_at "$wt" "$tip"); then
+  if items=$(fm_session_runner_items_at "$wt" "$tip" "$path"); then
     n=$(_fm_sr_keys "$items" 1 | grep -c .)
     m=$(printf '%s\n' "$items" | grep -c .)
     if [ "$n/$m" != "$(sed -n 2p "$memo" 2>/dev/null)" ]; then
-      at=$(git -C "$wt" log -1 --format=%ct "$tip" -- PROGRESS.md 2>/dev/null) || at=
+      at=$(git -C "$wt" log -1 --format=%ct "$tip" -- "$path" 2>/dev/null) || at=
       case "$at" in '' | *[!0-9]*) _fm_sr_ledger "$state" progress "$id" "$n" "$m" ;;
         *) _fm_sr_ledger "$state" progress "$id" "$n" "$m" "$at" ;;
       esac
@@ -1013,7 +1054,7 @@ _fm_sr_ledger_progress() {
   printf '%s\n%s\n' "$tip" "${n:+$n/$m}" > "$memo" 2>/dev/null || true
 }
 
-# _fm_sr_ledger_one_session <config> <state> <meta> <id> <brief>: the items
+# _fm_sr_ledger_one_session <config> <state> <meta> <id> <brief> [notes-path]: the items
 # passing of a spec build the runner does not drive, read at each pass.
 _fm_sr_ledger_one_session() {
   local wt branch tip
@@ -1022,7 +1063,7 @@ _fm_sr_ledger_one_session() {
   wt=$(fm_meta_get "$3" worktree)
   branch=$(fm_meta_get "$3" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || return 0
-  FM_SR_CONFIG=$1 _fm_sr_ledger_progress "$2" "$4" "$wt" "$tip"
+  FM_SR_CONFIG=$1 _fm_sr_ledger_progress "$2" "$4" "$wt" "$tip" "${6:-PROGRESS.md}"
 }
 
 # _fm_sr_ledger_resumed <state> <id>: clear the wait a stop opened, once the
@@ -1038,7 +1079,8 @@ _fm_sr_ledger_resumed() {
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
   local state=$1 data=$2 meta=$3 id=$4 ended=$5 how=$6
-  local n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false
+  local n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false path
+  path=$(fm_session_runner_notes_path "$data" "$id") || return 1
   n=$(fm_session_runner_get "$state" "$id" session)
   started=$(fm_session_runner_get "$state" "$id" started)
   base=$(fm_session_runner_get "$state" "$id" base)
@@ -1046,7 +1088,7 @@ fm_session_runner_close() {
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   hist=
-  [ -z "$tip" ] || hist=$(fm_session_runner_history "$wt" "${base:--}" "$tip") || hist=
+  [ -z "$tip" ] || hist=$(fm_session_runner_history "$wt" "${base:--}" "$tip" "$path") || hist=
   usage=$("${FM_SESSION_RUNNER_CONTEXT_SIZE:-$FM_SR_BIN/fm-context-size.sh}" --usage "$meta" "$started" "$ended" "$data/$id/pi-conversations" 2>/dev/null \
     | jq -c 'select(.status == "read") | {input, output, cache_read, cache_write}' 2>/dev/null)
   [ -n "$usage" ] || usage=null
@@ -1091,7 +1133,7 @@ fm_session_runner_close() {
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   if [ -n "$passed" ]; then streak=0; else streak=$((streak + 1)); fi
   fm_session_runner_set "$state" "$id" open=0 "tokens=$total" "idle_streak=$streak" "tip=$tip" gaps=
-  _fm_sr_ledger_progress "$state" "$id" "$wt" "$tip"
+  _fm_sr_ledger_progress "$state" "$id" "$wt" "$tip" "$path"
   printf '%s\n' "$hist"
 }
 
@@ -1243,13 +1285,14 @@ FM_SR_QUESTION_MAX=2000
 # answers.
 _fm_sr_stop_question() {
   local state=$1 data=$2 meta=$3 id=$4 n=$5 reason=$6 due=${7:-} LC_ALL=C
-  local link wt branch tip progress items total pass item phase name tried sessions head answers room
+  local link wt branch tip progress items total pass item phase name tried sessions head answers room path
+  path=$(fm_session_runner_notes_path "$data" "$id") || return 1
   link=$(_fm_sr_spec_link "$meta" "$data" "$id")
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   progress=
-  [ -z "$tip" ] || progress=$(_fm_sr_progress_at "$wt" "$tip") || progress=
+  [ -z "$tip" ] || progress=$(_fm_sr_progress_at "$wt" "$tip" "$path") || progress=
   items=$(printf '%s\n' "$progress" | _fm_sr_item_lines | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   total=$(printf '%s\n' "$items" | grep -c .)
   pass=$(_fm_sr_keys "$items" 1 | grep -c .)
@@ -1281,7 +1324,7 @@ _fm_sr_stop_question() {
   # past its reason, which a stop keeps short, and never into the end.
   answers="Full report: $data/$id/session-runner-report.md. $answers"
   sessions="Sessions so far: ${sessions:-none recorded}."
-  tried="What its last sessions tried, from PROGRESS.md: $tried"
+  tried="What its last sessions tried, from $path: $tried"
   room=$((FM_SR_QUESTION_MAX - ${#answers} - 1))
   [ "${#head}" -le "$room" ] || head="${head:0:$((room - 3))}..."
   room=$((room - ${#head} - 1))
@@ -1521,7 +1564,8 @@ fm_session_runner_go_on() {
 # fail. A spec build of a tracker issue reads the issue once, as the pass will
 # (nothing is kept); any other reads the spec copy or brief it has.
 _fm_sr_go_on_model() {
-  local config=$1 state=$2 data=$3 id=$4 meta brief ref specfile spec tmp wt branch tip lines next due
+  local config=$1 state=$2 data=$3 id=$4 meta brief ref specfile spec tmp wt branch tip lines next due path
+  path=$(fm_session_runner_notes_path "$data" "$id") || return 1
   meta=$state/$id.meta
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'its brief cannot be read\n'; return 1; }
   ref=$(fm_meta_get "$meta" spec)
@@ -1542,11 +1586,11 @@ _fm_sr_go_on_model() {
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   lines=
-  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
+  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" "$path" | _fm_sr_item_lines) || lines=
   due=$(fm_session_runner_get "$state" "$id" due_step)
   next=${due:-$(_fm_sr_first "$lines")}
   [ -n "$next" ] || return 0
-  if ! why=$(_fm_sr_item_model "$spec" "$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan)" "$meta" "$next" \
+  if ! why=$(_fm_sr_item_model "$spec" "$(_fm_sr_progress_at "$wt" "$tip" "$path" | fm_session_runner_plan)" "$meta" "$next" \
     "$(fm_session_runner_get "$state" "$id" start_model)"); then
     printf '%s\n' "$why"
     return 1
@@ -1609,14 +1653,14 @@ _fm_sr_plan_missing() {
   done | _fm_sr_csv
 }
 
-# _fm_sr_job_done <state> <id> <worktree> <tip>: succeed, printing how, when
-# the committed PROGRESS.md at <tip> shows the open session's own job done: in
+# _fm_sr_job_done <state> <id> <worktree> <tip> [notes-path]: succeed, printing
+# how, when the committed notes at <tip> show the open session's own job done: in
 # a build session the item its note named is ticked, and after a planning
 # session the plan is complete. A review session's job is never read as done.
 _fm_sr_job_done() {
   local state=$1 id=$2 wt=$3 tip=$4 progress items item
   [ -n "$tip" ] || return 1
-  progress=$(_fm_sr_progress_at "$wt" "$tip") || return 1
+  progress=$(_fm_sr_progress_at "$wt" "$tip" "${5:-PROGRESS.md}") || return 1
   items=$(printf '%s\n' "$progress" | _fm_sr_item_lines | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   [ -n "$items" ] || return 1
   case "$(fm_session_runner_get "$state" "$id" phase)" in
@@ -2103,7 +2147,7 @@ _fm_sr_check_file() {
 # to its own file and a check that could not run tells firstmate once.
 fm_session_runner_check() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 session=$6 item=$7 base=$8 tip=$9 specfile=${10:-} recheck=${11:-}
-  local out dir started brief line test wt profile ph pm pe prompt result status gaps reason='' rc
+  local out dir started brief line test wt profile ph pm pe prompt result status gaps reason='' rc path
   out=$(_fm_sr_check_file "$data" "$id" "$session" "$item" "$recheck")
   dir=$(dirname "$out")
   mkdir -p "$dir" || return 1
@@ -2138,7 +2182,11 @@ fm_session_runner_check() {
     return 0
   fi
   wt=$(fm_meta_get "$meta" worktree)
-  test=$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan | awk -F '\t' -v k="$item" '$1 == k && $2 == "test" { print $3; exit }')
+  if ! path=$(fm_session_runner_notes_path "$data" "$id"); then
+    _fm_sr_check_write skipped '' 'invalid progress notes binding in the original brief'
+    return 0
+  fi
+  test=$(_fm_sr_progress_at "$wt" "$tip" "$path" | fm_session_runner_plan | awk -F '\t' -v k="$item" '$1 == k && $2 == "test" { print $3; exit }')
   if ! profile=$(_fm_sr_review_profile "$config" "$(fm_meta_get "$meta" harness)" "$(fm_meta_get "$meta" model)"); then
     _fm_sr_check_write skipped '' "$profile"
     return 0
@@ -2219,16 +2267,16 @@ _fm_sr_gaps_record() {
   done
 }
 
-# _fm_sr_gaps_ticked <data> <id> <worktree> <rev> <now>: resolve each open gap
-# the committed PROGRESS.md at <rev> ticks under a `Quick-check gaps` heading,
+# _fm_sr_gaps_ticked <data> <id> <worktree> <rev> <now> [notes-path]: resolve each
+# open gap the committed notes at <rev> tick under a `Quick-check gaps` heading,
 # `- [x] G<n>. <what was done>`.
 _fm_sr_gaps_ticked() {
   local entry
   [ -n "$4" ] || return 0
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
-    fm_standing_resolve "$1" "$2" "$entry" "ticked in PROGRESS.md at ${4:0:12}" "$5" || true
-  done < <(_fm_sr_progress_at "$3" "$4" | awk '
+    fm_standing_resolve "$1" "$2" "$entry" "ticked in ${6:-PROGRESS.md} at ${4:0:12}" "$5" || true
+  done < <(_fm_sr_progress_at "$3" "$4" "${6:-PROGRESS.md}" | awk '
     /^#+[[:space:]]/ { inside = (tolower($0) ~ /quick-check gaps/); next }
     inside && match($0, /^[[:space:]]*[-*][[:space:]]+\[[xX]\][[:space:]]+G[0-9]+/) {
       line = substr($0, RSTART, RLENGTH); sub(/^.*G/, "G", line); print line
@@ -2242,7 +2290,7 @@ _fm_sr_gap_rows() {
 
 # --- the brief's builder rules ------------------------------------------------
 
-# fm_session_runner_brief_section <branch> [session-by-session]: the
+# fm_session_runner_brief_section <branch> [session-by-session] [notes-path project]: the
 # "# Spec build" section bin/fm-brief.sh --spec-build writes into a ship
 # brief: the notes rules every spec build follows, the session rules that
 # apply when its spec's Build shape asks for session by session, and the
@@ -2252,14 +2300,19 @@ _fm_sr_gap_rows() {
 # FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
 # Build shape says.
 fm_session_runner_brief_section() {
-  local branch=$1 forced=
+  local branch=$1 forced='' path=${3:-PROGRESS.md} binding='' notes
   [ -z "${2:-}" ] || forced="$FM_SESSION_RUNNER_LINE"$'\n'
+  notes="\`PROGRESS.md\` at the root of \`$branch\`"
+  if [ "$path" != PROGRESS.md ]; then
+    binding="Progress notes: $path"$'\n'"Progress project: $4"$'\n'
+    notes="\`$path\` on \`$branch\` (create its directory if needed; leave the shared root \`PROGRESS.md\` and other builds' notes untouched)"
+  fi
   cat <<EOF
 # Spec build
 $FM_SESSION_RUNNER_SPEC_LINE
-$forced
+$binding$forced
 ## Notes
-Keep your notes in \`PROGRESS.md\` at the root of \`$branch\`, and commit it every time it changes: firstmate reads only the committed file at the tip of the branch, never your working copy.
+Keep your notes in $notes, and commit it every time it changes: firstmate reads only the committed file at the tip of the branch, never your working copy.
 First read the spec and the code and write your plan into it, under a \`## Plan\` heading: one \`### <n>. <short name>\` entry per Done-when item, with the approach, each decision and its reason, and a \`Test:\` line naming the test that proves what the item asks.
 Under a \`## Done when\` heading, list the spec's Done-when items as a checklist, one line per item: \`- [x] <n>. <short name>\` once the item passes its check and \`- [ ] <n>. <short name>\` while it does not, where <n> is the item's number in the spec.
 Each time an item passes, commit the work and update the notes: the items passing, each decision with its reason, what you tried that failed, and the last good commit.
@@ -2275,18 +2328,18 @@ Give every plan entry a \`Risk:\` line: \`data\` when the item could quietly cor
 When the spec's \`Models:\` line has a range, give each plan entry two more lines: \`Size:\` (routine, standard, or hard) and \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it).
 Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
 When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
-When these instructions list open quick-check gaps, fix those first, tick each one in \`PROGRESS.md\` as that list says, and then build your own item.
+When these instructions list open quick-check gaps, fix those first, tick each one in \`$path\` as that list says, and then build your own item.
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
-Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
+Each review round's findings come in a fresh session whose note lists them: add them to \`$path\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
 End a finished session by ending your turn, with no \`paused\` line: a pause is only for something the next session cannot start without, and carries its \`[on=…]\` tag.
 
 ## Climb build
 This part applies when the spec's \`Build shape:\` line starts with "climb", and then the Notes and Session by session parts above do not: firstmate's runner builds a climb round by round with workers of its own, and commits each kept change to \`$branch\` itself.
-In your first session, end your turn at once, without reading the code, planning, building, or writing \`PROGRESS.md\`.
+In your first session, end your turn at once, without reading the code, planning, building, or writing \`$path\`.
 While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
 When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
-After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in a \`PROGRESS.md\` that holds only the review rounds.
+After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in \`$path\` that holds only the review rounds.
 
 EOF
 }
@@ -2632,7 +2685,8 @@ fm_session_runner_task() {
   local gen rgen outcome busy ts started wt branch tip items lines failing hist n note brief spec
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode climb empties ecount carried third
-  local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw
+  local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw path
+  local binding_notice=$state/$id.progress-binding-notified
   FM_SR_CONFIG=$config
   [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
@@ -2646,6 +2700,15 @@ fm_session_runner_task() {
     mode='climb-review'
   fi
   brief=$(fm_session_runner_brief "$data" "$id") || { printf 'skip\n'; return 0; }
+  if ! path=$(fm_session_runner_notes_path "$data" "$id"); then
+    if [ ! -e "$binding_notice" ] && fm_wake_append check "session-runner:$id:notes-binding" \
+      "check: session-runner $id: invalid progress notes binding in the original brief" 2>/dev/null; then
+      : > "$binding_notice"
+    fi
+    printf 'invalid-notes-binding\n'
+    return 0
+  fi
+  [ ! -e "$binding_notice" ] || rm -f -- "$binding_notice"
   # The spec's lines are those of the copy the open session was given; a task
   # with no copy keeps the text its brief carries.
   specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
@@ -2655,7 +2718,7 @@ fm_session_runner_task() {
   ! fm_spec_snapshot_applies "$brief" "$ref" || snap=1
   case "$mode" in
     skip)
-      _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief"
+      _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief" "$path"
       printf 'skip\n'
       return 0
       ;;
@@ -2686,7 +2749,7 @@ fm_session_runner_task() {
   [ "$(fm_session_runner_get "$state" "$id" outcome)" != unscaffolded ] || rm -f "$(_fm_sr_rec "$state" "$id")"
   if ! fm_session_runner_config "$config"; then
     # With the runner off, the build runs as one conversation.
-    _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief"
+    _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief" "$path"
     printf 'off\n'
     return 0
   fi
@@ -2824,7 +2887,7 @@ fm_session_runner_task() {
   # A pause the session ended with is closed only once its own job is done.
   pdone=
   if [ -n "$pause" ]; then
-    pdone=$(_fm_sr_job_done "$state" "$id" "$wt" "$tip") \
+    pdone=$(_fm_sr_job_done "$state" "$id" "$wt" "$tip" "$path") \
       || { _fm_sr_held_note "$state" "$id" "$now"; printf 'held\n'; return 0; }
   fi
   # The one read of the Claude limits gate, before anything for the next
@@ -2867,7 +2930,7 @@ fm_session_runner_task() {
   fi
 
   lines=
-  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" | _fm_sr_item_lines) || lines=
+  [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" "$path" | _fm_sr_item_lines) || lines=
   items=$(printf '%s\n' "$lines" | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   # The snapshot can change at any session boundary, including review handoff
   # and completion. Check previously passing items before either can return.
@@ -2888,11 +2951,11 @@ fm_session_runner_task() {
         why="the same model, for round one's partly done fixes, because the spec's models name none above $(_fm_sr_model "$model")"
       fi
     fi
-    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
+    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     k=R
     if [ "$(fm_session_runner_get "$state" "$id" fix_check)" = 1 ]; then
       k=F
-      note="The fix check of review round $round's critical fixes found some not fixed, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add those lines to PROGRESS.md under a \`## Review round $round fix check\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line. A second failed fix check stops the build.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
+      note="The fix check of review round $round's critical fixes found some not fixed, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add those lines to $path under a \`## Review round $round fix check\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line. A second failed fix check stops the build.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     fi
     fm_session_runner_set "$state" "$id" review_pending=0 "review_model=${why:+$model}" "review_why=$why"
     _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "$k$round" "$model" "" "$why" "$newspec"
@@ -2904,7 +2967,7 @@ fm_session_runner_task() {
   if [ -z "$lines" ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" no-progress-file >/dev/null
-    _fm_sr_stop "$state" "$data" "$id" "session $n stopped with no Done-when checklist in a committed PROGRESS.md on $branch" "$now"
+    _fm_sr_stop "$state" "$data" "$id" "session $n stopped with no Done-when checklist in a committed $path on $branch" "$now"
     printf 'no-progress-file\n'
     return 0
   fi
@@ -2931,7 +2994,7 @@ fm_session_runner_task() {
     || hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" items-failing)
   passed=$(printf '%s\n' "$hist" | sed -n 's/^passed=//p')
   plan_lines=
-  [ "$planned" != 1 ] || plan_lines=$(_fm_sr_progress_at "$wt" "$tip" | fm_session_runner_plan)
+  [ "$planned" != 1 ] || plan_lines=$(_fm_sr_progress_at "$wt" "$tip" "$path" | fm_session_runner_plan)
   if [ "$phase" = plan ]; then
     missing=$(_fm_sr_plan_missing "$items" "$plan_lines")
     if [ -z "$missing" ]; then
@@ -2953,7 +3016,7 @@ fm_session_runner_task() {
     fi
   fi
   _fm_sr_gaps_record "$data" "$id" "$now"
-  _fm_sr_gaps_ticked "$data" "$id" "$wt" "$tip" "$now"
+  _fm_sr_gaps_ticked "$data" "$id" "$wt" "$tip" "$now" "$path"
   stepped=$(fm_session_runner_get "$state" "$id" stepped)
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   climb=$(fm_session_runner_get "$state" "$id" climb)
@@ -3014,7 +3077,7 @@ fm_session_runner_task() {
     fi
     next=plan
     model=$(_fm_sr_kv "$spec" plan)
-    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in PROGRESS.md is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
+    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
   else
     if [ "$phase" = review ]; then
       k=R
@@ -3095,7 +3158,7 @@ fm_session_runner_task() {
     gaps=$(_fm_sr_gap_rows "$data" "$id")
     gap_items=$(printf '%s\n' "$gaps" | cut -f1 | grep . | LC_ALL=C sort -u | _fm_sr_csv)
     if [ -n "$gaps" ]; then
-      note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in PROGRESS.md under a \`## Quick-check gaps\` heading."
+      note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in $path under a \`## Quick-check gaps\` heading."
     fi
     if [ "$phase" = review ]; then
       if [ "$k" = F ]; then
@@ -3104,9 +3167,9 @@ fm_session_runner_task() {
         note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
       fi
     elif [ "$planned" = 1 ]; then
-      note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update PROGRESS.md, commit, and end your turn."
+      note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update $path, commit, and end your turn."
     else
-      note="$note Read the spec and the committed PROGRESS.md, then take the next item that is not passing."
+      note="$note Read the spec and the committed $path, then take the next item that is not passing."
     fi
   fi
   if [ -n "$resumed" ]; then
@@ -3137,7 +3200,11 @@ fm_session_runner_task() {
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck=''
+  local since='' run=1 f fixcheck='' path
+  path=$(fm_session_runner_notes_path "$data" "$id") || {
+    printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
+    return 1
+  }
   FM_SR_CONFIG=$config
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
   if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
@@ -3197,7 +3264,7 @@ fm_session_runner_review() {
   _fm_sr_gaps_record "$data" "$id" "$now"
   wt=$(fm_meta_get "$meta" worktree)
   _fm_sr_gaps_ticked "$data" "$id" "$wt" \
-    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$now"
+    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$now" "$path"
   gap_rows=$(_fm_sr_gap_rows "$data" "$id")
   gaps=
   [ -z "$gap_rows" ] || gaps=$(printf '%s\n' "$gap_rows" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
@@ -3252,7 +3319,7 @@ PR: $pr}"
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
-      printf 'Fix these%s, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$round" "$fix"
+      printf 'Fix these%s, as %s lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$path" "$round" "$fix"
       [ "$partial" = 0 ] || [ "$run" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
     else
       printf 'Nothing to fix before merge in this round.\n'
