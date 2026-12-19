@@ -113,8 +113,10 @@ commit_tree() {  # <work> <snapshot-dir> <message> [marker...]
   git -C "$work" add -A && git -C "$work" commit -qm "$msg"
   git -C "$work" rev-parse HEAD
 }
-fresh_fleet() {  # [clones]
+fresh_fleet() {  # [clones [fixture-mate]]
   local layout=${1:-worktrees}
+  local -a mates=(rz dpz ui)
+  [ -z "${2:-}" ] || mates=("$2")
   rm -rf "$F"; mkdir -p "$F"
   git init --quiet --bare -b main "$F/github.git"
   git init --quiet -b main "$F/work"
@@ -128,7 +130,7 @@ fresh_fleet() {  # [clones]
   MAIN=$F/main
   mkdir -p "$MAIN/state" "$MAIN/data" "$MAIN/config"
   : >"$MAIN/data/secondmates.md"
-  for m in rz dpz ui; do
+  for m in "${mates[@]}"; do
     if [ "$layout" = clones ]; then
       git clone --quiet -b main "$MAIN" "$F/$m" || fail "clone $m"
     else
@@ -694,24 +696,26 @@ json.dump(r,open(p,"w"))' "$MAIN/state/versions.json" "$GOOD"
 }
 
 t_scoped_progress_rollback() {
-  fresh_fleet clones
-  local home=$F/rz out
-  v give rz "$GOOD" >/dev/null 2>&1 || fail 'deploy the reader with the feature off'
+  local mate=fixture-mate home out
+  fresh_fleet clones "$mate"
+  home=$F/$mate
+  printf '%s\n' "$mate" > "$MAIN/config/version-trial-mate"
+  v give "$mate" "$GOOD" >/dev/null 2>&1 || fail 'deploy the reader with the feature off'
   mkdir -p "$home/config"
   printf 'widgets\n' > "$home/config/spec-progress-projects"
-  out=$(v back rz 2>&1); expect_code 1 $? 'back refuses the readerless version when configured'
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'back refuses the readerless version when configured'
   has "$out" 'lacks the scoped progress notes reader'
   assert_equals "$GOOD" "$(head_of "$home")" 'refusal keeps the reader'
 
   FM_HOME="$home" "$REPO/bin/fm-brief.sh" build widgets --spec-build --mode local-only >/dev/null || fail 'scaffold scoped build'
   printf 'kind=ship\n' > "$home/state/build.meta"
   rm "$home/config/spec-progress-projects"
-  out=$(v back rz 2>&1); expect_code 1 $? 'back still refuses after opt-out with a bound task'
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'back still refuses after opt-out with a bound task'
   has "$out" 'lacks the scoped progress notes reader'
   assert_equals "$GOOD" "$(head_of "$home")" 'active binding keeps the reader'
 
-  out=$(v give rz "$SLOW" 2>&1); expect_code 0 $? "deploy a later reader: $out"
-  out=$(v back rz 2>&1); expect_code 0 $? "roll back to a reader with a bound task: $out"
+  out=$(v give "$mate" "$SLOW" 2>&1); expect_code 0 $? "deploy a later reader: $out"
+  out=$(v back "$mate" 2>&1); expect_code 0 $? "roll back to a reader with a bound task: $out"
   assert_equals "$GOOD" "$(head_of "$home")" 'back reaches the previous reader-capable version'
   pass 'version rollback preserves a scoped reader while opted in or an active build needs it'
 }
