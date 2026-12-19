@@ -190,6 +190,11 @@ When this task works on Firstmate itself, the repository root `AGENTS.md` (also 
 Project instructions still govern the work wherever they do not conflict with this worker identity, including `CONTRIBUTING.md` and `firstmate-coding-guidelines` for Firstmate changes.
 EOF
   printf "If the \`firstmate-coding-guidelines\` skill name does not resolve in this session, read \`%s/.agents/skills/firstmate-coding-guidelines/SKILL.md\` instead.\n" "$root"
+  cat <<'EOF'
+Never run phone simulators, full app builds, or tests expected to take over about 10 minutes on X.
+From the isolated job worktree, use Firstmate's `bin/fm-offload.sh` by path (see `--help`): phone checks go to smoak; builds and long tests go to stojack.
+If smoak is unavailable or lacks the required iOS runtime, defer phone checks rather than running them on X.
+EOF
   printf '%s\n' 'Base rules for every task:'
   fm_brief_base_rules
 }
