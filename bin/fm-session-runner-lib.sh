@@ -862,12 +862,12 @@ _fm_sr_item_lines() {
     }'
 }
 
-# fm_session_runner_notes_path <data> <id>: the original scaffold owns the
+# fm_session_runner_notes_path <data> <id> [project]: the original scaffold owns the
 # binding. Neither a new spec copy nor a change in opt-in can change it.
 fm_session_runner_notes_path() {
-  local brief=$1/$2/brief.md binding path
+  local brief=$1/$2/brief.md binding path project=${3:-}
   if [ -e "$brief" ] || [ -L "$brief" ]; then
-    binding=$(LC_ALL=C awk -v marker="$FM_SESSION_RUNNER_SPEC_LINE" '
+    binding=$(FM_SR_NOTES_PROJECT=$project LC_ALL=C awk -v marker="$FM_SESSION_RUNNER_SPEC_LINE" '
       /^# / { section = ($0 == "# Spec build"); next }
       /^## / { section = 0; next }
       section && $0 == marker { section = 2; next }
@@ -875,7 +875,14 @@ fm_session_runner_notes_path() {
         if (++count > 1 || $0 !~ /^Progress notes: /) bad = 1
         print $0
       }
-      END { if (bad) exit 1 }
+      section == 2 && /^Progress project:/ {
+        if (++projects > 1 || $0 !~ /^Progress project: /) bad = 1
+        project = substr($0, length("Progress project: ") + 1)
+      }
+      END {
+        expected = ENVIRON["FM_SR_NOTES_PROJECT"]
+        if (bad || (count && expected != "" && project != expected)) exit 1
+      }
     ' "$brief") || return 1
   fi
   if [ -z "${binding:-}" ]; then
@@ -2281,7 +2288,7 @@ _fm_sr_gap_rows() {
 
 # --- the brief's builder rules ------------------------------------------------
 
-# fm_session_runner_brief_section <branch> [session-by-session]: the
+# fm_session_runner_brief_section <branch> [session-by-session] [notes-path project]: the
 # "# Spec build" section bin/fm-brief.sh --spec-build writes into a ship
 # brief: the notes rules every spec build follows, the session rules that
 # apply when its spec's Build shape asks for session by session, and the
@@ -2291,14 +2298,19 @@ _fm_sr_gap_rows() {
 # FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
 # Build shape says.
 fm_session_runner_brief_section() {
-  local branch=$1 forced=
+  local branch=$1 forced='' path=${3:-PROGRESS.md} binding='' notes
   [ -z "${2:-}" ] || forced="$FM_SESSION_RUNNER_LINE"$'\n'
+  notes="\`PROGRESS.md\` at the root of \`$branch\`"
+  if [ "$path" != PROGRESS.md ]; then
+    binding="Progress notes: $path"$'\n'"Progress project: $4"$'\n'
+    notes="\`$path\` on \`$branch\` (create its directory if needed; leave the shared root \`PROGRESS.md\` and other builds' notes untouched)"
+  fi
   cat <<EOF
 # Spec build
 $FM_SESSION_RUNNER_SPEC_LINE
-$forced
+$binding$forced
 ## Notes
-Keep your notes in \`PROGRESS.md\` at the root of \`$branch\`, and commit it every time it changes: firstmate reads only the committed file at the tip of the branch, never your working copy.
+Keep your notes in $notes, and commit it every time it changes: firstmate reads only the committed file at the tip of the branch, never your working copy.
 First read the spec and the code and write your plan into it, under a \`## Plan\` heading: one \`### <n>. <short name>\` entry per Done-when item, with the approach, each decision and its reason, and a \`Test:\` line naming the test that proves what the item asks.
 Under a \`## Done when\` heading, list the spec's Done-when items as a checklist, one line per item: \`- [x] <n>. <short name>\` once the item passes its check and \`- [ ] <n>. <short name>\` while it does not, where <n> is the item's number in the spec.
 Each time an item passes, commit the work and update the notes: the items passing, each decision with its reason, what you tried that failed, and the last good commit.
@@ -2314,18 +2326,18 @@ Give every plan entry a \`Risk:\` line: \`data\` when the item could quietly cor
 When the spec's \`Models:\` line has a range, give each plan entry two more lines: \`Size:\` (routine, standard, or hard) and \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it).
 Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
 When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
-When these instructions list open quick-check gaps, fix those first, tick each one in \`PROGRESS.md\` as that list says, and then build your own item.
+When these instructions list open quick-check gaps, fix those first, tick each one in \`$path\` as that list says, and then build your own item.
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
-Each review round's findings come in a fresh session whose note lists them: add them to \`PROGRESS.md\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
+Each review round's findings come in a fresh session whose note lists them: add them to \`$path\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
 End a finished session by ending your turn, with no \`paused\` line: a pause is only for something the next session cannot start without, and carries its \`[on=…]\` tag.
 
 ## Climb build
 This part applies when the spec's \`Build shape:\` line starts with "climb", and then the Notes and Session by session parts above do not: firstmate's runner builds a climb round by round with workers of its own, and commits each kept change to \`$branch\` itself.
-In your first session, end your turn at once, without reading the code, planning, building, or writing \`PROGRESS.md\`.
+In your first session, end your turn at once, without reading the code, planning, building, or writing \`$path\`.
 While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
 When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
-After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in a \`PROGRESS.md\` that holds only the review rounds.
+After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in \`$path\` that holds only the review rounds.
 
 EOF
 }
@@ -2933,11 +2945,11 @@ fm_session_runner_task() {
         why="the same model, for round one's partly done fixes, because the spec's models name none above $(_fm_sr_model "$model")"
       fi
     fi
-    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to PROGRESS.md under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
+    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     k=R
     if [ "$(fm_session_runner_get "$state" "$id" fix_check)" = 1 ]; then
       k=F
-      note="The fix check of review round $round's critical fixes found some not fixed, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add those lines to PROGRESS.md under a \`## Review round $round fix check\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line. A second failed fix check stops the build.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
+      note="The fix check of review round $round's critical fixes found some not fixed, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add those lines to $path under a \`## Review round $round fix check\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line. A second failed fix check stops the build.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
     fi
     fm_session_runner_set "$state" "$id" review_pending=0 "review_model=${why:+$model}" "review_why=$why"
     _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "$k$round" "$model" "" "$why" "$newspec"
@@ -3059,7 +3071,7 @@ fm_session_runner_task() {
     fi
     next=plan
     model=$(_fm_sr_kv "$spec" plan)
-    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in PROGRESS.md is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
+    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
   else
     if [ "$phase" = review ]; then
       k=R
@@ -3140,7 +3152,7 @@ fm_session_runner_task() {
     gaps=$(_fm_sr_gap_rows "$data" "$id")
     gap_items=$(printf '%s\n' "$gaps" | cut -f1 | grep . | LC_ALL=C sort -u | _fm_sr_csv)
     if [ -n "$gaps" ]; then
-      note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in PROGRESS.md under a \`## Quick-check gaps\` heading."
+      note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in $path under a \`## Quick-check gaps\` heading."
     fi
     if [ "$phase" = review ]; then
       if [ "$k" = F ]; then
@@ -3149,9 +3161,9 @@ fm_session_runner_task() {
         note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
       fi
     elif [ "$planned" = 1 ]; then
-      note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update PROGRESS.md, commit, and end your turn."
+      note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update $path, commit, and end your turn."
     else
-      note="$note Read the spec and the committed PROGRESS.md, then take the next item that is not passing."
+      note="$note Read the spec and the committed $path, then take the next item that is not passing."
     fi
   fi
   if [ -n "$resumed" ]; then
@@ -3301,7 +3313,7 @@ PR: $pr}"
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
-      printf 'Fix these%s, as PROGRESS.md lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$round" "$fix"
+      printf 'Fix these%s, as %s lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$path" "$round" "$fix"
       [ "$partial" = 0 ] || [ "$run" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
     else
       printf 'Nothing to fix before merge in this round.\n'

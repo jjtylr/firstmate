@@ -761,14 +761,14 @@ This feature changes no Claude Code setting.
 ## Session-by-session builds (config/session-runner)
 
 A long spec build can run one fresh session per Done-when item instead of one long conversation.
-The builder keeps its memory in `PROGRESS.md` on its own branch, and firstmate closes each session once its item passes and starts the next one fresh on the same branch with the same instructions.
+The builder keeps committed notes on its own branch, and firstmate closes each session once its item passes and starts the next one fresh on the same branch with the same instructions.
 
 ### Spec builds and the opt-in
 
 Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and name the spec in it without pasting the spec's text.
 Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and round two's bug issues read it, and refuses a spec build that names none unless it is launched with `--spec none`.
 Each session then starts from its own fresh copy of that issue ([One spec copy per session](#one-spec-copy-per-session)); a build launched with `--spec none` works from the text its brief carries.
-The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist in `PROGRESS.md` (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
+The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
 Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
@@ -789,6 +789,17 @@ A brief holding only that line, from before `--spec-build` existed, runs as it a
 A spec that asks for session by session in a brief with neither gets one `check: session-runner <task-id>: ... was made without bin/fm-brief.sh --spec-build` notification and is not run, because its builder would not stop after each item.
 A brief forced session by session against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
 Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
+
+### Per-build progress notes (config/spec-progress-projects)
+
+By default, each spec build uses `PROGRESS.md` at the repository root.
+To give each new build its own file, add one line containing the exact project directory name (the `<repo>` argument to `bin/fm-brief.sh`) to `<home>/config/spec-progress-projects`.
+The list is local to that home and is not inherited.
+New spec-build briefs for a listed project name a unique file under `.firstmate-progress/` on the build branch, leaving the shared root file unchanged.
+The original brief binds the path for all sessions and review fixes; the runner never falls back to root notes for a scoped build.
+Existing briefs keep their assigned path, including legacy briefs that use the root file.
+To stop the trial, remove the project line; new briefs use the root again and active builds keep resuming from their committed files.
+Stay on a reader-capable version while scoped builds are active; a version from before the scoped reader cannot resume them.
 
 ### One spec copy per session
 
@@ -820,7 +831,7 @@ A gap that check finds is handed on like any other gap, which is how the item is
 ### What each pass does
 
 The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
-When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, its steering inbox is empty, and the turn left no background task or scheduled wake-up, the pass reads the committed `PROGRESS.md` at the tip of the task's branch:
+When a session has stopped, meaning its turn ended at least `settle-seconds` ago, the worker reads idle, none of its decisions, blockers, pauses, or failures is open, its steering inbox is empty, and the turn left no background task or scheduled wake-up, the pass reads the build's committed notes at the tip of the task's branch:
 
 - A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
 - Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
@@ -837,7 +848,7 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 - The second empty session (a building or review session that passed no new item, counted in total, not in a row) gives the item it was on one session on the next model up: the spec's builder, with its effort, for an item on the start model, else the next the Models line names (within the range when there is one, else the planning model).
   It is given once per release and once again after each go-on; with no model above, or when the item has passed by the time the session launches, the next session runs on its normal model and the step-up is not spent.
   The third empty session stops the run, and nothing else about its length does.
-- Every item passing without a PR, no `PROGRESS.md`, or no checklist in it stops the run, because the builder was told to go straight on to its PR.
+- Every item passing without a PR, missing committed notes, or no checklist in the notes stops the run, because the builder was told to go straight on to its PR.
 - The third empty session, or the token limit, stops the run before the next session starts.
 
 A worker that ends a finished session with a `paused` line asking for the next session does not hold its own build.
@@ -846,7 +857,7 @@ The pass closes that pause itself, with one `resolved` line of its own that the 
 - the session's turn has ended as above;
 - the pause was written in this session, with no `[on=]` tag or `[on=other-work]`, and no `[wait=job]`;
 - its words ask for a session to come: "next session", "fresh session" or "fresh sessions", or "session <n+1>" in session `<n>`, in any case;
-- the committed `PROGRESS.md` shows the session's own job done: the item its note named is ticked, or after a planning session the plan is complete.
+- the committed notes show the session's own job done: the item its note named is ticked, or after a planning session the plan is complete.
 
 The pass reads the pause again just before closing it, and holds when another pause, a decision, a blocker, or a steer arrived meanwhile.
 Workers append without a lock, so one under the same key can still land just before the runner's own line; the runner then appends that line again after its own, so it stays open, and holds.
@@ -866,7 +877,7 @@ Each item a build session passes gets one quick check, started detached so the b
 It runs the cross-family review profile `config/crew-dispatch.json` names for the builder's provider family (the rule whose `facts` hold `review:<family>`, its first profile) headless, read-only, and in the build's worktree, on three things only: the item's Done-when line from the spec, the plan's `Test:` line, and the session's diff.
 Pi and Claude profiles have a headless form; any other, a rule that waits for the captain per job, or a missing rule skips the check with its reason.
 Each gap it finds becomes an entry (`G1`, `G2`, ...) in the task's [standing record](#standing-instructions-and-open-gaps), which every launch puts into the worker's instructions.
-A gap is handed to every later session, to be fixed first, until the committed `PROGRESS.md` ticks it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when a review round is handed over join that round as findings.
+A gap is handed to every later session, to be fixed first, until the committed notes tick it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when a review round is handed over join that round as findings.
 `quick-check=0` turns the checks off.
 
 ### Standing instructions and open gaps
@@ -921,7 +932,7 @@ A stop appends one `check: session-runner <task-id> stopped ...` notification na
 A stop only the spec's plan can fix is its architect's: three empty sessions, the token limit, a plan never complete, or a spec naming no model an item needs.
 Its `fm:run` wait in the [fleet activity ledger](fleet-ledger.md) is on `architect`, and the runner asks the spec's architect once per stop with `<board command> ask --from <roster id> --to architect-<repo> --id fm-stop-<task-id>-s<session> <question>`.
 The board command is `config/builder-skills` `board=`, else `config/session-runner` `climb-board=`, and the roster id is `config/session-runner` `climb-board-as=`, the same lines a climb publishes its board with.
-The question, at most 2000 characters, gives the build and its spec's link, why it stopped, the items passing, the item it was on and what `PROGRESS.md` says was tried, the sessions so far with their models, and the full report's path, and asks for one of three answers; a long question loses what was tried first, never the reason or the answers.
+The question, at most 2000 characters, gives the build and its spec's link, why it stopped, the items passing, the item it was on and what the build notes say was tried, the sessions so far with their models, and the full report's path, and asks for one of three answers; a long question loses what was tried first, never the reason or the answers.
 A detached step sends the question with a 60-second limit (`bin/fm-session-runner.sh ask`), so a slow Bridge holds up no build, and the next pass tells firstmate it was sent.
 When the home names no board command or roster id, the Bridge refuses the question, the sending step does not start within two minutes, it dies while sending, or the pass that stopped the run ended before handing the question on, the wait moves to `firstmate` with the stop's time and the notification carries the question to send; nothing retries it.
 The stop's sending is kept in `state/<task-id>.session-runner-ask` until a pass has told firstmate.
@@ -944,7 +955,7 @@ Every other stop (a failed relaunch, every item passing without a pull request o
 When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first error line, and its whole output is in `data/<task-id>/session-runner-relaunch.log`.
 
 Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and why (`model_why`) for a planned build session or a round two with partly done fixes, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, how it ended, and `empty`, the count of empty sessions after it (null for a planning session), with `go_on: true` on the first session after a go-on.
-An item is reopened when a `PROGRESS.md` commit in the session turns it from passing back to failing.
+An item is reopened when a commit to the build's notes in the session turns it from passing back to failing.
 `bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
 

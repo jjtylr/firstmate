@@ -1364,6 +1364,7 @@ test_round_two_fix_check() {
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: resume can double-count a piece' 'the reviewer reads the critical finding'
   assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'retry test is missing' 'and not the others'
   assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece still counts twice)' 'the failed fix goes back'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" "Fix them as ${NOTES_FILE:-PROGRESS.md} lines" 'the review repair targets the assigned file'
   FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
   assert_equals relaunched "$(run_task $((T0 + 7 * HOUR)))" 'one more fix session starts'
   assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." 'its note points at what the check found'

@@ -43,7 +43,7 @@
 #   pass   records pass_head; a run's next pass finishes it.
 #   fail   the first writes data/<id>/fix-check-1.md, the findings still open
 #          as `- [ ] F2.<k>. ...` lines for a `## Review round 2 fix check`
-#          heading in PROGRESS.md; a run starts one more fix session on it,
+#          heading in the build's notes; a run starts one more fix session on it,
 #          and for a one-conversation build firstmate sends the file to the
 #          worker. The second stops the build (state=stopped; a run stops as
 #          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
@@ -160,7 +160,11 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path
+  path=$(fm_session_runner_notes_path "$data" "$id") || {
+    echo "error: $id has an invalid progress notes binding in its original brief" >&2
+    return 1
+  }
   local attempt=$$.$now.$RANDOM
   local -a finish=(_fm_fc_locked "$state" _fm_fc_finish "$state" "$id" "$attempt")
   _fm_fc_locked "$state" _fm_fc_claim "$state" "$id" "$attempt" "$now" || return 1
@@ -225,7 +229,7 @@ fm_fix_check_run() {
     return 0
   fi
   open=${parsed#*$'\n'}$'\n'
-  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url"
+  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path"
 }
 
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
@@ -276,7 +280,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
       printf '# Review round 2 fix check of %s\n\n' "$id"
       printf 'The fix check found these critical findings of review round 2 not fixed at %s.\n' "${head:0:12}"
       # shellcheck disable=SC2016 # the backticks are literal Markdown
-      printf 'Fix them as PROGRESS.md lines under `## Review round 2 fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n'
+      printf 'Fix them as %s lines under `## Review round 2 fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n' "$9"
       printf '%s' "$open"
     } > "$data/$id/fix-check-$fails.md"
     if [ "$run" = 1 ]; then

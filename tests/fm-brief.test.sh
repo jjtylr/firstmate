@@ -34,6 +34,41 @@ test_script_parses() {
   pass "fm-brief.sh: bash -n succeeds"
 }
 
+test_progress_notes_opt_in() {
+  local enabled=$TMP_ROOT/scoped-home disabled=$TMP_ROOT/unconfigured-home out a b path flags
+  mkdir -p "$enabled/config" "$disabled/config"
+  printf 'widgets\n' > "$enabled/config/spec-progress-projects"
+  for flags in --spec-build --session-by-session; do
+    case "$flags" in --spec-build) a=one ;; *) a=two ;; esac
+    FM_HOME=$enabled FM_CONFIG_OVERRIDE=$enabled/config FM_DATA_OVERRIDE=$enabled/data \
+      "$ROOT/bin/fm-brief.sh" "$a" widgets --mode local-only "$flags" >/dev/null || fail 'scoped scaffold failed'
+    out=$(< "$enabled/data/$a/brief.md")
+    path=$(awk '/^Progress notes: / { print $3 }' <<< "$out")
+    [[ "$path" =~ ^\.firstmate-progress/[0-9a-f]{32}\.md$ ]] || fail "invalid scoped notes path: $path"
+    # shellcheck disable=SC2016 # The backticks occur literally in the rendered brief.
+    assert_contains "$out" 'leave the shared root `PROGRESS.md` and other builds' 'the writer leaves shared notes alone'
+    assert_contains "$out" "add them to \`$path\` under" 'review fixes use the same file'
+    [ "${b:-}" != "$path" ] || fail 'two builds were given the same path'
+    b=$path
+  done
+  FM_HOME=$disabled FM_CONFIG_OVERRIDE=$disabled/config FM_DATA_OVERRIDE=$disabled/data \
+    "$ROOT/bin/fm-brief.sh" three widgets --mode local-only --spec-build >/dev/null || fail 'default scaffold failed'
+  FM_HOME=$enabled FM_CONFIG_OVERRIDE=$enabled/config FM_DATA_OVERRIDE=$enabled/data \
+    "$ROOT/bin/fm-brief.sh" four widgets-extra --mode local-only --spec-build >/dev/null || fail 'unlisted scaffold failed'
+  FM_HOME=$enabled FM_CONFIG_OVERRIDE=$enabled/config FM_DATA_OVERRIDE=$enabled/data \
+    "$ROOT/bin/fm-brief.sh" five widgets --mode local-only >/dev/null || fail 'ordinary ship scaffold failed'
+  rm -f "$enabled/config/spec-progress-projects"
+  FM_HOME=$enabled FM_CONFIG_OVERRIDE=$enabled/config FM_DATA_OVERRIDE=$enabled/data \
+    "$ROOT/bin/fm-brief.sh" six widgets --mode local-only --spec-build >/dev/null || fail 'post-rollback scaffold failed'
+  # shellcheck disable=SC2016 # The backticks occur literally in the rendered brief.
+  for a in "$disabled/data/three" "$enabled/data/four" "$enabled/data/six"; do
+    assert_contains "$(< "$a/brief.md")" 'Keep your notes in `PROGRESS.md` at the root' 'legacy/default scaffolds retain root notes'
+  done
+  assert_not_contains "$(< "$enabled/data/five/brief.md")" 'Progress notes:' 'a non-spec ship is not opted in'
+  assert_contains "$(< "$enabled/data/two/brief.md")" "Progress notes: $b" 'rollback does not change the original scaffold'
+  pass 'build notes opt in only for an exact project in the current home and stay bound on rollback'
+}
+
 test_repository_positional_is_scout_optional_and_ship_required() {
   local home out rc
   home="$TMP_ROOT/repo-positional-home"
@@ -2140,5 +2175,6 @@ test_direct_pr_brief_keeps_one_daemon_sentence
 test_browser_session_is_named_bundled_and_closed
 test_crewmate_scaffolds_open_with_status_then_work
 test_status_first_opening_is_off_by_default
+test_progress_notes_opt_in
 test_repository_positional_is_scout_optional_and_ship_required
 test_missing_task_id_is_refused
