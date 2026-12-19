@@ -2,7 +2,7 @@
 
 ## Done when
 
-- [ ] 1. Resume the right work
+- [x] 1. Resume the right work
 - [ ] 2. Merge without a notes conflict
 
 ## Plan
@@ -82,8 +82,15 @@ Stop activation if an in-flight build loses or inherits progress.
 
 Test: targeted `bin/fm-test-run.sh` for the runner, brief and exercised merge-gate fixture; isolated legacy and scoped merge rehearsal, `bin/fm-doc-audience-check.sh`, and changed-file `bin/fm-lint.sh` before delivery.
 
-## State at planning handoff
+## State at reader handoff
 
-No implementation or test run yet.
+Reader implementation and regression fixtures are committed at `e3f760ac`.
+The legacy fixture resumed from committed root notes despite dirty edits and a scoped record, and a scoped build missing its own notes stopped instead of reading either of the other notes.
+Two scoped fixture builds took main changes that reopened foreign items, but resumed different items and used only their own plan Test lines, check results, ledger timestamps, gap fixes and reopen history after the config was removed.
+The round-two review and fix-check retry also passed with legacy and scoped notes.
+The standard targeted runner command reached its four-minute bound after the scoped reader test and the preceding cases passed; it did not finish the suite.
+The focused invocation of the reader and both fix-check cases completed successfully, as did pinned lint for the changed shell files.
+
+The writer remains disabled everywhere and no production brief code selects the new path yet.
 The previous root notes remain in the base commit `79d1cbf8`.
 No live configuration, project checkout or endpoint was changed.
