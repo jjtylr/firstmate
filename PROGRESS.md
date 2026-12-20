@@ -66,9 +66,22 @@ Risk: data
 
 ## Done when
 
-- [ ] 1. One plan before launch
+- [x] 1. One plan before launch
 - [ ] 2. The right wait clears
+
+## Item 1, as built
+
+- `fm_session_runner_brief_cut one-session` drops `FM_SESSION_RUNNER_LINE` and the `## Session by session` part inside `# Spec build` (and the climb part, as before); a forced line outside that section is left alone.
+- `fm_session_runner_mode` returns `skip` for any brief with the spec-build marker whose spec shape is `one-session`, forced or not; a legacy forced-only brief still returns `legacy` and gets the one-session stop.
+- `fm_session_runner_task` keeps a run already under way on its route: when the mode is that `skip`, the run record says `planned=1`, and its stop reason is not the shape stop, it routes as `planned`, so the spec checks hold once on `spec-shape`.
+  Decision: a record stopped by the shape stop (the real cases) is not "under way", so it reads as one conversation; item 2 then clears its wait.
+- The shape stop's reason is now the constant `FM_SR_SHAPE_STOP_REASON`, which item 2 reuses to recognise old records.
+- Spawn's role pick (`spawn_ledger_model_opts`) was already `build` for a one-session shape; unchanged.
+- Docs: `docs/configuration.md` "Session-by-session builds", `bin/fm-brief.sh` and `bin/fm-spawn.sh` headers, and the lib's OPT-IN and mode comments.
+- Tests (passing): `tests/fm-session-runner.test.sh` `test_spec_build_opt_in` (forced spec build against one session -> `skip`, no record, wake or session; legacy forced-only -> `one-session`), new `test_one_session_spec_gives_one_set_of_instructions` and `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`; `test_spec_stop_cases`, `test_ledger_follows_a_one_conversation_spec_build`, `test_brief_flag` and `test_only_opted_in_local_ship_builds` re-run and pass; `tests/fm-spawn-dispatch-profile.test.sh` `test_spec_build_launch_takes_one_fresh_copy_of_its_spec` gained a one-session forced case on the real launch render.
+- Tried and failed: a first under-way test named its spec copy `one.md`; copies must be numbered (`099.md`) or the runner falls back to the brief.
 
 ## Sessions
 
 - Session 1 (plan): read the spec and traced `bin/fm-brief.sh`, `bin/fm-spawn.sh`'s launch render, `fm_session_runner_mode`, the one-session stop, `_fm_sr_stop`, `_fm_sr_ledger_resumed` and `bin/fm-fleet-ledger.sh`'s waits; wrote this plan; built nothing.
+- Session 2 (item 1, claude-opus-5-5): built and tested item 1 as above.

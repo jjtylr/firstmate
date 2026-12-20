@@ -15,7 +15,7 @@
 # carry the spec build section bin/fm-brief.sh --spec-build writes and the
 # spec's `Build shape:` line starts with "session by session", or when they
 # hold the exact line FM_SESSION_RUNNER_LINE (bin/fm-brief.sh
-# --session-by-session). A spec that asks for it in a brief without either
+# --session-by-session) and the spec's Build shape is not one session. A spec that asks for it in a brief without either
 # gets one wake asking firstmate to rescaffold, because the builder would not
 # know to stop after each item. A task on another host is skipped. A Pi session
 # is started as a new conversation in the same window (bin/fm-control.sh
@@ -204,6 +204,7 @@
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
+FM_SR_SHAPE_STOP_REASON="its brief says this build runs session by session, but the spec's Build shape says one session"
 FM_SR_FLOOR_PROJECTS_BUILTIN=darkpoolz
 
 # fm_session_runner_config <config-dir>: set the caps; fail when the home
@@ -267,20 +268,29 @@ fm_session_runner_opted_in() {
 # fm_session_runner_mode <brief-file> <spec>: how the runner treats the task:
 #   planned       a spec build (bin/fm-brief.sh --spec-build) whose spec's Build
 #                 shape asks for session by session, or one forced session by
-#                 session with that section: plan first, then one item each
+#                 session with that section whose shape is not one session:
+#                 plan first, then one item each
 #   legacy        a brief carrying FM_SESSION_RUNNER_LINE without the spec
 #                 build section: one item each, as before plans and models
+#                 (a one-session shape stops it, in fm_session_runner_task)
 #   climb         a spec build whose spec's Build shape is climb
 #   unscaffolded  the spec asks for session by session or a climb, and the
 #                 brief lacks the spec build section (and, for session by
 #                 session, the line)
-#   skip          anything else
+#   skip          anything else, including a spec build forced session by
+#                 session whose spec's Build shape says one session: its spec
+#                 decides, so it runs as one conversation (its launch brief is
+#                 cut to match, fm_session_runner_brief_cut)
 fm_session_runner_mode() {
   local brief=$1 spec=$2 marker=0 forced=0
   grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null && marker=1
   grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null && forced=1
   if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
     if [ "$marker" = 1 ]; then printf 'climb\n'; else printf 'unscaffolded\n'; fi
+    return 0
+  fi
+  if [ "$marker" = 1 ] && [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
+    printf 'skip\n'
     return 0
   fi
   if [ "$(_fm_sr_kv "$spec" shape)" = session-by-session ] || [ "$forced" = 1 ]; then
@@ -2297,8 +2307,8 @@ _fm_sr_gap_rows() {
 # climb part that replaces both when the Build shape is a climb (the window
 # then only opens the pull request; bin/fm-climb-lib.sh builds). With a second
 # argument (bin/fm-brief.sh --session-by-session) it also carries
-# FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
-# Build shape says.
+# FM_SESSION_RUNNER_LINE, which runs the build session by session unless its
+# Build shape says one session (fm_session_runner_mode).
 fm_session_runner_brief_section() {
   local branch=$1 forced='' path=${3:-PROGRESS.md} binding='' notes
   [ -z "${2:-}" ] || forced="$FM_SESSION_RUNNER_LINE"$'\n'
@@ -2346,17 +2356,23 @@ EOF
 
 # fm_session_runner_brief_cut <shape>: a brief on stdin, printed without the
 # `## Climb build` part of its spec build section unless <shape> is climb
-# (fm_session_runner_spec's shape key). bin/fm-spawn.sh applies it each time it
-# renders a launch brief, because the scaffold cannot see the spec when it runs.
+# (fm_session_runner_spec's shape key), and, when <shape> is one-session,
+# also without that section's FM_SESSION_RUNNER_LINE and `## Session by session`
+# part, so a spec that says one session gives one consistent set of
+# instructions whatever the scaffold forced. bin/fm-spawn.sh applies it each
+# time it renders a launch brief, because the scaffold cannot see the spec when
+# it runs.
 fm_session_runner_brief_cut() {
   if [ "$1" = climb ]; then
     cat
     return
   fi
-  awk '
+  awk -v one="$([ "$1" = one-session ] && echo 1)" -v forced="$FM_SESSION_RUNNER_LINE" '
     /^#[[:space:]]/ { inside = ($0 == "# Spec build"); skip = 0 }
     inside && /^## Climb build[[:space:]]*$/ { skip = 1; next }
+    inside && one && /^## Session by session[[:space:]]*$/ { skip = 1; next }
     skip && /^##[[:space:]]/ { skip = 0 }
+    inside && one && $0 == forced { next }
     !skip { print }'
 }
 
@@ -2714,6 +2730,15 @@ fm_session_runner_task() {
   specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
   spec=$(fm_session_runner_spec "$specfile")
   [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
+  # A session-by-session run already under way whose spec copy now says one
+  # session is not quietly made one conversation: it keeps its route, and its
+  # spec checks (_fm_sr_spec_copy) hold on the changed shape.
+  if [ "$mode" = skip ] && [ "$(_fm_sr_kv "$spec" shape)" = one-session ] \
+    && [ "$(fm_session_runner_get "$state" "$id" planned)" = 1 ] \
+    && [ "$(fm_session_runner_get "$state" "$id" reason)" != "$FM_SR_SHAPE_STOP_REASON" ] \
+    && grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; then
+    mode=planned
+  fi
   ref=$(fm_meta_get "$meta" spec)
   ! fm_spec_snapshot_applies "$brief" "$ref" || snap=1
   case "$mode" in
@@ -2772,7 +2797,7 @@ fm_session_runner_task() {
       return 0
     fi
     if [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
-      _fm_sr_stop "$state" "$data" "$id" "its brief says this build runs session by session, but the spec's Build shape says one session" "$now"
+      _fm_sr_stop "$state" "$data" "$id" "$FM_SR_SHAPE_STOP_REASON" "$now"
       printf 'one-session\n'
       return 0
     fi

@@ -1467,13 +1467,61 @@ test_spec_build_opt_in() {
   { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1; } > "$DATA/w1/launch-brief.md"
   assert_equals skip "$(run_task $((T0 + HOUR + 300)))" 'a one-session spec build is not run session by session'
   { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
-  assert_equals one-session "$(run_task $((T0 + HOUR + 300)))" 'forcing it against the spec stops at once'
+  assert_equals skip "$(run_task $((T0 + HOUR + 300)))" 'a spec build forced session by session against a one-session spec runs as one conversation'
+  assert_absent "$(_fm_sr_rec "$STATE" w1)" 'with no run record'
+  assert_equals 0 "$(wakes | grep -c . | tr -d ' ')" 'no wake'
+  assert_equals 0 "$(relaunches)" 'and no session started'
+  { printf '# Task\n> Build shape: one session — small\n%s\n' "$FM_SESSION_RUNNER_LINE"; } > "$DATA/w1/launch-brief.md"
+  assert_equals one-session "$(run_task $((T0 + HOUR + 400)))" 'a legacy brief forced against a one-session spec still stops at once'
   reset
   session_one
   { printf '# Task\n> Build shape: session by session — x\n> Models: plan opus\n'; fm_session_runner_brief_section fm/w1; } > "$DATA/w1/launch-brief.md"
   assert_equals spec-unreadable "$(run_task $((T0 + HOUR + 300)))" 'an unreadable Models line stops the run'
   assert_contains "$(wakes)" 'the Models line cannot be read' 'naming the line'
   pass 'spec builds opt in by their Build shape'
+}
+
+test_one_session_spec_gives_one_set_of_instructions() {
+  local brief cut
+  brief=$(printf '# Task\nx\n\n'; fm_session_runner_brief_section fm/w1 forced; printf '# Definition of done\nopen the PR\n')
+  cut=$(printf '%s\n' "$brief" | fm_session_runner_brief_cut one-session)
+  assert_contains "$cut" "$FM_SESSION_RUNNER_SPEC_LINE" 'a one-session cut keeps the spec build marker'
+  assert_contains "$cut" '## Notes' 'its notes'
+  assert_contains "$cut" '# Definition of done' 'and the rest of the brief'
+  assert_not_contains "$cut" "$FM_SESSION_RUNNER_LINE" 'without the forced line'
+  assert_not_contains "$cut" '## Session by session' 'the session part'
+  assert_not_contains "$cut" 'Your first session only plans' 'or its planning stop'
+  assert_not_contains "$cut" '## Climb build' 'or the climb part'
+  cut=$(printf '%s\n' "$brief" | fm_session_runner_brief_cut session-by-session)
+  assert_contains "$cut" "$FM_SESSION_RUNNER_LINE" 'a session-by-session cut keeps the forced line'
+  assert_contains "$cut" 'Your first session only plans' 'and the session part'
+  assert_not_contains "$cut" '## Climb build' 'without the climb part'
+  cut=$(printf '%s\n' "$brief" | fm_session_runner_brief_cut climb)
+  assert_contains "$cut" '## Session by session' 'a climb keeps every part'
+  assert_contains "$cut" '## Climb build' 'with its own'
+  cut=$(printf '%s\n' "$FM_SESSION_RUNNER_LINE" '# Task' | fm_session_runner_brief_cut one-session)
+  assert_contains "$cut" "$FM_SESSION_RUNNER_LINE" 'a forced line outside the spec build section is left alone'
+  pass 'a one-session spec build launches with one set of instructions'
+}
+
+test_run_under_way_keeps_its_checks_when_the_spec_says_one_session() {
+  local copy
+  spec_task
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  issue 'one session — small now'
+  assert_equals held "$(run_task $((T0 + HOUR + 300)))" 'a planned run whose spec now says one session is held, not made one conversation'
+  assert_contains "$(status_lines)" 'needs-decision [key=spec-shape] [on=architect]' 'on the changed Build shape'
+  assert_equals 1 "$(grep -c 'needs-decision \[key=spec-shape\]' "$STATE/w1.status")" 'asked once'
+  assert_equals held "$(run_task $((T0 + HOUR + 400)))" 'and stays held'
+  assert_equals 1 "$(grep -c 'needs-decision \[key=spec-shape\]' "$STATE/w1.status")" 'still asked once'
+  assert_equals 0 "$(relaunches)" 'starting no session'
+  # Even once a one-session copy is current, the run keeps its route.
+  copy="$DATA/w1/spec/099.md"
+  printf 'Build shape: one session — small now\n' > "$copy"
+  fm_spec_snapshot_set_current "$DATA" w1 "$copy"
+  assert_not_equals skip "$(run_task $((T0 + HOUR + 500)))" 'a run under way is never quietly skipped'
+  pass 'a session-by-session run under way keeps its spec checks when the spec turns to one session'
 }
 
 # --- the opt-in fleet activity ledger (docs/fleet-ledger.md) ------------------
@@ -3880,6 +3928,8 @@ test_round_two_partial_fix_moves_up_a_model
 test_round_two_fix_check
 NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
 test_spec_build_opt_in
+test_one_session_spec_gives_one_set_of_instructions
+test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
 test_limits_wait_at_an_item_boundary
 test_limits_wait_at_a_review_handoff
 test_limits_wait_at_a_fix_check_handoff

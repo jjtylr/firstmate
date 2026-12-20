@@ -770,6 +770,7 @@ Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's U
 Each session then starts from its own fresh copy of that issue ([One spec copy per session](#one-spec-copy-per-session)); a build launched with `--spec none` works from the text its brief carries.
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
+When the Build shape says `one session`, the launch also cuts the session rules and the forced line below, so the builder gets one set of instructions; the task's own brief is never rewritten.
 Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
 | Line | Meaning |
@@ -784,10 +785,12 @@ Between its two ends the range holds every Claude model ranked between them (Hai
 A Fable model named anywhere on the Models line is the captain's approval to use it, and the runner never moves to one the line does not name.
 Spawn the first session on the planning model.
 
-`--session-by-session` is `--spec-build` plus the line `This build runs session by session.`, which runs the build session by session whatever its Build shape says.
+`--session-by-session` is `--spec-build` plus the line `This build runs session by session.`, which runs the build session by session unless its Build shape says `one session`.
+Against a spec that says `one session` the spec decides: one worker builds it as one conversation on the spec's builder, with no planning session and no stop, and its items passing are still recorded.
+A session-by-session run already under way whose spec turns to `one session` keeps its route and is held on the changed Build shape like any other spec change ([One spec copy per session](#one-spec-copy-per-session)).
 A brief holding only that line, from before `--spec-build` existed, runs as it always did: no planning session and the stop rule below.
 A spec that asks for session by session in a brief with neither gets one `check: session-runner <task-id>: ... was made without bin/fm-brief.sh --spec-build` notification and is not run, because its builder would not stop after each item.
-A brief forced session by session against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
+Such a brief against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
 Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
 
 ### Per-build progress notes (config/spec-progress-projects)

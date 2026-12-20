@@ -37,7 +37,8 @@
 #   Every ship or scout spawn renders `launch-brief.md`, in this order: the
 #   worker role contract; the task's own brief, without the progress notes an
 #   earlier relaunch appended to it, without the climb part of a spec build
-#   that is not a climb (fm_session_runner_brief_cut), and with the session's
+#   that is not a climb and the session part of one whose spec says one
+#   session (fm_session_runner_brief_cut), and with the session's
 #   copy of the spec at the end of `## Captain's intent`; the task's open
 #   standing instructions and quick-check gaps (bin/fm-standing-lib.sh); and,
 #   on a relaunch, the one progress note bin/fm-control.sh recorded. The task's

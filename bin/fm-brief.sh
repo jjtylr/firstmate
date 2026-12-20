@@ -62,7 +62,8 @@
 #   part that replaces both when it starts with "climb". The runner reads
 #   that line from the spec text the brief carries.
 #   --session-by-session (ship only) is --spec-build plus the line that runs
-#   the build session by session whatever its spec's Build shape says.
+#   the build session by session unless its spec's Build shape says one
+#   session; the launch then cuts that line and the session rules.
 #   docs/configuration.md "Session-by-session builds" owns what the runner does.
 # For ship tasks, --mode is REQUIRED and shapes the definition of done. Firstmate
 # resolves it per task at intake (AGENTS.md section 7); data/projects.md holds the

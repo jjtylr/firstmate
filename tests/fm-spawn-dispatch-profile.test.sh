@@ -2855,7 +2855,7 @@ test_worker_launch_delivers_the_four_base_rules() {
 # launch: one read, placed in the brief, with the climb part kept only for a
 # climb. The read is a stand-in for `gh api repos/<owner>/<repo>/issues/<n>`.
 test_spec_build_launch_takes_one_fresh_copy_of_its_spec() {
-  local rec id out brief content launch gh issue shape tmp
+  local rec id out brief content launch gh issue shape tmp scaffold
   gh="$TMP_ROOT/spec-gh.sh"
   cat > "$gh" <<'SH'
 #!/usr/bin/env bash
@@ -2866,7 +2866,7 @@ jq -n --rawfile body "$FM_TEST_SPEC_DIR/body" --slurpfile labels "$FM_TEST_SPEC_
 SH
   chmod +x "$gh"
   export FM_SPEC_SNAPSHOT_GH="$gh" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 FM_SPEC_SNAPSHOT_RETRY_SECS=0
-  for shape in sessions climb pasted unlabelled unread; do
+  for shape in sessions climb onesession pasted unlabelled unread; do
     id="spec-copy-$shape"
     rec=$(make_spawn_case "$id" claude)
     read_case_record "$rec"
@@ -2875,8 +2875,10 @@ SH
     export FM_TEST_SPEC_DIR="$issue"
     printf '["build"]\n' > "$issue/labels"
     printf 'Area: uploads\nBuild shape: %s\nModels: plan claude-fable-5-2 high; build claude-opus-5-5 medium\n\n## Done when\n\n1. Uploads go in pieces.\n2. Resume works.\n' \
-      "$([ "$shape" = climb ] && printf 'climb — script: the score falls' || printf 'session by session — long: two items')" > "$issue/body"
-    FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode direct-PR --spec-build >/dev/null || fail "spec build scaffold failed"
+      "$(case "$shape" in climb) printf 'climb — script: the score falls' ;; onesession) printf 'one session — small: two short items' ;; *) printf 'session by session — long: two items' ;; esac)" > "$issue/body"
+    scaffold=(--spec-build)
+    [ "$shape" != onesession ] || scaffold=(--session-by-session)
+    FM_HOME="$HOME_DIR" "$ROOT/bin/fm-brief.sh" "$id" arbitrary-project-name --mode direct-PR "${scaffold[@]}" >/dev/null || fail "spec build scaffold failed"
     brief="$HOME_DIR/data/$id/brief.md"
     content=$(cat "$brief")
     if [ "$shape" = pasted ]; then
@@ -2892,7 +2894,7 @@ SH
     rc=$?
     launch="$HOME_DIR/data/$id/launch-brief.md"
     case "$shape" in
-      sessions | climb)
+      sessions | climb | onesession)
         expect_code 0 "$rc" "a spec build spawn ($shape) failed: $out"
         grep -qxF '1. Uploads go in pieces.' "$launch" || fail "the first session did not get the spec as it stands ($shape)"
         assert_grep 'The spec as it stood when this session started, acme/uploads#7, read ' "$launch" "the copy does not say which spec it is ($shape)"
@@ -2901,6 +2903,12 @@ SH
         if [ "$shape" = climb ]; then
           grep -qxF '## Climb build' "$launch" || fail "a climb's first session lost its climb part"
           assert_grep 'In your first session, end your turn at once' "$launch" "a climb lost its first-session stop"
+        elif [ "$shape" = onesession ]; then
+          ! grep -qxF 'This build runs session by session.' "$launch" || fail "a one-session spec forced session by session kept the forced line"
+          ! grep -qxF '## Session by session' "$launch" || fail "a one-session spec forced session by session kept the session rules"
+          grep -qxF '## Notes' "$launch" || fail "a one-session spec build lost its notes rules"
+          grep -qxF '# Definition of done' "$launch" || fail "what follows the session part was cut with it"
+          grep -qxF 'This build runs session by session.' "$brief" || fail "the launch rewrote the task's own brief"
         else
           ! grep -qxF '## Climb build' "$launch" || fail "a session-by-session build's first session carries the climb part"
           grep -qxF '## Session by session' "$launch" || fail "the session rules were cut with the climb part"
