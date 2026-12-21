@@ -64,6 +64,34 @@
 #          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
 #          without one, or a send that fails, gets a wake carrying the note.
 # Each check writes its prompt and answer under data/<id>/fix-check/.
+#
+# A RULING. The spec's architect may rule that some findings are deferred to
+# another issue or settled; `bin/fm-session-runner.sh fix-ruling <task-id>
+# <ruling-file>` records it for the current check, and every later check of
+# that round reads it by itself. The file has one `Ruling: <https link>` line,
+# the link to where the architect wrote it, and one line per finding:
+#   <id> | deferred <https issue link> | whole | <reason>
+#   <id> | settled <reference> | part: <the part ruled on> | <reason>
+# The id is R<round>.<k> or F<round>.<k>; blank and `#` lines are skipped. A
+# finding excused whole is not judged. One excused in part is judged, and the
+# reviewer is told that part is out of scope. A finding the ruling does not
+# name is judged as before. Nothing is stored when the file has no link, names
+# an id that is not one of that round's critical findings, names one twice,
+# lacks an entry's reference or reason, would excuse every finding whole (that
+# needs a decision), or the task has no fix check required. It is stored as
+# data/<id>/fix-ruling (round=, base=, ruling=, then one tab-separated entry=
+# line each) and holds only for the round and base of the record it was given
+# for, so a later round's check ignores it; the review files are not changed.
+# A new ruling, not the same one again, grants one more check: a stopped check
+# becomes due again, so a run's next pass starts it and a pass lets the run
+# finish, and a head the check failed at may be checked again; the fails count
+# goes on, so one more failure stops it again. The ruling never passes the
+# check: a fresh reviewer must still pass the rest at the head, and the merge
+# gate lands only that head. Each check under a ruling writes
+# data/<id>/fix-check/<n>.excused.md beside its answer, and its pass, failure
+# note, and stop name what was excused and by which link, so no excused finding
+# is reported as fixed. The version before ignores the ruling and checks
+# everything.
 
 _fm_fc_rec() {
   if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
@@ -137,6 +165,133 @@ fm_fix_check_require() {
 # "R<round>.<k>\t<text>" line each.
 fm_fix_check_findings() {
   sed -n "s/^- \[ \] \(R$3\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p" "$1/$2/review-$3.md" 2>/dev/null
+}
+
+# _fm_fc_ruling_parse <ruling-file> <findings-tsv>: print the ruling as
+# `ruling=<link>` and sorted `entry=<id>\t<deferred|settled>\t<ref>\t<part>\t<reason>`
+# lines; on a refusal print why and fail.
+_fm_fc_ruling_parse() {
+  local out
+  out=$(tr '\t\r' '  ' < "$1" | FM_FC_FINDINGS=$2 awk '
+    function trim(x) { sub(/^[[:space:]]+/, "", x); sub(/[[:space:]]+$/, "", x); return x }
+    function refuse(m) { if (!bad) why = m; bad = 1 }
+    BEGIN {
+      n = split(ENVIRON["FM_FC_FINDINGS"], f, "\n")
+      for (i = 1; i <= n; i++) { k = f[i]; sub(/\t.*/, "", k); if (k != "") { known[k] = 1; total++ } }
+    }
+    bad { next }
+    /^[[:space:]]*(#|$)/ { next }
+    tolower($0) ~ /^[[:space:]]*ruling:/ {
+      if (link != "") { refuse("it has more than one Ruling: line"); next }
+      l = $0; sub(/^[^:]*:/, "", l); l = trim(l)
+      if (l !~ /^https:\/\/[^[:space:]]+$/) { refuse("its Ruling: line is not one https:// link to where the architect wrote it"); next }
+      link = l; next
+    }
+    {
+      rest = $0
+      for (i = 1; i <= 3; i++) {
+        p = index(rest, "|")
+        if (!p) { refuse("line " NR " is not `<id> | deferred <issue link> or settled <reference> | whole or part: <what> | <reason>`"); next }
+        fld[i] = trim(substr(rest, 1, p - 1)); rest = substr(rest, p + 1)
+      }
+      reason = trim(rest)
+      id = fld[1]
+      if (id ~ /^F[0-9]+\.[0-9]+$/) id = "R" substr(id, 2)
+      if (!(id in known)) { refuse(fld[1] " is not one of this round'"'"'s critical findings"); next }
+      if (id in seen) { refuse(fld[1] " is named twice"); next }
+      seen[id] = 1
+      d = fld[2]; kind = d; sub(/[[:space:]].*/, "", kind); kind = tolower(kind)
+      ref = (index(d, " ") ? trim(substr(d, index(d, " ") + 1)) : "")
+      if (kind == "deferred") {
+        if (ref !~ /^https:\/\/[^[:space:]]+$/) { refuse(fld[1] " is deferred without one https:// link to the issue it moved to"); next }
+      } else if (kind == "settled") {
+        if (ref == "") { refuse(fld[1] " is settled without a reference"); next }
+      } else { refuse(fld[1] " is neither deferred nor settled"); next }
+      s = fld[3]
+      if (tolower(s) == "whole") part = ""
+      else if (tolower(s) ~ /^part:/) {
+        part = trim(substr(s, 6))
+        if (part == "") { refuse(fld[1] " is excused in part without naming the part"); next }
+      } else { refuse(fld[1] " says neither whole nor part: <what>"); next }
+      if (reason == "") { refuse(fld[1] " has no reason"); next }
+      entry[++m] = id "\t" kind "\t" ref "\t" part "\t" reason
+      if (part == "") whole++
+    }
+    END {
+      if (!bad && link == "") refuse("it has no Ruling: line with the link to where the architect wrote it")
+      if (!bad && !m) refuse("it names no finding")
+      if (!bad && whole == total) refuse("it would excuse every finding whole, so no check would remain; that needs a decision, not a ruling")
+      if (bad) { print why; exit 1 }
+      print "ruling=" link
+      for (i = 1; i <= m; i++) print "entry=" entry[i]
+    }') || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out" | sed -n '1p'
+  printf '%s\n' "$out" | sed '1d' | LC_ALL=C sort
+}
+
+# fm_fix_check_rule <state> <data> <id> <ruling-file>: record a ruling for the
+# current check ("A RULING" above). Run it under the session-runner lock.
+fm_fix_check_rule() {
+  local state=$1 data=$2 id=$3 input=$4 round base findings parsed new file tmp grant=''
+  if [ "$(fm_fix_check_get "$state" "$id" required)" != 1 ]; then
+    echo "error: $id has no fix check required, so it takes no ruling; nothing was stored" >&2
+    return 1
+  fi
+  [ -f "$input" ] || { echo "error: no ruling file at $input; nothing was stored" >&2; return 1; }
+  round=$(fm_fix_check_round "$state" "$id")
+  base=$(fm_fix_check_get "$state" "$id" base)
+  findings=$(fm_fix_check_findings "$data" "$id" "$round")
+  [ -n "$findings" ] || { echo "error: data/$id/review-$round.md lists no critical finding; nothing was stored" >&2; return 1; }
+  parsed=$(_fm_fc_ruling_parse "$input" "$findings") \
+    || { echo "error: the ruling was refused and nothing was stored: $parsed" >&2; return 1; }
+  new=$(printf 'round=%s\nbase=%s\n%s' "$round" "$base" "$parsed")
+  file=$data/$id/fix-ruling
+  if [ -f "$file" ] && [ "$(cat "$file")" = "$new" ]; then
+    printf '%s already has this ruling for review round %s'"'"'s fix check; nothing changed, and no further check is granted\n' "$id" "$round"
+    return 0
+  fi
+  tmp=$(mktemp "$file.tmp.XXXXXX") || { echo "error: could not store the ruling" >&2; return 1; }
+  if ! { printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$file"; }; then
+    rm -f "$tmp"
+    echo "error: could not store the ruling" >&2
+    return 1
+  fi
+  if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
+    fm_fix_check_set "$state" "$id" state=due fail_head= started= pid= attempt= reason=
+    grant="; the stopped check may run once more at the pull request's head"
+    if [ -f "$(_fm_sr_rec "$state" "$id")" ] && fm_fix_check_auto "$state" "$id"; then
+      grant="$grant, and the run's next pass starts it"
+    else
+      grant="$grant: run bin/fm-session-runner.sh fix-check $id"
+    fi
+  elif [ -n "$(fm_fix_check_get "$state" "$id" fail_head)" ]; then
+    fm_fix_check_set "$state" "$id" fail_head=
+    grant="; the head the check failed at may be checked once more"
+  fi
+  printf '%s: the ruling at %s is recorded for review round %s'"'"'s fix check (%s)%s\n' \
+    "$id" "$(printf '%s\n' "$parsed" | sed -n 's/^ruling=//p')" "$round" \
+    "$(_fm_fc_excused "$(printf '%s\n' "$parsed" | sed -n 's/^entry=//p')")" "$grant"
+}
+
+# _fm_fc_ruling <state> <data> <id>: the stored ruling for the current check,
+# its link on the first line and its entries after; nothing when none is
+# stored or it was given for another round or base.
+_fm_fc_ruling() {
+  local file=$2/$3/fix-ruling
+  [ -f "$file" ] || return 0
+  [ "$(sed -n 's/^round=//p' "$file" | head -n 1)" = "$(fm_fix_check_round "$1" "$3")" ] || return 0
+  [ "$(sed -n 's/^base=//p' "$file" | head -n 1)" = "$(fm_fix_check_get "$1" "$3" base)" ] || return 0
+  sed -n 's/^ruling=//p' "$file" | head -n 1
+  sed -n 's/^entry=//p' "$file"
+}
+
+# _fm_fc_excused <entries>: one line naming what a ruling excuses.
+_fm_fc_excused() {
+  printf '%s\n' "$1" | awk -F '\t' 'NF >= 5 {
+      what = ($4 == "" ? "whole" : "in part: " $4)
+      how = ($2 == "deferred" ? "deferred to " $3 : "settled (" $3 ")")
+      printf "%s%s %s, %s", (n++ ? "; " : ""), $1, what, how
+    }'
 }
 
 # _fm_fc_architect <meta> <data> <id>: the repository whose architect hears of
@@ -216,7 +371,7 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
     return 1
@@ -242,6 +397,18 @@ fm_fix_check_run() {
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
+  # A ruling ("A RULING" above) takes out what it excuses whole, and notes the
+  # part it excuses of the rest.
+  ruling=$(_fm_fc_ruling "$state" "$data" "$id")
+  link='' entries='' excused='' notes=''
+  if [ -n "$ruling" ]; then
+    link=${ruling%%$'\n'*}
+    entries=${ruling#*$'\n'}
+    excused=$(_fm_fc_excused "$entries")
+    findings=$(awk -F '\t' 'NR == FNR { if ($4 == "") skip[$1] = 1; next } !($1 in skip)' <(printf '%s\n' "$entries") <(printf '%s\n' "$findings"))
+    notes=$(printf '%s\n' "$entries" | awk -F '\t' '$4 != "" { printf "%s\t%s, which is %s\n", $1, $4, ($2 == "deferred" ? "deferred to " $3 : "settled (" $3 ")") }')
+    [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "the ruling at $link leaves no finding to check; that needs a decision"; return 1; }
+  fi
   base=$(fm_fix_check_get "$state" "$id" base)
   wt=$(fm_meta_get "$meta" worktree)
   git -C "$wt" cat-file -e "$head^{commit}" 2>/dev/null \
@@ -261,7 +428,9 @@ fm_fix_check_run() {
     printf 'A review of a pull request found the critical problems below, and the builder then pushed fixes.\n'
     printf 'Judge each finding only by the change below. Review nothing else, run nothing, and change no files.\n\n'
     printf 'The findings:\n\n'
-    printf '%s\n' "$findings" | awk -F '\t' '{ print "- " $1 ": " $2 }'
+    printf '%s\n' "$findings" | awk -F '\t' 'NR == FNR { if (NF > 1) part[$1] = $2; next }
+      { print "- " $1 ": " $2
+        if ($1 in part) print "  Out of scope here: " part[$1] ", by the architect. Judge only the rest of this finding." }' <(printf '%s\n' "$notes") -
     printf '\nThe fixes (git diff %s..%s):\n\n```diff\n' "${base:0:12}" "${head:0:12}"
     git -C "$wt" diff "$base" "$head" 2>/dev/null | head -c 200000
     printf '\n```\n\n'
@@ -275,6 +444,13 @@ fm_fix_check_run() {
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
   answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
   printf '%s\n' "$answer" > "$dir/$n.answer.md"
+  if [ -n "$link" ]; then
+    {
+      printf 'Excused by the architect'"'"'s ruling at %s, so not checked as fixed:\n\n' "$link"
+      printf '%s\n' "$entries" | awk -F '\t' '{ printf "- %s %s, %s: %s\n", $1, ($4 == "" ? "whole" : "in part (" $4 "; the rest was checked)"), ($2 == "deferred" ? "deferred to " $3 : "settled (" $3 ")"), $5 }'
+    } > "$dir/$n.excused.md"
+    excused=" Excused, not fixed, by the ruling at $link: $excused."
+  fi
   if [ "$rc" != 0 ] || ! parsed=$(_fm_fc_answer "$findings" "$dir/$n.answer.md"); then
     "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
@@ -282,11 +458,11 @@ fm_fix_check_run() {
   verdict=${parsed%%$'\n'*}
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
-    printf 'fix check: passed at %s; it holds only for that head\n' "$head"
+    printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
     return 0
   fi
   open=${parsed#*$'\n'}$'\n'
-  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path"
+  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused"
 }
 
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
@@ -328,8 +504,8 @@ _fm_fc_pass() {  # <state> <data> <id> <head>
   fm_fix_check_set "$1" "$3" state=pass "head=$4" "pass_head=$4" started= pid= attempt= reason=
 }
 
-_fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url>
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 fails run=0 mark note cmd repo round word
+_fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url> <notes-path> [excused]
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 excused=${10:-} fails run=0 mark note cmd repo round word
   round=$(fm_fix_check_round "$state" "$id")
   word=$(fm_fix_check_round_word "$state" "$id")
   fails=$(( $(fm_fix_check_get "$state" "$id" fails) + 1 ))
@@ -341,6 +517,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
       # shellcheck disable=SC2016 # the backticks are literal Markdown
       printf 'Fix them as %s lines under `## Review round %s fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n' "$9" "$round"
       printf '%s' "$open"
+      [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
     } > "$data/$id/fix-check-$fails.md"
     # For the version before ("RECORD" above).
     [ "$round" != 1 ] || _fm_sr_kv_write "$state/$id.fix-check" "fails=$fails"
@@ -351,14 +528,14 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     # The state is written last, so whoever reads it finds the rest done.
     fm_fix_check_set "$state" "$id" state=fail "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
     if [ "$run" = 1 ]; then
-      printf 'fix check: failed at %s; one more fix session starts on %s\n' "$head" "$data/$id/fix-check-$fails.md"
+      printf 'fix check: failed at %s; one more fix session starts on %s.%s\n' "$head" "$data/$id/fix-check-$fails.md" "$excused"
     else
-      printf 'fix check: failed at %s; %s is not run session by session, so send %s to its worker (bin/fm-send.sh), and run this check again once it reports done\n' \
-        "$head" "$id" "$data/$id/fix-check-$fails.md"
+      printf 'fix check: failed at %s; %s is not run session by session, so send %s to its worker (bin/fm-send.sh), and run this check again once it reports done.%s\n' \
+        "$head" "$id" "$data/$id/fix-check-$fails.md" "$excused"
     fi
     return 0
   fi
-  note="The build $id stopped: the fixes for review round $word's critical findings failed their fix check twice, the second time at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | sed 's/^- \[ \] //' | paste -sd ';' - | sed 's/;/; /g')"
+  note="The build $id stopped: the fixes for review round $word's critical findings failed their fix check twice, the second time at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | sed 's/^- \[ \] //' | paste -sd ';' - | sed 's/;/; /g').$excused"
   if [ "$run" = 1 ]; then
     _fm_sr_stop "$state" "$data" "$id" "review round $word's critical fixes failed their fix check twice; its architect is told"
   else
@@ -371,7 +548,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
       "check: board-tell fixcheck-$id: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
   fi
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
-  printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is told\n' "$head" "$repo"
+  printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is told.%s\n' "$head" "$repo" "$excused"
   return 0
 }
 

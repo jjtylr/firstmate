@@ -6,6 +6,7 @@
 #        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
+#        fm-session-runner.sh fix-ruling <task-id> <ruling-file>
 #        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
@@ -56,6 +57,13 @@
 # finishes the run; firstmate runs it for a spec build run as one
 # conversation. It prints what it decided, and exits 1 with the reason when
 # the check could not run, is not due, or the build already stopped.
+#
+# fix-ruling records the spec's architect's ruling on some of those findings,
+# deferred to another issue or settled, wholly or in part, as a file every
+# later fix check of that round reads by itself (bin/fm-fix-check-lib.sh
+# "A RULING" owns the file's lines, what it excuses, and the one more check a
+# new ruling grants). It exits 1 with the reason, storing nothing, when the
+# ruling is refused.
 #
 # spec-accept answers a build held because its spec's Build shape line or
 # Done-when numbering changed (bin/fm-spec-snapshot-lib.sh "STOP CASES"): it
@@ -109,18 +117,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:4 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
+  report:2 | go-on:4 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | fix-ruling:3 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  case "$1" in review | looked | spec-accept | fix-check | go-on) ;; *) exit 0 ;; esac
+  case "$1" in review | looked | spec-accept | fix-check | fix-ruling | go-on) ;; *) exit 0 ;; esac
   echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
@@ -225,6 +233,11 @@ case "$1" in
     [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
     fm_session_runner_config "$CONFIG" || true
     fm_fix_check_run "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" "$(date +%s)"
+    exit $?
+    ;;
+  fix-ruling)
+    [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
+    _fm_fc_locked "$STATE" fm_fix_check_rule "$STATE" "$DATA" "$2" "$3"
     exit $?
     ;;
   spec-accept)

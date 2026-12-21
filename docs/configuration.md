@@ -952,11 +952,13 @@ A review that finds nothing is handed over as a file saying `No findings.`, whic
 When round two, or round one at the `light` level, has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the diff of their fixes at the pull request's head, and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
 A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
 A failed fix goes back once, as `F<round>.<k>` lines under a `## Review round <round> fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
+When the spec's architect rules that some of those findings are deferred to another issue or settled, wholly or in part, record the ruling with `bin/fm-session-runner.sh fix-ruling <task-id> <ruling-file>`: later checks of that round leave out what it excuses whole, tell the reviewer which part of a finding is out of scope, still judge every finding it does not name, and say what was excused and by which link.
+A new ruling grants one more check of a stopped check or of a head the check failed at, and never passes the check by itself.
 At the other levels, round one's critical fixes need the same check only when no round two follows: `bin/fm-pr-merge.sh` refuses until round two is handed over or `bin/fm-session-runner.sh fix-check <task-id>` passes.
 When round one had a critical finding, every `partial:` finding of round two counts as critical, so its last correction is checked too.
 Neither of those two checks is asked for in a home with no reviewer to run it, and the handover says so with the reason: no review rule for the build, a rule that does not resolve, or a rule whose program is not installed.
 A reviewer that is installed but fails when run still holds the merge, and so does a finding that round two itself marks critical.
-`bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
+`bin/fm-fix-check-lib.sh` owns the check, its record, its answers, and the ruling's file and refusals.
 
 ### Pi sessions
 
