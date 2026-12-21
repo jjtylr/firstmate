@@ -123,8 +123,7 @@ fm_fix_check_reviewer() {
   # the build's copy, so a relative PATH entry is looked up from there too. A
   # copy that cannot be entered is no missing program: the check stays asked for.
   wt=$(fm_meta_get "$2" worktree)
-  ( cd "$wt" ) >/dev/null 2>&1 || return 0
-  ( cd "$wt" >/dev/null && program=$(type -P "$ph") && [ -x "$program" ] ) || { printf 'its program %s is not installed, or not on PATH\n' "$ph"; return 1; }
+  ( cd "$wt" >/dev/null 2>&1 || exit 0; program=$(type -P "$ph") && [ -x "$program" ] ) || { printf 'its program %s is not installed, or not on PATH\n' "$ph"; return 1; }
 }
 
 # fm_fix_check_require <state> <id> <base> <round> [by-hand]: that round has

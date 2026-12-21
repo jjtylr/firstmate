@@ -505,6 +505,14 @@ test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
   assert_contains "$out" 'no reviewer for a fix check (its program pi-signed is not installed' "the handover names the missing program"
   fix "$home"
   out=$(merge "$home") || fail "a home without the reviewer's program was left with a merge nothing can clear: $out"
+  # A build's copy that cannot be entered does not show the program is missing.
+  home=$(level_home no-copy)
+  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
+  mv "$home/wt" "$home/wt-away"
+  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
+  mv "$home/wt-away" "$home/wt"
+  assert_not_contains "$out" 'no reviewer for a fix check' "the check stays asked for"
+  merge "$home" >/dev/null && fail "a copy that could not be entered dropped the check"
   # One that is installed and fails when run still holds the merge.
   home=$(level_home failing-program)
   printf '#!/usr/bin/env bash\nexit 1\n' > "$home/fakebin/pi"
