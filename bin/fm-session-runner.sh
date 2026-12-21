@@ -32,7 +32,7 @@
 # holds one `- ` line per finding, `- critical: ...` for a correctness,
 # security, or data-loss one, in round two `- partial: ...` for one of round
 # one's fixes found only partly done, and indented lines continue the finding
-# above. Round one's findings all become the checklist a fresh session fixes;
+# above; a file that says only `No findings.` records a clean round. Round one's findings all become the checklist a fresh session fixes;
 # round two's critical and partial findings do, and the rest are filed as
 # `bug` issues with gh-axi on the spec's tracker (--spec, else the brief's
 # `Spec:` line) with the spec's Area (--area, else the brief's `Area:` line).

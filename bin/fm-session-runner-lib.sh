@@ -85,9 +85,8 @@
 # own relaunch passes --despite-limits, since this pass already read the gate.
 # A pass waits the same way, printing account-wait, while the account the
 # Bridge's moves set on the spec is itself under the start floor
-# (bin/fm-moves.sh floor), whatever the others have left. It then tells
-# firstmate once per session, account and reset, and leaves
-# claude-limits-blocked/ alone, because that wait is the captain's pick.
+# (bin/fm-moves.sh floor, which tells firstmate once per account and reset),
+# whatever the others have left. It leaves claude-limits-blocked/ alone, because that wait is the captain's pick.
 #
 # SPEC COPY (_fm_sr_spec_copy; bin/fm-spec-snapshot-lib.sh owns the read, its
 # records, and when it applies). A spec build of a tracker issue reads its
@@ -126,7 +125,8 @@
 # When round two holds a partly done fix and the build is planned, its fix
 # sessions run one model up from the spec's builder (_fm_sr_next_up), or on the
 # builder when the spec names nothing above it, and say so in their record.
-# The last round's critical fixes get a fix check before the run finishes
+# The last round's critical fixes get a fix check before the run finishes, and
+# round one's need one before the merge when no round two follows
 # (bin/fm-fix-check-lib.sh owns it).
 #
 # WHEN A BUILD STOPS (config/session-runner, all optional; defaults in
@@ -2931,7 +2931,7 @@ fm_session_runner_task() {
     # Round two's critical fixes are checked first, by a detached fix check;
     # once it passes, a later pass finishes the run (bin/fm-fix-check-lib.sh).
     # A climb rescores its fixes instead, and its check is run by hand.
-    if [ "$phase" = review ] && [ "$mode" != climb-review ] && fm_fix_check_due "$state" "$id"; then
+    if [ "$phase" = review ] && [ "$mode" != climb-review ] && fm_fix_check_due "$state" "$id" && fm_fix_check_auto "$state" "$id"; then
       case "$(fm_fix_check_get "$state" "$id" state)" in
         stopped) printf 'stopped\n'; return 0 ;;
         error) printf 'fix-check-error\n'; return 0 ;;
@@ -3032,19 +3032,17 @@ fm_session_runner_task() {
   # session is written: while it reads low a Claude task waits here with its
   # run record, ledger, and worker as they are, and the next pass takes up the
   # same intent. The wait is not counted against the hour cap.
+  # The picked account is read first, so its notice goes out also while every
+  # account is low (bin/fm-moves.sh floor sends it, once per account and reset).
+  why=$(_fm_sr_account_low "$config" "$state" "$meta") || why=
   if _fm_sr_limits_low "$config" "$state" "$meta" "$now"; then
     mkdir -p "$state/claude-limits-blocked" && touch "$state/claude-limits-blocked/$id"
     _fm_sr_blocked_note "$state" "$id" "$now" 1 '' limits
     printf 'limits-wait\n'
     return 0
   fi
-  if why=$(_fm_sr_account_low "$config" "$state" "$meta"); then
+  if [ -n "$why" ]; then
     _fm_sr_blocked_note "$state" "$id" "$now" 1 '' limits
-    if [ "$(sed -n 's/^account_told=//p' "$(_fm_sr_blocked_rec "$state" "$id")" 2>/dev/null)" != "$n ${why##*until about }" ]; then
-      fm_wake_append check "session-runner:$id:$n:account:$now" \
-        "check: session-runner $id: session $((n + 1)) waits: $why; ask the captain on a card whether to wait for the reset or pick another account, because no other account is used without that pick" \
-        2>/dev/null && _fm_sr_kv_write "$(_fm_sr_blocked_rec "$state" "$id")" "account_told=$n ${why##*until about }"
-    fi
     printf 'account-wait\n'
     return 0
   fi
@@ -3398,7 +3396,7 @@ fm_session_runner_review() {
   [ -n "$levelspec" ] || [ -z "$brief" ] || levelspec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
   levelspec=$(printf '%s\n' "$levelspec" | sed 's|^https://github\.com/\([^/]*/[^/]*\)/issues/\([0-9][0-9]*\).*$|\1#\2|')
   if [[ $levelspec =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]; then
-    level=$(FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --apply) || {
+    level=$(FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --review) || {
       echo "error: the review level of $levelspec could not be read (reason above), so a review round cannot start" >&2
       return 1
     }
@@ -3439,8 +3437,10 @@ fm_session_runner_review() {
   gaps=
   [ -z "$gap_rows" ] || gaps=$(printf '%s\n' "$gap_rows" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
-  [ -n "$findings" ] || { echo "error: $file lists no findings (one '- ' line each)" >&2; return 1; }
+  # A clean round says so in words, so an empty or cut-short file is not one.
+  [ -n "$findings" ] || tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*' || { echo "error: $file lists no findings (one '- ' line each, or the words 'No findings.' for a clean round)" >&2; return 1; }
   while IFS=$'\t' read -r crit text; do
+    [ -n "$crit" ] || continue
     if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
       k=$((k + 1))
       [ "$crit" != 2 ] || partial=$((partial + 1))
@@ -3499,18 +3499,16 @@ PR: $pr}"
       awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
     fi
   } > "$data/$id/review-$round.md"
-  [ -z "$levelspec" ] || FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config "$FM_SR_BIN/fm-moves.sh" review-started "$levelspec" \
-    || echo "warning: could not note that the first review of $levelspec has started" >&2
-  # The last round's critical fixes are checked before the pull request merges
-  # (bin/fm-fix-check-lib.sh). A round two opened by raising the level has
-  # itself looked again at round one's fixes, so it replaces their check.
-  if [ "$round" = 2 ] && [ "$critical" = 0 ] && [ "$(fm_fix_check_get "$state" "$id" required)" = 1 ]; then
-    fm_fix_check_set "$state" "$id" required=0 state= pid= attempt=
-  fi
-  if [ "$round" = "$last" ] && [ "$critical" -gt 0 ]; then
+  # Critical fixes are checked before the pull request merges
+  # (bin/fm-fix-check-lib.sh). Round two has itself looked again at round one's
+  # fixes, so it replaces their check.
+  [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
+  if [ "$critical" -gt 0 ]; then
     fm_fix_check_require "$state" "$id" \
-      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round"
-    if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$([ "$round" = "$last" ] || printf 1)"
+    if [ "$round" != "$last" ]; then
+      fixcheck="; its $critical critical fix(es) need a second round, or a fix check (bin/fm-session-runner.sh fix-check $id), before the pull request merges"
+    elif [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
       fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"
     elif [ "$run" = 1 ]; then
       fixcheck="; its $critical critical fix(es) get a fix check when the session reports done, before the run finishes"

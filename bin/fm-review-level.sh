@@ -10,14 +10,17 @@
 #   fm-review-level.sh rehearsal <owner/repo#N> passed|failed --commit <sha> --evidence <file>
 #       Record how the spec's rehearsal on X went, at the commit it ran on. The
 #       evidence file is copied beside the record. A later rehearsal replaces it.
-#   fm-review-level.sh any-heavy
-#       Exits 0 when a spec here is at the heavy level, or when that cannot be
-#       told because state/moves.json is unreadable; exits 1 when none is.
+#   fm-review-level.sh any-heavy [--settle]
+#       Exits 0 when a spec here is at the heavy level with its closing merge
+#       still ahead (bin/fm-moves.sh heavy-open), or when that cannot be told
+#       because state/moves.json is unreadable; exits 1 when none is. --settle
+#       first drops each such spec whose issue GitHub shows closed.
 #   fm-review-level.sh gate <task-id> <pr-url> <text-file> [<owner/repo>]
 #       <text-file> holds the pull request's title, description, commit
-#       messages and linked issues; <owner/repo> is its GitHub repository, for a bare #N. Exits 0
+#       messages and linked issues, and the text the merge itself supplies; <owner/repo> is its GitHub repository, for a bare #N. Exits 0
 #       when it closes no heavy spec, or closes one whose proofs are both
-#       recorded; otherwise exits 1 and names every one that is missing.
+#       recorded, printing each heavy spec it closes; otherwise exits 1 and
+#       names every proof that is missing.
 #
 # WHICH PULL REQUEST CLOSES A SPEC. One whose text has a closing word GitHub
 # honours (close, fix or resolve, in any form) before the spec. A spec that
@@ -32,8 +35,9 @@
 # THE CAPTAIN'S YES is bin/fm-captain-hold.sh merge-yes: a Bridge card he
 # answered himself. Nothing a worker writes counts.
 #
-# The record is data/rehearsals/<owner>--<repo>--<N>.json, {"v":1,"spec",
+# The record is data/rehearsals/<owner>/<repo>/<N>.json, {"v":1,"spec",
 # "result","commit","at","evidence"}, with the evidence at the same name .txt.
+# It counts only when it names this spec, says passed, and has its evidence.
 #
 # Exit status: 0 done; 1 refused or failed (reason on stderr); 2 usage.
 set -u
@@ -51,9 +55,9 @@ export FM_HOME
 
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 die() { printf 'fm-review-level: %s\n' "$*" >&2; exit 1; }
-valid_spec() { [[ $1 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]; }
+valid_spec() { [[ $1 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]] && ! [[ $1 =~ (^|/)\.\.?(/|#) ]]; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
-record_path() { printf '%s/rehearsals/%s.json' "$DATA" "$(lower "$1" | sed 's|/|--|; s|#|--|')"; }
+record_path() { printf '%s/rehearsals/%s.json' "$DATA" "$(lower "$1" | tr '#' '/')"; }
 
 cmd_rehearsal() {
   local spec=${1:-} result=${2:-} commit='' evidence='' file
@@ -72,7 +76,9 @@ cmd_rehearsal() {
   [[ $commit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die "--commit takes the full commit the rehearsal ran on"
   [ -s "$evidence" ] || die "--evidence takes a file holding what the rehearsal printed"
   file=$(record_path "$spec")
-  if ! { mkdir -p "$DATA/rehearsals" \
+  # The old record goes first, so one cut short leaves none, never a pass
+  # beside another run's evidence.
+  if ! { mkdir -p "$(dirname "$file")" && rm -f "$file" \
     && cp "$evidence" "${file%.json}.txt.tmp.$$" && mv -f "${file%.json}.txt.tmp.$$" "${file%.json}.txt" \
     && jq -n --arg spec "$spec" --arg result "$result" --arg commit "$commit" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --arg evidence "$(basename "${file%.json}.txt")" \
@@ -84,10 +90,19 @@ cmd_rehearsal() {
 }
 
 cmd_any_heavy() {
-  [ -s "$STATE/moves.json" ] || return 1
-  local n
-  n=$(jq -r '[.moves[] | select(.kind == "level" and .value == "heavy" and .state != "refused")] | length' "$STATE/moves.json" 2>/dev/null) || return 0
-  [ "$n" != 0 ]
+  local specs spec left=1
+  [ -e "$STATE/moves.json" ] || return 1
+  specs=$("$SCRIPT_DIR/fm-moves.sh" heavy-open 2>/dev/null) || return 0
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    if [ "${1:-}" = --settle ] \
+      && [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${spec%%#*}/issues/${spec##*#}" --jq .state 2>/dev/null)" = closed ] \
+      && "$SCRIPT_DIR/fm-moves.sh" shipped "$spec"; then
+      continue
+    fi
+    left=0
+  done <<< "$specs"
+  return "$left"
 }
 
 # The specs this text closes (or, with `part`, says it is only part of), one
@@ -128,10 +143,12 @@ missing_proofs() {  # <spec>
   elif [ "$(names_rehearsal "$body")" = yes ]; then
     if [ ! -f "$file" ]; then
       printf 'the rehearsal on X the spec names has no recorded result (bin/fm-review-level.sh rehearsal)\n'
-    elif ! why=$(jq -er '.result | strings' "$file" 2>/dev/null); then
-      printf 'the record of its rehearsal could not be read (%s)\n' "$file"
+    elif ! why=$(jq -er --arg s "$spec" 'select(.v == 1 and (.spec | ascii_downcase) == ($s | ascii_downcase)) | .result | strings' "$file" 2>/dev/null); then
+      printf 'the record of its rehearsal could not be read as one of this spec (%s)\n' "$file"
     elif [ "$why" != passed ]; then
       printf 'its rehearsal on X %s\n' "$why"
+    elif [ ! -s "${file%.json}.txt" ]; then
+      printf 'the evidence of its rehearsal is gone or empty (%s)\n' "${file%.json}.txt"
     fi
   fi
   rm -f "$body"
@@ -140,7 +157,7 @@ missing_proofs() {  # <spec>
 }
 
 cmd_gate() {
-  local id=${1:-} url=${2:-} text=${3:-} repo=${4:-} closes own level spec missing how refused=0
+  local id=${1:-} url=${2:-} text=${3:-} repo=${4:-} closes own heavy spec missing how refused=0
   [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -f "$text" ] || { usage >&2; exit 2; }
   closes=$(named_specs "$text" "$repo" close) || die "refusing to merge $url: its text could not be read for the specs it closes"
   own=$(sed -n 's/^spec=//p' "$STATE/$id.meta" 2>/dev/null | head -n 1 \
@@ -153,20 +170,21 @@ cmd_gate() {
     how=$own
     closes=$(printf '%s\n%s\n' "$closes" "$own" | grep . | sort -u)
   fi
+  [ -n "$closes" ] || return 0
+  if ! heavy=$("$SCRIPT_DIR/fm-moves.sh" heavy-open); then
+    printf 'error: refusing to merge %s: it closes %s, whose review level could not be read (reason above)\n' "$url" "$(printf '%s' "$closes" | paste -sd, -)" >&2
+    return 1
+  fi
   while IFS= read -r spec; do
-    [ -n "$spec" ] || continue
-    if ! level=$("$SCRIPT_DIR/fm-moves.sh" level "$spec"); then
-      printf 'error: refusing to merge %s: it closes %s, whose review level could not be read (reason above)\n' "$url" "$spec" >&2
-      refused=1
-      continue
-    fi
-    [ "$level" = heavy ] || continue
+    printf '%s\n' "$heavy" | grep -qxF -- "$spec" || continue
     missing=$(missing_proofs "$spec")
     if [ -n "$missing" ]; then
       printf 'error: refusing to merge %s: it closes %s, which is at the heavy review level, and this is missing:\n' "$url" "$spec" >&2
       printf '%s\n' "$missing" | sed 's/^/  - /' >&2
       [ "$spec" != "$how" ] || printf 'it is matched by the spec recorded on task %s; a pull request that is not the last says "Part of %s"\n' "$id" "$spec" >&2
       refused=1
+    else
+      printf '%s\n' "$spec"
     fi
   done <<< "$closes"
   return "$refused"
@@ -175,7 +193,7 @@ cmd_gate() {
 command -v jq >/dev/null 2>&1 || die "jq is required"
 case "${1:-}" in
   rehearsal) shift; cmd_rehearsal "$@" ;;
-  any-heavy) shift; cmd_any_heavy ;;
+  any-heavy) shift; cmd_any_heavy "$@" ;;
   gate) shift; cmd_gate "$@" ;;
   -h | --help) usage ;;
   *) usage >&2; exit 2 ;;

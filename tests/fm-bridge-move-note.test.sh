@@ -312,7 +312,7 @@ test_choices_name_what_a_move_may_choose() {
   local home
   home=$(choices_home choices)
   moves "$home" touch || fail "touch failed"
-  assert_equals '{"models":["claude-opus-5-5","claude-sonnet-5-5","gpt-5.5"],"accounts":[{"id":"ordinary","name":"ordinary","models":["claude-opus-5-5","claude-sonnet-5-5"]},{"id":"claude-account-3","name":"claude-account-3","models":["claude-opus-5-5","claude-sonnet-5-5"]}],"levels":["light","standard"]}' \
+  assert_equals '{"models":["claude-opus-5-5","claude-sonnet-5-5","gpt-5.5"],"accounts":[{"id":"ordinary","name":"ordinary","models":["claude-opus-5-5","claude-sonnet-5-5"]},{"id":"claude-account-3","name":"claude-account-3","models":["claude-opus-5-5","claude-sonnet-5-5"]}],"levels":["standard"]}' \
     "$(jq -c .choices "$home/state/moves.json")" "a refresh writes the levels, the models and the accounts, each with the models it runs"
   jq -e '.v == 1 and .written_at' "$home/state/moves.json" >/dev/null || fail "the existing fields are kept"
   cat > "$home/config/crew-dispatch.json" <<'JSON'
@@ -374,6 +374,7 @@ test_two_entries_with_one_id_are_offered_under_neither() {
 test_a_level_note_is_kept_and_needs_no_work_item() {
   local home
   home=$(make_home level)
+  printf '%s\n' '{"rules":[{"use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol"},"facts":["review:claude"]}]}' > "$home/config/crew-dispatch.json"
   bridge_note "$home" 1 "level acme/widgets#42 light move mv-l" >/dev/null || fail "level note failed"
   assert_equals "received light" "$(field "$home" mv-l '.state + " " + .value')" "a level for a spec with no work item here is received"
   assert_equals 0 "$(pending_notes "$home")" "and the note is acknowledged"
@@ -401,20 +402,20 @@ test_a_home_without_its_lists_has_no_choices_and_other_moves_work() {
   local home
   home=$(make_home nolists)
   moves "$home" touch || fail "touch failed"
-  jq -e '.choices == {"levels": ["light", "standard"]}' "$home/state/moves.json" >/dev/null || fail "models or accounts offered with no lists"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "models or accounts offered with no lists"
   dispatch_rules "$home"
   moves "$home" touch || fail "touch failed"
-  jq -e '.choices == {"levels": ["light", "standard"]}' "$home/state/moves.json" >/dev/null || fail "models offered with no accounts"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "models offered with no accounts"
   printf 'ordinary\n' > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
   jq -e '.choices.accounts[0].id == "ordinary"' "$home/state/moves.json" >/dev/null || fail "choices missing once both lists exist"
   : > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
-  jq -e '.choices == {"levels": ["light", "standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered from an empty list"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered from an empty list"
   printf 'not json' > "$home/config/crew-dispatch.json"
   printf 'ordinary\n' > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
-  jq -e '.choices == {"levels": ["light", "standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered beside an unreadable list"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered beside an unreadable list"
   bridge_note "$home" 1 "sooner acme/widgets#42 move mv-s" >/dev/null || fail "note failed"
   assert_equals received "$(field "$home" mv-s .state)" "the other moves keep working"
   pass "a home with a missing, empty or unreadable list offers its levels and nothing else"

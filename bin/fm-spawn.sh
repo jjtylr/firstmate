@@ -3637,7 +3637,7 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && 
   MOVES_DESPITE=
   if [ "$RELAUNCH" -eq 1 ]; then
     MOVES_DESPITE=--despite-limits
-    [ -n "$(fm_meta_get "$RELAUNCH_META" review_of_task 2>/dev/null)" ] \
+    grep -Eq '^review_of(_task)?=.' "$RELAUNCH_META" \
       || MOVES_SPEC=$(fm_meta_get "$RELAUNCH_META" spec 2>/dev/null) || MOVES_SPEC=
   elif fm_facts_read < "$DATA/$ID/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')"; then
     :
@@ -8578,6 +8578,11 @@ preserve_relaunch_meta() {
   # Written by a fresh spawn only when the job names a spec, so every other
   # task record stays byte-identical; a relaunch keeps the line it finds.
   [ -z "${SPEC:-}" ] || echo "spec=$SPEC"
+  # That the worker is a reviewer, whether or not this home holds the task it
+  # reviews, so its relaunch keeps its own model and account.
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ]; then
+    echo "review_of=$REVIEW_OF"
+  fi
   if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF_TASK:-}" ]; then
     echo "review_of_task=$REVIEW_OF_TASK"
   fi

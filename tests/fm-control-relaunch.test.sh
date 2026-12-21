@@ -1673,7 +1673,18 @@ test_bridge_moves_hold_for_a_relaunch() {
   [ "$(meta_field "$dir" "$id" account)" = "$dir/second" ] || fail "the relaunch should take the account the move set"
   [ "$(meta_field "$dir" "$id" model)" = claude-opus-5-5 ] || fail "the relaunch should take the model the move set"
   assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/second'" "the replacement launches under the move's account"
-  pass "fm-control relaunch: the model and account the Bridge's moves set hold for the relaunch"
+  # A reviewer of the spec, with no builder task here, keeps its own account.
+  id=rl-review
+  dir=$(new_case moves-review "$id")
+  add_listed_task "$dir" "$id" "$dir/first"
+  printf 'spec=acme/widgets#42\nreview_of=https://github.com/acme/widgets/pull/9\n' >> "$dir/home/state/$id.meta"
+  FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-a account acme/widgets#42 --value second >/dev/null || fail "account move not recorded"
+  out=$(run_control "$dir" "$id" relaunch --note "review"); rc=$?
+  expect_code 0 "$rc" "a relaunch of a reviewer should succeed"$'\n'"$out"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/first" ] || fail "a reviewer's relaunch took the builder's account"
+  [ -n "$(meta_field "$dir" "$id" review_of)" ] || fail "the relaunch dropped the record that it is a reviewer"
+  pass "fm-control relaunch: the model and account the Bridge's moves set hold for the relaunch, and not for a reviewer's"
 }
 
 test_account_list_relaunch_moves_only_on_explicit_account() {

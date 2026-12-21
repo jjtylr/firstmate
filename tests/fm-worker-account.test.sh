@@ -656,6 +656,12 @@ test_a_picked_account_under_the_floor_waits_and_never_switches() {
   out=$(FM_FAKE_LAUNCH_LOG="$CASE/launch.log" fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" review-gpt "$PROJ" --scout --harness codex --model gpt-5.5 --dispatch-override test); rc=$?
   expect_code 0 "$rc" "a review of a spec with picks launches on its own model: $out"
   assert_grep "model=gpt-5.5" "$HOME_DIR/state/review-gpt.meta" "and not the builder's"
+  # A pull request no task here built: the worker is still recorded as its reviewer.
+  resolved_off review-far
+  fm_test_spawn_brief "$HOME_DIR" review-far "Review of: https://github.com/acme/widgets/pull/9"$'\n'"Spec: acme/widgets#42"
+  out=$(FM_FAKE_LAUNCH_LOG="$CASE/launch.log" fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" review-far "$PROJ" --scout --harness codex --model gpt-5.5 --dispatch-override test); rc=$?
+  expect_code 0 "$rc" "a review of a pull request built elsewhere launches: $out"
+  assert_grep "review_of=https://github.com/acme/widgets/pull/9" "$HOME_DIR/state/review-far.meta" "with what it reviews on record"
   jq -e '.reviews["acme/widgets#42"]' "$HOME_DIR/state/moves.json" >/dev/null || fail "the start of the spec's first review was not noted"
   pass "a picked account under the start floor defers the build, no other account is used, and a review keeps its own model"
 }

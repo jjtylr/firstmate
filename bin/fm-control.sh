@@ -1380,7 +1380,7 @@ resolve_relaunch_profile() {
   local moves_spec moves_launch moves_model moves_account despite=
   [ "$DESPITE_LIMITS" = 0 ] || despite=--despite-limits
   moves_spec=$(fm_meta_get "$META" spec 2>/dev/null) || moves_spec=
-  [ -z "$(fm_meta_get "$META" review_of_task 2>/dev/null)" ] || moves_spec=
+  ! grep -Eq '^review_of(_task)?=.' "$META" || moves_spec=
   if [ -n "$moves_spec" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -f "$STATE/moves.json" ]; then
     moves_launch=$(FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
       "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT" ${despite:+"$despite"}) \

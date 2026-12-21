@@ -43,15 +43,25 @@
 #   fm-moves.sh setting <owner/repo#N> <model|account|level>
 #       The value in force for every later launch of that spec, the first
 #       included (the latest move that was not refused), or nothing.
-#   fm-moves.sh level <owner/repo#N> [--apply]
+#   fm-moves.sh level <owner/repo#N> [--review]
 #       The spec's review level: light, standard or heavy, and standard when no
-#       level move stands. --apply also marks an open level move made, for a
-#       review round that has just used it. A record that cannot be read exits 1.
+#       level move stands. --review is a review round's own read: in the same
+#       step it marks an open level move made and notes that the spec's review
+#       has started, so no lowering lands in between. A record that cannot be
+#       read exits 1.
 #   fm-moves.sh review-started <owner/repo#N>
 #       Note that the spec's first review has started (kept from then on).
+#   fm-moves.sh heavy-open
+#       The specs whose current level is heavy and whose closing merge has not
+#       landed, in lower case, one per line. A record that cannot be read exits 1.
+#   fm-moves.sh shipped <owner/repo#N>
+#       Note that the spec's closing merge has landed. A later level move that
+#       is taken (its issue was opened again) drops the note.
 #   fm-moves.sh floor <owner/repo#N>
 #       Exits 0 and prints why when the account the spec's moves set is under
 #       the start floor (bin/fm-claude-limits-lib.sh); exits 1 when it is not.
+#       This and a launch it stops wake main once per account and reset, so the
+#       captain is asked once however many builds wait on that account.
 #   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits]
 #       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
 #       relaunched). Prints `model=<m>` and `account=<a>`: the values the
@@ -75,7 +85,8 @@
 # and "accounts":[{"id","name","models":[...]}] beside it when the home's lists
 # give something to choose (docs/configuration.md "Bridge move notes"); every
 # write refreshes it. "reviews":{"<owner/repo#N>":<UTC>} holds when each spec's
-# first review started. Written atomically under a lock, so a handler and main's dispatch
+# first review started, and "shipped" the same for its closing merge. A file
+# that exists but is empty is a lost record, not an empty one: it is left alone. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
 # Exit status: 0 done; 1 the operation was refused or failed (reason on stderr); 2 usage.
@@ -115,7 +126,8 @@ lock() {
 unlock() { [ "$LOCKED" -eq 0 ] || fm_lock_release "$STATE/.moves.lock" || true; LOCKED=0; }
 
 load() {  # print the current document
-  if [ -s "$FILE" ]; then
+  if [ -e "$FILE" ]; then
+    [ -s "$FILE" ] || die "$FILE is empty, so its moves are lost; leaving it alone"
     jq -e '.v == 1 and (.moves | type == "array") and (.order | type == "object")' "$FILE" >/dev/null 2>&1 \
       || die "$FILE is not a moves record; leaving it alone"
     cat "$FILE"
@@ -228,10 +240,23 @@ resolve_account() {  # <id> [legacy]
   printf '%s is not an account id this home offers' "$shown"; return 1
 }
 
-# The review levels this home can follow, lowest first. Heavy ends in the
+# The first profile of the rule that reviews Claude builds, when it is a GPT
+# model on a harness the fix check can run headless (_fm_sr_check_command in
+# bin/fm-session-runner-lib.sh) and does not wait for the captain per job.
+gpt_reviews() {
+  jq -e '[(.rules // [])[] | select(any((.facts // [])[]; . == "review:claude"))] | first
+    | select((.approval // "") != "captain") | .use | if type == "array" then first else . end
+    | (.harness == "pi" or .harness == "pi-signed") and ((.model // "") | test("gpt"; "i"))' \
+    "$CONFIG/crew-dispatch.json" >/dev/null 2>&1
+}
+
+# The review levels this home can follow, lowest first. Light and heavy rest on
+# GPT's review, so a home whose worker settings name no usable one stays at
+# standard, as it was before levels. Heavy ends in the
 # captain's yes on a Bridge card, which only a home with config/bridge-signals
 # can record (bin/fm-captain-hold.sh), so no other home offers it.
 levels() {
+  if ! gpt_reviews; then printf 'standard\n'; return 0; fi
   printf 'light\nstandard\n'
   [ ! -e "$CONFIG/bridge-signals" ] || printf 'heavy\n'
 }
@@ -243,6 +268,8 @@ level_rank() {
 refuse_level() {  # <value> -> reason on stdout when refused
   if ! level_rank "$1" >/dev/null; then
     printf 'not a review level; the levels are light, standard and heavy'
+  elif [ "$1" != standard ] && ! gpt_reviews; then
+    printf 'this home cannot follow %s: config/crew-dispatch.json has no usable GPT rule for reviewing Claude builds (review:claude)' "$1"
   elif ! levels | grep -qx -- "$1"; then
     printf 'this home cannot follow %s: it has no config/bridge-signals, so it cannot record the yes %s ends in' "$1" "$1"
   fi
@@ -257,7 +284,7 @@ review_started() {  # <document> <spec>
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
     sed -n 's/^spec=//p' "$meta" | head -n 1 | grep -qixF -- "$2" || continue
-    grep -q '^review_of_task=.' "$meta" && return 0
+    grep -Eq '^review_of(_task)?=.' "$meta" && return 0
     id=$(basename "$meta" .meta)
     [ ! -f "$DATA/$id/review-1.md" ] || return 0
   done
@@ -265,16 +292,16 @@ review_started() {  # <document> <spec>
 }
 
 # Raising a level is taken until the last merge, which closes the spec's issue;
-# lowering it only before the first review. The issue is read only when both
-# matter, and one that cannot be read refuses nothing.
+# lowering it only before the first review. The issue is read only for a raise,
+# and one that cannot be read refuses nothing.
 refuse_level_change() {  # <document> <spec> <value> -> reason on stdout when refused
   local current from to
   current=$(level_of "$1" "$2")
   from=$(level_rank "$current") && to=$(level_rank "$3") || return 0
-  [ "$from" != "$to" ] && review_started "$1" "$2" || return 0
   if [ "$to" -lt "$from" ]; then
+    review_started "$1" "$2" || return 0
     printf 'the first review of %s has started, so its level stays %s and can only be raised' "$2" "$current"
-  elif [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${2%%#*}/issues/${2##*#}" --jq .state 2>/dev/null)" = closed ]; then
+  elif [ "$to" -gt "$from" ] && [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${2%%#*}/issues/${2##*#}" --jq .state 2>/dev/null)" = closed ]; then
     printf '%s has shipped, so its level can no longer change' "$2"
   fi
 }
@@ -393,6 +420,7 @@ cmd_record() {
                        and $kind != "order" and $kind != "park" and $kind != "unpark"
                     then .state = "refused" | .applied_at = $at | .reason = "superseded by " + $id else . end)
     | .moves += [$move]
+    | if $kind == "level" and $reason == "" and .shipped != null then del(.shipped[$spec | ascii_downcase]) else . end
     | if $kind == "order" and $reason == "" then
         # The older order that never reached dispatch is replaced.
         .moves |= map(if .kind == "order" and .project == $project and .state == "received" and .id != $id
@@ -522,18 +550,19 @@ level_of() {  # <document> <spec>
 }
 
 cmd_level() {
-  local spec=${1:-} apply=0 doc level out
-  case "$#:${2:-}" in 1:) ;; 2:--apply) apply=1 ;; *) usage >&2; exit 2 ;; esac
+  local spec=${1:-} review=0 doc level out
+  case "$#:${2:-}" in 1:) ;; 2:--review) review=1 ;; *) usage >&2; exit 2 ;; esac
   valid_spec "$spec" || die "level names a spec owner/repo#N, got: $spec"
-  if [ "$apply" = 1 ] && [ -s "$FILE" ]; then lock; else apply=0; fi
+  [ "$review" = 0 ] || lock
   doc=$(load) || exit 1
   level=$(level_of "$doc" "$spec") || level=
   level_rank "$level" >/dev/null || die "the level of $spec could not be read from $FILE"
-  if [ "$apply" = 1 ]; then
+  if [ "$review" = 1 ]; then
     out=$(printf '%s' "$doc" | jq -c --arg s "$spec" --arg at "$(now)" '
       .moves |= map(if .kind == "level" and .state == "received" and (.spec | ascii_downcase) == ($s | ascii_downcase)
-                    then .state = "made" | .applied_at = $at | .reason = null else . end)') || die "could not mark the level made"
-    [ "$out" = "$(printf '%s' "$doc" | jq -c .)" ] || store "$out"
+                    then .state = "made" | .applied_at = $at | .reason = null else . end)
+      | .reviews[$s] //= $at') || die "could not note the review"
+    store "$out"
   fi
   printf '%s\n' "$level"
 }
@@ -548,6 +577,42 @@ cmd_review_started() {
   store "$out"
 }
 
+heavy_open() {  # <document>
+  printf '%s' "$1" | jq -r '(.shipped // {}) as $shipped
+    | [.moves[] | select(.kind == "level" and .state != "refused") | .spec |= ascii_downcase]
+    | group_by(.spec) | .[] | sort_by(.seq) | last | select(.value == "heavy") | .spec | select($shipped[.] == null)'
+}
+
+cmd_heavy_open() {
+  local doc
+  doc=$(load) || exit 1
+  heavy_open "$doc" || die "the levels could not be read from $FILE"
+}
+
+cmd_shipped() {
+  local doc out
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  valid_spec "$1" || die "shipped names a spec owner/repo#N, got: $1"
+  lock
+  doc=$(load) || exit 1
+  out=$(printf '%s' "$doc" | jq -c --arg s "$1" --arg at "$(now)" '.shipped[$s | ascii_downcase] //= $at') || die "could not note the merge"
+  store "$out"
+}
+
+# Tell main once that builds wait on an account this low. The reset is read to
+# the hour, because two readings of one reset can differ by a second. Call it
+# with the lock held.
+tell_low() {  # <account id> <entry> <spec> <why>
+  local told="$STATE/.account-low-told" key reset
+  reset=$(fm_claude_limits_account_low "$STATE" "$CONFIG" "$2") || return 0
+  key="$1 $(jq -rn --arg t "${reset#* }" '$t | sub("\\.[0-9]+"; "") | (fromdateiso8601 + 1800) / 3600 | floor')" || return 0
+  ! grep -qxF -- "$key" "$told" 2>/dev/null || return 0
+  fm_wake_append check "account-low:${key/ /:}" \
+    "check: account-low - $3 waits: $4; ask the captain on a card whether to wait for the reset or pick another account, because no other account is used without that pick" \
+    2>/dev/null || return 0
+  { tail -n 50 "$told" 2>/dev/null; printf '%s\n' "$key"; } > "$told.tmp.$$" && mv -f "$told.tmp.$$" "$told"
+}
+
 # Why the account set on a spec is too low to start a session on, by this
 # home's last reading of it; returns 1 when it is not known to be.
 account_low() {  # <account id> <entry>
@@ -558,13 +623,16 @@ account_low() {  # <account id> <entry>
 }
 
 cmd_floor() {
-  local doc id entry
+  local doc id entry low
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
-  [ -s "$FILE" ] || return 1
+  [ -e "$FILE" ] || return 1
+  lock
   doc=$(load) || exit 1
   id=$(setting_of "$doc" "$1" account)
   [ -n "$id" ] && entry=$(resolve_account "$id" legacy) || return 1
-  account_low "$id" "$entry"
+  low=$(account_low "$id" "$entry") || return 1
+  tell_low "$id" "$entry" "$1" "$low"
+  printf '%s\n' "$low"
 }
 
 cmd_setting() {
@@ -600,6 +668,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
     entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
     if [ -z "${5:-}" ] && low=$(account_low "$set_account" "$entry"); then
+      tell_low "$set_account" "$entry" "$spec" "$low"
       printf 'fm-moves: %s waits: %s. Ask the captain on a card: wait for the reset, or pick another account. No other account is used without that pick\n' "$spec" "$low" >&2
       exit 75
     fi
@@ -607,7 +676,8 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
   fi
   # The setting is in force from this launch on, so its open move is made.
   ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
-    [["model", "account", "level"][] as $k | [.moves[] | select(.kind == $k and .spec == $s and .state != "refused")]
+    [["model", "account", "level"][] as $k | [.moves[] | select(.kind == $k and .state != "refused"
+        and (.spec == $s or ($k == "level" and (.spec | ascii_downcase) == ($s | ascii_downcase))))]
      | sort_by(.seq) | last // empty | select(.state == "received") | .id]')
   if [ "$ids" != '[]' ]; then
     out=$(printf '%s' "$doc" | jq -c --argjson ids "$ids" --arg at "$(now)" '
@@ -651,6 +721,8 @@ case "${1:-}" in
   setting) shift; cmd_setting "$@" ;;
   level) shift; cmd_level "$@" ;;
   review-started) shift; cmd_review_started "$@" ;;
+  heavy-open) shift; cmd_heavy_open ;;
+  shipped) shift; cmd_shipped "$@" ;;
   floor) shift; cmd_floor "$@" ;;
   launch) shift; cmd_launch "$@" ;;
   list) shift; cmd_list "$@" ;;

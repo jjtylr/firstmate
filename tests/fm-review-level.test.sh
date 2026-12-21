@@ -61,6 +61,8 @@ for a in "$@"; do [ "$prev" != --jq ] || jqf=$a; prev=$a; done
 case "$*" in
   "pr view "*title,body,commits*) [ ! -e "$dir/no-text" ] || exit 1; jq -r "$jqf" "$dir/pr.json"; exit ;;
   "pr view "*headRefOid*statusCheckRollup*)
+    # What changes on the forge or here while the merge is being verified.
+    [ ! -e "$dir/on-verify" ] || bash "$dir/on-verify" >/dev/null 2>&1
     "$dir/fakebin/gh-base" "$@" | sed "s/1\{40\}/$(cat "$dir/head")/"; exit ;;
   "pr view "*headRefOid*) cat "$dir/head"; exit ;;
   "api repos/acme/widgets/issues/77 "*) [ -s "$dir/issue.json" ] || exit 1; jq -r "$jqf" "$dir/issue.json"; exit ;;
@@ -102,7 +104,23 @@ review() {  # <home> <finding>...
   printf -- '- %s\n' "$@" > "$home/findings.md"
   in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" 2>&1
 }
-merge() { run_pr_merge "$1" w1 "${2:-$PR}" 2>&1; }
+merge() {  # <home> [pr-url] [forge merge flags...]
+  local home=$1 url=${2:-$PR}
+  shift $(( $# > 2 ? 2 : $# ))
+  run_pr_merge "$home" w1 "$url" ${1:+-- "$@"} 2>&1
+}
+# A spec here whose Heavy proofs are both recorded.
+proofs() {  # <home>
+  printf 'it ran\n' > "$1/run.txt"
+  in_home "$1" fm-review-level.sh rehearsal "$SPEC" passed --commit "$(cat "$1/head")" --evidence "$1/run.txt" >/dev/null || fail "rehearsal"
+  card "$1" open
+  tasks_in "$1" add ask "May it merge?" --kind captain --repo widgets --body "x" >/dev/null || fail "add"
+  run_captain "$1" hold ask --reason "merge?" --origin w1 --on josh --card b/merge-77 >/dev/null || fail "hold"
+  printf 'Yes\n' > "$1/words"
+  run_captain "$1" card-answer b/merge-77 --decision-file "$1/words" >/dev/null || fail "card-answer"
+  card "$1" answered yes
+}
+moves() { local home=$1; shift; in_home "$home" fm-moves.sh "$@"; }
 merged() { grep -c '^pr merge ' "$1/gh.log" || true; }
 
 # The captain's card, as the Bridge's reader shows it.
@@ -163,8 +181,9 @@ test_standard_is_the_default_and_has_two_rounds() {
   local home out
   home=$(level_home standard)
   out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  assert_absent "$home/state/w1.fix-check" "round two is what looks at round one's fixes"
   fix "$home"
+  out=$(merge "$home") && fail "standard merged after one round with its critical fix unchecked"
+  assert_contains "$out" 'review round one had critical findings' "round one's critical fix needs a check or a second round"
   out=$(review "$home" 'critical: a resumed piece is lost') || fail "round two was refused: $out"
   assert_contains "$out" 'round 2: 1 finding(s) to fix' "standard has a second round"
   fix "$home"
@@ -230,7 +249,7 @@ test_heavy_merges_only_with_both_records() {
   out=$(merge "$home") && fail "a failed rehearsal merged"
   assert_contains "$out" 'its rehearsal on X failed' "a failed rehearsal is no proof"
   in_home "$home" fm-review-level.sh rehearsal "$SPEC" passed --commit "$(cat "$home/head")" --evidence "$home/run.txt" >/dev/null || fail "record"
-  assert_equals 'port taken' "$(cat "$home/data/rehearsals/acme--widgets--77.txt")" "its evidence is kept"
+  assert_equals 'port taken' "$(cat "$home/data/rehearsals/acme/widgets/77.txt")" "its evidence is kept"
 
   card "$home" open
   tasks_in "$home" add ask "May the last pull request merge?" --kind captain --repo widgets --body "x" >/dev/null || fail "add"
@@ -305,6 +324,198 @@ test_what_heavy_cannot_read_refuses() {
   out=$(merge "$home") || fail "a pull request that closes nothing was refused: $out"
   pass "a level, a spec or a proof that cannot be read refuses the closing merge"
 }
+test_an_emptied_record_is_unreadable_not_empty() {
+  local home out
+  home=$(level_home emptied)
+  level_note "$home" 1 heavy
+  : > "$home/state/moves.json"
+  out=$(merge "$home") && fail "an emptied record let a closing merge through"
+  assert_contains "$out" 'review level could not be read' "the emptied record is unreadable"
+  moves "$home" touch >/dev/null 2>&1 && fail "a refresh started a new record over the emptied one"
+  [ ! -s "$home/state/moves.json" ] || fail "the emptied record was replaced"
+  rm -f "$home/state/moves.json"
+  out=$(merge "$home") || fail "a home with no record did not merge as before: $out"
+  pass "an existing but empty moves record refuses, and is left alone; a missing one is no record"
+}
+
+test_the_gate_reads_again_right_before_the_merge() {
+  local home out
+  home=$(level_home late)
+  level_note "$home" 1 heavy
+  pr_text "$home" 'Part of #77'
+  printf 'sed -i.bak "s/Part of/Closes/" %q/pr.json\n' "$home" > "$home/on-verify"
+  out=$(merge "$home") && fail "a closing word added while the merge was verified was missed"
+  assert_contains "$out" 'heavy review level' "the last read sees it"
+  assert_equals 0 "$(merged "$home")" "and nothing reached the forge"
+  home=$(level_home late-raise)
+  {
+    printf 'export FM_HOME=%q FM_STATE_OVERRIDE=%q FM_DATA_OVERRIDE=%q FM_CONFIG_OVERRIDE=%q\n' "$home" "$home/state" "$home/data" "$home/config"
+    printf '%q record late level %q --value heavy\n' "$ROOT/bin/fm-moves.sh" "$SPEC"
+  } > "$home/on-verify"
+  out=$(merge "$home") && fail "a level raised while the merge was verified was missed"
+  assert_contains "$out" 'heavy review level' "the last read sees the raise"
+  pass "the gate runs again on fresh text and level right before the merge"
+}
+
+test_the_text_the_merge_supplies_is_read() {
+  local home out
+  home=$(level_home supplied)
+  level_note "$home" 1 heavy
+  pr_text "$home" 'Part of #77'
+  printf 'Closes #77\n' > "$home/body"
+  out=$(merge "$home" "$PR" --body 'Closes #77') && fail "a body flag was missed"
+  assert_contains "$out" 'heavy review level' "it closes the heavy spec"
+  merge "$home" "$PR" --subject='Fixes #77' >/dev/null && fail "a subject flag was missed"
+  merge "$home" "$PR" -sb 'Closes #77' >/dev/null && fail "a short cluster was missed"
+  merge "$home" "$PR" -t'Closes #77' >/dev/null && fail "an attached short flag was missed"
+  merge "$home" "$PR" --body-file "$home/body" >/dev/null && fail "a body file was missed"
+  merge "$home" "$PR" -F"$home/body" >/dev/null && fail "an attached body file was missed"
+  out=$(merge "$home" "$PR" -F -) && fail "a body nobody here can read merged"
+  assert_contains "$out" 'text could not be read' "and says so"
+  assert_equals 0 "$(merged "$home")" "nothing reached the forge"
+  out=$(merge "$home" "$PR" --subject 'Prefixes #77' --body 'more') || fail "text that closes nothing was refused: $out"
+  pass "the gate reads the subject and body the merge supplies"
+}
+
+test_a_rehearsal_counts_only_for_its_own_spec_with_its_evidence() {
+  local home out file
+  home=$(level_home proof)
+  level_note "$home" 1 heavy
+  spec_text "$home" 'Rehearsed on X.'
+  proofs "$home"
+  file=$home/data/rehearsals/acme/widgets/77.json
+  cp "$file" "$home/good.json"
+  jq '.spec = "acme/other#77"' "$home/good.json" > "$file"
+  out=$(merge "$home") && fail "another spec's rehearsal counted"
+  assert_contains "$out" 'record of its rehearsal' "the wrong spec is named as the fault"
+  cp "$home/good.json" "$file"
+  : > "${file%.json}.txt"
+  out=$(merge "$home") && fail "a rehearsal with empty evidence counted"
+  rm -f "${file%.json}.txt"
+  out=$(merge "$home") && fail "a rehearsal with no evidence counted"
+  assert_contains "$out" 'evidence' "the missing evidence is named"
+  for spec in a--b/c#1 a/b--c#1; do
+    in_home "$home" fm-review-level.sh rehearsal "$spec" passed --commit "$(cat "$home/head")" --evidence "$home/run.txt" >/dev/null || fail "record $spec"
+  done
+  assert_equals 'a--b/c#1 a/b--c#1' "$(find "$home/data/rehearsals" -name 1.json -exec jq -r .spec {} + | sort | paste -sd' ' -)" "two specs never share a record"
+  in_home "$home" fm-review-level.sh rehearsal '../..#1' passed --commit "$(cat "$home/head")" --evidence "$home/run.txt" >/dev/null 2>&1 && fail "a path was taken as a spec"
+  pass "a rehearsal counts only for its own spec, passed, with its evidence"
+}
+
+test_a_heavy_level_that_no_longer_applies_costs_nothing() {
+  local home out
+  home=$(level_home lowered)
+  level_note "$home" 1 heavy
+  level_note "$home" 2 standard
+  : > "$home/no-text"
+  out=$(merge "$home") || fail "a lowered level still cost another merge its text: $out"
+  home=$(level_home landed)
+  level_note "$home" 1 heavy
+  proofs "$home"
+  out=$(merge "$home") || fail "the heavy merge was refused: $out"
+  : > "$home/no-text"
+  out=$(merge "$home") || fail "a landed spec still cost another merge its text: $out"
+  home=$(level_home closed)
+  level_note "$home" 1 heavy
+  spec_text "$home" x closed
+  : > "$home/no-text"
+  out=$(merge "$home") || fail "a closed spec still cost another merge its text: $out"
+  spec_text "$home" x
+  level_note "$home" 2 standard
+  level_note "$home" 3 heavy
+  rm -f "$home/no-text"
+  out=$(merge "$home") && fail "a reopened spec set to heavy again merged freely"
+  pass "a heavy level lowered, landed or closed costs other pull requests nothing"
+}
+
+test_a_round_one_check_is_not_seen_by_the_version_before() {
+  local home
+  home=$(level_home rollback)
+  level_note "$home" 1 light
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  assert_absent "$home/state/w1.fix-check" "the version before reads this file as round two's, so a round-one check is not in it"
+  merge "$home" >/dev/null && fail "this version still asks for it"
+  pass "a due round-one check is kept where the version before does not look"
+}
+
+test_a_clean_round_two_settles_round_one() {
+  local home out
+  home=$(level_home clean)
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  fix "$home"
+  printf 'No findings.\n' > "$home/findings.md"
+  out=$(in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" 2>&1) || fail "a clean round two was refused: $out"
+  assert_contains "$out" 'round 2: nothing to fix' "a clean round is recorded"
+  out=$(merge "$home") || fail "a clean round two did not settle round one: $out"
+  home=$(level_home check-one)
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  fix "$home"
+  printf 'R1.1: FIXED\nVERDICT: pass\n' > "$home/answer"
+  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "round one's check did not pass"
+  out=$(merge "$home") || fail "a passed check did not settle round one: $out"
+  pass "standard: round two, or a passed check, settles round one's critical fix"
+}
+
+test_levels_need_a_usable_gpt_review_rule() {
+  local home rules
+  home=$(level_home capability)
+  for rules in none '{"rules":[]}' 'not json' \
+    '{"rules":[{"use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol"},"facts":["review:claude"],"approval":"captain"}]}' \
+    '{"rules":[{"use":{"harness":"claude","model":"claude-opus-5-5"},"facts":["review:claude"]}]}'; do
+    printf '%s\n' "$rules" > "$home/config/crew-dispatch.json"
+    [ "$rules" != none ] || rm -f "$home/config/crew-dispatch.json"
+    moves "$home" touch || fail "touch"
+    assert_equals '["standard"]' "$(jq -c .choices.levels "$home/state/moves.json")" "offered with rules: $rules"
+  done
+  level_note "$home" 1 light
+  level_note "$home" 2 heavy
+  assert_equals 'refused refused' "$(state_of "$home" 1) $(state_of "$home" 2)" "both are refused"
+  assert_contains "$(reason_of "$home" 1)" 'no usable GPT rule for reviewing Claude builds' "with the reason"
+  merge "$home" >/dev/null || fail "an ordinary merge asked for a review record"
+  pass "a home with no usable GPT review rule offers neither light nor heavy"
+}
+
+test_a_low_account_is_told_once_per_account_and_reset() {
+  local home now
+  home=$(level_home low)
+  now=$(date +%s)
+  printf 'one\ntwo\n' > "$home/config/claude-accounts"
+  low() { jq -n --argjson now "$now" --argjson r "$1" '{state: "low", reset: ($now + $r | todate), checked_at: $now, accounts: [
+    {account: "one", remaining: 5, resetsAt: ($now + $r | todate), error: null}, {account: "two", remaining: 6, resetsAt: ($now + $r | todate), error: null}]}' > "$home/state/claude-limits.json"; }
+  told() { grep -c 'check: account-low' "$home/state/.wake-queue" 2>/dev/null || true; }
+  low 90000
+  moves "$home" record a1 account "$SPEC" --value one >/dev/null
+  moves "$home" record a2 account acme/widgets#78 --value one >/dev/null
+  moves "$home" launch "$SPEC" claude m '' >/dev/null 2>&1 && fail "a low account launched"
+  moves "$home" launch acme/widgets#78 claude m '' >/dev/null 2>&1
+  moves "$home" floor "$SPEC" >/dev/null || fail "floor"
+  assert_equals 1 "$(told)" "two builds on one account and reset are told of once"
+  moves "$home" record a3 account "$SPEC" --value two >/dev/null
+  moves "$home" floor "$SPEC" >/dev/null || fail "floor"
+  assert_equals 2 "$(told)" "another low account with the same reset is told of"
+  low 700000
+  moves "$home" floor "$SPEC" >/dev/null || fail "floor"
+  assert_equals 3 "$(told)" "and so is a later reset"
+  pass "a low picked account is told of once per account and reset, with every account low too"
+}
+
+test_level_changes_are_settled_whole() {
+  local home
+  home=$(level_home whole)
+  spec_text "$home" x closed
+  level_note "$home" 1 heavy
+  assert_contains "$(reason_of "$home" 1)" 'has shipped' "a raise after the issue closed is refused with no review noted"
+  spec_text "$home" x
+  moves "$home" record c1 level Acme/Widgets#77 --value light >/dev/null
+  moves "$home" launch "$SPEC" claude m '' >/dev/null || fail "launch"
+  assert_equals made "$(jq -r '.moves[] | select(.id == "c1") | .state' "$home/state/moves.json")" "a level in another letter case is made at launch"
+  # The read a round makes and the mark that its review started are one step.
+  assert_equals light "$(moves "$home" level "$SPEC" --review)" "the round reads the level"
+  level_note "$home" 2 standard
+  level_note "$home" 3 light
+  assert_equals refused "$(state_of "$home" 3)" "and from that read on it cannot be lowered"
+  pass "a level is refused once shipped, made at launch in any letter case, and fixed from the round's own read"
+}
 
 # Each case has a home of its own, so they run side by side.
 CASES="test_light_has_one_round_and_a_check_of_its_critical_fix
@@ -314,7 +525,17 @@ test_a_level_changes_up_until_the_merge_and_down_until_the_first_review
 test_a_review_seen_only_in_the_task_records_counts_as_started
 test_heavy_merges_only_with_both_records
 test_only_the_closing_pull_request_of_a_heavy_spec_waits
-test_what_heavy_cannot_read_refuses"
+test_what_heavy_cannot_read_refuses
+test_an_emptied_record_is_unreadable_not_empty
+test_the_gate_reads_again_right_before_the_merge
+test_the_text_the_merge_supplies_is_read
+test_a_rehearsal_counts_only_for_its_own_spec_with_its_evidence
+test_a_heavy_level_that_no_longer_applies_costs_nothing
+test_a_round_one_check_is_not_seen_by_the_version_before
+test_a_clean_round_two_settles_round_one
+test_levels_need_a_usable_gpt_review_rule
+test_a_low_account_is_told_once_per_account_and_reset
+test_level_changes_are_settled_whole"
 pids=()
 for t in $CASES; do
   "$t" > "$TMP_ROOT/$t.out" 2>&1 &

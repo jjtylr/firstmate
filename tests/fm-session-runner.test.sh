@@ -1342,7 +1342,7 @@ case " $* " in *" pr view "*headRefOid*) git -C "$FM_TEST_WORKTREE" rev-parse fm
 EOF
 chmod +x "$FIX_GH_BIN/gh"
 
-fix_state() { sed -n 's/^state=//p' "$STATE/w1.fix-check"; }
+fix_state() { fm_fix_check_get "$STATE" w1 state; }
 wait_fix_state() {  # <state>
   local i current
   for ((i=0; i<100; i++)); do
@@ -2601,11 +2601,16 @@ test_a_picked_account_under_the_floor_holds_the_next_session() {
   assert_equals account-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 60)))" 'and goes on waiting'
   assert_equals 0 "$(relaunches)" 'no session starts, on that account or another'
   assert_equals 1 "$(rec open)" 'the run is left as it was'
-  assert_equals 1 "$(wakes | grep -c 'session 2 waits: account second has 6% of its week left')" 'firstmate is told once, to ask the captain'
+  assert_equals 1 "$(wakes | grep -c 'acme/widgets#42 waits: account second has 6% of its week left')" 'firstmate is told once, to ask the captain'
   assert_not_contains "$(wakes)" 'op://' 'without the secret reference'
+  # Every account low is the older wait, and the picked account is still told of.
+  rm -f "$STATE/.account-low-told" "$STATE/.wake-queue"
+  jq --argjson now "$now" '.state = "low" | .reset = ($now + 90000 | todate) | .accounts[].remaining = 6' "$STATE/claude-limits.json" > "$STATE/g" && mv "$STATE/g" "$STATE/claude-limits.json"
+  assert_equals limits-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 90)))" 'with every account low the run waits as before'
+  assert_equals 1 "$(wakes | grep -c 'account second has 6%')" 'and the notice for the picked one goes out'
   account_left 60
   assert_equals relaunched "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 120)))" 'once it has room the session starts'
-  rm -f "$STATE/moves.json"
+  rm -f "$STATE/moves.json" "$STATE/.account-low-told"
   pass 'a picked account under the start floor holds the next session and asks once'
 }
 

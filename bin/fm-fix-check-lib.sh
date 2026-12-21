@@ -7,7 +7,9 @@
 # WHY. Review rounds stop at two, and at one when the spec's review level is
 # light (bin/fm-session-runner-lib.sh "REVIEW ROUNDS"), so nothing looked again
 # at the fixes of that last round's critical findings before the pull request
-# merged. What follows says round two; at light it is round one. A fresh reviewer now reads only
+# merged. What follows says round two; at light it is round one. At the other
+# levels round one's critical findings need the check too, unless a round two is
+# handed over, which looks at their fixes itself and drops round one's record. A fresh reviewer now reads only
 # those findings and the diff of their fixes at the pull request's head.
 #
 # WHEN. fm_session_runner_review writes the record when round two has at
@@ -20,9 +22,15 @@
 # runs the command once the worker has pushed its fixes and reported done; the
 # merge gate refuses until it passes, so it cannot be forgotten.
 #
-# RECORD. state/<id>.fix-check, key=value:
+# RECORD. state/<id>.fix-check for round two, key=value. Round one's is
+# state/<id>.fix-check-one and is read only while there is no round-two record:
+# the version before reads the first file and can only check round two, so a
+# round-one check written there would block a merge it could never clear.
 #   required=1     a fix check must pass before the pull request merges
 #   round=<n>      the review round it checks; 2 in a record without it
+#   by_hand=1      round one's, where a round two may still come: no pass
+#                  starts the first check, so firstmate runs it or hands over
+#                  round two
 #   base=<sha>     the branch tip when that round was handed over; the diff
 #                  the reviewer reads runs from here to the checked head
 #   state=due | queued | running | pass | fail | error | stopped
@@ -55,7 +63,13 @@
 #          without one, or a send that fails, gets a wake carrying the note.
 # Each check writes its prompt and answer under data/<id>/fix-check/.
 
-_fm_fc_rec() { printf '%s/%s.fix-check' "$1" "$2"; }
+_fm_fc_rec() {
+  if [ ! -f "$1/$2.fix-check" ] && [ -f "$1/$2.fix-check-one" ]; then
+    printf '%s/%s.fix-check-one' "$1" "$2"
+  else
+    printf '%s/%s.fix-check' "$1" "$2"
+  fi
+}
 
 fm_fix_check_get() {  # <state> <id> <key>
   sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
@@ -85,10 +99,20 @@ fm_fix_check_round_word() {
   if [ "$(fm_fix_check_round "$1" "$2")" = 1 ]; then printf 'one\n'; else printf 'two\n'; fi
 }
 
-# fm_fix_check_require <state> <id> <base> <round>: that round, the last the
-# build has, has critical findings.
+# fm_fix_check_auto <state> <id>: a pass may start the check that is due.
+fm_fix_check_auto() {
+  [ "$(fm_fix_check_get "$1" "$2" by_hand)" != 1 ] || [ "$(fm_fix_check_get "$1" "$2" state)" != due ]
+}
+
+# fm_fix_check_drop_one <state> <id>: round two is handed over, so round one's
+# check is no longer asked for; one still running finds its record gone.
+fm_fix_check_drop_one() { rm -f "$1/$2.fix-check-one"; }
+
+# fm_fix_check_require <state> <id> <base> <round> [by-hand]: that round has
+# critical findings.
 fm_fix_check_require() {
-  fm_fix_check_set "$1" "$2" required=1 "round=$4" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+  [ "$4" != 1 ] || [ -f "$1/$2.fix-check" ] || : > "$1/$2.fix-check-one"
+  fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
