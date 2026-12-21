@@ -198,7 +198,8 @@
 # _fm_sr_ledger: its planning and building phases, the items passing each time
 # the committed checklist changes, each quick check started and done, a model
 # step-up, a stop (with a wait on the architect or firstmate until the run goes
-# on, "STOPS"), and each review round's findings. A spec build run as one
+# on, "STOPS", or, for the Build shape stop, until the same job makes progress,
+# _fm_sr_ledger_recovered), and each review round's findings. A spec build run as one
 # conversation gets the items passing and its review rounds recorded the same
 # way.
 
@@ -1085,6 +1086,70 @@ _fm_sr_ledger_resumed() {
   _fm_sr_ledger "$1" waiting "$2" fm:run clear
 }
 
+# _fm_sr_ledger_recovered <state> <meta> <id>: clear the fm:run wait of a
+# shape stop (FM_SR_SHAPE_STOP_REASON) once the same job has made confirmed
+# progress, exactly once per stop. The job was never broken by that stop, so
+# its own progress is the recovery; every other stop keeps needing go-on.
+# Confirmed progress is a branch tip commit, or a working or done line in the
+# task's status file, timed after the stop and at or after the launch of the
+# task's current spawn generation, so the event that made the stop, a failed
+# relaunch, and a worker of an earlier launch never count. The stop's time is
+# the record's stop_at, else, for a record written before it, the task's last
+# build.stopped row in the ledger with that reason; with neither, or with no
+# launch time, nothing clears. stop_cleared=<stop time>, written once the
+# ledger has closed the wait, makes
+# a repeated pass, a restart, or a repeated event a no-op, and a later stop has
+# a later time and a wait of its own. Only this task's own record, status file,
+# branch and wait are read; the run stays stopped and nothing is started.
+_fm_sr_ledger_recovered() {
+  local state=$1 meta=$2 id=$3 kind at bound wt branch tip ct ev=
+  [ "$(fm_session_runner_get "$state" "$id" outcome)" = stopped ] || return 0
+  [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] || return 0
+  grep -q "^fm:run$(printf '\t')firstmate$(printf '\t')" "$state/.$id.fleet-ledger-waits" 2>/dev/null || return 0
+  kind=$(fm_session_runner_get "$state" "$id" stop_kind)
+  case "$kind" in
+    shape) ;;
+    '') [ "$(fm_session_runner_get "$state" "$id" reason)" = "$FM_SR_SHAPE_STOP_REASON" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  at=$(fm_session_runner_get "$state" "$id" stop_at)
+  if [ -z "$at" ]; then
+    at=$(jq -r --arg task "$id" --arg reason "$FM_SR_SHAPE_STOP_REASON" \
+      'select(.event == "build.stopped" and .task == $task and .reason == $reason) | .at // empty' \
+      "$state/fleet-ledger.jsonl" 2>/dev/null | tail -n 1)
+  fi
+  case "$at" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$(fm_session_runner_get "$state" "$id" stop_cleared)" != "$at" ] || return 0
+  bound=$(_fm_sr_gen_epoch "$(fm_meta_get "$meta" spawn_gen)")
+  case "$bound" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$bound" -gt "$at" ] || bound=$((at + 1))
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  if [ -n "$wt" ] && [ -n "$branch" ] \
+    && tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) \
+    && ct=$(git -C "$wt" log -1 --format=%ct "$tip" 2>/dev/null) \
+    && case "$ct" in '' | *[!0-9]*) false ;; esac \
+    && [ "$ct" -ge "$bound" ]; then
+    ev=$ct
+  fi
+  if [ -z "$ev" ]; then
+    ev=$(awk -v b="$bound" '
+      /^(working|done)( \[[a-z]+=[^]]*\])*:/ {
+        head = substr($0, 1, index($0, ":"))
+        if (match(head, /\[at=[0-9]+\]/)) {
+          t = substr(head, RSTART + 4, RLENGTH - 5) + 0
+          if (t >= b) { print t; exit }
+        }
+      }' "$state/$id.status" 2>/dev/null)
+  fi
+  [ -n "$ev" ] || return 0
+  _fm_sr_ledger "$state" waiting "$id" fm:run clear --at "$ev"
+  # Marked cleared only once the ledger has closed the wait, so a failed write
+  # is retried by the next pass.
+  ! grep -q "^fm:run$(printf '\t')" "$state/.$id.fleet-ledger-waits" 2>/dev/null || return 0
+  fm_session_runner_set "$state" "$id" "stop_cleared=$at" "recovered_at=$ev"
+}
+
 # fm_session_runner_close <state> <data> <meta> <id> <ended> <how>: record the
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
@@ -1250,7 +1315,7 @@ _fm_sr_stop() {
   local state=$1 data=$2 id=$3 reason=$4 at=${5:-} n
   case "$at" in '' | *[!0-9]*) at=$(date +%s) ;; esac
   n=$(fm_session_runner_get "$state" "$id" session)
-  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind= go_on= stop_cause=
+  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind= go_on= stop_cause= "stop_at=$at"
   _fm_sr_write_report "$data" "$state" "$id"
   _fm_sr_ledger "$state" stopped "$id" "$reason" "$at"
   _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$at"
@@ -2743,6 +2808,7 @@ fm_session_runner_task() {
   ! fm_spec_snapshot_applies "$brief" "$ref" || snap=1
   case "$mode" in
     skip)
+      _fm_sr_ledger_recovered "$state" "$meta" "$id"
       _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief" "$path"
       printf 'skip\n'
       return 0
@@ -2798,6 +2864,7 @@ fm_session_runner_task() {
     fi
     if [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
       _fm_sr_stop "$state" "$data" "$id" "$FM_SR_SHAPE_STOP_REASON" "$now"
+      fm_session_runner_set "$state" "$id" stop_kind=shape
       printf 'one-session\n'
       return 0
     fi
@@ -2856,6 +2923,7 @@ fm_session_runner_task() {
     return 0
   fi
   if [ "$outcome" = stopped ] && [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ]; then
+    _fm_sr_ledger_recovered "$state" "$meta" "$id"
     _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
     printf 'stopped\n'
     return 0

@@ -67,7 +67,7 @@ Risk: data
 ## Done when
 
 - [x] 1. One plan before launch
-- [ ] 2. The right wait clears
+- [x] 2. The right wait clears
 
 ## Item 1, as built
 
@@ -81,7 +81,24 @@ Risk: data
 - Tests (passing): `tests/fm-session-runner.test.sh` `test_spec_build_opt_in` (forced spec build against one session -> `skip`, no record, wake or session; legacy forced-only -> `one-session`), new `test_one_session_spec_gives_one_set_of_instructions` and `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`; `test_spec_stop_cases`, `test_ledger_follows_a_one_conversation_spec_build`, `test_brief_flag` and `test_only_opted_in_local_ship_builds` re-run and pass; `tests/fm-spawn-dispatch-profile.test.sh` `test_spec_build_launch_takes_one_fresh_copy_of_its_spec` gained a one-session forced case on the real launch render.
 - Tried and failed: a first under-way test named its spec copy `one.md`; copies must be numbered (`099.md`) or the runner falls back to the brief.
 
+## Item 2, as built
+
+- `_fm_sr_stop` records `stop_at=<at>`, the time its `build.stopped` row and `fm:run` wait carry; the Build shape stop also sets `stop_kind=shape`.
+- New `_fm_sr_ledger_recovered` in `bin/fm-session-runner-lib.sh`, called on the `skip` path (the real cases, whose brief now reads as one conversation) and on the stopped path before `_fm_sr_ask_settle` (a legacy forced-only brief).
+  It clears `fm:run` only when the run is stopped with no go-on, the wait is open on `firstmate`, the stop is the shape stop (`stop_kind=shape`, or an empty kind with the exact `FM_SR_SHAPE_STOP_REASON`), and `stop_cleared` is not already this stop's time.
+  The stop's time is `stop_at`, else the task's last `build.stopped` ledger row with that reason; with neither, or no launch time in `spawn_gen`, nothing clears.
+  Confirmed progress: the branch tip's committer time, else the first `working` or `done` status line `[at=]`, strictly after the stop and at or after the current `spawn_gen` launch.
+  It writes `waiting <id> fm:run clear --at <evidence time>`, then `stop_cleared=<stop time>` and `recovered_at=<evidence time>`, but only once the ledger's waits file no longer holds `fm:run`, so a failed ledger write is retried next pass.
+  Decision: the run record stays `outcome=stopped` and nothing is relaunched, so no second builder; other firstmate stops (failed relaunch, missing notes, model floor) and architect stops are untouched.
+  Decision: skipped the plan's "tip differs from the tip at the stop" check; the committer time after the stop already excludes the stop's own tip.
+- Docs: `docs/configuration.md` "Session-by-session builds" (one sentence), `docs/fleet-ledger.md` `fm:run` row, lib header FLEET LEDGER paragraph.
+- Test (passing): `tests/fm-session-runner.test.sh` `test_shape_stop_wait_clears_once_the_same_job_recovers`, synthetic fixtures only: an old-style recorded shape stop, a failed relaunch, a stale worker's commit and status line before the current launch, another task's progress, then the recovered job's commit (one clear, timed by it); repeated passes, status lines, a checklist commit and a done line add nothing and never reopen it; an `fm:hold` wait, a `needs-decision` key and the other task's `fm:run` stay open; the runner makes no relaunch; then a legacy brief's real shape stop clears once on progress, a newer shape stop is not cleared by older progress but is by its own, and a real firstmate stop is never cleared by progress.
+  Confirmed it fails with the helper disabled.
+  Re-ran and passing: `test_ledger_follows_a_one_conversation_spec_build`, `test_spec_build_opt_in`, `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`, `test_failed_relaunch_stops`, `test_firstmates_stops_stay_with_firstmate`, `test_ledger_records_phases_progress_step_up_and_stop`.
+- Tried and failed: asserting a status-line decision from `state/.<id>.fleet-ledger-waits`; those waits are folded from status lines, so the test reads them from the ledger's `task.waiting` rows.
+
 ## Sessions
 
 - Session 1 (plan): read the spec and traced `bin/fm-brief.sh`, `bin/fm-spawn.sh`'s launch render, `fm_session_runner_mode`, the one-session stop, `_fm_sr_stop`, `_fm_sr_ledger_resumed` and `bin/fm-fleet-ledger.sh`'s waits; wrote this plan; built nothing.
 - Session 2 (item 1, claude-opus-5-5): built and tested item 1 as above.
+- Session 3 (item 2, claude-opus-5-5): built and tested item 2 as above.

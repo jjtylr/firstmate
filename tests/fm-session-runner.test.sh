@@ -1739,6 +1739,105 @@ EOF
   pass 'ledger on: a one-conversation spec build has its items passing and its review rounds recorded'
 }
 
+# commit_at <epoch> <message>: an empty commit on the task's branch, timed at <epoch>.
+commit_at() {
+  GIT_COMMITTER_DATE="@$1" GIT_AUTHOR_DATE="@$1" git -C "$WORKTREE" commit -q --allow-empty -m "$2"
+}
+ledger_cli() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-fleet-ledger.sh" "$@"; }
+run_clears() { ledger_rows 'select(.event == "task.waiting" and .task == "w1" and .key == "fm:run" and .on == null) | .at'; }
+# open_waits: each wait of w1 the ledger last recorded open, as "<key> <on>".
+open_waits() {
+  ledger_rows 'select(.event == "task.waiting" and .task == "w1") | [.key, .on]' \
+    | jq -rs 'reduce .[] as $r ({}; .[$r[0]] = $r[1]) | to_entries[] | select(.value != null) | "\(.key) \(.value)"'
+}
+
+test_shape_stop_wait_clears_once_the_same_job_recovers() {
+  local calls
+  # A shape stop recorded before the stop carried its time: the run record
+  # holds only the reason, and the ledger its build.stopped row and fm:run wait.
+  reset
+  ledger_on
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
+  commit_at $((T0 + 30)) 'start'
+  fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=s$T0.1.1" "first=$T0" open=1 outcome=running planned=1 phase=plan
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 120))
+  fm_session_runner_set "$STATE" w1 stop_at=
+  # Waits of their own, which the recovery must leave open.
+  ledger_cli waiting w1 fm:hold josh --at $((T0 + 125))
+  printf 'needs-decision [key=pick] [at=%s]: which way\n' $((T0 + 130)) >> "$STATE/w1.status"
+  ledger_capture
+  assert_equals "$(printf 'fm:run firstmate\nfm:hold josh\npick firstmate')" "$(open_waits)" 'the replayed stop, a hold and a decision are open'
+  assert_equals skip "$(run_task $((T0 + 200)))" 'its brief now reads as one conversation'
+  assert_equals '' "$(run_clears)" 'the event before the stop clears nothing'
+  # A failed relaunch: the launch is unchanged and the job has done nothing new.
+  : > "$CALLS"
+  FM_TEST_RELAUNCH_FAIL=1 "$CONTROL" w1 relaunch >/dev/null 2>&1 && fail 'the failed relaunch stand-in succeeded'
+  run_task $((T0 + 300)) >/dev/null
+  assert_equals '' "$(run_clears)" 'a failed relaunch clears nothing'
+  # A worker of the earlier launch keeps going after the stop, then firstmate relaunches.
+  commit_at $((T0 + 900)) 'stale worker'
+  printf 'working [at=%s]: still going\n' $((T0 + 950)) >> "$STATE/w1.status"
+  FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
+  calls=$(relaunches)
+  run_task $((T0 + 1010)) >/dev/null
+  assert_equals '' "$(run_clears)" "the earlier launch's progress clears nothing"
+  # Another job's progress is not this one's.
+  printf 'working [at=%s]: other job\n' $((T0 + 1020)) > "$STATE/w2.status"
+  ledger_cli waiting w2 fm:run firstmate --at $((T0 + 1015))
+  run_task $((T0 + 1030)) >/dev/null
+  assert_equals '' "$(run_clears)" "another job's progress clears nothing"
+  # The same job, recovered, makes progress.
+  commit_at $((T0 + 1100)) 'recovered work'
+  run_task $((T0 + 1200)) >/dev/null
+  assert_equals $((T0 + 1100)) "$(run_clears)" 'confirmed progress clears the wait once, timed by that progress'
+  assert_equals "$(printf 'fm:hold josh\npick firstmate')" "$(open_waits)" 'the hold and the decision stay open'
+  assert_equals "fm:run$(printf '\t')firstmate" "$(cut -f1,2 "$STATE/.w2.fleet-ledger-waits")" "the other job's wait stays open"
+  assert_equals $((T0 + 120)) "$(rec stop_cleared)" 'the run record names the stop it cleared'
+  assert_equals stopped "$(rec outcome)" 'and the run is not restarted'
+  # Repeated passes and events, then progress through review, clear nothing more.
+  run_task $((T0 + 1300)) >/dev/null
+  printf 'working [at=%s]: more\n' $((T0 + 1350)) >> "$STATE/w1.status"
+  ledger_capture
+  progress 'item 1' '- [x] 1. pieces'
+  run_task $((T0 + 1400)) >/dev/null
+  printf 'done [at=%s]: PR https://example.test/pr/5\n' $((T0 + 1500)) >> "$STATE/w1.status"
+  ledger_capture
+  run_task $((T0 + 1600)) >/dev/null
+  assert_equals $((T0 + 1100)) "$(run_clears)" 'still one clearing record'
+  assert_equals 1 "$(ledger_rows 'select(.task == "w1" and .key == "fm:run" and .on == "firstmate")' | grep -c .)" 'and the stop is never reopened'
+  assert_contains "$(ledger_rows 'select(.task == "w1") | .event')" 'build.progress' 'its items passing are recorded after the stop'
+  assert_equals "$calls" "$(relaunches)" 'the runner never relaunched the job'
+  rm -f "$STATE"/w2.* "$STATE"/.w2.fleet-ledger-*
+  # A shape stop made by this runner (a legacy brief forced session by session).
+  reset
+  ledger_on
+  printf '# Task\n> Build shape: one session — small\n%s\n' "$FM_SESSION_RUNNER_LINE" > "$DATA/w1/launch-brief.md"
+  commit_at $((T0 + 30)) 'start'
+  assert_equals one-session "$(run_task $((T0 + 120)))" 'a legacy brief still stops on the shape'
+  assert_equals shape "$(rec stop_kind)" 'the stop records its kind'
+  assert_equals $((T0 + 120)) "$(rec stop_at)" 'and its time'
+  assert_equals stopped "$(run_task $((T0 + 200)))" 'it stays stopped'
+  assert_equals '' "$(run_clears)" 'with its wait open'
+  commit_at $((T0 + 300)) 'recovered work'
+  assert_equals stopped "$(run_task $((T0 + 400)))" 'progress does not restart the run'
+  assert_equals $((T0 + 300)) "$(run_clears)" 'but clears its wait once'
+  # A newer stop's wait is not cleared by the progress before it.
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 500))
+  fm_session_runner_set "$STATE" w1 stop_kind=shape
+  run_task $((T0 + 600)) >/dev/null
+  assert_equals $((T0 + 300)) "$(run_clears)" 'old progress leaves the newer wait open'
+  commit_at $((T0 + 700)) 'more work'
+  run_task $((T0 + 800)) >/dev/null
+  assert_equals "$(printf '%s\n%s' $((T0 + 300)) $((T0 + 700)))" "$(run_clears)" 'its own later progress clears it once'
+  # Firstmate's other stops keep needing go-on, whatever the job does.
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 'session 1 stopped with no Done-when checklist in a committed PROGRESS.md on fm/w1' $((T0 + 900))
+  commit_at $((T0 + 1000)) 'work after a real stop'
+  run_task $((T0 + 1100)) >/dev/null
+  assert_equals "$(printf '%s\n%s' $((T0 + 300)) $((T0 + 700)))" "$(run_clears)" 'a real stop is not cleared by progress'
+  ledger_off
+  pass 'ledger on: a shape stop clears its wait once, after the same job recovers'
+}
+
 test_ledger_off_writes_nothing() {
   reset
   planned_brief
@@ -3938,6 +4037,7 @@ test_limits_wait_leaves_running_and_codex_tasks_alone
 test_ledger_records_phases_progress_step_up_and_stop
 test_ledger_records_quick_checks_and_review_rounds
 test_ledger_follows_a_one_conversation_spec_build
+test_shape_stop_wait_clears_once_the_same_job_recovers
 test_ledger_off_writes_nothing
 test_pi_session_reads_pi_usage
 test_finished_session_pause_gets_next_session
