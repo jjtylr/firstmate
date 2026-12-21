@@ -233,14 +233,19 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
   A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
 - `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.
   The model must be one a profile in [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson) names, and never a Fable model; an account is named by the id `choices` gives it (below), which `bin/fm-moves.sh` resolves to a line of [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts), and a model and an account set on one spec must go together (the model runs on `claude`); anything else is refused with the reason, and a newer move of one kind on one spec supersedes the older.
+  They are the builder's settings: a review of the spec (a brief with a `Review of:` line, recorded as `review_of=`) keeps its own model and account, relaunches included.
+- `level <owner>/<repo>#N light|standard|heavy` sets the spec's review level ([Review levels](#review-levels)).
+  Like every setting it can arrive before the spec has a work item here.
 
 `bin/fm-moves.sh` owns the file and its commands.
 `state/moves.json` is `{"v":1,"written_at":<UTC>,"moves":[...],"order":{"<owner>/<repo>":{"rev":N,"specs":[N,...],"move":"<id>","used_rev":N|null}}}`, and every holds refresh rewrites it with a fresh `written_at`, creating the empty record in a home that has none, so its presence tells the Bridge the home takes moves; a move is acknowledged only once it is saved.
+A file that exists but is empty has lost its moves: nothing writes over it, and it reads as unreadable, while a missing file is a home with no moves yet.
 Each move has `id`, `kind`, `repo`, `spec` (or null), `state` (`received`, `made` or `refused`), `at` (when it last changed), `received_at`, `applied_at`, `reason`, and its kind's fields (`value`, `rev`, `specs`, `hold_item`); a move id already recorded changes nothing when the note comes again.
-`state/moves.json` also carries `choices`, what a model or account move may name, built on every write (a holds refresh included) from the same lists and checks a move is judged by, so nothing is offered that would be refused:
+`state/moves.json` also carries `choices`, what a model, account or level move may name, built on every write (a holds refresh included) from the same lists and checks a move is judged by, so nothing is offered that would be refused:
 
 ```json
 "choices": {
+  "levels": ["light", "standard", "heavy"],
   "models": ["example-opus", "example-sonnet"],
   "accounts": [
     {"id": "ordinary", "name": "ordinary", "models": ["example-opus", "example-sonnet"]},
@@ -249,21 +254,62 @@ Each move has `id`, `kind`, `repo`, `spec` (or null), `state` (`received`, `made
 }
 ```
 
+`levels` are the review levels this home can follow, and are always written.
+`light` and `heavy` are among them only when the `review:claude` rule of `config/crew-dispatch.json` names a GPT model on `pi` or `pi-signed` that needs no approval per job, because both rest on GPT's review; without it the list is `["standard"]` and a note for either is refused with that reason.
+`heavy` also needs [`config/bridge-signals`](#bridge-signals-configbridge-signals), which can record the captain's answer to a card.
 `models` are the models `config/crew-dispatch.json` names that a move may set, never a Fable one.
 Each account's `id` is letters, digits, dots and dashes: a plain line of `config/claude-accounts` is its own id, an `op://<vault>/<item>/<field>` line takes its item name, and a folder path takes its last component.
 `name` is the display name, the same as the id, and `models` are the models the dispatch rules run on `claude`, the only ones that can go with an account.
 Two lines that would get one id are offered under neither, and a note naming that id is refused, so a note never lands on a guessed account.
 The Bridge sends `account <owner>/<repo>#N <id>`; recording, the pair check and every launch resolve the id through one function to the list's own line, and `bin/fm-moves.sh launch` still hands that real line to `bin/fm-spawn.sh` and `bin/fm-control.sh`.
 No `op://` reference is written to `state/moves.json`, in `choices`, a move's `value`, or a refusal reason; an account move recorded before ids existed is rewritten to its id at the next write.
-A home whose `config/crew-dispatch.json` or `config/claude-accounts` is missing, unreadable or empty, or runs no listed model on `claude`, writes no `choices`, and its other moves work as before.
+A home whose `config/crew-dispatch.json` or `config/claude-accounts` is missing, unreadable or empty, or runs no listed model on `claude`, writes `choices` with `levels` alone, and its other moves work as before.
 The Bridge reads `state/moves.json` to show whether each move was made, except park and unpark, which it settles from `state/holds.json`, where a hold a park placed carries `move`.
 
 Main's dispatch acts on the moves at its next dispatch.
 For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the rest.
 That records the order's revision used and marks a Sooner made when it comes out first, and a Sooner the gates defer stays received with its reason.
-Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`.
+Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`, a level among them.
+When the set account is under the start floor (`FM_CLAUDE_LIMITS_LINE`, 15% of its week, by the reading in `state/claude-limits.json`), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
+Each sends firstmate one `check: account-low` notification per account and reset, also while every account is low.
+Firstmate then asks the captain on a card whether to wait for the reset or pick another account; no other account is used without that pick.
+An account whose reading is missing, stale or failed is not known to be low, so the launch goes ahead.
 Main marks any other move `refused` with a reason with `fm-moves.sh refused <id> <reason>`.
 A Sooner is a priority, not a capacity rule: whether it runs beside a big build is the existing capacity and lane rules.
+
+### Review levels
+
+A spec's review level says how much reviewing its pull requests get before they merge.
+GPT reviews every pull request a Claude model builds, at every level, through the `review:claude` rule of [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson).
+
+| Level | What it asks for |
+| --- | --- |
+| `light` | One review round with every finding fixed, and a fresh check of any critical fix |
+| `standard` | Up to two [review rounds](#review-rounds), and a fresh check of any critical fix: round two looks at round one's, and a fix check at round two's, or at round one's when there is no round two |
+| `heavy` | Standard, then the spec's rehearsal on X where it names one and the captain's yes on a card, both before the last merge |
+
+The Bridge sets it with a `level` [move](#bridge-move-notes), and a spec with none is at `standard`.
+The level is read as each round is handed over and again at the merge.
+Raising it is taken until the spec's issue is closed; lowering it is refused once the first review has started, which is when its first reviewer is launched or its first findings are handed over.
+
+`bin/fm-pr-merge.sh` refuses the pull request that closes a heavy spec until both proofs are recorded, and names each one that is missing:
+
+- **The rehearsal**, recorded with `bin/fm-review-level.sh rehearsal <owner>/<repo>#N passed|failed --commit <sha> --evidence <file>`.
+  It counts only while its record names this spec, says passed, and has its evidence beside it in `data/rehearsals/`; a later push does not void it.
+  A `Rehearsal:` line in the spec says whether there is one (`Rehearsal: none` for none); without that line, any mention of a rehearsal in the spec asks for one.
+- **The captain's yes**, a card whose key is `merge-<N>` and whose approving option has the id `yes`.
+  Hold a task on it with `bin/fm-captain-hold.sh hold <id> --origin <build task> --on josh --card <board>/merge-<N>`, and record the answer with `card-answer`.
+  The merge also reads the card from the Bridge, so an answer only written here does not count.
+
+A pull request that closes no heavy spec merges as at any other level, and so does one that is only `Part of` it.
+When the spec lives in another repository than its pull request, the spec recorded on the task counts as closed unless the pull request says `Part of <owner>/<repo>#N`.
+Closing words are read in the pull request's title, description, commits and linked issues, and in the subject and body the merge command itself supplies.
+The gate runs before anything is recorded and again on a fresh read right before the forge's merge command.
+A level, spec or proof that cannot be read refuses that merge with the reason.
+Heavy applies for as long as GitHub does not say the spec's issue is closed, read at each merge, and applies again if the issue is reopened; an issue that cannot be read counts as open.
+While a heavy spec is open, a pull request whose text cannot be read is refused too; a spec lowered or closed costs other pull requests nothing but the read of its issue.
+A level raised after the forge has taken a merge into its queue, or to run later, does not stop that merge: firstmate's own merge step is over by then.
+`bin/fm-review-level.sh` owns the gate and the rehearsal's record.
 
 ### Mate status job (state/bridge-status.json)
 
@@ -900,11 +946,16 @@ Round one's findings all become a checklist, written to `data/<task-id>/review-1
 Round two fixes only its critical and partial findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines, else the spec the task's record names); without a spec link it refuses and changes nothing.
 When round two holds a partial finding and the build is planned, its fix sessions run on the next model up from the spec's builder, with the builder's effort, chosen as a stuck item's step-up is, so Fable only when the Models line names it; when the line names nothing above the builder, they run on the builder.
 Either way the session's record and the report give the model and why.
-A third round is refused.
+A third round is refused, and at the `light` [review level](#review-levels) so is a second.
 A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
-When round two has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the diff of their fixes at the pull request's head, and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
-A run starts the check itself when round two's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
-A failed fix goes back once, as `F2.<k>` lines under a `## Review round 2 fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
+A review that finds nothing is handed over as a file saying `No findings.`, which records the round.
+When round two, or round one at the `light` level, has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the diff of their fixes at the pull request's head, and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
+A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
+A failed fix goes back once, as `F<round>.<k>` lines under a `## Review round <round> fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
+At the other levels, round one's critical fixes need the same check only when no round two follows: `bin/fm-pr-merge.sh` refuses until round two is handed over or `bin/fm-session-runner.sh fix-check <task-id>` passes.
+When round one had a critical finding, every `partial:` finding of round two counts as critical, so its last correction is checked too.
+Neither of those two checks is asked for in a home with no reviewer to run it, and the handover says so with the reason: no review rule for the build, a rule that does not resolve, or a rule whose program is not installed.
+A reviewer that is installed but fails when run still holds the merge, and so does a finding that round two itself marks critical.
 `bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
 
 ### Pi sessions

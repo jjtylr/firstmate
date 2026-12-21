@@ -312,8 +312,8 @@ test_choices_name_what_a_move_may_choose() {
   local home
   home=$(choices_home choices)
   moves "$home" touch || fail "touch failed"
-  assert_equals '{"models":["claude-opus-5-5","claude-sonnet-5-5","gpt-5.5"],"accounts":[{"id":"ordinary","name":"ordinary","models":["claude-opus-5-5","claude-sonnet-5-5"]},{"id":"claude-account-3","name":"claude-account-3","models":["claude-opus-5-5","claude-sonnet-5-5"]}]}' \
-    "$(jq -c .choices "$home/state/moves.json")" "a refresh writes the models and the accounts, each with the models it runs"
+  assert_equals '{"models":["claude-opus-5-5","claude-sonnet-5-5","gpt-5.5"],"accounts":[{"id":"ordinary","name":"ordinary","models":["claude-opus-5-5","claude-sonnet-5-5"]},{"id":"claude-account-3","name":"claude-account-3","models":["claude-opus-5-5","claude-sonnet-5-5"]}],"levels":["standard"]}' \
+    "$(jq -c .choices "$home/state/moves.json")" "a refresh writes the levels, the models and the accounts, each with the models it runs"
   jq -e '.v == 1 and .written_at' "$home/state/moves.json" >/dev/null || fail "the existing fields are kept"
   cat > "$home/config/crew-dispatch.json" <<'JSON'
 {"rules": [{"when": "x", "use": [{"harness": "claude", "model": "claude-fable-5-2"}, {"harness": "claude", "model": "claude-opus-5-5"}]}]}
@@ -371,27 +371,54 @@ test_two_entries_with_one_id_are_offered_under_neither() {
   pass "an id two entries would share resolves to neither"
 }
 
+test_a_level_note_is_kept_and_needs_no_work_item() {
+  local home
+  home=$(make_home level)
+  printf '%s\n' '{"rules":[{"use":{"harness":"pi","model":"openai-codex/gpt-6.2-sol"},"facts":["review:claude"]}]}' > "$home/config/crew-dispatch.json"
+  bridge_note "$home" 1 "level acme/widgets#42 light move mv-l" >/dev/null || fail "level note failed"
+  assert_equals "received light" "$(field "$home" mv-l '.state + " " + .value')" "a level for a spec with no work item here is received"
+  assert_equals 0 "$(pending_notes "$home")" "and the note is acknowledged"
+  assert_equals 1 "$(wakes "$home")" "waking main once"
+  assert_equals light "$(moves "$home" level Acme/Widgets#42)" "the level is read whatever case the name is in"
+  assert_equals standard "$(moves "$home" level acme/widgets#43)" "a spec with no note is at standard"
+  bridge_note "$home" 2 "level acme/widgets#42 thorough move mv-x" >/dev/null || fail "level note failed"
+  assert_equals refused "$(field "$home" mv-x .state)" "an unknown level is refused"
+  assert_equals '["light","standard"]' "$(jq -c .choices.levels "$home/state/moves.json")" "a home that can hold no card for the captain does not offer heavy"
+  bridge_note "$home" 3 "level acme/widgets#42 heavy move mv-h" >/dev/null || fail "level note failed"
+  assert_contains "$(field "$home" mv-h .reason)" "cannot follow heavy" "and refuses it with the reason"
+  assert_equals light "$(moves "$home" level acme/widgets#42)" "a refused level changes nothing"
+  : > "$home/config/bridge-signals"
+  bridge_note "$home" 4 "level acme/widgets#42 heavy move mv-h2" >/dev/null || fail "level note failed"
+  assert_equals '["light","standard","heavy"]' "$(jq -c .choices.levels "$home/state/moves.json")" "a home with Bridge signals offers all three"
+  assert_equals refused "$(field "$home" mv-l .state)" "a newer level replaces one not yet used"
+  moves "$home" launch acme/widgets#42 claude m '' >/dev/null || fail "launch refused"
+  assert_equals "made heavy" "$(field "$home" mv-h2 '.state + " " + .value')" "the spec's launch marks the level made"
+  bridge_note "$home" 4 "level acme/widgets#42 heavy move mv-h2" >/dev/null || fail "redelivered note failed"
+  assert_equals 4 "$(jq '.moves | length' "$home/state/moves.json")" "a redelivered note adds nothing"
+  pass "a level note is recorded, settled and read back, and a level this home cannot follow is refused"
+}
+
 test_a_home_without_its_lists_has_no_choices_and_other_moves_work() {
   local home
   home=$(make_home nolists)
   moves "$home" touch || fail "touch failed"
-  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with no lists"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "models or accounts offered with no lists"
   dispatch_rules "$home"
   moves "$home" touch || fail "touch failed"
-  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with no accounts"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "models offered with no accounts"
   printf 'ordinary\n' > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
   jq -e '.choices.accounts[0].id == "ordinary"' "$home/state/moves.json" >/dev/null || fail "choices missing once both lists exist"
   : > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
-  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written with an empty list"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered from an empty list"
   printf 'not json' > "$home/config/crew-dispatch.json"
   printf 'ordinary\n' > "$home/config/claude-accounts"
   moves "$home" touch || fail "touch failed"
-  jq -e 'has("choices") | not' "$home/state/moves.json" >/dev/null || fail "choices written from an unreadable list"
+  jq -e '.choices == {"levels": ["standard"]}' "$home/state/moves.json" >/dev/null || fail "accounts offered beside an unreadable list"
   bridge_note "$home" 1 "sooner acme/widgets#42 move mv-s" >/dev/null || fail "note failed"
   assert_equals received "$(field "$home" mv-s .state)" "the other moves keep working"
-  pass "a home with a missing, empty or unreadable list writes no choices"
+  pass "a home with a missing, empty or unreadable list offers its levels and nothing else"
 }
 
 test_a_record_from_before_choices_still_loads_and_loses_its_reference() {
@@ -423,5 +450,6 @@ test_choices_name_what_a_move_may_choose
 test_an_account_id_reaches_the_launch_as_the_lists_own_entry
 test_a_model_an_account_cannot_run_and_a_raw_reference_are_refused_without_the_reference
 test_two_entries_with_one_id_are_offered_under_neither
+test_a_level_note_is_kept_and_needs_no_work_item
 test_a_home_without_its_lists_has_no_choices_and_other_moves_work
 test_a_record_from_before_choices_still_loads_and_loses_its_reference

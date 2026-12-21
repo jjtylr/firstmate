@@ -30,6 +30,7 @@
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
 #   fm-captain-hold.sh tagged <task-id> <text>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
+#   fm-captain-hold.sh merge-yes <owner>/<repo>#<N>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
@@ -82,6 +83,14 @@
 # the card, the hold's owner, and its hold-set stamp are matched again under
 # the task's lock before anything is written. A hold that fails after it began
 # leaves the previous hold's card and PR policy as they were.
+# `merge-yes` proves the captain's yes to the last merge of a spec at the heavy
+# review level (bin/fm-review-level.sh). The question is a card whose key is
+# `merge-<N>`, held here for that spec with `--on josh --card`, and whose
+# approving option has the id `yes`. It exits 0 and names the card only when
+# that hold has a recorded captain answer and is no longer open, and the board
+# reader shows the card itself answered `yes`: the answer text recorded here is
+# written by an agent, so it is never enough alone. Otherwise it exits 1 with
+# what is missing. It writes nothing and takes no lock.
 # In a home without the flag `--on` is recorded nowhere and `--card` is refused. `classify` is the one-time
 # step for holds already open when that flag is set: it records each open
 # captain hold the way bin/fm-holds-refresh.sh reads an unrecorded one (dated or
@@ -1565,6 +1574,51 @@ command_card_answer() {
   CARD_ANSWER_CARD=$card command_answer "$id" "$@"
 }
 
+# merge-yes <spec>: see the header.
+command_merge_yes() {
+  local spec=${1:-} file card id body answer board tool why=''
+  [ "$#" -eq 1 ] && [[ $spec =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]] || { usage >&2; exit 2; }
+  [ -e "$CONFIG/bridge-signals" ] || fail "this home has no config/bridge-signals, so it holds no card the captain could answer"
+  require_tasks_axi
+  for file in "$DATA"/*/hold-on.json; do
+    [ -f "$file" ] || continue
+    card=$(jq -r --arg s "$spec" --arg k "/merge-${spec##*#}" '
+      select(.on == "josh" and ((.spec // "") | sub("^https://github.com/"; "") | sub("/issues/"; "#") | ascii_downcase) == ($s | ascii_downcase))
+      | .card // "" | select(endswith($k))' "$file" 2>/dev/null) || card=
+    [ -n "$card" ] || continue
+    id=${file%/hold-on.json}
+    id=${id##*/}
+    if ! task_show "$id" && ! task_show_archived "$id"; then
+      why="card $card is held by task $id, which could not be read"
+      continue
+    fi
+    if [ "$(show_field_value "$TASK_SHOW_OUTPUT" hold_kind)" = captain ] && [ "$(show_field "$TASK_SHOW_OUTPUT" state)" != "done" ]; then
+      why="card $card is still waiting for the captain's answer (task $id)"
+      continue
+    fi
+    body=$(show_field "$TASK_SHOW_OUTPUT" body)
+    case "$(body_has_resolution_record "$body" && recorded_resolution_mode "$body")" in
+      answered | released | routed | repaired) ;;
+      *) why="task $id has no recorded answer to card $card"; continue ;;
+    esac
+    board=${card%%/*}
+    if ! tool=$(board_reader) || ! answer=$(fm_run_timed 30 "$tool" show "$board" --json 2>/dev/null \
+      | jq -er --arg k "${card#*/}" '[.cards[]? | select(.key == $k)] | first
+        | if . == null then "missing" elif .status != "answered" then .status
+          elif (.answer.choice.id | type) == "string" then "answered " + (.answer.choice.id | ascii_downcase)
+          else "answered with no option" end'); then
+      why="card $card could not be read from the Bridge"
+      continue
+    fi
+    if [ "$answer" = 'answered yes' ]; then
+      printf 'card %s is answered yes (task %s)\n' "$card" "$id"
+      return 0
+    fi
+    why="card $card reads '$answer' on the Bridge, not its option yes"
+  done
+  fail "${why:-no card merge-${spec##*#} has been put to the captain for $spec}"
+}
+
 # A hold never parks a spec's work once the spec has shipped: the spec's issue is
 # closed, or a pull request that closes it (Closes/Fixes/Resolves, not Part of
 # or Refs) has merged. The spec is the task's own `Spec <issue URL>` line, else
@@ -2979,6 +3033,7 @@ case "${1:-}" in
   classify) shift; command_classify "$@" ;;
   answer) shift; command_answer "$@" ;;
   card-answer) shift; command_card_answer "$@" ;;
+  merge-yes) shift; command_merge_yes "$@" ;;
   tagged) shift; command_tagged "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;

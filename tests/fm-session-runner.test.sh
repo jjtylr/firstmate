@@ -1124,7 +1124,7 @@ printf '%s\n' "$*" >> "$FM_TEST_PI_CALLS"
 printf 'cwd=%s\n' "$PWD" >> "$FM_TEST_PI_CALLS"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_PI_CALLS.prompt" ;; esac; done
 case "$FM_TEST_GAPS" in
-  R2.*) printf '%s\n' "$FM_TEST_GAPS" ;;
+  R[12].*) printf '%s\n' "$FM_TEST_GAPS" ;;
   *) printf 'Looking at the test.\n\n%s\n' "$FM_TEST_GAPS" ;;
 esac
 EOF
@@ -1342,7 +1342,7 @@ case " $* " in *" pr view "*headRefOid*) git -C "$FM_TEST_WORKTREE" rev-parse fm
 EOF
 chmod +x "$FIX_GH_BIN/gh"
 
-fix_state() { sed -n 's/^state=//p' "$STATE/w1.fix-check"; }
+fix_state() { fm_fix_check_get "$STATE" w1 state; }
 wait_fix_state() {  # <state>
   local i current
   for ((i=0; i<100; i++)); do
@@ -2582,6 +2582,62 @@ test_limits_wait_at_an_item_boundary() {
   assert_not_contains "$(cat "$CALLS")" ' exit' 'no exit is ever sent to the worker'
   ledger_off
   pass 'a limits wait at an item boundary changes nothing until the gate reads ok, then relaunches once'
+}
+
+test_a_picked_account_under_the_floor_holds_the_next_session() {
+  local now=$((T0 + HOUR + 300))
+  reset
+  session_one
+  printf 'ordinary\nop://vault/second/credential\n' > "$CONFIG/claude-accounts"
+  printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
+  jq -n '{v: 1, order: {}, moves: [{id: "a", kind: "account", spec: "acme/widgets#42", project: "acme/widgets", state: "made", seq: 1, value: "second"}]}' > "$STATE/moves.json"
+  account_left() {
+    jq -n --argjson left "$1" --argjson now "$now" '{state: "ok", best: 80, checked_at: $now, accounts: [
+      {account: "ordinary", remaining: 80, resetsAt: ($now + 90000 | todate), error: null},
+      {account: "op://vault/second/credential", remaining: $left, resetsAt: ($now + 90000 | todate), error: null}]}' > "$STATE/claude-limits.json"
+  }
+  account_left 6
+  assert_equals account-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task "$now")" 'the next session waits while the picked account is too low'
+  assert_equals account-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 60)))" 'and goes on waiting'
+  assert_equals 0 "$(relaunches)" 'no session starts, on that account or another'
+  assert_equals 1 "$(rec open)" 'the run is left as it was'
+  assert_equals 1 "$(wakes | grep -c 'acme/widgets#42 waits: account second has 6% of its week left')" 'firstmate is told once, to ask the captain'
+  assert_not_contains "$(wakes)" 'op://' 'without the secret reference'
+  # Every account low is the older wait, and the picked account is still told of.
+  rm -f "$STATE/.account-low-told" "$STATE/.wake-queue"
+  jq --argjson now "$now" '.state = "low" | .reset = ($now + 90000 | todate) | .accounts[].remaining = 6' "$STATE/claude-limits.json" > "$STATE/g" && mv "$STATE/g" "$STATE/claude-limits.json"
+  assert_equals limits-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 90)))" 'with every account low the run waits as before'
+  assert_equals 1 "$(wakes | grep -c 'account second has 6%')" 'and the notice for the picked one goes out'
+  account_left 60
+  assert_equals relaunched "$(FM_CLAUDE_LIMITS_NOW=$now run_task $((now + 120)))" 'once it has room the session starts'
+  rm -f "$STATE/moves.json" "$STATE/.account-low-told"
+  pass 'a picked account under the start floor holds the next session and asks once'
+}
+
+test_light_critical_fix_is_checked_after_round_one() {
+  local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nVERDICT: pass'
+  export FM_TEST_WORKTREE=$WORKTREE
+  round_one_done
+  # Take the finished build back to before its round one, at the light level.
+  rm -f "$DATA/w1/review-1.md"
+  fm_session_runner_set "$STATE" w1 round=0 phase=build
+  printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
+  jq -n '{v: 1, order: {}, moves: [{id: "l", kind: "level", spec: "acme/widgets#42", project: "acme/widgets", state: "received", seq: 1, value: "light"}]}' > "$STATE/moves.json"
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+  out=$(review "$findings" 2>&1) || fail "light's round is taken: $out"
+  assert_contains "$out" 'its 1 critical fix(es) get a fix check when the session reports done' 'its critical fix gets the fresh check'
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session fixes it'
+  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: double count'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 6 * HOUR))
+  assert_equals fix-check "$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 6 * HOUR + 60)))" 'the run waits for the check'
+  wait_fix_state pass
+  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 120)))" 'and finishes once it passes'
+  rm -f "$STATE/moves.json"
+  unset FM_TEST_WORKTREE
+  pass "at the light level round one's critical fixes get the fresh check before the run finishes"
 }
 
 test_limits_wait_at_a_review_handoff() {
@@ -4190,6 +4246,8 @@ test_spec_build_opt_in
 test_one_session_spec_gives_one_set_of_instructions
 test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
 test_limits_wait_at_an_item_boundary
+test_a_picked_account_under_the_floor_holds_the_next_session
+test_light_critical_fix_is_checked_after_round_one
 test_limits_wait_at_a_review_handoff
 test_limits_wait_at_a_fix_check_handoff
 test_a_limits_wait_is_not_counted_as_working_time

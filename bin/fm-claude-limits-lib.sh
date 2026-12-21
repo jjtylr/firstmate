@@ -59,6 +59,13 @@
 # launch-eligible account), or `?` when the file has none. It reads only that
 # file, for a message that names how much the roomier account has left.
 #
+# fm_claude_limits_account_low <state-dir> <config-dir> <account> [<now-epoch>]
+# Succeeds and prints `<remaining> <reset UTC time>` when the gate file's
+# reading of that one account, named as config/claude-accounts names it, is
+# under the line and its reset is still ahead. It fails for an account at or
+# above the line, and, like the gate, for a home with no list, a stale file, or
+# a reading that cannot be trusted, so an unknown reading never stops a start.
+#
 # fm_claude_limits_central <UTC time>
 # Prints that time as Central clock time for Josh, as `Sun 13 Dec, 5:00 PM
 # Central` (America/Chicago, daylight saving included), or the UTC time itself
@@ -174,6 +181,19 @@ fm_claude_limits_gate() {
     else "unknown the gate file has no state" end end
   ' "$state/claude-limits.json" 2>/dev/null) || out='unknown the gate file is not valid JSON'
   printf '%s\n' "$out"
+}
+
+fm_claude_limits_account_low() {
+  local now=${4:-${FM_CLAUDE_LIMITS_NOW:-}} stale=$FM_CLAUDE_LIMITS_STALE_SECONDS
+  [ -n "$now" ] || now=$(date +%s)
+  case "$stale" in '' | *[!0-9]*) stale=7200 ;; esac
+  [ -e "$2/claude-accounts" ] && [ -s "$1/claude-limits.json" ] || return 1
+  jq -er --arg a "$3" --argjson now "$now" --argjson stale "$stale" --argjson line "$FM_CLAUDE_LIMITS_LINE" '
+    select((.checked_at | type) == "number" and ($now - .checked_at) <= $stale)
+    | [.accounts[]? | select(.account == $a)] | first // empty
+    | select(.error == null and (.remaining | type) == "number" and .remaining < $line)
+    | select((.resetsAt | strings | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) > $now)
+    | "\(.remaining * 10 | round / 10) \(.resetsAt)"' "$1/claude-limits.json" 2>/dev/null
 }
 
 fm_claude_limits_best() {

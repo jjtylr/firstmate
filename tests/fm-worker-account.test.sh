@@ -622,6 +622,50 @@ test_bridge_moves_set_the_launch_model_and_account() {
   pass "the Bridge's model and account moves hold for the spec's launch, and one it cannot carry is refused"
 }
 
+# The picked account is under the start floor while another has plenty left.
+test_a_picked_account_under_the_floor_waits_and_never_switches() {
+  local out rc now
+  new_case floor claude
+  signed_in_claude_root "$CASE/first"
+  signed_in_claude_root "$CASE/second"
+  declare_accounts "$CASE/first" "$CASE/second"
+  bridge_moves claude-opus-5-5 second
+  now=$(date +%s)
+  jq -n --arg a "$CASE/first" --arg b "$CASE/second" --argjson now "$now" '{state: "ok", why: "", reset: null, best: 80, checked_at: $now,
+    accounts: [{account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true},
+               {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true}]}' \
+    > "$HOME_DIR/state/claude-limits.json"
+  resolved_off floor-low
+  out=$(spawn_ship floor-low --spec acme/widgets#42 --harness claude --account "$CASE/first" --dispatch-override test); rc=$?
+  expect_code 75 "$rc" "a build whose picked account is too low is deferred: $out"
+  assert_contains "$out" "account second has 6% of its week left" "naming the account and what it has left"
+  assert_contains "$out" "Ask the captain on a card" "and that he is asked"
+  assert_absent "$HOME_DIR/state/floor-low.meta" "nothing was launched, on that account or another"
+  assert_equals "received received" "$(jq -r '[.moves[] | select(.id == "mv-m" or .id == "mv-a") | .state] | join(" ")' "$HOME_DIR/state/moves.json")" \
+    "the picks stay open"
+  # Another account set by a newer pick starts.
+  FM_STATE_OVERRIDE="$HOME_DIR/state" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    "$ROOT/bin/fm-moves.sh" record mv-a2 account acme/widgets#42 --value first >/dev/null || fail "newer pick not recorded"
+  resolved_off floor-ok
+  out=$(spawn_ship floor-ok --spec acme/widgets#42 --harness claude --dispatch-override test); rc=$?
+  expect_code 0 "$rc" "the account he picked instead launches: $out"
+  assert_grep "account=$CASE/first" "$HOME_DIR/state/floor-ok.meta" "on that account"
+  # The picks are the builder's: its reviewer runs on codex, with no Claude account.
+  resolved_off review-gpt
+  fm_test_spawn_brief "$HOME_DIR" review-gpt "Review of: floor-ok"$'\n'"Spec: acme/widgets#42"
+  out=$(FM_FAKE_LAUNCH_LOG="$CASE/launch.log" fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" review-gpt "$PROJ" --scout --harness codex --model gpt-5.5 --dispatch-override test); rc=$?
+  expect_code 0 "$rc" "a review of a spec with picks launches on its own model: $out"
+  assert_grep "model=gpt-5.5" "$HOME_DIR/state/review-gpt.meta" "and not the builder's"
+  # A pull request no task here built: the worker is still recorded as its reviewer.
+  resolved_off review-far
+  fm_test_spawn_brief "$HOME_DIR" review-far "Review of: https://github.com/acme/widgets/pull/9"$'\n'"Spec: acme/widgets#42"
+  out=$(FM_FAKE_LAUNCH_LOG="$CASE/launch.log" fm_test_run_spawn "$HOME_DIR" "$WT" "$FAKEBIN" review-far "$PROJ" --scout --harness codex --model gpt-5.5 --dispatch-override test); rc=$?
+  expect_code 0 "$rc" "a review of a pull request built elsewhere launches: $out"
+  assert_grep "review_of=https://github.com/acme/widgets/pull/9" "$HOME_DIR/state/review-far.meta" "with what it reviews on record"
+  jq -e '.reviews["acme/widgets#42"]' "$HOME_DIR/state/moves.json" >/dev/null || fail "the start of the spec's first review was not noted"
+  pass "a picked account under the start floor defers the build, no other account is used, and a review keeps its own model"
+}
+
 # The canaries are assembled at runtime so the fixture scripts themselves
 # do not contain the strings sought by the file and output scan.
 make_token_fakes() {
@@ -1028,6 +1072,7 @@ test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_bridge_moves_set_the_launch_model_and_account
+test_a_picked_account_under_the_floor_waits_and_never_switches
 test_claude_default_and_explicit_token
 test_claude_background_token_file
 test_local_secondmate_token_pin

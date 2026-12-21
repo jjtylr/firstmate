@@ -31,14 +31,15 @@
 # review hands one review round's findings to a finished run: <findings-file>
 # holds one `- ` line per finding, `- critical: ...` for a correctness,
 # security, or data-loss one, in round two `- partial: ...` for one of round
-# one's fixes found only partly done, and indented lines continue the finding
-# above. Round one's findings all become the checklist a fresh session fixes;
+# one's fixes found only partly done (critical too when round one had a
+# critical finding), and indented lines continue the finding
+# above; a file that says only `No findings.` records a clean round. Round one's findings all become the checklist a fresh session fixes;
 # round two's critical and partial findings do, and the rest are filed as
 # `bug` issues with gh-axi on the spec's tracker (--spec, else the brief's
 # `Spec:` line) with the spec's Area (--area, else the brief's `Area:` line).
 # A planned build's round two holding a partial finding runs its fix sessions
 # one model up from the spec's builder, when the spec names one. A third round
-# is refused. It prints what it did and exits 1 with the reason when the round
+# is refused, and so is a second at the light review level (bin/fm-moves.sh level). It prints what it did and exits 1 with the reason when the round
 # cannot be taken. A spec build that is not run session by session takes the
 # same command: its round is recorded and its checklist written, and firstmate
 # sends that checklist to the worker.
@@ -49,7 +50,7 @@
 # changed the new copy and its number, which names the result
 # s<session>-<item>-recheck-<copy>.json.
 #
-# fix-check checks the fixes of review round two's critical findings at the
+# fix-check checks the fixes of the last review round's critical findings at the
 # pull request's head with a fresh reviewer (bin/fm-fix-check-lib.sh owns the
 # check, its record, and what a pass and a failure do). A pass run detached
 # finishes the run; firstmate runs it for a spec build run as one
@@ -159,6 +160,8 @@ case "$1" in
       esac
     done
     [ -f "$file" ] || { echo "error: no findings file at $file" >&2; exit 1; }
+    # shellcheck source=bin/fm-quota-axi-lib.sh
+    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }
     LOCK="$STATE/.session-runner.lock"
     fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }
