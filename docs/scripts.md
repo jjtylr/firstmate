@@ -39,7 +39,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-builder-skills-lib.sh` | The skills a builder, and the scouts and reviewers that serve it, start with: the inventory read, each project's list, and the Claude and Pi launch flags |
 | `fm-builder-drift.sh` | Check every home's builders against the inventory, the four base rules, and the Claude account's services, with one Bridge alert per difference; installs its daily macOS LaunchAgent |
 | `fm-review-level.sh` | The ending of a spec at the heavy review level: its rehearsal's record, and the merge gate on that and the captain's yes |
-| `fm-fix-check-lib.sh` | The fix check of the last review round's critical findings: a fresh reviewer at the pull request's head, its record, and the merge gate's pin |
+| `fm-fix-check-lib.sh` | The fix check of the last review round's critical findings: a fresh reviewer at the pull request's head, its record, an architect's ruling that excuses findings deferred or settled, and the merge gate's pin |
 | `fm-board-lib.sh` | One Bridge alert from firstmate's own scripts, with a same-day sender id so a retry stays one alert |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |

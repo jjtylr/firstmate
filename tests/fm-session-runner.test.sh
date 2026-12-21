@@ -1424,6 +1424,139 @@ test_round_two_fix_check() {
   pass "round two's critical fixes get a fix check before the run finishes: one more fix session on a failure, a stop on the second"
 }
 
+# A ruling of the spec's architect on some of round two's critical findings
+# (bin/fm-fix-check-lib.sh "A RULING").
+test_fix_check_ruling() {
+  local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept
+  local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
+  local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
+  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
+  local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  rule() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" 2>&1; }
+  ruling_is() { printf '%s\n' "$@" > "$ruling"; }
+  fixed_at() {
+    local h=$1
+    progress "fixes at $h" '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
+      '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. critical: reservations' "- [x] R2.3. critical: leak, fixed at $h"
+    printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + h * HOUR)) >> "$STATE/w1.status"
+    idle_at $((T0 + h * HOUR))
+  }
+  round_one_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec"
+  out=$(rule); rc=$?
+  assert_equals 1 "$rc" "a task with no fix check takes no ruling: $out"
+  assert_contains "$out" 'has no fix check required' 'and says why'
+  assert_equals '' "$(ls "$DATA/w1/fix-ruling" 2>/dev/null)" 'and nothing is stored'
+  printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write keeps per-process reservations' '- critical: the sweep leaks a handle' > "$findings"
+  review "$findings" >/dev/null 2>&1
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR)) >/dev/null
+  fixed_at 6
+  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail_all run_task $((T0 + 6 * HOUR + 60)) >/dev/null
+  wait_fix_state fail
+  # A ruling at the head the check failed at grants one more check there.
+  out=$(rule); rc=$?
+  assert_equals 0 "$rc" "the ruling is recorded: $out"
+  assert_contains "$out" "the ruling at $link is recorded for review round 2's fix check (R2.1 whole, deferred to $issue)" 'it says what it excuses'
+  assert_contains "$out" 'the head the check failed at may be checked once more' 'and grants one more check at that head'
+  assert_equals '' "$(fm_fix_check_get "$STATE" w1 fail_head)" 'so that head is no longer refused'
+  assert_equals 1 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures goes on'
+  fm_fix_check_set "$STATE" w1 "fail_head=$(git -C "$WORKTREE" rev-parse fm/w1)"
+  out=$(rule)
+  assert_contains "$out" 'nothing changed, and no further check is granted' 'the same ruling again grants nothing'
+  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(fm_fix_check_get "$STATE" w1 fail_head)" 'and leaves the failed head refused'
+  # The fix session's next check leaves out the finding excused whole; one the
+  # ruling does not name and still not fixed stops the build.
+  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
+  run_task $((T0 + 7 * HOUR)) >/dev/null
+  fixed_at 8
+  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail_one run_task $((T0 + 8 * HOUR + 60)) >/dev/null
+  wait_fix_state stopped
+  assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1:' 'a finding excused whole is not judged'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.3: the sweep leaks a handle' 'one the ruling does not name is'
+  assert_equals stopped "$(rec outcome)" 'its failure stops the build'
+  assert_contains "$(wakes)" "Excused, not fixed, by the ruling at $link: R2.1 whole, deferred to $issue." 'the stop says what was excused'
+  assert_contains "$(cat "$DATA"/w1/fix-check/*.excused.md)" "- R2.1 whole, deferred to $issue: moved to its own spec" 'and so does a line beside the answer'
+  # Refusals store nothing and leave the stopped check stopped.
+  kept=$(cat "$DATA/w1/fix-ruling")
+  local -a bad=(
+    "F2.1 | deferred $issue | whole | moved"
+    "Ruling: $link"$'\n'"F2.9 | deferred $issue | whole | moved"
+    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | moved"$'\n'"R2.1 | settled abc123 | whole | done"
+    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | "
+    "Ruling: $link"$'\n'"F2.1 | deferred | whole | moved"
+    "Ruling: $link"$'\n'"F2.1 | settled | whole | moved"
+    "Ruling: $link"$'\n'"F2.1 | deferred $issue | part: | moved"
+    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | a"$'\n'"F2.2 | settled abc | whole | b"$'\n'"F2.3 | settled abc | whole | c"
+  )
+  local -a why=('has no Ruling: line' 'F2.9 is not one of this round' 'R2.1 is named twice' 'F2.1 has no reason'
+    'F2.1 is deferred without one https:// link' 'F2.1 is settled without a reference' 'without naming the part' 'that needs a decision')
+  local i
+  for i in "${!bad[@]}"; do
+    printf '%s\n' "${bad[$i]}" > "$ruling"
+    out=$(rule); rc=$?
+    assert_equals 1 "$rc" "refused: ${why[$i]}"
+    assert_contains "$out" "${why[$i]}" "and says why: $out"
+    assert_contains "$out" 'nothing was stored' 'and that nothing was stored'
+  done
+  assert_equals "$kept" "$(cat "$DATA/w1/fix-ruling")" 'no refused ruling changed the stored one'
+  assert_equals stopped "$(fix_state)" 'nor the stopped check'
+  # A new ruling on the stopped check grants one more, which the run starts.
+  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec" \
+    "F2.2 | deferred $issue | part: per-process reservations | they move with the lock"
+  out=$(rule); rc=$?
+  assert_equals 0 "$rc" "the new ruling is recorded: $out"
+  assert_contains "$out" "R2.2 in part: per-process reservations, deferred to $issue" 'with the part it excuses'
+  assert_contains "$out" "and the run's next pass starts it" 'and one more check'
+  assert_equals due "$(fix_state)" 'the stopped check is due again'
+  out=$(rule)
+  assert_contains "$out" 'no further check is granted' 'the same ruling again grants no other'
+  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass_rest run_task $((T0 + 9 * HOUR)))
+  assert_equals fix-check "$out" 'the next pass starts the granted check'
+  wait_fix_state pass
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "Out of scope here: per-process reservations, which is deferred to $issue, by the architect. Judge only the rest of this finding." \
+    'a finding excused in part is judged on the rest'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write keeps per-process reservations' 'and still read'
+  assert_equals 2 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures keeps its meaning'
+  assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass lets the run finish'
+  assert_equals 3 "$(grep -c . "$(find "$DATA/w1/fix-check" -name '*.excused.md' | sort -V | tail -n 1)")" 'the last check records both excused findings'
+  # The version before reads the same record and ignores the ruling.
+  assert_equals 2 "$(sed -n 's/^round=//p' "$DATA/w1/fix-ruling")" 'the ruling holds for its round'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass "an architect's ruling excuses findings whole or in part for one more check, and refuses what it cannot take"
+}
+
+# A ruling holds only for the round and base it was given for.
+test_fix_check_ruling_stays_with_its_round() {
+  local findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md out
+  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  round_one_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write' > "$findings"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1
+  printf '%s\n' 'Ruling: https://example.test/c/1' 'R2.2 | settled abc123 | whole | fixed elsewhere' > "$ruling"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" >/dev/null 2>&1
+  # A later round's record (another base) ignores it and checks everything.
+  fm_fix_check_set "$STATE" w1 base="$(git -C "$WORKTREE" rev-parse fm/w1~1)"
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  run_task $((T0 + 5 * HOUR)) >/dev/null
+  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. critical: a' '- [x] R2.2. critical: b'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
+  idle_at $((T0 + 6 * HOUR))
+  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$both run_task $((T0 + 6 * HOUR + 60)))
+  assert_equals fix-check "$out" 'the check starts'
+  wait_fix_state fail
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write' 'the finding the old ruling named is judged'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2. a timed-out write (not fixed: no timeout)' 'and reported open'
+  assert_not_contains "$(cat "$DATA/w1/fix-check-1.md")" 'Excused' 'nothing is reported excused'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass 'a ruling does not carry over to another round or base'
+}
+
 test_round_two_needs_the_spec_link() {
   local out rc findings=$TMP_ROOT/findings.md
   reset
@@ -4242,6 +4375,8 @@ test_round_two_needs_the_spec_link
 test_round_two_partial_fix_moves_up_a_model
 test_round_two_fix_check
 NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
+test_fix_check_ruling
+test_fix_check_ruling_stays_with_its_round
 test_spec_build_opt_in
 test_one_session_spec_gives_one_set_of_instructions
 test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
