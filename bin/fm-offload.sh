@@ -193,7 +193,7 @@ trap finish EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir -- "$job/tree" "$job/home" "$job/tmp" "$job/results"
+mkdir -- "$job/tree" "$job/home" "$job/tmp" "$job/results" "$job/devices"
 # Read exactly the length of the archive, leaving stdin open as the lease.
 head -c "$bytes" > "$job/input.tar"
 COPYFILE_DISABLE=1 tar -xf "$job/input.tar" -C "$job/tree"
