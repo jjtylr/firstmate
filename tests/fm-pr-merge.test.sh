@@ -6262,3 +6262,216 @@ test_squash_summary_falls_back_to_repository_default
 test_squash_summary_caller_commit_text_wins
 test_squash_summary_leaves_gitlab_and_forgejo_untouched
 test_squash_summary_ignores_headings_inside_code_fences
+
+# The merge trust check (bin/fm-pr-merge.sh "Merge trust check"). A stand-in
+# uv checks it was called with the exact command, then runs the stand-in
+# gate_trust.py, which records the head it was given and exits with the code
+# in the checkout's trust-exit file, writing trust-stderr to its stderr.
+add_trust_checkout() {  # <case_dir> [setting-file-name]
+  local case_dir=$1 setting=${2:-example__repo} checkout
+  checkout="$case_dir/trust-checkout"
+  mkdir -p "$checkout/scripts" "$case_dir/home/config/merge-trust"
+  cat > "$checkout/scripts/gate_trust.py" <<'PY'
+import os, sys, time
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(here, "trust-heads"), "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+sleep = os.path.join(here, "trust-sleep")
+if os.path.exists(sleep):
+    time.sleep(int(open(sleep).read()))
+err = os.path.join(here, "trust-stderr")
+if os.path.exists(err):
+    sys.stderr.write(open(err).read())
+code = os.path.join(here, "trust-exit")
+sys.exit(int(open(code).read()) if os.path.exists(code) else 0)
+PY
+  cat > "$case_dir/fakebin/uv" <<'SH'
+#!/usr/bin/env bash
+co=$4
+[ "$#" -eq 7 ] && [ "$1 $2 $3" = "run --no-env-file --project" ] && [ "$5" = python ] \
+  && [ "$6" = "$co/scripts/gate_trust.py" ] || { echo "stand-in uv: unexpected call: $*" >&2; exit 64; }
+exec python3 "$6" "$7"
+SH
+  chmod +x "$case_dir/fakebin/uv"
+  printf '%s\n' "$checkout" > "$case_dir/home/config/merge-trust/$setting"
+}
+
+assert_no_gh_merge() {  # <case_dir> <label>
+  ! grep -q '^pr merge ' "$1/gh.log" || fail "$2: the pull request merged after the trust check refused"
+}
+
+test_merge_trust_absent_setting_unchanged() {
+  local case_dir
+  case_dir=$(make_case trust-absent)
+  add_gh_mocks "$case_dir" 7171717171717171717171717171717171717171
+  add_trust_checkout "$case_dir" other__repo
+  printf '1\n' > "$case_dir/trust-checkout/trust-exit"
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/71 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "trust-absent: a repository with no setting should merge: $(cat "$case_dir/stderr")"
+  assert_logged_gh_merge "$case_dir" 71 example/repo --squash
+  [ ! -e "$case_dir/trust-checkout/trust-heads" ] || fail "trust-absent: the trust check ran for a repository with no setting"
+  pass "fm-pr-merge runs no trust check for a repository with no merge trust setting"
+}
+
+test_merge_trust_pass_merges_the_checked_head() {
+  local case_dir head=7272727272727272727272727272727272727272
+  case_dir=$(make_case trust-pass)
+  add_gh_mocks "$case_dir" "$head"
+  add_trust_checkout "$case_dir" Example__Repo
+  run_pr_merge "$case_dir" task-x1 https://github.com/EXAMPLE/repo/pull/72 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "trust-pass: a passing trust check should merge: $(cat "$case_dir/stderr")"
+  assert_logged_gh_merge "$case_dir" 72 EXAMPLE/repo --squash
+  [ "$(cat "$case_dir/trust-checkout/trust-heads")" = "$head" ] \
+    || fail "trust-pass: the trust check did not receive exactly the merged head: $(cat "$case_dir/trust-checkout/trust-heads")"
+  pass "fm-pr-merge merges after the trust check passes, matching the setting without regard to case"
+}
+
+test_merge_trust_checks_the_updated_head() {
+  local case_dir old_head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa new_head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  case_dir=$(make_case trust-updated-head)
+  add_gh_mocks "$case_dir" "$old_head"
+  add_trust_checkout "$case_dir"
+  write_github_required "$case_dir" classic:ci
+  jq '.mergeStateStatus = "BEHIND"' "$case_dir/github-view.json" > "$case_dir/view.tmp"
+  mv "$case_dir/view.tmp" "$case_dir/github-view.json"
+  jq --arg head "$new_head" '.mergeStateStatus = "CLEAN" | .headRefOid = $head' \
+    "$case_dir/github-view.json" > "$case_dir/github-view-after-update.json"
+  printf '%s\n' "$new_head" > "$case_dir/github-head-after-update"
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/73 --update-branch -- --merge \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "trust-updated-head: the updated head should merge: $(cat "$case_dir/stderr")"
+  assert_grep "--match-head-commit $new_head" "$case_dir/gh.log" "trust-updated-head: did not merge the updated head"
+  [ "$(cat "$case_dir/trust-checkout/trust-heads")" = "$new_head" ] \
+    || fail "trust-updated-head: the trust check saw '$(cat "$case_dir/trust-checkout/trust-heads")', not the updated head that merged"
+  pass "fm-pr-merge runs the trust check on the head left by a branch update, the head that merges"
+}
+
+test_merge_trust_failing_exits_refuse_with_script_text() {
+  local case_dir code rc
+  for code in 1 2 3; do
+    case_dir=$(make_case "trust-exit-$code")
+    add_gh_mocks "$case_dir" 7474747474747474747474747474747474747474
+    add_trust_checkout "$case_dir"
+    printf '%s\n' "$code" > "$case_dir/trust-checkout/trust-exit"
+    printf 'gate says no %s\n' "$code" > "$case_dir/trust-checkout/trust-stderr"
+    rc=0
+    run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/74 \
+      > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+    [ "$rc" -ne 0 ] || fail "trust-exit-$code: a trust check exit $code was accepted"
+    assert_no_gh_merge "$case_dir" "trust-exit-$code"
+    assert_grep "gate says no $code" "$case_dir/stderr" "trust-exit-$code: the script's own text was not shown"
+    assert_grep "the trust check's own text" "$case_dir/stderr" "trust-exit-$code: the script's text was not marked as its own"
+  done
+  pass "fm-pr-merge refuses on trust check exits 1, 2 and 3 and shows the script's own text"
+}
+
+test_merge_trust_bad_settings_refuse() {
+  local case_dir label rc
+  for label in empty blank two-lines relative symlink no-script unreadable no-uv timeout; do
+    case_dir=$(make_case "trust-bad-$label")
+    add_gh_mocks "$case_dir" 7575757575757575757575757575757575757575
+    add_trust_checkout "$case_dir"
+    local setting="$case_dir/home/config/merge-trust/example__repo"
+    case "$label" in
+      empty) : > "$setting" ;;
+      blank) printf '\n' > "$setting" ;;
+      two-lines) printf '%s\n%s\n' "$case_dir/trust-checkout" "$case_dir/trust-checkout" > "$setting" ;;
+      relative) printf 'trust-checkout\n' > "$setting" ;;
+      symlink)
+        mv "$setting" "$case_dir/real-setting"
+        ln -s "$case_dir/real-setting" "$setting"
+        ;;
+      no-script) rm "$case_dir/trust-checkout/scripts/gate_trust.py" ;;
+      unreadable) chmod 000 "$setting" ;;
+      timeout) printf '5\n' > "$case_dir/trust-checkout/trust-sleep" ;;
+    esac
+    rc=0
+    if [ "$label" = no-uv ]; then
+      # A PATH holding the mocks and the system tools, without any uv.
+      mkdir -p "$case_dir/sysbin"
+      ln -s "$JQ_BIN" "$case_dir/sysbin/jq"
+      rm "$case_dir/fakebin/uv"
+      PATH="$case_dir/fakebin:$case_dir/sysbin:/usr/bin:/bin" \
+        "$BASH" -c 'command -v uv' >/dev/null 2>&1 && fail "trust-bad-no-uv: uv is still on the test PATH"
+      PATH="$case_dir/sysbin:/usr/bin:/bin" run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/75 \
+        > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+      assert_grep "uv, which runs it, was not found" "$case_dir/stderr" "trust-bad-no-uv: missing uv was not named"
+    else
+      FM_PR_MERGE_TRUST_TIMEOUT=1 run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/75 \
+        > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+    fi
+    chmod 644 "$setting" 2>/dev/null || true
+    [ "$rc" -ne 0 ] || fail "trust-bad-$label: the merge was accepted"
+    assert_no_gh_merge "$case_dir" "trust-bad-$label"
+    assert_grep "refusing to merge" "$case_dir/stderr" "trust-bad-$label: no refusal reason: $(cat "$case_dir/stderr")"
+  done
+  assert_grep "ran past 1 seconds" "$TMP_ROOT/trust-bad-timeout/stderr" "trust-bad-timeout: the time bound was not named"
+  pass "fm-pr-merge refuses, never skips, when the trust setting is bad, uv is missing, or the check runs too long"
+}
+
+test_merge_trust_override_flags_still_refuse() {
+  local case_dir label rc
+  for label in attended-admin allow-red allow-missing; do
+    case_dir=$(make_case "trust-override-$label")
+    add_gh_mocks "$case_dir" 7676767676767676767676767676767676767676
+    add_trust_checkout "$case_dir"
+    printf '1\n' > "$case_dir/trust-checkout/trust-exit"
+    rc=0
+    case "$label" in
+      attended-admin)
+        run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/76 --attended-override -- --admin \
+          > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+        ;;
+      allow-red)
+        write_github_red_json "$case_dir" 7676767676767676767676767676767676767676 lint
+        run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/76 --allow-red lint \
+          > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+        ;;
+      allow-missing)
+        write_github_required "$case_dir" classic:deploy
+        run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/76 --allow-missing deploy \
+          > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+        ;;
+    esac
+    [ "$rc" -ne 0 ] || fail "trust-override-$label: the override merged past a refusing trust check"
+    assert_no_gh_merge "$case_dir" "trust-override-$label"
+    [ -s "$case_dir/trust-checkout/trust-heads" ] \
+      || fail "trust-override-$label: the refusal came before the trust check ran: $(cat "$case_dir/stderr")"
+  done
+  pass "fm-pr-merge's trust check is not waived by --attended-override, --admin, --allow-red or --allow-missing"
+}
+
+test_merge_trust_refuses_later_merges() {
+  local case_dir rc
+  case_dir=$(make_case trust-auto)
+  add_gh_mocks "$case_dir" 7777777777777777777777777777777777777777
+  add_trust_checkout "$case_dir"
+  rc=0
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/77 --attended-override -- --auto --squash \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] || fail "trust-auto: auto-merge was accepted with a trust check on"
+  assert_no_gh_merge "$case_dir" trust-auto
+  assert_grep "auto-merge would land the pull request later" "$case_dir/stderr" "trust-auto: wrong refusal: $(cat "$case_dir/stderr")"
+
+  case_dir=$(make_case trust-queue)
+  add_gh_mocks "$case_dir" 7777777777777777777777777777777777777777
+  add_trust_checkout "$case_dir"
+  printf 'merge_method=SQUASH\n' > "$case_dir/github-rules"
+  rc=0
+  run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/77 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] || fail "trust-queue: a merge-queue base was accepted with a trust check on"
+  assert_no_gh_merge "$case_dir" trust-queue
+  assert_grep "merge queue: single" "$case_dir/stderr" "trust-queue: wrong refusal: $(cat "$case_dir/stderr")"
+  pass "fm-pr-merge refuses auto-merge and a merge-queue base while a trust check is on"
+}
+
+test_merge_trust_absent_setting_unchanged
+test_merge_trust_pass_merges_the_checked_head
+test_merge_trust_checks_the_updated_head
+test_merge_trust_failing_exits_refuse_with_script_text
+test_merge_trust_bad_settings_refuse
+test_merge_trust_override_flags_still_refuse
+test_merge_trust_refuses_later_merges

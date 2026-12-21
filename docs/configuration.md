@@ -22,6 +22,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Running a long spec build one fresh session per Done-when item | [Session-by-session builds](#session-by-session-builds-configsession-runner) |
 | Running a climb that raises one score round by round, and the judges of a judged one | [Climbs](#climbs-configsession-runner) and its [judge list](#the-judge-list-configclimb-judgesjson) |
 | Disk reclaimed from a finished task's pool slot | [Pool slot reclaim](#pool-slot-reclaim-configreclaim-pool-slots) |
+| A repository's own check run right before each pull request merge | [Merge trust check](#merge-trust-check-configmerge-trust) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -1202,6 +1203,25 @@ The private folder's `results` holds one JSON line per worker run, scoring, capt
 `bin/fm-session-runner.sh report <task-id>` gives a climb's Report fields: rounds run with their kept, flat, and void counts, the best score with its commit, the held-back score with its gap and noise, and the tokens of the scorer and round workers, plus the board's address and each scorer worker and round as a session.
 A judged climb's give each criterion's value in place of the score, whether both judges preferred it on the held-back captures, its judges, each round's judge verdicts, and the judges' tokens too.
 `bin/fm-climb-lib.sh` owns the climb's steps, `bin/fm-climb-judge-lib.sh` a judged climb's own, and `bin/fm-session-runner-lib.sh` its spec lines, with coverage in [`tests/fm-session-runner-climb.test.sh`](../tests/fm-session-runner-climb.test.sh) and [`tests/fm-session-runner-judged.test.sh`](../tests/fm-session-runner-judged.test.sh).
+
+## Merge trust check (config/merge-trust)
+
+A merge trust check lets a GitHub repository decide, with its own script, whether a pull request's head may merge through `bin/fm-pr-merge.sh`.
+It exists for a repository whose main branch must trust only a result its own gate decided, not a green status that another login could have set.
+It is opt-in per repository and off by default: with no setting, merges behave exactly as before.
+
+To turn it on, create `config/merge-trust/<owner>__<repo>` in the home that merges, holding one line, the absolute path of a checkout of that repository.
+The owner and repository in the file name match without regard to case.
+That checkout must hold `scripts/gate_trust.py`, and `uv` must be installed.
+Right before the forge's merge command, the merge runs that script through `uv` on the exact head it is about to merge, and merges only when it exits 0.
+Any other result refuses the merge and shows the script's own error text.
+
+A setting that is present but empty, unreadable, more than one line, not an absolute path, or a symbolic link refuses every merge of that repository rather than skipping the check, and so does a checkout without the script, a missing `uv`, or a run past its time bound.
+No override flag skips the check, and while it is on, auto-merge and a base branch with a merge queue are refused, because both would land the pull request after the check ran.
+`FM_CONFIG_OVERRIDE` overrides where the setting is read, as for every other `config/` choice.
+The setting is local to its home and is not inherited by second mate homes.
+Firstmate versions before this one ignore the setting, so going back a version turns the check off.
+`bin/fm-pr-merge.sh`'s header owns the exact command, exit codes, time bound, and refusals.
 
 ## Freshness gate (config/fm-ask-freshness)
 

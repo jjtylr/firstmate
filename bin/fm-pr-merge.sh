@@ -94,6 +94,29 @@
 # own view still proves a landed merge, and every outcome it cannot prove
 # refuses, reporting the failed gh read and naming both failed reads when the
 # gh-axi view could not prove the outcome either.
+# Merge trust check: a home may name, per GitHub repository, a checkout whose
+# own script decides whether a head may merge. The setting is the file
+# config/merge-trust/<owner>__<repo> (owner and repository matched without
+# regard to case), holding one line, the absolute path of that checkout. With
+# no such file nothing changes. With it, the last step before the forge's
+# merge command runs, bounded by FM_PR_MERGE_TRUST_TIMEOUT seconds (default
+# 120, at most 600):
+#   uv run --no-env-file --project <checkout> python <checkout>/scripts/gate_trust.py <head>
+# where <head> is exactly the value passed to --match-head-commit, so after a
+# branch update or with --expected-head it is still the head that merges. Only
+# exit 0 merges. Any other exit refuses (the script's own codes are 1 refused,
+# 2 usage, 3 GitHub unreadable) and prints the script's stderr between marked
+# lines as its own text. A setting that is empty, unreadable, more than one
+# line, not an absolute path, a symbolic link, duplicated in another case, or
+# names a checkout without scripts/gate_trust.py refuses rather than skipping,
+# and so does a missing uv or a run past the bound. No flag waives it:
+# --attended-override, --allow-red, --allow-missing, and --admin after the
+# separator all still meet it. With the setting present, --auto is refused,
+# and so is a base branch whose rules do not prove an immediate merge (a merge
+# queue, or rules that cannot be read), because either would land the pull
+# request later than the check. The setting is local to the home that merges,
+# is not inherited by second mate homes, and is ignored by firstmate versions
+# before it, so going back a version turns the check off.
 # A source-branch update is only a substep of an already-authorized merge
 # request: fm-pr-merge resolves the merge authority, passes the captain-hold
 # check and full live preflight, then re-resolves authority under the merge
@@ -267,6 +290,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-merge-authority-lib.sh"
 # shellcheck source=bin/fm-afk-contract.sh
 . "$SCRIPT_DIR/fm-afk-contract.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -1597,6 +1622,142 @@ require_review_level() {  # <merge args...>
   return "$status"
 }
 
+# The opt-in merge trust check (header "Merge trust check"). A GitHub
+# repository whose home names a checkout in config/merge-trust/<owner>__<repo>
+# merges only when that checkout's scripts/gate_trust.py exits 0 for the exact
+# head handed to the forge. No file means no check. Every other state of the
+# setting refuses rather than skipping, and no caller flag waives it.
+MERGE_TRUST_ON=false
+MERGE_TRUST_CHECKOUT=
+MERGE_TRUST_SETTING=
+merge_trust_resolve() {
+  local dir want name match='' count=0 lines path
+  MERGE_TRUST_ON=false
+  MERGE_TRUST_CHECKOUT=
+  MERGE_TRUST_SETTING=
+  [ "$PROVIDER" = github ] || return 0
+  dir="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/merge-trust"
+  if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    return 0
+  fi
+  if [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
+    echo "error: refusing to merge $URL: the merge trust settings directory $dir is not a readable directory, so whether this repository needs its trust check cannot be told" >&2
+    return 1
+  fi
+  want=$(printf '%s__%s' "$PR_OWNER" "$PR_REPO" | tr '[:upper:]' '[:lower:]')
+  for name in "$dir"/* "$dir"/.[!.]*; do
+    [ -e "$name" ] || [ -L "$name" ] || continue
+    if [ "$(printf '%s' "${name##*/}" | tr '[:upper:]' '[:lower:]')" = "$want" ]; then
+      match=$name
+      count=$((count + 1))
+    fi
+  done
+  [ "$count" -gt 0 ] || return 0
+  MERGE_TRUST_ON=true
+  if [ "$count" -gt 1 ]; then
+    echo "error: refusing to merge $URL: more than one merge trust setting in $dir names $PR_OWNER/$PR_REPO" >&2
+    return 1
+  fi
+  MERGE_TRUST_SETTING=$match
+  if [ -L "$match" ]; then
+    echo "error: refusing to merge $URL: the merge trust setting $match is a symbolic link" >&2
+    return 1
+  fi
+  if [ ! -f "$match" ] || [ ! -r "$match" ]; then
+    echo "error: refusing to merge $URL: the merge trust setting $match is not a readable file" >&2
+    return 1
+  fi
+  if ! lines=$(awk 'END { print NR }' "$match" 2>/dev/null); then
+    echo "error: refusing to merge $URL: the merge trust setting $match could not be read" >&2
+    return 1
+  fi
+  if [ "$lines" -gt 1 ]; then
+    echo "error: refusing to merge $URL: the merge trust setting $match holds more than one line" >&2
+    return 1
+  fi
+  path=$(head -n 1 "$match")
+  if [ -z "$path" ]; then
+    echo "error: refusing to merge $URL: the merge trust setting $match is empty" >&2
+    return 1
+  fi
+  case "$path" in
+    /*) ;;
+    *)
+      echo "error: refusing to merge $URL: the merge trust setting $match does not hold an absolute path" >&2
+      return 1
+      ;;
+  esac
+  if [ ! -f "$path/scripts/gate_trust.py" ]; then
+    echo "error: refusing to merge $URL: the checkout $path named by $match has no scripts/gate_trust.py" >&2
+    return 1
+  fi
+  MERGE_TRUST_CHECKOUT=$path
+}
+
+# Refusals that can be told before anything is recorded: a bad setting, and a
+# request that would merge later than the check runs.
+merge_trust_preflight() {
+  merge_trust_resolve || return 1
+  [ "$MERGE_TRUST_ON" = true ] || return 0
+  if [ "$FM_PR_GITHUB_AUTO_REQUESTED" = true ]; then
+    echo "error: refusing to merge $URL: $PR_OWNER/$PR_REPO has a merge trust check, and auto-merge would land the pull request later, after that check" >&2
+    return 1
+  fi
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "error: refusing to merge $URL: $PR_OWNER/$PR_REPO has a merge trust check, and uv, which runs it, was not found" >&2
+    return 1
+  fi
+}
+
+# Runs the check on the head the forge is about to match, as late as possible.
+# The setting is read again, so a change since the preflight is honoured.
+merge_trust_check() {  # <head>
+  local head=$1 bound=${FM_PR_MERGE_TRUST_TIMEOUT:-120} out err status=0 why
+  merge_trust_preflight || return 1
+  [ "$MERGE_TRUST_ON" = true ] || return 0
+  case "$bound" in
+    '' | *[!0-9]* | 0*) bound=120 ;;
+  esac
+  [ "$bound" -le 600 ] || bound=600
+  # A merge queue takes the pull request now and lands it later, after this
+  # check, so a base branch that has one, or whose rules cannot be read, refuses.
+  github_read_queue_method
+  if [ "$FM_PR_GITHUB_QUEUE_STATUS" != none ]; then
+    echo "error: refusing to merge $URL: $PR_OWNER/$PR_REPO has a merge trust check, and its base branch's rules do not prove an immediate merge (merge queue: $FM_PR_GITHUB_QUEUE_STATUS), so a queued merge could land after the check" >&2
+    return 1
+  fi
+  out=$(mktemp "${TMPDIR:-/tmp}/fm-pr-merge-trust-out.XXXXXX") || return 1
+  err=$(mktemp "${TMPDIR:-/tmp}/fm-pr-merge-trust-err.XXXXXX") || { rm -f "$out"; return 1; }
+  fm_run_timed "$bound" uv run --no-env-file --project "$MERGE_TRUST_CHECKOUT" \
+    python "$MERGE_TRUST_CHECKOUT/scripts/gate_trust.py" "$head" \
+    > "$out" 2> "$err" < /dev/null || status=$?
+  if [ "$status" -eq 0 ]; then
+    rm -f "$out" "$err"
+    printf 'verified: the merge trust check in %s passed for head %s\n' "$MERGE_TRUST_CHECKOUT" "$head" >&2
+    return 0
+  fi
+  if fm_timed_out "$status"; then
+    printf 'error: refusing to merge %s: the merge trust check in %s ran past %s seconds for head %s\n' \
+      "$URL" "$MERGE_TRUST_CHECKOUT" "$bound" "$head" >&2
+  else
+    case "$status" in
+      1) why='refused the head' ;;
+      2) why='was called wrongly (usage)' ;;
+      3) why='could not read GitHub' ;;
+      *) why="failed with exit $status" ;;
+    esac
+    printf 'error: refusing to merge %s: the merge trust check in %s %s for head %s\n' \
+      "$URL" "$MERGE_TRUST_CHECKOUT" "$why" "$head" >&2
+  fi
+  if [ -s "$err" ]; then
+    printf -- '--- the trust check'"'"'s own text (scripts/gate_trust.py stderr) ---\n' >&2
+    cat -- "$err" >&2
+    printf -- '--- end of the trust check'"'"'s text ---\n' >&2
+  fi
+  rm -f "$out" "$err"
+  return 1
+}
+
 require_released_captain_hold() {
   local hold_status=0
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
@@ -1883,6 +2044,7 @@ require_current_away_authority || away_status=$?
 [ "$away_status" -eq 0 ] || exit "$away_status"
 require_recorded_pr_identity || exit 1
 require_review_level "$@" || exit 1
+merge_trust_preflight || exit 1
 record_pr_metadata || exit 1
 require_released_captain_hold || exit 1
 
@@ -1943,6 +2105,7 @@ case "$PROVIDER" in
       github_update_behind_branch || exit 1
     fi
     require_review_level "$@" "${merge_args[@]+"${merge_args[@]}"}" || exit 1
+    merge_trust_check "$FM_PR_MERGE_HEAD" || exit 1
     merge_status=0
     merge_output=$(gh pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" \
       --match-head-commit "$FM_PR_MERGE_HEAD" \
