@@ -15,7 +15,7 @@
 # carry the spec build section bin/fm-brief.sh --spec-build writes and the
 # spec's `Build shape:` line starts with "session by session", or when they
 # hold the exact line FM_SESSION_RUNNER_LINE (bin/fm-brief.sh
-# --session-by-session). A spec that asks for it in a brief without either
+# --session-by-session) and the spec's Build shape is not one session. A spec that asks for it in a brief without either
 # gets one wake asking firstmate to rescaffold, because the builder would not
 # know to stop after each item. A task on another host is skipped. A Pi session
 # is started as a new conversation in the same window (bin/fm-control.sh
@@ -198,12 +198,14 @@
 # _fm_sr_ledger: its planning and building phases, the items passing each time
 # the committed checklist changes, each quick check started and done, a model
 # step-up, a stop (with a wait on the architect or firstmate until the run goes
-# on, "STOPS"), and each review round's findings. A spec build run as one
+# on, "STOPS", or, for the Build shape stop, until the same job makes progress,
+# _fm_sr_ledger_recovered), and each review round's findings. A spec build run as one
 # conversation gets the items passing and its review rounds recorded the same
 # way.
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
+FM_SR_SHAPE_STOP_REASON="its brief says this build runs session by session, but the spec's Build shape says one session"
 FM_SR_FLOOR_PROJECTS_BUILTIN=darkpoolz
 
 # fm_session_runner_config <config-dir>: set the caps; fail when the home
@@ -267,20 +269,29 @@ fm_session_runner_opted_in() {
 # fm_session_runner_mode <brief-file> <spec>: how the runner treats the task:
 #   planned       a spec build (bin/fm-brief.sh --spec-build) whose spec's Build
 #                 shape asks for session by session, or one forced session by
-#                 session with that section: plan first, then one item each
+#                 session with that section whose shape is not one session:
+#                 plan first, then one item each
 #   legacy        a brief carrying FM_SESSION_RUNNER_LINE without the spec
 #                 build section: one item each, as before plans and models
+#                 (a one-session shape stops it, in fm_session_runner_task)
 #   climb         a spec build whose spec's Build shape is climb
 #   unscaffolded  the spec asks for session by session or a climb, and the
 #                 brief lacks the spec build section (and, for session by
 #                 session, the line)
-#   skip          anything else
+#   skip          anything else, including a spec build forced session by
+#                 session whose spec's Build shape says one session: its spec
+#                 decides, so it runs as one conversation (its launch brief is
+#                 cut to match, fm_session_runner_brief_cut)
 fm_session_runner_mode() {
   local brief=$1 spec=$2 marker=0 forced=0
   grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null && marker=1
   grep -qxF "$FM_SESSION_RUNNER_LINE" "$brief" 2>/dev/null && forced=1
   if [ "$(_fm_sr_kv "$spec" shape)" = climb ]; then
     if [ "$marker" = 1 ]; then printf 'climb\n'; else printf 'unscaffolded\n'; fi
+    return 0
+  fi
+  if [ "$marker" = 1 ] && [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
+    printf 'skip\n'
     return 0
   fi
   if [ "$(_fm_sr_kv "$spec" shape)" = session-by-session ] || [ "$forced" = 1 ]; then
@@ -1075,6 +1086,96 @@ _fm_sr_ledger_resumed() {
   _fm_sr_ledger "$1" waiting "$2" fm:run clear
 }
 
+# _fm_sr_finished_turn <state> <meta> <id> <since>: print when the task's
+# current worker generation finished a turn, when its busy record shows one at
+# or after <since>. bin/fm-busy-event.sh refuses a write from any other
+# generation, so an earlier worker cannot make this record. Only a normal turn
+# end the harness itself reported counts: not a failed or interrupted turn, a
+# session's exit, or a record firstmate wrote. The names are those the
+# adapters post (bin/fm-spawn.sh); an unknown one proves nothing. Command
+# Code's run-end is left out because its mod posts it for an interrupted run too.
+_fm_sr_finished_turn() {
+  local state=$1 meta=$2 id=$3 since=$4 gen busy turn source event end
+  gen=$(fm_meta_get "$meta" busy_gen)
+  [ -n "$gen" ] && [ "$(fm_busy_current_gen "$state" "$id")" = "$gen" ] || return 1
+  busy=$(fm_busy_record_read "$state" "$id" 2>/dev/null) || return 1
+  read -r turn source event _ <<< "$busy"
+  [ "$turn" = idle ] || return 1
+  case "$source" in fm-*) return 1 ;; esac
+  fm_busy_source_trusted "$(fm_meta_get "$meta" harness)" "$source" || return 1
+  case "$event" in
+    stop | after-agent | agent-settled | agent-end | session-idle | session-status-idle | session-execution-succeeded | idle) ;;
+    *) return 1 ;;
+  esac
+  end=$(_fm_sr_turn_end "$state" "$id" "$since") || return 1
+  # The record may have been replaced between the two reads.
+  [ "$(fm_busy_record_read "$state" "$id" 2>/dev/null)" = "$busy" ] || return 1
+  printf '%s\n' "$end"
+}
+
+# _fm_sr_ledger_recovered <state> <meta> <id>: clear the fm:run wait of a
+# shape stop (FM_SR_SHAPE_STOP_REASON) once the same job has made confirmed
+# progress, exactly once per stop. The job was never broken by that stop, so
+# its own progress is the recovery; every other stop keeps its
+# wait until the run goes on or finishes.
+# Confirmed progress is a commit the task's current worker made after the stop,
+# in a turn that worker has finished since (_fm_sr_finished_turn). The commit
+# must be on the task's branch and recorded under the current spawn_gen in
+# state/<id>.git-hooks/fm-worker-commits, which firstmate's post-commit hook
+# writes with the launch the committing process started under
+# (bin/fm-git-strip-ai-trailers.sh), so an earlier worker's leftover process
+# never counts, whenever it writes. A status line names no writer and is not
+# read. Without such a record (hooks not installed, a T3 or Bridge launch, a
+# launch from before the record existed) the wait stays open. The stop's time is
+# the record's stop_at, else, for a record written before it, the task's last
+# build.stopped row in the ledger with that reason; with neither, or with no
+# launch time, nothing clears. stop_cleared=<stop time>, written once the
+# ledger has closed the wait, makes a repeated pass, a restart, or a repeated
+# event a no-op, and a later stop has a later time and a wait of its own. Only
+# this task's own records, branch and wait are read; the run stays stopped and
+# nothing is started.
+_fm_sr_ledger_recovered() {
+  local state=$1 meta=$2 id=$3 kind at bound end wt branch spawn_gen gen made commit found=0
+  [ "$(fm_session_runner_get "$state" "$id" outcome)" = stopped ] || return 0
+  [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] || return 0
+  grep -q "^fm:run$(printf '\t')firstmate$(printf '\t')" "$state/.$id.fleet-ledger-waits" 2>/dev/null || return 0
+  kind=$(fm_session_runner_get "$state" "$id" stop_kind)
+  case "$kind" in
+    shape) ;;
+    '') [ "$(fm_session_runner_get "$state" "$id" reason)" = "$FM_SR_SHAPE_STOP_REASON" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  at=$(fm_session_runner_get "$state" "$id" stop_at)
+  if [ -z "$at" ]; then
+    at=$(jq -r --arg task "$id" --arg reason "$FM_SR_SHAPE_STOP_REASON" \
+      'select(.event == "build.stopped" and .task == $task and .reason == $reason) | .at // empty' \
+      "$state/fleet-ledger.jsonl" 2>/dev/null | tail -n 1)
+  fi
+  case "$at" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$(fm_session_runner_get "$state" "$id" stop_cleared)" != "$at" ] || return 0
+  spawn_gen=$(fm_meta_get "$meta" spawn_gen)
+  bound=$(_fm_sr_gen_epoch "$spawn_gen")
+  case "$bound" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$bound" -gt "$at" ] || bound=$((at + 1))
+  end=$(_fm_sr_finished_turn "$state" "$meta" "$id" "$bound") || return 0
+  wt=$(fm_meta_get "$meta" worktree)
+  branch=$(fm_meta_get "$meta" branch)
+  while read -r gen made commit; do
+    [ "$gen" = "$spawn_gen" ] || continue
+    case "$made" in '' | *[!0-9]*) continue ;; esac
+    [ "$made" -ge "$bound" ] && [ "$made" -le "$end" ] || continue
+    git -C "$wt" merge-base --is-ancestor "$commit" "refs/heads/$branch" 2>/dev/null || continue
+    found=1
+    break
+  done 2>/dev/null < "$state/$id.git-hooks/fm-worker-commits"
+  [ "$found" = 1 ] || return 0
+  _fm_sr_ledger "$state" waiting "$id" fm:run clear --at "$end"
+  # Marked cleared only once the ledger has closed the wait, so a failed write
+  # is retried by the next pass.
+  ! grep -q "^fm:run$(printf '\t')" "$state/.$id.fleet-ledger-waits" 2>/dev/null || return 0
+  fm_session_runner_set "$state" "$id" "stop_cleared=$at" "recovered_at=$end"
+}
+
 # fm_session_runner_close <state> <data> <meta> <id> <ended> <how>: record the
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
@@ -1240,7 +1341,7 @@ _fm_sr_stop() {
   local state=$1 data=$2 id=$3 reason=$4 at=${5:-} n
   case "$at" in '' | *[!0-9]*) at=$(date +%s) ;; esac
   n=$(fm_session_runner_get "$state" "$id" session)
-  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind= go_on= stop_cause=
+  fm_session_runner_set "$state" "$id" outcome=stopped "reason=$reason" open=0 "stop_session=$n" stop_kind= go_on= stop_cause= "stop_at=$at"
   _fm_sr_write_report "$data" "$state" "$id"
   _fm_sr_ledger "$state" stopped "$id" "$reason" "$at"
   _fm_sr_ledger "$state" waiting "$id" fm:run firstmate --at "$at"
@@ -2297,8 +2398,8 @@ _fm_sr_gap_rows() {
 # climb part that replaces both when the Build shape is a climb (the window
 # then only opens the pull request; bin/fm-climb-lib.sh builds). With a second
 # argument (bin/fm-brief.sh --session-by-session) it also carries
-# FM_SESSION_RUNNER_LINE, which runs the build session by session whatever its
-# Build shape says.
+# FM_SESSION_RUNNER_LINE, which runs the build session by session unless its
+# Build shape says one session (fm_session_runner_mode).
 fm_session_runner_brief_section() {
   local branch=$1 forced='' path=${3:-PROGRESS.md} binding='' notes
   [ -z "${2:-}" ] || forced="$FM_SESSION_RUNNER_LINE"$'\n'
@@ -2346,17 +2447,23 @@ EOF
 
 # fm_session_runner_brief_cut <shape>: a brief on stdin, printed without the
 # `## Climb build` part of its spec build section unless <shape> is climb
-# (fm_session_runner_spec's shape key). bin/fm-spawn.sh applies it each time it
-# renders a launch brief, because the scaffold cannot see the spec when it runs.
+# (fm_session_runner_spec's shape key), and, when <shape> is one-session,
+# also without that section's FM_SESSION_RUNNER_LINE and `## Session by session`
+# part, so a spec that says one session gives one consistent set of
+# instructions whatever the scaffold forced. bin/fm-spawn.sh applies it each
+# time it renders a launch brief, because the scaffold cannot see the spec when
+# it runs.
 fm_session_runner_brief_cut() {
   if [ "$1" = climb ]; then
     cat
     return
   fi
-  awk '
+  awk -v one="$([ "$1" = one-session ] && echo 1)" -v forced="$FM_SESSION_RUNNER_LINE" '
     /^#[[:space:]]/ { inside = ($0 == "# Spec build"); skip = 0 }
     inside && /^## Climb build[[:space:]]*$/ { skip = 1; next }
+    inside && one && /^## Session by session[[:space:]]*$/ { skip = 1; next }
     skip && /^##[[:space:]]/ { skip = 0 }
+    inside && one && $0 == forced { next }
     !skip { print }'
 }
 
@@ -2714,10 +2821,20 @@ fm_session_runner_task() {
   specfile=$(fm_spec_snapshot_current "$data" "$id") || specfile=$brief
   spec=$(fm_session_runner_spec "$specfile")
   [ -n "$mode" ] || mode=$(fm_session_runner_mode "$brief" "$spec")
+  # A session-by-session run already under way whose spec copy now says one
+  # session is not quietly made one conversation: it keeps its route, and its
+  # spec checks (_fm_sr_spec_copy) hold on the changed shape.
+  if [ "$mode" = skip ] && [ "$(_fm_sr_kv "$spec" shape)" = one-session ] \
+    && [ "$(fm_session_runner_get "$state" "$id" planned)" = 1 ] \
+    && [ "$(fm_session_runner_get "$state" "$id" reason)" != "$FM_SR_SHAPE_STOP_REASON" ] \
+    && grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; then
+    mode=planned
+  fi
   ref=$(fm_meta_get "$meta" spec)
   ! fm_spec_snapshot_applies "$brief" "$ref" || snap=1
   case "$mode" in
     skip)
+      _fm_sr_ledger_recovered "$state" "$meta" "$id"
       _fm_sr_ledger_one_session "$config" "$state" "$meta" "$id" "$brief" "$path"
       printf 'skip\n'
       return 0
@@ -2772,7 +2889,8 @@ fm_session_runner_task() {
       return 0
     fi
     if [ "$(_fm_sr_kv "$spec" shape)" = one-session ]; then
-      _fm_sr_stop "$state" "$data" "$id" "its brief says this build runs session by session, but the spec's Build shape says one session" "$now"
+      _fm_sr_stop "$state" "$data" "$id" "$FM_SR_SHAPE_STOP_REASON" "$now"
+      fm_session_runner_set "$state" "$id" stop_kind=shape
       printf 'one-session\n'
       return 0
     fi
@@ -2831,6 +2949,7 @@ fm_session_runner_task() {
     return 0
   fi
   if [ "$outcome" = stopped ] && [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ]; then
+    _fm_sr_ledger_recovered "$state" "$meta" "$id"
     _fm_sr_ask_settle "$config" "$state" "$data" "$id" "$now"
     printf 'stopped\n'
     return 0
