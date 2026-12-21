@@ -111,13 +111,16 @@ fm_fix_check_auto() {
 fm_fix_check_drop_one() { rm -f "$1/$2.fix-check-one"; }
 
 # fm_fix_check_reviewer <config> <meta>: this home can run the check on this
-# build; prints why not when it cannot. Needs fm-quota-axi-lib.sh sourced.
+# build; prints why not when it cannot. A program that is installed but fails
+# when run is still a reviewer. Needs fm-quota-axi-lib.sh sourced.
 fm_fix_check_reviewer() {
-  local profile ph pm pe
+  local profile ph pm pe program
   profile=$(_fm_sr_review_profile "$1" "$(fm_meta_get "$2" harness)" "$(fm_meta_get "$2" model)") \
     || { printf '%s\n' "$profile"; return 1; }
   IFS=$'\t' read -r ph pm pe <<< "$profile"
   _fm_sr_check_command "$1" "$ph" "$pm" "$pe" /dev/null || { printf '%s\n' "$FM_SR_CHECK_WHY"; return 1; }
+  # The command runs the program named as the harness, found on PATH by env.
+  program=$(type -P "$ph") && [ -x "$program" ] || { printf 'its program %s is not installed, or not on PATH\n' "$ph"; return 1; }
 }
 
 # fm_fix_check_require <state> <id> <base> <round> [by-hand]: that round has

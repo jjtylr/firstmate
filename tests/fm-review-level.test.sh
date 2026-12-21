@@ -496,6 +496,46 @@ test_a_critical_fix_only_partly_done_is_checked_again() {
   pass "a critical finding that comes back partly done gets a fresh check after its last correction"
 }
 
+test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
+  local home out
+  ! command -v pi-signed >/dev/null 2>&1 || { echo "skip: pi-signed is installed here, so it cannot stand for a missing program"; return 0; }
+  home=$(level_home no-program)
+  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
+  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
+  assert_contains "$out" 'no reviewer for a fix check (its program pi-signed is not installed' "the handover names the missing program"
+  fix "$home"
+  out=$(merge "$home") || fail "a home without the reviewer's program was left with a merge nothing can clear: $out"
+  # One that is installed and fails when run still holds the merge.
+  home=$(level_home failing-program)
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$home/fakebin/pi"
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  fix "$home"
+  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 && fail "a failing reviewer passed the check"
+  merge "$home" >/dev/null && fail "a reviewer that fails when run let the merge through"
+  pass "a review rule whose program is missing asks for no check; one that fails when run still does"
+}
+
+test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves() {
+  local home out
+  home=$(level_home partial-no-reviewer)
+  rm -f "$home/config/crew-dispatch.json"
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  fix "$home"
+  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
+  assert_contains "$out" 'no reviewer for a fix check (no config/crew-dispatch.json)' "the handover says what is not checked"
+  assert_contains "$(cat "$home/data/w1/review-2.md")" '- [ ] R2.1. partial: R1.1 a resumed piece' "the finding is still one to fix"
+  fix "$home"
+  out=$(merge "$home") || fail "a partly done fix left a merge nothing can clear: $out"
+  # A finding the reviewer itself marks critical holds the merge there too.
+  home=$(level_home critical-no-reviewer)
+  rm -f "$home/config/crew-dispatch.json"
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  review "$home" 'critical: a piece is lost' >/dev/null || fail "round two was refused"
+  fix "$home"
+  merge "$home" >/dev/null && fail "round two's own critical finding stopped holding the merge"
+  pass "a critical fix only partly done waits for a check only in a home that can run one"
+}
+
 test_a_round_one_check_is_not_seen_by_the_version_before() {
   local home
   home=$(level_home rollback)
@@ -603,6 +643,8 @@ test_heavy_applies_until_the_issue_is_closed_and_again_once_reopened
 test_round_one_asks_for_a_check_only_where_a_reviewer_resolves
 test_a_failed_round_one_check_can_be_picked_up_by_the_version_before
 test_a_critical_fix_only_partly_done_is_checked_again
+test_a_reviewer_whose_program_is_missing_is_no_reviewer
+test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves
 test_a_round_one_check_is_not_seen_by_the_version_before
 test_a_clean_round_two_settles_round_one
 test_levels_need_a_usable_gpt_review_rule

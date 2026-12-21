@@ -953,8 +953,9 @@ When round two, or round one at the `light` level, has a critical finding, its f
 A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
 A failed fix goes back once, as `F<round>.<k>` lines under a `## Review round <round> fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
 At the other levels, round one's critical fixes need the same check only when no round two follows: `bin/fm-pr-merge.sh` refuses until round two is handed over or `bin/fm-session-runner.sh fix-check <task-id>` passes.
-A home whose worker settings give the build no reviewer that can run the check is not held to it, and the handover says so.
 When round one had a critical finding, every `partial:` finding of round two counts as critical, so its last correction is checked too.
+Neither of those two checks is asked for in a home with no reviewer to run it, and the handover says so with the reason: no review rule for the build, a rule that does not resolve, or a rule whose program is not installed.
+A reviewer that is installed but fails when run still holds the merge, and so does a finding that round two itself marks critical.
 `bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
 
 ### Pi sessions

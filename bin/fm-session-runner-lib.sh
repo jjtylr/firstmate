@@ -3346,7 +3346,7 @@ fm_session_runner_task() {
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 label
+  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
     return 1
@@ -3443,7 +3443,10 @@ fm_session_runner_review() {
   # again, so its last correction gets the fresh check too. Which finding a
   # partial line is about is the reviewer's prose, so any of them counts. It is
   # written as a critical line, which is what either version's check looks for.
-  [ "$round" != 2 ] || [ -z "$(fm_fix_check_findings "$data" "$id" 1)" ] || unmet=1
+  # Only in a home that can run the check: no third round could clear it.
+  if [ "$round" = 2 ] && [ -n "$(fm_fix_check_findings "$data" "$id" 1)" ]; then
+    unchecked=$(fm_fix_check_reviewer "$config" "$meta") && unmet=1
+  fi
   while IFS=$'\t' read -r crit text; do
     [ -n "$crit" ] || continue
     label=
@@ -3532,6 +3535,8 @@ PR: $pr}"
       fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
     fi
   fi
+  [ "$partial" = 0 ] || [ -z "$unchecked" ] \
+    || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $partial partly done fix(es) before the pull request merges"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
