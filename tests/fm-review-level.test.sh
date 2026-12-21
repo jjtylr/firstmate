@@ -515,6 +515,52 @@ test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
   pass "a review rule whose program is missing asks for no check; one that fails when run still does"
 }
 
+test_the_program_is_looked_up_where_the_check_runs() {
+  local home out
+  ! command -v pi-signed >/dev/null 2>&1 || { echo "skip: pi-signed is installed here, so it cannot stand for a missing program"; return 0; }
+  local PATH="tools:$PATH"
+  # Only in the build's copy, where the check runs: both rounds ask for it.
+  home=$(level_home program-in-copy)
+  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
+  mkdir "$home/wt/tools"
+  cp "$home/fakebin/pi" "$home/wt/tools/pi-signed"
+  sed -i.bak "s|\$(dirname \"\$0\")/..|$home|g" "$home/wt/tools/pi-signed"
+  cd "$home" || fail "cd"
+  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
+  assert_not_contains "$out" 'no reviewer for a fix check' "round one finds the program in the build's copy"
+  fix "$home"
+  merge "$home" >/dev/null && fail "round one's check was skipped"
+  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
+  assert_not_contains "$out" 'no reviewer for a fix check' "and so does round two"
+  fix "$home"
+  merge "$home" >/dev/null && fail "round two's check was skipped"
+  printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
+  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "the check could not run the program: $out"
+  merge "$home" >/dev/null || fail "the passed check did not clear the merge"
+  # Only where the handover is run: the check could not find it.
+  home=$(level_home program-elsewhere)
+  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
+  mkdir "$home/tools"
+  cp "$home/fakebin/pi" "$home/tools/pi-signed"
+  cd "$home" || fail "cd"
+  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
+  assert_contains "$out" 'its program pi-signed is not installed' "round one counts it as missing"
+  fix "$home"
+  merge "$home" >/dev/null || fail "round one asked for a check that cannot run"
+  home=$(level_home program-elsewhere-two)
+  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
+  mkdir "$home/tools"
+  cp "$home/fakebin/pi" "$home/tools/pi-signed"
+  cd "$home" || fail "cd"
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  fix "$home"
+  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
+  assert_contains "$out" 'its program pi-signed is not installed' "and so does round two"
+  fix "$home"
+  merge "$home" >/dev/null || fail "round two asked for a check that cannot run"
+  pass "the reviewer's program is looked up from the build's copy, where the check runs"
+}
+
 test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves() {
   local home out
   home=$(level_home partial-no-reviewer)
@@ -644,6 +690,7 @@ test_round_one_asks_for_a_check_only_where_a_reviewer_resolves
 test_a_failed_round_one_check_can_be_picked_up_by_the_version_before
 test_a_critical_fix_only_partly_done_is_checked_again
 test_a_reviewer_whose_program_is_missing_is_no_reviewer
+test_the_program_is_looked_up_where_the_check_runs
 test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves
 test_a_round_one_check_is_not_seen_by_the_version_before
 test_a_clean_round_two_settles_round_one
