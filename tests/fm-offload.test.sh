@@ -36,7 +36,9 @@ set -eu
 if [ "$1" = list ]; then exit "${MISSING_XCODE:-0}"; fi
 [ "$1" = --set ]; shift
 case "$1" in "$FAKE_HOME"/.fm-offload.*/devices) ;; *) exit 97 ;; esac
-mkdir -p "$1"; shift
+# Like real simctl, a --set path must already exist.
+[ -d "$1" ] || { printf 'Provided set path does not exist: %s\n' "$1" >&2; exit 96; }
+shift
 printf '%s\n' "$1" >> "$FAKE_SIM_LOG"
 case "$1" in
   create) printf '%s\n' fake-udid ;;
