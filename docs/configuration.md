@@ -791,7 +791,7 @@ A session-by-session run already under way whose spec turns to `one session` kee
 A brief holding only that line, from before `--spec-build` existed, runs as it always did: no planning session and the stop rule below.
 A spec that asks for session by session in a brief with neither gets one `check: session-runner <task-id>: ... was made without bin/fm-brief.sh --spec-build` notification and is not run, because its builder would not stop after each item.
 Such a brief against a spec that says `one session`, or a Models line the runner cannot read, stops the run before its first session ends.
-That Build shape stop never broke the worker, so its `fm:run` wait in the [fleet activity ledger](fleet-ledger.md) closes once the same job commits or reports `working` or `done` after the stop and after its current launch; the run itself stays stopped, and every other stop keeps its wait until the run goes on or finishes.
+That Build shape stop never broke the worker, so its `fm:run` wait in the [fleet activity ledger](fleet-ledger.md) closes once the worker now running the job finishes a turn after the stop, with a commit or a `working` or `done` line in it; the run itself stays stopped, and every other stop keeps its wait until the run goes on or finishes.
 Only a local ship task is run this way; a Pi build runs too, each session a new conversation in the same window (below).
 
 ### Per-build progress notes (config/spec-progress-projects)

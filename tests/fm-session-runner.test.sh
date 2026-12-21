@@ -1751,6 +1751,72 @@ open_waits() {
     | jq -rs 'reduce .[] as $r ({}; .[$r[0]] = $r[1]) | to_entries[] | select(.value != null) | "\(.key) \(.value)"'
 }
 
+# worker_gen <gen>: the busy generation a relaunch arms for its replacement.
+worker_gen() {
+  printf '%s\n' "$1" > "$STATE/w1.busy-gen"
+  sed -i.bak "s/^busy_gen=.*/busy_gen=$1/" "$STATE/w1.meta" && rm -f "$STATE/w1.meta.bak"
+}
+# turn_record <gen> <epoch> <state> <source> <event>: the busy record that generation wrote.
+turn_record() { printf 'v1 gen=%s seq=4 state=%s source=%s event=%s ts=%s\n' "$1" "$3" "$4" "$5" "$2" > "$STATE/w1.busy-state"; }
+
+test_late_old_worker_writes_never_clear_a_newer_wait() {
+  local bad
+  reset
+  ledger_on
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
+  commit_at $((T0 + 30)) 'start'
+  fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=s$T0.1.1" "first=$T0" open=1 outcome=running planned=1 phase=plan
+  FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
+  worker_gen g2
+  turn_record g2 $((T0 + 1001)) busy claude-hook user-prompt-submit
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 1100))
+  fm_session_runner_set "$STATE" w1 stop_kind=shape
+  # The old worker writes after the replacement's launch and after the newer stop.
+  printf 'working [at=%s]: late report from the old worker\n' $((T0 + 1200)) >> "$STATE/w1.status"
+  run_task $((T0 + 1210)) >/dev/null
+  assert_equals '' "$(run_clears)" 'a late old-worker status line clears nothing'
+  commit_at $((T0 + 1250)) 'late commit from the old worker'
+  run_task $((T0 + 1260)) >/dev/null
+  assert_equals '' "$(run_clears)" 'nor does its late commit'
+  # Records that do not show a turn the replacement finished after the stop.
+  for bad in \
+    "g1 $((T0 + 1300)) idle claude-hook stop" \
+    "g2 $((T0 + 1050)) idle claude-hook stop" \
+    "g2 $((T0 + 1150)) idle claude-hook stop" \
+    "g2 $((T0 + 1300)) busy claude-hook user-prompt-submit" \
+    "g2 $((T0 + 1300)) idle claude-hook stop-failure" \
+    "g2 $((T0 + 1300)) idle claude-hook session-end" \
+    "g2 $((T0 + 1300)) idle fm-interrupt interrupt" \
+    "g2 $((T0 + 1300)) idle pi-ext agent-settled"; do
+    # shellcheck disable=SC2086 # each row is turn_record's arguments
+    turn_record $bad
+    run_task $((T0 + 1400)) >/dev/null
+    assert_equals '' "$(run_clears)" "no clear on the record: $bad"
+  done
+  turn_record g2 $((T0 + 1300)) idle claude-hook stop
+  sed -i.bak '/^busy_gen=/d' "$STATE/w1.meta" && rm -f "$STATE/w1.meta.bak"
+  run_task $((T0 + 1400)) >/dev/null
+  assert_equals '' "$(run_clears)" 'a task record naming no generation leaves the wait open'
+  printf 'busy_gen=g2\n' >> "$STATE/w1.meta"
+  # The replacement reports, commits and finishes its turn.
+  printf 'working [at=%s]: item done\n' $((T0 + 1500)) >> "$STATE/w1.status"
+  commit_at $((T0 + 1550)) 'the replacement works'
+  turn_record g2 $((T0 + 1600)) idle claude-hook stop
+  run_task $((T0 + 1610)) >/dev/null
+  run_task $((T0 + 1620)) >/dev/null
+  assert_equals $((T0 + 1600)) "$(run_clears)" "the replacement's own finished turn clears the wait once"
+  # A turn without work, then work without a turn after it, leave the next stop's wait open.
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 1700))
+  fm_session_runner_set "$STATE" w1 stop_kind=shape
+  turn_record g2 $((T0 + 1800)) idle claude-hook stop
+  run_task $((T0 + 1810)) >/dev/null
+  commit_at $((T0 + 1900)) 'a commit after that turn ended'
+  run_task $((T0 + 1910)) >/dev/null
+  assert_equals $((T0 + 1600)) "$(run_clears)" 'a turn with no work in it clears nothing, and later work cannot join it'
+  ledger_off
+  pass "ledger on: a late old-worker write never clears a newer stop's wait"
+}
+
 test_shape_stop_wait_clears_once_the_same_job_recovers() {
   local calls
   # A shape stop recorded before the stop carried its time: the run record
@@ -1777,7 +1843,9 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   # A worker of the earlier launch keeps going after the stop, then firstmate relaunches.
   commit_at $((T0 + 900)) 'stale worker'
   printf 'working [at=%s]: still going\n' $((T0 + 950)) >> "$STATE/w1.status"
+  turn_record g1 $((T0 + 960)) idle claude-hook stop
   FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
+  worker_gen g2
   calls=$(relaunches)
   run_task $((T0 + 1010)) >/dev/null
   assert_equals '' "$(run_clears)" "the earlier launch's progress clears nothing"
@@ -1788,8 +1856,9 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   assert_equals '' "$(run_clears)" "another job's progress clears nothing"
   # The same job, recovered, makes progress.
   commit_at $((T0 + 1100)) 'recovered work'
+  turn_record g2 $((T0 + 1150)) idle claude-hook stop
   run_task $((T0 + 1200)) >/dev/null
-  assert_equals $((T0 + 1100)) "$(run_clears)" 'confirmed progress clears the wait once, timed by that progress'
+  assert_equals $((T0 + 1150)) "$(run_clears)" 'confirmed progress clears the wait once, timed by the turn that made it'
   assert_equals "$(printf 'fm:hold josh\npick firstmate')" "$(open_waits)" 'the hold and the decision stay open'
   assert_equals "fm:run$(printf '\t')firstmate" "$(cut -f1,2 "$STATE/.w2.fleet-ledger-waits")" "the other job's wait stays open"
   assert_equals $((T0 + 120)) "$(rec stop_cleared)" 'the run record names the stop it cleared'
@@ -1803,7 +1872,7 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   printf 'done [at=%s]: PR https://example.test/pr/5\n' $((T0 + 1500)) >> "$STATE/w1.status"
   ledger_capture
   run_task $((T0 + 1600)) >/dev/null
-  assert_equals $((T0 + 1100)) "$(run_clears)" 'still one clearing record'
+  assert_equals $((T0 + 1150)) "$(run_clears)" 'still one clearing record'
   assert_equals 1 "$(ledger_rows 'select(.task == "w1" and .key == "fm:run" and .on == "firstmate")' | grep -c .)" 'and the stop is never reopened'
   assert_contains "$(ledger_rows 'select(.task == "w1") | .event')" 'build.progress' 'its items passing are recorded after the stop'
   assert_equals "$calls" "$(relaunches)" 'the runner never relaunched the job'
@@ -1819,21 +1888,24 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   assert_equals stopped "$(run_task $((T0 + 200)))" 'it stays stopped'
   assert_equals '' "$(run_clears)" 'with its wait open'
   commit_at $((T0 + 300)) 'recovered work'
+  turn_record g1 $((T0 + 350)) idle claude-hook stop
   assert_equals stopped "$(run_task $((T0 + 400)))" 'progress does not restart the run'
-  assert_equals $((T0 + 300)) "$(run_clears)" 'but clears its wait once'
+  assert_equals $((T0 + 350)) "$(run_clears)" 'but clears its wait once'
   # A newer stop's wait is not cleared by the progress before it.
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 500))
   fm_session_runner_set "$STATE" w1 stop_kind=shape
   run_task $((T0 + 600)) >/dev/null
-  assert_equals $((T0 + 300)) "$(run_clears)" 'old progress leaves the newer wait open'
+  assert_equals $((T0 + 350)) "$(run_clears)" 'old progress leaves the newer wait open'
   commit_at $((T0 + 700)) 'more work'
+  turn_record g1 $((T0 + 750)) idle claude-hook stop
   run_task $((T0 + 800)) >/dev/null
-  assert_equals "$(printf '%s\n%s' $((T0 + 300)) $((T0 + 700)))" "$(run_clears)" 'its own later progress clears it once'
+  assert_equals "$(printf '%s\n%s' $((T0 + 350)) $((T0 + 750)))" "$(run_clears)" 'its own later progress clears it once'
   # Firstmate's other stops keep their wait, whatever the job does.
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 'session 1 stopped with no Done-when checklist in a committed PROGRESS.md on fm/w1' $((T0 + 900))
   commit_at $((T0 + 1000)) 'work after a real stop'
+  turn_record g1 $((T0 + 1050)) idle claude-hook stop
   run_task $((T0 + 1100)) >/dev/null
-  assert_equals "$(printf '%s\n%s' $((T0 + 300)) $((T0 + 700)))" "$(run_clears)" 'a real stop is not cleared by progress'
+  assert_equals "$(printf '%s\n%s' $((T0 + 350)) $((T0 + 750)))" "$(run_clears)" 'a real stop is not cleared by progress'
   ledger_off
   pass 'ledger on: a shape stop clears its wait once, after the same job recovers'
 }
@@ -4038,6 +4110,7 @@ test_ledger_records_phases_progress_step_up_and_stop
 test_ledger_records_quick_checks_and_review_rounds
 test_ledger_follows_a_one_conversation_spec_build
 test_shape_stop_wait_clears_once_the_same_job_recovers
+test_late_old_worker_writes_never_clear_a_newer_wait
 test_ledger_off_writes_nothing
 test_pi_session_reads_pi_usage
 test_finished_session_pause_gets_next_session

@@ -87,7 +87,7 @@ Risk: data
 - New `_fm_sr_ledger_recovered` in `bin/fm-session-runner-lib.sh`, called on the `skip` path (the real cases, whose brief now reads as one conversation) and on the stopped path before `_fm_sr_ask_settle` (a legacy forced-only brief).
   It clears `fm:run` only when the run is stopped with no go-on, the wait is open on `firstmate`, the stop is the shape stop (`stop_kind=shape`, or an empty kind with the exact `FM_SR_SHAPE_STOP_REASON`), and `stop_cleared` is not already this stop's time.
   The stop's time is `stop_at`, else the task's last `build.stopped` ledger row with that reason; with neither, or no launch time in `spawn_gen`, nothing clears.
-  Confirmed progress: the branch tip's committer time, else the first `working` or `done` status line `[at=]`, strictly after the stop and at or after the current `spawn_gen` launch.
+  Confirmed progress: replaced in review round 1, below.
   It writes `waiting <id> fm:run clear --at <evidence time>`, then `stop_cleared=<stop time>` and `recovered_at=<evidence time>`, but only once the ledger's waits file no longer holds `fm:run`, so a failed ledger write is retried next pass.
   Decision: the run record stays `outcome=stopped` and nothing is relaunched, so no second builder; other firstmate stops (failed relaunch, missing notes, model floor) and architect stops are untouched.
   Decision: skipped the plan's "tip differs from the tip at the stop" check; the committer time after the stop already excludes the stop's own tip.
@@ -96,6 +96,16 @@ Risk: data
   Confirmed it fails with the helper disabled.
   Re-ran and passing: `test_ledger_follows_a_one_conversation_spec_build`, `test_spec_build_opt_in`, `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`, `test_failed_relaunch_stops`, `test_firstmates_stops_stay_with_firstmate`, `test_ledger_records_phases_progress_step_up_and_stop`.
 - Tried and failed: asserting a status-line decision from `state/.<id>.fleet-ledger-waits`; those waits are folded from status lines, so the test reads them from the ledger's `task.waiting` rows.
+
+## Review round 1
+
+- [x] R1.1. A late old-worker write cleared a newer wait
+  Recovery now needs a turn the current worker generation finished after the stop: the busy record's generation matches both the armed one and the task record's `busy_gen`, its source is the task's own harness, and its event is a normal turn end.
+  Work (a commit or a `working` or `done` line) dated between the stop, or the current launch when later, and that turn's end is still required, but proves nothing by itself; `--at` and `recovered_at` are the turn's end.
+  Decision: no new record or status format; when no such record exists (a harness that records no turns, a mismatch, a failed turn) the wait stays open.
+  Decision: the wait clears at a turn's end, not mid-turn, because the busy record holds no earlier proof of work by that generation.
+  Known limit: commits and status lines name no writer, so an old worker's write inside a turn the replacement itself finishes still counts as that turn's work.
+  Test: `test_late_old_worker_writes_never_clear_a_newer_wait`, seen failing on the old code first; `test_shape_stop_wait_clears_once_the_same_job_recovers` now supplies turn records.
 
 ## Sessions
 
