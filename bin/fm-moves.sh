@@ -52,11 +52,9 @@
 #   fm-moves.sh review-started <owner/repo#N>
 #       Note that the spec's first review has started (kept from then on).
 #   fm-moves.sh heavy-open
-#       The specs whose current level is heavy and whose closing merge has not
-#       landed, in lower case, one per line. A record that cannot be read exits 1.
-#   fm-moves.sh shipped <owner/repo#N>
-#       Note that the spec's closing merge has landed. A later level move that
-#       is taken (its issue was opened again) drops the note.
+#       The specs whose current level is heavy, in lower case, one per line.
+#       Whether each is still open is GitHub's to say (bin/fm-review-level.sh).
+#       A record that cannot be read exits 1.
 #   fm-moves.sh floor <owner/repo#N>
 #       Exits 0 and prints why when the account the spec's moves set is under
 #       the start floor (bin/fm-claude-limits-lib.sh); exits 1 when it is not.
@@ -85,7 +83,7 @@
 # and "accounts":[{"id","name","models":[...]}] beside it when the home's lists
 # give something to choose (docs/configuration.md "Bridge move notes"); every
 # write refreshes it. "reviews":{"<owner/repo#N>":<UTC>} holds when each spec's
-# first review started, and "shipped" the same for its closing merge. A file
+# first review started. A file
 # that exists but is empty is a lost record, not an empty one: it is left alone. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
@@ -420,7 +418,6 @@ cmd_record() {
                        and $kind != "order" and $kind != "park" and $kind != "unpark"
                     then .state = "refused" | .applied_at = $at | .reason = "superseded by " + $id else . end)
     | .moves += [$move]
-    | if $kind == "level" and $reason == "" and .shipped != null then del(.shipped[$spec | ascii_downcase]) else . end
     | if $kind == "order" and $reason == "" then
         # The older order that never reached dispatch is replaced.
         .moves |= map(if .kind == "order" and .project == $project and .state == "received" and .id != $id
@@ -578,25 +575,14 @@ cmd_review_started() {
 }
 
 heavy_open() {  # <document>
-  printf '%s' "$1" | jq -r '(.shipped // {}) as $shipped
-    | [.moves[] | select(.kind == "level" and .state != "refused") | .spec |= ascii_downcase]
-    | group_by(.spec) | .[] | sort_by(.seq) | last | select(.value == "heavy") | .spec | select($shipped[.] == null)'
+  printf '%s' "$1" | jq -r '[.moves[] | select(.kind == "level" and .state != "refused") | .spec |= ascii_downcase]
+    | group_by(.spec) | .[] | sort_by(.seq) | last | select(.value == "heavy") | .spec'
 }
 
 cmd_heavy_open() {
   local doc
   doc=$(load) || exit 1
   heavy_open "$doc" || die "the levels could not be read from $FILE"
-}
-
-cmd_shipped() {
-  local doc out
-  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
-  valid_spec "$1" || die "shipped names a spec owner/repo#N, got: $1"
-  lock
-  doc=$(load) || exit 1
-  out=$(printf '%s' "$doc" | jq -c --arg s "$1" --arg at "$(now)" '.shipped[$s | ascii_downcase] //= $at') || die "could not note the merge"
-  store "$out"
 }
 
 # Tell main once that builds wait on an account this low. The reset is read to
@@ -722,7 +708,6 @@ case "${1:-}" in
   level) shift; cmd_level "$@" ;;
   review-started) shift; cmd_review_started "$@" ;;
   heavy-open) shift; cmd_heavy_open ;;
-  shipped) shift; cmd_shipped "$@" ;;
   floor) shift; cmd_floor "$@" ;;
   launch) shift; cmd_launch "$@" ;;
   list) shift; cmd_list "$@" ;;

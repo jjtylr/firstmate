@@ -31,7 +31,8 @@
 # review hands one review round's findings to a finished run: <findings-file>
 # holds one `- ` line per finding, `- critical: ...` for a correctness,
 # security, or data-loss one, in round two `- partial: ...` for one of round
-# one's fixes found only partly done, and indented lines continue the finding
+# one's fixes found only partly done (critical too when round one had a
+# critical finding), and indented lines continue the finding
 # above; a file that says only `No findings.` records a clean round. Round one's findings all become the checklist a fresh session fixes;
 # round two's critical and partial findings do, and the rest are filed as
 # `bug` issues with gh-axi on the spec's tracker (--spec, else the brief's
@@ -159,6 +160,8 @@ case "$1" in
       esac
     done
     [ -f "$file" ] || { echo "error: no findings file at $file" >&2; exit 1; }
+    # shellcheck source=bin/fm-quota-axi-lib.sh
+    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }
     LOCK="$STATE/.session-runner.lock"
     fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }

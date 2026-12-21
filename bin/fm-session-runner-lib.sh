@@ -3346,7 +3346,7 @@ fm_session_runner_task() {
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck='' path level=standard levelspec last=2
+  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 label
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
     return 1
@@ -3439,13 +3439,25 @@ fm_session_runner_review() {
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   # A clean round says so in words, so an empty or cut-short file is not one.
   [ -n "$findings" ] || tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*' || { echo "error: $file lists no findings (one '- ' line each, or the words 'No findings.' for a clean round)" >&2; return 1; }
+  # A fix of round one's critical findings found only partly done is critical
+  # again, so its last correction gets the fresh check too. Which finding a
+  # partial line is about is the reviewer's prose, so any of them counts. It is
+  # written as a critical line, which is what either version's check looks for.
+  [ "$round" != 2 ] || [ -z "$(fm_fix_check_findings "$data" "$id" 1)" ] || unmet=1
   while IFS=$'\t' read -r crit text; do
     [ -n "$crit" ] || continue
+    label=
     if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
       k=$((k + 1))
-      [ "$crit" != 2 ] || partial=$((partial + 1))
-      [ "$crit" != 1 ] || critical=$((critical + 1))
-      fix="$fix- [ ] R$round.$k. $(case $crit in 1) printf 'critical: ' ;; 2) printf 'partial: ' ;; esac)$text"$'\n'
+      if [ "$crit" = 1 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
+        critical=$((critical + 1))
+        label='critical: '
+      fi
+      if [ "$crit" = 2 ]; then
+        partial=$((partial + 1))
+        label="${label}partial: "
+      fi
+      fix="$fix- [ ] R$round.$k. $label$text"$'\n'
     else
       bugs="$bugs$text"$'\n'
     fi
@@ -3501,9 +3513,13 @@ PR: $pr}"
   } > "$data/$id/review-$round.md"
   # Critical fixes are checked before the pull request merges
   # (bin/fm-fix-check-lib.sh). Round two has itself looked again at round one's
-  # fixes, so it replaces their check.
+  # fixes, so it replaces their check. Where a round two may still come, round
+  # one's check is asked for only in a home that can run it; elsewhere nothing
+  # but a second round could clear the merge.
   [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
-  if [ "$critical" -gt 0 ]; then
+  if [ "$critical" -gt 0 ] && [ "$round" != "$last" ] && ! out=$(fm_fix_check_reviewer "$config" "$meta"); then
+    fixcheck="; this home has no reviewer for a fix check ($out), so nothing but a second round looks at its $critical critical fix(es) before the pull request merges"
+  elif [ "$critical" -gt 0 ]; then
     fm_fix_check_require "$state" "$id" \
       "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$([ "$round" = "$last" ] || printf 1)"
     if [ "$round" != "$last" ]; then

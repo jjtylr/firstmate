@@ -23,9 +23,11 @@
 # merge gate refuses until it passes, so it cannot be forgotten.
 #
 # RECORD. state/<id>.fix-check for round two, key=value. Round one's is
-# state/<id>.fix-check-one and is read only while there is no round-two record:
-# the version before reads the first file and can only check round two, so a
-# round-one check written there would block a merge it could never clear.
+# state/<id>.fix-check-one and is read only while the first file asks for no
+# check: the version before reads that file and can only check round two, so a
+# round-one check written there would block a merge it could never clear. When
+# round one's check fails, the first file gets its fails= line alone, because
+# the runner of either version names the worker's fix-check-<n>.md from it.
 #   required=1     a fix check must pass before the pull request merges
 #   round=<n>      the review round it checks; 2 in a record without it
 #   by_hand=1      round one's, where a round two may still come: no pass
@@ -64,7 +66,7 @@
 # Each check writes its prompt and answer under data/<id>/fix-check/.
 
 _fm_fc_rec() {
-  if [ ! -f "$1/$2.fix-check" ] && [ -f "$1/$2.fix-check-one" ]; then
+  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
     printf '%s/%s.fix-check-one' "$1" "$2"
   else
     printf '%s/%s.fix-check' "$1" "$2"
@@ -108,10 +110,20 @@ fm_fix_check_auto() {
 # check is no longer asked for; one still running finds its record gone.
 fm_fix_check_drop_one() { rm -f "$1/$2.fix-check-one"; }
 
+# fm_fix_check_reviewer <config> <meta>: this home can run the check on this
+# build; prints why not when it cannot. Needs fm-quota-axi-lib.sh sourced.
+fm_fix_check_reviewer() {
+  local profile ph pm pe
+  profile=$(_fm_sr_review_profile "$1" "$(fm_meta_get "$2" harness)" "$(fm_meta_get "$2" model)") \
+    || { printf '%s\n' "$profile"; return 1; }
+  IFS=$'\t' read -r ph pm pe <<< "$profile"
+  _fm_sr_check_command "$1" "$ph" "$pm" "$pe" /dev/null || { printf '%s\n' "$FM_SR_CHECK_WHY"; return 1; }
+}
+
 # fm_fix_check_require <state> <id> <base> <round> [by-hand]: that round has
 # critical findings.
 fm_fix_check_require() {
-  [ "$4" != 1 ] || [ -f "$1/$2.fix-check" ] || : > "$1/$2.fix-check-one"
+  [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
   fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
 }
 
@@ -324,6 +336,8 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
       printf 'Fix them as %s lines under `## Review round %s fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n' "$9" "$round"
       printf '%s' "$open"
     } > "$data/$id/fix-check-$fails.md"
+    # For the version before ("RECORD" above).
+    [ "$round" != 1 ] || _fm_sr_kv_write "$state/$id.fix-check" "fails=$fails"
     if [ "$run" = 1 ]; then
       mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
       fm_session_runner_set "$state" "$id" phase=review review_pending=1 "round_mark=${mark:-0}" fix_check=1 outcome=running reason=

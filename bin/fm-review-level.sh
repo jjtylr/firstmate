@@ -10,17 +10,20 @@
 #   fm-review-level.sh rehearsal <owner/repo#N> passed|failed --commit <sha> --evidence <file>
 #       Record how the spec's rehearsal on X went, at the commit it ran on. The
 #       evidence file is copied beside the record. A later rehearsal replaces it.
-#   fm-review-level.sh any-heavy [--settle]
-#       Exits 0 when a spec here is at the heavy level with its closing merge
-#       still ahead (bin/fm-moves.sh heavy-open), or when that cannot be told
-#       because state/moves.json is unreadable; exits 1 when none is. --settle
-#       first drops each such spec whose issue GitHub shows closed.
+#   fm-review-level.sh any-heavy
+#       Exits 0 when a spec here is at the heavy level (bin/fm-moves.sh
+#       heavy-open) and still open, or when that cannot be told because
+#       state/moves.json is unreadable; exits 1 when none is.
 #   fm-review-level.sh gate <task-id> <pr-url> <text-file> [<owner/repo>]
 #       <text-file> holds the pull request's title, description, commit
 #       messages and linked issues, and the text the merge itself supplies; <owner/repo> is its GitHub repository, for a bare #N. Exits 0
 #       when it closes no heavy spec, or closes one whose proofs are both
-#       recorded, printing each heavy spec it closes; otherwise exits 1 and
-#       names every proof that is missing.
+#       recorded; otherwise exits 1 and names every proof that is missing.
+#
+# HOW LONG HEAVY APPLIES. While GitHub does not say the spec's issue is closed,
+# read each time: a merge whose text named the spec may have landed on another
+# branch, and a closed issue can be opened again. One that cannot be read counts
+# as open.
 #
 # WHICH PULL REQUEST CLOSES A SPEC. One whose text has a closing word GitHub
 # honours (close, fix or resolve, in any form) before the spec. A spec that
@@ -89,20 +92,19 @@ cmd_rehearsal() {
   printf 'recorded: the rehearsal of %s %s at %s\n' "$spec" "$result" "$commit"
 }
 
+is_closed() {  # <spec>
+  [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${1%%#*}/issues/${1##*#}" --jq .state 2>/dev/null)" = closed ]
+}
+
 cmd_any_heavy() {
-  local specs spec left=1
+  local specs spec
   [ -e "$STATE/moves.json" ] || return 1
   specs=$("$SCRIPT_DIR/fm-moves.sh" heavy-open 2>/dev/null) || return 0
   while IFS= read -r spec; do
     [ -n "$spec" ] || continue
-    if [ "${1:-}" = --settle ] \
-      && [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${spec%%#*}/issues/${spec##*#}" --jq .state 2>/dev/null)" = closed ] \
-      && "$SCRIPT_DIR/fm-moves.sh" shipped "$spec"; then
-      continue
-    fi
-    left=0
+    is_closed "$spec" || return 0
   done <<< "$specs"
-  return "$left"
+  return 1
 }
 
 # The specs this text closes (or, with `part`, says it is only part of), one
@@ -177,14 +179,13 @@ cmd_gate() {
   fi
   while IFS= read -r spec; do
     printf '%s\n' "$heavy" | grep -qxF -- "$spec" || continue
+    ! is_closed "$spec" || continue
     missing=$(missing_proofs "$spec")
     if [ -n "$missing" ]; then
       printf 'error: refusing to merge %s: it closes %s, which is at the heavy review level, and this is missing:\n' "$url" "$spec" >&2
       printf '%s\n' "$missing" | sed 's/^/  - /' >&2
       [ "$spec" != "$how" ] || printf 'it is matched by the spec recorded on task %s; a pull request that is not the last says "Part of %s"\n' "$id" "$spec" >&2
       refused=1
-    else
-      printf '%s\n' "$spec"
     fi
   done <<< "$closes"
   return "$refused"
@@ -193,7 +194,7 @@ cmd_gate() {
 command -v jq >/dev/null 2>&1 || die "jq is required"
 case "${1:-}" in
   rehearsal) shift; cmd_rehearsal "$@" ;;
-  any-heavy) shift; cmd_any_heavy "$@" ;;
+  any-heavy) shift; cmd_any_heavy ;;
   gate) shift; cmd_gate "$@" ;;
   -h | --help) usage ;;
   *) usage >&2; exit 2 ;;

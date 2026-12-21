@@ -72,7 +72,8 @@
 # the spec's rehearsal and the captain's yes are recorded; bin/fm-review-level.sh
 # owns which pull request that is, both proofs, and the refusal. It is asked
 # before anything is recorded, and again on a fresh read right before the forge's
-# merge command; only a change in the instant between the two is not seen.
+# merge command. A change in the instant between the two is not seen, nor one
+# made after the forge took the merge into a queue or to run later.
 # Reading that state needs gh and jq, and either one absent stops the merge before any
 # state is recorded. An attended --allow-red <check-name> may be passed once,
 # with the name as a separate argument; it waives only checks with that exact
@@ -719,7 +720,7 @@ fi
 # head their fix check passed on: that commit becomes the expected head, so a
 # push after the pass makes the forge's head match refuse.
 FIX_CHECK_RECORD="$STATE/$ID.fix-check"
-[ -f "$FIX_CHECK_RECORD" ] || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
+[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx 'required=1' "$FIX_CHECK_RECORD" 2>/dev/null || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
 if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
@@ -1579,14 +1580,11 @@ merge_supplied_text() {  # <merge args...>
 }
 
 # The review level's gate (bin/fm-review-level.sh). A home where no spec is at
-# the heavy level with its closing merge ahead reads nothing more from the forge.
-HEAVY_CLOSED=
-require_review_level() {  # <early|last> <merge args...>
-  local text repo='' status=0 settle=
-  [ "$1" != early ] || settle=--settle
-  shift
-  HEAVY_CLOSED=
-  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" any-heavy ${settle:+"$settle"} || return 0
+# the heavy level reads nothing more from the forge, and one whose heavy specs
+# are all closed reads only that.
+require_review_level() {  # <merge args...>
+  local text repo='' status=0
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" any-heavy || return 0
   [ "$PROVIDER" != github ] || [ "$PR_HOST" != github.com ] || repo="$PR_OWNER/$PR_REPO"
   text=$(mktemp "${TMPDIR:-/tmp}/fm-pr-merge-text.XXXXXX") || return 1
   if ! ( set -o pipefail; pr_text && merge_supplied_text "$@" ) > "$text"; then
@@ -1594,7 +1592,7 @@ require_review_level() {  # <early|last> <merge args...>
     echo "error: refusing to merge $URL: a spec here is at the heavy review level, and the pull request's text could not be read to tell whether this merge closes it" >&2
     return 1
   fi
-  HEAVY_CLOSED=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" gate "$ID" "$URL" "$text" "$repo") || status=$?
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" gate "$ID" "$URL" "$text" "$repo" || status=$?
   rm -f "$text"
   return "$status"
 }
@@ -1884,7 +1882,7 @@ away_status=0
 require_current_away_authority || away_status=$?
 [ "$away_status" -eq 0 ] || exit "$away_status"
 require_recorded_pr_identity || exit 1
-require_review_level early "$@" || exit 1
+require_review_level "$@" || exit 1
 record_pr_metadata || exit 1
 require_released_captain_hold || exit 1
 
@@ -1944,7 +1942,7 @@ case "$PROVIDER" in
       fi
       github_update_behind_branch || exit 1
     fi
-    require_review_level last "$@" "${merge_args[@]+"${merge_args[@]}"}" || exit 1
+    require_review_level "$@" "${merge_args[@]+"${merge_args[@]}"}" || exit 1
     merge_status=0
     merge_output=$(gh pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" \
       --match-head-commit "$FM_PR_MERGE_HEAD" \
@@ -2004,7 +2002,7 @@ case "$PROVIDER" in
     if [ "$FM_PR_AWAY_POSTURE" = true ]; then
       gitlab_merge_args=(--auto-merge=false)
     fi
-    require_review_level last "$@" || exit 1
+    require_review_level "$@" || exit 1
     GITLAB_HOST="$FM_PR_HOST" glab mr merge "$PR_NUMBER" -R "$PROJECT_URL" \
       --sha "$FM_PR_MERGE_HEAD" --yes "$@" "${gitlab_merge_args[@]+"${gitlab_merge_args[@]}"}" || merge_status=$?
     if [ "$merge_status" -ne 0 ]; then
@@ -2037,7 +2035,7 @@ case "$PROVIDER" in
     # against a real instance), matching --match-head-commit/--sha above. tea
     # exposes no such flag on its own merge subcommand, so the API is called
     # directly through "tea api" instead.
-    require_review_level last "$@" || exit 1
+    require_review_level "$@" || exit 1
     merge_output=$(tea api --login "$FORGEJO_LOGIN" --repo "$PR_OWNER/$PR_REPO" \
       -X POST "/repos/{owner}/{repo}/pulls/$PR_NUMBER/merge" \
       -f "Do=$forgejo_method" -f "head_commit_id=$FM_PR_MERGE_HEAD" 2>&1) || true
@@ -2078,11 +2076,6 @@ esac
 # Reached only after the forge confirmed the merge landed: set -e exits on a
 # refused or failed merge above, and a queued forge merge exits without an
 # outcome while its existing poll remains armed.
-# A heavy spec whose closing merge landed stops costing other merges a read.
-while IFS= read -r spec; do
-  [ -z "$spec" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-moves.sh" shipped "$spec" \
-    || printf 'warning: could not note that %s has shipped\n' "$spec" >&2
-done <<< "$HEAVY_CLOSED"
 outcome_rc=0
 fm_merge_outcome_report "$FM_HOME" "$STATE" "$ID" "$URL" self \
   "${FM_PR_MERGE_AUTHORITY:-}" || outcome_rc=$?

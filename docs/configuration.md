@@ -290,7 +290,7 @@ GPT reviews every pull request a Claude model builds, at every level, through th
 
 The Bridge sets it with a `level` [move](#bridge-move-notes), and a spec with none is at `standard`.
 The level is read as each round is handed over and again at the merge.
-Raising it is taken until the spec's issue is closed, and again if the issue is reopened; lowering it is refused once the first review has started, which is when its first reviewer is launched or its first findings are handed over.
+Raising it is taken until the spec's issue is closed; lowering it is refused once the first review has started, which is when its first reviewer is launched or its first findings are handed over.
 
 `bin/fm-pr-merge.sh` refuses the pull request that closes a heavy spec until both proofs are recorded, and names each one that is missing:
 
@@ -306,7 +306,9 @@ When the spec lives in another repository than its pull request, the spec record
 Closing words are read in the pull request's title, description, commits and linked issues, and in the subject and body the merge command itself supplies.
 The gate runs before anything is recorded and again on a fresh read right before the forge's merge command.
 A level, spec or proof that cannot be read refuses that merge with the reason.
-While a heavy spec is open, a pull request whose text cannot be read is refused too; a spec lowered, closed or landed costs other pull requests nothing.
+Heavy applies for as long as GitHub does not say the spec's issue is closed, read at each merge, and applies again if the issue is reopened; an issue that cannot be read counts as open.
+While a heavy spec is open, a pull request whose text cannot be read is refused too; a spec lowered or closed costs other pull requests nothing but the read of its issue.
+A level raised after the forge has taken a merge into its queue, or to run later, does not stop that merge: firstmate's own merge step is over by then.
 `bin/fm-review-level.sh` owns the gate and the rehearsal's record.
 
 ### Mate status job (state/bridge-status.json)
@@ -951,6 +953,8 @@ When round two, or round one at the `light` level, has a critical finding, its f
 A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
 A failed fix goes back once, as `F<round>.<k>` lines under a `## Review round <round> fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
 At the other levels, round one's critical fixes need the same check only when no round two follows: `bin/fm-pr-merge.sh` refuses until round two is handed over or `bin/fm-session-runner.sh fix-check <task-id>` passes.
+A home whose worker settings give the build no reviewer that can run the check is not held to it, and the handover says so.
+When round one had a critical finding, every `partial:` finding of round two counts as critical, so its last correction is checked too.
 `bin/fm-fix-check-lib.sh` owns the check, its record, and its answers.
 
 ### Pi sessions
