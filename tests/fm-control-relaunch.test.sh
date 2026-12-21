@@ -1658,10 +1658,17 @@ test_bridge_moves_hold_for_a_relaunch() {
   echo "spec=acme/widgets#42" >> "$dir/home/state/$id.meta"
   printf '%s\n' '{"default": [{"harness": "claude", "model": "claude-opus-5-5"}]}' > "$dir/home/config/crew-dispatch.json"
   FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
-    "$ROOT/bin/fm-moves.sh" record mv-a account acme/widgets#42 --value "$dir/second" >/dev/null || fail "account move not recorded"
+    "$ROOT/bin/fm-moves.sh" record mv-a account acme/widgets#42 --value second >/dev/null || fail "account move not recorded"
   FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
     "$ROOT/bin/fm-moves.sh" record mv-m model acme/widgets#42 --value claude-opus-5-5 >/dev/null || fail "model move not recorded"
+  jq -n --arg a "$dir/first" --arg b "$dir/second" --argjson now "$(date +%s)" '{state: "ok", best: 80, checked_at: $now, accounts: [
+    {account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), error: null}, {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), error: null}]}' \
+    > "$dir/home/state/claude-limits.json"
   out=$(run_control "$dir" "$id" relaunch --note "moves"); rc=$?
+  [ "$rc" -ne 0 ] || fail "a relaunch onto a picked account under the start floor should refuse"
+  assert_contains "$out" "account second has 6% of its week left" "and say why"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/first" ] || fail "the refused relaunch should change nothing"
+  out=$(run_control "$dir" "$id" relaunch --note "moves" --despite-limits); rc=$?
   expect_code 0 "$rc" "a relaunch of a spec with moves should succeed"$'\n'"$out"
   [ "$(meta_field "$dir" "$id" account)" = "$dir/second" ] || fail "the relaunch should take the account the move set"
   [ "$(meta_field "$dir" "$id" model)" = claude-opus-5-5 ] || fail "the relaunch should take the model the move set"

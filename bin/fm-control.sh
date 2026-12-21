@@ -104,8 +104,9 @@
 #              declared one, checked here the same way.
 #              A model or account the Bridge's moves set on the task's spec
 #              (bin/fm-moves.sh launch) replaces the relaunch's model and
-#              account, and a setting it cannot carry refuses here, before the
-#              old agent stops.
+#              account, and a setting it cannot carry, or an account under the
+#              start floor without --despite-limits, refuses here, before the
+#              old agent stops. A review of the spec keeps its own.
 #              A ship or scout relaunched onto Claude in a home that declares
 #              config/claude-accounts reads the Claude limits gate
 #              (bin/fm-claude-limits-lib.sh) after those checks: while it reads
@@ -1375,11 +1376,14 @@ resolve_relaunch_profile() {
   # The model and account the Bridge's moves set on the task's spec hold for
   # every launch of it (bin/fm-moves.sh launch); a setting this relaunch
   # cannot carry refuses here, before the running agent is stopped.
-  local moves_spec moves_launch moves_model moves_account
+  # They are the builder's: a review of the spec keeps its own model and account.
+  local moves_spec moves_launch moves_model moves_account despite=
+  [ "$DESPITE_LIMITS" = 0 ] || despite=--despite-limits
   moves_spec=$(fm_meta_get "$META" spec 2>/dev/null) || moves_spec=
+  [ -z "$(fm_meta_get "$META" review_of_task 2>/dev/null)" ] || moves_spec=
   if [ -n "$moves_spec" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -f "$STATE/moves.json" ]; then
     moves_launch=$(FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
-      "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT") \
+      "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT" ${despite:+"$despite"}) \
       || die "task $ID stays as it is: the Bridge's moves for $moves_spec cannot apply to this relaunch (reason above)"
     moves_model=$(printf '%s\n' "$moves_launch" | sed -n 's/^model=//p')
     moves_account=$(printf '%s\n' "$moves_launch" | sed -n 's/^account=//p')

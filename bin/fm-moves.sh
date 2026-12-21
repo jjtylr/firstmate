@@ -9,7 +9,7 @@
 #
 # Usage:
 #   fm-moves.sh record <move-id> <kind> <spec-or-project> [--value <v>] [--rev <N>] [--specs <#a,#b,...>]
-#       kind is order, sooner, park, unpark, model or account. Prints
+#       kind is order, sooner, park, unpark, model, account or level. Prints
 #       `received`, `refused <reason>`, or `duplicate`. A move id already
 #       recorded changes nothing. An order for a project whose standing
 #       revision is the same or newer is refused as old. A model is allowed
@@ -18,7 +18,9 @@
 #       gives it (resolve_account turns it into config/claude-accounts' own
 #       entry; an op:// reference is never recorded, shown or refused with its
 #       text); a model and an account set on one spec must go together (the
-#       model runs on claude).
+#       model runs on claude); a level is one of `choices.levels`. Raising a
+#       spec's level is taken until the spec has shipped, and lowering it only
+#       before the spec's first review starts.
 #   fm-moves.sh made <move-id> [--hold-item <task-id>]
 #   fm-moves.sh refused <move-id> <reason>
 #       Mark a move. Both are idempotent for a move already in that state, and
@@ -38,16 +40,28 @@
 #       every home that refreshes its holds tells the Bridge it takes moves).
 #   fm-moves.sh retire-park <park-move-id>
 #       Note that a park's hold has been lifted, so a later unpark leaves it alone.
-#   fm-moves.sh setting <owner/repo#N> <model|account>
+#   fm-moves.sh setting <owner/repo#N> <model|account|level>
 #       The value in force for every later launch of that spec, the first
 #       included (the latest move that was not refused), or nothing.
-#   fm-moves.sh launch <owner/repo#N> <harness> <model> <account>
+#   fm-moves.sh level <owner/repo#N> [--apply]
+#       The spec's review level: light, standard or heavy, and standard when no
+#       level move stands. --apply also marks an open level move made, for a
+#       review round that has just used it. A record that cannot be read exits 1.
+#   fm-moves.sh review-started <owner/repo#N>
+#       Note that the spec's first review has started (kept from then on).
+#   fm-moves.sh floor <owner/repo#N>
+#       Exits 0 and prints why when the account the spec's moves set is under
+#       the start floor (bin/fm-claude-limits-lib.sh); exits 1 when it is not.
+#   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits]
 #       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
 #       relaunched). Prints `model=<m>` and `account=<a>`: the values the
 #       spec's moves set, else the ones given (either may be empty). Refuses
 #       (exit 1, reason on stderr) a set model the dispatch rules do not run on
 #       <harness>, a set account on a harness other than claude, and a setting
-#       that is no longer allowed. The account printed is the list's own entry. Marks the open setting moves made.
+#       that is no longer allowed. The account printed is the list's own entry. Marks the open setting moves made,
+#       a level move with them. Exits 75, changing nothing, when the set
+#       account is under the start floor: the build waits for the captain's
+#       choice and never moves to another account. --despite-limits skips that check.
 #   fm-moves.sh list [--state received|made|refused] [--kind <kind>]
 #       The moves, one JSON object per line.
 #   fm-moves.sh order <owner/repo>
@@ -57,10 +71,11 @@
 # "specs":[...],"move":"<id>","used_rev":N|null}}}. Each move has id, kind,
 # spec, project, state (received, made or refused), repo, at (when it last changed), received_at, applied_at (or
 # null), reason (or null), seq, and its kind's fields (value, rev, specs,
-# hold_item). When the home's lists give something to choose, the document also
-# carries "choices":{"models":[...],"accounts":[{"id","name","models":[...]}]}
-# (docs/configuration.md "Bridge move notes"); every write refreshes it, and a
-# home with a missing, unreadable or empty list has none. Written atomically under a lock, so a handler and main's dispatch
+# hold_item). It also carries "choices":{"levels":[...]}, with "models":[...]
+# and "accounts":[{"id","name","models":[...]}] beside it when the home's lists
+# give something to choose (docs/configuration.md "Bridge move notes"); every
+# write refreshes it. "reviews":{"<owner/repo#N>":<UTC>} holds when each spec's
+# first review started. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
 # Exit status: 0 done; 1 the operation was refused or failed (reason on stderr); 2 usage.
@@ -71,12 +86,19 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-$FM_ROOT}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 FILE="$STATE/moves.json"
 
 command -v jq >/dev/null 2>&1 || { echo "fm-moves: jq is required" >&2; exit 1; }
 # shellcheck source=bin/fm-wake-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-claude-limits-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 die() { printf 'fm-moves: %s\n' "$*" >&2; exit 1; }
@@ -107,7 +129,7 @@ load() {  # print the current document
 store() {
   local tmp="$FILE.tmp.$$" choices ids
   [ -n "${1:-}" ] || die "refusing to write an empty document to $FILE"
-  choices=$(choices_json)
+  choices=$(choices_json) || die "could not list this home's choices"
   # An account move recorded before ids existed holds the list's own entry;
   # the file keeps only the id.
   ids=$(account_table | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | {key: .[1], value: .[0]}) | from_entries')
@@ -206,11 +228,70 @@ resolve_account() {  # <id> [legacy]
   printf '%s is not an account id this home offers' "$shown"; return 1
 }
 
+# The review levels this home can follow, lowest first. Heavy ends in the
+# captain's yes on a Bridge card, which only a home with config/bridge-signals
+# can record (bin/fm-captain-hold.sh), so no other home offers it.
+levels() {
+  printf 'light\nstandard\n'
+  [ ! -e "$CONFIG/bridge-signals" ] || printf 'heavy\n'
+}
+
+level_rank() {
+  case "$1" in light) printf 1 ;; standard) printf 2 ;; heavy) printf 3 ;; *) return 1 ;; esac
+}
+
+refuse_level() {  # <value> -> reason on stdout when refused
+  if ! level_rank "$1" >/dev/null; then
+    printf 'not a review level; the levels are light, standard and heavy'
+  elif ! levels | grep -qx -- "$1"; then
+    printf 'this home cannot follow %s: it has no config/bridge-signals, so it cannot record the yes %s ends in' "$1" "$1"
+  fi
+}
+
+# Whether the spec's first review has started: noted in the record, or, for a
+# review from before the record noted it, seen in this home's task records.
+review_started() {  # <document> <spec>
+  local meta id
+  printf '%s' "$1" | jq -e --arg s "$2" \
+    '(.reviews // {}) | keys | any(ascii_downcase == ($s | ascii_downcase))' >/dev/null 2>&1 && return 0
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    sed -n 's/^spec=//p' "$meta" | head -n 1 | grep -qixF -- "$2" || continue
+    grep -q '^review_of_task=.' "$meta" && return 0
+    id=$(basename "$meta" .meta)
+    [ ! -f "$DATA/$id/review-1.md" ] || return 0
+  done
+  return 1
+}
+
+# Raising a level is taken until the last merge, which closes the spec's issue;
+# lowering it only before the first review. The issue is read only when both
+# matter, and one that cannot be read refuses nothing.
+refuse_level_change() {  # <document> <spec> <value> -> reason on stdout when refused
+  local current from to
+  current=$(level_of "$1" "$2")
+  from=$(level_rank "$current") && to=$(level_rank "$3") || return 0
+  [ "$from" != "$to" ] && review_started "$1" "$2" || return 0
+  if [ "$to" -lt "$from" ]; then
+    printf 'the first review of %s has started, so its level stays %s and can only be raised' "$2" "$current"
+  elif [ "$(GH_HOST=github.com fm_run_timed 15 gh api "repos/${2%%#*}/issues/${2##*#}" --jq .state 2>/dev/null)" = closed ]; then
+    printf '%s has shipped, so its level can no longer change' "$2"
+  fi
+}
+
 # What a move may name, from the same lists and checks a move is judged by: the
-# build models config/crew-dispatch.json allows (never a Fable one) and each
-# account with the models the dispatch rules run on claude. Prints nothing when
-# either list is missing, unreadable or empty, so no partial promise is made.
+# review levels this home follows, and the build models config/crew-dispatch.json allows (never a Fable one) and each
+# account with the models the dispatch rules run on claude. The levels need
+# neither list; models and accounts are left out together when either list is
+# missing, unreadable or empty, so no partial promise is made.
 choices_json() {
+  local lists
+  lists=$(list_choices_json)
+  [ -n "$lists" ] || lists='{}'
+  levels | jq -Rnc --argjson lists "$lists" '$lists + {levels: [inputs]}'
+}
+
+list_choices_json() {
   local m models='' claude='' rows
   [ -f "$CONFIG/crew-dispatch.json" ] || return 0
   while IFS= read -r m; do
@@ -261,7 +342,7 @@ cmd_record() {
       case "$rev" in ''|*[!0-9]*) die "order needs --rev <N>" ;; esac
       project=$target
       ;;
-    sooner|park|unpark|model|account)
+    sooner|park|unpark|model|account|level)
       valid_spec "$target" || die "$kind names a spec owner/repo#N, got: $target"
       spec=$target project=${target%%#*}
       ;;
@@ -270,22 +351,24 @@ cmd_record() {
   case "$kind" in
     model) reason=$(refuse_model "$value") ;;
     account) got=$(resolve_account "$value") || reason=$got ;;
+    level) reason=$(refuse_level "$value") ;;
   esac
   # A value that could be a secret reference is never kept in the record.
   case "$kind:$value" in
-    account:*[!A-Za-z0-9.-]*|model:*://*) value='' ;;
+    account:*[!A-Za-z0-9.-]*|model:*://*|level:*[!a-z]*) value='' ;;
   esac
   lock
   doc=$(load) || exit 1
+  if printf '%s' "$doc" | jq -e --arg id "$id" '.moves | any(.id == $id)' >/dev/null; then
+    printf 'duplicate\n'
+    return 0
+  fi
   if [ -z "$reason" ]; then
     case "$kind" in
       model) reason=$(refuse_pair "$value" "$(setting_of "$doc" "$spec" account)") ;;
       account) reason=$(refuse_pair "$(setting_of "$doc" "$spec" model)" "$value") ;;
+      level) reason=$(refuse_level_change "$doc" "$spec" "$value") ;;
     esac
-  fi
-  if printf '%s' "$doc" | jq -e --arg id "$id" '.moves | any(.id == $id)' >/dev/null; then
-    printf 'duplicate\n'
-    return 0
   fi
   if [ "$kind" = order ]; then
     local standing
@@ -425,14 +508,68 @@ cmd_retire_park() {  # <park-move-id>: its hold is lifted, so no later unpark li
   store "$doc"
 }
 
-setting_of() {  # <document> <spec> <model|account>: the value in force, or nothing
+setting_of() {  # <document> <spec> <model|account|level>: the value in force, or nothing
   printf '%s' "$1" | jq -r --arg s "$2" --arg k "$3" \
     '[.moves[] | select(.kind == $k and .spec == $s and .state != "refused")] | sort_by(.seq) | last | .value // empty'
 }
 
+# The spec's review level. GitHub reads a repository name in any case, and a
+# pull request may spell it another way than the note did, so this does too.
+level_of() {  # <document> <spec>
+  printf '%s' "$1" | jq -r --arg s "$2" \
+    '[.moves[] | select(.kind == "level" and (.spec | ascii_downcase) == ($s | ascii_downcase) and .state != "refused")]
+     | sort_by(.seq) | last | .value // "standard"'
+}
+
+cmd_level() {
+  local spec=${1:-} apply=0 doc level out
+  case "$#:${2:-}" in 1:) ;; 2:--apply) apply=1 ;; *) usage >&2; exit 2 ;; esac
+  valid_spec "$spec" || die "level names a spec owner/repo#N, got: $spec"
+  if [ "$apply" = 1 ] && [ -s "$FILE" ]; then lock; else apply=0; fi
+  doc=$(load) || exit 1
+  level=$(level_of "$doc" "$spec") || level=
+  level_rank "$level" >/dev/null || die "the level of $spec could not be read from $FILE"
+  if [ "$apply" = 1 ]; then
+    out=$(printf '%s' "$doc" | jq -c --arg s "$spec" --arg at "$(now)" '
+      .moves |= map(if .kind == "level" and .state == "received" and (.spec | ascii_downcase) == ($s | ascii_downcase)
+                    then .state = "made" | .applied_at = $at | .reason = null else . end)') || die "could not mark the level made"
+    [ "$out" = "$(printf '%s' "$doc" | jq -c .)" ] || store "$out"
+  fi
+  printf '%s\n' "$level"
+}
+
+cmd_review_started() {
+  local doc out
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  valid_spec "$1" || die "review-started names a spec owner/repo#N, got: $1"
+  lock
+  doc=$(load) || exit 1
+  out=$(printf '%s' "$doc" | jq -c --arg s "$1" --arg at "$(now)" '.reviews[$s] //= $at') || die "could not note the review"
+  store "$out"
+}
+
+# Why the account set on a spec is too low to start a session on, by this
+# home's last reading of it; returns 1 when it is not known to be.
+account_low() {  # <account id> <entry>
+  local low
+  low=$(fm_claude_limits_account_low "$STATE" "$CONFIG" "$2") || return 1
+  printf 'account %s has %s%% of its week left, under the %s%% a start needs, until about %s' \
+    "$1" "${low%% *}" "$FM_CLAUDE_LIMITS_LINE" "$(fm_claude_limits_central "${low#* }")"
+}
+
+cmd_floor() {
+  local doc id entry
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  [ -s "$FILE" ] || return 1
+  doc=$(load) || exit 1
+  id=$(setting_of "$doc" "$1" account)
+  [ -n "$id" ] && entry=$(resolve_account "$id" legacy) || return 1
+  account_low "$id" "$entry"
+}
+
 cmd_setting() {
   [ "$#" -eq 2 ] || { usage >&2; exit 2; }
-  case "$2" in model|account) ;; *) die "setting is model or account: $2" ;; esac
+  case "$2" in model|account|level) ;; *) die "setting is model, account or level: $2" ;; esac
   local doc
   doc=$(load) || exit 1
   setting_of "$doc" "$1" "$2"
@@ -440,9 +577,9 @@ cmd_setting() {
 
 # The launch of a spec's worker, fresh or relaunched, applies the model and
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
-cmd_launch() {  # <spec> <harness> <model> <account>
-  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} doc set_model set_account harnesses reason out ids entry
-  [ "$#" -eq 4 ] || { usage >&2; exit 2; }
+cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
+  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low doc set_model set_account harnesses reason out ids entry
+  case "$#:${5:-}" in 4:|5:--despite-limits) ;; *) usage >&2; exit 2 ;; esac
   valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
   [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
   lock
@@ -462,11 +599,15 @@ cmd_launch() {  # <spec> <harness> <model> <account>
   if [ -n "$set_account" ]; then
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
     entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
+    if [ -z "${5:-}" ] && low=$(account_low "$set_account" "$entry"); then
+      printf 'fm-moves: %s waits: %s. Ask the captain on a card: wait for the reset, or pick another account. No other account is used without that pick\n' "$spec" "$low" >&2
+      exit 75
+    fi
     account=$entry
   fi
   # The setting is in force from this launch on, so its open move is made.
   ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
-    [["model", "account"][] as $k | [.moves[] | select(.kind == $k and .spec == $s and .state != "refused")]
+    [["model", "account", "level"][] as $k | [.moves[] | select(.kind == $k and .spec == $s and .state != "refused")]
      | sort_by(.seq) | last // empty | select(.state == "received") | .id]')
   if [ "$ids" != '[]' ]; then
     out=$(printf '%s' "$doc" | jq -c --argjson ids "$ids" --arg at "$(now)" '
@@ -508,6 +649,9 @@ case "${1:-}" in
   touch) shift; cmd_touch ;;
   retire-park) shift; cmd_retire_park "$@" ;;
   setting) shift; cmd_setting "$@" ;;
+  level) shift; cmd_level "$@" ;;
+  review-started) shift; cmd_review_started "$@" ;;
+  floor) shift; cmd_floor "$@" ;;
   launch) shift; cmd_launch "$@" ;;
   list) shift; cmd_list "$@" ;;
   order) shift; cmd_order "$@" ;;

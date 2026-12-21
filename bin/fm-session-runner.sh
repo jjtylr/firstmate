@@ -38,7 +38,7 @@
 # `Spec:` line) with the spec's Area (--area, else the brief's `Area:` line).
 # A planned build's round two holding a partial finding runs its fix sessions
 # one model up from the spec's builder, when the spec names one. A third round
-# is refused. It prints what it did and exits 1 with the reason when the round
+# is refused, and so is a second at the light review level (bin/fm-moves.sh level). It prints what it did and exits 1 with the reason when the round
 # cannot be taken. A spec build that is not run session by session takes the
 # same command: its round is recorded and its checklist written, and firstmate
 # sends that checklist to the worker.
@@ -49,7 +49,7 @@
 # changed the new copy and its number, which names the result
 # s<session>-<item>-recheck-<copy>.json.
 #
-# fix-check checks the fixes of review round two's critical findings at the
+# fix-check checks the fixes of the last review round's critical findings at the
 # pull request's head with a fresh reviewer (bin/fm-fix-check-lib.sh owns the
 # check, its record, and what a pass and a failure do). A pass run detached
 # finishes the run; firstmate runs it for a spec build run as one

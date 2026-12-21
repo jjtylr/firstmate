@@ -161,7 +161,10 @@
 #   axes chosen by firstmate at intake. A model or account the Bridge's moves
 #   set on the job's spec (bin/fm-moves.sh launch) replaces --model and
 #   --account on every launch of that spec, relaunches included, and a setting
-#   the launch cannot carry refuses it. They are only threaded into harnesses whose
+#   the launch cannot carry refuses it. A review (a brief with a "Review of:"
+#   line) keeps its own model and account. An account a move set that is under
+#   the start floor defers the spawn with exit 75, and no other account is used.
+#   Model and effort are only threaded into harnesses whose
 #   installed CLIs were verified to support that axis; unsupported axes are omitted
 #   from that harness's launch rather than guessed. Ultra is the explicit
 #   exception: bin/fm-harness.sh validate-native-effort owns its model scope;
@@ -3628,8 +3631,16 @@ fi
 # the dispatch match above, because a move is the captain's own later choice.
 if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && [ -f "$STATE/moves.json" ]; then
   MOVES_SPEC=
+  # They are the builder's: a review of the spec keeps its own model and
+  # account. A relaunch had its account's start floor read before the old agent
+  # was stopped (bin/fm-control.sh), so it is not read again here.
+  MOVES_DESPITE=
   if [ "$RELAUNCH" -eq 1 ]; then
-    MOVES_SPEC=$(fm_meta_get "$RELAUNCH_META" spec 2>/dev/null) || MOVES_SPEC=
+    MOVES_DESPITE=--despite-limits
+    [ -n "$(fm_meta_get "$RELAUNCH_META" review_of_task 2>/dev/null)" ] \
+      || MOVES_SPEC=$(fm_meta_get "$RELAUNCH_META" spec 2>/dev/null) || MOVES_SPEC=
+  elif fm_facts_read < "$DATA/$ID/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')"; then
+    :
   elif [ "$SPEC_SET" -eq 1 ]; then
     [ "$SPEC_ARG" = none ] || MOVES_SPEC=$SPEC_ARG
   else
@@ -3638,7 +3649,13 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && 
   [ -z "$MOVES_SPEC" ] || MOVES_SPEC=$(fm_facts_spec_norm "$MOVES_SPEC") || MOVES_SPEC=
   if [ -n "$MOVES_SPEC" ]; then
     MOVES_LAUNCH=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-      "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}") || {
+      "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}" ${MOVES_DESPITE:+"$MOVES_DESPITE"}) || {
+      MOVES_STATUS=$?
+      if [ "$MOVES_STATUS" -eq 75 ]; then
+        [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'limits\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
+        echo "deferred: the account picked for $MOVES_SPEC is too low to start on (reason above); task $ID was not launched and its backlog item stays queued" >&2
+        exit 75
+      fi
       echo "error: task $ID was not launched: the Bridge's moves for $MOVES_SPEC cannot apply to this launch (reason above)" >&2
       exit 1
     }
@@ -9709,6 +9726,13 @@ spawn_ledger_model_opts() {
   fi
   [ -z "$why" ] || printf '%s\n%s\n' --model-why "$why"
 }
+
+# The first review of a spec fixes how low its review level may go
+# (bin/fm-moves.sh), so its start is noted once the reviewer is running.
+if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-moves.sh" review-started "$SPEC" \
+    || echo "warning: could not note that the first review of $SPEC has started" >&2
+fi
 
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
 if [ -e "$CONFIG/fleet-ledger" ]; then

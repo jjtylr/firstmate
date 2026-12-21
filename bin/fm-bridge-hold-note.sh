@@ -31,6 +31,7 @@
 #   sooner <owner>/<repo>#N                   start this spec first among eligible specs
 #   park <owner>/<repo>#N / unpark <owner>/<repo>#N
 #   model <owner>/<repo>#N <model>            account <owner>/<repo>#N <account>
+#   level <owner>/<repo>#N light|standard|heavy
 # Each is recorded `received` in state/moves.json (bin/fm-moves.sh owns the
 # file) and main is woken with one `check: bridge-move` line; nothing is
 # started. Main's dispatch marks it made or refused. Park and unpark are made
@@ -75,7 +76,7 @@ message=$(printf '%s' "$text" | jq -r 'select(type == "object" and .kind == "not
 mid=$(printf '%s' "$text" | jq -r '.id // empty | tostring' 2>/dev/null) || mid=
 [ -n "$message" ] || exit "$NOT_MINE"
 first=$(printf '%s\n' "$message" | sed -n 1p)
-MOVE_RE='^[[:space:]]*(order|sooner|park|unpark|model|account)[[:space:]]+'
+MOVE_RE='^[[:space:]]*(order|sooner|park|unpark|model|account|level)[[:space:]]+'
 move_verb=
 verb='' spec='' extra=''
 if [[ $first =~ $MOVE_RE ]]; then
@@ -175,7 +176,7 @@ move_note() {  # <verb> <first line>
       target=${words[1]}
       res=$("$MOVES" record "$id" "$verb" "$target") || return 1
       ;;
-    model|account)
+    model|account|level)
       [ "${#words[@]}" -eq 3 ] || { echo "fm-bridge-hold-note: bad $verb note: $line" >&2; return 1; }
       target=${words[1]} value=${words[2]}
       res=$("$MOVES" record "$id" "$verb" "$target" --value "$value") || return 1

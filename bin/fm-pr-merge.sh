@@ -66,8 +66,11 @@
 # previous behavior: the live head read at verification is the matched value.
 # A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
 # scorer last accepted, and is refused until its run has finished. A task whose
-# review round two had critical findings (bin/fm-fix-check-lib.sh) expects the
+# last review round had critical findings (bin/fm-fix-check-lib.sh) expects the
 # head its fix check passed on, and is refused until that check passes.
+# The pull request that closes a spec at the heavy review level is refused until
+# the spec's rehearsal and the captain's yes are recorded; bin/fm-review-level.sh
+# owns which pull request that is, both proofs, and the refusal.
 # Reading that state needs gh and jq, and either one absent stops the merge before any
 # state is recorded. An attended --allow-red <check-name> may be passed once,
 # with the name as a separate argument; it waives only checks with that exact
@@ -710,19 +713,21 @@ if [ -f "$CLIMB_RECORD" ] && grep -qx 'climb=1' "$CLIMB_RECORD"; then
   EXPECTED_HEAD=$climb_rev
 fi
 
-# Review round two's critical fixes (bin/fm-fix-check-lib.sh) land only at the
+# The last review round's critical fixes (bin/fm-fix-check-lib.sh) land only at the
 # head their fix check passed on: that commit becomes the expected head, so a
 # push after the pass makes the forge's head match refuse.
 FIX_CHECK_RECORD="$STATE/$ID.fix-check"
 if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
+  fix_round=two
+  ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
   if [ "$fix_state" = stopped ]; then
-    echo "error: task $ID stopped after review round two's critical fixes failed their fix check twice; refusing" >&2
+    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice; refusing" >&2
     exit 1
   fi
   if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then
-    echo "error: task $ID's review round two had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID; refusing" >&2
+    echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID; refusing" >&2
     exit 1
   fi
   if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$fix_head" ]; then
@@ -730,7 +735,7 @@ if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
     exit 1
   fi
   EXPECTED_HEAD=$fix_head
-  EXPECTED_HEAD_WHY="the fix check of review round two passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
+  EXPECTED_HEAD_WHY="the fix check of review round $fix_round passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
 fi
 
 # Reading the merge request state needs both tools. Report them together and
@@ -1527,6 +1532,40 @@ record_pr_metadata() {
   }
 }
 
+# The title, description and commit messages of the change, where a closing
+# word can stand, and a closing line for each issue GitHub has linked to it by
+# hand. Fails when the forge cannot be read.
+pr_text() {
+  case "$PROVIDER" in
+    github)
+      gh pr view "$URL" --json title,body,commits,closingIssuesReferences \
+        --jq '.title, .body, (.commits[]? | .messageHeadline, .messageBody),
+          (.closingIssuesReferences[]? | "Closes \(.repository.owner.login)/\(.repository.name)#\(.number)")' 2>/dev/null ;;
+    gitlab)
+      GITLAB_HOST="$FM_PR_HOST" glab mr view "$PR_NUMBER" -R "$PROJECT_URL" -F json 2>/dev/null | jq -er '.title, .description // ""' ;;
+    forgejo)
+      tea api --login "$FORGEJO_LOGIN" --repo "$PR_OWNER/$PR_REPO" "/repos/{owner}/{repo}/pulls/$PR_NUMBER" 2>/dev/null \
+        | jq -er '.title, .body // ""' ;;
+  esac
+}
+
+# The review level's gate (bin/fm-review-level.sh). A home where no spec is at
+# the heavy level reads nothing more from the forge.
+require_review_level() {
+  local text repo='' status=0
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" any-heavy || return 0
+  [ "$PROVIDER" != github ] || [ "$PR_HOST" != github.com ] || repo="$PR_OWNER/$PR_REPO"
+  text=$(mktemp "${TMPDIR:-/tmp}/fm-pr-merge-text.XXXXXX") || return 1
+  if ! ( set -o pipefail; pr_text ) > "$text"; then
+    rm -f "$text"
+    echo "error: refusing to merge $URL: a spec here is at the heavy review level, and the pull request's text could not be read to tell whether this merge closes it" >&2
+    return 1
+  fi
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-level.sh" gate "$ID" "$URL" "$text" "$repo" || status=$?
+  rm -f "$text"
+  return "$status"
+}
+
 require_released_captain_hold() {
   local hold_status=0
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
@@ -1812,6 +1851,7 @@ away_status=0
 require_current_away_authority || away_status=$?
 [ "$away_status" -eq 0 ] || exit "$away_status"
 require_recorded_pr_identity || exit 1
+require_review_level || exit 1
 record_pr_metadata || exit 1
 require_released_captain_hold || exit 1
 
