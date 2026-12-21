@@ -102,3 +102,5 @@ Risk: data
 - Session 1 (plan): read the spec and traced `bin/fm-brief.sh`, `bin/fm-spawn.sh`'s launch render, `fm_session_runner_mode`, the one-session stop, `_fm_sr_stop`, `_fm_sr_ledger_resumed` and `bin/fm-fleet-ledger.sh`'s waits; wrote this plan; built nothing.
 - Session 2 (item 1, claude-opus-5-5): built and tested item 1 as above.
 - Session 3 (item 2, claude-opus-5-5): built and tested item 2 as above.
+  `bin/fm-lint.sh --fast` passes on the five changed shell files; the whole-repo lint was stopped part way on firstmate's instruction.
+  `bin/fm-doc-audience-check.sh` fails on the unclassified `PROGRESS.md` that `main` already carries.

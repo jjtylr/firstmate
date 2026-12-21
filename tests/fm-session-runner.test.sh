@@ -1829,7 +1829,7 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   commit_at $((T0 + 700)) 'more work'
   run_task $((T0 + 800)) >/dev/null
   assert_equals "$(printf '%s\n%s' $((T0 + 300)) $((T0 + 700)))" "$(run_clears)" 'its own later progress clears it once'
-  # Firstmate's other stops keep needing go-on, whatever the job does.
+  # Firstmate's other stops keep their wait, whatever the job does.
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 'session 1 stopped with no Done-when checklist in a committed PROGRESS.md on fm/w1' $((T0 + 900))
   commit_at $((T0 + 1000)) 'work after a real stop'
   run_task $((T0 + 1100)) >/dev/null

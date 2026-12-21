@@ -1089,7 +1089,8 @@ _fm_sr_ledger_resumed() {
 # _fm_sr_ledger_recovered <state> <meta> <id>: clear the fm:run wait of a
 # shape stop (FM_SR_SHAPE_STOP_REASON) once the same job has made confirmed
 # progress, exactly once per stop. The job was never broken by that stop, so
-# its own progress is the recovery; every other stop keeps needing go-on.
+# its own progress is the recovery; every other stop keeps its
+# wait until the run goes on or finishes.
 # Confirmed progress is a branch tip commit, or a working or done line in the
 # task's status file, timed after the stop and at or after the launch of the
 # task's current spawn generation, so the event that made the stop, a failed
