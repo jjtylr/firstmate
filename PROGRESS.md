@@ -104,8 +104,21 @@ Risk: data
   Work (a commit or a `working` or `done` line) dated between the stop, or the current launch when later, and that turn's end is still required, but proves nothing by itself; `--at` and `recovered_at` are the turn's end.
   Decision: no new record or status format; when no such record exists (a harness that records no turns, a mismatch, a failed turn) the wait stays open.
   Decision: the wait clears at a turn's end, not mid-turn, because the busy record holds no earlier proof of work by that generation.
-  Known limit: commits and status lines name no writer, so an old worker's write inside a turn the replacement itself finishes still counts as that turn's work.
+  Superseded in part by round 2: work is now a commit recorded under the current launch, and status lines no longer count.
   Test: `test_late_old_worker_writes_never_clear_a_newer_wait`, seen failing on the old code first; `test_shape_stop_wait_clears_once_the_same_job_recovers` now supplies turn records.
+
+## Review round 2
+
+- [x] R2.1. A replacement's turn vouched for an old worker's late write
+  Every pane launch exports its `spawn_gen` as `FIRSTMATE_WORKER_GEN` beside the git hooks setting it already carried; firstmate's `post-commit` hook appends `<gen> <committer epoch> <commit>` to `state/<id>.git-hooks/fm-worker-commits`.
+  Recovery needs such a record under the current `spawn_gen`, on the task's branch, between the stop (or launch) and the end of a turn that worker finished.
+  Decision: an environment value, because a leftover process of an earlier launch keeps its own even after a relaunch replaces the hooks directory; the file lives in that directory, so relaunch and teardown already clear it.
+  Decision: status lines no longer count, since their format names no writer.
+  The wait stays open for a T3 or Bridge launch, a home that keeps AI trailers without the push guard, a launch from before this change, and a replacement that commits nothing.
+  Test: `test_replacement_turn_never_vouches_for_old_worker_writes`, seen failing on the old reader first; `test_launch_preserves_inherited_git_config` checks the launch passes the generation.
+- [x] R2.2. An interrupted Command Code run counted as a finished turn
+  `run-end` is off the accepted list, so a Command Code job leaves the wait open.
+  Test: `test_interrupted_command_code_run_leaves_the_wait_open`, seen failing first.
 
 ## Sessions
 

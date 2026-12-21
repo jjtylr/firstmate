@@ -1759,8 +1759,91 @@ worker_gen() {
 # turn_record <gen> <epoch> <state> <source> <event>: the busy record that generation wrote.
 turn_record() { printf 'v1 gen=%s seq=4 state=%s source=%s event=%s ts=%s\n' "$1" "$3" "$4" "$5" "$2" > "$STATE/w1.busy-state"; }
 
+# launch_worker <env-file>: install the task's git hooks and write the git
+# environment of the launch its record names, as bin/fm-spawn.sh does. A
+# process started under an earlier launch keeps that launch's file.
+launch_worker() {
+  (
+    unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+    "$ROOT/bin/fm-git-strip-ai-trailers.sh" install "$STATE/w1.git-hooks" "$WORKTREE" \
+      && "$ROOT/bin/fm-git-strip-ai-trailers.sh" env-file "$STATE/w1.git-hooks" "$1" "$(fm_meta_get "$STATE/w1.meta" spawn_gen)" \
+      && chmod u+w "$STATE/w1.git-hooks"  # so the fixture can be removed
+  ) || fail 'could not install the launch git hooks'
+}
+# commit_as <env-file> <epoch> <message>: a commit made by a process of that launch.
+commit_as() {
+  (
+    unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+    # shellcheck source=/dev/null
+    . "$1"
+    commit_at "$2" "$3"
+  ) || fail "could not commit: $3"
+}
+
+test_replacement_turn_never_vouches_for_old_worker_writes() {
+  local old=$TMP_ROOT/old-launch.sh new=$TMP_ROOT/new-launch.sh old_gen
+  reset
+  ledger_on
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
+  old_gen=$(fm_meta_get "$STATE/w1.meta" spawn_gen)
+  launch_worker "$old"
+  commit_as "$old" $((T0 + 30)) 'start'
+  fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=$old_gen" "first=$T0" open=1 outcome=running planned=1 phase=plan
+  FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
+  worker_gen g2
+  launch_worker "$new"
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 1100))
+  fm_session_runner_set "$STATE" w1 stop_kind=shape
+  # A leftover child of the old worker writes, then the replacement ends a normal turn that did no work.
+  printf 'working [at=%s]: late report from the old worker\n' $((T0 + 1200)) >> "$STATE/w1.status"
+  turn_record g2 $((T0 + 1210)) idle claude-hook stop
+  run_task $((T0 + 1220)) >/dev/null
+  assert_equals '' "$(run_clears)" "a stale status line is not the replacement's work"
+  commit_as "$old" $((T0 + 1250)) 'late commit from the old worker'
+  assert_equals "$old_gen" "$(tail -n 1 "$STATE/w1.git-hooks/fm-worker-commits" 2>/dev/null | cut -d' ' -f1)" 'the late commit is recorded under the old launch'
+  turn_record g2 $((T0 + 1300)) idle claude-hook stop
+  run_task $((T0 + 1310)) >/dev/null
+  assert_equals '' "$(run_clears)" "nor is a stale commit the replacement's work"
+  commit_at $((T0 + 1350)) 'a commit no launch claims'
+  turn_record g2 $((T0 + 1360)) idle claude-hook stop
+  run_task $((T0 + 1370)) >/dev/null
+  assert_equals '' "$(run_clears)" 'a commit with no recorded writer clears nothing'
+  # A commit the replacement made that is not on the task's branch is not its progress either.
+  git -C "$WORKTREE" checkout -q -b side
+  commit_as "$new" $((T0 + 1380)) 'side work'
+  git -C "$WORKTREE" checkout -q fm/w1
+  turn_record g2 $((T0 + 1390)) idle claude-hook stop
+  run_task $((T0 + 1395)) >/dev/null
+  assert_equals '' "$(run_clears)" "nor does work off the task's branch"
+  commit_as "$new" $((T0 + 1400)) 'the replacement works'
+  turn_record g2 $((T0 + 1450)) idle claude-hook stop
+  run_task $((T0 + 1460)) >/dev/null
+  run_task $((T0 + 1470)) >/dev/null
+  assert_equals $((T0 + 1450)) "$(run_clears)" "the replacement's own commit clears the wait once"
+  ledger_off
+  pass "ledger on: a replacement's turn never vouches for an old worker's writes"
+}
+
+test_interrupted_command_code_run_leaves_the_wait_open() {
+  local env_file=$TMP_ROOT/commandcode-launch.sh
+  reset commandcode
+  ledger_on
+  { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
+  launch_worker "$env_file"
+  fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=s$T0.1.1" "first=$T0" open=1 outcome=running planned=1 phase=plan
+  FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 100))
+  fm_session_runner_set "$STATE" w1 stop_kind=shape
+  commit_as "$env_file" $((T0 + 200)) 'work before the interrupt'
+  # The Command Code mod posts this same record for an interrupted run and a finished one.
+  turn_record g1 $((T0 + 300)) idle commandcode-mod run-end
+  run_task $((T0 + 310)) >/dev/null
+  assert_equals '' "$(run_clears)" 'a run that may have been interrupted clears nothing'
+  ledger_off
+  pass 'ledger on: an interrupted Command Code run leaves the wait open'
+}
+
 test_late_old_worker_writes_never_clear_a_newer_wait() {
-  local bad
+  local bad new=$TMP_ROOT/new-launch.sh
   reset
   ledger_on
   { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
@@ -1768,6 +1851,7 @@ test_late_old_worker_writes_never_clear_a_newer_wait() {
   fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=s$T0.1.1" "first=$T0" open=1 outcome=running planned=1 phase=plan
   FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
   worker_gen g2
+  launch_worker "$new"
   turn_record g2 $((T0 + 1001)) busy claude-hook user-prompt-submit
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 1100))
   fm_session_runner_set "$STATE" w1 stop_kind=shape
@@ -1778,7 +1862,8 @@ test_late_old_worker_writes_never_clear_a_newer_wait() {
   commit_at $((T0 + 1250)) 'late commit from the old worker'
   run_task $((T0 + 1260)) >/dev/null
   assert_equals '' "$(run_clears)" 'nor does its late commit'
-  # Records that do not show a turn the replacement finished after the stop.
+  # Records that do not show a turn the replacement finished after its own work.
+  commit_as "$new" $((T0 + 1260)) 'the replacement works'
   for bad in \
     "g1 $((T0 + 1300)) idle claude-hook stop" \
     "g2 $((T0 + 1050)) idle claude-hook stop" \
@@ -1800,7 +1885,7 @@ test_late_old_worker_writes_never_clear_a_newer_wait() {
   printf 'busy_gen=g2\n' >> "$STATE/w1.meta"
   # The replacement reports, commits and finishes its turn.
   printf 'working [at=%s]: item done\n' $((T0 + 1500)) >> "$STATE/w1.status"
-  commit_at $((T0 + 1550)) 'the replacement works'
+  commit_as "$new" $((T0 + 1550)) 'the replacement works on'
   turn_record g2 $((T0 + 1600)) idle claude-hook stop
   run_task $((T0 + 1610)) >/dev/null
   run_task $((T0 + 1620)) >/dev/null
@@ -1810,7 +1895,7 @@ test_late_old_worker_writes_never_clear_a_newer_wait() {
   fm_session_runner_set "$STATE" w1 stop_kind=shape
   turn_record g2 $((T0 + 1800)) idle claude-hook stop
   run_task $((T0 + 1810)) >/dev/null
-  commit_at $((T0 + 1900)) 'a commit after that turn ended'
+  commit_as "$new" $((T0 + 1900)) 'a commit after that turn ended'
   run_task $((T0 + 1910)) >/dev/null
   assert_equals $((T0 + 1600)) "$(run_clears)" 'a turn with no work in it clears nothing, and later work cannot join it'
   ledger_off
@@ -1818,13 +1903,14 @@ test_late_old_worker_writes_never_clear_a_newer_wait() {
 }
 
 test_shape_stop_wait_clears_once_the_same_job_recovers() {
-  local calls
+  local calls old=$TMP_ROOT/old-launch.sh new=$TMP_ROOT/new-launch.sh
   # A shape stop recorded before the stop carried its time: the run record
   # holds only the reason, and the ledger its build.stopped row and fm:run wait.
   reset
   ledger_on
   { printf '# Task\n> Build shape: one session — small\n'; fm_session_runner_brief_section fm/w1 forced; } > "$DATA/w1/launch-brief.md"
-  commit_at $((T0 + 30)) 'start'
+  launch_worker "$old"
+  commit_as "$old" $((T0 + 30)) 'start'
   fm_session_runner_set "$STATE" w1 session=1 "started=$T0" base=- "gen=s$T0.1.1" "first=$T0" open=1 outcome=running planned=1 phase=plan
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 "$FM_SR_SHAPE_STOP_REASON" $((T0 + 120))
   fm_session_runner_set "$STATE" w1 stop_at=
@@ -1841,11 +1927,12 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   run_task $((T0 + 300)) >/dev/null
   assert_equals '' "$(run_clears)" 'a failed relaunch clears nothing'
   # A worker of the earlier launch keeps going after the stop, then firstmate relaunches.
-  commit_at $((T0 + 900)) 'stale worker'
+  commit_as "$old" $((T0 + 900)) 'stale worker'
   printf 'working [at=%s]: still going\n' $((T0 + 950)) >> "$STATE/w1.status"
   turn_record g1 $((T0 + 960)) idle claude-hook stop
   FM_TEST_NEXT_START=$((T0 + 1000)) "$CONTROL" w1 relaunch >/dev/null
   worker_gen g2
+  launch_worker "$new"
   calls=$(relaunches)
   run_task $((T0 + 1010)) >/dev/null
   assert_equals '' "$(run_clears)" "the earlier launch's progress clears nothing"
@@ -1855,7 +1942,7 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   run_task $((T0 + 1030)) >/dev/null
   assert_equals '' "$(run_clears)" "another job's progress clears nothing"
   # The same job, recovered, makes progress.
-  commit_at $((T0 + 1100)) 'recovered work'
+  commit_as "$new" $((T0 + 1100)) 'recovered work'
   turn_record g2 $((T0 + 1150)) idle claude-hook stop
   run_task $((T0 + 1200)) >/dev/null
   assert_equals $((T0 + 1150)) "$(run_clears)" 'confirmed progress clears the wait once, timed by the turn that made it'
@@ -1881,13 +1968,14 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   reset
   ledger_on
   printf '# Task\n> Build shape: one session — small\n%s\n' "$FM_SESSION_RUNNER_LINE" > "$DATA/w1/launch-brief.md"
-  commit_at $((T0 + 30)) 'start'
+  launch_worker "$old"
+  commit_as "$old" $((T0 + 30)) 'start'
   assert_equals one-session "$(run_task $((T0 + 120)))" 'a legacy brief still stops on the shape'
   assert_equals shape "$(rec stop_kind)" 'the stop records its kind'
   assert_equals $((T0 + 120)) "$(rec stop_at)" 'and its time'
   assert_equals stopped "$(run_task $((T0 + 200)))" 'it stays stopped'
   assert_equals '' "$(run_clears)" 'with its wait open'
-  commit_at $((T0 + 300)) 'recovered work'
+  commit_as "$old" $((T0 + 300)) 'recovered work'
   turn_record g1 $((T0 + 350)) idle claude-hook stop
   assert_equals stopped "$(run_task $((T0 + 400)))" 'progress does not restart the run'
   assert_equals $((T0 + 350)) "$(run_clears)" 'but clears its wait once'
@@ -1896,13 +1984,13 @@ test_shape_stop_wait_clears_once_the_same_job_recovers() {
   fm_session_runner_set "$STATE" w1 stop_kind=shape
   run_task $((T0 + 600)) >/dev/null
   assert_equals $((T0 + 350)) "$(run_clears)" 'old progress leaves the newer wait open'
-  commit_at $((T0 + 700)) 'more work'
+  commit_as "$old" $((T0 + 700)) 'more work'
   turn_record g1 $((T0 + 750)) idle claude-hook stop
   run_task $((T0 + 800)) >/dev/null
   assert_equals "$(printf '%s\n%s' $((T0 + 350)) $((T0 + 750)))" "$(run_clears)" 'its own later progress clears it once'
   # Firstmate's other stops keep their wait, whatever the job does.
   FM_SR_CONFIG=$CONFIG _fm_sr_stop "$STATE" "$DATA" w1 'session 1 stopped with no Done-when checklist in a committed PROGRESS.md on fm/w1' $((T0 + 900))
-  commit_at $((T0 + 1000)) 'work after a real stop'
+  commit_as "$old" $((T0 + 1000)) 'work after a real stop'
   turn_record g1 $((T0 + 1050)) idle claude-hook stop
   run_task $((T0 + 1100)) >/dev/null
   assert_equals "$(printf '%s\n%s' $((T0 + 350)) $((T0 + 750)))" "$(run_clears)" 'a real stop is not cleared by progress'
@@ -4111,6 +4199,8 @@ test_ledger_records_quick_checks_and_review_rounds
 test_ledger_follows_a_one_conversation_spec_build
 test_shape_stop_wait_clears_once_the_same_job_recovers
 test_late_old_worker_writes_never_clear_a_newer_wait
+test_replacement_turn_never_vouches_for_old_worker_writes
+test_interrupted_command_code_run_leaves_the_wait_open
 test_ledger_off_writes_nothing
 test_pi_session_reads_pi_usage
 test_finished_session_pause_gets_next_session

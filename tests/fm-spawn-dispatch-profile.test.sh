@@ -694,14 +694,15 @@ test_launch_preserves_inherited_git_config() {
   local rec id=git-config-append out status launch result pane_shell count launch_file expected prefix
   rec=$(make_spawn_case "$id" codex "$id")
   read_case_record "$rec"
+  # shellcheck disable=SC2016 # The launched worker expands its own generation.
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
-    "$id" "$PROJ_DIR" --harness 'echo WORKER-RAN >&2; git config --get-all credential.helper; git config --get core.hooksPath')
+    "$id" "$PROJ_DIR" --harness 'echo WORKER-RAN >&2; git config --get-all credential.helper; git config --get core.hooksPath; echo "$FIRSTMATE_WORKER_GEN"')
   status=$?
   expect_code 0 "$status" "Git configuration probe should spawn: $out"
   launch=$(fm_test_launch_unframe "$(cat "$LAUNCH_LOG")")
   launch_file="$CASE_DIR/git-config-launch.sh"
   printf '%s\n' "$launch" > "$launch_file"
-  expected=$'\n!gh auth git-credential\n'"$(cd "$HOME_DIR/state" && pwd -P)/$id.git-hooks"
+  expected=$'\n!gh auth git-credential\n'"$(cd "$HOME_DIR/state" && pwd -P)/$id.git-hooks"$'\n'"$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")"
   for pane_shell in /bin/sh /bin/bash /bin/zsh; do
     [ -x "$pane_shell" ] || continue
     for count in 2 02; do

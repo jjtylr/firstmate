@@ -31,7 +31,11 @@
 #       the pre-push wrapper run bin/fm-git-push-guard.sh on it first, with
 #       git's arguments and ref lines, chaining to the repository's pre-push
 #       hook only when the guard passes (that script owns the rules).
-#   fm-git-strip-ai-trailers.sh env-file <hooks-dir> <out-file>
+#       The post-commit wrapper also records which launch made each commit:
+#       it appends "<worker-gen> <committer epoch> <commit>" to
+#       <hooks-dir>/fm-worker-commits when its environment names a launch
+#       (FIRSTMATE_WORKER_GEN, below). A failure there never affects the commit.
+#   fm-git-strip-ai-trailers.sh env-file <hooks-dir> <out-file> [<worker-gen>]
 #       Write <out-file> as one plain export statement that appends
 #       core.hooksPath=<hooks-dir> after the GIT_CONFIG_COUNT entries this
 #       process inherited. The launch runs it in the pane and sources the
@@ -39,6 +43,10 @@
 #       while the pane shell (fish included) only parses a simple command, &&,
 #       || and an export list. A count that is not a decimal number, or that
 #       leaves no room in git's signed-int count, exits nonzero with an error.
+#       <worker-gen>, the launch's spawn_gen, is exported in the same statement
+#       as FIRSTMATE_WORKER_GEN. A process keeps the value of the launch it
+#       started under, so a child left over from an earlier worker still names
+#       that worker after a relaunch replaces the hooks directory.
 #
 # WHY THIS EXISTS. Claude launches already carry attribution-off in their
 # per-launch --settings JSON. Cursor and other non-Claude runtimes inject a
@@ -83,7 +91,7 @@ usage() {
 usage:
   fm-git-strip-ai-trailers.sh <msgfile>
   fm-git-strip-ai-trailers.sh install [--no-strip] [--push-guard <guard-file>] <hooks-dir> <worktree>
-  fm-git-strip-ai-trailers.sh env-file <hooks-dir> <out-file>
+  fm-git-strip-ai-trailers.sh env-file <hooks-dir> <out-file> [<worker-gen>]
 EOF
   exit 2
 }
@@ -252,8 +260,18 @@ FM_GIT_CLIENT_HOOKS='applypatch-msg pre-applypatch post-applypatch pre-commit
 pre-merge-commit prepare-commit-msg post-commit pre-rebase post-checkout
 post-merge pre-push post-rewrite pre-auto-gc sendemail-validate'
 
+# The post-commit wrapper's own step, before it chains: name the launch that made
+# this commit (see install above; bin/fm-session-runner-lib.sh reads the record).
+worker_commit_record_body() {
+  cat <<EOF
+if [ -n "\${FIRSTMATE_WORKER_GEN:-}" ] && made=\$(git log -1 --no-show-signature --format='%ct %H' 2>/dev/null); then
+  printf '%s %s\\n' "\$FIRSTMATE_WORKER_GEN" "\$made" 2>/dev/null >>$(quote_for_hook "$1/fm-worker-commits") || true
+fi
+EOF
+}
+
 write_env_file() {
-  local hooks_dir=$1 out=$2 count=${GIT_CONFIG_COUNT:-0} tmp
+  local hooks_dir=$1 out=$2 gen=${3:-} count=${GIT_CONFIG_COUNT:-0} tmp
   [ -n "$hooks_dir" ] && [ -n "$out" ] || usage
   # Wrappers drop only an entry naming their own install path, which install
   # canonicalizes; write the same spelling so a symlinked path still matches.
@@ -261,6 +279,12 @@ write_env_file() {
     echo "error: cannot resolve hooks directory $1" >&2
     return 1
   }
+  case "$gen" in
+  *[!A-Za-z0-9.]*)
+    echo "error: invalid worker generation" >&2
+    return 1
+    ;;
+  esac
   case "$count" in
   *[!0-9]*)
     echo "error: invalid inherited GIT_CONFIG_COUNT" >&2
@@ -274,15 +298,15 @@ write_env_file() {
     return 1
   fi
   tmp=$(mktemp "$out.XXXXXX") || return 1
-  if ! printf 'export GIT_CONFIG_KEY_%s=core.hooksPath GIT_CONFIG_VALUE_%s=%s GIT_CONFIG_COUNT=%s\n' \
-    "$count" "$count" "$(quote_for_hook "$hooks_dir")" "$((count + 1))" >"$tmp" || ! mv -f "$tmp" "$out"; then
+  if ! printf 'export GIT_CONFIG_KEY_%s=core.hooksPath GIT_CONFIG_VALUE_%s=%s GIT_CONFIG_COUNT=%s%s\n' \
+    "$count" "$count" "$(quote_for_hook "$hooks_dir")" "$((count + 1))" "${gen:+ FIRSTMATE_WORKER_GEN=$gen}" >"$tmp" || ! mv -f "$tmp" "$out"; then
     rm -f "$tmp"
     return 1
   fi
 }
 
 install_hooks() {
-  local hooks_dir=$1 wt=$2 strip=${3:-1} guard_src=${4:-} name strip_line guard_file guard_cmd
+  local hooks_dir=$1 wt=$2 strip=${3:-1} guard_src=${4:-} name strip_line guard_file guard_cmd record
   [ -n "$hooks_dir" ] && [ -n "$wt" ] || usage
   if [ -n "$guard_src" ] && { [ ! -f "$guard_src" ] || [ ! -r "$guard_src" ]; }; then
     echo "error: push guard file is not a readable regular file: $guard_src" >&2
@@ -332,11 +356,16 @@ $(runtime_chain_body "$hooks_dir")
 EOF
   fi
 
+  # The directory is read-only below, so the record's file is made here.
+  (umask 077 && : >"$hooks_dir/fm-worker-commits") || return 1
   for name in $FM_GIT_CLIENT_HOOKS; do
     [ -z "$guard_src" ] || [ "$name" != pre-push ] || continue
+    record=
+    [ "$name" != post-commit ] || record=$(worker_commit_record_body "$hooks_dir")
     write_executable "$hooks_dir/$name" <<EOF
 #!/usr/bin/env bash
 set -u
+$record
 $(runtime_chain_body "$hooks_dir")
 EOF
   done
@@ -367,8 +396,8 @@ install)
   install_hooks "$1" "$2" "$strip" "$guard"
   ;;
 env-file)
-  [ "$#" -eq 3 ] || usage
-  write_env_file "$2" "$3"
+  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+  write_env_file "$2" "$3" "${4:-}"
   ;;
 -h | --help)
   usage

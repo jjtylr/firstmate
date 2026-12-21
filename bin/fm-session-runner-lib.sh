@@ -1092,7 +1092,8 @@ _fm_sr_ledger_resumed() {
 # generation, so an earlier worker cannot make this record. Only a normal turn
 # end the harness itself reported counts: not a failed or interrupted turn, a
 # session's exit, or a record firstmate wrote. The names are those the
-# adapters post (bin/fm-spawn.sh); an unknown one proves nothing.
+# adapters post (bin/fm-spawn.sh); an unknown one proves nothing. Command
+# Code's run-end is left out because its mod posts it for an interrupted run too.
 _fm_sr_finished_turn() {
   local state=$1 meta=$2 id=$3 since=$4 gen busy turn source event end
   gen=$(fm_meta_get "$meta" busy_gen)
@@ -1103,7 +1104,7 @@ _fm_sr_finished_turn() {
   case "$source" in fm-*) return 1 ;; esac
   fm_busy_source_trusted "$(fm_meta_get "$meta" harness)" "$source" || return 1
   case "$event" in
-    stop | after-agent | agent-settled | agent-end | session-idle | session-status-idle | session-execution-succeeded | run-end | idle) ;;
+    stop | after-agent | agent-settled | agent-end | session-idle | session-status-idle | session-execution-succeeded | idle) ;;
     *) return 1 ;;
   esac
   end=$(_fm_sr_turn_end "$state" "$id" "$since") || return 1
@@ -1117,12 +1118,15 @@ _fm_sr_finished_turn() {
 # progress, exactly once per stop. The job was never broken by that stop, so
 # its own progress is the recovery; every other stop keeps its
 # wait until the run goes on or finishes.
-# Confirmed progress is a turn the task's current worker generation finished
-# (_fm_sr_finished_turn) after the stop, with work dated between the stop (or
-# the current launch, when later) and that turn's end: a commit on the branch,
-# or a working or done line in the status file. A commit or status line names
-# no writer, so neither clears anything by itself, and a harness that records
-# no turns leaves the wait open. The stop's time is
+# Confirmed progress is a commit the task's current worker made after the stop,
+# in a turn that worker has finished since (_fm_sr_finished_turn). The commit
+# must be on the task's branch and recorded under the current spawn_gen in
+# state/<id>.git-hooks/fm-worker-commits, which firstmate's post-commit hook
+# writes with the launch the committing process started under
+# (bin/fm-git-strip-ai-trailers.sh), so an earlier worker's leftover process
+# never counts, whenever it writes. A status line names no writer and is not
+# read. Without such a record (hooks not installed, a T3 or Bridge launch, a
+# launch from before the record existed) the wait stays open. The stop's time is
 # the record's stop_at, else, for a record written before it, the task's last
 # build.stopped row in the ledger with that reason; with neither, or with no
 # launch time, nothing clears. stop_cleared=<stop time>, written once the
@@ -1131,7 +1135,7 @@ _fm_sr_finished_turn() {
 # this task's own records, branch and wait are read; the run stays stopped and
 # nothing is started.
 _fm_sr_ledger_recovered() {
-  local state=$1 meta=$2 id=$3 kind at bound end wt branch
+  local state=$1 meta=$2 id=$3 kind at bound end wt branch spawn_gen gen made commit found=0
   [ "$(fm_session_runner_get "$state" "$id" outcome)" = stopped ] || return 0
   [ -z "$(fm_session_runner_get "$state" "$id" go_on)" ] || return 0
   grep -q "^fm:run$(printf '\t')firstmate$(printf '\t')" "$state/.$id.fleet-ledger-waits" 2>/dev/null || return 0
@@ -1149,23 +1153,22 @@ _fm_sr_ledger_recovered() {
   fi
   case "$at" in '' | *[!0-9]*) return 0 ;; esac
   [ "$(fm_session_runner_get "$state" "$id" stop_cleared)" != "$at" ] || return 0
-  bound=$(_fm_sr_gen_epoch "$(fm_meta_get "$meta" spawn_gen)")
+  spawn_gen=$(fm_meta_get "$meta" spawn_gen)
+  bound=$(_fm_sr_gen_epoch "$spawn_gen")
   case "$bound" in '' | *[!0-9]*) return 0 ;; esac
   [ "$bound" -gt "$at" ] || bound=$((at + 1))
   end=$(_fm_sr_finished_turn "$state" "$meta" "$id" "$bound") || return 0
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
-  { git -C "$wt" log --first-parent -n 200 --format='commit %ct' "refs/heads/$branch" -- 2>/dev/null
-    cat "$state/$id.status" 2>/dev/null
-  } | awk -v from="$bound" -v to="$end" '
-    /^commit [0-9]+$/ { t = $2 + 0 }
-    /^(working|done)( \[[a-z]+=[^]]*\])*:/ {
-      head = substr($0, 1, index($0, ":"))
-      if (match(head, /\[at=[0-9]+\]/)) t = substr(head, RSTART + 4, RLENGTH - 5) + 0
-    }
-    t >= from && t <= to { found = 1 }
-    { t = 0 }
-    END { exit !found }' || return 0
+  while read -r gen made commit; do
+    [ "$gen" = "$spawn_gen" ] || continue
+    case "$made" in '' | *[!0-9]*) continue ;; esac
+    [ "$made" -ge "$bound" ] && [ "$made" -le "$end" ] || continue
+    git -C "$wt" merge-base --is-ancestor "$commit" "refs/heads/$branch" 2>/dev/null || continue
+    found=1
+    break
+  done 2>/dev/null < "$state/$id.git-hooks/fm-worker-commits"
+  [ "$found" = 1 ] || return 0
   _fm_sr_ledger "$state" waiting "$id" fm:run clear --at "$end"
   # Marked cleared only once the ledger has closed the wait, so a failed write
   # is retried by the next pass.
