@@ -1,129 +1,111 @@
-# ripplez #1025 - give each build one set of instructions
+# Review turns - build notes
 
-Spec: jjtylr/ripplez#1025, built session by session (plan, then one item per session) on claude-opus-5-5 medium.
+Spec: jjtylr/ripplez#1224, "Firstmate: give waiting reviews a turn across teams on X".
+Branch: `fm/ripplez-1224-review-turns`.
+Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1224`.
+Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1224-review-turns/`, never into the worktree.
 
-## Background, read once
+## What exists today (traced in session 1)
 
-What breaks today, traced through the code:
+- `bin/fm-spawn.sh` admits a fresh ship or scout in this order: Claude limits gate (exit 75, reason `limits`), project capacity under the shared project-identity lock (exit 75, `deferred: project ... admits N worker(s)`), then lane capacity under the machine-wide lane admission lock `<local root home>/state/.lane-admission.lock` (120 s bounded wait, exit 75 on timeout), where `bin/fm-capacity.sh --spawn-gate` exit 75 is the machine-pressure refusal.
+  The lane lock is held until task metadata is published and released by the EXIT trap (`SPAWN_LANE_ADMISSION_LOCK_HELD`, around line 2305).
+  Relaunches and `--secondmate` spawns skip every one of these gates.
+- Only the `--spawn-gate` exit 75 is "turned away for machine pressure" (its `deferred:` line names `full: N of M lanes` or the constraints).
+  The project-capacity deferral, the Claude limits deferral and the 120 s lock timeout are not machine pressure, and they all record the same fleet-ledger wait `fm:capacity` on `capacity` (`spawn_ledger_capacity_wait`), which is why the ledger alone cannot prove machine pressure.
+- A review is a fresh ship or scout whose brief carries a `Review of: <task id or PR URL>` line; `fm_facts_read` (`bin/fm-dispatch-facts-lib.sh`) reads it as the `review-of` fact, and `fm_facts_review_task` resolves it to the reviewed task in that home.
+  Today fm-spawn reads the facts only after the gates (around line 4975), so the new code reads them earlier from the same brief.
+- Nothing retries a deferred spawn mechanically: the deferral leaves the backlog item queued and the home's firstmate re-dispatches it at its next teardown or heartbeat re-evaluation.
+  `bin/fm-session-runner.sh` only relaunches sessions (`fm-control.sh relaunch`), which the gates never see.
+- A home's wake queue is `state/.wake-queue`, appended with `fm_wake_append <kind> <key> <payload>` (`bin/fm-wake-lib.sh`) with `STATE`, `FM_WAKE_QUEUE` and `FM_WAKE_QUEUE_LOCK` pointed at that home; the append rings that home's watcher doorbell.
+  `fm_firstmate_root_home` resolves the local root home, and `fm_local_firstmate_state_dirs` lists every local home's state.
+  The watcher polls every `FM_POLL` (15 s) seconds and a doorbell cuts that short.
+- Backlog states are queued, in-progress, blocked, held, done; a captain hold leaves the item `held`.
 
-- `bin/fm-brief.sh --session-by-session` writes the `# Spec build` section with the forced line `This build runs session by session.` (`FM_SESSION_RUNNER_LINE`) plus the full `## Session by session` part, which tells the builder its first session only plans.
-- `bin/fm-spawn.sh` renders `data/<id>/launch-brief.md` and already cuts parts by the spec copy's Build shape (`fm_session_runner_brief_cut`, which today only drops `## Climb build` when the shape is not a climb), but it keeps the forced line and the session part even when the spec says `one session`.
-- `fm_session_runner_mode` (`bin/fm-session-runner-lib.sh`) returns `planned` for any brief carrying the spec-build marker plus the forced line, whatever the shape, so a one-session spec is routed to the runner.
-- `fm_session_runner_task` then, on the first pass that creates the run record, calls `_fm_sr_stop ... "its brief says this build runs session by session, but the spec's Build shape says one session"` and prints `one-session`: the run record reads `outcome=stopped`, the ledger gets `build.stopped` and opens the wait `fm:run` on `firstmate`.
-- The worker was already launched and keeps building as one conversation; nothing ever closes that wait, because `_fm_sr_ledger_resumed` runs only on passes where the run is not stopped, and a stopped run without go-on returns `stopped` before it.
-  A brief later rescaffolded without the forced line selects `skip`, whose branch returns before any wait handling at all.
-  So the Bridge keeps reporting the build as stopped while it opens its PR.
+## Design (shared by both items)
 
-## Plan
+All of it is inert unless the switch is on and the clock is before the hard end.
 
-### 1. One plan before launch
+- **Switch.** `config/review-turns` in the local root home (the home `fm_firstmate_root_home` resolves), so one file governs every home on the machine.
+  First non-comment line `on` turns it on; anything else, an absent file, or an unreadable file is off.
+  An optional line `turn-seconds <N>` (10 to 300, default 90) sets how long a turn lasts; a malformed line is read as off for the whole file, never as a refusal of the spawn.
+  Every fm-spawn and every watcher cycle reads it fresh, so turning it off needs no restart of any worker or home.
+  The library holds the hard end as a constant, 1799020740 (2027-01-03T23:59:00Z); at or after it the feature is off whatever the file says, and nothing is written.
+  A test seam `FM_REVIEW_TURNS_NOW` moves the clock.
+  Decision: the hard end is a constant in code rather than a line in the switch file, because the spec says it ends "whatever the switch says".
+- **New code home.** `bin/fm-review-turn-lib.sh`, sourced by `bin/fm-spawn.sh` and `bin/fm-watch.sh`; its header owns the record formats and rules, `docs/configuration.md` gets a "Review turns (config/review-turns)" section owning the switch and behaviour, and fm-spawn's header gets one short paragraph pointing at both.
+  Decision: a library rather than more inline fm-spawn code, because the watcher needs the same turn-ended test and fm-spawn is already 9,800 lines.
+- **Waiting-review record.** When the switch is on and a fresh review's `--spawn-gate` returns 75, fm-spawn (still under the lane lock, one small file write) creates `<root>/state/review-turns/waits/<home-key>--<task>`, where `<home-key>` is a short hash of the review home's absolute path.
+  Fields, one `key=value` per line: `home=<abs home>`, `task=<id>`, `review_of=<value>`, `deferred_at=<epoch of first machine-pressure refusal>`, `turn=` (empty until a turn is granted, then the turn id).
+  A later refusal of the same task with the same `review_of` keeps the original `deferred_at` and never clears `turn=`; a different `review_of` (replaced work) rewrites the record with a new `deferred_at`.
+  The record is removed when that task starts (its metadata is published), and any contender drops a record it finds ineligible.
+  Decision: only the lane gate's own exit 75 writes a record, because that is the one refusal that proves machine pressure; project limits, Claude limits and the lock timeout write none (spec: "Project limits alone ... confer no priority").
+- **Eligibility** of a waiting record, checked by a contender before it takes the lane lock (read-only), then re-checked for file facts under the lock:
+  the home and `data/<task>/brief.md` exist; the brief's `review-of` fact equals `review_of`; `state/<task>.meta` is absent (not started); the reviewed task resolves through `fm_facts_review_task` and still has its `state/<reviewed>.meta` (not cleaned up); the review's backlog item reads `queued` through that home's `bin/fm-tasks-axi.sh show` (held, blocked, done, missing or unreadable is ineligible); `turn=` is empty (one turn per wait, ever); `deferred_at` is under 24 hours old; and the owning home's watcher is healthy (`fm_watcher_healthy <home>/state`), since a home with no live watcher cannot receive the prompt.
+  Any failure to read a fact means ineligible, which restores ordinary ordering and never refuses a spawn (spec: "Missing priority evidence restores ordinary ordering").
+  Decision: backlog reads happen before the lane lock so the lock is never held across a subprocess that might block; the cheap file re-check under the lock closes the race except for a hold placed in that window, which only costs one turn that the owner will not take (it expires, see item 2).
+- **Contender rule** (under the lane lock, only after `--spawn-gate` admitted, fresh ship or scout only, switch on):
+  1. If a live turn exists (`<root>/state/review-turns/turn`, not ended, see item 2) and names this spawn's home and task, take it: remove the turn file and this task's waiting record, and continue to launch.
+  2. If a live turn exists for another review, yield: exit 75 with one `deferred:` line naming the review, the turn's end time, and that a `review-turn-retry` notification will ask for this task again, unless this contender already yielded to a different turn (then it launches as today); a contender that yielded to this same turn yields again, which renews nothing because the turn keeps its own end time.
+  3. With no live turn: if this contender has never yielded and the oldest eligible waiting review exists (earliest `deferred_at`, ties broken by home path then task id, compared as plain strings), grant that review a turn and yield.
+     Otherwise launch as today.
+  A review that is itself a contender is treated the same way, except that its own waiting record never makes it yield to itself.
+  Granting writes the turn file atomically (`turn_id=<epoch>-<home-key>-<task>`, `home=`, `task=`, `granted_at=`, `ends_at=granted_at+turn-seconds`, `yielded_home=`, `yielded_task=`) and sets the waiting record's `turn=`.
+  The contender records its yield in its own home's `state/review-turn-yields/<task>` (`turn_id=`, `at=`), which is what "already yielded" reads, and which its successful launch removes.
+  Decision: a contender yields to at most one turn and a waiting review gets at most one turn, so a stream of fresh builds can neither renew a turn nor be held back more than one turn length each (spec: "Repeated attempts cannot renew the same turn or starve new work").
+  Decision: "congested" means an eligible waiting review exists; with none, the spawn path is byte-for-byte today's (spec: "Leave ... uncongested starts alone").
+  Decision: same-home and cross-home contenders are treated alike; the observed case is cross-home, and treating the same home's builds differently would need a rule the spec does not give.
+- **After the lane lock is released** (the yield path releases it explicitly before doing anything else, so nothing waits inside it):
+  the yielding spawn appends `check: review-turn <task>` to the owning home's wake queue, with a payload that says the review was refused for machine pressure since `<deferred_at>` and now holds the next opening until `<ends_at>`, and to dispatch it again now exactly as it was dispatched; and it writes `state/review-turn-retry/<task>` in its own home (`turn_id=`, `due=<ends_at>`), which item 2's watcher check turns into its own `check: review-turn-retry <task>` wake.
+- **Records of who yielded to whom** use the existing fleet-ledger `task.waiting` records under the existing `fm:capacity` key, only where that home has `config/fleet-ledger`:
+  the yielding build `waiting <build> fm:capacity review --origin <review task>`; the review on its grant `waiting <review> fm:capacity turn --origin <build task>`; on the turn's expiry or refusal the review goes back to `on capacity`; the review's and the build's eventual `task.dispatched` close their waits exactly as today.
+  The turn file and the waiting and yield files also carry the times, and the `deferred:` lines say why.
+  Decision: no new ledger event, because the spec says to use existing records and an older reader already handles any `on` value and `origin`; `docs/fleet-ledger.md`'s `fm:capacity` row gains the two `on` values.
 
-Approach: reconcile at the two places that read the brief, the launch render and the runner's mode, and leave every other shape alone.
+### 1. One turn under pressure
 
-- Launch render (`fm_session_runner_brief_cut` in `bin/fm-session-runner-lib.sh`, applied by `bin/fm-spawn.sh` to every launch brief): when the shape it is given is `one-session`, also drop the forced line `FM_SESSION_RUNNER_LINE` inside `# Spec build` and the whole `## Session by session` part (plus `## Climb build`, as now).
-  The worker then gets one consistent brief: the notes rules, the Done-when checklist, review rounds and the Definition of done, with no "first session only plans" instruction.
-  Decision: correct the rendered launch brief, never the task's own `brief.md`, because spawn already treats `brief.md` as the source and never rewrites it, and a relaunch must re-render the same way.
-  Decision: do it at spawn, not in `fm-brief.sh`, because the scaffold runs before the spec is known (the spec copy is read at launch); `fm-brief.sh` keeps writing the same section.
-- Runner mode (`fm_session_runner_mode`): a brief with the spec-build marker and the forced line whose spec shape is `one-session` returns `skip` (one conversation, items passing still recorded by `_fm_sr_ledger_one_session`), instead of `planned`.
-  Decision: this also covers launch briefs saved by the older render (the five failing cases all hold the forced line and a one-session copy), so they read as one conversation without a relaunch.
-  Decision: keep the legacy case unchanged - a brief with only the forced line and no spec-build marker still gets the one-session stop - because the spec keeps "supported legacy jobs" working and that is their documented behaviour; the stop code in `fm_session_runner_task` stays for them.
-  Decision: shapes other than `one-session` (session by session, tickets, a climb, unknown text) keep today's routing; only the one contradiction the spec names is reconciled.
-- Unsafe to reconcile, held once: a task whose run record shows a session-by-session run under way (record exists, `planned=1`, not the one-session stop, not finished) but whose current spec copy now reads `one-session` is not quietly turned into one conversation.
-  The runner keeps routing it by its record as `planned`, so its normal spec checks (`_fm_sr_spec_copy`: spec-shape, spec-items, spec-read, spec-label) raise their one keyed decision as today.
-  Decision: no new hold key is added when an existing check already holds once with a precise reason; the build session confirms by test that the spec-shape decision fires and the reconciliation does not bypass it.
-  `bin/fm-spawn.sh`'s own snapshot check against the baseline (`fm_spec_snapshot_start`) also still refuses a relaunch whose spec changed shape, before any render.
-- A missing or changed spec: unchanged paths - spawn still refuses a spec build naming no spec, a pasted spec, and a copy that fails `fm_spec_snapshot_start`; the reconciliation reads only the copy that passed those checks.
-- Model of the single worker: `bin/fm-spawn.sh` already picks the build role when `BRIEF_SHAPE` is not session-by-session, so the one worker starts on the build model with no planning session; confirm in the test, change nothing.
-- Docs: rewrite the `docs/configuration.md` "Session-by-session builds" sentence "A brief forced session by session against a spec that says `one session` ... stops the run before its first session ends" to the new behaviour (spec build: launched as one conversation with the session part cut; legacy forced-only brief: still stops), and the `--session-by-session` paragraph above it; update the lib header comment for `fm_session_runner_mode` and `fm_session_runner_brief_cut`, and `bin/fm-brief.sh`'s `--session-by-session` help line.
-- Run `bin/fm-lint.sh` and `bin/fm-doc-audience-check.sh`.
+Approach: build the switch, the library, the waiting record, eligibility, the contender rule with the grant and the yield, the owning-home prompt wake and the ledger records above, wired into `bin/fm-spawn.sh` at the lane-capacity admission block (around lines 4878-4912) and at metadata publication (where the turn and waiting record are removed on a start).
+The review-of fact is read from the brief before the gates only when the switch is on, so an off switch adds one file test.
+Replay fixture (neutral names, no private facts): two isolated temporary homes under one temporary root home, `alpha` owning `review-a` (`Review of: build-a`, whose `state/build-a.meta` holds a ready PR line) and `beta` owning `build-b`, both projects plain local git repos, the fake terminal and worktree tool of `tests/fm-lane-capacity-integration.test.sh`, and a fixed lane cap where the real `fm-capacity.sh --spawn-gate` decides from synthetic `state/*.meta` records.
+Replay timeline, shifted onto the fake clock: at T0 the cap is full, `review-a` is refused (exit 75, waiting record written with `deferred_at=T0`); at T0+377 s one lane frees (a synthetic record removed) and `build-b` is dispatched: it must exit 75 naming `review-a`, `alpha`'s wake queue must gain `check: review-turn review-a`, and `beta` must hold a retry record; then `review-a` is dispatched and launches, removing the turn; then `build-b` is dispatched and is deferred by the ordinary full cap (no second yield).
+Variants in the same test: the same timeline with `review-a`'s backlog item held, where `build-b` launches at once and nothing is written; two waiting reviews with different `deferred_at` (the earlier gets the turn) and equal `deferred_at` (the lower home path then task id gets it, run twice to prove it is stable); a review refused only by project capacity, a review whose brief was replaced with another `Review of:`, a review whose reviewed task was cleaned up, a scout with no `Review of:`, and a hand-written waiting record whose task is already started, each of which gives no turn; and the switch off and the clock past the hard end, where the whole spawn output and every record match a run with no switch file.
+Test: `tests/fm-review-turns.test.sh`, cases `replay_one_opening_review_goes_first`, `replay_held_review_build_goes`, `earliest_deferral_and_stable_ties`, `no_priority_without_machine_pressure_evidence`, `off_and_expired_change_nothing`.
+Risk: concurrency.
 
-Test: `tests/fm-session-runner.test.sh` `test_spec_build_opt_in` changed so a spec build forced session by session with a one-session Build shape prints `skip`, writes no run record, no wake and no ledger stop, while a legacy forced-only brief with a one-session shape still prints `one-session`; a new case in the same file shows `fm_session_runner_brief_cut one-session` drops the forced line and the `## Session by session` part and keeps `# Spec build`, the notes and the marker, while `session-by-session` and `climb` keep theirs; a new case that a planned run under way whose next spec copy reads one session still holds on the spec-shape decision (no skip).
-If `tests/fm-spawn-dispatch-profile.test.sh`'s launch-brief case (around its `## Climb build` assertions) can take a one-session forced brief cheaply, add that the rendered launch brief has no forced line and the first session gets the build role; otherwise the lib-level case covers the render.
-Risk: none
+### 2. No stranded work
 
-### 2. The right wait clears
+Approach: every way a turn ends, what clears it, what the yielding build then does, and the longest the build waits (T is turn-seconds, default 90 s; P is the watcher poll, 15 s):
 
-Approach: a stopped run whose stop is the one-session shape stop, and whose same job has since made confirmed progress, clears its `fm:run` wait in the ledger exactly once; nothing else about the run changes.
+| Turn ends by | What clears it | The yielding build then | Longest wait for the build |
+| --- | --- | --- | --- |
+| Taken: the review launches | The review's fm-spawn removes the turn file and its waiting record at metadata publication, then appends `check: review-turn-retry` to the yielding home | Retried at once and admitted or ordinarily deferred by today's limits | The review's own spawn time |
+| Review cannot start: its retry is refused by any gate or fails before publication | The review's fm-spawn EXIT path, as the turn holder, removes the turn file, leaves the waiting record with `turn=` set (so no second turn), and appends `check: review-turn-retry` to the yielding home after its locks are released | Retried at once | A few seconds after the refusal, under 30 s |
+| Cancelled: the review's item is done, removed, or its brief deleted or replaced | Any reader (contender or the yielding home's watcher) finds the turn's review ineligible and treats the turn as ended; the next contender under the lane lock removes it | The watcher check fires the retry wake | P |
+| Held after the grant | Same as cancelled: a held item is ineligible | The watcher check fires the retry wake | P |
+| Owner dead: the owning home's watcher is not healthy | Same: an unhealthy owner makes the turn ended for every reader | The watcher check fires the retry wake | P |
+| Machine restarted | The turn file survives but `ends_at` is in the past or its owner's watcher is not yet up, so it reads as ended; the yielding home's retry record survives and its watcher fires the wake on its first cycle | Retried by its first watcher cycle, and by the normal session-start re-evaluation of queued work | First watcher cycle after restart |
+| Expired | `now >= ends_at` makes it ended for every reader | The watcher check fires the retry wake | T + P (105 s by default) |
+| Switched off, or past the hard end | Every reader treats every turn and waiting record as absent, and fm-spawn writes nothing | The watcher check fires the retry wake on its next cycle, then the build launches by today's rules | P |
 
-- Record the stop precisely: `_fm_sr_stop` also writes `stop_at=<at>` (the same time as the ledger's `build.stopped` and wait records) and the one-session stop passes `stop_kind=shape`.
-  For a record written before this (the real cases), the shape stop is recognised by its exact reason text, and its time is read from the task's last `build.stopped` record in `state/fleet-ledger.jsonl`; with neither, nothing clears (fails safe).
-- New helper `_fm_sr_ledger_recovered <config> <state> <data> <meta> <id> <now>` in `bin/fm-session-runner-lib.sh`, called by `fm_session_runner_task` on the `skip` path and on the stopped path (before `_fm_sr_ask_settle`), so it runs whichever way the brief now routes.
-  It acts only when all hold: the run record exists with `outcome=stopped`, no `go_on`, the stop is the shape stop, the ledger's open-waits record (`state/.<id>.fleet-ledger-waits`) holds `fm:run` on `firstmate`, and `stop_cleared` in the record differs from this stop's `stop_at`.
-  Confirmed progress is evidence stamped at or after both the stop time and the launch time of the task's current `spawn_gen` (`_fm_sr_gen_epoch`): a branch tip commit (committer time of the branch tip in the task's worktree, `refs/heads/<branch>`) newer than that bound and different from the tip recorded at the stop, or a `working` or `done` line in the task's status file stamped `[at=]` at or after that bound.
-  Decision: bound by the current spawn_gen's launch so a stale worker of an older launch, or an event from before a relaunch, never counts; bound by the stop time so the event that caused the stop never counts.
-  Decision: a failed relaunch leaves `spawn_gen` and the tip as they were and writes no `working` line of the job, so it clears nothing; if it did move `spawn_gen`, the bound only gets later.
-  On a match it writes `waiting <id> fm:run clear --at <evidence time>` through `_fm_sr_ledger`, then `stop_cleared=<stop_at>` and `recovered_at=<evidence time>` in the run record; the record write is what makes a repeated pass, a restart or a repeated event a no-op, and the ledger's own rule (clearing a wait that is not open writes nothing) is the second guard.
-  Decision: a later stop sets a new `stop_at` and opens a new wait, which `stop_cleared` does not match and whose bound is later than any old evidence, so old evidence never clears a newer wait.
-  Decision: it clears only `fm:run`, and only on `firstmate`; architect stops, `fm:hold`, status-key decisions and blockers, `fm:pause`, review records and every other wait are left alone, and it never relaunches, starts a session or changes `outcome`, so there is no second builder and the runner still starts nothing.
-  Decision: other firstmate stops (failed relaunch, missing notes, model floor) keep needing go-on; only the shape stop, where the job was never broken, clears on progress, because the spec asks about that stop and widening it would weaken real stops.
-- Another job: the helper reads only `<id>`'s own record, status file, meta and waits file, so another task's events cannot reach it; the test proves a second task's progress leaves the first's wait open.
-- In flight through review: on the skip path `_fm_sr_ledger_one_session` keeps recording items passing, and review rounds record as today; the test shows `build.progress` and `review_started` after the clear with no reopened `fm:run`.
-- Docs: `docs/fleet-ledger.md` `fm:run` row's "closes when" gains "or, for a shape stop, the same job's confirmed progress"; `docs/configuration.md` "Session-by-session builds" gets one sentence; the lib header's FLEET LEDGER and STOPS paragraphs name the rule.
-- Run `bin/fm-lint.sh` and `bin/fm-doc-audience-check.sh`.
+The watcher check: each cycle, only when `state/review-turn-retry/` exists (one directory test otherwise), for each retry record whose turn has ended by the rules above, append `check: review-turn-retry <task>` ("the review turn it yielded to has ended; dispatch it again now") to this home's own queue and remove the record; this is one file per yielded task, not a fleet scan, and no model is asked anything until the wake.
+A dead or restarted yielding watcher loses nothing, because the record is durable and the queued backlog item is untouched.
+Contention: all grant, take and yield decisions are made under the existing lane admission lock, so two homes and a third contender serialize there; the cross-home wake appends happen after that lock is released, and the yield path holds no lock when it exits.
+Lost-task proof: a yield, like every capacity deferral, exits 75 before any brief render, endpoint, worktree, record or backlog move, so the task stays queued exactly as before.
+Rollback proof: running the previous version's `bin/` (the merge base) over a home holding every new record shows the same spawn output and verdicts as a home without them, and the previous version's `bin/fm-fleet-ledger.sh` and its waits-file reader accept the new `on` values; this is the proof that records written by this version stay readable by the version before it.
+Test: `tests/fm-review-turns.test.sh`, cases `race_two_homes_and_third_contender` (three spawns started together against one opening, repeated 10 times: exactly one launch per opening, one turn at most, no duplicate launch and every non-launched task still queued with its brief), `reviewer_refused_build_retried_within_30s`, `turn_ends_cancelled_held_owner_dead_restart_expired_off` (one sub-case per table row, each asserting the turn reads ended and the retry wake is queued within the stated bound on the fake clock), `no_renewal_no_starvation` (repeated contender attempts against one turn, then a fresh contender after it ends, which never yields again), `relaunch_running_and_uncongested_untouched`, and `previous_version_reads_new_records`.
+Also run once each: `tests/fm-lane-capacity-integration.test.sh`, `tests/fm-project-capacity.test.sh`, the fleet-ledger test that covers `waiting`, and `bin/fm-lint.sh` limited to the changed files; and `bin/fm-doc-audience-check.sh`.
+Risk: concurrency.
 
-Test: a new case in `tests/fm-session-runner.test.sh` (beside `test_ledger_follows_a_one_conversation_spec_build`), with the ledger on and synthetic fixtures only: replay a recorded shape stop (an old-style run record with the reason text and a `build.stopped` ledger row, and the new-style one with `stop_kind=shape`), then a failed relaunch (`FM_SESSION_RUNNER_CONTROL` stub that fails; spawn_gen unchanged) and a pass - wait still open; then a stale-worker commit timed before the current spawn_gen's launch - still open; then another task's progress - still open; then a new spawn_gen and a commit after it - exactly one `task.waiting` `fm:run` `null` record; then repeated passes and a repeated status line - no further record; then a fresh stop on the same task (new `stop_at`) with only old evidence - the new wait stays open; and an `fm:hold` wait and an open `needs-decision` key on the task stay open throughout, and no relaunch is ever called by the runner.
-Risk: data
+Items 1 and 2 share one library and one test file; item 2 builds on item 1's grant and yield and is built after it.
 
 ## Done when
 
-- [x] 1. One plan before launch
-- [x] 2. The right wait clears
-
-## Item 1, as built
-
-- `fm_session_runner_brief_cut one-session` drops `FM_SESSION_RUNNER_LINE` and the `## Session by session` part inside `# Spec build` (and the climb part, as before); a forced line outside that section is left alone.
-- `fm_session_runner_mode` returns `skip` for any brief with the spec-build marker whose spec shape is `one-session`, forced or not; a legacy forced-only brief still returns `legacy` and gets the one-session stop.
-- `fm_session_runner_task` keeps a run already under way on its route: when the mode is that `skip`, the run record says `planned=1`, and its stop reason is not the shape stop, it routes as `planned`, so the spec checks hold once on `spec-shape`.
-  Decision: a record stopped by the shape stop (the real cases) is not "under way", so it reads as one conversation; item 2 then clears its wait.
-- The shape stop's reason is now the constant `FM_SR_SHAPE_STOP_REASON`, which item 2 reuses to recognise old records.
-- Spawn's role pick (`spawn_ledger_model_opts`) was already `build` for a one-session shape; unchanged.
-- Docs: `docs/configuration.md` "Session-by-session builds", `bin/fm-brief.sh` and `bin/fm-spawn.sh` headers, and the lib's OPT-IN and mode comments.
-- Tests (passing): `tests/fm-session-runner.test.sh` `test_spec_build_opt_in` (forced spec build against one session -> `skip`, no record, wake or session; legacy forced-only -> `one-session`), new `test_one_session_spec_gives_one_set_of_instructions` and `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`; `test_spec_stop_cases`, `test_ledger_follows_a_one_conversation_spec_build`, `test_brief_flag` and `test_only_opted_in_local_ship_builds` re-run and pass; `tests/fm-spawn-dispatch-profile.test.sh` `test_spec_build_launch_takes_one_fresh_copy_of_its_spec` gained a one-session forced case on the real launch render.
-- Tried and failed: a first under-way test named its spec copy `one.md`; copies must be numbered (`099.md`) or the runner falls back to the brief.
-
-## Item 2, as built
-
-- `_fm_sr_stop` records `stop_at=<at>`, the time its `build.stopped` row and `fm:run` wait carry; the Build shape stop also sets `stop_kind=shape`.
-- New `_fm_sr_ledger_recovered` in `bin/fm-session-runner-lib.sh`, called on the `skip` path (the real cases, whose brief now reads as one conversation) and on the stopped path before `_fm_sr_ask_settle` (a legacy forced-only brief).
-  It clears `fm:run` only when the run is stopped with no go-on, the wait is open on `firstmate`, the stop is the shape stop (`stop_kind=shape`, or an empty kind with the exact `FM_SR_SHAPE_STOP_REASON`), and `stop_cleared` is not already this stop's time.
-  The stop's time is `stop_at`, else the task's last `build.stopped` ledger row with that reason; with neither, or no launch time in `spawn_gen`, nothing clears.
-  Confirmed progress: replaced in review round 1, below.
-  It writes `waiting <id> fm:run clear --at <evidence time>`, then `stop_cleared=<stop time>` and `recovered_at=<evidence time>`, but only once the ledger's waits file no longer holds `fm:run`, so a failed ledger write is retried next pass.
-  Decision: the run record stays `outcome=stopped` and nothing is relaunched, so no second builder; other firstmate stops (failed relaunch, missing notes, model floor) and architect stops are untouched.
-  Decision: skipped the plan's "tip differs from the tip at the stop" check; the committer time after the stop already excludes the stop's own tip.
-- Docs: `docs/configuration.md` "Session-by-session builds" (one sentence), `docs/fleet-ledger.md` `fm:run` row, lib header FLEET LEDGER paragraph.
-- Test (passing): `tests/fm-session-runner.test.sh` `test_shape_stop_wait_clears_once_the_same_job_recovers`, synthetic fixtures only: an old-style recorded shape stop, a failed relaunch, a stale worker's commit and status line before the current launch, another task's progress, then the recovered job's commit (one clear, timed by it); repeated passes, status lines, a checklist commit and a done line add nothing and never reopen it; an `fm:hold` wait, a `needs-decision` key and the other task's `fm:run` stay open; the runner makes no relaunch; then a legacy brief's real shape stop clears once on progress, a newer shape stop is not cleared by older progress but is by its own, and a real firstmate stop is never cleared by progress.
-  Confirmed it fails with the helper disabled.
-  Re-ran and passing: `test_ledger_follows_a_one_conversation_spec_build`, `test_spec_build_opt_in`, `test_run_under_way_keeps_its_checks_when_the_spec_says_one_session`, `test_failed_relaunch_stops`, `test_firstmates_stops_stay_with_firstmate`, `test_ledger_records_phases_progress_step_up_and_stop`.
-- Tried and failed: asserting a status-line decision from `state/.<id>.fleet-ledger-waits`; those waits are folded from status lines, so the test reads them from the ledger's `task.waiting` rows.
-
-## Review round 1
-
-- [x] R1.1. A late old-worker write cleared a newer wait
-  Recovery now needs a turn the current worker generation finished after the stop: the busy record's generation matches both the armed one and the task record's `busy_gen`, its source is the task's own harness, and its event is a normal turn end.
-  Work (a commit or a `working` or `done` line) dated between the stop, or the current launch when later, and that turn's end is still required, but proves nothing by itself; `--at` and `recovered_at` are the turn's end.
-  Decision: no new record or status format; when no such record exists (a harness that records no turns, a mismatch, a failed turn) the wait stays open.
-  Decision: the wait clears at a turn's end, not mid-turn, because the busy record holds no earlier proof of work by that generation.
-  Superseded in part by round 2: work is now a commit recorded under the current launch, and status lines no longer count.
-  Test: `test_late_old_worker_writes_never_clear_a_newer_wait`, seen failing on the old code first; `test_shape_stop_wait_clears_once_the_same_job_recovers` now supplies turn records.
-
-## Review round 2
-
-- [x] R2.1. A replacement's turn vouched for an old worker's late write
-  Every pane launch exports its `spawn_gen` as `FIRSTMATE_WORKER_GEN` beside the git hooks setting it already carried; firstmate's `post-commit` hook appends `<gen> <committer epoch> <commit>` to `state/<id>.git-hooks/fm-worker-commits`.
-  Recovery needs such a record under the current `spawn_gen`, on the task's branch, between the stop (or launch) and the end of a turn that worker finished.
-  Decision: an environment value, because a leftover process of an earlier launch keeps its own even after a relaunch replaces the hooks directory; the file lives in that directory, so relaunch and teardown already clear it.
-  Decision: status lines no longer count, since their format names no writer.
-  The wait stays open for a T3 or Bridge launch, a home that keeps AI trailers without the push guard, a launch from before this change, and a replacement that commits nothing.
-  Test: `test_replacement_turn_never_vouches_for_old_worker_writes`, seen failing on the old reader first; `test_launch_preserves_inherited_git_config` checks the launch passes the generation.
-- [x] R2.2. An interrupted Command Code run counted as a finished turn
-  `run-end` is off the accepted list, so a Command Code job leaves the wait open.
-  Test: `test_interrupted_command_code_run_leaves_the_wait_open`, seen failing first.
+- [ ] 1. One turn under pressure
+- [ ] 2. No stranded work
 
 ## Sessions
 
-- Session 1 (plan): read the spec and traced `bin/fm-brief.sh`, `bin/fm-spawn.sh`'s launch render, `fm_session_runner_mode`, the one-session stop, `_fm_sr_stop`, `_fm_sr_ledger_resumed` and `bin/fm-fleet-ledger.sh`'s waits; wrote this plan; built nothing.
-- Session 2 (item 1, claude-opus-5-5): built and tested item 1 as above.
-- Session 3 (item 2, claude-opus-5-5): built and tested item 2 as above.
-  `bin/fm-lint.sh --fast` passes on the five changed shell files; the whole-repo lint was stopped part way on firstmate's instruction.
-  `bin/fm-doc-audience-check.sh` fails on the unclassified `PROGRESS.md` that `main` already carries.
+- Session 1 (plan only): traced the admission path, wrote this plan; nothing built.
+
+## Last good commit
+
+None yet beyond the plan.
