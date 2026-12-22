@@ -1538,7 +1538,8 @@ test_fix_check_reads_the_builds_own_diff() {
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
   commit() { git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m "$1"; }
-  big() { awk 'BEGIN { for (i = 0; i < 5000; i++) printf "%s line %06d of a large change, padded out to fill.\n", "'"$1"'", i }' > "$WORKTREE/$2"; }
+  # big <who> <file> [lines]: a large change of about 57 bytes a line, 5000 lines unless given.
+  big() { awk -v n="${3:-5000}" 'BEGIN { for (i = 0; i < n; i++) printf "%s line %06d of a large change, padded out to fill.\n", "'"$1"'", i }' > "$WORKTREE/$2"; }
   # setup: a round two with one critical finding, handed over where main is.
   setup() {
     round_one_done
@@ -1586,9 +1587,21 @@ test_fix_check_reads_the_builds_own_diff() {
   assert_equals "$objects" "$(git -C "$WORKTREE" count-objects -v | grep -v '^size')" "the task's copy gets no new objects"
   assert_equals '' "$(git -C "$WORKTREE" status --porcelain)" 'and its files are left as they were'
 
-  # The build's own change alone is too large: an error, not a cut diff.
+  # The build's own change of about 290 KB, over the old limit and under the new: judged whole.
   setup
   big build big-build.txt
+  commit 'a large fix'
+  main_moves
+  git -C "$WORKTREE" merge -q --no-edit -X ours main >/dev/null 2>&1 || fail 'the merge of main failed'
+  out=$(check 2>&1); rc=$?
+  assert_equals 0 "$rc" "the check judges a large diff under the limit: $out"
+  assert_equals pass "$(fix_state)" 'and passes'
+  prompt=$(cat "$FM_TEST_PI_CALLS.prompt")
+  assert_contains "$prompt" '+build line 004999 of a large change' 'with its last line in the prompt'
+
+  # The build's own change alone is too large (about 570 KB): an error, not a cut diff.
+  setup
+  big build big-build.txt 10000
   commit 'a large fix'
   main_moves
   git -C "$WORKTREE" merge -q --no-edit -X ours main >/dev/null 2>&1 || fail 'the merge of main failed'
