@@ -35,6 +35,7 @@
 #                  round two
 #   base=<sha>     the branch tip when that round was handed over; the diff
 #                  the reviewer reads runs from here to the checked head
+#                  (THE CHECK)
 #   state=due | queued | running | pass | fail | error | stopped
 #   fails=<n>      checks that found a fix not done (two stop the build)
 #   fail_head=<sha> latest head found not fixed; a retry needs a new head
@@ -47,8 +48,26 @@
 # THE CHECK (fm_fix_check_run). It reads the pull request's head from the
 # forge, gives a fresh headless, read-only reviewer (the review profile of
 # the builder's family, as a quick check uses) only round two's critical
-# findings, from data/<id>/review-<round>.md, and `git diff <base>..<head>`, within
-# the quick check's time limit. The answer is one `R<round>.<k>: FIXED` or
+# findings, from data/<id>/review-<round>.md, and the build's own diff from
+# <base> to <head>, within the quick check's time limit.
+#   The diff. When nothing on the build's own line (the first parents from
+#   head back to base) merged in commits base does not hold, it is
+#   `git diff <base> <head>`, as before. When some merge brought in commits of
+#   the task's base_branch= (else the default branch: origin/HEAD, then main
+#   or master), the newest such commit M is merged into base with
+#   `git merge-tree --write-tree` - conflicts left as markers, its objects in
+#   a private store so the task's copy is not touched - and the diff runs from
+#   that tree to head. It so leaves out what came only from the branch and
+#   keeps everything the build did: its own commits, its edits to files the
+#   branch also changed, and how it resolved each conflict. Commits merged in
+#   from any other branch stay in. A commit counts as the branch's when the
+#   forge's tip of it (fetched when absent), origin/<branch> or <branch> holds
+#   it. The check ends as an error, below, when the build's own changes cannot
+#   be told apart (no branch to read, two merges where neither holds the
+#   other, M holding one of the build's own commits, git failing), and when
+#   the diff is over FM_FC_DIFF_MAX (200000) bytes, rather than judging a cut
+#   diff. The prompt's heading over the diff says which of the two it is.
+# The answer is one `R<round>.<k>: FIXED` or
 # `R<round>.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass`
 # or `VERDICT: fail`. Anything else is an error: it does not count as a failed
 # fix, it tells firstmate once, and the check is run again by hand.
@@ -357,6 +376,113 @@ _fm_fc_claim() {  # <state> <id> <attempt> <now>
   fm_fix_check_set "$1" "$2" state=running "pid=$$" "attempt=$3" "started=$4" reason=
 }
 
+# The most the reviewer is shown of the build's own diff, in bytes.
+FM_FC_DIFF_MAX=200000
+
+# _fm_fc_main_tips <wt> <branch>: the commits that may be <branch>'s tip, one
+# per line: the forge's, fetched when absent, then the local copy's
+# remote-tracking and local branch. A stale one only leaves more in the diff.
+_fm_fc_main_tips() {
+  local wt=$1 branch=$2 sha ref
+  if git -C "$wt" remote get-url origin >/dev/null 2>&1; then
+    sha=$(fm_run_timed 60 git -C "$wt" ls-remote origin "refs/heads/$branch" 2>/dev/null | awk 'NR == 1 { print $1 }') || sha=
+    if [ -n "$sha" ] && { git -C "$wt" cat-file -e "$sha^{commit}" 2>/dev/null \
+      || fm_run_timed 60 git -C "$wt" fetch -q origin "$sha" >/dev/null 2>&1; }; then
+      printf '%s\n' "$sha"
+    fi
+  fi
+  for ref in "refs/remotes/origin/$branch" "refs/heads/$branch"; do
+    git -C "$wt" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null || true
+  done
+}
+
+# _fm_fc_own_diff <wt> <base> <head> <base-branch> <out>: write to <out> the
+# build's own diff from <base> to <head> ("THE CHECK" above) and set
+# FM_FC_DIFF_FROM to what it runs from: empty when nothing was merged in from
+# the branch and it is plain `git diff <base> <head>`, else "<branch> <sha>",
+# the branch's newest commit merged in. Returns 1 with FM_FC_DIFF_WHY when the
+# build's own changes cannot be told apart.
+_fm_fc_own_diff() {
+  local wt=$1 base=$2 head=$3 branch=$4 out=$5
+  local rest cands='' tips t main='' c objects q tree rc own
+  FM_FC_DIFF_FROM='' FM_FC_DIFF_WHY=''
+  # The commits brought in by the merges on the build's own line (the first
+  # parents from head back to base), other than those base already holds.
+  while read -r _ _ rest; do
+    for c in $rest; do
+      git -C "$wt" merge-base --is-ancestor "$c" "$base" 2>/dev/null || cands="$cands$c"$'\n'
+    done
+  done < <(git -C "$wt" rev-list --first-parent --merges --parents "$head" "^$base" 2>/dev/null)
+  if [ -z "$cands" ]; then
+    git -C "$wt" diff "$base" "$head" > "$out" 2>/dev/null \
+      || { FM_FC_DIFF_WHY="git diff $base $head failed"; return 1; }
+    return 0
+  fi
+  if [ -z "$branch" ]; then
+    branch=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || branch=
+    branch=${branch#origin/}
+    for c in main master; do
+      [ -z "$branch" ] || break
+      if git -C "$wt" rev-parse --verify --quiet "refs/remotes/origin/$c" >/dev/null 2>&1 \
+        || git -C "$wt" rev-parse --verify --quiet "refs/heads/$c" >/dev/null 2>&1; then
+        branch=$c
+      fi
+    done
+    [ -n "$branch" ] || { FM_FC_DIFF_WHY="the build merged commits in since review's base, and the task's local copy names no default branch to tell them apart by"; return 1; }
+  fi
+  tips=$(_fm_fc_main_tips "$wt" "$branch")
+  [ -n "$tips" ] || { FM_FC_DIFF_WHY="the build merged commits in since review's base, and $branch could not be read to tell them apart"; return 1; }
+  # Of those, the ones that came from the branch, and the newest of them.
+  local -a from=()
+  while read -r c; do
+    [ -n "$c" ] || continue
+    for t in $tips; do
+      if git -C "$wt" merge-base --is-ancestor "$c" "$t" 2>/dev/null; then from+=("$c"); break; fi
+    done
+  done <<< "$cands"
+  if [ "${#from[@]}" = 0 ]; then
+    git -C "$wt" diff "$base" "$head" > "$out" 2>/dev/null \
+      || { FM_FC_DIFF_WHY="git diff $base $head failed"; return 1; }
+    return 0
+  fi
+  for t in "${from[@]}"; do
+    for c in "${from[@]}"; do
+      git -C "$wt" merge-base --is-ancestor "$c" "$t" 2>/dev/null || continue 2
+    done
+    main=$t
+    break
+  done
+  [ -n "$main" ] || { FM_FC_DIFF_WHY="the build merged $branch in more than once and no one merge holds the others"; return 1; }
+  # Main must hold none of the build's own commits, or taking it out would
+  # take them out too.
+  own=$(git -C "$wt" rev-list --first-parent "$head" "^$base" 2>/dev/null) \
+    || { FM_FC_DIFF_WHY="the build's own commits could not be listed"; return 1; }
+  for c in $own; do
+    if git -C "$wt" merge-base --is-ancestor "$c" "$main" 2>/dev/null; then
+      FM_FC_DIFF_WHY="$branch at $main already holds the build's own commit $c"
+      return 1
+    fi
+  done
+  # Base with the branch merged in, as git would merge it, conflicts left as
+  # markers; the diff from there to head is what the build itself did. Its
+  # objects go to a private store, so the task's copy is left as it was.
+  objects=$(git -C "$wt" rev-parse --path-format=absolute --git-path objects 2>/dev/null) \
+    || { FM_FC_DIFF_WHY="the task's object store could not be found"; return 1; }
+  q=$(mktemp -d "${TMPDIR:-/tmp}/fm-fix-check.XXXXXX") || { FM_FC_DIFF_WHY='no temporary directory'; return 1; }
+  tree=$(GIT_OBJECT_DIRECTORY=$q GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects \
+    git -C "$wt" merge-tree --write-tree "$base" "$main" 2>/dev/null) && rc=0 || rc=$?
+  tree=${tree%%$'\n'*}
+  if { [ "$rc" = 0 ] || [ "$rc" = 1 ]; } && printf '%s' "$tree" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' \
+    && GIT_OBJECT_DIRECTORY=$q GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects git -C "$wt" diff "$tree" "$head" > "$out" 2>/dev/null; then
+    rm -rf "$q"
+    FM_FC_DIFF_FROM="$branch $main"
+    return 0
+  fi
+  rm -rf "$q"
+  FM_FC_DIFF_WHY="git could not merge $branch at $main into $base (exit $rc)"
+  return 1
+}
+
 _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
   if [ "$(fm_fix_check_get "$1" "$2" state)" != running ] || [ "$(fm_fix_check_get "$1" "$2" attempt)" != "$3" ]; then
     echo "error: $2 fix check was superseded; its result was ignored" >&2
@@ -371,7 +497,7 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
     return 1
@@ -416,8 +542,21 @@ fm_fix_check_run() {
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "the pull request's head $head is not in the task's local copy and could not be fetched"; return 1; }
   git -C "$wt" cat-file -e "$base^{commit}" 2>/dev/null \
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "review round $round's base commit ${base:-(none)} is not in the task's local copy"; return 1; }
+  diff=$(mktemp "${TMPDIR:-/tmp}/fm-fix-check-diff.XXXXXX") \
+    || { "${finish[@]}" _fm_fc_error "$state" "$id" 'no temporary file for the diff'; return 1; }
+  if ! _fm_fc_own_diff "$wt" "$base" "$head" "$(fm_meta_get "$meta" base_branch)" "$diff"; then
+    rm -f "$diff"
+    "${finish[@]}" _fm_fc_error "$state" "$id" "the build's own changes since review round $round's base could not be told apart from what it merged in: $FM_FC_DIFF_WHY"
+    return 1
+  fi
+  size=$(wc -c < "$diff" | tr -d ' ')
+  if [ "$size" -gt "$FM_FC_DIFF_MAX" ]; then
+    rm -f "$diff"
+    "${finish[@]}" _fm_fc_error "$state" "$id" "the diff of the build's own changes since review round $round's base is too large to judge whole ($size bytes, more than $FM_FC_DIFF_MAX)"
+    return 1
+  fi
   profile=$(_fm_sr_review_profile "$config" "$(fm_meta_get "$meta" harness)" "$(fm_meta_get "$meta" model)") \
-    || { "${finish[@]}" _fm_fc_error "$state" "$id" "$profile"; return 1; }
+    || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "$profile"; return 1; }
   IFS=$'\t' read -r ph pm pe <<< "$profile"
   dir=$data/$id/fix-check
   mkdir -p "$dir"
@@ -431,8 +570,13 @@ fm_fix_check_run() {
     printf '%s\n' "$findings" | awk -F '\t' 'NR == FNR { if (NF > 1) part[$1] = $2; next }
       { print "- " $1 ": " $2
         if ($1 in part) print "  Out of scope here: " part[$1] ", by the architect. Judge only the rest of this finding." }' <(printf '%s\n' "$notes") -
-    printf '\nThe fixes (git diff %s..%s):\n\n```diff\n' "${base:0:12}" "${head:0:12}"
-    git -C "$wt" diff "$base" "$head" 2>/dev/null | head -c 200000
+    if [ -z "$FM_FC_DIFF_FROM" ]; then
+      printf '\nThe fixes (git diff %s..%s):\n\n```diff\n' "${base:0:12}" "${head:0:12}"
+    else
+      printf '\nThe fixes: the changes the build itself made from %s to %s, without what merging %s (up to %s) brought in. This is the diff to %s from %s with %s merged in; where the two conflicted, the diff shows the conflict markers going and how the build resolved them:\n\n```diff\n' \
+        "${base:0:12}" "${head:0:12}" "${FM_FC_DIFF_FROM%% *}" "$(printf '%.12s' "${FM_FC_DIFF_FROM#* }")" "${head:0:12}" "${base:0:12}" "${FM_FC_DIFF_FROM%% *}"
+    fi
+    cat "$diff"
     printf '\n```\n\n'
     printf 'You may read files under this directory to see code in full; it may not be at that head, so the diff above is what you judge.\n\n'
     printf 'Answer with one line per finding, in this exact shape, and then a last line, with nothing after it:\n\n'
@@ -440,6 +584,7 @@ fm_fix_check_run() {
     printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
     printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
   } > "$prompt"
+  rm -f "$diff"
   _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
   answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
