@@ -53,6 +53,11 @@ printf '#!/usr/bin/env bash\n[ "$1" = -checkFirstLaunchStatus ]\n' > "$fake_bin/
 chmod +x "$fake_bin/ssh" "$fake_bin/xcrun" "$fake_bin/xcodebuild"
 export PATH="$fake_bin:$PATH"
 unset FM_OFFLOAD_TARGET
+# Never write the live run record. Each run-record case points at its own file.
+export FM_OFFLOAD_RUN_RECORD=$tmp/records/default.jsonl
+export FM_HOME=$tmp/home FM_TASK_ID=fixture-task
+mkdir -p "$FM_HOME/state"
+printf 'project=/somewhere/fixtureproj\nkind=ship\n' > "$FM_HOME/state/fixture-task.meta"
 fm_git_identity fmtest fmtest@example.invalid
 git -C "$repo" init -q || fail 'git init'
 printf 'old\n' > "$repo/edited"
@@ -176,3 +181,103 @@ if offload "${gate_args[@]}" -- printf 'approved output' > "$tmp/reused" 2>&1; t
 [ "$(wc -l < "$FAKE_SSH_LOG" | tr -d '[:space:]')" = 1 ] || fail 'smoak was contacted more than once'
 assert_clean
 pass 'requests approval once and admits only the exact approved run, once'
+
+# --- run record ---
+record_dir=$tmp/records
+# Print the run IDs of a record, one per line, in order.
+record_ids() { sed -n 's/^{"record":"fm-offload-run-v1","event":"[a-z]*","run_id":"\([^"]*\)".*}$/\1/p' "$1"; }
+# Every line must be one whole record line.
+assert_whole_lines() {
+  local file=$1 line
+  while IFS= read -r line; do
+    [[ $line =~ ^\{\"record\":\"fm-offload-run-v1\",\"event\":\"(start|end)\",\"run_id\":\"offload-[0-9TZ]+-[0-9a-f]{12}\",.*,\"answer\":null\}$ ]] ||
+      fail "broken record line in $file: $line"
+  done < "$file"
+}
+
+rc=0
+FM_OFFLOAD_RUN_RECORD=$record_dir/ok.jsonl offload --kind tests -- true > "$tmp/rec-ok.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "recorded run failed: $(<"$tmp/rec-ok.out")"
+assert_whole_lines "$record_dir/ok.jsonl"
+[ "$(wc -l < "$record_dir/ok.jsonl" | tr -d ' ')" = 2 ] || fail 'a successful run did not write two lines'
+ids=$(record_ids "$record_dir/ok.jsonl")
+[ "$(sort -u <<<"$ids" | wc -l | tr -d ' ')" = 1 ] || fail 'start and end lines have different run IDs'
+start=$(sed -n 1p "$record_dir/ok.jsonl") end=$(sed -n 2p "$record_dir/ok.jsonl")
+iso='"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"'
+[[ $start =~ \"event\":\"start\" && $start == *"\"home\":\"$FM_HOME\",\"task\":\"fixture-task\",\"project\":\"fixtureproj\",\"kind\":\"tests\",\"mac\":\"stojack\""* ]] ||
+  fail "start line fields: $start"
+[[ $start =~ \"decided_at_utc\":$iso,\"started_at_utc\":$iso,\"answer\":null\}$ ]] || fail "start line times: $start"
+[[ $end =~ \"event\":\"end\" && $end =~ \"started_at_utc\":$iso,\"ended_at_utc\":$iso,\"exit\":0,\"answer\":null\}$ ]] || fail "end line: $end"
+[ "$(stat -f %Lp "$record_dir" 2>/dev/null || stat -c %a "$record_dir")" = 755 ] || fail 'record folder is not readable by every login'
+[ "$(stat -f %Lp "$record_dir/ok.jsonl" 2>/dev/null || stat -c %a "$record_dir/ok.jsonl")" = 644 ] || fail 'record file is not readable by every login'
+grep -q 'true' "$record_dir/ok.jsonl" && fail 'command text was recorded'
+
+rc=0
+FM_OFFLOAD_RUN_RECORD=$record_dir/failed.jsonl offload --project 'my "proj"' -- bash -c 'exit 37' > "$tmp/rec-failed.out" 2>&1 || rc=$?
+[ "$rc" = 37 ] || fail "failed recorded run returned $rc"
+assert_whole_lines "$record_dir/failed.jsonl"
+[ "$(record_ids "$record_dir/failed.jsonl" | sort -u | wc -l | tr -d ' ')" = 1 ] && [ "$(wc -l < "$record_dir/failed.jsonl" | tr -d ' ')" = 2 ] ||
+  fail 'a failed run did not write two lines with one ID'
+grep -q '"event":"end".*"exit":37,' "$record_dir/failed.jsonl" || fail 'end line does not carry the exit the caller sees'
+grep -Fq '"project":"my \"proj\"","kind":"kind not given"' "$record_dir/failed.jsonl" || fail 'missing kind or escaped project not recorded'
+pass 'records a start and an end line with one run ID for a successful and a failed job'
+
+FM_OFFLOAD_RUN_RECORD=$record_dir/paused.jsonl request_run recpause --target smoak -- true
+rc=0
+FAKE_SMOAK=battery FM_OFFLOAD_RUN_RECORD=$record_dir/paused.jsonl with_approval recbattery --target smoak -- true > /dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "battery refusal returned $rc"
+if FM_OFFLOAD_RUN_RECORD=$record_dir/paused.jsonl offload --kind phone -- true > /dev/null 2>&1; then fail 'an unknown kind was accepted'; fi
+[ ! -e "$record_dir/paused.jsonl" ] || fail 'a run that never started wrote a record'
+pass 'writes nothing for an approval pause, a battery refusal or a bad argument'
+
+# An uncaught kill leaves the start line only.
+rc=0
+mkdir "$tmp/killed-tmp"
+( cd "$repo/subdir" && FM_OFFLOAD_RUN_RECORD=$record_dir/killed.jsonl TMPDIR=$tmp/killed-tmp exec "$ROOT/bin/fm-offload.sh" --kind build -- sleep 30 ) > "$tmp/killed.out" 2>&1 &
+killed=$!
+for _ in $(seq 1 100); do grep -q '"event":"start"' "$record_dir/killed.jsonl" 2>/dev/null && break; sleep 0.1; done
+kill -KILL "$killed"
+wait "$killed" 2>/dev/null || :
+# The remote side sees its input close and unwinds on its own.
+for _ in $(seq 1 100); do [ -z "$(find "$FAKE_HOME" -mindepth 1 -maxdepth 1 -name '.fm-offload.*' -print)" ] && break; sleep 0.1; done
+assert_clean
+sleep 0.5
+assert_whole_lines "$record_dir/killed.jsonl"
+if [ "$(wc -l < "$record_dir/killed.jsonl" | tr -d ' ')" != 1 ] || ! grep -q '"event":"start".*"kind":"build"' "$record_dir/killed.jsonl"; then
+  fail "an uncaught kill did not leave only the start line: $(cat "$record_dir/killed.jsonl" 2>&1)"
+fi
+pass 'leaves only the start line after an uncaught kill'
+
+pids=()
+for n in 1 2 3 4; do
+  FM_OFFLOAD_RUN_RECORD=$record_dir/busy.jsonl offload -- bash -c "sleep 0.$n; exit $n" > "$tmp/busy.$n.out" 2>&1 &
+  pids+=("$!")
+done
+for n in 1 2 3 4; do
+  rc=0; wait "${pids[n-1]}" || rc=$?
+  [ "$rc" = "$n" ] || fail "concurrent run $n returned $rc"
+done
+assert_whole_lines "$record_dir/busy.jsonl"
+[ "$(wc -l < "$record_dir/busy.jsonl" | tr -d ' ')" = 8 ] || fail 'concurrent runs did not write eight lines'
+for id in $(record_ids "$record_dir/busy.jsonl" | sort -u); do
+  [ "$(grep -c "\"event\":\"start\",\"run_id\":\"$id\"" "$record_dir/busy.jsonl")" = 1 ] &&
+    [ "$(grep -c "\"event\":\"end\",\"run_id\":\"$id\"" "$record_dir/busy.jsonl")" = 1 ] || fail "run $id lacks one start and one end"
+done
+[ "$(record_ids "$record_dir/busy.jsonl" | sort -u | wc -l | tr -d ' ')" = 4 ] || fail 'concurrent runs share a run ID'
+assert_clean
+pass 'keeps whole lines and distinct run IDs when runs overlap'
+
+touch "$tmp/not-a-folder"
+rc=0
+FM_OFFLOAD_RUN_RECORD=$tmp/not-a-folder/runs.jsonl offload -- bash -c 'printf ran; exit 37' > "$tmp/unwritable.out" 2>&1 || rc=$?
+[ "$rc" = 37 ] || fail "an unwritable record changed the exit to $rc"
+[ "$(grep -c 'warning: run record not written' "$tmp/unwritable.out")" = 1 ] || fail "expected one warning: $(<"$tmp/unwritable.out")"
+grep -q ran "$tmp/unwritable.out" || fail 'the job did not run'
+: > "$tmp/elsewhere.jsonl"
+ln -s "$tmp/elsewhere.jsonl" "$record_dir/link.jsonl"
+rc=0
+FM_OFFLOAD_RUN_RECORD=$record_dir/link.jsonl offload -- true > "$tmp/link.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ ! -s "$tmp/elsewhere.jsonl" ] && [ "$(grep -c 'warning: run record not written' "$tmp/link.out")" = 1 ] ||
+  fail "a symlinked record was followed or changed the exit ($rc): $(<"$tmp/link.out")"
+assert_clean
+pass 'warns once and keeps the job exit when the record cannot be written or is a symlink'
