@@ -2464,6 +2464,14 @@ Set `FM_SECONDMATE_CHARTER` to seed from inline charter text when no filled char
 
 The seeded home's `data/charter.md` owns the standard secondmate lifecycle and escalation contract; the route file points to it through the existing `home:` field instead of adding another pointer.
 
+### Inherited settings a home keeps (config/inherit-keep)
+
+Every settings refresh copies the inherited config items from the main home into each secondmate home, and removes there what main does not have.
+The optional local, gitignored main-home file `config/inherit-keep` names an inherited item one secondmate keeps for itself, one `<secondmate-id> <item>` per line, with blank lines and `#` comments allowed.
+For that home and that item, a refresh neither writes nor removes the file, on local and remote routes alike; every other home and item converges as usual, and with no file nothing is kept.
+A malformed line, an item that is not inherited, or `firstmate-role` is reported by line number, and that refresh changes no config item until the line is fixed.
+[`bin/fm-config-inherit-lib.sh`](../bin/fm-config-inherit-lib.sh) owns the format and the inherited item list.
+
 ### Identity markers and upgrades
 
 Each seed writes an `.fm-secondmate-home` identity marker at the home root, alongside a durable `.fm-secondmate-parent` record of the home's route to its parent (see "Provision a route" in [`docs/remote-secondmates.md`](remote-secondmates.md)).

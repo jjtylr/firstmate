@@ -97,6 +97,79 @@ FM_SHARED_CAPTAIN_MODE="444"
 # environment only in tests. Items must not contain whitespace.
 FM_INHERITABLE_CONFIG="${FM_INHERITABLE_CONFIG:-crew-dispatch.json dispatch-never-send crew-harness backlog-backend backend herdr-presentation-spaces herdr-project-groups startup-memory-budget trace-context launch-env-allowlist claude-permission-mode codex-approval-mode lavish-axi-host board-tool t3code-instances keep-ai-trailers supervision-host-off firstmate-role}"
 
+# The full declared set, captured once at load time. A caller may narrow
+# FM_INHERITABLE_CONFIG for one call (bin/fm-spawn.sh does, for trace-context),
+# but config/inherit-keep lines are always judged against the whole declaration.
+FM_INHERITABLE_CONFIG_DECLARED=$FM_INHERITABLE_CONFIG
+
+# config/inherit-keep (primary home, local, gitignored) names inherited config
+# items one secondmate keeps for itself: one "<secondmate-id> <item>" per line,
+# blank lines and "#" comments allowed. For that home and that item every
+# convergence point - local propagation below and the remote sender
+# (bin/fm-remote-inherit-push.sh) - neither writes nor removes the destination
+# file and reports it unchanged; the remote receiver needs no change. A missing
+# file keeps nothing. A malformed line, an item that is not declared above, or
+# firstmate-role (a home must never keep a role the primary did not give it) is
+# reported by line and fails that propagation closed, changing no config item,
+# because an unread keep would otherwise remove the very file it protects.
+FM_INHERIT_KEEP_FILE="inherit-keep"
+
+# fm_config_inherit_keep_check <src-config-dir> - 0 when the keep file is absent
+# or every line is valid; otherwise one stderr line per problem and 1.
+fm_config_inherit_keep_check() {
+  local file="$1/$FM_INHERIT_KEEP_FILE" line n=0 id item extra bad=0 candidate known
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "fm-config-inherit: error: cannot read $file" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    id='' item='' extra=''
+    read -r id item extra <<<"$line" || true
+    case $id in '' | '#'*) continue ;; esac
+    if [ -z "$item" ] || [ -n "$extra" ]; then
+      echo "fm-config-inherit: error: $file line $n is not '<secondmate-id> <item>': $line" >&2
+      bad=1
+      continue
+    fi
+    case $id in *[!A-Za-z0-9._-]*)
+      echo "fm-config-inherit: error: $file line $n names an invalid secondmate id: $id" >&2
+      bad=1
+      continue
+      ;;
+    esac
+    if [ "$item" = firstmate-role ]; then
+      echo "fm-config-inherit: error: $file line $n: firstmate-role cannot be kept; a home holds only the role the primary gives it" >&2
+      bad=1
+      continue
+    fi
+    known=0
+    for candidate in $FM_INHERITABLE_CONFIG_DECLARED; do
+      [ "$candidate" = "$item" ] && known=1
+    done
+    if [ "$known" = 0 ]; then
+      echo "fm-config-inherit: error: $file line $n names $item, which is not an inherited config item" >&2
+      bad=1
+    fi
+  done <"$file"
+  return "$bad"
+}
+
+# fm_config_inherit_kept <src-config-dir> <secondmate-id> <item> - 0 when a line
+# of the keep file names exactly that home and item. Call only after
+# fm_config_inherit_keep_check has accepted the file.
+fm_config_inherit_kept() {
+  local file="$1/$FM_INHERIT_KEEP_FILE" want_id=$2 want_item=$3 line id item extra
+  [ -n "$want_id" ] && [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    id='' item='' extra=''
+    read -r id item extra <<<"$line" || true
+    [ "$id" = "$want_id" ] && [ "$item" = "$want_item" ] && [ -z "$extra" ] && return 0
+  done <"$file"
+  return 1
+}
+
 # firstmate-role additionally carries a proof-of-state receipt: a scoped role
 # grant (or its recorded absence) authorizes a secondmate home only while
 # config/.fm-inherit-firstmate-role.generation there proves the exact bytes the
@@ -659,23 +732,29 @@ propagate_shared_captain_preferences() {
   return "$rc"
 }
 
+# propagate_secondmate_inheritance <src-home> <dest-home> [src-config] [src-data] [secondmate-id]
+# The secondmate id selects that home's config/inherit-keep lines.
 propagate_secondmate_inheritance() {
-  local src_home=$1 dest_home=$2 src_config=${3:-} src_data=${4:-} rc
+  local src_home=$1 dest_home=$2 src_config=${3:-} src_data=${4:-} keep_id=${5:-} rc
   [ -n "$src_home" ] || return 1
   [ -n "$dest_home" ] || return 1
   [ -n "$src_config" ] || src_config="$src_home/config"
   [ -n "$src_data" ] || src_data="$src_home/data"
   rc=0
-  propagate_inheritable_config "$src_config" "$dest_home/config" "$src_home" || rc=1
+  propagate_inheritable_config "$src_config" "$dest_home/config" "$src_home" "$keep_id" || rc=1
   propagate_shared_captain_preferences "$src_data" "$dest_home/data" || rc=1
   return "$rc"
 }
 
 propagate_inheritable_config() {
-  local src_config=$1 dest_config=$2 src_home=${3:-${1%/*}} item src dest source_present reason rc
+  local src_config=$1 dest_config=$2 src_home=${3:-${1%/*}} keep_id=${4:-} item src dest source_present reason rc
   local prior_dest_config=${FM_INHERIT_DEST_CONFIG-} role_stage=
   [ -n "$src_config" ] || return 1
   [ -n "$dest_config" ] || return 1
+  if ! fm_config_inherit_keep_check "$src_config"; then
+    record_inheritable_config_result "$FM_INHERIT_KEEP_FILE" error "invalid primary config/$FM_INHERIT_KEEP_FILE; no config item changed"
+    return 1
+  fi
   rc=0
   # Dest dir the per-item outcome recorder uses for firstmate-role receipt
   # bookkeeping; restored on return so nested callers keep their own.
@@ -689,6 +768,10 @@ propagate_inheritable_config() {
         return 1
         ;;
     esac
+    if fm_config_inherit_kept "$src_config" "$keep_id" "$item"; then
+      record_inheritable_config_result "$item" unchanged "kept by this home (config/$FM_INHERIT_KEEP_FILE)"
+      continue
+    fi
     if [ "${FM_CONFIG_INHERIT_LIVE:-0}" = 1 ] && fm_config_inherit_item_session_scoped "$item"; then
       record_inheritable_config_result "$item" unchanged "session-scoped"
       continue
