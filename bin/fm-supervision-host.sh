@@ -237,10 +237,6 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-supervisor-target-lib.sh"
 # shellcheck source=bin/fm-warm-compact-lib.sh
 . "$SCRIPT_DIR/fm-warm-compact-lib.sh"
-# The park probes its arm every half second for as long as it runs. Where this
-# Bash ships the loadable sleep builtin, use it, so those waits start no
-# process; elsewhere sleep stays the program on PATH.
-enable -f sleep sleep 2>/dev/null || true
 
 FIRST_ARM_RESTART=0
 case "${1:-}" in
