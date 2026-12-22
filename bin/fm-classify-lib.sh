@@ -161,15 +161,36 @@ FM_CLASSIFY_EVENT_WINDOW_LINES=200
 # always reads the whole file, since a bounded window cannot bound two events.
 # This is an event read; status_current_line below reconciles open decisions.
 last_status_line() {  # <status-file> [<previous-event-var>]
-  local f=$1 scan=''
-  [ -f "$f" ] && [ -r "$f" ] || return 0
+  local fm_last_event
+  [ -f "$1" ] && [ -r "$1" ] || return 0
   if [ "$#" -gt 1 ]; then
-    scan=$(_fm_status_event_scan < "$f") || :
-  elif ! scan=$(tail -n "$FM_CLASSIFY_EVENT_WINDOW_LINES" "$f" 2>/dev/null | _fm_status_event_scan); then
-    scan=$(_fm_status_event_scan < "$f") || :
+    last_status_line_to fm_last_event "$1" "$2"
+  else
+    last_status_line_to fm_last_event "$1"
   fi
-  [ "$#" -lt 2 ] || printf -v "$2" '%s' "${scan%%$'\n'*}"
-  printf '%s\n' "${scan##*$'\n'}"
+  printf '%s\n' "$fm_last_event"
+}
+
+# last_status_line_to <output-variable> <status-file> [<previous-event-var>]:
+# last_status_line's event, set rather than printed, with the scan run in this
+# shell; only the bounded tail read forks. Locals carry a private prefix so
+# printf -v reaches the caller's variables.
+last_status_line_to() {
+  local _lsl_f=$2 _lsl_prev='' _lsl_last=''
+  local -a _lsl_lines=()
+  printf -v "$1" '%s' ''
+  [ -f "$_lsl_f" ] && [ -r "$_lsl_f" ] || return 0
+  if [ "$#" -gt 2 ]; then
+    _fm_status_event_scan_to _lsl_prev _lsl_last < "$_lsl_f" || :
+  elif _fm_status_short_log_to _lsl_lines "$_lsl_f"; then
+    # The whole log fits the window, so it is exactly what tail would print.
+    _fm_status_event_scan_lines_to _lsl_prev _lsl_last ${_lsl_lines[@]+"${_lsl_lines[@]}"} || :
+  elif ! _fm_status_event_scan_to _lsl_prev _lsl_last \
+    < <(tail -n "$FM_CLASSIFY_EVENT_WINDOW_LINES" "$_lsl_f" 2>/dev/null); then
+    _fm_status_event_scan_to _lsl_prev _lsl_last < "$_lsl_f" || :
+  fi
+  [ "$#" -lt 3 ] || printf -v "$3" '%s' "$_lsl_prev"
+  printf -v "$1" '%s' "$_lsl_last"
 }
 
 # The newest event the crew itself declared: last_status_line past the resolved
@@ -258,14 +279,49 @@ status_prefix_unrecognized() {  # <status-line>
 # An unrecognized status prefix is an event too, so that declaration is the
 # latest line instead of disappearing behind an earlier recognized one.
 _fm_status_event_scan() {
-  local line last='' prev='' fallback='' legacy_re
-  legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in *[![:space:]]*) fallback=$line ;; *) continue ;; esac
-    _fm_status_line_is_event "$line" "$legacy_re" && { prev=$last; last=$line; }
+  local fm_scan_prev fm_scan_last fm_scan_rc=0
+  _fm_status_event_scan_to fm_scan_prev fm_scan_last || fm_scan_rc=$?
+  printf '%s\n%s\n' "$fm_scan_prev" "$fm_scan_last"
+  return "$fm_scan_rc"
+}
+
+# _fm_status_short_log_to <array-variable> <file>: on Bash 4+, load <file>'s
+# lines into the named array and succeed when it holds no more than the event
+# window, so a short log is scanned without starting tail. A longer log, or an
+# older Bash, fails and leaves the bounded tail read to the caller.
+_fm_status_short_log_to() {
+  [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 1
+  mapfile -t -n "$((FM_CLASSIFY_EVENT_WINDOW_LINES + 1))" "$1" < "$2" 2>/dev/null || return 1
+  eval "[ \"\${#$1[@]}\" -le \"\$FM_CLASSIFY_EVENT_WINDOW_LINES\" ]"
+}
+
+# _fm_status_event_scan_lines_to <previous-event-var> <event-var> [line...]:
+# the scan below over the given lines instead of stdin.
+_fm_status_event_scan_lines_to() {
+  local _fsel_prev_var=$1 _fsel_last_var=$2 _fsel_line _fsel_last='' _fsel_prev='' _fsel_fallback='' _fsel_legacy_re
+  shift 2
+  _fsel_legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
+  for _fsel_line in "$@"; do
+    case "$_fsel_line" in *[![:space:]]*) _fsel_fallback=$_fsel_line ;; *) continue ;; esac
+    _fm_status_line_is_event "$_fsel_line" "$_fsel_legacy_re" && { _fsel_prev=$_fsel_last; _fsel_last=$_fsel_line; }
   done
-  printf '%s\n%s\n' "$prev" "${last:-$fallback}"
-  [ -n "$last" ]
+  printf -v "$_fsel_prev_var" '%s' "$_fsel_prev"
+  printf -v "$_fsel_last_var" '%s' "${_fsel_last:-$_fsel_fallback}"
+  [ -n "$_fsel_last" ]
+}
+
+# _fm_status_event_scan_to <previous-event-var> <event-var>: the scan above on
+# stdin, set rather than printed, with the same status.
+_fm_status_event_scan_to() {
+  local _fses_line _fses_last='' _fses_prev='' _fses_fallback='' _fses_legacy_re
+  _fses_legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
+  while IFS= read -r _fses_line || [ -n "$_fses_line" ]; do
+    case "$_fses_line" in *[![:space:]]*) _fses_fallback=$_fses_line ;; *) continue ;; esac
+    _fm_status_line_is_event "$_fses_line" "$_fses_legacy_re" && { _fses_prev=$_fses_last; _fses_last=$_fses_line; }
+  done
+  printf -v "$1" '%s' "$_fses_prev"
+  printf -v "$2" '%s' "${_fses_last:-$_fses_fallback}"
+  [ -n "$_fses_last" ]
 }
 
 # 0 when a nonblank <line> is a recognized status event for the scan above.
@@ -296,7 +352,7 @@ _fm_classify_matches() {  # <line> <pattern>
 status_is_terminal_verb() {
   local line=$1 verb
   [ -n "$line" ] || return 1
-  verb=$(status_line_verb "$line")
+  status_line_verb "$line" verb
   case "$verb" in
     done|needs-decision|blocked|failed) return 0 ;;
     *) return 1 ;;
@@ -356,7 +412,7 @@ status_is_job_wait() {  # <status-line>
 status_is_paused() {  # <status-line>
   local line=$1 verb
   [ -n "$line" ] || return 1
-  verb=$(status_line_verb "$line")
+  status_line_verb "$line" verb
   [ "$verb" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ]
 }
 
@@ -369,7 +425,7 @@ status_is_paused() {  # <status-line>
 status_is_captain_held() {  # <status-line>
   local line=$1 verb
   [ -n "$line" ] || return 1
-  verb=$(status_line_verb "$line")
+  status_line_verb "$line" verb
   [ "$verb" = "${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}" ]
 }
 
@@ -397,7 +453,7 @@ status_is_paused_or_captain_held() {  # <status-line>
 # resolved events widens the read to the whole file.
 status_declared_wait_line() {  # <status-file>
   local f=$1 last verb resolve legacy_re
-  last=$(last_status_line "$f")
+  last_status_line_to last "$f"
   if status_is_paused_or_captain_held "$last"; then
     printf '%s\n' "$last"
     return 0
@@ -409,6 +465,24 @@ status_declared_wait_line() {  # <status-file>
   tail -n "$FM_CLASSIFY_EVENT_WINDOW_LINES" "$f" 2>/dev/null \
     | _fm_status_declared_wait_scan "$resolve" "$legacy_re" \
     || _fm_status_declared_wait_scan "$resolve" "$legacy_re" < "$f" || :
+}
+
+# status_declared_wait_line_to <output-variable> <status-file>: the same line,
+# set rather than printed. Only a newest event that is a resolved line - the
+# case that rereads a window of the log - still runs the printing form.
+status_declared_wait_line_to() {
+  local _sdw_last _sdw_verb
+  last_status_line_to _sdw_last "$2"
+  if status_is_paused_or_captain_held "$_sdw_last"; then
+    printf -v "$1" '%s' "$_sdw_last"
+    return 0
+  fi
+  status_line_verb "$_sdw_last" _sdw_verb
+  if [ "$_sdw_verb" != "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}" ]; then
+    printf -v "$1" '%s' ''
+    return 0
+  fi
+  printf -v "$1" '%s' "$(status_declared_wait_line "$2")"
 }
 
 # Walk the status lines on stdin back from the newest event past resolved lines
@@ -1289,7 +1363,7 @@ EOF
 # resolved line.
 status_worker_wait_verb() {  # <status-file>
   local f=$1 last verb key own rec
-  last=$(last_status_line "$f")
+  last_status_line_to last "$f"
   [ -n "$last" ] || return 1
   status_line_verb "$last" verb
   case "$verb" in blocked|needs-decision) ;; *) return 1 ;; esac
@@ -2008,7 +2082,9 @@ _status_observed_darwin_fields() {  # <file>; sets path_state size ident
   local out epoch birth
   [ "$_FM_CLASSIFY_UNAME_S" = Darwin ] || return 1
   [ -z "${FM_STATUS_SIZE_READER:-}${FM_STATUS_IDENTITY_READER:-}" ] || return 1
-  if ! out=$(LC_ALL=C /usr/bin/stat -f '%HT:%p|%z|%d:%i|%B|%FB' "$1" 2>/dev/null); then
+  # The stat's stderr is redirected around the assignment, which leaves the
+  # command substitution one simple command that starts stat without a shell.
+  if ! { out=$(LC_ALL=C /usr/bin/stat -f '%HT:%p|%z|%d:%i|%B|%FB' "$1"); } 2>/dev/null; then
     path_state=stat-error size=size-error ident=identity-error
     return 0
   fi
@@ -2330,7 +2406,7 @@ status_recovery_proven_empty() {  # <state>
     open=$(status_open_decisions_incremental "$f" "$endpoint") || return 1
     [ -z "$open" ] || return 1
     status_snapshot_latest_event "$f" "$endpoint" "$ident" || return 1
-    verb=$(status_line_verb "$FM_STATUS_SNAPSHOT_EVENT_LINE")
+    status_line_verb "$FM_STATUS_SNAPSHOT_EVENT_LINE" verb
     [ -n "$verb" ] || return 1
     if status_is_captain_relevant "$FM_STATUS_SNAPSHOT_EVENT_LINE"; then
       offset=$(status_outcome_backstop_cursor_offset "$f") || return 1
@@ -2472,7 +2548,7 @@ status_new_lines_since_cursor() {  # <status-file> [<captured-end-offset>]
 status_line_is_unread_surface() {  # <status-line>
   local line=$1 verb key note resolve held prefix
   [ -n "$line" ] || return 1
-  verb=$(status_line_verb "$line")
+  status_line_verb "$line" verb
   [ "$verb" = note ] && return 0
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
@@ -2579,7 +2655,7 @@ _fm_status_open_activities_stream() {
       *[![:space:]]*) ;;
       *) continue ;;
     esac
-    verb=$(status_line_verb "$line")
+    status_line_verb "$line" verb
     key=$(_fm_decision_key "$line" "$_FM_CLASSIFY_KEYLESS_PHASE") || continue
     case "$verb" in
       working|"$pause")
@@ -2610,44 +2686,53 @@ status_open_activities() {  # <status-file-or-dash>
 # task id from a recorded window target, falling back to the tmux-shaped
 # "<session>:fm-<id>" form when no metadata state is available.
 window_to_task() {
-  local w=$1 state=${2:-${STATE:-${FM_STATE_OVERRIDE:-}}} meta mw mt t3_thread t line
-  if [ -n "$state" ]; then
+  local fm_window_task
+  window_to_task_to fm_window_task "$@"
+  printf '%s' "$fm_window_task"
+}
+
+# window_to_task_to <output-variable> <window> [state-dir]: window_to_task's
+# answer, set rather than printed. Locals carry a private prefix so printf -v
+# reaches the caller's variable.
+window_to_task_to() {
+  local _wtt_out=$1
+  shift
+  local _wtt_w=$1 _wtt_state=${2:-${STATE:-${FM_STATE_OVERRIDE:-}}} _wtt_meta _wtt_mw _wtt_mt _wtt_thread _wtt_t _wtt_line
+  if [ -n "$_wtt_state" ]; then
     # A caller-built window->meta index (bin/fm-backend.sh) answers without
     # rescanning every meta. Its hit is re-read against the same window,
     # terminal, or thread rule the scan below applies, and a miss or a stale
     # hit falls through to that scan, so the answer is the scan's.
     if command -v fm_backend_meta_index_lookup >/dev/null 2>&1 \
-      && fm_backend_meta_index_lookup "$w" "$state" any; then
-      t=${FM_BACKEND_META_INDEX_HIT##*/}
-      t=${t%.meta}
-      printf '%s' "$t"
+      && fm_backend_meta_index_lookup "$_wtt_w" "$_wtt_state" any; then
+      _wtt_t=${FM_BACKEND_META_INDEX_HIT##*/}
+      printf -v "$_wtt_out" '%s' "${_wtt_t%.meta}"
       return 0
     fi
-    for meta in "$state"/*.meta; do
-      [ -e "$meta" ] || continue
+    for _wtt_meta in "$_wtt_state"/*.meta; do
+      [ -e "$_wtt_meta" ] || continue
       # The last endpoint values, read in one pass without the
       # grep | tail -1 | cut -d= -f2- pipelines this once forked per key.
-      mw=
-      mt=
-      t3_thread=
+      _wtt_mw=
+      _wtt_mt=
+      _wtt_thread=
       {
-        while IFS= read -r line || [ -n "$line" ]; do
-          case "$line" in
-            window=*) mw=${line#window=} ;;
-            terminal=*) mt=${line#terminal=} ;;
-            t3_thread_id=*) t3_thread=${line#t3_thread_id=} ;;
-            bridge_folder=*) t3_thread=${line#bridge_folder=} ;;
+        while IFS= read -r _wtt_line || [ -n "$_wtt_line" ]; do
+          case "$_wtt_line" in
+            window=*) _wtt_mw=${_wtt_line#window=} ;;
+            terminal=*) _wtt_mt=${_wtt_line#terminal=} ;;
+            t3_thread_id=*) _wtt_thread=${_wtt_line#t3_thread_id=} ;;
+            bridge_folder=*) _wtt_thread=${_wtt_line#bridge_folder=} ;;
           esac
-        done < "$meta"
+        done < "$_wtt_meta"
       } 2>/dev/null
-      [ "$mw" = "$w" ] || [ "$mt" = "$w" ] || [ "$t3_thread" = "$w" ] || continue
-      t=${meta##*/}
-      t=${t%.meta}
-      printf '%s' "$t"
+      [ "$_wtt_mw" = "$_wtt_w" ] || [ "$_wtt_mt" = "$_wtt_w" ] || [ "$_wtt_thread" = "$_wtt_w" ] || continue
+      _wtt_t=${_wtt_meta##*/}
+      printf -v "$_wtt_out" '%s' "${_wtt_t%.meta}"
       return 0
     done
   fi
-  t="${w##*:}"; t="${t#fm-}"; printf '%s' "$t"
+  _wtt_t="${_wtt_w##*:}"; printf -v "$_wtt_out" '%s' "${_wtt_t#fm-}"
 }
 
 # --- home-owned status-append ledger ----------------------------------------
@@ -2825,7 +2910,7 @@ _fm_status_open_decision_origins() {  # <status-file> [<kind>]
     after=$(_fm_decision_fold_line "$open" "$line" "$resolve" "$held" "$kind")
     [ -n "$after" ] || origins=''
     key=$(_fm_decision_key "$line") || { open=$after; continue; }
-    verb=$(status_line_verb "$line")
+    status_line_verb "$line" verb
     note=$(status_line_note "$line")
     case "$verb" in
       needs-decision|blocked)
@@ -2890,7 +2975,7 @@ status_span_first_actionable_record() {  # <status-file> <start-offset> [record-
       continue
     fi
     status_is_captain_relevant "$line" || continue
-    verb=$(status_line_verb "$line")
+    status_line_verb "$line" verb
     case "$verb" in
       needs-decision|blocked)
         key=$(_fm_decision_key "$line") || {
@@ -2980,21 +3065,31 @@ status_span_has_actionable() {  # <status-file> <start-offset>
 # FM_CREW_STATE_BIN lets tests stub the verdict. A caller that already read
 # that line passes it as [crew-state-line] so the read is not repeated.
 crew_absorb_class() {  # <id> [crew-state-line]
-  local id=$1 line state src
-  [ -n "$id" ] || { printf 'none'; return; }
+  local fm_absorb_class
+  crew_absorb_class_to fm_absorb_class "$@"
+  printf '%s' "$fm_absorb_class"
+}
+
+# crew_absorb_class_to <output-variable> <id> [crew-state-line]: the same
+# verdict, set rather than printed; only the current-state read forks.
+crew_absorb_class_to() {
+  local _cac_out=$1 _cac_line _cac_state _cac_src
+  shift
+  printf -v "$_cac_out" '%s' none
+  [ -n "$1" ] || return 0
   if [ "$#" -ge 2 ]; then
-    line=$2
+    _cac_line=$2
   else
-    line=$("$FM_CREW_STATE_BIN" "$id" 2>/dev/null) || true
+    { _cac_line=$("$FM_CREW_STATE_BIN" "$1"); } 2>/dev/null || true
   fi
-  case "$line" in state:*) ;; *) printf 'none'; return ;; esac
-  state=${line#state: }; state=${state%% *}
-  if [ "$state" = paused ]; then printf 'paused'; return; fi
-  if [ "$state" = working ]; then
-    src=${line#*source: }; src=${src%% *}
-    case "$src" in run-step|pane) printf 'working'; return ;; esac
+  case "$_cac_line" in state:*) ;; *) return 0 ;; esac
+  _cac_state=${_cac_line#state: }; _cac_state=${_cac_state%% *}
+  if [ "$_cac_state" = paused ]; then printf -v "$_cac_out" '%s' paused; return 0; fi
+  if [ "$_cac_state" = working ]; then
+    _cac_src=${_cac_line#*source: }; _cac_src=${_cac_src%% *}
+    case "$_cac_src" in run-step|pane) printf -v "$_cac_out" '%s' working; return 0 ;; esac
   fi
-  printf 'none'
+  return 0
 }
 
 # 0 if crew <id> shows POSITIVE evidence it is still working (crew_absorb_class
@@ -3008,14 +3103,18 @@ crew_absorb_class() {  # <id> [crew-state-line]
 # line does not override an active run. See crew_absorb_class for the exact
 # working/paused/none decision.
 crew_is_provably_working() {  # <id>
-  [ "$(crew_absorb_class "$1")" = working ]
+  local fm_absorb_class
+  crew_absorb_class_to fm_absorb_class "$1"
+  [ "$fm_absorb_class" = working ]
 }
 
 # 0 if crew <id>'s authoritative current state is a declared external-wait pause.
 # The stale path absorbs such a crew (on a long re-surface cadence) instead of
 # escalating a possible wedge.
 crew_is_paused() {  # <id>
-  [ "$(crew_absorb_class "$1")" = paused ]
+  local fm_absorb_class
+  crew_absorb_class_to fm_absorb_class "$1"
+  [ "$fm_absorb_class" = paused ]
 }
 
 # The one spelling of the verdict component that says a parked gate's answer is
@@ -3360,7 +3459,8 @@ signal_crew_provably_working() {  # <file> ...
 # "non-terminal"; the always-on watcher then applies crew_is_provably_working,
 # while the away-mode daemon applies its persistence recheck.
 stale_is_terminal() {  # <window> <state>
-  local win=$1 state=$2 last
-  last=$(last_status_line "$state/$(window_to_task "$win" "$state").status")
+  local win=$1 state=$2 last task
+  window_to_task_to task "$win" "$state"
+  last_status_line_to last "$state/$task.status"
   [ -n "$last" ] && status_is_captain_relevant "$last"
 }

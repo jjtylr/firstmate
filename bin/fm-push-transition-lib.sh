@@ -78,9 +78,16 @@ watch_delivery_publish() {
 
 # Append one bounded best-effort line for an absorbed supervision event.
 triage_log() {
-  local sz
-  printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" >> "$TRIAGE_LOG" 2>/dev/null || return 0
-  sz=$(wc -c < "$TRIAGE_LOG" 2>/dev/null | tr -d '[:space:]')
+  local sz stamp
+  # Bash 4.2+ formats the clock itself; older Bash forks date as before.
+  if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 2 ]; }; then
+    printf -v stamp '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+  else
+    stamp=$(date '+%Y-%m-%dT%H:%M:%S%z')
+  fi
+  printf '[%s] %s\n' "$stamp" "$1" >> "$TRIAGE_LOG" 2>/dev/null || return 0
+  { sz=$(wc -c < "$TRIAGE_LOG"); } 2>/dev/null
+  sz=${sz//[[:space:]]/}
   case "$sz" in ''|*[!0-9]*) return 0 ;; esac
   if [ "$sz" -ge "$TRIAGE_LOG_MAX_BYTES" ]; then
     tail -n 2000 "$TRIAGE_LOG" > "$TRIAGE_LOG.tmp" 2>/dev/null && mv -f "$TRIAGE_LOG.tmp" "$TRIAGE_LOG" 2>/dev/null

@@ -30,3 +30,25 @@ window_key() {  # <window>
   fi
   printf 'v3.%s' "${digest%% *}"
 }
+
+# window_key_to <output-variable> <window>: window_key's answer, remembered
+# per process. The key is a pure function of the endpoint bytes, so a watcher
+# that looks up the same few endpoints every poll hashes each one once instead
+# of forking a hash pipeline on every lookup.
+_FM_WINDOW_KEY_CACHE=()
+window_key_to() {
+  local _fm_wk_entry _fm_wk_value
+  for _fm_wk_entry in ${_FM_WINDOW_KEY_CACHE[@]+"${_FM_WINDOW_KEY_CACHE[@]}"}; do
+    [ "${_fm_wk_entry#* }" = "$2" ] || continue
+    printf -v "$1" '%s' "${_fm_wk_entry%% *}"
+    return 0
+  done
+  _fm_wk_value=$(window_key "$2")
+  case "$_fm_wk_value" in
+    v3.?*) ;;
+    *) printf -v "$1" '%s' "$_fm_wk_value"; return 0 ;;
+  esac
+  [ "${#_FM_WINDOW_KEY_CACHE[@]}" -lt 512 ] || _FM_WINDOW_KEY_CACHE=()
+  _FM_WINDOW_KEY_CACHE+=("$_fm_wk_value $2")
+  printf -v "$1" '%s' "$_fm_wk_value"
+}

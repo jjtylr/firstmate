@@ -68,9 +68,20 @@
 # on their own for on-demand reads (fm-peek.sh, fm-crew-state.sh).
 
 FM_BACKEND_SCRIPT=${BASH_SOURCE[0]:-$0}
-FM_BACKEND_LIB_DIR="$(d=${FM_BACKEND_SCRIPT%/*}; [ "$d" != "$FM_BACKEND_SCRIPT" ] || d=.; cd "${d:-/}" && pwd)"
+# An absolute folder with no ".", "..", or doubled slash is already what cd
+# and the logical pwd would print, so only another shape forks for it.
+FM_BACKEND_LIB_DIR=${FM_BACKEND_SCRIPT%/*}
+case "$FM_BACKEND_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) FM_BACKEND_LIB_DIR="$(d=${FM_BACKEND_SCRIPT%/*}; [ "$d" != "$FM_BACKEND_SCRIPT" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  /*) [ "$FM_BACKEND_LIB_DIR" != "$FM_BACKEND_SCRIPT" ] || FM_BACKEND_LIB_DIR="$(d=${FM_BACKEND_SCRIPT%/*}; [ "$d" != "$FM_BACKEND_SCRIPT" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  *) FM_BACKEND_LIB_DIR="$(d=${FM_BACKEND_SCRIPT%/*}; [ "$d" != "$FM_BACKEND_SCRIPT" ] || d=.; cd "${d:-/}" && pwd)" ;;
+esac
 unset FM_BACKEND_SCRIPT
-FM_BACKEND_DEFAULT_ROOT="$(cd "$FM_BACKEND_LIB_DIR/.." && pwd)"
+case "$FM_BACKEND_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) FM_BACKEND_DEFAULT_ROOT="$(cd "$FM_BACKEND_LIB_DIR/.." && pwd)" ;;
+  /*) FM_BACKEND_DEFAULT_ROOT=${FM_BACKEND_LIB_DIR%/*}; FM_BACKEND_DEFAULT_ROOT=${FM_BACKEND_DEFAULT_ROOT:-/} ;;
+  *) FM_BACKEND_DEFAULT_ROOT="$(cd "$FM_BACKEND_LIB_DIR/.." && pwd)" ;;
+esac
 FM_ROOT="${FM_ROOT_OVERRIDE:-${FM_ROOT:-$FM_BACKEND_DEFAULT_ROOT}}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 FM_BACKEND_CONFIG_DIR="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
@@ -754,44 +765,72 @@ fm_backend_required_tool_available() {  # <backend> <tool>
 # errors) if the file or key is absent. Mirrors the ad hoc `grep '^key=' |
 # tail -1 | cut -d= -f2-` snippet every fm-*.sh script used to repeat inline.
 fm_meta_get() {  # <meta-file> <key>
-  local meta=$1 key=$2 line value=''
-  [ -f "$meta" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      "$key="*) value=${line#*=} ;;
-    esac
-  done < "$meta" 2>/dev/null || true
-  printf '%s' "$value"
+  local fm_meta_value
+  fm_meta_get_to fm_meta_value "$1" "$2"
+  printf '%s' "$fm_meta_value"
+}
+
+# fm_meta_get_to <output-variable> <meta-file> <key>: fm_meta_get's answer
+# without the command substitution a caller would fork around it.
+# Locals carry a private prefix so printf -v reaches the caller's variable.
+fm_meta_get_to() {
+  local _fm_mg_line _fm_mg_value=''
+  if [ -f "$2" ]; then
+    while IFS= read -r _fm_mg_line || [ -n "$_fm_mg_line" ]; do
+      case "$_fm_mg_line" in
+        "$3="*) _fm_mg_value=${_fm_mg_line#*=} ;;
+      esac
+    done < "$2" 2>/dev/null || true
+  fi
+  printf -v "$1" '%s' "$_fm_mg_value"
 }
 
 # fm_backend_of_meta: the backend recorded in <meta-file>, defaulting to
 # `tmux` when the field is absent - the P1 compatibility contract.
 fm_backend_of_meta() {  # <meta-file>
-  local v
-  v=$(fm_meta_get "$1" backend)
-  printf '%s' "${v:-tmux}"
+  local fm_meta_backend
+  fm_backend_of_meta_to fm_meta_backend "$1"
+  printf '%s' "$fm_meta_backend"
+}
+
+fm_backend_of_meta_to() {  # <output-variable> <meta-file>
+  local _fm_bom_value
+  fm_meta_get_to _fm_bom_value "$2" backend
+  printf -v "$1" '%s' "${_fm_bom_value:-tmux}"
 }
 
 fm_backend_target_of_meta() {  # <meta-file>
-  local meta=$1 backend terminal window
-  backend=$(fm_backend_of_meta "$meta")
-  if [ "$backend" = orca ]; then
-    terminal=$(fm_meta_get "$meta" terminal)
-    [ -n "$terminal" ] && { printf '%s' "$terminal"; return 0; }
+  local fm_meta_target fm_meta_target_rc=0
+  fm_backend_target_of_meta_to fm_meta_target "$1" || fm_meta_target_rc=$?
+  printf '%s' "$fm_meta_target"
+  return "$fm_meta_target_rc"
+}
+
+# fm_backend_target_of_meta_to <output-variable> <meta-file>: the same target
+# and status; a record with no window falls through to status 1, as before.
+fm_backend_target_of_meta_to() {
+  local _fm_bt_meta=$2 _fm_bt_backend _fm_bt_value
+  printf -v "$1" '%s' ''
+  fm_backend_of_meta_to _fm_bt_backend "$_fm_bt_meta"
+  if [ "$_fm_bt_backend" = orca ]; then
+    fm_meta_get_to _fm_bt_value "$_fm_bt_meta" terminal
+    [ -n "$_fm_bt_value" ] && { printf -v "$1" '%s' "$_fm_bt_value"; return 0; }
   fi
-  if [ "$backend" = t3code ]; then
-    terminal=$(fm_meta_get "$meta" t3_thread_id)
-    [ -n "$terminal" ] && { printf '%s' "$terminal"; return 0; }
+  if [ "$_fm_bt_backend" = t3code ]; then
+    fm_meta_get_to _fm_bt_value "$_fm_bt_meta" t3_thread_id
+    [ -n "$_fm_bt_value" ] && { printf -v "$1" '%s' "$_fm_bt_value"; return 0; }
   fi
-  if [ "$backend" = bridge ]; then
+  if [ "$_fm_bt_backend" = bridge ]; then
     # Only the task's own canonical folder: a misplaced pointer resolves to
     # no target (never the window name), so nothing steers or probes another
     # home's runner through it.
-    fm_backend_bridge_folder_of_meta "$meta" || true
+    _fm_bt_value=$(fm_backend_bridge_folder_of_meta "$_fm_bt_meta") || true
+    printf -v "$1" '%s' "$_fm_bt_value"
     return 0
   fi
-  window=$(fm_meta_get "$meta" window)
-  [ -n "$window" ] && printf '%s' "$window"
+  fm_meta_get_to _fm_bt_value "$_fm_bt_meta" window
+  printf -v "$1" '%s' "$_fm_bt_value"
+  [ -n "$_fm_bt_value" ]
 }
 
 # fm_backend_bridge_folder_of_meta <meta-file> [task-id]: print a bridge
@@ -1286,9 +1325,27 @@ fm_backend_meta_index_lookup() {  # <target> <state-dir> [any]
 }
 
 fm_backend_meta_for_window() {  # <target> <state-dir>
+  local fm_window_meta
+  fm_backend_meta_for_window_to fm_window_meta "$1" "$2" || return 1
+  printf '%s' "$fm_window_meta"
+}
+
+# fm_backend_meta_for_window_to <output-variable> <target> <state-dir>: the
+# same answer and status, set rather than printed (empty on failure).
+fm_backend_meta_for_window_to() {
+  local _fm_mw_out=$1
+  printf -v "$_fm_mw_out" '%s' ''
+  shift
+  _fm_backend_meta_for_window_scan "$@" || return 1
+  printf -v "$_fm_mw_out" '%s' "$FM_BACKEND_META_FOR_WINDOW"
+}
+
+FM_BACKEND_META_FOR_WINDOW=
+_fm_backend_meta_for_window_scan() {  # <target> <state-dir>
   local target=$1 state=$2 meta line window terminal thread
+  FM_BACKEND_META_FOR_WINDOW=
   if fm_backend_meta_index_lookup "$target" "$state"; then
-    printf '%s' "$FM_BACKEND_META_INDEX_HIT"
+    FM_BACKEND_META_FOR_WINDOW=$FM_BACKEND_META_INDEX_HIT
     return 0
   fi
   for meta in "$state"/*.meta; do
@@ -1307,7 +1364,7 @@ fm_backend_meta_for_window() {  # <target> <state-dir>
     fi
     [ -n "$terminal" ] || terminal=$thread
     { [ -n "$window" ] && [ "$window" = "$target" ]; } || { [ -n "$terminal" ] && [ "$terminal" = "$target" ]; } || continue
-    printf '%s' "$meta"
+    FM_BACKEND_META_FOR_WINDOW=$meta
     return 0
   done
   return 1

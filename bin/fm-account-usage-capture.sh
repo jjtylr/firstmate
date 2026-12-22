@@ -23,23 +23,60 @@
 # `ordinary`. An FM_CLAUDE_ACCOUNT that is not a single op:// reference makes
 # the capture skip rather than record under a wrong name.
 #
+# A redraw whose session, account, and limits match the session's existing
+# capture, and whose capture is under FM_ACCOUNT_USAGE_REFRESH_SECS (default
+# 300) old, writes nothing: readers take captured_at as the reading's age, so
+# an unchanged record is still rewritten at least that often.
+#
 # It never breaks the status line: no output on either stream, exit 0 on every
 # path, and nothing written when the input has no usable limits, no safe
 # session id, or the folder cannot be written. It runs under macOS /bin/bash 3.2
-# as well as newer Bash, and costs one jq call plus one to read a prior file.
+# as well as newer Bash. A redraw costs one jq call, which parses the input,
+# merges the prior capture, and decides whether anything changed, plus one mv
+# when it writes.
 exec >/dev/null 2>&1
 set +e
 
 capture_main() {
-  local script_dir dir account now parsed sid record path merged tmp
-  script_dir=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 0
+  local script_dir dir account now input guess path prior=0 parsed sid action record merged tmp refresh
+  # cd -P and $PWD give the physical folder without a command substitution.
+  script_dir=${BASH_SOURCE[0]%/*}
+  [ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
+  cd -P -- "$script_dir" 2>/dev/null || return 0
+  script_dir=$PWD
   # shellcheck source=bin/fm-account-usage-lib.sh
   . "$script_dir/fm-account-usage-lib.sh" || return 0
-  account=$(fm_account_usage_label) || return 0
-  dir=$(fm_account_usage_dir) || return 0
+  fm_account_usage_label_to account || return 0
+  if [ -n "${FM_ACCOUNT_USAGE_DIR:-}" ]; then
+    dir=$FM_ACCOUNT_USAGE_DIR
+  else
+    dir="${script_dir%/bin}/state/account-usage"
+  fi
   now=${EPOCHSECONDS:-$(date +%s)}
   case "$now" in '' | *[!0-9]*) return 0 ;; esac
-  parsed=$(jq -r -c --arg account "$account" --argjson now "$now" '
+  refresh=${FM_ACCOUNT_USAGE_REFRESH_SECS:-300}
+  case "$refresh" in '' | *[!0-9]*) refresh=300 ;; esac
+  IFS= read -r -d '' input || [ -n "$input" ] || return 0
+  # Only to find the prior capture: jq below re-reads the real session id and
+  # merges nothing unless the two agree.
+  guess=
+  if [[ $input =~ \"session_id\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._-]{1,128})\" ]]; then
+    guess=${BASH_REMATCH[1]}
+  fi
+  path=
+  [ -z "$guess" ] || path="$dir/captures/$guess.json"
+  if [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ]; then
+    prior=1
+  else
+    path=/dev/null
+  fi
+  # Prints the session id, then write, skip, or merge (the guess was wrong),
+  # then the record. A missing, unreadable, or invalid prior capture leaves the
+  # fresh record intact.
+  # The here-string feeds the whole group, so the command substitution holds
+  # one simple command and starts jq without an extra shell.
+  { parsed=$(jq -r -c --arg account "$account" --argjson now "$now" --arg guess "$guess" \
+    --argjson prior "$prior" --argjson refresh "$refresh" --rawfile previous "$path" '
     objects
     | (.session_id | strings | select(test("^[A-Za-z0-9._-]{1,128}$"))) as $sid
     | ((.rate_limits // {}) | objects) as $rl
@@ -49,17 +86,36 @@ capture_main() {
            | select((.value.used_percentage | type) == "number"
                 and (.value.resets_at | type) == "number"))) as $w
     | select($w != {})
-    | $sid, ({schema: 1, captured_at: $now, session_id: $sid,
-              account: $account, rate_limits: $w,
-              accounts: [{account: $account, since: $now}]} | tojson)') || return 0
+    | {schema: 1, captured_at: $now, session_id: $sid,
+       account: $account, rate_limits: $w,
+       accounts: [{account: $account, since: $now}]} as $fresh
+    | if $prior == 1 and $sid == $guess then
+        ((try ($previous | fromjson | objects) catch {}) // {}) as $old
+        | (($old.accounts | arrays | select(length > 0 and all(.[];
+             type == "object" and (.account | type) == "string" and (.since | type) == "number")))
+           // (if ($old.account | type) == "string" and ($old.captured_at | type) == "number"
+               then [{account: $old.account, since: $old.captured_at}] else [] end)) as $stretches
+        | ($fresh | .accounts = (if $stretches[-1].account == .account then $stretches
+                     else $stretches + .accounts end | .[-16:])) as $record
+        | (if ($old.captured_at | type) == "number"
+              and $now - $old.captured_at >= 0 and $now - $old.captured_at < $refresh
+              and ($old | del(.captured_at)) == ($record | del(.captured_at))
+           then "skip" else "write" end) as $action
+        | $sid, $action, ($record | tojson)
+      else
+        $sid, (if $sid == $guess then "write" else "merge" end), ($fresh | tojson)
+      end'); } <<<"$input" || return 0
   [ -n "$parsed" ] || return 0
   sid=${parsed%%$'\n'*}
+  parsed=${parsed#*$'\n'}
+  action=${parsed%%$'\n'*}
   record=${parsed#*$'\n'}
   [ -n "$sid" ] && [ "$record" != "$parsed" ] || return 0
-  mkdir -p "$dir/captures" || return 0
+  [ "$action" != skip ] || return 0
+  [ -d "$dir/captures" ] || mkdir -p "$dir/captures" || return 0
   path="$dir/captures/$sid.json"
-  if [ -f "$path" ] && [ ! -L "$path" ]; then
-    # A missing, unreadable, or invalid prior capture leaves the fresh record intact.
+  if [ "$action" = merge ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+    # The guessed id missed: merge the prior capture as a second step.
     merged=$(jq -c --rawfile previous "$path" '
       ((try ($previous | fromjson | objects) catch {}) // {}) as $old
       | (($old.accounts | arrays | select(length > 0 and all(.[];

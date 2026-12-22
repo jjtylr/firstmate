@@ -570,9 +570,10 @@ test_slow_rearm_recovery_is_still_surfaced() {
 
   # Removing the dead watcher's beacon makes the delay start exactly when the
   # re-armed watcher publishes its own, so its startup and the arm's confirmation
-  # stay at full speed and only the work after confirmation is slowed.
+  # stay at full speed and only the work after confirmation is slowed. Every
+  # lock the watcher takes and releases runs each of these tools.
   rm -f "$state/.last-watcher-beat"
-  for tool in mktemp readlink; do
+  for tool in mktemp readlink mv ln; do
     real=$(command -v "$tool") || fail "no $tool to delay"
     cat > "$fakebin/$tool" <<SH
 #!/bin/sh

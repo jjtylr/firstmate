@@ -2,8 +2,19 @@
 # Shared durable wake queue and portable lock helpers.
 # docs/watcher-continuity.md owns the recovery-episode state contract.
 
-FM_WAKE_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
-FM_WAKE_DEFAULT_ROOT="$(cd "$FM_WAKE_LIB_DIR/.." && pwd)"
+FM_WAKE_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$FM_WAKE_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) FM_WAKE_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  /*) [ "$FM_WAKE_LIB_DIR" != "${BASH_SOURCE[0]}" ] || FM_WAKE_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  *) FM_WAKE_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+esac
+case "$FM_WAKE_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) FM_WAKE_DEFAULT_ROOT="$(cd "$FM_WAKE_LIB_DIR/.." && pwd)" ;;
+  /*) FM_WAKE_DEFAULT_ROOT=${FM_WAKE_LIB_DIR%/*}; FM_WAKE_DEFAULT_ROOT=${FM_WAKE_DEFAULT_ROOT:-/} ;;
+  *) FM_WAKE_DEFAULT_ROOT="$(cd "$FM_WAKE_LIB_DIR/.." && pwd)" ;;
+esac
 FM_ROOT="${FM_ROOT_OVERRIDE:-${FM_ROOT:-$FM_WAKE_DEFAULT_ROOT}}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-${STATE:-$FM_HOME/state}}"
@@ -111,7 +122,7 @@ fm_pid_alive() {
 _fm_proc_starttime_to() {  # <output-variable> <proc-root> <pid>
   local _fm_pst_line _fm_pst_value
   local -a _fm_pst_fields
-  _fm_pst_line=$(cat "$2/$3/stat" 2>/dev/null) || return 1
+  fm_file_to _fm_pst_line "$2/$3/stat" || return 1
   # After the final comm delimiter, array index 19 is proc stat field 22.
   read -r -a _fm_pst_fields <<< "${_fm_pst_line##*)}"
   [ "${#_fm_pst_fields[@]}" -ge 20 ] || return 1
@@ -145,25 +156,28 @@ _fm_ps_signal_salvage() {  # <ps-status> <output> <lstart|lstart-command>
   [[ $2 =~ $re ]]
 }
 
-fm_pid_identity() {
-  local pid=$1 out proc_root starttime cmdline_hex identity_key ps_rc=0
-  case "$pid" in
+# fm_pid_identity_to <output-variable> <pid>: fm_pid_identity without the
+# command substitution a caller would otherwise fork around it.
+# Locals carry a private prefix so printf -v reaches the caller's variable.
+fm_pid_identity_to() {
+  local _fm_pi_pid=$2 _fm_pi_out _fm_pi_proc_root _fm_pi_starttime _fm_pi_cmdline_hex _fm_pi_key _fm_pi_ps_rc=0
+  case "$_fm_pi_pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc}
+  _fm_pi_proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc}
   # Prefer a Linux-compatible /proc when present: stat field 22 (starttime, clock ticks since boot) is
   # immune to the wall-clock steps that re-render the ps lstart fallback's date
   # (observed as WSL2 btime drift) and would evict a live watcher; combining the
   # full NUL-separated cmdline keeps PID reuse a mismatch even on a tick collision.
   # Git Bash/MSYS exposes these compatible files but its Cygwin ps rejects the
   # portable fallback's -o fields, so capability detection must not key on uname.
-  if [ -r "$proc_root/$pid/stat" ] && [ -r "$proc_root/$pid/cmdline" ]; then
-    _fm_proc_starttime_to starttime "$proc_root" "$pid" || return 1
-    cmdline_hex=$(od -An -v -tx1 "$proc_root/$pid/cmdline" 2>/dev/null | tr -d '[:space:]') || return 1
-    [ -n "$cmdline_hex" ] || return 1
-    identity_key=proc-starttime
-    [ "$_FM_UNAME" != Linux ] || identity_key=linux-starttime
-    printf '%s=%s cmdline-hex=%s\n' "$identity_key" "$starttime" "$cmdline_hex"
+  if [ -r "$_fm_pi_proc_root/$_fm_pi_pid/stat" ] && [ -r "$_fm_pi_proc_root/$_fm_pi_pid/cmdline" ]; then
+    _fm_proc_starttime_to _fm_pi_starttime "$_fm_pi_proc_root" "$_fm_pi_pid" || return 1
+    _fm_pi_cmdline_hex=$(od -An -v -tx1 "$_fm_pi_proc_root/$_fm_pi_pid/cmdline" 2>/dev/null | tr -d '[:space:]') || return 1
+    [ -n "$_fm_pi_cmdline_hex" ] || return 1
+    _fm_pi_key=proc-starttime
+    [ "$_FM_UNAME" != Linux ] || _fm_pi_key=linux-starttime
+    printf -v "$1" '%s=%s cmdline-hex=%s' "$_fm_pi_key" "$_fm_pi_starttime" "$_fm_pi_cmdline_hex"
     return 0
   fi
   # Pin LC_ALL=C so lstart's date format is locale-invariant: the identity is
@@ -186,13 +200,19 @@ fm_pid_identity() {
   # the one-extra-continuation residual docs/turnend-guard.md describes. Only the
   # supervise-daemon lock (fm_afk_daemon_owns_supervision, daemon_pid_matches)
   # keeps the residual by design.
-  out=$(COLUMNS=10000 LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= -o command= 2>/dev/null) || ps_rc=$?
-  if [ "$ps_rc" -ne 0 ]; then
-    _fm_ps_signal_salvage "$ps_rc" "$out" lstart-command || return 1
+  { _fm_pi_out=$(COLUMNS=10000 LC_ALL=C TZ=UTC0 ps -p "$_fm_pi_pid" -o lstart= -o command=); } 2>/dev/null || _fm_pi_ps_rc=$?
+  if [ "$_fm_pi_ps_rc" -ne 0 ]; then
+    _fm_ps_signal_salvage "$_fm_pi_ps_rc" "$_fm_pi_out" lstart-command || return 1
   fi
-  [ -n "$out" ] || return 1
-  out=${out#"${out%%[![:space:]]*}"}
-  printf '%s\n' "$out"
+  [ -n "$_fm_pi_out" ] || return 1
+  _fm_pi_out=${_fm_pi_out#"${_fm_pi_out%%[![:space:]]*}"}
+  printf -v "$1" '%s' "$_fm_pi_out"
+}
+
+fm_pid_identity() {
+  local fm_identity
+  fm_pid_identity_to fm_identity "$1" || return 1
+  printf '%s\n' "$fm_identity"
 }
 
 # fm_pid_start_time <pid>
@@ -228,11 +248,35 @@ fm_path_mtime() {
   fi
 }
 
+# fm_path_mtime_to <output-variable> <path>: fm_path_mtime with one fork (the
+# stat itself) instead of two. Fails, leaving the variable empty, when stat does.
+fm_path_mtime_to() {
+  local _fm_pm_value _fm_pm_rc=0
+  if [ "$_FM_UNAME" = Darwin ]; then
+    { _fm_pm_value=$(/usr/bin/stat -f %m "$2"); } 2>/dev/null || _fm_pm_rc=$?
+  else
+    { _fm_pm_value=$(stat -c %Y "$2"); } 2>/dev/null || _fm_pm_rc=$?
+  fi
+  printf -v "$1" '%s' "$_fm_pm_value"
+  return "$_fm_pm_rc"
+}
+
+# fm_path_age_to <output-variable> <path>: fm_path_age's answer, 999999 for a
+# path whose mtime cannot be read.
+fm_path_age_to() {
+  local _fm_pa_m _fm_pa_now
+  if ! fm_path_mtime_to _fm_pa_m "$2"; then
+    printf -v "$1" '%s' 999999
+    return 0
+  fi
+  fm_epoch_seconds_to _fm_pa_now
+  printf -v "$1" '%s' "$(( _fm_pa_now - _fm_pa_m ))"
+}
+
 fm_path_age() {
-  local path=$1 m now
-  m=$(fm_path_mtime "$path") || { echo 999999; return; }
-  fm_epoch_seconds_to now
-  echo $(( now - m ))
+  local fm_age
+  fm_path_age_to fm_age "$1"
+  echo "$fm_age"
 }
 
 # fm_poll_derived_grace [poll-seconds]
@@ -276,7 +320,7 @@ fm_watcher_lock_unheld() {
   lockdir="$state/.watch.lock"
   [ ! -e "$lockdir" ] && return 0
   [ ! -e "$lockdir/pid" ] && return 0
-  pid=$(cat "$lockdir/pid" 2>/dev/null) || return 1
+  fm_file_to pid "$lockdir/pid" || return 1
   [ -z "$pid" ]
 }
 
@@ -285,13 +329,13 @@ fm_watcher_lock_matches_pid() {
   local state=$1 watch_path=$2 pid=$3 home=${4:-$FM_HOME} lockdir lock_home lock_path lock_identity current_identity
   FM_WATCHER_MATCHED_IDENTITY=
   lockdir="$state/.watch.lock"
-  lock_home=$(cat "$lockdir/fm-home" 2>/dev/null || true)
-  lock_path=$(cat "$lockdir/watcher-path" 2>/dev/null || true)
-  lock_identity=$(cat "$lockdir/pid-identity" 2>/dev/null || true)
+  fm_file_to lock_home "$lockdir/fm-home" || true
+  fm_file_to lock_path "$lockdir/watcher-path" || true
+  fm_file_to lock_identity "$lockdir/pid-identity" || true
   [ "$lock_home" = "$home" ] || return 1
   [ "$lock_path" = "$watch_path" ] || return 1
   [ -n "$lock_identity" ] || return 1
-  current_identity=$(fm_pid_identity "$pid") || return 1
+  fm_pid_identity_to current_identity "$pid" || return 1
   [ "$current_identity" = "$lock_identity" ] || return 1
   FM_WATCHER_MATCHED_IDENTITY=$lock_identity
 }
@@ -300,18 +344,20 @@ FM_WATCHER_HEALTHY_PID=
 FM_WATCHER_HEALTHY_IDENTITY=
 FM_WATCHER_HEALTHY_BEAT_EPOCH=
 fm_watcher_healthy() {
-  local state=$1 watch_path=$2 grace=${3:-${FM_GUARD_GRACE:-300}} home=${4:-$FM_HOME} lockdir pid identity beat_epoch now
+  local state=$1 watch_path=$2 grace=${3:-${FM_GUARD_GRACE:-300}} home=${4:-$FM_HOME} lockdir pid identity beat_epoch now recheck
   FM_WATCHER_HEALTHY_PID=
   FM_WATCHER_HEALTHY_IDENTITY=
   FM_WATCHER_HEALTHY_BEAT_EPOCH=
   lockdir="$state/.watch.lock"
-  pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to pid "$lockdir/pid" || true
   fm_pid_alive "$pid" || return 1
   fm_watcher_lock_matches_pid "$state" "$watch_path" "$pid" "$home" || return 1
   identity=$FM_WATCHER_MATCHED_IDENTITY
-  beat_epoch=$(fm_path_mtime "$state/.last-watcher-beat") || return 1
-  [ "$(cat "$lockdir/pid" 2>/dev/null)" = "$pid" ] || return 1
-  [ "$(cat "$lockdir/pid-identity" 2>/dev/null)" = "$identity" ] || return 1
+  fm_path_mtime_to beat_epoch "$state/.last-watcher-beat" || return 1
+  fm_file_to recheck "$lockdir/pid" || true
+  [ "$recheck" = "$pid" ] || return 1
+  fm_file_to recheck "$lockdir/pid-identity" || true
+  [ "$recheck" = "$identity" ] || return 1
   fm_epoch_seconds_to now
   [ "$((now - beat_epoch))" -lt "$grace" ] || return 1
   # shellcheck disable=SC2034 # Read by callers after fm_watcher_healthy returns.
@@ -510,9 +556,9 @@ fm_afk_daemon_owns_supervision() {
   local state=$1 lockdir pid recorded current
   [ -e "$state/.afk" ] || return 1
   lockdir="$state/.supervise-daemon.lock"
-  pid=$(cat "$lockdir/pid" 2>/dev/null) || return 1
+  fm_file_to pid "$lockdir/pid" || return 1
   fm_pid_alive "$pid" || return 1
-  recorded=$(cat "$lockdir/pid-identity" 2>/dev/null) || return 1
+  fm_file_to recorded "$lockdir/pid-identity" || return 1
   [ -n "$recorded" ] || return 1
   current=$(fm_pid_identity "$pid" 2>/dev/null) || return 1
   [ -n "$current" ] || return 1
@@ -630,10 +676,10 @@ fm_lock_set_role() {
     *) return 1 ;;
   esac
   fm_current_pid current || return 1
-  pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to pid "$lockdir/pid" || true
   [ "$pid" = "$current" ] || return 1
   printf '%s\n' "$role" > "$lockdir/role" 2>/dev/null || return 1
-  back=$(cat "$lockdir/role" 2>/dev/null || true)
+  fm_file_to back "$lockdir/role" || true
   [ "$back" = "$role" ]
 }
 
@@ -641,17 +687,38 @@ fm_lock_role() {
   cat "$1/role" 2>/dev/null
 }
 
+# The last directory fm_lock_abs_path_to resolved, and what it resolved to.
+# A lock's parent directory is the same few state paths every poll, so the
+# physical-path subshell runs once per directory and process. A process
+# substitution inherits it, which is why fm_lock_try_create resolves first.
+_FM_LOCK_ABS_DIR_KEY=
+_FM_LOCK_ABS_DIR_VALUE=
+
+# fm_lock_abs_path_to <output-variable> <path>: fm_lock_abs_path's answer.
+fm_lock_abs_path_to() {
+  local _fm_la_dir _fm_la_base
+  fm_dirname_to _fm_la_dir "$2"
+  fm_basename_to _fm_la_base "$2"
+  if [ -z "$_FM_LOCK_ABS_DIR_KEY" ] || [ "$_fm_la_dir" != "$_FM_LOCK_ABS_DIR_KEY" ] \
+    || [ ! -d "$_FM_LOCK_ABS_DIR_VALUE" ]; then
+    _FM_LOCK_ABS_DIR_VALUE=$(cd "$_fm_la_dir" 2>/dev/null && pwd -P) || {
+      _FM_LOCK_ABS_DIR_KEY=
+      return 1
+    }
+    _FM_LOCK_ABS_DIR_KEY=$_fm_la_dir
+  fi
+  printf -v "$1" '%s/%s' "$_FM_LOCK_ABS_DIR_VALUE" "$_fm_la_base"
+}
+
 fm_lock_abs_path() {
-  local path=$1 dir base
-  fm_dirname_to dir "$path"
-  fm_basename_to base "$path"
-  dir=$(cd "$dir" 2>/dev/null && pwd -P) || return 1
-  printf '%s/%s\n' "$dir" "$base"
+  local fm_lock_abs
+  fm_lock_abs_path_to fm_lock_abs "$1" || return 1
+  printf '%s\n' "$fm_lock_abs"
 }
 
 fm_lock_owner_dir() {
   local lockdir=$1 lock_abs
-  lock_abs=$(fm_lock_abs_path "$lockdir") || return 1
+  fm_lock_abs_path_to lock_abs "$lockdir" || return 1
   # An opted-in caller can recover its own staging directories even when a
   # signal interrupts this command substitution before it returns the path.
   mktemp -d "${lock_abs}.owner.${FM_LOCK_OWNER_SCOPE:+$FM_LOCK_OWNER_SCOPE.}XXXXXX" 2>/dev/null
@@ -669,7 +736,7 @@ fm_lock_prepare_owner() {
   local ownerdir=$1 mypid back
   fm_current_pid mypid || return 1
   printf '%s\n' "$mypid" > "$ownerdir/pid" 2>/dev/null || return 1
-  back=$(cat "$ownerdir/pid" 2>/dev/null || true)
+  fm_file_to back "$ownerdir/pid" || true
   [ "$back" = "$mypid" ] || return 1
   if [ "$_FM_LOCK_SELF_START_PID" != "$mypid" ]; then
     _FM_LOCK_SELF_START=$(fm_pid_start_time "$mypid" 2>/dev/null || true)
@@ -709,7 +776,7 @@ fm_lock_holder_alive() {
 # another holder's value.
 _fm_lock_record_matches() {
   local lockdir=$1 pid=$2 record=$3 probe=$4 recorded current
-  recorded=$(cat "$lockdir/$record" 2>/dev/null || true)
+  fm_file_to recorded "$lockdir/$record" || true
   [ -n "$recorded" ] || return 0
   [ "$(cat "$lockdir/pid" 2>/dev/null || true)" = "$pid" ] || return 0
   current=$("$probe" "$pid" 2>/dev/null) || return 0
@@ -717,19 +784,37 @@ _fm_lock_record_matches() {
   [ "$current" = "$recorded" ]
 }
 
-fm_lock_link_owner() {
-  local lockdir=$1 owner
-  owner=$(readlink "$lockdir" 2>/dev/null) || return 1
-  [ -n "$owner" ] || return 1
-  case "$owner" in
-    /*) printf '%s\n' "$owner" ;;
-    *) printf '%s/%s\n' "$(dirname "$lockdir")" "$owner" ;;
+# fm_lock_link_owner_to <output-variable> <lockdir>: fm_lock_link_owner's
+# answer with one fork (the readlink) instead of two.
+fm_lock_link_owner_to() {
+  local _fm_lo_owner _fm_lo_dir
+  printf -v "$1" '%s' ''
+  { _fm_lo_owner=$(readlink "$2"); } 2>/dev/null || return 1
+  [ -n "$_fm_lo_owner" ] || return 1
+  case "$_fm_lo_owner" in
+    /*) printf -v "$1" '%s' "$_fm_lo_owner" ;;
+    *)
+      fm_dirname_to _fm_lo_dir "$2"
+      printf -v "$1" '%s/%s' "$_fm_lo_dir" "$_fm_lo_owner"
+      ;;
   esac
 }
 
+fm_lock_link_owner() {
+  local fm_lock_owner
+  fm_lock_link_owner_to fm_lock_owner "$1" || return 1
+  printf '%s\n' "$fm_lock_owner"
+}
+
+# A lock link names its owner directory by the exact path the acquirer linked,
+# so a link that resolves to that directory answers without forking readlink.
+# Anything else - a dangling link, a plain directory, a different target - still
+# gets the exact text comparison.
 fm_lock_points_to_owner() {
   local lockdir=$1 ownerdir=$2 actual
-  actual=$(readlink "$lockdir" 2>/dev/null) || return 1
+  [ -n "$ownerdir" ] && [ -L "$lockdir" ] && [ -d "$ownerdir" ] && [ ! -L "$ownerdir" ] \
+    && [ "$lockdir" -ef "$ownerdir" ] && return 0
+  { actual=$(readlink "$lockdir"); } 2>/dev/null || return 1
   [ "$actual" = "$ownerdir" ]
 }
 
@@ -747,7 +832,7 @@ fm_lock_discard_staged_owners() {
   for owner in "$lockdir.owner.$scope."*; do
     [ -d "$owner" ] && [ ! -L "$owner" ] || continue
     fm_lock_points_to_owner "$lockdir" "$owner" && continue
-    pid=$(cat "$owner/pid" 2>/dev/null || true)
+    fm_file_to pid "$owner/pid" || true
     [ -z "$pid" ] || [ "$pid" = "$mypid" ] || continue
     fm_lock_discard_owner "$owner"
   done
@@ -784,7 +869,7 @@ fm_lock_claim() {
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
-  back=$(cat "$ownerdir/pid" 2>/dev/null || true)
+  fm_file_to back "$ownerdir/pid" || true
   if [ "$back" != "$mypid" ]; then
     fm_lock_discard_owner "$ownerdir"
     return 1
@@ -825,7 +910,7 @@ fm_lock_wait_pending_mutation() {
 }
 
 fm_lock_try_create() {
-  local lockdir=$1 allowed_steal_owner=${2:-} ownerdir=
+  local lockdir=$1 allowed_steal_owner=${2:-} ownerdir='' lock_abs=''
   local FM_LOCK_PENDING_PREVIOUS_PID FM_LOCK_PENDING_PID=
   FM_LOCK_OWNER_DIR=
   if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
@@ -839,9 +924,18 @@ fm_lock_try_create() {
     fi
   else
     FM_LOCK_PENDING_PREVIOUS_PID=${!:-}
+    # Resolving the lock's folder here, where it is remembered, lets the
+    # process substitution run mktemp itself instead of a shell around it.
+    fm_lock_abs_path_to lock_abs "$lockdir" 2>/dev/null || lock_abs=
     # Newer bash can enter EXIT before the child finishes. A process
     # substitution exposes its pid even before read returns the owner path.
-    if ! IFS= read -r ownerdir < <(fm_lock_owner_dir "$lockdir"); then
+    if [ -n "$lock_abs" ]; then
+      if ! IFS= read -r ownerdir \
+        < <(mktemp -d "${lock_abs}.owner.${FM_LOCK_OWNER_SCOPE:+$FM_LOCK_OWNER_SCOPE.}XXXXXX" 2>/dev/null); then
+        fm_lock_discard_owner "$ownerdir"
+        return 1
+      fi
+    elif ! IFS= read -r ownerdir < <(fm_lock_owner_dir "$lockdir"); then
       fm_lock_discard_owner "$ownerdir"
       return 1
     fi
@@ -866,6 +960,7 @@ fm_lock_try_create() {
   if wait "$FM_LOCK_PENDING_PID" && fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
     if fm_lock_claim "$lockdir" "$ownerdir" "$allowed_steal_owner"; then
       FM_LOCK_OWNER_DIR=$ownerdir
+      _fm_lock_remember_owner "$lockdir" "$ownerdir"
       return 0
     fi
     if fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
@@ -913,7 +1008,7 @@ fm_lock_nested_owners_stale() {
   local lockdir=$1 base=${2:-${1##*/}} owner pid
   for owner in "$lockdir/$base.owner."*; do
     [ -d "$owner" ] && [ ! -L "$owner" ] || continue
-    pid=$(cat "$owner/pid" 2>/dev/null || true)
+    fm_file_to pid "$owner/pid" || true
     fm_lock_holder_alive "$owner" "$pid" && return 1
     fm_lock_mid_acquire_is_fresh "$owner" "$pid" && return 1
   done
@@ -972,7 +1067,7 @@ fm_lock_recheck_stale_owner() {
   elif [ -e "$lockdir" ] || [ -L "$lockdir" ]; then
     [ -d "$lockdir" ] && [ ! -L "$lockdir" ] || return 1
   fi
-  actual_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to actual_pid "$lockdir/pid" || true
   [ "$actual_pid" = "$expected_pid" ] || return 1
   if fm_lock_holder_alive "$lockdir" "$actual_pid"; then
     return 1
@@ -1562,7 +1657,7 @@ fm_lock_reap_dead_link() {
   owner=$(fm_lock_link_owner "$lockdir" 2>/dev/null) || return 1
   fm_current_pid current || return 1
   if [ -d "$owner" ]; then
-    pid=$(cat "$owner/pid" 2>/dev/null || true)
+    fm_file_to pid "$owner/pid" || true
     fm_lock_recheck_stale_owner "$lockdir" "$owner" "$pid" || return 1
     token=$owner
   else
@@ -1633,7 +1728,7 @@ fm_lock_try_acquire() {
   fi
 
   fm_current_pid current || return 1
-  pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to pid "$lockdir/pid" || true
   if [ -n "$pid" ] && [ "$pid" = "$current" ]; then
     # The recorded holder is THIS very process. Single-threaded bash can only
     # observe that when an interrupting trap abandoned the frame that held the
@@ -1647,7 +1742,7 @@ fm_lock_try_acquire() {
     if fm_lock_try_create "$lockdir"; then
       return 0
     fi
-    FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to FM_LOCK_HELD_PID "$lockdir/pid" || true
     return 1
   fi
   if fm_lock_holder_alive "$lockdir" "$pid"; then
@@ -1661,13 +1756,13 @@ fm_lock_try_acquire() {
 
   steal="$lockdir.steal"
   if ! fm_lock_try_acquire_steal_mutex "$steal"; then
-    FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to FM_LOCK_HELD_PID "$lockdir/pid" || true
     FM_LOCK_OWNER_DIR=
     return 1
   fi
   steal_owner=${FM_LOCK_OWNER_DIR:-}
 
-  cur=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to cur "$lockdir/pid" || true
   if fm_lock_holder_alive "$lockdir" "$cur"; then
     fm_lock_release "$steal"
     FM_LOCK_HELD_PID=$cur
@@ -1682,7 +1777,7 @@ fm_lock_try_acquire() {
   fi
   if ! fm_lock_points_to_owner "$steal" "$steal_owner"; then
     fm_lock_release "$steal"
-    FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to FM_LOCK_HELD_PID "$lockdir/pid" || true
     FM_LOCK_OWNER_DIR=
     return 1
   fi
@@ -1691,10 +1786,10 @@ fm_lock_try_acquire() {
   if [ -L "$lockdir" ]; then
     primary_owner=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
   fi
-  cur=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to cur "$lockdir/pid" || true
   if ! fm_lock_recheck_stale_owner "$lockdir" "$primary_owner" "$cur"; then
     fm_lock_release "$steal"
-    FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to FM_LOCK_HELD_PID "$lockdir/pid" || true
     FM_LOCK_OWNER_DIR=
     return 1
   fi
@@ -1723,7 +1818,7 @@ fm_lock_try_acquire() {
   fi
   if [ "$rc" -ne 0 ]; then
     # shellcheck disable=SC2034 # Read by callers after fm_lock_try_acquire returns.
-    FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to FM_LOCK_HELD_PID "$lockdir/pid" || true
     FM_LOCK_OWNER_DIR=
   fi
   fm_lock_release "$steal"
@@ -1784,7 +1879,7 @@ fm_lock_acquire_wait_max() {  # <lockdir> <max-seconds>
   deadline=$((SECONDS + seconds))
   while ! fm_lock_try_acquire "$lockdir"; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+      fm_file_to pid "$lockdir/pid" || true
       case "$pid" in
         ''|*[!0-9]*)
           if [ -z "$grace_deadline" ]; then
@@ -1820,7 +1915,7 @@ _fm_lock_acquire_wait_handoff() {  # <lockdir> <caller-pid>
     ownerdir=$lockdir
   fi
   fm_current_pid current || { fm_lock_release "$lockdir"; return 1; }
-  back=$(cat "$ownerdir/pid" 2>/dev/null || true)
+  fm_file_to back "$ownerdir/pid" || true
   # Drop this helper's start time before the pid changes hands and record the
   # caller's only after, so fm_lock_holder_alive never pairs one holder's pid
   # with the other's start time. The pid handoff itself renames a same-
@@ -1872,7 +1967,7 @@ fm_lock_acquire_wait_bounded() {
     rc=$?
   fi
 
-  owner_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to owner_pid "$lockdir/pid" || true
   if [ "$owner_pid" = "$caller_pid" ]; then
     return 0
   fi
@@ -1884,7 +1979,7 @@ fm_lock_acquire_wait_bounded() {
     return 0
   fi
   if [ "$rc" -eq 124 ]; then
-    owner_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+    fm_file_to owner_pid "$lockdir/pid" || true
     # shellcheck disable=SC2034 # Output read by callers after bounded acquisition.
     FM_LOCK_HELD_PID=
     case "$owner_pid" in
@@ -1904,20 +1999,55 @@ fm_lock_acquire_wait_bounded() {
   return "$rc"
 }
 
+# The owner directories this process linked its locks to, one "<lock>\t<owner>"
+# row each, so a release whose link still resolves to that directory needs no
+# readlink fork to name it. Anything else reads the link as before.
+_FM_LOCK_OWNERS=()
+_fm_lock_remember_owner() {  # <lockdir> <ownerdir>
+  _fm_lock_forget_owner "$1"
+  [ "${#_FM_LOCK_OWNERS[@]}" -lt 256 ] || _FM_LOCK_OWNERS=()
+  _FM_LOCK_OWNERS+=("$1"$'\t'"$2")
+}
+_fm_lock_forget_owner() {  # <lockdir>
+  local row
+  local -a still_held=()
+  [ "${#_FM_LOCK_OWNERS[@]}" -gt 0 ] || return 0
+  for row in "${_FM_LOCK_OWNERS[@]}"; do
+    [ "${row%%$'\t'*}" = "$1" ] || still_held+=("$row")
+  done
+  _FM_LOCK_OWNERS=(${still_held[@]+"${still_held[@]}"})
+}
+# Sets <output-variable> to the remembered owner of <lockdir> while the link
+# still resolves to it; fails otherwise.
+_fm_lock_remembered_owner_to() {  # <output-variable> <lockdir>
+  local _flr_row _flr_owner
+  [ "${#_FM_LOCK_OWNERS[@]}" -gt 0 ] || return 1
+  for _flr_row in "${_FM_LOCK_OWNERS[@]}"; do
+    [ "${_flr_row%%$'\t'*}" = "$2" ] || continue
+    _flr_owner=${_flr_row#*$'\t'}
+    [ -d "$_flr_owner" ] && [ ! -L "$_flr_owner" ] && [ "$2" -ef "$_flr_owner" ] || return 1
+    printf -v "$1" '%s' "$_flr_owner"
+    return 0
+  done
+  return 1
+}
+
 fm_lock_release() {
   local lockdir=$1 pid current ownerdir
   fm_current_pid current || return 1
   if [ -L "$lockdir" ]; then
-    ownerdir=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
+    _fm_lock_remembered_owner_to ownerdir "$lockdir" \
+      || fm_lock_link_owner_to ownerdir "$lockdir" 2>/dev/null || true
+    _fm_lock_forget_owner "$lockdir"
     [ -n "$ownerdir" ] || return 0
-    pid=$(cat "$ownerdir/pid" 2>/dev/null || true)
+    fm_file_to pid "$ownerdir/pid" || true
     [ "$pid" = "$current" ] || return 0
     fm_lock_points_to_owner "$lockdir" "$ownerdir" || return 0
     rm -f "$lockdir" 2>/dev/null || return 0
     fm_lock_discard_owner "$ownerdir"
     return 0
   fi
-  pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_file_to pid "$lockdir/pid" || true
   [ "$pid" = "$current" ] || return 0
   fm_lock_clean_known_files "$lockdir"
   rmdir "$lockdir" 2>/dev/null || true
@@ -2260,7 +2390,7 @@ fm_failure_episode_reset() {
       ;;
     held)
       fm_current_pid current || return 1
-      pid=$(cat "$lock/pid" 2>/dev/null || true)
+      fm_file_to pid "$lock/pid" || true
       [ "$pid" = "$current" ] || return 1
       ;;
     *) return 1 ;;
@@ -2769,11 +2899,11 @@ fm_autoarm_claim_abandoned() {  # <state-dir> [grace]
   [ -e "$lock" ] || [ -L "$lock" ] || return 1
   role=$(fm_lock_role "$lock")
   [ "$role" = autoarm ] || return 1
-  pid=$(cat "$lock/pid" 2>/dev/null || true)
+  fm_file_to pid "$lock/pid" || true
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  recorded=$(cat "$lock/pid-identity" 2>/dev/null || true)
+  fm_file_to recorded "$lock/pid-identity" || true
   if [ -n "$recorded" ] && current=$(fm_pid_identity "$pid" 2>/dev/null) \
     && [ -n "$current" ] && [ "$current" != "$recorded" ]; then
     return 0
@@ -2821,8 +2951,8 @@ fm_autoarm_release_abandoned() {  # <state-dir> [grace]
     fm_lock_release "$steal"
     return 1
   fi
-  lock_pid=$(cat "$lock/pid" 2>/dev/null || true)
-  recorded=$(cat "$lock/pid-identity" 2>/dev/null || true)
+  fm_file_to lock_pid "$lock/pid" || true
+  fm_file_to recorded "$lock/pid-identity" || true
   if [ -n "$recorded" ] && fm_pid_alive "$lock_pid" \
     && current=$(fm_pid_identity "$lock_pid" 2>/dev/null) \
     && [ -n "$current" ] && [ "$current" = "$recorded" ]; then
@@ -3335,7 +3465,7 @@ fm_wake_signal_seen_size() {  # <state> <file>
       status_presentation_marker_offset "$marker" "$2"
       ;;
     *)
-      sig=$(cat "$marker" 2>/dev/null) || { printf '0'; return 0; }
+      fm_file_to sig "$marker" || { printf '0'; return 0; }
       case "$sig" in *:*) size=${sig%%:*} ;; *) size=0 ;; esac
       case "$size" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$size" ;; esac
       ;;

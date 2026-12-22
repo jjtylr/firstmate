@@ -222,7 +222,13 @@ fm_busy_codex_semantic_source() {
 }
 
 fm_busy_record_path() {  # <state-dir> <id>
-  printf '%s/%s.busy-state' "$1" "$2"
+  local fm_busy_path
+  fm_busy_record_path_to fm_busy_path "$1" "$2"
+  printf '%s' "$fm_busy_path"
+}
+
+fm_busy_record_path_to() {  # <output-variable> <state-dir> <id>
+  printf -v "$1" '%s/%s.busy-state' "$2" "$3"
 }
 
 fm_busy_gen_path() {  # <state-dir> <id>
@@ -399,7 +405,7 @@ fm_busy_source_trusted() {  # <harness> <source>
 fm_busy_record_read() {  # <state-dir> <id>
   local state=$1 id=$2 rec gen line extra ver f
   local r_gen='' r_seq='' r_state='' r_source='' r_event='' r_ts=''
-  rec=$(fm_busy_record_path "$state" "$id")
+  fm_busy_record_path_to rec "$state" "$id"
   if [ ! -f "$rec" ]; then
     printf 'missing'
     return 1
@@ -1373,9 +1379,9 @@ fm_busy_classify_live() {  # <backend> <target> <harness> <id> <state-dir> [expe
 fm_busy_classify_meta() {  # <meta-file> <id> <state-dir> [tail40]
   local meta=$1 id=$2 state=$3 tail40=${4-} backend target harness
   [ -f "$meta" ] || { printf 'unknown missing'; return 0; }
-  backend=$(fm_backend_of_meta "$meta")
-  target=$(fm_backend_target_of_meta "$meta")
-  harness=$(fm_meta_get "$meta" harness)
+  fm_backend_of_meta_to backend "$meta"
+  fm_backend_target_of_meta_to target "$meta" || true
+  fm_meta_get_to harness "$meta" harness
   if [ -z "$target" ]; then
     printf 'unknown no-target'
     return 0

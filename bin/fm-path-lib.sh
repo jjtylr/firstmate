@@ -37,3 +37,18 @@ fm_basename_to() {  # <output-variable> <path>
   while [ "${fm_path%$'\n'}" != "$fm_path" ]; do fm_path=${fm_path%$'\n'}; done
   printf -v "$1" '%s' "$fm_path"
 }
+
+# Assign <output-variable> what `$(cat <path> 2>/dev/null)` would, without a
+# fork: the file's bytes with trailing newlines removed, and status 1 (an empty
+# value) when the path cannot be opened or is a directory. Meant for the small
+# text records the watcher, arm, and lock paths read every poll; it stops at
+# the first NUL byte, where the command substitution would drop NULs instead.
+fm_file_to() {  # <output-variable> <path>
+  local fm_file_value='' fm_file_rc=1
+  if [ ! -d "$2" ]; then
+    { IFS= read -r -d '' fm_file_value; fm_file_rc=0; } 2>/dev/null < "$2"
+  fi
+  fm_file_value=${fm_file_value%"${fm_file_value##*[!$'\n']}"}
+  printf -v "$1" '%s' "$fm_file_value"
+  return "$fm_file_rc"
+}
