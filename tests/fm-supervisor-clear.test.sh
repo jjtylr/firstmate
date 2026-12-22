@@ -19,6 +19,11 @@
 #      session start re-recording its endpoint, and logged with its size.
 #   4. At the hard size, a save that could not be acted on safely, or a runtime
 #      that cannot be cleared, becomes one line for the captain.
+#   5. After a confirmed clear: a turn in the new conversation, or a turn-end
+#      hook holding a live watcher, needs nothing; otherwise one guarded wake is
+#      typed (a live watcher alone does not count), at most three, never over
+#      pending text or in away or quiet mode, and a clear nothing resumes is
+#      logged and queued for the next session start.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -150,6 +155,8 @@ run_clear() {  # <case-dir> <args...>
     FM_FAKE_DIR="$dir/fake" FM_SUPERVISOR_CLEAR_RESTART="$dir/restart" \
     FM_SUPERVISOR_CLEAR_SETTLE="${SETTLE:-1}" FM_SUPERVISOR_CLEAR_QUIET=0 \
     FM_SUPERVISOR_CLEAR_CONFIRM=3 FM_SUPERVISOR_TARGET=%7 FM_SUPERVISOR_BACKEND=tmux \
+    FM_SUPERVISOR_CLEAR_RESUME="${FM_SUPERVISOR_CLEAR_RESUME:-0}" \
+    FM_SUPERVISOR_CLEAR_RESUME_GRACE="${FM_SUPERVISOR_CLEAR_RESUME_GRACE:-0}" \
     "$CLEAR" "$@" 2>&1
 }
 
@@ -415,6 +422,7 @@ test_rex_main_clears_only_after_the_guard_and_confirms() {
   local -x HERDR_ENV='' HERDR_PANE_ID='' CLAUDE_CONFIG_DIR=''
   local -x PATH="$PATH" HOME FM_HOME CLAUDE_PROJECT_DIR FM_TEST_CLEAR="$CLEAR"
   local -x FM_SUPERVISOR_CLEAR_SETTLE=0 FM_SUPERVISOR_CLEAR_QUIET=0 FM_SUPERVISOR_CLEAR_CONFIRM=3
+  local -x FM_SUPERVISOR_CLEAR_RESUME=0 FM_SUPERVISOR_CLEAR_RESUME_GRACE=0
   command -v jq >/dev/null 2>&1 || { echo "skip - Rex clear needs jq"; return 0; }
   dir=$(make_case rex-main)
   make_rex_fake "$dir/rex"
@@ -457,6 +465,171 @@ SH
   assert_equals enter "$(cat "$dir/rex/fake/keys")" "the Rex adapter must submit it once"
   assert_grep $'main\t205000\tcleared\tsession start re-ran after /clear' "$log" "only a new session-start endpoint record confirms the clear"
   pass "Rex main is asked to save and clears only in a quiet, empty pane with session-start confirmation"
+}
+
+# --- monitoring after the clear ----------------------------------------------
+
+# A saved case whose pane acts like Claude: the /clear Enter re-runs session
+# start, and an Enter that submits the watcher doorbell starts a turn (a new
+# model call) unless $D/no-turn exists.
+resume_case() {  # <name> -> case dir
+  local dir
+  dir=$(saved_case "$1")
+  cat > "$dir/fake/on-enter" <<SH
+#!/usr/bin/env bash
+last=\$(tail -1 "$dir/fake/literal")
+if [ "\$last" = /clear ]; then
+  env FM_HOME="$dir/home" CLAUDE_PROJECT_DIR="$dir/home" FM_SUPERVISOR_TARGET=%7 \
+    FM_SUPERVISOR_BACKEND=tmux "$CLEAR" record-main
+  [ ! -x "$dir/fake/after-clear" ] || "$dir/fake/after-clear"
+elif [ ! -e "$dir/fake/no-turn" ]; then
+  touch "$dir/fake/turn"
+fi
+SH
+  chmod +x "$dir/fake/on-enter"
+  printf '%s\n' "$dir"
+}
+
+# Runs the helper. A turn the fake pane starts shows the busy footer for two
+# seconds and then is written as a fresh model call.
+run_resume() {  # <case-dir>
+  local dir=$1 pid screen
+  FM_SUPERVISOR_CLEAR_RESUME_GRACE=0 FM_SUPERVISOR_CLEAR_RESUME="${RESUME:-10}" \
+    FM_SUPERVISOR_CLEAR_RESUME_POLL=1 run_clear "$dir" clear-main >/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ -e "$dir/fake/turn" ]; then
+      rm -f "$dir/fake/turn"
+      screen=$(cat "$dir/fake/screen")
+      printf '%s' "$BUSY_SCREEN" > "$dir/fake/screen"
+      sleep 2
+      write_log "$dir" "$dir/home" 4000 0
+      printf '%s' "$screen" > "$dir/fake/screen"
+    fi
+    sleep 0.2
+  done
+  wait "$pid"
+}
+
+doorbells_of() {  # <case-dir> -> literal lines other than /clear
+  grep -v '^/clear$' "$1/fake/literal" || true
+}
+
+queued_of() { cat "$1/home/state/.wake-queue" 2>/dev/null; }
+
+# 2026-12-22: a rewake that landed while /clear was starting the new
+# conversation was lost, nothing took a turn, so no Stop hook re-armed the
+# watcher, and supervision stayed off until a person typed.
+test_clear_that_nothing_resumes_is_followed_by_one_wake() {
+  local dir bells
+  dir=$(resume_case lost-rewake)
+  run_resume "$dir"
+  bells=$(doorbells_of "$dir")
+  assert_equals 1 "$(printf '%s' "$bells" | grep -c .)" "exactly one wake must be typed after the clear"
+  assert_contains "$bells" "$dir/home/state/operational-inbox/" "the wake must be a doorbell naming this home's record"
+  assert_contains "$(cat "$dir"/home/state/operational-inbox/*.msg)" "watcher: check: supervisor-clear" \
+    "the record must be a watcher input that names the clear"
+  assert_equals $'Enter\nEnter' "$(cat "$dir/fake/keys")" "one Enter for /clear and one for the wake"
+  assert_contains "$(log_of "$dir")" $'\trewoken\t' "the recovery must be logged"
+  assert_equals "" "$(queued_of "$dir")" "a recovered clear leaves nothing for the next start"
+  pass "a clear that nothing resumes is followed by one guarded wake into main's pane"
+}
+
+test_a_turn_after_the_clear_needs_no_wake() {
+  local dir
+  dir=$(resume_case turn-taken)
+  cat > "$dir/fake/after-clear" <<SH
+#!/usr/bin/env bash
+touch "$dir/fake/turn"
+SH
+  chmod +x "$dir/fake/after-clear"
+  run_resume "$dir"
+  assert_equals "" "$(doorbells_of "$dir")" "nothing may be typed when main already took a turn"
+  assert_contains "$(log_of "$dir")" $'\tresumed\tmain took a turn after the clear' "the resume must be logged"
+  pass "a turn in the new conversation needs no wake"
+}
+
+test_a_live_watcher_alone_does_not_stop_the_wake() {
+  local dir sleeper
+  dir=$(resume_case watcher-only)
+  sleep 60 &
+  sleeper=$!
+  record_live_watcher "$dir" "$sleeper"
+  run_resume "$dir"
+  kill "$sleeper" 2>/dev/null; wait "$sleeper" 2>/dev/null
+  assert_equals 1 "$(doorbells_of "$dir" | grep -c .)" "a watcher nobody will read must not stop the wake"
+  assert_contains "$(log_of "$dir")" $'\trewoken\t' "the recovery must be logged"
+  pass "a live watcher with no turn-end hook to deliver its wake does not count as monitoring"
+}
+
+test_a_hook_holding_a_live_watcher_needs_no_wake() {
+  local dir watcher owner identity
+  dir=$(resume_case hook-holds)
+  sleep 60 &
+  watcher=$!
+  sleep 60 &
+  owner=$!
+  record_live_watcher "$dir" "$watcher"
+  identity=$(FM_STATE_OVERRIDE="$dir/home/state" bash -c '. "$1"; fm_pid_identity "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$owner")
+  printf '%s\n' "$BASHPID" > "$dir/home/state/.lock"
+  printf 'epoch=3 owner_pid=%s outcome=arming updated_at=%s\n%s\n' \
+    "$owner" "$(date +%s)" "$identity" > "$dir/home/state/.claude-autoarm-epoch"
+  RESUME=3 run_resume "$dir"
+  kill "$watcher" "$owner" 2>/dev/null; wait "$watcher" "$owner" 2>/dev/null
+  assert_equals "" "$(doorbells_of "$dir")" "nothing may be typed while a turn-end hook holds a live watcher"
+  assert_contains "$(log_of "$dir")" $'\tresumed\ta turn-end hook holds a live watcher' "the resume must be logged"
+  pass "a turn-end hook that holds a live watcher counts as monitoring"
+}
+
+test_an_unsafe_pane_after_the_clear_is_recorded_for_the_next_start() {
+  local dir
+  dir=$(resume_case pending-after)
+  cat > "$dir/fake/after-clear" <<SH
+#!/usr/bin/env bash
+printf '%s' '$TYPED_SCREEN' > "$dir/fake/screen"
+SH
+  chmod +x "$dir/fake/after-clear"
+  RESUME=3 run_resume "$dir"
+  assert_equals "" "$(doorbells_of "$dir")" "nothing may be typed over text in the input box"
+  assert_contains "$(log_of "$dir")" $'\tunrecovered\t' "the failure must be logged"
+  assert_contains "$(log_of "$dir")" "text is waiting in main's input box" "the log must say why"
+  assert_contains "$(queued_of "$dir")" "check: supervisor-clear: monitoring did not resume" \
+    "the failure must wait in the wake queue the next start presents"
+  pass "a clear that cannot be followed by a wake is recorded where the next start shows it"
+}
+
+test_wakes_after_the_clear_are_bounded() {
+  local dir
+  dir=$(resume_case no-turn)
+  : > "$dir/fake/no-turn"
+  RESUME=20 run_resume "$dir"
+  assert_equals 3 "$(doorbells_of "$dir" | grep -c .)" "at most three wakes may be typed"
+  assert_contains "$(log_of "$dir")" $'\tunrecovered\t' "the failure must be logged"
+  assert_contains "$(queued_of "$dir")" "check: supervisor-clear: monitoring did not resume" \
+    "the failure must wait in the wake queue"
+  pass "wakes after a clear are bounded and a failure is recorded"
+}
+
+test_away_or_quiet_mode_gets_no_wake() {
+  local dir
+  dir=$(resume_case away)
+  printf 'quiet\n' > "$dir/home/state/.afk"
+  run_resume "$dir"
+  assert_equals "" "$(doorbells_of "$dir")" "nothing may be typed while the away or quiet daemon owns supervision"
+  assert_contains "$(log_of "$dir")" "away or quiet mode" "the stand-down must be logged"
+  assert_equals "" "$(queued_of "$dir")" "standing down queues nothing"
+  pass "away and quiet mode get no wake after a clear"
+}
+
+record_live_watcher() {  # <case-dir> <pid>
+  local home="$1/home" identity
+  identity=$(FM_STATE_OVERRIDE="$home/state" bash -c '. "$1"; fm_pid_identity "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$2")
+  mkdir -p "$home/state/.watch.lock"
+  printf '%s\n' "$2" > "$home/state/.watch.lock/pid"
+  printf '%s\n' "$home" > "$home/state/.watch.lock/fm-home"
+  printf '%s\n' "$ROOT/bin/fm-watch.sh" > "$home/state/.watch.lock/watcher-path"
+  printf '%s\n' "$identity" > "$home/state/.watch.lock/pid-identity"
+  touch "$home/state/.last-watcher-beat"
 }
 
 assert_skipped_untouched() {  # <case-dir> <reason-fragment> <label>
@@ -544,8 +717,9 @@ test_record_main_keeps_the_endpoint_it_was_given() {
   pass "record-main records main's own endpoint"
 }
 
-if [ "${1:-}" = test_rex_main_clears_only_after_the_guard_and_confirms ]; then
-  fm_test_run test_rex_main_clears_only_after_the_guard_and_confirms
+# Named cases run alone: tests/fm-supervisor-clear.test.sh <case>...
+if [ "$#" -gt 0 ]; then
+  fm_test_run "$@"
   exit
 fi
 
@@ -568,4 +742,11 @@ fm_test_run \
   test_guard_refuses_a_recent_model_call \
   test_hard_size_skip_tells_the_captain_once \
   test_uncleared_runtime_tells_the_captain_at_hard \
-  test_record_main_keeps_the_endpoint_it_was_given
+  test_record_main_keeps_the_endpoint_it_was_given \
+  test_clear_that_nothing_resumes_is_followed_by_one_wake \
+  test_a_turn_after_the_clear_needs_no_wake \
+  test_a_live_watcher_alone_does_not_stop_the_wake \
+  test_a_hook_holding_a_live_watcher_needs_no_wake \
+  test_an_unsafe_pane_after_the_clear_is_recorded_for_the_next_start \
+  test_wakes_after_the_clear_are_bounded \
+  test_away_or_quiet_mode_gets_no_wake

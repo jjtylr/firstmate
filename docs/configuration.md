@@ -762,8 +762,9 @@ Size is the conversation's latest model call as `bin/fm-context-size.sh` reads i
 A second mate is restarted through `bin/fm-secondmate-restart.sh --keep-profile --reason context`, so it keeps the harness, model, and effort its record names.
 Main is cleared by typing `/clear` into its own pane, which session start records, and only on Claude in tmux, Herdr, or Rex.
 Any other runtime gets one line for the captain at the hard size.
-Every ask, save, clear, skip, and restart is one line in `state/supervisor-clear/clear.log`.
-`bin/fm-supervisor-clear.sh`'s header owns the guards that decide when the pane may be typed into, the retry spacing, and the log format, with coverage in [`tests/fm-supervisor-clear.test.sh`](../tests/fm-supervisor-clear.test.sh).
+After a clear, the same helper stays a few minutes to see that monitoring resumes, and wakes main once through the same guarded pane if nothing did; a clear it cannot follow up is queued as a notification for the next session start.
+Every ask, save, clear, skip, restart, and resume outcome is one line in `state/supervisor-clear/clear.log`.
+`bin/fm-supervisor-clear.sh`'s header owns the guards that decide when the pane may be typed into, the retry spacing, what counts as resumed monitoring, and the log format, with coverage in [`tests/fm-supervisor-clear.test.sh`](../tests/fm-supervisor-clear.test.sh).
 This policy is separate from [warm-cache compaction](#warm-cache-compaction-configwarm-compact), which is off unless a home opts in.
 
 ## Idle worker compaction (config/idle-worker-compact)

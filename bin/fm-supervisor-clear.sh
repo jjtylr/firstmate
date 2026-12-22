@@ -62,7 +62,28 @@
 # It then types /clear and Enter once (on tmux and Herdr only, Enter may be
 # retried; the text is never retried),
 # and confirms the clear by main's session start re-recording its endpoint
-# after the typing. At HARD, if main has saved but the helper could not
+# after the typing.
+#
+# MONITORING AFTER THE CLEAR. Only a turn's Stop hook re-arms main's watcher,
+# and a wake a hook hands back while /clear is starting the new conversation
+# can be lost (2026-12-22: nothing took a turn, so supervision stayed off until
+# a person typed). So after a confirmed clear the same helper stays for RESUME
+# seconds (180), first looking RESUME_GRACE seconds (20) after session start.
+# Monitoring has resumed when the new conversation makes a model call after
+# its session start, or, at the end of the window, while a turn-end hook's open
+# auto-arm claim (fm_autoarm_claim_open) holds a live watcher. A live watcher
+# alone is not enough: a one-shot successor's wake reaches nobody once its
+# hook is gone. With neither seen on two passes in a row, the helper types one
+# record-backed watcher doorbell (bin/fm-operational-input.sh) under the same
+# pane guard and record re-checks as /clear, whose turn's Stop hook then
+# attaches to any live watcher rather than starting a second; at most three
+# wakes, each given 6 x RESUME_POLL seconds (5) to start a turn. It does nothing
+# while state/.afk exists (the away or quiet daemon owns supervision) or once
+# main's session starts again. The outcome is one clear.log line (resumed,
+# rewoken, resume-skipped, or unrecovered); unrecovered also queues one
+# `check: supervisor-clear:` wake, which the next session start presents.
+#
+# At HARD, if main has saved but the helper could not
 # confirm a safe moment, or the runtime cannot be cleared here at all, main is
 # told once to tell the captain in one line that main needs a /clear.
 #
@@ -80,6 +101,9 @@
 #   FM_SUPERVISOR_CLEAR_QUIET    seconds between the two pane reads (3)
 #   FM_SUPERVISOR_CLEAR_CONFIRM  seconds to wait for session start after /clear (30)
 #   FM_SUPERVISOR_CLEAR_RETRY    seconds between attempts on one mate (1800)
+#   FM_SUPERVISOR_CLEAR_RESUME   seconds to watch for monitoring after a clear (180)
+#   FM_SUPERVISOR_CLEAR_RESUME_GRACE  seconds before the first look (20)
+#   FM_SUPERVISOR_CLEAR_RESUME_POLL   seconds between looks (5)
 #   FM_SUPERVISOR_CLEAR_RESTART  restart command (bin/fm-secondmate-restart.sh)
 set -u
 
@@ -103,6 +127,8 @@ LOG="$DIR/clear.log"
 . "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
 # shellcheck source=bin/fm-supervisor-target-lib.sh
 . "$SCRIPT_DIR/fm-supervisor-target-lib.sh"
+# shellcheck source=bin/fm-operational-input.sh
+. "$SCRIPT_DIR/fm-operational-input.sh"
 
 SOFT=150000
 HARD=200000
@@ -110,8 +136,12 @@ SETTLE=${FM_SUPERVISOR_CLEAR_SETTLE:-10}
 QUIET=${FM_SUPERVISOR_CLEAR_QUIET:-3}
 CONFIRM=${FM_SUPERVISOR_CLEAR_CONFIRM:-30}
 RETRY_SECS=${FM_SUPERVISOR_CLEAR_RETRY:-1800}
+RESUME=${FM_SUPERVISOR_CLEAR_RESUME:-180}
+RESUME_GRACE=${FM_SUPERVISOR_CLEAR_RESUME_GRACE:-20}
+RESUME_POLL=${FM_SUPERVISOR_CLEAR_RESUME_POLL:-5}
+RESUME_WAKES=3
 RESTART_CMD=${FM_SUPERVISOR_CLEAR_RESTART:-$SCRIPT_DIR/fm-secondmate-restart.sh}
-for knob in "$SETTLE" "$QUIET" "$CONFIRM" "$RETRY_SECS"; do
+for knob in "$SETTLE" "$QUIET" "$CONFIRM" "$RETRY_SECS" "$RESUME" "$RESUME_GRACE" "$RESUME_POLL"; do
   case "$knob" in ''|*[!0-9]*) echo "error: supervisor-clear timing knobs must be non-negative integers" >&2; exit 2 ;; esac
 done
 
@@ -484,8 +514,101 @@ send_literal() {  # <backend> <target> <text>
   esac
 }
 
+# Submit one line already typed into main's pane: Enter, retried only on tmux
+# and Herdr while the text still waits in the input box.
+submit_typed() {  # <backend> <target>
+  local enters=0 composer
+  while [ "$enters" -lt 3 ]; do
+    sleep 1
+    fm_backend_send_key "$1" "$2" Enter >/dev/null 2>&1 || true
+    enters=$((enters + 1))
+    [ "$1" != rex ] || return 0
+    composer=$(fm_backend_composer_state "$1" "$2" 2>/dev/null || printf 'unknown')
+    case "$composer" in pending|pending-unproven) ;; *) return 0 ;; esac
+  done
+}
+
+# 0 while main's record still names the conversation this helper cleared.
+same_session() {  # <backend> <target> <session-start-epoch>
+  local rec
+  rec=$(main_record)
+  [ "$(fm_meta_get "$rec" recorded_at)" = "$3" ] &&
+    [ "$(fm_meta_get "$rec" backend)" = "$1" ] && [ "$(fm_meta_get "$rec" target)" = "$2" ]
+}
+
+# After a confirmed clear, see that monitoring resumes (the header owns the
+# rule). Logs exactly one outcome line.
+resume_main() {  # <backend> <target> <session-start-epoch> <tokens-before>
+  local backend=$1 target=$2 started=$3 tokens=$4 rec deadline wakes=0 none=0 held=0
+  local next_wake=0 why='' grace wake_wait message iso
+  rec=$(main_record)
+  grace=${FM_GUARD_GRACE:-$(fm_poll_derived_grace)}
+  wake_wait=$((RESUME_POLL * 6))
+  sleep "$RESUME_GRACE"
+  deadline=$(( $(now) + RESUME ))
+  while :; do
+    if [ -e "$STATE/.afk" ]; then
+      log_event main "$tokens" resume-skipped "away or quiet mode owns supervision"
+      return 0
+    fi
+    if ! same_session "$backend" "$target" "$started"; then
+      log_event main "$tokens" resume-skipped "main's session started again"
+      return 0
+    fi
+    if measure "$rec" && [ -n "$OBS_CALL_EPOCH" ] && [ "$OBS_CALL_EPOCH" -gt "$started" ]; then
+      if [ "$wakes" -gt 0 ]; then
+        log_event main "$tokens" rewoken "main took a turn after $wakes wake(s)"
+      else
+        log_event main "$tokens" resumed "main took a turn after the clear"
+      fi
+      return 0
+    fi
+    held=0
+    if fm_watcher_healthy "$STATE" "$SCRIPT_DIR/fm-watch.sh" "$grace" "$FM_HOME" &&
+      fm_autoarm_claim_open "$STATE" "$grace"; then
+      held=1
+    fi
+    [ "$(now)" -lt "$deadline" ] || break
+    if [ "$held" -eq 1 ]; then
+      none=0
+    else
+      none=$((none + 1))
+    fi
+    if [ "$none" -ge 2 ] && [ "$wakes" -lt "$RESUME_WAKES" ] && [ "$(now)" -ge "$next_wake" ]; then
+      if ! pane_quiet "$backend" "$target"; then
+        why=$PANE_WHY
+      elif [ -e "$STATE/.afk" ] || ! same_session "$backend" "$target" "$started"; then
+        continue
+      elif ! fm_operational_record_write "$STATE" watcher \
+        'check: supervisor-clear - main'"'"'s conversation was cleared and monitoring did not resume. Run bin/fm-wake-drain.sh, handle its queued work, and run its exact WAKE_ACK_REQUIRED command. This is automatic supervision, not a captain return.' \
+        message; then
+        why="the wake record could not be written"
+      elif ! send_literal "$backend" "$target" "$message"; then
+        why="typing into main's pane failed"
+      else
+        submit_typed "$backend" "$target"
+        wakes=$((wakes + 1))
+        next_wake=$(( $(now) + wake_wait ))
+        log_event main "$tokens" wake-typed "wake $wakes into $backend $target"
+        why="no turn followed $wakes wake(s)"
+      fi
+    fi
+    sleep "$RESUME_POLL"
+  done
+  if [ "$held" -eq 1 ]; then
+    log_event main "$tokens" resumed "a turn-end hook holds a live watcher"
+    return 0
+  fi
+  why=${why:-no turn and no turn-end hook holding a watcher}
+  log_event main "$tokens" unrecovered "$why"
+  iso=$(date -u -r "$started" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$started" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' "$started")
+  fm_wake_append check "supervisor-clear:unrecovered:$started" \
+    "check: supervisor-clear: monitoring did not resume after main's conversation was cleared at $iso ($why). Confirm the watcher is running; the next turn's Stop hook re-arms it." \
+    2>/dev/null || true
+}
+
 cmd_clear_main() {
-  local lock rec backend target recorded_at before typed_at deadline saved t confirmed=0 enters=0 composer
+  local lock rec backend target recorded_at before typed_at deadline saved t confirmed=0 enters=0 composer resumed_from=
   [ ! -e "$FM_HOME/.fm-secondmate-home" ] || exit 0
   mkdir -p "$DIR" || exit 1
   lock="$DIR/main.clearing"
@@ -538,6 +661,7 @@ cmd_clear_main() {
       if [ "$recorded_at" -gt "$before" ] && [ "$recorded_at" -ge "$typed_at" ] &&
         [ "$(fm_meta_get "$rec" backend)" = "$backend" ] && [ "$(fm_meta_get "$rec" target)" = "$target" ]; then
         confirmed=1
+        resumed_from=$recorded_at
         break 2
       fi
       sleep 1
@@ -552,6 +676,7 @@ cmd_clear_main() {
   rm -f "$DIR/main.asked" "$DIR/main.saved" "$DIR/main.told" "$DIR/main.skipped"
   if [ "$confirmed" = 1 ]; then
     log_event main "$OBS_TOKENS" cleared "session start re-ran after /clear"
+    resume_main "$backend" "$target" "$resumed_from" "$OBS_TOKENS"
   else
     log_event main "$OBS_TOKENS" cleared-unconfirmed "session start did not re-record main within ${CONFIRM}s"
   fi
