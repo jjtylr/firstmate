@@ -16,8 +16,8 @@ Usage: fm-offload.sh [--target SSH_ALIAS] [--kind tests|build|simulator]
                      -- COMMAND [ARG...]
 
 Run a trusted, noninteractive command from your isolated Git worktree over
-SSH. Builds and tests default to stojack-agentz; simulator jobs default to
-smoak. Override with FM_OFFLOAD_TARGET or --target. Additional targets are
+SSH. Every job, simulator checks included, defaults to stojack-agentz.
+Override with FM_OFFLOAD_TARGET or --target. Additional targets are
 OpenSSH Host entries with their own HostName, User, and IdentityFile. The
 built-in smoak target uses ~/.ssh/agentz_smoak and requires a trusted host key.
 A battery refusal prints "unavailable: smoak on battery" and returns 75
@@ -45,7 +45,11 @@ Repeat --result for regular files relative to the copied root; they are copied
 to a new local --output directory even if the command fails. No symlink paths
 or overwrites. A nonzero command status takes precedence over transfer errors.
 
---simulator requires --output, full Xcode and the specified runtime. Pass
+--simulator requires --output, full Xcode and the specified runtime. When the
+host's selected developer tools lack simctl (Command Line Tools only) and
+DEVELOPER_DIR is unset, a simulator job uses
+/Applications/Xcode.app/Contents/Developer as DEVELOPER_DIR for the checks, the
+simulator and the command, without changing xcode-select. Pass
 simctl identifiers (e.g. com.apple.CoreSimulator.SimDeviceType.iPhone-16 and
 com.apple.CoreSimulator.SimRuntime.iOS-18-5). The command gets FM_SIMULATOR_UDID
 and SIMULATOR_DEVICE_SET_PATH for its private device set; use xcrun simctl
@@ -115,7 +119,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$option_end" = 1 ] && [ "$#" -gt 0 ] || die 'give a command after --'
 if [ -z "$target" ]; then
-  if [ -n "$device" ]; then target=smoak; else target=stojack-agentz; fi
+  target=stojack-agentz
 fi
 [[ $target =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die 'target must be an SSH host alias'
 decided_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -313,6 +317,11 @@ finish() {
 }
 
 if [ -n "$device" ]; then
+  # FM_OFFLOAD_REMOTE_XCODE is a test seam; real SSH sessions do not carry it.
+  xcode=${FM_OFFLOAD_REMOTE_XCODE:-/Applications/Xcode.app/Contents/Developer}
+  if [ -z "${DEVELOPER_DIR:-}" ] && ! xcrun --find simctl >/dev/null 2>&1 && [ -d "$xcode" ]; then
+    export DEVELOPER_DIR=$xcode
+  fi
   if ! xcrun simctl list >/dev/null; then
     printf 'fm-offload: %s has no Xcode yet, or Xcode simctl is unavailable; keep phone checks off X.\n' "$label" >&2
     exit 1
