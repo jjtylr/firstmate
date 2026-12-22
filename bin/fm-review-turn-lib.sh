@@ -38,10 +38,15 @@
 #   waits/<home-key>--<task>.spent  that wait's grants: wait=<its deferred_at
 #     and brief>, turn_id=, grants=N, prompted=0|1. A wait whose owner was
 #     prompted, or that was granted FM_REVIEW_TURN_MAX_GRANTS times without a
-#     prompt getting through, gets no further turn.
+#     prompt getting through, gets no further turn. A turn that ends with its
+#     prompt never tried gives its grant back (turn_id becomes returned-<id>),
+#     so a granting spawn killed before prompting costs the review nothing.
 #   turn  the one live turn: turn_id=, home=, task=, wait=, granted_at=,
 #     ends_at=, yielded_home=, yielded_task=.
-#   prompts/<turn_id>  the owning home's prompt, until it is queued there.
+#   prompts/<turn_id>  the owning home's prompt, until it is queued there:
+#     turn_id=, home=, task=, deferred_at=, ends_at=, and tried=1 once a
+#     delivery failed. Every home's watcher sends a pending one at its next
+#     poll, so a prompt a killed spawn left reaches the owner within a poll.
 #   <home>/state/review-turn-yields/<task>  a build that yielded: turn_id=,
 #     at=, review=. A build yields to at most one turn; removed when it starts.
 #   <home>/state/review-turn-retry/<task>  the yielded build's retry: turn_id=,
@@ -383,8 +388,14 @@ fm_review_turn_decide() {
     fi
     return 0
   fi
-  # No live turn: an ended one confers nothing.
+  # No live turn: an ended one confers nothing, and a prompt it never sent
+  # gives its grant back.
   rm -f "$turn" 2>/dev/null || true
+  for prompt in "$root/state/review-turns/prompts"/*; do
+    [ -f "$prompt" ] || continue
+    case "$prompt" in *.tmp.*|*.drop.*) continue ;; esac
+    fm_review_turn_drop_prompt "$root" "$prompt"
+  done
   rm -rf "$root/state/review-turns/prompts" 2>/dev/null || true
   FM_REVIEW_TURN_ID='' FM_REVIEW_TURN_HOME='' FM_REVIEW_TURN_TASK='' FM_REVIEW_TURN_ENDS=''
   [ -z "$yielded" ] || return 0
@@ -504,13 +515,41 @@ fm_review_turn_iso() {  # <epoch>
   date -u -r "$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '%s\n' "$1"
 }
 
+# fm_review_turn_drop_prompt <root> <prompt-file>: remove the prompt of a turn
+# that ended before it was sent. Its grant is given back unless a delivery was
+# tried and failed, so a granting spawn killed before prompting never uses up
+# the review's turn. A rename claims the prompt, so the grant is given back
+# at most once.
+fm_review_turn_drop_prompt() {
+  local root=$1 prompt=$2 claim id home task tried spent grants
+  claim="$prompt.drop.$$"
+  mv "$prompt" "$claim" 2>/dev/null || return 0
+  id=$(fm_review_turn_kv "$claim" turn_id)
+  home=$(fm_review_turn_kv "$claim" home)
+  task=$(fm_review_turn_kv "$claim" task)
+  tried=$(fm_review_turn_kv "$claim" tried)
+  if [ -n "$id" ] && [ -n "$home" ] && [ -n "$task" ] && [ "$tried" != 1 ]; then
+    spent="$(fm_review_turn_wait_path "$root" "$home" "$task").spent"
+    grants=$(fm_review_turn_kv "$spent" grants)
+    if [ "$(fm_review_turn_kv "$spent" turn_id)" = "$id" ] && [ "$(fm_review_turn_kv "$spent" prompted)" != 1 ]; then
+      case "$grants" in ''|*[!0-9]*) ;; *)
+        [ "$grants" -lt 1 ] ||
+          sed "s/^grants=.*/grants=$((grants - 1))/; s/^turn_id=.*/turn_id=returned-$id/" "$spent" |
+          fm_review_turn_write "$spent" || true ;;
+      esac
+    fi
+  fi
+  rm -f "$claim" 2>/dev/null || true
+}
+
 # fm_review_turn_send_prompt <root> <turn_id> <now>: queue the owning home's
 # one prompt for that turn while the turn is live, and mark the wait prompted.
+# A delivery that fails while the prompt is still owed marks it tried.
 fm_review_turn_send_prompt() {
   local root=$1 id=$2 now=$3 prompt="$1/state/review-turns/prompts/$2" home task since='' ends wait
   [ -f "$prompt" ] || return 1
   if ! fm_review_turn_live "$root" "$now" || [ "$FM_REVIEW_TURN_ID" != "$id" ]; then
-    rm -f "$prompt" 2>/dev/null || true
+    fm_review_turn_drop_prompt "$root" "$prompt"
     return 1
   fi
   home=$(fm_review_turn_kv "$prompt" home)
@@ -519,7 +558,11 @@ fm_review_turn_send_prompt() {
   [ -z "$(fm_review_turn_kv "$prompt" deferred_at)" ] || since=" since $(fm_review_turn_iso "$(fm_review_turn_kv "$prompt" deferred_at)")"
   fm_review_turn_wake_once "$home" "review-turn:$task" \
     "check: review-turn $task: this review was turned away for machine pressure$since and now holds the next opening until $(fm_review_turn_iso "$ends") (turn $id); dispatch it again now exactly as it was dispatched" \
-    "turn $id)" "$prompt" || return 1
+    "turn $id)" "$prompt" || {
+    [ ! -f "$prompt" ] || [ "$(fm_review_turn_kv "$prompt" tried)" = 1 ] ||
+      { cat "$prompt"; printf 'tried=1\n'; } 2>/dev/null | fm_review_turn_write "$prompt" || true
+    return 1
+  }
   wait=$(fm_review_turn_wait_path "$root" "$home" "$task")
   [ "$(fm_review_turn_kv "$wait.spent" turn_id)" != "$id" ] ||
     sed 's/^prompted=.*/prompted=1/' "$wait.spent" | fm_review_turn_write "$wait.spent" || true
@@ -560,22 +603,23 @@ fm_review_turn_end_why() {
   return 1
 }
 
-# fm_review_turn_retry_scan <home> <now>: the yielding home's check, run by
-# the yield timer and by the watcher when a retry is due. Sends a prompt a
-# killed yielder left unsent while its turn is live, then each retry whose turn
+# fm_review_turn_retry_scan <home> <now>: a home's check, run by the yield
+# timer and by the watcher when a retry is due or a prompt is pending. Sends a
+# prompt a killed yielder left unsent while its turn is live (and gives back
+# the grant of one whose turn ended), then each of this home's retries whose turn
 # has ended. Prints each retry line sent. A home whose root cannot be resolved
 # reads every turn as ended, which restores ordinary ordering.
 fm_review_turn_retry_scan() {
   local home=$1 now=$2 root file task id why
-  [ -d "$home/state/review-turn-retry" ] || return 0
   root=$(fm_firstmate_root_home "$home" 2>/dev/null) || root=
   if [ -n "$root" ]; then
     for file in "$root/state/review-turns/prompts"/*; do
       [ -f "$file" ] || continue
-      case "$file" in *.tmp.*) continue ;; esac
+      case "$file" in *.tmp.*|*.drop.*) continue ;; esac
       fm_review_turn_send_prompt "$root" "${file##*/}" "$now" || true
     done
   fi
+  [ -d "$home/state/review-turn-retry" ] || return 0
   for file in "$home/state/review-turn-retry"/*; do
     [ -f "$file" ] || continue
     case "$file" in *.tmp.*) continue ;; esac

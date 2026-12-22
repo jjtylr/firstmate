@@ -1903,16 +1903,29 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
 # decision for the run), which is exactly the case this tick skips.
 # Review turns (bin/fm-review-turn-lib.sh "ENDING A TURN"): the yield timer
 # asks for a build that yielded once its turn ends; this poll is the backstop
-# for a timer lost to a restart or a kill. Only when a retry record here is due
-# does it run the library's bounded retry scan (file reads and one wake append
-# per due record), and the first line queued is delivered here. No due record
-# costs one directory test and a read of each record's due time.
+# for a timer lost to a restart or a kill, and it also sends a review's prompt
+# that a granting spawn killed before prompting left in the root home. Only
+# when a retry record here is due or such a prompt is pending does it run the
+# library's bounded retry scan (file reads and one wake append per record), and
+# the first retry line queued is delivered here. Otherwise it costs two
+# directory tests and a read of each retry record's due time.
 REVIEW_TURN_RETRY_TIMEOUT=5
+REVIEW_TURN_ROOT=
 review_turn_retry_tick() {
   local entry due now out any=0
-  [ -d "$STATE/review-turn-retry" ] || return 0
+  [ -n "$REVIEW_TURN_ROOT" ] || REVIEW_TURN_ROOT=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || REVIEW_TURN_ROOT=
+  if [ -n "$REVIEW_TURN_ROOT" ] && [ -d "$REVIEW_TURN_ROOT/state/review-turns/prompts" ]; then
+    for entry in "$REVIEW_TURN_ROOT/state/review-turns/prompts"/*; do
+      [ -f "$entry" ] || continue
+      case "$entry" in *.tmp.*|*.drop.*) continue ;; esac
+      any=1
+      break
+    done
+  fi
+  [ "$any" = 1 ] || [ -d "$STATE/review-turn-retry" ] || return 0
   now=${FM_REVIEW_TURNS_NOW:-$(date +%s)}
   for entry in "$STATE/review-turn-retry"/*; do
+    [ "$any" = 0 ] || break
     [ -f "$entry" ] || continue
     case "$entry" in *.tmp.*) continue ;; esac
     due=$(sed -n 's/^due=//p' "$entry" 2>/dev/null | head -1)

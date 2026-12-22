@@ -1938,7 +1938,8 @@ While it is on:
   The backlog and watcher facts are read again under the admission lock for the review about to be granted.
   Anything that cannot be read counts as not eligible, which leaves ordinary ordering in place.
 - A granted turn lasts `turn-seconds`; the review takes it when its own spawn is admitted, and any other build that asks meanwhile defers.
-  A waiting review gets one turn once its home has been sent the notification (two at most when the notification never got through), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
+  A waiting review gets one turn once its home has been sent the notification (two at most when sending it was tried and failed), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
+  When the granting spawn is killed before sending the notification, the next poll of any home's watcher sends it while the turn lasts, and a turn that ends with it never tried gives its grant back.
 - A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when the review's brief or reviewed work changes, when the switch goes off or the hard end passes, and otherwise when it expires; a hold or a stopped watcher after the grant lets it run out rather than ending it early.
   Each build that yielded keeps a small retry record and gets one `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
   When that timer is lost (a machine restart or a killed spawn), the yielding home's watcher sends the retry at its first poll after the turn's end.

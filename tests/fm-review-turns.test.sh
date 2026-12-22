@@ -655,22 +655,28 @@ test_killed_yielder_leaves_retry_and_prompt() {
   retry_scan "$c" beta $((T1 + 2)) >/dev/null
   assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the prompt was delivered twice"
   assert_contains "$(retry_scan "$c" beta $((T1 + TURN)))" "check: review-turn-retry $BUILD" "the build was not retried at the turn's end"
-  # A turn that ends with its prompt never sent leaves the review one more.
+  # Turns that end with their prompt never sent give their grant back: two
+  # such kills in a row still leave the review its prompted turn.
   c=$(make_case kill-unsent)
   write_brief "$c/beta" job-43
   add_item "$c/beta" job-43
+  write_brief "$c/beta" job-46
+  add_item "$c/beta" job-46
   refuse_review_at_t0 "$c"
   open_one "$c"
   FM_REVIEW_TURN_TEST_KILL=after-turn spawn_in "$c" beta "$BUILD" "$T1" >/dev/null 2>&1 || true
-  rc=0; out=$(spawn_in "$c" beta job-43 $((T1 + TURN + 1))) || rc=$?
-  assert_queued "$c/beta" job-43 "$rc" "$out" "a fresh build after an unprompted turn"
-  assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the review's second turn sent no prompt"
-  assert_equals 2 "$(kv "$(wait_file "$c" "$REV").spent" grants)" "the second grant was not counted"
+  FM_REVIEW_TURN_TEST_KILL=after-turn spawn_in "$c" beta job-43 $((T1 + TURN + 1)) >/dev/null 2>&1 || true
+  assert_present "$(turn_file "$c")" "the second killed spawn granted no turn: the first unsent grant was not given back"
+  assert_equals 0 "$(prompt_wakes "$c/alpha" "$REV")" "a killed spawn prompted the owner"
+  rc=0; out=$(spawn_in "$c" beta job-46 $((T1 + 2 * TURN + 2))) || rc=$?
+  assert_queued "$c/beta" job-46 "$rc" "$out" "a fresh build after two unprompted turns"
+  assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the review's third turn sent no prompt"
+  assert_equals 1 "$(kv "$(wait_file "$c" "$REV").spent" grants)" "the unsent grants were not given back"
   write_brief "$c/alpha" job-44
   add_item "$c/alpha" job-44
-  rc=0; out=$(spawn_in "$c" alpha job-44 $((T1 + 2 * TURN + 2))) || rc=$?
+  rc=0; out=$(spawn_in "$c" alpha job-44 $((T1 + 3 * TURN + 3))) || rc=$?
   assert_launched "$c/alpha" job-44 "$rc" "$out" "a build after the review's prompted turn ran out"
-  pass "a spawn killed before the turn leaves the build's retry; one killed after it leaves the prompt to the yielding home's check, sent once; a turn whose prompt never went out leaves the review one more, and no further"
+  pass "a spawn killed before the turn leaves the build's retry; one killed after it leaves the prompt to the yielding home's check, sent once; turns whose prompt never went out give their grant back, and the prompted turn is the last"
 }
 
 # A sender that died holding the wake lock, or after queuing the wake.
@@ -885,7 +891,23 @@ test_watcher_backstop() {
       review_turn_retry_tick
       echo QUIET' _ "$ROOT/bin/fm-watch.sh" 2>/dev/null)
   assert_equals QUIET "$out" "a watcher with no retry record must do nothing"
-  pass "the watcher's poll leaves a retry that is not yet due alone, delivers a due one, and does nothing without a record"
+  # A granting spawn killed before prompting: any home's next poll sends the
+  # prompt while the turn is live, long before the build's retry is due.
+  c=$(make_case watcher-prompt)
+  refuse_review_at_t0 "$c"
+  open_one "$c"
+  FM_REVIEW_TURN_TEST_KILL=after-turn spawn_in "$c" beta "$BUILD" "$T1" >/dev/null 2>&1 || true
+  assert_equals 0 "$(prompt_wakes "$c/alpha" "$REV")" "the killed spawn prompted the owner"
+  out=$(FM_HOME="$c/alpha" FM_STATE_OVERRIDE="$c/alpha/state" FM_CONFIG_OVERRIDE="$c/alpha/config" \
+    FM_REVIEW_TURNS_NOW=$((T1 + 1)) bash -c '
+      . "$1"
+      wake() { printf "WOKE %s\n" "$1"; exit 0; }
+      review_turn_retry_tick
+      echo QUIET' _ "$ROOT/bin/fm-watch.sh" 2>/dev/null)
+  assert_equals QUIET "$out" "sending a prompt must not deliver a retry"
+  assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the watcher's poll did not send the prompt a killed spawn left"
+  assert_equals 1 "$(kv "$(wait_file "$c" "$REV").spent" prompted)" "the prompt the watcher sent did not mark the wait prompted"
+  pass "the watcher's poll leaves a retry that is not yet due alone, delivers a due one, sends a prompt a killed spawn left, and does nothing without a record"
 }
 
 # Records this version writes stay readable by the version before it: that
