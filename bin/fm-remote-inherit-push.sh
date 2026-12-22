@@ -12,6 +12,10 @@
 # snapshotted locally before any is sent; the sends then overlap up to
 # FM_REMOTE_INHERIT_PUSH_JOBS (default 4, 1 for strictly one at a time), and
 # their output is replayed in allowlist order.
+# An item the primary's config/inherit-keep names for this secondmate is not
+# sent at all and reads back as unchanged, so the remote copy stays as the home
+# set it; the receiver needs no change. An invalid keep file refuses the whole
+# push before anything is sent (bin/fm-config-inherit-lib.sh owns the format).
 # The caller holds the sender transaction lock. Before sending, read the
 # receiver's committed high-water mark and durably advance a lost or restored
 # sender counter beyond it. For older receivers, a query usage refusal (exit 2)
@@ -57,6 +61,7 @@ EMPTY="$TMP/empty"
 : > "$EMPTY"
 EMPTY_HASH=$(sha256_file "$EMPTY") || die "cannot hash empty inheritance payload"
 
+fm_config_inherit_keep_check "$CONFIG" || die "invalid primary config/$FM_INHERIT_KEEP_FILE; nothing was sent"
 ITEMS=$(fm_config_inherit_items)
 # Phase 1 is local: every item is classified, validated, and snapshotted in
 # allowlist order before anything is sent, so a refusal here leaves the remote
@@ -66,6 +71,14 @@ while IFS= read -r rel; do
   [ -n "$rel" ] || continue
   N=$((N + 1))
   printf '%s\n' "$rel" > "$TMP/item.$N.rel"
+  case "$rel" in
+    config/*)
+      if fm_config_inherit_kept "$CONFIG" "$ID" "${rel#config/}"; then
+        printf 'skip kept\n' > "$TMP/item.$N.plan"
+        continue
+      fi
+      ;;
+  esac
   if [ "${FM_CONFIG_INHERIT_LIVE:-0}" = 1 ]; then
     case "$rel" in
       config/*)
@@ -190,13 +203,17 @@ done
 wait
 
 # Replay in allowlist order, so the output reads exactly as one sequential push
-# would: each sent item's own stdout and stderr, and a session-scoped item's
-# unchanged line.
+# would: each sent item's own stdout and stderr, and a session-scoped or kept
+# item's unchanged line.
 status=0
 i=1
 while [ "$i" -le "$launched" ]; do
   if [ "$(cut -d' ' -f1 "$TMP/item.$i.plan")" = skip ]; then
-    printf 'unchanged: %s\n' "$(cat "$TMP/item.$i.rel")"
+    if [ "$(cut -d' ' -f2 "$TMP/item.$i.plan")" = kept ]; then
+      printf 'unchanged: %s (kept by this home)\n' "$(cat "$TMP/item.$i.rel")"
+    else
+      printf 'unchanged: %s\n' "$(cat "$TMP/item.$i.rel")"
+    fi
   else
     cat "$TMP/item.$i.out"
     cat "$TMP/item.$i.err" >&2
