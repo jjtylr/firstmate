@@ -90,13 +90,22 @@ M_ID=() M_ROLE=() M_COMPUTER=() M_PLACEMENT=() M_HOME=() M_SUMMARY=() M_SCOPE=()
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
+# 0 when <name> is one whole line of the newline-separated <list>: the answer
+# `printf '%s\n' <list> | grep -Fxq -- <name>` gives, without starting grep.
+has_line() {  # <list> <name>
+  case $'\n'"$1"$'\n' in
+    *$'\n'"$2"$'\n'*) return 0 ;;
+  esac
+  return 1
+}
+
 split_projects() {  # <comma list> -> unique trimmed names, one per line
   local IFS=, item name out="" items=()
   read -r -a items <<< "$1"
   for item in "${items[@]}"; do
     name=$(trim "$item")
     [ -n "$name" ] || continue
-    printf '%s\n' "$out" | grep -Fxq -- "$name" && continue
+    has_line "$out" "$name" && continue
     out="${out}${out:+$'\n'}$name"
   done
   [ -z "$out" ] || printf '%s\n' "$out"
@@ -143,8 +152,8 @@ project_names=$(FM_HOME="$MAIN_HOME" FM_DATA_OVERRIDE="$DATA" "$SCRIPT_DIR/fm-pr
 main_projects=""
 while IFS= read -r name; do
   [ -n "$name" ] || continue
-  printf '%s\n' "$claimed" | grep -Fxq -- "$name" && continue
-  printf '%s\n' "$main_projects" | grep -Fxq -- "$name" && continue
+  has_line "$claimed" "$name" && continue
+  has_line "$main_projects" "$name" && continue
   main_projects="${main_projects}${main_projects:+$'\n'}$name"
 done <<EOF
 $project_names
@@ -162,7 +171,7 @@ M_PROJECTS=("$main_projects" ${M_PROJECTS[@]+"${M_PROJECTS[@]}"})
 holders() {  # <project> -> ids of every mate listing it, one per line
   local i
   for i in "${!M_ID[@]}"; do
-    printf '%s\n' "${M_PROJECTS[$i]}" | grep -Fxq -- "$1" && printf '%s\n' "${M_ID[$i]}"
+    has_line "${M_PROJECTS[$i]}" "$1" && printf '%s\n' "${M_ID[$i]}"
   done
   return 0
 }
