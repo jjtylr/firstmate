@@ -62,7 +62,14 @@
 #
 # Sourced by the publishers above and by tests. No side effects on source.
 
-_FM_PARENT_CHANNEL_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
+_FM_PARENT_CHANNEL_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$_FM_PARENT_CHANNEL_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) _FM_PARENT_CHANNEL_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  /*) [ "$_FM_PARENT_CHANNEL_LIB_DIR" != "${BASH_SOURCE[0]}" ] || _FM_PARENT_CHANNEL_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  *) _FM_PARENT_CHANNEL_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+esac
 # shellcheck source=bin/fm-secondmate-parent-lib.sh
 . "$_FM_PARENT_CHANNEL_LIB_DIR/fm-secondmate-parent-lib.sh"
 # shellcheck source=bin/fm-classify-lib.sh
@@ -93,8 +100,15 @@ fm_parent_channel_home_id() {  # <home>
     return 1
   fi
   [ -f "$marker" ] && [ ! -L "$marker" ] || return 2
-  [ "$(wc -c < "$marker")" -eq "$(LC_ALL=C tr -d '\0' < "$marker" | wc -c)" ] || return 2
-  id=$(cat "$marker" 2>/dev/null) || return 2
+  # One read in this shell: it stops early and succeeds only at a NUL byte, so
+  # a marker that holds one is refused, and otherwise it holds the whole file,
+  # less its trailing newlines as a command substitution would drop them.
+  [ -r "$marker" ] || return 2
+  id=
+  if IFS= read -r -d '' id 2>/dev/null < "$marker"; then
+    return 2
+  fi
+  id=${id%"${id##*[!$'\n']}"}
   _fm_parent_channel_id_valid "$id" || return 2
   printf '%s\n' "$id"
 }

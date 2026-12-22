@@ -200,8 +200,23 @@
 # only when FM_TEST_SEAM=1; tests/lib.sh arms the marker for isolated suites.
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$SCRIPT_DIR/" in
+  /|/*//*|*/./*|*/../*|//) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  /*) [ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  *) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+esac
+if [ -n "${FM_ROOT_OVERRIDE:-}" ]; then
+  FM_ROOT=$FM_ROOT_OVERRIDE
+else
+  case "$SCRIPT_DIR/" in
+    /|/*//*|*/./*|*/../*|//) FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)" ;;
+    /*) FM_ROOT=${SCRIPT_DIR%/*}; FM_ROOT=${FM_ROOT:-/} ;;
+    *) FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)" ;;
+  esac
+fi
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
@@ -326,6 +341,11 @@ identity_of() {  # <pid>
   _fm_engine_identity "$1" || true
 }
 
+# identity_of_to <output-variable> <pid>: identity_of's text, set.
+identity_of_to() {
+  _fm_engine_identity_to "$1" "$2" || true
+}
+
 # Record one process this host runs, so a successor host can stop exactly it.
 record_process() {  # <role> <pid>
   printf '%s\t%s\t%s\n' "$1" "$2" "$(identity_of "$2")" >> "$HOST_RECORD" 2>/dev/null || true
@@ -335,11 +355,22 @@ record_process() {  # <role> <pid>
 # own unreaped child, whose pid cannot be recycled: its first identity may have
 # been read between its fork and its exec.
 refresh_process() {  # <pid>
-  local pid=$1 identity tmp
+  local pid=$1 identity tmp line rest field_pid field_identity stale=0
   [ -n "$pid" ] && [ -f "$HOST_RECORD" ] || return 0
-  identity=$(identity_of "$pid")
+  identity_of_to identity "$pid"
   [ -n "$identity" ] || return 0
-  awk -F '\t' -v pid="$pid" -v id="$identity" '$2 == pid && $3 != id { found = 1 } END { exit !found }' "$HOST_RECORD" 2>/dev/null || return 0
+  # Whether a row for <pid> holds another identity, read in this shell with the
+  # row's second and third tab-separated fields, as the rewrite below reads them.
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *$'\t'*) rest=${line#*$'\t'} ;; *) continue ;; esac
+    field_pid=${rest%%$'\t'*}
+    case "$rest" in *$'\t'*) field_identity=${rest#*$'\t'}; field_identity=${field_identity%%$'\t'*} ;; *) field_identity= ;; esac
+    if [ "$field_pid" = "$pid" ] && [ "$field_identity" != "$identity" ]; then
+      stale=1
+      break
+    fi
+  done < "$HOST_RECORD" 2>/dev/null
+  [ "$stale" -eq 1 ] || return 0
   tmp=$(mktemp "$HOST_RECORD.tmp.XXXXXX" 2>/dev/null) || return 0
   awk -F '\t' -v OFS='\t' -v pid="$pid" -v id="$identity" '$2 == pid { $3 = id } { print }' "$HOST_RECORD" > "$tmp" 2>/dev/null \
     && mv -f "$tmp" "$HOST_RECORD" 2>/dev/null

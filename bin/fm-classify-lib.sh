@@ -47,7 +47,14 @@
 # Directory of this library, used to locate the sibling fm-crew-state.sh reader.
 # Resolved at source time from BASH_SOURCE so it works whether sourced by a
 # bin/ script (which sets its own SCRIPT_DIR) or directly by a test.
-_FM_CLASSIFY_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd 2>/dev/null)" || _FM_CLASSIFY_LIB_DIR="."
+_FM_CLASSIFY_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$_FM_CLASSIFY_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) _FM_CLASSIFY_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd 2>/dev/null)" || _FM_CLASSIFY_LIB_DIR="." ;;
+  /*) [ "$_FM_CLASSIFY_LIB_DIR" != "${BASH_SOURCE[0]}" ] || _FM_CLASSIFY_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd 2>/dev/null)" || _FM_CLASSIFY_LIB_DIR="." ;;
+  *) _FM_CLASSIFY_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd 2>/dev/null)" || _FM_CLASSIFY_LIB_DIR="." ;;
+esac
 
 # The kernel name, read once at source time rather than forked by every status
 # stat helper below. These helpers mostly run inside $() subshells, where a lazy
@@ -1091,15 +1098,23 @@ _fm_is_pending_reply_escalation() {  # <key> <note>
 }
 
 _fm_status_kind() {
-  local meta=${1%.status}.meta kind=${2:-} line
-  if [ -z "$kind" ]; then
-    [ -f "$meta" ] && [ -r "$meta" ] && [ ! -L "$meta" ] || { printf unknown; return 0; }
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in kind=*) kind=${line#kind=} ;; esac
-    done < "$meta"
-    kind=${kind:-ship}
+  local kind
+  _fm_status_kind_to kind "$@"
+  printf '%s' "$kind"
+}
+
+# _fm_status_kind_to <output-variable> <status-file> [<kind>]: the same kind,
+# set rather than printed.
+_fm_status_kind_to() {
+  local _fsk_meta=${2%.status}.meta _fsk_kind=${3:-} _fsk_line
+  if [ -z "$_fsk_kind" ]; then
+    [ -f "$_fsk_meta" ] && [ -r "$_fsk_meta" ] && [ ! -L "$_fsk_meta" ] || { printf -v "$1" '%s' unknown; return 0; }
+    while IFS= read -r _fsk_line || [ -n "$_fsk_line" ]; do
+      case "$_fsk_line" in kind=*) _fsk_kind=${_fsk_line#kind=} ;; esac
+    done < "$_fsk_meta"
+    _fsk_kind=${_fsk_kind:-ship}
   fi
-  case "$kind" in ship|scout|secondmate) printf '%s' "$kind" ;; *) printf unknown ;; esac
+  case "$_fsk_kind" in ship|scout|secondmate) printf -v "$1" '%s' "$_fsk_kind" ;; *) printf -v "$1" '%s' unknown ;; esac
 }
 
 # Print <value>, or assign it to <out-var> without its trailing newlines, which
@@ -1247,7 +1262,7 @@ status_open_decisions() {  # <status-file> [<kind>]
   # does not retype a same-named string in a caller.
   local -a __fm_sod_keys=() __fm_sod_recs=()
   [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
-  kind=$(_fm_status_kind "$f" "$kind")
+  _fm_status_kind_to kind "$f" "$kind"
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
   while IFS= read -r line || [ -n "$line" ]; do
@@ -1430,7 +1445,7 @@ status_key_closing_verb() {  # <status-file> <key>
   local f=$1 want=$2 line resolve held open='' was verb='' kind event candidates
   [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
   [ -n "$want" ] || return 0
-  kind=$(_fm_status_kind "$f")
+  _fm_status_kind_to kind "$f"
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
   candidates=$(grep -E \
@@ -1704,7 +1719,7 @@ status_open_decisions_incremental() {  # <status-file> [<captured-end-offset>] [
   local target_cursor kind fold_version timed=${3:-}
   case "$timed" in ''|timed) ;; *) return 2 ;; esac
   [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
-  kind=$(_fm_status_kind "$f")
+  _fm_status_kind_to kind "$f"
   fold_version="$FM_OPEN_DECISIONS_FOLD_VERSION:$kind"
   cf=$(_fm_open_decisions_cursor_path "$f")
   # A separate cursor keeps the ordinary presentation view byte-compatible.
@@ -2902,7 +2917,7 @@ EOF
 _fm_status_open_decision_origins() {  # <status-file> [<kind>]
   local f=$1 line open='' after key verb note number=0 origins=''
   local resolve held kind
-  kind=$(_fm_status_kind "$f" "${2:-}")
+  _fm_status_kind_to kind "$f" "${2:-}"
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
   while IFS= read -r line || [ -n "$line" ]; do

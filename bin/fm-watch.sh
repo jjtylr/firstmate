@@ -942,8 +942,8 @@ signal_turnend_panes_churned() {  # <file> ...
     [ -e "$meta" ] || continue
     rec_task=${meta##*/}
     rec_task=${rec_task%.meta}
-    kind=$(fm_meta_get "$meta" kind)
-    backend=$(fm_backend_of_meta "$meta")
+    fm_meta_get_to kind "$meta" kind
+    fm_backend_of_meta_to backend "$meta"
     if [ "$backend" = orca ]; then
       terminal=$(fm_meta_get "$meta" terminal)
       w=${terminal:-$(fm_meta_get "$meta" window)}
@@ -1209,10 +1209,10 @@ secondmate_wake_stall_tick() {
   # Endpoint metadata admits this queue-loop check; secondmate-liveness owns registered mates whose endpoint is missing or dead.
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    kind=$(fm_meta_get "$meta" kind)
+    fm_meta_get_to kind "$meta" kind
     [ "$kind" = secondmate ] || continue
     watcher_checkpoint
-    remote_host=$(fm_meta_get "$meta" remote_host)
+    fm_meta_get_to remote_host "$meta" remote_host
     [ -z "$remote_host" ] || continue
     task=${meta##*/}
     task=${task%.meta}
@@ -1323,7 +1323,7 @@ secondmate_liveness_tick() {
   local bound_marker attempts notify_key reason queued err first_reason='' failed=0
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    kind=$(fm_meta_get "$meta" kind 2>/dev/null || true)
+    fm_meta_get_to kind "$meta" kind
     [ "$kind" = secondmate ] || continue
     watcher_checkpoint
     id=${meta##*/}
@@ -3738,7 +3738,7 @@ scan_signals() {
     fi
     sig=$(fm_wake_signal_sig "$f") || continue
     [ -n "$sig" ] || continue
-    sf=$(fm_wake_signal_seen_path "$STATE" "$f")
+    fm_wake_signal_seen_path_to sf "$STATE" "$f"
     case "$f" in
       *.status) fm_wake_signal_seen_current "$STATE" "$f" "$sig" && continue ;;
       *) { [ "$sig" = "$(<"$sf")" ]; } 2>/dev/null && continue ;;
@@ -4246,7 +4246,7 @@ event_wait_or_sleep() {
   local w b session first_backend="" first_session="" rec rc
   local windows=() t3_windows=()
   while IFS= read -r w; do
-    b=$(window_backend "$w")
+    window_backend_to b "$w"
     fm_backend_has_push "$b" || continue
     # Secondmate endpoints are supervised via status writes, not pane/agent
     # state (an idle or blocked secondmate agent pane is healthy by design), so

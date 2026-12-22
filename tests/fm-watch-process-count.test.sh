@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tests/fm-watch-process-count.test.sh - how many processes the watcher starts.
+# tests/fm-watch-process-count.test.sh - how many processes the watcher and the
+# work it starts on every turn end start.
 #
 # The watcher restarts after nearly every turn and polls on, so its start-up
 # and its idle cycle are paid many times a minute across homes. This runs one
@@ -8,6 +9,11 @@
 # every fork and spawn of the watcher and the processes it starts, through a
 # small preloaded library compiled here. It fails when an idle cycle or the
 # start-up (which includes the first cycle) starts more than the stated number.
+# Two more cases count one run of work the watcher, spawn, teardown, and
+# session start each start: the home summary refresh on the same five-task
+# home, and the inactive reconcile scan on a second mate home whose twelve
+# children went quiet an hour ago, both its due scan and the scan every later
+# poll makes.
 # The counter needs a C compiler and a Bash that keeps a preloaded library
 # (on macOS a Bash outside the system folders); without both the case says so
 # and skips rather than passing over nothing.
@@ -31,10 +37,20 @@ IDLE_CYCLE_LIMIT=300
 STARTUP_LIMIT=1000
 POLL_SECONDS=5
 RUN_SECONDS=24
+# Measured 2026-12-21 on macOS with Bash 5.3, counting through env as below:
+# the home summary refresh 316 (850 before its row builder, timeout runner, and
+# library loading stopped forking); the inactive reconcile scan 835 when due
+# and 55 on a later poll (1605 and 361 before it read records in Bash and
+# skipped the lock for a child whose log states no finished outcome).
+HOME_SUMMARY_LIMIT=500
+INACTIVE_DUE_SCAN_LIMIT=1200
+INACTIVE_POLL_SCAN_LIMIT=150
 
 # Build the counting library: every successful fork or spawn appends
 # "<epoch.ms> <pid>" to $FORKCOUNT_FILE. On macOS a script started through
-# /usr/bin/env would lose the library, so such scripts run on this Bash directly.
+# /usr/bin/env would lose the library, so such scripts run on this Bash directly,
+# and an exec of /usr/bin/env itself (`env NAME=value command`) is done here,
+# because the protected env drops the library from everything it starts.
 build_counter() {  # <dir> <bash-path> -> echoes the library path
   local dir=$1 bash_path=$2 src lib
   src="$dir/forkcount.c"
@@ -68,7 +84,44 @@ static int c_spawn(pid_t *p, const char *a, const posix_spawn_file_actions_t *b,
   int r = posix_spawn(p, a, b, c, d, e); if (!r) note(); return r; }
 static int c_spawnp(pid_t *p, const char *a, const posix_spawn_file_actions_t *b, const posix_spawnattr_t *c, char *const d[], char *const e[]) {
   int r = posix_spawnp(p, a, b, c, d, e); if (!r) note(); return r; }
+static int c_execve(const char *path, char *const argv[], char *const envp[]);
+static int c_env(char *const argv[], char *const envp[]) {
+  int n = 0, m = 0, k = 1;
+  while (envp[n]) n++;
+  char **ne = malloc(sizeof(char *) * (n + 64));
+  for (int i = 0; i < n; i++) ne[m++] = envp[i];
+  for (; argv[k]; k++) {
+    if (!strcmp(argv[k], "-i") || !strcmp(argv[k], "-")) { m = 0; continue; }
+    if (!strcmp(argv[k], "-u") && argv[k + 1]) {
+      const char *u = argv[++k]; size_t l = strlen(u); int j = 0;
+      for (int i = 0; i < m; i++) if (!(strncmp(ne[i], u, l) == 0 && ne[i][l] == '=')) ne[j++] = ne[i];
+      m = j; continue;
+    }
+    if (!strcmp(argv[k], "--")) { k++; break; }
+    char *eq = strchr(argv[k], '=');
+    if (!eq || argv[k][0] == '-' || m >= n + 63) break;
+    size_t l = (size_t)(eq - argv[k]) + 1; int j = 0;
+    for (int i = 0; i < m; i++) if (strncmp(ne[i], argv[k], l)) ne[j++] = ne[i];
+    m = j; ne[m++] = argv[k];
+  }
+  ne[m] = 0;
+  if (!argv[k]) return execve("/usr/bin/env", argv, envp);
+  if (strchr(argv[k], '/')) return c_execve(argv[k], argv + k, ne);
+  const char *p = NULL;
+  for (int i = 0; i < m; i++) if (!strncmp(ne[i], "PATH=", 5)) p = ne[i] + 5;
+  if (!p) p = "/usr/bin:/bin";
+  char buf[4096];
+  while (*p) {
+    const char *e = strchr(p, ':'); size_t l = e ? (size_t)(e - p) : strlen(p);
+    snprintf(buf, sizeof buf, "%.*s/%s", (int)l, p, argv[k]);
+    if (access(buf, X_OK) == 0) return c_execve(buf, argv + k, ne);
+    if (!e) break;
+    p = e + 1;
+  }
+  return execve("/usr/bin/env", argv, envp);
+}
 static int c_execve(const char *path, char *const argv[], char *const envp[]) {
+  if (!strcmp(path, "/usr/bin/env")) return c_env(argv, envp);
   int fd = open(path, O_RDONLY);
   if (fd >= 0) {
     char h[64] = {0}; int n = (int)read(fd, h, sizeof h - 1); close(fd);
@@ -102,6 +155,37 @@ C
     cc -shared -fPIC -o "$lib" "$src" -ldl 2>/dev/null || return 1
   fi
   printf '%s\n' "$lib"
+}
+
+# counter_ready: build the counter once for this file and check this Bash keeps
+# it. Sets COUNTER_LIB and COUNTER_BASH, or prints why the host cannot count to
+# COUNTER_SKIP and returns 1.
+COUNTER_LIB=
+COUNTER_BASH=
+COUNTER_SKIP=
+counter_ready() {
+  local dir="$TMP_ROOT/counter" calib
+  [ -z "$COUNTER_LIB" ] || return 0
+  [ -z "$COUNTER_SKIP" ] || return 1
+  COUNTER_BASH=$(command -v bash)
+  if ! command -v cc >/dev/null 2>&1; then
+    COUNTER_SKIP="no C compiler to build the counter"
+    return 1
+  fi
+  mkdir -p "$dir"
+  if ! COUNTER_LIB=$(build_counter "$dir" "$COUNTER_BASH"); then
+    COUNTER_LIB=
+    COUNTER_SKIP="the counter did not build"
+    return 1
+  fi
+  calib="$dir/calibration"
+  # shellcheck disable=SC2016 # The command substitutions run in the counted Bash.
+  counted "$COUNTER_LIB" "$calib" "$COUNTER_BASH" -c 'x=$(date); y=$(date); :' >/dev/null 2>&1
+  if [ "$(wc -l < "$calib" 2>/dev/null | tr -d ' ')" != 2 ]; then
+    COUNTER_LIB=
+    COUNTER_SKIP="$COUNTER_BASH does not keep a preloaded library"
+    return 1
+  fi
 }
 
 # counted <lib> <log> <command...>: run a command with the counter preloaded.
@@ -154,24 +238,13 @@ bursts() {  # <log>
 }
 
 test_idle_cycle_and_startup_process_counts() {
-  local dir="$TMP_ROOT/small" bash_path lib calib log pid counts startup i n max_cycle=0 cycles=0
-  bash_path=$(command -v bash)
-  if ! command -v cc >/dev/null 2>&1; then
-    skip_case "process count skipped: no C compiler to build the counter"
+  local dir="$TMP_ROOT/small" bash_path lib log pid counts startup i n max_cycle=0 cycles=0
+  if ! counter_ready; then
+    skip_case "process count skipped: $COUNTER_SKIP"
     return 0
   fi
-  mkdir -p "$dir/counter"
-  if ! lib=$(build_counter "$dir/counter" "$bash_path"); then
-    skip_case "process count skipped: the counter did not build"
-    return 0
-  fi
-  calib="$dir/counter/calibration"
-  # shellcheck disable=SC2016 # The command substitutions run in the counted Bash.
-  counted "$lib" "$calib" "$bash_path" -c 'x=$(date); y=$(date); :' >/dev/null 2>&1
-  if [ "$(wc -l < "$calib" 2>/dev/null | tr -d ' ')" != 2 ]; then
-    skip_case "process count skipped: $bash_path does not keep a preloaded library"
-    return 0
-  fi
+  lib=$COUNTER_LIB
+  bash_path=$COUNTER_BASH
 
   make_small_home "$dir"
   log="$dir/forks.log"
@@ -207,4 +280,91 @@ test_idle_cycle_and_startup_process_counts() {
   pass "an idle cycle on a five-task home starts at most $IDLE_CYCLE_LIMIT processes and start-up at most $STARTUP_LIMIT"
 }
 
-fm_test_run test_idle_cycle_and_startup_process_counts
+# One home summary refresh on the five-task home: the side-band publication
+# the watcher, spawn, teardown, and session start each run.
+test_home_summary_refresh_process_count() {
+  local dir="$TMP_ROOT/summary" log n
+  if ! counter_ready; then
+    skip_case "home summary process count skipped: $COUNTER_SKIP"
+    return 0
+  fi
+  make_small_home "$dir"
+  log="$dir/forks.log"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    counted "$COUNTER_LIB" "$log" "$COUNTER_BASH" "$ROOT/bin/fm-home-summary-refresh.sh" \
+    > "$dir/refresh.out" 2>&1 || fail "the home summary refresh failed: $(cat "$dir/refresh.out")"
+  jq -e '.schema == "fm-secondmate-home-summary.v1" and (.endpoints | length) == 5' \
+    "$dir/home/state/home-summary.json" >/dev/null \
+    || fail "the counted refresh did not publish the five-task summary"
+  n=$(wc -l < "$log" | tr -d ' ')
+  printf '# process starts: home summary refresh %s\n' "$n"
+  [ "$n" -le "$HOME_SUMMARY_LIMIT" ] \
+    || fail "one home summary refresh started $n processes, over the limit of $HOME_SUMMARY_LIMIT"
+  pass "one home summary refresh on a five-task home starts at most $HOME_SUMMARY_LIMIT processes"
+}
+
+# A second mate home whose twelve direct children went quiet an hour ago: one
+# ended with a failed line, one with a done line, the rest still working.
+make_quiet_secondmate_home() {  # <dir>
+  local dir=$1 old i id kind stamp
+  old=$(( $(date +%s) - 3600 ))
+  if ! stamp=$(date -r "$old" +%Y%m%d%H%M.%S 2>/dev/null); then
+    stamp=$(date -d "@$old" +%Y%m%d%H%M.%S)
+  fi
+  mkdir -p "$dir/home/state" "$dir/home/config" "$dir/home/data" "$dir/parent/state" "$dir/fakebin" "$dir/proj"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/home/data/backlog.md"
+  printf 'sm-count\n' > "$dir/home/.fm-secondmate-home"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$dir/parent" > "$dir/home/.fm-secondmate-parent"
+  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+    id=child-$i
+    kind=ship
+    case "$i" in 03|06|09|12) kind=scout ;; esac
+    mkdir -p "$dir/wt/$id"
+    fm_write_meta "$dir/home/state/$id.meta" \
+      "window=firstmate:fm-$id" "endpoint_task_id=$id" "worktree=$dir/wt/$id" \
+      "project=$dir/proj" "harness=claude" "kind=$kind" "mode=no-mistakes" "yolo=off" \
+      "spawn_gen=s$((old - 100)).$i" "tasktmp="
+    case "$i" in
+      01) printf 'working [at=%s]: setup done\nfailed [at=%s]: tests broke\n' "$old" "$old" ;;
+      02) printf 'working [at=%s]: setup done\ndone [at=%s]: report ready\n' "$old" "$old" ;;
+      *) printf 'working [at=%s]: setup done\n' "$old" ;;
+    esac > "$dir/home/state/$id.status"
+    touch -t "$stamp" "$dir/home/state/$id.meta" "$dir/home/state/$id.status"
+  done
+  cat > "$dir/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+exit 1
+SH
+  chmod +x "$dir/fakebin/tmux"
+}
+
+# The inactive reconcile scan in that home: the due scan, which delivers the
+# two finished outcomes upward, and the scan every later watcher poll makes.
+test_inactive_reconcile_scan_process_counts() {
+  local dir="$TMP_ROOT/inactive" due poll
+  if ! counter_ready; then
+    skip_case "inactive reconcile process count skipped: $COUNTER_SKIP"
+    return 0
+  fi
+  make_quiet_secondmate_home "$dir"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    counted "$COUNTER_LIB" "$dir/due.log" "$COUNTER_BASH" "$ROOT/bin/fm-inactive-reconcile.sh" scan \
+    > "$dir/due.out" 2>&1 || fail "the due inactive reconcile scan failed: $(cat "$dir/due.out")"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    counted "$COUNTER_LIB" "$dir/poll.log" "$COUNTER_BASH" "$ROOT/bin/fm-inactive-reconcile.sh" scan \
+    > "$dir/poll.out" 2>&1 || fail "the polled inactive reconcile scan failed: $(cat "$dir/poll.out")"
+  [ "$(grep -c 'child-outcome-child-0[12]-' "$dir/parent/state/sm-count.status" 2>/dev/null)" = 2 ] \
+    || fail "the due scan did not deliver the two finished children upward exactly once"
+  due=$(wc -l < "$dir/due.log" | tr -d ' ')
+  poll=$(wc -l < "$dir/poll.log" | tr -d ' ')
+  printf '# process starts: inactive reconcile scan due %s, later poll %s\n' "$due" "$poll"
+  [ "$due" -le "$INACTIVE_DUE_SCAN_LIMIT" ] \
+    || fail "a due inactive reconcile scan started $due processes, over the limit of $INACTIVE_DUE_SCAN_LIMIT"
+  [ "$poll" -le "$INACTIVE_POLL_SCAN_LIMIT" ] \
+    || fail "a polled inactive reconcile scan started $poll processes, over the limit of $INACTIVE_POLL_SCAN_LIMIT"
+  pass "an inactive reconcile scan of twelve quiet children starts at most $INACTIVE_DUE_SCAN_LIMIT when due and $INACTIVE_POLL_SCAN_LIMIT on a later poll"
+}
+
+fm_test_run test_idle_cycle_and_startup_process_counts \
+  test_home_summary_refresh_process_count \
+  test_inactive_reconcile_scan_process_counts

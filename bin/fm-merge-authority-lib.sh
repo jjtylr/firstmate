@@ -37,7 +37,14 @@
 # Sourced by those scripts and by tests. No side effects on source beyond its
 # sourced libraries.
 
-_FM_MERGE_AUTHORITY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FM_MERGE_AUTHORITY_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$_FM_MERGE_AUTHORITY_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) _FM_MERGE_AUTHORITY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  /*) [ "$_FM_MERGE_AUTHORITY_LIB_DIR" != "${BASH_SOURCE[0]}" ] || _FM_MERGE_AUTHORITY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  *) _FM_MERGE_AUTHORITY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+esac
 # shellcheck source=bin/fm-pr-lib.sh
 . "$_FM_MERGE_AUTHORITY_LIB_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-afk-contract.sh
