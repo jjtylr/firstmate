@@ -320,3 +320,53 @@ FM_OFFLOAD_RUN_RECORD=$record_dir/link.jsonl offload -- true > "$tmp/link.out" 2
   fail "a symlinked record was followed or changed the exit ($rc): $(<"$tmp/link.out")"
 assert_clean
 pass 'warns once and keeps the job exit when the record cannot be written or is a symlink'
+
+# --- process cleanup ---
+# Each command leaves a grandchild that would outlive it. Its output goes to
+# /dev/null so a leftover cannot hold the job's output stream open.
+leftover_alive() { [ -s "$1" ] && ps -o stat= -p "$(<"$1")" 2>/dev/null | grep -qv '^Z'; }
+fail_leftover() {
+  [ ! -s "$1" ] || kill -KILL "$(<"$1")" 2>/dev/null || :
+  fail "$2"
+}
+# Start a job in the background, wait for its grandchild, then drop the client
+# the way a stopped worker does, with a hard kill.
+disconnect_with_leftover() {
+  local pidfile=$1 client i
+  shift
+  ( cd "$repo/subdir" && exec "$ROOT/bin/fm-offload.sh" -- "$@" ) > "$pidfile.out" 2>&1 &
+  client=$!
+  for i in $(seq 1 100); do [ -s "$pidfile" ] && break; sleep 0.1; done
+  [ -s "$pidfile" ] || { kill -KILL "$client" 2>/dev/null; fail "the job did not start: $(<"$pidfile.out")"; }
+  kill -KILL "$client"
+  wait "$client" 2>/dev/null || :
+}
+# Poll until the grandchild is gone, for up to the given tenths of a second.
+await_gone() {
+  local i
+  for i in $(seq 1 "$2"); do leftover_alive "$1" || return 0; sleep 0.1; done
+  ! leftover_alive "$1"
+}
+
+# shellcheck disable=SC2016
+disconnect_with_leftover "$tmp/gc-term.pid" bash -c 'sleep 300 > /dev/null 2>&1 & printf "%s\n" "$!" > "$1"; wait' _ "$tmp/gc-term.pid"
+await_gone "$tmp/gc-term.pid" 50 || fail_leftover "$tmp/gc-term.pid" 'a grandchild outlived its job after the client disconnected'
+for _ in $(seq 1 100); do [ -z "$(find "$FAKE_HOME" -mindepth 1 -maxdepth 1 -name '.fm-offload.*' -print)" ] && break; sleep 0.1; done
+assert_clean
+pass 'stops the processes a job started when its client disconnects'
+
+# The ignored TERM is inherited by the shell and its sleep; only KILL works.
+# shellcheck disable=SC2016
+disconnect_with_leftover "$tmp/gc-kill.pid" bash -c 'trap "" TERM; sleep 300 > /dev/null 2>&1 & printf "%s\n" "$!" > "$1"; wait' _ "$tmp/gc-kill.pid"
+await_gone "$tmp/gc-kill.pid" 150 || fail_leftover "$tmp/gc-kill.pid" 'a grandchild that ignores TERM outlived its job'
+for _ in $(seq 1 100); do [ -z "$(find "$FAKE_HOME" -mindepth 1 -maxdepth 1 -name '.fm-offload.*' -print)" ] && break; sleep 0.1; done
+assert_clean
+pass 'kills a leftover that ignores TERM after a short wait'
+
+rc=0
+# shellcheck disable=SC2016
+offload -- bash -c 'sleep 300 > /dev/null 2>&1 & printf "%s\n" "$!" > "$1"; exit 7' _ "$tmp/gc-end.pid" > "$tmp/gc-end.out" 2>&1 || rc=$?
+[ "$rc" = 7 ] || fail_leftover "$tmp/gc-end.pid" "a job with a leftover returned $rc: $(<"$tmp/gc-end.out")"
+! leftover_alive "$tmp/gc-end.pid" || fail_leftover "$tmp/gc-end.pid" 'a grandchild outlived a command that ended normally'
+assert_clean
+pass 'stops leftovers when the command ends normally and keeps its exit status'
