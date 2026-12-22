@@ -90,21 +90,21 @@ record_live_watcher() {  # <home>
 
 # hold_lock <lockdir>: a live process holds the lock until release_lock.
 hold_lock() {
-  local ready="$1.ready" i
+  local ready="$1.ready"
   rm -f "$ready"
   FM_STATE_OVERRIDE="$(dirname "$1")" bash -c '. "$1"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; exec sleep 600' \
     _ "$ROOT/bin/fm-wake-lib.sh" "$1" "$ready" >/dev/null 2>&1 &
   printf '%s\n' "$!" >> "$SLEEPERS"
   HELD_LOCK_PID=$!
-  for i in $(seq 1 50); do [ -e "$ready" ] && return 0; sleep 0.1; done
+  for _ in $(seq 1 50); do [ -e "$ready" ] && return 0; sleep 0.1; done
   fail "could not hold $1"
 }
 release_lock() { kill "$HELD_LOCK_PID" 2>/dev/null || true; wait "$HELD_LOCK_PID" 2>/dev/null || true; }
 
 # wait_on_lock <task>: until that task's spawn is retrying a held lock.
 wait_on_lock() {
-  local i pid
-  for i in $(seq 1 300); do
+  local pid
+  for _ in $(seq 1 300); do
     for pid in $(pgrep -f "fm-spawn.sh $1 " 2>/dev/null); do
       pgrep -P "$pid" -x sleep >/dev/null 2>&1 && return 0
     done
@@ -520,7 +520,7 @@ test_off_expired_and_malformed_change_nothing() {
 }
 
 test_reviewer_refused_build_retried_within_30s() {
-  local c rc out started i
+  local c rc out started
   # The review's retry meets machine pressure again (the lane gate).
   c=$(make_case refused-lane)
   grant_turn "$c"
@@ -564,7 +564,7 @@ test_reviewer_refused_build_retried_within_30s() {
   ( FM_REVIEW_TURNS_NOW_FILE="$c/clock" spawn_in "$c" alpha "$REV" "$T1" > "$c/review.out" 2>&1; echo $? > "$c/review.rc" ) &
   local review_pid=$!
   printf '%s\n' "$((T1 + 2))" > "$c/clock"
-  for i in $(seq 1 300); do
+  for _ in $(seq 1 300); do
     [ "$(retry_wakes "$c/beta" "$BUILD")" = 0 ] || break
     sleep 0.1
   done

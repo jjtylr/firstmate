@@ -118,6 +118,8 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 - Session 5 (review round 1, claude-opus-5-5): fixed R1.1 to R1.18 (below). `tests/fm-review-turns.test.sh` passes all 16 cases in 10 min 25 s (the ten races saw 13 yields); `tests/fm-lane-capacity-integration.test.sh` (5) and `tests/fm-project-capacity.test.sh` (27) pass; `bin/fm-lint.sh` on the four changed scripts is clean.
   The item 1 and 2 notes above describe the first build; where they differ (90 s turns, claims renamed for one minute, the watcher's every-poll scan, the reserve flag as pressure), the Review round 1 notes and the library header are current.
 
+- Session 6 (review round 1 fix check, claude-opus-5-5): fixed F1.2, F1.3, F1.4 and F1.7 (below), one commit each. `tests/fm-review-turns.test.sh` passes all 16 cases in 11 min 17 s; `bin/fm-lint.sh` on the three changed scripts is clean and the test file has no ShellCheck warnings (three unused loop variables removed). Where they differ from the Review round 1 notes (a 25 s turn, a 10 s wake-lock wait), the fix-check notes and the library header are current.
+
 ## Decisions made while building
 
 - Item 1. Machine pressure in the fixtures is one shared `reserve-flag` file named by every home's fixed-cap `config/lane-capacity` (cap 9, `admit-spawns`): present means no opening, removed means one opening, read by the real `fm-capacity.sh --spawn-gate`. Reason: it is a synthetic capacity reading that is machine-wide across homes, which a fixed per-home cap is not, without the publish and damping steps of auto mode.
@@ -143,7 +145,7 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 
 ## Last good commit
 
-The commit that ticks review round 1 (session 5); `git log` on this branch names it "Fix review round 1: fresh evidence under the lock, durable grants, a 30 s retry bound".
+The commit that ticks the review round 1 fix check (session 6); `git log` on this branch names it "Finish the review round 1 fix check".
 
 ## Review round 1
 
