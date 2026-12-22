@@ -166,8 +166,13 @@ exit 0
 SH
   printf 'printf "treehouse %%s\\n" "$*" >> "$FM_FAKE_CALL_LOG"\nexit 0\n' > "$fakebin/treehouse"
   printf '#!/usr/bin/env bash\n[ "${1:-}" = _NPROCESSORS_ONLN ] && { echo 64; exit 0; }\nexit 1\n' > "$fakebin/getconf"
+  # The lane gate's disk reading is the hook for evidence that changes while
+  # the gate runs under the lane lock: gate.clock moves the clock file, and
+  # gate.arm arms the backlog read after it to move it to axi.clock.
   cat > "$fakebin/df" <<'SH'
 #!/usr/bin/env bash
+[ ! -f "$FM_FAKE_CASE/gate.clock" ] || cp "$FM_FAKE_CASE/gate.clock" "$FM_FAKE_CASE/clock"
+[ ! -f "$FM_FAKE_CASE/gate.arm" ] || : > "$FM_FAKE_CASE/axi.armed"
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 echo "/dev/fake 999999999 1 104857600 1% /fake"
 SH
@@ -179,6 +184,11 @@ case "${2:-}" in
   *) exec /usr/sbin/sysctl "$@" ;;
 esac
 SH
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '[ "${1:-}" != show ] || [ ! -f "$FM_FAKE_CASE/axi.armed" ] || cp "$FM_FAKE_CASE/axi.clock" "$FM_FAKE_CASE/clock"\n'
+    printf 'exec %q "$@"\n' "$(command -v tasks-axi)"
+  } > "$fakebin/tasks-axi"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$fakebin/powershell.exe"
   chmod +x "$fakebin"/*
   fm_fake_exit0 "$fakebin" gh gh-axi no-mistakes
@@ -777,7 +787,57 @@ test_fresh_evidence_under_the_lock() {
     assert_launched "$c/beta" "$task" "$rc" "$(cat "$c/q.out")" "a build that queued for the lane lock before a $change"
     assert_not_contains "$(cat "$c/q.out")" "holds the next opening" "a build yielded on evidence from before a $change"
   done
-  pass "another review's refusal leaves a live turn alone, and a build that waited for the lane lock reads the hold, the switch, and the clock again under it"
+  # The clock moves while the lane gate runs under the lock, or while the
+  # backlog of the review about to be granted is read: the decision uses the
+  # clock at that point, so it neither honours an expired turn nor writes a
+  # grant across the hard end.
+  local hard_end=1799020740
+  for change in gate-expiry gate-cutoff read-cutoff; do
+    c=$(make_case "$change")
+    if [ "$change" = gate-expiry ]; then
+      write_brief "$c/beta" job-45
+      add_item "$c/beta" job-45
+      grant_turn "$c"
+      open_one "$c"
+      printf '%s\n' "$((T1 + 1))" > "$c/clock"
+      printf '%s\n' "$((T1 + TURN))" > "$c/gate.clock"
+      task=job-45
+    else
+      refuse_at "$c" alpha "$REV" $((hard_end - 100))
+      open_one "$c"
+      printf '%s\n' "$((hard_end - 5))" > "$c/clock"
+      if [ "$change" = gate-cutoff ]; then
+        printf '%s\n' "$hard_end" > "$c/gate.clock"
+      else
+        printf '%s\n' "$hard_end" > "$c/axi.clock"
+        : > "$c/gate.arm"
+      fi
+      task=$BUILD
+    fi
+    rc=0; out=$(FM_REVIEW_TURNS_NOW_FILE="$c/clock" spawn_in "$c" beta "$task" "$T1") || rc=$?
+    [ "$change" != read-cutoff ] || assert_present "$c/axi.armed" "the fixture never armed the backlog read"
+    assert_launched "$c/beta" "$task" "$rc" "$out" "a build whose clock moved ($change)"
+    assert_not_contains "$out" "holds the next opening" "a build yielded on a clock from before the decision ($change)"
+    if [ "$change" = gate-expiry ]; then
+      assert_contains "$(retry_scan "$c" beta $((T1 + TURN)))" "check: review-turn-retry $BUILD" "the expired turn's build was not asked for again"
+    else
+      assert_absent "$(turn_file "$c")" "a grant crossed the hard end ($change)"
+    fi
+  done
+  # The switch goes off between a grant and its prompt: the prompt is dropped,
+  # and the granting build's deferral still names the review and its turn.
+  c=$(make_case prompt-after-off)
+  grant_turn "$c"
+  printf 'off\n' > "$c/root/config/review-turns"
+  mkdir -p "$c/root/state/review-turns/prompts"
+  printf 'turn_id=t1\nhome=%s\ntask=%s\nends_at=%s\n' "$c/alpha" "$REV" "$((T1 + TURN))" > "$c/root/state/review-turns/prompts/t1"
+  out=$(bash -c '. "$1/fm-wake-lib.sh"; . "$1/fm-dispatch-facts-lib.sh"; . "$1/fm-review-turn-lib.sh"
+    FM_REVIEW_TURN_ID=t1 FM_REVIEW_TURN_TASK=$3 FM_REVIEW_TURN_ENDS=$4
+    fm_review_turn_send_prompt "$2" t1 "$4" && echo SENT
+    printf "%s|%s|%s\n" "$FM_REVIEW_TURN_ID" "$FM_REVIEW_TURN_TASK" "$FM_REVIEW_TURN_ENDS"' _ "$ROOT/bin" "$c/root" "$REV" "$((T1 + 1))" 2>/dev/null)
+  assert_equals "t1|$REV|$((T1 + 1))" "$out" "a prompt dropped after a switch-off changed the granting build's turn details"
+  assert_absent "$c/root/state/review-turns/prompts/t1" "a prompt for a switched-off turn was kept"
+  pass "another review's refusal leaves a live turn alone; a build that waited for the lane lock reads the hold, the switch, and the clock again under it; the clock is read again after the lane gate and after the granted review's backlog read; and a prompt dropped after a switch-off leaves the grant's details intact"
 }
 
 test_race_two_homes_and_third_contender() {

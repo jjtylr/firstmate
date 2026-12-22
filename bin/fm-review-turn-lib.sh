@@ -12,7 +12,8 @@
 # `turn-seconds <N>` with 10 <= N <= 20 (default 20), so a build that yields is
 # asked again within 30 s whatever the review does (ENDING A TURN). An absent, unreadable, or
 # otherwise malformed file is off, never a refusal. Every spawn reads it fresh,
-# and again once it holds the lane lock, so switching off needs no restart. At
+# again once it holds the lane lock, and again at the decision (DECISION), so
+# switching off needs no restart. At
 # or after FM_REVIEW_TURNS_HARD_END (2027-01-03T23:59:00Z) the feature is off
 # whatever the file says and nothing is written. Tests only:
 # FM_REVIEW_TURNS_NOW (or a file named by FM_REVIEW_TURNS_NOW_FILE) is the
@@ -76,12 +77,13 @@
 # once more under it for the one review about to be granted.
 #
 # DECISION (fm_review_turn_decide, under the lane lock, after the lane gate
-# admitted a fresh ship or scout): a live turn naming this task is taken; a
-# live turn for another review makes this build yield unless it already
-# yielded to a different turn; with no live turn, a build that never yielded
-# walks the eligible waits oldest first (earliest deferred_at, then home path,
-# then task id): reaching its own wait it launches, otherwise it grants the
-# first one a turn and yields.
+# admitted a fresh ship or scout; it reads the switch and clock again at the
+# decision and once more just before writing a grant): a live turn naming this
+# task is taken; a live turn for another review makes this build yield unless
+# it already yielded to a different turn; with no live turn, a build that never
+# yielded walks the eligible waits oldest first (earliest deferred_at, then
+# home path, then task id): reaching its own wait it launches, otherwise it
+# grants the first one a turn and yields.
 # A turn is live while the switch is on, now < ends_at, and its wait still
 # holds by its file facts; a hold or a stopped watcher after the grant does not
 # end it early, since prompting the owner can itself stop that watcher.
@@ -387,6 +389,10 @@ fm_review_turn_decide() {
     fm_review_turn_files_ok "$file" "$now" || rm -f "$file" "$file.spent" 2>/dev/null || true
   done < <(fm_review_turn_wait_files "$root")
   [ -f "$home/state/review-turn-yields/$task" ] && yielded=$(fm_review_turn_kv "$home/state/review-turn-yields/$task" turn_id)
+  # The switch and clock at the decision itself, not as the spawn took the
+  # lock: the lane gate and the sweep above take time.
+  fm_review_turns_on "$root" || return 0
+  now=$(fm_review_turns_now)
   if fm_review_turn_live "$root" "$now"; then
     if [ "$FM_REVIEW_TURN_HOME" = "$home" ] && [ "$FM_REVIEW_TURN_TASK" = "$task" ]; then
       FM_REVIEW_TURN_DECISION=take
@@ -423,6 +429,10 @@ fm_review_turn_decide() {
     break
   done <<< "$FM_REVIEW_TURN_ELIGIBLE"
   [ -n "$granted" ] || return 0
+  # Once more after the backlog and watcher reads: a grant never crosses a
+  # switch-off or the hard end, and its turn starts now.
+  fm_review_turns_on "$root" || return 0
+  now=$(fm_review_turns_now)
   FM_REVIEW_TURN_HOME=$(fm_review_turn_kv "$granted" home)
   FM_REVIEW_TURN_TASK=$(fm_review_turn_kv "$granted" task)
   FM_REVIEW_TURN_ID="$now-$(fm_review_turn_home_key "$FM_REVIEW_TURN_HOME")-$FM_REVIEW_TURN_TASK"
@@ -591,9 +601,12 @@ fm_review_turn_drop_prompt() {
 # one prompt for that turn while the turn is live, and mark the wait prompted.
 # A delivery that fails while the prompt is still owed marks it tried.
 fm_review_turn_send_prompt() {
-  local root=$1 id=$2 now=$3 prompt="$1/state/review-turns/prompts/$2" home task since='' ends wait
+  local root=$1 id=$2 now=$3 prompt="$1/state/review-turns/prompts/$2" home task since='' ends wait live=0
+  local FM_REVIEW_TURN_ID FM_REVIEW_TURN_HOME FM_REVIEW_TURN_TASK FM_REVIEW_TURN_ENDS FM_REVIEW_TURN_SECONDS
   [ -f "$prompt" ] || return 1
-  if ! fm_review_turn_live "$root" "$now" || [ "$FM_REVIEW_TURN_ID" != "$id" ]; then
+  # The liveness read is local: the caller's FM_REVIEW_TURN_* stay as they were.
+  fm_review_turn_live "$root" "$now" && [ "$FM_REVIEW_TURN_ID" = "$id" ] && live=1
+  if [ "$live" = 0 ]; then
     fm_review_turn_drop_prompt "$root" "$prompt"
     return 1
   fi
