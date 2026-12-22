@@ -28,6 +28,12 @@
 # what data/<id>/hold-on.json (bin/fm-captain-hold.sh) records for this hold's
 # stamp, else `parked` for a Bridge Hold and `josh` for the rest.
 #
+# An entry whose hold an automatic check owns carries `auto` (the check id) and
+# `auto_message` (the Bridge message id that placed it), read from
+# data/<id>/hold-owner.json under bin/fm-captain-hold.sh's rule: the record
+# counts only for a captain hold whose hold-set stamp and reason it matches,
+# so a hold taken over since, or reason text alone, never shows an owner.
+#
 # While the Claude limits gate reads low (fm_claude_limits_gate in
 # bin/fm-claude-limits-lib.sh; this script reads state/claude-limits.json and
 # never writes it), each waiting Claude item also gets one display-only entry
@@ -175,6 +181,18 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       close $fh;
       return (ref($rec) eq "HASH" && ($rec->{set} // "") eq $stamp) ? $rec : {};
     }
+    # bin/fm-captain-hold.sh owns this record and the rule for when it counts.
+    sub hold_owner {
+      my ($id, $stamp, $reason) = @_;
+      return () unless defined $stamp;
+      open(my $fh, "<", "$data/$id/hold-owner.json") or return ();
+      local $/;
+      my $rec = eval { JSON::PP->new->utf8->decode(<$fh>) };
+      close $fh;
+      return () unless ref($rec) eq "HASH" && ($rec->{set} // "") eq $stamp && ($rec->{reason} // "") eq $reason
+        && ($rec->{auto} // "") =~ /^[A-Za-z0-9._:-]{1,64}\z/ && ($rec->{message} // "") =~ /^[0-9]{1,20}\z/;
+      return (auto => $rec->{auto}, auto_message => $rec->{message});
+    }
     # A queued item waits when it would start on Claude; an in-flight one when
     # the session runner marked it waiting and its turn is not running.
     sub limits_waiting {
@@ -229,6 +247,7 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
         $spec = meta_field($id, "spec") // $rec->{spec};
         $spec //= meta_field($origins[-1], "spec") if @origins;
       }
+      %extra = (%extra, hold_owner($id, $held_at, $reason)) if $kind eq "captain";
       $held_at //= $kept{join("\0", $id, $kind, $reason)} // $now;
       push @holds, {
         item => $id, spec => $spec // spec_of($id, $body), hold_kind => $kind, hold_reason => $reason,

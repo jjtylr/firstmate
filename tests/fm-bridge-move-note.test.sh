@@ -123,6 +123,34 @@ test_park_and_unpark_hold_only_their_own_hold() {
   pass "park holds the spec with the move's tag and unpark lifts it"
 }
 
+test_park_takes_over_an_automatic_hold() {
+  local home file
+  home=$(make_home park-auto)
+  file="$home/state/holds.json"
+  tasks_in "$home" add build-one "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk-1" >/dev/null || fail "automatic hold failed"
+  jq -e '.holds[0].auto == "chk-1"' "$file" >/dev/null || fail "the automatic hold has no owner: $(cat "$file")"
+  bridge_note "$home" 2 "park acme/widgets#42 move mv-p" >/dev/null || fail "park failed"
+  assert_equals made "$(field "$home" mv-p .state)" "a park on an automatically held spec is made"
+  jq -e '(.holds | length) == 1 and .holds[0].move == "mv-p" and (.holds[0].auto == null)' "$file" >/dev/null \
+    || fail "the park did not take the hold over: $(cat "$file")"
+  # A restart: the holds file is rebuilt from the durable records alone.
+  rm -f "$file"
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-holds-refresh.sh" || fail "refresh failed"
+  jq -e '.holds[0].move == "mv-p" and (.holds[0].auto == null)' "$file" >/dev/null \
+    || fail "the park's ownership did not survive a rebuild: $(cat "$file")"
+  # A delayed automatic Hold, redelivered or from another check, cannot take it back.
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk-1" >/dev/null || fail "redelivered automatic hold failed"
+  bridge_note "$home" 3 "hold acme/widgets#42 auto chk-2" >/dev/null || fail "new automatic hold failed"
+  jq -e '(.holds | length) == 1 and .holds[0].move == "mv-p" and (.holds[0].auto == null)' "$file" >/dev/null \
+    || fail "a delayed automatic Hold took the park over: $(cat "$file")"
+  bridge_note "$home" 4 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
+  jq -e '.holds | length == 0' "$file" >/dev/null || fail "unpark did not lift the park's own hold: $(cat "$file")"
+  pass "a park takes over an automatic hold, keeps it across a restart, and unpark lifts it"
+}
+
 test_unpark_leaves_a_decision_hold_in_place() {
   local home
   home=$(make_home park-decision)
@@ -436,6 +464,7 @@ test_order_is_recorded_kept_and_old_revisions_ignored
 test_dispatch_picks_in_order_and_records_the_revision
 test_sooner_goes_first_and_in_the_order_made
 test_park_and_unpark_hold_only_their_own_hold
+test_park_takes_over_an_automatic_hold
 test_unpark_leaves_a_decision_hold_in_place
 test_park_after_start_or_merge_is_refused
 test_model_and_account_moves_hold_per_spec

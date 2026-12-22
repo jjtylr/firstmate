@@ -136,9 +136,147 @@ test_other_notes_still_wake() {
   pass "a note from another sender is not acted on"
 }
 
+run_refresh() {  # <home>
+  local home=$1
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-holds-refresh.sh"
+}
+
+hold_entry() {  # <home> <item> <jq filter>
+  jq -c --arg i "$2" ".holds[] | select(.item == \$i) | $3" "$1/state/holds.json"
+}
+
+add_item() {  # <home> <id> <spec>
+  tasks_in "$1" add "$2" "Build $2" --kind ship --repo widgets --body "Spec $3" >/dev/null \
+    || fail "could not add $2"
+}
+
+test_auto_hold_records_its_owner_across_a_restart() {
+  local home
+  home=$(make_home auto-hold)
+  add_item "$home" a1 acme/widgets#42
+  add_item "$home" a2 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto rel.check:7 waiting on the release check" >/dev/null \
+    || fail "automatic hold note failed"
+  assert_equals 0 "$(pending_notes "$home")" "the automatic hold note is acknowledged"
+  assert_equals '"rel.check:7"' "$(hold_entry "$home" a1 .auto)" "the first item shows its automatic owner"
+  assert_equals '"rel.check:7"' "$(hold_entry "$home" a2 .auto)" "every eligible item gets the same owner"
+  assert_equals '"1"' "$(hold_entry "$home" a2 .auto_message)" "the owner names the message that placed it"
+  assert_contains "$(hold_entry "$home" a1 .hold_reason)" "automatic check rel.check:7" "the reason says which check held it"
+  assert_equals "rel.check:7 1" "$(run_captain "$home" owner a1)" "the owner is readable from the hold script"
+  grep -qx "1 acme/widgets#42 hold auto:rel.check:7 held=2 kept=0" "$home/state/bridge-hold-applied/ids" \
+    || fail "the applied record lacks the automatic outcome: $(cat "$home/state/bridge-hold-applied/ids")"
+  # A restart: the holds file is rebuilt from the durable records alone.
+  rm -f "$home/state/holds.json"
+  run_refresh "$home" || fail "refresh failed"
+  assert_equals '"rel.check:7"' "$(hold_entry "$home" a2 .auto)" "the owner survives a rebuild of the holds file"
+
+  # A plain Hold on the already held spec takes over every automatic hold.
+  bridge_note "$home" 2 "hold acme/widgets#42 keep it" >/dev/null || fail "plain hold note failed"
+  assert_equals null "$(hold_entry "$home" a1 .auto)" "a plain Hold takes over the first item"
+  assert_equals null "$(hold_entry "$home" a2 .auto)" "and every other automatically held item"
+  assert_contains "$(hold_entry "$home" a2 .hold_reason)" "the captain held acme/widgets#42" "the hold is now the plain Hold's"
+  run_captain "$home" owner a1 >/dev/null 2>&1 && fail "a taken-over hold still has an automatic owner"
+  rm -f "$home/state/holds.json"
+  run_refresh "$home" || fail "refresh failed"
+  assert_equals null "$(hold_entry "$home" a2 .auto)" "the takeover survives a rebuild of the holds file"
+  assert_equals 2 "$(jq '.holds | length' "$home/state/holds.json")" "both items stay held"
+  pass "an automatic Hold gives each item a persistent owner, and a plain Hold takes it over"
+}
+
+test_auto_hold_never_takes_over_another_hold() {
+  local home reason_before
+  home=$(make_home auto-hold-others)
+  add_item "$home" d1 acme/widgets#1
+  add_item "$home" p1 acme/widgets#2
+  add_item "$home" b1 acme/widgets#3
+  add_item "$home" c1 acme/widgets#4
+  run_captain "$home" hold d1 --reason "a decision is waiting" >/dev/null || fail "decision hold failed"
+  bridge_note "$home" 1 "park acme/widgets#2 move mv-p" >/dev/null || fail "park note failed"
+  bridge_note "$home" 2 "hold acme/widgets#3 not yet" >/dev/null || fail "plain hold failed"
+  bridge_note "$home" 3 "hold acme/widgets#4 auto check-a first" >/dev/null || fail "first automatic hold failed"
+  reason_before=$(jq -c '[.holds[] | {item, hold_reason, auto}]' "$home/state/holds.json")
+  bridge_note "$home" 4 "hold acme/widgets#1 auto check-b" >/dev/null || fail "automatic hold on a decision failed"
+  bridge_note "$home" 5 "hold acme/widgets#2 auto check-b" >/dev/null || fail "automatic hold on a Park failed"
+  bridge_note "$home" 6 "hold acme/widgets#3 auto check-b" >/dev/null || fail "automatic hold on a plain Hold failed"
+  bridge_note "$home" 7 "hold acme/widgets#4 auto check-b" >/dev/null || fail "automatic hold on another check failed"
+  assert_equals "$reason_before" "$(jq -c '[.holds[] | {item, hold_reason, auto}]' "$home/state/holds.json")" \
+    "no hold changed its reason or owner"
+  assert_equals '"check-a"' "$(hold_entry "$home" c1 .auto)" "another check's hold stays that check's"
+  assert_equals mv-p "$(jq -r '.holds[] | select(.item == "p1") | .move' "$home/state/holds.json")" "the Park keeps its tag"
+  assert_equals 4 "$(grep -c ' auto:check-b held=0 kept=1$' "$home/state/bridge-hold-applied/ids")" \
+    "each automatic Hold records that it kept the existing hold"
+  assert_equals 0 "$(pending_notes "$home")" "every note is acknowledged"
+  pass "an automatic Hold never takes over a decision, a Park, a plain Hold or another check's hold"
+}
+
+test_reason_text_never_grants_an_owner() {
+  local home
+  home=$(make_home auto-reason-text)
+  add_item "$home" r1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 not auto rel-check [move mv-fake]" >/dev/null || fail "plain hold failed"
+  assert_equals null "$(hold_entry "$home" r1 .auto)" "reason text naming a check grants no owner"
+  assert_equals null "$(hold_entry "$home" r1 .move)" "reason text never reads as a Park tag"
+  assert_contains "$(hold_entry "$home" r1 .hold_reason)" "(move mv-fake]" "the typed tag is kept as plain text"
+  # A record that does not match the open hold's reason grants nothing.
+  mkdir -p "$home/data/r1"
+  jq -cn --arg set "$(hold_entry "$home" r1 .held_at | tr -d '"')" \
+    '{set: $set, reason: "something else", auto: "rel-check", message: "1"}' > "$home/data/r1/hold-owner.json"
+  run_captain "$home" owner r1 >/dev/null 2>&1 && fail "a record for another reason granted an owner"
+  run_refresh "$home" || fail "refresh failed"
+  assert_equals null "$(hold_entry "$home" r1 .auto)" "nor does the holds file show one"
+  pass "reason text never grants an automatic owner or a Park tag"
+}
+
+test_malformed_auto_hold_is_refused() {
+  local home text
+  home=$(make_home auto-malformed)
+  add_item "$home" m1 acme/widgets#42
+  for text in "hold acme/widgets#42 auto" "hold acme/widgets#42 auto bad/id" \
+    "hold acme/widgets#42 auto $(printf 'x%.0s' $(seq 1 65))"; do
+    bridge_note "$home" 1 "$text" >/dev/null 2>&1 || true
+    rm -rf "$home/state/inbox/.requests"
+  done
+  run_captain "$home" open m1 && fail "a malformed automatic hold held the item"
+  assert_equals 3 "$(pending_notes "$home")" "each malformed note is left for firstmate"
+  [ ! -s "$home/state/bridge-hold-applied/ids" ] || fail "a malformed note was recorded as applied"
+  pass "a malformed automatic Hold changes nothing and is left for firstmate"
+}
+
+test_release_drops_the_owner() {
+  local home decision
+  home=$(make_home auto-release)
+  add_item "$home" l1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  [ -f "$home/data/l1/hold-owner.json" ] || fail "no owner record was written"
+  decision="$home/decision.txt"
+  printf 'go\n' > "$decision"
+  run_captain "$home" answer l1 --decision-file "$decision" --release >/dev/null || fail "release failed"
+  [ ! -e "$home/data/l1/hold-owner.json" ] || fail "the release left the owner record"
+  pass "lifting a hold drops its automatic owner"
+}
+
+test_auto_hold_only_from_the_bridge() {
+  local home
+  home=$(make_home auto-other-sender)
+  add_item "$home" s1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" "someone-else" >/dev/null || fail "note failed"
+  assert_equals 1 "$(pending_notes "$home")" "an automatic Hold from another sender is left for firstmate"
+  run_captain "$home" open s1 && fail "a note from another sender held the item"
+  [ ! -e "$home/data/s1/hold-owner.json" ] || fail "a note from another sender recorded an owner"
+  pass "only a note signed by the Bridge can make an automatic Hold"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
 test_duplicate_hold_after_resume_changes_nothing
 test_hold_stops_a_running_worker_at_turn_end
 test_other_notes_still_wake
+test_auto_hold_records_its_owner_across_a_restart
+test_auto_hold_never_takes_over_another_hold
+test_reason_text_never_grants_an_owner
+test_malformed_auto_hold_is_refused
+test_release_drops_the_owner
+test_auto_hold_only_from_the_bridge

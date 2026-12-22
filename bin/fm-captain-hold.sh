@@ -25,10 +25,12 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]]
+#     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]] \
+#     [--auto <check-id> --auto-message <message-id>]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
 #   fm-captain-hold.sh tagged <task-id> <text>
+#   fm-captain-hold.sh owner <task-id>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
 #   fm-captain-hold.sh merge-yes <owner>/<repo>#<N>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
@@ -83,6 +85,21 @@
 # the card, the hold's owner, and its hold-set stamp are matched again under
 # the task's lock before anything is written. A hold that fails after it began
 # leaves the previous hold's card and PR policy as they were.
+# `--auto <check-id> --auto-message <message-id>` makes the hold an automatic
+# check's own (a Bridge `hold <spec> auto <id>` note, bin/fm-bridge-hold-note.sh).
+# Under the task's lock it holds nothing and exits 3 when the task already has
+# any hold, so it never takes over a hold someone else placed. Otherwise, once
+# the hold is placed, it records the owner in data/<task-id>/hold-owner.json:
+# {set: <hold-set stamp>, reason: <the stored hold reason>, auto: <check-id>,
+# message: <message-id>}. The owner counts only while the task's open captain
+# hold still has that stamp and that reason; anything else (no file, a later
+# lifecycle, a changed reason, an unreadable file) means no automatic owner, and
+# reason text alone never grants one. Every hold without `--auto` removes the
+# record before it holds, so a plain Hold, a decision hold, or a Park placed on
+# an automatically held task takes it over; a hold that fails puts the record
+# back. An answer that lifts or closes the hold removes it too. `owner
+# <task-id>` prints `<check-id> <message-id>` for a task whose open hold has a
+# matching owner record and exits 1 otherwise; it writes nothing.
 # `merge-yes` proves the captain's yes to the last merge of a spec at the heavy
 # review level (bin/fm-review-level.sh). The question is a card whose key is
 # `merge-<N>`, held here for that spec with `--on josh --card`, and whose
@@ -412,7 +429,7 @@ HOLD_SAVED_ID=
 restore_hold_sidecars() {
   local f dir=$DATA/${HOLD_SAVED_ID:-}
   [ -n "$HOLD_SAVED_DIR" ] && [ -n "$HOLD_SAVED_ID" ] || return 0
-  for f in hold-on.json hold-pr-policy.json; do
+  for f in hold-on.json hold-pr-policy.json hold-owner.json; do
     if [ -f "$HOLD_SAVED_DIR/$f" ]; then
       mkdir -p "$dir" && cp -p "$HOLD_SAVED_DIR/$f" "$dir/$f.restore.$$" && mv -f "$dir/$f.restore.$$" "$dir/$f" || true
     else
@@ -1436,6 +1453,50 @@ write_hold_on() {  # <task-id> <set-stamp> <on> <origin>
   HOLD_SPEC=$spec
 }
 
+# data/<task-id>/hold-owner.json: the automatic check that owns one hold
+# lifecycle, bound to its hold-set stamp and stored reason (see `--auto` above).
+shown_hold_reason() {  # <show-output>: the hold reason, decoded
+  show_field_value "$(printf '%s\n' "$1" | fm_hold_reason_decode_stream)" hold_reason
+}
+
+write_hold_owner() {  # <task-id> <show-output> <check-id> <message-id>
+  local id=$1 show=$2 set reason file="$DATA/$1/hold-owner.json"
+  set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
+  reason=$(shown_hold_reason "$show")
+  [ -n "$set" ] && [ -n "$reason" ] || fail "task $id is held but its owner could not be recorded"
+  if ! { mkdir -p "$DATA/$id" \
+    && jq -cn --arg set "$set" --arg reason "$reason" --arg auto "$3" --arg message "$4" \
+      '{set: $set, reason: $reason, auto: $auto, message: $message}' > "$file.tmp.$$" \
+    && mv -f "$file.tmp.$$" "$file"; }; then
+    rm -f -- "$file.tmp.$$"
+    fail "task $id is held but its automatic owner could not be recorded"
+  fi
+}
+
+# Print `<check-id> <message-id>` when <show-output>'s open captain hold is
+# the one its owner record names; fail otherwise.
+hold_owner_of() {  # <task-id> <show-output>
+  local id=$1 show=$2 set reason
+  [ "$(show_field_value "$show" hold_kind)" = captain ] && [ "$(show_field "$show" state)" != "done" ] || return 1
+  [ -f "$DATA/$id/hold-owner.json" ] || return 1
+  set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
+  [ -n "$set" ] || return 1
+  reason=$(shown_hold_reason "$show")
+  jq -er --arg set "$set" --arg reason "$reason" \
+    'select(type == "object" and .set == $set and .reason == $reason
+      and (.auto | type) == "string" and (.auto | test("^[A-Za-z0-9._:-]{1,64}$"))
+      and (.message | type) == "string" and (.message | test("^[0-9]{1,20}$")))
+     | "\(.auto) \(.message)"' "$DATA/$id/hold-owner.json" 2>/dev/null
+}
+
+command_owner() {  # <task-id>
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  validate_slug task-id "$1"
+  require_tasks_axi
+  task_show "$1" || return 1
+  hold_owner_of "$1" "$TASK_SHOW_OUTPUT"
+}
+
 command_classify() {
   local ids id until body stamp on origin show reason
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
@@ -1666,6 +1727,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
+  local auto='' auto_message=''
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1679,11 +1741,18 @@ command_hold() {
         case "$on" in josh|parked|firstmate) ;; *) fail "--on must be josh, parked, or firstmate: $on" ;; esac ;;
       --card) shift; card=${1:-} ;;
       --steps) steps=1 ;;
+      --auto) shift; auto=${1:-} ;;
+      --auto-message) shift; auto_message=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  if [ -n "$auto" ] || [ -n "$auto_message" ]; then
+    [[ $auto =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--auto must be a check id of letters, digits, '.', '_', ':' or '-': $auto"
+    [[ $auto_message =~ ^[0-9]{1,20}$ ]] || fail "--auto needs --auto-message <numeric message id>"
+    [ -z "$card" ] && [ -z "$until" ] || fail "--auto takes no --card or --until"
+  fi
   if [ -n "$card" ] && [ -e "$CONFIG/bridge-signals" ]; then
     mkdir -p "$STATE" && acquire_card_claim_lock
   fi
@@ -1715,6 +1784,14 @@ command_hold() {
       || fail "task $id is already closed; a new captain call needs its own task"
     existing_hold_kind=$(show_field_value "$show" hold_kind)
     existing_held=$(show_field_value "$show" held)
+    # An automatic hold never takes over a hold already there, whoever placed
+    # it; checked under the task's lock, so a hold placed since the caller
+    # looked wins.
+    if [ -n "$auto" ] && [ -n "$existing_hold_kind" ] \
+      && { [ "$existing_held" = yes ] || [ "$existing_hold_kind" = captain ]; }; then
+      printf 'fm-captain-hold: task %s is already held; automatic check %s holds nothing\n' "$id" "$auto" >&2
+      exit 3
+    fi
     # A date-expired hold keeps its captain annotation and is still open.
     [ "$existing_hold_kind" != captain ] || call_open=1
     if [ "$existing_hold_kind" = captain ] && [ "$existing_held" = yes ]; then
@@ -1750,10 +1827,12 @@ command_hold() {
   HOLD_SAVED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-captain-hold-sidecars.XXXXXX") \
     || fail "cannot stage the hold's sidecars"
   HOLD_SAVED_ID=$id
-  for f in hold-on.json hold-pr-policy.json; do
+  for f in hold-on.json hold-pr-policy.json hold-owner.json; do
     [ ! -f "$DATA/$id/$f" ] || cp -p "$DATA/$id/$f" "$HOLD_SAVED_DIR/$f" || fail "cannot stage $f for $id"
   done
-  rm -f -- "$DATA/$id/hold-pr-policy.json"
+  # Any new hold ends an automatic owner's claim; only --auto records one again,
+  # after the hold is placed.
+  rm -f -- "$DATA/$id/hold-pr-policy.json" "$DATA/$id/hold-owner.json"
   # Publish the timestamp before the captain-hold annotation. A concurrent
   # snapshot may see the harmless stamp by itself, but can never see a newly
   # held task without the timestamp that defines this hold lifecycle's age.
@@ -1796,6 +1875,7 @@ command_hold() {
   [ "$hold_kind" = captain ] || fail "task $id did not retain its captain hold"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id lost its hold-set stamp while being held"
+  [ -z "$auto" ] || write_hold_owner "$id" "$show" "$auto" "$auto_message"
   occurrence=$(( $(resolution_record_count "$(show_field "$show" body)") + 1 ))
   HOLD_LEDGER_ORIGIN=$origin
   publish_parent_hold "$id" "$occurrence" needs-decision "$reason" "$until"
@@ -1882,11 +1962,13 @@ release_attended() {
 
 close_answered() {  # <task-id> <release-0-or-1>
   if [ "$2" = 1 ]; then
-    tasks_axi unhold "$1" >/dev/null
+    tasks_axi unhold "$1" >/dev/null || return 1
   else
     apply_pending_retained_artifact "$1" || return 1
-    tasks_axi "done" "$1" "${RETAINED_CLOSE_ARGS[@]+"${RETAINED_CLOSE_ARGS[@]}"}" >/dev/null
+    tasks_axi "done" "$1" "${RETAINED_CLOSE_ARGS[@]+"${RETAINED_CLOSE_ARGS[@]}"}" >/dev/null || return 1
   fi
+  # The lifted hold's automatic owner goes with it.
+  rm -f -- "$DATA/$1/hold-owner.json"
 }
 
 remove_interrupted_answer_stamp() {  # <task-id>
@@ -3035,6 +3117,7 @@ case "${1:-}" in
   card-answer) shift; command_card_answer "$@" ;;
   merge-yes) shift; command_merge_yes "$@" ;;
   tagged) shift; command_tagged "$@" ;;
+  owner) shift; command_owner "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;

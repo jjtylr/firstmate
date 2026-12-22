@@ -6,7 +6,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 
 ## Done when
 
-- [ ] 1. Automatic Hold with a persistent owner
+- [x] 1. Automatic Hold with a persistent owner
 - [ ] 2. Conditional automatic Resume
 
 ## What exists today
@@ -103,8 +103,34 @@ Model: claude-opus-5-5 (the spec's one build model)
 ## Wire note for the sender's spec
 
 A plain Hold whose free reason starts with the word `auto` is indistinguishable on the wire from an automatic Hold; the Bridge sender must never send a typed reason in that position (for example by prefixing it).
-This is a constraint on the sender, not a wire change, and is recorded here for the architect.
+This is a constraint on the sender, not a wire change.
+
+## Architect ruling (Bridge message 37633, 22 Dec)
+
+1. Wire format unchanged: the Bridge's sender never puts free text straight after the spec, and ripplez #1250 keeps that rule, so the wire note above is settled.
+2. `hold <spec> auto <id> ...` is an automatic Hold only on a note signed by `bridge`; a hold Josh types or one from any other sender is always a plain Hold, whatever its first word, and the malformed-`auto` refusal applies only to notes signed `bridge`.
+   The handler already takes only `bridge` notes (any other sender is left for firstmate as an ordinary note), so this held already; item 1 adds `test_auto_hold_only_from_the_bridge`.
+3. Park taking over an automatic hold is approved, within #1248, on these conditions, each shown in isolated-home tests:
+   - the Park replaces the automatic owner under the same task lock the conditional Resume uses (item 1: `command_hold` drops the owner under the task's control lock);
+   - the new owner is written to holds.json and survives a restart (item 1: `test_park_takes_over_an_automatic_hold`);
+   - a later `resume ... if-auto` with the old id leaves the item parked and is acknowledged as a no-op (item 2: add to its tests);
+   - a delayed automatic Hold, with the old id or a new one, cannot take over from the Park (item 1: same test);
+   - Unpark lifts only the Park's own hold (item 1: same test).
+
+## Session 2 (item 1)
+
+Built item 1; it passes.
+- `bin/fm-captain-hold.sh`: `hold --auto <check-id> --auto-message <mid>` and `owner <task-id>`; every hold stages, drops and on failure restores `hold-owner.json` with the other hold sidecars; `close_answered` drops it after a lift or close.
+- Decision: the record stores the decoded hold `reason` itself, not its sha256 as planned, so the shell and Perl readers compare the same text without a second hashing rule; the record holds nothing the backlog does not already hold.
+- Decision: the owner record is written after the hold is placed, so an interruption between leaves a hold with no owner, which no automatic Resume can lift (the safe direction).
+- `bin/fm-bridge-hold-note.sh`: parses `auto`, neutralizes `[move` in reason text, takes `state/.bridge-moves.lock` for hold and resume notes too (the resume path's EXIT trap now releases it as well), automatic Hold holds each free item and records `auto:<id> held=<n> kept=<n>`, plain Hold takes over automatically owned items, Park takes over an automatically owned hold.
+- `bin/fm-holds-refresh.sh`: `auto` and `auto_message` from a matching owner record.
+- `docs/configuration.md`: Holds file, Bridge hold notes, Bridge move notes.
+- Tests run once each, all passing: `tests/fm-bridge-hold-note.test.sh` and `tests/fm-bridge-move-note.test.sh` (34), `tests/fm-holds-refresh.test.sh`, `tests/fm-captain-hold-card.test.sh` (12), and `tests/fm-captain-hold-lifecycle.test.sh` (42) except `test_hold_reason_round_trips_awkward_characters`, which reads the session-start report and fails identically on the unchanged previous commit on this machine (an environment difference, not this change); shellcheck on the changed files (one SC1091 info note already there before).
+- Older-version proof: the previous commit's `bin/` (from `git archive`) runs `fm-holds-refresh.sh`, `fm-captain-hold.sh open` and `fm-bridge-hold-note.sh` against a home the new version wrote: all read it; the old handler also lifts on a later plain resume, which is why the rollback turns the sender off first.
+  Kept in the task's private proof log for the PR.
+- Tried and failed: nothing of note.
 
 ## Last good commit
 
-None yet: planning session only.
+The item 1 commit (see `git log`).

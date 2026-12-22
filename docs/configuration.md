@@ -172,6 +172,7 @@ Each entry describes one hold on a work-list item, so an item can have two entri
 - `held_at` is when the hold was set, taken from the hold's own `Captain hold set:` stamp, else kept from the earlier file, else the time of the refresh that first saw it.
 - With [`config/bridge-signals`](#bridge-signals-configbridge-signals), every entry but a `limits` one also has `on`, and an entry `on` `josh` whose hold names its Bridge card has `card` (`<board>/<key>`).
 - An entry whose hold a Bridge Park placed has `move`, the park's move id.
+- An entry whose hold an automatic check owns ([Bridge hold notes](#bridge-hold-notes)) has `auto`, the check id, and `auto_message`, the Bridge message id that placed it; a hold taken over since has neither.
 - A `limits` entry's reason names the remaining percentage and the reset in Central time, its `hold_until` is the reset's Central date, and its `held_at` is when the gate went low.
 
 The file is refreshed after every hold set, release, or close in `bin/fm-captain-hold.sh`, and also at a full session start, at teardown, and on the watcher's side-band cadence, so a stale or missing file heals itself and an expired hold drops out.
@@ -211,11 +212,21 @@ Nothing writes it when neither a turn nor the watcher runs, so a `next_by` that 
 Every released spec has a Hold button in the Bridge Inbox, and the Bridge sends this home a mailbox note from sender `bridge` whose message is `hold <owner>/<repo>#<N>` (optionally followed by reason text) or `resume <owner>/<repo>#<N>`.
 `bin/fm-inbox.sh` hands such a note to `bin/fm-bridge-hold-note.sh` when it announces it, so the hold takes effect with no model turn and the note is acknowledged without a wake.
 `hold` finds the work-list item for the spec the way the holds file does, adds a queued item for the spec first when none exists, and holds it for the captain with a reason that names the Bridge Hold.
+A `[move` in the reason text is stored as `(move`, so typed text never reads as a Park's tag.
+
+An automatic check's Hold is `hold <owner>/<repo>#<N> auto <check-id>` (optionally followed by reason text), taken only from a note signed `bridge` that carries a numeric message id; the check id is 1 to 64 letters, digits, `.`, `_`, `:` or `-`.
+A Bridge note whose word after the spec is `auto` but whose check id is missing or malformed changes nothing and is left for firstmate.
+It holds every open item for the spec that has no hold at all, as that check's own, and leaves every held item as it is, so it never takes over a person's, a decision's, a Park's, or another check's hold; the item's lock decides a hold placed at the same moment.
+The owner is recorded in `data/<task-id>/hold-owner.json`, bound to that hold's `Captain hold set:` stamp and its reason, and counts only while the open hold still matches both; `bin/fm-captain-hold.sh` owns the record and `state/holds.json` shows it as `auto`.
+Reason text never grants an owner.
+Any other hold on the item ends the automatic ownership: a plain Bridge Hold takes over every automatically held item for the spec (and still holds the first item when it is free), and a decision hold or a Park placed on it takes it over too.
+The applied record of an automatic Hold adds `auto:<check-id> held=<n> kept=<n>`.
 `resume` lifts the hold with `bin/fm-captain-hold.sh answer --release`; when no held item names the spec it changes nothing and wakes firstmate with one line saying so.
 A release is refused while the away posture is set, and any failed action leaves the note to wake firstmate as an ordinary note.
 Both change `state/holds.json` through `bin/fm-captain-hold.sh`.
 A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not merged (`bin/fm-pr-merge.sh`).
 `bin/fm-session-runner.sh` starts no new session for a held item.
+Hold and resume notes run one at a time per home, under the lock move notes take.
 Each Bridge message id is applied once, in the order stored: applied ids are recorded in `state/bridge-hold-applied/ids`, and a note already applied, or older than a later note applied for the same spec, changes nothing, so a Hold delivered again after a Resume cannot re-hold.
 Every applied note rewrites `state/holds.json`.
 A hold on a spec whose build has a running worker also leaves `state/<id>.hold-stop`; the session-runner pass then exits that worker with `bin/fm-control.sh <id> exit` once its turn has ended, keeping its worktree and every change, and a resume drops the marker and relaunches through the normal path.
@@ -231,7 +242,7 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
 - `park <owner>/<repo>#N` and `unpark <owner>/<repo>#N` act at once.
   Park holds the spec's work item with `--on parked` and a reason tagged `[move <id>]`; unpark lifts only the hold that tag names, checking the tag and lifting under the task's one lock, and finishes any park on the spec still in progress first.
   A park or unpark interrupted before its hold was placed or lifted stays `received`, and the redelivered note finishes it.
-  A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
+  A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec an automatic check holds is not, so the park takes that hold over; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
 - `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.
   The model must be one a profile in [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson) names, and never a Fable model; an account is named by the id `choices` gives it (below), which `bin/fm-moves.sh` resolves to a line of [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts), and a model and an account set on one spec must go together (the model runs on `claude`); anything else is refused with the reason, and a newer move of one kind on one spec supersedes the older.
   They are the builder's settings: a review of the spec (a brief with a `Review of:` line, recorded as `review_of=`) keeps its own model and account, relaunches included.

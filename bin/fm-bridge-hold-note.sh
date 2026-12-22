@@ -6,6 +6,7 @@
 # The Bridge's Inbox gives every released spec a Hold button. Pressing it (or
 # Resume) sends this home a mailbox note from sender `bridge` whose body is
 #   hold <owner>/<repo>#<N> [reason text]
+#   hold <owner>/<repo>#<N> auto <check-id> [reason text]
 #   resume <owner>/<repo>#<N>
 # bin/fm-inbox.sh calls this script on a saved note before it wakes firstmate,
 # so a hold takes effect even when firstmate is mid-turn. docs/configuration.md
@@ -16,9 +17,19 @@
 #        bin/fm-holds-refresh.sh resolves it) and holds it for the captain through
 #        bin/fm-captain-hold.sh hold, with a reason naming the Bridge Hold. When
 #        no item exists yet it first adds a queued item for the spec. A repeat
-#        of an active hold changes nothing. The hold is passed as `--on parked`
+#        of an active hold changes nothing, except that a plain Hold takes over
+#        every item for the spec an automatic check holds, so that check's
+#        Resume no longer lifts it. The hold is passed as `--on parked`
 #        (docs/configuration.md "Bridge signals"): Josh's own Hold asks him
-#        nothing.
+#        nothing. A `[move` in the reason text is stored as `(move`, so typed
+#        text never reads as a Park's tag.
+# hold ... auto <check-id> is an automatic check's Hold (the check id is 1-64
+#        letters, digits, '.', '_', ':' or '-', and the note must carry a numeric
+#        message id; anything else is refused). It holds every open item for the
+#        spec that has no hold at all, as that check's own
+#        (bin/fm-captain-hold.sh hold --auto), and leaves every held item as it
+#        is: it never takes over a person's, a decision's, a Park's, or another
+#        check's hold.
 # resume lifts the hold on each held item for the spec through
 #        bin/fm-captain-hold.sh answer --release. When no item for the spec is
 #        held it changes nothing and appends one `check: bridge-hold` wake that
@@ -40,8 +51,10 @@
 # A move id already recorded changes nothing, except a park or unpark still
 # `received`, which was interrupted and is finished by the redelivered note.
 #
+# Hold and resume notes run one at a time per home, under the lock moves take.
 # Each Bridge message id is applied once: applied ids are recorded in
-# state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines), and a note
+# state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; an
+# automatic Hold adds `auto:<check-id> held=<n> kept=<n>`), and a note
 # whose id is already there, or older than a later note already applied for the
 # same spec, is acknowledged and changes nothing, so a redelivered Hold after a
 # later Resume cannot re-hold. A hold on a spec whose task has a running worker
@@ -85,8 +98,22 @@ elif ! [[ $first =~ ^[[:space:]]*(hold|resume)[[:space:]]+([A-Za-z0-9._-]+/[A-Za
   exit "$NOT_MINE"
 else
   verb=${BASH_REMATCH[1]} spec="${BASH_REMATCH[2]}#${BASH_REMATCH[3]}" extra=${BASH_REMATCH[4]:-}
-  extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200)
+  extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 fi
+
+# An automatic Hold is `hold <spec> auto <check-id> [reason]`: the owner comes
+# only from these validated words of the trusted note, never from reason text.
+auto=''
+if [ "$verb" = hold ] && [[ $extra =~ ^auto([[:space:]]|$) ]]; then
+  if ! [[ $extra =~ ^auto[[:space:]]+([A-Za-z0-9._:-]{1,64})([[:space:]]+(.*))?$ ]]; then
+    echo "fm-bridge-hold-note: an automatic hold must be 'hold <spec> auto <check-id> [reason]': $first" >&2
+    exit 1
+  fi
+  auto=${BASH_REMATCH[1]} extra=${BASH_REMATCH[3]:-}
+  [[ $mid =~ ^[0-9]{1,20}$ ]] || { echo "fm-bridge-hold-note: an automatic hold needs a numeric message id" >&2; exit 1; }
+fi
+# Typed text never reads as a Park's `[move <id>]` tag.
+extra=$(printf '%s' "$extra" | sed 's/\[move/(move/g' | cut -c1-200)
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
@@ -134,6 +161,10 @@ items_for_spec() {  # <spec>
 
 captain_open() {  # <id>: succeed when the item is held for the captain
   "$SCRIPT_DIR/fm-captain-hold.sh" open "$1" >/dev/null 2>&1
+}
+
+auto_owned() {  # <id>: succeed when an automatic check owns the item's hold
+  "$SCRIPT_DIR/fm-captain-hold.sh" owner "$1" >/dev/null 2>&1
 }
 
 # ---- Bridge moves other than hold and resume ---------------------------------
@@ -223,7 +254,9 @@ move_park() {  # <move-id> <spec>
         return 0
       fi
     fi
-    if captain_open "$item"; then
+    # An automatic check's hold is not a stop of the Park's own: the Park
+    # takes it over, so that check's Resume cannot lift the Park.
+    if captain_open "$item" && ! auto_owned "$item"; then
       "$MOVES" made "$id" >/dev/null || return 1
       return 0
     fi
@@ -280,6 +313,11 @@ if [ -n "$move_verb" ]; then
   exit $?
 fi
 
+# One hold or resume note at a time per home, and never beside a move.
+mkdir -p "$STATE" || exit 1
+fm_lock_acquire_wait "$STATE/.bridge-moves.lock" || { echo "fm-bridge-hold-note: cannot lock the Bridge notes" >&2; exit 1; }
+trap 'fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
+
 # Apply each Bridge message id once, in the order the notes were stored.
 APPLIED_DIR="$STATE/bridge-hold-applied"
 APPLIED="$APPLIED_DIR/ids"
@@ -291,36 +329,73 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
   awk -v mid="$mid" -v spec="$spec" '$1 == mid || ($2 == spec && $1 + 0 > mid + 0) { found = 1 } END { exit !found }' "$APPLIED" \
     && exit 0
 fi
+applied_extra=''
 record_applied() {
   [ -n "$mid" ] || return 0
-  mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$mid" "$spec" "$verb" >> "$APPLIED"
+  mkdir -p "$APPLIED_DIR" && printf '%s %s %s%s\n' "$mid" "$spec" "$verb" "$applied_extra" >> "$APPLIED"
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
 }
 
-reason="Bridge Hold: the captain held $spec from the Bridge${extra:+ - $extra}"
+if [ -n "$auto" ]; then
+  reason="Bridge Hold: automatic check $auto held $spec from the Bridge${extra:+ - $extra}"
+else
+  reason="Bridge Hold: the captain held $spec from the Bridge${extra:+ - $extra}"
+fi
 ids=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; exit 1; }
+
+# A running build worker stops at its turn end (the session-runner pass).
+mark_hold_stop() {  # <id>
+  [ ! -f "$STATE/$1.meta" ] || [ "$(sed -n 's/^kind=//p' "$STATE/$1.meta" | head -n 1)" != ship ] \
+    || : > "$STATE/$1.hold-stop"
+}
+
+hold_item() {  # <id> [hold args...]: hold <id> with this note's reason
+  local id=$1
+  shift
+  "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" --on parked "$@" >/dev/null
+}
 
 case "$verb" in
   hold)
-    id=$(printf '%s\n' "$ids" | sed -n 1p)
-    if [ -z "$id" ]; then
+    if [ -z "$ids" ]; then
       id=$(printf 'hold-%s' "$(printf '%s' "$spec" | tr '/#' '--' | tr -c 'A-Za-z0-9._\n-' '-')" | cut -c1-80)
       repo=${spec#*/}; repo=${repo%%#*}
       "$SCRIPT_DIR/fm-tasks-axi.sh" add "$id" "Build $spec" --kind ship --repo "$repo" --body "Spec $spec" >/dev/null \
         || { echo "fm-bridge-hold-note: could not add an item for $spec" >&2; exit 1; }
+      ids=$id
     fi
-    if ! captain_open "$id"; then
-      "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" --on parked >/dev/null \
-        || { echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1; }
+    if [ -n "$auto" ]; then
+      # Every item with no hold becomes this check's; a held item is left as
+      # it is, and fm-captain-hold.sh checks that again under the item's lock.
+      held=0 kept=0
+      while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        rc=0
+        err=$(hold_item "$id" --auto "$auto" --auto-message "$mid" 2>&1) || rc=$?
+        case "$rc" in
+          0) held=$((held + 1)); mark_hold_stop "$id" ;;
+          3) kept=$((kept + 1)) ;;
+          *) echo "fm-bridge-hold-note: could not hold $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
+        esac
+      done <<< "$ids"
+      applied_extra=" auto:$auto held=$held kept=$kept"
+    else
+      # The first item is held as before; every item an automatic check holds
+      # is taken over, so that check's Resume leaves it held.
+      first_id=$(printf '%s\n' "$ids" | sed -n 1p)
+      while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if auto_owned "$id" || { [ "$id" = "$first_id" ] && ! captain_open "$id"; }; then
+          hold_item "$id" || { echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1; }
+        fi
+      done <<< "$ids"
+      mark_hold_stop "$first_id"
     fi
-    # A running build worker stops at its turn end (the session-runner pass).
-    [ ! -f "$STATE/$id.meta" ] || [ "$(sed -n 's/^kind=//p' "$STATE/$id.meta" | head -n 1)" != ship ] \
-      || : > "$STATE/$id.hold-stop"
     ;;
   resume)
     released=0
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
-    trap 'rm -f "$decision"' EXIT
+    trap 'rm -f "$decision"; fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
