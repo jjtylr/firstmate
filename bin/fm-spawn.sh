@@ -311,6 +311,12 @@
 #   it) and keeps holding it through metadata publication; a verdict that does
 #   not admit prints `deferred:` and exits 75 with the task exactly as queued,
 #   and an unreadable declaration refuses with exit 1.
+#   Review turns: with config/review-turns on in the local root home, a fresh
+#   review the lane gate turns away is recorded as waiting, and a later fresh
+#   ship or scout the gate admits yields the opening to the oldest eligible
+#   waiting review once, deferring with exit 75 exactly as above
+#   (bin/fm-review-turn-lib.sh owns the rules and records; docs/configuration.md
+#   "Review turns" owns the switch).
 #   Claude limits: a fresh Claude ship or scout from a home that declares
 #   config/claude-accounts reads the limits gate (bin/fm-claude-limits-lib.sh
 #   fm_claude_limits_gate) just before the capacity checks; while it reads low
@@ -1143,6 +1149,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-dispatch-facts-lib.sh
 . "$SCRIPT_DIR/fm-dispatch-facts-lib.sh"
+# shellcheck source=bin/fm-review-turn-lib.sh
+. "$SCRIPT_DIR/fm-review-turn-lib.sh"
 # FM_SESSION_RUNNER_SPEC_LINE, the line that marks a spec build's brief.
 # shellcheck source=bin/fm-session-runner-lib.sh
 . "$SCRIPT_DIR/fm-session-runner-lib.sh"
@@ -1944,6 +1952,8 @@ SPAWN_TREEHOUSE_PROJECT_LOCK=
 SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
 SPAWN_LANE_ADMISSION_LOCK=
 SPAWN_LANE_ADMISSION_LOCK_HELD=0
+SPAWN_RT_ON=0
+SPAWN_RT_REVIEW_OF=
 SPAWN_TREEHOUSE_ROOT=
 SPAWN_SLOT_CLAIMED=0
 SPAWN_FRESH_ENDPOINT_OPENED=0
@@ -4797,13 +4807,15 @@ spawn_spec_declared() {
 }
 # A launch deferred for capacity is a wait the fleet ledger knows
 # (docs/fleet-ledger.md); the launch that follows clears it. Off costs one file test.
-spawn_ledger_capacity_wait() {
+# A build that yields to a review turn waits on `reviewer`, naming the review.
+spawn_ledger_capacity_wait() {  # [<on> <origin task>]
   [ -e "$CONFIG/fleet-ledger" ] || return 0
   local -a spec_args=()
   spawn_spec_declared
   [ -z "$SPEC" ] || spec_args=(--spec "$SPEC")
+  [ -z "${2:-}" ] || spec_args+=(--origin "$2")
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" \
-    waiting "$ID" fm:capacity capacity ${spec_args[@]+"${spec_args[@]}"} || true
+    waiting "$ID" fm:capacity "${1:-capacity}" ${spec_args[@]+"${spec_args[@]}"} || true
 }
 # Project capacity admission (bin/fm-project-capacity-lib.sh owns the
 # declaration, what holds a place, and why this is race-safe). A fresh worker
@@ -4889,6 +4901,18 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
     exit 1
   }
   SPAWN_LANE_ADMISSION_LOCK="$SPAWN_LANE_ROOT/state/.lane-admission.lock"
+  # Review turns (bin/fm-review-turn-lib.sh owns the rules; off by default).
+  # Their live facts are read here, before the lock, so the lock is never held
+  # across a backlog or watcher read.
+  if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
+    if fm_review_turns_on "$SPAWN_LANE_ROOT"; then
+      SPAWN_RT_ON=1
+      SPAWN_RT_NOW=$(fm_review_turns_now)
+      SPAWN_RT_HOME=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || SPAWN_RT_ON=0
+      SPAWN_RT_REVIEW_OF=$(fm_review_turn_brief_review_of "$SPAWN_RT_HOME" "$ID" 2>/dev/null) || SPAWN_RT_REVIEW_OF=
+      [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_prepare "$SPAWN_LANE_ROOT" "$SPAWN_RT_NOW"
+    fi
+  fi
   if ! fm_lock_acquire_wait_max "$SPAWN_LANE_ADMISSION_LOCK" 120; then
     echo "deferred: another spawn on this machine held the lane admission lock for 120 s; task $ID was not launched and its backlog item stays queued - dispatch it again" >&2
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
@@ -4898,8 +4922,30 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
     "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null || SPAWN_LANE_RC=$?
   case "$SPAWN_LANE_RC" in
-    0) ;;
+    0)
+      [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_decide "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_NOW"
+      if [ "${FM_REVIEW_TURN_DECISION:-launch}" = yield ]; then
+        # Nothing waits inside a lock: release both before any record or wake.
+        SPAWN_LANE_ADMISSION_LOCK_HELD=0
+        fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
+        if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
+          SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
+          fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK" || true
+        fi
+        fm_review_turn_yield_records "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_NOW"
+        echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - dispatch it again once that turn ends" >&2
+        spawn_ledger_capacity_wait reviewer "$FM_REVIEW_TURN_TASK"
+        if [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] && [ -e "$FM_REVIEW_TURN_HOME/config/fleet-ledger" ]; then
+          FM_HOME=$FM_REVIEW_TURN_HOME FM_STATE_OVERRIDE="$FM_REVIEW_TURN_HOME/state" FM_CONFIG_OVERRIDE="$FM_REVIEW_TURN_HOME/config" \
+            "$SCRIPT_DIR/fm-fleet-ledger.sh" waiting "$FM_REVIEW_TURN_TASK" fm:capacity firstmate --origin "$ID" >/dev/null 2>&1 || true
+        fi
+        exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+      fi
+      ;;
     75)
+      if [ "$SPAWN_RT_ON" = 1 ] && [ -n "$SPAWN_RT_REVIEW_OF" ]; then
+        fm_review_turn_note_wait "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_REVIEW_OF" "$SPAWN_RT_NOW" || true
+      fi
       echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
       spawn_ledger_capacity_wait
       exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
@@ -8775,6 +8821,7 @@ if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
   fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
 fi
 if [ "$SPAWN_LANE_ADMISSION_LOCK_HELD" = 1 ]; then
+  [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_started "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
   SPAWN_LANE_ADMISSION_LOCK_HELD=0
   fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
 fi

@@ -101,14 +101,28 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 
 ## Done when
 
-- [ ] 1. One turn under pressure
+- [x] 1. One turn under pressure
 - [ ] 2. No stranded work
 
 ## Sessions
 
 - Session 1 (plan only): traced the admission path, wrote this plan; nothing built.
 - Session 2 (plan only): put the plan under a `## Plan` heading so each item's entry and `Test:` line are found there; rechecked the named functions and line numbers in `bin/fm-spawn.sh`, `bin/fm-wake-lib.sh` and `bin/fm-dispatch-facts-lib.sh`; nothing built.
+- Session 3 (item 1, claude-opus-5-5): built `bin/fm-review-turn-lib.sh` (switch, hard end, waiting records, eligibility, decision, grant, yield, owning-home prompt) and wired it into `bin/fm-spawn.sh`'s lane-capacity block and its record publication; documented it in `docs/configuration.md` "Review turns", `docs/fleet-ledger.md`'s `fm:capacity` row and fm-spawn's header; `tests/fm-review-turns.test.sh` passes all five item 1 cases (about 2 minutes).
+  Also run once and passing: `tests/fm-lane-capacity-integration.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-fleet-ledger.test.sh`; `bin/fm-lint.sh` on the three changed scripts is clean.
+
+## Decisions made while building
+
+- Item 1. Machine pressure in the fixtures is one shared `reserve-flag` file named by every home's fixed-cap `config/lane-capacity` (cap 9, `admit-spawns`): present means no opening, removed means one opening, read by the real `fm-capacity.sh --spawn-gate`. Reason: it is a synthetic capacity reading that is machine-wide across homes, which a fixed per-home cap is not, without the publish and damping steps of auto mode.
+- Item 1. The replay's last step launches the build (its one yield is spent and no turn is live) instead of deferring it on a full cap, because with the flag removed the opening is still free; this proves "no second yield" directly.
+- Item 1. Fleet-ledger waits use existing `on` values, not the plan's `review` and `turn`: the ledger's writer accepts only a fixed set (`on_ok` in `bin/fm-fleet-ledger.sh`), and it skips a wait whose `on` is unchanged. So the yielding build waits on `reviewer` (origin: the review) and the granted review on `firstmate` (origin: the build), which is also what each truly waits on; no ledger change is needed, so the version before reads them unchanged.
+- Item 1. The yielding build's deferral says "dispatch it again once that turn ends"; item 2 adds the watcher's `review-turn-retry` notification and should then name it in that line and in `docs/configuration.md`.
+- Item 1. Turn liveness under the lane lock re-reads only file facts; backlog and watcher facts come from the list read before the lock (`fm_review_turn_prepare`), and a turn whose review is not on that list counts as ended. Item 2 still owns everything that happens when a turn ends (retry wakes, the review's own refusal or failure on its EXIT path).
+
+## Tried and failed
+
+- Item 1. The fake watcher's background `sleep` inherited the fixture's stdout, so `c=$(make_case ...)` waited for it forever; it now redirects its output.
 
 ## Last good commit
 
-None yet beyond the plan.
+The commit that ticks item 1 (session 3); `git log` on this branch names it "Give a waiting review one turn before a fresh build".
