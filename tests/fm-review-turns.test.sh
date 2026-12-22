@@ -707,37 +707,99 @@ test_sender_death_is_bounded_and_once() {
   out=$(retry_scan "$c" beta $((T1 + TURN)))
   assert_contains "$out" "check: review-turn-retry $BUILD" "a dead sender's wake lock stopped the retry"
   assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "the retry was not sent exactly once"
-  # The sender stamped the record, queued the wake, and died before removing
-  # the record: while the row is queued, and after it was acknowledged.
-  local ack seq
+  # The sender queued the wake and was killed before removing its record:
+  # while the row is still queued nothing is added; once it was acknowledged
+  # the retry is sent again (at least once), and the second dispatch of a
+  # build that already started is refused.
+  local ack rc out
   for ack in queued acknowledged; do
-    c=$(make_case "sender-$ack")
+    c=$(make_case "sender-killed-$ack")
     grant_turn "$c"
-    seq=$(cat "$c/beta/state/.wake-queue.seq" 2>/dev/null || echo 0)
-    printf 'sent_seq=%s\n' "$((seq + 1))" >> "$c/beta/state/review-turn-retry/$BUILD"
-    FM_HOME="$c/beta" STATE="$c/beta/state" CONFIG="$c/beta/config" FM_WAKE_QUEUE="$c/beta/state/.wake-queue" \
-      FM_WAKE_QUEUE_LOCK="$c/beta/state/.wake-queue.lock" bash -c '. "$1"; fm_wake_append check "review-turn-retry:$2" "check: review-turn-retry $2: ended (the turn expired; turn $3); dispatch it again now"' \
-      _ "$ROOT/bin/fm-wake-lib.sh" "$BUILD" "$(kv "$c/beta/state/review-turn-retry/$BUILD" turn_id)" >/dev/null 2>&1
-    assert_equals "$((seq + 1))" "$(cat "$c/beta/state/.wake-queue.seq")" "the fixture's wake did not take the stamped sequence"
+    rc=0; FM_REVIEW_TURN_TEST_KILL=after-wake retry_scan "$c" beta $((T1 + TURN)) >/dev/null || rc=$?
+    [ "$rc" -ne 0 ] || fail "the fixture's sender was not killed ($ack)"
+    assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "the killed sender did not queue its retry ($ack)"
+    assert_present "$c/beta/state/review-turn-retry/$BUILD" "the killed sender removed its record ($ack)"
     if [ "$ack" = acknowledged ]; then
       awk -F '\t' '$4 != k' k="review-turn-retry:$BUILD" "$c/beta/state/.wake-queue" > "$c/q" && mv "$c/q" "$c/beta/state/.wake-queue"
       assert_equals 0 "$(retry_wakes "$c/beta" "$BUILD")" "the fixture did not acknowledge the retry"
     fi
-    retry_scan "$c" beta $((T1 + TURN)) >/dev/null
-    assert_equals "$((seq + 1))" "$(cat "$c/beta/state/.wake-queue.seq")" "a retry already queued ($ack) was queued again"
-    assert_absent "$c/beta/state/review-turn-retry/$BUILD" "the record of a retry already queued ($ack) was kept"
+    retry_scan "$c" beta $((T1 + TURN + 1)) >/dev/null
+    assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry whose sender was killed after queuing it was lost or doubled in the queue ($ack)"
+    assert_absent "$c/beta/state/review-turn-retry/$BUILD" "the record of a sent retry was kept ($ack)"
   done
-  # The sender stamped the record and died before queuing: it is queued once.
-  c=$(make_case sender-stamped)
+  # The duplicate is harmless: the build starts once and a second dispatch is refused.
+  open_one "$c"
+  rc=0; out=$(spawn_in "$c" beta "$BUILD" $((T1 + TURN + 2))) || rc=$?
+  assert_launched "$c/beta" "$BUILD" "$rc" "$out" "the build asked for by its retry"
+  open_one "$c"
+  rc=0; out=$(spawn_in "$c" beta "$BUILD" $((T1 + TURN + 3))) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a second dispatch of a started build was not refused: $out"
+  assert_equals 1 "$(grep -c '^new-window' "$c/calls.log")" "the second dispatch opened another window"
+  pass "a sender that died holding the wake lock is reclaimed by the next check; one killed after queuing the retry is not queued twice while its wake waits, is sent again once it was acknowledged, and that second dispatch of a started build is refused"
+}
+
+# A watcher that scans while a grant is being written leaves its prompt for
+# the granting spawn: the review is prompted once and its turn counts.
+test_uncommitted_prompt_survives_watcher() {
+  local c rc
+  c=$(make_case pending-prompt)
+  refuse_review_at_t0 "$c"
+  open_one "$c"
+  : > "$c/pause"
+  ( FM_REVIEW_TURN_TEST_PAUSE="$c/pause" spawn_in "$c" beta "$BUILD" "$T1" > "$c/b.out" 2>&1; echo $? > "$c/b.rc" ) &
+  local pid=$!
+  for _ in $(seq 1 100); do [ -e "$c/pause.reached" ] && break; sleep 0.1; done
+  assert_present "$c/pause.reached" "the grant never reached its commit"
+  assert_absent "$(turn_file "$c")" "the fixture paused after the turn was committed"
+  [ -n "$(ls "$c/root/state/review-turns/prompts" 2>/dev/null)" ] || fail "the grant wrote no prompt before its commit"
+  retry_scan "$c" alpha $((T1 + 1)) >/dev/null
+  retry_scan "$c" beta $((T1 + 1)) >/dev/null
+  [ -n "$(ls "$c/root/state/review-turns/prompts" 2>/dev/null)" ] || fail "a watcher's scan removed the prompt of a turn not committed yet"
+  assert_equals 0 "$(prompt_wakes "$c/alpha" "$REV")" "a watcher sent the prompt of a turn not committed yet"
+  rm -f "$c/pause"
+  wait "$pid" 2>/dev/null || true
+  rc=$(cat "$c/b.rc")
+  assert_queued "$c/beta" "$BUILD" "$rc" "$(cat "$c/b.out")" "the build whose grant a watcher scanned mid-write"
+  assert_present "$(turn_file "$c")" "the paused grant committed no turn"
+  assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the committed turn's owner was not prompted exactly once"
+  assert_equals 1 "$(kv "$(wait_file "$c" "$REV").spent" prompted)" "the committed turn's prompt did not count"
+  assert_equals 1 "$(kv "$(wait_file "$c" "$REV").spent" grants)" "the scan gave the committed turn's grant back"
+  pass "a watcher scanning between a grant's prompt and its turn leaves the prompt, and the review is prompted once for its committed turn"
+}
+
+# The clock is read at the decision, after the live turn's file checks, and
+# again right before a grant is committed.
+test_clock_at_decision_and_commit() {
+  local c out hard_end=1799020740
+  c=$(make_case check-expiry)
   grant_turn "$c"
-  seq=$(cat "$c/beta/state/.wake-queue.seq" 2>/dev/null || echo 0)
-  printf 'sent_seq=%s\n' "$((seq + 1))" >> "$c/beta/state/review-turn-retry/$BUILD"
-  retry_scan "$c" beta $((T1 + TURN)) >/dev/null
-  assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry stamped but never queued was not queued"
-  retry_scan "$c" beta $((T1 + TURN + 1)) >/dev/null
-  assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry stamped but never queued was queued twice"
-  assert_absent "$c/beta/state/review-turn-retry/$BUILD" "a sent retry kept its record"
-  pass "a sender that died holding the wake lock is reclaimed by the next check; one that died after queuing the retry is not queued again, whether its wake is still queued or already acknowledged; one that died before queuing it is queued once"
+  printf '#!/usr/bin/env bash\n[ ! -f "$FM_FAKE_CASE/cksum.clock" ] || cp "$FM_FAKE_CASE/cksum.clock" "$FM_FAKE_CASE/clock"\nexec %q "$@"\n' \
+    "$(command -v cksum)" > "$c/fakebin/cksum"
+  chmod +x "$c/fakebin/cksum"
+  printf '%s\n' "$((T1 + 1))" > "$c/clock"
+  printf '%s\n' "$((T1 + TURN))" > "$c/cksum.clock"
+  out=$(PATH="$c/fakebin:$PATH" FM_FAKE_CASE="$c" FM_REVIEW_TURNS_NOW_FILE="$c/clock" bash -c '
+    . "$1/fm-wake-lib.sh"; . "$1/fm-dispatch-facts-lib.sh"; . "$1/fm-review-turn-lib.sh"
+    fm_review_turn_live "$2" "$3" && echo LIVE || echo ENDED' _ "$ROOT/bin" "$c/root" "$((T1 + 1))" 2>/dev/null)
+  assert_equals ENDED "$out" "a turn that expired during its file checks was honoured"
+  # The hard end passes while the grant's records are written.
+  c=$(make_case commit-cutoff)
+  refuse_at "$c" alpha "$REV" $((hard_end - 100))
+  printf '%s\n' "$((hard_end - 5))" > "$c/clock"
+  out=$(FM_REVIEW_TURNS_NOW_FILE="$c/clock" bash -c '
+    . "$1/fm-wake-lib.sh"; . "$1/fm-dispatch-facts-lib.sh"; . "$1/fm-review-turn-lib.sh"
+    clock=$4 cutoff=$5
+    eval "orig_$(declare -f fm_review_turn_write)"
+    fm_review_turn_write() { case "$1" in *.spent) printf "%s\n" "$cutoff" > "$clock" ;; esac; orig_fm_review_turn_write "$1"; }
+    fm_review_turns_on "$2" || { echo OFF; exit 0; }
+    FM_REVIEW_TURN_HOME=$(fm_review_turn_kv "$3" home) FM_REVIEW_TURN_TASK=$(fm_review_turn_kv "$3" task)
+    FM_REVIEW_TURN_ID=t-cut FM_REVIEW_TURN_ENDS=$(( $(fm_review_turns_now) + FM_REVIEW_TURN_SECONDS )) FM_REVIEW_TURN_DEFERRED_AT=1
+    fm_review_turn_commit_grant "$2" "$3" "$6" job-40 "$(fm_review_turns_now)" && echo COMMITTED || echo REFUSED' \
+    _ "$ROOT/bin" "$c/root" "$(wait_file "$c" "$REV")" "$c/clock" "$hard_end" "$c/beta" 2>/dev/null)
+  assert_equals REFUSED "$out" "a grant was committed after the hard end passed while it was written"
+  assert_absent "$(turn_file "$c")" "a turn was written after the hard end"
+  assert_absent "$(wait_file "$c" "$REV").spent" "a refused commit kept its spent count"
+  pass "a turn that expires during its file checks is not honoured, and a grant whose writes cross the hard end commits nothing and keeps no spent count"
 }
 
 # Another review's abort, or a spawn that queued for the lane lock, cannot act
@@ -1050,6 +1112,8 @@ fm_test_run ${FM_REVIEW_TURNS_ONLY:-test_replay_one_opening_review_goes_first \
   test_prompt_delivery_keeps_turn \
   test_killed_yielder_leaves_retry_and_prompt \
   test_sender_death_is_bounded_and_once \
+  test_uncommitted_prompt_survives_watcher \
+  test_clock_at_decision_and_commit \
   test_fresh_evidence_under_the_lock \
   test_race_two_homes_and_third_contender \
   test_no_renewal_no_starvation \

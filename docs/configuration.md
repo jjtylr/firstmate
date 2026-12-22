@@ -1941,8 +1941,9 @@ While it is on:
   A waiting review gets one turn once its home has been sent the notification (two at most when sending it was tried and failed), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
   When the granting spawn is killed before sending the notification, the next poll of any home's watcher sends it while the turn lasts, and a turn that ends with it never tried gives its grant back.
 - A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when the review's brief or reviewed work changes, when the switch goes off or the hard end passes, and otherwise when it expires; a hold or a stopped watcher after the grant lets it run out rather than ending it early.
-  Each build that yielded keeps a small retry record and gets one `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
-  When that timer is lost (a machine restart or a killed spawn), the yielding home's watcher sends the retry at its first poll after the turn's end.
+  Each build that yielded keeps a small retry record and is sent a `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
+  When that timer is lost (a machine restart or a killed spawn), or the home's notification queue stays locked for more than five seconds, the yielding home's watcher sends the retry at its first poll after the turn's end.
+  The record is removed only after its notification is queued, so a retry is never lost; a sender that dies in between can cause a second copy, and a second dispatch of a task that already started is refused.
   The retry is then admitted or deferred by the ordinary limits.
 - Relaunches, secondmates, and starts while no eligible review waits run exactly as before.
 

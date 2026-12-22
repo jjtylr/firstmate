@@ -18,7 +18,10 @@
 # whatever the file says and nothing is written. Tests only:
 # FM_REVIEW_TURNS_NOW (or a file named by FM_REVIEW_TURNS_NOW_FILE) is the
 # clock, FM_REVIEW_TURN_TIMER=0 stops the yield timer, and
-# FM_REVIEW_TURN_TEST_KILL=before-turn|after-turn kills a granting spawn there.
+# FM_REVIEW_TURN_TEST_KILL=before-turn|after-turn kills a granting spawn there
+# and after-wake kills a sender between queuing a wake and removing its record;
+# FM_REVIEW_TURN_TEST_PAUSE=<file> holds a grant before its commit while
+# <file> exists.
 #
 # MACHINE PRESSURE. Only a lane-gate refusal (fm-capacity.sh --spawn-gate exit
 # 75) whose every reason is a measured reading of a full machine (lanes full,
@@ -47,24 +50,26 @@
 #   prompts/<turn_id>  the owning home's prompt, until it is queued there:
 #     turn_id=, home=, task=, deferred_at=, ends_at=, and tried=1 once a
 #     delivery failed. Every home's watcher sends a pending one at its next
-#     poll, so a prompt a killed spawn left reaches the owner within a poll.
+#     poll, so a prompt a killed spawn left reaches the owner within a poll;
+#     one whose turn is not committed yet is left until its ends_at.
 #   <home>/state/review-turn-yields/<task>  a build that yielded: turn_id=,
 #     at=, review=. A build yields to at most one turn; removed when it starts.
 #   <home>/state/review-turn-retry/<task>  the yielded build's retry: turn_id=,
-#     due= (the turn's ends_at), review=. It and a prompt gain sent_seq= while
-#     their wake is being queued (ONCE-ONLY WAKES).
+#     due= (the turn's ends_at), review=. It and a prompt are removed once
+#     their wake is queued (AT-LEAST-ONCE WAKES).
 # A grant writes the yield, retry, prompt, and spent records before the turn
 # itself, all under the lane lock, so a spawn killed at any point leaves the
 # build's retry durable; a failed write grants nothing and the build launches.
 #
-# ONCE-ONLY WAKES. The owning home's `check: review-turn` prompt and the yielded
-# home's `check: review-turn-retry` are queued under that home's own wake-queue
-# lock: the record is re-read, stamped with the wake sequence it is about to
-# take (sent_seq=), the wake is queued, and the record is removed before the
-# lock is released. A sender that died after queuing leaves the stamp, and the
-# next sender skips the wake when the row is still queued or that sequence was
-# issued and acknowledged since (fm_review_turn_wake_once). A dead sender's
-# lock is reclaimed by the next.
+# AT-LEAST-ONCE WAKES. The owning home's `check: review-turn` prompt and the
+# yielded home's `check: review-turn-retry` are queued under that home's own
+# wake-queue lock: the record is re-read, the wake is queued unless a queued
+# row already carries it, and the record is removed after it, before the lock
+# is released. A sender that dies before removing the record leaves it for the
+# next sender, so a wake is never lost; one that died after queuing may cause
+# a second copy once the first was acknowledged, and a second dispatch of a
+# started task is refused (fm_review_turn_wake_once). A dead sender's lock is
+# reclaimed by the next.
 #
 # ELIGIBILITY of a waiting review for a grant, all read fresh under the lane
 # lock: the brief exists with the same `Review of:` fact and checksum; the task
@@ -179,6 +184,13 @@ fm_review_turn_pressure() {
     esac
   done < <(printf '%s\n' "$text" | sed 's/; /\n/g')
   [ "$seen" = 1 ]
+}
+
+fm_review_turn_test_pause() {  # tests only: hold a grant before its commit while the named file exists (10 s at most)
+  local n=0
+  [ -n "${FM_REVIEW_TURN_TEST_PAUSE:-}" ] || return 0
+  : > "$FM_REVIEW_TURN_TEST_PAUSE.reached"
+  while [ -e "$FM_REVIEW_TURN_TEST_PAUSE" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 }
 
 fm_review_turn_kv() {  # <file> <key>: print the value; 1 when the file is unreadable
@@ -339,7 +351,21 @@ fm_review_turn_live() {
   [ "$now" -lt "$FM_REVIEW_TURN_ENDS" ] || return 1
   wait=$(fm_review_turn_wait_path "$root" "$FM_REVIEW_TURN_HOME" "$FM_REVIEW_TURN_TASK")
   [ -f "$wait" ] && [ "$(fm_review_turn_wait_id "$wait")" = "$(fm_review_turn_kv "$turn" wait)" ] || return 1
-  fm_review_turn_files_ok "$wait" "$now"
+  fm_review_turn_files_ok "$wait" "$now" || return 1
+  # The clock again after the file checks, which take time: the answer holds
+  # at the moment it is given. A pinned clock (the yield timer) reads the same.
+  fm_review_turn_still_before "$root" "$now" "$FM_REVIEW_TURN_ENDS"
+}
+
+# fm_review_turn_still_before <root> <now> <ends>: 0 when the switch is still on
+# and the clock, read now (never earlier than <now>), is before <ends>.
+fm_review_turn_still_before() {
+  local fresh
+  fm_review_turns_on "$1" || return 1
+  fresh=$(fm_review_turns_now)
+  case "$fresh" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$fresh" -ge "$2" ] || fresh=$2
+  [ "$fresh" -lt "$3" ]
 }
 
 # fm_review_turn_note_yield <home> <task> <now>: this build's yield and retry
@@ -358,8 +384,9 @@ fm_review_turn_note_yield() {
 # the build's yield and retry records, write the owner's prompt, the wait's
 # spent count, and last the turn itself. 1 when any write fails.
 fm_review_turn_commit_grant() {
-  local root=$1 granted=$2 home=$3 task=$4 now=$5 spent="$2.spent" grants=0 wait_id
+  local root=$1 granted=$2 home=$3 task=$4 now=$5 spent="$2.spent" grants=0 wait_id old_spent='' had_spent=0
   wait_id=$(fm_review_turn_wait_id "$granted")
+  [ ! -f "$spent" ] || { old_spent=$(cat "$spent" 2>/dev/null) && had_spent=1; }
   printf 'turn_id=%s\nhome=%s\ntask=%s\ndeferred_at=%s\nends_at=%s\n' "$FM_REVIEW_TURN_ID" "$FM_REVIEW_TURN_HOME" \
     "$FM_REVIEW_TURN_TASK" "$FM_REVIEW_TURN_DEFERRED_AT" "$FM_REVIEW_TURN_ENDS" |
     fm_review_turn_write "$root/state/review-turns/prompts/$FM_REVIEW_TURN_ID" || return 1
@@ -369,6 +396,14 @@ fm_review_turn_commit_grant() {
   fi
   printf 'wait=%s\nturn_id=%s\ngrants=%s\nprompted=0\n' "$wait_id" "$FM_REVIEW_TURN_ID" "$((grants + 1))" |
     fm_review_turn_write "$spent" || return 1
+  fm_review_turn_test_pause
+  # The clock once more, right before the commit: no turn is committed at or
+  # after the hard end or across a switch-off, and its spent count goes back.
+  if ! fm_review_turn_still_before "$root" "$now" "$FM_REVIEW_TURN_ENDS"; then
+    if [ "$had_spent" = 1 ]; then printf '%s\n' "$old_spent" | fm_review_turn_write "$spent" || true
+    else rm -f "$spent" 2>/dev/null || true; fi
+    return 1
+  fi
   printf 'turn_id=%s\nhome=%s\ntask=%s\nwait=%s\ngranted_at=%s\nends_at=%s\nyielded_home=%s\nyielded_task=%s\n' \
     "$FM_REVIEW_TURN_ID" "$FM_REVIEW_TURN_HOME" "$FM_REVIEW_TURN_TASK" "$wait_id" \
     "$now" "$FM_REVIEW_TURN_ENDS" "$home" "$task" | fm_review_turn_write "$root/state/review-turns/turn"
@@ -491,58 +526,28 @@ fm_review_turn_notify_yielded() {
   FM_REVIEW_TURN_RELEASED_HOME='' FM_REVIEW_TURN_RELEASED_TASK=''
 }
 
-# fm_review_turn_wake_seq_locked: the highest wake sequence this home has
-# issued, under its wake-queue lock (the counter, or a higher queued row).
-fm_review_turn_wake_seq_locked() {
-  local seq
-  seq=$(cat "$STATE/.wake-queue.seq" 2>/dev/null) || seq=0
-  case "$seq" in ''|*[!0-9]*) seq=0 ;; esac
-  [ -e "$FM_WAKE_QUEUE" ] || { printf '%s\n' "$((10#$seq))"; return 0; }
-  seq=$(awk -F '\t' -v n="$seq" '
-    function digits(v) { sub(/^0+/, "", v); return v }
-    NF >= 5 && $2 ~ /^[0-9]+$/ {
-      a = digits($2); b = digits(n)
-      if (length(a) > length(b) || (length(a) == length(b) && ("" a) > ("" b))) n = $2
-    }
-    END { print n }' "$FM_WAKE_QUEUE" 2>/dev/null) || return 1
-  case "$seq" in ''|*[!0-9]*) return 1 ;; esac
-  printf '%s\n' "$((10#$seq))"
-}
-
 # fm_review_turn_wake_once <home> <key> <payload> <needle> <record>: under that
 # home's wake-queue lock (waited for at most FM_REVIEW_TURN_WAKE_LOCK_WAIT s,
 # holding no other lock), queue one check wake while <record> still exists,
 # then remove <record>. 1 when the record is gone or nothing could be queued.
-# Exactly once, even across a sender's death: before queuing, the record is
-# rewritten with sent_seq=<the sequence the wake will take>. A later sender
-# that finds sent_seq skips the wake when a row for the key carries <needle>
-# or the home has since issued that sequence (queued, then acknowledged), and
-# only queues it when that sequence was never issued.
+# At least once, never lost: the record is removed only after its wake is
+# queued, so a sender that dies before queuing leaves it for the next sender.
+# A row for the key that already carries <needle> is not queued twice; a
+# sender that dies after queuing and before removing the record may have its
+# wake queued again once the first was acknowledged, which is harmless (a
+# second dispatch of a started task is refused by fm-spawn).
 fm_review_turn_wake_once() {
   local FM_HOME=$1 STATE="$1/state" CONFIG="$1/config"
   local FM_WAKE_QUEUE="$1/state/.wake-queue" FM_WAKE_QUEUE_LOCK="$1/state/.wake-queue.lock"
-  local key=$2 payload=$3 needle=$4 record=$5 status=0 sent seq body
+  local key=$2 payload=$3 needle=$4 record=$5 status=0
   fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" "$FM_REVIEW_TURN_WAKE_LOCK_WAIT" || return 1
   if [ ! -f "$record" ]; then
     status=1
-  elif fm_wake_queued_carries_locked check "$key" "$needle"; then
-    :
-  elif ! seq=$(fm_review_turn_wake_seq_locked); then
+  elif ! fm_wake_queued_carries_locked check "$key" "$needle" &&
+    ! fm_wake_append_locked check "$key" "$payload" >/dev/null 2>&1; then
     status=1
-  else
-    sent=$(fm_review_turn_kv "$record" sent_seq)
-    case "$sent" in ''|*[!0-9]*) sent='' ;; esac
-    if [ -z "$sent" ] || [ "$seq" -lt "$((10#$sent))" ]; then
-      body=$(grep -v '^sent_seq=' "$record" 2>/dev/null) || body=
-      if ! printf '%s\nsent_seq=%s\n' "$body" "$((seq + 1))" | fm_review_turn_write "$record"; then
-        status=1
-      elif ! fm_wake_append_locked check "$key" "$payload" >/dev/null 2>&1; then
-        # Not queued: the next sender must try again, not take it as sent.
-        printf '%s\n' "$body" | fm_review_turn_write "$record" || true
-        status=1
-      fi
-    fi
   fi
+  [ "$status" -ne 0 ] || [ "${FM_REVIEW_TURN_TEST_KILL:-}" != after-wake ] || kill -KILL $$
   [ "$status" -ne 0 ] || rm -f "$record" 2>/dev/null || true
   fm_lock_release "$FM_WAKE_QUEUE_LOCK" || true
   return "$status"
@@ -607,7 +612,17 @@ fm_review_turn_send_prompt() {
   # The liveness read is local: the caller's FM_REVIEW_TURN_* stay as they were.
   fm_review_turn_live "$root" "$now" && [ "$FM_REVIEW_TURN_ID" = "$id" ] && live=1
   if [ "$live" = 0 ]; then
-    fm_review_turn_drop_prompt "$root" "$prompt"
+    # A grant writes its prompt before its turn, under the lane lock, which
+    # this reader does not hold: a prompt whose turn is not committed yet is
+    # left for its granting spawn. It goes only once its own end has passed,
+    # its committed turn has ended, or the switch is off (a grant still being
+    # written then commits nothing).
+    ends=$(fm_review_turn_kv "$prompt" ends_at)
+    case "$ends" in ''|*[!0-9]*) ends=0 ;; esac
+    if ! fm_review_turns_on "$root" || [ "$now" -ge "$ends" ] ||
+      [ "$(fm_review_turn_kv "$root/state/review-turns/turn" turn_id)" = "$id" ]; then
+      fm_review_turn_drop_prompt "$root" "$prompt"
+    fi
     return 1
   fi
   home=$(fm_review_turn_kv "$prompt" home)

@@ -120,6 +120,8 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 
 - Session 6 (review round 1 fix check, claude-opus-5-5): fixed F1.2, F1.3, F1.4 and F1.7 (below), one commit each. `tests/fm-review-turns.test.sh` passes all 16 cases in 11 min 17 s; `bin/fm-lint.sh` on the three changed scripts is clean and the test file has no ShellCheck warnings (three unused loop variables removed). Where they differ from the Review round 1 notes (a 25 s turn, a 10 s wake-lock wait), the fix-check notes and the library header are current.
 
+- Session 7 (review round 1 fix check 2, claude-opus-5-5): fixed G1.2, G1.3, G1.4 (no code, by ruling) and G1.7 (below). The new and affected review-turn cases pass, run once each in parallel (at most 80 s); lint is clean.
+
 ## Decisions made while building
 
 - Item 1. Machine pressure in the fixtures is one shared `reserve-flag` file named by every home's fixed-cap `config/lane-capacity` (cap 9, `admit-spawns`): present means no opening, removed means one opening, read by the real `fm-capacity.sh --spawn-gate`. Reason: it is a synthetic capacity reading that is machine-wide across homes, which a fixed per-home cap is not, without the publish and damping steps of auto mode.
@@ -145,7 +147,7 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 
 ## Last good commit
 
-The commit that ticks the review round 1 fix check (session 6); `git log` on this branch names it "Finish the review round 1 fix check".
+The commit that ticks the review round 1 fix check 2 (session 7); `git log` on this branch names it "Fix the review round 1 second fix check".
 
 ## Review round 1
 
@@ -205,3 +207,21 @@ How each was fixed:
 - F1.3. Under the target home's wake-queue lock the sender first stamps the record with the sequence its wake will take (`sent_seq=`), then queues it, then removes the record. A later sender that finds the stamp skips the wake when the row is still queued or the home has issued that sequence since (queued, then acknowledged), and queues it only when that sequence was never issued; a failed append removes the stamp. A dead holder's lock is reclaimed as before. Remaining edge: a lost or reset `.wake-queue.seq` counter makes an unissued stamp look unissued, so that case can repeat a wake rather than lose it. Tests: `sender-queued`, `sender-acknowledged`, `sender-stamped` in `test_sender_death_is_bounded_and_once`.
 - F1.4. The turn is now 10 to 20 s (default 20), the yield timer sleeps exactly to the turn's end (no extra second) and scans with its clock pinned there, and every review-turn wake waits at most 5 s for a home's wake-queue lock (it was 10 s), so the timer asks for the build at most about 26 s after it yielded. A config of 21 s or more is out of range and turns the feature off, like any malformed value; nothing has been switched on anywhere yet. Tests: the `timer` case in `test_reviewer_refused_build_retried_within_30s` (default turn, the review's spawn stuck on the lane lock, another process holding the yielding home's wake-queue lock 4 s past the turn's end; retry within 26 s) and `over-ceiling` in `test_off_expired_and_malformed_change_nothing`.
 - F1.7. `fm_review_turn_decide` reads the switch and the clock again at the decision itself (after the lane gate and the sweep of stale waits), and once more after the backlog and watcher reads of the review about to be granted, just before writing the grant; the turn's id and end come from that last reading. So an expired turn is not honoured, and no grant crosses a switch-off or the 2027-01-03T23:59Z hard end. Also fixed on the way: sending a prompt no longer clears the granting build's turn details when the switch went off in between. Tests: `gate-expiry`, `gate-cutoff`, `read-cutoff` and `prompt-after-off` in `test_fresh_evidence_under_the_lock` (the fake disk reading moves the clock while the lane gate runs under the lock, or arms the backlog read to move it).
+
+## Review round 1 fix check 2
+
+The spec's architect ruled on these four (ripplez#1224, comment 7968860791): G1.2 and G1.7 fixed fully with a failing-first test; G1.3 needs at least once, not exactly once; G1.4 needs no more code, the next watcher poll is enough when the wake-queue lock stays busy.
+
+- [x] G1.2. A watcher can delete the review's prompt before the turn and its spent record are committed. A prompt whose turn is not committed yet must survive the watcher's scan.
+- [x] G1.3. A sender that dies after stamping its sequence number but before appending can have its retry dropped as already sent. Recognise a sent retry by its own identity; when unsure, send again.
+- [x] G1.4. If the wake-queue lock stays busy past the timer's five-second attempt, the retry waits for the next watcher poll and can pass 30 seconds.
+- [x] G1.7. The clock is read before the existing turn's file checks and before the new turn's records are written. Read it at the decision, and again right before the commit.
+
+How each was fixed (all in `bin/fm-review-turn-lib.sh`, one commit, since they share the same few functions):
+
+- G1.2. `fm_review_turn_send_prompt` drops a prompt that is not live only when its own `ends_at` has passed, its committed turn (the turn file names its id) has ended, or the switch is off. A prompt with no committed turn and time left belongs to a grant still being written under the lane lock, and is left for that spawn. Test: `test_uncommitted_prompt_survives_watcher` (a test-only pause holds a real grant between its spent record and its turn while both homes' scans run; before the fix the scan removed the prompt and the owner was never prompted).
+- G1.3. The `sent_seq` stamp and the sequence comparison are gone: the one record both sides read is the retry (or prompt) record itself. Under the home's wake-queue lock, the wake is queued unless a queued row already carries that turn, then the record is removed. A sender that dies before removing it leaves the record, and the next scan sends it again. Test: `test_sender_death_is_bounded_and_once` kills the sender between queuing and removing (`FM_REVIEW_TURN_TEST_KILL=after-wake`): with the row still queued nothing is added; after it was acknowledged the retry is sent again (before the fix it was lost), and the second dispatch of the build that started is refused, with one window opened.
+- G1.4. No code, per the ruling. Within normal running the timer asks for the build within about 26 s; when the yielding home's wake-queue lock stays busy for more than 5 s, the retry comes at that home's next watcher poll. `docs/configuration.md` and the pull request say so.
+- G1.7. `fm_review_turn_live` reads the clock again after the turn's file checks (never earlier than the clock it was given, so the timer's pinned clock reads the same), and `fm_review_turn_commit_grant` checks the switch and the clock right before writing the turn; if the hard end, a switch-off or the turn's end has passed, it commits nothing and puts the spent count back. Test: `test_clock_at_decision_and_commit` (a fake `cksum` moves the clock during the file checks; a wrapped writer moves it past the hard end while the spent record is written).
+
+Each test failed against cb494cb1's library (with only the test hooks added) and passes now. Run once each, in parallel: the three tests above plus `test_fresh_evidence_under_the_lock` (80 s), `test_killed_yielder_leaves_retry_and_prompt` (33 s) and `test_watcher_backstop` (15 s), all passing. `bin/fm-lint.sh` on the two changed scripts is clean.
