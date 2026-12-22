@@ -225,3 +225,17 @@ How each was fixed (all in `bin/fm-review-turn-lib.sh`, one commit, since they s
 - G1.7. `fm_review_turn_live` reads the clock again after the turn's file checks (never earlier than the clock it was given, so the timer's pinned clock reads the same), and `fm_review_turn_commit_grant` checks the switch and the clock right before writing the turn; if the hard end, a switch-off or the turn's end has passed, it commits nothing and puts the spent count back. Test: `test_clock_at_decision_and_commit` (a fake `cksum` moves the clock during the file checks; a wrapped writer moves it past the hard end while the spent record is written).
 
 Each test failed against cb494cb1's library (with only the test hooks added) and passes now. Run once each, in parallel: the three tests above plus `test_fresh_evidence_under_the_lock` (80 s), `test_killed_yielder_leaves_retry_and_prompt` (33 s) and `test_watcher_backstop` (15 s), all passing. `bin/fm-lint.sh` on the two changed scripts is clean.
+
+## Review round 1 fix check 3
+
+- [x] H1.2. `fm_review_turn_send_prompt` read liveness before the turn file's id, so a grant committed between the two reads looked like a committed turn that had ended and its prompt was dropped.
+- [x] H1.4. `fm_review_turn_retry_scan` ran each retry's fleet-ledger write in the foreground before the next retry, so a slow ledger write delayed another build's retry.
+- [x] H1.7. `fm_review_turn_still_before` compared its last clock reading only with the turn's end; the hard end was checked against an earlier reading.
+
+How each was fixed (all in `bin/fm-review-turn-lib.sh`, one commit, since they share the same few functions):
+
+- H1.2. The turn file's id is read before the liveness check, and only that earlier reading can say "its committed turn has ended"; a turn committed after it leaves the prompt for the granting spawn or the next scan. The same shape was in `fm_review_turn_end_why` (id matched, then liveness re-read the turn file, which a new turn could have replaced): it now counts the turn as live only when the liveness read names the same id. Test: `test_prompt_kept_when_grant_commits_mid_read` (a wrapped liveness check commits the turn right after it reads; the prompt survives and the next scan sends it once).
+- H1.4. The scan queues every due retry first and writes the ledger lines after all of them; outside a scan (a review's own exit path) the single retry writes its line straight after, as before. Test: `test_retries_queued_before_ledger_writes` (the ledger's lock is held; both retries are queued within 5 s, and both ledger lines are written once it frees).
+- H1.7. The one last reading is compared with both the turn's end and `FM_REVIEW_TURNS_HARD_END`. Every decision path (`fm_review_turn_live`, the grant's commit) ends in this check, so the earlier two-reading spots in `fm_review_turn_decide` are covered by it. Test: `test_one_reading_against_both_ends`.
+
+Each new test failed against 80847bae's library and passes now. Run once each, in parallel: the three tests above plus `test_uncommitted_prompt_survives_watcher`, `test_clock_at_decision_and_commit`, `test_killed_yielder_leaves_retry_and_prompt`, `test_watcher_backstop`, `test_sender_death_is_bounded_and_once`, `test_replay_one_opening_review_goes_first`, `test_turn_ends_cancelled_held_owner_dead_restart_expired_off` and `test_fresh_evidence_under_the_lock`, all passing. `bin/fm-lint.sh` on the two changed files is clean.

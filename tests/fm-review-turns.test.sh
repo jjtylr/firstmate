@@ -802,6 +802,80 @@ test_clock_at_decision_and_commit() {
   pass "a turn that expires during its file checks is not honoured, and a grant whose writes cross the hard end commits nothing and keeps no spent count"
 }
 
+# A grant committed between the watcher's liveness read and its read of the
+# turn's id is live: its prompt is kept and sent.
+test_prompt_kept_when_grant_commits_mid_read() {
+  local c turn prompt out
+  c=$(make_case prompt-mid-read)
+  grant_turn "$c"
+  turn=$(turn_file "$c")
+  prompt="$c/root/state/review-turns/prompts/$(kv "$turn" turn_id)"
+  # The turn as its spawn left it a moment earlier: the prompt written, the
+  # turn not yet, and the owner not prompted.
+  printf 'turn_id=%s\nhome=%s\ntask=%s\ndeferred_at=%s\nends_at=%s\n' "$(kv "$turn" turn_id)" "$(kv "$turn" home)" \
+    "$(kv "$turn" task)" "$T0" "$(kv "$turn" ends_at)" > "$prompt"
+  : > "$c/alpha/state/.wake-queue"
+  mv "$turn" "$c/turn.pending"
+  out=$(FM_REVIEW_TURNS_NOW=$((T1 + 1)) bash -c '
+    . "$1/fm-wake-lib.sh"; . "$1/fm-dispatch-facts-lib.sh"; . "$1/fm-review-turn-lib.sh"
+    pending=$4 committed=$5
+    eval "orig_$(declare -f fm_review_turn_live)"
+    # The granting spawn commits its turn right after the liveness read.
+    fm_review_turn_live() { local rc=0; orig_fm_review_turn_live "$@" || rc=$?; [ ! -f "$pending" ] || mv "$pending" "$committed"; return "$rc"; }
+    fm_review_turn_send_prompt "$2" "$3" "$(fm_review_turns_now)" && echo SENT || echo NOT-SENT' \
+    _ "$ROOT/bin" "$c/root" "${prompt##*/}" "$c/turn.pending" "$turn" 2>/dev/null)
+  assert_equals NOT-SENT "$out" "the fixture's grant committed before the liveness read"
+  assert_present "$turn" "the fixture's grant was never committed"
+  assert_present "$prompt" "the watcher dropped the prompt of a turn committed during its read"
+  retry_scan "$c" beta $((T1 + 2)) >/dev/null
+  assert_equals 1 "$(prompt_wakes "$c/alpha" "$REV")" "the live turn's owner was not prompted exactly once"
+  pass "a grant committed between the liveness read and the turn's id read keeps its prompt, which the next scan sends"
+}
+
+# A slow ledger write on one build does not hold up another build's retry.
+test_retries_queued_before_ledger_writes() {
+  local c pid n
+  c=$(make_case ledger-slow)
+  grant_turn "$c"
+  cp "$c/beta/state/review-turn-retry/$BUILD" "$c/beta/state/review-turn-retry/job-41"
+  touch "$c/beta/config/fleet-ledger"
+  hold_lock "$c/beta/state/.fleet-ledger.lock"
+  ( retry_scan "$c" beta $((T1 + TURN)) > "$c/scan.out" ) &
+  pid=$!
+  for _ in $(seq 1 50); do
+    n=$(( $(retry_wakes "$c/beta" "$BUILD") + $(retry_wakes "$c/beta" job-41) ))
+    [ "$n" -lt 2 ] || break
+    sleep 0.1
+  done
+  release_lock
+  wait "$pid" 2>/dev/null || true
+  assert_equals 2 "$n" "a retry waited behind another build's ledger write"
+  assert_equals 1 "$(jq -c 'select(.event == "task.waiting" and .task == "job-40")' "$c/beta/state/fleet-ledger.jsonl" | wc -l | tr -d ' ')" \
+    "the first build's ledger line was not written after the retries"
+  assert_equals 1 "$(jq -c 'select(.event == "task.waiting" and .task == "job-41")' "$c/beta/state/fleet-ledger.jsonl" | wc -l | tr -d ' ')" \
+    "the second build's ledger line was not written after the retries"
+  pass "with the ledger's lock held, both due retries are queued within 5 s, and both ledger lines follow once it frees"
+}
+
+# One clock reading is compared with both the turn's end and the hard end.
+test_one_reading_against_both_ends() {
+  local d hard_end=1799020740 out
+  d="$TMP_ROOT/still-before"
+  mkdir -p "$d/root/config"
+  printf 'on\n' > "$d/root/config/review-turns"
+  printf '%s\n' "$((hard_end - 10))" > "$d/clock"
+  out=$(FM_REVIEW_TURNS_NOW_FILE="$d/clock" bash -c '
+    . "$1/fm-wake-lib.sh"; . "$1/fm-review-turn-lib.sh"
+    cutoff=$3 clock=$4
+    eval "orig_$(declare -f fm_review_turns_on)"
+    # The hard end passes right after the switch read its clock.
+    fm_review_turns_on() { local rc=0; orig_fm_review_turns_on "$@" || rc=$?; printf "%s\n" "$cutoff" > "$clock"; return "$rc"; }
+    fm_review_turn_still_before "$2" "$(( $3 - 10 ))" "$(( $3 + 100 ))" && echo BEFORE || echo PAST' \
+    _ "$ROOT/bin" "$d/root" "$hard_end" "$d/clock" 2>/dev/null)
+  assert_equals PAST "$out" "a clock reading past the hard end passed because it was compared only with the turn's end"
+  pass "the last clock reading is compared with both the turn's end and the hard end"
+}
+
 # Another review's abort, or a spawn that queued for the lane lock, cannot act
 # on evidence that changed while it waited.
 test_fresh_evidence_under_the_lock() {
@@ -1114,6 +1188,9 @@ fm_test_run ${FM_REVIEW_TURNS_ONLY:-test_replay_one_opening_review_goes_first \
   test_sender_death_is_bounded_and_once \
   test_uncommitted_prompt_survives_watcher \
   test_clock_at_decision_and_commit \
+  test_prompt_kept_when_grant_commits_mid_read \
+  test_retries_queued_before_ledger_writes \
+  test_one_reading_against_both_ends \
   test_fresh_evidence_under_the_lock \
   test_race_two_homes_and_third_contender \
   test_no_renewal_no_starvation \

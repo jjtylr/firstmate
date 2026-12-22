@@ -358,14 +358,15 @@ fm_review_turn_live() {
 }
 
 # fm_review_turn_still_before <root> <now> <ends>: 0 when the switch is still on
-# and the clock, read now (never earlier than <now>), is before <ends>.
+# and the clock, read now (never earlier than <now>), is before both <ends>
+# and the hard end. That one reading is compared with both.
 fm_review_turn_still_before() {
   local fresh
   fm_review_turns_on "$1" || return 1
   fresh=$(fm_review_turns_now)
   case "$fresh" in ''|*[!0-9]*) return 1 ;; esac
   [ "$fresh" -ge "$2" ] || fresh=$2
-  [ "$fresh" -lt "$3" ]
+  [ "$fresh" -lt "$3" ] && [ "$fresh" -lt "$FM_REVIEW_TURNS_HARD_END" ]
 }
 
 # fm_review_turn_note_yield <home> <task> <now>: this build's yield and retry
@@ -564,11 +565,22 @@ fm_review_turn_send_retry() {
   review=$(fm_review_turn_kv "$file" review)
   line="check: review-turn-retry $task: the review turn it yielded to has ended ($why; turn $id); dispatch it again now"
   fm_review_turn_wake_once "$home" "review-turn-retry:$task" "$line" "turn $id)" "$file" || return 1
-  if [ -e "$home/config/fleet-ledger" ] && [ -n "${FM_REVIEW_TURN_LIB_DIR:-}" ]; then
-    FM_HOME=$home FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config" \
-      "$FM_REVIEW_TURN_LIB_DIR/fm-fleet-ledger.sh" waiting "$task" fm:capacity capacity ${review:+--origin "$review"} >/dev/null 2>&1 || true
-  fi
   printf '%s\n' "$line"
+  # The scan writes its ledger lines after every retry is queued.
+  if [ "${FM_REVIEW_TURN_LEDGER_LATER:-0}" = 1 ]; then
+    FM_REVIEW_TURN_LEDGER_PENDING="${FM_REVIEW_TURN_LEDGER_PENDING:-}$task	$review
+"
+  else
+    fm_review_turn_ledger_waiting "$home" "$task" "$review"
+  fi
+}
+
+# fm_review_turn_ledger_waiting <home> <task> <review>: the build waits for
+# capacity again, in that home's fleet ledger when it keeps one.
+fm_review_turn_ledger_waiting() {
+  [ -e "$1/config/fleet-ledger" ] && [ -n "${FM_REVIEW_TURN_LIB_DIR:-}" ] || return 0
+  FM_HOME=$1 FM_STATE_OVERRIDE="$1/state" FM_CONFIG_OVERRIDE="$1/config" \
+    "$FM_REVIEW_TURN_LIB_DIR/fm-fleet-ledger.sh" waiting "$2" fm:capacity capacity ${3:+--origin "$3"} >/dev/null 2>&1 || true
 }
 
 fm_review_turn_iso() {  # <epoch>
@@ -606,21 +618,23 @@ fm_review_turn_drop_prompt() {
 # one prompt for that turn while the turn is live, and mark the wait prompted.
 # A delivery that fails while the prompt is still owed marks it tried.
 fm_review_turn_send_prompt() {
-  local root=$1 id=$2 now=$3 prompt="$1/state/review-turns/prompts/$2" home task since='' ends wait live=0
+  local root=$1 id=$2 now=$3 prompt="$1/state/review-turns/prompts/$2" home task since='' ends wait live=0 seen
   local FM_REVIEW_TURN_ID FM_REVIEW_TURN_HOME FM_REVIEW_TURN_TASK FM_REVIEW_TURN_ENDS FM_REVIEW_TURN_SECONDS
   [ -f "$prompt" ] || return 1
+  # The committed turn's id is read before liveness: a grant committed after
+  # this read is never taken for a committed turn that has ended.
+  seen=$(fm_review_turn_kv "$root/state/review-turns/turn" turn_id) || seen=
   # The liveness read is local: the caller's FM_REVIEW_TURN_* stay as they were.
   fm_review_turn_live "$root" "$now" && [ "$FM_REVIEW_TURN_ID" = "$id" ] && live=1
   if [ "$live" = 0 ]; then
     # A grant writes its prompt before its turn, under the lane lock, which
     # this reader does not hold: a prompt whose turn is not committed yet is
     # left for its granting spawn. It goes only once its own end has passed,
-    # its committed turn has ended, or the switch is off (a grant still being
-    # written then commits nothing).
+    # its committed turn (seen before the liveness read) has ended, or the
+    # switch is off (a grant still being written then commits nothing).
     ends=$(fm_review_turn_kv "$prompt" ends_at)
     case "$ends" in ''|*[!0-9]*) ends=0 ;; esac
-    if ! fm_review_turns_on "$root" || [ "$now" -ge "$ends" ] ||
-      [ "$(fm_review_turn_kv "$root/state/review-turns/turn" turn_id)" = "$id" ]; then
+    if ! fm_review_turns_on "$root" || [ "$now" -ge "$ends" ] || [ "$seen" = "$id" ]; then
       fm_review_turn_drop_prompt "$root" "$prompt"
     fi
     return 1
@@ -666,7 +680,9 @@ fm_review_turn_end_why() {
     printf 'the turn was taken or cleared\n'
     return 0
   fi
-  ! fm_review_turn_live "$root" "$now" && {
+  # Live only when the turn liveness read is the same one: a turn that
+  # replaced it in between means this one ended.
+  { ! fm_review_turn_live "$root" "$now" || [ "$FM_REVIEW_TURN_ID" != "$id" ]; } && {
     case "$(fm_review_turn_kv "$turn" ends_at)" in
       ''|*[!0-9]*) printf 'the turn record is unreadable\n' ;;
       *) if [ "$now" -ge "$(fm_review_turn_kv "$turn" ends_at)" ]; then printf 'the turn expired\n'
@@ -684,7 +700,8 @@ fm_review_turn_end_why() {
 # has ended. Prints each retry line sent. A home whose root cannot be resolved
 # reads every turn as ended, which restores ordinary ordering.
 fm_review_turn_retry_scan() {
-  local home=$1 now=$2 root file task id why
+  local home=$1 now=$2 root file task id why review
+  local FM_REVIEW_TURN_LEDGER_LATER=1 FM_REVIEW_TURN_LEDGER_PENDING=''
   root=$(fm_firstmate_root_home "$home" 2>/dev/null) || root=
   if [ -n "$root" ]; then
     for file in "$root/state/review-turns/prompts"/*; do
@@ -706,6 +723,10 @@ fm_review_turn_retry_scan() {
     fi
     fm_review_turn_send_retry "$home" "$task" "$id" "$why" || true
   done
+  # Every due retry is queued first; a slow ledger write holds none of them up.
+  while IFS=$'\t' read -r task review; do
+    [ -z "$task" ] || fm_review_turn_ledger_waiting "$home" "$task" "$review"
+  done <<< "$FM_REVIEW_TURN_LEDGER_PENDING"
 }
 
 # CLI for the watcher and the yield timer: `fm-review-turn-lib.sh retry-scan
