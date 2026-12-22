@@ -1954,6 +1954,7 @@ SPAWN_LANE_ADMISSION_LOCK=
 SPAWN_LANE_ADMISSION_LOCK_HELD=0
 SPAWN_RT_ON=0
 SPAWN_RT_REVIEW_OF=
+SPAWN_LANE_ERR=
 SPAWN_TREEHOUSE_ROOT=
 SPAWN_SLOT_CLAIMED=0
 SPAWN_FRESH_ENDPOINT_OPENED=0
@@ -2316,7 +2317,6 @@ spawn_abort_cleanup() {
     SPAWN_LANE_ADMISSION_LOCK_HELD=0
     fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
   fi
-  [ "$status" -eq 0 ] || spawn_review_turn_abort
   if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
     SPAWN_TASK_SET_LOCK_HELD=0
     fm_lock_release "$SPAWN_TASK_SET_LOCK" || true
@@ -2357,22 +2357,34 @@ spawn_abort_cleanup() {
     fi
     fm_lock_release "$SPAWN_TASK_LOCK" || true
   fi
+  # Review turns queue their wakes only here, once every lock is released.
+  if [ "$status" -eq 0 ]; then
+    fm_review_turn_notify_yielded "${ID:-}" "took its turn and started"
+  else
+    spawn_review_turn_abort
+  fi
   return "$status"
 }
 trap spawn_abort_cleanup EXIT
 # A fresh review that held a review turn and exits without its record (any
 # gate, any failure) gives the turn up at once, so the build that yielded to it
-# is retried now (bin/fm-review-turn-lib.sh "ENDING A TURN"). Runs after the
-# locks above are released; costs one file test when no turn exists.
+# is retried now (bin/fm-review-turn-lib.sh "ENDING A TURN"). Runs after every
+# lock above is released, retakes the lane lock for at most 10 s so it can only
+# remove a turn that still names this task (a turn it cannot reach ends by
+# expiry), and costs one file test when no turn exists.
 spawn_review_turn_abort() {
-  local root home
+  local root home lock
   [ "${RELAUNCH:-0}" -eq 0 ] && { [ "${KIND:-}" = ship ] || [ "${KIND:-}" = scout ]; } || return 0
   [ -n "${ID:-}" ] && [ -n "${STATE:-}" ] && [ ! -e "$STATE/$ID.meta" ] || return 0
   root=${SPAWN_LANE_ROOT:-}
   [ -n "$root" ] || root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || return 0
   [ -f "$root/state/review-turns/turn" ] || return 0
   home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 0
-  fm_review_turn_release "$root" "$home" "$ID" || return 0
+  [ "$(fm_review_turn_kv "$root/state/review-turns/turn" task)" = "$ID" ] || return 0
+  lock="$root/state/.lane-admission.lock"
+  fm_lock_acquire_wait_max "$lock" "$FM_REVIEW_TURN_LOCK_WAIT" || return 0
+  fm_review_turn_release "$root" "$home" "$ID" || FM_REVIEW_TURN_RELEASED_HOME=
+  fm_lock_release "$lock" || true
   fm_review_turn_notify_yielded "$ID" "could not start"
 }
 
@@ -4934,9 +4946,23 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
   fi
   SPAWN_LANE_ADMISSION_LOCK_HELD=1
+  # The switch and the clock are read again under the lock: a spawn that
+  # queued for it must not apply a turn past its end or after a switch-off.
+  if [ "$SPAWN_RT_ON" = 1 ]; then
+    fm_review_turns_on "$SPAWN_LANE_ROOT" || SPAWN_RT_ON=0
+    SPAWN_RT_NOW=$(fm_review_turns_now)
+  fi
   SPAWN_LANE_RC=0
-  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-    "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null || SPAWN_LANE_RC=$?
+  if [ "$SPAWN_RT_ON" = 1 ]; then
+    # Keep the refusal's reasons: only measured machine pressure gives a
+    # review priority (fm_review_turn_pressure). Stdout passes through.
+    { SPAWN_LANE_ERR=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null 2>&1 1>&3 3>&-) || SPAWN_LANE_RC=$?; } 3>&1
+    [ -z "$SPAWN_LANE_ERR" ] || printf '%s\n' "$SPAWN_LANE_ERR" >&2
+  else
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null || SPAWN_LANE_RC=$?
+  fi
   case "$SPAWN_LANE_RC" in
     0)
       [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_decide "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_NOW"
@@ -4948,7 +4974,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
           SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
           fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK" || true
         fi
-        fm_review_turn_yield_records "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_NOW"
+        fm_review_turn_after_yield "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
         echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - a check: review-turn-retry $ID notification asks for it again once that turn ends" >&2
         spawn_ledger_capacity_wait reviewer "$FM_REVIEW_TURN_TASK"
         if [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] && [ -e "$FM_REVIEW_TURN_HOME/config/fleet-ledger" ]; then
@@ -4959,7 +4985,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       fi
       ;;
     75)
-      if [ "$SPAWN_RT_ON" = 1 ] && [ -n "$SPAWN_RT_REVIEW_OF" ]; then
+      if [ "$SPAWN_RT_ON" = 1 ] && [ -n "$SPAWN_RT_REVIEW_OF" ] && fm_review_turn_pressure "$SPAWN_LANE_ERR"; then
         fm_review_turn_note_wait "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_REVIEW_OF" "$SPAWN_RT_NOW" || true
       fi
       echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
@@ -8840,7 +8866,6 @@ if [ "$SPAWN_LANE_ADMISSION_LOCK_HELD" = 1 ]; then
   [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_started "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
   SPAWN_LANE_ADMISSION_LOCK_HELD=0
   fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
-  [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_notify_yielded "$ID" "took its turn and started"
 fi
 if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
   # The record is published, so this task is now part of the set a teardown

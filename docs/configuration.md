@@ -1918,26 +1918,31 @@ The switch is the local, gitignored `config/review-turns` in the root home on th
 
 ```text
 on                     # the first line that is not blank or a comment
-turn-seconds 90        # optional: how long a granted turn holds the opening, 10 to 300 (default 90)
+turn-seconds 25        # optional: how long a granted turn holds the opening, 10 to 25 (default 25)
 ```
 
 Any other first line, any other key, a value out of range, or a file that is absent or unreadable turns it off; it never refuses a spawn.
-Every spawn reads the file fresh, so turning it on or off needs no restart of any worker or home.
+Every spawn reads the file fresh, and again once it holds the lane admission lock, so turning it on or off needs no restart of any worker or home.
 It also stops applying by itself at 2027-01-03T23:59Z, whatever the file says.
+The 25-second ceiling keeps the promise below that a build that yielded is asked for again within 30 seconds whatever the review does.
 
 While it is on:
 
-- A fresh ship or scout whose brief has a `Review of:` line and that the lane gate turns away is recorded as waiting, keeping the time of its first such refusal.
-  A project limit, low Claude limits, or a busy admission lock records nothing, because none of them shows machine pressure.
+- A fresh ship or scout whose brief has a `Review of:` line is recorded as waiting when the lane gate turns it away and every reason it gives is a measured reading of a full machine (lanes full, memory, processor load, disk, swap, io, thermal, or an external pressure level).
+  The record keeps the time of the first such refusal.
+  A refusal that names a missing or unreadable reading, a captain reserve, battery power, or a damped budget records nothing, and so do a project limit, low Claude limits, and a busy admission lock, because none of them shows the machine was full.
 - When the lane gate admits a fresh build that has never yielded, and a waiting review is eligible, the oldest such review (earliest first refusal, then home path, then task id) is granted one turn.
+  If the build is itself that oldest review, it simply launches.
   The build defers with exit 75 and stays queued exactly as a capacity deferral does, and the review's home is sent one `check: review-turn <task>` notification asking for it to be dispatched again now.
-- A review is eligible only while its brief still names the same `Review of:` work, the reviewed task's record still exists, the review has not started, its backlog item is queued and neither held nor blocked, its home's watcher is running, and its first refusal is under 24 hours old.
+- A review is eligible only while its brief is unchanged (the same `Review of:` line and the same text), the reviewed task's record still exists with the same pull request and head, the review has not started, its backlog item is queued and neither held nor blocked, its home's watcher is running, and its first refusal is under 24 hours old.
+  The backlog and watcher facts are read again under the admission lock for the review about to be granted.
   Anything that cannot be read counts as not eligible, which leaves ordinary ordering in place.
 - A granted turn lasts `turn-seconds`; the review takes it when its own spawn is admitted, and any other build that asks meanwhile defers.
-  Each waiting review gets one turn ever, and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
-- A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when it expires, when the review is cancelled, held, blocked, or replaced, when its home's watcher is not running (including after a machine restart), and when the switch goes off or the hard end passes.
-  Each build that yielded keeps a small retry record, and once the turn has ended it gets one `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from that home's own watcher within one poll (15 s by default).
-  The retry is then admitted or deferred by the ordinary limits; the longest a build waits is `turn-seconds` plus one poll.
+  A waiting review gets one turn once its home has been sent the notification (two at most when the notification never got through), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
+- A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when the review's brief or reviewed work changes, when the switch goes off or the hard end passes, and otherwise when it expires; a hold or a stopped watcher after the grant lets it run out rather than ending it early.
+  Each build that yielded keeps a small retry record and gets one `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
+  When that timer is lost (a machine restart or a killed spawn), the yielding home's watcher sends the retry at its first poll after the turn's end.
+  The retry is then admitted or deferred by the ordinary limits.
 - Relaunches, secondmates, and starts while no eligible review waits run exactly as before.
 
 `bin/fm-review-turn-lib.sh` owns the records, kept under the root home's `state/review-turns/` and each home's `state/review-turn-yields/` and `state/review-turn-retry/`.
