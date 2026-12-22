@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Usage: fm-offload.sh [--target SSH_ALIAS] [--output NEW_DIR [--result REL_PATH]...]
+# Usage: fm-offload.sh [--target SSH_ALIAS] [--kind tests|build|simulator]
+#                      [--output NEW_DIR [--result REL_PATH]...]
 #                      [--simulator DEVICE_TYPE RUNTIME]
 #                      [--run ID --project NAME --jobs SUMMARY --duration ESTIMATE]
 #                      -- COMMAND [ARG...]
@@ -8,7 +9,8 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: fm-offload.sh [--target SSH_ALIAS] [--output NEW_DIR [--result REL_PATH]...]
+Usage: fm-offload.sh [--target SSH_ALIAS] [--kind tests|build|simulator]
+                     [--output NEW_DIR [--result REL_PATH]...]
                      [--simulator DEVICE_TYPE RUNTIME]
                      [--run ID --project NAME --jobs SUMMARY --duration ESTIMATE]
                      -- COMMAND [ARG...]
@@ -51,13 +53,35 @@ and SIMULATOR_DEVICE_SET_PATH for its private device set; use xcrun simctl
 simulator.png after the check and shuts down only its device. Ordinary errors
 and disconnects trigger cleanup, on wake if the host was asleep. A hard kill
 or host failure can leave scratch; the connection error names the job.
+
+Run record: every run is logged to /Users/Shared/firstmate/offload-runs.jsonl
+(FM_OFFLOAD_RUN_RECORD overrides the path), one file shared by every home on
+this Mac. The folder (mode 755) and file (mode 644) are created on first use,
+readable by every login and writable by the login that runs Firstmate; a
+symlink at the folder, the file or its lock is refused. A run starts when the
+remote host admits the job: a call that ends earlier (approval pause, battery
+refusal, unreachable host, bad argument) writes nothing. Then one JSON line
+with "event":"start" is appended, and one with "event":"end" when the call
+ends normally, fails, or catches HUP, INT or TERM. A hard kill leaves only the
+start line, so an unmatched start is a run still going or one that was killed.
+Both lines carry: record ("fm-offload-run-v1"), event, run_id (the same on
+both lines), home (FM_HOME), task (FM_TASK_ID), project (--project, else the
+task record's project folder name), kind (--kind as given, else "kind not
+given"), mac (the target's label, e.g. stojack or smoak), decided_at_utc,
+started_at_utc and answer (the placement answer acted on; null until Firstmate
+reads one). The end line adds ended_at_utc and exit (the status this call
+returns). Times are UTC, ISO 8601 with a Z. Unknown values are null. The
+command text is never recorded. Each line is appended whole while holding a
+kernel file lock on offload-runs.lock beside the file, so a killed holder
+never leaves it stuck. A record that cannot be written prints one warning and
+never changes the job or its exit status.
 EOF
 }
 
 die() { printf 'fm-offload: %s\n' "$*" >&2; exit 1; }
 output='' device='' runtime='' option_end=0
 target=${FM_OFFLOAD_TARGET:-}
-run='' project='' jobs='' duration=''
+run='' project='' jobs='' duration='' kind=''
 results=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -72,6 +96,9 @@ while [ "$#" -gt 0 ]; do
         --duration) duration=$2 ;;
       esac
       shift 2 ;;
+    --kind)
+      [ "$#" -ge 2 ] && [[ $2 == tests || $2 == build || $2 == simulator ]] || die '--kind needs tests, build or simulator'
+      kind=$2; shift 2 ;;
     --output) [ "$#" -ge 2 ] && [ -n "$2" ] || die '--output needs a new directory'; output=$2; shift 2 ;;
     --result)
       [ "$#" -ge 2 ] || die '--result needs a relative path'
@@ -91,6 +118,7 @@ if [ -z "$target" ]; then
   if [ -n "$device" ]; then target=smoak; else target=stojack-agentz; fi
 fi
 [[ $target =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die 'target must be an SSH host alias'
+decided_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if [ -n "$device" ] || [ "${#results[@]}" -gt 0 ]; then
   [ -n "$output" ] || die '--result and --simulator require --output'
 fi
@@ -100,6 +128,112 @@ if [ -n "$device" ]; then
   done
 fi
 root=$(git rev-parse --show-toplevel) || die 'run this from the job Git worktree'
+
+# Run record (see --help). The lock and append functions are kept separate so
+# a caller can hold one lock across reading the record and appending a line.
+run_record=${FM_OFFLOAD_RUN_RECORD:-/Users/Shared/firstmate/offload-runs.jsonl}
+run_record_lock_fd=''
+run_record_warned=''
+
+run_record_warn() {
+  # One warning per invocation, across the subshell that writes the start line.
+  if [ -n "$run_record_warned" ] && [ -e "$run_record_warned" ]; then return 0; fi
+  if [ -n "$run_record_warned" ]; then : > "$run_record_warned" 2>/dev/null || :; fi
+  printf 'fm-offload: warning: run record not written (%s): %s\n' "$1" "$run_record" >&2
+}
+
+# Create the folder and file if absent; refuse symlinks and non-regular files.
+run_record_prepare() {
+  local dir=${run_record%/*}
+  [ "$dir" != "$run_record" ] && [ -n "$dir" ] || return 1
+  [ ! -L "$dir" ] || return 1
+  if [ ! -e "$dir" ]; then mkdir -m 755 -- "$dir" 2>/dev/null || :; fi
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  local path
+  for path in "$run_record" "${run_record%.jsonl}.lock"; do
+    [ ! -L "$path" ] || return 1
+    if [ ! -e "$path" ]; then ( umask 022; set -C; : > "$path" ) 2>/dev/null || :; fi
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  done
+}
+
+# Take the shared lock on fd 8. The kernel releases it when every copy of the
+# descriptor closes, so a killed holder never leaves it stuck. Start no child
+# process while holding it, or the child keeps the lock alive.
+run_record_lock() {
+  local lock=${run_record%.jsonl}.lock
+  run_record_prepare || return 1
+  exec 8>> "$lock" || return 1
+  run_record_lock_fd=8
+  if command -v lockf >/dev/null 2>&1; then
+    lockf -s -t 10 8 && return 0
+  elif command -v flock >/dev/null 2>&1; then
+    flock -w 10 8 && return 0
+  fi
+  run_record_unlock
+  return 1
+}
+
+run_record_unlock() {
+  if [ -n "$run_record_lock_fd" ]; then exec 8>&-; run_record_lock_fd=''; fi
+}
+
+# Append one whole line; the caller holds the lock.
+run_record_append() {
+  [ -n "$run_record_lock_fd" ] && [ ! -L "$run_record" ] && [ -f "$run_record" ] || return 1
+  printf '%s\n' "$1" >> "$run_record"
+}
+
+json_string() {
+  local s=$1 out='' i c
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  if [[ $s =~ [[:cntrl:]] ]]; then
+    for ((i = 0; i < ${#s}; i++)); do
+      c=${s:i:1}
+      if [[ $c =~ [[:cntrl:]] ]]; then printf -v c '\\u%04x' "'$c"; fi
+      out+=$c
+    done
+    s=$out
+  fi
+  printf '"%s"' "$s"
+}
+json_or_null() { if [ -n "$1" ]; then json_string "$1"; else printf null; fi; }
+
+# The project: --project as given, else the folder name in the task's record.
+run_record_project() {
+  local meta line
+  if [ -n "$project" ]; then printf '%s' "$project"; return 0; fi
+  [ -n "${FM_HOME:-}" ] && [[ ${FM_TASK_ID:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || return 0
+  meta=$FM_HOME/state/$FM_TASK_ID.meta
+  [ -f "$meta" ] && [ -r "$meta" ] || return 0
+  line=$(grep -m1 '^project=' "$meta" 2>/dev/null) || return 0
+  line=${line#project=}
+  line=${line%/}
+  [ -n "$line" ] && printf '%s' "${line##*/}"
+}
+
+# Usage: run_record_line start STARTED | end STARTED ENDED EXIT
+run_record_line() {
+  local line
+  line="{\"record\":\"fm-offload-run-v1\",\"event\":\"$1\",\"run_id\":$(json_string "$run_id")"
+  line+=",\"home\":$(json_or_null "${FM_HOME:-}"),\"task\":$(json_or_null "${FM_TASK_ID:-}")"
+  line+=",\"project\":$(json_or_null "$record_project"),\"kind\":$(json_string "${kind:-kind not given}")"
+  line+=",\"mac\":$(json_string "$label"),\"decided_at_utc\":\"$decided_at\",\"started_at_utc\":\"$2\""
+  if [ "$1" = end ]; then line+=",\"ended_at_utc\":\"$3\",\"exit\":$4"; fi
+  line+=',"answer":null}'
+  printf '%s' "$line"
+}
+
+# Lock, append one line, unlock. Never fails the caller.
+run_record_write() {
+  local line
+  line=$(run_record_line "$@") || { run_record_warn 'could not format the line'; return 0; }
+  if ! run_record_lock; then run_record_warn 'could not open or lock it'; return 0; fi
+  run_record_append "$line" 2>/dev/null || run_record_warn 'could not append'
+  run_record_unlock
+  return 0
+}
 
 require_smoak_approval() {
   local inbox=${FM_TASK_INBOX:-} key record status_file head binding
@@ -262,15 +396,22 @@ esac
 
 local_tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-offload.XXXXXXXX")
 token=${local_tmp##*/}
-active='' uploader='' display='' detector=''
+run_id=offload-$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+record_project=$(run_record_project) || record_project=''
+run_record_warned=$local_tmp/record-warned
+active='' uploader='' display='' detector='' reader=''
 # Invoked by the EXIT trap.
 # shellcheck disable=SC2329
 cleanup() {
+  local rc=$? pid started
   trap '' HUP INT TERM
-  local pid
-  for pid in "$uploader" "$active" "$display" "$detector"; do
+  for pid in "$uploader" "$active" "$reader" "$display" "$detector"; do
     if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi
   done
+  # The end line carries the exit status this call returns.
+  if [ -f "$local_tmp/started" ] && started=$(<"$local_tmp/started"); then
+    run_record_write end "$started" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc"
+  fi
   rm -rf -- "$local_tmp"
 }
 trap cleanup EXIT
@@ -303,7 +444,7 @@ for arg in "$remote_program" fm-offload "$label" "$token" "$bytes" "$device" "$r
   remote_command+=" '$quoted'"
 done
 
-mkfifo "$local_tmp/input" "$local_tmp/stream" "$local_tmp/inspect"
+mkfifo "$local_tmp/input" "$local_tmp/stream" "$local_tmp/inspect" "$local_tmp/reply"
 # Keep input open without a background sleep. SSH detects local interruption
 # as a closed stream on the remote side; no username-wide kill is needed.
 exec 4<> "$local_tmp/input"
@@ -315,13 +456,31 @@ tee "$local_tmp/inspect" < "$local_tmp/stream" 4>&- &
 display=$!
 # The SSH command string is intentionally assembled and quoted on the client.
 # shellcheck disable=SC2029
-ssh "${ssh_options[@]}" "$ssh_host" "$remote_command" < "$local_tmp/input" > "$local_tmp/received" 2> "$local_tmp/stream" 4>&- &
+ssh "${ssh_options[@]}" "$ssh_host" "$remote_command" < "$local_tmp/input" > "$local_tmp/reply" 2> "$local_tmp/stream" 4>&- &
 active=$!
+# The run starts when the remote host admits the job and is about to read it.
+# A refusal before that (battery, unreachable host) leaves no record. Bash reads
+# a FIFO one byte at a time, so the first line is copied byte for byte and the
+# rest, including the results archive, is left to cat.
+(
+  header='' read_status=0
+  IFS= read -r header || read_status=$?
+  if [ "$read_status" = 0 ]; then printf '%s\n' "$header"; else printf '%s' "$header"; fi
+  if [ "$read_status" = 0 ] && [ "$header" = fm-offload-v1 ]; then
+    started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    run_record_write start "$started"
+    printf '%s\n' "$started" > "$local_tmp/started"
+  fi
+  exec cat
+) < "$local_tmp/reply" > "$local_tmp/received" 4>&- &
+reader=$!
 cat "$local_tmp/tree.tar" >&4 &
 uploader=$!
 status=0
 wait "$active" || status=$?
 active=''
+wait "$reader" || :
+reader=''
 kill -TERM "$uploader" 2>/dev/null || :
 wait "$uploader" 2>/dev/null || :
 uploader=''
