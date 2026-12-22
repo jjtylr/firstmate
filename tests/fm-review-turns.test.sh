@@ -689,16 +689,37 @@ test_sender_death_is_bounded_and_once() {
   out=$(retry_scan "$c" beta $((T1 + TURN)))
   assert_contains "$out" "check: review-turn-retry $BUILD" "a dead sender's wake lock stopped the retry"
   assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "the retry was not sent exactly once"
-  c=$(make_case sender-queued)
+  # The sender stamped the record, queued the wake, and died before removing
+  # the record: while the row is queued, and after it was acknowledged.
+  local ack seq
+  for ack in queued acknowledged; do
+    c=$(make_case "sender-$ack")
+    grant_turn "$c"
+    seq=$(cat "$c/beta/state/.wake-queue.seq" 2>/dev/null || echo 0)
+    printf 'sent_seq=%s\n' "$((seq + 1))" >> "$c/beta/state/review-turn-retry/$BUILD"
+    FM_HOME="$c/beta" STATE="$c/beta/state" CONFIG="$c/beta/config" FM_WAKE_QUEUE="$c/beta/state/.wake-queue" \
+      FM_WAKE_QUEUE_LOCK="$c/beta/state/.wake-queue.lock" bash -c '. "$1"; fm_wake_append check "review-turn-retry:$2" "check: review-turn-retry $2: ended (the turn expired; turn $3); dispatch it again now"' \
+      _ "$ROOT/bin/fm-wake-lib.sh" "$BUILD" "$(kv "$c/beta/state/review-turn-retry/$BUILD" turn_id)" >/dev/null 2>&1
+    assert_equals "$((seq + 1))" "$(cat "$c/beta/state/.wake-queue.seq")" "the fixture's wake did not take the stamped sequence"
+    if [ "$ack" = acknowledged ]; then
+      awk -F '\t' '$4 != k' k="review-turn-retry:$BUILD" "$c/beta/state/.wake-queue" > "$c/q" && mv "$c/q" "$c/beta/state/.wake-queue"
+      assert_equals 0 "$(retry_wakes "$c/beta" "$BUILD")" "the fixture did not acknowledge the retry"
+    fi
+    retry_scan "$c" beta $((T1 + TURN)) >/dev/null
+    assert_equals "$((seq + 1))" "$(cat "$c/beta/state/.wake-queue.seq")" "a retry already queued ($ack) was queued again"
+    assert_absent "$c/beta/state/review-turn-retry/$BUILD" "the record of a retry already queued ($ack) was kept"
+  done
+  # The sender stamped the record and died before queuing: it is queued once.
+  c=$(make_case sender-stamped)
   grant_turn "$c"
-  # The sender queued the wake and died before removing the record.
-  FM_HOME="$c/beta" STATE="$c/beta/state" CONFIG="$c/beta/config" FM_WAKE_QUEUE="$c/beta/state/.wake-queue" \
-    FM_WAKE_QUEUE_LOCK="$c/beta/state/.wake-queue.lock" bash -c '. "$1"; fm_wake_append check "review-turn-retry:$2" "check: review-turn-retry $2: ended (the turn expired; turn $3); dispatch it again now"' \
-    _ "$ROOT/bin/fm-wake-lib.sh" "$BUILD" "$(kv "$c/beta/state/review-turn-retry/$BUILD" turn_id)" >/dev/null 2>&1
+  seq=$(cat "$c/beta/state/.wake-queue.seq" 2>/dev/null || echo 0)
+  printf 'sent_seq=%s\n' "$((seq + 1))" >> "$c/beta/state/review-turn-retry/$BUILD"
   retry_scan "$c" beta $((T1 + TURN)) >/dev/null
-  assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry already queued was queued again"
-  assert_absent "$c/beta/state/review-turn-retry/$BUILD" "the record of a retry already queued was kept"
-  pass "a sender that died holding the wake lock is reclaimed by the next check, and one that died after queuing the retry is not queued again"
+  assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry stamped but never queued was not queued"
+  retry_scan "$c" beta $((T1 + TURN + 1)) >/dev/null
+  assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "a retry stamped but never queued was queued twice"
+  assert_absent "$c/beta/state/review-turn-retry/$BUILD" "a sent retry kept its record"
+  pass "a sender that died holding the wake lock is reclaimed by the next check; one that died after queuing the retry is not queued again, whether its wake is still queued or already acknowledged; one that died before queuing it is queued once"
 }
 
 # Another review's abort, or a spawn that queued for the lane lock, cannot act

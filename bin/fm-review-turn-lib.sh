@@ -50,16 +50,20 @@
 #   <home>/state/review-turn-yields/<task>  a build that yielded: turn_id=,
 #     at=, review=. A build yields to at most one turn; removed when it starts.
 #   <home>/state/review-turn-retry/<task>  the yielded build's retry: turn_id=,
-#     due= (the turn's ends_at), review=.
+#     due= (the turn's ends_at), review=. It and a prompt gain sent_seq= while
+#     their wake is being queued (ONCE-ONLY WAKES).
 # A grant writes the yield, retry, prompt, and spent records before the turn
 # itself, all under the lane lock, so a spawn killed at any point leaves the
 # build's retry durable; a failed write grants nothing and the build launches.
 #
 # ONCE-ONLY WAKES. The owning home's `check: review-turn` prompt and the yielded
 # home's `check: review-turn-retry` are queued under that home's own wake-queue
-# lock: the record is re-read, a row already queued for the same turn is not
-# queued again (a sender that died after queuing it), and the record is removed
-# before the lock is released. A dead sender's lock is reclaimed by the next.
+# lock: the record is re-read, stamped with the wake sequence it is about to
+# take (sent_seq=), the wake is queued, and the record is removed before the
+# lock is released. A sender that died after queuing leaves the stamp, and the
+# next sender skips the wake when the row is still queued or that sequence was
+# issued and acknowledged since (fm_review_turn_wake_once). A dead sender's
+# lock is reclaimed by the next.
 #
 # ELIGIBILITY of a waiting review for a grant, all read fresh under the lane
 # lock: the brief exists with the same `Review of:` fact and checksum; the task
@@ -107,6 +111,7 @@ FM_REVIEW_TURN_LIB_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/
 FM_REVIEW_TURN_MAX_WAIT_AGE=86400
 FM_REVIEW_TURN_MAX_GRANTS=2
 FM_REVIEW_TURN_LOCK_WAIT=10
+FM_REVIEW_TURN_WAKE_LOCK_WAIT=5
 
 fm_review_turns_now() {
   if [ -n "${FM_REVIEW_TURNS_NOW_FILE:-}" ] && [ -f "$FM_REVIEW_TURNS_NOW_FILE" ]; then
@@ -473,20 +478,57 @@ fm_review_turn_notify_yielded() {
   FM_REVIEW_TURN_RELEASED_HOME='' FM_REVIEW_TURN_RELEASED_TASK=''
 }
 
+# fm_review_turn_wake_seq_locked: the highest wake sequence this home has
+# issued, under its wake-queue lock (the counter, or a higher queued row).
+fm_review_turn_wake_seq_locked() {
+  local seq
+  seq=$(cat "$STATE/.wake-queue.seq" 2>/dev/null) || seq=0
+  case "$seq" in ''|*[!0-9]*) seq=0 ;; esac
+  [ -e "$FM_WAKE_QUEUE" ] || { printf '%s\n' "$((10#$seq))"; return 0; }
+  seq=$(awk -F '\t' -v n="$seq" '
+    function digits(v) { sub(/^0+/, "", v); return v }
+    NF >= 5 && $2 ~ /^[0-9]+$/ {
+      a = digits($2); b = digits(n)
+      if (length(a) > length(b) || (length(a) == length(b) && ("" a) > ("" b))) n = $2
+    }
+    END { print n }' "$FM_WAKE_QUEUE" 2>/dev/null) || return 1
+  case "$seq" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$((10#$seq))"
+}
+
 # fm_review_turn_wake_once <home> <key> <payload> <needle> <record>: under that
-# home's wake-queue lock (waited for at most 10 s, holding no other lock),
-# queue one check wake while <record> still exists, unless a row for the same
-# key already carries <needle>, then remove <record>. 1 when the record is
-# gone or nothing could be queued.
+# home's wake-queue lock (waited for at most FM_REVIEW_TURN_WAKE_LOCK_WAIT s,
+# holding no other lock), queue one check wake while <record> still exists,
+# then remove <record>. 1 when the record is gone or nothing could be queued.
+# Exactly once, even across a sender's death: before queuing, the record is
+# rewritten with sent_seq=<the sequence the wake will take>. A later sender
+# that finds sent_seq skips the wake when a row for the key carries <needle>
+# or the home has since issued that sequence (queued, then acknowledged), and
+# only queues it when that sequence was never issued.
 fm_review_turn_wake_once() {
   local FM_HOME=$1 STATE="$1/state" CONFIG="$1/config"
   local FM_WAKE_QUEUE="$1/state/.wake-queue" FM_WAKE_QUEUE_LOCK="$1/state/.wake-queue.lock"
-  local key=$2 payload=$3 needle=$4 record=$5 status=0
-  fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" "$FM_REVIEW_TURN_LOCK_WAIT" || return 1
+  local key=$2 payload=$3 needle=$4 record=$5 status=0 sent seq body
+  fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" "$FM_REVIEW_TURN_WAKE_LOCK_WAIT" || return 1
   if [ ! -f "$record" ]; then
     status=1
-  elif ! fm_wake_queued_carries_locked check "$key" "$needle"; then
-    fm_wake_append_locked check "$key" "$payload" >/dev/null 2>&1 || status=1
+  elif fm_wake_queued_carries_locked check "$key" "$needle"; then
+    :
+  elif ! seq=$(fm_review_turn_wake_seq_locked); then
+    status=1
+  else
+    sent=$(fm_review_turn_kv "$record" sent_seq)
+    case "$sent" in ''|*[!0-9]*) sent='' ;; esac
+    if [ -z "$sent" ] || [ "$seq" -lt "$((10#$sent))" ]; then
+      body=$(grep -v '^sent_seq=' "$record" 2>/dev/null) || body=
+      if ! printf '%s\nsent_seq=%s\n' "$body" "$((seq + 1))" | fm_review_turn_write "$record"; then
+        status=1
+      elif ! fm_wake_append_locked check "$key" "$payload" >/dev/null 2>&1; then
+        # Not queued: the next sender must try again, not take it as sent.
+        printf '%s\n' "$body" | fm_review_turn_write "$record" || true
+        status=1
+      fi
+    fi
   fi
   [ "$status" -ne 0 ] || rm -f "$record" 2>/dev/null || true
   fm_lock_release "$FM_WAKE_QUEUE_LOCK" || true
