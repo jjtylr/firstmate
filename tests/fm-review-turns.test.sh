@@ -30,7 +30,7 @@ TMP_ROOT=$(fm_test_tmproot fm-review-turns)
 DEFER_EXIT=75
 T0=1797904231   # 2026-12-22T01:50:31Z, the review's first refusal
 T1=$((T0 + 377)) # 2026-12-22T01:56:48Z, the fresh build's start
-TURN=25          # the default turn-seconds
+TURN=20          # the default turn-seconds
 SLEEPERS="$TMP_ROOT/.sleepers"
 REV=job-31       # alpha's review
 REVD=job-30      # the work it reviews, with a ready pull request
@@ -484,10 +484,11 @@ test_no_priority_without_machine_pressure_evidence() {
 
 test_off_expired_and_malformed_change_nothing() {
   local c rc out label
-  for label in off expired malformed padded-too-long; do
+  for label in off expired malformed over-ceiling padded-too-long; do
     case "$label" in
       off) c=$(make_case "$label" off) ;;
       malformed) c=$(make_case "$label" "$(printf 'on\nturn-seconds 5')") ;;
+      over-ceiling) c=$(make_case "$label" "$(printf 'on\nturn-seconds 21')") ;;
       padded-too-long) c=$(make_case "$label" "$(printf 'on\nturn-seconds 090')") ;;
       expired) c=$(make_case "$label") ;;
     esac
@@ -505,7 +506,7 @@ test_off_expired_and_malformed_change_nothing() {
   c=$(make_case padded "$(printf 'on\nturn-seconds 012')")
   grant_turn "$c"
   assert_equals "$((T1 + 12))" "$(kv "$(turn_file "$c")" ends_at)" "turn-seconds 012 must grant a 12-second turn"
-  pass "with the switch off, malformed, out of range (090 included), or past 2027-01-03T23:59Z a refused review writes nothing and the build starts as before; 012 reads as 12 seconds"
+  pass "with the switch off, malformed, out of range (21, the first past the 20 s ceiling, and 090 included), or past 2027-01-03T23:59Z a refused review writes nothing and the build starts as before; 012 reads as 12 seconds"
 }
 
 test_reviewer_refused_build_retried_within_30s() {
@@ -536,13 +537,19 @@ test_reviewer_refused_build_retried_within_30s() {
   assert_absent "$(turn_file "$c")" "a review refused by its project limit kept its turn"
   assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "the yielded build was not retried after a project-limit refusal"
   # The review's home never dispatches it, and when it does its spawn sits on
-  # the lane lock: the yield timer still asks for the build within 30 s.
-  c=$(make_case timer "$(printf 'on\nturn-seconds 10')")
+  # the lane lock, while another process holds the yielding home's wake-queue
+  # lock past the turn's end: with the default turn the yield timer still asks
+  # for the build within 30 s of its yield.
+  c=$(make_case timer)
   refuse_review_at_t0 "$c"
   open_one "$c"
   started=$(date +%s)
   rc=0; out=$(FM_REVIEW_TURN_TIMER=1 spawn_in "$c" beta "$BUILD" "$T1") || rc=$?
   assert_queued "$c/beta" "$BUILD" "$rc" "$out" "the build that yields with the timer on"
+  assert_equals "$((T1 + TURN))" "$(kv "$(turn_file "$c")" ends_at)" "the timer case must use the default $TURN s turn"
+  FM_STATE_OVERRIDE="$c/beta/state" bash -c '. "$1"; fm_lock_try_acquire "$2" || exit 1; sleep "$3"; fm_lock_release "$2"' \
+    _ "$ROOT/bin/fm-wake-lib.sh" "$c/beta/state/.wake-queue.lock" "$((started + TURN + 4 - $(date +%s)))" >/dev/null 2>&1 &
+  printf '%s\n' "$!" >> "$SLEEPERS"
   hold_lock "$c/root/state/.lane-admission.lock"
   ( FM_REVIEW_TURNS_NOW_FILE="$c/clock" spawn_in "$c" alpha "$REV" "$T1" > "$c/review.out" 2>&1; echo $? > "$c/review.rc" ) &
   local review_pid=$!
@@ -552,9 +559,10 @@ test_reviewer_refused_build_retried_within_30s() {
     sleep 0.1
   done
   assert_equals 1 "$(retry_wakes "$c/beta" "$BUILD")" "the timer did not ask for the yielded build"
-  [ "$(($(date +%s) - started))" -le 30 ] || fail "the timer's retry came after 30 s: $(($(date +%s) - started)) s"
+  # The turn, then at most 5 s for the wake-queue lock, and a second of slack.
+  [ "$(($(date +%s) - started))" -le "$((TURN + 6))" ] || fail "the timer's retry came after $((TURN + 6)) s: $(($(date +%s) - started)) s"
   assert_contains "$(cat "$c/beta/state/.wake-queue")" "the turn expired" "the timer's retry must say the turn expired"
-  printf '%s\n' "$((T1 + 11))" > "$c/clock"
+  printf '%s\n' "$((T1 + TURN + 1))" > "$c/clock"
   release_lock
   wait "$review_pid" 2>/dev/null || true
   [ "$(cat "$c/review.rc")" = 0 ] || [ "$(cat "$c/review.rc")" = "$DEFER_EXIT" ] || fail "the late review's spawn failed: $(cat "$c/review.out")"

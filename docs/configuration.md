@@ -1918,13 +1918,13 @@ The switch is the local, gitignored `config/review-turns` in the root home on th
 
 ```text
 on                     # the first line that is not blank or a comment
-turn-seconds 25        # optional: how long a granted turn holds the opening, 10 to 25 (default 25)
+turn-seconds 20        # optional: how long a granted turn holds the opening, 10 to 20 (default 20)
 ```
 
 Any other first line, any other key, a value out of range, or a file that is absent or unreadable turns it off; it never refuses a spawn.
 Every spawn reads the file fresh, and again once it holds the lane admission lock, so turning it on or off needs no restart of any worker or home.
 It also stops applying by itself at 2027-01-03T23:59Z, whatever the file says.
-The 25-second ceiling keeps the promise below that a build that yielded is asked for again within 30 seconds whatever the review does.
+The 20-second ceiling keeps the promise below that a build that yielded is asked for again within 30 seconds whatever the review does: the turn, then at most 5 seconds waiting for the yielding home's notification queue.
 
 While it is on:
 

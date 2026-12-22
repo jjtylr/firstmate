@@ -9,8 +9,8 @@
 # SWITCH. config/review-turns in the local root home (fm_firstmate_root_home),
 # so one file governs every home on this machine. Its first line that is
 # neither blank nor a comment must be `on`; any later line may be
-# `turn-seconds <N>` with 10 <= N <= 25 (default 25), so a build that yields is
-# asked again within 30 s whatever the review does. An absent, unreadable, or
+# `turn-seconds <N>` with 10 <= N <= 20 (default 20), so a build that yields is
+# asked again within 30 s whatever the review does (ENDING A TURN). An absent, unreadable, or
 # otherwise malformed file is off, never a refusal. Every spawn reads it fresh,
 # and again once it holds the lane lock, so switching off needs no restart. At
 # or after FM_REVIEW_TURNS_HARD_END (2027-01-03T23:59:00Z) the feature is off
@@ -86,7 +86,7 @@
 # holds by its file facts; a hold or a stopped watcher after the grant does not
 # end it early, since prompting the owner can itself stop that watcher.
 #
-# ENDING A TURN, and the yielded build's retry (T = turn-seconds <= 25):
+# ENDING A TURN, and the yielded build's retry (T = turn-seconds <= 20):
 #   taken      the review's record is published: its spawn removes the turn
 #              under the lane lock and, once every lock is released, sends the
 #              retry at once.
@@ -97,11 +97,14 @@
 #   anything else - cancelled, held, replaced, owner dead, the machine
 #              restarted, expired, switched off or past the hard end - is
 #              bounded by expiry: the yielding spawn leaves a one-shot timer
-#              that runs `retry-scan` at ends_at, and the yielding home's
-#              watcher runs the same scan when a retry record is due (after a
-#              restart, or when the timer died).
-# So a yielded build is asked again within T + 1 s (30 s), or within one
-# watcher poll after that when its timer was lost. The lane lock is never held
+#              that sleeps until ends_at and runs `retry-scan` with the clock
+#              pinned there, and the yielding home's watcher runs the same scan
+#              when a retry record is due (after a restart, or when the timer
+#              died).
+# The timer's scan waits at most FM_REVIEW_TURN_WAKE_LOCK_WAIT (5 s) for the
+# home's wake-queue lock, so a yielded build is asked again within T + 5 s plus
+# a few file reads (at most about 26 s), or within one watcher poll after
+# that when its timer was lost or the lock stayed busy. The lane lock is never held
 # across a wake append or a lock wait; it covers file reads and writes and, at
 # a grant, one bounded backlog read of the review being granted.
 
@@ -126,7 +129,7 @@ fm_review_turns_now() {
 # fm_review_turns_on <root-home>: 0 when the switch is on and the hard end has
 # not passed; sets FM_REVIEW_TURN_SECONDS.
 fm_review_turns_on() {
-  local file="$1/config/review-turns" line seen=0 now secs=25
+  local file="$1/config/review-turns" line seen=0 now secs=20
   FM_REVIEW_TURN_SECONDS=
   [ -f "$file" ] && [ -r "$file" ] || return 1
   now=$(fm_review_turns_now)
@@ -149,7 +152,7 @@ fm_review_turns_on() {
         case "$secs" in ''|*[!0-9]*) return 1 ;; esac
         [ "${#secs}" -le 3 ] || return 1
         secs=$((10#$secs))
-        [ "$secs" -ge 10 ] && [ "$secs" -le 25 ] || return 1
+        [ "$secs" -ge 10 ] && [ "$secs" -le 20 ] || return 1
         ;;
       *) return 1 ;;
     esac
@@ -617,9 +620,10 @@ fm_review_turn_after_yield() {
   local root=$1 home=$2 task=$3 delay
   [ "${FM_REVIEW_TURN_GRANTED:-0}" != 1 ] || fm_review_turn_send_prompt "$root" "$FM_REVIEW_TURN_ID" "$(fm_review_turns_now)" || true
   [ "${FM_REVIEW_TURN_TIMER:-1}" = 1 ] && [ -n "$FM_REVIEW_TURN_LIB_DIR" ] || return 0
-  delay=$((FM_REVIEW_TURN_ENDS - $(fm_review_turns_now) + 1))
-  [ "$delay" -ge 1 ] || delay=1
-  [ "$delay" -le 31 ] || delay=31
+  # Sleep exactly to the turn's end; the scan reads the clock pinned there.
+  delay=$((FM_REVIEW_TURN_ENDS - $(fm_review_turns_now)))
+  [ "$delay" -ge 0 ] || delay=0
+  [ "$delay" -le 20 ] || delay=20
   # shellcheck disable=SC2016 # the timer's script expands its own arguments.
   FM_REVIEW_TURNS_NOW_FILE='' FM_REVIEW_TURNS_NOW=$FM_REVIEW_TURN_ENDS nohup bash -c 'sleep "$1"; exec "$2" retry-scan "$3"' _ \
     "$delay" "$FM_REVIEW_TURN_LIB_DIR/fm-review-turn-lib.sh" "$home" </dev/null >/dev/null 2>&1 &
