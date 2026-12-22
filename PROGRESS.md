@@ -102,7 +102,7 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 ## Done when
 
 - [x] 1. One turn under pressure
-- [ ] 2. No stranded work
+- [x] 2. No stranded work
 
 ## Sessions
 
@@ -110,6 +110,10 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 - Session 2 (plan only): put the plan under a `## Plan` heading so each item's entry and `Test:` line are found there; rechecked the named functions and line numbers in `bin/fm-spawn.sh`, `bin/fm-wake-lib.sh` and `bin/fm-dispatch-facts-lib.sh`; nothing built.
 - Session 3 (item 1, claude-opus-5-5): built `bin/fm-review-turn-lib.sh` (switch, hard end, waiting records, eligibility, decision, grant, yield, owning-home prompt) and wired it into `bin/fm-spawn.sh`'s lane-capacity block and its record publication; documented it in `docs/configuration.md` "Review turns", `docs/fleet-ledger.md`'s `fm:capacity` row and fm-spawn's header; `tests/fm-review-turns.test.sh` passes all five item 1 cases (about 2 minutes).
   Also run once and passing: `tests/fm-lane-capacity-integration.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-fleet-ledger.test.sh`; `bin/fm-lint.sh` on the three changed scripts is clean.
+
+- Session 4 (item 2, claude-opus-5-5): built turn endings and retries: the review's spawn gives its turn up on start or on any exit without a record (`spawn_review_turn_abort` in fm-spawn's EXIT path, after its locks are released) and retries the build that granted it at once; `fm-review-turn-lib.sh retry-scan <home>` (the library is now also a small command) sends each yielded build's retry once its turn has ended, run by the yielding home's watcher each poll while it holds a retry record (`review_turn_retry_tick` in `bin/fm-watch.sh`).
+  `tests/fm-review-turns.test.sh` passes all eleven cases (item 1's five and item 2's six, 7 min 21 s; the ten races saw 15 yields); `bin/fm-lint.sh` on the four changed files is clean.
+  Also run once and passing: `tests/fm-lane-capacity-integration.test.sh` (5 cases), `tests/fm-project-capacity.test.sh` (27 cases). `bin/fm-doc-audience-check.sh` flags only this notes file, which is unclassified by design.
 
 ## Decisions made while building
 
@@ -119,10 +123,21 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 - Item 1. The yielding build's deferral says "dispatch it again once that turn ends"; item 2 adds the watcher's `review-turn-retry` notification and should then name it in that line and in `docs/configuration.md`.
 - Item 1. Turn liveness under the lane lock re-reads only file facts; backlog and watcher facts come from the list read before the lock (`fm_review_turn_prepare`), and a turn whose review is not on that list counts as ended. Item 2 still owns everything that happens when a turn ends (retry wakes, the review's own refusal or failure on its EXIT path).
 
+- Item 2. A retry is sent once: whoever first renames the retry record to `<task>.claimed.<pid>` queues the wake and removes it; a claim over a minute old (the sender died mid-send, or the machine restarted) is put back by the next scan. Reason: the review's spawn and the yielding home's watcher can both see the turn end at once, and a duplicate retry would dispatch twice.
+- Item 2. The turn records only the build that granted it, so "taken" and "could not start" retry that build at once; any other build that yielded to the same live turn is retried by its own watcher's next poll (within 15 s). Reason: no list of yielders in a shared file, so no read-modify-write under contention.
+- Item 2. "If the reviewer cannot start" is read as the review's spawn exiting without its record (any refusal or failure, checked: lane gate and project limit). If the review's home never dispatches it at all, the build waits the turn (90 s default) plus one poll; the 30 s bound applies to a start that fails.
+- Item 2. The watcher runs the scan as a bounded subprocess (`fm_run_timed 20`), not by sourcing more libraries into the watcher, and only while `state/review-turn-retry/` holds a file; otherwise the cost is one directory test.
+- Item 2. When a retry is sent, the yielding build's ledger wait goes back to `capacity` (origin: the review), recording when the turn ended; the wake line says why (taken, could not start, expired, held or blocked, cancelled or replaced, owner not running, off).
+- Item 2. The rollback proof unpacks the merge base's `bin/` with `git archive` into the test's temporary directory (no worktree) and runs that fm-spawn over a home holding every new record; it skips itself once the merge base already has review turns.
+- Item 2. Yield records (`state/review-turn-yields/<task>`) of a build that is cancelled before it ever starts are left behind; they are inert (they only stop that task yielding again).
+
 ## Tried and failed
 
 - Item 1. The fake watcher's background `sleep` inherited the fixture's stdout, so `c=$(make_case ...)` waited for it forever; it now redirects its output.
 
+- Item 2. The retry-scan command first failed every backlog read because `fm-backlog-transition-lib.sh` needs `fm-tasks-axi-lib.sh` sourced first.
+- Item 2. The restart case first lost its retry: a claim left by a sender that died was never returned, so the scan now returns claims over a minute old.
+
 ## Last good commit
 
-The commit that ticks item 1 (session 3); `git log` on this branch names it "Give a waiting review one turn before a fresh build".
+The commit that ticks item 2 (session 4); `git log` on this branch names it "End review turns cleanly and retry the builds that yielded".

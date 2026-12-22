@@ -28,7 +28,11 @@
 #   <home>/state/review-turn-yields/<task>  a build that yielded: turn_id=, at=.
 #     A build yields to at most one turn; removed when it starts.
 #   <home>/state/review-turn-retry/<task>  the yielded build's retry: turn_id=,
-#     due= (the turn's ends_at).
+#     due= (the turn's ends_at), review= (the review it yielded to). Whoever
+#     first renames it to <task>.claimed.<pid> sends that home's one
+#     `check: review-turn-retry <task>` wake and removes it, so a retry is
+#     sent once; a claim over a minute old (its sender died mid-send) is
+#     returned by the next scan.
 #
 # ELIGIBILITY of a waiting review. File facts (cheap, re-checked under the lane
 # lock): the brief exists and its `Review of:` fact equals review_of; the task
@@ -46,9 +50,30 @@
 # grants the oldest eligible waiting review (earliest deferred_at, then home
 # path, then task id) a turn and yields; otherwise it launches as before.
 # A turn is live while now < ends_at and its review is still eligible.
+#
+# ENDING A TURN, and the yielded build's retry (T = turn-seconds, P = the
+# yielding home's watcher poll):
+#   taken      the review's record is published: its spawn removes the turn
+#              under the lane lock and, once the lock is released, sends the
+#              retry at once.
+#   refused    the review's spawn, holding the turn, exits without a record
+#              (any gate, any failure): its EXIT path removes the turn, keeps
+#              the wait's turn= so no second turn is granted, and sends the
+#              retry at once.
+#   cancelled, held, replaced, owner dead (its watcher is not healthy), the
+#   machine restarted (ends_at passed or the owner's watcher not yet up),
+#   expired (now >= ends_at), switched off or past the hard end: the turn reads
+#              ended to every reader. The yielding home's watcher runs
+#              `fm-review-turn-lib.sh retry-scan <home>` each poll while it holds
+#              a retry record, and sends the retry within P; a contender under
+#              the lane lock removes the ended turn file.
+# The longest a yielded build waits is T + P, when the review's home never
+# dispatches it. The lane lock is never held across a wake, a backlog read, or
+# a watcher check.
 
 # shellcheck disable=SC2034 # the FM_REVIEW_TURN_* results are read by bin/fm-spawn.sh, and the wake bindings by fm_wake_append.
 FM_REVIEW_TURNS_HARD_END=1799020740
+FM_REVIEW_TURN_LIB_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || FM_REVIEW_TURN_LIB_DIR=
 FM_REVIEW_TURN_MAX_WAIT_AGE=86400
 
 fm_review_turns_now() {
@@ -265,13 +290,113 @@ fm_review_turn_decide() {
 
 # fm_review_turn_started <root> <home> <task>: this task's record is published;
 # its wait and yield records go, and a turn naming it is used up.
+# A turn it held is captured for fm_review_turn_notify_yielded, which runs
+# once the lane lock is released.
 fm_review_turn_started() {
-  local root=$1 home=$2 task=$3 turn="$1/state/review-turns/turn"
+  local root=$1 home=$2 task=$3
   rm -f "$(fm_review_turn_wait_path "$root" "$home" "$task")" "$home/state/review-turn-yields/$task" 2>/dev/null || true
-  if [ -f "$turn" ] && [ "$(fm_review_turn_kv "$turn" home)" = "$home" ] &&
-    [ "$(fm_review_turn_kv "$turn" task)" = "$task" ]; then
-    rm -f "$turn" 2>/dev/null || true
+  fm_review_turn_release "$root" "$home" "$task" || true
+}
+
+# fm_review_turn_release <root> <home> <task>: when the turn names this task,
+# remove it and keep who yielded to it in FM_REVIEW_TURN_RELEASED_* (the wait's
+# turn= stays, so the review never gets a second turn). 1 when it held none.
+fm_review_turn_release() {
+  local root=$1 home=$2 task=$3 turn="$1/state/review-turns/turn"
+  FM_REVIEW_TURN_RELEASED_ID='' FM_REVIEW_TURN_RELEASED_HOME='' FM_REVIEW_TURN_RELEASED_TASK=''
+  [ -f "$turn" ] || return 1
+  [ "$(fm_review_turn_kv "$turn" home)" = "$home" ] && [ "$(fm_review_turn_kv "$turn" task)" = "$task" ] || return 1
+  FM_REVIEW_TURN_RELEASED_ID=$(fm_review_turn_kv "$turn" turn_id)
+  FM_REVIEW_TURN_RELEASED_HOME=$(fm_review_turn_kv "$turn" yielded_home)
+  FM_REVIEW_TURN_RELEASED_TASK=$(fm_review_turn_kv "$turn" yielded_task)
+  rm -f "$turn" 2>/dev/null || true
+}
+
+# fm_review_turn_notify_yielded <review task> <why>: after every lock is
+# released, send the build that yielded to the released turn its retry.
+fm_review_turn_notify_yielded() {
+  [ -n "${FM_REVIEW_TURN_RELEASED_HOME:-}" ] && [ -n "${FM_REVIEW_TURN_RELEASED_TASK:-}" ] || return 0
+  fm_review_turn_send_retry "$FM_REVIEW_TURN_RELEASED_HOME" "$FM_REVIEW_TURN_RELEASED_TASK" \
+    "$FM_REVIEW_TURN_RELEASED_ID" "review $1 $2" >/dev/null || true
+  FM_REVIEW_TURN_RELEASED_HOME='' FM_REVIEW_TURN_RELEASED_TASK=''
+}
+
+# fm_review_turn_send_retry <home> <task> <turn_id> <why>: claim the build's
+# retry record (one rename, so the retry is sent once) and queue that home's
+# `check: review-turn-retry` wake; prints the wake line. 1 when the record is
+# gone, names another turn, or was claimed by another sender.
+fm_review_turn_send_retry() {
+  local home=$1 task=$2 id=$3 why=$4 file="$1/state/review-turn-retry/$2" claimed line review
+  [ -f "$file" ] || return 1
+  [ -z "$id" ] || [ "$(fm_review_turn_kv "$file" turn_id)" = "$id" ] || return 1
+  claimed="$file.claimed.$$"
+  mv "$file" "$claimed" 2>/dev/null || return 1
+  review=$(fm_review_turn_kv "$claimed" review)
+  line="check: review-turn-retry $task: the review turn it yielded to has ended ($why); dispatch it again now"
+  if ! fm_review_turn_wake "$home" "review-turn-retry:$task" "$line"; then
+    mv -f "$claimed" "$file" 2>/dev/null || true
+    return 1
   fi
+  rm -f "$claimed" 2>/dev/null || true
+  if [ -e "$home/config/fleet-ledger" ] && [ -n "${FM_REVIEW_TURN_LIB_DIR:-}" ]; then
+    FM_HOME=$home FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config" \
+      "$FM_REVIEW_TURN_LIB_DIR/fm-fleet-ledger.sh" waiting "$task" fm:capacity capacity ${review:+--origin "$review"} >/dev/null 2>&1 || true
+  fi
+  printf '%s\n' "$line"
+}
+
+# fm_review_turn_end_why <root> <turn_id> <now>: 0 with the reason on stdout
+# when that turn has ended for every reader; 1 while it is live.
+fm_review_turn_end_why() {
+  local root=$1 id=$2 now=$3 turn="$1/state/review-turns/turn" ends home task wait
+  fm_review_turns_on "$root" || { printf 'review turns are off\n'; return 0; }
+  if [ ! -f "$turn" ] || [ "$(fm_review_turn_kv "$turn" turn_id)" != "$id" ]; then
+    printf 'the turn was taken or cleared\n'
+    return 0
+  fi
+  ends=$(fm_review_turn_kv "$turn" ends_at)
+  case "$ends" in ''|*[!0-9]*) printf 'the turn record is unreadable\n'; return 0 ;; esac
+  [ "$now" -lt "$ends" ] || { printf 'the turn expired\n'; return 0; }
+  home=$(fm_review_turn_kv "$turn" home)
+  task=$(fm_review_turn_kv "$turn" task)
+  wait=$(fm_review_turn_wait_path "$root" "$home" "$task")
+  if [ "$(fm_review_turn_kv "$wait" turn)" != "$id" ] || ! fm_review_turn_files_ok "$wait" "$now"; then
+    printf 'review %s was cancelled, replaced, or started\n' "$task"
+    return 0
+  fi
+  fm_review_turn_live_ok "$wait" || {
+    printf 'review %s is held or blocked, or its home is not running\n' "$task"
+    return 0
+  }
+  return 1
+}
+
+# fm_review_turn_retry_scan <home> <now>: the yielding home's per-poll check.
+# For each retry record whose turn has ended, send its retry. Prints each wake
+# line sent. A home whose root cannot be resolved reads every turn as ended,
+# which restores ordinary ordering.
+fm_review_turn_retry_scan() {
+  local home=$1 now=$2 root file task id why
+  [ -d "$home/state/review-turn-retry" ] || return 0
+  root=$(fm_firstmate_root_home "$home" 2>/dev/null) || root=
+  # A claim over a minute old belongs to a sender that died before its wake
+  # (a crash or restart mid-send); it goes back to be sent here.
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    [ -e "${file%.claimed.*}" ] || mv "$file" "${file%.claimed.*}" 2>/dev/null || true
+  done < <(find "$home/state/review-turn-retry" -maxdepth 1 -type f -name '*.claimed.*' -mmin +1 2>/dev/null)
+  for file in "$home/state/review-turn-retry"/*; do
+    [ -f "$file" ] || continue
+    case "$file" in *.tmp.*|*.claimed.*) continue ;; esac
+    task=${file##*/}
+    id=$(fm_review_turn_kv "$file" turn_id) || continue
+    if [ -n "$root" ]; then
+      why=$(fm_review_turn_end_why "$root" "$id" "$now") || continue
+    else
+      why='its root home cannot be resolved'
+    fi
+    fm_review_turn_send_retry "$home" "$task" "$id" "$why" || true
+  done
 }
 
 fm_review_turn_iso() {  # <epoch>
@@ -284,7 +409,7 @@ fm_review_turn_yield_records() {
   local home=$1 task=$2 now=$3 owner=$FM_REVIEW_TURN_HOME review=$FM_REVIEW_TURN_TASK since=''
   [ -f "$home/state/review-turn-yields/$task" ] ||
     printf 'turn_id=%s\nat=%s\n' "$FM_REVIEW_TURN_ID" "$now" | fm_review_turn_write "$home/state/review-turn-yields/$task" || true
-  printf 'turn_id=%s\ndue=%s\n' "$FM_REVIEW_TURN_ID" "$FM_REVIEW_TURN_ENDS" |
+  printf 'turn_id=%s\ndue=%s\nreview=%s\n' "$FM_REVIEW_TURN_ID" "$FM_REVIEW_TURN_ENDS" "$review" |
     fm_review_turn_write "$home/state/review-turn-retry/$task" || true
   [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] || return 0
   [ -z "${FM_REVIEW_TURN_DEFERRED_AT:-}" ] || since=" since $(fm_review_turn_iso "$FM_REVIEW_TURN_DEFERRED_AT")"
@@ -299,3 +424,25 @@ fm_review_turn_wake() {
   local FM_WAKE_QUEUE="$1/state/.wake-queue" FM_WAKE_QUEUE_LOCK="$1/state/.wake-queue.lock"
   fm_wake_append check "$2" "$3" >/dev/null 2>&1
 }
+
+# CLI for the watcher: `fm-review-turn-lib.sh retry-scan <home>` prints the
+# wake lines it queued in that home. Sourcing the file defines functions only.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  set -u
+  [ -n "$FM_REVIEW_TURN_LIB_DIR" ] || exit 1
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$FM_REVIEW_TURN_LIB_DIR/fm-wake-lib.sh"
+  # shellcheck source=bin/fm-dispatch-facts-lib.sh
+  . "$FM_REVIEW_TURN_LIB_DIR/fm-dispatch-facts-lib.sh"
+  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  . "$FM_REVIEW_TURN_LIB_DIR/fm-tasks-axi-lib.sh"
+  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  . "$FM_REVIEW_TURN_LIB_DIR/fm-backlog-transition-lib.sh"
+  case "${1:-}" in
+    retry-scan)
+      [ -n "${2:-}" ] && [ -d "$2" ] || { echo "usage: fm-review-turn-lib.sh retry-scan <home>" >&2; exit 2; }
+      fm_review_turn_retry_scan "$(CDPATH='' cd -- "$2" && pwd -P)" "$(fm_review_turns_now)"
+      ;;
+    *) echo "usage: fm-review-turn-lib.sh retry-scan <home>" >&2; exit 2 ;;
+  esac
+fi

@@ -1901,6 +1901,24 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
 # It complements config/wedge-defer-parked-gate rather than overlapping it: that
 # flag only changes how the ladder treats a gate firstmate WAS told about (an open
 # decision for the run), which is exactly the case this tick skips.
+# Review turns (bin/fm-review-turn-lib.sh "ENDING A TURN"): while this home
+# holds a retry record for a build that yielded, each poll runs the library's
+# bounded retry scan, which queues `check: review-turn-retry <task>` for every
+# record whose turn has ended; the first such line is delivered here. No record
+# means no work, and a slow or failed scan only waits for the next poll.
+REVIEW_TURN_RETRY_TIMEOUT=20
+review_turn_retry_tick() {
+  local entry out
+  [ -d "$STATE/review-turn-retry" ] || return 0
+  for entry in "$STATE/review-turn-retry"/*; do
+    [ -f "$entry" ] && break
+    return 0
+  done
+  out=$(fm_run_timed "$REVIEW_TURN_RETRY_TIMEOUT" "$SCRIPT_DIR/fm-review-turn-lib.sh" retry-scan "$FM_HOME" 2>/dev/null) || true
+  out=$(printf '%s\n' "$out" | sed -n '/^check: review-turn-retry /{p;q;}')
+  [ -z "$out" ] || wake "$out"
+}
+
 parked_gate_tick() {
   local meta task gate run step checksum marker marker_tmp reason key notify_key queued status statusf
   local deadline remaining count start offset index
@@ -5161,6 +5179,10 @@ while :; do
   # Opt-in: a gate owed a human, read from the run's own state rather than from
   # what the worker reported (parked_gate_tick).
   parked_gate_tick
+
+  # A build that yielded to a review turn is asked for again once that turn
+  # ends (review_turn_retry_tick); one directory test when it holds none.
+  review_turn_retry_tick
 
   # The existing poll loop also owns the bounded inactive-outcome cadence.
   # This is mechanical and silent unless a durable terminal-outcome obligation

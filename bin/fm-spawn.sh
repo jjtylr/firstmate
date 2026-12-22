@@ -2316,6 +2316,7 @@ spawn_abort_cleanup() {
     SPAWN_LANE_ADMISSION_LOCK_HELD=0
     fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
   fi
+  [ "$status" -eq 0 ] || spawn_review_turn_abort
   if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
     SPAWN_TASK_SET_LOCK_HELD=0
     fm_lock_release "$SPAWN_TASK_SET_LOCK" || true
@@ -2359,6 +2360,21 @@ spawn_abort_cleanup() {
   return "$status"
 }
 trap spawn_abort_cleanup EXIT
+# A fresh review that held a review turn and exits without its record (any
+# gate, any failure) gives the turn up at once, so the build that yielded to it
+# is retried now (bin/fm-review-turn-lib.sh "ENDING A TURN"). Runs after the
+# locks above are released; costs one file test when no turn exists.
+spawn_review_turn_abort() {
+  local root home
+  [ "${RELAUNCH:-0}" -eq 0 ] && { [ "${KIND:-}" = ship ] || [ "${KIND:-}" = scout ]; } || return 0
+  [ -n "${ID:-}" ] && [ -n "${STATE:-}" ] && [ ! -e "$STATE/$ID.meta" ] || return 0
+  root=${SPAWN_LANE_ROOT:-}
+  [ -n "$root" ] || root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || return 0
+  [ -f "$root/state/review-turns/turn" ] || return 0
+  home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 0
+  fm_review_turn_release "$root" "$home" "$ID" || return 0
+  fm_review_turn_notify_yielded "$ID" "could not start"
+}
 
 # One lock per live Herdr session/socket, shared across all homes. <session>
 # is required so secondmate and primary spawns serialize against the same
@@ -4933,7 +4949,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
           fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK" || true
         fi
         fm_review_turn_yield_records "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_NOW"
-        echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - dispatch it again once that turn ends" >&2
+        echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - a check: review-turn-retry $ID notification asks for it again once that turn ends" >&2
         spawn_ledger_capacity_wait reviewer "$FM_REVIEW_TURN_TASK"
         if [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] && [ -e "$FM_REVIEW_TURN_HOME/config/fleet-ledger" ]; then
           FM_HOME=$FM_REVIEW_TURN_HOME FM_STATE_OVERRIDE="$FM_REVIEW_TURN_HOME/state" FM_CONFIG_OVERRIDE="$FM_REVIEW_TURN_HOME/config" \
@@ -8824,6 +8840,7 @@ if [ "$SPAWN_LANE_ADMISSION_LOCK_HELD" = 1 ]; then
   [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_started "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
   SPAWN_LANE_ADMISSION_LOCK_HELD=0
   fm_lock_release "$SPAWN_LANE_ADMISSION_LOCK" || true
+  [ "$SPAWN_RT_ON" = 0 ] || fm_review_turn_notify_yielded "$ID" "took its turn and started"
 fi
 if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
   # The record is published, so this task is now part of the set a teardown

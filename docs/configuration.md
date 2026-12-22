@@ -1935,10 +1935,13 @@ While it is on:
   Anything that cannot be read counts as not eligible, which leaves ordinary ordering in place.
 - A granted turn lasts `turn-seconds`; the review takes it when its own spawn is admitted, and any other build that asks meanwhile defers.
   Each waiting review gets one turn ever, and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
+- A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when it expires, when the review is cancelled, held, blocked, or replaced, when its home's watcher is not running (including after a machine restart), and when the switch goes off or the hard end passes.
+  Each build that yielded keeps a small retry record, and once the turn has ended it gets one `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from that home's own watcher within one poll (15 s by default).
+  The retry is then admitted or deferred by the ordinary limits; the longest a build waits is `turn-seconds` plus one poll.
 - Relaunches, secondmates, and starts while no eligible review waits run exactly as before.
 
 `bin/fm-review-turn-lib.sh` owns the records, kept under the root home's `state/review-turns/` and each home's `state/review-turn-yields/` and `state/review-turn-retry/`.
-Where a home keeps the [fleet ledger](fleet-ledger.md), the yielding build's capacity wait moves to `reviewer` and the granted review's to `firstmate` (its home's firstmate now owes the dispatch), each naming the other as its origin.
+Where a home keeps the [fleet ledger](fleet-ledger.md), the yielding build's capacity wait moves to `reviewer` and the granted review's to `firstmate` (its home's firstmate now owes the dispatch), each naming the other as its origin; when the turn ends the build's wait returns to `capacity`, and each task's eventual `task.dispatched` closes its wait as usual.
 
 ## Correlated reply child state (config/reply-child-state)
 
