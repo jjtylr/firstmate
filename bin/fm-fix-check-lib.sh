@@ -65,7 +65,7 @@
 #   it. The check ends as an error, below, when the build's own changes cannot
 #   be told apart (no branch to read, two merges where neither holds the
 #   other, M holding one of the build's own commits, git failing), and when
-#   the diff is over FM_FC_DIFF_MAX (200000) bytes, rather than judging a cut
+#   the diff is over FM_FC_DIFF_MAX (400000) bytes, rather than judging a cut
 #   diff. The prompt's heading over the diff says which of the two it is.
 # The answer is one `R<round>.<k>: FIXED` or
 # `R<round>.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass`
@@ -377,7 +377,7 @@ _fm_fc_claim() {  # <state> <id> <attempt> <now>
 }
 
 # The most the reviewer is shown of the build's own diff, in bytes.
-FM_FC_DIFF_MAX=200000
+FM_FC_DIFF_MAX=400000
 
 # _fm_fc_main_tips <wt> <branch>: the commits that may be <branch>'s tip, one
 # per line: the forge's, fetched when absent, then the local copy's
