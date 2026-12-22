@@ -558,6 +558,69 @@ test_watcher_publishes_only_when_opted_in() {
   pass "the watcher publishes lane facts only for an opted-in home"
 }
 
+# The idle-processor start limit: min-cpu-idle reads a recent average from
+# state, so the spawn gate never waits a sample length, and with no reading it
+# defers and says so while a background sampler takes one.
+test_cpu_idle_start_limit() {
+  local home fakebin out rc i started
+  home=$(make_home cpu-idle 1 0)
+  # Load 30 on 8 cores would hold a start back under the load-against-cores rule.
+  fakebin=$(make_probes "$TMP_ROOT/p-cpu-idle" 30.00 60 8 20971520)
+  cat > "$fakebin/top" <<SH
+#!/usr/bin/env bash
+v=\$(cat "$fakebin/idle")
+printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$v" "\$v"
+SH
+  chmod +x "$fakebin/top"
+  printf '85.0\n' > "$fakebin/idle"
+  cat > "$home/config/lane-capacity" <<CFG
+6
+min-cpu-idle 25
+min-mem-free 20
+max-load1 48
+admit-spawns
+CFG
+  started=$(date +%s)
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 75 "$rc" "a spawn with no idle reading yet"
+  assert_contains "$out" 'cpu-idle: no processor-idle reading from the last 180s yet, so this start waits while one is taken' \
+    "the deferral must say there is no reading"
+  [ $(( $(date +%s) - started )) -lt 20 ] || fail "the spawn gate waited for a sample"
+  i=0
+  while [ "$i" -lt 100 ] && [ ! -s "$home/state/.cpu-idle" ]; do sleep 0.1; i=$((i + 1)); done
+  assert_contains "$(cat "$home/state/.cpu-idle" 2>/dev/null)" 'idle=85.0 secs=1 at=' "the background sampler must keep its reading"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 0 "$rc" "an idle host admits although load is over the core count"
+  printf 'idle=12.5 secs=60 at=%s\n' "$(date +%s)" > "$home/state/.cpu-idle"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 75 "$rc" "a busy reading"
+  assert_contains "$out" 'cpu-idle: 12.5% of processors idle over 60s, under min-cpu-idle 25' "the deferral must give the reading"
+  printf 'idle=90 secs=60 at=%s\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 75 "$rc" "an old reading"
+  assert_contains "$out" 'no processor-idle reading from the last 180s' "an old reading must not count"
+  i=0
+  while [ "$i" -lt 100 ] && ! grep -q 'idle=85.0' "$home/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  fakebin=$(make_probes "$TMP_ROOT/p-cpu-idle-mem" 30.00 15 8 20971520)
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 75 "$rc" "too little free memory"
+  assert_contains "$out" 'memory: 15% free, under min-mem-free 20' "the memory floor must be named"
+  assert_equals '{"min_avail_gb":null,"min_disk_gb":null,"max_load1":48,"min_cpu_idle":25,"cpu_idle":85,"min_mem_free":20}' \
+    "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '.limits')" \
+    "the document must carry the new limits and the reading"
+  printf '6\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'free_lanes=0 reason=cpu ' "without min-cpu-idle the load-against-cores rule is unchanged"
+  printf 'auto\nmin-cpu-idle 25\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin"); rc=$?
+  expect_code 1 "$rc" "min-cpu-idle in auto mode"
+  assert_contains "$out" 'min-cpu-idle needs a lane cap number on the first line' "auto mode must refuse the key"
+  printf '6\nmin-cpu-idle 120\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin"); rc=$?
+  expect_code 1 "$rc" "an out-of-range percentage"
+  pass "min-cpu-idle reads a kept reading, defers without one, and replaces the load-against-cores rule"
+}
+
 test_no_target_prints_counts_only
 test_no_target_never_prints_constrained_line
 test_target_yields_open_lanes_and_full
@@ -571,6 +634,7 @@ test_several_pressure_files
 test_beat_with_missing_fields
 test_cap_only_memory_rule_unchanged
 test_limits_and_admit
+test_cpu_idle_start_limit
 test_fixed_cap_scenarios
 test_publish_document
 test_captain_and_quota
