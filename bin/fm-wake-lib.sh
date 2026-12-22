@@ -3446,9 +3446,16 @@ fm_wake_signal_sig() {  # <file> -> reported-state signature
 }
 
 fm_wake_signal_seen_path() {  # <state> <file>
-  local task
-  fm_basename_to task "$2"
-  printf '%s/.seen-%s' "$1" "${task//./_}"
+  local path
+  fm_wake_signal_seen_path_to path "$1" "$2"
+  printf '%s' "$path"
+}
+
+# fm_wake_signal_seen_path_to <output-variable> <state> <file>: the same path, set.
+fm_wake_signal_seen_path_to() {
+  local _fwsp_task
+  fm_basename_to _fwsp_task "$3"
+  printf -v "$1" '%s/.seen-%s' "$2" "${_fwsp_task//./_}"
 }
 
 # The byte size recorded in <file>'s seen marker, or 0 when no marker exists, it
@@ -3458,7 +3465,7 @@ fm_wake_signal_seen_path() {  # <state> <file>
 # file", which surfaces events rather than losing them.
 fm_wake_signal_seen_size() {  # <state> <file>
   local marker sig size
-  marker=$(fm_wake_signal_seen_path "$1" "$2")
+  fm_wake_signal_seen_path_to marker "$1" "$2"
   case "$2" in
     *.status)
       _fm_wake_require_classify || { printf '0'; return 0; }
@@ -3487,7 +3494,7 @@ fm_wake_signal_reported_current() {  # <state> <file> [<sig>]
   local sig=${3-} marker
   [ -n "$sig" ] || sig=$(fm_wake_signal_sig "$2") || return 1
   [ -n "$sig" ] || return 1
-  marker=$(fm_wake_signal_seen_path "$1" "$2")
+  fm_wake_signal_seen_path_to marker "$1" "$2"
   case "$2" in
     *.status)
       _fm_wake_require_classify || return 1

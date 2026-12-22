@@ -157,8 +157,23 @@ cleanup_json_files() {
   rm -rf -- "$JSON_TRANSPORT_DIR"
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$SCRIPT_DIR/" in
+  /|/*//*|*/./*|*/../*|//) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  /*) [ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  *) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+esac
+if [ -n "${FM_ROOT_OVERRIDE:-}" ]; then
+  FM_ROOT=$FM_ROOT_OVERRIDE
+else
+  case "$SCRIPT_DIR/" in
+    /|/*//*|*/./*|*/../*|//) FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)" ;;
+    /*) FM_ROOT=${SCRIPT_DIR%/*}; FM_ROOT=${FM_ROOT:-/} ;;
+    *) FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)" ;;
+  esac
+fi
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
@@ -248,6 +263,8 @@ esac
 # shellcheck source=bin/fm-backend.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-path-lib.sh
+. "$SCRIPT_DIR/fm-path-lib.sh"
 # The classifier also loads fm_run_timed; reuse that bounded-execution owner.
 # shellcheck source=bin/fm-classify-lib.sh
 # shellcheck disable=SC1091
@@ -355,6 +372,23 @@ last_nonempty_line() {  # <file>
   grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -1
 }
 
+# last_nonempty_line_to <output-variable> <file>: what $(last_nonempty_line
+# <file>) prints, read in this shell. A file holding a NUL byte, which Bash's
+# read would drop, still goes through grep so its answer stays grep's.
+last_nonempty_line_to() {
+  local _lnl_line _lnl_last=''
+  printf -v "$1" '%s' ''
+  [ -f "$2" ] || return 1
+  if IFS= read -r -d '' _lnl_line < "$2" 2>/dev/null; then
+    _lnl_last=$(last_nonempty_line "$2")
+  else
+    while IFS= read -r _lnl_line || [ -n "$_lnl_line" ]; do
+      case "$_lnl_line" in *[![:space:]]*) _lnl_last=$_lnl_line ;; esac
+    done < "$2" 2>/dev/null
+  fi
+  printf -v "$1" '%s' "$_lnl_last"
+}
+
 # A local crew-state read is bounded so one slow child cannot extend this
 # snapshot without limit. Remote secondmate endpoint liveness is never read here.
 # A local read that hits the bound folds to state unknown.
@@ -373,7 +407,7 @@ crew_state_json() {  # <id> <captured-meta> <captured-status> <pinned-meta-copy>
       FM_CONFIG_OVERRIDE="$CONFIG" \
       "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null || true
   )
-  raw=$(printf '%s\n' "$raw" | head -1)
+  raw=${raw%%$'\n'*}
   sep=' · '
   state=unknown
   source=none
@@ -418,6 +452,27 @@ status_event_json() {  # <observed-status-log> [<contract-path>]
 first_pr_url_in_file() {  # <file>
   [ -f "$1" ] || return 1
   grep -Eo 'https?://[^[:space:])"]+/pull/[0-9]+' "$1" 2>/dev/null | head -1
+}
+
+# first_pr_url_in_file_to <output-variable> <file>: first_pr_url_in_file's
+# answer from the same extended expression, matched in this shell. A file
+# holding a NUL byte still goes through grep.
+first_pr_url_in_file_to() {
+  local _fpu_line _fpu_re='https?://[^[:space:])"]+/pull/[0-9]+'
+  printf -v "$1" '%s' ''
+  [ -f "$2" ] || return 1
+  if IFS= read -r -d '' _fpu_line < "$2" 2>/dev/null; then
+    _fpu_line=$(first_pr_url_in_file "$2")
+    printf -v "$1" '%s' "$_fpu_line"
+    return 0
+  fi
+  while IFS= read -r _fpu_line || [ -n "$_fpu_line" ]; do
+    if [[ $_fpu_line =~ $_fpu_re ]]; then
+      printf -v "$1" '%s' "${BASH_REMATCH[0]}"
+      return 0
+    fi
+  done < "$2" 2>/dev/null
+  return 0
 }
 
 # Isolate this read-only projection from the fleet collector's shell state.
@@ -625,6 +680,15 @@ snapshot_task_cleanup() {
   SNAPSHOT_TASK_META_COUNT=0
 }
 
+# snapshot_meta_id_to <output-variable> <meta-path>: what
+# $(basename <meta-path> .meta) prints for a task record path.
+snapshot_meta_id_to() {
+  local _smi_id
+  fm_basename_to _smi_id "$2"
+  [ "$_smi_id" = .meta ] || _smi_id=${_smi_id%.meta}
+  printf -v "$1" '%s' "$_smi_id"
+}
+
 snapshot_wait_current_reads() {  # <pid>...
   local pid rc=0
   for pid in "$@"; do
@@ -655,22 +719,31 @@ snapshot_task_generation_is_current() {  # <captured-meta> <id>
   local captured_meta=$1 id=$2 current_meta captured_gen current_gen captured_contents current_contents
   current_meta="$STATE/$id.meta"
   [ -f "$current_meta" ] || return 1
-  captured_gen=$(meta_value "$captured_meta" spawn_gen)
+  fm_meta_get_to captured_gen "$captured_meta" spawn_gen
   if [ -n "$captured_gen" ]; then
-    current_gen=$(meta_value "$current_meta" spawn_gen)
+    fm_meta_get_to current_gen "$current_meta" spawn_gen
     [ "$current_gen" = "$captured_gen" ]
   else
     # Legacy metadata has no generation token. Exact equality is the strongest
     # available identity check and still detects ordinary teardown/relaunches.
-    captured_contents=$(<"$captured_meta") || return 1
-    current_contents=$(<"$current_meta") || return 1
+    fm_file_to captured_contents "$captured_meta" || return 1
+    fm_file_to current_contents "$current_meta" || return 1
     [ "$current_contents" = "$captured_contents" ]
   fi
 }
 
+# The conversation file is read back only through jq --slurpfile, so its
+# layout is free; without an observation it is this fixed document.
+FM_SNAPSHOT_CONVERSATION_UNAVAILABLE='{"status":"unknown","tokens":null,"context_window":null,"percentage":null,"over_threshold":null,"age_seconds":null,"model":null,"reason":"conversation read unavailable"}'
+
 conversation_json() {  # <captured-meta>
   local observation
   observation=''
+  # Home-summary publication never reads the conversation, so it needs no jq.
+  if [ "$OUTPUT_MODE" != json ]; then
+    printf '%s\n' "$FM_SNAPSHOT_CONVERSATION_UNAVAILABLE"
+    return 0
+  fi
   # Home-summary publication remains local-only and does not project this field.
   if [ "$OUTPUT_MODE" = json ]; then
     observation=$("$SCRIPT_DIR/fm-context-size.sh" "$1" 2>/dev/null) || observation=''
@@ -692,18 +765,23 @@ prefetch_task_observations() {  # <meta> <id>
   local conversation_file conversation_pid
   local status_log status_capture report_path report_capture open_file pinned_meta_copy='' observed_meta=$1
   local kind backend target endpoint_exists=null agent_alive=not_checked generation_current=1
-  remote_host=$(meta_value "$meta" remote_host)
+  fm_meta_get_to remote_host "$meta" remote_host
   current_file="$SNAPSHOT_TASK_DIR/$id.json"
   endpoint_file="$SNAPSHOT_TASK_DIR/$id.endpoint"
   open_file="$SNAPSHOT_TASK_DIR/$id.open-decisions"
   conversation_file="$SNAPSHOT_TASK_DIR/$id.conversation"
-  conversation_json "$meta" > "$conversation_file" &
-  conversation_pid=$!
+  conversation_pid=
+  if [ "$OUTPUT_MODE" = json ]; then
+    conversation_json "$meta" > "$conversation_file" &
+    conversation_pid=$!
+  else
+    conversation_json "$meta" > "$conversation_file" || current_rc=1
+  fi
   status_log="$STATE/$id.status"
   status_capture="$SNAPSHOT_TASK_DIR/$id.status"
   report_path="$DATA/$id/report.md"
   report_capture="$SNAPSHOT_TASK_DIR/$id.report"
-  kind=$(meta_value "$meta" kind)
+  fm_meta_get_to kind "$meta" kind
   [ -n "$kind" ] || kind=ship
 
   snapshot_task_generation_is_current "$meta" "$id" || generation_current=0
@@ -722,8 +800,8 @@ prefetch_task_observations() {  # <meta> <id>
     fi
     crew_state_json "$id" "$meta" "$status_capture" "$pinned_meta_copy" > "$current_file" &
     current_pid=$!
-    backend=$(fm_backend_of_meta "$meta")
-    target=$(fm_backend_target_of_meta "$meta")
+    fm_backend_of_meta_to backend "$meta"
+    fm_backend_target_of_meta_to target "$meta" || :
     if [ -n "$target" ]; then
       if fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1; then
         endpoint_exists=true
@@ -745,7 +823,7 @@ prefetch_task_observations() {  # <meta> <id>
   # still outstanding rather than after every read has finished.
   status_open_decisions "$status_capture" "$kind" > "$open_file" || current_rc=1
   [ -z "$current_pid" ] || wait "$current_pid" || current_rc=1
-  wait "$conversation_pid" || current_rc=1
+  [ -z "$conversation_pid" ] || wait "$conversation_pid" || current_rc=1
   # The crew-state read can pin the first local done head. Its private copy
   # includes that write and still identifies the same task generation.
   if [ -f "$pinned_meta_copy" ] && jq -e '.state == "done"' "$current_file" >/dev/null; then
@@ -790,27 +868,28 @@ prefetch_task_current_states() {
   # composition one coherent task manifest even if publication or teardown races it.
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    id=$(basename "$meta" .meta)
+    snapshot_meta_id_to id "$meta"
     captured_meta="$SNAPSHOT_TASK_DIR/$id.meta"
-    if ! cp -- "$meta" "$captured_meta" 2>"$captured_meta.copy-error"; then
+    # One reused diagnostic file: a successful copy leaves it empty, and the
+    # private task directory is removed whole at cleanup.
+    if ! cp -- "$meta" "$captured_meta" 2>"$SNAPSHOT_TASK_DIR/.copy-error"; then
       # Teardown may unlink a task after the glob selected it but before cp opens
       # it. That task is no longer in the inventory; other copy failures remain
       # fatal rather than silently producing a partial snapshot.
       if [ ! -e "$meta" ]; then
-        rm -f -- "$captured_meta" "$captured_meta.copy-error"
+        rm -f -- "$captured_meta"
         continue
       fi
-      cat "$captured_meta.copy-error" >&2
+      cat "$SNAPSHOT_TASK_DIR/.copy-error" >&2
       snapshot_task_cleanup
       return 1
     fi
-    rm -f -- "$captured_meta.copy-error"
     SNAPSHOT_TASK_METAS[SNAPSHOT_TASK_META_COUNT]=$captured_meta
     SNAPSHOT_TASK_META_COUNT=$((SNAPSHOT_TASK_META_COUNT + 1))
   done
   while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
     meta=${SNAPSHOT_TASK_METAS[index]}
-    id=$(basename "$meta" .meta)
+    snapshot_meta_id_to id "$meta"
     prefetch_task_observations "$meta" "$id" &
     pids[active]=$!
     active=$((active + 1))
@@ -871,42 +950,47 @@ ship_awaiting_landing() (  # <meta> <id> <current-json>
 )
 
 # Compose one task row from the observations its own worker captured.
+# Every field is read in this shell and the row is built by one jq call; the
+# path, status-event, and open-decision objects inside it are the documents
+# path_present_json, status_event_json, and the open-decision fold describe.
 task_json_row() {  # <captured-meta> <id>
   local meta=$1 id=$2 original_meta kind harness mode yolo project worktree home projects spawn_gen branch backend target status_log report_path
-  local remote_host remote_root current_file endpoint_file observation_line
-  local pr pr_source event_json current_json endpoint_exists agent_alive meta_json status_json report_json worktree_json home_json
-  local last_event_raw current_state current_source pending_decision blocked_event report_present=0 pr_from_status
-  local open_decisions_tsv open_decisions_json awaiting_landing=false
+  local remote_host remote_root current_file endpoint_file observation_line pr_head
+  local pr pr_source current_json endpoint_exists agent_alive
+  local last_event_raw current_state='' current_source='' report_present=0
+  local open_decisions_tsv awaiting_landing=false clear_decisions=false
+  local event_present=false event_verb='' event_note='' event_epoch='' event_age=null
+  local worktree_present=false home_present=false meta_present=false report_observed=false report_marker=false
 
   original_meta="$STATE/$id.meta"
-  kind=$(meta_value "$meta" kind)
+  fm_meta_get_to kind "$meta" kind
   [ -n "$kind" ] || kind=ship
-  harness=$(meta_value "$meta" harness)
-  mode=$(meta_value "$meta" mode)
-  yolo=$(meta_value "$meta" yolo)
-  project=$(meta_value "$meta" project)
-  worktree=$(meta_value "$meta" worktree)
-  home=$(meta_value "$meta" home)
-  projects=$(meta_value "$meta" projects)
-  spawn_gen=$(meta_value "$meta" spawn_gen)
-  branch=$(meta_value "$meta" branch)
-  remote_host=$(meta_value "$meta" remote_host)
-  remote_root=$(meta_value "$meta" remote_root)
+  fm_meta_get_to harness "$meta" harness
+  fm_meta_get_to mode "$meta" mode
+  fm_meta_get_to yolo "$meta" yolo
+  fm_meta_get_to project "$meta" project
+  fm_meta_get_to worktree "$meta" worktree
+  fm_meta_get_to home "$meta" home
+  fm_meta_get_to projects "$meta" projects
+  fm_meta_get_to spawn_gen "$meta" spawn_gen
+  fm_meta_get_to branch "$meta" branch
+  fm_meta_get_to remote_host "$meta" remote_host
+  fm_meta_get_to remote_root "$meta" remote_root
+  fm_meta_get_to pr_head "$meta" pr_head
   if [ -n "$remote_host" ]; then
-    backend=$(meta_value "$meta" remote_backend)
+    fm_meta_get_to backend "$meta" remote_backend
     [ -n "$backend" ] || backend=unknown
-    target=$(meta_value "$meta" remote_target)
+    fm_meta_get_to target "$meta" remote_target
   else
-    backend=$(fm_backend_of_meta "$meta")
-    target=$(fm_backend_target_of_meta "$meta")
+    fm_backend_of_meta_to backend "$meta"
+    fm_backend_target_of_meta_to target "$meta" || :
   fi
   status_log="$SNAPSHOT_TASK_DIR/$id.status"
   report_path="$SNAPSHOT_TASK_DIR/$id.report"
-  pr=$(meta_value "$meta" pr)
+  fm_meta_get_to pr "$meta" pr
   pr_source=meta
   if [ -z "$pr" ]; then
-    pr_from_status=$(first_pr_url_in_file "$status_log" || true)
-    pr=$pr_from_status
+    first_pr_url_in_file_to pr "$status_log" || :
     pr_source=status_event
   fi
   if [ -z "$pr" ]; then
@@ -914,16 +998,18 @@ task_json_row() {  # <captured-meta> <id>
   fi
 
   current_file="$SNAPSHOT_TASK_DIR/$id.json"
-  current_json=$(<"$current_file") || return 1
-  event_json=$(status_event_json "$status_log" "$STATE/$id.status")
-  last_event_raw=$(printf '%s' "$event_json" | jq -r '.last_event.raw // ""')
-  read -r current_state current_source < <(
-    printf '%s' "$current_json" | jq -r '[.state // "", .source // ""] | @tsv'
-  )
-
-  if [ "$OUTPUT_MODE" = secondmate-home-summary ] && [ "$kind" = ship ] && [ "$current_state" = "done" ] \
-    && ship_awaiting_landing "$meta" "$id" "$current_json"; then
-    awaiting_landing=true
+  fm_file_to current_json "$current_file" || return 1
+  # The status event history: status_event_json's fields, read here.
+  last_event_raw=''
+  if [ -f "$status_log" ]; then
+    event_present=true
+    last_nonempty_line_to last_event_raw "$status_log" || :
+    status_line_verb "$last_event_raw" event_verb
+    status_line_note "$last_event_raw" event_note
+    if _fm_status_at_epoch "$last_event_raw" event_epoch \
+      && [ "$event_epoch" -le "$SNAPSHOT_EPOCH" ]; then
+      event_age=$((SNAPSHOT_EPOCH - event_epoch))
+    fi
   fi
 
   # Durable keyed open-decision set: the worker folded the WHOLE status stream
@@ -943,19 +1029,31 @@ task_json_row() {  # <captured-meta> <id>
   # never clear another concern's keyed decision. A parked/blocked state, or a
   # non-authoritative status-log/none read on a still-live task, keeps the fold's
   # open decision surfacing.
-  open_decisions_tsv=$(<"$SNAPSHOT_TASK_DIR/$id.open-decisions") || return 1
+  fm_file_to open_decisions_tsv "$SNAPSHOT_TASK_DIR/$id.open-decisions" || return 1
+
+  # The current state and source matter only to a non-empty decision set and to
+  # a done ship's landing check. jq prints "done" with its quotes only as a
+  # value, so a document without that text cannot hold a done state.
+  if [ -n "$open_decisions_tsv" ] \
+    || { [ "$OUTPUT_MODE" = secondmate-home-summary ] && [ "$kind" = ship ] \
+         && case "$current_json" in *'"done"'*) true ;; *) false ;; esac; }; then
+    read -r current_state current_source < <(
+      jq -r '[.state // "", .source // ""] | @tsv' "$current_file"
+    )
+  fi
+
+  if [ "$OUTPUT_MODE" = secondmate-home-summary ] && [ "$kind" = ship ] && [ "$current_state" = "done" ] \
+    && ship_awaiting_landing "$meta" "$id" "$current_json"; then
+    awaiting_landing=true
+  fi
+
   if [ "$kind" != secondmate ] && \
      { { { [ "$current_source" = run-step ] || [ "$current_source" = pane ]; } \
          && [ "$current_state" != parked ] && [ "$current_state" != blocked ]; } \
        || { [ "$current_state" = "done" ] || [ "$current_state" = "failed" ]; }; }; then
-    open_decisions_tsv=""
+    clear_decisions=true
   fi
-  open_decisions_json=$(printf '%s' "$open_decisions_tsv" | jq -R -s '
-    [ splits("\n") | select(length > 0)
-      | (capture("^(?<key>[^\t]*)\t(?<verb>[^\t]*)\t(?<summary>.*)$")?)
-      | select(. != null) ]')
-  pending_decision=$(printf '%s' "$open_decisions_json" | jq 'if any(.[]; .verb == "needs-decision") then 1 else 0 end')
-  blocked_event=$(printf '%s' "$open_decisions_json" | jq 'if any(.[]; .verb == "blocked") then 1 else 0 end')
+  [ "$clear_decisions" = false ] || open_decisions_tsv=""
 
   endpoint_exists=null
   agent_alive=not_checked
@@ -967,17 +1065,11 @@ task_json_row() {  # <captured-meta> <id>
     esac
   done < "$endpoint_file" || return 1
   [ -f "$report_path" ] && report_present=1 || report_present=0
-  meta_json=$(path_present_json "$original_meta" "$meta")
-  status_json=$event_json
-  report_json=$(path_present_json "$DATA/$id/report.md" "$report_path")
-  if [ -n "$worktree" ]; then worktree_json=$(path_present_json "$worktree"); else worktree_json=$(jq -n '{path:null,present:false}'); fi
-  if [ -n "$home" ] && [ -n "$remote_host" ]; then
-    home_json=$(jq -n --arg path "$home" '{path:$path,present:null}')
-  elif [ -n "$home" ]; then
-    home_json=$(path_present_json "$home")
-  else
-    home_json=$(jq -n '{path:null,present:false}')
-  fi
+  [ "$report_present" = 0 ] || report_marker=true
+  [ ! -e "$report_path" ] || report_observed=true
+  [ ! -e "$meta" ] || meta_present=true
+  [ -z "$worktree" ] || [ ! -e "$worktree" ] || worktree_present=true
+  [ -z "$home" ] || [ ! -e "$home" ] || home_present=true
 
   jq -n \
     --arg id "$id" \
@@ -997,24 +1089,31 @@ task_json_row() {  # <captured-meta> <id>
     --arg remote_root "$remote_root" \
     --arg pr "$pr" \
     --arg pr_source "$pr_source" \
-    --arg pr_head "$(meta_value "$meta" pr_head)" \
+    --arg pr_head "$pr_head" \
     --arg agent_alive "$agent_alive" \
     --arg observed_at "$SNAPSHOT_NOW" \
     --arg last_event_raw "$last_event_raw" \
     --argjson awaiting_landing "$awaiting_landing" \
     --slurpfile conversation "$SNAPSHOT_TASK_DIR/$id.conversation" \
     --argjson current_state "$current_json" \
-    --argjson meta_path "$meta_json" \
-    --argjson status_log "$status_json" \
-    --argjson report "$report_json" \
-    --argjson worktree_path "$worktree_json" \
-    --argjson home_path "$home_json" \
+    --arg meta_path "$original_meta" \
+    --argjson meta_present "$meta_present" \
+    --arg status_path "$STATE/$id.status" \
+    --argjson status_present "$event_present" \
+    --arg event_verb "$event_verb" \
+    --arg event_note "$event_note" \
+    --argjson event_age "$event_age" \
+    --arg report_contract_path "$DATA/$id/report.md" \
+    --argjson worktree_present "$worktree_present" \
+    --argjson home_present "$home_present" \
     --argjson endpoint_exists "$endpoint_exists" \
-    --argjson open_decisions "$open_decisions_json" \
-    --argjson pending_decision "$(bool_json "$pending_decision")" \
-    --argjson blocked_event "$(bool_json "$blocked_event")" \
-    --argjson report_present "$(bool_json "$report_present")" \
-    '{
+    --arg open_decisions_tsv "$open_decisions_tsv" \
+    --argjson report_observed "$report_observed" \
+    --argjson report_present "$report_marker" \
+    '($open_decisions_tsv | [ splits("\n") | select(length > 0)
+      | (capture("^(?<key>[^\t]*)\t(?<verb>[^\t]*)\t(?<summary>.*)$")?)
+      | select(. != null) ]) as $open_decisions
+    | {
       id:$id,
       kind:$kind,
       harness:($harness // ""),
@@ -1026,11 +1125,14 @@ task_json_row() {  # <captured-meta> <id>
       backend:$backend,
       remote:(if $remote_host == "" then null else {host:$remote_host,root:$remote_root} end),
       paths:{
-        meta:$meta_path,
-        status_log:$status_log,
-        worktree:$worktree_path,
-        home:$home_path,
-        report:$report
+        meta:{path:$meta_path,present:$meta_present},
+        status_log:{path:$status_path,present:$status_present,kind:"event_history",
+          last_event:{state:$event_verb,note:$event_note,raw:$last_event_raw,age_seconds:$event_age}},
+        worktree:(if $worktree == "" then {path:null,present:false} else {path:$worktree,present:$worktree_present} end),
+        home:(if $home == "" then {path:null,present:false}
+              elif $remote_host != "" then {path:$home,present:null}
+              else {path:$home,present:$home_present} end),
+        report:{path:$report_contract_path,present:$report_observed}
       },
       secondmate_projects:($projects | if . == "" then [] else split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")) end),
       conversation:$conversation[0],
@@ -1042,8 +1144,8 @@ task_json_row() {  # <captured-meta> <id>
         observed_at:$observed_at,freshness:"fresh"},
       pr:{url:($pr | if . == "" then null else . end),source:$pr_source,head:($pr_head | if . == "" then null else . end)},
       hints:{
-        pending_decision:$pending_decision,
-        blocked_event:$blocked_event,
+        pending_decision:($open_decisions | any(.[]; .verb == "needs-decision")),
+        blocked_event:($open_decisions | any(.[]; .verb == "blocked")),
         open_decisions:$open_decisions,
         scout_report_present:$report_present,
         last_event_text:$last_event_raw
@@ -1065,8 +1167,10 @@ task_json_lines() {
   local index=0
   local -a row_files=()
   [ "$SNAPSHOT_TASK_META_COUNT" -gt 0 ] || { jq -n '[]'; return; }
+  local row_id
   while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
-    row_files[index]="$SNAPSHOT_TASK_DIR/$(basename "${SNAPSHOT_TASK_METAS[index]}" .meta).row"
+    snapshot_meta_id_to row_id "${SNAPSHOT_TASK_METAS[index]}"
+    row_files[index]="$SNAPSHOT_TASK_DIR/$row_id.row"
     index=$((index + 1))
   done
   jq -s 'sort_by(.id)' "${row_files[@]}"
@@ -2116,19 +2220,27 @@ scout_report_lines() {
 }
 
 BACKLOG_JSON=$(backlog_json) || { echo "fm-fleet-snapshot: backlog read failed" >&2; exit 1; }
+# One row per task record, all built by one jq call from five positional
+# arguments per task.
 contribution_tasks_json() {
-  local meta id merge_authority
+  local meta id merge_authority kind url head
+  local -a rows=()
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] && [ ! -L "$meta" ] || continue
-    id=$(basename "$meta" .meta)
+    snapshot_meta_id_to id "$meta"
     merge_authority=unknown
     if fm_merge_authority_resolve "$FM_HOME" "$STATE" "$meta" "$id"; then
       merge_authority=$FM_MERGE_AUTHORITY
     fi
-    jq -n --arg id "$id" --arg kind "$(meta_value "$meta" kind)" \
-      --arg url "$(meta_value "$meta" pr)" --arg head "$(meta_value "$meta" pr_head)" \
-      --arg merge_authority "$merge_authority" '{id:$id,kind:$kind,pr:{url:$url,head:$head},merge_authority:$merge_authority}'
-  done | jq -s .
+    fm_meta_get_to kind "$meta" kind
+    fm_meta_get_to url "$meta" pr
+    fm_meta_get_to head "$meta" pr_head
+    rows+=("$id" "$kind" "$url" "$head" "$merge_authority")
+  done
+  jq -n '$ARGS.positional as $a
+    | [range(0; $a | length; 5) as $i
+       | {id:$a[$i],kind:$a[$i + 1],pr:{url:$a[$i + 2],head:$a[$i + 3]},merge_authority:$a[$i + 4]}]' \
+    --args ${rows[@]+"${rows[@]}"}
 }
 
 if [ "$OUTPUT_MODE" = contribution-input ]; then

@@ -164,12 +164,23 @@ fm_backend_tmux_send_literal() {  # <target> <text>
 # requires the exact recorded session asks for `=session` and still gets the
 # same classification.
 fm_backend_tmux_window_inventory() {  # <session-target>
-  local windows
-  if windows=$(LC_ALL=C tmux list-windows -t "$1" -F '#{window_name}' 2>&1); then
-    printf '%s\n' "$windows"
+  local windows rc=0
+  fm_backend_tmux_window_inventory_to windows "$1" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  printf '%s\n' "$windows"
+}
+
+# fm_backend_tmux_window_inventory_to <output-variable> <session-target>: the
+# same read and status, with the window lines set rather than printed (empty
+# unless the status is 0), so a caller pays only the tmux call.
+fm_backend_tmux_window_inventory_to() {
+  local _fbtwi_windows
+  printf -v "$1" '%s' ''
+  if _fbtwi_windows=$(LC_ALL=C tmux list-windows -t "$2" -F '#{window_name}' 2>&1); then
+    printf -v "$1" '%s' "$_fbtwi_windows"
     return 0
   fi
-  case "$windows" in
+  case "$_fbtwi_windows" in
     *"can't find session:"*|*"no server running on "*|*"error connecting to "*" (No such file or directory)"|*"error connecting to "*" (Connection refused)")
       return 2
       ;;
@@ -227,10 +238,13 @@ fm_backend_tmux_target_exists() {  # <target>
         *) fm_backend_tmux_window_id "$session" "$selector" >/dev/null ; return ;;
       esac
 
-      windows=$(fm_backend_tmux_window_inventory "=$session") || return 1
-      if printf '%s\n' "$windows" | grep -Fqx -- "$selector"; then
-        return 0
-      fi
+      fm_backend_tmux_window_inventory_to windows "=$session" || return 1
+      # A whole-line literal match, as grep -Fqx would make.
+      while IFS= read -r base; do
+        [ "$base" != "$selector" ] || return 0
+      done <<EOF
+$windows
+EOF
 
       case "$selector" in
         *.*)

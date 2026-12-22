@@ -175,7 +175,14 @@ _FM_AFK_CONTRACT_LOCK_TIMEOUT=120
 FM_AFK_CONTRACT_LOCK_HELD=
 
 fm_afk_contract_path() {  # [state-dir]
-  printf '%s/.afk-contract' "${1:-$FM_AFK_CONTRACT_STATE}"
+  local path
+  fm_afk_contract_path_to path "$@"
+  printf '%s' "$path"
+}
+
+# fm_afk_contract_path_to <output-variable> [state-dir]: the same path, set.
+fm_afk_contract_path_to() {
+  printf -v "$1" '%s/.afk-contract' "${2:-$FM_AFK_CONTRACT_STATE}"
 }
 
 # Where the retired two-step entry staged its proposal; kept only so `enter` can
@@ -189,7 +196,9 @@ fm_afk_contract_archive_dir() {  # [state-dir]
 }
 
 fm_afk_contract_present() {  # [state-dir]
-  [ -f "$(fm_afk_contract_path "${1:-$FM_AFK_CONTRACT_STATE}")" ]
+  local path
+  fm_afk_contract_path_to path "${1:-$FM_AFK_CONTRACT_STATE}"
+  [ -f "$path" ]
 }
 
 # The ordinary worker records this home holds right now (the header's SPEND

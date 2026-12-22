@@ -23,8 +23,16 @@ FM_REVIEW_URL=
 FM_REVIEW_BACKUP_REMOTE=
 FM_REVIEW_BACKUP_PREFIX=
 
+_FM_EXTERNAL_REVIEW_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$_FM_EXTERNAL_REVIEW_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) _FM_EXTERNAL_REVIEW_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  /*) [ "$_FM_EXTERNAL_REVIEW_LIB_DIR" != "${BASH_SOURCE[0]}" ] || _FM_EXTERNAL_REVIEW_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  *) _FM_EXTERNAL_REVIEW_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+esac
 # shellcheck source=bin/fm-pr-lib.sh
-. "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-pr-lib.sh"
+. "$_FM_EXTERNAL_REVIEW_LIB_DIR/fm-pr-lib.sh"
 
 # The config directory the renderers and spawn read, resolved the same way
 # bin/fm-dod-lib.sh resolves config/wait-no-turns.

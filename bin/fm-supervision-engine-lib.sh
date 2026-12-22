@@ -258,9 +258,23 @@ fm_supervision_engine_bin() {
 # line, the form the descendant ledger records and compares.
 _fm_engine_identity() {  # <pid>
   local identity
-  identity=$(fm_pid_identity "$1" 2>/dev/null) || return 1
-  [ -n "$identity" ] || return 1
-  printf '%s\n' "$identity" | tr '\t\n' '  ' | sed 's/ *$//'
+  _fm_engine_identity_to identity "$1" || return 1
+  printf '%s\n' "$identity"
+}
+
+# _fm_engine_identity_to <output-variable> <pid>: the same one-line identity,
+# made in this shell: tabs and newlines become spaces and trailing spaces go,
+# as tr and sed did after the command substitution dropped trailing newlines.
+_fm_engine_identity_to() {
+  local _fei_identity
+  printf -v "$1" '%s' ''
+  fm_pid_identity_to _fei_identity "$2" 2>/dev/null || return 1
+  while [ "${_fei_identity%$'\n'}" != "$_fei_identity" ]; do _fei_identity=${_fei_identity%$'\n'}; done
+  [ -n "$_fei_identity" ] || return 1
+  _fei_identity=${_fei_identity//$'\t'/ }
+  _fei_identity=${_fei_identity//$'\n'/ }
+  _fei_identity=${_fei_identity%"${_fei_identity##*[! ]}"}
+  printf -v "$1" '%s' "$_fei_identity"
 }
 
 # Print "<pid> <ppid>" for every process.

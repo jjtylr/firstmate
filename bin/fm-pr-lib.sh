@@ -28,7 +28,21 @@
 # The receipt binds the terminal observation to the canonical registration and
 # lets a restart finish fixed-path removal without executing state-file bytes.
 
-_FM_PR_LIB_ROOT="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}/.." && pwd)"
+_FM_PR_LIB_ROOT=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+# Its parent is then that path less its last part.
+case "$_FM_PR_LIB_ROOT/" in
+  /|/*//*|*/./*|*/../*|//) _FM_PR_LIB_ROOT="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}/.." && pwd)" ;;
+  /*)
+    if [ "$_FM_PR_LIB_ROOT" = "${BASH_SOURCE[0]}" ]; then
+      _FM_PR_LIB_ROOT="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}/.." && pwd)"
+    else
+      _FM_PR_LIB_ROOT=${_FM_PR_LIB_ROOT%/*}; _FM_PR_LIB_ROOT=${_FM_PR_LIB_ROOT:-/}
+    fi
+    ;;
+  *) _FM_PR_LIB_ROOT="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}/.." && pwd)" ;;
+esac
 
 FM_PR_PROVIDER=
 FM_PR_URL=

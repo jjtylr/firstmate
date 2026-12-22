@@ -89,11 +89,37 @@ set -u
 
 # Print the PATH path of timeout, else gtimeout, when that path is executable.
 fm_external_timeout_path() {
-  local name timeout_path
-  for name in timeout gtimeout; do
-    timeout_path=$(type -P "$name" 2>/dev/null) || true
-    if [ -n "$timeout_path" ] && [ -x "$timeout_path" ]; then
-      printf '%s\n' "$timeout_path"
+  local timeout_path
+  fm_external_timeout_path_to timeout_path || return 1
+  printf '%s\n' "$timeout_path"
+}
+
+# fm_external_timeout_path_to <output-variable>: the same path, found by
+# type -P's search of PATH done in this shell (the first executable that is not
+# a folder; an empty entry is the current folder), so a bounded call forks
+# nothing to choose its runner. An empty or unset PATH, which Bash searches its
+# own way, still asks type -P.
+fm_external_timeout_path_to() {
+  local _fetp_name _fetp_path _fetp_dir _fetp_rest
+  printf -v "$1" '%s' ''
+  for _fetp_name in timeout gtimeout; do
+    _fetp_path=
+    if [ -n "${PATH:-}" ]; then
+      _fetp_rest=$PATH:
+      while [ -n "$_fetp_rest" ]; do
+        _fetp_dir=${_fetp_rest%%:*}
+        _fetp_rest=${_fetp_rest#*:}
+        [ -n "$_fetp_dir" ] || _fetp_dir=.
+        if [ -x "$_fetp_dir/$_fetp_name" ] && [ ! -d "$_fetp_dir/$_fetp_name" ]; then
+          _fetp_path=$_fetp_dir/$_fetp_name
+          break
+        fi
+      done
+    else
+      _fetp_path=$(type -P "$_fetp_name" 2>/dev/null) || true
+    fi
+    if [ -n "$_fetp_path" ] && [ -x "$_fetp_path" ]; then
+      printf -v "$1" '%s' "$_fetp_path"
       return 0
     fi
   done
@@ -101,22 +127,31 @@ fm_external_timeout_path() {
 }
 
 fm_timeout_mechanism() {
-  local timeout_path
+  local mechanism
+  fm_timeout_mechanism_to mechanism
+  printf '%s\n' "$mechanism"
+}
+
+# fm_timeout_mechanism_to <output-variable>: fm_timeout_mechanism's answer,
+# set rather than printed.
+fm_timeout_mechanism_to() {
+  local _ftm_path
   if [ "${FM_TIMEOUT_MECHANISM_OVERRIDE:-}" = bash ]; then
-    printf 'bash\n'
-  elif timeout_path=$(fm_external_timeout_path); then
-    printf '%s\n' "${timeout_path##*/}"
+    printf -v "$1" '%s' bash
+  elif fm_external_timeout_path_to _ftm_path; then
+    printf -v "$1" '%s' "${_ftm_path##*/}"
   elif command -v perl >/dev/null 2>&1; then
-    printf 'perl\n'
+    printf -v "$1" '%s' perl
   else
-    printf 'bash\n'
+    printf -v "$1" '%s' bash
   fi
 }
 
 # True when stdin is a pipe or file. A terminal is not a redirected payload,
-# and a closed stdin cannot be duplicated.
+# and a closed stdin cannot be duplicated: the dup on a builtin fails without
+# running it, and Bash restores fd 3 afterwards either way.
 fm_timeout_stdin_is_redirected() {
-  [ ! -t 0 ] && ( exec 3<&0 ) 2>/dev/null
+  [ ! -t 0 ] && { true 3<&0; } 2>/dev/null
 }
 
 # Background "$@" and keep a redirected stdin. A non-interactive bash assigns
@@ -209,7 +244,9 @@ fm_run_external_timeout() {
   else
     runner_rc=$?
   fi
-  command_rc=$(cat "$status_file" 2>/dev/null || true)
+  # The wrapper writes one status line; anything else fails the digit check.
+  command_rc=
+  { IFS= read -r command_rc < "$status_file"; } 2>/dev/null || :
   rm -f "$status_file" 2>/dev/null || true
   case "$command_rc" in
     ''|*[!0-9]*) ;;
@@ -232,11 +269,12 @@ fm_run_external_timeout() {
 }
 
 fm_run_timed() {  # <seconds> <command...>
-  local seconds=$1 timeout_path
+  local seconds=$1 timeout_path mechanism
   shift
-  case "$(fm_timeout_mechanism)" in
+  fm_timeout_mechanism_to mechanism
+  case "$mechanism" in
     timeout|gtimeout)
-      timeout_path=$(fm_external_timeout_path) || return 127
+      fm_external_timeout_path_to timeout_path || return 127
       fm_run_external_timeout "$timeout_path" "$seconds" "$@"
       ;;
     perl)
@@ -403,7 +441,7 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
         select undef, undef, undef, 0.05;
       }
     ' -- "$seconds" "$grace" "$owner" "$PPID" "$@"
-  elif timeout_path=$(fm_external_timeout_path); then
+  elif fm_external_timeout_path_to timeout_path; then
     exec "$timeout_path" -k "$grace" "$seconds" "$@"
   fi
   printf 'fm_exec_timed: cannot bound %s within %ss: none of perl, timeout, or gtimeout is available\n' "${1##*/}" "$seconds" >&2
