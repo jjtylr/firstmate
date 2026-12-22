@@ -3425,7 +3425,7 @@ test_pi_model_progress_and_legacy_fallback() {
 }
 
 test_pi_stream_publication_lock_revalidation() {
-  local dir state fakebin out capture_file window key gen pid lock_kind action lock real_mkdir real_cat
+  local dir state fakebin out capture_file window key gen pid lock_kind action lock real_mkdir real_mktemp
   local uninterrupted=${1:-0} terminal=${2:-0}
   for lock_kind in queue recovery; do
     for action in close progress replace; do
@@ -3455,13 +3455,17 @@ test_pi_stream_publication_lock_revalidation() {
       lock="$state/.wake-queue.lock"
       [ "$lock_kind" != recovery ] || lock="$state/.watcher-down.lock"
       real_mkdir=$(command -v mkdir)
-      real_cat=$(command -v cat)
-      cat > "$fakebin/cat" <<SH
+      real_mktemp=$(command -v mktemp)
+      # Every claim attempt stages an owner directory beside the lock, so the
+      # first one made while the blocking lock stands proves the wait began.
+      cat > "$fakebin/mktemp" <<SH
 #!/usr/bin/env bash
-if [ "\${!#}" = "$lock/pid" ] && [ -d "$lock" ]; then printf '1\n' > "$dir/append-blocked"; fi
-exec "$real_cat" "\$@"
+case "\${!#}" in
+  *"/${lock##*/}.owner."*) [ ! -d "$lock" ] || printf '1\n' > "$dir/append-blocked" ;;
+esac
+exec "$real_mktemp" "\$@"
 SH
-      chmod +x "$fakebin/cat"
+      chmod +x "$fakebin/mktemp"
       mv "$fakebin/tmux" "$fakebin/tmux-base"
       cat > "$fakebin/tmux" <<SH
 #!/usr/bin/env bash

@@ -250,7 +250,14 @@ set -u
 # command-substitution parse.
 trap '' USR1
 
-SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$SCRIPT_DIR/" in
+  /|/*//*|*/./*|*/../*|//) SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  /*) [ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+  *) SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)" ;;
+esac
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
@@ -361,9 +368,11 @@ WATCHER_DOWNTIME_MARKER="$STATE/.watcher-down"
 # cannot shadow the BSD `-f` syntax.
 if [ "$(uname)" = Darwin ]; then
   stat_mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }        # epoch seconds of mtime
+  stat_mtime_to() { { printf -v "$1" '%s' "$(/usr/bin/stat -f %m "$2")"; } 2>/dev/null && [ -n "${!1}" ]; }
   stat_devino() { /usr/bin/stat -f '%d %i' "$1" 2>/dev/null; }  # device + inode pair
 else
   stat_mtime() { stat -c %Y "$1" 2>/dev/null; }
+  stat_mtime_to() { { printf -v "$1" '%s' "$(stat -c %Y "$2")"; } 2>/dev/null && [ -n "${!1}" ]; }
   stat_devino() { stat -c '%d %i' "$1" 2>/dev/null; }
 fi
 # Record the held state directory's device+inode now that stat_devino exists.
@@ -604,7 +613,7 @@ hash_pane() {
 # its fm-spawn seed from reading as provably working.
 window_is_busy() {  # <window> <tail40>
   local w=$1 tail40=$2 task meta verdict
-  task=$(window_to_task "$w" "$STATE")
+  window_to_task_to task "$w" "$STATE"
   meta="$STATE/$task.meta"
   if [ -n "$task" ] && [ -f "$meta" ]; then
     verdict=$(fm_busy_classify_meta "$meta" "$task" "$STATE" "$tail40")
@@ -622,53 +631,86 @@ window_is_busy() {  # <window> <tail40>
 # same result as grep '^<key>=' <meta> | cut -d= -f2-, without its two forks on
 # each of the per-window lookups below.
 window_meta_values() {  # <meta> <key>
-  local line out='' sep=''
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      "$2="*) out=$out$sep${line#"$2="}; sep=$'\n' ;;
+  local values
+  window_meta_values_to values "$1" "$2"
+  printf '%s' "$values"
+}
+
+# Each *_to form below sets <output-variable> to what its printing form above
+# or below prints, so the per-window poll path pays no command substitution.
+# Locals carry a private prefix so printf -v reaches the caller's variable.
+window_meta_values_to() {  # <output-variable> <meta> <key>
+  local _wmv_line _wmv_out='' _wmv_sep=''
+  while IFS= read -r _wmv_line || [ -n "$_wmv_line" ]; do
+    case "$_wmv_line" in
+      "$3="*) _wmv_out=$_wmv_out$_wmv_sep${_wmv_line#"$3="}; _wmv_sep=$'\n' ;;
     esac
-  done < "$1" 2>/dev/null
-  printf '%s' "$out"
+  done < "$2" 2>/dev/null
+  # A trailing empty value ends in a separator the command substitution
+  # around the printing form used to strip.
+  printf -v "$1" '%s' "${_wmv_out%"${_wmv_out##*[!$'\n']}"}"
 }
 
 window_kind() {
-  local w=$1 meta kind
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  if [ -n "$meta" ]; then
-    kind=$(window_meta_values "$meta" kind)
-    [ -n "$kind" ] || kind=ship
-    echo "$kind"
+  local kind
+  window_kind_to kind "$1"
+  echo "$kind"
+}
+
+window_kind_to() {  # <output-variable> <window>
+  local _wk_meta _wk_kind
+  fm_backend_meta_for_window_to _wk_meta "$2" "$STATE" 2>/dev/null || true
+  if [ -n "$_wk_meta" ]; then
+    window_meta_values_to _wk_kind "$_wk_meta" kind
+    printf -v "$1" '%s' "${_wk_kind:-ship}"
     return 0
   fi
-  echo unknown
+  printf -v "$1" '%s' unknown
 }
 
 # window_backend: the backend recorded in the meta whose window= matches <w>,
 # defaulting to tmux (absent backend= means tmux; the P1 compatibility
 # contract) when no matching meta carries the field, or none matches at all.
 window_backend() {
-  local w=$1 meta backend
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  if [ -n "$meta" ]; then
-    backend=$(window_meta_values "$meta" backend)
-    [ -n "$backend" ] || backend=tmux
-    echo "$backend"
-    return 0
-  fi
-  echo tmux
+  local backend
+  window_backend_to backend "$1"
+  echo "$backend"
+}
+
+window_backend_to() {  # <output-variable> <window>
+  local _wb_meta _wb_backend=
+  fm_backend_meta_for_window_to _wb_meta "$2" "$STATE" 2>/dev/null || true
+  [ -z "$_wb_meta" ] || window_meta_values_to _wb_backend "$_wb_meta" backend
+  printf -v "$1" '%s' "${_wb_backend:-tmux}"
 }
 
 window_harness() {
-  local w=$1 meta
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  [ -n "$meta" ] || return 0
-  window_meta_values "$meta" harness
+  local harness
+  window_harness_to harness "$1"
+  [ -z "$harness" ] || printf '%s' "$harness"
+}
+
+window_harness_to() {  # <output-variable> <window>
+  local _wh_meta _wh_harness=
+  fm_backend_meta_for_window_to _wh_meta "$2" "$STATE" 2>/dev/null || true
+  [ -z "$_wh_meta" ] || window_meta_values_to _wh_harness "$_wh_meta" harness
+  printf -v "$1" '%s' "$_wh_harness"
 }
 
 window_label() {
-  local w=$1 task
-  task=$(window_to_task "$w" "$STATE")
-  [ -n "$task" ] && printf 'fm-%s' "$task"
+  local label
+  window_label_to label "$1"
+  [ -n "$label" ] && printf '%s' "$label"
+}
+
+window_label_to() {  # <output-variable> <window>
+  local _wl_task
+  window_to_task_to _wl_task "$2" "$STATE"
+  if [ -n "$_wl_task" ]; then
+    printf -v "$1" 'fm-%s' "$_wl_task"
+  else
+    printf -v "$1" '%s' ''
+  fi
 }
 
 # All per-window marker identities come from this shared owner.
@@ -713,6 +755,7 @@ inbox_steer_busy() {  # <window> <backend> <task> <tail40>
 inbox_steer_check() {  # <window> <task>
   local w=$1 task=$2 action verb rec count tail40 reason='' ring_rc backend agent_state
   local busy_record busy_since busy_age
+  ! fm_task_inbox_idle_quiet "$STATE" "$task" || return 0
   action=$(fm_task_inbox_due_action "$STATE" "$task") || return 0
   verb=${action%% *}
   [ "$verb" != quiet ] || return 0
@@ -727,7 +770,7 @@ inbox_steer_check() {  # <window> <task>
       rec=${rec% *}
       ;;
   esac
-  backend=$(window_backend "$w")
+  window_backend_to backend "$w"
   agent_state=$(fm_backend_agent_state "$backend" "$w" 2>/dev/null || true)
   case "$agent_state" in
     dead|missing)
@@ -970,7 +1013,7 @@ signal_turnend_panes_churned() {  # <file> ...
     hash_bytes=$(LC_ALL=C wc -c 2>/dev/null < "$hash_file") || return 1
     hash_bytes=${hash_bytes//[[:space:]]/}
     [ "$hash_bytes" = 32 ] || return 1
-    prev=$(cat "$hash_file" 2>/dev/null) || return 1
+    fm_file_to prev "$hash_file" || return 1
     [[ $prev =~ ^[0-9a-f]{32}$ ]] || return 1
     watcher_capture "$backend" "$w" 40 "$label" || return 1
     now=$WATCHER_CAPTURE
@@ -988,7 +1031,7 @@ signal_turnend_panes_churned() {  # <file> ...
       missing_keys+=("$key")
       continue
     fi
-    since=$(cat "$marker" 2>/dev/null) || return 1
+    fm_file_to since "$marker" || return 1
     [[ $since =~ ^(0|[1-9][0-9]*)$ ]] || return 1
     if [ "${#since}" -gt "${#now_s}" ] \
       || { [ "${#since}" -eq "${#now_s}" ] && [[ $since > $now_s ]]; }; then
@@ -1026,7 +1069,7 @@ recorded_windows() {
   local meta w seen=
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    w=$(fm_backend_target_of_meta "$meta")
+    fm_backend_target_of_meta_to w "$meta" || true
     [ -n "$w" ] || continue
     case "$seen" in
       *"|$w|"*) continue ;;
@@ -1093,7 +1136,7 @@ SECONDMATE_BUSY_CLASS=
 secondmate_busy_class() {  # <window>
   local w=$1 task meta tail40 verdict
   SECONDMATE_BUSY_CLASS=unknown
-  task=$(window_to_task "$w" "$STATE")
+  window_to_task_to task "$w" "$STATE"
   meta="$STATE/$task.meta"
   if [ -z "$w" ] || [ -z "$task" ] || [ ! -f "$meta" ]; then
     return 0
@@ -1113,7 +1156,7 @@ secondmate_idle_ring_safe() {  # <window>
   [ -n "$w" ] || return 1
   secondmate_busy_class "$w"
   [ "$SECONDMATE_BUSY_CLASS" = idle ] || return 1
-  backend=$(window_backend "$w")
+  window_backend_to backend "$w"
   agent_state=$(fm_backend_agent_state "$backend" "$w" 2>/dev/null || true)
   [ "$agent_state" = alive ] || return 1
   cstate=$(fm_backend_composer_state "$backend" "$w" "$(window_label "$w")" 2>/dev/null) || cstate=unknown
@@ -1130,7 +1173,7 @@ secondmate_idle_ring_safe() {  # <window>
 # call returned 0.
 secondmate_ring_to_drain() {  # <task> <window>
   local task=$1 w=$2 rec backend delivery_id
-  backend=$(window_backend "$w")
+  window_backend_to backend "$w"
   delivery_id=$(LC_ALL=C od -An -v -tx1 -N 8 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
   case "$delivery_id" in ''|*[!0-9a-f]*) return 1 ;; esac
   [ "${#delivery_id}" -eq 16 ] || return 1
@@ -1203,7 +1246,7 @@ EOF
       [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
       episode_alerted=1
     fi
-    progress=$(cat "$progress_marker" 2>/dev/null || true)
+    fm_file_to progress "$progress_marker" || true
     observed_at=${progress%%[[:space:]]*}
     observed_key=${progress#*[[:space:]]}
     if [ "$observed_at" = "$progress" ]; then
@@ -1515,7 +1558,7 @@ _wedge_cap_marker_stands() {
   local _wkey=$1 _now _ts
   [ -e "$STATE/.wedge-permanent-$_wkey" ] || return 1
   fm_epoch_seconds_to _now
-  _ts=$(cat "$STATE/.wedge-permanent-$_wkey" 2>/dev/null || true)
+  fm_file_to _ts "$STATE/.wedge-permanent-$_wkey" || true
   _wedge_cap_int _ts "$_ts" 0 0
   [ $(( _now - _ts )) -lt "$FM_CAP_HORIZON_SECS" ]
 }
@@ -1671,7 +1714,7 @@ resurface_absorbed() {  # <window> <throttle-marker> <age> <reason> [scope] [min
 # history it had already earned).
 wedge_defer_writing() {  # <window> <since-file> <triage-label> <idle-age>
   local win=$1 since_file=$2 label=$3 age=$4 key wsf wage
-  key=$(window_key "$win")
+  window_key_to key "$win"
   wsf="$STATE/.writing-since-$key"
   [ -e "$wsf" ] || date +%s > "$wsf"
   wage=$(age_of "$wsf")
@@ -1797,7 +1840,7 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
   local task=$1 last until statusf run verb
   [ -n "$task" ] || return 1
   statusf="$STATE/$task.status"
-  last=$(status_declared_wait_line "$statusf")
+  status_declared_wait_line_to last "$statusf"
   if status_is_captain_held "$last"; then
     wait_record 'captain-held' 'awaiting the captain - verified hold transfer' \
       captain 'answer the held decision or release the hold' "$statusf"
@@ -1988,7 +2031,7 @@ EOF
     triage_log "refused a malformed wait record for $label: $win"
     return 1
   fi
-  key=$(window_key "$win")
+  window_key_to key "$win"
   if [ "$whom" = captain ] && away_record_present; then
     # The backlog hold alone costs a backlog read to prove, so restart its idle
     # timer to keep that read at one per STALE_ESCALATE_SECS instead of every poll.
@@ -2053,7 +2096,7 @@ wedge_defer_validating() {  # <window> <since-file> <triage-label> <idle-age> <t
   [ -e "$CONFIG/wedge-defer-validating" ] || return 1
   verdict=$(crew_run_is_validating "$task") || return 1
   run=${verdict%% *}; step=${verdict#* }
-  key=$(window_key "$win")
+  window_key_to key "$win"
   vsf="$STATE/.validating-since-$key"
   [ "$(cat "$vsf" 2>/dev/null || true)" = "$run" ] || printf '%s' "$run" > "$vsf"
   vage=$(age_of "$vsf")
@@ -2100,7 +2143,7 @@ wedge_defer_validating() {  # <window> <since-file> <triage-label> <idle-age> <t
 # Returns 0 when it has handled the window, 1 to escalate on the unchanged path.
 wedge_dead_record() {  # <window> <since-file> <triage-label> <idle-age> <pane-hash> <task>
   local win=$1 since_file=$2 label=$3 age=$4 hash=$5 task=$6 key marker agent_state detail reason gen id
-  key=$(window_key "$win")
+  window_key_to key "$win"
   marker="$STATE/.dead-reported-$key"
   agent_state=$(fm_backend_agent_state "$(window_backend "$win")" "$win" 2>/dev/null) || agent_state=unreadable
   case "$agent_state" in
@@ -2229,11 +2272,11 @@ wedge_guard_evidence() {  # <task> <window> -> one guard record on stdout
 # the lane escalate once every cap+1 windows.
 wedge_defer_guard() {  # <window> <since-file> <triage-label> <idle-age> <guard-record>
   local win=$1 since_file=$2 label=$3 age=$4 record=$5 key countf n max
-  key=$(window_key "$win")
+  window_key_to key "$win"
   countf="$STATE/.guard-deferrals-$key"
   max=$FM_WEDGE_GUARD_DEFER_MAX
   case "$max" in ''|*[!0-9]*) max=3 ;; esac
-  n=$(cat "$countf" 2>/dev/null || true)
+  fm_file_to n "$countf" || true
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   [ "$n" -lt "$max" ] || return 1
   printf '%s\n' "$((n + 1))" > "$countf" || return 1
@@ -2333,7 +2376,7 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
   local stream_snapshot=${8:-} stream_ts stream_detail='' append_status
   local _wkey _wrollback_sentinel _wrb_ts _wrb_cap_reason _wrb_cap_status _wrb_rm_status
   local _wrb_since _wrb_now _wrb_age _wrb_cap_ts _wrb_gate
-  _wkey=$(window_key "$win")
+  window_key_to _wkey "$win"
   # Cap-fire short-circuit: a previous poll wrote a rollback-failure sentinel,
   # from any of the routes that have to defend cap state this state dir would not
   # persist - the cap-marker write whose own rollback also failed, the
@@ -2368,7 +2411,7 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
       # that probe afterwards.
       _wrb_gate=1
       _wrb_age=0
-      _wrb_since=$(cat "$since_file" 2>/dev/null || true)
+      fm_file_to _wrb_since "$since_file" || true
       case "$_wrb_since" in
         ''|*[!0-9]*)
           clear_write_tracking "$_wkey"
@@ -2388,7 +2431,7 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
     fi
     rm -f "$_wrollback_sentinel"
   fi
-  since=$(cat "$since_file" 2>/dev/null || true)
+  fm_file_to since "$since_file" || true
   case "$since" in
     ''|*[!0-9]*)
       # Publish the repaired timer only after its old deferral chains are
@@ -2469,7 +2512,7 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
         # from - so whatever the counter file holds is validated to a count here,
         # like every other marker this ladder reads, rather than reaching the
         # arithmetic as whatever bytes a partial write left in it.
-        prev=$(cat "$escalation_file" 2>/dev/null || true)
+        fm_file_to prev "$escalation_file" || true
         _wedge_cap_int prev "$prev" 0 0
         n=$(( prev + 1 ))
         # A stream observation writes its count only after the guarded append,
@@ -2695,7 +2738,7 @@ paused_wait_superseded() {  # <window> <task>
   local win=$1 task=$2 line statusf key last run state reason rest part
   [ -e "$CONFIG/paused-wait-supersession" ] && ! afk_present || return 1
   statusf="$STATE/$task.status"
-  last=$(status_declared_wait_line "$statusf")
+  status_declared_wait_line_to last "$statusf"
   status_is_paused "$last" || return 1
   line=$("$FM_CREW_STATE_BIN" "$task" 2>/dev/null) || line=''
   if run=$(crew_gate_awaits_human_decision "$task" "$line") \
@@ -2716,7 +2759,7 @@ paused_wait_superseded() {  # <window> <task>
     reason="stale: $win (paused wait superseded: current run${run:+ $run} is terminal ($state))"
     state="terminal${run:+:$run}"
   fi
-  key=$(window_key "$win")
+  window_key_to key "$win"
   resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" 0 "$reason" \
     "declared:$(fm_wake_signal_sig "$statusf" || true):$state" 0
   triage_log "checked declared wait supersession ($state): $win"
@@ -2762,7 +2805,7 @@ paused_recheck_silent() {  # <window> <statusf> <key> <declaration> <status-age>
 handle_paused_stale() {  # <window> <task> <hash>
   local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age rc snapshot pause_age silent=0 overdue_kind=
   if paused_wait_superseded "$win" "$task"; then return 0; fi
-  key=$(window_key "$win")
+  window_key_to key "$win"
   pause_overdue_reconcile "$task" "$STATE/$task.status"; rc=$?
   if [ "$rc" -eq 0 ]; then
     triage_log "absorbed stale (overdue pause decision remains open): $win"
@@ -2778,7 +2821,7 @@ handle_paused_stale() {  # <window> <task> <hash>
   case "$mtime" in ''|*[!0-9]*) mtime=$(date +%s) ;; esac
   now=$(date +%s)
   age=$(( now - mtime ))
-  last=$(status_declared_wait_line "$statusf")
+  status_declared_wait_line_to last "$statusf"
   min_age=$PAUSE_RESURFACE_SECS
   declaration="declared:$(fm_wake_signal_sig "$statusf" || true)"
   # A lane parked on review stopped its agent on purpose; bin/fm-park.sh's tick
@@ -2892,7 +2935,7 @@ busy_turn_bound_check() {  # <window> <task> <hash> <since-file> <escalation-fil
       # not resume its count the moment the declaration is lifted. Normal-mode
       # pause tracking stays unwritten here, exactly as the idle away-mode handoff
       # leaves it, because the daemon owns that bookkeeping.
-      key=$(window_key "$win")
+      window_key_to key "$win"
       wedge_episode_end "$key"
       clear_write_tracking "$key"
       declared="declared:$(fm_wake_signal_sig "$statusf" || true)"
@@ -2932,7 +2975,7 @@ busy_turn_bound_check() {  # <window> <task> <hash> <since-file> <escalation-fil
 
 clear_pause_state() {  # <window-key>
   local key=$1
-  rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
+  fm_rm_present "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
 }
 
 # The hash-scoped half of clear_pause_tracking: the stale suppressor, its wedge
@@ -2946,7 +2989,7 @@ clear_stale_hash_tracking() {  # <window-key>
   local key=$1
   clear_write_tracking "$key"
   wedge_episode_end "$key"
-  rm -f "$STATE/.stale-$key" \
+  fm_rm_present "$STATE/.stale-$key" \
     "$STATE/.waiting-resurfaced-$key"
 }
 
@@ -2981,7 +3024,7 @@ stale_reason_naming_dialog() {  # <reason> [dialog-name]
 
 clear_pause_tracking() {  # <window-key>
   local key=$1 throttle="$STATE/.paused-resurfaced-$1" scope
-  scope=$(cat "$throttle" 2>/dev/null || true)
+  fm_file_to scope "$throttle" || true
   case "$scope" in
     declared:*:gate:*|declared:*:terminal:*)
       rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key"
@@ -3023,7 +3066,7 @@ pause_overdue_reconcile() {  # <task> <status-file> -> 0 unchanged, 1 cleared or
   added=$(_fm_status_read_span "$statusf" "$offset" "$((actual - offset))") || return 0
   pause_line=$(_fm_status_read_span "$statusf" 0 "$offset" | grep -E "^$pause_verb([[:space:]]|:)" | tail -n 1)
   while IFS= read -r line || [ -n "$line" ]; do
-    verb=$(status_line_verb "$line")
+    status_line_verb "$line" verb
     _fm_status_line_is_event "$line" "$legacy_re" || continue
     case "$verb" in
       blocked) ;;
@@ -3063,11 +3106,11 @@ reconcile_overdue_pauses() {
 # endpoint liveness here; their dedicated liveness tick owns dead-agent recovery.
 pause_state_class() {  # <window> <task>
   local win=$1 task=$2 key last recheck_file class agent_alive kind statusf rc
-  key=$(window_key "$win")
+  window_key_to key "$win"
   statusf="$STATE/$task.status"
   pause_overdue_reconcile "$task" "$statusf"; rc=$?
   if [ "$rc" -eq 0 ]; then printf 'paused'; return; fi
-  last=$(status_declared_wait_line "$statusf")
+  status_declared_wait_line_to last "$statusf"
   recheck_file="$STATE/.paused-rechecked-$key"
   if status_is_paused "$last"; then
     local mtime now age
@@ -3077,11 +3120,11 @@ pause_state_class() {  # <window> <task>
     pause_overdue_kind "$task" "$last" "$age" "$now" >/dev/null && { printf 'paused'; return; }
   fi
   if ! status_is_paused_or_captain_held "$last"; then
-    rm -f "$recheck_file"
+    fm_rm_present "$recheck_file"
     crew_absorb_class "$task"
     return
   fi
-  kind=$(window_kind "$win")
+  window_kind_to kind "$win"
   if [ -e "$STATE/.paused-$key" ] && [ "$(age_of "$recheck_file")" -lt "$STALE_ESCALATE_SECS" ]; then
     if [ ! -e "$CONFIG/pause-cadence" ] && [ "$kind" != secondmate ]; then
       agent_alive=$(fm_backend_agent_alive "$(window_backend "$win")" "$win" 2>/dev/null) || agent_alive=unknown
@@ -3094,7 +3137,7 @@ pause_state_class() {  # <window> <task>
     printf 'paused'
     return
   fi
-  class=$(crew_absorb_class "$task")
+  crew_absorb_class_to class "$task"
   if [ "$class" = working ]; then
     rm -f "$recheck_file"
     printf 'working'
@@ -3287,7 +3330,7 @@ captain_hold_due_tick() {  # [now-epoch], for deterministic clock callers
   [ -e "$CONFIG/open-decision-reminders" ] || return 0
   [ -n "$now" ] || fm_epoch_seconds_to now
   checked="$STATE/.captain-hold-due-checked"
-  last=$(cat "$checked" 2>/dev/null || true)
+  fm_file_to last "$checked" || true
   case "$last" in ''|*[!0-9]*) last=0 ;; esac
   [ "${#last}" -le 12 ] || last=0
   if [ "$last" -ne 0 ] && [ "$now" -ge "$last" ] && [ "$((now - last))" -lt "$CAPTAIN_HOLD_DUE_READ_SECS" ]; then
@@ -3493,9 +3536,9 @@ finished_parked_rearm() {  # <window-key>
 # recorded once the captain took the work in hand.
 surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
   local win=$1 h=$2 dialog=${3-} key task last declared=1 bounded=1 throttled=1 until now reason=''
-  key=$(window_key "$win")
-  task=$(window_to_task "$win" "$STATE")
-  last=$(status_declared_wait_line "$STATE/$task.status")
+  window_key_to key "$win"
+  window_to_task_to task "$win" "$STATE"
+  status_declared_wait_line_to last "$STATE/$task.status"
   if paused_wait_superseded "$win" "$task"; then return 0; fi
   STALE_WAIT_DECLARATION=
   STALE_PARK_REASON=
@@ -3636,7 +3679,7 @@ control_parked_stale_bound() {  # <window> <task> [agent-state]
     || agent_state=$(fm_backend_agent_state "$(window_backend "$win")" "$win" 2>/dev/null) \
     || agent_state=unreadable
   case "$agent_state" in dead|missing) ;; *) return 1 ;; esac
-  record=$(cat "$park" 2>/dev/null) || return 1
+  fm_file_to record "$park" || return 1
   age=$(age_of "$park")
   STALE_WAIT_DECLARATION="control-parked:$record|$(fm_wake_signal_sig "$STATE/$task.status" || true)"
   STALE_PARK_REASON="stale: $win (parked ${age}s ago by fm-control exit, agent $agent_state - rechecked on a long cadence not a wedge; relaunch it, or clean it up once its work has landed)"
@@ -3648,11 +3691,24 @@ control_parked_stale_bound() {  # <window> <task> [agent-state]
 # watcher may be relaunched before in-memory counters reach their threshold on a
 # busy fleet. Persist the schedule as file mtimes instead.
 age_of() {  # seconds since file mtime; "due immediately" if missing
-  local f=$1 m now
-  m=$(stat_mtime "$f") || { echo 999999; return; }
-  fm_epoch_seconds_to now
-  [ "$m" -le "$now" ] || { echo 999999; return; }
-  echo $(( now - m ))
+  local age
+  age_of_to age "$1"
+  echo "$age"
+}
+
+# age_of_to <output-variable> <file>: age_of's answer with one fork (the stat).
+age_of_to() {
+  local _ao_m _ao_now
+  if ! stat_mtime_to _ao_m "$2"; then
+    printf -v "$1" '%s' 999999
+    return 0
+  fi
+  fm_epoch_seconds_to _ao_now
+  if ! [ "$_ao_m" -le "$_ao_now" ]; then
+    printf -v "$1" '%s' 999999
+    return 0
+  fi
+  printf -v "$1" '%s' "$(( _ao_now - _ao_m ))"
 }
 
 # Layer 2 + 3 signal scan: status files and turn-end markers.
@@ -3857,7 +3913,7 @@ run_check_capture() {
   wait "$FM_ACTIVE_CHECK_PID" 2>/dev/null || rc=$?
   FM_ACTIVE_CHECK_PID=
   fm_active_check_stop || return 1
-  FM_CHECK_RESULT=$(cat "$FM_CHECK_OUTPUT" 2>/dev/null || true)
+  fm_file_to FM_CHECK_RESULT "$FM_CHECK_OUTPUT" || true
   fm_check_output_cleanup
   # Keep what the check printed before the cut, then report the cut itself.
   [ "$rc" -ne 124 ] || {
@@ -3868,6 +3924,10 @@ run_check_capture() {
 
 FM_CAPTURE_OUTPUT=
 WATCHER_CAPTURE=
+# While 1, a completed pane read keeps its scratch file, emptied before the
+# next read, so the per-window loop makes and removes one file per poll rather
+# than one per window; the loop removes it when it ends, as cleanup does.
+FM_CAPTURE_REUSE=0
 
 fm_capture_output_cleanup() {
   [ -z "$FM_CAPTURE_OUTPUT" ] || rm -f -- "$FM_CAPTURE_OUTPUT"
@@ -3935,9 +3995,14 @@ doorbell_sleep() {  # <seconds>
 # which the event wait reads as an unusable event path (sleep the budget).
 watcher_waited() {  # <command...>
   local rc pgid doorbell_interrupted=0 doorbell_cur=
-  fm_capture_output_cleanup
   WATCHER_CAPTURE=
-  FM_CAPTURE_OUTPUT=$(mktemp "$STATE/.fm-capture-output.XXXXXX") || return 2
+  if [ "$FM_CAPTURE_REUSE" = 1 ] && [ -n "$FM_CAPTURE_OUTPUT" ] && [ -f "$FM_CAPTURE_OUTPUT" ] \
+    && [ ! -L "$FM_CAPTURE_OUTPUT" ] && { : > "$FM_CAPTURE_OUTPUT"; } 2>/dev/null; then
+    :
+  else
+    fm_capture_output_cleanup
+    FM_CAPTURE_OUTPUT=$(mktemp "$STATE/.fm-capture-output.XXXXXX") || return 2
+  fi
   FM_CHECK_SIGNAL_PENDING=
   trap 'FM_CHECK_SIGNAL_PENDING=1' HUP INT TERM
   # The group's stderr is redirected before the fork: bash 3.2 on macOS can
@@ -3952,7 +4017,7 @@ watcher_waited() {  # <command...>
   [ -z "$FM_CHECK_SIGNAL_PENDING" ] || exit 1
   # Builtin whitespace strip and file read: the same answers as `| tr` and cat
   # without two more program starts on every pane read.
-  pgid=$(ps -o pgid= -p "$FM_ACTIVE_CHECK_PID" 2>/dev/null)
+  { pgid=$(ps -o pgid= -p "$FM_ACTIVE_CHECK_PID"); } 2>/dev/null
   pgid=${pgid//[[:space:]]/}
   if [ -n "$pgid" ] && [ "$pgid" != "$FM_ACTIVE_CHECK_PGID" ]; then
     fm_active_check_stop || true
@@ -3987,8 +4052,8 @@ watcher_waited() {  # <command...>
   fi
   FM_ACTIVE_CHECK_PID=
   fm_active_check_stop || { fm_capture_output_cleanup; return 2; }
-  { WATCHER_CAPTURE=$(< "$FM_CAPTURE_OUTPUT"); } 2>/dev/null || WATCHER_CAPTURE=
-  fm_capture_output_cleanup
+  fm_file_to WATCHER_CAPTURE "$FM_CAPTURE_OUTPUT" || WATCHER_CAPTURE=
+  [ "$FM_CAPTURE_REUSE" = 1 ] || fm_capture_output_cleanup
   return "$rc"
 }
 
@@ -5549,16 +5614,19 @@ EOF
   # stale hash is surfaced, absorbed, or timed toward escalation once (.stale-*
   # remembers the hash already classified, or the declaration a busy pane's
   # crossed turn bound already handed to the away-mode daemon).
+  FM_CAPTURE_REUSE=1
   while IFS= read -r w; do
     watcher_checkpoint
-    kind=$(window_kind "$w")
-    task=$(window_to_task "$w" "$STATE")
+    window_kind_to kind "$w"
+    window_to_task_to task "$w" "$STATE"
     # Steering-inbox loss detection runs before the secondmate stale
     # exemption below, because a mate's steers land in an inbox too.
     [ -z "$task" ] || inbox_steer_check "$w" "$task"
-    [ -z "$task" ] || [ "$(window_backend "$w")" != bridge ] || bridge_ask_sync "$w" "$task"
-    key=$(window_key "$w")
-    last=$(status_declared_wait_line "$STATE/$task.status")
+    wbackend=
+    window_backend_to wbackend "$w"
+    [ -z "$task" ] || [ "$wbackend" != bridge ] || bridge_ask_sync "$w" "$task"
+    window_key_to key "$w"
+    status_declared_wait_line_to last "$STATE/$task.status"
     if ! status_is_paused_or_captain_held "$last" && [ -e "$STATE/.paused-$key" ]; then
       clear_pause_tracking "$key"
     fi
@@ -5572,7 +5640,9 @@ EOF
     if [ "$kind" = secondmate ] && ! status_is_paused_or_captain_held "$last"; then
       continue
     fi
-    watcher_capture "$(window_backend "$w")" "$w" 40 "$(window_label "$w")" || continue
+    wlabel=
+    window_label_to wlabel "$w"
+    watcher_capture "$wbackend" "$w" 40 "$wlabel" || continue
     tail40=$WATCHER_CAPTURE
     # The matcher is already defined in this shell. It reads the capture this
     # poll already takes, and a miss drops a name the away daemon saved.
@@ -5585,7 +5655,7 @@ EOF
     ssf="$STATE/.stale-since-$key"
     ewf="$STATE/.wedge-escalations-$key"
     pf="$STATE/.paused-$key"   # flag: this key's stale is using the bounded pause cadence
-    prev=$(cat "$hf" 2>/dev/null || true)
+    fm_file_to prev "$hf" || true
     # Busy match: a backend's native semantic state when available (herdr, rex), else
     # the last 6 non-blank lines only (the TUI footer area, where every verified
     # harness renders its busy indicator) so busy-looking strings in displayed
@@ -5593,7 +5663,10 @@ EOF
     # reused below so a busy verdict is consistent within one cycle.
     if window_is_busy "$w" "$tail40"; then busy_now=0; else busy_now=1; fi
     if [ "$h" = "$prev" ]; then
-      n=$(( $(cat "$cf" 2>/dev/null || echo 0) + 1 ))
+      fm_file_to n "$cf" || n=0
+      # Expanded as text, as the record's bytes were before.
+      # shellcheck disable=SC2004
+      n=$(( $n + 1 ))
       echo "$n" > "$cf"
       if [ "$n" -ge 2 ] && [ "$busy_now" -ne 0 ]; then
         # The pane is idle/stale at hash $h. Triage decides whether this wakes
@@ -5633,7 +5706,7 @@ EOF
             && [ -e "$CONFIG/control-park-stale-bound" ]; then
             # An unchanged parked pane: only the dead-record probe rechecks it
             # here; the wedge ladder stays with the daemon while away.
-            park_since=$(cat "$ssf" 2>/dev/null || true)
+            fm_file_to park_since "$ssf" || true
             case "$park_since" in ''|*[!0-9]*) park_since=0 ;; esac
             park_age=$(( $(date +%s) - park_since ))
             if [ "$park_age" -ge "$STALE_ESCALATE_SECS" ]; then
@@ -5758,8 +5831,10 @@ EOF
           #     (it may be done via an interactive menu that wrote no done: status,
           #     waiting on a decision, or wedged) instead of leaving the finish to
           #     wait out the timer.
-          if [ "$(cat "$sf" 2>/dev/null || true)" != "$h" ]; then
-            task=$(window_to_task "$w" "$STATE")
+          sf_hash=
+          fm_file_to sf_hash "$sf" || true
+          if [ "$sf_hash" != "$h" ]; then
+            window_to_task_to task "$w" "$STATE"
             case "$(pause_state_class "$w" "$task")" in
               working)
                 clear_pause_tracking "$key"
@@ -5774,7 +5849,7 @@ EOF
                 if [ ! -e "$CONFIG/pause-cadence" ] || [ -f "$STATE/$task.review-park" ]; then
                   handle_paused_stale "$w" "$task" "$h"
                 else
-                  last=$(status_declared_wait_line "$STATE/$task.status")
+                  status_declared_wait_line_to last "$STATE/$task.status"
                   now=$(date +%s)
                   pause_age=$(status_pause_age "$last" "$(age_of "$STATE/$task.status")" "$now")
                   if status_is_paused "$last" && status_pause_is_overdue "$last" "$pause_age" "$now"; then
@@ -5791,8 +5866,10 @@ EOF
                 ;;
             esac
           else
-            task=$(window_to_task "$w" "$STATE")
-            if [ -e "$pf" ] || status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")"; then
+            window_to_task_to task "$w" "$STATE"
+            declared_wait=
+            [ -e "$pf" ] || status_declared_wait_line_to declared_wait "$STATE/$task.status"
+            if [ -e "$pf" ] || status_is_paused_or_captain_held "$declared_wait"; then
               case "$(pause_state_class "$w" "$task")" in
                 paused)  handle_paused_stale "$w" "$task" "$h" ;;
                 working) clear_pause_state "$key"
@@ -5834,7 +5911,9 @@ EOF
     else
       # 0 iff the previous poll also saw a new hash: the pane is churning rather
       # than changing once on its way to a stable first sight.
-      if [ "$(cat "$cf" 2>/dev/null || true)" = 0 ]; then churning=0; else churning=1; fi
+      churn_count=
+      fm_file_to churn_count "$cf" || true
+      if [ "$churn_count" = 0 ]; then churning=0; else churning=1; fi
       printf '%s' "$h" > "$hf"
       echo 0 > "$cf"
       paused_bound=1
@@ -5847,7 +5926,7 @@ EOF
         fm_rm_present "$STATE/.model-stream-episode-$key"
         clear_write_tracking "$key"
       fi
-      task=$(window_to_task "$w" "$STATE")
+      window_to_task_to task "$w" "$STATE"
       if ! afk_present && status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")" && [ "$busy_now" -ne 0 ]; then
         case "$(pause_state_class "$w" "$task")" in
           paused)
@@ -5868,7 +5947,7 @@ EOF
             if [ ! -e "$CONFIG/pause-cadence" ] || [ "$kind" = secondmate ] || [ -f "$STATE/$task.review-park" ]; then
               handle_paused_stale "$w" "$task" "$h"
             else
-              last=$(status_declared_wait_line "$STATE/$task.status")
+              status_declared_wait_line_to last "$STATE/$task.status"
               now=$(date +%s)
               status_age=$(age_of "$STATE/$task.status")
               pause_age=$(status_pause_age "$last" "$status_age" "$now")
@@ -5900,6 +5979,8 @@ EOF
       fi
     fi
   done < <(recorded_windows)
+  FM_CAPTURE_REUSE=0
+  fm_capture_output_cleanup
 
   # Collect a completed hygiene scan before launching another one. The report
   # child keeps endpoint/backlog reads out of the polling path. Only a home
@@ -5934,7 +6015,8 @@ EOF
   [ "$hb" -gt "$HEARTBEAT_MAX" ] && hb=$HEARTBEAT_MAX
   if [ "$(age_of "$STATE/.last-heartbeat")" -ge "$hb" ]; then
     if [ "$hygiene_enabled" = 1 ] && [ -e "$hygiene_running" ]; then
-      hygiene_owner=$(cat "$hygiene_running" 2>/dev/null || true)
+      hygiene_owner=
+      fm_file_to hygiene_owner "$hygiene_running" || true
       IFS=$'\t' read -r hygiene_pid hygiene_started <<< "$hygiene_owner"
       hygiene_live_start=''
       case "$hygiene_pid" in ''|*[!0-9]*) ;; *)

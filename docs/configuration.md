@@ -1863,6 +1863,8 @@ reserve-flag /var/run/fm-reserved.flag host reserved by the captain   # repeatab
 captain-idle 300       # opt-in, macOS: the captain counts as present when input was idle under 300 s
 quota-provider claude  # opt-in: publish that provider's quota runway
 max-load1 20           # keep a raw 1-minute load rule while beats replace it
+min-cpu-idle 25        # opt-in, fixed cap only: hold starts while under 25% of processors were idle over about a minute
+min-mem-free 20        # opt-in, fixed cap only: hold starts while under 20% of memory is free
 admit-spawns           # opt-in: bin/fm-spawn.sh defers a fresh ship or scout this verdict does not admit
 ```
 
@@ -1872,6 +1874,9 @@ An unknown key, a repeated single key, or a malformed value makes the whole file
 
 A pressure file is any producer of the `lookout.beat` 1.x shape, read by its own file age on this machine; a missing, stale, or unreadable one is skipped with its reason and the host's own probes stand in, so a broken beat never blocks anything.
 `captain-idle` reads input idle time locally and publishes only `present`, `idle`, or `away` (an away record), never the idle time itself.
+With `min-cpu-idle`, the rule that compares the 1-minute load with the core count no longer holds a start back; the processors' idle share does, read from a reading kept in `state/.cpu-idle` that a background sampler refreshes while the watcher publishes.
+A verdict never waits for that reading: with none from the last three minutes it defers and says so while a sampler takes one.
+A home's version before these keys refuses them as unknown, so update the home's firstmate first and add the keys after.
 `quota-provider` is the only key that makes the script reach the network, through `quota-axi`, bounded to five seconds.
 
 ### Auto budget

@@ -99,7 +99,14 @@
 #   FM_TASK_INBOX_RING_MAX     default 3; delivery attempts before escalation
 #   FM_TASK_INBOX_BUSY_MAX     default 2; consecutive busy-deferred due polls before escalation
 
-_FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FM_TASK_INBOX_LIB_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$_FM_TASK_INBOX_LIB_DIR/" in
+  /|/*//*|*/./*|*/../*|//) _FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  /*) [ "$_FM_TASK_INBOX_LIB_DIR" != "${BASH_SOURCE[0]}" ] || _FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  *) _FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+esac
 # Both dependencies are canonical lint roots in their own right. Keep them as
 # analysis boundaries here so ShellCheck's external-source traversal does not
 # recursively duplicate the full backend graph for every inbox consumer.
@@ -501,6 +508,29 @@ fm_task_inbox_is_fire_and_forget() {  # <record-path>
   ' "$rec"
 }
 
+# 0 when <inbox-dir> holds any *.msg record; without one there is no
+# unhandled record, so callers skip the search that would fork for it.
+_fm_task_inbox_has_msg() {  # <inbox-dir>
+  local f
+  for f in "$1"/*.msg; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
+# 0 exactly when fm_task_inbox_due_action would print `quiet` and change
+# nothing: no record waits, no ladder mark is left to clear, and the
+# wait-no-turns retry ring is off. A poll that finds this answers without the
+# command substitution around the full read.
+fm_task_inbox_idle_quiet() {  # <state-dir> <task-id>
+  local dir="$1/$2.inbox" mark
+  _fm_task_inbox_has_msg "$dir" && return 1
+  for mark in "$dir/.ring-state" "$dir/.escalated" "$dir/.busy-state"; do
+    if [ -e "$mark" ] || [ -L "$mark" ]; then return 1; fi
+  done
+  [ ! -e "${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}/wait-no-turns" ]
+}
+
 # Oldest escalation-tracked unhandled record, or fail when none is due.
 fm_task_inbox_oldest_unhandled() {  # <state-dir> <task-id>
   local dir best='' best_n=0 f n
@@ -546,8 +576,8 @@ fm_task_inbox_clear_retry() {  # <state-dir> <task-id> <record-path>
 # a fresh ladder.
 fm_task_inbox_due_action() {  # <state-dir> <task-id>
   local dir oldest base now grace max ladder rec_base count last mark
-  dir=$(fm_task_inbox_dir "$1" "$2")
-  if ! oldest=$(fm_task_inbox_oldest_unhandled "$1" "$2"); then
+  dir="$1/$2.inbox"
+  if ! _fm_task_inbox_has_msg "$dir" || ! oldest=$(fm_task_inbox_oldest_unhandled "$1" "$2"); then
     # Normally all absent; test first so an idle poll forks no rm per task.
     for mark in "$dir/.ring-state" "$dir/.escalated" "$dir/.busy-state"; do
       if [ -e "$mark" ] || [ -L "$mark" ]; then rm -f "$mark" 2>/dev/null || true; fi
@@ -555,7 +585,7 @@ fm_task_inbox_due_action() {  # <state-dir> <task-id>
     # The one retry ring exists only while config/wait-no-turns is present.
     # Absent, a mark is left untouched and the inbox stays quiet, as before.
     if [ -e "${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}/wait-no-turns" ]; then
-      base=$(cat "$dir/.retry-ring" 2>/dev/null || true)
+      fm_file_to base "$dir/.retry-ring" || true
       if ! fm_task_inbox_seq_of "$base" >/dev/null || [ ! -f "$dir/$base" ]; then
         rm -f "$dir/.retry-ring" 2>/dev/null || true
       elif [ "$(fm_path_age "$dir/.retry-ring")" -ge "$(fm_task_inbox_grace_secs)" ]; then
@@ -574,7 +604,7 @@ fm_task_inbox_due_action() {  # <state-dir> <task-id>
   fi
   count=0
   last=0
-  ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
+  fm_file_to ladder "$dir/.ring-state" || true
   IFS=$(printf '\t') read -r rec_base count last <<EOF
 $ladder
 EOF
@@ -613,7 +643,7 @@ fm_task_inbox_record_ring() {  # <state-dir> <task-id> <record-path>
   dir=$(fm_task_inbox_dir "$1" "$2")
   base=${3##*/}
   count=0
-  ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
+  fm_file_to ladder "$dir/.ring-state" || true
   IFS=$(printf '\t') read -r rec_base count last <<EOF
 $ladder
 EOF

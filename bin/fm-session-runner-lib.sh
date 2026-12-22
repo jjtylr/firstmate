@@ -998,6 +998,8 @@ fm_session_runner_history() {
 _fm_sr_rec() { printf '%s/%s.session-runner' "$1" "$2"; }
 
 fm_session_runner_get() {  # <state> <id> <key>
+  # A task with no run record answers nothing without starting sed and head.
+  [ -e "$1/$2.session-runner" ] || return 0
   sed -n "s/^$3=//p" "$(_fm_sr_rec "$1" "$2")" 2>/dev/null | head -n 1
 }
 
@@ -2814,8 +2816,10 @@ fm_session_runner_task() {
   local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw path
   local binding_notice=$state/$id.progress-binding-notified
   FM_SR_CONFIG=$config
-  [ "$(fm_meta_get "$meta" kind)" = ship ] || { printf 'skip\n'; return 0; }
-  [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
+  fm_meta_get_to mode "$meta" kind
+  [ "$mode" = ship ] || { printf 'skip\n'; return 0; }
+  fm_meta_get_to mode "$meta" remote_host
+  [ -z "$mode" ] || { printf 'skip\n'; return 0; }
   # A climb that has started is routed by its run record, never by the brief,
   # which may have changed since; once delivered, a review round handed to it
   # (phase review) runs its fix sessions below like any build's.

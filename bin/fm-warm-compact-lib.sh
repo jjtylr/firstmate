@@ -321,6 +321,8 @@ fm_idle_compact_record_write() {  # <state-dir> <id> <spell> <sent> <tokens> <re
 }
 
 fm_idle_compact_record_get() {  # <state-dir> <id> <key>
+  # A task with no record yet answers nothing without starting sed and head.
+  [ -e "$1/$2.idle-compact" ] || return 0
   sed -n "s/^$3=//p" "$1/$2.idle-compact" 2>/dev/null | head -n 1
 }
 
@@ -330,9 +332,12 @@ fm_idle_compact_worker() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
   local busy ts spell spell_done=0 idle obs tokens age compacted _cage sig until line
   local backend target verdict typed
-  case "$(fm_meta_get "$meta" kind)" in ship | scout) ;; *) printf 'skip\n'; return 0 ;; esac
-  [ "$(fm_meta_get "$meta" harness)" = claude ] || { printf 'skip\n'; return 0; }
-  [ -z "$(fm_meta_get "$meta" remote_host)" ] || { printf 'skip\n'; return 0; }
+  fm_meta_get_to line "$meta" kind
+  case "$line" in ship | scout) ;; *) printf 'skip\n'; return 0 ;; esac
+  fm_meta_get_to line "$meta" harness
+  [ "$line" = claude ] || { printf 'skip\n'; return 0; }
+  fm_meta_get_to line "$meta" remote_host
+  [ -z "$line" ] || { printf 'skip\n'; return 0; }
   busy=$(fm_idle_compact_busy_line "$state" "$id") || { printf 'busy\n'; return 0; }
   ts=$(printf '%s\n' "$busy" | sed -n 's/.* ts=\([0-9][0-9]*\).*/\1/p')
   spell=$(printf '%s\n' "$busy" | sed -n 's/.* gen=\([^ ]*\) seq=\([0-9]*\) .*/\1:\2/p')
@@ -414,7 +419,7 @@ fm_idle_compact_tick() {
   local config=$1 state=$2 data=$3 now=${4:-$(date +%s)} meta id rec
   for rec in "$state"/*.idle-compact; do
     [ -f "$rec" ] || continue
-    id=$(basename "$rec" .idle-compact)
+    id=${rec##*/}; id=${id%.idle-compact}
     fm_idle_compact_confirm "$state" "$state/$id.meta" "$id" "$now" >/dev/null
     # A settled record of a task that is gone has nothing left to guard.
     [ -f "$state/$id.meta" ] || [ "$(fm_idle_compact_record_get "$state" "$id" result)" = pending ] || rm -f "$rec"
@@ -422,7 +427,7 @@ fm_idle_compact_tick() {
   fm_idle_compact_config "$config" || return 0
   for meta in "$state"/*.meta; do
     [ -f "$meta" ] || continue
-    id=$(basename "$meta" .meta)
+    id=${meta##*/}; id=${id%.meta}
     [ "$(fm_idle_compact_record_get "$state" "$id" result)" != pending ] || continue
     fm_idle_compact_worker "$config" "$state" "$data" "$meta" "$id" "$now" >/dev/null
   done

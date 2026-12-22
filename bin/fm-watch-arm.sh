@@ -126,7 +126,14 @@
 # exported by tests/lib.sh.
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+# An absolute folder with no ".", "..", or doubled slash is already what
+# cd and the logical pwd would print, so only another shape forks for it.
+case "$SCRIPT_DIR/" in
+  /|/*//*|*/./*|*/../*|//) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  /*) [ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+  *) SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+esac
 # shellcheck source=bin/fm-gate-refuse-lib.sh
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 if [ "${FM_GATE_REFUSE_BYPASS:-}" != 1 ]; then
@@ -210,6 +217,10 @@ esac
 [ "$SUCCESSOR_CONFIRM_TIMEOUT" -gt 0 ] || SUCCESSOR_CONFIRM_TIMEOUT=$ARM_CONFIRM_DEFAULT
 # Poll interval while attached to an existing healthy watcher.
 ATTACH_POLL=${FM_ARM_ATTACH_POLL:-0.5}
+# An attached arm sleeps between polls for as long as its watcher runs. Where
+# this Bash ships the loadable sleep builtin, use it, so those waits start no
+# process; elsewhere sleep stays the program on PATH.
+enable -f sleep sleep 2>/dev/null || true
 # The beacon age at which the watcher's own re-arm evicts a live holder; an
 # attached arm follows a slow holder up to it (attach_and_wait).
 STALL_BOUND=$(fm_watcher_stall_bound)
@@ -226,14 +237,38 @@ case "$CYCLE_LOG_KEEP_LINES" in ''|*[!0-9]*|0) CYCLE_LOG_KEEP_LINES=1000 ;; esac
 # owner's row as stop evidence; missing evidence takes the safe recovery path
 # (docs/watcher-continuity.md "Generation reuse").
 cycle_clean_field() {
-  printf '%s' "$1" | tr '\t\r\n' '   ' | cut -c1-512
+  local field
+  cycle_clean_field_to field "$1"
+  printf '%s' "$field"
 }
 
-lock_snapshot() {
-  local pid identity
-  pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
-  identity=$(cat "$WATCH_LOCK/pid-identity" 2>/dev/null || true)
-  printf 'pid:%s|identity:%s' "$(cycle_clean_field "${pid:-none}")" "$(cycle_clean_field "${identity:-none}")"
+# The byte length of <value>, whatever the locale.
+cycle_byte_length_to() {  # <output-variable> <value>
+  local LC_ALL=C
+  printf -v "$1" '%s' "${#2}"
+}
+
+# cycle_clean_field_to <output-variable> <value>: cycle_clean_field's answer.
+# A value of at most 512 bytes needs no cut, so only a longer one forks the
+# original pipeline, which keeps cut's own character rules.
+cycle_clean_field_to() {
+  local _ccf_value=$2 _ccf_bytes
+  _ccf_value=${_ccf_value//[$'\t\r\n']/ }
+  cycle_byte_length_to _ccf_bytes "$_ccf_value"
+  if [ "$_ccf_bytes" -le 512 ]; then
+    printf -v "$1" '%s' "$_ccf_value"
+  else
+    printf -v "$1" '%s' "$(printf '%s' "$2" | tr '\t\r\n' '   ' | cut -c1-512)"
+  fi
+}
+
+lock_snapshot_to() {  # <output-variable>
+  local _ls_pid _ls_identity _ls_pid_clean _ls_identity_clean
+  fm_file_to _ls_pid "$WATCH_LOCK/pid" || true
+  fm_file_to _ls_identity "$WATCH_LOCK/pid-identity" || true
+  cycle_clean_field_to _ls_pid_clean "${_ls_pid:-none}"
+  cycle_clean_field_to _ls_identity_clean "${_ls_identity:-none}"
+  printf -v "$1" 'pid:%s|identity:%s' "$_ls_pid_clean" "$_ls_identity_clean"
 }
 
 WATCH_DELIVERY_LOG="$STATE/.watch-deliveries.log"
@@ -250,8 +285,8 @@ cycle_begin() {
   cycle_watcher_pid=$1
   cycle_origin=$2
   cycle_watcher_identity=$3
-  cycle_started_at=$(date +%s)
-  cycle_lock_before=$(lock_snapshot)
+  fm_epoch_seconds_to cycle_started_at
+  lock_snapshot_to cycle_lock_before
   cycle_active=1
 }
 
@@ -260,7 +295,7 @@ cycle_refresh_lock_before() {
   if [ "$HEALTHY_PID" = "$cycle_watcher_pid" ] && [ -n "$HEALTHY_IDENTITY" ]; then
     cycle_watcher_identity=$HEALTHY_IDENTITY
   fi
-  cycle_lock_before=$(lock_snapshot)
+  lock_snapshot_to cycle_lock_before
 }
 
 cycle_signal_name() {
@@ -276,9 +311,9 @@ cycle_signal_name() {
 cycle_log_append() {
   local exit_code=$1 signal=$2 reason=$3 successor=$4 ended_at beacon_age lock_after size tmp raw i
   [ "$cycle_active" -eq 1 ] || return 0
-  ended_at=$(date +%s)
-  beacon_age=$(fm_path_age "$BEAT")
-  lock_after=$(lock_snapshot)
+  fm_epoch_seconds_to ended_at
+  fm_path_age_to beacon_age "$BEAT"
+  lock_snapshot_to lock_after
 
   i=0
   while ! fm_lock_try_acquire "$CYCLE_LOG_LOCK"; do
@@ -360,9 +395,9 @@ cycle_mark_predecessor_successor() {
 
 clear_stale_recorded_watcher_lock() {
   local lock_home lock_path lock_identity
-  lock_home=$(cat "$WATCH_LOCK/fm-home" 2>/dev/null || true)
-  lock_path=$(cat "$WATCH_LOCK/watcher-path" 2>/dev/null || true)
-  lock_identity=$(cat "$WATCH_LOCK/pid-identity" 2>/dev/null || true)
+  fm_file_to lock_home "$WATCH_LOCK/fm-home" || true
+  fm_file_to lock_path "$WATCH_LOCK/watcher-path" || true
+  fm_file_to lock_identity "$WATCH_LOCK/pid-identity" || true
   [ "$lock_home" = "$FM_HOME" ] || return 0
   [ "$lock_path" = "$WATCH" ] || return 0
   [ -n "$lock_identity" ] || return 0
@@ -386,7 +421,7 @@ healthy_watcher() {
 
 report_attached() {
   local age
-  age=$(fm_path_age "$BEAT")
+  fm_path_age_to age "$BEAT"
   echo "watcher: attached pid=$HEALTHY_PID (beacon ${age}s)"
 }
 
@@ -424,11 +459,14 @@ wait_for_healthy_successor() {
   local deadline
   # date(1) exposes whole seconds. Add one rounding second so a timeout of one
   # second cannot collapse to a few milliseconds when called near a boundary.
-  deadline=$(( $(date +%s) + SUCCESSOR_CONFIRM_TIMEOUT + 1 ))
+  local now
+  fm_epoch_seconds_to now
+  deadline=$(( now + SUCCESSOR_CONFIRM_TIMEOUT + 1 ))
   while :; do
     healthy_watcher && return 0
     arm_ground_gone && return 1
-    [ "$(date +%s)" -ge "$deadline" ] && return 1
+    fm_epoch_seconds_to now
+    [ "$now" -ge "$deadline" ] && return 1
     sleep 0.2
   done
 }
@@ -477,7 +515,7 @@ close_unobserved_cycle() {
 # the identity this arm's current cycle attached to, whatever its beacon age.
 attached_holder_live() {
   local pid=$1 lock_pid
-  lock_pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  fm_file_to lock_pid "$WATCH_LOCK/pid" || true
   [ "$lock_pid" = "$pid" ] || return 1
   fm_pid_alive "$pid" || return 1
   fm_watcher_lock_matches_pid "$STATE" "$WATCH" "$pid" "$FM_HOME" || return 1
@@ -511,7 +549,7 @@ attach_and_wait() {
       continue
     fi
     if attached_holder_live "$attached_pid"; then
-      age=$(fm_path_age "$BEAT")
+      fm_path_age_to age "$BEAT"
       if [ "$age" -lt "$STALL_BOUND" ]; then
         sleep "$ATTACH_POLL"
         continue
@@ -624,7 +662,7 @@ fi
 STOPPED_PID=
 stop_home_watcher() {
   local lock_pid i
-  lock_pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  fm_file_to lock_pid "$WATCH_LOCK/pid" || true
   fm_pid_alive "$lock_pid" || return 0
   if fm_watcher_lock_matches_pid "$STATE" "$WATCH" "$lock_pid" "$FM_HOME"; then
     kill -TERM "$lock_pid" 2>/dev/null || true
@@ -798,14 +836,17 @@ child_out=$(mktemp "$STATE/.watch-arm-output.XXXXXX") || {
 }
 # date(1) exposes whole seconds. Keep the configured confirmation budget from
 # collapsing when startup begins just before the next second boundary.
-deadline=$(( $(date +%s) + CONFIRM_TIMEOUT + 1 ))
+fm_epoch_seconds_to deadline
+deadline=$(( deadline + CONFIRM_TIMEOUT + 1 ))
 if [ -n "${FM_WATCH_PREDECESSOR_ARM_PID:-}" ]; then
   FM_WATCH_HANDLING_SUCCESSOR=1 "$WATCH" >"$child_out" &
 else
   "$WATCH" >"$child_out" &
 fi
 child=$!
-cycle_begin "$child" started "$(fm_pid_identity "$child" 2>/dev/null || true)"
+child_identity=
+fm_pid_identity_to child_identity "$child" 2>/dev/null || true
+cycle_begin "$child" started "$child_identity"
 child_done=0
 
 owned_child_finished() {
@@ -918,7 +959,8 @@ while :; do
     fail_arm_ground_gone
     exit 1
   fi
-  [ "$(date +%s)" -ge "$deadline" ] && break
+  fm_epoch_seconds_to now
+  [ "$now" -ge "$deadline" ] && break
   sleep 0.2
 done
 

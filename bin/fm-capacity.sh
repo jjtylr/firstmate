@@ -11,6 +11,8 @@
 #                             declares admit-spawns (bin/fm-spawn.sh's check)
 #   fm-capacity.sh --spawn-gate-enabled  exit 0 when --spawn-gate would judge
 #                             a spawn, 1 when it would admit unconditionally
+#   fm-capacity.sh --sample-cpu  take one processor-idle reading for
+#                             min-cpu-idle (below) and keep it in state
 #
 # It reads this home's state/*.meta, the optional config/lane-capacity, the
 # pressure files and reserve flags that file names, and the host's own probes.
@@ -50,9 +52,27 @@
 #             < 5120 MB; or a disk row under min-disk-gb
 #   pressure  beat basis: the pressure level is warn or critical
 #   load      load1 is at or over max-load1
+#   cpu-idle  with min-cpu-idle: the recent processor-idle reading is under
+#             it, or there is no reading from the last FM_CPU_IDLE_MAX_AGE
+#             seconds (default 180) to judge by
+#   memory    with min-mem-free: free memory is under that percentage
 #   reserve   a reserve-flag file exists
 #   battery   a fresh beat reports the machine on battery
 # Otherwise reason is ok when free_lanes > 0 and full when it is 0.
+#
+# Idle-processor start limit (fixed cap only). min-cpu-idle P holds a start
+# back while under P percent of the processors were idle on average over the
+# last reading, and min-mem-free P while under P percent of memory is free;
+# both pair with max-load1. With min-cpu-idle set, the cpu constraint (load
+# against cores) no longer holds anything back. The reading is never taken
+# inside a verdict: --sample-cpu measures FM_CPU_IDLE_SAMPLE_SECS (default 60)
+# seconds - top -l 2 on Darwin, two /proc/stat reads elsewhere - and writes
+# `idle=<percent> secs=<seconds> at=<epoch>` to state/.cpu-idle, one sampler at
+# a time (state/.cpu-idle-sampler.lock). Any verdict that finds the reading
+# missing or older than FM_CPU_IDLE_MAX_AGE starts a sampler in the background
+# and defers with that reason, and --publish starts the next one once the
+# reading is a sample length old, so a home whose watcher publishes keeps a
+# rolling reading and the spawn gate never waits for one.
 # The human "Constrained" hold line is printed only when config/lane-capacity
 # exists; without it the report is counts and host figures only, with no
 # dispatch advice.
@@ -98,7 +118,9 @@
 #   quota null | {provider, runway} (the all_models runway status from
 #     quota-axi --json --provider <p> --max-age 15m, bounded to 5 s; unknown
 #     when it cannot be read),
-#   limits {min_avail_gb, min_disk_gb, max_load1} (null when unset),
+#   limits {min_avail_gb, min_disk_gb, max_load1} (null when unset; with
+#     min-cpu-idle also min_cpu_idle and the cpu_idle reading, null without
+#     one, and with min-mem-free also min_mem_free),
 #   verdict {admit, free_lanes, reasons[]}.
 # verdict.admit is true only with a valid cap, lanes under it, and no
 # constraint, or in auto mode as below; its reasons are the constraints in
@@ -258,9 +280,10 @@ case "${1:-}" in
   --admit) mode=admit ;;
   --spawn-gate) mode=spawn_gate ;;
   --spawn-gate-enabled) mode=spawn_gate_enabled ;;
-  *) echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--help]" >&2; exit 2 ;;
+  --sample-cpu) mode=sample_cpu ;;
+  *) echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--sample-cpu|--help]" >&2; exit 2 ;;
 esac
-[ "$#" -le 1 ] || { echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--help]" >&2; exit 2; }
+[ "$#" -le 1 ] || { echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--sample-cpu|--help]" >&2; exit 2; }
 
 is_uint() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -280,6 +303,99 @@ file_mtime() {
 }
 
 now=$(date +%s)
+
+# --- processor-idle reading (min-cpu-idle) -----------------------------------
+CPU_IDLE_FILE="$STATE/.cpu-idle"
+CPU_IDLE_LOCK="$STATE/.cpu-idle-sampler.lock"
+CPU_IDLE_SAMPLE_SECS=${FM_CPU_IDLE_SAMPLE_SECS:-60}
+is_uint "$CPU_IDLE_SAMPLE_SECS" && [ "$CPU_IDLE_SAMPLE_SECS" -gt 0 ] || CPU_IDLE_SAMPLE_SECS=60
+CPU_IDLE_MAX_AGE=${FM_CPU_IDLE_MAX_AGE:-180}
+is_uint "$CPU_IDLE_MAX_AGE" && [ "$CPU_IDLE_MAX_AGE" -gt 0 ] || CPU_IDLE_MAX_AGE=180
+
+# Percent of processor time idle across one sample, from cumulative /proc/stat
+# counters on Linux or the second of two top samples on Darwin.
+cpu_idle_measure() {  # <seconds>
+  local a b
+  if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+    top -l 2 -s "$1" -n 0 2>/dev/null | awk '
+      /^CPU usage/ { for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
+      END { sub(/%/, "", v); if (v != "") print v }'
+    return
+  fi
+  a=$(awk '$1 == "cpu" { print; exit }' "$PROC_ROOT/stat" 2>/dev/null) || return 1
+  sleep "$1"
+  b=$(awk '$1 == "cpu" { print; exit }' "$PROC_ROOT/stat" 2>/dev/null) || return 1
+  awk -v a="$a" -v b="$b" 'BEGIN {
+    n = split(a, x, " "); split(b, y, " ")
+    for (i = 2; i <= n && i <= 9; i++) { d = y[i] - x[i]; total += d; if (i == 5 || i == 6) idle += d }
+    if (total > 0) printf "%.1f\n", idle * 100 / total }'
+}
+
+# Take one reading under the sampler lock; a live sampler already running is
+# enough, and a lock whose holder died is cleared once.
+cpu_idle_sample() {
+  local holder pct tmp
+  if ! mkdir "$CPU_IDLE_LOCK" 2>/dev/null; then
+    holder=$(cat "$CPU_IDLE_LOCK/pid" 2>/dev/null) || holder=
+    if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$CPU_IDLE_LOCK/pid" 2>/dev/null
+    rmdir "$CPU_IDLE_LOCK" 2>/dev/null
+    mkdir "$CPU_IDLE_LOCK" 2>/dev/null || return 0
+  fi
+  printf '%s\n' "$$" > "$CPU_IDLE_LOCK/pid"
+  pct=$(cpu_idle_measure "$CPU_IDLE_SAMPLE_SECS")
+  case "$pct" in
+    [0-9]*)
+      tmp="$CPU_IDLE_FILE.tmp.$$"
+      printf 'idle=%s secs=%s at=%s\n' "$pct" "$CPU_IDLE_SAMPLE_SECS" "$(date +%s)" > "$tmp" \
+        && mv -f "$tmp" "$CPU_IDLE_FILE"
+      rm -f "$tmp" 2>/dev/null
+      ;;
+  esac
+  rm -f "$CPU_IDLE_LOCK/pid" 2>/dev/null
+  rmdir "$CPU_IDLE_LOCK" 2>/dev/null
+  return 0
+}
+
+# Start a sampler in the background unless one is running.
+cpu_idle_sample_detached() {
+  local holder
+  holder=$(cat "$CPU_IDLE_LOCK/pid" 2>/dev/null) || holder=
+  if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then
+    return 0
+  fi
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    nohup "$0" --sample-cpu </dev/null >/dev/null 2>&1 &
+}
+
+# Sets cpu_idle, cpu_idle_secs, and cpu_idle_age from a reading no older than
+# CPU_IDLE_MAX_AGE; fails when there is none.
+cpu_idle=
+cpu_idle_secs=
+cpu_idle_age=
+cpu_idle_read() {
+  local line='' field at=''
+  cpu_idle='' cpu_idle_secs='' cpu_idle_age=''
+  { IFS= read -r line < "$CPU_IDLE_FILE"; } 2>/dev/null || [ -n "$line" ] || return 1
+  for field in $line; do
+    case "$field" in
+      idle=*) cpu_idle=${field#idle=} ;;
+      secs=*) cpu_idle_secs=${field#secs=} ;;
+      at=*) at=${field#at=} ;;
+    esac
+  done
+  if ! is_num "$cpu_idle" || ! is_uint "$at"; then cpu_idle=''; return 1; fi
+  [ "$at" -le "$now" ] && [ $((now - at)) -le "$CPU_IDLE_MAX_AGE" ] || { cpu_idle=''; return 1; }
+  cpu_idle_age=$((now - at))
+}
+
+if [ "$mode" = sample_cpu ]; then
+  [ -d "$STATE" ] || exit 0
+  cpu_idle_sample
+  exit 0
+fi
 
 case "$mode" in
   admit|publish|spawn_gate) [ -e "$LANE_CONFIG" ] || exit 0 ;;
@@ -325,6 +441,8 @@ cap_mode=fixed
 min_avail_gb=
 min_disk_gb=
 max_load1=
+min_cpu_idle=
+min_mem_free=
 max_lanes=
 min_gpu_free_gb=
 admit_spawns=0
@@ -368,6 +486,9 @@ parse_lane_config() {
     case "$key" in
       min-avail-gb|min-disk-gb|max-load1|captain-idle|quota-provider|pressure-file|reserve-flag) ;;
       admit-spawns) ;;
+      min-cpu-idle|min-mem-free)
+        [ "$cap_mode" != auto ] || { config_error "$lineno" "$key needs a lane cap number on the first line"; return 1; }
+        ;;
       max-lanes|min-gpu-free-gb)
         [ "$cap_mode" = auto ] || { config_error "$lineno" "$key needs auto on the first line"; return 1; }
         ;;
@@ -392,6 +513,15 @@ parse_lane_config() {
           min-disk-gb) min_disk_gb=$value ;;
           max-load1) max_load1=$value ;;
           min-gpu-free-gb) min_gpu_free_gb=$value ;;
+        esac
+        ;;
+      min-cpu-idle|min-mem-free)
+        if ! is_num "$value" || ! awk -v v="$value" 'BEGIN{exit !(v <= 100)}'; then
+          config_error "$lineno" "$key needs a percentage from 0 to 100"; return 1
+        fi
+        case "$key" in
+          min-cpu-idle) min_cpu_idle=$value ;;
+          min-mem-free) min_mem_free=$value ;;
         esac
         ;;
       max-lanes)
@@ -431,6 +561,7 @@ if [ -e "$LANE_CONFIG" ]; then
     target_reason="config/lane-capacity: $target_reason"
     target=invalid
     min_avail_gb='' min_disk_gb='' max_load1='' captain_idle='' quota_provider='' pressure_files='' reserve_flags=''
+    min_cpu_idle='' min_mem_free=''
     cap_mode=fixed max_lanes='' min_gpu_free_gb=''
   fi
 fi
@@ -1103,7 +1234,9 @@ add_constraint() {  # <name> <reason> [published reason, default the reason]
 }
 if [ "$basis" = probe ]; then
   # In auto mode the gates own cpu, with hysteresis, and the budget owns memory and disk.
-  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint cpu "cpu: load $load1 on $cores cores"
+  # min-cpu-idle replaces the load-against-cores rule with the idle reading.
+  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || [ -n "$min_cpu_idle" ] \
+    || add_constraint cpu "cpu: load $load1 on $cores cores"
   [ "$probe_mem" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint memory "memory: $mem_free_pct% free"
   [ "$probe_disk" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint disk "disk: $disk_free_mb MB free"
 fi
@@ -1131,6 +1264,22 @@ case "$level" in
 esac
 if [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1"; then
   add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
+fi
+if [ "$cap_mode" != auto ] && [ -n "$min_cpu_idle" ]; then
+  if cpu_idle_read; then
+    num_lt "$cpu_idle" "$min_cpu_idle" \
+      && add_constraint cpu-idle "cpu-idle: $cpu_idle% of processors idle over ${cpu_idle_secs:-?}s, under min-cpu-idle $min_cpu_idle"
+    # Keep the reading rolling: a publish starts the next sample once this one
+    # is a sample length old.
+    [ "$mode" != publish ] || [ "$cpu_idle_age" -lt "$CPU_IDLE_SAMPLE_SECS" ] || cpu_idle_sample_detached
+  else
+    cpu_idle_sample_detached
+    add_constraint cpu-idle "cpu-idle: no processor-idle reading from the last ${CPU_IDLE_MAX_AGE}s yet, so this start waits while one is taken"
+  fi
+fi
+if [ "$cap_mode" != auto ] && [ -n "$min_mem_free" ] && [ "$mem_free_pct" != unknown ] \
+  && num_lt "$mem_free_pct" "$min_mem_free"; then
+  add_constraint memory "memory: $mem_free_pct% free, under min-mem-free $min_mem_free"
 fi
 [ "$reserve_flag" != present ] || add_constraint reserve "captain reserve: $reserve_label"
 [ "$on_battery" != true ] || [ "$cap_mode" = auto ] || add_constraint battery "on battery"
@@ -1324,6 +1473,7 @@ doc=$(jq -n \
   --arg reserve_flag "$reserve_flag" --arg reserve_label "$reserve_label" \
   --arg captain "$captain" --argjson quota "$quota_json" \
   --arg min_avail "$min_avail_gb" --arg min_disk "$min_disk_gb" --arg max_load1 "$max_load1" \
+  --arg min_cpu_idle "$min_cpu_idle" --arg min_mem_free "$min_mem_free" --arg cpu_idle "$cpu_idle" \
   --arg admit "$admit" --arg free_lanes "$free_lanes" --arg reasons "$verdict_reasons" \
   --argjson auto "${auto_doc:-null}" --arg cap_mode "$cap_mode" '
   def num: if . == "" then null else tonumber + 0 end;
@@ -1342,7 +1492,9 @@ doc=$(jq -n \
    watcher_beat_age_s: ($watcher_age | num),
    reserve: {flag: $reserve_flag, label: (if $reserve_label == "" then null else $reserve_label end)},
    captain: $captain, quota: $quota,
-   limits: {min_avail_gb: ($min_avail | num), min_disk_gb: ($min_disk | num), max_load1: ($max_load1 | num)},
+   limits: ({min_avail_gb: ($min_avail | num), min_disk_gb: ($min_disk | num), max_load1: ($max_load1 | num)}
+     + (if $min_cpu_idle == "" then {} else {min_cpu_idle: ($min_cpu_idle | num), cpu_idle: ($cpu_idle | num)} end)
+     + (if $min_mem_free == "" then {} else {min_mem_free: ($min_mem_free | num)} end)),
    verdict: {admit: ($admit == "true"), free_lanes: ($free_lanes | if . == "unknown" then null else tonumber end),
      reasons: ($reasons | lines)}}
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {

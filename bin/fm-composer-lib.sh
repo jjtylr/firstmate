@@ -189,8 +189,21 @@
 # includes ':' so an ITU colon-form SGR (38:2::r:g:b) is stripped whole, not left
 # with a dangling tail.
 fm_composer_strip_ansi() {
-  local esc; esc=$(printf '\033')
+  local esc=$'\033'
   LC_ALL=C sed "s/${esc}\\[[0-9;:?]*[[:alpha:]]//g"
+}
+
+# fm_composer_strip_ansi_to <output-variable> <text>: what
+# $(printf '%s\n' <text> | fm_composer_strip_ansi) yields. Text with no escape
+# byte comes back with only its trailing newlines removed, as the command
+# substitution would, so the common plain capture forks nothing.
+fm_composer_strip_ansi_to() {
+  local _fcsa_text=$2
+  case "$_fcsa_text" in
+    *$'\033'*) _fcsa_text=$(printf '%s\n' "$_fcsa_text" | fm_composer_strip_ansi) ;;
+    *) _fcsa_text=${_fcsa_text%"${_fcsa_text##*[!$'\n']}"} ;;
+  esac
+  printf -v "$1" '%s' "$_fcsa_text"
 }
 
 # Every code point Unicode gives the property White_Space=Yes that lies OUTSIDE
@@ -622,8 +635,10 @@ fm_busy_lines_match() {  # [harness]
 # a dead-shell prompt and must never read `empty`. Newline-separated and
 # consumed by `read` rather than word splitting, so `$`, `%`, and `#` stay
 # literal and no entry is ever exposed to pathname expansion.
-FM_COMPOSER_AGENT_PROMPT_GLYPHS=$(printf '%s\n' '❯' '›' '⟩' '→' '❭')
-FM_COMPOSER_SHELL_PROMPT_GLYPHS=$(printf '%s\n' '>' '$' '%' '#')
+printf -v FM_COMPOSER_AGENT_PROMPT_GLYPHS '%s\n' '❯' '›' '⟩' '→' '❭'
+FM_COMPOSER_AGENT_PROMPT_GLYPHS=${FM_COMPOSER_AGENT_PROMPT_GLYPHS%$'\n'}
+printf -v FM_COMPOSER_SHELL_PROMPT_GLYPHS '%s\n' '>' '$' '%' '#'
+FM_COMPOSER_SHELL_PROMPT_GLYPHS=${FM_COMPOSER_SHELL_PROMPT_GLYPHS%$'\n'}
 
 # The ONE fleet-wide idle-placeholder set: composer text a harness renders in
 # an EMPTY composer that a plain capture cannot tell from typed text. Grok's
@@ -1484,7 +1499,7 @@ _fm_composer_row_content() {  # <raw-row> <styled> -> content on stdout
   if [ "$styled" = 1 ]; then
     stripped=$(printf '%s\n' "$raw" | fm_composer_strip_ghost)
   else
-    stripped=$(printf '%s\n' "$raw" | fm_composer_strip_ansi)
+    fm_composer_strip_ansi_to stripped "$raw"
   fi
   fm_composer_normalize_trim_var stripped
   case "$stripped" in
@@ -1721,7 +1736,7 @@ _fm_composer_leftbar_cwd_start() {  # <screen> <first-row> <last-row>
   local screen=$1 first=$2 last=$3
   local plain row raw rest frag indent len width=0 top_frag='' start=-1
   local footer_re=${FM_COMPOSER_LEFTBAR_FOOTER_RE:-$FM_COMPOSER_LEFTBAR_FOOTER_RE_DEFAULT}
-  plain=$(printf '%s\n' "$screen" | fm_composer_strip_ansi)
+  fm_composer_strip_ansi_to plain "$screen"
   # The footer row is the region's LAST row (the same rule the classification
   # loop applies); the furniture run ends on the row above it, and a last row
   # that is not the footer leaves the region without such furniture.
@@ -2196,7 +2211,7 @@ fm_composer_extract_selected_content() {  # <caps> <screen> [out-var]
   done <<EOF
 $caps
 EOF
-  plain=$(printf '%s\n' "$screen" | fm_composer_strip_ansi)
+  fm_composer_strip_ansi_to plain "$screen"
   _fm_composer_scan_screen "$plain" '' 1
   _fm_composer_select_cursorless "$plain" "$screen" "$styled" || return 1
   row=$FM_COMPOSER_SELECTED_FIRST
@@ -2350,7 +2365,7 @@ _fm_composer_plain_blocking_dialog() {  # <plain-screen> -> dialog name
 # the UI rather than submit text. A miss returns 1 and prints nothing.
 fm_composer_blocking_dialog() {  # <screen> -> dialog name
   local plain
-  plain=$(printf '%s\n' "${1-}" | fm_composer_strip_ansi)
+  fm_composer_strip_ansi_to plain "${1-}"
   _fm_composer_dialog_candidate "$plain" && _fm_composer_plain_blocking_dialog "$plain"
 }
 
@@ -2412,7 +2427,7 @@ _fm_composer_hermes_state() {  # <screen> <styled>
 fm_composer_classify_screen() {  # <caps> <screen> [cursor_row] [identity]
   local caps=$1 screen=$2 cy=${3:-} identity=${4:-}
   local styled=0 cursor=0 has_identity=0 cortex_proven=0 cortex_ask=0 kv plain dialog=
-  plain=$(printf '%s\n' "$screen" | fm_composer_strip_ansi)
+  fm_composer_strip_ansi_to plain "$screen"
   if _fm_composer_dialog_candidate "$plain"; then
     dialog=$(_fm_composer_plain_blocking_dialog "$plain") || dialog=
   fi

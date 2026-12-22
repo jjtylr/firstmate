@@ -49,6 +49,14 @@ fm_account_usage_dir() { # -> prints the capture folder
 }
 
 fm_account_usage_label() { # -> prints the account label of this session
+  local fm_usage_label
+  fm_account_usage_label_to fm_usage_label || return 1
+  printf '%s\n' "$fm_usage_label"
+}
+
+# fm_account_usage_label_to <output-variable>: the same label and status, set
+# rather than printed, so the per-redraw capture forks nothing for it.
+fm_account_usage_label_to() {
   local ref=${FM_CLAUDE_ACCOUNT:-} cfg=${CLAUDE_CONFIG_DIR:-}
   if [ -n "$ref" ]; then
     case "$ref" in
@@ -58,7 +66,7 @@ fm_account_usage_label() { # -> prints the account label of this session
     case "$ref" in
       *[[:space:][:cntrl:]]*) return 1 ;;
     esac
-    printf '%s\n' "$ref"
+    printf -v "$1" '%s' "$ref"
     return 0
   fi
   cfg=${cfg%/}
@@ -70,10 +78,10 @@ fm_account_usage_label() { # -> prints the account label of this session
     case "$cfg" in
       *[[:cntrl:]]*) return 1 ;;
     esac
-    printf '%s\n' "$cfg"
+    printf -v "$1" '%s' "$cfg"
     return 0
   fi
-  printf 'ordinary\n'
+  printf -v "$1" '%s' ordinary
 }
 
 fm_account_usage_slug() { # <label> -> file-safe name for that account's files
