@@ -1,241 +1,156 @@
-# Review turns - build notes
+# ripplez #1249 - link each review and prove each fix
 
-Spec: jjtylr/ripplez#1224, "Firstmate: give waiting reviews a turn across teams on X".
-Branch: `fm/ripplez-1224-review-turns`.
-Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1224`.
-Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1224-review-turns/`, never into the worktree.
-
-## What exists today (traced in session 1)
-
-- `bin/fm-spawn.sh` admits a fresh ship or scout in this order: Claude limits gate (exit 75, reason `limits`), project capacity under the shared project-identity lock (exit 75, `deferred: project ... admits N worker(s)`), then lane capacity under the machine-wide lane admission lock `<local root home>/state/.lane-admission.lock` (120 s bounded wait, exit 75 on timeout), where `bin/fm-capacity.sh --spawn-gate` exit 75 is the machine-pressure refusal.
-  The lane lock is held until task metadata is published and released by the EXIT trap (`SPAWN_LANE_ADMISSION_LOCK_HELD`, around line 2305).
-  Relaunches and `--secondmate` spawns skip every one of these gates.
-- Only the `--spawn-gate` exit 75 is "turned away for machine pressure" (its `deferred:` line names `full: N of M lanes` or the constraints).
-  The project-capacity deferral, the Claude limits deferral and the 120 s lock timeout are not machine pressure, and they all record the same fleet-ledger wait `fm:capacity` on `capacity` (`spawn_ledger_capacity_wait`), which is why the ledger alone cannot prove machine pressure.
-- A review is a fresh ship or scout whose brief carries a `Review of: <task id or PR URL>` line; `fm_facts_read` (`bin/fm-dispatch-facts-lib.sh`) reads it as the `review-of` fact, and `fm_facts_review_task` resolves it to the reviewed task in that home.
-  Today fm-spawn reads the facts only after the gates (around line 4975), so the new code reads them earlier from the same brief.
-- Nothing retries a deferred spawn mechanically: the deferral leaves the backlog item queued and the home's firstmate re-dispatches it at its next teardown or heartbeat re-evaluation.
-  `bin/fm-session-runner.sh` only relaunches sessions (`fm-control.sh relaunch`), which the gates never see.
-- A home's wake queue is `state/.wake-queue`, appended with `fm_wake_append <kind> <key> <payload>` (`bin/fm-wake-lib.sh`) with `STATE`, `FM_WAKE_QUEUE` and `FM_WAKE_QUEUE_LOCK` pointed at that home; the append rings that home's watcher doorbell.
-  `fm_firstmate_root_home` resolves the local root home, and `fm_local_firstmate_state_dirs` lists every local home's state.
-  The watcher polls every `FM_POLL` (15 s) seconds and a doorbell cuts that short.
-- Backlog states are queued, in-progress, blocked, held, done; a captain hold leaves the item `held`.
-
-## Plan
-
-The shared design below is used by both items; each item's entry follows it.
-
-All of it is inert unless the switch is on and the clock is before the hard end.
-
-- **Switch.** `config/review-turns` in the local root home (the home `fm_firstmate_root_home` resolves), so one file governs every home on the machine.
-  First non-comment line `on` turns it on; anything else, an absent file, or an unreadable file is off.
-  An optional line `turn-seconds <N>` (10 to 300, default 90) sets how long a turn lasts; a malformed line is read as off for the whole file, never as a refusal of the spawn.
-  Every fm-spawn and every watcher cycle reads it fresh, so turning it off needs no restart of any worker or home.
-  The library holds the hard end as a constant, 1799020740 (2027-01-03T23:59:00Z); at or after it the feature is off whatever the file says, and nothing is written.
-  A test seam `FM_REVIEW_TURNS_NOW` moves the clock.
-  Decision: the hard end is a constant in code rather than a line in the switch file, because the spec says it ends "whatever the switch says".
-- **New code home.** `bin/fm-review-turn-lib.sh`, sourced by `bin/fm-spawn.sh` and `bin/fm-watch.sh`; its header owns the record formats and rules, `docs/configuration.md` gets a "Review turns (config/review-turns)" section owning the switch and behaviour, and fm-spawn's header gets one short paragraph pointing at both.
-  Decision: a library rather than more inline fm-spawn code, because the watcher needs the same turn-ended test and fm-spawn is already 9,800 lines.
-- **Waiting-review record.** When the switch is on and a fresh review's `--spawn-gate` returns 75, fm-spawn (still under the lane lock, one small file write) creates `<root>/state/review-turns/waits/<home-key>--<task>`, where `<home-key>` is a short hash of the review home's absolute path.
-  Fields, one `key=value` per line: `home=<abs home>`, `task=<id>`, `review_of=<value>`, `deferred_at=<epoch of first machine-pressure refusal>`, `turn=` (empty until a turn is granted, then the turn id).
-  A later refusal of the same task with the same `review_of` keeps the original `deferred_at` and never clears `turn=`; a different `review_of` (replaced work) rewrites the record with a new `deferred_at`.
-  The record is removed when that task starts (its metadata is published), and any contender drops a record it finds ineligible.
-  Decision: only the lane gate's own exit 75 writes a record, because that is the one refusal that proves machine pressure; project limits, Claude limits and the lock timeout write none (spec: "Project limits alone ... confer no priority").
-- **Eligibility** of a waiting record, checked by a contender before it takes the lane lock (read-only), then re-checked for file facts under the lock:
-  the home and `data/<task>/brief.md` exist; the brief's `review-of` fact equals `review_of`; `state/<task>.meta` is absent (not started); the reviewed task resolves through `fm_facts_review_task` and still has its `state/<reviewed>.meta` (not cleaned up); the review's backlog item reads `queued` through that home's `bin/fm-tasks-axi.sh show` (held, blocked, done, missing or unreadable is ineligible); `turn=` is empty (one turn per wait, ever); `deferred_at` is under 24 hours old; and the owning home's watcher is healthy (`fm_watcher_healthy <home>/state`), since a home with no live watcher cannot receive the prompt.
-  Any failure to read a fact means ineligible, which restores ordinary ordering and never refuses a spawn (spec: "Missing priority evidence restores ordinary ordering").
-  Decision: backlog reads happen before the lane lock so the lock is never held across a subprocess that might block; the cheap file re-check under the lock closes the race except for a hold placed in that window, which only costs one turn that the owner will not take (it expires, see item 2).
-- **Contender rule** (under the lane lock, only after `--spawn-gate` admitted, fresh ship or scout only, switch on):
-  1. If a live turn exists (`<root>/state/review-turns/turn`, not ended, see item 2) and names this spawn's home and task, take it: remove the turn file and this task's waiting record, and continue to launch.
-  2. If a live turn exists for another review, yield: exit 75 with one `deferred:` line naming the review, the turn's end time, and that a `review-turn-retry` notification will ask for this task again, unless this contender already yielded to a different turn (then it launches as today); a contender that yielded to this same turn yields again, which renews nothing because the turn keeps its own end time.
-  3. With no live turn: if this contender has never yielded and the oldest eligible waiting review exists (earliest `deferred_at`, ties broken by home path then task id, compared as plain strings), grant that review a turn and yield.
-     Otherwise launch as today.
-  A review that is itself a contender is treated the same way, except that its own waiting record never makes it yield to itself.
-  Granting writes the turn file atomically (`turn_id=<epoch>-<home-key>-<task>`, `home=`, `task=`, `granted_at=`, `ends_at=granted_at+turn-seconds`, `yielded_home=`, `yielded_task=`) and sets the waiting record's `turn=`.
-  The contender records its yield in its own home's `state/review-turn-yields/<task>` (`turn_id=`, `at=`), which is what "already yielded" reads, and which its successful launch removes.
-  Decision: a contender yields to at most one turn and a waiting review gets at most one turn, so a stream of fresh builds can neither renew a turn nor be held back more than one turn length each (spec: "Repeated attempts cannot renew the same turn or starve new work").
-  Decision: "congested" means an eligible waiting review exists; with none, the spawn path is byte-for-byte today's (spec: "Leave ... uncongested starts alone").
-  Decision: same-home and cross-home contenders are treated alike; the observed case is cross-home, and treating the same home's builds differently would need a rule the spec does not give.
-- **After the lane lock is released** (the yield path releases it explicitly before doing anything else, so nothing waits inside it):
-  the yielding spawn appends `check: review-turn <task>` to the owning home's wake queue, with a payload that says the review was refused for machine pressure since `<deferred_at>` and now holds the next opening until `<ends_at>`, and to dispatch it again now exactly as it was dispatched; and it writes `state/review-turn-retry/<task>` in its own home (`turn_id=`, `due=<ends_at>`), which item 2's watcher check turns into its own `check: review-turn-retry <task>` wake.
-- **Records of who yielded to whom** use the existing fleet-ledger `task.waiting` records under the existing `fm:capacity` key, only where that home has `config/fleet-ledger`:
-  the yielding build `waiting <build> fm:capacity review --origin <review task>`; the review on its grant `waiting <review> fm:capacity turn --origin <build task>`; on the turn's expiry or refusal the review goes back to `on capacity`; the review's and the build's eventual `task.dispatched` close their waits exactly as today.
-  The turn file and the waiting and yield files also carry the times, and the `deferred:` lines say why.
-  Decision: no new ledger event, because the spec says to use existing records and an older reader already handles any `on` value and `origin`; `docs/fleet-ledger.md`'s `fm:capacity` row gains the two `on` values.
-
-### 1. One turn under pressure
-
-Approach: build the switch, the library, the waiting record, eligibility, the contender rule with the grant and the yield, the owning-home prompt wake and the ledger records above, wired into `bin/fm-spawn.sh` at the lane-capacity admission block (around lines 4878-4912) and at metadata publication (where the turn and waiting record are removed on a start).
-The review-of fact is read from the brief before the gates only when the switch is on, so an off switch adds one file test.
-Replay fixture (neutral names, no private facts): two isolated temporary homes under one temporary root home, `alpha` owning `review-a` (`Review of: build-a`, whose `state/build-a.meta` holds a ready PR line) and `beta` owning `build-b`, both projects plain local git repos, the fake terminal and worktree tool of `tests/fm-lane-capacity-integration.test.sh`, and a fixed lane cap where the real `fm-capacity.sh --spawn-gate` decides from synthetic `state/*.meta` records.
-Replay timeline, shifted onto the fake clock: at T0 the cap is full, `review-a` is refused (exit 75, waiting record written with `deferred_at=T0`); at T0+377 s one lane frees (a synthetic record removed) and `build-b` is dispatched: it must exit 75 naming `review-a`, `alpha`'s wake queue must gain `check: review-turn review-a`, and `beta` must hold a retry record; then `review-a` is dispatched and launches, removing the turn; then `build-b` is dispatched and is deferred by the ordinary full cap (no second yield).
-Variants in the same test: the same timeline with `review-a`'s backlog item held, where `build-b` launches at once and nothing is written; two waiting reviews with different `deferred_at` (the earlier gets the turn) and equal `deferred_at` (the lower home path then task id gets it, run twice to prove it is stable); a review refused only by project capacity, a review whose brief was replaced with another `Review of:`, a review whose reviewed task was cleaned up, a scout with no `Review of:`, and a hand-written waiting record whose task is already started, each of which gives no turn; and the switch off and the clock past the hard end, where the whole spawn output and every record match a run with no switch file.
-Test: `tests/fm-review-turns.test.sh`, cases `replay_one_opening_review_goes_first`, `replay_held_review_build_goes`, `earliest_deferral_and_stable_ties`, `no_priority_without_machine_pressure_evidence`, `off_and_expired_change_nothing`.
-Risk: concurrency.
-
-### 2. No stranded work
-
-Approach: every way a turn ends, what clears it, what the yielding build then does, and the longest the build waits (T is turn-seconds, default 90 s; P is the watcher poll, 15 s):
-
-| Turn ends by | What clears it | The yielding build then | Longest wait for the build |
-| --- | --- | --- | --- |
-| Taken: the review launches | The review's fm-spawn removes the turn file and its waiting record at metadata publication, then appends `check: review-turn-retry` to the yielding home | Retried at once and admitted or ordinarily deferred by today's limits | The review's own spawn time |
-| Review cannot start: its retry is refused by any gate or fails before publication | The review's fm-spawn EXIT path, as the turn holder, removes the turn file, leaves the waiting record with `turn=` set (so no second turn), and appends `check: review-turn-retry` to the yielding home after its locks are released | Retried at once | A few seconds after the refusal, under 30 s |
-| Cancelled: the review's item is done, removed, or its brief deleted or replaced | Any reader (contender or the yielding home's watcher) finds the turn's review ineligible and treats the turn as ended; the next contender under the lane lock removes it | The watcher check fires the retry wake | P |
-| Held after the grant | Same as cancelled: a held item is ineligible | The watcher check fires the retry wake | P |
-| Owner dead: the owning home's watcher is not healthy | Same: an unhealthy owner makes the turn ended for every reader | The watcher check fires the retry wake | P |
-| Machine restarted | The turn file survives but `ends_at` is in the past or its owner's watcher is not yet up, so it reads as ended; the yielding home's retry record survives and its watcher fires the wake on its first cycle | Retried by its first watcher cycle, and by the normal session-start re-evaluation of queued work | First watcher cycle after restart |
-| Expired | `now >= ends_at` makes it ended for every reader | The watcher check fires the retry wake | T + P (105 s by default) |
-| Switched off, or past the hard end | Every reader treats every turn and waiting record as absent, and fm-spawn writes nothing | The watcher check fires the retry wake on its next cycle, then the build launches by today's rules | P |
-
-The watcher check: each cycle, only when `state/review-turn-retry/` exists (one directory test otherwise), for each retry record whose turn has ended by the rules above, append `check: review-turn-retry <task>` ("the review turn it yielded to has ended; dispatch it again now") to this home's own queue and remove the record; this is one file per yielded task, not a fleet scan, and no model is asked anything until the wake.
-A dead or restarted yielding watcher loses nothing, because the record is durable and the queued backlog item is untouched.
-Contention: all grant, take and yield decisions are made under the existing lane admission lock, so two homes and a third contender serialize there; the cross-home wake appends happen after that lock is released, and the yield path holds no lock when it exits.
-Lost-task proof: a yield, like every capacity deferral, exits 75 before any brief render, endpoint, worktree, record or backlog move, so the task stays queued exactly as before.
-Rollback proof: running the previous version's `bin/` (the merge base) over a home holding every new record shows the same spawn output and verdicts as a home without them, and the previous version's `bin/fm-fleet-ledger.sh` and its waits-file reader accept the new `on` values; this is the proof that records written by this version stay readable by the version before it.
-Test: `tests/fm-review-turns.test.sh`, cases `race_two_homes_and_third_contender` (three spawns started together against one opening, repeated 10 times: exactly one launch per opening, one turn at most, no duplicate launch and every non-launched task still queued with its brief), `reviewer_refused_build_retried_within_30s`, `turn_ends_cancelled_held_owner_dead_restart_expired_off` (one sub-case per table row, each asserting the turn reads ended and the retry wake is queued within the stated bound on the fake clock), `no_renewal_no_starvation` (repeated contender attempts against one turn, then a fresh contender after it ends, which never yields again), `relaunch_running_and_uncongested_untouched`, and `previous_version_reads_new_records`.
-Also run once each: `tests/fm-lane-capacity-integration.test.sh`, `tests/fm-project-capacity.test.sh`, the fleet-ledger test that covers `waiting`, and `bin/fm-lint.sh` limited to the changed files; and `bin/fm-doc-audience-check.sh`.
-Risk: concurrency.
-
-Items 1 and 2 share one library and one test file; item 2 builds on item 1's grant and yield and is built after it.
+Spec: https://github.com/jjtylr/ripplez/issues/1249 (read 2026-12-22T23:25:00Z, signed body sha256 c38f9780...4385).
+Branch: `fm/ripplez-1249-review-proof`.
+Delivery: one direct pull request in jjtylr/firstmate whose description says `Closes jjtylr/ripplez#1249`.
 
 ## Done when
 
-- [x] 1. One turn under pressure
-- [x] 2. No stranded work
+- [ ] 1. Link each review and fix check
+- [ ] 2. One list, one check per head, proven escalation
+- [ ] 3. Fixed, Accepted or Blocked at the merge check
+
+## What exists today
+
+- A review worker is a fresh ship or scout whose brief carries `Review of: <task id or PR URL>` (`bin/fm-dispatch-facts-lib.sh` `fm_facts_read`).
+  `bin/fm-spawn.sh` resolves it with `fm_facts_review_task` (a task id as written, else the task whose `dispatch.outcome` or `pr=` names the URL) into `review_of=` and `review_of_task=` in the reviewer's meta, and writes one `review.started` ledger record (`of`, `pr`, `round`) only on a fresh launch.
+  When the builder has not yet recorded `pr=` (it paused with "ready for the gate" instead of `done`), `of` and `round` are `null` and nothing links the review to its build.
+  `review_of` is read by the review-turns trial (`bin/fm-review-turn-lib.sh`, `bin/fm-moves.sh`, `bin/fm-control.sh`) until 3 January, so its meaning must not change.
+- `bin/fm-session-runner.sh review <task> <findings>` writes `data/<id>/review-<n>.md`, files round two's other findings as bugs, writes `review.findings`, and calls `fm_fix_check_require` when the last round has a critical finding.
+  It refuses a task that is neither a run nor a spec build ("is not a session-by-session build"), so a small build without a spec build section gets no recorded round, no `review.findings`, and no fix-check record.
+- Round two writes a partial finding as `critical: partial:` only when round one had a critical finding and the home has a reviewer (`unmet=1`); otherwise it is written `partial:` alone.
+  A line written `- partial: critical: ...` is read as partial with the text `critical: ...`, labelled `partial: critical: ...`, and `fm_fix_check_findings`, which matches `R2.<k>. critical:` right after the id, never sees it; `critical` stays 0, so no check is even required.
+- `state/<id>.fix-check` (round two or light round one) and `state/<id>.fix-check-one` hold `required`, `round`, `by_hand`, `base`, `state`, `fails`, `fail_head`, `head`, `pass_head`, `reason`.
+  `bin/fm-pr-merge.sh` refuses while `required=1` and `state!=pass` or `pass_head` is invalid, refuses `state=stopped`, and pins the forge's head match to `pass_head`.
+  Nothing proves that a `state=pass` came from a fix check: a hand edit to `state=pass` with a `reason=` merges.
+- `fm_fix_check_run` keeps each prompt and answer as `data/<id>/fix-check/<n>.prompt.md` and `<n>.answer.md`, short-circuits "already passed" when `pass_head` equals the live head, and refuses a head it already failed at.
+  The second failure sets `state=stopped`, runs `<board command> tell --to architect-<repo> <note> --id fixcheck-<id>` with its output thrown away, and only on a failed send wakes firstmate.
+- `fix-ruling` (#112) stores `data/<id>/fix-ruling` as `round=`, `base=`, `ruling=<https link>`, then tab-separated `entry=<id> <deferred|settled> <ref> <part> <reason>` lines, bound to the record's round and base.
+  It narrows what the reviewer judges and grants one more check after a stop; it never passes a check, but nothing at the merge check reads it, and nothing checks who wrote it or whether the link is the architect's.
+
+Replay evidence, read only from the ripplez second mate's home (never written):
+
+- The "missing linkage" build: a small build with a `Spec:` line but no spec build section.
+  Its review and a hand-launched "fix check" scout were both recorded `review.started` with `of: null` and `round: null`; no `review.findings` was ever written; its `fix-check-one` record was set to `state=pass` by hand with a `reason=` naming the scout's report; the pull request merged.
+- The "two failed checks" build: round one had three critical findings.
+  Two hand-launched check scouts failed (the first on all three, the second on the one that was reworked); the architect accepted the rest by Bridge notes; the builder's own status line called two findings "accepted"; the `fix-check-one` record was set to `state=pass` by hand with a `reason=` naming the notes (a copy taken before the edit was kept); the pull request merged.
+  Nothing counted the two failures, nothing proved the escalation reached anyone, and the merge check could not tell the accepted findings from fixed ones.
+
+## Plan
+
+### Shared decisions
+
+- One owner for the new contract: a new sourced library `bin/fm-review-proof-lib.sh` owns the link record, the link proof, and the per-finding verdict (Fixed, Accepted, Blocked).
+  `bin/fm-fix-check-lib.sh` keeps the check, its record and the ruling file; `bin/fm-pr-merge.sh` calls the verdict and prints it; `docs/configuration.md` "Review rounds" gets the operator view and points at the library header for the record format.
+  Reason: the merge check, the `review` handover, `fm-spawn.sh` and a new read-only `fm-session-runner.sh proof <task-id>` command must all reach the same verdict, so it is stated once.
+- The link record is the append-only `data/review-links.jsonl`, one JSON line per attempt, written under `state/.review-links.lock`:
+  `{"v":1,"at":<epoch>,"kind":"review"|"fix-check","attempt":"<reviewer task>@<spawn_gen>" or "<builder>:fix-check:<n>","reviewer":{"task","harness","model"},"builder":<task or null>,"candidates":[...],"spec":<owner/repo#N or null>,"pr":<url or null>,"head":<full sha or null>,"round":<n or null>,"link":"proven"|"missing"|"ambiguous"|"not-independent","why":<text>}`.
+  A later line with the same `attempt` and `"event":"relinked"` or `"event":"findings"` adds to it; nothing is ever rewritten, so historical evidence is kept.
+  Reason: an unlinked review has no builder whose directory could hold it, and the merge check must find it by the pull request's URL.
+- "Proven" means firstmate's own records and the forge agree on exactly one builder; text a builder writes (status lines, PR body, comments, commits, worktree files) is never read as evidence.
+  The builder is the one ship task in this home whose meta `branch=` equals the PR's `headRefName` and whose project remote is the PR's repository, read from the forge with `gh pr view <url> --json headRefName,headRefOid,url`; a `Review of: <task id>` must name that same task.
+  Zero matches is `missing`, two or more is `ambiguous`, and a forge read that fails is `missing` with the reason.
+  The spec is the builder's meta `spec=` (firstmate's own record), else `fm_facts_pr_spec` of the URL; the reviewer's brief is never asked, so a review with or without a `Spec:` line links the same.
+  The head is the full `headRefOid` read at dispatch.
+  The round is one more than the builder's handed-over rounds (`data/<builder>/review-<n>.md`), as `fm-spawn.sh` counts today.
+- A distinct reviewer is a different task from the builder, and either a different harness or, both models being known, a different model from every model the builder was dispatched on (`data/dispatch-record.jsonl`); anything else is `not-independent`.
+  Reason: "independent" must be checkable from firstmate's own dispatch records, and the review rule already routes Claude builds to GPT, so honest reviews are never refused by it.
+- `review_of=` and `review_of_task=` keep their exact meaning and are written as today; the link is extra.
+  Reason: the review-turns trial reads them until 3 January.
+- Every block is written so the version before also refuses the merge: when the new code finds a task's evidence unproven it writes `required=1`, a `state` other than `pass`, and a `reason=` into that task's `state/<id>.fix-check` (round two's file, which both versions read first), plus a new `proof_hold=<why>` key only this version reads.
+  `state=error` is used, because the version before neither starts a check on it nor lets it merge, and its runner only waits for firstmate.
+  A pass recorded by hand (`state=pass` without proof) is demoted the same way when the merge check or `proof` meets it.
+  Reason: "leave unproven merges blocked across rollback".
+- Records stay readable by the version before (AGENTS.md "How we work"), proved per record in each item's test: new keys in `state/<id>.fix-check` are ignored by `sed -n s/^key=//p` readers; new tab fields after the fifth in `entry=` lines are ignored by `awk -F '\t'` readers that use `$1`..`$5`; new `by=`, `answer_to=`, `sum=` lines in `data/<id>/fix-ruling` are ignored by readers of `ruling=`, `entry=`, `round=`, `base=`; new members in `review.started` and `review.findings` are optional additions to version 2 records; `data/review-links.jsonl` is a new file the version before never opens.
+- Builds already under way when this lands: a review dispatched before it has no link line, so it adds no block (nothing is invented); a fix-check pass recorded by the version before is accepted only when a unique proven match recovers it (one `<n>.answer.md` that parses as `VERDICT: pass` for that round's findings, whose prompt names `pass_head`'s first 12 characters and the record's base), else it is Blocked with the command that re-runs the check; a ruling stored before this version, lacking the new fields, excuses findings from the check as before but shows them Blocked until re-recorded.
+  Unrelated builds are untouched, because every block is keyed to one task or one pull request URL.
+- Proof runs only in temporary homes with synthetic tasks and fake `gh`, board and reviewer programs, as the existing tests do; fixture names are neutral (`acme/webapp`, `build-1`, `review-1`).
+
+### 1. Link each review and fix check
+
+Approach:
+- `bin/fm-review-proof-lib.sh`: `fm_review_link_resolve <state> <data> <review-of value> <reviewer task> <harness> <model>` prints the link object; `fm_review_link_append` appends it under the lock, skipping an `attempt` already present (a relaunch, a retried spawn of the same generation, or a restart never adds a second line).
+- `bin/fm-spawn.sh`, fresh launch with a `review-of` fact: resolve the link before the launch, add one plain line to the launch brief overlay naming the builder task, pull request, full head and round under review (or that it could not be linked and why), and after a successful launch append the link line and write `review.started` with new members `head`, `attempt`, `link`, `reviewer` (`{harness, model}`); `of` and `round` are filled from a proven link, so the record is no longer `null` when the builder lacked `pr=`.
+  The existing `review_of`/`review_of_task` writes and the ledger call stay where they are.
+- A link that is `missing`, `ambiguous` or `not-independent` does not refuse the launch (the review is still wanted and other work keeps moving): it appends one `check: review-link <attempt>` wake naming what is missing, and tells the spec's architect (the spec from the reviewer's own meta, else the PR's repository name) once with `<board command> tell --to architect-<repo> <note> --id reviewlink-<attempt>`, recording the send's exit and output in the link line (`told`), falling back to the wake when no board command exists or the send fails.
+  For `ambiguous`, every candidate builder gets the `proof_hold`; for `missing`, the hold is written by the merge check of the task whose PR the line names (below).
+- `bin/fm-session-runner.sh review`: accepts any ship task with a recorded PR or a `done` line, not only spec builds (the not-run path that exists for one-conversation spec builds), so a small build's round is recorded, its checklist written and `review.findings` emitted.
+  New option `--review <reviewer task>` names the attempt; without it, the unique proven review attempt for this builder and round with no findings yet is used, and zero or several refuse with the candidates listed.
+  The handover appends `"event":"findings"` to that attempt (refusing a second handover of the same attempt), and `review.findings` gets `review` (the attempt), `head` (the reviewed head) and `critical`.
+  The fix check's `base` becomes the attempt's reviewed head when the link is proven (the commit the reviewer actually read), else the branch tip as today.
+  An unlinked attempt named with `--review` is re-proved now; a unique proven match appends `"event":"relinked"` and clears that `proof_hold`.
+- Fix checks: `fm_fix_check_run` resolves and appends a `kind: fix-check` link for attempt `<builder>:fix-check:<n>` (builder from the task itself, PR from meta, head from the forge, round from the record, reviewer from `_fm_sr_review_profile`) before the reviewer runs; a `not-independent` profile is an error, not a check.
+  It writes `review.started` (`kind: "fix-check"`, `task` and `of` the builder) and, with its verdict, `review.findings` (`kind: "fix-check"`, `to_fix` the findings still open, `filed` 0) for that attempt.
+- Merge check (`bin/fm-pr-merge.sh`, beside the fix-check block, which now gets `DATA`): `fm_review_proof_links <state> <data> <task> <pr-url>` refuses, naming each, when any line names this PR or this task as a candidate with a link other than `proven`, or when a proven `review` attempt of this task has no findings handed over; it writes the `proof_hold` before refusing.
+  Fix-check attempts are judged by item 3, not here.
+
+Decisions:
+- Link at dispatch, never refuse the dispatch: the spec asks that missing evidence block the merge and reach the architect while unrelated work keeps moving; refusing the review would also stall the very build it reviews.
+- No new review requirement: a task with no review attempt and no fix-check record merges as today; only reviews that happened must be linked and handed over.
+
+Test: new `tests/fm-review-proof.test.sh` - `test_review_link_*` cases in a temporary home with fake `gh`: a review spawned with and without a `Spec:` line links to the one builder by branch, records the full head and round, and writes exactly one `review.started` through a relaunch and a retried spawn; a builder without `pr=` still links (the missing-linkage replay); two builders on one branch name is `ambiguous`; a same-model reviewer is `not-independent`; each unproven case wakes firstmate, tells the architect once, and the actual `bin/fm-pr-merge.sh` refuses only that task's PR while a second, unrelated task still merges; a proven review with no findings handed over refuses until `review --review` hands them over, which writes one `review.findings` with the attempt.
+Readable by the version before: once, outside the committed tests, the base commit's `bin/` (d6adc5e4) is run in a temporary root against the records this item writes (the merge still refuses on the `proof_hold` record, `review` and the ledger reader still work), and the result goes in the PR evidence.
+Risk: concurrency (several spawns and handovers append to one file at once; the lock and the attempt key keep one line each).
+
+### 2. One list, one check per head, proven escalation
+
+Approach:
+- Partial critical (backlog point 2 of the runner gaps): in `fm_session_runner_review` a round-two line that carries `critical:` anywhere in its leading labels (`partial: critical:`, `critical: partial:`, `[partial] [critical]`, any case) is critical whatever `unmet` says, and is written `- [ ] R2.<k>. critical: partial: <text>` so both versions' `fm_fix_check_findings` see it; the implicit rule (partial counts as critical when round one had one and the home has a reviewer) stays.
+  A home with no reviewer still requires the check for an explicit critical, as for any round-two critical today, so the merge stays blocked rather than unchecked.
+- One consolidated list: each round's checklist (review findings plus open quick-check gaps) stays the one `review-<n>.md`, and each failed check's open findings stay the one `fix-check-<n>.md`; both go to the same builder task (a run's next session, or `fm-send` for a not-run build, which the command's output names).
+  A second handover for the same round of the same builder is refused, naming the first, so two reviewer reports become one list rather than two.
+- One check of the corrections on the new head: the claim keeps its unique `attempt`; a restart that finds `state=running` with a dead owner and the same head, or `queued` within the window, re-runs nothing that already wrote an answer for that head (it adopts the answer if `<n>.answer.md` for that head exists and parses, else runs once).
+  The prompt names the affected paths: the files each finding names and the files the corrections change; files changed outside the findings' paths are listed as new scope, and the reviewer adds one `SCOPE: clear` or `SCOPE: <problem>` line; a scope problem fails the check as one more open `F<round>.<k>` line marked `new scope:`.
+  "Widening for required reviews": a level that still has a round two keeps asking for it before the merge, as today.
+- Two failures: the second failed check sets `state=stopped` (no automatic retry, as today) and sends exactly one escalation per stop: `<board command> ask --from <roster id> --to architect-<repo> --id fixcheck-<id>-r<round>-<fails> <text>`, where the text lists every outstanding finding (its id, words and why it is not fixed) and the full head.
+  The record gains `escalation=<id>`, `escalation_sent=<epoch>` or `escalation_failed=<why>`, and the text and the board command's output are kept as `data/<id>/fix-check/escalation-<round>-<fails>.md`; a pass that meets a stop with no `escalation_sent` sends it once more (a restart between the stop and the send), and a failed send wakes firstmate with the whole text, as today.
+  The run's stop and the merge refusal both name the escalation and whether it was delivered.
+- Stricter stops stay: a stopped check still refuses another review round, `go-on` does not touch it, and a ruling still grants exactly one more check.
+
+Decisions:
+- `ask` replaces `tell` for the stop note so the architect's answer has an id firstmate itself issued, which item 3 requires a ruling to answer; the id names round and failure count, so one stop sends one escalation and a later stop sends its own.
+- New scope is judged inside the one check rather than by a further review round, because the spec asks for one check on the new head and no new review requirement.
+
+Test: `tests/fm-review-proof.test.sh` - `test_partial_critical_*` (every label order is written `critical: partial:` and is checked, with and without round one's critical findings and with no reviewer installed); `test_fix_check_once_per_head` (a restart mid-check adopts the answer and spends one attempt; the same head is never judged twice); `test_new_scope_widens_the_check`; `test_two_failures_escalate_once` (the two-failed-checks replay: the second failure stops, sends one `ask` whose text holds the outstanding list and full head, records delivery, sends nothing more on later passes or a restart, and a failed send wakes firstmate with the text).
+The existing `test_review_rounds`, `test_round_two_fix_check`, `test_fix_check_ruling` and `test_fix_check_gates_the_merge` are run once to show nothing they cover changed.
+Risk: concurrency (a detached check, a runner pass and firstmate's own command can meet one record; everything stays under the session-runner lock and the attempt claim).
+
+### 3. Fixed, Accepted or Blocked at the merge check
+
+Approach:
+- Proof of a pass: `_fm_fc_pass` also records `pass_n=<n>`, `pass_sum=<sha256 of <n>.answer.md>` and `pass_reviewer=<harness>/<model>`; the short-circuit "already passed at this head" applies only when that proof verifies.
+- `fm_review_proof_verdict <state> <data> <task> <head>` prints one line per finding of the checked round, `<id>\tFixed|Accepted|Blocked\t<why and evidence path>`, and a last line `VERDICT: clear|blocked`:
+  - Fixed: the latest verified pass (answer file present, sum matching, parsing as a pass of exactly that round's findings less those accepted whole, its link line `proven` and distinct, its head equal to `<head>`) marks it `FIXED`.
+  - Accepted: a verified ruling entry excuses it whole; one excused in part is Fixed for the rest and Accepted for the part, shown as both.
+  - Blocked: everything else, each with its reason: no check, check failed or errored, pass at another head, pass with no proof (a reset by hand), ruling missing a field, ruling not firstmate's, ruling not the architect's, ruling for another round or base.
+  Missing, ambiguous or not-independent links from item 1 add their own Blocked lines.
+- A ruling verifies only when all hold: the file's sha256 equals `ruling_sum=` in the fix-check record, which only `fm_fix_check_rule` writes (a file planted without the command, or edited after it, fails); its round and base equal the record's; it has `By: architect-<repo>` equal to the spec's architect from firstmate's own task record (`_fm_fc_architect`); it has `Answer-to: <escalation id>` equal to an escalation firstmate itself recorded as delivered for this round and base whose outstanding list names that finding; its `Ruling:` link is https and not on a forge (github.com, any host in `config/github-hosts`, the project's own forge host), so no pull request, comment, commit or file a builder can write is accepted as the decision; and each entry has its reason, `risk: <residual risk>`, `owner: <owner>` and a follow-up https issue link (`deferred <link>`, or `settled <ref> | follow-up <link>`).
+  `fix-ruling` refuses at once anything it can check itself (missing field, wrong architect, forge link, unknown or undelivered escalation) and stores nothing; a mailbox name with no link, or a link with no `Answer-to`, is refused.
+- Merge check: replaces the bare `state=pass` test with the verdict at the live head (still pinned with `--expected-head` as today); it refuses on `VERDICT: blocked`, printing the table, and on a hand-set pass demotes the record to `state=error` with `proof_hold` before refusing, so the version before refuses too.
+  A changed head after a pass is Blocked ("passed at X, the pull request is at Y"), as the pin already refuses.
+- Show: `bin/fm-session-runner.sh proof <task-id>` prints the same table and the evidence paths (exit 0 clear, 1 blocked, 2 usage); the run report and the stop note include the table; no new dashboard.
+- Exceptions never count as passes: an Accepted finding is never written into a pass's answer or counted as `FIXED`, the reviewer prompt still says what is excused, and the excused file stays beside each answer.
+
+Decisions:
+- Authority for Accepted is the chain firstmate alone can create: its own escalation id, delivered, answered by the spec's architect, recorded through `fix-ruling` with its sum in firstmate's own record; a `By:` name alone, a builder's status line, or a ruling in a pull request or comment proves nothing.
+  Residual risk, stated in the PR: every agent on the Mac runs as one user, so a process that rewrites both the ruling and firstmate's own record together is not stopped by this; the check stops planted text, hand resets and stale rulings, which is what the replays show.
+- A ruling recorded before a stop (with no escalation to answer) is refused; reason: the stop's escalation is the one place firstmate asks the architect about these findings, and a ruling must answer it.
+
+Test: `tests/fm-review-proof.test.sh` - `test_verdict_*` through the actual `bin/fm-pr-merge.sh` with fake `gh`: a pass at an old head is Blocked after a push; mixed rulings (one whole, one in part with the rest fixed, one unnamed and fixed) merge only with every line Fixed or Accepted; a planted ruling file, a ruling edited after recording, a ruling with a forge link, a ruling by another mailbox, a ruling with no `Answer-to`, and an old-format ruling all stay Blocked; a hand-set `state=pass` (the replays' reset) is Blocked and demoted so the version-before merge block also refuses; a repeated failure stays Blocked through a further pass; a pass recorded by the version before is recovered from its unique answer file, and two candidate answers are Blocked.
+Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wrong demotion could block a good merge, never pass a bad one).
+
+## Delivery notes
+
+- Leave `bin/fm-bridge-hold-note.sh` and `bin/fm-captain-hold.sh` alone: ripplez #1248 changes them at the same time.
+- Each item's version-before proof runs the base commit's scripts against that item's records in a temporary root, as item 1's test line says.
+- The replays: two scripts kept under the task's private data folder (not committed) build each case in a temporary home with neutral names, run the version before's and this version's actual `bin/fm-pr-merge.sh` against it with fake `gh`, and print both outcomes; the PR description carries their results (the version before merges both, this version blocks both with the reasons, and the two-failed-checks case merges only once its rulings answer the delivered escalation).
+- The PR description also says where later builds' evidence is kept (`data/review-links.jsonl`, `data/<task>/review-<n>.md`, `data/<task>/fix-check/`, `data/<task>/fix-ruling`, `state/<task>.fix-check`, the ledger's `review.*` records, and `fm-session-runner.sh proof <task>`), so firstmate can give the architect the live cutoff (the merge commit) and those locations for the next ten qualifying builds.
+- Lint only the changed files with `bin/fm-lint.sh`'s linters; run `bin/fm-doc-audience-check.sh` after the doc changes; run each touched test file once.
 
 ## Sessions
 
-- Session 1 (plan only): traced the admission path, wrote this plan; nothing built.
-- Session 2 (plan only): put the plan under a `## Plan` heading so each item's entry and `Test:` line are found there; rechecked the named functions and line numbers in `bin/fm-spawn.sh`, `bin/fm-wake-lib.sh` and `bin/fm-dispatch-facts-lib.sh`; nothing built.
-- Session 3 (item 1, claude-opus-5-5): built `bin/fm-review-turn-lib.sh` (switch, hard end, waiting records, eligibility, decision, grant, yield, owning-home prompt) and wired it into `bin/fm-spawn.sh`'s lane-capacity block and its record publication; documented it in `docs/configuration.md` "Review turns", `docs/fleet-ledger.md`'s `fm:capacity` row and fm-spawn's header; `tests/fm-review-turns.test.sh` passes all five item 1 cases (about 2 minutes).
-  Also run once and passing: `tests/fm-lane-capacity-integration.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-fleet-ledger.test.sh`; `bin/fm-lint.sh` on the three changed scripts is clean.
-
-- Session 4 (item 2, claude-opus-5-5): built turn endings and retries: the review's spawn gives its turn up on start or on any exit without a record (`spawn_review_turn_abort` in fm-spawn's EXIT path, after its locks are released) and retries the build that granted it at once; `fm-review-turn-lib.sh retry-scan <home>` (the library is now also a small command) sends each yielded build's retry once its turn has ended, run by the yielding home's watcher each poll while it holds a retry record (`review_turn_retry_tick` in `bin/fm-watch.sh`).
-  `tests/fm-review-turns.test.sh` passes all eleven cases (item 1's five and item 2's six, 7 min 21 s; the ten races saw 15 yields); `bin/fm-lint.sh` on the four changed files is clean.
-  Also run once and passing: `tests/fm-lane-capacity-integration.test.sh` (5 cases), `tests/fm-project-capacity.test.sh` (27 cases). `bin/fm-doc-audience-check.sh` flags only this notes file, which is unclassified by design.
-
-- Session 5 (review round 1, claude-opus-5-5): fixed R1.1 to R1.18 (below). `tests/fm-review-turns.test.sh` passes all 16 cases in 10 min 25 s (the ten races saw 13 yields); `tests/fm-lane-capacity-integration.test.sh` (5) and `tests/fm-project-capacity.test.sh` (27) pass; `bin/fm-lint.sh` on the four changed scripts is clean.
-  The item 1 and 2 notes above describe the first build; where they differ (90 s turns, claims renamed for one minute, the watcher's every-poll scan, the reserve flag as pressure), the Review round 1 notes and the library header are current.
-
-- Session 6 (review round 1 fix check, claude-opus-5-5): fixed F1.2, F1.3, F1.4 and F1.7 (below), one commit each. `tests/fm-review-turns.test.sh` passes all 16 cases in 11 min 17 s; `bin/fm-lint.sh` on the three changed scripts is clean and the test file has no ShellCheck warnings (three unused loop variables removed). Where they differ from the Review round 1 notes (a 25 s turn, a 10 s wake-lock wait), the fix-check notes and the library header are current.
-
-- Session 7 (review round 1 fix check 2, claude-opus-5-5): fixed G1.2, G1.3, G1.4 (no code, by ruling) and G1.7 (below). The new and affected review-turn cases pass, run once each in parallel (at most 80 s); lint is clean.
-
-## Decisions made while building
-
-- Item 1. Machine pressure in the fixtures is one shared `reserve-flag` file named by every home's fixed-cap `config/lane-capacity` (cap 9, `admit-spawns`): present means no opening, removed means one opening, read by the real `fm-capacity.sh --spawn-gate`. Reason: it is a synthetic capacity reading that is machine-wide across homes, which a fixed per-home cap is not, without the publish and damping steps of auto mode.
-- Item 1. The replay's last step launches the build (its one yield is spent and no turn is live) instead of deferring it on a full cap, because with the flag removed the opening is still free; this proves "no second yield" directly.
-- Item 1. Fleet-ledger waits use existing `on` values, not the plan's `review` and `turn`: the ledger's writer accepts only a fixed set (`on_ok` in `bin/fm-fleet-ledger.sh`), and it skips a wait whose `on` is unchanged. So the yielding build waits on `reviewer` (origin: the review) and the granted review on `firstmate` (origin: the build), which is also what each truly waits on; no ledger change is needed, so the version before reads them unchanged.
-- Item 1. The yielding build's deferral says "dispatch it again once that turn ends"; item 2 adds the watcher's `review-turn-retry` notification and should then name it in that line and in `docs/configuration.md`.
-- Item 1. Turn liveness under the lane lock re-reads only file facts; backlog and watcher facts come from the list read before the lock (`fm_review_turn_prepare`), and a turn whose review is not on that list counts as ended. Item 2 still owns everything that happens when a turn ends (retry wakes, the review's own refusal or failure on its EXIT path).
-
-- Item 2. A retry is sent once: whoever first renames the retry record to `<task>.claimed.<pid>` queues the wake and removes it; a claim over a minute old (the sender died mid-send, or the machine restarted) is put back by the next scan. Reason: the review's spawn and the yielding home's watcher can both see the turn end at once, and a duplicate retry would dispatch twice.
-- Item 2. The turn records only the build that granted it, so "taken" and "could not start" retry that build at once; any other build that yielded to the same live turn is retried by its own watcher's next poll (within 15 s). Reason: no list of yielders in a shared file, so no read-modify-write under contention.
-- Item 2. "If the reviewer cannot start" is read as the review's spawn exiting without its record (any refusal or failure, checked: lane gate and project limit). If the review's home never dispatches it at all, the build waits the turn (90 s default) plus one poll; the 30 s bound applies to a start that fails.
-- Item 2. The watcher runs the scan as a bounded subprocess (`fm_run_timed 20`), not by sourcing more libraries into the watcher, and only while `state/review-turn-retry/` holds a file; otherwise the cost is one directory test.
-- Item 2. When a retry is sent, the yielding build's ledger wait goes back to `capacity` (origin: the review), recording when the turn ended; the wake line says why (taken, could not start, expired, held or blocked, cancelled or replaced, owner not running, off).
-- Item 2. The rollback proof unpacks the merge base's `bin/` with `git archive` into the test's temporary directory (no worktree) and runs that fm-spawn over a home holding every new record; it skips itself once the merge base already has review turns.
-- Item 2. Yield records (`state/review-turn-yields/<task>`) of a build that is cancelled before it ever starts are left behind; they are inert (they only stop that task yielding again).
-
-## Tried and failed
-
-- Item 1. The fake watcher's background `sleep` inherited the fixture's stdout, so `c=$(make_case ...)` waited for it forever; it now redirects its output.
-
-- Item 2. The retry-scan command first failed every backlog read because `fm-backlog-transition-lib.sh` needs `fm-tasks-axi-lib.sh` sourced first.
-- Item 2. The restart case first lost its retry: a claim left by a sender that died was never returned, so the scan now returns claims over a minute old.
+- Session 1 (planning): read the spec, traced the review, fix-check, ruling, spawn and merge code and the two replay cases, wrote this plan.
 
 ## Last good commit
 
-The commit that ticks the review round 1 fix check 2 (session 7); `git log` on this branch names it "Fix the review round 1 second fix check".
-
-## Review round 1
-
-- [x] R1.1. critical: `bin/fm-review-turn-lib.sh:191`, `:236`, `:367` — Delivery of the review’s own prompt can end its turn: the real watcher exits on an actionable wake (`bin/fm-push-transition-lib.sh:115`), and Claude explicitly does not re-arm until the handling turn ends (`docs/supervision-protocols/claude.md:9`); during that healthy gap a yielding watcher can send the build’s retry or a contender can delete the turn and take the opening before the review dispatches. The fixture’s sleeping fake owner never exits on delivery.
-- [x] R1.2. critical: `bin/fm-spawn.sh:4942–4951`, `bin/fm-review-turn-lib.sh:281–288`, `:409–417` — A killed yielding spawn can spend the review’s turn before either durable retry obligation or owner prompt exists: stop it after the shared grant commits and before the per-home writes. Neither home can replay that unfinished grant; the build remains queued without the prompt promised by the deferral, and the review can spend its sole turn without ever hearing about it. Per-home write failures are also ignored after committing the grant.
-- [x] R1.3. critical: `bin/fm-review-turn-lib.sh:332–340`, `:384–387` — Sender death is neither bounded nor exactly-once: death after claim but before append leaves the retry ineligible for recovery until `find -mmin +1` (already beyond 30 seconds); death after append but before unlink can append it again after the first wake was acknowledged. The restart fixture backdates a pre-append claim to 2020, so it proves neither property.
-- [x] R1.4. critical: `bin/fm-review-turn-lib.sh:350–371`, `bin/fm-watch.sh:1909–1919`, `bin/fm-spawn.sh:4932` — The 30-second retry bound is not enforced: a healthy owner that cannot dispatch leaves the turn live for the default 90 seconds plus polling; even if it does attempt a spawn, it can be stuck in the 120-second admission-lock wait before the refusal cleanup runs. The passing timing test measures one immediate gate refusal with no contenders, not these paths.
-- [x] R1.5. critical: `bin/fm-spawn.sh:2375`, `bin/fm-review-turn-lib.sh:306–313` — A review’s abort can delete another review’s new turn: the abort runs without the lane lock, checks ownership, then separately reads fields and unlinks the shared pathname. A contender can expire A and write B between that check and unlink; A then removes B’s valid turn, letting another build take its opening.
-- [x] R1.6. critical: `bin/fm-review-turn-lib.sh:268–272` — If the oldest waiting review itself retries first while a younger review waits and there is no active turn, the loop skips the oldest review’s own record and grants the younger review the opening instead. The ordering test always sends a separate build as the contender and misses this inversion.
-- [x] R1.7. critical: `bin/fm-spawn.sh:4924–4942`, `bin/fm-review-turn-lib.sh:204–208`, `:233–236` — Grant and expiry use pre-lock evidence: a hold or switch-off while a build queues for the lock can still cause it to yield, and a contender whose snapshot predates a newly registered wait can clear another contender’s valid grant as missing from that snapshot. Refreshing the clock only before the lock also lets a queued spawn apply a turn past expiry or across the trial cutoff.
-- [x] R1.8. `bin/fm-spawn.sh:2319–2322`, `:8843–8850`, `bin/fm-wake-lib.sh:3003–3008` — On review failure or start, the cross-home retry can wait for the target wake-queue lock while still holding the spawning home’s task-set lock; the added path therefore waits inside a lock and can stall other lifecycle operations in that home. The per-poll retry worker can separately add up to 20 seconds to an active watcher pass, with a fresh backlog probe per retry record (`bin/fm-watch.sh:1909–1919`, `bin/fm-review-turn-lib.sh:367–398`).
-- [x] R1.9. `bin/fm-spawn.sh:4962–4964`, `bin/fm-capacity.sh:1037–1054`, `:1277–1285`, `:1323` — Exit 75 does not prove machine pressure: a missing reading or unavailable auto budget returns the same status, and the code registers that refusal as priority anyway; the pressure fixture uses a reserve flag, not independently measured saturation.
-- [x] R1.10. `bin/fm-review-turn-lib.sh:157–164`, `:176–181` — Replacement with the same `Review of:` text inherits the original wait or spent turn: a re-scoped brief or a changed head on the same pull-request URL is indistinguishable from the old review, because only that string and the existence of metadata are checked.
-- [x] R1.11. `bin/fm-review-turn-lib.sh:107–112`, `:278` — `turn-seconds 090` passes the decimal range check but is expanded as invalid octal in Bash arithmetic when a turn is granted, aborting a spawn instead of launching normally or granting a 90-second turn.
-- [x] R1.12. `tests/fm-review-turns.test.sh:50–51`, `:346–349`, `:588–595` — Two advertised protections can pass without exercising their target: the purported unrelated scout is a ship, and the relaunch case captures but never checks its exit status, so a relaunch that fails before admission still passes the negative assertions.
-- [x] R1.13. Quick check, item 1: The replay matches the 22 Dec times and order with stand-in tasks, but does not use the Ripplez and Liminal UI dispatch records. Removing the shared pressure flag proves admission reopened, not that exactly one slot was available: the build also launches while the review is still in flight.
-- [x] R1.14. Quick check, item 1: The test checks that the owning home’s queue contains a prompt, then manually retries the review. It does not assert exactly one prompt or check that the prompt asks for an immediate retry.
-- [x] R1.15. Quick check, item 1: The tie cases only compare reviews in different homes. They do not prove deterministic selection when equally old reviews share a home.
-- [x] R1.16. Quick check, item 1: The fixtures do not isolate dispatch facts from task names: the positive task is named `review-a`, and the supposed unrelated scout is created as `--kind ship`, so no actual scout is tested.
-- [x] R1.17. Quick check, item 1: The replacement case changes `Review of:` to a target with no state record, so it does not prove that replacing the target with other valid work invalidates the old wait. The stale case removes the reviewed work but does not test an aged-out wait for otherwise valid work.
-- [x] R1.18. Quick check, item 1: The “unverified demand” cases start with a real machine-pressure refusal and then mark the review started or remove its watcher. They do not test whether an otherwise plausible wait with no verified queued demand is denied priority.
-
-R1.1 to R1.11 share one library and were fixed together in one commit; R1.12 to R1.18 are the test changes that prove them, in the same commit.
-How each was fixed (bin/fm-review-turn-lib.sh's header owns the rules):
-
-- R1.1. A turn's liveness reads file facts only (switch, clock, the wait still holding); the owner's watcher and backlog are read only when granting, so delivering the prompt cannot end the turn. Test: `test_prompt_delivery_keeps_turn`.
-- R1.2. A grant writes the build's yield and retry records, the owner's prompt (`prompts/<turn_id>`) and the wait's spent count before the turn itself, all under the lane lock; any failed write grants nothing. A prompt a killed spawn never sent is sent by the yielding home's next check, and a wait counts as spent only once its prompt went out (at most two grants otherwise). Test: `test_killed_yielder_leaves_retry_and_prompt`.
-- R1.3. The rename claim and the one-minute recovery are gone: each wake is queued under that home's own wake-queue lock (a dead holder is reclaimed by the next), skipped when a row for the same turn is already queued, and its record removed before the lock is released. Test: `test_sender_death_is_bounded_and_once`.
-- R1.4. `turn-seconds` is now 10 to 25 (default 25), and the yielding spawn leaves a one-shot timer that runs the retry scan at the turn's end, so the build is asked again within 30 s whatever the review does; the watcher is the backstop after a restart. Test: the timer case in `test_reviewer_refused_build_retried_within_30s` (review never dispatched, then stuck on the lane lock).
-- R1.5. A refused review's EXIT path retakes the lane lock (10 s at most) before removing a turn, and only one naming its own task. Test: `test_fresh_evidence_under_the_lock`, abort case.
-- R1.6. Walking the eligible waits, a contender that reaches its own wait launches instead of granting a younger one. Test: `order-self` in `test_earliest_deferral_and_stable_ties`.
-- R1.7. The switch and clock are read again under the lane lock, and the backlog and watcher are read again there for the one review about to be granted; liveness never uses the pre-lock list. Test: `test_fresh_evidence_under_the_lock` (hold, switch-off, expiry while queued).
-- R1.8. The review's retry is queued from the EXIT path after every lock is released (the task-set lock included); the watcher runs the scan only when a retry record is due, with a 5 s bound, and the scan reads no backlog. Test: `test_watcher_backstop`.
-- R1.9. Only a refusal whose every reason is a measured full machine records a wait (`fm_review_turn_pressure`); a missing or unreadable reading, a captain reserve, battery, or a damped budget does not. Test: the classifier and reserve cases in `test_no_priority_without_machine_pressure_evidence`.
-- R1.10. A wait also records its brief's checksum and the reviewed work's task, pr= and worktree head; any change starts a new wait. Test: `rescoped` and `new-head` cases.
-- R1.11. `turn-seconds` is read as decimal (`10#`); 012 grants 12 s and 090 is out of range, so off. Test: `test_off_expired_and_malformed_change_nothing`.
-- R1.12. The scout case spawns a real `--scout` with a scout backlog item; the relaunch case checks its exit status (the fake terminal now reports an agent-free pane). Tests: `scout` case, `test_relaunch_running_and_uncongested_untouched`.
-- R1.13. Machine pressure is a synthetic memory reading judged by the real lane gate (`min-mem-free 20`), and every launch sets it back to full, so an opening admits exactly one worker; the replay's build retry then meets ordinary pressure. Reviews are identified only by a `Review of:` pull-request URL resolved through the home's dispatch record, with neutral numbered task ids (this repository is public, so no real records are copied).
-- R1.14. The replay asserts exactly one prompt row and that it asks to dispatch the review again now.
-- R1.15. Equal deferrals in one home go to the lower task id, run twice.
-- R1.16. Task ids no longer say what they are; the scout is a real scout.
-- R1.17. `replaced` points the brief at other valid reviewed work; `aged-out` asks 24 hours after a refusal of still-valid work.
-- R1.18. `not-queued` (backlog row removed) and `finished` (done) leave a plausible wait with no queued demand, and give no turn.
-
-Decision: the 30-second bound shortens the turn to 25 s at most (20 s since F1.4), so a review's home has that long to dispatch it after the prompt. Reason: the spec bounds the build's wait at 30 s if the reviewer cannot start, and a home that never dispatches is that case.
-
-## Review round 1 fix check
-
-- [x] F1.2. `bin/fm-spawn.sh:4942–4951`, `bin/fm-review-turn-lib.sh:281–288`, `:409–417` — A killed yielding spawn can spend the review’s turn before either durable retry obligation or owner prompt exists: stop it after the shared grant commits and before the per-home writes. Neither home can replay that unfinished grant; the build remains queued without the prompt promised by the deferral, and the review can spend its sole turn without ever hearing about it. Per-home write failures are also ignored after committing the grant. (not fixed: A kill after commit leaves a prompt record, but the watcher only scans at retry expiry, when it discards the unsent prompt; two such kills exhaust the review’s grants without notifying it.)
-- [x] F1.3. `bin/fm-review-turn-lib.sh:332–340`, `:384–387` — Sender death is neither bounded nor exactly-once: death after claim but before append leaves the retry ineligible for recovery until `find -mmin +1` (already beyond 30 seconds); death after append but before unlink can append it again after the first wake was acknowledged. The restart fixture backdates a pre-append claim to 2020, so it proves neither property. (not fixed: If the sender dies after append and the wake is acknowledged before recovery, the queue lookup finds nothing and the surviving retry record causes a duplicate.)
-- [x] F1.4. `bin/fm-review-turn-lib.sh:350–371`, `bin/fm-watch.sh:1909–1919`, `bin/fm-spawn.sh:4932` — The 30-second retry bound is not enforced: a healthy owner that cannot dispatch leaves the turn live for the default 90 seconds plus polling; even if it does attempt a spawn, it can be stuck in the 120-second admission-lock wait before the refusal cleanup runs. The passing timing test measures one immediate gate refusal with no contenders, not these paths. (not fixed: The 25-second turn plus the timer’s extra second and up to 10 seconds waiting for the wake-queue lock can exceed 30 seconds, even when the timer survives.)
-- [x] F1.7. `bin/fm-spawn.sh:4924–4942`, `bin/fm-review-turn-lib.sh:204–208`, `:233–236` — Grant and expiry use pre-lock evidence: a hold or switch-off while a build queues for the lock can still cause it to yield, and a contender whose snapshot predates a newly registered wait can clear another contender’s valid grant as missing from that snapshot. Refreshing the clock only before the lock also lets a queued spawn apply a turn past expiry or across the trial cutoff. (not fixed: The clock is refreshed before the capacity gate, not at the decision, so an expired turn can still be honored; a new grant can also cross the cutoff during eligibility checks without a final recheck.)
-
-How each was fixed:
-
-- F1.2. Every home's watcher now runs the retry scan when the root home holds a pending prompt, so a prompt a killed granting spawn left reaches the owner at the next poll (15 s) while the turn lasts. A turn that ends with its prompt never tried gives its grant back (the spent record's turn_id becomes `returned-<id>`, claimed by a rename so it happens once); only a delivery that was tried and failed counts toward the two-grant cap. Tests: `kill-unsent` (two kills in a row, then a prompted turn, then no more) and `watcher-prompt` in `test_watcher_backstop`.
-- F1.3. Under the target home's wake-queue lock the sender first stamps the record with the sequence its wake will take (`sent_seq=`), then queues it, then removes the record. A later sender that finds the stamp skips the wake when the row is still queued or the home has issued that sequence since (queued, then acknowledged), and queues it only when that sequence was never issued; a failed append removes the stamp. A dead holder's lock is reclaimed as before. Remaining edge: a lost or reset `.wake-queue.seq` counter makes an unissued stamp look unissued, so that case can repeat a wake rather than lose it. Tests: `sender-queued`, `sender-acknowledged`, `sender-stamped` in `test_sender_death_is_bounded_and_once`.
-- F1.4. The turn is now 10 to 20 s (default 20), the yield timer sleeps exactly to the turn's end (no extra second) and scans with its clock pinned there, and every review-turn wake waits at most 5 s for a home's wake-queue lock (it was 10 s), so the timer asks for the build at most about 26 s after it yielded. A config of 21 s or more is out of range and turns the feature off, like any malformed value; nothing has been switched on anywhere yet. Tests: the `timer` case in `test_reviewer_refused_build_retried_within_30s` (default turn, the review's spawn stuck on the lane lock, another process holding the yielding home's wake-queue lock 4 s past the turn's end; retry within 26 s) and `over-ceiling` in `test_off_expired_and_malformed_change_nothing`.
-- F1.7. `fm_review_turn_decide` reads the switch and the clock again at the decision itself (after the lane gate and the sweep of stale waits), and once more after the backlog and watcher reads of the review about to be granted, just before writing the grant; the turn's id and end come from that last reading. So an expired turn is not honoured, and no grant crosses a switch-off or the 2027-01-03T23:59Z hard end. Also fixed on the way: sending a prompt no longer clears the granting build's turn details when the switch went off in between. Tests: `gate-expiry`, `gate-cutoff`, `read-cutoff` and `prompt-after-off` in `test_fresh_evidence_under_the_lock` (the fake disk reading moves the clock while the lane gate runs under the lock, or arms the backlog read to move it).
-
-## Review round 1 fix check 2
-
-The spec's architect ruled on these four (ripplez#1224, comment 7968860791): G1.2 and G1.7 fixed fully with a failing-first test; G1.3 needs at least once, not exactly once; G1.4 needs no more code, the next watcher poll is enough when the wake-queue lock stays busy.
-
-- [x] G1.2. A watcher can delete the review's prompt before the turn and its spent record are committed. A prompt whose turn is not committed yet must survive the watcher's scan.
-- [x] G1.3. A sender that dies after stamping its sequence number but before appending can have its retry dropped as already sent. Recognise a sent retry by its own identity; when unsure, send again.
-- [x] G1.4. If the wake-queue lock stays busy past the timer's five-second attempt, the retry waits for the next watcher poll and can pass 30 seconds.
-- [x] G1.7. The clock is read before the existing turn's file checks and before the new turn's records are written. Read it at the decision, and again right before the commit.
-
-How each was fixed (all in `bin/fm-review-turn-lib.sh`, one commit, since they share the same few functions):
-
-- G1.2. `fm_review_turn_send_prompt` drops a prompt that is not live only when its own `ends_at` has passed, its committed turn (the turn file names its id) has ended, or the switch is off. A prompt with no committed turn and time left belongs to a grant still being written under the lane lock, and is left for that spawn. Test: `test_uncommitted_prompt_survives_watcher` (a test-only pause holds a real grant between its spent record and its turn while both homes' scans run; before the fix the scan removed the prompt and the owner was never prompted).
-- G1.3. The `sent_seq` stamp and the sequence comparison are gone: the one record both sides read is the retry (or prompt) record itself. Under the home's wake-queue lock, the wake is queued unless a queued row already carries that turn, then the record is removed. A sender that dies before removing it leaves the record, and the next scan sends it again. Test: `test_sender_death_is_bounded_and_once` kills the sender between queuing and removing (`FM_REVIEW_TURN_TEST_KILL=after-wake`): with the row still queued nothing is added; after it was acknowledged the retry is sent again (before the fix it was lost), and the second dispatch of the build that started is refused, with one window opened.
-- G1.4. No code, per the ruling. Within normal running the timer asks for the build within about 26 s; when the yielding home's wake-queue lock stays busy for more than 5 s, the retry comes at that home's next watcher poll. `docs/configuration.md` and the pull request say so.
-- G1.7. `fm_review_turn_live` reads the clock again after the turn's file checks (never earlier than the clock it was given, so the timer's pinned clock reads the same), and `fm_review_turn_commit_grant` checks the switch and the clock right before writing the turn; if the hard end, a switch-off or the turn's end has passed, it commits nothing and puts the spent count back. Test: `test_clock_at_decision_and_commit` (a fake `cksum` moves the clock during the file checks; a wrapped writer moves it past the hard end while the spent record is written).
-
-Each test failed against cb494cb1's library (with only the test hooks added) and passes now. Run once each, in parallel: the three tests above plus `test_fresh_evidence_under_the_lock` (80 s), `test_killed_yielder_leaves_retry_and_prompt` (33 s) and `test_watcher_backstop` (15 s), all passing. `bin/fm-lint.sh` on the two changed scripts is clean.
-
-## Review round 1 fix check 3
-
-- [x] H1.2. `fm_review_turn_send_prompt` read liveness before the turn file's id, so a grant committed between the two reads looked like a committed turn that had ended and its prompt was dropped.
-- [x] H1.4. `fm_review_turn_retry_scan` ran each retry's fleet-ledger write in the foreground before the next retry, so a slow ledger write delayed another build's retry.
-- [x] H1.7. `fm_review_turn_still_before` compared its last clock reading only with the turn's end; the hard end was checked against an earlier reading.
-
-How each was fixed (all in `bin/fm-review-turn-lib.sh`, one commit, since they share the same few functions):
-
-- H1.2. The turn file's id is read before the liveness check, and only that earlier reading can say "its committed turn has ended"; a turn committed after it leaves the prompt for the granting spawn or the next scan. The same shape was in `fm_review_turn_end_why` (id matched, then liveness re-read the turn file, which a new turn could have replaced): it now counts the turn as live only when the liveness read names the same id. Test: `test_prompt_kept_when_grant_commits_mid_read` (a wrapped liveness check commits the turn right after it reads; the prompt survives and the next scan sends it once).
-- H1.4. The scan queues every due retry first and writes the ledger lines after all of them; outside a scan (a review's own exit path) the single retry writes its line straight after, as before. Test: `test_retries_queued_before_ledger_writes` (the ledger's lock is held; both retries are queued within 5 s, and both ledger lines are written once it frees).
-- H1.7. The one last reading is compared with both the turn's end and `FM_REVIEW_TURNS_HARD_END`. Every decision path (`fm_review_turn_live`, the grant's commit) ends in this check, so the earlier two-reading spots in `fm_review_turn_decide` are covered by it. Test: `test_one_reading_against_both_ends`.
-
-Each new test failed against 80847bae's library and passes now. Run once each, in parallel: the three tests above plus `test_uncommitted_prompt_survives_watcher`, `test_clock_at_decision_and_commit`, `test_killed_yielder_leaves_retry_and_prompt`, `test_watcher_backstop`, `test_sender_death_is_bounded_and_once`, `test_replay_one_opening_review_goes_first`, `test_turn_ends_cancelled_held_owner_dead_restart_expired_off` and `test_fresh_evidence_under_the_lock`, all passing. `bin/fm-lint.sh` on the two changed files is clean.
+- None yet (plan only).
