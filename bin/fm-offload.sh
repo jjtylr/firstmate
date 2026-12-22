@@ -58,6 +58,13 @@ simulator.png after the check and shuts down only its device. Ordinary errors
 and disconnects trigger cleanup, on wake if the host was asleep. A hard kill
 or host failure can leave scratch; the connection error names the job.
 
+Process cleanup: the command runs in its own process group. When the command
+ends, or the job ends early (client disconnect, HUP, INT or TERM), every
+process still in that group gets TERM, then KILL after 5 seconds. Only that
+group is signalled, never a match by name, user or path. A process that leaves
+the group (for example by starting its own session) is out of reach and can
+outlive the job.
+
 Run record: every run is logged to /Users/Shared/firstmate/offload-runs.jsonl
 (FM_OFFLOAD_RUN_RECORD overrides the path), one file shared by every home on
 this Mac. The folder (mode 755) and file (mode 644) are created on first use,
@@ -294,13 +301,31 @@ printf 'fm-offload-v1\n'
 exec 3>&1 >&2
 
 job=$HOME/.$token
-udid= child= watcher=
+udid= child= watcher= group=
 sim=(xcrun simctl --set "$job/devices")
+# True while a process other than a zombie is in the command's group.
+group_alive() {
+  ps -A -o pgid=,stat= | awk -v g="$group" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }'
+}
+# Stop what is left in the command's own group: TERM, up to 5 seconds, KILL.
+stop_group() {
+  local i
+  [ -n "$group" ] || return 0
+  if kill -TERM -- "-$group" 2>/dev/null; then
+    for ((i = 0; i < 50; i++)); do
+      group_alive || break
+      sleep 0.1
+    done
+    if group_alive; then kill -KILL -- "-$group" 2>/dev/null || :; fi
+  fi
+  group=
+}
 finish() {
   local rc=$? shutdown_failed=0 clean_failed=0
   trap '' HUP INT TERM
   if [ -n "$watcher" ]; then kill "$watcher" 2>/dev/null || :; fi
-  if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; fi
+  if [ -n "$group" ]; then stop_group
+  elif [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; fi
   if [ -n "$udid" ] && ! "${sim[@]}" shutdown "$udid" >/dev/null 2>&1; then shutdown_failed=1; fi
   rm -rf -- "$job" 2>/dev/null || clean_failed=1
   if [ "$shutdown_failed" = 1 ]; then
@@ -356,15 +381,28 @@ if [ -n "$device" ]; then
   child=
   export FM_SIMULATOR_UDID=$udid SIMULATOR_DEVICE_SET_PATH=$job/devices
 fi
+own_group=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ') || own_group=
+# Job control gives the command a process group of its own, led by $child
+# (macOS has no setsid command), so cleanup reaches what it started.
+set -m
 (
   cd -- "$job/tree"
   export HOME=$job/home TMPDIR=$job/tmp
   exec "$@"
 ) </dev/null 3>&- &
 child=$!
+set +m
+# A reaped child no longer shows; Bash already made it the group leader.
+child_group=$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ') || child_group=$child
+if [ -n "$own_group" ] && [ "$child" != "$own_group" ] && [ "${child_group:-$child}" = "$child" ]; then
+  group=$child
+else
+  printf 'fm-offload: the command has no process group of its own; only it will be stopped\n' >&2
+fi
 rc=0
 wait "$child" || rc=$?
 child=
+stop_group
 if [ -n "$udid" ] && ! "${sim[@]}" io "$udid" screenshot "$job/results/simulator.png"; then
   printf 'fm-offload: simulator screenshot failed\n' >&2
   [ "$rc" -ne 0 ] || rc=1
