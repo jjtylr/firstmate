@@ -21,7 +21,9 @@ Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1224-review
   The watcher polls every `FM_POLL` (15 s) seconds and a doorbell cuts that short.
 - Backlog states are queued, in-progress, blocked, held, done; a captain hold leaves the item `held`.
 
-## Design (shared by both items)
+## Plan
+
+The shared design below is used by both items; each item's entry follows it.
 
 All of it is inert unless the switch is on and the clock is before the hard end.
 
@@ -105,6 +107,7 @@ Items 1 and 2 share one library and one test file; item 2 builds on item 1's gra
 ## Sessions
 
 - Session 1 (plan only): traced the admission path, wrote this plan; nothing built.
+- Session 2 (plan only): put the plan under a `## Plan` heading so each item's entry and `Test:` line are found there; rechecked the named functions and line numbers in `bin/fm-spawn.sh`, `bin/fm-wake-lib.sh` and `bin/fm-dispatch-facts-lib.sh`; nothing built.
 
 ## Last good commit
 
