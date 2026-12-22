@@ -29,10 +29,15 @@ case "$1" in
 esac
 HOME=$FAKE_HOME exec "$REAL_BASH" -c "$2"
 EOF
+# FAKE_CLT_ONLY models a host whose selected tools are the Command Line Tools:
+# simctl exists only when DEVELOPER_DIR names the full Xcode.
 cat > "$fake_bin/xcrun" <<'EOF'
 #!/usr/bin/env bash
 set -eu
+clt_only() { [ -n "${FAKE_CLT_ONLY:-}" ] && [ "${DEVELOPER_DIR:-}" != "$FM_OFFLOAD_REMOTE_XCODE" ]; }
+if [ "$1" = --find ]; then ! clt_only; exit; fi
 [ "$1" = simctl ]; shift
+if clt_only; then printf 'xcrun: error: unable to find utility "simctl"\n' >&2; exit 72; fi
 if [ "$1" = list ]; then exit "${MISSING_XCODE:-0}"; fi
 [ "$1" = --set ]; shift
 case "$1" in "$FAKE_HOME"/.fm-offload.*/devices) ;; *) exit 97 ;; esac
@@ -52,7 +57,9 @@ EOF
 printf '#!/usr/bin/env bash\n[ "$1" = -checkFirstLaunchStatus ]\n' > "$fake_bin/xcodebuild"
 chmod +x "$fake_bin/ssh" "$fake_bin/xcrun" "$fake_bin/xcodebuild"
 export PATH="$fake_bin:$PATH"
-unset FM_OFFLOAD_TARGET
+unset FM_OFFLOAD_TARGET DEVELOPER_DIR
+# The fake host has no full Xcode unless a case creates this folder.
+export FM_OFFLOAD_REMOTE_XCODE=$tmp/Xcode.app/Contents/Developer
 # Never write the live run record. Each run-record case points at its own file.
 export FM_OFFLOAD_RUN_RECORD=$tmp/records/default.jsonl
 export FM_HOME=$tmp/home FM_TASK_ID=fixture-task
@@ -118,22 +125,54 @@ assert_clean
 pass 'offloads the dirty Git snapshot, streams output, copies results and keeps command status'
 
 rc=0
+status_before=$(cat "$tmp/task.status" 2>/dev/null || :)
+: > "$FAKE_SSH_LOG"
 # shellcheck disable=SC2016
-with_approval sim --output "$tmp/sim" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- bash -ec '
-  [[ $FM_SIMULATOR_UDID = fake-udid && -d $SIMULATOR_DEVICE_SET_PATH ]]
+offload --output "$tmp/sim" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- bash -ec '
+  [[ $FM_SIMULATOR_UDID = fake-udid && -d $SIMULATOR_DEVICE_SET_PATH && -z ${DEVELOPER_DIR:-} ]]
   exit 42
 ' > "$tmp/sim.out" 2>&1 || rc=$?
-[ "$rc" = 42 ] || fail "simulator command returned $rc"
+[ "$rc" = 42 ] || fail "simulator command returned $rc: $(<"$tmp/sim.out")"
+[ "$(<"$FAKE_SSH_LOG")" = stojack-agentz ] || fail "simulator job did not default to stojack: $(<"$FAKE_SSH_LOG")"
+[ "$(cat "$tmp/task.status" 2>/dev/null || :)" = "$status_before" ] || fail 'default simulator job asked for approval'
 [ "$(<"$tmp/sim.log")" = $'create\nboot\nbootstatus\nio\nshutdown' ] || fail 'incorrect simulator lifecycle'
 [ "$(<"$tmp/sim/simulator.png")" = 'fake image' ] || fail 'simulator screenshot not copied'
 assert_clean
-pass 'uses a private simulator, returns its screenshot and shuts down on job failure'
+pass 'sends a simulator job to stojack without approval, uses a private simulator, returns its screenshot and shuts down on job failure'
+
+: > "$FAKE_SIM_LOG"
+rc=0
+mkdir -p "$FM_OFFLOAD_REMOTE_XCODE"
+# shellcheck disable=SC2016
+FAKE_CLT_ONLY=1 offload --output "$tmp/clt" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- bash -ec '
+  [[ $DEVELOPER_DIR = "$FM_OFFLOAD_REMOTE_XCODE" ]]
+  xcrun simctl --set "$SIMULATOR_DEVICE_SET_PATH" io "$FM_SIMULATOR_UDID" screenshot app.png
+' > "$tmp/clt.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "Command Line Tools host did not fall back to full Xcode ($rc): $(<"$tmp/clt.out")"
+[ "$(<"$FAKE_SIM_LOG")" = $'create\nboot\nbootstatus\nio\nio\nshutdown' ] || fail 'fallback simulator lifecycle incomplete'
+rc=0
+# shellcheck disable=SC2016
+FAKE_CLT_ONLY=1 offload -- bash -c '[ -z "${DEVELOPER_DIR:-}" ]' > "$tmp/clt-plain.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail 'a non-simulator job got DEVELOPER_DIR'
+rmdir "$FM_OFFLOAD_REMOTE_XCODE"
+rc=0
+FAKE_CLT_ONLY=1 offload --output "$tmp/clt-missing" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- true > "$tmp/clt-missing.out" 2>&1 || rc=$?
+[ "$rc" != 0 ] || fail 'missing full Xcode was accepted'
+grep -q 'stojack has no Xcode yet' "$tmp/clt-missing.out" || fail 'missing full Xcode diagnostic not shown'
+assert_clean
+pass 'uses the installed full Xcode for simulator jobs only when the selected tools lack simctl'
+
+: > "$FAKE_SSH_LOG"
+request_run simgate --target smoak --output "$tmp/simgate" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- true
+[ ! -s "$FAKE_SSH_LOG" ] || fail 'unapproved smoak simulator request contacted SSH'
+grep -Fq 'paused [key=smoak-run-simgate] ' "$tmp/task.status" || fail 'smoak simulator job did not ask for approval'
+pass 'still asks for approval before a simulator job on smoak'
 
 : > "$FAKE_SIM_LOG"
 rc=0
 # Signal the fake remote controller, not just the job process.
 # shellcheck disable=SC2016
-with_approval cancelled --output "$tmp/cancelled" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- bash -c 'kill -TERM "$PPID"' > "$tmp/cancelled.out" 2>&1 || rc=$?
+with_approval cancelled --target smoak --output "$tmp/cancelled" --simulator com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5 -- bash -c 'kill -TERM "$PPID"' > "$tmp/cancelled.out" 2>&1 || rc=$?
 [ "$rc" = 143 ] || fail "interrupted simulator session returned $rc"
 [ "$(<"$FAKE_SIM_LOG")" = $'create\nboot\nbootstatus\nshutdown' ] || fail 'interrupted simulator did not shut down'
 assert_clean

@@ -200,8 +200,8 @@ EOF
   printf "If the \`firstmate-coding-guidelines\` skill name does not resolve in this session, read \`%s/.agents/skills/firstmate-coding-guidelines/SKILL.md\` instead.\n" "$root"
   cat <<'EOF'
 Never run phone simulators, full app builds, or tests expected to take over about 10 minutes on X.
-From the isolated job worktree, use Firstmate's `bin/fm-offload.sh` by path (see `--help`): phone checks go to smoak; builds and long tests go to stojack.
-If smoak is unavailable or lacks the required iOS runtime, defer phone checks rather than running them on X.
+From the isolated job worktree, use Firstmate's `bin/fm-offload.sh` by path (see `--help`): phone checks, builds and long tests go to stojack.
+If stojack is unavailable or lacks the required iOS runtime, defer phone checks rather than running them on X.
 EOF
   printf '%s\n' 'Base rules for every task:'
   fm_brief_base_rules

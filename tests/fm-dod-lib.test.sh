@@ -734,9 +734,9 @@ test_worker_role_routes_heavy_jobs_off_x() {
   local role_file="$TMP_ROOT/worker-role-offload.txt"
   fm_brief_worker_role "$TMP_ROOT/state" offload "$ROOT" >"$role_file"
   assert_grep 'Never run phone simulators, full app builds' "$role_file" 'missing heavy-job routing rule'
-  assert_grep 'phone checks go to smoak; builds and long tests go to stojack' "$role_file" 'missing offload targets'
+  assert_grep 'phone checks, builds and long tests go to stojack' "$role_file" 'missing offload targets'
   assert_grep 'bin/fm-offload.sh' "$role_file" 'missing offload command'
-  assert_grep 'defer phone checks rather than running them on X' "$role_file" 'missing no-fallback rule'
+  assert_grep 'If stojack is unavailable or lacks the required iOS runtime, defer phone checks rather than running them on X' "$role_file" 'missing no-fallback rule'
   pass 'worker role sends heavy jobs off X and gates phone checks on Xcode'
 }
 
