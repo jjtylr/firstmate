@@ -1909,6 +1909,47 @@ Publishing is best-effort and never changes what the watcher does.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 
+## Review turns (config/review-turns)
+
+Review turns let a review that this machine's lane capacity turned away go before another home's fresh build when one lane opens, so finished work reaches merge sooner.
+It is off by default and applies only where [Lane capacity](#lane-capacity-configlane-capacity) declares `admit-spawns`, because only that refusal shows the machine was full.
+
+The switch is the local, gitignored `config/review-turns` in the root home on this machine (the home every local secondmate's parent chain ends at), so one file governs every home here:
+
+```text
+on                     # the first line that is not blank or a comment
+turn-seconds 20        # optional: how long a granted turn holds the opening, 10 to 20 (default 20)
+```
+
+Any other first line, any other key, a value out of range, or a file that is absent or unreadable turns it off; it never refuses a spawn.
+Every spawn reads the file and the clock fresh, again once it holds the lane admission lock, and again when it decides and just before it writes a grant, so turning it on or off needs no restart of any worker or home.
+It also stops applying by itself at 2027-01-03T23:59Z, whatever the file says.
+The 20-second ceiling keeps the promise below that a build that yielded is asked for again within 30 seconds whatever the review does: the turn, then at most 5 seconds waiting for the yielding home's notification queue.
+
+While it is on:
+
+- A fresh ship or scout whose brief has a `Review of:` line is recorded as waiting when the lane gate turns it away and every reason it gives is a measured reading of a full machine (lanes full, memory, processor load, disk, swap, io, thermal, or an external pressure level).
+  The record keeps the time of the first such refusal.
+  A refusal that names a missing or unreadable reading, a captain reserve, battery power, or a damped budget records nothing, and so do a project limit, low Claude limits, and a busy admission lock, because none of them shows the machine was full.
+- When the lane gate admits a fresh build that has never yielded, and a waiting review is eligible, the oldest such review (earliest first refusal, then home path, then task id) is granted one turn.
+  If the build is itself that oldest review, it simply launches.
+  The build defers with exit 75 and stays queued exactly as a capacity deferral does, and the review's home is sent one `check: review-turn <task>` notification asking for it to be dispatched again now.
+- A review is eligible only while its brief is unchanged (the same `Review of:` line and the same text), the reviewed task's record still exists with the same pull request and head, the review has not started, its backlog item is queued and neither held nor blocked, its home's watcher is running, and its first refusal is under 24 hours old.
+  The backlog and watcher facts are read again under the admission lock for the review about to be granted.
+  Anything that cannot be read counts as not eligible, which leaves ordinary ordering in place.
+- A granted turn lasts `turn-seconds`; the review takes it when its own spawn is admitted, and any other build that asks meanwhile defers.
+  A waiting review gets one turn once its home has been sent the notification (two at most when sending it was tried and failed), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
+  When the granting spawn is killed before sending the notification, the next poll of any home's watcher sends it while the turn lasts, and a turn that ends with it never tried gives its grant back.
+- A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when the review's brief or reviewed work changes, when the switch goes off or the hard end passes, and otherwise when it expires; a hold or a stopped watcher after the grant lets it run out rather than ending it early.
+  Each build that yielded keeps a small retry record and is sent a `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
+  When that timer is lost (a machine restart or a killed spawn), or the home's notification queue stays locked for more than five seconds, the yielding home's watcher sends the retry at its first poll after the turn's end.
+  The record is removed only after its notification is queued, so a retry is never lost; a sender that dies in between can cause a second copy, and a second dispatch of a task that already started is refused.
+  The retry is then admitted or deferred by the ordinary limits.
+- Relaunches, secondmates, and starts while no eligible review waits run exactly as before.
+
+`bin/fm-review-turn-lib.sh` owns the records, kept under the root home's `state/review-turns/` and each home's `state/review-turn-yields/` and `state/review-turn-retry/`.
+Where a home keeps the [fleet ledger](fleet-ledger.md), the yielding build's capacity wait moves to `reviewer` and the granted review's to `firstmate` (its home's firstmate now owes the dispatch), each naming the other as its origin; when the turn ends the build's wait returns to `capacity`, and each task's eventual `task.dispatched` closes its wait as usual.
+
 ## Correlated reply child state (config/reply-child-state)
 
 The optional local, gitignored `config/reply-child-state` presence flag enables child results on correlated secondmate replies.

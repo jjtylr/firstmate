@@ -1901,6 +1901,43 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
 # It complements config/wedge-defer-parked-gate rather than overlapping it: that
 # flag only changes how the ladder treats a gate firstmate WAS told about (an open
 # decision for the run), which is exactly the case this tick skips.
+# Review turns (bin/fm-review-turn-lib.sh "ENDING A TURN"): the yield timer
+# asks for a build that yielded once its turn ends; this poll is the backstop
+# for a timer lost to a restart or a kill, and it also sends a review's prompt
+# that a granting spawn killed before prompting left in the root home. Only
+# when a retry record here is due or such a prompt is pending does it run the
+# library's bounded retry scan (file reads and one wake append per record), and
+# the first retry line queued is delivered here. Otherwise it costs two
+# directory tests and a read of each retry record's due time.
+REVIEW_TURN_RETRY_TIMEOUT=5
+REVIEW_TURN_ROOT=
+review_turn_retry_tick() {
+  local entry due now out any=0
+  [ -n "$REVIEW_TURN_ROOT" ] || REVIEW_TURN_ROOT=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || REVIEW_TURN_ROOT=
+  if [ -n "$REVIEW_TURN_ROOT" ] && [ -d "$REVIEW_TURN_ROOT/state/review-turns/prompts" ]; then
+    for entry in "$REVIEW_TURN_ROOT/state/review-turns/prompts"/*; do
+      [ -f "$entry" ] || continue
+      case "$entry" in *.tmp.*|*.drop.*) continue ;; esac
+      any=1
+      break
+    done
+  fi
+  [ "$any" = 1 ] || [ -d "$STATE/review-turn-retry" ] || return 0
+  now=${FM_REVIEW_TURNS_NOW:-$(date +%s)}
+  for entry in "$STATE/review-turn-retry"/*; do
+    [ "$any" = 0 ] || break
+    [ -f "$entry" ] || continue
+    case "$entry" in *.tmp.*) continue ;; esac
+    due=$(sed -n 's/^due=//p' "$entry" 2>/dev/null | head -1)
+    case "$due" in ''|*[!0-9]*) any=1; break ;; esac
+    [ "$now" -lt "$due" ] || { any=1; break; }
+  done
+  [ "$any" = 1 ] || return 0
+  out=$(fm_run_timed "$REVIEW_TURN_RETRY_TIMEOUT" "$SCRIPT_DIR/fm-review-turn-lib.sh" retry-scan "$FM_HOME" 2>/dev/null) || true
+  out=$(printf '%s\n' "$out" | sed -n '/^check: review-turn-retry /{p;q;}')
+  [ -z "$out" ] || wake "$out"
+}
+
 parked_gate_tick() {
   local meta task gate run step checksum marker marker_tmp reason key notify_key queued status statusf
   local deadline remaining count start offset index
@@ -5161,6 +5198,10 @@ while :; do
   # Opt-in: a gate owed a human, read from the run's own state rather than from
   # what the worker reported (parked_gate_tick).
   parked_gate_tick
+
+  # A build that yielded to a review turn is asked for again once that turn
+  # ends (review_turn_retry_tick); one directory test when it holds none.
+  review_turn_retry_tick
 
   # The existing poll loop also owns the bounded inactive-outcome cadence.
   # This is mechanical and silent unless a durable terminal-outcome obligation
