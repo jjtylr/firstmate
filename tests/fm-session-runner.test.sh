@@ -1529,6 +1529,90 @@ test_fix_check_ruling() {
   pass "an architect's ruling excuses findings whole or in part for one more check, and refuses what it cannot take"
 }
 
+# The fix check reads the build's own diff since the round's base, without what
+# merging main brought in (bin/fm-fix-check-lib.sh "THE CHECK").
+test_fix_check_reads_the_builds_own_diff() {
+  local findings=$TMP_ROOT/findings.md out rc prompt objects
+  local pass=$'R2.1: FIXED\nVERDICT: pass'
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
+  commit() { git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m "$1"; }
+  big() { awk 'BEGIN { for (i = 0; i < 5000; i++) printf "%s line %06d of a large change, padded out to fill.\n", "'"$1"'", i }' > "$WORKTREE/$2"; }
+  # setup: a round two with one critical finding, handed over where main is.
+  setup() {
+    round_one_done
+    printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+    printf '%s\n' one two three four five six seven eight nine ten > "$WORKTREE/shared.txt"
+    printf 'first\nsecond\n' > "$WORKTREE/conflict.txt"
+    commit 'shared files'
+    git -C "$WORKTREE" branch -f main fm/w1
+    printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+    review "$findings" >/dev/null 2>&1
+    assert_equals 2 "$(fm_fix_check_round "$STATE" w1)" 'the check is for round two'
+    assert_equals "$(git -C "$WORKTREE" rev-parse main)" "$(fm_fix_check_get "$STATE" w1 base)" 'handed over where main is'
+  }
+  # main_moves: main gets a large change, an edit to a file the build also
+  # edits, and an edit that conflicts with the build's.
+  main_moves() {
+    git -C "$WORKTREE" checkout -q main
+    big main big-main.txt
+    sed -i.bak 's/^nine$/nine from main/' "$WORKTREE/shared.txt" && rm -f "$WORKTREE/shared.txt.bak"
+    printf 'first from main\nsecond\n' > "$WORKTREE/conflict.txt"
+    commit 'main moves on'
+    git -C "$WORKTREE" checkout -q fm/w1
+  }
+
+  setup
+  printf 'build-own-change\n' > "$WORKTREE/own.txt"
+  sed -i.bak 's/^two$/two from the build/' "$WORKTREE/shared.txt" && rm -f "$WORKTREE/shared.txt.bak"
+  printf 'first from the build\nsecond\n' > "$WORKTREE/conflict.txt"
+  commit 'the fix'
+  main_moves
+  if git -C "$WORKTREE" merge -q --no-edit main >/dev/null 2>&1; then fail 'the merge of main did not conflict'; fi
+  printf 'first from the build and main\nsecond\n' > "$WORKTREE/conflict.txt"
+  commit 'merge main'
+  objects=$(git -C "$WORKTREE" count-objects -v | grep -v '^size')
+  out=$(check 2>&1); rc=$?
+  assert_equals 0 "$rc" "the check runs: $out"
+  assert_equals pass "$(fix_state)" 'and passes'
+  prompt=$(cat "$FM_TEST_PI_CALLS.prompt")
+  assert_contains "$prompt" '+build-own-change' "the build's own new file is in the diff"
+  assert_contains "$prompt" '+two from the build' "so is its edit to a file main also changed"
+  assert_contains "$prompt" '+first from the build and main' 'and how it resolved the conflict'
+  assert_not_contains "$prompt" 'of a large change' "main's large change is left out"
+  assert_not_contains "$prompt" '+nine from main' "and so is main's edit to the shared file"
+  assert_contains "$prompt" 'without what merging main' 'the heading says what the diff is'
+  assert_equals "$objects" "$(git -C "$WORKTREE" count-objects -v | grep -v '^size')" "the task's copy gets no new objects"
+  assert_equals '' "$(git -C "$WORKTREE" status --porcelain)" 'and its files are left as they were'
+
+  # The build's own change alone is too large: an error, not a cut diff.
+  setup
+  big build big-build.txt
+  commit 'a large fix'
+  main_moves
+  git -C "$WORKTREE" merge -q --no-edit -X ours main >/dev/null 2>&1 || fail 'the merge of main failed'
+  out=$(check 2>&1); rc=$?
+  assert_equals 1 "$rc" "the check does not judge it: $out"
+  assert_equals error "$(fix_state)" 'it ends as an error'
+  assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'which is no failed fix'
+  assert_contains "$(fm_fix_check_get "$STATE" w1 reason)" 'too large to judge whole' 'and says the diff was too large'
+
+  # A branch to tell main's commits by that cannot be read: an error, never the unfiltered diff.
+  setup
+  printf 'build-own-change\n' > "$WORKTREE/own.txt"
+  commit 'the fix'
+  main_moves
+  git -C "$WORKTREE" merge -q --no-edit -X ours main >/dev/null 2>&1 || fail 'the merge of main failed'
+  printf 'base_branch=release\n' >> "$STATE/w1.meta"
+  out=$(check 2>&1); rc=$?
+  assert_equals 1 "$rc" "the check does not run: $out"
+  assert_equals error "$(fix_state)" 'it ends as an error'
+  assert_contains "$(fm_fix_check_get "$STATE" w1 reason)" 'could not be told apart' 'and says why'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass "the fix check reads the build's own diff, without what merging main brought in, and refuses one it cannot read whole"
+}
+
 # A ruling holds only for the round and base it was given for.
 test_fix_check_ruling_stays_with_its_round() {
   local findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md out
@@ -4316,6 +4400,15 @@ test_brief_asks_risk_on_every_plan_entry() {
   pass 'the brief asks for a Risk line on every plan entry, range or not'
 }
 
+# Run only the fix-check cases with FM_SR_FIX_CHECK_ONLY=1.
+if [ "${FM_SR_FIX_CHECK_ONLY:-0}" = 1 ]; then
+  test_round_two_fix_check
+  test_fix_check_ruling
+  test_fix_check_ruling_stays_with_its_round
+  test_fix_check_reads_the_builds_own_diff
+  exit $?
+fi
+
 if [ "${FM_SR_PROGRESS_ONLY:-0}" = 1 ]; then
   test_invalid_progress_binding_notifies_once
   test_scoped_progress_readers
@@ -4377,6 +4470,7 @@ test_round_two_fix_check
 NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
 test_fix_check_ruling
 test_fix_check_ruling_stays_with_its_round
+test_fix_check_reads_the_builds_own_diff
 test_spec_build_opt_in
 test_one_session_spec_gives_one_set_of_instructions
 test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
