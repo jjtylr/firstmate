@@ -12,7 +12,7 @@ Files other builds own stay untouched: the session runner (`bin/fm-session-runne
 Nothing that passed on PR 128, PR 132 or PR 138 counts here until it passes on this branch.
 Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its order (seam 1 is item 4, seam 8 is item 11); 12 is the part of the plan no spec item covers (the two critical sequences carried from PR 138).
 
-- [ ] 1. Short status command for new ship and scout launch briefs (spec item 1)
+- [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [ ] 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths (spec item 2)
 - [ ] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
 - [ ] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
@@ -149,6 +149,16 @@ Carry PR 138's item 1 as built (it came from PR 132 and passed there), then reru
 Test: `tests/fm-task-status.test.sh` whole: `test_writes_one_stamped_line`, `test_refuses_another_task_or_stale_launch`, `test_refuses_injection_and_bad_tags`, `test_decision_rules`, `test_notification_failure_recovers_once`, `test_watcher_recovers_failed_notification_once`, `test_old_brief_recipe_still_works`, `test_reads_like_the_recipe_line`, `test_rendered_brief_command_works`, `test_new_brief_after_going_back`, `test_a_cleared_wait_records_working`, `test_checks_hold_through_the_append`; PR 138's cases in `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-spawn-compact-adviser-disable.test.sh` (`test_relaunch_gives_the_replacement_a_fresh_launch_token`, `test_launch_exports_task_launch_token`), and its `FM_TASK_LAUNCH` fixture lines in `tests/fm-backend-t3code.test.sh` and `tests/fm-polytoken-harness.test.sh`.
 Rollback for this item: main's `status_open_decisions` on a status file holding a supervisor decision and a `done [closes=own]` line reads it as `done` (item 11 runs it).
 Risk: concurrency (the command and a spawn or relaunch can write the task record at once; it holds the record's lock across its checks and append).
+
+Item 1, as built (session 2, claude-opus-5-5; passes; commit 3cab9a3c):
+- Carried from PR 138 at b8ba208c, not rebuilt: every file below is PR 138's version (main had not changed any of them since PR 138's last merge of main, 7c347c49), except `docs/configuration.md` (PR 138's one `FM_TASK_LAUNCH` line applied onto main's newer file) and `docs/scripts.md` (only the `fm-task-status.sh` row; PR 138's `fm-wake-grant.sh` row belongs to item 2).
+  Files: `bin/fm-task-status.sh`, `bin/fm-brief.sh`, `bin/fm-classify-lib.sh`, `bin/fm-fleet-ledger.sh` (header), `bin/backends/t3code.sh` (comment), `bin/fm-spawn.sh` (exactly the five one-line `FM_TASK_LAUNCH` exports), `docs/fleet-ledger.md`, `docs/t3code-backend.md`, and the tests `tests/fm-task-status.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-spawn-compact-adviser-disable.test.sh`, and the `FM_TASK_LAUNCH` lines in `tests/fm-backend-t3code.test.sh` and `tests/fm-polytoken-harness.test.sh`.
+  Every hunk was read: none carries grant, index or replay code. Left for item 2: PR 138's `tests/lib.sh` helpers, its `.agents/skills/operational-home-layout/SKILL.md` lines and its `docs/scripts.md` grant row.
+- Decisions carried as PR 138 decided them, with its reasons (listed in the plan above); none changed.
+- Tests on the test host (bash 5.3.20), logs `logs/item1-run1.log` and `logs/item1-run2.log` in the build's notes folder: `tests/fm-task-status.test.sh` whole (12 cases, includes `test_old_brief_recipe_still_works`: the old append recipe keeps working unchanged), `tests/fm-classify-decision-key.test.sh` whole, `tests/fm-brief.test.sh` whole, `tests/fm-spawn-compact-adviser-disable.test.sh` whole, `test_spawn_leases_slot_creates_thread_and_starts_launch_turn` and `test_polytoken_launch_carries_the_hybrid_contract`: all pass.
+- What failed first, from the test runner, not the change: `tests/fm-backend-t3code.test.sh` and `tests/fm-polytoken-harness.test.sh` call their cases as bare lines instead of `fm_test_run`, so the first run's single-case selection ran each file whole. The T3 case passed in that whole run and failed only when rerun over its own leftover fixture; the polytoken file stopped at an earlier case whose local REST stub never reported its port on the test host (PR 138 saw the same on main there). The runner now drops bare case lines and runs only the named case; both pass alone.
+- Runner for later sessions: a job script (kept in this session's scratch space, not in the repository) copied into the worktree root with a `git bundle` of HEAD and `origin/main` for the offload only, then removed: it rebuilds git history from the bundle, sets `TMPDIR` under `/tmp`, prints `BASH_VERSION`, and runs each `FILE` whole or `FILE:case1,case2` alone.
+- The rollback proof for this item (main's `status_open_decisions` reading `[closes=own]` as `done`) runs with item 11.
 
 ### 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths
 
@@ -306,7 +316,8 @@ Filled in by item 3.
 ## Sessions
 
 - Session 1 (planning, claude-opus-5-5): read the spec, the architect's plan and failure table, the failed check of PR 138, and PR 138's code at b8ba208c; wrote this plan. Nothing built.
+- Session 2 (claude-opus-5-5): updated the plan for the architect's answer of 12:37 PM Central (the rule's wording, save under the grant lock, main's limits, the three replay tests, eleven sessions); carried item 1 from PR 138 and reran its tests: item 1 passes.
 
 ## Last good commit
 
-None yet (plan only).
+3cab9a3c (item 1 passes); notes after it.
