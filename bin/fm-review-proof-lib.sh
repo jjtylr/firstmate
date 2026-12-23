@@ -37,6 +37,8 @@
 #   "relinked"  a missing or ambiguous link proven afterwards; carries builder,
 #               candidates, spec, pr, round and link as now known. The head is
 #               never replaced: only the head the reviewer was given counts.
+#               A findings line's head must be that head: one that names
+#               another head, or none, is Blocked, never used in its place.
 #   "findings"  the attempt's findings were handed over: round, to_fix, head,
 #               and list, the attempt whose handover was the round's one list
 #               when several reviews were handed over together; for a fix
@@ -485,8 +487,8 @@ _fm_rp_relink() {
 #   - a last handed-over round that was clean (nothing to fix) at a head the
 #     pull request has since moved past with anything but clean merges of
 #     its base branch, each judged by its tree (_fm_rp_only_base_merges), or
-#     with no head it read
-#     recorded at all;
+#     with no head fixed in its link, or whose findings line names another
+#     head than its link's, or none;
 #   - a review worker of this home whose task record names the build or its
 #     pull request (review_of_task=, review_of=) but has no link line: one
 #     that started before reviews were linked. It gets a link line,
@@ -503,7 +505,7 @@ _fm_rp_relink() {
 # branch update by the merge itself, makes the forge refuse until the new
 # head is judged again.
 fm_review_proof_problems() {
-  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt reviewed='' opr
+  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead fhead forge phead wt reviewed='' opr
   view=$(fm_review_links_view "$data") || return 1
   # Another pull request of this task that the forge shows merged is history
   # even when bin/fm-pr-merge.sh did not see it land (a merge queue that took
@@ -574,10 +576,14 @@ fm_review_proof_problems() {
   latest=$(jq -c --arg t "$task" '[.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .landed == null and .findings != null and .findings.round != null)]
     | sort_by(.findings.round) | last // empty' <<< "$view")
   if [ -n "$latest" ] && [ "$(jq -r '.findings.to_fix' <<< "$latest")" = 0 ] && [ -n "$pr" ]; then
-    lhead=$(jq -r '.findings.head // .head // ""' <<< "$latest")
+    # The head fixed in the link is the only head the clean round holds for.
+    lhead=$(jq -r '.head // ""' <<< "$latest")
+    fhead=$(jq -r '.findings.head // ""' <<< "$latest")
     attempt=$(jq -r .attempt <<< "$latest")
     if [ -z "$lhead" ]; then
-      out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean, but no head it read is recorded, so nothing shows it read the pull request's head; hand over a review of that head"$'\n'
+      out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean, but no head it read is recorded in its link, so nothing shows it read the pull request's head; hand over a review of that head"$'\n'
+    elif [ "$fhead" != "$lhead" ]; then
+      out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean, but its findings record names head ${fhead:-(none)} while its link fixed $lhead; hand over a review of the pull request's head"$'\n'
     else
       if ! forge=$(_fm_rp_forge_head "$pr"); then
         out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): the pull request's head could not be read to compare with the head ${lhead:0:12} its clean round read"$'\n'
@@ -1447,15 +1453,21 @@ fm_review_proof_pass_attempt() {
 # none). A reason that starts `scope: ` is a proven pass whose scope has
 # changed since: it no longer counts, but it is not a pass without proof.
 _fm_rp_pass_why() {
-  local state=$2 data=$3 id=$4 a=$5 head=$6 abytes=$7 rbytes=$8 pr=${9:-} n sum rh rm ahead why
+  local state=$2 data=$3 id=$4 a=$5 head=$6 abytes=$7 rbytes=$8 pr=${9:-} n sum rh rm ahead fhead why
   [ -n "$a" ] || { printf 'no fix check of this round has a verdict\n'; return 0; }
-  ahead=$(jq -r '.findings.head // .head // ""' <<< "$a")
   [ "$(jq -r .link <<< "$a")" = proven ] || { printf 'its latest check %s is not linked proven\n' "$(jq -r .attempt <<< "$a")"; return 0; }
   [ -n "$pr" ] && [ "$(jq -r '.pr // ""' <<< "$a")" = "$pr" ] \
     || { printf 'its latest check %s is linked to %s, not this pull request %s\n' "$(jq -r .attempt <<< "$a")" "$(jq -r '.pr // "no pull request"' <<< "$a")" "${pr:-(none recorded)}"; return 0; }
   [ "$(jq -r '.builder // ""' <<< "$a")" = "$id" ] || { printf 'its latest check %s is linked to another build\n' "$(jq -r .attempt <<< "$a")"; return 0; }
   [ "$(jq -r '.spec // ""' <<< "$a")" = "$(_fm_rp_meta "${state%/}/$id.meta" spec)" ] \
     || { printf 'its latest check %s is linked to spec %s, not the spec %s the build names\n' "$(jq -r .attempt <<< "$a")" "$(jq -r '.spec // "none"' <<< "$a")" "$(_fm_rp_meta "${state%/}/$id.meta" spec)"; return 0; }
+  # The head fixed in the link is the only head: a findings line that names
+  # another head, or none, is not a verdict on the head the check was given.
+  ahead=$(jq -r '.head // ""' <<< "$a")
+  fhead=$(jq -r '.findings.head // ""' <<< "$a")
+  [ -n "$ahead" ] || { printf 'its latest check %s has no head fixed in its link\n' "$(jq -r .attempt <<< "$a")"; return 0; }
+  [ -n "$fhead" ] || { printf 'its latest check %s recorded no head with its findings; its link fixed %s\n' "$(jq -r .attempt <<< "$a")" "$ahead"; return 0; }
+  [ "$fhead" = "$ahead" ] || { printf 'its latest check %s recorded head %s with its findings, but its link fixed %s\n' "$(jq -r .attempt <<< "$a")" "$fhead" "$ahead"; return 0; }
   [ "$(jq -r '.findings.to_fix' <<< "$a")" = 0 ] || { printf 'its latest check failed at %s\n' "$ahead"; return 0; }
   [ "$ahead" = "$head" ] || { printf 'it passed at %s, but the pull request is at %s\n' "$ahead" "$head"; return 0; }
   rh=$(jq -r '.reviewer.harness // ""' <<< "$a")

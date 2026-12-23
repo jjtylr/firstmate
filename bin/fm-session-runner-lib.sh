@@ -3402,7 +3402,7 @@ _fm_sr_review_replace() {
       return 1
     fi
     ahead=$(jq -r '.head // ""' <<< "$ajson")
-    if [ -z "$ahead" ] || [ "$ahead" = "$(jq -r '.findings.head // .head // ""' <<< "$prior")" ]; then
+    if [ -z "$ahead" ] || [ "$ahead" = "$(jq -r '.head // ""' <<< "$prior")" ]; then
       return 1
     fi
     if grep -Eq '^[-*][[:space:]]+' "$file" || ! tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*'; then

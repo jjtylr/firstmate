@@ -3615,6 +3615,94 @@ test_clean_review_binds_its_head() {
   pass "a clean review round binds the merge to the head it was judged at"
 }
 
+# link_head_edit <case_dir> <attempt> <link|findings> <jq-filter>: rewrite one
+# line of that attempt in data/review-links.jsonl (its link line, or its
+# findings line), as a hand edit of the file would.
+link_head_edit() {
+  local f="$1/home/data/review-links.jsonl"
+  jq -c --arg a "$2" --arg which "$3" "if .attempt == \$a and ((\$which == \"link\" and (has(\"event\") | not)) or (\$which == \"findings\" and .event == \"findings\")) then $4 else . end" \
+    "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+test_link_head_is_the_only_head() {
+  local case_dir rc fixed old att variant
+  # A fix check that passed: its link fixed one head, its findings line must
+  # name that same head, and nothing else stands in for it.
+  # FM_LH_ONLY="fix-no-head review-other-head ..." runs only the cases it names.
+  for variant in same other-head no-head; do
+    [ -z "${FM_LH_ONLY:-}" ] || case " $FM_LH_ONLY " in *" fix-$variant "*) ;; *) continue ;; esac
+    case_dir=$(fix_case "link-head-fix-$variant" conversation "$FIX_PASS")
+    old=$(git -C "$case_dir/wt" rev-parse HEAD)
+    fix_push "$case_dir" 'count each piece once'
+    fixed=$(git -C "$case_dir/wt" rev-parse HEAD)
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "fix $variant: the fix check did not pass"
+    att=$(jq -r 'select(.kind == "fix-check") | .attempt' "$case_dir/home/data/review-links.jsonl" | tail -n 1)
+    [ -n "$att" ] || fail "fix $variant: no fix check is linked"
+    case "$variant" in
+      other-head) link_head_edit "$case_dir" "$att" link ".head = \"$old\"" ;;
+      no-head) link_head_edit "$case_dir" "$att" findings 'del(.head)' ;;
+    esac
+    fix_merge "$case_dir" 301
+    case "$variant" in
+      same)
+        expect_code 0 "$rc" "fix same: a pass whose findings name the link's head merges: $(cat "$case_dir/merge.err")"
+        assert_grep "match-head-commit $fixed" "$case_dir/gh.log" "fix same: at that head" ;;
+      other-head)
+        expect_code 1 "$rc" "fix other-head: findings naming another head than the link's are not a pass"
+        assert_no_grep 'pr merge' "$case_dir/gh.log" "fix other-head: the forge is never asked to merge"
+        assert_grep "R2.1"$'\t'"Blocked"$'\t'"its latest check $att recorded head $fixed with its findings, but its link fixed $old" "$case_dir/merge.err" \
+          "fix other-head: R2.1 is Blocked, naming both heads: $(cat "$case_dir/merge.err")" ;;
+      no-head)
+        expect_code 1 "$rc" "fix no-head: findings with no head are not a pass"
+        assert_no_grep 'pr merge' "$case_dir/gh.log" "fix no-head: the forge is never asked to merge"
+        assert_grep "R2.1"$'\t'"Blocked"$'\t'"its latest check $att recorded no head with its findings; its link fixed $fixed" "$case_dir/merge.err" \
+          "fix no-head: R2.1 is Blocked, naming the link's head: $(cat "$case_dir/merge.err")" ;;
+    esac
+  done
+
+  # A clean last review round: it holds only for the head its link fixed,
+  # whatever head its findings line names.
+  for variant in same other-head no-head; do
+    [ -z "${FM_LH_ONLY:-}" ] || case " $FM_LH_ONLY " in *" review-$variant "*) ;; *) continue ;; esac
+    case_dir=$(review_link_case "link-head-review-$variant")
+    old=$(cat "$case_dir/github-head")
+    printf 'No findings.\n' > "$case_dir/findings.md"
+    review_round_line "$case_dir" rev-1@s1 1
+    fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "review $variant: the handover failed"
+    fixed=$old
+    if [ "$variant" = other-head ]; then
+      # A change after the head the review was given; the findings line is
+      # then made to name the pull request's new head.
+      printf 'unreviewed\n' > "$case_dir/wt/late.txt"
+      git -C "$case_dir/wt" add late.txt
+      git -C "$case_dir/wt" commit -q -m 'a change no review read'
+      fixed=$(git -C "$case_dir/wt" rev-parse HEAD)
+      add_gh_mocks "$case_dir" "$fixed"
+      link_head_edit "$case_dir" rev-1@s1 findings ".head = \"$fixed\""
+    elif [ "$variant" = no-head ]; then
+      link_head_edit "$case_dir" rev-1@s1 findings 'del(.head)'
+    fi
+    : > "$case_dir/gh.log"
+    fix_merge "$case_dir" 301
+    case "$variant" in
+      same)
+        expect_code 0 "$rc" "review same: a clean round whose findings name the link's head merges: $(cat "$case_dir/merge.err")"
+        assert_grep "match-head-commit $old" "$case_dir/gh.log" "review same: at that head" ;;
+      other-head)
+        expect_code 1 "$rc" "review other-head: a clean round whose findings name another head than the link's is not merged"
+        assert_no_grep 'pr merge' "$case_dir/gh.log" "review other-head: the forge is never asked to merge"
+        assert_grep "its findings record names head $fixed while its link fixed $old" "$case_dir/merge.err" \
+          "review other-head: the refusal names both heads: $(cat "$case_dir/merge.err")" ;;
+      no-head)
+        expect_code 1 "$rc" "review no-head: a clean round whose findings name no head is not merged"
+        assert_no_grep 'pr merge' "$case_dir/gh.log" "review no-head: the forge is never asked to merge"
+        assert_grep "its findings record names head (none) while its link fixed $old" "$case_dir/merge.err" \
+          "review no-head: the refusal names the link's head: $(cat "$case_dir/merge.err")" ;;
+    esac
+  done
+  pass "the head fixed in a check's or review's link is the only head: findings naming another head, or none, are Blocked"
+}
+
 # The version before review proof: origin/main's own bin/ at that commit, from
 # FM_VERSION_BEFORE_TREE (a tree holding its bin/) or extracted from this
 # repository's history. Prints the tree; fails when neither is there.
@@ -8069,6 +8157,7 @@ test_a_retry_opens_its_answer_once
 test_evidence_counts_only_for_its_pull_request
 test_version_before_reads_no_unjudged_pass
 test_clean_review_binds_its_head
+test_link_head_is_the_only_head
 test_handover_interrupted_after_every_write
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
