@@ -3228,6 +3228,12 @@ fm_wake_restore_queue() {
 # Prune pending durable wakes for <task-id> and its recorded <target> from
 # the wake queue. Removes stale wakes for <target>, signal wakes for the task's
 # status or turn-ended files, and task-specific check wakes.
+# A row the supervision branch's grant ($state/.branch-eligible-rows) still
+# holds is kept: the branch may be cleaning up this task as part of handling
+# that very alert, and the alert must stay queued until its report is saved
+# and the branch acknowledges it (docs/watcher-continuity.md "Per-actor
+# acknowledgement"). A grant left by a dead owner is reclaimed by main's next
+# drain, which then presents and consumes the kept row as usual.
 fm_wake_queue_prune_task() {  # <state> <task-id> [target]
   local state=$1 task=$2 target=${3:-}
   local queue="$state/.wake-queue" lock="$state/.wake-queue.lock" tmp
@@ -3236,7 +3242,9 @@ fm_wake_queue_prune_task() {  # <state> <task-id> [target]
   fm_lock_acquire_wait "$lock" || return 1
   tmp=$(mktemp "$state/.wake-queue.prune.XXXXXX") || { fm_lock_release "$lock"; return 1; }
   chmod 0600 "$tmp" 2>/dev/null || true
-  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" '
+  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" -v granted_rows="$state/.branch-eligible-rows" '
+    BEGIN { while ((getline line < granted_rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1 }
+    NF >= 5 && ($2 in granted) { print; next }
     NF >= 5 {
       if ($3 == "stale" && target != "" && $4 == target) next
       if ($3 == "signal" && ($4 == task || $4 == task ".status" || $4 == task ".turn-ended" || $4 == state "/" task ".status" || $4 == state "/" task ".turn-ended")) next

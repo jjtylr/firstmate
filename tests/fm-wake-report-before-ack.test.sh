@@ -215,6 +215,26 @@ test_main_drain_and_acknowledgement_keep_their_meaning() {
   pass "main's drain and acknowledgement keep their meaning and prune the index"
 }
 
+test_cleanup_keeps_a_granted_alert_until_it_is_reported() {
+  local dir out rc=0
+  dir=$(make_case cleanup-before-report)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  # The branch cleans the task up while handling its alert, as the prompt
+  # orders (cleanup, then report): bin/fm-teardown.sh prunes the task's rows.
+  (FM_STATE_OVERRIDE="$dir/state"; . "$ROOT/bin/fm-wake-lib.sh"; fm_wake_queue_prune_task "$dir/state" alpha fm-alpha) \
+    || fail "the cleanup's queue prune failed"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "cleanup removed the granted alert or kept the ungranted one: $(queued_seqs "$dir")"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha cleaned up" 2>&1) \
+    || fail "the report after cleanup could not bind its alert: $out"
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "the acknowledgement after cleanup and report must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the reported alert stayed queued"
+  [ "$(store_rows "$dir")" = 1 ] || fail "cleanup then report must save exactly one outcome"
+  pass "cleanup during a branch turn keeps the granted alert until its report is saved and acknowledged"
+}
+
 test_acknowledgement_without_a_saved_report_keeps_the_alert
 test_one_report_clears_only_the_alerts_it_names
 test_a_failed_report_leaves_its_alert_pending
@@ -222,3 +242,4 @@ test_a_stale_grant_binds_nothing
 test_an_alert_arriving_after_the_grant_survives
 test_a_report_binds_only_its_own_task_and_grant
 test_main_drain_and_acknowledgement_keep_their_meaning
+test_cleanup_keeps_a_granted_alert_until_it_is_reported
