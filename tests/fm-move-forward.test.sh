@@ -1074,6 +1074,64 @@ test_a_lost_record_and_no_spec_still_finds_the_reservation() {
   pass "a lost record and no spec still find the task's reservation, an unreadable one refuses, and an unreserved task launches"
 }
 
+# A tracking home's record that is valid JSON with the right version and moves
+# list, but whose reservations section is damaged, cannot be read: the reserved
+# task is refused at launch with that home named. An absent section is no
+# reservations, and unknown extra fields are read.
+damaged_setup() {  # <case>
+  setup "$1"
+  reserve_both
+  choose mv-d level standard
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  printf "# Task\n## Captain's intent\nBuild the widgets.\n\n## Firstmate spec\nNo spec.\n" > "$ROOTH/data/$TASK/brief.md"
+  rm -f "$ROOTH/state/moves.json"
+  GOOD_RECORD=$(cat "$MATE/state/moves.json")
+}
+
+damaged_refuses() {  # <what>
+  local out
+  : > "$FAKEBIN/.spawn-window"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "$1 refuses the reserved task: $out"
+  assert_contains "$out" "$CASE/mate's moves record cannot be read" "naming the home whose record could not be read"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+}
+
+test_a_reservations_section_of_the_wrong_type_refuses_the_reserved_task() {
+  local out
+  damaged_setup damagedtype
+  printf '%s' "$GOOD_RECORD" | jq -c '.reservations = "unreadable reservation map"' > "$MATE/state/moves.json"
+  damaged_refuses "a reservations section of the wrong type"
+  out=$(mv_ "$ROOTH" guard --task "$TASK" --brief-spec "$SPEC" 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "a launch naming the spec is refused too: $out"
+  assert_contains "$out" "$CASE/mate's moves record cannot be read" "with the same fact"
+  # An absent section is no reservations: an unreserved task launches.
+  printf '%s' "$GOOD_RECORD" | jq -c 'del(.reservations)' > "$MATE/state/moves.json"
+  mkdir -p "$ROOTH/data/plain-task"
+  printf "# Task\n## Captain's intent\nBuild something else.\n\n## Firstmate spec\nNo spec.\n" > "$ROOTH/data/plain-task/brief.md"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" plain-task)
+  assert_contains "$out" "rc=0" "with no reservations section an unreserved task launches: $out"
+  pass "a reservations section of the wrong type refuses the reserved task naming the home; an absent section does not"
+}
+
+test_one_damaged_reservation_entry_beside_a_good_one_refuses_the_reserved_task() {
+  local out
+  damaged_setup damagedentry
+  printf '%s' "$GOOD_RECORD" | jq -c --arg s "$SPEC" '.reservations["acme/widgets#7"] = (.reservations[$s] | .task = "other-task")
+    | .reservations[$s] = "damaged"' > "$MATE/state/moves.json"
+  damaged_refuses "one damaged entry beside a good one"
+  printf '%s' "$GOOD_RECORD" | jq -c --arg s "$SPEC" '.reservations["acme/widgets#7"] = (.reservations[$s] | .task = "other-task")
+    | .reservations[$s].task = 42' > "$MATE/state/moves.json"
+  damaged_refuses "an entry whose field has the wrong type"
+  # Unknown extra fields stay readable, so the reservation is still found.
+  printf '%s' "$GOOD_RECORD" | jq -c --arg s "$SPEC" '.reservations[$s].later_field = {x: 1} | .later_top = true' > "$MATE/state/moves.json"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "with unknown extra fields the reservation is still read"
+  assert_contains "$out" "reserves task $TASK for this home" "and found"
+  pass "one damaged reservation entry beside a good one refuses the reserved task naming the home; unknown fields do not"
+}
+
 # Review round 2, finding 5: a reservation is made and accepted only for a
 # building home whose installed version can check it.
 test_reserve_and_accept_need_a_building_home_that_checks_reservations() {
@@ -1136,4 +1194,6 @@ fm_test_run \
   test_a_bridge_resume_in_the_tracking_home_starts_nothing_there \
   test_an_edit_put_back_is_the_signed_body \
   test_a_lost_record_and_no_spec_still_finds_the_reservation \
+  test_a_reservations_section_of_the_wrong_type_refuses_the_reserved_task \
+  test_one_damaged_reservation_entry_beside_a_good_one_refuses_the_reserved_task \
   test_reserve_and_accept_need_a_building_home_that_checks_reservations

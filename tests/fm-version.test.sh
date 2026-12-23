@@ -739,19 +739,67 @@ t_reserved_build_rollback() {
   has "$out" 'lacks reserved builds'
   # No acceptance there, but main's home reserves a spec with it as the building home.
   printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
-  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","task":"build-42","repo":"acme/tool","state":"sent"}}}\n' "$home" > "$MAIN/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","builder_key":"1","task":"build-42","repo":"acme/tool","state":"sent","seq":0}}}\n' "$home" > "$MAIN/state/moves.json"
   out=$(v back "$mate" 2>&1); expect_code 1 $? 'back refuses while another home reserves a build for it'
   has "$out" "reserves acme/widgets#42 for $home"
   : > "$home/state/moves.json"
   out=$(v back "$mate" 2>&1); expect_code 1 $? 'an emptied (lost) record counts as a reserved build'
   has "$out" 'cannot be read'
   printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
-  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","task":"build-42","repo":"acme/tool","state":"retired"}}}\n' "$home" > "$MAIN/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","builder_key":"1","task":"build-42","repo":"acme/tool","state":"retired","seq":0}}}\n' "$home" > "$MAIN/state/moves.json"
   out=$(v back "$mate" 2>&1); expect_code 0 $? "back goes once the reservation is retired: $out"
   assert_equals "$BASE" "$(head_of "$home")" 'the version before is given'
   pass 'a home holding a reserved build is never given a version without reserved builds'
 }
 
-ALL_TESTS="t_reserved_build_rollback t_scoped_progress_rollback t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
+# A moves record that is valid JSON but whose reservations section is damaged
+# cannot be read, so it counts as a reserved build, in the home being moved or
+# in another home. An absent section and unknown extra fields are read as before.
+reserved_fleet() {  # sets mate and home
+  mate=fixture-mate
+  fresh_fleet clones "$mate"
+  home=$F/$mate
+  printf '%s\n' "$mate" > "$MAIN/config/version-trial-mate"
+  v give "$mate" "$GOOD" >/dev/null 2>&1 || fail 'deploy reserved builds'
+  mkdir -p "$home/state" "$MAIN/state"
+}
+
+t_reservations_section_of_the_wrong_type_rollback() {
+  local mate home out
+  reserved_fleet
+  printf '{"v":1,"moves":[],"reservations":"unreadable reservation map"}\n' > "$home/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'a reservations section of the wrong type counts as a reserved build'
+  has "$out" "$home/state/moves.json cannot be read"
+  printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":"unreadable reservation map"}\n' > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? "another home's reservations section of the wrong type counts as one"
+  has "$out" "$MAIN/state/moves.json cannot be read"
+  assert_equals "$GOOD" "$(head_of "$home")" 'each refusal keeps reserved builds'
+  printf '{"v":1,"moves":[],"later_top":true}\n' > "$home/state/moves.json"
+  printf '{"v":1,"moves":[]}\n' > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 0 $? "an absent section and an unknown field are no reserved build: $out"
+  assert_equals "$BASE" "$(head_of "$home")" 'the version before is given'
+  pass 'a reservations section of the wrong type counts as a reserved build in either home'
+}
+
+t_one_damaged_reservation_entry_rollback() {
+  local mate home out good
+  reserved_fleet
+  good='"acme/widgets#7":{"rev":1,"builder":"/elsewhere","builder_key":"1","task":"build-7","repo":"acme/tool","state":"retired","seq":0}'
+  printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":{%s,"acme/widgets#42":"damaged"}}\n' "$good" > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? "another home's damaged reservation entry beside a good one counts as one"
+  has "$out" "$MAIN/state/moves.json cannot be read"
+  printf '{"v":1,"moves":[],"reservations":{%s,"acme/widgets#42":{"rev":1,"builder":5,"builder_key":"1","task":"build-42","repo":"acme/tool","state":"sent","seq":0}}}\n' "$good" > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'so does an entry whose field has the wrong type'
+  has "$out" "$MAIN/state/moves.json cannot be read"
+  assert_equals "$GOOD" "$(head_of "$home")" 'each refusal keeps reserved builds'
+  printf '{"v":1,"moves":[],"reservations":{%s,"acme/widgets#42":{"rev":1,"builder":"%s","builder_key":"1","task":"build-42","repo":"acme/tool","state":"retired","seq":0,"later_field":{"x":1}}}}\n' "$good" "$home" > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 0 $? "a retired entry with an unknown field is no reserved build: $out"
+  assert_equals "$BASE" "$(head_of "$home")" 'the version before is given'
+  pass 'one damaged reservation entry beside a good one counts as a reserved build'
+}
+
+ALL_TESTS="t_reserved_build_rollback t_reservations_section_of_the_wrong_type_rollback t_one_damaged_reservation_entry_rollback t_scoped_progress_rollback t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
 read -r -a RUN <<<"${FM_VERSION_TESTS:-$ALL_TESTS}"
 fm_test_run "${RUN[@]}"
