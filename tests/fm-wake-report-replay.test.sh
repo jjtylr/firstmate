@@ -345,7 +345,169 @@ test_interrupt_after_an_action_before_the_report() {
   pass "replay: an action taken before the report is shown as an uncertain report, never as an untouched wake"
 }
 
+# A case with <count> queued alerts for alpha, all granted under g1.
+alerts_case() {  # <name> <count>
+  local dir i rows=()
+  dir=$(make_case "$1")
+  for i in $(seq 1 "$2"); do
+    append_wake "$dir/state" signal "alpha-$i.status" "signal: alpha $i" || fail "append failed"
+    rows+=("$i=alpha")
+  done
+  printf '%s\n' "$$" > "$dir/state/.lock"
+  grant_turn "$dir" g1 alpha "${rows[@]}"
+  printf '%s\n' "$dir"
+}
+
+# A report's first two steps, then the interrupt: it reserves its rows and
+# saves its outcome, and never binds.
+reserve_rows() {  # <dir> <summary> <rows...>
+  local dir=$1 summary=$2
+  shift 2
+  as_branch "$dir" g1 "$GRANT" cover-check g1 alpha --reserve "$summary" "$@" >/dev/null \
+    || fail "the reservation on rows $* failed"
+}
+
+save_outcome() {  # <dir> <summary>
+  as_branch "$1" g1 "$OUTCOMES" append --task alpha --verdict routine --summary "$2" >/dev/null || fail "the save failed"
+}
+
+# The replay over <count> granted alerts, then its drain.
+replay_alerts() {  # <dir> <count>
+  local dir=$1 i rows=()
+  for i in $(seq 1 "$2"); do rows+=("$i=alpha"); done
+  as_branch "$dir" g2 "$LEASE" release-actor --actor branch || fail "replay: releasing the branch leases failed"
+  grant_turn "$dir" g2 alpha "${rows[@]}"
+  branch_drain "$dir" g2
+}
+
+# The rows the index binds, as "<seq>:<outcome seq>", space-separated.
+bindings() {  # <dir>
+  [ -f "$1/state/.wake-row-outcomes" ] || { echo; return; }
+  awk -F '\t' '$1 == "fm-wake-row-outcome-v1" { printf "%s%s:%s", sep, $2, $7; sep = " " } END { print "" }' \
+    "$1/state/.wake-row-outcomes"
+}
+
+# The re-plan's exact sequence: an earlier report on r1 and a later report with
+# the same summary on r1 and r2, both saved, neither bound, then a replay.
+# Either outcome could be either report's, so neither verdict reaches r2 (nor
+# r1), both alerts stay uncertain and queued, and nothing is lost or doubled.
+# Then one fact changed: the later summary differs, so each saved outcome is
+# provably its own report's and r2 is bound only by the later report's save.
+test_later_same_summary_report_on_more_rows_binds_nothing() {
+  local dir rc=0
+  dir=$(alerts_case superset-same 2)
+  reserve_rows "$dir" "nothing to do" 1
+  reserve_rows "$dir" "nothing to do" 1 2
+  save_outcome "$dir" "nothing to do"
+  save_outcome "$dir" "nothing to do"
+  replay_alerts "$dir" 2
+  [ -z "$(bindings "$dir")" ] || fail "replay bound a same-summary verdict: $(bindings "$dir")"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "row 1 must stay an uncertain report"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 2" "row 2 must stay an uncertain report"
+  branch_ack "$dir" g2 || rc=$?
+  expect_code 3 "$rc" "alerts whose report cannot be proved must not be acknowledged"
+  [ "$(queued "$dir")" = "1 2" ] || fail "an unproved alert left the queue: $(queued "$dir")"
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected exactly two saved outcomes, got $(store_rows "$dir")"
+
+  dir=$(alerts_case superset-different 2)
+  reserve_rows "$dir" "nothing to do" 1
+  reserve_rows "$dir" "both alerts handled" 1 2
+  save_outcome "$dir" "nothing to do"
+  save_outcome "$dir" "both alerts handled"
+  replay_alerts "$dir" 2
+  [ "$(bindings "$dir")" = "1:2 2:2" ] || fail "each row must be bound only by the report that reserved it last (outcome 2): $(bindings "$dir")"
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 2" "row 2 must read as reported by the later report"
+  rc=0
+  as_branch "$dir" g2 "$REPORT" --task alpha --verdict routine --summary "a third report" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "a third report on alerts already reported must be refused"
+  rc=0
+  branch_ack "$dir" g2 || rc=$?
+  expect_code 0 "$rc" "both proved alerts must clear: $(cat "$dir/ack.err")"
+  [ -z "$(queued "$dir")" ] || fail "a proved alert stayed queued: $(queued "$dir")"
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected exactly two saved outcomes, got $(store_rows "$dir")"
+  pass "replay: a later same-summary report on more rows binds nothing; with a different summary each binds only its own"
+}
+
+# Every overlap shape between two same-summary reports (equal, subset,
+# superset, partial), each in both orders: no row either reserved is bound on
+# replay, each stays queued and uncertain, and a row neither named is
+# untouched.
+test_same_summary_overlap_table() {
+  local shape a b order first second dir r out rc
+  for shape in "equal|1|1" "subset|1 2|1" "superset|1|1 2" "partial|1 2|2 3"; do
+    IFS='|' read -r shape a b <<< "$shape"
+    for order in a-first b-first; do
+      if [ "$order" = a-first ]; then first=$a; second=$b; else first=$b; second=$a; fi
+      dir=$(alerts_case "table-$shape-$order" 3)
+      # shellcheck disable=SC2086 # Row lists.
+      reserve_rows "$dir" "nothing to do" $first
+      # shellcheck disable=SC2086 # Row lists.
+      reserve_rows "$dir" "nothing to do" $second
+      save_outcome "$dir" "nothing to do"
+      save_outcome "$dir" "nothing to do"
+      replay_alerts "$dir" 3
+      out=$(cat "$dir/branch.out")
+      [ -z "$(bindings "$dir")" ] || fail "$shape/$order: replay bound a same-summary verdict: $(bindings "$dir")"
+      for r in 1 2 3; do
+        case " $a $b " in
+          *" $r "*) assert_contains "$out" "UNCERTAIN REPORT: row $r" "$shape/$order: row $r must stay uncertain" ;;
+          *) assert_not_contains "$out" "UNCERTAIN REPORT: row $r" "$shape/$order: row $r was named by neither report"
+             assert_not_contains "$out" "REPORTED: row $r" "$shape/$order: row $r was named by neither report" ;;
+        esac
+      done
+      rc=0
+      branch_ack "$dir" g2 || rc=$?
+      expect_code 3 "$rc" "$shape/$order: unproved alerts must not be acknowledged"
+      [ "$(queued "$dir")" = "1 2 3" ] || fail "$shape/$order: an alert left the queue: $(queued "$dir")"
+      [ "$(store_rows "$dir")" = 2 ] || fail "$shape/$order: expected two saved outcomes, got $(store_rows "$dir")"
+    done
+  done
+  pass "replay: two same-summary reports collide in every overlap shape and either order"
+}
+
+# Collisions hold pairwise: a third same-summary report collides with the
+# first two, so no saved outcome finishes any of the three.
+test_three_same_summary_reports_all_collide() {
+  local dir
+  dir=$(alerts_case pairwise 3)
+  reserve_rows "$dir" "nothing to do" 1
+  reserve_rows "$dir" "nothing to do" 2
+  reserve_rows "$dir" "nothing to do" 3
+  save_outcome "$dir" "nothing to do"
+  save_outcome "$dir" "nothing to do"
+  save_outcome "$dir" "nothing to do"
+  replay_alerts "$dir" 3
+  [ -z "$(bindings "$dir")" ] || fail "replay bound one of three same-summary verdicts: $(bindings "$dir")"
+  [ "$(queued "$dir")" = "1 2 3" ] || fail "an alert left the queue: $(queued "$dir")"
+  pass "replay: a third same-summary report collides with the first two"
+}
+
+# The read side refuses on its own: an index holding two reservations with the
+# same task and summary checksum but from two reports (different store tails
+# and start times), as an earlier version could leave, is never finished by
+# matching the store.
+test_resolution_refuses_a_checksum_two_reports_share() {
+  local dir sum
+  dir=$(alerts_case read-guard 2)
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  sum=$(bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_summary_sum "nothing to do"' _ "$ROOT")
+  awk -F '\t' -v sum="$sum" '$2 == 1 || $2 == 2 {
+      printf "fm-wake-row-reserve-v1\t%s\t%s\t%s\t%s\t%s\t%s\talpha\t%s\t%s\n", $2, $1, $3, $4, $5, 0, sum, 1000 + $2
+    }' "$dir/state/.wake-queue" > "$dir/state/.wake-row-outcomes"
+  chmod 0600 "$dir/state/.wake-row-outcomes"
+  save_outcome "$dir" "nothing to do"
+  replay_alerts "$dir" 2
+  [ -z "$(bindings "$dir")" ] || fail "resolution bound a checksum two reports share: $(bindings "$dir")"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "row 1 must stay uncertain"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 2" "row 2 must stay uncertain"
+  pass "replay: resolution never finishes a summary checksum two reports share"
+}
+
 fm_test_run \
+  test_later_same_summary_report_on_more_rows_binds_nothing \
+  test_same_summary_overlap_table \
+  test_three_same_summary_reports_all_collide \
+  test_resolution_refuses_a_checksum_two_reports_share \
   test_interrupt_after_an_action_before_the_report \
   test_same_summary_on_another_alert_binds_only_its_own \
   test_follow_up_report_never_finishes_another_alert \

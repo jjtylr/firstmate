@@ -57,10 +57,15 @@
 # fm_wake_coverage_resolve_locked): the first stored outcome after the
 # recorded store tail with the same task and summary checksum binds the row.
 # When a report reserves while another report on the same task with the same
-# summary is still unconfirmed on other rows, a saved outcome could belong to
-# either, so both reservations record "-" as their checksum: neither is
-# finished by matching the store, each binds only through its own cover, and
-# an interrupted one stays an uncertain report rather than a guess. A further
+# summary is still unconfirmed, a saved outcome could belong to either, so the
+# two collide whenever they share any row or none, in either order: every
+# reservation line of both records "-<summary checksum>" as its checksum.
+# Neither is then finished by matching the store, each binds only through its
+# own cover, and an interrupted one stays an uncertain report rather than a
+# guess; the checksum kept behind the marker makes a third such report collide
+# too, and a bare "-" left by an earlier version collides with every report on
+# its task. Resolution also refuses to finish any (task, checksum) group whose
+# lines carry more than one report's store tail and start time. A further
 # report whose alerts an outcome under this grant already answers binds
 # nothing but still saves an outcome, so cover-check --reserve writes its
 # reservation on those answered rows (they read as answered whatever else the
@@ -362,18 +367,22 @@ case "${1:-}" in
       [ -n "$anchor" ] || anchor=$(cat -- "$TMP_TASKS") || exit 1
       rm -f -- "$TMP_TASKS"
       TMP_TASKS=
-      # Another report on this task with the same summary, started on other
-      # rows and still unconfirmed, could not be told apart from this one by
-      # its saved outcome; neither is then finished by matching the store, so
-      # each binds only through its own cover or stays an uncertain report.
-      # This holds whichever of the two reserved first.
-      if [ -f "$ROW_OUTCOMES" ] && awk -F '\t' -v chosen="$anchor" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v sum="$reserve" '
-          BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
-          $1 == resv && NF == 10 && !($2 in want) && $8 == task && $9 == sum { found = 1 }
+      # Another unfinished report on this task with the same summary could
+      # not be told apart from this one by its saved outcome. Any such
+      # reservation collides, on any row, inside this report's rows or
+      # outside them, whichever reserved first: equal, subset, superset and
+      # partial overlaps alike. Every line of both is then marked
+      # "-<checksum>", so neither is finished by matching the store; each
+      # binds only through its own cover or stays an uncertain report. The
+      # checksum stays behind the marker so a third report with the same
+      # summary collides too. A bare "-" (written before the checksum was
+      # kept) names no summary, so it collides with every report on its task.
+      if [ -f "$ROW_OUTCOMES" ] && awk -F '\t' -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v sum="$reserve" '
+          $1 == resv && NF == 10 && $8 == task && ($9 == sum || $9 == "-" sum || $9 == "-") { found = 1 }
           END { exit !found }
         ' "$ROW_OUTCOMES"; then
         alike=$reserve
-        reserve=-
+        reserve=-$reserve
       else
         alike=
       fi
@@ -382,7 +391,7 @@ case "${1:-}" in
         { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v OFS='\t' -v chosen="$anchor" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v alike="$alike" '
             BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
             $1 == resv && ($2 in want) { next }
-            alike != "" && $1 == resv && NF == 10 && $8 == task && $9 == alike { $9 = "-" }
+            alike != "" && $1 == resv && NF == 10 && $8 == task && $9 == alike { $9 = "-" alike }
             { print }
           ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
         [ -z "$anchor" ] || awk -F '\t' -v chosen="$anchor" -v floor="$(store_last_seq)" -v task="$task" -v sum="$reserve" \

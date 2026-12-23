@@ -3324,7 +3324,11 @@ fm_wake_summary_sum() {  # <summary>
 # reservation's recorded store tail, for its task, with its summary checksum,
 # becomes the row's binding line, unless the row is already bound. A
 # reservation with no such outcome stays, so the drain shows its row as an
-# uncertain report. Callers hold the queue lock. Returns non-zero, changing
+# uncertain report. A saved outcome is only ever bound to rows of the one
+# reservation it is proved to come from: a collided line ("-<checksum>")
+# never matches, and when the lines for one task and summary checksum carry
+# more than one report's store tail and start time (one report writes all its
+# lines with the same pair), none of them is finished by matching the store. Callers hold the queue lock. Returns non-zero, changing
 # nothing, when the store or the index cannot be read or rewritten.
 fm_wake_coverage_resolve_locked() {  # <coverage-file> [<store>]
   local file=$1 store=${2:-$STATE/branch-outcomes.jsonl} floor cands rows bad tmp row seq task summary sum
@@ -3363,11 +3367,17 @@ fm_wake_coverage_resolve_locked() {  # <coverage-file> [<store>]
       while ((getline line < cands) > 0) { n++; split(line, c, "\t"); cs[n] = c[1]; ct[n] = c[2]; cm[n] = c[3] }
     }
     { lines[++total] = $0; nf[total] = NF
-      if ($1 == outv && NF == 8) bound[$2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6] = 1 }
+      if ($1 == outv && NF == 8) bound[$2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6] = 1
+      if ($1 == resv && NF == 10 && $9 !~ /^-/) {
+        grp = $8 SUBSEP $9
+        if (!(grp in origin)) origin[grp] = $7 SUBSEP $10
+        else if (origin[grp] != $7 SUBSEP $10) mixed[grp] = 1
+      } }
     END {
       for (i = 1; i <= total; i++) {
         split(lines[i], f, "\t")
         if (f[1] != resv || nf[i] != 10) { print lines[i]; continue }
+        if ((f[8] SUBSEP f[9]) in mixed) { print lines[i]; continue }
         id = f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]
         hit = ""
         for (j = 1; j <= n; j++) if (cs[j] + 0 > f[7] + 0 && ct[j] == f[8] && cm[j] == f[9]) { hit = cs[j]; break }

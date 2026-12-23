@@ -11,7 +11,7 @@ Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix che
 - [x] 1. Short status command for new launch briefs (built on PR 128)
 - [x] 2. Verdict saved against granted alerts before acknowledgement (built on PR 128)
 - [x] 3. Interrupt and replay finish once; old and new compared (built on PR 128)
-- [ ] 4. Same-summary reservations collide on any overlap (F1.2)
+- [x] 4. Same-summary reservations collide on any overlap (F1.2)
 - [ ] 5. Every published grant gets a token never reused (F1.4)
 
 ## How the pieces fit (traced on PR 128, session 1)
@@ -200,6 +200,18 @@ Risk: concurrency (a grant republished while an acknowledgement prepared under t
     The tests that rebuilt a branch acknowledgement from its sequence and generation now pass the printed grant (`fm_test_ack_grant` in `tests/lib.sh`); the branch stale-acknowledgement case now expects the previous wake's whole command to be refused.
   - Rollback: no record format changed. The version before this build never reads `.wake-row-outcomes` and already refuses `--grant`; within this build a reservation on a bound row reads as bound.
 
+- Item 4, as built (session 3 of this build):
+  - Write side (`bin/fm-wake-grant.sh` cover-check `--reserve`): the collision test now matches every unfinished reservation for the same task whose checksum is this summary's, on any row, inside or outside the new report's rows; the `!($2 in want)` condition that missed equal and superset overlaps is gone.
+  - Collided lines record `-<checksum>` instead of a bare `-`, and the test matches `<checksum>`, `-<checksum>` or a bare `-`, so collisions hold pairwise for any number of reports.
+    Decision beyond the plan: a bare `-` (left by an earlier commit of this build) collides with every report on its task. Reason: it names no summary, so treating it as a possible match only makes rows uncertain and visible, never wrongly bound.
+  - Read side (`fm_wake_coverage_resolve_locked` in `bin/fm-wake-lib.sh`): reservations with a real checksum are grouped by (task, checksum); a group whose lines carry more than one (store tail, start time) pair is never finished by matching the store.
+  - Docs: `bin/fm-wake-grant.sh` header "Replay", the resolver's comment, and one sentence in `docs/watcher-continuity.md` "Report before acknowledgement".
+  - Test (new cases in `tests/fm-wake-report-replay.test.sh`): `test_later_same_summary_report_on_more_rows_binds_nothing` (the re-plan's exact sequence, then the different-summary change), `test_same_summary_overlap_table` (equal, subset, superset, partial, both orders), `test_three_same_summary_reports_all_collide`, `test_resolution_refuses_a_checksum_two_reports_share`.
+    At 28e7b6ef all four fail (the re-plan's sequence binds `1:1 2:1`, the table fails first on equal, the third report binds `3:1`, the read guard binds `1:1 2:1`); at this commit the whole file passes (13/13) and `tests/fm-wake-report-before-ack.test.sh` passes whole; `bin/fm-lint.sh` on the changed files is clean.
+    Outputs: `data/ripplez-1269-exact-grant/item4/` in the firstmate home (`before.out`, `replay-head.out`, `before-ack-head.out`, `rollback.out`).
+  - Rollback proved: with an index holding `-<checksum>` lines, 28e7b6ef's branch drain shows both rows as `UNCERTAIN REPORT`, and `origin/main`'s drain and acknowledgement run unchanged (consume both rows, exit 0; it never reads the index).
+    Stepping back to 28e7b6ef itself brings back its own collision rule for new reports; that is the earlier version's behaviour, not a record it cannot read.
+
 ## Old and new paths compared
 
 Fabricated examples in throwaway homes; old is `origin/main`, new is this branch (from `s5/compare.out`, rerun on the review-round-1 code).
@@ -235,7 +247,8 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 - PR 128 sessions 1-6 (claude-opus-5-5): planned and built items 1-3 and fixed review round 1 and the first fix check; their log is on https://github.com/jjtylr/firstmate/pull/128.
 - Session 1 of this build (plan only, claude-opus-5-5 medium): read the re-plan and the second fix check, traced `cover-check --reserve`, `fm_wake_coverage_resolve_locked`, `publish` and `fm_wake_branch_grant_token_locked`, and wrote items 4 and 5. No item built.
 - Session 2 of this build (plan only, claude-opus-5-5 medium): completed the plan entries for items 1-3 (as-built approach, Test and Risk lines naming the existing tests that prove them). No item built.
+- Session 3 of this build (claude-opus-5-5 medium): built item 4; it passes its check. Item 5 is next.
 
 ## Last good commit
 
-28e7b6ef (PR 128 head) - items 1-3 pass there; items 4 and 5 are not built yet.
+The item 4 commit ("Same-summary reservations collide on any overlap") - items 1-4 pass; item 5 is not built yet.
