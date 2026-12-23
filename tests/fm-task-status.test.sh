@@ -121,6 +121,9 @@ wait on working|working|--wait|job|note|
 wait other than job|paused|--wait|later|note|
 until on blocked|blocked|--until|2030-01-02T03:04Z|note|
 malformed until|paused|--until|2030-01-02 03:04|note|
+until on a day that does not exist|paused|--until|2030-02-30T03:04Z|note|
+until at an hour that does not exist|paused|--until|2030-01-02T24:30Z|note|
+until in a month that does not exist|paused|--until|2030-13-02T03:04Z|note|
 key on working|working|--key|k1|note|
 bad key slug|blocked|--key|a b|note|
 reserved key|needs-decision|--key|pending-reply-x|note|
@@ -140,7 +143,7 @@ CASES
 }
 
 test_decision_rules() {
-  local home f rc out
+  local home f rc out before
   home=$(make_home decide t1)
   f="$home/state/t1.status"
   as_worker "$home" t1 "$GEN" resolved --key api -- "nothing open" >/dev/null 2>&1; rc=$?
@@ -170,11 +173,38 @@ test_decision_rules() {
   # A decision a supervisor raised about the task is not the worker's to close.
   printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n' >> "$f"
   [ "$(open_keys "$f" ship)" = "pending-reply-r1 " ] || fail "the reserved supervisor decision should be open"
+  before=$(line_count "$f")
   as_worker "$home" t1 "$GEN" 'done' -- "PR https://example.invalid/pr/1" >/dev/null \
     || fail "a supervisor-raised decision must not block the worker's completion"
+  assert_completion_appended "$f" "$before" 'done' "PR https://example.invalid/pr/1"
   [ "$(open_keys "$f" ship)" = "pending-reply-r1 " ] \
     || fail "a completion must leave the supervisor-raised decision open, got: $(open_keys "$f" ship)"
+
+  # The same for failed, in a task whose only open decision is a supervisor's.
+  home=$(make_home decide-failed t1)
+  f="$home/state/t1.status"
+  printf 'needs-decision [key=pending-reply-r2] [at=1790000001]: pending-reply-missed: reply overdue\n' >> "$f"
+  before=$(line_count "$f")
+  as_worker "$home" t1 "$GEN" failed -- "gave up after two tries" >/dev/null \
+    || fail "a supervisor-raised decision must not block the worker's failed line"
+  assert_completion_appended "$f" "$before" failed "gave up after two tries"
+  [ "$(open_keys "$f" ship)" = "pending-reply-r2 " ] \
+    || fail "a failed line must leave the supervisor-raised decision open, got: $(open_keys "$f" ship)"
   pass "fm-task-status.sh: resolves only an open key, and a completion never closes the task's own open decision"
+}
+
+# assert_completion_appended <status-file> <lines-before> <verb> <note>: the
+# command appended exactly one completion line, and the classifier reads it as
+# the task's latest event with that terminal verb.
+assert_completion_appended() {
+  local f=$1 before=$2 verb=$3 note=$4 last latest
+  [ "$(line_count "$f")" = $((before + 1)) ] || fail "a successful $verb must append exactly one line: $(cat "$f")"
+  last=$(tail -n 1 "$f")
+  printf '%s\n' "$last" | grep -Eq "^$verb \\[closes=own\\] \\[at=[0-9]+\\]: $note\$" \
+    || fail "the $verb line is not the completion the command writes: $last"
+  latest=$(bash -c '. "$1"; l=$(last_status_line "$2"); printf "%s " "$(status_line_verb "$l")"; status_is_terminal_verb "$l" && printf terminal' _ \
+    "$ROOT/bin/fm-classify-lib.sh" "$f")
+  [ "$latest" = "$verb terminal" ] || fail "the classifier must read the $verb line as the latest, terminal event (got '$latest')"
 }
 
 test_notification_failure_recovers_once() {
@@ -212,25 +242,31 @@ test_notification_failure_recovers_once() {
 }
 
 # The existing watcher, not the ledger helper alone, recovers a line whose
-# notifications failed after the append: one wake and one ledger record, and a
-# later watcher round neither wakes again nor records it twice.
+# notifications - the ledger and the fast-wake doorbell both - failed after the
+# append: one wake and one ledger record, and a later watcher round neither
+# wakes again nor records it twice.
 test_watcher_recovers_failed_notification_once() {
-  local dir state cfg out stub pid records
+  local dir state cfg out stub pid records calls
   command -v jq >/dev/null 2>&1 || fail "test needs jq"
   dir=$(make_case watch-recover)
   state="$dir/state" cfg="$dir/config" out="$dir/watch.out"
   mkdir -p "$cfg" "$dir/data"
   : > "$cfg/fleet-ledger"
+  : > "$cfg/watch-fast-wake"
   printf 'idle prompt\n' > "$dir/pane.txt"
   fm_write_meta "$state/t1.meta" window=test:fm-t1 kind=ship harness=pi backend=tmux "spawn_gen=$GEN"
   printf 'working [at=1700000000]: started\n' > "$state/t1.status"
   prime_status_seen "$state" "$state/t1.status"
   stub="$dir/failing-notifier"
-  printf '#!/usr/bin/env bash\nexit 1\n' > "$stub"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" >> "%s"\nexit 1\n' "$dir/notify-calls" > "$stub"
   chmod +x "$stub"
   FM_TASK_STATUS_LEDGER="$stub" FM_TASK_STATUS_DOORBELL="$stub" \
     as_worker "$dir" t1 "$GEN" blocked -- "need a login" >/dev/null 2>&1 || fail "the append should succeed"
   [ "$(line_count "$state/t1.status")" = 2 ] || fail "the command must append exactly once"
+  # Both notifications ran and failed: the ledger (first argument "appended")
+  # and the doorbell (first argument the state directory).
+  calls=$(tr '\n' ' ' < "$dir/notify-calls")
+  [ "$calls" = "appended $state " ] || fail "both the ledger and the doorbell should have been tried and failed, got: $calls"
 
   watch_bg "$state" "$dir/fakebin" "$out" env FM_HOME="$dir" FM_CONFIG_OVERRIDE="$cfg" \
     FM_FAKE_TMUX_WINDOW=test:fm-t1 FM_FAKE_TMUX_CAPTURE="$dir/pane.txt"
@@ -249,7 +285,7 @@ test_watcher_recovers_failed_notification_once() {
   reap "$pid"
   records=$(jq -c 'select(.event == "task.status" and .task == "t1")' "$state/fleet-ledger.jsonl" | wc -l | tr -d ' ')
   [ "$records" = 2 ] || fail "a later watcher round must not record the line twice, got $records"
-  pass "fm-task-status.sh: after a failed notification the existing watcher wakes once and records the line once"
+  pass "fm-task-status.sh: after a failed ledger and doorbell the existing watcher wakes once and records the line once"
 }
 
 # A brief generated by the version before this command still works unchanged:

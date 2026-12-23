@@ -36,7 +36,8 @@
 #     and only on needs-decision, blocked, or the wait verb; --wait job and
 #     --until only on the wait verb; --key only on needs-decision, blocked, or
 #     the resolve verb, as a well-formed slug the task itself may raise (no
-#     supervisor-reserved prefix). The resolve verb closes only a decision that
+#     supervisor-reserved prefix). --until must name a time that exists (no
+#     February 30 or hour 24). The resolve verb closes only a decision that
 #     is open now: --key <slug>, or the keyless default decision.
 #   - The note is one line: a newline, carriage return or any other control
 #     character is refused, so a note can never inject a second status line,
@@ -185,7 +186,12 @@ if [ -n "$UNTIL" ]; then
     [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]Z) ;;
     *) refuse 2 "--until must be a UTC time written YYYY-MM-DDTHH:MMZ" ;;
   esac
-  fm_utc_iso_to_epoch "$UNTIL" >/dev/null 2>&1 || refuse 2 "--until is not a real time: $UNTIL"
+  # A date parser may roll an impossible date forward (February 30 to March 2)
+  # rather than refuse it, so the time must also read back as written.
+  until_epoch=$(fm_utc_iso_to_epoch "$UNTIL" 2>/dev/null) || refuse 2 "--until is not a real time: $UNTIL"
+  until_back=$(date -u -r "$until_epoch" +%Y-%m-%dT%H:%MZ 2>/dev/null \
+    || date -u -d "@$until_epoch" +%Y-%m-%dT%H:%MZ 2>/dev/null) || until_back=
+  [ "$until_back" = "$UNTIL" ] || refuse 2 "--until is not a real time: $UNTIL"
 fi
 if [ -n "$KEY" ]; then
   case "$VERB" in

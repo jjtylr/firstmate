@@ -41,6 +41,15 @@ Recommended session order: 2, 3, 4, 5, 1, 6, then the Definition of done.
 - Main's drain reclaims a dead owner's grant itself (`reclaim_stale_branch_grant_locked` in `bin/fm-wake-drain.sh`), without going through `fm-wake-grant.sh`.
 - The outcome store has its own lock and never takes the wake queue lock; this build never nests the two (no store lock is taken while the queue lock is held).
 
+## Quick-check gaps
+
+- [x] G1. `test_decision_rules` now checks that a successful `done` (with a supervisor's `pending-reply-` decision open) and a successful `failed` (in a second home) each append exactly one `<verb> [closes=own] [at=N]: <note>` line, that the classifier reads it as the latest, terminal event, and that the supervisor decision stays open after it.
+- [x] G2. `test_watcher_recovers_failed_notification_once` now enables the fast-wake doorbell as well as the ledger; the failing stub logs each call, the test asserts both the ledger and the doorbell were tried and failed, and the real watcher still wakes once and records the line once.
+- [x] G3. New `tests/fm-spawn-compact-adviser-disable.test.sh` `test_relaunch_gives_the_replacement_a_fresh_launch_token`: a task record with an earlier launch token, an actual `bin/fm-control.sh relaunch` (through `bin/fm-spawn.sh --relaunch`), then the replacement agent started by the relaunch's own launch command reports through `bin/fm-task-status.sh` and is recorded with the fresh token, while the old worker's `done` is refused (exit 3) and writes nothing.
+- [x] G4. A correctly formatted `--until` that is not a real time (`2030-02-30T03:04Z`, `2030-01-02T24:30Z`, `2030-13-02T03:04Z`) is now refused: macOS `date -j -f` rolls February 30 forward to March 2, so `fm_utc_iso_to_epoch` accepted it; `bin/fm-task-status.sh` now also requires the time to read back as written (header updated), and `test_refuses_injection_and_bad_tags` has the three cases.
+  Decision: the read-back check is in `bin/fm-task-status.sh`, not `fm_utc_iso_to_epoch`. Reason: that helper has other callers whose leniency this item does not own.
+- Tests (Stojack, bash 5.3.20, logs `data/ripplez-1269-report-id/s5/gaps-run1.log` and `gaps-run2.log`): `tests/fm-task-status.test.sh` whole (12 cases) passes; `test_relaunch_rebuilds_the_switch`, `test_relaunch_gives_the_replacement_a_fresh_launch_token` and `test_launch_exports_task_launch_token` pass.
+
 ## Plan
 
 Words used below.

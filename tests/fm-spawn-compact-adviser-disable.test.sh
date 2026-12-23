@@ -487,6 +487,81 @@ $home" "$seen" \
   pass "relaunch rebuilds the compact-adviser switch for the replacement agent in both allowlist postures"
 }
 
+# bin/fm-task-status.sh refuses a worker from an earlier launch by its launch
+# token, so an actual relaunch must publish a fresh token and hand that token,
+# not the old one, to the replacement agent: the old worker's status line is
+# then refused and the replacement's is recorded.
+test_relaunch_gives_the_replacement_a_fresh_launch_token() {
+  local id=relaunch-token-a1 dir home proj wt old new out status seen rc
+  dir="$TMP_ROOT/relaunch-token"
+  home="$dir/home" proj="$dir/proj" wt="$dir/wt"
+  old=s1780000000.111.222
+  mkdir -p "$home/state" "$home/data" "$home/config" "$home/projects" "$dir/fake"
+  touch "$home/state/.last-watcher-beat"
+  make_relaunch_stub "$dir"
+  fm_git_worktree "$proj" "$wt" "wt-relaunch-token"
+  fm_test_spawn_brief "$home" "$id"
+  : > "$dir/fake/literal"
+  : > "$dir/fake/keys"
+  printf 'codex' > "$dir/fake/command"
+  printf '%s\n' "fm-$id" > "$dir/fake/windows"
+  printf '%s' "$wt" > "$dir/fake/cwd"
+  {
+    echo "window=fmses:fm-$id"
+    echo "endpoint_task_id=$id"
+    echo "worktree=$wt"
+    echo "project=$proj"
+    echo "harness=codex"
+    echo "kind=ship"
+    echo "mode=no-mistakes"
+    echo "yolo=off"
+    echo "tasktmp=$dir/tasktmp"
+    echo "model=default"
+    echo "effort=default"
+    echo "spawn_gen=$old"
+  } > "$home/state/$id.meta"
+  # The running worker's launch is current before the relaunch.
+  env FM_TASK_ID="$id" FM_TASK_LAUNCH="$old" "$ROOT/bin/fm-task-status.sh" \
+    "$home/state/$id.status" "$home/config" working -- "old worker before the relaunch" >/dev/null 2>&1 \
+    || fail "the current launch's status line should be recorded before the relaunch"
+
+  mkdir -p "$dir/user-home"
+  out=$(env PATH="$dir/fakebin:$PATH" FM_HOME="$home" FM_FAKE_DIR="$dir/fake" \
+    HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' FM_SPAWN_NO_GUARD=1 \
+    FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
+    "$CONTROL" "$id" relaunch --note 'replacement continues the same task' 2>&1)
+  status=$?
+  expect_code 0 "$status" "relaunch should succeed: $out"
+  [ -s "$dir/fake/launch" ] || fail "relaunch sent no replacement launch command"
+  new=$(sed -n 's/^spawn_gen=//p' "$home/state/$id.meta")
+  [ "$(printf '%s\n' "$new" | grep -c .)" = 1 ] || fail "the relaunched task record must carry exactly one launch token: $new"
+  [ -n "$new" ] && [ "$new" != "$old" ] || fail "the relaunch must publish a fresh launch token (old $old, now '$new')"
+
+  # The replacement agent, started by the relaunch's own launch command,
+  # reports with the token that launch handed it.
+  cat > "$dir/fakebin/codex" <<SH
+#!/bin/sh
+printf '%s\\n' "\${FM_TASK_LAUNCH-unset}" > "$dir/replacement-token"
+exec "$ROOT/bin/fm-task-status.sh" "$home/state/$id.status" "$home/config" working -- "replacement reported"
+SH
+  chmod +x "$dir/fakebin/codex"
+  seen=$(emitted_launch_env "$dir/fakebin" "$dir/fake/launch" 2>&1) \
+    || fail "the replacement agent's status command was refused: $seen"
+  assert_equals "$new" "$(cat "$dir/replacement-token")" "the relaunch must hand the replacement its fresh launch token"
+
+  # The old worker, still holding the earlier token, is refused and writes nothing.
+  out=$(env FM_TASK_ID="$id" FM_TASK_LAUNCH="$old" "$ROOT/bin/fm-task-status.sh" \
+    "$home/state/$id.status" "$home/config" 'done' -- "old worker after the relaunch" 2>&1); rc=$?
+  expect_code 3 "$rc" "the old launch must be refused after a relaunch: $out"
+  assert_contains "$out" "earlier launch" "the refusal should say the launch was replaced"
+  assert_equals "working
+working" "$(cut -d' ' -f1 "$home/state/$id.status")" \
+    "only the old worker's line from before the relaunch and the replacement's line may be recorded"
+  tail -n 1 "$home/state/$id.status" | grep -q ': replacement reported$' \
+    || fail "the replacement's line must be the last one recorded: $(cat "$home/state/$id.status")"
+  pass "an actual relaunch hands the replacement a fresh launch token; the old worker is refused and the replacement recorded"
+}
+
 # A command-prefix assignment only covers the first simple command. A raw
 # compound launch such as `cd <dir> && <probe>` must still start the probe with
 # both required environment values, so execute the pane's launch under a
@@ -638,5 +713,6 @@ test_launch_exports_task_launch_token
 test_launch_runs_its_brief_status_command
 test_launch_exports_active_home
 test_relaunch_rebuilds_the_switch
+test_relaunch_gives_the_replacement_a_fresh_launch_token
 test_sourced_launch_file_sets_each_pane_variable_under_its_condition
 test_raw_compound_launch_command_carries_the_switch
