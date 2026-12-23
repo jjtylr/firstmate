@@ -14,7 +14,7 @@ Nothing that passed on PR 128 or PR 132 counts here until it passes on this bran
 - [x] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
 - [x] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
 - [x] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
-- [ ] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
+- [x] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
 - [ ] 6. Rollback: main reads a home holding id-tagged outcome rows and the append-only reservation records (plan, Tests)
 
 Items 2-5 are tangled through one index and one grant record: build them in the order 2, 3, 4, 5, and each later item may adjust code the earlier one wrote, rerunning the earlier item's tests.
@@ -309,6 +309,17 @@ At 875718f9 the second publish exits 0 keeping `alpha`, so the `beta` report is 
 During the session run only `tests/fm-wake-report-before-ack.test.sh` and `tests/fm-wake-report-id.test.sh`.
 Risk: concurrency (a republish while a report is between reserve and save).
 
+Item 5, as built (session 7, claude-opus-5-5):
+- `bin/fm-wake-grant.sh` `publish`: the live record (and so its value and token) is kept only when the rows file is identical and the live record with its value left out (header version and scope, then every `<seq><TAB><task>` line) is byte for byte the candidate's (`record_without_value`, compared with `cmp`). Before, only the sequence lists were compared, so another task mapping or `--unscoped` over the same rows exited 0 keeping the old mapping, scope and token.
+  A changed mapping or scope writes a new record with a fresh value and exits 0; open reservations under the old token get a `superseded` line naming the new token (item 4's path), so their later save is refused and covers nothing. A publish over a live grant of other rows still changes nothing and exits 1. Header updated (the "Grant" paragraph).
+- Callers checked: the host and Pi each publish once per prompt and read the token after it, so a mapping change never strands a turn's reports.
+- Test: `tests/fm-wake-report-before-ack.test.sh` `test_a_republish_with_another_mapping_or_scope_gets_a_new_token`: publish `1=alpha`, then `1=beta` over the same rows: exit 0, new token, the record maps row 1 to `beta` only, an `alpha` report is refused and saves nothing, a `beta` report covers row 1; then `--unscoped 1=beta`: exit 0, new token, record unscoped; an identical republish keeps the token; a publish of other rows is refused and changes neither token nor rows; in a second home an open `alpha` reservation is superseded by the remapped republish (its `superseded` line names the new token) and its later save is refused, binding nothing, alert still queued.
+  The test reads the live token from the branch drain's printed acknowledgement, which both trees print (875718f9 has no `token` subcommand).
+- At 875718f9 (Stojack, `s7/item5-old875-run2.log`): fails with "a republish with another task mapping kept the old token", the check's third finding. (Run 1 read the token through the `token` subcommand, which 875718f9 lacks, and stopped on setup; changed as above.)
+- At head (Stojack, bash 5.3.20, `s7/item5-run3.log`): `tests/fm-wake-report-before-ack.test.sh` whole (18 cases) and `tests/fm-wake-report-id.test.sh` whole (6 cases) pass; shellcheck 0.11.0 clean on the changed files.
+- Also fixed: a pre-existing SC2015 finding in `test_a_forged_report_tag_is_refused` (an `A && B || fail` with a `grep` as B) that the final `bin/fm-lint.sh` would have refused; rewritten as an `if`, case rerun and passing.
+- What failed first: run 1 at head failed only on this session's own assertion using the fixed-string `assert_grep` for an anchored pattern; replaced with an exact comparison of the record's row lines.
+
 ### 6. Rollback: main reads a home holding the new records
 
 - New test in `tests/fm-wake-report-id.test.sh`, `test_previous_version_reads_this_versions_records`, which needs a checkout of main (the session builds it with `git archive origin/main` into a temporary directory; the test takes its path from `FM_TEST_PREVIOUS_BIN` and skips, saying so, when unset).
@@ -386,7 +397,8 @@ Rerun at the final head if code changes after this.
 - Session 4 (claude-opus-5-5 medium): built item 2; it passes (see "Item 2, as built").
 - Session 5 (claude-opus-5-5 medium): closed quick-check gaps G1-G4 in item 1; built item 3; it passes (see "Item 3, as built").
 - Session 6 (claude-opus-5-5 medium): closed quick-check gaps G5-G8 in item 2; built item 4; it passes (see "Item 4, as built").
+- Session 7 (claude-opus-5-5 medium): closed quick-check gaps G9-G11 in item 3; built item 5; it passes (see "Item 5, as built").
 
 ## Last good commit
 
-1edabc3d: items 1, 2, 3 and 4 pass, quick-check gaps G1-G8 closed; items 5 and 6 unchecked.
+The commit carrying this line: items 1-5 pass, quick-check gaps G1-G11 closed; item 6 unchecked.

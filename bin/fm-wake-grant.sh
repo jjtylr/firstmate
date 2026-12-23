@@ -26,8 +26,11 @@
 # dispatch owner (.pi/extensions/lib/fm-branch-dispatch.ts) resolved the row
 # to; a row with none (heartbeat, check) is "-". A grant is scoped unless
 # --unscoped is given or a row names no task. Publishing the identical live
-# grant again keeps the record, its value and its token; every other publish
-# writes a new one.
+# grant again (the same rows, and the same scope and task for every row) keeps
+# the record, its value and its token; every other publish over the same live
+# rows - another task mapping or scope - writes a new record with a new value
+# (superseding reservations under the old token, see "Retiring") and exits 0,
+# and a publish over a live grant of other rows changes nothing and exits 1.
 # token prints the live grant token, "<owner generation>.<grant value>.<cksum
 # of the row-task record>" (bin/fm-wake-lib.sh
 # fm_wake_branch_grant_token_locked); a record with no valid value has none.
@@ -197,6 +200,12 @@ live_token() { fm_wake_branch_grant_token_locked "$BRANCH_TASKS" "$BRANCH_OWNER"
 
 # A fresh 32-character lowercase hex value from /dev/urandom (a grant value or
 # a report id), never reused. Fails when it cannot be read.
+# A row-task record with its grant value left out: the header's version and
+# scope, then every row line, byte for byte (publish compares two of these).
+record_without_value() {  # <record>
+  awk -F '\t' 'NR == 1 { printf "%s\t%s\n", $1, $2; next } { print }' "$1" 2>/dev/null
+}
+
 fresh_value() {
   local value
   value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
@@ -445,13 +454,15 @@ case "${1:-}" in
     rc=$?
     [ "$rc" -eq 0 ] || exit "$rc"
     # A republished identical live grant keeps its row-task record, and so its
-    # grant value and token. Every other publish - a new grant, one after a
-    # release or after its rows were consumed, or over a record naming other
-    # rows or carrying no valid grant value - writes a fresh record with a
-    # fresh value, so nothing reserved or printed under an earlier publication
-    # matches it.
+    # grant value and token: identical means the same rows file and a live
+    # record whose version, scope and every "<seq><TAB><task>" line are byte
+    # for byte the candidate's. Every other publish - a new grant, one after a
+    # release or after its rows were consumed, one with another task mapping
+    # or scope, or over a record carrying no valid grant value - writes a
+    # fresh record with a fresh value, so nothing reserved or printed under an
+    # earlier publication matches it.
     if [ "$replace" -eq 1 ] || [ ! -f "$BRANCH_TASKS" ] || ! fm_wake_branch_grant_nonce "$BRANCH_TASKS" >/dev/null \
-      || [ "$(awk -F '\t' 'NR > 1 { print $1 }' "$BRANCH_TASKS" 2>/dev/null)" != "$(cat -- "$TMP")" ]; then
+      || ! cmp -s <(record_without_value "$BRANCH_TASKS") <(record_without_value "$TMP_TASKS"); then
       new_token=$(fm_wake_branch_grant_token_locked "$TMP_TASKS" "$BRANCH_OWNER") || new_token=
       if [ -n "$new_token" ]; then finish_before_grant_ends superseded "$new_token"; else finish_before_grant_ends retired republished; fi
       _fm_atomic_replace "$TMP_TASKS" "$BRANCH_TASKS" || exit 1

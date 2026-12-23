@@ -568,6 +568,90 @@ test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant() {
   pass "an acknowledgement printed under one publication consumes nothing under a republished grant"
 }
 
+# The live grant token, as the branch drain's printed acknowledgement names it.
+live_token() {  # <dir> <generation>
+  local token
+  branch_drain "$1"
+  token=$(printf '%s\n' "$ACK_ARGS" | sed -n 's/.*--grant \([^ ]*\).*/\1/p')
+  [ -n "$token" ] || return 1
+  printf '%s\n' "$token"
+}
+
+# A republish keeps the grant token only when it is byte-identical: the same
+# rows, scope and task for every row. Over the same live rows, another task
+# mapping or scope writes a new record with a new token and exits 0, so the
+# command never reports success while keeping the old mapping, scope or token
+# (the fix check's third finding); an open reservation under the replaced
+# token is superseded, and its later save covers nothing.
+test_a_republish_with_another_mapping_or_scope_gets_a_new_token() {
+  local dir rc=0 out token_alpha token_beta token_unscoped token_again id_beta id_alpha sum
+  dir=$(make_case republish-mapping)
+  append_wake "$dir/state" signal shared.status "signal: shared" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token_alpha=$(live_token "$dir" g1) || fail "fixture: no token for the alpha grant"
+
+  # The same rows mapped to another task.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || rc=$?
+  expect_code 0 "$rc" "a republish with another task mapping must succeed"
+  token_beta=$(live_token "$dir" g1) || fail "no token after the remapped republish"
+  [ "$token_beta" != "$token_alpha" ] || fail "a republish with another task mapping kept the old token ($token_alpha)"
+  [ "$(sed 1d "$dir/state/.branch-eligible-row-tasks")" = "1	beta" ] \
+    || fail "the republished record must map row 1 to beta, not keep alpha: $(cat "$dir/state/.branch-eligible-row-tasks")"
+  write_turn "$dir" g1 beta 0 1
+  rc=0
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a report for alpha bound row 1 after it was remapped to beta: $out"
+  [ "$(store_rows "$dir")" = 0 ] || fail "the refused alpha report saved an outcome"
+  id_beta=$(report_id "$dir" g1 --task beta --verdict routine --summary "beta handled" --rows 1)
+  sum=$(row_sum "$dir" 1)
+  [ "$(index_lines "$dir" cover | cut -f3,5)" = "$id_beta	1:$sum" ] \
+    || fail "the beta report did not cover row 1: $(cat "$dir/state/.wake-report-index")"
+
+  # The same rows and tasks, now unscoped.
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 --unscoped 1=beta || rc=$?
+  expect_code 0 "$rc" "a republish with another scope must succeed"
+  token_unscoped=$(live_token "$dir" g1) || fail "no token after the unscoped republish"
+  [ "$token_unscoped" != "$token_beta" ] || fail "a republish with another scope kept the old token ($token_beta)"
+  [ "$(head -1 "$dir/state/.branch-eligible-row-tasks" | cut -f2)" = 0 ] || fail "the republished record is not unscoped"
+
+  # An identical republish is the same publication.
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 --unscoped 1=beta || rc=$?
+  expect_code 0 "$rc" "an identical republish must succeed"
+  token_again=$(live_token "$dir" g1) || fail "no token after the identical republish"
+  [ "$token_again" = "$token_unscoped" ] || fail "an identical republish changed the token ($token_unscoped -> $token_again)"
+
+  # A grant over other rows is refused and changes nothing.
+  append_wake "$dir/state" signal other.status "signal: other" || fail "append failed"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 2=beta 2>/dev/null || rc=$?
+  expect_code 1 "$rc" "a publish over a live grant of other rows must be refused"
+  [ "$(live_token "$dir" g1)" = "$token_unscoped" ] || fail "a refused publish changed the token"
+  [ "$(cat "$dir/state/.branch-eligible-rows")" = 1 ] || fail "a refused publish changed the granted rows"
+
+  # An open reservation under a replaced token is superseded; its save covers nothing.
+  dir=$(make_case republish-superseded)
+  append_wake "$dir/state" signal shared.status "signal: shared" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token_alpha=$(live_token "$dir" g1) || fail "fixture: no token for the alpha grant"
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$GRANT" reserve --grant "$token_alpha" \
+    --task alpha --actor branch --launch g1.1 1) || fail "the reservation under the alpha grant failed"
+  id_alpha=${out%% *}
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || fail "the remapped republish failed"
+  token_beta=$(live_token "$dir" g1) || fail "no token after the remapped republish"
+  [ "$(index_lines "$dir" superseded | cut -f3,4)" = "$id_alpha	$token_beta" ] \
+    || fail "the open reservation was not superseded by the new token: $(cat "$dir/state/.wake-report-index")"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$GRANT" save "$id_alpha" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "alpha handled late" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "a save under a superseded reservation must not succeed"
+  [ -z "$(index_lines "$dir" saved)" ] && [ -z "$(index_lines "$dir" cover)" ] \
+    || fail "a save under a superseded reservation was bound: $(cat "$dir/state/.wake-report-index")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert left the queue"
+  pass "a republish keeps its token only when byte-identical; another mapping or scope gets a new token, and supersedes open reservations"
+}
+
 # Save and cover are bound to the actor and launch that reserved the report.
 test_a_report_cannot_save_or_cover_under_another_actor_or_launch() {
   local dir rc=0 token reserved id
@@ -628,8 +712,9 @@ test_a_forged_report_tag_is_refused() {
   sed -i.bak 's/^wake=.*/wake=signal: alpha said [report=0123456789abcdef0123456789abcdef]/' "$dir/state/.supervision-host-turn"
   out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" 2>&1) || fail "a report with a quoted tag in its wake reason failed: $out"
   id=$(id_of "$out")
-  [ "$(grep -c '\[report=' "$dir/state/branch-outcomes.jsonl")" = 1 ] && grep -q "\[report=$id\]\"" "$dir/state/branch-outcomes.jsonl" \
-    || fail "the stored row must carry only its own report tag: $(cat "$dir/state/branch-outcomes.jsonl")"
+  if [ "$(grep -c '\[report=' "$dir/state/branch-outcomes.jsonl")" != 1 ] || ! grep -q "\[report=$id\]\"" "$dir/state/branch-outcomes.jsonl"; then
+    fail "the stored row must carry only its own report tag: $(cat "$dir/state/branch-outcomes.jsonl")"
+  fi
   pass "no outcome can carry a forged report tag"
 }
 
@@ -721,6 +806,7 @@ test_a_report_binds_only_its_own_task_and_grant
 test_an_unscoped_grant_still_binds_only_the_reported_task
 test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row
 test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant
+test_a_republish_with_another_mapping_or_scope_gets_a_new_token
 test_a_report_cannot_save_or_cover_under_another_actor_or_launch
 test_a_forged_report_tag_is_refused
 test_cleanup_keeps_a_granted_alert_until_it_is_reported
