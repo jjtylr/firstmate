@@ -3002,7 +3002,7 @@ test_review_links_gate_the_merge() {
   assert_grep 'review rev-1@s1 by rev-1: link missing' "$case_dir/merge.err" "the refusal names the review"
   assert_no_grep 'rev-9' "$case_dir/merge.err" "another build's review is not this build's problem"
   assert_no_grep 'pr merge' "$case_dir/gh.log" "gh pr merge ran for an unlinked review"
-  grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+  { grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check"; } \
     || fail "the hold is not written the way the version before reads it"
   fix_merge "$case_dir" 301
   expect_code 1 "$rc" "it stays refused: its head can never be recovered"
@@ -3105,7 +3105,7 @@ test_unproven_links_block_only_their_build() {
       findings-missing) assert_grep 'were never handed over (bin/fm-session-runner.sh review task-x1' "$case_dir/merge.err" "$variant: the refusal names it" ;;
     esac
     assert_equals 0 "$(jq -sc '[.[] | select(.event == "relinked")] | length' "$case_dir/home/data/review-links.jsonl")" "$variant: nothing is recovered"
-    grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    { grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check"; } \
       || fail "$variant: the hold is not written the way the version before reads it"
     # The architect is told, once.
     assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: one note to the architect"
@@ -3718,7 +3718,7 @@ test_handover_without_an_address_keeps_the_hold() {
     fi
     # Expected: kept, the version before reading it as not passed.
     assert_contains "$hold" 'no pull request address is recorded for task-x1' "$variant: the hold names the missing address"
-    grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    { grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check"; } \
       || fail "$variant: the version before would not read the hold"
     assert_contains "$out" 'the hold on task-x1 stays: no pull request address is recorded for task-x1' "$variant: the handover says why"
     assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: one note to the architect"
@@ -3885,6 +3885,7 @@ test_two_failures_escalate_once() {
     assert_contains "$full" "Outstanding at head $head of https://github.com/example/repo/pull/301:" "$variant: the question carries the full head"
     assert_contains "$full" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice)' "$variant: and the first outstanding finding"
     assert_contains "$full" '- [ ] F2.2. a crashed worker keeps the lock (not fixed: the lock is never released)' "$variant: and the second"
+    # shellcheck disable=SC2016 # The backticks are literal text.
     assert_contains "$full" 'one line per finding you accept, `ACCEPT <id>` for the whole finding or `ACCEPT <id> PART: <the part>`' "$variant: and how to accept one"
     case "$variant" in
       failed)
@@ -4240,7 +4241,7 @@ test_merge_shows_fixed_accepted_or_blocked() {
   expect_code 1 "$rc" 'a push after the pass refuses the merge'
   assert_contains "$(verdict_line "$case_dir" R2.3)" "it passed at $head, but the pull request is at $(git -C "$case_dir/wt" rev-parse HEAD)" 'a pass at an old head is Blocked'
   assert_no_grep '^demoted=' "$case_dir/state/task-x1.fix-check" 'a pass proven for its own head is not demoted'
-  grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+  { grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check"; } \
     || fail 'the refused pass is not held, so the version before would merge the new head'
   out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check at the new head did not pass: $out"
   head=$(git -C "$case_dir/wt" rev-parse HEAD)
@@ -4297,8 +4298,8 @@ test_merge_shows_fixed_accepted_or_blocked() {
   # The version before reads only required= and state=, and would merge a
   # pass: the refusal holds the record so it refuses too, and lifts the hold
   # itself once every finding is Fixed or Accepted.
-  grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
-    && grep -q '^proof_hold=verdict: R2.1 Blocked' "$case_dir/state/task-x1.fix-check" && grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check" \
+  { grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    && grep -q '^proof_hold=verdict: R2.1 Blocked' "$case_dir/state/task-x1.fix-check" && grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check"; } \
     || fail "narrow: the refusal is not held for the version before: $(cat "$case_dir/state/task-x1.fix-check")"
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "narrow: proof says clear under the hold: $out"
   assert_contains "$out" $'R2.2\tFixed' 'narrow: this version still reads the pass through the hold'

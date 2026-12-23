@@ -18,7 +18,7 @@ The spec's item 3 is complete when items 4 to 7 are.
 - [x] 4. Read once (the re-plan's 1: causes F1.2 and F1.3)
 - [x] 5. An approval tied to its finding (the re-plan's 2: cause F1.1)
 - [x] 6. No PR address, no handover (the re-plan's 3: cause F1.4)
-- [ ] 7. A clean merge judged by its tree (the re-plan's 4: cause F1.5)
+- [x] 7. A clean merge judged by its tree (the re-plan's 4: cause F1.5)
 
 ## Why this build exists
 
@@ -228,12 +228,18 @@ Risk: none (a merge judged not clean blocks and asks for a review).
   The new case `clean-merge-drops-reviewed` in `test_review_counts_only_for_its_build_head_and_reviewer` commits a reviewed change, hands over a clean round at that head, then merges a base branch cut from before it while keeping the merge base's version (the file removed), and checks the fixture's `diff-tree --cc` is empty before expecting the refusal.
   `docs/configuration.md` "Review rounds" and the function's header say what ships.
   Not run: firstmate asked for no test or lint runs on this machine for about 30 minutes while it was full, so the test (at the head and at b3ab34b9), the pair cases and ShellCheck on `bin/fm-review-proof-lib.sh` are left for the next session; item 7 stays unchecked until they pass.
+- Session 7 (build, claude-opus-5-5): ran item 7's checks; it passes.
+  `test_review_counts_only_for_its_build_head_and_reviewer` passes at the head (all its cases, so the pair `clean-merged` still merges and `clean-other-merge` and `clean-edited-merge` are still refused) and fails at b3ab34b9 with the head's test file overlaid, on exactly the finding: `clean-merge-drops-reviewed: a change after a clean last round is not reviewed: expected exit 1, got 0`, after the other clean-merge cases had passed there.
+  `bin/fm-lint.sh bin/fm-review-proof-lib.sh tests/fm-pr-merge.test.sh` failed first on six info-level notes in older lines of the test file (five `A && B || fail` checks from https://github.com/jjtylr/firstmate/pull/125 and item 6, one literal-backtick string); they are now grouped as `{ A && B; } || fail` and the string carries a ShellCheck disable with its reason, with no change to what the tests check (`bash -n` clean), and lint passes on both files.
+  Output is under the task's data folder, `item7/`.
+  Version before: no record changes.
 
 ## Last good commit
 
 - Item 4: the commit that ticks it in this file (session 3).
 - Item 5: the commit that ticks it in this file (session 4).
 - Item 6: the commit that ticks it in this file (session 5).
+- Item 7: the commit that ticks it in this file (session 7).
 
 ## Notes for later sessions
 
