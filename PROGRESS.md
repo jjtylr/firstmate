@@ -181,7 +181,7 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
-- (this commit) - item 2 (one list, one check per head, proven escalation).
+- a3963412 - item 2 (one list, one check per head, proven escalation).
 
 ## Notes for later sessions
 
