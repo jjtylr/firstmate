@@ -563,6 +563,41 @@ SH
   pass "an automatic Hold stopped part way keeps or regains its owner, never another's"
 }
 
+test_a_read_error_is_never_taken_as_free() {
+  local home real
+  home=$(make_home auto-probe-error)
+  add_item "$home" e1 acme/widgets#1
+  add_item "$home" e2 acme/widgets#2
+  printf 'kind=ship\nbackend=herdr\nwindow=s:e1\nharness=claude\nspec=acme/widgets#1\n' > "$home/state/e1.meta"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 2 "hold acme/widgets#2" >/dev/null || fail "plain hold failed"
+  [ -f "$home/state/e1.hold-stop" ] || fail "the hold left no stop marker"
+  # The backlog cannot read either item's row while the Resumes arrive.
+  real=$TASKS_AXI_BIN
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = show ] && [ "\$3" != --full ] && [ -e "$home/unreadable" ]; then
+  echo "backlog row unreadable"; exit 1
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  : > "$home/unreadable"
+  bridge_note "$home" 3 "resume acme/widgets#1 if-auto chk" >/dev/null 2>&1 || true
+  bridge_note "$home" 4 "resume acme/widgets#2" >/dev/null 2>&1 || true
+  [ -f "$home/state/e1.hold-stop" ] || fail "a read error removed the worker's stop marker"
+  [ -z "$(applied_line "$home" 3)" ] || fail "a read error was recorded as an applied no-op"
+  [ -z "$(applied_line "$home" 4)" ] || fail "a read error was recorded as an applied plain Resume"
+  assert_equals 2 "$(pending_notes "$home")" "both notes are left for firstmate and a retry"
+  rm -f "$home/unreadable"
+  bridge_note "$home" 3 "resume acme/widgets#1 if-auto chk" >/dev/null || fail "the retry failed"
+  bridge_note "$home" 4 "resume acme/widgets#2" >/dev/null || fail "the retry failed"
+  run_captain "$home" open e1 && fail "the retried automatic Resume did not lift its hold"
+  run_captain "$home" open e2 && fail "the retried plain Resume did not lift its hold"
+  assert_equals 0 "$(pending_notes "$home")" "both notes are acknowledged once applied"
+  pass "a backlog read error fails the note instead of reading the item as free"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -584,3 +619,4 @@ test_plain_resume_still_lifts_every_hold
 test_a_newer_note_of_another_stream_never_hides_an_older_one
 test_a_decision_placed_meanwhile_is_never_taken_over
 test_an_interrupted_automatic_hold_keeps_its_owner
+test_a_read_error_is_never_taken_as_free

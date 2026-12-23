@@ -185,8 +185,19 @@ items_for_spec() {  # <spec>
   ' "$STATE" "$1"
 }
 
-captain_open() {  # <id>: succeed when the item is held for the captain
+captain_open() {  # <id>: 0 held for the captain, 1 not, anything else cannot tell
   "$SCRIPT_DIR/fm-captain-hold.sh" open "$1" >/dev/null 2>&1
+}
+
+# Whether <id> is held, failing the note when the backlog cannot tell: a read
+# error is never taken to mean the item is free.
+held_or_fail() {  # <id>: 0 held, 1 not held; exits 1 when it cannot tell
+  local rc=0
+  captain_open "$1" || rc=$?
+  case "$rc" in
+    0|1) return "$rc" ;;
+    *) echo "fm-bridge-hold-note: cannot tell whether $1 is held (exit $rc); nothing changed for it" >&2; exit 1 ;;
+  esac
 }
 
 auto_owner() {  # <id>: print `<check-id> <message-id>` when an automatic check owns the item's hold
@@ -478,7 +489,7 @@ case "$verb" in
       lifted=0 kept=0
       while IFS= read -r id; do
         [ -n "$id" ] || continue
-        if ! captain_open "$id"; then
+        if ! held_or_fail "$id"; then
           rm -f "$STATE/$id.hold-stop"
           continue
         fi
@@ -490,7 +501,7 @@ case "$verb" in
           3)
             # Someone else's hold stays; a hold this note already lifted on
             # an earlier, interrupted delivery is simply gone.
-            if captain_open "$id"; then kept=$((kept + 1)); else rm -f "$STATE/$id.hold-stop"; fi
+            if held_or_fail "$id"; then kept=$((kept + 1)); else rm -f "$STATE/$id.hold-stop"; fi
             ;;
           *) echo "fm-bridge-hold-note: could not resume $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
         esac
@@ -505,11 +516,15 @@ case "$verb" in
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
-      captain_open "$id" || continue
+      held_or_fail "$id" || continue
       # A delayed Resume leaves a hold an automatic check placed after it.
-      if [ -n "$mid" ] && owner=$(auto_owner "$id") && [ "${owner##* }" -gt "$mid" ]; then
-        newer=$((newer + 1))
-        continue
+      if [ -n "$mid" ]; then
+        rc=0; owner=$(auto_owner "$id") || rc=$?
+        case "$rc" in
+          0) if [ "${owner##* }" -gt "$mid" ]; then newer=$((newer + 1)); continue; fi ;;
+          1) ;;
+          *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
+        esac
       fi
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
