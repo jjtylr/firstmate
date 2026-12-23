@@ -131,6 +131,7 @@ Risk: data
   So the full reason never appears there by design, and the assertion expecting it whole is stale; it touches no code this build changes.
   Fix: in `tool` mode, assert the reason in the start-up row for `sample-reason-call` either equals the quoted reason or is a prefix of it ending in `..."`, and that the prefix keeps the awkward characters intact (through `café\t\\slash\r\n`) and is never decoded twice; keep the full-reason assertion for any mode where the report shows it whole (check `manual` and `fallback` once the first mode passes).
   If the fix cannot be made to pass, isolate the case with its cause stated in the pull request.
+- As built (session 5, delivery): the awkward-characters fix is in (commit 3f00cda6): in `tool` mode the row must hold the whole quoted reason or a prefix of it ending `..."` that keeps every character through `café\t\\slash\r\n`; `manual` and `fallback` still need it whole. The case alone passes (about 40 seconds).
 - Run `tests/fm-bridge-hold-note.test.sh`, `tests/fm-bridge-move-note.test.sh` and `tests/fm-captain-hold-lifecycle.test.sh` whole, once each, at the final head, one at a time; each must pass in full (the lifecycle file has about 45 cases and takes several minutes).
 - `bin/fm-lint.sh` (or shellcheck on the changed files), and `bin/fm-doc-audience-check.sh` when docs change.
 - Pull request body:
@@ -149,6 +150,7 @@ Risk: data
 - Session 2 (plan): completed the plan entries for items 1 and 2 with their approach and Test lines.
 - Session 3 (build, claude-opus-5-5): item 3 built and passing.
 - Session 4 (build, claude-opus-5-5): item 4 built and passing.
+- Session 5 (delivery, claude-opus-5-5): merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, kept this build's notes); fixed the awkward-characters test; wrote the pull request text to the task's private `pr-body.md`. Waiting for room on the build machine to run the three suites and lint at the final head, then push and open the pull request.
 
 ## Last good commit
 
