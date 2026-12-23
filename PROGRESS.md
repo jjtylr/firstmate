@@ -137,3 +137,17 @@ Risk: data
 - Stays out of `bin/fm-pr-merge.sh`, the session runner, the fix check, the outcome and acknowledgement path, `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-capacity.sh`. `bin/fm-spawn.sh` gets one small hook (item 2) and the PR names it.
 - Tests and lint run only on the build host through `bin/fm-offload.sh`, one at a time, under its load rule.
 - Build host quiet window: on 24 December from 07:15 to 08:30 UTC (1:15 to 2:30 AM Central) the build host is held for another project's deciding run, which needs its load under 2. Start no tests, pushes or other jobs on it that would still run at 07:45 UTC, and start none between 07:15 and 08:30 UTC. Stop nothing already running; editing and work elsewhere go on. The window ends by itself at 08:30 UTC, with no all-clear to wait for.
+
+## Review round 1
+
+- [ ] R1.1. critical: decide that a review is required from the configured guard, keep the mark as the only proof
+- [ ] R1.2. critical: one admission decision under one lock for every reviewer start and claim
+- [ ] R1.3. critical: recheck at claim, dispatch and spawn; retry withdrawal notices; keep each occurrence apart
+- [ ] R1.4. critical: per-request budget, resume from a cursor, send first, isolate and report bad records
+- [ ] R1.5. critical: keep the forge's status order; show a verdict only from current proof
+- [ ] R1.6. critical: with no route the spawn gate refuses nothing
+- [ ] R1.7. publish claims whole; tell no launch, live and uncertain launches apart; repair; valid capacity waits
+- [ ] R1.8. retryable verdict, fixed delivery text, guard changes and withdrawals told to both mates
+- [ ] R1.9. count recorded launches and keep them after cleanup; a missing count fails
+- [ ] R1.10. failure-table tests exercise the real case for every row; pin the rollback test
+- [ ] R1.11. take private details out of PROGRESS.md and correct its coverage claims
