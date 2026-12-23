@@ -232,4 +232,4 @@ Decisions that differ from the plan, with reasons:
 - Session 3 (build item 2, claude-opus-5-5): item 2 passes.
 - Session 4 (quick-check gaps G1-G8, then item 3, claude-opus-5-5): the gaps are closed (one real fault fixed in `forward`), and item 3 passes.
 
-Last good commit: the item 3 commit at the tip (gaps 650b84f9, item 2 c9fcc8a5, item 1 239c6332).
+Last good commit: 385942fa (item 3; gaps 650b84f9, item 2 c9fcc8a5, item 1 239c6332).
