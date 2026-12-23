@@ -109,6 +109,8 @@ Risk: data
 - The ready-report reader moved from `bin/fm-pr-check.sh` into `bin/fm-dod-lib.sh` as `fm_dod_reported_pr_url`, unchanged, because sourcing `fm-pr-check.sh` runs it.
 - Each task's last skipped or missing verdict is kept in `state/review-requests/.task-<mate>--<task>` for `show`, tab-separated with `-` for empty, because `read` joins adjacent tabs.
 - The watcher's scan keeps its own budget below the check bound, and a cut at the bound is queued once until a pass completes.
+- Every send in a scan is bounded too (`FM_REVIEW_REQUEST_SEND_BUDGET`, a budget apart from the forge reads), and the stop-notice retries before the task checks take at most half the pass and resume from `state/review-requests/.cursor-pre` (fix check F1.4).
+  Tried and failed: one budget for a task's reads and sends together cut real sends on a loaded test host after a slow read, so sends got their own.
 - Tried and failed: the real spawn refuses in a copy with no git history, so the tests run the spawn from a copy of the code root with its own history.
 - Tried and failed: an associative array for each job's launch state; the library keeps to features every supported shell has.
 - The live part of item 3 (turning the local route on, the first real handoff, and the figures over ten eligible builds, read with `report`) is firstmate's after the merge.
@@ -143,6 +145,6 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 - [x] F1.1. readiness accepts only a guard that waits for the mark or fails on it; an absent guard or one failing with no mark is skipped and shown
 - [x] F1.2. a keyed reviewer start must name the request's own pull request
 - [x] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
-- [ ] F1.4. the withdrawal and send prepass keeps within the scan's budget
+- [x] F1.4. the withdrawal and send prepass keeps within the scan's budget
 - [ ] F1.5. a failed forge read clears the shown verdict
 - [ ] F1.6. with no route the spawn gate refuses nothing, even a brief naming several requests

@@ -346,7 +346,7 @@ test_invalid_route_reported_once() {
 # damaged record stops only its own task; the scan resumes from where it
 # stopped; and a request already persisted is sent before new discovery.
 test_scan_budget_and_isolation() {
-  local c rec k9 out
+  local c rec k9 out start
   c=$(make_case fair)
   ready_task "$c" t2 https://github.com/acme/app/pull/9 "$HEAD_B"
   pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
@@ -383,7 +383,28 @@ test_scan_budget_and_isolation() {
     > "$c/main/config/review-route"
   scan "$c" || fail "scan failed"
   [ "$(cat "$c/main/state/review-requests/.cursor")" = "1 ui t2" ] || fail "the cursor does not name the last task checked"
-  pass "one slow read or damaged record stops only its own task, and the scan resumes from its cursor"
+
+  # A send that hangs costs only its own record or task, within the pass.
+  c=$(make_case hanging-send)
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  pr_json OPEN true "$HEAD_A" > "$c/forge/pr-7.json"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$(failing_send "$c")" || fail "scan failed"
+  ready_task "$c" t2 https://github.com/acme/app/pull/9 "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
+  printf '#!/usr/bin/env bash\nperl -e "select(undef, undef, undef, 60)"\n' > "$c/hang-send"
+  chmod +x "$c/hang-send"
+  start=$(date +%s)
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$c/hang-send" FM_REVIEW_REQUEST_SEND_BUDGET=2 FM_REVIEW_REQUEST_SCAN_BUDGET=10 \
+    || fail "a hanging send stopped the scan"
+  [ "$(($(date +%s) - start))" -le 20 ] || fail "a hanging send held the scan past its budget"
+  k9=$(records "$c" | grep -vFx "$rec")
+  [ -n "$k9" ] && [ "$(field "$k9" pr_number)" = 9 ] || fail "the hanging stop notice starved the other task"
+  [ "$(cat "$c/main/state/review-requests/.cursor-pre")" = "$rec" ] || fail "the stop-notice retries did not record their place"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(bodies "$c" rv)" "Review request ${rec##*/} is withdrawn" "the stop notice lands once the send answers"
+  [ -n "$(field "$k9" delivered_at)" ] || fail "the other request was not delivered once the send answered"
+  pass "one slow read, hanging send or damaged record stops only its own task, and the scan resumes from its cursor"
 }
 
 # The normal path: the watcher's own check sweep runs the scan while

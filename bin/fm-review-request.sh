@@ -13,14 +13,17 @@
 # restart all reach the same readiness check. For each route it reads the
 # requesting mate's local home (its data/secondmates.md record; a remote mate
 # is skipped and noted once) and checks every task there.
-#   Order and budget: a pass first retries notices of withdrawn requests and
-#   withdraws requests whose task record is gone (no forge reads), then
-#   checks the tasks that already have an open request, then every other
-#   task, each group resuming after the task the last pass stopped at
-#   (state/review-requests/.cursor). Each task gets its own budget of
-#   FM_REVIEW_REQUEST_TASK_BUDGET seconds (default 8) for its forge reads, and
-#   the whole pass stops starting tasks FM_REVIEW_REQUEST_SCAN_BUDGET seconds
-#   (default 15, never past FM_CHECK_TIMEOUT minus 5) after it starts. Each
+#   Order and budget: a pass first retries the stop notices requests owe and
+#   withdraws requests whose task record is gone (no forge reads), within at
+#   most half the pass and resuming after the record it last finished
+#   (state/review-requests/.cursor-pre); it then checks the tasks that already
+#   have an open request, then every other task, each group resuming after
+#   the task the last pass stopped at (state/review-requests/.cursor). Each
+#   task gets its own budget of FM_REVIEW_REQUEST_TASK_BUDGET seconds (default
+#   8) for its forge reads, and each record and task another of
+#   FM_REVIEW_REQUEST_SEND_BUDGET seconds (default 8) for its sends; the whole
+#   pass stops starting tasks FM_REVIEW_REQUEST_SCAN_BUDGET seconds (default
+#   15, never past FM_CHECK_TIMEOUT minus 5) after it starts. Each
 #   task runs on its own, so one damaged record or failed read stops only that
 #   task; a failed forge read, a failed task, a damaged number in a record and
 #   a scan that stops early are each reported once in a check wake.
@@ -134,6 +137,7 @@ PICKUP_GRACE=$(num_or "${FM_REVIEW_REQUEST_PICKUP_GRACE:-}" 1800)
 STALL=$(num_or "${FM_REVIEW_REQUEST_STALL:-}" 7200)
 TASK_BUDGET=$(num_or "${FM_REVIEW_REQUEST_TASK_BUDGET:-}" 8)
 SCAN_BUDGET=$(num_or "${FM_REVIEW_REQUEST_SCAN_BUDGET:-}" 15)
+SEND_BUDGET=$(num_or "${FM_REVIEW_REQUEST_SEND_BUDGET:-}" 8)
 SEND="$SCRIPT_DIR/fm-send.sh"
 if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_REVIEW_REQUEST_SEND:-}" ]; then
   SEND=$FM_REVIEW_REQUEST_SEND
@@ -164,6 +168,34 @@ rr_bound_forge() {
     [ "$left" -gt 0 ] || return 124
     fm_run_timed "$left" command gh "$@"
   }
+}
+
+# 0 while the current task (or prepass record) still has time; without a
+# deadline (outside a scan) always 0.
+rr_time_left() {
+  [ "${RR_TASK_DEADLINE:-0}" -gt 0 ] || return 0
+  [ "$((RR_TASK_DEADLINE - $(date +%s)))" -gt 0 ]
+}
+
+# One send, bounded by the same deadline as the forge reads, so a send that
+# hangs costs only its own task. A send cut at the bound counts as unconfirmed;
+# its fixed delivery id makes a retry land on the same inbox record.
+rr_send_timed() {  # <send-args...>
+  local left
+  if [ "${RR_TASK_DEADLINE:-0}" -gt 0 ]; then
+    left=$((RR_TASK_DEADLINE - $(date +%s)))
+    [ "$left" -gt 0 ] || return 124
+    fm_run_timed "$left" "$SEND" "$@"
+  else
+    "$SEND" "$@"
+  fi
+}
+
+# Write <value> whole to the cursor file <path>.
+rr_cursor_put() {  # <path> <value>
+  local ctmp
+  ctmp=$(mktemp "$RR_DIR/.cursor.XXXXXX") || return 0
+  { printf '%s\n' "$2" > "$ctmp" && mv -f -- "$ctmp" "$1"; } || rm -f -- "$ctmp"
 }
 
 # Queue one check wake per distinct <marker-text> under <marker-name>.
@@ -292,6 +324,7 @@ rr_send() {  # <record> <name> <target> <body> [retry] [<occurrence>]
   [ -z "$(rr_f "$rec" "${n}_sent_at")" ] || return 0
   # One attempt per notice per pass, however many steps of the pass reach it.
   [ -z "${RR_PASS_START:-}" ] || [ "$(rr_num "$rec" "${n}_tried_at")" != "$RR_PASS_START" ] || return 0
+  rr_time_left || return 0
   attempts=$(rr_num "$rec" "${n}_attempts")
   attempts=${attempts:-0}
   if [ "$attempts" -ge "$MAX_SENDS" ]; then
@@ -310,7 +343,7 @@ rr_send() {  # <record> <name> <target> <body> [retry] [<occurrence>]
   body=$(cat "$snap")
   fm_rr_set "$rec" "${n}_attempts=$((attempts + 1))" ${RR_PASS_START:+"${n}_tried_at=$RR_PASS_START"} || return 0
   if [ "$occ" = 1 ]; then id=$(rr_id "$key" "$name"); else id=$(rr_id "$key" "$occ-$name"); fi
-  FM_HOME="$FM_HOME" "$SEND" "$target" --fire-and-forget "$id" "$body" > /dev/null 2>&1 || rc=$?
+  rr_send_timed "$target" --fire-and-forget "$id" "$body" > /dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     fm_rr_set "$rec" "${n}_sent_at=$(rr_now)" && rr_log "$rec" "$(rr_f "$rec" phase)" "$name sent to $target" || true
   else
@@ -618,6 +651,7 @@ rr_deliver() {  # <record>
   key=${rec##*/}
   [ "$(rr_f "$rec" phase)" = requested ] && [ -z "$(rr_num "$rec" delivered_at)" ] \
     && [ -z "$(rr_f "$rec" claim_task)" ] && [ -z "$(rr_f "$rec" ambiguous)" ] || return 0
+  rr_time_left || return 0
   attempts=$(rr_num "$rec" delivery_attempts)
   attempts=${attempts:-0}
   reviewer=$(rr_f "$rec" reviewer)
@@ -639,7 +673,7 @@ rr_deliver() {  # <record>
   # Count the attempt before making it, so a stop mid-send never makes one free.
   fm_rr_set "$rec" "delivery_attempts=$((attempts + 1))" "last_send_at=$(rr_now)" || return 0
   if [ "$occ" = 1 ]; then id=$key; else id=$(rr_id "$key" "request-$occ"); fi
-  err=$(FM_HOME="$FM_HOME" "$SEND" "$reviewer" --fire-and-forget "$id" "$msg" 2>&1 >/dev/null) || rc=$?
+  err=$(rr_send_timed "$reviewer" --fire-and-forget "$id" "$msg" 2>&1 >/dev/null) || rc=$?
   if [ "$rc" -eq 0 ]; then
     fm_rr_set "$rec" "delivered_at=$(rr_now)" && rr_log "$rec" requested "delivered to $reviewer" || true
   else
@@ -670,6 +704,10 @@ rr_process_task() {  # <requester> <reviewer> <repo> <review> <guard> <login> <r
   RR_TASK_DEADLINE=$((now + TASK_BUDGET))
   [ "$RR_TASK_DEADLINE" -le "$deadline" ] || RR_TASK_DEADLINE=$deadline
   fm_rr_ready "$rstate" "$task" "$repo" "$review" "$guard" "$login" || true
+  # The sends that follow get a budget of their own, still within the pass.
+  now=$(date +%s)
+  RR_TASK_DEADLINE=$((now + SEND_BUDGET))
+  [ "$RR_TASK_DEADLINE" -le "$deadline" ] || RR_TASK_DEADLINE=$deadline
   case "$FM_RR_READY" in
     elsewhere) return 0 ;;
     ready|marked)
@@ -725,9 +763,27 @@ rr_rotate() {  # <cursor>
   sort -u | awk -v c="$1" '$0 > c { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }'
 }
 
+# The no-forge part of a pass for one record: withdraw it when its task
+# record is gone, and retry the stop notices it owes.
+rr_prepass_one() {  # <record>
+  local rec=$1 home
+  if rr_open "$rec"; then
+    home=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" requester)") || return 0
+    if [ ! -f "$home/state/$(rr_f "$rec" requester_task).meta" ]; then
+      rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
+    elif [ "$RR_DELIVER" = on ] && [ -n "$(rr_f "$rec" stop_owed)" ] && fm_rr_lock "$STATE" "${rec##*/}"; then
+      rr_withdraw_notices "$rec"
+      fm_rr_unlock "$STATE" "${rec##*/}" || true
+    fi
+  elif [ "$RR_DELIVER" = on ] && fm_rr_lock "$STATE" "${rec##*/}"; then
+    rr_withdraw_notices "$rec"
+    fm_rr_unlock "$STATE" "${rec##*/}" || true
+  fi
+}
+
 rr_scan() {
-  local rc=0 start deadline budget requester reviewer repo review guard login rec home rvhome line task cursor
-  local first='' rest='' n=0 entry ctmp
+  local rc=0 start deadline pre_deadline pre_cut=0 now budget requester reviewer repo review guard login rec home rvhome line task cursor
+  local first='' rest='' n=0 entry
   fm_rr_route_parse "$CONFIG/review-route" || rc=$?
   [ "$rc" -ne 1 ] || return 0
   mkdir -p "$RR_DIR"
@@ -748,23 +804,35 @@ rr_scan() {
   deadline=$((start + budget))
   RR_PASS_START=$start$$
   # No forge reads: stop notices still owed, and requests whose task is gone.
+  # This part has at most half the pass, each record its own task budget,
+  # and it resumes after the record it last finished.
+  pre_deadline=$((start + (budget + 1) / 2))
+  cursor=$(cat "$RR_DIR/.cursor-pre" 2>/dev/null || true)
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    if rr_open "$rec"; then
-      home=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" requester)") || continue
-      if [ ! -f "$home/state/$(rr_f "$rec" requester_task).meta" ]; then
-        rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
-      elif [ "$RR_DELIVER" = on ] && [ -n "$(rr_f "$rec" stop_owed)" ] && fm_rr_lock "$STATE" "${rec##*/}"; then
-        rr_withdraw_notices "$rec"
-        fm_rr_unlock "$STATE" "${rec##*/}" || true
-      fi
-    elif [ "$RR_DELIVER" = on ] && fm_rr_lock "$STATE" "${rec##*/}"; then
-      rr_withdraw_notices "$rec"
-      fm_rr_unlock "$STATE" "${rec##*/}" || true
+    now=$(date +%s)
+    if [ "$now" -ge "$pre_deadline" ]; then
+      rr_notice_once prepass-cut "cut" \
+        "the scan's stop-notice retries reached their share of the budget; they resume from there next sweep, and the tasks were still checked" || true
+      pre_cut=1
+      break
     fi
+    RR_TASK_DEADLINE=$((now + SEND_BUDGET))
+    [ "$RR_TASK_DEADLINE" -le "$pre_deadline" ] || RR_TASK_DEADLINE=$pre_deadline
+    rc=0
+    ( rr_prepass_one "$rec" ) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rr_notice_once "pre-failed-${rec##*/}" "$rc" \
+        "retrying the notices of request ${rec##*/} stopped with exit $rc; the other requests were still handled" || true
+    else
+      rr_notice_clear "pre-failed-${rec##*/}"
+    fi
+    rr_cursor_put "$RR_DIR/.cursor-pre" "$rec"
   done <<EOF_RECS
-$(rr_records)
+$(rr_records | rr_rotate "$cursor")
 EOF_RECS
+  RR_TASK_DEADLINE=0
+  [ "$pre_cut" = 1 ] || rr_notice_clear prepass-cut
   # The tasks to check: those with an open request first, then the rest.
   while read -r requester reviewer repo review guard login; do
     [ -n "$requester" ] || continue
@@ -817,9 +885,7 @@ EOF_LINE
     else
       rr_notice_clear "task-failed-$requester-$task"
     fi
-    if ctmp=$(mktemp "$RR_DIR/.cursor.XXXXXX"); then
-      { printf '%s %s %s\n' "$n" "$requester" "$task" > "$ctmp" && mv -f -- "$ctmp" "$RR_DIR/.cursor"; } || rm -f -- "$ctmp"
-    fi
+    rr_cursor_put "$RR_DIR/.cursor" "$n $requester $task"
   done <<EOF_TASKS
 $(printf '%s' "$first" | rr_rotate "$cursor")
 $(printf '%s' "$rest" | rr_rotate "$cursor")
