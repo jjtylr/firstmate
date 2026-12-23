@@ -166,8 +166,9 @@
 # text of its line in that list is refused), its sha256 as the record's ruling_sum= when its
 # authority was proven, and holds only for the round and base of the record it was given
 # for, so a later round's check ignores it; the review files are not changed.
-# A new ruling, not the same one again, grants one more check: a stopped check
-# becomes due again, so a run's next pass starts it and a pass lets the run
+# A new ruling with proven authority, not the same one again, grants one more
+# check (one with none only narrows the check, leaving a stop and a failed
+# head as they are): a stopped check becomes due again, so a run's next pass starts it and a pass lets the run
 # finish, and a head the check failed at may be checked again; the fails count
 # goes on, so one more failure stops it again. The ruling never passes the
 # check: a fresh reviewer must still pass the rest at the head, and the merge
@@ -422,7 +423,12 @@ fm_fix_check_rule() {
   else
     fm_fix_check_set "$state" "$id" ruling_sum=
   fi
-  if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
+  # Only a ruling with proven authority grants another check: one that names
+  # no architect and no question narrows the check but leaves a stop, and a
+  # head the check failed at, as they are.
+  if [ "$authority" != 1 ]; then
+    :
+  elif [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
     fm_fix_check_set "$state" "$id" state=due fail_head= started= pid= attempt= reason=
     grant="; the stopped check may run once more at the pull request's head"
     if [ -f "$(_fm_sr_rec "$state" "$id")" ] && fm_fix_check_auto "$state" "$id"; then
@@ -437,7 +443,7 @@ fm_fix_check_rule() {
   if [ "$authority" = 1 ]; then
     grant="$grant; at the merge check its findings show Accepted, answering $(printf '%s\n' "$parsed" | sed -n 's/^answer_to=//p') by $(printf '%s\n' "$parsed" | sed -n 's/^by=//p')"
   else
-    grant="$grant; it answers no question firstmate asked the architect (By: and Answer-to:), so at the merge check the findings it excuses stay Blocked"
+    grant="$grant; it answers no question firstmate asked the architect (By: and Answer-to:), so it grants no further check$([ "$(fm_fix_check_get "$state" "$id" state)" != stopped ] || printf ' (the check stays stopped)') and at the merge check the findings it excuses stay Blocked"
   fi
   printf '%s: the ruling at %s is recorded for review round %s'"'"'s fix check (%s)%s\n' \
     "$id" "$(printf '%s\n' "$parsed" | sed -n 's/^ruling=//p')" "$round" \

@@ -1434,7 +1434,7 @@ test_round_two_fix_check() {
 # A ruling of the spec's architect on some of round two's critical findings
 # (bin/fm-fix-check-lib.sh "A RULING").
 test_fix_check_ruling() {
-  local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept
+  local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept failed_head
   local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
   local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
   local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
@@ -1464,18 +1464,23 @@ test_fix_check_ruling() {
   fixed_at 6
   PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail_all run_task $((T0 + 6 * HOUR + 60)) >/dev/null
   wait_fix_state fail
-  # A ruling at the head the check failed at grants one more check there.
+  # A ruling that names no architect and no question narrows the check but
+  # grants no further one: the head the check failed at stays refused.
+  failed_head=$(fm_fix_check_get "$STATE" w1 fail_head)
+  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec" \
+    "F2.2 | deferred $issue | part: per-process reservations | they move with the lock"
   out=$(rule); rc=$?
   assert_equals 0 "$rc" "the ruling is recorded: $out"
-  assert_contains "$out" "the ruling at $link is recorded for review round 2's fix check (R2.1 whole, deferred to $issue)" 'it says what it excuses'
-  assert_contains "$out" 'the head the check failed at may be checked once more' 'and grants one more check at that head'
-  assert_equals '' "$(fm_fix_check_get "$STATE" w1 fail_head)" 'so that head is no longer refused'
+  assert_contains "$out" "the ruling at $link is recorded for review round 2's fix check (R2.1 whole, deferred to $issue" 'it says what it excuses'
+  assert_contains "$out" "R2.2 in part: per-process reservations, deferred to $issue" 'with the part it excuses'
+  assert_contains "$out" 'so it grants no further check' 'and that, with no authority, it grants no further check'
+  assert_not_contains "$out" 'may be checked once more' 'nor one more check at the failed head'
+  assert_equals "$failed_head" "$(fm_fix_check_get "$STATE" w1 fail_head)" 'so the failed head is still refused'
   assert_equals 1 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures goes on'
-  fm_fix_check_set "$STATE" w1 "fail_head=$(git -C "$WORKTREE" rev-parse fm/w1)"
   out=$(rule)
   assert_contains "$out" 'nothing changed, and no further check is granted' 'the same ruling again grants nothing'
-  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(fm_fix_check_get "$STATE" w1 fail_head)" 'and leaves the failed head refused'
-  # The fix session's next check leaves out the finding excused whole; one the
+  # The fix session's next check, at its new head, leaves out the finding
+  # excused whole and judges the rest of the one excused in part; one the
   # ruling does not name and still not fixed stops the build.
   FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
   run_task $((T0 + 7 * HOUR)) >/dev/null
@@ -1484,8 +1489,15 @@ test_fix_check_ruling() {
   wait_fix_state stopped
   assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1:' 'a finding excused whole is not judged'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.3: the sweep leaks a handle' 'one the ruling does not name is'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "Out of scope here: per-process reservations, which is deferred to $issue, by the architect. Judge only the rest of this finding." \
+    'a finding excused in part is judged on the rest'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write keeps per-process reservations' 'and still read'
+  # Of the round's three findings only R2.2 and R2.3 are asked, so the
+  # prompt names exactly those and tells the reviewer to answer no other.
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" $'\nAnswer exactly these ids, each once: R2.2, R2.3.\n' 'the prompt names every asked id and only those'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Give no line for any other id, even one the diff or a notes file in it names.' 'and says to answer no other id'
   assert_equals stopped "$(rec outcome)" 'its failure stops the build'
-  assert_contains "$(wakes)" "Excused, not fixed, by the ruling at $link: R2.1 whole, deferred to $issue." 'the stop says what was excused'
+  assert_contains "$(wakes)" "Excused, not fixed, by the ruling at $link: R2.1 whole, deferred to $issue" 'the stop says what was excused'
   assert_contains "$(cat "$DATA"/w1/fix-check/*.excused.md)" "- R2.1 whole, deferred to $issue: moved to its own spec" 'and so does a line beside the answer'
   # Refusals store nothing and leave the stopped check stopped.
   kept=$(cat "$DATA/w1/fix-ruling")
@@ -1511,33 +1523,20 @@ test_fix_check_ruling() {
   done
   assert_equals "$kept" "$(cat "$DATA/w1/fix-ruling")" 'no refused ruling changed the stored one'
   assert_equals stopped "$(fix_state)" 'nor the stopped check'
-  # A new ruling on the stopped check grants one more, which the run starts.
-  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec" \
-    "F2.2 | deferred $issue | part: per-process reservations | they move with the lock"
+  # A new ruling with no authority after the stop is recorded, narrows the
+  # check, and leaves it stopped: only the architect's verified answer grants
+  # one more check after two failures.
+  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec"
   out=$(rule); rc=$?
   assert_equals 0 "$rc" "the new ruling is recorded: $out"
-  assert_contains "$out" "R2.2 in part: per-process reservations, deferred to $issue" 'with the part it excuses'
-  assert_contains "$out" "and the run's next pass starts it" 'and one more check'
-  assert_equals due "$(fix_state)" 'the stopped check is due again'
-  out=$(rule)
-  assert_contains "$out" 'no further check is granted' 'the same ruling again grants no other'
-  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass_rest run_task $((T0 + 9 * HOUR)))
-  assert_equals fix-check "$out" 'the next pass starts the granted check'
-  wait_fix_state pass
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "Out of scope here: per-process reservations, which is deferred to $issue, by the architect. Judge only the rest of this finding." \
-    'a finding excused in part is judged on the rest'
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write keeps per-process reservations' 'and still read'
-  # Of the round's three findings only R2.2 and R2.3 are asked, so the
-  # prompt names exactly those and tells the reviewer to answer no other.
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" $'\nAnswer exactly these ids, each once: R2.2, R2.3.\n' 'the prompt names every asked id and only those'
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Give no line for any other id, even one the diff or a notes file in it names.' 'and says to answer no other id'
+  assert_contains "$out" 'it grants no further check (the check stays stopped)' 'and says the check stays stopped'
+  assert_equals stopped "$(fix_state)" 'the stopped check stays stopped'
+  assert_equals stopped "$(rec outcome)" 'and so does the build'
   assert_equals 2 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures keeps its meaning'
-  assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass lets the run finish'
-  assert_equals 3 "$(grep -c . "$(find "$DATA/w1/fix-check" -name '*.excused.md' | sort -V | tail -n 1)")" 'the last check records both excused findings'
   # The version before reads the same record and ignores the ruling.
   assert_equals 2 "$(sed -n 's/^round=//p' "$DATA/w1/fix-ruling")" 'the ruling holds for its round'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
-  pass "an architect's ruling excuses findings whole or in part for one more check, and refuses what it cannot take"
+  pass "a ruling excuses findings whole or in part from the check, grants no further check without the architect's verified answer, and refuses what it cannot take"
 }
 
 # The fix check reads the build's own diff since the round's base, without what

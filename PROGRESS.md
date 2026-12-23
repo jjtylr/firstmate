@@ -273,6 +273,9 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Test stand-ins for the forge now print the third field (`tests/fm-pr-merge.test.sh`, false unless `github-cross-repo` says true; `tests/fm-fleet-ledger.test.sh`).
   Test: new `test_a_fork_branch_proves_no_build` (through the merge check's re-proof: a fork's branch is not relinked to the build; the same review on the repository's own branch is).
   `bin/fm-spawn.sh` is unchanged (ripplez #1289 edits it).
+- R1.11 (session 8, written, not yet run): `fm_fix_check_rule` grants one more check (a stopped check due again, or a failed head cleared) only for a ruling whose authority was proven; one with neither `By:` nor `Answer-to:` is still recorded and still narrows later checks, but leaves `stopped` and `fail_head` as they are, and says so (`it grants no further check`, `(the check stays stopped)`).
+  `tests/fm-session-runner.test.sh` `test_fix_check_ruling` relied on a ruling with no authority granting checks; its flow now records the narrowing ruling after the first failure (no grant, the failed head still refused), checks the excused-whole and excused-in-part prompt at the next head, stops on the second failure, and shows a further ruling with no authority leaves the check and the build stopped.
+  "Preserve any build-specific stricter stop": nothing but a ruling with proven authority lifts a stop now; such a ruling's grant is as before (one more check, the failure count going on).
 
 ## Sessions
 

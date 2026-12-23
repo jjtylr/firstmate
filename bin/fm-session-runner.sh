@@ -73,7 +73,7 @@
 # deferred to another issue or settled, wholly or in part, as a file every
 # later fix check of that round reads by itself (bin/fm-fix-check-lib.sh
 # "A RULING" owns the file's lines, what it excuses, and the one more check a
-# new ruling grants). It exits 1 with the reason, storing nothing, when the
+# new ruling with proven authority grants). It exits 1 with the reason, storing nothing, when the
 # ruling is refused.
 #
 # escalate sends, once more and at once, a stopped fix check's question to its
