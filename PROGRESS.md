@@ -9,7 +9,7 @@ Nothing is pushed to PR 124 or its branch.
 
 - [x] 1. Automatic Hold with a persistent owner
 - [x] 2. Conditional automatic Resume
-- [ ] 3. Decided per item
+- [x] 3. Decided per item
 - [ ] 4. One atomic owner write
 
 Items 1 and 2 were built, reviewed and fix-checked on https://github.com/jjtylr/firstmate/pull/124; its build notes and review rounds are in that branch's `PROGRESS.md`.
@@ -77,6 +77,12 @@ Approach:
 - Docs and headers: `docs/configuration.md` "Bridge hold notes" (the paragraph that now describes `decided=1`/`decided=0`), and the applied-record and order paragraph in the header of `bin/fm-bridge-hold-note.sh`.
 - Older-version readability: the version before reads only fields 1 and 2 of an applied line; prove it by extracting `origin/main`'s `bin/` with `git archive` into a temporary directory and running its handler against an applied file this version wrote (duplicate skipped, older skipped, newer applied).
   Record the commands and output in the task's private proof log (`/Users/josh/code/jeeves/data/ripplez-1248-per-item-hold/`) for the PR.
+- As built (session 3): the `awk` pass prints `-` (skip whole) or the hidden ids; the plain Hold loop skips a hidden item without holding, taking over or counting it.
+  Decision: a plain Hold whose spec has no open item while a later plain note decided some item is skipped rather than creating a fresh item, keeping the old whole-skip in that case.
+  Decision: the stop marker (`state/<id>.hold-stop`) is still set on the spec's first item as before, unless that item is hidden.
+  Docs: `docs/configuration.md` "Bridge hold notes" and the header of `bin/fm-bridge-hold-note.sh` describe the per-item record and rule.
+  Older version: `origin/main` (ceedf8be at the time of the check) extracted with `git archive` read records this version wrote: a duplicate and an older Hold were skipped and a newer Hold applied (`data/ripplez-1248-per-item-hold/old-main/item3-old-reader.out` in the task's private proof folder).
+  Check: the new test fails at 392433bb (its first assertion: the Resume records `decided=1`, not `decided=x1`) and passes at the new head, with the seven neighbouring cases that read the record or the older-note rule (about 4.5 minutes for the eight).
 - Existing tests to update for the new record: `test_duplicate_hold_after_resume_changes_nothing` (line 107 expects `decided=1`), `test_only_a_deciding_plain_note_hides_a_delayed_plain_hold` (expects `decided=0`/`decided=1`).
 
 Test: new `test_a_delayed_plain_hold_is_hidden_only_on_items_a_later_plain_note_decided` in `tests/fm-bridge-hold-note.test.sh`, two items `x1`, `x2` on one spec:
@@ -135,6 +141,7 @@ Risk: data
 
 - Session 1 (plan): read the spec, the failed check, PR 124's notes and the code; wrote this plan. Confirmed the awkward-characters failure on current main and its cause.
 - Session 2 (plan): completed the plan entries for items 1 and 2 with their approach and Test lines.
+- Session 3 (build, claude-opus-5-5): item 3 built and passing.
 
 ## Last good commit
 

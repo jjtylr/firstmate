@@ -65,13 +65,17 @@
 # Each Bridge message id is applied once: applied ids are recorded in
 # state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; an
 # automatic Hold adds `auto:<check-id> held=<n> kept=<n>`, an automatic
-# Resume `auto:<check-id> lifted=<n> kept=<n>`, and a plain note `decided=<0|1>`,
-# whether it held or released any item), and a note whose id is already
-# there is acknowledged and changes nothing. Order is kept per stream (the
-# person's plain notes, and each check's notes): a note older than a later
-# applied note of its own stream for the spec changes nothing, so a redelivered
-# Hold after a later Resume cannot re-hold, except that a plain note recorded
-# `decided=0` hides nothing; an automatic Hold older than a later
+# Resume `auto:<check-id> lifted=<n> kept=<n>`, and a plain note
+# `decided=<id>,...`, each item it held or released, empty when none; a plain
+# record without the field, from the version before, decided every item), and
+# a note whose id is already there is acknowledged and changes nothing. Order
+# is kept per stream (the person's plain notes, and each check's notes): a
+# note older than a later applied note of its own stream for the spec changes
+# nothing, so a redelivered Hold after a later Resume cannot re-hold, except
+# that a plain note hides an older plain Hold only on the items it decided
+# (the Hold still takes over an automatic hold on every other item, and is
+# skipped whole only when every open item was decided) and hides an older
+# plain Resume when it decided any item; an automatic Hold older than a later
 # applied plain Resume changes nothing; and a plain Resume leaves a hold an
 # automatic check placed with a later message. A newer note of another stream
 # never hides an older one: each item's ownership settles that order. The id is recorded only once every item is
@@ -392,23 +396,39 @@ esac
 # A note's stream is its sender's: the person's plain notes are one stream and
 # each automatic check's notes another (`auto:<check-id>` in the record).
 if [ -n "$auto" ]; then stream="auto:$auto"; else stream=plain; fi
+# hidden: the items a later plain note decided, which a delayed plain Hold
+# leaves alone (one id per line).
+hidden=''
 if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
-  # Already applied; or a later note of the same stream for this spec was
-  # applied first; or this is an automatic Hold and the person's later Resume
-  # for the spec was applied first. A later plain note hides an older one only
-  # when it decided a hold (`decided=0` records one that changed nothing; a
-  # record without the field, from an older version, counts as deciding).
+  # Skip the whole note when it was already applied; or a later note of the
+  # same check for this spec was applied first; or this is an automatic Hold
+  # and the person's later Resume for the spec was applied first.
+  # A later plain note decided the items its `decided=<id>,...` lists (none
+  # when the list is empty); a record without the field, from the version
+  # before, decided every item. A delayed plain Hold is skipped only on the
+  # items a later plain note decided; a delayed plain Resume is skipped whole
+  # when a later plain note decided any item.
   # A later note of another stream never hides this one: ownership, checked
   # under each item's lock, settles that order.
-  awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" '
-    $1 == mid { found = 1 }
+  hidden=$(awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" '
+    $1 == mid { whole = 1 }
     $2 == spec && $1 + 0 > mid + 0 {
       s = ($4 ~ /^auto:/) ? $4 : "plain"
-      if (s == stream && !(s == "plain" && $4 == "decided=0")) found = 1
-      if (verb == "hold" && stream != "plain" && s == "plain" && $3 == "resume") found = 1
+      if (s == stream && s != "plain") whole = 1
+      if (verb == "hold" && stream != "plain" && s == "plain" && $3 == "resume") whole = 1
+      if (s == "plain" && stream == "plain") {
+        if ($4 !~ /^decided=/) whole = 1
+        else if ($4 != "decided=") {
+          if (verb != "hold") whole = 1
+          else { n = split(substr($4, 9), d, ","); for (i = 1; i <= n; i++) if (d[i] != "") hide[d[i]] = 1 }
+        }
+      }
     }
-    END { exit !found }' "$APPLIED" \
-    && exit 0
+    END {
+      if (whole) { print "-"; exit }
+      for (h in hide) print h
+    }' "$APPLIED") || { echo "fm-bridge-hold-note: could not read $APPLIED" >&2; exit 1; }
+  [ "$hidden" != - ] || exit 0
 fi
 applied_extra=''
 # A note whose id cannot be recorded is not acknowledged: without the record
@@ -444,6 +464,9 @@ hold_item() {  # <id> [hold args...]: hold <id> with this note's reason
 
 case "$verb" in
   hold)
+    # The items a later plain note decided are closed now: an older plain
+    # Hold never opens a fresh one in their place.
+    [ -n "$ids" ] || [ -z "$hidden" ] || exit 0
     if [ -z "$ids" ]; then
       id=$(printf 'hold-%s' "$(printf '%s' "$spec" | tr '/#' '--' | tr -c 'A-Za-z0-9._\n-' '-')" | cut -c1-80)
       repo=${spec#*/}; repo=${repo%%#*}
@@ -472,9 +495,12 @@ case "$verb" in
       # is only an automatic one is decided again under the item's lock
       # (--keep-other-holds), so a decision placed meanwhile is never replaced.
       first_id=$(printf '%s\n' "$ids" | sed -n 1p)
-      decided=0
+      decided='' open=0
       while IFS= read -r id; do
         [ -n "$id" ] || continue
+        # A later plain note already decided this item: this Hold is older.
+        if printf '%s\n' "$hidden" | grep -qxF -- "$id"; then continue; fi
+        open=1
         if [ "$id" != "$first_id" ]; then
           rc=0; auto_owned "$id" || rc=$?
           case "$rc" in
@@ -487,12 +513,15 @@ case "$verb" in
         rc=0
         err=$(hold_item "$id" --keep-other-holds 2>&1) || rc=$?
         case "$rc" in
-          0) decided=1 ;;
+          0) decided=${decided:+$decided,}$id ;;
           3) ;;
           *) echo "fm-bridge-hold-note: could not hold $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
         esac
       done <<< "$ids"
-      mark_hold_stop "$first_id"
+      # Every open item was decided by a later plain note: the whole Hold is
+      # older and is not recorded, as a duplicate is not.
+      [ "$open" -eq 1 ] || exit 0
+      printf '%s\n' "$hidden" | grep -qxF -- "$first_id" || mark_hold_stop "$first_id"
       applied_extra=" decided=$decided"
     fi
     ;;
@@ -527,7 +556,7 @@ case "$verb" in
       record_applied
       exit 0
     fi
-    released=0 newer=0
+    released='' newer=0
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
     trap 'rm -f "$decision"; fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
@@ -546,10 +575,10 @@ case "$verb" in
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
       rm -f "$STATE/$id.hold-stop"
-      released=1
+      released=${released:+$released,}$id
     done <<< "$ids"
     applied_extra=" decided=$released"
-    if [ "$released" -eq 0 ] && [ "$newer" -eq 0 ]; then
+    if [ -z "$released" ] && [ "$newer" -eq 0 ]; then
       fm_wake_append check "bridge-hold:$spec:$(date +%s)" \
         "check: bridge-hold - the Bridge asked to resume $spec, but no held work-list item names that spec; nothing changed" \
         2>/dev/null || true

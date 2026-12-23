@@ -241,7 +241,9 @@ A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not me
 Hold and resume notes run one at a time per home, under the lock move notes take.
 Each Bridge message id is applied once, in the order stored: applied ids are recorded in `state/bridge-hold-applied/ids`, and a note already applied changes nothing.
 Order is kept within a stream: the person's plain notes are one stream and each automatic check's notes another, and a note older than a later applied note of its own stream for the same spec changes nothing, so a Hold delivered again after a Resume cannot re-hold.
-A plain note hides an older plain note only when it decided a hold: its applied record adds `decided=1` when it held or released an item and `decided=0` when it changed nothing, and a `decided=0` note hides nothing; a record from an older version without the field counts as deciding.
+A plain note's applied record names each item it decided, held or released, as `decided=<id>,<id>...`, and `decided=` with an empty list when it changed nothing; a plain record from the version before, without the field, counts as deciding every item.
+A delayed plain Hold is skipped only on the items a later applied plain note decided, and on every other item it takes over a pending or finished automatic hold as usual; when a later plain note decided every open item for the spec, the Hold is skipped whole and not recorded.
+A delayed plain Resume is skipped whole when a later applied plain note decided any item, and a plain note that changed nothing hides nothing.
 Across streams, an automatic Hold older than the person's later applied Resume for the spec changes nothing, and a plain Resume leaves any hold an automatic check placed with a later message; otherwise a newer note of another stream, even one that changed nothing, never hides an older one, because ownership checked under each item's lock already settles their order.
 A note whose id cannot be recorded there is not acknowledged: it fails and waits for redelivery, which applies it again, so no applied note goes without its record.
 Every applied note rewrites `state/holds.json`.
