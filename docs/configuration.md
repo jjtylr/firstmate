@@ -4394,8 +4394,9 @@ It is opt-in on two fronts: a status-line command must call the capture, and the
   A session started on a token by any other launcher carries no label and is recorded as `ordinary`.
 - The collector, [`bin/fm-account-usage-collect.sh`](../bin/fm-account-usage-collect.sh), runs every 300 seconds once installed with `bin/fm-account-usage-collect.sh install` (macOS LaunchAgent `dev.firstmate.account-usage`; `uninstall` removes it).
 - [`bin/fm-account-usage.sh`](../bin/fm-account-usage.sh) prints one line per account: each window's used percent, its reset, and how long ago a session last reported it.
-- The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs only when the dispatch quota read reaches a 1Password entry whose newest reading is over 30 minutes old.
+- The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs whenever the dispatch quota read reaches a 1Password entry, unless a live read of that account carrying its weekly limit was recorded in the last ten minutes.
   It spends one tiny request on that account's token, at most once in ten minutes per account, and records the result as a capture; nothing runs it on a timer.
+  A read counts as checked only once the snapshot dispatch reads carries it for that exact account, so a collector run that merged before the read, or a collector failure, leaves the dispatch's uncertainty in place until a later run carries it.
 
 The folder is `<code root>/state/account-usage`, or `FM_ACCOUNT_USAGE_DIR` when set.
 It follows the code root the status-line command names rather than `FM_HOME`, because every session on the machine writes to it whichever home dispatched that session.
@@ -4408,6 +4409,8 @@ It follows the code root the status-line command names rather than `FM_HOME`, be
 | `snapshots/<account>.json` | A `quota-axi` cache-format file per account, read with `QUOTA_AXI_SNAPSHOT=<file> quota-axi --provider claude --json` |
 | `fallback/<account>.last`, `fallback/<account>.lock` | The time of the fallback read's last attempt for that account, and the lock concurrent dispatches share |
 
+Two references that shorten to the same `<account>` file name share these files; dispatch uses a snapshot or fallback capture only for the account it names, and reports the other account as uncertain with no number.
+
 Each session capture keeps `schema: 1` and the same top-level `account`, `captured_at`, `session_id`, and `rate_limits` fields; `account` is still the current label.
 It adds an ordered `accounts` array of stretches, with `since` in epoch seconds at the first capture of each stretch:
 
@@ -4419,6 +4422,14 @@ A capture on the same account carries the array forward unchanged; a switch appe
 Without an array, a parseable previous capture's `account` and `captured_at` seed the first stretch when available.
 Readers attributing session usage should use `accounts` when present and fall back to `account` with `captured_at` otherwise.
 The collector still uses only the current account and its latest limits.
+
+Each window under a capture's `rate_limits` may also carry `changed_at`, in epoch seconds: when that session saw the window's used percent or reset time change, or when the fallback read got it from the vendor.
+A session's first sight, a switch of account, or an earlier capture with no usable numbers gives no time, because a session's first line can be a cached one, and a redraw with the same numbers keeps the time it had.
+Each `latest.json` window entry carries the kept reading's `changed_at` beside `used`, `resets_at`, `captured_at`, and `session`, and both files keep `schema: 1`.
+Inside one window the reading with the newest `changed_at` wins, so an account reset before its reset time shows its lower use as soon as a session sees its number change or the next fallback read runs, and readings without one count only when none in the window has one.
+Between dispatches the number can stay at an old value until then, and a genuine first sight, such as a new session on an account already full, shows only at the next fallback read.
+When a dispatch could not read an account live, its quota report and the dispatch resolver say so as uncertainty, without refusing the account.
+The [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh) header owns the full merge rule.
 
 A reading is only as fresh as the last session on that account, or the last fallback read: with neither, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.
 The merge rule, record formats, and LaunchAgent details are owned by the scripts' headers, starting with [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh).

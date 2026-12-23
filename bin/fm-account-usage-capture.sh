@@ -9,8 +9,18 @@
 # rate_limits.five_hour and/or rate_limits.seven_day (used_percentage and
 # resets_at), it writes <folder>/captures/<session id>.json atomically:
 #   {"schema":1,"captured_at":<epoch>,"session_id":"...","account":"<label>",
-#    "rate_limits":{"five_hour":{"used_percentage":N,"resets_at":E}, ...},
+#    "rate_limits":{"five_hour":{"used_percentage":N,"resets_at":E,"changed_at":<epoch>}, ...},
 #    "accounts":[{"account":"<label>","since":<epoch>}, ...]}
+# A window carries changed_at, in epoch seconds with jq's sub-second clock,
+# which fm-account-usage-lib.sh's merge ranks, only when this session saw the
+# window's (used_percentage, resets_at) pair change from a numeric pair in its
+# prior capture on the same account, or, with FM_ACCOUNT_USAGE_VENDOR_READ=1
+# (set by fm-account-usage-fallback.sh for a live vendor response), when it was
+# read. A first sight, an account switch, or a missing or malformed prior pair
+# gets no time, because a session's first line may be a cached one. A redraw
+# with the same pair keeps the prior changed_at, or none, so an idle session
+# redrawing old numbers never looks like a new reading. Any other time a prior
+# capture carried is dropped. captured_at stays the time of the latest write.
 # `accounts` lists stretches in capture order; `since` is the first capture
 # time of the stretch. Carry it forward unchanged on the same account, or
 # append a stretch on a switch, keeping at most 16 (dropping the oldest).
@@ -38,7 +48,7 @@ exec >/dev/null 2>&1
 set +e
 
 capture_main() {
-  local script_dir dir account now input guess path prior=0 parsed sid action record merged tmp refresh
+  local script_dir dir account now input guess path prior=0 parsed sid action record merged tmp refresh dated vendor
   # cd -P and $PWD give the physical folder without a command substitution.
   script_dir=${BASH_SOURCE[0]%/*}
   [ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
@@ -70,13 +80,30 @@ capture_main() {
   else
     path=/dev/null
   fi
+  vendor=false
+  [ "${FM_ACCOUNT_USAGE_VENDOR_READ:-}" != 1 ] || vendor=true
+  # dated_from($old): date each window against the prior capture $old (or {}),
+  # with jq's sub-second clock. See the header for the rule.
+  # shellcheck disable=SC2016
+  dated='def dated_from($old):
+    now as $t
+    | (if $old.account == .account then (($old.rate_limits | objects) // {}) else {} end) as $p
+    | .rate_limits |= with_entries(.key as $k
+        | (($p[$k] | objects | select((.used_percentage | type) == "number"
+             and (.resets_at | type) == "number")) // null) as $o
+        | .value |= ({used_percentage, resets_at}
+            | if $vendor then .changed_at = $t
+              elif $o == null then .
+              elif $o.used_percentage == .used_percentage and $o.resets_at == .resets_at
+              then . + ($o | {changed_at} | with_entries(select((.value | type) == "number")))
+              else .changed_at = $t end));'
   # Prints the session id, then write, skip, or merge (the guess was wrong),
   # then the record. A missing, unreadable, or invalid prior capture leaves the
   # fresh record intact.
   # The here-string feeds the whole group, so the command substitution holds
   # one simple command and starts jq without an extra shell.
   { parsed=$(jq -r -c --arg account "$account" --argjson now "$now" --arg guess "$guess" \
-    --argjson prior "$prior" --argjson refresh "$refresh" --rawfile previous "$path" '
+    --argjson vendor "$vendor" --argjson prior "$prior" --argjson refresh "$refresh" --rawfile previous "$path" "$dated"'
     objects
     | (.session_id | strings | select(test("^[A-Za-z0-9._-]{1,128}$"))) as $sid
     | ((.rate_limits // {}) | objects) as $rl
@@ -95,7 +122,7 @@ capture_main() {
              type == "object" and (.account | type) == "string" and (.since | type) == "number")))
            // (if ($old.account | type) == "string" and ($old.captured_at | type) == "number"
                then [{account: $old.account, since: $old.captured_at}] else [] end)) as $stretches
-        | ($fresh | .accounts = (if $stretches[-1].account == .account then $stretches
+        | ($fresh | dated_from($old) | .accounts = (if $stretches[-1].account == .account then $stretches
                      else $stretches + .accounts end | .[-16:])) as $record
         | (if ($old.captured_at | type) == "number"
               and $now - $old.captured_at >= 0 and $now - $old.captured_at < $refresh
@@ -103,7 +130,7 @@ capture_main() {
            then "skip" else "write" end) as $action
         | $sid, $action, ($record | tojson)
       else
-        $sid, (if $sid == $guess then "write" else "merge" end), ($fresh | tojson)
+        $sid, (if $sid == $guess then "write" else "merge" end), ($fresh | dated_from({}) | tojson)
       end'); } <<<"$input" || return 0
   [ -n "$parsed" ] || return 0
   sid=${parsed%%$'\n'*}
@@ -116,8 +143,9 @@ capture_main() {
   path="$dir/captures/$sid.json"
   if [ "$action" = merge ] && [ -f "$path" ] && [ ! -L "$path" ]; then
     # The guessed id missed: merge the prior capture as a second step.
-    merged=$(jq -c --rawfile previous "$path" '
+    merged=$(jq -c --argjson vendor "$vendor" --rawfile previous "$path" "$dated"'
       ((try ($previous | fromjson | objects) catch {}) // {}) as $old
+      | dated_from($old)
       | (($old.accounts | arrays | select(length > 0 and all(.[];
            type == "object" and (.account | type) == "string" and (.since | type) == "number")))
          // (if ($old.account | type) == "string" and ($old.captured_at | type) == "number"
