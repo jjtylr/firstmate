@@ -403,9 +403,15 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
     && exit 0
 fi
 applied_extra=''
+# A note whose id cannot be recorded is not acknowledged: without the record
+# its redelivery would have no duplicate or order fence. The note fails and is
+# left for redelivery, which re-applies it (each step is safe to repeat).
 record_applied() {
   [ -n "$mid" ] || return 0
-  mkdir -p "$APPLIED_DIR" && printf '%s %s %s%s\n' "$mid" "$spec" "$verb" "$applied_extra" >> "$APPLIED"
+  if ! { mkdir -p "$APPLIED_DIR" && printf '%s %s %s%s\n' "$mid" "$spec" "$verb" "$applied_extra" >> "$APPLIED"; } 2>/dev/null; then
+    echo "fm-bridge-hold-note: could not record message $mid as applied in $APPLIED" >&2
+    exit 1
+  fi
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
 }
 

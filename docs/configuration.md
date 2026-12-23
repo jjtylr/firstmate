@@ -239,6 +239,7 @@ Hold and resume notes run one at a time per home, under the lock move notes take
 Each Bridge message id is applied once, in the order stored: applied ids are recorded in `state/bridge-hold-applied/ids`, and a note already applied changes nothing.
 Order is kept within a stream: the person's plain notes are one stream and each automatic check's notes another, and a note older than a later applied note of its own stream for the same spec changes nothing, so a Hold delivered again after a Resume cannot re-hold.
 Across streams, an automatic Hold older than the person's later applied Resume for the spec changes nothing, and a plain Resume leaves any hold an automatic check placed with a later message; otherwise a newer note of another stream, even one that changed nothing, never hides an older one, because ownership checked under each item's lock already settles their order.
+A note whose id cannot be recorded there is not acknowledged: it fails and waits for redelivery, which applies it again, so no applied note goes without its record.
 Every applied note rewrites `state/holds.json`.
 A hold on a spec whose build has a running worker also leaves `state/<id>.hold-stop`; the session-runner pass then exits that worker with `bin/fm-control.sh <id> exit` once its turn has ended, keeping its worktree and every change, and a resume drops the marker and relaunches through the normal path.
 

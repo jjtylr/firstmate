@@ -598,6 +598,24 @@ SH
   pass "a backlog read error fails the note instead of reading the item as free"
 }
 
+test_an_unrecorded_note_is_not_acknowledged() {
+  local home
+  home=$(make_home applied-unwritable)
+  add_item "$home" u1 acme/widgets#42
+  # The applied record cannot be written (its path is taken by a directory).
+  mkdir -p "$home/state/bridge-hold-applied/ids"
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null 2>&1 || true
+  assert_equals 1 "$(pending_notes "$home")" "a note whose id could not be recorded is left pending"
+  assert_equals 0 "$(handled_notes "$home")" "and is not acknowledged"
+  rmdir "$home/state/bridge-hold-applied/ids"
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "the redelivery failed"
+  assert_equals "1 acme/widgets#42 hold auto:chk held=1 kept=0" "$(applied_line "$home" 1)" \
+    "the redelivery records the note, counting the hold as its own"
+  assert_equals "chk 1" "$(run_captain "$home" owner u1)" "the owner is the note's"
+  assert_equals 0 "$(pending_notes "$home")" "the redelivered note is acknowledged"
+  pass "a note whose applied record cannot be written is left for redelivery"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -620,3 +638,4 @@ test_a_newer_note_of_another_stream_never_hides_an_older_one
 test_a_decision_placed_meanwhile_is_never_taken_over
 test_an_interrupted_automatic_hold_keeps_its_owner
 test_a_read_error_is_never_taken_as_free
+test_an_unrecorded_note_is_not_acknowledged
