@@ -192,6 +192,7 @@ Fix check notes (session 7, claude-opus-5-5):
   Decision: a hold placed on top of a hold that is still open keeps the mark, as before the fix that case is a hold the stopped Resume never freed.
   Older version: the version before neither writes nor reads the mark, and its hold leaves a stray mark in place; a stray mark matters only to a retry of that same unrecorded Resume, and makes it treat a same-second hold as its own release, which is the old behaviour.
   Test: `test_a_stopped_resume_never_lifts_a_hold_placed_in_the_same_second` (all holds pinned to one second): a Resume stopped after its release, then a decision in that same second, and the retry leaves the decision held; a Resume stopped after writing its record but before the hold lifts, and the retry finishes it. Fails at 718948ec (`the retry released the hold placed in the same second`) and passes at the fix, with six neighbouring Resume-retry cases.
+- Full runs at cebde827 (the fix commit; later commits change only `PROGRESS.md`), on Stojack, one file after another, temporary files in the job's scratch: fm-bridge-hold-note 36 of 36 (16 minutes), fm-bridge-move-note 23 of 23, fm-captain-hold-lifecycle 44 of 44 (7 skip themselves: no beads backend there), all exit 0. Output in the task's private `fixcheck-suites/`.
 
 ## Sessions
 
@@ -205,4 +206,4 @@ Fix check notes (session 7, claude-opus-5-5):
 
 ## Last good commit
 
-6e9b0b45 (review round 1 fixed; the three files pass whole there).
+cebde827 (review round 1 fix check fixed; the three files pass whole there).
