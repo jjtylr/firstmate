@@ -50,20 +50,51 @@ fm_teardown_bulk_candidates() {
   # enumerated as independent targets. Do not scan dependency trees in slots.
   if [ "$kind" = slot ]; then
     find -P . -xdev \( -iname .git -o -name node_modules -o -name .venv \) -prune -o \
-      -type d \( -name target -o -name 'target-*' -o -name '*.xcresult' \
+      -type d \( -name target -o -name 'target-*' -o -name '*.xcresult' -o -name DerivedData \
+        -o -name dist -o -name 'dist-*' \
         -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o -name .uv-cache \) -print0 -prune
   else
-    find -P . -xdev -iname .git -prune -o \
-      \( -type d \( -name target -o -name 'target-*' -o -name '*.xcresult' \
+    # A task folder has no Git proof, so anything named as a backup stays.
+    find -P . -xdev \( -iname .git -o -iname '*backup*' \) -prune -o \
+      \( -type d \( -name target -o -name 'target-*' -o -name '*.xcresult' -o -name DerivedData \
         -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o -name .uv-cache \
-        -o -name node_modules -o -name .venv -o -name build -o -name dist \) \
+        -o -name node_modules -o -name .venv -o -name build -o -name dist -o -name 'dist-*' \) \
       -o -type f -size +16777216c \( -name '*.pmtiles' -o \
         \( -path '*/fixtures/*' \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) \) \) \) -print0 -prune
   fi
 }
 
+fm_teardown_bulk_cargo_info() {
+  # Cargo writes .rustc_info.json at the top of every target directory, even
+  # one built only for an explicit target triple, which has no top-level
+  # CACHEDIR.TAG. A symlinked, unreadable or malformed file is no proof.
+  local info=$1/.rustc_info.json
+  [ -f "$info" ] && [ ! -L "$info" ] || return 1
+  jq -e 'type == "object" and has("rustc_fingerprint")' "$info" >/dev/null 2>&1
+}
+
+fm_teardown_bulk_xcode_made() {
+  # Xcode's own layout, at the top of a -derivedDataPath folder or one level
+  # down in a per-project folder: Build/Intermediates.noindex, or an
+  # info.plist naming the workspace it was built from.
+  local dir
+  for dir in "$1" "$1"/*/; do
+    dir=${dir%/}
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    if [ -d "$dir/Build/Intermediates.noindex" ] && [ ! -L "$dir/Build" ] &&
+      [ ! -L "$dir/Build/Intermediates.noindex" ]; then
+      return 0
+    fi
+    if [ -f "$dir/info.plist" ] && [ ! -L "$dir/info.plist" ] &&
+      grep -aqF WorkspacePath "$dir/info.plist" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 fm_teardown_bulk_generated() {
-  local path=$1 dir=${1%/*} nested tag
+  local path=$1 kind=$2 dir=${1%/*} nested tag
   # Keep nested repositories and linked worktrees, including when they are
   # inside a candidate. Their local history, index and edits are not artifacts.
   while [ "$dir" != . ]; do
@@ -73,9 +104,16 @@ fm_teardown_bulk_generated() {
   [ ! -L "$path" ] || return 1
   case "${path##*/}" in
     target|target-*)
-      [ -f "$path/CACHEDIR.TAG" ] && [ ! -L "$path/CACHEDIR.TAG" ] || return 1
-      IFS= read -r tag < "$path/CACHEDIR.TAG" || return 1
-      [ "$tag" = 'Signature: 8a477f597d28d172789f06886806bc55' ] || return 1
+      tag=
+      if [ -f "$path/CACHEDIR.TAG" ] && [ ! -L "$path/CACHEDIR.TAG" ]; then
+        IFS= read -r tag < "$path/CACHEDIR.TAG" || tag=
+      fi
+      [ "$tag" = 'Signature: 8a477f597d28d172789f06886806bc55' ] ||
+        fm_teardown_bulk_cargo_info "$path" || return 1
+      ;;
+    DerivedData)
+      # In a slot the Git proof below decides; a task folder has none.
+      [ "$kind" = slot ] || fm_teardown_bulk_xcode_made "$path" || return 1
       ;;
   esac
   if [ -d "$path" ]; then
@@ -112,14 +150,14 @@ fm_teardown_trim_bulk() ( # Subshell keeps cwd and Git context local.
     done
   fi
 
-  local idle_checked=0 failed=0
+  local idle_checked=0 failed=0 freed=0 size
   while IFS= read -r -d '' item; do
     [ -n "$item" ] || return 1 # failed discovery sentinel
     candidates+=("$item")
   done < <(fm_teardown_bulk_candidates "$kind" || printf '\0')
   for item in "${candidates[@]+"${candidates[@]}"}"; do
     rc=0
-    fm_teardown_bulk_generated "$item" || rc=$?
+    fm_teardown_bulk_generated "$item" "$kind" || rc=$?
     [ "$rc" != 2 ] || { failed=1; continue; }
     [ "$rc" = 0 ] || continue
     if [ -n "$head" ]; then
@@ -147,7 +185,20 @@ fm_teardown_trim_bulk() ( # Subshell keeps cwd and Git context local.
     fi
     # Physical walk and -xdev: never follow symlinks or descend into mounts.
     # Unlike rm -rf, a mounted subtree cannot widen this deletion.
-    find -P "$item" -xdev -depth -delete || failed=1
+    size=$(du -skx "$item" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }')
+    if find -P "$item" -xdev -depth -delete; then
+      freed=$((freed + ${size:-0}))
+    else
+      failed=1
+    fi
   done
+  if [ "$freed" -gt 0 ]; then
+    size=$(awk -v k="$freed" 'BEGIN {
+      if (k >= 1048576) printf "%.1f GiB", k / 1048576
+      else if (k >= 1024) printf "%.1f MiB", k / 1024
+      else printf "%d KiB", k
+    }')
+    printf 'trimmed %s of generated output from %s\n' "$size" "$directory"
+  fi
   [ "$failed" = 0 ]
 )
