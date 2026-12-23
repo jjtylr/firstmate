@@ -3714,7 +3714,7 @@ test_answer_and_ruling_are_read_once() {
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the first failed check is not an error"
     fix_push "$case_dir" 'count a resumed piece once too'
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the second failed check is not an error"
-    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1 PART: the resume path\nSettled by the lock change; fix the rest.'
+    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1 PART: the resume path\nReason: the lock change covers it\nRisk: a resume can still miss a piece\nOwner: widgets team\nFollow-up: https://issues.example/acme/widgets/91\n\nFix the rest.'
     ruling=$case_dir/ruling.md
     printf '%s\n' 'Ruling: https://github.com/acme/widgets/issues/77#issuecomment-9' 'By: architect-widgets' 'Answer-to: fixcheck-task-x1-r2-2' \
       'R2.1 | settled abc123 | part: the resume path | the lock change covers it | risk: a resume can still miss a piece | owner: widgets team | follow-up: https://issues.example/acme/widgets/91' \
@@ -4246,12 +4246,16 @@ test_merge_shows_fixed_accepted_or_blocked() {
     "${good/By: architect-widgets/By: architect-other}$entry1"
     "${good/fixcheck-task-x1-r2-2/fixcheck-task-x1-r2-1}$entry1"
     "$good"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | owner: o'
-    "$good$entry1" "$good$entry1" "$good$entry1")
+    "$good$entry1" "$good$entry1" "$good$entry1"
+    "$good"$'\nR2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: someone else'
+    "$good"$'\nR2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team')
   local -a why=('has no answer from architect-widgets on the Bridge' 'has no answer from architect-widgets on the Bridge'
     'does not name R2.1' 'a mailbox name alone proves nothing' 'but fixcheck-task-x1-r2-2 was asked of architect-widgets'
     'which is no question firstmate delivered' 'R2.1 has no residual risk'
     'names R2.1 on a line that does not accept it' 'accepts only part of R2.1 (the resume path), not the whole'
-    'names R2.1 on a line that does not accept it')
+    'names R2.1 on a line that does not accept it'
+    'states the owner for R2.1 as "widgets team", not the ruling'"'"'s "someone else"'
+    'does not state the reason for R2.1')
   local i
   for i in "${!bad[@]}"; do
     case "$i" in
@@ -4259,13 +4263,17 @@ test_merge_shows_fixed_accepted_or_blocked() {
          jq -c '.state = "waiting" | .reply = null' "$case_dir/bridge/7.json" > "$case_dir/bridge/7.tmp" && mv "$case_dir/bridge/7.tmp" "$case_dir/bridge/7.json" ;;
       1) bridge_reply "$case_dir" 7 architect-widgets task-x1 'R2.1 is accepted, deferred to issue 90' ;;
       2) bridge_reply "$case_dir" 7 architect-widgets architect-widgets 'R2.2 can wait; the rest must be fixed' ;;
-      3) answer=$'ACCEPT F2.1\nDeferred to issue 90; risk a resume can still count twice; owner widgets team.\nACCEPT F2.2 PART: per-process reservations\nFix the rest.'
+      3) answer=$'ACCEPT F2.1\nReason: moved to its own spec\nRisk: a resume can still count twice\nOwner: widgets team\nFollow-up: https://issues.example/acme/widgets/90\n\nACCEPT F2.2 PART: per-process reservations\nReason: they move with the lock\nRisk: reservations outlive a crash\nOwner: widgets team\nFollow-up: https://issues.example/acme/widgets/91\n\nFix the rest.'
          bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer" ;;
       # The architect's own answer, but it rejects the finding, accepts only a
       # part of it, or accepts it and takes it back: none accepts it whole.
       7) bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.2 PART: per-process reservations\nR2.1 is not accepted; fix it.' ;;
       8) bridge_reply "$case_dir" 7 architect-widgets architect-widgets 'ACCEPT R2.1 PART: the resume path' ;;
       9) bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1\nOn second thought, R2.1 must be fixed.' ;;
+      # The architect accepts it, but the ruling's terms are not the answer's,
+      # or the answer states none: the ruling file's own text is no approval.
+      10) bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer" ;;
+      11) bridge_reply "$case_dir" 7 architect-widgets architect-widgets 'ACCEPT R2.1' ;;
     esac
     printf '%s\n' "${bad[$i]}" > "$ruling"
     out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "refused ruling $i was taken: $out"
@@ -4362,7 +4370,7 @@ test_merge_shows_fixed_accepted_or_blocked() {
   out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check at the new head did not pass: $out"
   head=$(git -C "$case_dir/wt" rev-parse HEAD)
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) || fail "proof says blocked: $out"
-  assert_contains "$out" $'R2.1\tAccepted\taccepted whole: deferred to https://issues.example/acme/widgets/90; risk: a resume can still count twice; owner: widgets team' 'proof shows the accepted finding'
+  assert_contains "$out" $'R2.1\tAccepted\taccepted whole: reason: moved to its own spec; risk: a resume can still count twice; owner: widgets team; follow-up: https://issues.example/acme/widgets/90; decision: question #7, reply #71 from architect-widgets on the Bridge' 'proof shows the accepted finding as the architect stated it'
   fix_merge "$case_dir" 301
   expect_code 0 "$rc" "the merge goes ahead with every finding Fixed or Accepted: $(cat "$case_dir/merge.err")"
   assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\t' 'R2.1 is Accepted, not Fixed'
@@ -4479,7 +4487,7 @@ test_approval_is_tied_to_its_finding() {
     grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail "$variant: the question to the architect was not delivered"
     esc_head=$(sed -n 's/^Outstanding at head \([0-9a-f]*\) of .*/\1/p' "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")
     [ -n "$esc_head" ] || fail "$variant: the outstanding list names no head"
-    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1\nDeferred to issue 90.'
+    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1\nReason: moved to its own spec\nRisk: a resume can still count twice\nOwner: widgets team\nFollow-up: https://issues.example/acme/widgets/90'
     printf '%s\n' "$good" \
       'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' > "$ruling"
     if [ "$variant" = unchanged ]; then
@@ -4514,7 +4522,7 @@ test_approval_is_tied_to_its_finding() {
       assert_no_grep 'pr merge' "$case_dir/gh.log" 'rewritten: gh pr merge ran'
     else
       expect_code 0 "$rc" "unchanged: the merge goes ahead: $(cat "$case_dir/merge.err")"
-      assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\taccepted whole: deferred to https://issues.example/acme/widgets/90' 'unchanged: R2.1 stays Accepted'
+      assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\taccepted whole: reason: moved to its own spec' 'unchanged: R2.1 stays Accepted'
       assert_contains "$(verdict_line "$case_dir" R2.1)" "approved at $esc_head" 'unchanged: the Accepted line names the head it was approved at'
       assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed\t' 'unchanged: R2.2 is Fixed'
     fi

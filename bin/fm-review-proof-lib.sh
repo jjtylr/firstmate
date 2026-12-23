@@ -865,7 +865,11 @@ fm_review_link_started() {
 #   Accepted  a verified ruling (RULING AUTHORITY below) excuses it whole; one
 #             excused in part is `Fixed, Accepted in part` when the rest is
 #             Fixed. An accepted finding is never counted as fixed. Its line
-#             names the head the approval was given at.
+#             shows the reason, residual risk, owner and follow-up as the
+#             architect's verified answer states them, that answer's place
+#             on the Bridge (question and reply number) as the decision, and
+#             the head the approval was given at; nothing from the ruling
+#             file's own text.
 #   Blocked   everything else, with its reason: no check, a failed or
 #             errored check, a stop, a pass at another head, a pass with no
 #             proof (set by hand, or by the version before: run the check
@@ -912,7 +916,12 @@ fm_review_link_started() {
 #     authority is the Bridge's reply, so the link's host proves nothing
 #     either way);
 #   - each entry has its reason, a residual risk, an owner and a follow-up
-#     https link (the deferred issue, or follow-up: for a settled one);
+#     https link (the deferred issue, or follow-up: for a settled one), and
+#     the architect's answer states each of them for that finding, on
+#     `Reason:`, `Risk:`, `Owner:` and `Follow-up:` lines right under its
+#     ACCEPT line (_fm_rp_reply_terms), the same as the entry's once case,
+#     blanks and a final full stop are set aside; a term the answer does not
+#     state, or states otherwise, accepts nothing;
 #   - each approval is tied to its finding: fix-ruling records on the entry
 #     the sha256 of the finding's text (fm_review_proof_finding_sum), having
 #     checked that text is the text of the finding's line in the outstanding
@@ -996,11 +1005,18 @@ _fm_rp_bridge_question() {
 # <pr-url> <ruling-text>: check the ruling's authority (RULING AUTHORITY
 # above, all but its sum, round and base), reading the architect's answer from
 # the Bridge. Prints nothing and succeeds when it holds, setting
-# FM_RP_REPLY_ID and FM_RP_REPLY_SUM to the answer it read; else prints why
-# and fails.
+# FM_RP_REPLY_ID and FM_RP_REPLY_SUM to the answer it read, FM_RP_DECISION to
+# that answer's place on the Bridge, and FM_RP_TERMS to one
+# `<id>\t<reason>\t<risk>\t<owner>\t<follow-up>` line per entry as the
+# architect's answer states them; else prints why and fails. Each entry's
+# reason, residual risk, owner and follow-up must be stated in the answer
+# itself, under the finding's ACCEPT line (_fm_rp_reply_terms), and match the
+# ruling's: text in the ruling file alone is never approval.
 fm_review_proof_ruling_authority() {
-  local config=$1 state=$2 data=$3 id=$4 text=$7 by q link asked to number entry eid part round f esc view body
-  FM_RP_REPLY_ID='' FM_RP_REPLY_SUM=''
+  local config=$1 state=$2 data=$3 id=$4 text=$7 by q link asked to number entry eid part round f esc view body terms
+  local -a want=() got=() label=(reason 'residual risk' owner follow-up) tag=(Reason Risk Owner Follow-up)
+  local j terms_all=''
+  FM_RP_REPLY_ID='' FM_RP_REPLY_SUM='' FM_RP_DECISION='' FM_RP_TERMS=''
   by=$(printf '%s\n' "$text" | sed -n 's/^by=//p' | head -n 1)
   q=$(printf '%s\n' "$text" | sed -n 's/^answer_to=//p' | head -n 1)
   link=$(printf '%s\n' "$text" | sed -n 's/^ruling=//p' | head -n 1)
@@ -1051,7 +1067,24 @@ fm_review_proof_ruling_authority() {
     part=$(printf '%s\n' "$entry" | cut -f 4)
     f=$(_fm_rp_reply_accepts "$body" "$eid" "$part")
     [ -z "$f" ] || { printf "the architect's answer to question #%s (reply #%s) %s\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$f"; return 1; }
+    # The approval's terms are the architect's: each stated in the answer and
+    # the same as the ruling's.
+    terms=$(_fm_rp_reply_terms "$body" "$eid")
+    case "$terms" in conflict:*) printf "the architect's answer to question #%s states %s for %s twice, differently\n" "$number" "${terms#conflict:}" "$eid"; return 1 ;; esac
+    # cut, not read: read folds runs of tabs, so an empty term would shift.
+    for j in 0 1 2 3; do
+      got[j]=$(printf '%s\n' "$terms" | cut -f $((j + 1)))
+      want[j]=$(printf '%s\n' "$entry" | cut -f $((j + 5)))
+    done
+    for j in 0 1 2 3; do
+      [ -n "${got[$j]:-}" ] || { printf "the architect's answer to question #%s (reply #%s) does not state the %s for %s (a '%s: ...' line under its ACCEPT line)\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "${label[$j]}" "$eid" "${tag[$j]}"; return 1; }
+      [ "$(_fm_rp_norm "${got[$j]}")" = "$(_fm_rp_norm "${want[$j]:-}")" ] \
+        || { printf "the architect's answer to question #%s states the %s for %s as \"%s\", not the ruling's \"%s\"\n" "$number" "${label[$j]}" "$eid" "${got[$j]}" "${want[$j]:-}"; return 1; }
+    done
+    terms_all+="$eid"$'\t'"${got[0]}"$'\t'"${got[1]}"$'\t'"${got[2]}"$'\t'"${got[3]}"$'\n'
   done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
+  FM_RP_TERMS=$terms_all
+  FM_RP_DECISION="question #$number, reply #$(jq -r '.reply.id // "?"' <<< "$view") from $by on the Bridge"
   FM_RP_REPLY_ID=$(jq -r '.reply.id // ""' <<< "$view")
   FM_RP_REPLY_SUM=$(printf '%s' "$body" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }')
   return 0
@@ -1123,6 +1156,42 @@ _fm_rp_reply_accepts() {
       if (why != "") { print why; exit }
       if (!named) { print "does not name R" k; exit }
       if (!ok) print "does not accept R" k
+    }'
+}
+
+# _fm_rp_norm <text>: lower case, runs of blanks as one space, no blank or
+# full stop at either end; how an answer's terms are compared with a ruling's.
+_fm_rp_norm() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/\.$//'
+}
+
+# _fm_rp_reply_terms <reply-body> <R<round>.<k>>: print the terms the
+# architect's reply states for that finding, as
+# `<reason>\t<risk>\t<owner>\t<follow-up>`: the `Reason:`, `Risk:`, `Owner:`
+# and `Follow-up:` lines (any case, an optional leading `- `) right under a
+# line accepting it, up to a blank line or any other line. A term stated
+# twice differently prints `conflict:<term>`.
+_fm_rp_reply_terms() {
+  printf '%s\n' "$1" | awk -v k="${2#R}" '
+    function trim(x) { sub(/^[[:space:]]+/, "", x); sub(/[[:space:]]+$/, "", x); return x }
+    function norm(x) { x = tolower(trim(x)); gsub(/[[:space:]]+/, " ", x); sub(/[.]$/, "", x); return x }
+    BEGIN { kk = k; gsub(/[.]/, "[.]", kk) }
+    {
+      line = $0; sub(/\r$/, "", line)
+      l = line; sub(/^[[:space:]>*-]*/, "", l)
+      if (tolower(l) ~ "^accept[[:space:]]+[rf]" kk "([^0-9]|$)") { inb = 1; next }
+      if (!inb) next
+      if (l ~ /^[[:space:]]*$/) { inb = 0; next }
+      lab = tolower(l); sub(/:.*/, "", lab); lab = trim(lab)
+      if (l !~ /:/ || (lab != "reason" && lab != "risk" && lab != "owner" && lab != "follow-up" && lab != "followup")) { inb = 0; next }
+      if (lab == "followup") lab = "follow-up"
+      v = l; sub(/^[^:]*:/, "", v); v = trim(v)
+      if ((lab in t) && norm(t[lab]) != norm(v)) { bad = lab; exit }
+      t[lab] = v
+    }
+    END {
+      if (bad != "") { print "conflict:" bad; exit }
+      print t["reason"] "\t" t["risk"] "\t" t["owner"] "\t" t["follow-up"]
     }'
 }
 
@@ -1246,7 +1315,7 @@ fm_review_proof_pass_at() {
 # no verified pass, `UNPROVEN-PASS: <why>`. Exit 0 clear, 1 blocked.
 fm_review_proof_verdict() {
   local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head=$7
-  local round base st findings a pass_why='' answer='' abytes rtext rwhy='' accepted='' out
+  local round base st findings a pass_why='' answer='' abytes rtext rwhy='' accepted='' out terms='' decision=
   [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ] || { printf 'VERDICT: clear\n'; return 0; }
   round=$(fm_review_proof_fc_get "$state" "$id" round); round=${round:-2}
   base=$(fm_review_proof_fc_get "$state" "$id" base)
@@ -1299,6 +1368,8 @@ fm_review_proof_verdict() {
     else
       rwhy=
       accepted=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p')
+      terms=$FM_RP_TERMS
+      decision=$FM_RP_DECISION
     fi
   fi
   [ "$why_file" = /dev/null ] || rm -f "$why_file"
@@ -1320,11 +1391,16 @@ fm_review_proof_verdict() {
     fi
   done <<< "$accepted"
   accepted=$kept
+  # What an Accepted line shows comes from the architect's verified answer:
+  # its place on the Bridge and the terms it states, never the ruling file's
+  # own text.
   out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_VOID=$void FM_RP_ALL=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p') \
-    FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer awk -F '\t' '
+    FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer FM_RP_TERMS=$terms FM_RP_DECISION=$decision awk -F '\t' '
     BEGIN {
+      n = split(ENVIRON["FM_RP_TERMS"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") term[e[1]] = "reason: " e[2] "; risk: " e[3] "; owner: " e[4] "; follow-up: " e[5] }
       n = split(ENVIRON["FM_RP_ACCEPTED"], a, "\n")
-      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = (e[2] == "deferred" ? "deferred to " e[3] : "settled (" e[3] ")") "; risk: " e[6] "; owner: " e[7] "; follow-up: " e[8] "; approved at " e[10] } }
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "" && (e[1] in term)) { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = term[e[1]] "; decision: " ENVIRON["FM_RP_DECISION"] "; approved at " e[10] } }
       n = split(ENVIRON["FM_RP_VOID"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") void[e[1]] = e[2] }
       n = split(ENVIRON["FM_RP_ALL"], a, "\n")

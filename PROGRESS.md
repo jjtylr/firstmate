@@ -248,6 +248,12 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Decision: a review of another pull request that never landed still blocks, as before, since nothing shows it is history.
   Test: new `test_evidence_counts_only_for_its_pull_request` (a fix check of 301 does not open 302; a landed review of 301 does not block 302).
   Version before: `landed` is a new event line in `data/review-links.jsonl`, which the version before never opens.
+- R1.5 (session 8, written, not yet run): an approval's terms come from the architect's verified answer.
+  The answer must state, right under the finding's `ACCEPT` line, `Reason:`, `Risk:`, `Owner:` and `Follow-up:` lines (`_fm_rp_reply_terms`), and `fm_review_proof_ruling_authority` refuses a ruling whose entry's reason, residual risk, owner or follow-up is missing from the answer or differs from it (compared with case, runs of blanks and a final full stop set aside), at recording and at every merge check.
+  The Accepted line now shows the terms as the answer states them and the decision as the answer's place on the Bridge (`question #<n>, reply #<m> from <architect> on the Bridge`), never the ruling file's `Ruling:` link, kind or reference.
+  Decision: the answer's own lines, not a new Bridge field, because the Bridge record holds only the reply's text, and the existing `ACCEPT` line already ties scope to the answer the same way.
+  Test: `test_merge_shows_fixed_accepted_or_blocked` gets two refused rulings (an owner the answer does not state; an answer stating no terms) and its Accepted assertions are updated to the new line; the read-once and approval tests' answers now state their terms.
+  Version before: no record change (the ruling's `entry=` and `reply=`/`reply_sum=` are unchanged).
 
 ## Sessions
 
