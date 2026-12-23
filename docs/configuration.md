@@ -1829,6 +1829,7 @@ A request not picked up 30 minutes after delivery, or with no progress for two h
 To turn delivery off, change that line to `deliver off` or remove it: the scan keeps finding, recording and withdrawing requests and sends nothing, and every request is kept.
 Turning delivery back on sends each request that is still ready and not yet delivered, once.
 Removing the file stops the scan and leaves every request in place.
+`bin/fm-review-request.sh report` prints, for the newest ten requests, the time from ready to pickup by the reviewing mate, the requests never claimed, and any reviewer started past the first for one request; it only reads and is not part of any merge step.
 An invalid file is reported once and makes no requests until it is fixed.
 [`bin/fm-review-request-lib.sh`](../bin/fm-review-request-lib.sh) owns the file format, the request record and the readiness check, and [`bin/fm-review-request.sh`](../bin/fm-review-request.sh) owns the commands.
 

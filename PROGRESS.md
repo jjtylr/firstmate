@@ -90,7 +90,7 @@ Risk: data
 
 - [x] 1. Find or create one durable request
 - [x] 2. Claim, start, verdict and shared view
-- [ ] 3. Replay, figures, off switch, rollback
+- [x] 3. Replay, figures, off switch, rollback
 
 ## Notes
 
@@ -116,15 +116,24 @@ Risk: data
 - A withdrawn request that was sent or claimed tells the reviewing mate to stop.
 - Tried and failed: the real spawn refuses in the build host's copy, which has no git history, so the test runs the spawn from a copy of the code root with its own history. A config line granting the home publication did not help, because the history check comes first.
 
+### Item 3: what was built and decided
+
+- `bin/fm-review-request.sh report [--last <n>]` reads the records and the reviewing mate's jobs: per request the seconds from ready to delivered, to picked up (ready-to-dispatch) and to reviewer started, whether it was claimed, and how many reviewer jobs carry its key; then the median ready-to-dispatch time, unclaimed requests and duplicate starts. It only reads; nothing on the merge path calls it.
+- The shared fixtures moved to `tests/review-request-helpers.sh` so the replay suite uses the same homes and fake forge.
+- `tests/fm-review-request-replay.test.sh` replays each failure row through the real send, claim and spawn and prints one line per row with elapsed seconds, reviewer starts and final phase. The rollback case runs the previous version (the merge-base, 7c347c49) from `FM_REVIEW_REQUEST_OLD_ROOT`: its watcher sweep, wake drain and current-state read run cleanly over every record this version writes, and they change none of them. Without that variable the case says it was skipped; on the build host the job clones that commit first.
+- Still to come after the merge, by firstmate: turning the local route on, the first live handoff, and the figures over ten eligible builds (read with `report`).
+- Seen on the rehearsal: with eleven requests found at once, one delivery fell past the scan's 25-second budget and was claimed before a later pass sent it; the scan carries on next sweep, so nothing is lost, but a large backlog is delivered over several sweeps.
+
 ### Test runs
 
 - `tests/fm-review-request.test.sh`: 8 of 8 pass on the build host (bash 5.3), including the real watcher sweep and the real fm-send inbox.
+- After item 3: `tests/fm-review-request-replay.test.sh` 11 of 11 pass in 186 s with the previous version given; every row shows at most one reviewer start.
 - After item 2: 16 of 16 pass, including the real `bin/fm-spawn.sh` refusals and start, and lint on the review-request scripts and test is clean.
 - `tests/fm-pr-check-security.test.sh`: 92 of 92 pass after the ready-report reader moved (871 s on the build host).
 - `bin/fm-lint.sh` on the changed scripts and the new test: clean.
 - The build host refused runs for memory pressure for about 40 minutes of this session; runs went through once it cleared.
 
-- Last good commit: item 2.
+- Last good commit: item 3.
 - Stays out of `bin/fm-pr-merge.sh`, the session runner, the fix check, the outcome and acknowledgement path, `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-capacity.sh`. `bin/fm-spawn.sh` gets one small hook (item 2) and the PR names it.
 - Tests and lint run only on the build host through `bin/fm-offload.sh`, one at a time, under its load rule.
 - Build host quiet window: on 24 December from 07:15 to 08:30 UTC (1:15 to 2:30 AM Central) the build host is held for another project's deciding run, which needs its load under 2. Start no tests, pushes or other jobs on it that would still run at 07:45 UTC, and start none between 07:15 and 08:30 UTC. Stop nothing already running; editing and work elsewhere go on. The window ends by itself at 08:30 UTC, with no all-clear to wait for.

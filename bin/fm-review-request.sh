@@ -75,9 +75,20 @@
 # with their head, phase, owner, next action, times, guard and any missing
 # proof, plus each task whose last check found missing proof. It only reads.
 #
+# report [--last <n>] (main home) - the figures for the newest <n> requests by
+# ready time (default 10): for each, the seconds from ready to delivered, to
+# picked up (the ready-to-dispatch time) and to reviewer started, whether it
+# was ever claimed, and how many reviewer jobs in the reviewing mate's home
+# carry its key (an adopted job counts once); then the count, the median
+# ready-to-dispatch time, the unclaimed requests and the duplicate starts (each
+# start past the first). It only reads, and nothing on the merge path calls
+# it. The live first handoff and the figures over ten eligible builds are read
+# with it after the route is turned on in a live home.
+#
 # Usage: fm-review-request.sh scan
 #        fm-review-request.sh claim <key> <job-id> [--resolve]
 #        fm-review-request.sh show [<key> | --pr <url>]
+#        fm-review-request.sh report [--last <n>]
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -709,9 +720,63 @@ EOF_RECS
   [ "$shown" = 1 ] || echo "no review requests"
 }
 
+rr_starts() {  # <record>: reviewer jobs carrying the key in the reviewing mate's home
+  local rec=$1 rvhome meta job n=0 adopted
+  rvhome=$(rr_mate_home "$(rr_f "$rec" reviewer)") || { printf '0\n'; return 0; }
+  adopted=$(rr_f "$rec" adopted)
+  for meta in "$rvhome/state"/*.meta; do
+    [ -f "$meta" ] || continue
+    job=${meta##*/}
+    job=${job%.meta}
+    if rr_brief_names "$rvhome" "$job" "Review request: ${rec##*/}" \
+      || { [ "$adopted" = 1 ] && [ "$job" = "$(rr_f "$rec" claim_task)" ]; }; then
+      n=$((n + 1))
+    fi
+  done
+  printf '%s\n' "$n"
+}
+
+rr_since() {  # <record> <from-field> <to-field>: seconds, or -
+  local a b
+  a=$(rr_f "$1" "$2")
+  b=$(rr_f "$1" "$3")
+  if [ -n "$a" ] && [ -n "$b" ]; then printf '%s\n' "$((b - a))"; else printf -- '-\n'; fi
+}
+
+rr_report() {
+  local last=10 rec n=0 unclaimed=0 dups=0 starts dispatch times='' median claimed newest
+  case "${1:-}" in
+    '') ;;
+    --last) last=${2:-}; case "$last" in ''|*[!0-9]*|0) die "--last needs a positive number" ;; esac ;;
+    *) die "usage: fm-review-request.sh report [--last <n>]" ;;
+  esac
+  [ -d "$RR_DIR" ] || { echo "no review requests"; return 0; }
+  # The newest <last> requests by ready time.
+  newest=$(rr_records | while IFS= read -r rec; do printf '%s\t%s\n' "$(rr_f "$rec" ready_at)" "$rec"; done \
+    | sort -rn | head -n "$last" | cut -f2-)
+  printf 'request\tpull request\tphase\tready->delivered\tready->picked up\tready->reviewer started\tclaimed\tstarts\n'
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    n=$((n + 1))
+    starts=$(rr_starts "$rec")
+    [ "$starts" -le 1 ] || dups=$((dups + starts - 1))
+    claimed=yes
+    [ -n "$(rr_f "$rec" claim_task)" ] || { claimed=no; unclaimed=$((unclaimed + 1)); }
+    dispatch=$(rr_since "$rec" ready_at picked_up_at)
+    [ "$dispatch" = - ] || times="$times$dispatch"$'\n'
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${rec##*/}" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" phase)" \
+      "$(rr_since "$rec" ready_at delivered_at)" "$dispatch" "$(rr_since "$rec" ready_at reviewer_started_at)" "$claimed" "$starts"
+  done <<EOF_RECS
+$newest
+EOF_RECS
+  median=$(printf '%s' "$times" | sort -n | awk 'NF { a[++n] = $1 } END { if (!n) print "-"; else if (n % 2) print a[(n + 1) / 2]; else print int((a[n / 2] + a[n / 2 + 1]) / 2) }')
+  printf 'requests: %s\nmedian ready-to-dispatch seconds: %s\nunclaimed requests: %s\nduplicate starts: %s\n' "$n" "$median" "$unclaimed" "$dups"
+}
+
 case "${1:-}" in
+  report) shift; rr_report "$@" ;;
   scan) [ "$#" -eq 1 ] || die "usage: fm-review-request.sh scan"; rr_scan ;;
   claim) shift; { [ "$#" -ge 2 ] && [ "$#" -le 3 ]; } || die "usage: fm-review-request.sh claim <key> <job-id> [--resolve]"; rr_claim "$@" ;;
   show) shift; rr_show "$@" ;;
-  *) die "usage: fm-review-request.sh scan | claim <key> <job-id> [--resolve] | show [<key> | --pr <url>]" ;;
+  *) die "usage: fm-review-request.sh scan | claim <key> <job-id> [--resolve] | show [<key> | --pr <url>] | report [--last <n>]" ;;
 esac
