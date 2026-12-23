@@ -213,6 +213,100 @@ test_a_failed_report_leaves_its_alert_pending() {
   pass "a report the store cannot save leaves its alert pending, even when the acknowledgement names it"
 }
 
+# A copy of bin/ whose outcome store runs FM_TEST_BEFORE_APPEND before, and
+# FM_TEST_AFTER_APPEND after, the real append (each a shell snippet, its
+# output kept off stdout), so a case can end the grant or break the index
+# exactly while a report is between its checks.
+hook_bin() {
+  local bin="$TMP_ROOT/hook-bin"
+  if [ ! -d "$bin" ]; then
+    cp -R "$ROOT/bin" "$bin" || fail "fixture: could not copy bin/"
+    mv "$bin/fm-branch-outcome.sh" "$bin/fm-branch-outcome.real.sh"
+    cat > "$bin/fm-branch-outcome.sh" <<'SH'
+#!/usr/bin/env bash
+hook=
+[ "${1:-}" != append ] || hook=1
+[ -z "$hook" ] || [ -z "${FM_TEST_BEFORE_APPEND:-}" ] || eval "$FM_TEST_BEFORE_APPEND" >&2
+"${BASH_SOURCE[0]%/*}/fm-branch-outcome.real.sh" "$@"
+rc=$?
+[ -z "$hook" ] || [ -z "${FM_TEST_AFTER_APPEND:-}" ] || eval "$FM_TEST_AFTER_APPEND" >&2
+exit "$rc"
+SH
+    chmod +x "$bin/fm-branch-outcome.sh"
+  fi
+  printf '%s\n' "$bin"
+}
+
+# The grant ends while the report is saving: after save's checks passed and
+# before its outcome is appended. The outcome is kept but answers no alert,
+# nothing binds it, and the alert stays queued through every acknowledgement,
+# including one under the next grant that names the report.
+test_a_grant_ending_during_the_save_leaves_the_alert_pending() {
+  local dir out rc=0 bin id
+  dir=$(make_case grant-ends-mid-save)
+  bin=$(hook_bin)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  branch_drain "$dir"
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=g1.1 \
+    FM_TEST_BEFORE_APPEND="FM_STATE_OVERRIDE='$dir/state' '$ROOT/bin/fm-wake-grant.sh' release g1" \
+    "$bin/fm-branch-report.sh" --task alpha --verdict routine --summary "saved as the grant ended" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a report whose grant ended during its save must fail: $out"
+  assert_contains "$out" "answers no alert" "the failure must say the saved outcome answers no alert"
+  [ ! -e "$dir/state/.branch-eligible-rows" ] || fail "fixture: the grant did not end during the save"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the outcome saved as the grant ended must be kept in the store"
+  [ -z "$(index_lines "$dir" saved)$(index_lines "$dir" cover)" ] || fail "an outcome saved after its grant ended was bound: $(cat "$dir/state/.wake-report-index")"
+  id=$(index_lines "$dir" reserve | cut -f3)
+  rc=0
+  out=$(branch_ack "$dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "the acknowledgement under the ended grant succeeded: $out"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert cleared after its grant ended during the save"
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  branch_drain "$dir"
+  assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "an outcome saved after its grant ended must not read as answering the alert"
+  rc=0
+  out=$(branch_ack "$dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "the next grant's acknowledgement naming the late report succeeded: $out"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the next grant's acknowledgement cleared the alert by the late report"
+  pass "a grant ending during the save keeps the outcome, binds nothing, and leaves the alert pending"
+}
+
+# The report fails after its verdict is written: the outcome is in the store,
+# but its saved line cannot be recorded. The report says so and not to report
+# again; the alert stays queued, the acknowledgement naming the report
+# consumes nothing, and the drain shows it as an uncertain report. Once the
+# index can be written again, the next reader finishes the save by its id and
+# the same acknowledgement clears the alert once.
+test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending() {
+  local dir out rc=0 bin id
+  dir=$(make_case fails-after-verdict)
+  bin=$(hook_bin)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  branch_drain "$dir"
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=g1.1 \
+    FM_TEST_AFTER_APPEND="chmod 0400 '$dir/state/.wake-report-index'" \
+    "$bin/fm-branch-report.sh" --task alpha --verdict routine --summary "verdict written, save unrecorded" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a report whose save cannot be recorded must fail: $out"
+  assert_contains "$out" "do not report it again" "the failure must say not to report again"
+  assert_not_contains "$out" "nothing recorded" "the failure must not claim nothing was recorded"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the verdict must be in the store"
+  [ -z "$(index_lines "$dir" saved)$(index_lines "$dir" cover)" ] || fail "fixture: the save was recorded"
+  id=$(index_lines "$dir" reserve | cut -f3)
+  rc=0
+  out=$(branch_drain_and_ack "$dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "the acknowledgement naming an unrecorded save succeeded: $out"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert cleared although its save was never recorded"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "the drain must show the unrecorded report as uncertain"
+  chmod 0600 "$dir/state/.wake-report-index"
+  rc=0
+  out=$(branch_drain_and_ack "$dir" "$id") || rc=$?
+  expect_code 0 "$rc" "once the index is writable, the acknowledgement naming the report must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the finished report's alert stayed queued"
+  [ "$(store_rows "$dir")" = 1 ] || fail "finishing the report saved a second outcome"
+  pass "a report failing after its verdict is written leaves the alert pending until its save is recorded by id"
+}
+
 test_a_stale_grant_binds_nothing() {
   local dir out rc=0 token_a reserved id
   dir=$(make_case stale-grant)
@@ -582,6 +676,26 @@ test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse() {
   out=$(FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" FM_SUPERVISION_ACTOR=branch FM_LEASE_HOLDER_PID=$$ \
     bash -c '. "$1/bin/fm-lease-lib.sh" && fm_lease_guard alpha "steer (fm-send)"' guard "$ROOT" 2>&1) || rc=$?
   expect_code 6 "$rc" "a branch action on a task main holds must be refused: $out"
+  [ -z "$(index_lines "$dir" acted)" ] || fail "a refused action was recorded against the alert"
+  # The report-and-acknowledgement flow keeps that lease check: the branch may
+  # still report and acknowledge alpha's alert, which touches neither main's
+  # lease nor its refusal, and the alert clears only after its report is saved.
+  cp "$dir/state/.lease-alpha" "$dir/lease.before" || fail "fixture: main holds no lease file"
+  rc=0
+  branch_drain_and_ack "$dir" >/dev/null || rc=$?
+  expect_code 1 "$rc" "with main holding the task, an acknowledgement naming no report must still refuse"
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "the refused acknowledgement cleared the alert main's task holds"
+  id=$(report_id "$dir" g2 --task alpha --verdict routine --summary "alpha is main's; left alone")
+  rc=0
+  out=$(branch_ack "$dir" "$id") || rc=$?
+  expect_code 0 "$rc" "the acknowledgement naming the saved report must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the reported alert stayed queued: $(queued_seqs "$dir")"
+  cmp -s "$dir/lease.before" "$dir/state/.lease-alpha" || fail "the report or acknowledgement changed main's lease"
+  rc=0
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" FM_SUPERVISION_ACTOR=branch FM_LEASE_HOLDER_PID=$$ \
+    bash -c '. "$1/bin/fm-lease-lib.sh" && fm_lease_guard alpha "steer (fm-send)"' guard "$ROOT" 2>&1) || rc=$?
+  expect_code 6 "$rc" "after the report and acknowledgement, a branch action on main's task must still be refused: $out"
   # Claim: main already holds a row, so a branch grant over it is refused.
   append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
   printf '3\n' > "$dir/state/.main-eligible-rows"
@@ -591,8 +705,8 @@ test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse() {
   expect_code 3 "$rc" "a grant over a row main claimed must be refused"
   rm -f "$dir/state/.main-eligible-rows"
 
-  [ "$(queued_seqs "$dir")" = "2 3" ] || fail "refused attempts changed the queue: $(queued_seqs "$dir")"
-  pass "the existing claim, lease, actor, turn and recovery checks still refuse, and refused attempts save or clear nothing"
+  [ "$(queued_seqs "$dir")" = 3 ] || fail "refused attempts changed the queue: $(queued_seqs "$dir")"
+  pass "the existing claim, lease, actor, turn and recovery checks still refuse through the report and acknowledgement, and refused attempts save or clear nothing"
 }
 
 test_acknowledgement_without_a_saved_report_keeps_the_alert
@@ -600,6 +714,8 @@ test_an_unknown_report_id_consumes_nothing
 test_one_report_clears_only_the_alerts_it_names
 test_a_failed_report_leaves_its_alert_pending
 test_a_stale_grant_binds_nothing
+test_a_grant_ending_during_the_save_leaves_the_alert_pending
+test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending
 test_an_alert_arriving_after_the_grant_survives
 test_a_report_binds_only_its_own_task_and_grant
 test_an_unscoped_grant_still_binds_only_the_reported_task

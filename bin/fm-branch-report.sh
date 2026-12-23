@@ -35,8 +35,8 @@
 # record ($STATE/.supervision-host-turn), so a report typed after its turn
 # ended, or from any other shell, is refused. Exit codes: 0 recorded, 1 the
 # store refused or failed (nothing recorded), or the outcome was recorded but
-# answers no alert (they stay queued; the message says so and not to report
-# again), 2 usage, 3 refused (actor, turn, scope, or alert binding; nothing
+# is not bound to its alerts (they stay queued; the message says so and not to
+# report again), 2 usage, 3 refused (actor, turn, scope, or alert binding; nothing
 # recorded).
 #
 # A non-silent row an away turn recorded after the captain returned (the turn
@@ -155,7 +155,7 @@ set -- --task "$TASK" --verdict "$VERDICT" --summary "$SUMMARY" --silent "$SILEN
 [ -z "$WAKE" ] || set -- "$@" --wake "$WAKE"
 if ! SEQ=$("$SCRIPT_DIR/fm-wake-grant.sh" save "$ID" --actor branch --launch "$TURN" -- "$@"); then
   if [ -n "$SEQ" ]; then
-    echo "recorded seq $SEQ as report $ID, but it answers no alert; do not report it again" >&2
+    echo "recorded seq $SEQ as report $ID, but it is not bound to its alerts, so they stay queued; do not report it again" >&2
   else
     echo "outcome store append failed (nothing recorded)" >&2
   fi

@@ -3032,6 +3032,82 @@ EOF
   pass "Pi branch: two alerts need a report each, one report binds only its alert, and a report the store cannot save leaves its alert pending"
 }
 
+# Report before acknowledgement on the Pi path when the grant ends before the
+# report: the branch's direct acknowledgement through Pi's bash tool is
+# refused, the grant then ends (its owner released it), Pi's fm_branch_report
+# is refused before anything is saved, and every acknowledgement Pi's bash tool
+# runs afterwards - as printed, or naming a report id - consumes nothing, so
+# the alert stays queued for the next wake.
+test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending() {
+  local repo home out status
+  repo="$TMP_ROOT/report-ended-grant-root"
+  home="$TMP_ROOT/report-ended-grant-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { dispatch, fire, home, realRoot, defaultSessionCtx }; })()`);
+const { dispatch, fire, home, realRoot, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const store = `${home}/state/branch-outcomes.jsonl`;
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+const stored = () => (existsSync(store) ? readFileSync(store, "utf8").trim().split("\n").filter(Boolean).length : 0);
+let done = false;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*)$/m);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  const direct = await bash.execute("ack-direct", { command: ack[1] }, undefined, undefined, {});
+  if (!direct.isError || !direct.details.stderr.includes("names no saved report")) {
+    throw new Error(`a direct acknowledgement with no saved report was not refused: ${JSON.stringify(direct.details)}`);
+  }
+  if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("the refused direct acknowledgement cleared the alert");
+  // The grant ends under the branch: its owner releases it.
+  const generation = readFileSync(`${home}/state/.branch-eligible-owner`, "utf8").split("\n")[3];
+  const released = spawnSync("bash", [`${realRoot}/bin/fm-wake-grant.sh`, "release", generation], {
+    encoding: "utf8", env: { ...process.env, FM_HOME: home, FM_STATE_OVERRIDE: `${home}/state` },
+  });
+  if (released.status !== 0) throw new Error(`fixture: the grant release failed: ${released.stderr}`);
+  const late = await report.execute("report", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
+  if (!late.isError || !late.content[0].text.includes("no longer current")) {
+    throw new Error(`a report under an ended grant was not refused: ${JSON.stringify(late)}`);
+  }
+  if (stored() !== 0) throw new Error("a report under an ended grant saved an outcome");
+  const after = await bash.execute("ack-after", { command: ack[1] }, undefined, undefined, {});
+  if (!after.isError) throw new Error(`an acknowledgement under the ended grant succeeded: ${JSON.stringify(after.details)}`);
+  const named = await bash.execute("ack-named", { command: `${ack[1]} --report ${"a".repeat(32)}` }, undefined, undefined, {});
+  if (!named.isError) throw new Error(`an acknowledgement naming a report id under the ended grant succeeded: ${JSON.stringify(named.details)}`);
+  if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("an acknowledgement under the ended grant cleared the alert");
+  done = true;
+};
+await fire("session_start", {}, defaultSessionCtx);
+const offer = dispatch("signal: report under an ended grant");
+if (!offer.accepted) throw new Error("eligible wake was not accepted");
+await offer.settlement.catch(() => {});
+if (!done) throw new Error("the branch prompt never finished");
+if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error(`the unreported alert left the queue: ${queued()}`);
+if (stored() !== 0) throw new Error(`an outcome was saved: ${stored()}`);
+process.exit(0);
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "on Pi, a report under an ended grant must save nothing and leave its alert queued: $out"
+  pass "Pi branch: a direct acknowledgement is refused, and a report under an ended grant saves nothing while every acknowledgement leaves the alert queued"
+}
+
 test_settled_branch_prompt_releases_unacknowledged_grant() {
   local repo home out status
   repo="$TMP_ROOT/settled-grant-root"
@@ -6532,6 +6608,7 @@ test_branch_predrain_recheck_excludes_new_main_owned_row_without_deferring_eligi
 test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
 test_pi_branch_acknowledgement_requires_a_saved_report
 test_pi_branch_two_alerts_and_a_failed_report
+test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending
 test_settled_branch_prompt_releases_unacknowledged_grant
 test_post_construction_provider_error_falls_back_latches_and_recovers_on_cooldown
 test_selection_change_does_not_corrupt_inflight_provider_state

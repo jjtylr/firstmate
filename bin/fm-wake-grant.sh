@@ -508,7 +508,11 @@ EOF
     if [ -n "$record" ] && [ "${record##*	}" = "$seq" ]; then
       : # Another reader finished this save while it was being appended.
     elif [ -n "$live" ] && [ "$live" = "$r_token" ] && [ "${record##*	}" = - ]; then
-      index_append saved "$id" "$seq" || { echo "outcome $seq was saved, but report $id could not be recorded as saved; do not report it again" >&2; exit 1; }
+      index_append saved "$id" "$seq" || {
+        echo "outcome $seq was saved, but report $id could not be recorded as saved, so its alerts stay queued until a later reader records it; do not report it again" >&2
+        printf '%s\n' "$seq"
+        exit 1
+      }
     else
       echo "outcome $seq was saved, but the wake grant report $id was reserved under ended first, so it answers no alert and its alerts stay queued; do not report it again" >&2
       printf '%s\n' "$seq"

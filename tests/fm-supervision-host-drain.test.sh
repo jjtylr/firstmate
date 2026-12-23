@@ -679,6 +679,16 @@ test_report_before_ack_keeps_main_outcomes_and_silence() {
   assert_grep '"summary":"gamma unchanged","silent":true' "$state/branch-outcomes.jsonl" "the silent outcome must stay in the store"
   ack_drain_err "$state" "$home/main.err" >/dev/null 2>&1 || fail "main's acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "main's acknowledgement left rows: $(cat "$state/.wake-queue")"
+  # Neither the branch's acknowledgement nor main's wake acknowledgement
+  # processes the escalation: it reaches main again until main acknowledges
+  # processing it, the visible routine outcome is not repeated, and the silent
+  # one never appears.
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
+  assert_contains "$drained" "alpha: PR ready for review" "an unprocessed escalation must reach main again on its next drain"
+  assert_contains "$drained" "run bin/fm-branch-outcome.sh mark-processed --through 1" "the escalation must still wait for main's processing acknowledgement"
+  assert_not_contains "$drained" "beta steered back on task" "a visible routine outcome is listed once"
+  assert_not_contains "$drained" "gamma unchanged" "a silent routine outcome must never be presented"
+  [ "$(jq -s 'length' "$state/branch-outcomes.jsonl")" = 3 ] || fail "the store must keep all three outcomes"
   FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" mark-processed --through 1 >/dev/null 2>&1 \
     || fail "main's processing acknowledgement of the escalation was refused"
   drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
