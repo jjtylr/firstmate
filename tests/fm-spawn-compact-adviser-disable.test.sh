@@ -224,6 +224,96 @@ test_launch_exports_task_inbox() {
   pass "ship and secondmate launches export their absolute steering inbox as FM_TASK_INBOX"
 }
 
+# bin/fm-task-status.sh binds a worker's status line to its launch, so a ship
+# launch must hand its agent the task record's own spawn_gen as FM_TASK_LAUNCH,
+# through the cleared allowlist environment too; a secondmate gets none.
+test_launch_exports_task_launch_token() {
+  local kind rec id sm out status seen want
+  for kind in ship secondmate; do
+    id="launch-token-$kind-a1"
+    rec=$(make_case "launch-token-$kind" codex "$id")
+    read_case "$rec"
+    : > "$HOME_DIR/config/launch-env-allowlist"
+    if [ "$kind" = ship ]; then
+      out=$(run_case_spawn "$id" "$PROJ_DIR" --mode no-mistakes --yolo off)
+    else
+      sm="$CASE_DIR/secondmate-home"
+      mkdir -p "$sm/bin" "$sm/data"
+      printf '# Firstmate\n' > "$sm/AGENTS.md"
+      printf '%s\n' "$id" > "$sm/.fm-secondmate-home"
+      printf 'charter for %s\n' "$id" > "$sm/data/charter.md"
+      printf '%s\n' 'projects/' 'state/' 'data/' 'config/' '.no-mistakes/' > "$sm/.gitignore"
+      git -C "$sm" init -q -b main
+      out=$(run_case_spawn "$id" "$sm" --secondmate)
+    fi
+    status=$?
+    expect_code 0 "$status" "$kind spawn should succeed: $out"
+    install_env_probe "$FAKEBIN_DIR" codex FM_TASK_LAUNCH
+    seen=$(emitted_launch_env "$FAKEBIN_DIR" "$LAUNCH_LOG") \
+      || fail "$kind: the emitted launch failed to run"
+    want='unset'
+    [ "$kind" = secondmate ] || want=$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")
+    [ -n "$want" ] || fail "the ship task record carries no spawn_gen"
+    assert_equals "$want" "$seen" \
+      "a $kind agent must start with FM_TASK_LAUNCH set to its own launch token (or none for a secondmate)"
+  done
+  pass "a ship launch exports its task record's spawn_gen as FM_TASK_LAUNCH; a secondmate gets none"
+}
+
+# The status command a generated ship or scout brief renders, run by the agent
+# an actual launch starts: the launch must supply the same task and launch ids
+# the command binds to, so the line is written with nothing typed by hand.
+fill_brief() {  # <brief>: fill the two placeholders a scaffold leaves for firstmate
+  sed -i.bak -e 's/{TASK}/Exercise the status command./' -e 's/{FIRSTMATE_SPEC}/None./' "$1" && rm -f "$1.bak"
+}
+
+test_launch_runs_its_brief_status_command() {
+  local kind rec id out status cmd seen line
+  for kind in ship scout; do
+    id="status-cmd-$kind-a1"
+    rec=$(make_case "status-cmd-$kind" codex)
+    read_case "$rec"
+    : > "$HOME_DIR/config/launch-env-allowlist"
+    if [ "$kind" = ship ]; then
+      FM_HOME="$HOME_DIR" FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
+        FM_CONFIG_OVERRIDE="$HOME_DIR/config" "$ROOT/bin/fm-brief.sh" "$id" demo --mode no-mistakes >/dev/null 2>&1 \
+        || fail "ship scaffold failed"
+      fill_brief "$HOME_DIR/data/$id/brief.md"
+      out=$(run_case_spawn "$id" "$PROJ_DIR" --mode no-mistakes --yolo off)
+    else
+      FM_HOME="$HOME_DIR" FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
+        FM_CONFIG_OVERRIDE="$HOME_DIR/config" "$ROOT/bin/fm-brief.sh" "$id" --scout >/dev/null 2>&1 \
+        || fail "scout scaffold failed"
+      fill_brief "$HOME_DIR/data/$id/brief.md"
+      out=$(run_case_spawn "$id" "$PROJ_DIR" --scout)
+    fi
+    status=$?
+    expect_code 0 "$status" "$kind spawn should succeed: $out"
+    # shellcheck disable=SC2016 # Match literal backticks in the launched brief.
+    cmd=$(sed -n 's/^   `\(.*fm-task-status\.sh.*\)`$/\1/p' "$HOME_DIR/data/$id/launch-brief.md")
+    [ -n "$cmd" ] || fail "the $kind launch brief carries no status command"
+    cmd=${cmd//\{state\}/working}
+    cmd=${cmd//\{one short line\}/launched agent reported}
+    printf '%s\n' "$cmd" > "$CASE_DIR/status-cmd.sh"
+    cat > "$FAKEBIN_DIR/codex" <<SH
+#!/bin/sh
+printf '%s|%s\\n' "\${FM_TASK_ID-unset}" "\${FM_TASK_LAUNCH-unset}" > "$CASE_DIR/ids"
+exec bash "$CASE_DIR/status-cmd.sh"
+SH
+    chmod +x "$FAKEBIN_DIR/codex"
+    seen=$(emitted_launch_env "$FAKEBIN_DIR" "$LAUNCH_LOG" 2>&1) \
+      || fail "$kind: the launched agent's status command failed: $seen"
+    assert_equals "$id|$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")" "$(cat "$CASE_DIR/ids")" \
+      "a $kind launch must hand its agent the task id and launch token the command binds to"
+    line=$(cat "$HOME_DIR/state/$id.status" 2>/dev/null)
+    case "$line" in
+      "working [at="*"]: launched agent reported") ;;
+      *) fail "the $kind launch's own status command wrote the wrong line: $line" ;;
+    esac
+  done
+  pass "ship and scout launches supply the ids their brief's status command binds to, and it records the line"
+}
+
 # A shared tmux session or pane-owning daemon may carry another home's FM_HOME
 # (or none at all), so every launch must export FM_HOME into both the pane shell
 # and the launch command: ships and scouts get the spawner's active home, which
@@ -544,6 +634,8 @@ test_ship_allowlist_enabled
 test_launch_command_carries_the_switch_without_the_pane_export
 test_secondmate_launch
 test_launch_exports_task_inbox
+test_launch_exports_task_launch_token
+test_launch_runs_its_brief_status_command
 test_launch_exports_active_home
 test_relaunch_rebuilds_the_switch
 test_sourced_launch_file_sets_each_pane_variable_under_its_condition

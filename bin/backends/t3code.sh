@@ -14,7 +14,7 @@
 # T3 sets environment variables per provider instance, never per thread, so
 # every fact firstmate would export in a pane shell before launch (GOTMPDIR,
 # COMPACT_ADVISER_DISABLE, FM_TASK_INBOX, the Git hook override, optional
-# LAVISH_AXI_HOST, FM_TASK_ID, TRACEPARENT,
+# LAVISH_AXI_HOST, FM_TASK_ID, FM_TASK_LAUNCH, TRACEPARENT,
 # and a secondmate's FM_* launch prefix) travels
 # instead as per-directory harness config that bin/fm-spawn.sh writes into the
 # launch directory before the first turn: `.claude/settings.local.json` `env`

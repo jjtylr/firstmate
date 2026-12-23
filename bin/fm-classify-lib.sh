@@ -834,8 +834,15 @@ status_event_recorded() {  # <status-file> <new-status-line>
 # statement of the status-fold contract that fixes this - a needs-decision/blocked
 # line OPENS a keyed decision, and an explicit resolution or a verified
 # captain-held backlog transfer referencing that key CLOSES it.
-# Ship/scout terminal declarations supersede stale log decisions; a secondmate's
-# terminal event may describe other work and cannot close an unrelated decision.
+# Ship/scout terminal declarations supersede stale log decisions. One carrying
+# the "[closes=own]" head tag (FM_CLASSIFY_CLOSES_OWN_TAG, which
+# bin/fm-task-status.sh writes on every done and failed) closes only the task's
+# own, never a decision a supervisor raised about the task (the reserved
+# namespaces _fm_decision_key_own names); one without it, which every older
+# recipe and every line written before that tag existed carries, keeps the
+# earlier meaning and closes all of them, so a decision a past completion
+# settled stays settled. A secondmate's terminal event may describe other work
+# and cannot close an unrelated decision.
 # Who WRITES the closing line is owned elsewhere: the answering firstmate closes
 # at answer time through fm-send's --resolve-key (bin/fm-send.sh header), and a
 # worker self-closes only a blocker that cleared without an answer (bin/fm-brief.sh
@@ -1133,6 +1140,8 @@ _fm_decision_fold_emit() {  # <value> [<out-var>]
 
 # Classify what ONE status line does to an open set, without reading or
 # rewriting the set: _FM_FOLD_ACTION becomes none, clear (drop every record),
+# clear-own (a terminal line with the [closes=own] tag: drop every record the
+# task raised itself, keeping supervisor-raised ones per _fm_decision_key_own),
 # open (replace _FM_FOLD_KEY's record with one appended last), or close (drop
 # _FM_FOLD_KEY's record); an open or close also sets _FM_FOLD_KEY,
 # _FM_FOLD_VERB and _FM_FOLD_NOTE. Callers declare those four names local.
@@ -1170,7 +1179,11 @@ _fm_decision_fold_action() {  # <status-line> <resolve-verb> <held-verb> <kind>
   case "$__fm_fa_unstamped" in
     *:*)
       case "$_FM_FOLD_VERB:$4" in
-        done:ship|done:scout|failed:ship|failed:scout) _FM_FOLD_ACTION=clear; return 0 ;;
+        done:ship|done:scout|failed:ship|failed:scout)
+          _FM_FOLD_ACTION=clear
+          case "${__fm_fa_unstamped%%:*}" in *"$FM_CLASSIFY_CLOSES_OWN_TAG"*) _FM_FOLD_ACTION=clear-own ;; esac
+          return 0
+          ;;
       esac
       ;;
   esac
@@ -1199,6 +1212,16 @@ _fm_decision_fold_line() {  # <open-set> <status-line> <resolve-verb> <held-verb
   key=$_FM_FOLD_KEY verb=$_FM_FOLD_VERB note=$_FM_FOLD_NOTE
   case "$_FM_FOLD_ACTION" in
     clear) _fm_decision_fold_emit '' "$out"; return 0 ;;
+    clear-own)
+      local kept='' rec
+      while IFS= read -r rec; do
+        [ -n "$rec" ] || continue
+        _fm_decision_key_own "${rec%%$'\t'*}" && continue
+        kept="${kept}${rec}"$'\n'
+      done <<EOF
+$open
+EOF
+      _fm_decision_fold_emit "$kept" "$out"; return 0 ;;
     open)
       if [ "$timed" = timed ]; then
         # The timed view adds emission-time and deferral-date columns, without
@@ -1274,6 +1297,12 @@ status_open_decisions() {  # <status-file> [<kind>]
     _fm_decision_fold_action "$line" "$resolve" "$held" "$kind"
     case "$_FM_FOLD_ACTION" in
       clear) __fm_sod_keys=(); __fm_sod_recs=() ;;
+      clear-own)
+        for i in ${__fm_sod_keys[@]+"${!__fm_sod_keys[@]}"}; do
+          _fm_decision_key_own "${__fm_sod_keys[i]}" || continue
+          unset "__fm_sod_keys[i]" "__fm_sod_recs[i]"
+        done
+        ;;
       open|close)
         for i in ${__fm_sod_keys[@]+"${!__fm_sod_keys[@]}"}; do
           [ "${__fm_sod_keys[i]}" = "$_FM_FOLD_KEY" ] || continue
@@ -1330,6 +1359,8 @@ status_own_open_decisions() {  # <status-file>
 
 # 0 when the task raised <key> about its own work: none of the supervisor-side
 # prefixes status_own_open_decisions documents above leads it.
+FM_CLASSIFY_CLOSES_OWN_TAG='[closes=own]'
+
 _fm_decision_key_own() {  # <key>
   local prefix
   for prefix in ${FM_CLASSIFY_RESERVED_KEY_PREFIXES:-$FM_CLASSIFY_RESERVED_KEY_PREFIXES_DEFAULT} remote-reply-continuity- captain-hold-; do
@@ -1614,10 +1645,15 @@ _fm_open_decisions_cursor_path() {  # <status-file>
 # malformed worker stamp whose colons used to pose as the head/note separator
 # no longer opens or closes anything; cursors folded under that reading are
 # discarded.
+# 10: a terminal line with the [closes=own] tag keeps a supervisor-raised
+# decision open (a completion closes only the task's own); a terminal line
+# without it still closes every decision, so old history folds as before, and
+# cursors are rebuilt only so a version that never knew the tag (and cleared
+# on it) cannot leave its reading behind.
 # Version 4 was already spent on the bracketed-tag parser change above, and a
 # cursor persisted under that reading predates this one, so it must still be
 # discarded and rebuilt from byte 0 under the new reading.
-FM_OPEN_DECISIONS_FOLD_VERSION=9
+FM_OPEN_DECISIONS_FOLD_VERSION=10
 
 # Portable device:inode identity for the rotation/recreation check below.
 _fm_open_decisions_file_ident() {  # <file> -> strongest available identity

@@ -130,7 +130,7 @@ Firstmate's status reader ignores the tag, so a tagged line is the same event wi
 The ledger writes these waits itself, by the status reader's own opening and closing rules, so a reader never works them out from `task.status` records:
 
 - A `needs-decision` or `blocked` line opens a wait under the line's key, `default` when it states none, on its tag or else `firstmate`.
-  A `resolved` or `captain-held` line with that key closes it, and so does a ship's or scout's `done` or `failed` line, which closes every one.
+  A `resolved` or `captain-held` line with that key closes it, and so does a ship's or scout's `done` or `failed` line, which closes every one; a `done` or `failed` written by the worker's status command (`bin/fm-task-status.sh`, which tags it `[closes=own]`) closes only the ones the task raised itself, so a decision a supervisor raised about the task stays open.
   A decision another home relayed into this log, such as a second mate's captain hold, opens nothing here.
 - A `paused` line opens the wait `fm:pause` on its tag, or else `unstated`.
   The task's next status event closes it, except a `resolved` line for another key.
