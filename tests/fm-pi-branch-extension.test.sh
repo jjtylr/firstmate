@@ -3032,6 +3032,243 @@ EOF
   pass "Pi branch: two alerts need a report each, one report binds only its alert, and a report the store cannot save leaves its alert pending"
 }
 
+# The architect's three replay tests on the Pi path (fm_branch_report and Pi's
+# bash tool), each beside its case with one fact changed. One home, one alert
+# for branch-driver, and up to two branch prompts over the same queued row: the
+# first ends without acknowledging, and Pi's settlement releases its grant
+# (retiring every report under it with nothing saved); the second, on a new
+# grant, drains
+# and runs its printed acknowledgement. Variants:
+#   save-ack     the first prompt saves its report through fm_branch_report;
+#                the second shows the alert REPORTED and clears it once, the
+#                consumed line naming both tokens
+#   save-late    (changed fact) the first prompt only reserves; its outcome
+#                lands after the grant ended: late, the alert stays queued
+#   remap-other  the first prompt saves, then its grant is republished with
+#                the row mapped to another task: uncertain, stays queued
+#   remap-same   (changed fact) the republish is byte-identical: it clears once
+#   blind        the first prompt reserves and appends its tagged outcome with
+#                no saved mark, and the store is unreadable when the grant
+#                ends: late, the alert stays queued
+#   sees         (changed fact) the store is readable at the grant's end: the
+#                saved mark comes first and the second prompt clears it once
+pi_replay_case() {  # <name> <variant>
+  local repo home
+  repo="$TMP_ROOT/pi-replay-$1-root"
+  home="$TMP_ROOT/pi-replay-$1-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" VARIANT="$2" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { bus, makeOffer, fire, home, realRoot, outcomeScript, defaultSessionCtx }; })()`);
+const { bus, makeOffer, fire, home, realRoot, outcomeScript, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, writeFileSync, existsSync, renameSync, mkdirSync, rmdirSync } = await import("node:fs");
+const variant = process.env.VARIANT;
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const state = `${home}/state`;
+const store = `${state}/branch-outcomes.jsonl`;
+const grantScript = (args) => spawnSync("bash", [`${realRoot}/bin/fm-wake-grant.sh`, ...args], {
+  encoding: "utf8", env: { ...process.env, FM_HOME: home, FM_STATE_OVERRIDE: state },
+});
+const indexLines = () => (existsSync(`${state}/.wake-report-index`) ? readFileSync(`${state}/.wake-report-index`, "utf8") : "")
+  .split("\n").filter(Boolean).map((line) => line.split("\t"));
+const lineOf = (kind, id) => indexLines().findIndex((f) => f[0] === "fm-wake-report-v1" && f[1] === kind && f[2] === id);
+// Rule (b): a saved mark, and no closing line for the report before it (a
+// saved report gets no closing line when its grant ends).
+const savedBeforeAnyClosing = (id) => {
+  const saved = lineOf("saved", id);
+  const closing = ["retired", "superseded", "late"].map((k) => lineOf(k, id)).filter((n) => n >= 0);
+  return saved >= 0 && closing.every((n) => n > saved);
+};
+const queued = () => (existsSync(`${state}/.wake-queue`) ? readFileSync(`${state}/.wake-queue`, "utf8") : "");
+const outcomes = () => (existsSync(store) ? readFileSync(store, "utf8").trim().split("\n").filter(Boolean).length : 0);
+const ackOf = (drained) => drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*)$/m)?.[1];
+const liveGeneration = () => readFileSync(`${state}/.branch-eligible-owner`, "utf8").split("\n")[3];
+
+let prompt = 0;
+let reportId = null;
+let firstToken = null;
+let second = null;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  prompt += 1;
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = ackOf(drained);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  const generation = liveGeneration();
+  const token = grantScript(["token", generation]).stdout.trim();
+  if (prompt === 1) {
+    firstToken = token;
+    if (variant === "save-ack" || variant === "remap-other" || variant === "remap-same") {
+      const out = await report.execute("report", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
+      if (out.isError) throw new Error(`the report failed: ${JSON.stringify(out)}`);
+      reportId = out.content[0].text.match(/--report ([0-9a-f]{32})/)?.[1];
+      if (!reportId) throw new Error(`the report named no id: ${JSON.stringify(out)}`);
+      if (variant === "save-ack") return;
+      const record = readFileSync(`${state}/.branch-eligible-row-tasks`, "utf8").split("\n").filter(Boolean);
+      const scoped = record[0].split("\t")[1] === "1";
+      const rows = record.slice(1).map((line) => line.split("\t"))
+        .map((f) => (variant === "remap-other" ? `${f[0]}=other-task` : (f[1] === "-" ? f[0] : `${f[0]}=${f[1]}`)));
+      const published = grantScript(["publish", generation, ...(scoped ? [] : ["--unscoped"]), ...rows]);
+      if (published.status !== 0) throw new Error(`fixture: the republish failed: ${published.stderr}`);
+      const now = grantScript(["token", generation]).stdout.trim();
+      const again = await bash.execute("drain-again", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+      const ackAgain = ackOf(again);
+      if (!ackAgain) throw new Error(`the second drain printed no acknowledgement: ${again.details.stderr}`);
+      if (variant === "remap-other") {
+        if (now === firstToken) throw new Error("another mapping must get a new token");
+        if (!savedBeforeAnyClosing(reportId)) {
+          throw new Error(`the saved mark must stand before any closing line: ${JSON.stringify(indexLines())}`);
+        }
+        if (!again.details.stdout.includes(`UNCERTAIN REPORT: row 1 had a report saved as outcome 1 (report ${reportId}) for task branch-driver, not confirmed`)) {
+          throw new Error(`the remapped row must show its old report as unconfirmed: ${again.details.stdout}`);
+        }
+        if (again.details.stdout.includes("REPORTED: row 1 is")) throw new Error("the old task's report answered the remapped row");
+        if (ackAgain.includes("--report")) throw new Error(`no report answers the remapped row: ${ackAgain}`);
+        const refused = await bash.execute("ack", { command: `${ackAgain} --report ${reportId}` }, undefined, undefined, {});
+        if (!refused.isError) throw new Error(`an acknowledgement naming the old task's report consumed: ${JSON.stringify(refused.details)}`);
+        if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("the remapped row left the queue");
+      } else {
+        if (now !== firstToken) throw new Error("an identical republish must keep the token");
+        if (lineOf("superseded", reportId) >= 0) throw new Error("an identical republish superseded the report");
+        if (!again.details.stdout.includes(`REPORTED: row 1 is already answered by saved outcome 1 (report ${reportId})`)) {
+          throw new Error(`under the same token the row must stay answered: ${again.details.stdout}`);
+        }
+        const cleared = await bash.execute("ack", { command: ackAgain }, undefined, undefined, {});
+        if (cleared.isError) throw new Error(`the answered row was not cleared: ${JSON.stringify(cleared.details)}`);
+      }
+      return;
+    }
+    const reserved = grantScript(["reserve", "--grant", token, "--task", "branch-driver", "--actor", "branch", "--launch", `pi:${generation}`]);
+    if (reserved.status !== 0) throw new Error(`fixture: the reservation failed: ${reserved.stderr}`);
+    reportId = reserved.stdout.trim().split(" ")[0];
+    if (variant !== "save-late") {
+      outcomeScript(["append", "--task", "branch-driver", "--verdict", "routine", "--summary", "worker healthy", "--report", reportId]);
+    }
+    if (variant === "blind") {
+      renameSync(store, `${store}.real`);
+      mkdirSync(store);
+    }
+    return;
+  }
+  const named = variant === "save-late" || variant === "blind" ? ` --report ${reportId}` : "";
+  second = {
+    token,
+    drain: drained.details.stdout,
+    ackLine: ack,
+    ack: await bash.execute("ack", { command: `${ack}${named}` }, undefined, undefined, {}),
+  };
+};
+await fire("session_start", {}, defaultSessionCtx);
+writeFileSync(`${state}/.wake-queue`, "1\t1\tsignal\tbranch-driver.status\tsignal: branch-driver\n");
+const first = makeOffer("signal: replay first turn");
+bus.emit("fm-branch-supervision:dispatch", first);
+if (!first.accepted) throw new Error("the first wake was not accepted");
+await first.settlement.catch(() => {});
+if (prompt !== 1) throw new Error("the first branch prompt never ran");
+if (existsSync(`${state}/.branch-eligible-rows`)) throw new Error("the first prompt's grant did not end with its settlement");
+
+if (variant === "remap-other") {
+  if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error(`the remapped row left the queue: ${queued()}`);
+  if (outcomes() !== 1) throw new Error(`expected one outcome, got ${outcomes()}`);
+  process.exit(0);
+}
+if (variant === "remap-same") {
+  if (queued() !== "") throw new Error(`the answered row stayed queued: ${queued()}`);
+  if (indexLines().filter((f) => f[1] === "consumed").length !== 1) throw new Error("the row must be consumed exactly once");
+  if (outcomes() !== 1) throw new Error(`expected one outcome, got ${outcomes()}`);
+  process.exit(0);
+}
+if (variant === "save-ack" || variant === "sees") {
+  if (!savedBeforeAnyClosing(reportId)) {
+    throw new Error(`the saved mark must stand before any closing line: ${JSON.stringify(indexLines())}`);
+  }
+} else {
+  if (lineOf("retired", reportId) < 0) throw new Error(`the ended grant must retire the open report: ${JSON.stringify(indexLines())}`);
+  if (lineOf("saved", reportId) >= 0) throw new Error(`no saved mark may be written: ${JSON.stringify(indexLines())}`);
+}
+if (variant === "save-late") {
+  outcomeScript(["append", "--task", "branch-driver", "--verdict", "routine", "--summary", "worker healthy", "--report", reportId]);
+}
+if (variant === "blind") {
+  rmdirSync(store);
+  renameSync(`${store}.real`, store);
+}
+
+const next = makeOffer("signal: replay second turn");
+bus.emit("fm-branch-supervision:dispatch", next);
+if (!next.accepted) throw new Error("the replayed wake was not accepted");
+await next.settlement.catch(() => {});
+if (!second) throw new Error("the replay prompt never ran");
+if (second.token === firstToken) throw new Error("the replay's grant must have a new token");
+if (variant === "save-ack" || variant === "sees") {
+  if (!second.drain.includes(`REPORTED: row 1 is already answered by saved outcome 1 (report ${reportId})`)) {
+    throw new Error(`the replay must show the alert already reported: ${second.drain}`);
+  }
+  if (!second.ackLine.includes(`--report ${reportId}`)) throw new Error(`the printed acknowledgement must name the report: ${second.ackLine}`);
+  if (second.ack.isError) throw new Error(`the replayed alert was not cleared: ${JSON.stringify(second.ack.details)}`);
+  if (queued() !== "") throw new Error(`the reported alert stayed queued: ${queued()}`);
+  const consumed = indexLines().filter((f) => f[1] === "consumed");
+  if (consumed.length !== 1) throw new Error(`the alert must be consumed exactly once: ${JSON.stringify(consumed)}`);
+  if (consumed[0][2] !== reportId || consumed[0][3] !== second.token || consumed[0][4] !== firstToken) {
+    throw new Error(`the consumed line must name the report, the live token and the reservation's token: ${JSON.stringify(consumed[0])}`);
+  }
+} else {
+  if (!second.drain.includes("UNCERTAIN REPORT: row 1 had a report saved as outcome 1 after its grant ended")) {
+    throw new Error(`a late outcome must leave the alert uncertain: ${second.drain}`);
+  }
+  if (second.drain.includes("REPORTED: row 1 is")) throw new Error("a late outcome answered the alert");
+  if (lineOf("late", reportId) < 0) throw new Error("the outcome must be recorded late");
+  if (!second.ack.isError) throw new Error(`an acknowledgement naming a late report consumed: ${JSON.stringify(second.ack.details)}`);
+  if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error(`the alert of a late report left the queue: ${queued()}`);
+  if (indexLines().some((f) => f[1] === "consumed")) throw new Error("a late report consumed a row");
+}
+if (outcomes() !== 1) throw new Error(`expected exactly one outcome, got ${outcomes()}`);
+process.exit(0);
+EOF
+}
+
+test_pi_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant() {
+  local status variant
+  for variant in save-ack save-late; do
+    status=0
+    pi_replay_case "crash-$variant" "$variant" || status=$?
+    expect_code 0 "$status" "Pi replay ($variant): $(cat "$TMP_ROOT/node-output")"
+  done
+  pass "Pi branch: a report saved before a stopped acknowledgement clears once under the next grant; an outcome landing after the grant ended keeps the alert"
+}
+
+test_pi_saved_then_superseded_by_another_mapping_stays_queued() {
+  local status variant
+  for variant in remap-other remap-same; do
+    status=0
+    pi_replay_case "remap-$variant" "$variant" || status=$?
+    expect_code 0 "$status" "Pi replay ($variant): $(cat "$TMP_ROOT/node-output")"
+  done
+  pass "Pi branch: a saved report superseded by another task mapping keeps its alert queued; an identical republish clears it once"
+}
+
+test_pi_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain() {
+  local status variant
+  for variant in blind sees; do
+    status=0
+    pi_replay_case "finisher-$variant" "$variant" || status=$?
+    expect_code 0 "$status" "Pi replay ($variant): $(cat "$TMP_ROOT/node-output")"
+  done
+  pass "Pi branch: a grant ending while the store is unreadable leaves the alert late and queued; a readable store lets the replay clear it once"
+}
+
 # Report before acknowledgement on the Pi path when the grant ends before the
 # report: the branch's direct acknowledgement through Pi's bash tool is
 # refused, the grant then ends (its owner released it), Pi's fm_branch_report
@@ -6609,6 +6846,9 @@ test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
 test_pi_branch_acknowledgement_requires_a_saved_report
 test_pi_branch_two_alerts_and_a_failed_report
 test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending
+test_pi_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant
+test_pi_saved_then_superseded_by_another_mapping_stays_queued
+test_pi_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain
 test_settled_branch_prompt_releases_unacknowledged_grant
 test_post_construction_provider_error_falls_back_latches_and_recovers_on_cooldown
 test_selection_change_does_not_corrupt_inflight_provider_state

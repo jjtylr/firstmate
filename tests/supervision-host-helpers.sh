@@ -70,6 +70,16 @@ FAKE_CLAUDE="$FAKEBIN/claude"
 #   emptyresult the same as handle, but print {} as its result
 #   noreport    drain and exit cleanly without a report
 #   captain-noack report verdict captain, then stop before the acknowledgement
+#   reserve-noack reserve a report for the task's alert under the turn's grant
+#               (bin/fm-wake-grant.sh reserve), write its id to
+#               $FM_HOME/reserved-id, and end the turn with nothing saved
+#   append-noack the same, then append the report's tagged outcome to the store
+#               directly, with no saved mark (a save stopped between its store
+#               append and its saved line); with $FM_HOME/stub-hide-store
+#               present it then puts a directory in the store's place (moving
+#               the store to branch-outcomes.real), so the host's turn-end
+#               grant release cannot read it
+#   ack-only    drain and run the printed acknowledgement, with no report
 #   replay      drain, report only the presented rows the drain does not mark
 #               REPORTED (naming them), then acknowledge, naming this turn's
 #               report ids beside those the printed acknowledgement names
@@ -200,6 +210,25 @@ case "$mode" in
     result
     ;;
   noreport) result ;;
+  reserve-noack|append-noack)
+    id=$("$FM_REPO/bin/fm-wake-grant.sh" reserve --grant "${FM_BRANCH_REPORT_GRANT:-}" --task "$task" \
+      --actor branch --launch "${FM_BRANCH_REPORT_TURN:-}" 2>> "$FM_HOME/engine-report.log") || id=
+    id=${id%% *}
+    printf '%s\n' "$id" > "$FM_HOME/reserved-id"
+    if [ "$mode" = append-noack ] && [ -n "$id" ]; then
+      "$FM_REPO/bin/fm-branch-outcome.sh" append --task "$task" --verdict routine --summary "stub handled $task" \
+        --report "$id" >> "$FM_HOME/engine-report.log" 2>&1
+      if [ -e "$FM_HOME/stub-hide-store" ]; then
+        mv "$STATE/branch-outcomes.jsonl" "$STATE/branch-outcomes.real" && mkdir "$STATE/branch-outcomes.jsonl"
+      fi
+    fi
+    result
+    ;;
+  ack-only)
+    # shellcheck disable=SC2086 # the printed acknowledgement arguments
+    [ -z "$ack" ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack >> "$FM_HOME/engine-ack.log" 2>&1
+    result
+    ;;
   captain-noack)
     "$FM_REPO/bin/fm-branch-report.sh" --task "$task" --verdict captain --summary "stub escalated $task" \
       >> "$FM_HOME/engine-report.log" 2>&1

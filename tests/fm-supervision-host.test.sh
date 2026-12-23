@@ -988,6 +988,144 @@ test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_r
   pass "host: a turn killed between its acknowledgement and its lease release leaves the alert consumed once, and the restart releases the lease"
 }
 
+# Index helpers for the architect's replay tests on the host path.
+host_index() {  # <home> <kind> [<report-id>]
+  [ -f "$1/state/.wake-report-index" ] || return 0
+  awk -F '\t' -v k="$2" -v id="${3:-}" '$1 == "fm-wake-report-v1" && $2 == k && (id == "" || $3 == id)' \
+    "$1/state/.wake-report-index"
+}
+host_index_line() {  # <home> <kind> <report-id>
+  awk -F '\t' -v k="$2" -v id="$3" '$1 == "fm-wake-report-v1" && $2 == k && $3 == id { print NR; exit }' \
+    "$1/state/.wake-report-index"
+}
+host_saved_before_any_closing() {  # <home> <report-id>
+  awk -F '\t' -v id="$2" '
+    $1 == "fm-wake-report-v1" && $3 == id && $2 == "saved" && !saved { saved = NR }
+    $1 == "fm-wake-report-v1" && $3 == id && ($2 == "retired" || $2 == "superseded" || $2 == "late") && !closed { closed = NR }
+    END { exit !(saved && (!closed || saved < closed)) }' "$1/state/.wake-report-index"
+}
+demo_outcomes() { grep -c '"task":"demo"' "$1/state/branch-outcomes.jsonl" 2>/dev/null || echo 0; }
+
+# Run a first turn in <mode> and wait for the host to hand its unacknowledged
+# wake back and exit (its grant released at the turn's end).
+host_first_turn_then_exit() {  # <home> <mode> <label>
+  echo "$2" > "$1/stub-mode"
+  start_host "$1"
+  wait_until 150 watcher_live "$1" || fail "$3: the host never started a watcher cycle"
+  append_status "$1" "$3"
+  wait_until_deadline 60 host_exited "$1" || fail "$3: the first turn was counted handled without its acknowledgement"
+  assert_grep 'demo.status' "$1/state/.wake-queue" "$3: fixture: the unacknowledged alert must stay queued"
+  [ ! -e "$1/state/.branch-eligible-rows" ] || fail "$3: fixture: the turn's grant must end with the turn"
+}
+
+# Restart the host in <mode> and wait for its turn to drain and the host to
+# exit or acknowledge.
+host_restart_turn() {  # <home> <mode>
+  echo "$2" > "$1/stub-mode"
+  rm -f "$1/host.rc"
+  start_host "$1"
+  wait_until 250 test -s "$1/engine-drain.2" \
+    || fail "the restart never ran a turn: $(cat "$1/state/.supervision-host.log" 2>/dev/null)"
+}
+
+# The architect's first replay test on the shell path (the host and its stub
+# engine through bin/fm-branch-report.sh). The turn saves its report and ends
+# before acknowledging; the host releases its grant at the turn's end, with the
+# report's saved mark standing before any closing line; the restart's grant
+# has a new token; its drain shows the alert REPORTED, its acknowledgement
+# names the new token and the report, and the alert clears once with no second
+# report, the consumed line naming both tokens. Changed fact: the report's
+# outcome lands in the store only after the grant ended, so it is late and the
+# alert stays queued as an uncertain report (the save command holds the grant
+# lock across its append, so such an append can only come from outside it; the
+# case appends it directly).
+test_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant() {
+  local home id reserved consumed
+  home=$(make_home away-arch-save-ack away)
+  host_first_turn_then_exit "$home" captain-noack 'saved, then the turn ends before the acknowledgement'
+  [ "$(demo_outcomes "$home")" -eq 1 ] || fail "fixture: the first turn did not save one report"
+  id=$(host_index "$home" reserve | cut -f3)
+  reserved=$(host_index "$home" reserve | cut -f4)
+  [ -n "$id" ] && host_saved_before_any_closing "$home" "$id" \
+    || fail "the saved mark must stand before any closing line: $(cat "$home/state/.wake-report-index")"
+  host_restart_turn "$home" replay
+  wait_until 250 sh -c '! grep -qs "demo.status" "$1"' _ "$home/state/.wake-queue" \
+    || fail "the restart never acknowledged the reported alert: $(cat "$home"/engine-drain.* "$home/engine-ack.log" 2>/dev/null)"
+  assert_grep "REPORTED: row" "$home/engine-drain.2" "the restart's drain must show the alert already reported"
+  grep -Eq "WAKE_ACK_REQUIRED: .*--report $id " "$home/engine-drain.2" \
+    || fail "the restart's acknowledgement must name the saved report: $(cat "$home/engine-drain.2")"
+  [ "$(demo_outcomes "$home")" -eq 1 ] || fail "the restart saved a second outcome"
+  # The status append queues the alert as rows the drain folds together; each
+  # row the report reserved is consumed exactly once, under the new token.
+  consumed=$(host_index "$home" consumed "$id")
+  [ -n "$consumed" ] || fail "the alert was not consumed by the report"
+  [ "$(printf '%s\n' "$consumed" | cut -f6 | sort | uniq -d)" = "" ] || fail "a row was consumed twice: $consumed"
+  [ "$(printf '%s\n' "$consumed" | cut -f6 | cut -d: -f1 | sort -n | tr '\n' ' ')" \
+    = "$(host_index "$home" reserve "$id" | cut -f9 | tr ',' '\n' | cut -d: -f1 | sort -n | tr '\n' ' ')" ] \
+    || fail "every reserved row must be consumed once: $consumed"
+  [ "$(printf '%s\n' "$consumed" | cut -f5 | sort -u)" = "$reserved" ] \
+    && [ "$(printf '%s\n' "$consumed" | cut -f4 | sort -u)" != "$reserved" ] \
+    || fail "each consumed line must name the new live token and the reservation's token: $consumed"
+
+  # Changed fact: the outcome lands after the grant ended.
+  home=$(make_home away-arch-save-late away)
+  host_first_turn_then_exit "$home" reserve-noack 'reserved, then the turn ends with nothing saved'
+  id=$(cat "$home/reserved-id")
+  [ -n "$id" ] && [ -n "$(host_index_line "$home" retired "$id")" ] || fail "fixture: the reservation must be retired at the turn's end"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-branch-outcome.sh" append --task demo --verdict routine \
+    --summary 'stub handled demo' --report "$id" >/dev/null || fail "fixture: the late append failed"
+  host_restart_turn "$home" ack-only
+  wait_until_deadline 60 host_exited "$home" || fail "late: the restart counted an unreported alert handled"
+  assert_grep "UNCERTAIN REPORT: row" "$home/engine-drain.2" "a late outcome must leave the alert uncertain"
+  assert_grep "after its grant ended" "$home/engine-drain.2" "the drain must say the outcome came after its grant ended"
+  assert_no_grep "REPORTED: row" "$home/engine-drain.2" "a late outcome must not answer the alert"
+  [ -n "$(host_index_line "$home" late "$id")" ] || fail "the outcome must be recorded late"
+  assert_grep 'demo.status' "$home/state/.wake-queue" "the alert of a late report must stay queued"
+  [ -z "$(host_index "$home" consumed)" ] || fail "a late report consumed a row"
+  pass "host: a turn ended between its save and its acknowledgement clears once under the next grant; an outcome landing after the grant ended keeps the alert"
+}
+
+# The architect's third replay test on the shell path. The turn's store append
+# landed but its saved mark did not, and the store is unreadable when the host
+# releases the turn's grant; the grant still ends, and once the store is back
+# the outcome is late and the alert stays queued as an uncertain report.
+# Changed fact: the store is readable at the release, so the saved mark is
+# written in place of a closing line and the restart clears the alert once.
+test_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain() {
+  local home id
+  home=$(make_home away-arch-blind away)
+  : > "$home/stub-hide-store"
+  host_first_turn_then_exit "$home" append-noack 'appended, then the store is unreadable at the turn end'
+  id=$(cat "$home/reserved-id")
+  [ -n "$id" ] && [ -n "$(host_index_line "$home" retired "$id")" ] \
+    || fail "the grant must still end with a closing line: $(cat "$home/state/.wake-report-index" 2>/dev/null)"
+  [ -z "$(host_index_line "$home" saved "$id")" ] || fail "a release that cannot read the store must not mark saved"
+  rm -f "$home/stub-hide-store"
+  rmdir "$home/state/branch-outcomes.jsonl" && mv "$home/state/branch-outcomes.real" "$home/state/branch-outcomes.jsonl" \
+    || fail "fixture: could not put the store back"
+  host_restart_turn "$home" ack-only
+  wait_until_deadline 60 host_exited "$home" || fail "blind: the restart counted an unreported alert handled"
+  assert_grep "after its grant ended" "$home/engine-drain.2" "the outcome found after the grant ended must be shown uncertain"
+  [ -n "$(host_index_line "$home" late "$id")" ] || fail "the outcome must be recorded late"
+  assert_grep 'demo.status' "$home/state/.wake-queue" "the alert must stay queued"
+  [ "$(demo_outcomes "$home")" -eq 1 ] || fail "the store must keep one outcome"
+
+  # Changed fact: the store is readable at the release.
+  home=$(make_home away-arch-sees away)
+  host_first_turn_then_exit "$home" append-noack 'appended, then the turn ends before its saved mark'
+  id=$(cat "$home/reserved-id")
+  host_saved_before_any_closing "$home" "$id" \
+    || fail "the release must write the saved mark before any closing line: $(cat "$home/state/.wake-report-index")"
+  host_restart_turn "$home" replay
+  wait_until 250 sh -c '! grep -qs "demo.status" "$1"' _ "$home/state/.wake-queue" \
+    || fail "the restart never acknowledged the found report: $(cat "$home"/engine-drain.* "$home/engine-ack.log" 2>/dev/null)"
+  assert_grep "REPORTED: row" "$home/engine-drain.2" "a save found at the release must answer the alert on replay"
+  [ "$(demo_outcomes "$home")" -eq 1 ] || fail "the restart saved a second outcome"
+  [ -n "$(host_index "$home" consumed "$id")" ] || fail "the alert was not consumed by the found report"
+  [ "$(host_index "$home" consumed "$id" | cut -f6 | sort | uniq -d)" = "" ] || fail "a row was consumed twice"
+  pass "host: a release that cannot read the store leaves the alert late and queued; one that can lets the restart clear it once"
+}
+
 test_return_during_a_failed_turn_still_hands_its_outcomes_to_main() {
   local home
   home=$(make_home away-return-fail away)
@@ -1056,5 +1194,7 @@ fm_test_run \
   test_replayed_wake_already_reported_is_handled_without_a_second_report \
   test_turn_killed_between_save_and_acknowledgement_is_recovered_by_the_restart \
   test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart \
+  test_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant \
+  test_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain \
   test_return_during_a_failed_turn_still_hands_its_outcomes_to_main \
   test_incomplete_engine_result_hands_the_wake_to_main
