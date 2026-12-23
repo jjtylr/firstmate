@@ -316,6 +316,7 @@ A branch acknowledgement clears only the granted rows a saved outcome answers, s
 - Main's drain and acknowledgement are unchanged and need no report; every acknowledgement drops index lines whose row is gone.
 - A task cleanup (`bin/fm-teardown.sh`) removes the task's queued alerts except those a branch grant holds, so a branch that cleans a task up while handling its alert can still report and acknowledge that alert.
 - A report reserves its rows in the same index before it saves, so a turn interrupted between saving, acknowledging and releasing its leases finishes once on replay: an outcome already saved binds its rows and the drain marks them `REPORTED` (acknowledge only, a second report is refused), and a report started but not confirmed saved is marked `UNCERTAIN REPORT` in both actors' drains and keeps its alert queued until it is reported.
+  Before the branch steers, controls, cleans up or fails over approval for a task, the lease guard (`bin/fm-lease-lib.sh`) records that action against the grant's rows for the task, so a turn interrupted after acting and before reporting replays those alerts as `UNCERTAIN REPORT` naming the action, never as untouched wakes; an action that cannot be recorded is not taken.
   The supervision host and the Pi branch count a replayed turn that only acknowledges such rows as handled, and a restart releases the interrupted turn's leases once.
 
 `bin/fm-wake-grant.sh` owns both files' formats and the binding rule in its header.

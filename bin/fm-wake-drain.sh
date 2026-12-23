@@ -309,6 +309,9 @@ print_report_state_locked() {
     printf '%s\n' "$RAW_ROWS" | awk -F '\t' -v s="$seq" '$2 == s { found = 1 } END { exit !found }' || continue
     if [ "$kind" = outcome ]; then
       printf 'REPORTED: row %s is already answered by saved outcome %s; acknowledge it, and do not report or act on it again\n' "$seq" "$value"
+    elif [ "$kind" = acted ]; then
+      when=$(date -u -r "${value%% *}" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@${value%% *}" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "${value%% *}")
+      printf 'UNCERTAIN REPORT: row %s had an action (%s) started at %s and no report saved; check whether it already happened before acting again, then report it\n' "$seq" "${value#* }" "$when"
     else
       when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
       printf 'UNCERTAIN REPORT: row %s had a report started at %s that is not confirmed saved; check whether what it handled already happened before acting again, then report it\n' "$seq" "$when"

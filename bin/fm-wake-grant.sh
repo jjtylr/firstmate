@@ -9,6 +9,7 @@
 #   fm-wake-grant.sh cover-check GENERATION TASK [--reserve SUMMARY] [SEQUENCE...]
 #   fm-wake-grant.sh cover GENERATION OUTCOME-SEQ TASK SEQUENCE...
 #   fm-wake-grant.sh bound GENERATION
+#   fm-wake-grant.sh acted TASK ACTION
 #   fm-wake-grant.sh release GENERATION
 #   fm-wake-grant.sh deactivate PID GENERATION
 #
@@ -65,6 +66,17 @@
 # no saved outcome stays and the drain shows the alert as an uncertain report
 # to reconcile before acting again. cover-check refuses (exit 1) when the
 # store cannot be read to finish a reservation.
+# Actions before the report. bin/fm-lease-lib.sh fm_lease_guard runs
+# acted TASK ACTION for the supervision branch before every steer, lifecycle
+# control, cleanup or approval failover it takes on TASK: each queued row of
+# the current grant recorded for TASK (in an unscoped grant with none, each
+# row that names no task) gets the line "fm-wake-row-acted-v1<TAB><seq><TAB>
+# <epoch><TAB><kind><TAB><key><TAB><payload><TAB><task><TAB><epoch now><TAB>
+# <action>", replacing an earlier one for that row. A binding removes it. A
+# turn interrupted after acting and before its report is therefore replayed
+# with the alert shown as an uncertain report naming the action, never as an
+# untouched wake that invites the same action again. With no grant it records
+# nothing and succeeds; it fails only when it cannot write the index.
 # bound prints "<seq><TAB><outcome seq>" for each granted, queued row already
 # bound, so a host can count a replayed wake whose alerts were all reported
 # before it began.
@@ -384,9 +396,9 @@ case "${1:-}" in
     fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" || true
     chosen=$(select_rows_locked "$task" "$@") || exit "$?"
     TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
-    { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+    { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v actv="$FM_WAKE_ROW_ACTED_VERSION" '
         BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
-        !($1 == resv && ($2 in want)) { print }
+        !(($1 == resv || $1 == actv) && ($2 in want)) { print }
       ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
     awk -F '\t' -v chosen="$chosen" -v outcome="$outcome" -v task="$task" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
       BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
@@ -408,6 +420,48 @@ case "${1:-}" in
     rows_valid "$BRANCH_ROWS" || exit 1
     fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" || true
     fm_wake_coverage_state_locked "$BRANCH_ROWS" "$ROW_OUTCOMES" | awk -F '\t' '$2 == "outcome" { print $1 "\t" $3 }'
+    ;;
+  acted)
+    task=${2:-}
+    action=${3:-}
+    [ "$#" -eq 3 ] || exit 2
+    task_ok "$task" || exit 2
+    action=$(printf '%s' "$action" | tr '\t\r\n' '   ')
+    [ -n "$action" ] || exit 2
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    LOCK_HELD=true
+    rows_valid "$BRANCH_ROWS" && [ -f "$BRANCH_TASKS" ] && [ ! -L "$BRANCH_TASKS" ] || {
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK"; LOCK_HELD=false; exit 0; }
+    TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+    TMP_TASKS=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+    awk -F '\t' -v rows="$BRANCH_ROWS" -v tasks="$BRANCH_TASKS" -v version="$TASKS_VERSION" -v task="$task" \
+      -v now="$(date +%s)" -v action="$action" -v actv="$FM_WAKE_ROW_ACTED_VERSION" '
+      BEGIN {
+        while ((getline line < rows) > 0) granted[line] = 1
+        if ((getline line < tasks) > 0) { split(line, h, "\t"); scoped = (h[1] == version ? h[2] : 1) }
+        while ((getline line < tasks) > 0) { split(line, f, "\t"); owner[f[1]] = f[2] }
+      }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) {
+        if (owner[$2] == task) mine[++m] = $0
+        else if (owner[$2] == "-" && scoped == 0) free[++n] = $0
+      }
+      END {
+        if (m == 0) for (i = 1; i <= n; i++) mine[++m] = free[i]
+        for (i = 1; i <= m; i++) {
+          split(mine[i], q, "\t")
+          printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", actv, q[2], q[1], q[3], q[4], q[5], task, now, action
+        }
+      }
+    ' "$FM_WAKE_QUEUE" > "$TMP_TASKS" || exit 1
+    if [ -s "$TMP_TASKS" ]; then
+      { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v marks="$TMP_TASKS" -v actv="$FM_WAKE_ROW_ACTED_VERSION" '
+          BEGIN { while ((getline line < marks) > 0) { split(line, f, "\t"); want[f[2]] = 1 } }
+          !($1 == actv && ($2 in want)) { print }
+        ' "$ROW_OUTCOMES"; cat -- "$TMP_TASKS"; } > "$TMP" || exit 1
+      chmod 0600 "$TMP" || exit 1
+      _fm_atomic_replace "$TMP" "$ROW_OUTCOMES" || exit 1
+      TMP=
+    fi
     ;;
   release)
     generation=${2:-}

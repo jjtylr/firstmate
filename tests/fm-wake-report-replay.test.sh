@@ -270,7 +270,45 @@ test_same_summary_on_another_alert_binds_only_its_own() {
   pass "replay: a report with the same summary on another alert binds only the alert it named"
 }
 
+# Interrupted after an action (a steer) and before its report started: the
+# replay shows the alert as an uncertain report naming that action, never as
+# an untouched wake, so the branch checks before steering again.
+test_interrupt_after_an_action_before_the_report() {
+  local dir out rc=0
+  dir=$(new_case after-action)
+  as_branch "$dir" g1 "$LEASE" claim alpha >/dev/null 2>&1 || fail "fixture: lease claim failed"
+  # Every steer, control, cleanup and approval failover passes this guard
+  # before acting (bin/fm-send.sh, bin/fm-control.sh, bin/fm-teardown.sh).
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  as_branch "$dir" g1 bash -c '. "$1/bin/fm-lease-lib.sh" && fm_lease_guard alpha "steer (fm-send)" && fm_lease_guard_release' \
+    guard "$ROOT" || fail "the branch's guarded action was refused"
+  [ "$(store_rows "$dir")" = 0 ] || fail "fixture: no report was made"
+
+  replay_grant "$dir"
+  branch_drain "$dir" g2
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1 had an action (steer (fm-send))" \
+    "an action taken before the report must stay visible on replay"
+  branch_ack "$dir" g2 || rc=$?
+  expect_code 3 "$rc" "an alert acted on but never reported must not be acknowledged"
+  out=$(report "$dir" g2 "steered alpha once" 2>&1) || fail "the replayed report failed: $out"
+  rc=0
+  branch_ack "$dir" g2 || rc=$?
+  expect_code 0 "$rc" "the acknowledgement after the report must succeed: $(cat "$dir/ack.err")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "expected one outcome, got $(store_rows "$dir")"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "the index kept a line for a consumed alert"
+
+  # Main's own actions record nothing against a branch grant.
+  dir=$(new_case main-action)
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" FM_SUPERVISION_ACTOR=main \
+    bash -c '. "$1/bin/fm-lease-lib.sh" && fm_lease_guard alpha "steer (fm-send)" && fm_lease_guard_release' guard "$ROOT" \
+    || fail "main's guarded action was refused"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "main's action was recorded against the branch's alert"
+  pass "replay: an action taken before the report is shown as an uncertain report, never as an untouched wake"
+}
+
 fm_test_run \
+  test_interrupt_after_an_action_before_the_report \
   test_same_summary_on_another_alert_binds_only_its_own \
   test_interrupt_before_the_save_reports_once_on_replay \
   test_interrupt_after_the_save_finishes_without_a_second_report \

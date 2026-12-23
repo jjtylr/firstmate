@@ -3311,6 +3311,7 @@ fm_wake_grant_rows_valid() {  # <rows-file>
 # and binding is finished on replay instead of being made twice.
 FM_WAKE_ROW_OUTCOMES_VERSION=fm-wake-row-outcome-v1
 FM_WAKE_ROW_RESERVE_VERSION=fm-wake-row-reserve-v1
+FM_WAKE_ROW_ACTED_VERSION=fm-wake-row-acted-v1
 
 # The checksum a reservation records for its report's summary, so replay can
 # recognise the saved outcome that report made.
@@ -3391,11 +3392,13 @@ fm_wake_coverage_resolve_locked() {  # <coverage-file> [<store>]
 # Print one line per sequence in <rows-file> that is queued and has an entry
 # in <coverage-file>: "<seq><TAB>outcome<TAB><outcome seq>" for a bound row,
 # "<seq><TAB>reserved<TAB><epoch the report started>" for a row whose report
-# was started but is not confirmed saved. Callers hold the queue lock and
-# resolve reservations first.
+# was started but is not confirmed saved, and "<seq><TAB>acted<TAB><epoch>
+# <action>" for a row the branch began acting on with no report started.
+# Callers hold the queue lock and resolve reservations first.
 fm_wake_coverage_state_locked() {  # <rows-file> <coverage-file>
   [ -f "$2" ] || return 0
-  awk -F '\t' -v rows="$1" -v cover="$2" -v outv="$FM_WAKE_ROW_OUTCOMES_VERSION" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+  awk -F '\t' -v rows="$1" -v cover="$2" -v outv="$FM_WAKE_ROW_OUTCOMES_VERSION" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" \
+    -v actv="$FM_WAKE_ROW_ACTED_VERSION" '
     BEGIN {
       while ((getline line < rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1
       while ((getline line < cover) > 0) {
@@ -3403,12 +3406,14 @@ fm_wake_coverage_state_locked() {  # <rows-file> <coverage-file>
         id = f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]
         if (n == 8 && f[1] == outv) bound[id] = f[7]
         else if (n == 10 && f[1] == resv && !(id in started)) started[id] = f[10]
+        else if (n == 9 && f[1] == actv) acted[id] = f[8] " " f[9]
       }
     }
     NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) {
       id = $2 SUBSEP $1 SUBSEP $3 SUBSEP $4 SUBSEP $5
       if (id in bound) print $2 "\toutcome\t" bound[id]
       else if (id in started) print $2 "\treserved\t" started[id]
+      else if (id in acted) print $2 "\tacted\t" acted[id]
     }
   ' "$FM_WAKE_QUEUE"
 }
@@ -3457,14 +3462,15 @@ fm_wake_coverage_prune_locked() {  # <coverage-file>
   local file=$1 tmp
   [ -e "$file" ] || [ -L "$file" ] || return 0
   tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-  awk -F '\t' -v queue="$FM_WAKE_QUEUE" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" -v reserve="$FM_WAKE_ROW_RESERVE_VERSION" '
+  awk -F '\t' -v queue="$FM_WAKE_QUEUE" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" -v reserve="$FM_WAKE_ROW_RESERVE_VERSION" \
+    -v acted="$FM_WAKE_ROW_ACTED_VERSION" '
     BEGIN {
       while ((getline line < queue) > 0) {
         n = split(line, f, "\t")
         if (n >= 5) queued[f[2] SUBSEP f[1] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5]] = 1
       }
     }
-    (($1 == version && NF == 8) || ($1 == reserve && NF == 10)) \
+    (($1 == version && NF == 8) || ($1 == reserve && NF == 10) || ($1 == acted && NF == 9)) \
       && (($2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6) in queued) { print }
   ' "$file" > "$tmp" || { rm -f -- "$tmp"; return 1; }
   if [ -s "$tmp" ]; then
