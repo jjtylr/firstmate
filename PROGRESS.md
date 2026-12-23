@@ -10,7 +10,7 @@ Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix che
 
 Nothing that passed on PR 128 or PR 132 counts here until it passes on this branch.
 
-- [ ] 1. Short status command for new ship and scout launch briefs (spec item 1)
+- [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [ ] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
 - [ ] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
 - [ ] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
@@ -69,6 +69,26 @@ Test: `tests/fm-task-status.test.sh` whole: `test_writes_one_stamped_line`, `tes
 During the session run only those files.
 Rollback: main reads a `[closes=own]` completion as `done` (it clears every decision, as before); prove it with main's `status_open_decisions` on a status file holding one.
 Risk: concurrency (the command and a spawn or relaunch can write the task record at once; it holds the record's lock across its checks and append).
+
+Item 1, as built (session 3, claude-opus-5-5; passes; commit bfb961ef):
+- Carried from 875718f9 by applying `git diff ceedf8be 875718f9` (ceedf8be is PR 132's base; main's only change since, PR 131, touches none of these files) for exactly: `bin/fm-task-status.sh`, `bin/fm-brief.sh`, `bin/fm-classify-lib.sh`, `bin/fm-fleet-ledger.sh` header, `bin/backends/t3code.sh` comment, `docs/configuration.md` (`FM_TASK_LAUNCH`), `docs/fleet-ledger.md`, `docs/scripts.md`, `docs/t3code-backend.md`, `tests/fm-task-status.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-spawn-compact-adviser-disable.test.sh`, and the `FM_TASK_LAUNCH` fixture lines in `tests/fm-backend-t3code.test.sh` and `tests/fm-polytoken-harness.test.sh`.
+  Every one of those hunks is item 1 only (checked by reading each); no grant, index or replay code came with them.
+- Left out, because they belong to items 2-3: PR 132's `.agents/skills/operational-home-layout/SKILL.md` hunk (it names the grant's row-task record and `.wake-row-outcomes`, not the command), the `docs/pi-supervision-branch.md`, `docs/supervision-host.md` and `docs/watcher-continuity.md` hunks, and the `tests/fm-inactive-reconcile.test.sh` edit (it reports a branch grant before acknowledging).
+- `bin/fm-spawn.sh`: exactly the five one-line `FM_TASK_LAUNCH` exports (pane export, launch-env allowlist, Bridge env, T3 env, polytoken keep-list) and nothing else, as answered.
+  Decision: PR 132's comment lines in that file (two header paragraphs, the polytoken comment's name list, the pane-export comment) are not carried. Reason: the answer allows only the five lines; the token is documented in `bin/fm-task-status.sh`'s header and `docs/configuration.md`, so the one gap is that `bin/fm-spawn.sh`'s own header and the polytoken comment do not name `FM_TASK_LAUNCH` (follow-up for firstmate once PR 133 lands, not a behavior difference).
+- Decisions kept from PR 132, decided again here with the same reasons:
+  - Command form `fm-task-status.sh <state>/<task>.status <config-dir> <verb> [--key] [--on] [--wait job] [--until] [--] <note>`, not `--task <id>`: a home may override `state/` and `config/` separately, so the brief names both paths anyway, and the task is the file's name, which `FM_TASK_ID` must equal.
+  - Rule 4 maps every `<state> [tags] [at=<epoch>]: <note>` line elsewhere in the brief onto the command in one sentence instead of rewriting each: those lines live in several owners (`bin/fm-dod-lib.sh`, `bin/fm-session-runner-lib.sh`, which another build owns, the ask-user block).
+  - `FM_TASK_LAUNCH` rides beside `FM_TASK_ID` on its existing channels, not as an `export` inside the launch command: a launch-command export would change launch text many harness tests pin.
+  - `done`/`failed` are refused only while a decision the task raised itself is open; a supervisor-reserved key (`pending-reply-`, `remote-reply-continuity-`, `captain-hold-`) does not block completion and stays open after it, through the `[closes=own]` tag (fold version 10): the worker cannot close those keys, and changing what an untagged completion means would reopen decisions past completions settled.
+  - A launch with no `FM_TASK_LAUNCH` (started by an earlier version) is refused with the plain append line it can still use; a new brief's rule 4 also carries a one-line plain append for a home stepped back to a version without the command (R1.6).
+  - A non-default pause or resolve verb rides on the rendered command as an environment assignment: the worker's environment does not hold firstmate's.
+  - Ship and scout briefs record a cleared wait as `working`, never `resolved` (R1.8); secondmate charters keep the old recipe and text (the spec names only ship and scout briefs).
+  - The command holds the task record's lock (the one spawn and relaunch hold while publishing a new `spawn_gen`) across its launch and decision checks and its append, and re-checks when the status file grew meanwhile (R1.9).
+- Tests run on Stojack (bash 5.3.20), logs under `data/ripplez-1269-report-id/s3/` in the firstmate home: `tests/fm-task-status.test.sh` whole (12 cases), `tests/fm-classify-decision-key.test.sh` whole, `tests/fm-spawn-compact-adviser-disable.test.sh` whole, `tests/fm-brief.test.sh` whole (54 cases), and `test_spawn_leases_slot_creates_thread_and_starts_launch_turn` (t3code) and `test_polytoken_launch_carries_the_hybrid_contract` (polytoken) alone: all pass.
+- Rollback proof (passes): on one status file holding a supervisor `pending-reply-` decision, a task-raised decision and a `done [closes=own]` line, main's (a8dae9ef) `status_open_decisions` returns nothing (the completion clears every decision, as before), and this branch's keeps only the supervisor decision.
+- What failed first, all from the job's copy rather than the change: the offload copy has no git history, so the "previous version" cases (`merge-base HEAD origin/main`) and every spawn case (firstmate-history check) refused; fixed by sending a `git bundle` of HEAD and origin/main with the job and committing the copied tree on top of it.
+  `tests/fm-brief.test.sh`'s `test_branch_prefix_command_is_shell_safe` then failed only because the job's temp path contains a `.fm-offload.*` component, which git refuses inside a branch name; with `TMPDIR` under `/tmp` the whole file passes. Later sessions: run spawn and brief tests the same way (bundle, `TMPDIR=/tmp/...`).
 
 ### 2. Verdict saved against the granted alerts, by report id, before they are acknowledged
 
@@ -250,7 +270,8 @@ Filled in by item 3.
 
 - Session 1 (plan only, claude-opus-5-5 medium): read the spec, ruling 39856, the failed check of PR 132, ruling 39290, and PR 132's code at 875718f9 (grant, wake library, drain, report surfaces, Pi extension, dispatch, lease guard); wrote this plan. No item built.
 - Session 2 (plan only, claude-opus-5-5 medium): added the `Test:` lines items 3 and 4 lacked. No item built.
+- Session 3 (claude-opus-5-5 medium): built item 1; it passes (see "Item 1, as built").
 
 ## Last good commit
 
-None yet: the plan is committed and every item is unchecked.
+bfb961ef: item 1 passes; items 2-6 unchecked.
