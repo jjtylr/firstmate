@@ -235,6 +235,33 @@ test_cleanup_keeps_a_granted_alert_until_it_is_reported() {
   pass "cleanup during a branch turn keeps the granted alert until its report is saved and acknowledged"
 }
 
+test_an_unscoped_grant_still_binds_only_the_reported_task() {
+  local dir out rc=0
+  dir=$(make_case unscoped-own-task)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
+  append_wake "$dir/state" heartbeat heartbeat "heartbeat: fleet review" || fail "append failed"
+  grant_turn "$dir" g1 "alpha beta" 1 --unscoped 1=alpha 2=beta 3
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "beta's alert" --rows 2 2>&1) || rc=$?
+  expect_code 3 "$rc" "a whole-fleet report naming another task's alert must be refused"
+  assert_contains "$out" "row 2 belongs to beta, not alpha" "the refusal must name the alert's task"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a refused report was saved"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$OUTCOMES" append --task alpha --verdict routine --summary "fixture" >/dev/null \
+    || fail "fixture: outcome append failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover g1 1 alpha 2 2>/dev/null || rc=$?
+  expect_code 4 "$rc" "binding alpha's outcome to beta's alert must be refused in an unscoped grant"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "fleet reviewed" --rows 1,3 2>&1) \
+    || fail "a report naming its own alert and the heartbeat failed: $out"
+  out=$(report "$dir" g1 --task beta --verdict routine --summary "beta handled" --rows 2 2>&1) \
+    || fail "beta's own report failed: $out"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "each alert answered by its own task's report must clear: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "alerts stayed queued: $(queued_seqs "$dir")"
+  pass "an unscoped grant lets a report answer its own task's alerts and those naming no task, never another task's"
+}
+
 test_acknowledgement_without_a_saved_report_keeps_the_alert
 test_one_report_clears_only_the_alerts_it_names
 test_a_failed_report_leaves_its_alert_pending
@@ -243,3 +270,4 @@ test_an_alert_arriving_after_the_grant_survives
 test_a_report_binds_only_its_own_task_and_grant
 test_main_drain_and_acknowledgement_keep_their_meaning
 test_cleanup_keeps_a_granted_alert_until_it_is_reported
+test_an_unscoped_grant_still_binds_only_the_reported_task

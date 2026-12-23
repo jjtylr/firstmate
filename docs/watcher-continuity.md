@@ -307,7 +307,7 @@ A branch acknowledgement clears only the granted rows a saved outcome answers, s
 - The grant records each row's task beside the row list, in `state/.branch-eligible-row-tasks`, from the dispatch owner's resolution; the row list itself keeps its format.
 - Each report surface (Pi's `fm_branch_report`, `bin/fm-branch-report.sh`) first checks which granted rows the report answers, then saves the outcome, then binds it to those rows in `state/.wake-row-outcomes`.
   A report that cannot be bound saves nothing.
-- A report answers the rows it names, or by default its task's only unanswered row; it answers only its own task's rows in a task-scoped grant, and several rows only when it names them all.
+- A report answers the rows it names, or by default its task's only unanswered row; it answers only its own task's rows, and in an unscoped grant (a heartbeat review, or an away check) also rows that name no task; and several rows only when it names them all.
   A row the drain folds into a presented row is answered with it.
 - A further report in the same wake, after its rows were answered, is saved and binds nothing; a report on a row answered by an outcome saved before the current grant is a replayed wake and is refused, naming that outcome.
 - The branch acknowledgement consumes only bound rows at or below its cutoff; any other granted row there stays queued and granted, and the acknowledgement names it and exits 3.

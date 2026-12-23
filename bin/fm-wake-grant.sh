@@ -33,8 +33,9 @@
 # left out, so each row is bound once. When every chosen row is already bound
 # by an outcome saved under this grant, the line is empty: a further report in
 # the same wake (a later escalation) is saved but binds nothing. It refuses
-# (exit 4, reason on stderr) a row not granted and queued, a row of another
-# task in a scoped grant, rows bound by an outcome saved before this grant (a
+# (exit 4, reason on stderr) a row not granted and queued, a row the grant
+# records for another task (in any grant: an unscoped grant only lets a report
+# answer rows that name no task, such as its heartbeat), rows bound by an outcome saved before this grant (a
 # replayed wake: acknowledge instead), or no single row to choose.
 # cover re-runs that check for the exact SEQUENCEs and binds each to
 # OUTCOME-SEQ in $STATE/.wake-row-outcomes, one line per row:
@@ -210,7 +211,7 @@ select_rows_locked() {
       for (i = 1; i <= count; i++) {
         s = order[i]
         if (!(group[s] in pick)) continue
-        if (scoped == 1 && owner[s] != task) refuse("report refused: row " s " belongs to " (owner[s] == "-" ? "no task" : owner[s]) ", not " task "; a report answers only its own task\047s alerts")
+        if (owner[s] != task && (scoped == 1 || owner[s] != "-")) refuse("report refused: row " s " belongs to " (owner[s] == "-" ? "no task" : owner[s]) ", not " task "; a report answers only its own task\047s alerts")
         b = s SUBSEP epoch[s] SUBSEP kind[s] SUBSEP key[s] SUBSEP payload[s]
         if (b in bound) {
           if (bound[b] + 0 > floor + 0) answerednow = 1
