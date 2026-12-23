@@ -3648,6 +3648,10 @@ test_two_failures_escalate_once() {
     esac
     grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail "$variant: the delivery and the Bridge's number are not recorded: $(cat "$case_dir/state/task-x1.fix-check")"
     assert_equals 1 "$(grep -c . "$case_dir/board.asked")" "$variant: the Bridge was asked one question"
+    # Every try, the failed ones too, sent the same question id, and its
+    # delivery is recorded once.
+    assert_equals 0 "$(grep '^ask ' "$case_dir/board.log" | grep -vc -- '--id fixcheck-task-x1-r2-2 ' || true)" "$variant: every try used the same question id"
+    assert_equals 1 "$(sed -n 's/^asked=//p' "$case_dir/state/task-x1.fix-check" | tr ',' '\n' | grep -c .)" "$variant: the delivery is recorded once"
     assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.out")" 'exit 0' "$variant: the command's output is kept"
     fix_merge "$case_dir" 301
     expect_code 1 "$rc" "$variant: a stopped build's merge is refused"
@@ -3765,11 +3769,16 @@ PY
 }
 fake_bridge_stop() { kill "$(cat "$1/bridge.pid" 2>/dev/null)" 2>/dev/null || true; }
 
-# bridge_reply <case_dir> <number> <to> <sender> <body>: the Bridge's record of
-# question <number>, put to <to> and answered by <sender>.
+# bridge_reply <case_dir> <number> <to> <sender> <body> [<question-file>]:
+# the Bridge's record of question <number>, asked by this home's roster id
+# (fm-home) with the text of <question-file> (by default the build's stop
+# escalation, as firstmate sent it), put to <to> and answered by <sender>
+# with a reply that answers that question.
 bridge_reply() {
-  jq -cn --argjson id "$2" --arg to "$3" --arg s "$4" --arg b "$5" \
-    '{id: $id, state: "answered", to: $to, reply: {id: ($id * 10 + 1), sender: $s, body: $b}}' > "$1/bridge/$2.json"
+  local qfile=${6:-$1/home/data/task-x1/fix-check/escalation-2-2.md}
+  jq -cn --argjson id "$2" --arg to "$3" --arg s "$4" --arg b "$5" --arg q "$(cat "$qfile" 2>/dev/null)" \
+    '{id: $id, state: "answered", sender: "fm-home", to: $to, body: $q,
+      reply: {id: ($id * 10 + 1), sender: $s, body: $b, answers: $id}}' > "$1/bridge/$2.json"
 }
 
 # board_ask_stub <case_dir>: a board command whose `ask` takes each question
@@ -3855,7 +3864,8 @@ test_merge_shows_fixed_accepted_or_blocked() {
   local i
   for i in "${!bad[@]}"; do
     case "$i" in
-      0) printf '%s\n' '{"id": 7, "state": "waiting", "to": "architect-widgets", "reply": null}' > "$case_dir/bridge/7.json" ;;
+      0) bridge_reply "$case_dir" 7 architect-widgets architect-widgets ''
+         jq -c '.state = "waiting" | .reply = null' "$case_dir/bridge/7.json" > "$case_dir/bridge/7.tmp" && mv "$case_dir/bridge/7.tmp" "$case_dir/bridge/7.json" ;;
       1) bridge_reply "$case_dir" 7 architect-widgets task-x1 'R2.1 is accepted, deferred to issue 90' ;;
       2) bridge_reply "$case_dir" 7 architect-widgets architect-widgets 'R2.2 can wait; the rest must be fixed' ;;
       3) answer=$'ACCEPT F2.1\nDeferred to issue 90; risk a resume can still count twice; owner widgets team.\nACCEPT F2.2 PART: per-process reservations\nFix the rest.'
@@ -3873,6 +3883,41 @@ test_merge_shows_fixed_accepted_or_blocked() {
     assert_absent "$case_dir/home/data/task-x1/fix-ruling" "refused ruling $i stored nothing"
   done
   bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer"
+
+  # The question the ruling rests on must be firstmate's own escalation. A
+  # planted receipt: firstmate's record of the delivered question is pointed
+  # at question #9, which the same architect answered with the same ACCEPT
+  # lines, but which is not this build's escalation (another build's stop,
+  # with another head and list). Expected: refused, storing nothing, because
+  # question #9's text holds neither this escalation's head nor its list.
+  printf 'The build task-x9 stopped.\n\nOutstanding at head %s of https://github.com/example/repo/pull/309:\n\n- [ ] F2.1. another build\n\nAnswer-to: fixcheck-task-x1-r2-2\n' \
+    "$(printf '9%.0s' $(seq 40))" > "$case_dir/other-question.md"
+  bridge_reply "$case_dir" 9 architect-widgets architect-widgets "$answer" "$case_dir/other-question.md"
+  sed -i.bak 's/^asked=fixcheck-task-x1-r2-2@architect-widgets#7$/asked=fixcheck-task-x1-r2-2@architect-widgets#9/' "$case_dir/state/task-x1.fix-check"
+  printf '%s\n' "$good" \
+    'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' > "$ruling"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "a ruling resting on a planted question number was taken: $out"
+  assert_contains "$out" "question #9 on the Bridge is not firstmate's escalation fixcheck-task-x1-r2-2: its text does not hold the head" 'the planted number is refused for its text'
+  assert_absent "$case_dir/home/data/task-x1/fix-ruling" 'the planted number stored nothing'
+  # The same question #9 asked by someone else than firstmate, or answered by
+  # a reply to another question, is refused the same way.
+  jq -c '.body = $b' --arg b "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")" "$case_dir/bridge/9.json" > "$case_dir/bridge/9.tmp"
+  jq -c '.sender = "task-x1"' "$case_dir/bridge/9.tmp" > "$case_dir/bridge/9.json"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "a question asked by the builder was taken: $out"
+  assert_contains "$out" 'it was asked by task-x1, not by firstmate (fm-home)' 'a question the builder asked is refused'
+  jq -c '.reply.answers = 3' "$case_dir/bridge/9.tmp" > "$case_dir/bridge/9.json"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "a reply to another question was taken: $out"
+  assert_contains "$out" 'does not answer it (it answers 3)' 'a reply to another question is refused'
+  # One fact changed: the receipt is the real escalation's number, #7, which
+  # the architect answered with the same lines. Expected: recorded, and R2.1
+  # Accepted at the merge check, because #7 is firstmate's own question with
+  # this escalation's head and list.
+  sed -i.bak 's/^asked=fixcheck-task-x1-r2-2@architect-widgets#9$/asked=fixcheck-task-x1-r2-2@architect-widgets#7/' "$case_dir/state/task-x1.fix-check"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "the ruling on the real escalation was refused: $out"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) || true
+  assert_contains "$out" $'R2.1\tAccepted\t' 'resting on the real escalation, R2.1 is Accepted'
+  rm -f "$case_dir/home/data/task-x1/fix-ruling"
+  sed -i.bak '/^ruling_sum=/d' "$case_dir/state/task-x1.fix-check"
 
   # Mixed rulings, written up on the spec's issue (a forge link, which proves
   # nothing by itself) and resting on the architect's own answer on the

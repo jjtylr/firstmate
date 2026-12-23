@@ -747,7 +747,10 @@ fm_review_link_started() {
 #     list (data/<id>/fix-check/escalation-<round>-<n>.md) names the finding;
 #   - the architect's answer is read from the Bridge itself, question <n>
 #     (bin/fm-bridge-chat.py "QUESTIONS"), never from a file in this home: the
-#     question was put to by=, its reply is from by=, and the reply accepts
+#     question was put to by=, is firstmate's own escalation (asked by this
+#     home's roster id, naming the question id, holding the escalation file's
+#     full head and every outstanding finding; _fm_rp_question_is_escalation),
+#     its reply answers that question and is from by=, and the reply accepts
 #     each finding the ruling accepts with exactly the ruling's scope: a line
 #     `ACCEPT R<round>.<k>` (whole) or `ACCEPT R<round>.<k> PART: <the part>`,
 #     and no line naming the finding that does anything else
@@ -833,8 +836,12 @@ fm_review_proof_ruling_authority() {
   view=$(_fm_rp_bridge_question "$number") || { printf "the architect's answer to %s (question #%s) could not be read from the Bridge: %s\n" "$q" "$number" "$view"; return 1; }
   [ "$(jq -r '.to // ""' <<< "$view" 2>/dev/null)" = "$to" ] \
     || { printf 'question #%s on the Bridge was not put to %s\n' "$number" "$to"; return 1; }
+  f=$(_fm_rp_question_is_escalation "$config" "$view" "$number" "$q" "$esc")
+  [ -z "$f" ] || { printf 'question #%s on the Bridge is not firstmate'"'"'s escalation %s: %s\n' "$number" "$q" "$f"; return 1; }
   [ "$(jq -r '.reply.sender // ""' <<< "$view" 2>/dev/null)" = "$by" ] \
     || { printf 'question #%s (%s) has no answer from %s on the Bridge (%s)\n' "$number" "$q" "$by" "$(jq -r '.state // "unknown"' <<< "$view" 2>/dev/null)"; return 1; }
+  [ "$(jq -r '.reply.answers // ""' <<< "$view")" = "$number" ] \
+    || { printf "question #%s's reply #%s does not answer it (it answers %s)\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$(jq -r '.reply.answers // "nothing"' <<< "$view")"; return 1; }
   body=$(jq -r '.reply.body // ""' <<< "$view")
   [ -n "$body" ] || { printf "the architect's answer to question #%s is empty\n" "$number"; return 1; }
   while IFS= read -r entry; do
@@ -856,6 +863,41 @@ fm_review_proof_ruling_authority() {
   done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
   FM_RP_REPLY_ID=$(jq -r '.reply.id // ""' <<< "$view")
   FM_RP_REPLY_SUM=$(printf '%s' "$body" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }')
+  return 0
+}
+
+# _fm_rp_question_is_escalation <config> <question-json> <number> <question
+# id> <escalation-file>: print why the Bridge's record of question <number>
+# is not firstmate's own escalation <question id>, nothing when it is. It must
+# be asked by this home's own roster id (climb-board-as= in
+# config/session-runner), carry that question id (the Bridge's own client id
+# for it when its record shows one, which it does not today, else the
+# question's text, which names it), hold the escalation file's full head and
+# every outstanding finding line. (That its reply answers it is checked with
+# the reply, in fm_review_proof_ruling_authority.)
+_fm_rp_question_is_escalation() {
+  local config=$1 view=$2 number=$3 q=$4 esc=$5 as body head line cid
+  as=$(sed -n 's/^climb-board-as=//p' "$config/session-runner" 2>/dev/null | tail -n 1)
+  [ -n "$as" ] || { printf 'this home has no roster id (climb-board-as= in config/session-runner) to show it asked it\n'; return 0; }
+  [ "$(jq -r '.sender // ""' <<< "$view")" = "$as" ] \
+    || { printf 'it was asked by %s, not by firstmate (%s)\n' "$(jq -r '.sender // "nobody"' <<< "$view")" "$as"; return 0; }
+  cid=$(jq -r '.mail_sender_id // .client_id // ""' <<< "$view")
+  body=$(jq -r '.body // ""' <<< "$view")
+  if [ -n "$cid" ]; then
+    [ "$cid" = "$q" ] || { printf 'its client id is %s, not %s\n' "$cid" "$q"; return 0; }
+  else
+    printf '%s\n' "$body" | grep -Fq -- "$q" || { printf 'its text does not name %s\n' "$q"; return 0; }
+  fi
+  head=$(sed -n 's/^Outstanding at head \([0-9a-f]\{40,64\}\) of .*/\1/p' "$esc" | head -n 1)
+  [ -n "$head" ] || { printf 'the escalation file names no full head\n'; return 0; }
+  printf '%s\n' "$body" | grep -Fq -- "$head" || { printf 'its text does not hold the head %s\n' "$head"; return 0; }
+  while IFS= read -r line; do
+    line=${line%"${line##*[![:space:]]}"}
+    [ -n "$line" ] || continue
+    printf '%s\n' "$body" | grep -Fqx -- "$line" || printf '%s\n' "$body" | sed 's/[[:space:]]*$//' | grep -Fqx -- "$line" \
+      || { printf 'its text does not hold the outstanding finding "%s"\n' "$line"; return 0; }
+  done < <(grep -E '^- \[ \] F[0-9]+\.[0-9]+\. ' "$esc")
+  grep -Eq '^- \[ \] F[0-9]+\.[0-9]+\. ' "$esc" || { printf 'the escalation file lists no outstanding finding\n'; return 0; }
   return 0
 }
 
