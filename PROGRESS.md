@@ -177,6 +177,7 @@ Old and new paths compared: rerun PR 128's comparison (its script is `data/rippl
 No real model runs, so tokens are reported as not measured unless the session finds a real measurement.
 The audit's 914 direct writes and 60 unguarded command sequences are opportunities, not lost alerts or promised savings; say exactly that.
 Results go into this file under "Old and new paths compared" and into the pull request; rerun at the final head if code changed after.
+Test: critical sequence 1 in `tests/fm-wake-report-id.test.sh`: `test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued` fails at 875718f9 and passes at head, beside `test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once` passing at head; plus `tests/fm-wake-report-replay.test.sh` whole (the ten cases listed above), `tests/fm-supervision-host.test.sh` `test_replayed_wake_already_reported_is_handled_without_a_second_report` and `test_report_without_acknowledgement_hands_the_wake_to_main`, item 2's test files rerun, and the comparison script's tables filled in under "Old and new paths compared".
 During the session run only the files this item changes.
 Risk: data (a replay that covers the wrong row clears an alert without its own report).
 
@@ -200,6 +201,8 @@ Critical sequence 2 (test first, at 875718f9, where it must fail), in `tests/fm-
   Why they differ: a report covers only the whole row it reserved, and only after saving while its own grant was live; with a replacement, its grant ended before its save and the row is a different alert, so it covers nothing; without one, both hold.
 - Also: `test_save_after_retirement_is_kept_and_covers_nothing` (the outcome is appended through the outcome script with the retired id's tag, as a save racing the release would leave it: kept, `late`, row stays `UNCERTAIN REPORT`), and `test_retired_record_is_still_in_the_index` (the `reserve` line is byte-identical after release, with a `retired` line after it).
 - If the first case truly cannot be made to fail at 875718f9, stop with `needs-decision [on=architect]` and the evidence.
+
+Test: critical sequence 2 in `tests/fm-wake-report-id.test.sh`: `test_delayed_report_binds_nothing_to_the_replacement_alert` fails at 875718f9 and passes at head, beside `test_delayed_report_without_a_replacement_covers_its_own_alert` passing at head; plus `test_save_after_retirement_is_kept_and_covers_nothing` and `test_retired_record_is_still_in_the_index`, with items 2 and 3's test files rerun.
 During the session run only the files this item changes, plus items 2 and 3's test files.
 Risk: concurrency (a save racing a release or republish of its grant).
 
@@ -246,6 +249,7 @@ Filled in by item 3.
 ## Sessions
 
 - Session 1 (plan only, claude-opus-5-5 medium): read the spec, ruling 39856, the failed check of PR 132, ruling 39290, and PR 132's code at 875718f9 (grant, wake library, drain, report surfaces, Pi extension, dispatch, lease guard); wrote this plan. No item built.
+- Session 2 (plan only, claude-opus-5-5 medium): added the `Test:` lines items 3 and 4 lacked. No item built.
 
 ## Last good commit
 
