@@ -247,7 +247,7 @@ dump() {
     [ -f "$f" ] || continue
     echo "== ${f#"$C"/}"; grep -v '^argv=' "$f"
   done
-  echo "== records"; ls "$R/state" "$T/state" | grep '\.meta$'
+  echo "== records"; for f in "$R"/state/*.meta "$T"/state/*.meta; do [ -f "$f" ] && echo "${f##*/}"; done
   echo "== starts"; cat "$C/starts.log"
   echo "== samples"; tail -n 5 "$C/top.runs"; cat "$C/idle"
   echo "== retry"; tail -n 6 "$C/retry.log" 2>/dev/null
@@ -395,6 +395,8 @@ test_the_whole_path_starts_each_valid_build_once() {
   stop_retry
   unsupervise "$R" root
   unsupervise "$T" mate
+  wait_for 600 sh -c "! grep -qx 'state=starting' '$R/state/start-queue/'*.entry" \
+    || fail "a try under way at the end did not settle"
 
   # One actual start per valid task, none after the Hold, no second copy.
   for task in lb b1 rv; do assert_equals 1 "$(starts_of "$task")" "$task starts exactly once"; done
@@ -403,7 +405,9 @@ test_the_whole_path_starts_each_valid_build_once() {
   assert_absent "$T/state/b1.meta" "the tracking home never starts a reserved build"
   assert_absent "$T/state/b2.meta" "of either spec"
   assert_equals queued "$(entry "$R" b2 state)" "the held build stays queued and visible"
-  assert_contains "$(entry "$R" b2 reason)$(entry "$R" b2 error)" "hold" "with its hold as the reason"
+  out=$(moves "$R" launch "$SPEC_2" claude claude-sonnet-5-5 '' --task b2 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=75" "its launch still waits"
+  assert_contains "$out" "is held in its tracking home" "on the personal Hold"
   # The review went first, then the builds.
   first_start=$(head -n 1 "$C/starts.log")
   assert_equals fm-rv "${first_start%% *}" "the waiting review took the one opening"

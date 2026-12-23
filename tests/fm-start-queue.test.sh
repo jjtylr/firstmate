@@ -598,9 +598,11 @@ test_a_busy_project_lock_is_waited_out_not_failed() {
   make_case project-lock w1
   sample "$H" 10
   spawn_task "$H" w1 >/dev/null
+  # shellcheck disable=SC2016 # the library runs inside the quoted script
   lock=$(in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_treehouse_project_lock_path "$2"' _ "$ROOT" "$CASE_DIR/project") \
     || fail "no project lock path"
   ready="$CASE_DIR/lock.ready"
+  # shellcheck disable=SC2016 # the library runs inside the quoted script
   in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; exec sleep 600' \
     _ "$ROOT" "$lock" "$ready" >/dev/null 2>&1 &
   holder=$!
@@ -651,10 +653,13 @@ test_a_started_task_is_not_queued_again() {
   sample "$H" 10
   out=$(spawn_task "$H" w1)
   assert_equals 0 "$(entries "$H")" "a later dispatch of the started task queues nothing: $out"
+  mkdir -p "$H/state/start-queue"
   printf 'v=1\ntask=w1\nstate=queued\nreason_kind=full\nfirst_refused_at=1\nlast_sample_at=0\nlast_try_at=1\nsince_at=1\ntries=1\nargv=["w1"]\n' \
     > "$H/state/start-queue/w1.entry"
+  assert_equals 1 "$(entries "$H")" "an entry was left for it"
   tick "$H"
   assert_equals 0 "$(entries "$H")" "an entry left for it is settled"
+  assert_equals started "$(done_field "$H" w1 state)" "as started"
   assert_equals 1 "$(starts)" "with no second start"
   assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start w1 failed" "and no false failure"
   pass "a started task is not queued again, and a stale entry for it is settled as started"
