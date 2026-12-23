@@ -3551,7 +3551,7 @@ fm_session_runner_review() {
   fi
   # A reviewer that is not independent of the build reviews nothing for it,
   # alone or in one list with others.
-  for r in "${rattempts[@]}"; do
+  for r in ${rattempts[@]+"${rattempts[@]}"}; do
     out=$(jq -r --arg a "$r" '[.[] | select(.attempt == $a)] | last | select(.link == "not-independent") | .why // "not independent"' <<< "$rview")
     if [ -n "$out" ]; then
       echo "error: review $r is not independent of $id ($out), so its findings cannot be handed over as a review; launch a review on a distinct reviewer" >&2
@@ -3741,10 +3741,10 @@ PR: $pr}"
   fi
   if [ -n "$rattempt" ]; then
     local joined=''
-    for r in "${rattempts[@]}"; do
+    for r in ${rattempts[@]+"${rattempts[@]}"}; do
       [ "$r" = "$rattempt" ] || joined="${joined:+$joined,}$r"
     done
-    for r in "${rattempts[@]}"; do
+    for r in ${rattempts[@]+"${rattempts[@]}"}; do
       fm_review_link_append "$state" "$data" "$r" \
         "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" --arg list "$rattempt" --arg d "$delivered" \
           '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end), list: $list} + (if $d == "" then {} else {delivered: $d} end)')" findings >/dev/null \
