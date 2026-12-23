@@ -137,7 +137,7 @@ test_branch_annotation_cannot_consume_the_main_resurfacing_backstop() {
   # The branch saves a fleet-wide note, never an outcome for lost-task itself.
   fm_test_report_branch_grant "$state" mode5-backstop >/dev/null || fail "could not report the granted row"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
-    --ack-through "$sequence" --recovery-generation "$generation" \
+    --grant "$(fm_test_ack_grant "$branch_err")" --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "branch acknowledgement did not consume its queue row"
 

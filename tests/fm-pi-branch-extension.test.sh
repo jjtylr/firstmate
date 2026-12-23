@@ -1017,6 +1017,7 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   const directlyRequested = directlyRequestsResourceReport(mirror);
   const drained = await runFleetCommand(session, []);
   const ack = drained.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  const ackGrant1 = drained.stderr.match(/--grant ([A-Za-z0-9._-]+) --ack-through/)?.[1];
   if (!ack) throw new Error(`drain did not return its acknowledgement command: ${drained.stderr}`);
   const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
   const verdictDescription = report.parameters.properties.verdict.description;
@@ -1038,7 +1039,7 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
     {},
   );
   if (result.isError) throw new Error(`branch report failed: ${JSON.stringify(result)}`);
-  await runFleetCommand(session, ["--ack-through", ack[1], "--recovery-generation", ack[2]]);
+  await runFleetCommand(session, [...(ackGrant1 ? ["--grant", ackGrant1] : []), "--ack-through", ack[1], "--recovery-generation", ack[2]]);
 };
 
 const explicitRequest = "Please give me a fresh mini system-resource report.";
@@ -2368,6 +2369,7 @@ async function runFleetCommand(session, args) {
 globalThis.__fmOnBranchPrompt = async ({ session }) => {
   const drained = await runFleetCommand(session, []);
   const ack = drained.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  const ackGrant2 = drained.stderr.match(/--grant ([A-Za-z0-9._-]+) --ack-through/)?.[1];
   if (!ack) throw new Error(`drain did not return its acknowledgement command: ${drained.stderr}`);
   const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
   const result = await report.execute(
@@ -2378,7 +2380,7 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
     {},
   );
   if (result.isError) throw new Error(`branch report failed: ${JSON.stringify(result)}`);
-  await runFleetCommand(session, ["--ack-through", ack[1], "--recovery-generation", ack[2]]);
+  await runFleetCommand(session, [...(ackGrant2 ? ["--grant", ackGrant2] : []), "--ack-through", ack[1], "--recovery-generation", ack[2]]);
 };
 async function wakeBranch(message) {
   const offer = makeOffer(message, [approvedProject]);
@@ -2895,8 +2897,9 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
   const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
   const ack = drained.details.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  const ackGrant3 = drained.details.stderr.match(/--grant ([A-Za-z0-9._-]+) --ack-through/)?.[1];
   if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
-  const ackCommand = `bin/fm-wake-drain.sh --ack-through ${ack[1]} --recovery-generation ${ack[2]}`;
+  const ackCommand = `bin/fm-wake-drain.sh ${ackGrant3 ? `--grant ${ackGrant3} ` : ""}--ack-through ${ack[1]} --recovery-generation ${ack[2]}`;
   const early = await bash.execute("ack-early", { command: ackCommand }, undefined, undefined, {});
   if (!early.isError || !early.details.stderr.includes("have no saved report")) {
     throw new Error(`an acknowledgement with no saved report was not refused: ${JSON.stringify(early.details)}`);
@@ -3042,6 +3045,7 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
   const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
   const ack = drained.details.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  const ackGrant4 = drained.details.stderr.match(/--grant ([A-Za-z0-9._-]+) --ack-through/)?.[1];
   if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
   if (turn === 1) {
     const first = await report.execute("report", { task: "branch-driver", verdict: "captain", summary: "PR is ready" }, undefined, undefined, {});
@@ -3055,7 +3059,7 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   if (!again.isError || !again.content[0].text.includes("already reported")) {
     throw new Error(`a second report on the replayed alert was not refused: ${JSON.stringify(again)}`);
   }
-  const acked = await bash.execute("ack", { command: `bin/fm-wake-drain.sh --ack-through ${ack[1]} --recovery-generation ${ack[2]}` }, undefined, undefined, {});
+  const acked = await bash.execute("ack", { command: `bin/fm-wake-drain.sh ${ackGrant4 ? `--grant ${ackGrant4} ` : ""}--ack-through ${ack[1]} --recovery-generation ${ack[2]}` }, undefined, undefined, {});
   if (acked.isError) throw new Error(`the replay's acknowledgement failed: ${JSON.stringify(acked.details)}`);
   replayed = true;
 };

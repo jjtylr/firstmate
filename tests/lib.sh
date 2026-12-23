@@ -1196,6 +1196,12 @@ fm_test_report_branch_grant() {  # <state> <grant-generation> [task]
   printf '%s\n' "$seq"
 }
 
+# The grant a branch drain's WAKE_ACK_REQUIRED line names, read from the file
+# holding the drain's stderr; a branch acknowledgement must pass it as --grant.
+fm_test_ack_grant() {  # <stderr-file>
+  sed -n 's/^WAKE_ACK_REQUIRED:.* --grant \([A-Za-z0-9._-][A-Za-z0-9._-]*\) --ack-through .*/\1/p' "$1" | tail -1
+}
+
 # fm_test_argument_recorder <path>: write a stand-in harness at <path> that
 # records each argument it is given as its own file, $FM_TEST_ARGUMENTS/<n>,
 # and their number in $FM_TEST_ARGUMENTS/count, so a test can tell which

@@ -271,7 +271,7 @@ test_branch_ack_retires_inactive_outcome_receipt() {
   FM_HOME="$MAIN" fm_test_report_branch_grant "$MAIN/state" branch-ack >/dev/null \
     || fail "could not report the granted row"
   FM_SUPERVISION_ACTOR=branch FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" \
-    FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --ack-through "$seq" --recovery-generation "$generation" \
+    FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --grant "$(fm_test_ack_grant "$err")" --ack-through "$seq" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
 
   [ "$(wake_count "$MAIN" 'inactive-outcome:')" = 0 ] || fail "branch acknowledgement left its check row queued"

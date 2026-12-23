@@ -177,7 +177,7 @@ test_an_alert_arriving_after_the_grant_survives() {
     || fail "branch drain failed"
   append_wake "$dir/state" signal alpha.status "signal: alpha again" || fail "append failed"
   report "$dir" g1 --task alpha --verdict routine --summary "handled the first" >/dev/null || fail "the report failed"
-  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through 2 \
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/branch.err")" --ack-through 2 \
     --recovery-generation "$(recovery_marker_generation "$dir/state/.watcher-down")" 2>/dev/null || rc=$?
   expect_code 0 "$rc" "the acknowledgement of the reported alert must succeed"
   [ "$(queued_seqs "$dir")" = 2 ] || fail "an alert that arrived after the grant was cleared: $(queued_seqs "$dir")"
@@ -296,6 +296,13 @@ test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row() {
   expect_code 1 "$rc" "an acknowledgement printed under a replaced grant must be refused"
   assert_contains "$(cat "$dir/ack.err")" "no longer current" "the refusal must say the grant changed"
   [ "$(queued_seqs "$dir")" = 1 ] || fail "a replaced grant's acknowledgement consumed the alert"
+  # The same acknowledgement without its grant cannot adopt the replacement.
+  rc=0
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments, less the grant.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" ${ACK_ARGS#--grant * } 2> "$dir/ack.err" || rc=$?
+  expect_code 1 "$rc" "an acknowledgement naming no grant must be refused"
+  assert_contains "$(cat "$dir/ack.err")" "names no wake grant" "the refusal must say the acknowledgement names no grant"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement naming no grant consumed the alert under the replacement grant"
 
   # The grant is replaced while the acknowledgement has dropped the lock.
   dir=$(make_case ack-grant-gap)
@@ -401,7 +408,7 @@ test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse() {
   # the reported alert but leaves the episode pending.
   cp "$dir/state/.watcher-down" "$dir/marker.before" || fail "fixture: no recovery episode"
   rc=0
-  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" \
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/branch.err")" --ack-through "$sequence" \
     --recovery-generation not-the-generation > /dev/null 2> "$dir/ack.err" || rc=$?
   expect_code 0 "$rc" "the reported alert's acknowledgement must succeed"
   assert_contains "$(cat "$dir/ack.err")" "a newer recovery episode is pending" "a wrong generation must not retire the episode"

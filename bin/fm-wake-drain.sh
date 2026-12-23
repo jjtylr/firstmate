@@ -86,6 +86,9 @@ case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10
 # cover has bound to a saved outcome; a granted row at or below the cutoff with
 # none stays queued and granted, and the ack names it and exits 3, so no alert
 # is cleared before its report is saved. Main's ack is unchanged by that rule.
+# A branch ack must also name the grant its drain printed (--grant, first on
+# the WAKE_ACK_REQUIRED line); one naming no grant or another grant consumes
+# nothing and exits 1, so it can never adopt a grant published after its drain.
 ACTOR=$(fm_lease_actor) || exit 2
 ELIGIBLE_ROWS_FILE="$STATE/.branch-eligible-rows"
 ELIGIBLE_OWNER_FILE="$STATE/.branch-eligible-owner"
@@ -236,10 +239,14 @@ write_ack_rows_locked() {
 # The branch acknowledgement is bound to one grant: the one its drain printed
 # (--grant), and the same one on both sides of the point where it drops the
 # queue lock. Prints the refusal and fails when the grant is another.
-branch_grant_unchanged_locked() {  # <expected-token or empty>
+branch_grant_unchanged_locked() {  # <expected-token>
   local now
+  if [ -z "$1" ]; then
+    echo "wake drain: this acknowledgement names no wake grant (--grant), so it cannot prove it belongs to the current one and nothing was acknowledged; run bin/fm-wake-drain.sh again and use the WAKE_ACK_REQUIRED command it prints" >&2
+    return 1
+  fi
   now=$(fm_wake_branch_grant_token_locked "$STATE/.branch-eligible-row-tasks" "$ELIGIBLE_OWNER_FILE") || now=
-  if [ -z "$now" ] || { [ -n "$1" ] && [ "$now" != "$1" ]; }; then
+  if [ -z "$now" ] || [ "$now" != "$1" ]; then
     echo "wake drain: this acknowledgement belongs to a wake grant that is no longer current, so nothing was acknowledged; run bin/fm-wake-drain.sh again and use the WAKE_ACK_REQUIRED command it prints" >&2
     return 1
   fi
@@ -1184,8 +1191,9 @@ if [ -n "$ACK_THROUGH" ]; then
     # be named because the next drain opens a fresh generation for it.
     case "$RECOVERY_MARKER_TOKEN" in
       pending:*|announced:*)
-        printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s after handling it\n' \
-          "$ACK_THROUGH" "$PRESENTED_MAX" "$PRESENTED_MAX" "${RECOVERY_MARKER_TOKEN##*:}" >&2
+        # A branch acknowledgement reaching here named the current grant.
+        printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: run bin/fm-wake-drain.sh %s--ack-through %s --recovery-generation %s after handling it\n' \
+          "$ACK_THROUGH" "$PRESENTED_MAX" "${ACK_GRANT:+--grant $ACK_GRANT }" "$PRESENTED_MAX" "${RECOVERY_MARKER_TOKEN##*:}" >&2
         ;;
       *)
         printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: re-run bin/fm-wake-drain.sh and use the WAKE_ACK_REQUIRED command it prints\n' \
