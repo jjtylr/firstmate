@@ -290,4 +290,4 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 
 ## Last good commit
 
-8a483ab4 (session 5) - every Done-when item and every review round 1 finding passes; this notes commit follows it.
+1a2d978d (session 6) - every Done-when item, every review round 1 finding and both fix-check findings pass; this notes commit follows it.
