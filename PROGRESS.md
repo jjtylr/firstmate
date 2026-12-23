@@ -28,9 +28,9 @@ Do not touch `bin/fm-session-runner-lib.sh`, `bin/fm-bridge-hold-note.sh` or `bi
 - [x] G3. The decision test now refuses `resolved --key apx` and a keyless `resolved` while a different decision (`api`) is open, and that decision stays open.
 - [x] G4. A completion now leaves a supervisor-raised decision open, and the test checks it after a successful `done`.
   This needed a fold change, not only a test: `bin/fm-classify-lib.sh` folded a ship or scout's `done`/`failed` as clearing every open decision, supervisor-raised ones included, which contradicts "a completion never closes another decision".
-  The fold now clears only the task's own decisions (`_fm_decision_key_own`), in both the whole-file and the line-by-line fold, and the cursor fold version moves to 10 so cursors folded under the old rule are rebuilt.
-  New `tests/fm-classify-decision-key.test.sh` case covers both folds and the per-key reader; `docs/fleet-ledger.md` says the same.
-  Rollback: the previous version reads the same status file and simply clears the supervisor decision on completion as it always did; a version-10 cursor does not match its version 9, so it rebuilds.
+  As revised in review round 1 (R1.7): a `done`/`failed` the status command writes carries a `[closes=own]` head tag, and only a tagged completion keeps supervisor-raised decisions open; an untagged one (every older recipe line and all history before the tag) still closes every decision, so an upgrade never reopens what an earlier completion settled.
+  New `tests/fm-classify-decision-key.test.sh` cases cover both forms in both folds and the per-key reader, and that the version before folds the same untagged history the same way; `docs/fleet-ledger.md` says the same.
+  Rollback: the previous version reads a tagged line as `done` and clears every decision on it, as it always did; a version-10 cursor does not match its version 9, so it rebuilds.
 - [x] G5. New `tests/fm-task-status.test.sh` case runs the real watcher (`bin/fm-watch.sh`) after a status whose ledger and doorbell calls both failed: it wakes once naming the status, records the line once in the ledger, and a later watcher round neither wakes again nor records it twice.
 - [x] G6. New `tests/fm-task-status.test.sh` case unpacks the previous version's `bin/` (the merge base with `origin/main`), scaffolds a brief with it, runs that brief's own append recipe as written, and checks the lines read as the same open decision the status command then sees and resolves.
 
@@ -180,6 +180,17 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   - A report whose binding failed after the save now tells the branch not to report again, because the acknowledgement finishes the binding.
   - Rollback: the version before this build (`origin/main`) never reads `.wake-row-outcomes`; within this build, the item-2 commit's prune keeps only binding lines, so a reservation left when stepping back to it is dropped and that alert is simply reported again.
 
+- Review round 1, as fixed (session 5):
+  - R1.1: a task cleanup keeps any queued row the branch grant holds (`fm_wake_queue_prune_task`), so the branch can clean up, then report and acknowledge the same alert; main reclaims a dead owner's grant and consumes the kept row as before.
+  - R1.2: when a report reserves while another unconfirmed report on the same task with the same summary sits on other rows, both reservations record `-` as their checksum, so neither is finished by matching the store; each binds only through its own `cover`, or stays an uncertain report. Reason: the outcome store cannot gain a field naming the attempt (the previous version's validator refuses unknown keys).
+  - R1.3: a report answers only its own task's rows in every grant; an unscoped grant adds only rows that name no task.
+  - R1.4: the branch's acknowledgement command names its grant (`--grant <generation>.<checksum of the row-task record>`, placed first so every reader of the `--ack-through ... --recovery-generation ...` tail is unchanged); the acknowledgement refuses another grant at both lock phases and deletes only whole rows it read as bound and still bound. `--grant` stays optional so existing callers keep working, but the drain always prints it for the branch.
+  - R1.5: before the branch steers, controls, cleans up or fails over approval for a task, `fm_lease_guard` records the action against the grant's rows for the task (`fm-wake-row-acted-v1` lines in the same index); the replay drain shows those alerts as `UNCERTAIN REPORT` naming the action. An action that cannot be recorded is refused. Reason: the guard is the one place every mutating branch action already passes, so no prompt step can be skipped.
+  - R1.6: rule 4 of a new brief carries a one-line plain append for when the command is missing after `fm-version.sh back`.
+  - R1.7: see G4 above (`[closes=own]` tag instead of changing the meaning of every past completion).
+  - R1.8: ship and scout briefs tell the worker to record a cleared wait as `working`, never `resolved`; the secondmate charter keeps its text.
+  - R1.9: the status command holds the task record's lock (the one spawn and relaunch hold while publishing a new launch token) across its launch and decision checks and its append, and re-checks when the status file grew while it checked (writers that take no lock).
+
 ## Sessions
 
 - Session 1 (plan only): traced the code above and wrote this plan. No item built.
@@ -204,34 +215,43 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   Old and new paths compared on the same fabricated examples by `compare.sh` in the task data folder (`s4/compare.out`); the table is for the pull request description.
   Tokens were not measured: no real engine ran, so the comparison gives calls, bytes and time only.
 
+- Session 5 (claude-opus-5-5): fixed review round 1, R1.1-R1.15 in order (decisions above).
+  Each code fix (R1.1-R1.9) got a test that was run once with the fix removed and failed, so none is vacuous.
+  Tried first for R1.4: a grant token over the row list as well as its task record; a partial acknowledgement shrinks the row list, so re-running the same acknowledgement after reporting the rest was refused. The token now covers the row-task record only.
+  Tried first for R1.4: passing the re-read bound rows to awk with `-v`; BSD awk refuses a newline in a `-v` value, so they go through a scratch file.
+  Tried first for R1.14: asserting that a wrong recovery generation keeps the alert; by design it consumes a reported row by sequence and only leaves the recovery episode pending, so the test asserts that.
+  Rollback for the records this round changes: the version before never reads `.wake-row-outcomes` (so the new action lines are inert to it), reads a `[closes=own]` completion as `done`, refuses an acknowledgement carrying `--grant` as a usage error that consumes nothing (the next drain prints its own command), and a brief's plain-append fallback line is a line it always read.
+  Checks run once each on the final code: `tests/fm-wake-report-before-ack.test.sh` (12/12), `tests/fm-wake-report-replay.test.sh` (8/8), `tests/fm-task-status.test.sh` (12/12), `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh` (54/54), `tests/fm-pi-branch-extension.test.sh` (57/57), `tests/fm-supervision-host-drain.test.sh` (18/18), `tests/fm-supervision-host.test.sh` (30/30), `tests/fm-supervision-host-park.test.sh` (20/20), `tests/fm-teardown.test.sh` (178/178), `tests/fm-wake-queue.test.sh` (90/90), `tests/fm-inactive-reconcile.test.sh`, `tests/fm-branch-supervision.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-approval-failover.test.sh`, `tests/fm-send-resolve-key.test.sh`, `tests/fm-control-relaunch.test.sh` (133/133), `tests/fm-spawn-compact-adviser-disable.test.sh`, `tests/fm-wake-drain-open-decisions*.test.sh`, `tests/fm-watch-open-decisions.test.sh`; `bin/fm-lint.sh` on every changed script and test.
+  The comparison was rerun on the final code (`s5/compare.out`); the status command now costs about 130 ms per call, up from about 50, because it takes the task record's lock.
+
 ## Old and new paths compared
 
-Fabricated examples in throwaway homes; old is `origin/main`, new is this branch (from `s4/compare.out`).
+Fabricated examples in throwaway homes; old is `origin/main`, new is this branch (from `s5/compare.out`, rerun on the review-round-1 code).
 
 Worker status, 20 runs each:
 
 | path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes | output bytes | ms per status | stale launch lines written | other task lines written | forged `done` lines |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| old | 11608 | 3672 | 11 | 1080 | 0 | 23 | 1 | 1 | 1 |
-| new | 11087 | 3176 | 10 | 278 | 45 | 75 | 0 | 0 | 0 |
+| old | 11608 | 3672 | 11 | 1080 | 0 | 20 | 1 | 1 | 1 |
+| new | 11514 | 3481 | 11 | 278 | 45 | 149 | 0 | 0 | 0 |
 
 The remaining `<epoch>` mentions are the other brief lines that name a status; rule 4 maps each onto the command, and the command stamps the time.
-The new command is slower per call (a script start and its checks), about 50 ms.
+The new command is slower per call, about 130 ms: a script start, its checks, and taking the task record's lock.
 
 Supervision branch, one turn per example:
 
 | example | path | calls | output bytes | ms | outcomes saved | alerts still queued | lost / duplicates |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| one-alert | old | 3 | 241 | 2159 | 1 | 0 | none |
-| one-alert | new | 3 | 241 | 2974 | 1 | 0 | none |
-| ack-before-report (report then fails) | old | 3 | 303 | 2254 | 0 | 0 | 1 alert cleared with no outcome |
-| ack-before-report (report then fails) | new | 3 | 507 | 2554 | 0 | 1 | none |
-| two alerts, one report | old | 3 | 292 | 2382 | 1 | 0 | 1 alert cleared with no outcome of its own |
-| two alerts, one report | new | 3 | 496 | 3184 | 1 | 1 | none |
-| replay after a saved report | old | 5 | 480 | 3679 | 2 | 0 | 1 duplicate outcome |
-| replay after a saved report | new | 5 | 639 | 4074 | 1 | 0 | none |
+| one-alert | old | 3 | 241 | 2448 | 1 | 0 | none |
+| one-alert | new | 3 | 265 | 2348 | 1 | 0 | none |
+| ack-before-report (report then fails) | old | 3 | 303 | 1722 | 0 | 0 | 1 alert cleared with no outcome |
+| ack-before-report (report then fails) | new | 3 | 531 | 1880 | 0 | 1 | none |
+| two alerts, one report | old | 3 | 292 | 1937 | 1 | 0 | 1 alert cleared with no outcome of its own |
+| two alerts, one report | new | 3 | 521 | 2641 | 1 | 1 | none |
+| replay after a saved report | old | 5 | 480 | 2965 | 2 | 0 | 1 duplicate outcome |
+| replay after a saved report | new | 5 | 688 | 3680 | 1 | 0 | none |
 
-Branch prompt bytes: old 43699, new 44190.
+Branch prompt bytes: old 43699, new 44256.
 The audit's 914 direct writes and 60 unguarded command sequences are opportunities this closes, not counted lost alerts or promised savings.
 
 ## Review round 1
@@ -254,4 +274,4 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 
 ## Last good commit
 
-41a0a6a1 - item 3 (interrupted reports finish once on replay; old and new compared) passing; every Done-when item passes.
+See the final commit of session 5 - every Done-when item and every review round 1 finding passes.
