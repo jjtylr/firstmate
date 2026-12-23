@@ -32,7 +32,9 @@ esac
 [ "${1:-}" = api ] || exit 1
 case "$last" in
   repos/*/rules/branches/*) [ ! -e "$FAKE_FORGE/fail-branch" ] || exit 1; cat "$FAKE_FORGE/rules.json" 2>/dev/null || echo '[]' ;;
-  repos/*/branches/*) [ ! -e "$FAKE_FORGE/fail-branch" ] || exit 1; cat "$FAKE_FORGE/branch.json" ;;
+  repos/*/branches/*)
+    [ ! -e "$FAKE_FORGE/slow-branch" ] || perl -e 'select(undef, undef, undef, 60)'
+    [ ! -e "$FAKE_FORGE/fail-branch" ] || exit 1; cat "$FAKE_FORGE/branch.json" ;;
   repos/*/commits/*/statuses)
     [ ! -e "$FAKE_FORGE/fail-statuses" ] || exit 1
     sha=${last#repos/*/commits/}; sha=${sha%/statuses}

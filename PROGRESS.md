@@ -156,7 +156,7 @@ The second fix check failed at 7dd7e61c; the architect's ruling 41925 (with its 
 The addition is a hard limit on every change: nothing may start a reviewer for a repository or route the configuration does not name, or for a commit that is not the pull request's current head.
 
 - [x] R0. routes: one route per repository, a refused configuration ends open requests, the saved route must equal the current one at dispatch, claim, start and result, and the spawn gate looks up claims by key, never by route
-- [ ] R1. requirement: a review is owed while the required guard has not passed on the head and no current mark is there; an unreadable guard or required-checks read leaves the need unknown and the request open
+- [x] R1. requirement: a review is owed while the required guard has not passed on the head and no current mark is there; an unreadable guard or required-checks read leaves the need unknown and the request open
 - [ ] R4. scan: a stated budget per pass with at least half reserved for finding newly ready builds, each side with its own cursor
 - [ ] R5. show: state, head and result link from one mark record, never an older link
 
@@ -173,4 +173,10 @@ R0, routes:
 - Claim: refused on a changed route, a removed file and a refused file: `test_route_change_ends_request`, `test_route_config_refused`.
 - Start: a keyed start under a refused file is refused, and a start by pull request alone is refused by another job's claim on the head whatever route made it: `test_url_start_checks_every_claim`.
 - Result: no verdict goes to the old reviewer after the route changes: `test_route_change_ends_request` (last case).
+R1, requirement (all in `test_review_owed_until_guard_passes`):
+
+- Guard on the head: absent (never run), failed, cancelled, errored and pending each make the request; a guard pass ends it; a mark on an older head is ignored.
+- Guard read raised (a check list that is not a list), required-checks read missing (refused), required-checks read blocked to its timeout, and the pull request read blocked to its timeout: the open request stays open with the gap recorded and reported once, and the next poll reads again.
+- Decision: when the need is unknown, a mark read in the same pass is kept as read instead of cleared, because the ruling says nothing is cleared then; a mark that could not be read is still not shown as a verdict (R5).
+
 - Decision: with the route file removed altogether the start check still refuses nothing and writes nothing (round one's F1.6, which the second fix check passed), and `show` lists each open request as route changed; a claim refuses a start by pull request alone while the file exists, valid or refused.

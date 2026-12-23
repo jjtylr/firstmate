@@ -783,9 +783,16 @@ EOF_RECS
       while IFS= read -r rec; do
         [ -n "$rec" ] || continue
         fm_rr_lock "$STATE" "${rec##*/}" || continue
-        # The proof last read is no longer current: show no verdict on it.
+        # The need is unknown: the request stays open. A mark read in this
+        # pass is kept as read; one that could not be read is not current, so
+        # show presents no verdict on it.
         if rr_open "$rec"; then
-          fm_rr_set "$rec" mark_state= mark_head= mark_ref= "missing_proof=$FM_RR_REASON" || true
+          if [ -n "$FM_RR_MARK" ] && [ "$FM_RR_HEAD" = "$(rr_f "$rec" head)" ]; then
+            fm_rr_set "$rec" "mark_state=$FM_RR_MARK" "mark_head=$FM_RR_HEAD" "mark_ref=$FM_RR_MARK_URL" "checked_at=$(rr_now)" \
+              "missing_proof=$FM_RR_REASON" || true
+          else
+            fm_rr_set "$rec" mark_state= mark_head= mark_ref= "missing_proof=$FM_RR_REASON" || true
+          fi
         fi
         [ "$RR_DELIVER" != on ] || rr_stalls "$rec"
         fm_rr_unlock "$STATE" "${rec##*/}" || true

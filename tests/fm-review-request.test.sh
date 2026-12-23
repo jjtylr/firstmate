@@ -230,28 +230,6 @@ test_missing_or_forged_evidence_readiness() {
   [ -z "$(records "$c")" ] || fail "a guard that already passed made a request"
   assert_contains "$(show "$c")" "already passed on this head without the review mark" "show says the guard passed"
 
-  # The guard asks for the review only while it waits or fails on the mark.
-  c=$(make_case guard-absent)
-  printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z"}]}\n' \
-    "$HEAD_A" "$BRANCH" > "$c/forge/pr-7.json"
-  scan "$c" || fail "scan failed"
-  [ -z "$(records "$c")" ] || fail "a head the guard has not reported on made a request"
-  out=$(show "$c")
-  assert_contains "$out" "skipped, no review required" "show says the build with no guard was skipped"
-  assert_contains "$out" "has not reported on this head" "show says the guard has not reported"
-
-  c=$(make_case guard-red-unrelated)
-  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json"
-  scan "$c" || fail "scan failed"
-  [ -z "$(records "$c")" ] || fail "a guard that failed with no review mark made a request"
-  assert_contains "$(show "$c")" "failed for a reason other than the review" "show says the guard failed for another reason"
-
-  c=$(make_case guard-red-on-mark)
-  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json"
-  mark "$c" "$HEAD_A" failure
-  scan "$c" || fail "scan failed"
-  [ -n "$(records "$c")" ] || fail "a guard failing on a review mark that is not a success made no request"
-
   c=$(make_case other-mate)
   rm -f "$c/ui/state/t1.meta" "$c/ui/state/t1.status"
   fm_write_meta "$c/rv/state/t9.meta" "window=sess:fm-t9" "kind=ship" "branch=$BRANCH" "pr=$PR7" "pr_head=$HEAD_A"
@@ -968,6 +946,75 @@ Review request: $key") && fail "a refused configuration let a keyed start begin:
   pass "a start by pull request alone is refused by any claim on its head, and a refused configuration starts no keyed reviewer"
 }
 
+# Ruling 41925 R1: a review is owed while the required guard has not passed on
+# the current head and no current mark is there, whatever the reason; only a
+# guard pass or a current mark ends the need. A guard or required-checks read
+# that is missing, raised or blocked to its timeout leaves the need unknown:
+# the open request stays open, nothing is cleared, the gap is reported once
+# and the next poll reads again. A mark on an older head is ignored.
+test_review_owed_until_guard_passes() {
+  local c variant rec
+  for variant in absent failed cancelled errored pending; do
+    c=$(make_case "owed-$variant")
+    case "$variant" in
+      absent)
+        printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z"}]}\n' \
+          "$HEAD_A" "$BRANCH" > "$c/forge/pr-7.json" ;;
+      failed) pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json" ;;
+      cancelled) pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"CANCELLED"' > "$c/forge/pr-7.json" ;;
+      errored)
+        printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z"},{"__typename":"StatusContext","context":"review-guard","state":"ERROR"}]}\n' \
+          "$HEAD_A" "$BRANCH" > "$c/forge/pr-7.json" ;;
+      pending) ;;
+    esac
+    scan "$c" || fail "$variant: scan failed"
+    [ "$(records "$c" | wc -l | tr -d ' ')" = 1 ] || fail "$variant: a guard that has not passed made no request"
+  done
+
+  # A guard pass ends the need.
+  c=$(make_case owed-then-pass)
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"SUCCESS"' > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = withdrawn ] || fail "a guard pass did not end the need"
+
+  # Unknown need: the guard read raised, the required checks missing, the
+  # required checks or the pull request blocked to their timeout.
+  for variant in guard-raised required-missing required-blocked pr-blocked; do
+    c=$(make_case "unknown-$variant")
+    scan "$c" || fail "$variant: scan failed"
+    rec=$(records "$c")
+    case "$variant" in
+      guard-raised)
+        printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":"unreadable"}\n' \
+          "$HEAD_A" "$BRANCH" > "$c/forge/pr-7.json" ;;
+      required-missing) : > "$c/forge/fail-branch" ;;
+      required-blocked) : > "$c/forge/slow-branch" ;;
+      pr-blocked) : > "$c/forge/slow-7" ;;
+    esac
+    scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=2 || fail "$variant: scan failed"
+    scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=2 || fail "$variant: scan failed"
+    [ "$(field "$rec" phase)" = requested ] || fail "$variant: an unknown need changed the request: $(field "$rec" phase)"
+    [ -n "$(field "$rec" missing_proof)" ] || fail "$variant: the gap was not recorded"
+    [ "$(grep -c 'could not check task t1' "$c/main/state/.wake-queue")" = 1 ] || fail "$variant: the gap was not reported exactly once"
+    rm -f "$c/forge/fail-branch" "$c/forge/slow-branch" "$c/forge/slow-7"
+    pr_json OPEN false "$HEAD_A" > "$c/forge/pr-7.json"
+    scan "$c" || fail "$variant: scan failed"
+    [ "$(field "$rec" phase)" = requested ] && [ -z "$(field "$rec" missing_proof)" ] || fail "$variant: the next poll did not read again"
+  done
+
+  # A mark on an older head is ignored.
+  c=$(make_case older-head-mark)
+  mark "$c" "$HEAD_A" success
+  ready_task "$c" t1 "$PR7" "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  [ "$(field "$rec" head)" = "$HEAD_B" ] && [ "$(field "$rec" phase)" = requested ] || fail "a mark on an older head ended the need"
+  pass "a review is owed until the guard passes or a current mark lands, and an unreadable guard or required-checks read leaves the request open"
+}
+
 fm_test_run \
   test_watcher_sweep_runs_the_scan \
   test_ready_sweep_creates_one_request \
@@ -990,4 +1037,5 @@ fm_test_run \
   test_route_removed_refuses_nothing \
   test_route_config_refused \
   test_route_change_ends_request \
-  test_url_start_checks_every_claim
+  test_url_start_checks_every_claim \
+  test_review_owed_until_guard_passes
