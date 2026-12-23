@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# tests/fm-wake-report-id.test.sh - records the report id adds stay readable
+# tests/fm-wake-report-id.test.sh - the report id settles which saved report
+# answers which granted alert, in the two critical race sequences (see "The
+# two critical sequences" below); records the report id adds stay readable
 # by the version before it, and this version runs on a home that version left
 # (AGENTS.md "How we work": a version leaves the home's records readable by
 # the version before it; bin/fm-version.sh back).
@@ -15,10 +17,10 @@
 # home only the previous version ever ran.
 #
 # FM_TEST_PREVIOUS_BIN names the previous version's bin/ (for example
-# `git archive origin/main bin` unpacked); unset, each case says it was
-# skipped. Every case runs in a throwaway home with fabricated alerts for
-# tasks alpha and beta; the grant owner is this test's own shell, as the
-# supervision host would be.
+# `git archive origin/main bin` unpacked); unset, each rollback case says it
+# was skipped (the sequence cases need no previous tree). Every case runs in
+# a throwaway home with fabricated alerts for tasks alpha and beta; the grant
+# owner is this test's own shell, as the supervision host would be.
 set -u
 
 # shellcheck source=tests/wake-helpers.sh
@@ -99,6 +101,304 @@ prev_status_view() {  # <bin> <status-file>: open decision keys, then the latest
     printf "open=%s\n" "$(status_open_decisions "$2" ship | cut -f1 | tr "\n" " ")"
     l=$(last_status_line "$2"); printf "latest=%s" "$(status_line_verb "$l")"; status_is_terminal_verb "$l" && printf " terminal"; echo' \
     _ "$1" "$2"
+}
+
+# --- The two critical sequences (carried from the earlier report-id build) ---
+#
+# Which saved report answers which granted alert is settled by the report's
+# own id, never worked out afterwards from its summary, the store's position
+# or the time (bin/fm-wake-grant.sh "Replay"). Each case below is one exact
+# sequence of reports racing on one grant, in a throwaway home with
+# fabricated alerts for task alpha. A report is stopped after it has taken
+# its alerts and before it saves, by running a copy of bin/ with two shims:
+# with FM_TEST_APPEND_HOLD set, `fm-wake-grant.sh save` (this version: the
+# save that takes the grant lock) records its process id and waits on that
+# per-report FIFO before it starts, then runs the real save with the hold
+# cleared; and `fm-branch-outcome.sh append` does the same, which is where an
+# earlier tree with no save command is held. "stop" kills a report while it
+# waits. These cases drive only the grant's activate, publish and release,
+# the report command, the branch drain and its printed acknowledgement, so
+# they run unchanged against an earlier tree: the launch's grant
+# (FM_BRANCH_REPORT_GRANT) is ignored there, and the acknowledgement adds
+# --report <id> for each id a report printed, and nothing on a tree whose
+# reports print none.
+SEQ_BIN="$TMP_ROOT/seq-bin"
+cp -R "$ROOT/bin" "$SEQ_BIN"
+mv "$SEQ_BIN/fm-branch-outcome.sh" "$SEQ_BIN/fm-branch-outcome.real.sh"
+mv "$SEQ_BIN/fm-wake-grant.sh" "$SEQ_BIN/fm-wake-grant.real.sh"
+cat > "$SEQ_BIN/fm-branch-outcome.sh" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = append ] && [ -n "${FM_TEST_APPEND_HOLD:-}" ]; then
+  printf '%s\n' "$$" > "$FM_TEST_APPEND_HOLD.pid"
+  read -r _ < "$FM_TEST_APPEND_HOLD"
+fi
+exec "${BASH_SOURCE[0]%/*}/fm-branch-outcome.real.sh" "$@"
+SH
+cat > "$SEQ_BIN/fm-wake-grant.sh" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = save ] && [ -n "${FM_TEST_APPEND_HOLD:-}" ]; then
+  printf '%s\n' "$$" > "$FM_TEST_APPEND_HOLD.pid"
+  read -r _ < "$FM_TEST_APPEND_HOLD"
+  unset FM_TEST_APPEND_HOLD
+fi
+exec "${BASH_SOURCE[0]%/*}/fm-wake-grant.real.sh" "$@"
+SH
+chmod +x "$SEQ_BIN/fm-branch-outcome.sh" "$SEQ_BIN/fm-wake-grant.sh"
+SEQ_GRANT="$SEQ_BIN/fm-wake-grant.sh"
+SEQ_DRAIN="$SEQ_BIN/fm-wake-drain.sh"
+SEQ_REPORT="$SEQ_BIN/fm-branch-report.sh"
+
+# Activate a grant generation owned by this shell, publish rows 1 and 2 for
+# alpha, and write the host's turn record for it (the token is empty on a tree
+# with no token command, which reads only the generation).
+grant_turn() {  # <dir> <generation>
+  FM_STATE_OVERRIDE="$1/state" "$SEQ_GRANT" activate "$$" "$2" || fail "fixture: grant activation failed"
+  FM_STATE_OVERRIDE="$1/state" "$SEQ_GRANT" publish "$2" 1=alpha 2=alpha || fail "fixture: grant publication failed"
+  write_turn "$1" "$2" "1 2" alpha
+}
+
+new_case() {  # <name>: two distinct alerts for alpha that the drain does not fold together
+  local dir
+  dir=$(make_case "$1")
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  grant_turn "$dir" g1
+  printf '%s\n' "$dir"
+}
+
+# report <dir> <name> <rows> <summary>: one report on alpha under g1, run to the end.
+report() {
+  as_branch "$1" g1 "$SEQ_REPORT" --task alpha --verdict routine --summary "$4" --rows "$3" > "$1/report-$2.out" 2>&1
+}
+
+# report_held <dir> <name> <rows> <summary>: start a report under g1 that
+# stops just before its save; it carries the grant the turn record names now.
+report_held() {
+  local dir=$1 name=$2 hold="$1/hold-$2" i pid
+  mkfifo "$hold" || fail "fixture: mkfifo failed"
+  as_branch "$dir" g1 env FM_TEST_APPEND_HOLD="$hold" "$SEQ_REPORT" --task alpha --verdict routine --summary "$4" --rows "$3" \
+    > "$dir/report-$name.out" 2>&1 &
+  pid=$!
+  printf '%s\n' "$pid" > "$hold.report"
+  for i in $(seq 1 200); do
+    [ -s "$hold.pid" ] && return 0
+    kill -0 "$pid" 2>/dev/null || fail "report $name ended before its save: $(cat "$dir/report-$name.out")"
+    sleep 0.05
+  done
+  fail "report $name never reached its save"
+}
+
+# release <dir> <name>: let a held report save its outcome and finish.
+release() {
+  local hold="$1/hold-$2" pid
+  pid=$(cat "$hold.report")
+  printf 'go\n' > "$hold"
+  wait "$pid" 2>/dev/null || true
+}
+
+kill_tree() {  # <pid>
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+  kill -KILL "$1" 2>/dev/null || true
+}
+
+# stop <dir> <name>: kill a held report before its save.
+stop() {
+  local hold="$1/hold-$2" pid
+  pid=$(cat "$hold.report")
+  kill_tree "$pid"
+  wait "$pid" 2>/dev/null || true
+}
+
+# The report id a named report printed, or nothing on a tree that prints none.
+seq_id_of() {  # <dir> <name>
+  sed -n 's/.*--report \([0-9a-f]\{32\}\).*/\1/p' "$1/report-$2.out" | head -1
+}
+
+seq_of() {  # <dir> <name>: the outcome a report recorded
+  sed -n 's/.*recorded seq \([0-9][0-9]*\).*/\1/p' "$1/report-$2.out" | head -1
+}
+
+# The replay a restarted host makes: its grant generation ends, a fresh one
+# grants the same queued alerts, and the branch drains. ACK_ARGS is the
+# printed acknowledgement.
+replay() {  # <dir>
+  FM_STATE_OVERRIDE="$1/state" "$SEQ_GRANT" release g1 || fail "replay: release failed"
+  grant_turn "$1" g2
+  as_branch "$1" g2 "$SEQ_DRAIN" > "$1/replay.out" 2> "$1/replay.err" || fail "replay drain failed: $(cat "$1/replay.err")"
+  ACK_ARGS=$(ack_args "$1/replay.err")
+  [ -n "$ACK_ARGS" ] || fail "replay drain printed no acknowledgement: $(cat "$1/replay.err")"
+}
+
+# The printed acknowledgement plus --report for every id the named reports
+# printed; its exit status is not the verdict (the queue is).
+acknowledge() {  # <dir> <name>...
+  local dir=$1 extra='' id name
+  shift
+  for name in "$@"; do
+    id=$(seq_id_of "$dir" "$name")
+    [ -z "$id" ] || extra="$extra --report $id"
+  done
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments and --report pairs.
+  as_branch "$dir" g2 "$SEQ_DRAIN" $ACK_ARGS $extra 2>> "$dir/ack.err" || true
+}
+
+# Critical sequence 1. On one grant, A reports r1 with summary S and stops
+# before saving; B reports r1 with S, saves and covers; C reports r2 with S
+# and is killed before saving; A's delayed save then lands. Only C's own
+# saved outcome could answer r2, and C saved none, so the replay must leave
+# r2 queued and uncertain, and clear r1 once, by B's report.
+test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued() {
+  local dir out seq_b
+  dir=$(new_case seq1)
+  report_held "$dir" a 1 "nothing to do"
+  report "$dir" b 1 "nothing to do" || fail "report B failed: $(cat "$dir/report-b.out")"
+  seq_b=$(seq_of "$dir" b)
+  report_held "$dir" c 2 "nothing to do"
+  stop "$dir" c
+  release "$dir" a
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected A's and B's outcomes saved, got $(store_rows "$dir")"
+
+  replay "$dir"
+  out=$(cat "$dir/replay.out")
+  assert_contains "$out" "UNCERTAIN REPORT: row 2" "r2, whose report was never saved, must stay an uncertain report"
+  assert_not_contains "$out" "REPORTED: row 2" "no saved outcome may answer r2"
+  assert_contains "$out" "REPORTED: row 1 is already answered by saved outcome $seq_b" "r1 must read as answered by B's report"
+  acknowledge "$dir" a b
+  [ "$(queued "$dir")" = 2 ] || fail "the late save cleared an alert it never reserved, or r1 stayed: queue holds '$(queued "$dir")'"
+  acknowledge "$dir" a b
+  [ "$(queued "$dir")" = 2 ] || fail "a second acknowledgement changed the queue: '$(queued "$dir")'"
+  [ "$(store_rows "$dir")" = 2 ] || fail "the replay saved another outcome: $(store_rows "$dir")"
+  pass "a late save of the first report binds nothing, and the third report's alert stays queued and uncertain"
+}
+
+# One fact changed: A's save lands right after B reserves, before B saves and
+# before C reserves. A answers r1 first, so B's outcome is saved and answers
+# nothing; r2 still has no saved report of its own.
+test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once() {
+  local dir out seq_a
+  dir=$(new_case seq1-changed)
+  report_held "$dir" a 1 "nothing to do"
+  report_held "$dir" b 1 "nothing to do"
+  release "$dir" a
+  seq_a=$(seq_of "$dir" a)
+  [ -n "$seq_a" ] || fail "report A recorded no outcome: $(cat "$dir/report-a.out")"
+  release "$dir" b
+  report_held "$dir" c 2 "nothing to do"
+  stop "$dir" c
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected A's and B's outcomes saved, got $(store_rows "$dir")"
+
+  replay "$dir"
+  out=$(cat "$dir/replay.out")
+  assert_contains "$out" "REPORTED: row 1 is already answered by saved outcome $seq_a" "r1 must read as answered by A's own report"
+  assert_contains "$out" "UNCERTAIN REPORT: row 2" "r2, whose report was never saved, must stay an uncertain report"
+  assert_not_contains "$out" "REPORTED: row 2" "no saved outcome may answer r2"
+  acknowledge "$dir" a b
+  [ "$(queued "$dir")" = 2 ] || fail "r1 must clear once and r2 stay: queue holds '$(queued "$dir")'"
+  acknowledge "$dir" a b
+  [ "$(queued "$dir")" = 2 ] || fail "a second acknowledgement changed the queue: '$(queued "$dir")'"
+  [ "$(store_rows "$dir")" = 2 ] || fail "the replay saved another outcome: $(store_rows "$dir")"
+  pass "a first report saved before the third reserves covers its own alert once, and the third's alert stays queued"
+}
+
+# One alert granted: row 1 for alpha, beside row 2, which no grant names.
+# grant_one <dir> <generation>: (re)publish row 1 under <generation> and write
+# the host's turn record for it.
+grant_one() {
+  FM_STATE_OVERRIDE="$1/state" "$SEQ_GRANT" publish "$2" 1=alpha || fail "fixture: grant publication failed"
+  write_turn "$1" "$2" 1 alpha
+}
+
+new_one_case() {  # <name>
+  local dir
+  dir=$(make_case "$1")
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-other "stale: fm-other (idle)" || fail "append failed"
+  FM_STATE_OVERRIDE="$dir/state" "$SEQ_GRANT" activate "$$" g1 || fail "fixture: grant activation failed"
+  grant_one "$dir" g1
+  printf '%s\n' "$dir"
+}
+
+# The branch drain under the live grant; ACK_ARGS is its printed acknowledgement.
+drain_now() {  # <dir>
+  as_branch "$1" g1 "$SEQ_DRAIN" > "$1/drain.out" 2> "$1/drain.err" || fail "branch drain failed: $(cat "$1/drain.err")"
+  ACK_ARGS=$(ack_args "$1/drain.err")
+  [ -n "$ACK_ARGS" ] || fail "branch drain printed no acknowledgement: $(cat "$1/drain.err")"
+}
+
+# ack_now <dir> [<report-id>...]: ACK_ARGS as printed, plus --report for each id.
+ack_now() {
+  local dir=$1 extra='' id
+  shift
+  for id in "$@"; do [ -z "$id" ] || extra="$extra --report $id"; done
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments and --report pairs.
+  as_branch "$dir" g1 "$SEQ_DRAIN" $ACK_ARGS $extra 2>> "$dir/ack.err" || true
+}
+
+# Critical sequence 2. Grant A publishes row 1 for alpha; report A on row 1 is
+# held before its save; grant A is released; row 1 is replaced by a different
+# alpha alert that reuses sequence 1 (as a lost sequence counter would leave
+# it); grant B publishes it under the same generation; report A's save then
+# lands. Report A reserved the old alert under grant A, which ended before it
+# saved, so it binds nothing: the replacement stays queued however the
+# acknowledgement is run. This version refuses that save, so nothing is
+# stored (bin/fm-wake-grant.sh save: a reservation that is no longer live is
+# refused; one that lands anyway by another route is late, which
+# tests/fm-wake-report-seams.test.sh proves); a tree that stores it must
+# still bind nothing with it, so the case holds on either.
+test_delayed_report_binds_nothing_to_the_replacement_alert() {
+  local dir out id epoch stored
+  dir=$(new_one_case seq2)
+  report_held "$dir" a 1 "alpha is healthy"
+  FM_STATE_OVERRIDE="$dir/state" "$SEQ_GRANT" release g1 || fail "fixture: release of grant A failed"
+  epoch=$(awk -F '\t' '$2 == 1 { print $1 + 1 }' "$dir/state/.wake-queue")
+  if ! awk -F '\t' -v OFS='\t' -v e="$epoch" '$2 == 1 { $1 = e; $5 = "signal: alpha again" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" || ! mv "$dir/queue.new" "$dir/state/.wake-queue"; then
+    fail "fixture: could not replace row 1"
+  fi
+  grant_one "$dir" g1
+  release "$dir" a
+  stored=$(store_rows "$dir")
+  case "$stored" in
+    0) assert_contains "$(cat "$dir/report-a.out")" "is no longer current, so nothing was saved" \
+         "a save after its grant ended must be refused for that reason" ;;
+    1) ;;
+    *) fail "report A saved more than one outcome: $stored" ;;
+  esac
+
+  drain_now "$dir"
+  out=$(cat "$dir/drain.out")
+  assert_contains "$out" "signal: alpha again" "fixture: grant B must present the replacement alert"
+  assert_not_contains "$out" "REPORTED: row 1" "report A must not read as answering the replacement alert"
+  ack_now "$dir"
+  [ "$(queued "$dir")" = "1 2" ] || fail "grant B's printed acknowledgement cleared the replacement alert: queue holds '$(queued "$dir")'"
+  # A refused save prints no id; its reservation in the index still names it.
+  id=$(seq_id_of "$dir" a)
+  [ -n "$id" ] || id=$(index_kind "$dir" reserve | awk -F '\t' 'NR == 1 { print $3 }')
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = "1 2" ] || fail "grant B's acknowledgement naming report A cleared the replacement alert: queue holds '$(queued "$dir")'"
+  [ "$(store_rows "$dir")" = "$stored" ] || fail "the acknowledgements saved another outcome: $(store_rows "$dir")"
+  pass "a delayed report binds nothing to the alert that replaced its own under a new grant"
+}
+
+# One fact changed: no release and no replacement. Report A is held, then
+# released; it saves while grant A is live and covers row 1; grant A's printed
+# acknowledgement naming it consumes row 1 once, and running it again
+# consumes nothing more.
+test_delayed_report_without_a_replacement_covers_its_own_alert() {
+  local dir id
+  dir=$(new_one_case seq2-changed)
+  report_held "$dir" a 1 "alpha is healthy"
+  release "$dir" a
+  [ "$(store_rows "$dir")" = 1 ] || fail "report A must have saved one outcome, got $(store_rows "$dir")"
+  id=$(seq_id_of "$dir" a)
+  drain_now "$dir"
+  assert_contains "$(cat "$dir/drain.out")" "REPORTED: row 1" "report A must read as answering its own alert"
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = 2 ] || fail "report A's acknowledgement must clear row 1 once: queue holds '$(queued "$dir")'"
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = 2 ] || fail "a second acknowledgement changed the queue: '$(queued "$dir")'"
+  pass "a delayed report with no replacement covers its own alert, and its acknowledgement clears it once"
 }
 
 # Every record this version adds or changes, written by this version's own
@@ -281,5 +581,9 @@ test_this_version_runs_on_a_home_the_previous_version_left() {
 }
 
 fm_test_run \
+  test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued \
+  test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once \
+  test_delayed_report_binds_nothing_to_the_replacement_alert \
+  test_delayed_report_without_a_replacement_covers_its_own_alert \
   test_previous_version_reads_this_versions_records \
   test_this_version_runs_on_a_home_the_previous_version_left
