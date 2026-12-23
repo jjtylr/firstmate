@@ -50,6 +50,14 @@
 #       the report's outcome was saved while its reservation was live.
 #   cover <id> <outcome seq> <seq>:<row checksum>
 #       that exact row is answered by that report.
+#   retired <id> <reason> <epoch>
+#   superseded <id> <new token> <epoch>
+#       the report's grant ended (reason activated, released, deactivated,
+#       republished or reclaimed) or was replaced by the grant <new token>
+#       before the report saved anything (see "Retiring" below).
+#   late <id> <outcome seq>
+#       the report's outcome was saved only after its grant ended; it stays in
+#       the store and answers no alert.
 #   acted <token> <task> <seq>:<row checksum> <epoch> <action>
 #       the branch started ACTION on TASK while that row was granted under
 #       <token> and no report answered it yet (see "Actions" below).
@@ -73,12 +81,14 @@
 # acknowledge instead), or no single row to choose. It prints
 # "<id> <seq>..." on one line.
 # save refuses (exit 1, nothing saved) unless ID's reservation exists, has no
-# saved line, was made under the live token, and names ACTOR and LAUNCH; the
-# append arguments' --task must be the reserved task. It then runs
-# bin/fm-branch-outcome.sh append APPEND-ARGUMENTS --report ID (with only the
-# store's own lock held), and records "saved" when the reservation is still
-# live; it prints the outcome seq. When the grant ended meanwhile the outcome
-# is kept but binds nothing, and save exits 1 saying so.
+# saved, late, retired or superseded line, was made under the live token, and
+# names ACTOR and LAUNCH; the append arguments' --task must be the reserved
+# task. It then runs bin/fm-branch-outcome.sh append APPEND-ARGUMENTS --report
+# ID (with only the store's own lock held), and records "saved" when the
+# reservation is still live; it prints the outcome seq. When the grant ended
+# meanwhile the outcome is kept, recorded "late", and binds nothing, and save
+# prints the seq and exits 1 saying so; likewise when the saved line cannot be
+# written (a later reader records it).
 # cover requires ID's reservation to name ACTOR and LAUNCH and to have a saved
 # line whose outcome carries the tag for ID and the reserved task (else exit
 # 4). It covers each reserved row whose sequence and whole-row checksum are
@@ -105,6 +115,18 @@
 # reserve and save, and it covers only the exact rows it reserved. A row no
 # report covers that a reservation named, or that has an acted line, is shown
 # as UNCERTAIN REPORT and stays queued until a report answers it.
+# Retiring. Reservation records are never rewritten. Every path that ends or
+# replaces a grant - activate, release, deactivate, a publish that writes a new
+# record, and main's reclaim of a dead owner's grant - first finishes its
+# reports as above, then gives each reservation still open under the ending
+# token (no saved, late, retired or superseded line) its saved line when the
+# store already holds its tagged outcome, else a "retired" line, or a
+# "superseded" line naming the new token when a publish replaces the record.
+# A save that lands after that is "late": save records it, or the finisher
+# does when save stopped first, and it never covers anything, so its alert
+# stays queued and the drain shows it as an UNCERTAIN REPORT naming the late
+# outcome. Two reports on one row under one grant are two ids; neither ends
+# the other.
 # Actions. bin/fm-lease-lib.sh fm_lease_guard runs acted TASK ACTION for the
 # supervision branch before every steer, lifecycle control, cleanup or
 # approval failover it takes on TASK: each granted, queued row the row-task
@@ -202,27 +224,35 @@ finish_reports() {
 # The paths that end or replace a grant finish its reports first, while its
 # token is still live, so a save that landed while its reservation was live is
 # recorded as saved; one that cannot be finished leaves its alert queued and
-# shown as an uncertain report, and never blocks the grant from ending.
-# Then the grant's dead records are pruned (bin/fm-wake-lib.sh
+# shown as an uncertain report, and never blocks the grant from ending. Each
+# reservation still open under the ending token is then retired or superseded
+# (header "Retiring"). Then the grant's dead records are pruned (bin/fm-wake-lib.sh
 # fm_wake_report_prune_locked): a report whose rows are all gone from the queue
 # is no longer named by any acknowledgement that can still succeed once its
 # grant has ended, so pruning waits for this point rather than an
 # acknowledgement, whose printed command may be run again.
-finish_before_grant_ends() {
+finish_before_grant_ends() {  # retired <reason> | superseded <new-token>
+  local ending
+  ending=$(live_token 2>/dev/null) || ending=
   finish_reports \
     || echo "fm-wake-grant: an interrupted report could not be finished before its grant ended; its alert stays queued and is shown as an uncertain report" >&2
+  fm_wake_report_retire_locked "$REPORT_INDEX" "$OUTCOME_STORE" "$ending" "$1" "$2" \
+    || echo "fm-wake-grant: an open report could not be retired as its grant ended; a save under it still finds its grant ended and binds nothing" >&2
   fm_wake_report_prune_locked "$REPORT_INDEX" '' \
     || echo "fm-wake-grant: the report index could not be pruned; its dead reports are dropped when a later grant ends" >&2
 }
 
 # The reserve record for <id>, as "<token>\t<task>\t<actor>\t<launch>\t<rows>",
-# and whether it has a saved line ("\t<outcome seq>" appended, else "\t-").
+# then "\t<saved outcome seq or ->\t<retired|superseded or ->\t<late outcome
+# seq or ->".
 reservation_of() {  # <id>
   [ -f "$REPORT_INDEX" ] || return 1
   awk -F '\t' -v v="$IV" -v id="$1" '
     $1 == v && $3 == id && $2 == "reserve" && NF == 9 && !have { r = $4 "\t" $5 "\t" $6 "\t" $7 "\t" $9; have = 1 }
     $1 == v && $3 == id && $2 == "saved" && NF == 4 && saved == "" { saved = $4 }
-    END { if (!have) exit 1; print r "\t" (saved == "" ? "-" : saved) }
+    $1 == v && $3 == id && ($2 == "retired" || $2 == "superseded") && NF == 5 && ended == "" { ended = $2 }
+    $1 == v && $3 == id && $2 == "late" && NF == 4 && late == "" { late = $4 }
+    END { if (!have) exit 1; print r "\t" (saved == "" ? "-" : saved) "\t" (ended == "" ? "-" : ended) "\t" (late == "" ? "-" : late) }
   ' "$REPORT_INDEX"
 }
 
@@ -360,7 +390,7 @@ case "${1:-}" in
     chmod 0600 "$TMP" || exit 1
     lock
     [ "$(fm_pid_identity "$pid" 2>/dev/null || true)" = "$identity" ] || exit 1
-    finish_before_grant_ends
+    finish_before_grant_ends retired activated
     rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" || exit 1
     _fm_atomic_replace "$TMP" "$BRANCH_OWNER" || exit 1
     TMP=
@@ -422,7 +452,8 @@ case "${1:-}" in
     # matches it.
     if [ "$replace" -eq 1 ] || [ ! -f "$BRANCH_TASKS" ] || ! fm_wake_branch_grant_nonce "$BRANCH_TASKS" >/dev/null \
       || [ "$(awk -F '\t' 'NR > 1 { print $1 }' "$BRANCH_TASKS" 2>/dev/null)" != "$(cat -- "$TMP")" ]; then
-      finish_before_grant_ends
+      new_token=$(fm_wake_branch_grant_token_locked "$TMP_TASKS" "$BRANCH_OWNER") || new_token=
+      if [ -n "$new_token" ]; then finish_before_grant_ends superseded "$new_token"; else finish_before_grant_ends retired republished; fi
       _fm_atomic_replace "$TMP_TASKS" "$BRANCH_TASKS" || exit 1
       TMP_TASKS=
     fi
@@ -487,7 +518,7 @@ case "${1:-}" in
     lock
     record=$(reservation_of "$id") \
       || { echo "report refused: report $id has no reservation, so nothing was saved" >&2; exit 1; }
-    IFS=$'\t' read -r r_token r_task r_actor r_launch _ r_saved <<EOF
+    IFS=$'\t' read -r r_token r_task r_actor r_launch _ r_saved r_ended r_late <<EOF
 $record
 EOF
     [ "$r_actor" = "$ACTOR" ] && [ "$r_launch" = "$LAUNCH" ] \
@@ -496,8 +527,10 @@ EOF
       || { echo "report refused: report $id was reserved for $r_task, not ${out_task:-no task}, so nothing was saved" >&2; exit 1; }
     [ "$r_saved" = - ] \
       || { echo "report refused: report $id is already saved as outcome $r_saved; do not report it again" >&2; exit 1; }
+    [ "$r_late" = - ] \
+      || { echo "report refused: report $id already saved outcome $r_late after its wake grant ended; do not report it again" >&2; exit 1; }
     live=$(live_token) || live=
-    [ -n "$live" ] && [ "$live" = "$r_token" ] \
+    [ "$r_ended" = - ] && [ -n "$live" ] && [ "$live" = "$r_token" ] \
       || { echo "report refused: the wake grant report $id was reserved under is no longer current, so nothing was saved" >&2; exit 1; }
     unlock
     # The store has its own lock and is never taken under the queue lock.
@@ -505,15 +538,24 @@ EOF
     lock
     live=$(live_token) || live=
     record=$(reservation_of "$id") || record=
-    if [ -n "$record" ] && [ "${record##*	}" = "$seq" ]; then
+    r_saved=- r_ended=- r_late=-
+    [ -z "$record" ] || IFS=$'\t' read -r _ _ _ _ _ r_saved r_ended r_late <<EOF
+$record
+EOF
+    if [ "$r_saved" = "$seq" ]; then
       : # Another reader finished this save while it was being appended.
-    elif [ -n "$live" ] && [ "$live" = "$r_token" ] && [ "${record##*	}" = - ]; then
+    elif [ -n "$live" ] && [ "$live" = "$r_token" ] && [ "$r_saved" = - ] && [ "$r_ended" = - ] && [ "$r_late" = - ]; then
       index_append saved "$id" "$seq" || {
         echo "outcome $seq was saved, but report $id could not be recorded as saved, so its alerts stay queued until a later reader records it; do not report it again" >&2
         printf '%s\n' "$seq"
         exit 1
       }
     else
+      # The grant ended between the check and the append: the outcome is kept
+      # in the store and recorded as late, and binds nothing. A record pruned
+      # meanwhile, or a late line another reader already wrote, needs none.
+      [ -z "$record" ] || [ "$r_late" != - ] || index_append late "$id" "$seq" \
+        || echo "report $id could not be recorded as late; it still binds nothing" >&2
       echo "outcome $seq was saved, but the wake grant report $id was reserved under ended first, so it answers no alert and its alerts stay queued; do not report it again" >&2
       printf '%s\n' "$seq"
       exit 1
@@ -529,7 +571,7 @@ EOF
     lock
     record=$(reservation_of "$id") \
       || { echo "report refused: report $id has no reservation" >&2; exit 4; }
-    IFS=$'\t' read -r _ r_task r_actor r_launch r_rows r_saved <<EOF
+    IFS=$'\t' read -r _ r_task r_actor r_launch r_rows r_saved _ <<EOF
 $record
 EOF
     [ "$r_actor" = "$ACTOR" ] && [ "$r_launch" = "$LAUNCH" ] \
@@ -605,7 +647,7 @@ EOF
     [ "$#" -eq 2 ] || exit 2
     lock
     owner_matches '' "$generation" || exit 1
-    finish_before_grant_ends
+    finish_before_grant_ends retired released
     rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" || exit 1
     ;;
   deactivate)
@@ -614,7 +656,7 @@ EOF
     [ "$#" -eq 3 ] || exit 2
     lock
     owner_matches "$pid" "$generation" || exit 1
-    finish_before_grant_ends
+    finish_before_grant_ends retired deactivated
     rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" "$BRANCH_OWNER" || exit 1
     ;;
   *)

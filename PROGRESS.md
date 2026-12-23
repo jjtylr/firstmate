@@ -13,7 +13,7 @@ Nothing that passed on PR 128 or PR 132 counts here until it passes on this bran
 - [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [x] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
 - [x] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
-- [ ] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
+- [x] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
 - [ ] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
 - [ ] 6. Rollback: main reads a home holding id-tagged outcome rows and the append-only reservation records (plan, Tests)
 
@@ -280,6 +280,17 @@ Test: critical sequence 2 in `tests/fm-wake-report-id.test.sh`: `test_delayed_re
 During the session run only the files this item changes, plus items 2 and 3's test files.
 Risk: concurrency (a save racing a release or republish of its grant).
 
+Item 4, as built (session 6, claude-opus-5-5):
+- `bin/fm-wake-lib.sh`: new `fm_wake_report_retire_locked <index> <store> <ending-token> retired|superseded <reason|new-token>`: each reservation under the ending token with no saved, late, retired or superseded line gets its saved line when the store already holds its tagged outcome (it landed while the grant was live), else `retired <id> <reason> <epoch>` or `superseded <id> <new token> <epoch>`. The finisher gains the late rule: a retired or superseded reservation with no saved or late line whose tagged outcome turns up gets `late <id> <seq>`, never `saved`. `fm_wake_report_row_states_locked` gains a `late` state (after `acted`, before `started`).
+- `bin/fm-wake-grant.sh`: `finish_before_grant_ends` now finishes, then retires, then prunes. Reasons: `activated`, `released`, `deactivated`; a publish that writes a new record supersedes with the new record's token (computed from the new record before it replaces the old one), or retires as `republished` when no token can be computed. `save` refuses a reservation with a retired, superseded or late line; when the grant ended between its check and its append it appends `late` (unless the record was pruned or a reader already wrote it), keeps the outcome, prints the seq and exits 1. `reservation_of` now reports the saved, ended and late fields. Header gains the three kinds and a "Retiring" section.
+- `bin/fm-wake-drain.sh`: main's reclaim of a dead owner's grant retires with reason `reclaimed` after finishing; the presentation prints `UNCERTAIN REPORT: row N had a report saved as outcome S after its grant ended, so it answers no alert; ...` for the late state.
+- `docs/watcher-continuity.md`: one bullet.
+- Decision: when the store cannot be read at retirement, the open reservation is still retired. Reason: nothing can tell whether its save landed while the grant was live, and retiring it makes any outcome found later late, which keeps the alert queued and shown as uncertain rather than clearing it; leaving it open would keep it uncertain too, with no record of why. Only an unreadable store leads here (`test_unreadable_store_keeps_the_alert_visible` still passes).
+- Decision: retirement checks the store itself before writing a closing line, besides the finisher run just before it. Reason: the store append runs without the queue lock, so an outcome can land between the finisher's read and the retirement; one found then landed while the grant was still live and is saved, not late.
+- Fails first (Stojack, `s6/seq2-old-run1.log`): at 875718f9 `test_delayed_report_binds_nothing_to_the_replacement_alert` fails: grant B's drain prints `REPORTED: row 1 is already answered by saved outcome 1` for the replacement alert, as the check described. At head all six cases of `tests/fm-wake-report-id.test.sh` pass (`s6/item4-run1.log`), including `test_delayed_report_without_a_replacement_covers_its_own_alert`, `test_save_after_retirement_is_kept_and_covers_nothing` and `test_retired_record_is_still_in_the_index`.
+- Tests at head (Stojack, bash 5.3.20, logs under `data/ripplez-1269-report-id/s6/` in the firstmate home): `tests/fm-wake-report-id.test.sh`, `tests/fm-wake-report-before-ack.test.sh` and `tests/fm-wake-report-replay.test.sh` whole (`item4-run1`); `tests/fm-supervision-host-drain.test.sh`, `tests/fm-supervision-host.test.sh`, `tests/fm-pi-branch-extension.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-inactive-reconcile.test.sh`, `tests/fm-branch-supervision.test.sh` and `tests/fm-approval-failover.test.sh` whole (`item4-run2`); the seven branch-acknowledgement cases of `tests/fm-wake-queue.test.sh` (`item4-run3`): all pass.
+- Still to run at delivery: `test_delayed_report_without_a_replacement_covers_its_own_alert` alone at 875718f9 (the changed-fact case; the fails-first run stopped at the first failing case, as `fail` exits).
+
 ### 5. A republish keeps the grant token only when byte-identical
 
 Plan part 5, the check's third finding.
@@ -356,7 +367,8 @@ Branch prompt bytes: old 43699, new 44415.
 - Session 3 (claude-opus-5-5 medium): built item 1; it passes (see "Item 1, as built").
 - Session 4 (claude-opus-5-5 medium): built item 2; it passes (see "Item 2, as built").
 - Session 5 (claude-opus-5-5 medium): closed quick-check gaps G1-G4 in item 1; built item 3; it passes (see "Item 3, as built").
+- Session 6 (claude-opus-5-5 medium): closed quick-check gaps G5-G8 in item 2; built item 4; it passes (see "Item 4, as built").
 
 ## Last good commit
 
-98a26440: items 1, 2 and 3 pass, quick-check gaps G1-G4 closed; items 4-6 unchecked.
+ITEM4COMMIT: items 1, 2, 3 and 4 pass, quick-check gaps G1-G8 closed; items 5 and 6 unchecked.

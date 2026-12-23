@@ -3440,18 +3440,38 @@ fm_wake_report_index_append_locked() {  # <index> <field>...
 # whole-row checksum) and that no report covers yet, in the order the reports
 # were saved, once its outcome is confirmed to carry its id and task. A
 # reservation not under <live-token> is never marked saved here (each path
-# that ends a grant finishes its reports first). Callers hold the queue lock;
+# that ends a grant finishes its reports first, then retires the rest: see
+# fm_wake_report_retire_locked), and one whose grant ended with no saved line
+# gets a late line instead when its tagged outcome turns up. Callers hold the queue lock;
 # the store is only read. Non-zero when the store or index could not be read
 # or written; whatever could be finished still is.
 fm_wake_report_finish_locked() {  # <index> <store> <live-token>
-  local index=$1 store=$2 live=${3:-} rc=0 id task found sums out_seq row pending candidates
+  local index=$1 store=$2 live=${3:-} rc=0 id task found sums out_seq row pending candidates ended
   local covered=' ' checked=' ' bad=' '
   [ -f "$index" ] && [ ! -L "$index" ] || return 0
+  # A reservation whose grant ended (retired or superseded) with no saved or
+  # late line, whose tagged outcome the store holds: the save landed after its
+  # grant ended and its process stopped before recording it. It is late, never
+  # saved, and binds nothing.
+  ended=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 && !($3 in task) { task[$3] = $5; order[++n] = $3 }
+    ($2 == "retired" || $2 == "superseded") && NF == 5 { gone[$3] = 1 }
+    ($2 == "saved" || $2 == "late") && NF == 4 { settled[$3] = 1 }
+    END { for (i = 1; i <= n; i++) { id = order[i]; if ((id in gone) && !(id in settled)) print id "\t" task[id] } }
+  ' "$index") || return 1
+  while IFS=$'\t' read -r id task; do
+    [ -n "$id" ] || continue
+    found=$(fm_wake_report_outcome "$store" "$id") || { rc=1; continue; }
+    [ -n "$found" ] && [ "${found#*$'\t'}" = "$task" ] || continue
+    fm_wake_report_index_append_locked "$index" late "$id" "${found%%$'\t'*}" || return 1
+  done <<< "$ended"
   if [ -n "$live" ]; then
     pending=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" -v live="$live" '
       $1 != v { next }
       $2 == "reserve" && NF == 9 && $4 == live && !($3 in task) { task[$3] = $5; order[++n] = $3 }
-      $2 == "saved" && NF == 4 { saved[$3] = 1 }
+      ($2 == "saved" || $2 == "late") && NF == 4 { saved[$3] = 1 }
+      ($2 == "retired" || $2 == "superseded") && NF == 5 { saved[$3] = 1 }
       END { for (i = 1; i <= n; i++) if (!(order[i] in saved)) print order[i] "\t" task[order[i]] }
     ' "$index") || return 1
     while IFS=$'\t' read -r id task; do
@@ -3495,6 +3515,40 @@ fm_wake_report_finish_locked() {  # <index> <store> <live-token>
   return "$rc"
 }
 
+# End every open reservation made under <ending-token> as its grant ends
+# (bin/fm-wake-grant.sh "Retiring"). Each reservation under that token with no
+# saved, late, retired or superseded line first gets its saved line when the
+# store already holds its tagged outcome for its task (that save landed while
+# the grant was live), and otherwise a closing line: "retired <id> <reason>
+# <epoch>", or "superseded <id> <new-token> <epoch>" when <kind> is
+# superseded and <detail> names the grant replacing it. Nothing is rewritten.
+# A save landing after this is late and binds nothing. Callers hold the queue
+# lock and run fm_wake_report_finish_locked first. Non-zero when the index or
+# store could not be read or written.
+fm_wake_report_retire_locked() {  # <index> <store> <ending-token> retired|superseded <reason|new-token>
+  local index=$1 store=$2 ending=$3 kind=$4 detail=$5 open id task found rc=0 now
+  [ -n "$ending" ] && [ -f "$index" ] && [ ! -L "$index" ] || return 0
+  case "$kind" in retired|superseded) ;; *) return 1 ;; esac
+  open=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" -v t="$ending" '
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 && $4 == t && !($3 in task) { task[$3] = $5; order[++n] = $3 }
+    ($2 == "saved" || $2 == "late") && NF == 4 { closed[$3] = 1 }
+    ($2 == "retired" || $2 == "superseded") && NF == 5 { closed[$3] = 1 }
+    END { for (i = 1; i <= n; i++) if (!(order[i] in closed)) print order[i] "\t" task[order[i]] }
+  ' "$index") || return 1
+  now=$(date +%s)
+  while IFS=$'\t' read -r id task; do
+    [ -n "$id" ] || continue
+    found=$(fm_wake_report_outcome "$store" "$id") || { rc=1; found=; }
+    if [ -n "$found" ] && [ "${found#*$'\t'}" = "$task" ]; then
+      fm_wake_report_index_append_locked "$index" saved "$id" "${found%%$'\t'*}" || return 1
+    else
+      fm_wake_report_index_append_locked "$index" "$kind" "$id" "$detail" "$now" || return 1
+    fi
+  done <<< "$open"
+  return "$rc"
+}
+
 # What the index says about each queued row named in <rows-file>, for the
 # drain's presentation: one line per row that has something to say, matched by
 # its sequence and whole-row checksum only:
@@ -3503,6 +3557,9 @@ fm_wake_report_finish_locked() {  # <index> <store> <live-token>
 #       reads a cover);
 #   <seq><TAB>acted<TAB><epoch><TAB><action>
 #       no report covers it, and an action was recorded against it (the latest);
+#   <seq><TAB>late<TAB><outcome seq>
+#       no report covers it, and a report that reserved it saved its outcome
+#       only after its grant ended, so it answers no alert (the latest);
 #   <seq><TAB>started<TAB><epoch>
 #       no report covers it, and a report reserved it that never covered it
 #       (the latest such reservation).
@@ -3514,8 +3571,9 @@ fm_wake_report_row_states_locked() {  # <rows-file> <index>
   FM_REPORT_SUMS=$sums awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
     BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") { seqs[++q] = p[1]; rowkey[p[1]] = p[1] ":" p[2] } } }
     $1 != v { next }
-    $2 == "reserve" && NF == 9 { k = split($9, r, ","); for (j = 1; j <= k; j++) { reserved[$3 SUBSEP r[j]] = 1; started[r[j]] = $8 } }
+    $2 == "reserve" && NF == 9 { rows[$3] = $9; k = split($9, r, ","); for (j = 1; j <= k; j++) { reserved[$3 SUBSEP r[j]] = 1; started[r[j]] = $8 } }
     $2 == "saved" && NF == 4 { saved[$3] = $4 }
+    $2 == "late" && NF == 4 && ($3 in rows) { k = split(rows[$3], r, ","); for (j = 1; j <= k; j++) late[r[j]] = $4 }
     $2 == "cover" && NF == 5 { cover[++c] = $3 SUBSEP $4 SUBSEP $5 }
     $2 == "acted" && NF == 7 { acted[$5] = $6 "\t" $7 }
     END {
@@ -3527,6 +3585,7 @@ fm_wake_report_row_states_locked() {  # <rows-file> <index>
         s = seqs[i]; key = rowkey[s]
         if (key in answer) print s "\treported\t" answer[key]
         else if (key in acted) print s "\tacted\t" acted[key]
+        else if (key in late) print s "\tlate\t" late[key]
         else if (key in started) print s "\tstarted\t" started[key]
       }
     }

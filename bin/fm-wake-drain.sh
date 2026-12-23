@@ -162,6 +162,9 @@ print_report_state_locked() {
         when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
         printf 'UNCERTAIN REPORT: row %s had an action (%s) started at %s and no report saved; check whether it already happened before acting again, then report it\n' "$seq" "$detail" "$when"
         ;;
+      late)
+        printf 'UNCERTAIN REPORT: row %s had a report saved as outcome %s after its grant ended, so it answers no alert; check whether what it handled already happened before acting again, then report it\n' "$seq" "$value"
+        ;;
       started)
         when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
         printf 'UNCERTAIN REPORT: row %s had a report started at %s that is not confirmed saved; check whether what it handled already happened before acting again, then report it\n' "$seq" "$when"
@@ -179,8 +182,12 @@ reclaim_stale_branch_grant_locked() {
   [ -e "$ELIGIBLE_ROWS_FILE" ] || [ -L "$ELIGIBLE_ROWS_FILE" ] || return 0
   if ! fm_wake_branch_grant_live "$ELIGIBLE_ROWS_FILE" "$ELIGIBLE_OWNER_FILE"; then
     # A dead owner's grant ends here: finish its reports first, while its
-    # token is still readable (bin/fm-wake-grant.sh "Replay").
+    # token is still readable, then retire the ones still open
+    # (bin/fm-wake-grant.sh "Replay" and "Retiring").
     finish_reports_locked
+    fm_wake_report_retire_locked "$REPORT_INDEX_FILE" "$STATE/branch-outcomes.jsonl" \
+      "$(fm_wake_branch_grant_token_locked "$STATE/.branch-eligible-row-tasks" "$ELIGIBLE_OWNER_FILE" 2>/dev/null)" retired reclaimed \
+      || echo "wake drain: an open report could not be retired as its dead owner's grant ended; a save under it still binds nothing" >&2
     fm_wake_report_prune_locked "$REPORT_INDEX_FILE" '' \
       || echo "wake drain: the report index could not be pruned; its dead reports are dropped when a later grant ends" >&2
     rm -f -- "$ELIGIBLE_ROWS_FILE" "$ELIGIBLE_OWNER_FILE"

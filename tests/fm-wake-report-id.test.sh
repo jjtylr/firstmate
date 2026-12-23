@@ -212,6 +212,157 @@ test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once() {
   pass "a first report saved before the third reserves covers its own alert once, and the third's alert stays queued"
 }
 
+# One alert granted: row 1 for alpha, beside row 2, which no grant names.
+# grant_one <dir> <generation>: (re)publish row 1 under <generation> and write
+# the host's turn record for it.
+grant_one() {
+  local dir=$1 generation=$2 token
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish "$generation" 1=alpha || fail "fixture: grant publication failed"
+  token=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token "$generation" 2>/dev/null) || token=
+  printf 'turn=%s\nrows=1\ntasks=alpha\nunscoped=0\nwake=fixture wake\nposture=attended\ngeneration=%s\ngrant=%s\n' \
+    "$generation.1" "$generation" "$token" > "$dir/state/.supervision-host-turn"
+}
+
+new_one_case() {  # <name>
+  local dir
+  dir=$(make_case "$1")
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-other "stale: fm-other (idle)" || fail "append failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g1 || fail "fixture: grant activation failed"
+  grant_one "$dir" g1
+  printf '%s\n' "$dir"
+}
+
+# The branch drain under the live grant; ACK_ARGS is its printed acknowledgement.
+drain_now() {  # <dir>
+  as_branch "$1" g1 "$DRAIN" > "$1/drain.out" 2> "$1/drain.err" || fail "branch drain failed: $(cat "$1/drain.err")"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$1/drain.err")
+  [ -n "$ACK_ARGS" ] || fail "branch drain printed no acknowledgement: $(cat "$1/drain.err")"
+}
+
+# ack_now <dir> [<report-id>...]: ACK_ARGS as printed, plus --report for each id.
+ack_now() {
+  local dir=$1 extra='' id
+  shift
+  for id in "$@"; do [ -z "$id" ] || extra="$extra --report $id"; done
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  as_branch "$dir" g1 "$DRAIN" $ACK_ARGS $extra 2>> "$dir/ack.err" || true
+}
+
+# Critical sequence 2. Grant A publishes row 1 for alpha; report A on row 1 is
+# held before its save; grant A is released; row 1 is replaced by a different
+# alpha alert that reuses sequence 1 (as a lost sequence counter would leave
+# it); grant B publishes it under the same generation; report A's save then
+# lands. Report A reserved the old alert under grant A, which ended before it
+# saved, so it binds nothing: the replacement stays queued however the
+# acknowledgement is run, and report A's outcome stays in the store.
+test_delayed_report_binds_nothing_to_the_replacement_alert() {
+  local dir out id epoch
+  dir=$(new_one_case seq2)
+  report_held "$dir" a 1 "alpha is healthy"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release of grant A failed"
+  epoch=$(awk -F '\t' '$2 == 1 { print $1 + 1 }' "$dir/state/.wake-queue")
+  awk -F '\t' -v OFS='\t' -v e="$epoch" '$2 == 1 { $1 = e; $5 = "signal: alpha again" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: could not replace row 1"
+  grant_one "$dir" g1
+  release "$dir" a
+  [ "$(store_rows "$dir")" = 1 ] || fail "report A's outcome must be kept in the store, got $(store_rows "$dir") rows"
+
+  drain_now "$dir"
+  out=$(cat "$dir/drain.out")
+  assert_contains "$out" "signal: alpha again" "fixture: grant B must present the replacement alert"
+  assert_not_contains "$out" "REPORTED: row 1" "report A must not read as answering the replacement alert"
+  ack_now "$dir"
+  [ "$(queued "$dir")" = "1 2" ] || fail "grant B's printed acknowledgement cleared the replacement alert: queue holds '$(queued "$dir")'"
+  id=$(id_of "$dir" a)
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = "1 2" ] || fail "grant B's acknowledgement naming report A cleared the replacement alert: queue holds '$(queued "$dir")'"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the acknowledgements saved another outcome: $(store_rows "$dir")"
+  pass "a delayed report binds nothing to the alert that replaced its own under a new grant, and its outcome is kept"
+}
+
+# One fact changed: no release and no replacement. Report A is held, then
+# released; it saves while grant A is live and covers row 1; grant A's printed
+# acknowledgement naming it consumes row 1 once, and running it again
+# consumes nothing more.
+test_delayed_report_without_a_replacement_covers_its_own_alert() {
+  local dir id
+  dir=$(new_one_case seq2-changed)
+  report_held "$dir" a 1 "alpha is healthy"
+  release "$dir" a
+  [ "$(store_rows "$dir")" = 1 ] || fail "report A must have saved one outcome, got $(store_rows "$dir")"
+  id=$(id_of "$dir" a)
+  drain_now "$dir"
+  assert_contains "$(cat "$dir/drain.out")" "REPORTED: row 1" "report A must read as answering its own alert"
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = 2 ] || fail "report A's acknowledgement must clear row 1 once: queue holds '$(queued "$dir")'"
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = 2 ] || fail "a second acknowledgement changed the queue: '$(queued "$dir")'"
+  pass "a delayed report with no replacement covers its own alert, and its acknowledgement clears it once"
+}
+
+index_kind() {  # <dir> <kind>
+  [ -f "$1/state/.wake-report-index" ] || return 0
+  awk -F '\t' -v k="$2" '$1 == "fm-wake-report-v1" && $2 == k' "$1/state/.wake-report-index"
+}
+
+# A save racing the release: the outcome is appended, tagged with the report's
+# id, after its reservation was retired. It is kept in the store, the next
+# reader records it as late, it covers nothing, and the alert stays queued and
+# shown as an uncertain report.
+test_save_after_retirement_is_kept_and_covers_nothing() {
+  local dir token reserved id seq out
+  dir=$(new_one_case late-save)
+  token=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g1) || fail "fixture: no token"
+  reserved=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1) \
+    || fail "fixture: reserve failed"
+  id=${reserved%% *}
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  [ "$(index_kind "$dir" retired | cut -f3,4)" = "$id	released" ] || fail "the release did not retire the open reservation: $(cat "$dir/state/.wake-report-index")"
+  seq=$(FM_STATE_OVERRIDE="$dir/state" "$BIN/fm-branch-outcome.sh" append --task alpha --verdict routine --summary "late" --report "$id") \
+    || fail "fixture: the racing append failed"
+  grant_one "$dir" g1
+  drain_now "$dir"
+  out=$(cat "$dir/drain.out")
+  [ "$(index_kind "$dir" late | cut -f3,4)" = "$id	$seq" ] || fail "the late save was not recorded as late: $(cat "$dir/state/.wake-report-index")"
+  [ -z "$(index_kind "$dir" saved)$(index_kind "$dir" cover)" ] || fail "a late save was recorded as saved or covering"
+  assert_contains "$out" "UNCERTAIN REPORT: row 1" "the alert of a late save must stay an uncertain report"
+  assert_contains "$out" "saved as outcome $seq after its grant ended" "the uncertain report must name the late outcome"
+  assert_not_contains "$out" "REPORTED: row 1" "a late save must not read as answering the alert"
+  ack_now "$dir" "$id"
+  [ "$(queued "$dir")" = "1 2" ] || fail "an acknowledgement naming a late save cleared the alert: '$(queued "$dir")'"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the late outcome must stay in the store"
+  pass "a save after its reservation was retired is kept, recorded late, and covers nothing"
+}
+
+# Reservation records are append-only: ending the grant leaves the reserve line
+# byte-identical and appends a retired line after it; the report's own save
+# command is then refused and saves nothing.
+test_retired_record_is_still_in_the_index() {
+  local dir token reserved id before rc=0 out
+  dir=$(new_one_case retired-record)
+  token=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g1) || fail "fixture: no token"
+  reserved=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1) \
+    || fail "fixture: reserve failed"
+  id=${reserved%% *}
+  before=$(index_kind "$dir" reserve)
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  [ "$(index_kind "$dir" reserve)" = "$before" ] || fail "the reserve line changed when its grant ended"
+  [ "$(awk -F '\t' 'END { print $2 "\t" $3 "\t" $4 }' "$dir/state/.wake-report-index")" = "retired	$id	released" ] \
+    || fail "the retired line must follow the reservation: $(cat "$dir/state/.wake-report-index")"
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" save "$id" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "after retirement" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a save under a retired reservation must be refused: $out"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a save under a retired reservation stored an outcome"
+  grant_one "$dir" g1
+  [ "$(index_kind "$dir" reserve)" = "$before" ] || fail "the next grant changed the retired reservation"
+  pass "a retired reservation keeps its reserve line byte for byte, gains a retired line, and saves nothing"
+}
+
 fm_test_run \
   test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued \
-  test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once
+  test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once \
+  test_delayed_report_binds_nothing_to_the_replacement_alert \
+  test_delayed_report_without_a_replacement_covers_its_own_alert \
+  test_save_after_retirement_is_kept_and_covers_nothing \
+  test_retired_record_is_still_in_the_index
