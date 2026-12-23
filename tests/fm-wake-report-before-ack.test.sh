@@ -222,8 +222,9 @@ test_cleanup_keeps_a_granted_alert_until_it_is_reported() {
   grant_turn "$dir" g1 alpha 0 1=alpha
   # The branch cleans the task up while handling its alert, as the prompt
   # orders (cleanup, then report): bin/fm-teardown.sh prunes the task's rows.
-  (FM_STATE_OVERRIDE="$dir/state"; . "$ROOT/bin/fm-wake-lib.sh"; fm_wake_queue_prune_task "$dir/state" alpha fm-alpha) \
-    || fail "the cleanup's queue prune failed"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  FM_STATE_OVERRIDE="$dir/state" bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_queue_prune_task "$2" alpha fm-alpha' \
+    prune "$ROOT" "$dir/state" || fail "the cleanup's queue prune failed"
   [ "$(queued_seqs "$dir")" = 1 ] || fail "cleanup removed the granted alert or kept the ungranted one: $(queued_seqs "$dir")"
   out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha cleaned up" 2>&1) \
     || fail "the report after cleanup could not bind its alert: $out"
@@ -316,7 +317,8 @@ test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row() {
   pid=$!
   sleep 1
   awk -F '\t' -v OFS='\t' '$2 == 1 { $5 = "signal: alpha (a different alert)" } { print }' "$dir/state/.wake-queue" \
-    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: replacing the row failed"
+    > "$dir/queue.new" || fail "fixture: replacing the row failed"
+  mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: replacing the row failed"
   rc=0
   wait "$pid" || rc=$?
   grep -q 'a different alert' "$dir/state/.wake-queue" \
