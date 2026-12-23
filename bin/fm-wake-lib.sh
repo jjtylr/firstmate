@@ -3298,8 +3298,112 @@ fm_wake_grant_rows_valid() {  # <rows-file>
 # ($STATE/.branch-eligible-row-tasks) and the coverage index
 # ($STATE/.wake-row-outcomes), whose line binds one queued row, by sequence and
 # by its whole content (epoch, kind, key and payload), to the saved outcome
-# that answers it.
+# that answers it. The same index also holds, per row, a reservation a report
+# writes before it saves its outcome, so a report interrupted between saving
+# and binding is finished on replay instead of being made twice.
 FM_WAKE_ROW_OUTCOMES_VERSION=fm-wake-row-outcome-v1
+FM_WAKE_ROW_RESERVE_VERSION=fm-wake-row-reserve-v1
+
+# The checksum a reservation records for its report's summary, so replay can
+# recognise the saved outcome that report made.
+fm_wake_summary_sum() {  # <summary>
+  printf '%s' "$1" | cksum | awk '{ print $1 "-" $2 }'
+}
+
+# Finish every reservation in <coverage-file> whose report was saved: the
+# first outcome in the store (default $STATE/branch-outcomes.jsonl) after the
+# reservation's recorded store tail, for its task, with its summary checksum,
+# becomes the row's binding line, unless the row is already bound. A
+# reservation with no such outcome stays, so the drain shows its row as an
+# uncertain report. Callers hold the queue lock. Returns non-zero, changing
+# nothing, when the store or the index cannot be read or rewritten.
+fm_wake_coverage_resolve_locked() {  # <coverage-file> [<store>]
+  local file=$1 store=${2:-$STATE/branch-outcomes.jsonl} floor cands rows bad tmp row seq task summary sum
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  floor=$(awk -F '\t' -v version="$FM_WAKE_ROW_RESERVE_VERSION" '
+    $1 == version && NF == 10 && $7 ~ /^[0-9]+$/ && (m == "" || $7 + 0 < m + 0) { m = $7 }
+    END { print m }
+  ' "$file") || return 1
+  [ -n "$floor" ] || return 0
+  cands=$(mktemp "$file.tmp.XXXXXX") || return 1
+  if [ -e "$store" ]; then
+    if ! awk -v floor="$floor" '
+        match($0, /^\{"seq":[0-9]+,/) { if (substr($0, 8, RLENGTH - 8) + 0 > floor + 0) print; next }
+        { exit 1 }
+      ' "$store" > "$cands.rows"; then
+      rm -f -- "$cands" "$cands.rows"
+      return 1
+    fi
+    rows=$cands.rows
+    bad=0
+    while IFS= read -r row; do
+      if ! seq=$(printf '%s' "$row" | jq -r '.seq') || ! task=$(printf '%s' "$row" | jq -r '.task') \
+        || ! summary=$(printf '%s' "$row" | jq -j '.summary' && printf x); then
+        bad=1
+        break
+      fi
+      sum=$(fm_wake_summary_sum "${summary%x}")
+      printf '%s\t%s\t%s\n' "$seq" "$task" "$sum" >> "$cands" || { bad=1; break; }
+    done < "$rows"
+    rm -f -- "$rows"
+    [ "$bad" -eq 0 ] || { rm -f -- "$cands"; return 1; }
+  fi
+  tmp=$(mktemp "$file.tmp.XXXXXX") || { rm -f -- "$cands"; return 1; }
+  awk -F '\t' -v cands="$cands" -v outv="$FM_WAKE_ROW_OUTCOMES_VERSION" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+    BEGIN {
+      while ((getline line < cands) > 0) { n++; split(line, c, "\t"); cs[n] = c[1]; ct[n] = c[2]; cm[n] = c[3] }
+    }
+    { lines[++total] = $0; nf[total] = NF
+      if ($1 == outv && NF == 8) bound[$2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6] = 1 }
+    END {
+      for (i = 1; i <= total; i++) {
+        split(lines[i], f, "\t")
+        if (f[1] != resv || nf[i] != 10) { print lines[i]; continue }
+        id = f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]
+        hit = ""
+        for (j = 1; j <= n; j++) if (cs[j] + 0 > f[7] + 0 && ct[j] == f[8] && cm[j] == f[9]) { hit = cs[j]; break }
+        if (hit == "") { print lines[i]; continue }
+        if (id in bound) continue
+        bound[id] = 1
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", outv, f[2], f[3], f[4], f[5], f[6], hit, f[8]
+      }
+    }
+  ' "$file" > "$tmp" || { rm -f -- "$tmp" "$cands"; return 1; }
+  rm -f -- "$cands"
+  if cmp -s "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if ! chmod 0600 "$tmp" || ! _fm_atomic_replace "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# Print one line per sequence in <rows-file> that is queued and has an entry
+# in <coverage-file>: "<seq><TAB>outcome<TAB><outcome seq>" for a bound row,
+# "<seq><TAB>reserved<TAB><epoch the report started>" for a row whose report
+# was started but is not confirmed saved. Callers hold the queue lock and
+# resolve reservations first.
+fm_wake_coverage_state_locked() {  # <rows-file> <coverage-file>
+  [ -f "$2" ] || return 0
+  awk -F '\t' -v rows="$1" -v cover="$2" -v outv="$FM_WAKE_ROW_OUTCOMES_VERSION" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+    BEGIN {
+      while ((getline line < rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1
+      while ((getline line < cover) > 0) {
+        n = split(line, f, "\t")
+        id = f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]
+        if (n == 8 && f[1] == outv) bound[id] = f[7]
+        else if (n == 10 && f[1] == resv && !(id in started)) started[id] = f[10]
+      }
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) {
+      id = $2 SUBSEP $1 SUBSEP $3 SUBSEP $4 SUBSEP $5
+      if (id in bound) print $2 "\toutcome\t" bound[id]
+      else if (id in started) print $2 "\treserved\t" started[id]
+    }
+  ' "$FM_WAKE_QUEUE"
+}
 
 # Print, one per line, the sequences named in <rows-file> that are queued, at
 # or below <cutoff> (empty: any), and bound in <coverage-file> to a saved
@@ -3325,14 +3429,15 @@ fm_wake_coverage_prune_locked() {  # <coverage-file>
   local file=$1 tmp
   [ -e "$file" ] || [ -L "$file" ] || return 0
   tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-  awk -F '\t' -v queue="$FM_WAKE_QUEUE" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
+  awk -F '\t' -v queue="$FM_WAKE_QUEUE" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" -v reserve="$FM_WAKE_ROW_RESERVE_VERSION" '
     BEGIN {
       while ((getline line < queue) > 0) {
         n = split(line, f, "\t")
         if (n >= 5) queued[f[2] SUBSEP f[1] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5]] = 1
       }
     }
-    $1 == version && NF == 8 && (($2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6) in queued) { print }
+    (($1 == version && NF == 8) || ($1 == reserve && NF == 10)) \
+      && (($2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6) in queued) { print }
   ' "$file" > "$tmp" || { rm -f -- "$tmp"; return 1; }
   if [ -s "$tmp" ]; then
     if ! chmod 0600 "$tmp" || ! _fm_atomic_replace "$tmp" "$file"; then

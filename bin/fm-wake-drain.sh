@@ -277,6 +277,29 @@ require_branch_eligible_rows() {
 # last drain printed. Read BEFORE an ack re-claims, so a row that arrived since
 # presentation is never named as "the current wake" the caller may acknowledge
 # unseen. 0 when nothing is on record.
+# After the presented rows, one line per presented alert whose report already
+# exists or was started (bin/fm-wake-grant.sh "Replay"), finishing any
+# interrupted report first: an answered alert is acknowledged, never reported
+# or acted on again, and an uncertain one is reconciled before acting.
+print_report_state_locked() {
+  local state seq kind value when
+  fm_wake_coverage_resolve_locked "$ROW_OUTCOMES_FILE" \
+    || echo "wake drain: the outcome store could not be read to finish an interrupted report; its alert shows as uncertain" >&2
+  state=$(fm_wake_coverage_state_locked "$ACTOR_ROWS_FILE" "$ROW_OUTCOMES_FILE" 2>/dev/null) || return 0
+  [ -n "$state" ] || return 0
+  while IFS=$'\t' read -r seq kind value; do
+    printf '%s\n' "$RAW_ROWS" | awk -F '\t' -v s="$seq" '$2 == s { found = 1 } END { exit !found }' || continue
+    if [ "$kind" = outcome ]; then
+      printf 'REPORTED: row %s is already answered by saved outcome %s; acknowledge it, and do not report or act on it again\n' "$seq" "$value"
+    else
+      when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
+      printf 'UNCERTAIN REPORT: row %s had a report started at %s that is not confirmed saved; check whether what it handled already happened before acting again, then report it\n' "$seq" "$when"
+    fi
+  done <<EOF
+$state
+EOF
+}
+
 presented_max_row() { # <rows-file>
   if rows_file_valid "$1" 2>/dev/null; then
     awk '$1 ~ /^[0-9]+$/ && $1 > max { max=$1 } END { print (max == "" ? 0 : max) }' "$1"
@@ -984,6 +1007,12 @@ if [ -n "$ACK_THROUGH" ]; then
     # (bin/fm-wake-grant.sh cover), so only their receipts are retired.
     # The set is kept in memory, because the lock is dropped below and a
     # starting drain sweeps this script's scratch files.
+    # A report interrupted between saving its outcome and binding it is
+    # finished here first (bin/fm-wake-grant.sh "Replay"), so its alert is
+    # consumed once without a second report; a reservation it cannot finish
+    # leaves its alert queued.
+    fm_wake_coverage_resolve_locked "$ROW_OUTCOMES_FILE" \
+      || echo "wake drain: the outcome store could not be read to finish an interrupted report; its alert stays queued" >&2
     ACK_COVERED=$(fm_wake_covered_rows_locked "$ELIGIBLE_ROWS_FILE" "$ROW_OUTCOMES_FILE" "$ACK_THROUGH") || exit 1
     write_ack_rows_locked || exit 1
     ACK_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-outcome:' "$ACK_ROWS_TMP") || exit 1
@@ -1212,6 +1241,7 @@ case "${FM_WAKE_DRAIN_TEST_DELAY_BEFORE_COMMIT:-0}" in
 esac
 if [ -n "$RAW_ROWS" ]; then
   printf '%s\n' "$RAW_ROWS" || exit "$?"
+  print_report_state_locked
 fi
 fm_recovery_marker_snapshot "$RECOVERY_MARKER" || exit 1
 RECOVERY_MARKER_TOKEN=$FM_RECOVERY_MARKER_TOKEN

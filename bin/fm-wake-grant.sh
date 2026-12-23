@@ -6,8 +6,9 @@
 # Usage:
 #   fm-wake-grant.sh activate PID GENERATION
 #   fm-wake-grant.sh publish GENERATION [--unscoped] SEQUENCE[=TASK]...
-#   fm-wake-grant.sh cover-check GENERATION TASK [SEQUENCE...]
+#   fm-wake-grant.sh cover-check GENERATION TASK [--reserve SUMMARY] [SEQUENCE...]
 #   fm-wake-grant.sh cover GENERATION OUTCOME-SEQ TASK SEQUENCE...
+#   fm-wake-grant.sh bound GENERATION
 #   fm-wake-grant.sh release GENERATION
 #   fm-wake-grant.sh deactivate PID GENERATION
 #
@@ -42,6 +43,25 @@
 # queue. OUTCOME-SEQ must be a stored outcome for TASK appended after the grant
 # was published. Lines whose row is no longer queued are dropped.
 # A branch acknowledgement (bin/fm-wake-drain.sh) consumes only bound rows.
+#
+# Replay. cover-check --reserve SUMMARY, run by a report before it saves its
+# outcome, also writes for each chosen row a reservation line
+# "fm-wake-row-reserve-v1<TAB><seq><TAB><epoch><TAB><kind><TAB><key><TAB>
+# <payload><TAB><store last seq><TAB><task><TAB><summary checksum><TAB>
+# <epoch now>" (replacing an earlier one for that row), and cover replaces it
+# with the binding. Whatever reads the index - cover-check, cover, bound, and
+# the drain's presentation and acknowledgement - first finishes each
+# reservation whose outcome was saved (bin/fm-wake-lib.sh
+# fm_wake_coverage_resolve_locked): the first stored outcome after the
+# recorded store tail with the same task and summary checksum binds the row.
+# So a report interrupted after its save is finished once on replay and its
+# alert reads as already reported, never reported twice; a reservation with
+# no saved outcome stays and the drain shows the alert as an uncertain report
+# to reconcile before acting again. cover-check refuses (exit 1) when the
+# store cannot be read to finish a reservation.
+# bound prints "<seq><TAB><outcome seq>" for each granted, queued row already
+# bound, so a host can count a replayed wake whose alerts were all reported
+# before it began.
 #
 # Every mutation runs under the wake queue lock and requires the recorded
 # owner's GENERATION, so a stale grant changes nothing; cover-check and cover
@@ -289,10 +309,34 @@ case "${1:-}" in
     case "$generation" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
     task_ok "$task" || exit 2
     shift 3
+    reserve=
+    if [ "${1:-}" = --reserve ]; then
+      [ "$#" -ge 2 ] && [ -n "$2" ] || exit 2
+      reserve=$(fm_wake_summary_sum "$2") || exit 1
+      shift 2
+    fi
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
     owner_generation_is "$generation" || { echo "report refused: the wake grant this report belongs to is no longer current" >&2; exit 1; }
-    select_rows_locked "$task" "$@" || exit "$?"
+    fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" \
+      || { echo "report refused: the outcome store could not be read to tell whether an earlier report on these alerts was saved" >&2; exit 1; }
+    chosen=$(select_rows_locked "$task" "$@") || exit "$?"
+    if [ -n "$reserve" ] && [ -n "$chosen" ]; then
+      TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+      { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+          BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+          !($1 == resv && ($2 in want)) { print }
+        ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
+      awk -F '\t' -v chosen="$chosen" -v floor="$(store_last_seq)" -v task="$task" -v sum="$reserve" \
+        -v now="$(date +%s)" -v version="$FM_WAKE_ROW_RESERVE_VERSION" '
+        BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+        NF >= 5 && ($2 in want) { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", version, $2, $1, $3, $4, $5, floor, task, sum, now }
+      ' "$FM_WAKE_QUEUE" >> "$TMP" || exit 1
+      chmod 0600 "$TMP" || exit 1
+      _fm_atomic_replace "$TMP" "$ROW_OUTCOMES" || exit 1
+      TMP=
+    fi
+    printf '%s\n' "$chosen"
     ;;
   cover)
     generation=${2:-}
@@ -313,9 +357,15 @@ case "${1:-}" in
     floor=$(awk -F '\t' -v version="$TASKS_VERSION" 'NR == 1 && $1 == version && $3 ~ /^[0-9]+$/ { print $3 }' "$BRANCH_TASKS" 2>/dev/null)
     [ -n "$floor" ] && [ "$outcome" -gt "$floor" ] \
       || { echo "report refused: outcome $outcome was saved before this wake was granted" >&2; exit 4; }
+    # A drain may already have finished this report's reservation, binding
+    # these rows to this same outcome; the selection then chooses none.
+    fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" || true
     chosen=$(select_rows_locked "$task" "$@") || exit "$?"
     TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
-    { [ ! -f "$ROW_OUTCOMES" ] || cat -- "$ROW_OUTCOMES"; } > "$TMP" || exit 1
+    { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+        BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+        !($1 == resv && ($2 in want)) { print }
+      ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
     awk -F '\t' -v chosen="$chosen" -v outcome="$outcome" -v task="$task" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
       BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
       NF >= 5 && ($2 in want) { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", version, $2, $1, $3, $4, $5, outcome, task }
@@ -325,6 +375,17 @@ case "${1:-}" in
     TMP=
     fm_wake_coverage_prune_locked "$ROW_OUTCOMES" || exit 1
     printf '%s\n' "$chosen"
+    ;;
+  bound)
+    generation=${2:-}
+    [ "$#" -eq 2 ] || exit 2
+    case "$generation" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    LOCK_HELD=true
+    owner_generation_is "$generation" || exit 1
+    rows_valid "$BRANCH_ROWS" || exit 1
+    fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" || true
+    fm_wake_coverage_state_locked "$BRANCH_ROWS" "$ROW_OUTCOMES" | awk -F '\t' '$2 == "outcome" { print $1 "\t" $3 }'
     ;;
   release)
     generation=${2:-}

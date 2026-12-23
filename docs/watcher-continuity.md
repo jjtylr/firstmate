@@ -313,6 +313,8 @@ A branch acknowledgement clears only the granted rows a saved outcome answers, s
 - The branch acknowledgement consumes only bound rows at or below its cutoff; any other granted row there stays queued and granted, and the acknowledgement names it and exits 3.
 - Binding needs the grant's current generation and an outcome for the same task saved after the grant was published, so a stale grant or an older outcome binds nothing.
 - Main's drain and acknowledgement are unchanged and need no report; every acknowledgement drops index lines whose row is gone.
+- A report reserves its rows in the same index before it saves, so a turn interrupted between saving, acknowledging and releasing its leases finishes once on replay: an outcome already saved binds its rows and the drain marks them `REPORTED` (acknowledge only, a second report is refused), and a report started but not confirmed saved is marked `UNCERTAIN REPORT` in both actors' drains and keeps its alert queued until it is reported.
+  The supervision host and the Pi branch count a replayed turn that only acknowledges such rows as handled, and a restart releases the interrupted turn's leases once.
 
 `bin/fm-wake-grant.sh` owns both files' formats and the binding rule in its header.
 

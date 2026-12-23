@@ -1168,6 +1168,7 @@ handle_wake() {  # <reason-lines>
   turn="$GEN.$TURN_SEQ"
   LAST_TURN=$turn
   : > "$RECEIPTS"
+  record_replayed_receipts "$turn"
   printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\nposture=%s\ngeneration=%s\n' \
     "$turn" "$rows" "$tasks" "${unscoped:-0}" "$first" "$TURN_POSTURE" "$GEN" > "$TURN_FILE"
   readback=
@@ -1283,6 +1284,20 @@ handle_wake() {  # <reason-lines>
     HANDLE_WHY="the engine turn left its granted wake rows $unacked unacknowledged"
   fi
   return 1
+}
+
+# A replayed wake can hold alerts an earlier turn already reported (its report
+# was saved, then the turn stopped before acknowledging; bin/fm-wake-grant.sh
+# "Replay"). Each such outcome is this turn's receipt too, so a turn that only
+# acknowledges them counts as handled and names their captain outcomes, while
+# the branch is refused a second report on them.
+record_replayed_receipts() {  # <turn>
+  local bound seqs
+  bound=$("$SCRIPT_DIR/fm-wake-grant.sh" bound "$GEN" 2>/dev/null) || return 0
+  seqs=$(printf '%s\n' "$bound" | awk -F '\t' 'NF == 2 && !seen[$2]++ { printf "%s%s", sep, $2; sep = "," }')
+  [ -n "$seqs" ] || return 0
+  "$SCRIPT_DIR/fm-branch-outcome.sh" lookup --seqs "$seqs" 2>/dev/null \
+    | jq -r --arg turn "$1" '[$turn, (.seq | tostring), .verdict, .task] | @tsv' >> "$RECEIPTS" 2>/dev/null || true
 }
 
 # The captain outcomes one turn recorded, as store rows.

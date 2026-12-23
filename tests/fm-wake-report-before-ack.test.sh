@@ -123,9 +123,10 @@ test_a_failed_report_leaves_its_alert_pending() {
   mkdir "$dir/state/branch-outcomes.jsonl"
   out=$(report "$dir" g1 --task alpha --verdict routine --summary "cannot be stored" 2>&1) || rc=$?
   expect_code 1 "$rc" "a report the store cannot save must fail"
-  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "a failed report bound an alert"
+  ! grep -q '^fm-wake-row-outcome-v1' "$dir/state/.wake-row-outcomes" 2>/dev/null || fail "a failed report bound an alert"
   rc=0
   out=$(branch_drain_and_ack "$dir") || rc=$?
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "a report that was started but not saved must stay visible"
   expect_code 3 "$rc" "the acknowledgement after a failed report must refuse"
   [ "$(queued_seqs "$dir")" = 1 ] || fail "a failed report let its alert clear"
   pass "a report the store cannot save leaves its alert pending"

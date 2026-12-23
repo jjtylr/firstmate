@@ -184,7 +184,7 @@ On each actionable close the engine takes, the host runs these steps:
 The host counts the wake handled only when all three hold:
 
 - The turn exited cleanly.
-- The turn recorded at least one report.
+- The turn recorded at least one report, or every granted row was already answered by an outcome an earlier, interrupted turn saved; such an outcome counts as this turn's report, so a replay that only acknowledges is handled and names its captain outcomes (`bin/fm-wake-grant.sh` "Replay").
 - The turn left none of its granted rows in the wake queue.
 
 ### Where a handled wake's outcome goes

@@ -26,6 +26,9 @@
 # --task. The binding is checked before the store is touched and recorded
 # after the append (bin/fm-wake-grant.sh cover-check and cover own the rule),
 # and the drain's branch acknowledgement consumes only alerts bound this way.
+# The check also reserves the alerts with this report's summary, so a report
+# interrupted after its save is finished on replay rather than made twice
+# (bin/fm-wake-grant.sh "Replay").
 #
 # Only the branch actor of a live host turn may report: FM_SUPERVISION_ACTOR
 # must be "branch" and FM_BRANCH_REPORT_TURN must name the host's current turn
@@ -133,7 +136,7 @@ case "$GENERATION" in
   ''|*[!A-Za-z0-9._-]*) refuse "the wake being handled names no grant, so this report cannot be bound to its alerts" ;;
 esac
 # shellcheck disable=SC2086 # ROWS is a comma list of digits, split on purpose.
-if ! COVER_ROWS=$("$SCRIPT_DIR/fm-wake-grant.sh" cover-check "$GENERATION" "$TASK" ${ROWS//,/ } 2>&1); then
+if ! COVER_ROWS=$("$SCRIPT_DIR/fm-wake-grant.sh" cover-check "$GENERATION" "$TASK" --reserve "$SUMMARY" ${ROWS//,/ } 2>&1); then
   refuse "${COVER_ROWS:-the alerts this report answers could not be checked}"
 fi
 
@@ -150,7 +153,7 @@ printf '%s\t%s\t%s\t%s\n' "$TURN" "$SEQ" "$VERDICT" "$TASK" >> "$RECEIPTS" || {
 # shellcheck disable=SC2086 # COVER_ROWS is a space-separated list of row numbers.
 if [ -n "$COVER_ROWS" ] \
   && ! COVER_ERR=$("$SCRIPT_DIR/fm-wake-grant.sh" cover "$GENERATION" "$SEQ" "$TASK" $COVER_ROWS 2>&1 >/dev/null); then
-  printf 'recorded seq %s, but it could not be bound to row(s) %s, so they stay queued: %s\n' \
+  printf 'recorded seq %s, but it could not be bound to row(s) %s yet (%s); do not report it again: the acknowledgement finishes the binding, and the alerts stay queued until it does\n' \
     "$SEQ" "$COVER_ROWS" "${COVER_ERR:-the binding failed}" >&2
   exit 1
 fi

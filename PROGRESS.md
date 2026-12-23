@@ -127,7 +127,7 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 
 - [x] 1. Short status command for new launch briefs
 - [x] 2. Verdict saved against granted alerts before acknowledgement
-- [ ] 3. Interrupt and replay finish once; old and new compared
+- [x] 3. Interrupt and replay finish once; old and new compared
 
 ## Decisions
 
@@ -165,6 +165,21 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   - The Pi `fm_branch_report` tool gained an optional `rows` parameter; the test's typebox stub gained `Integer` and `Array`.
   - Not done here (item 3): the host's and Pi's "handled" checks still count receipts / report revisions, and replay after an interrupted save is item 3's reservation work.
 
+- Item 3, as built (session 4):
+  - The reservation is a second line kind in `.wake-row-outcomes` (`fm-wake-row-reserve-v1`, 10 fields: the row's fields, the store tail when the report began, the task, a `cksum` of the summary, and the start time), written by `cover-check --reserve <summary>` and replaced by the binding in `cover`.
+    Reason: one index for both, so the prune, the sweep of scratch files and the queue lock already cover it, and no second store or queue.
+  - Resolution (`fm_wake_coverage_resolve_locked` in `bin/fm-wake-lib.sh`) binds a reservation to the first saved outcome after its store tail with the same task and summary checksum; with no such outcome it leaves the reservation, and the drain shows the alert as `UNCERTAIN REPORT`.
+    It never drops a reservation on its own, because a report may be between its reservation and its save in another process; the next report on that alert replaces it.
+    Reason: dropping on "no match" would let a concurrent drain lose the reservation of a report that is about to save, which could then be reported twice.
+  - cover-check, cover, the new `bound` subcommand, the drain's presentation (both actors) and the branch acknowledgement each resolve first, under the queue lock.
+    So whichever runs first after an interruption finishes the binding once, and a store that cannot be read refuses a new report rather than risk a second outcome.
+  - The drain prints a `REPORTED:` or `UNCERTAIN REPORT:` line after the rows it presents, never inside the rows, so every reader of the row lines is unchanged.
+  - Host: `record_replayed_receipts` adds each outcome already bound to a granted row as a receipt of the turn before the engine runs, so a replay that only acknowledges is handled and names its captain outcomes through the existing receipt path.
+    Pi: a prompt with no new report is accepted when every claimed row was already bound before it started (`bound`).
+  - Leases: no change was needed; the host's activation and the Pi activation already release every branch lease, and the test proves a second release is a no-op.
+  - A report whose binding failed after the save now tells the branch not to report again, because the acknowledgement finishes the binding.
+  - Rollback: the version before this build (`origin/main`) never reads `.wake-row-outcomes`; within this build, the item-2 commit's prune keeps only binding lines, so a reservation left when stepping back to it is dropped and that alert is simply reported again.
+
 ## Sessions
 
 - Session 1 (plan only): traced the code above and wrote this plan. No item built.
@@ -180,6 +195,44 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   Rollback (proof script and output kept in the task data folder): the previous version drains, acknowledges, reports with the new turn record, lists the store, and releases and republishes a grant with `.branch-eligible-row-tasks` and `.wake-row-outcomes` present; back on this version a stale index line is pruned by the next acknowledgement and a stale task record is replaced on publish.
   `tests/fm-supervision-host-park.test.sh` once timed out waiting 60s for a host to stop while four suites and other agents' runs shared the machine; run alone it passed 20/20.
   `bin/fm-doc-audience-check.sh` flags only `PROGRESS.md` (these notes), which is unclassified by design until the build ends.
+
+- Session 4 (claude-opus-5-5): fixed quick-check gaps G1-G6 on item 1 (G4 needed the decision-fold change above), then built item 3.
+  Tried first: dropping a reservation with no saved outcome at resolution time; replaced by keeping it (see the item 3 decision) after tracing the race with a report mid-save.
+  The Pi replay case first failed only because the test fixture rewrites the queue row on every dispatch; dispatching the same wake twice fixed the fixture, not the code.
+  Each new host and Pi replay case was run once with its code change removed and failed, so neither is vacuous.
+  Checks run once each on the final code: `tests/fm-wake-report-replay.test.sh` (new, 6/6), `tests/fm-wake-report-before-ack.test.sh`, `tests/fm-supervision-host.test.sh` (new replay case), `tests/fm-supervision-host-drain.test.sh`, `tests/fm-supervision-host-park.test.sh`, `tests/fm-pi-branch-extension.test.sh` (new replay case), `tests/fm-wake-queue.test.sh`, `tests/fm-branch-supervision.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-inactive-reconcile.test.sh`; for the gaps, `tests/fm-task-status.test.sh` (9/9), `tests/fm-spawn-compact-adviser-disable.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-wake-drain-open-decisions*.test.sh`, `tests/fm-watch-open-decisions.test.sh`, `tests/fm-pending-reply.test.sh`; `bin/fm-lint.sh` on every changed script and test.
+  Old and new paths compared on the same fabricated examples by `compare.sh` in the task data folder (`s4/compare.out`); the table is for the pull request description.
+  Tokens were not measured: no real engine ran, so the comparison gives calls, bytes and time only.
+
+## Old and new paths compared
+
+Fabricated examples in throwaway homes; old is `origin/main`, new is this branch (from `s4/compare.out`).
+
+Worker status, 20 runs each:
+
+| path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes | output bytes | ms per status | stale launch lines written | other task lines written | forged `done` lines |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| old | 11608 | 3672 | 11 | 1080 | 0 | 23 | 1 | 1 | 1 |
+| new | 11087 | 3176 | 10 | 278 | 45 | 75 | 0 | 0 | 0 |
+
+The remaining `<epoch>` mentions are the other brief lines that name a status; rule 4 maps each onto the command, and the command stamps the time.
+The new command is slower per call (a script start and its checks), about 50 ms.
+
+Supervision branch, one turn per example:
+
+| example | path | calls | output bytes | ms | outcomes saved | alerts still queued | lost / duplicates |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| one-alert | old | 3 | 241 | 2159 | 1 | 0 | none |
+| one-alert | new | 3 | 241 | 2974 | 1 | 0 | none |
+| ack-before-report (report then fails) | old | 3 | 303 | 2254 | 0 | 0 | 1 alert cleared with no outcome |
+| ack-before-report (report then fails) | new | 3 | 507 | 2554 | 0 | 1 | none |
+| two alerts, one report | old | 3 | 292 | 2382 | 1 | 0 | 1 alert cleared with no outcome of its own |
+| two alerts, one report | new | 3 | 496 | 3184 | 1 | 1 | none |
+| replay after a saved report | old | 5 | 480 | 3679 | 2 | 0 | 1 duplicate outcome |
+| replay after a saved report | new | 5 | 639 | 4074 | 1 | 0 | none |
+
+Branch prompt bytes: old 43699, new 44190.
+The audit's 914 direct writes and 60 unguarded command sequences are opportunities this closes, not counted lost alerts or promised savings.
 
 ## Last good commit
 

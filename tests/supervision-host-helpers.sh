@@ -63,6 +63,9 @@ FAKE_CLAUDE="$FAKEBIN/claude"
 #   captain-held the same, but record a captain outcome before the turn ends
 #   emptyresult the same as handle, but print {} as its result
 #   noreport    drain and exit cleanly without a report
+#   captain-noack report verdict captain, then stop before the acknowledgement
+#   replay      drain, report only the presented rows the drain does not mark
+#               REPORTED (naming them), then acknowledge
 #   go-away     the captain goes away (the record is written) mid-turn, then
 #               the turn reports verdict captain
 #   fail        exit nonzero at once, with no result and no report (an engine
@@ -176,6 +179,24 @@ case "$mode" in
     result
     ;;
   noreport) result ;;
+  captain-noack)
+    "$FM_REPO/bin/fm-branch-report.sh" --task "$task" --verdict captain --summary "stub escalated $task" \
+      >> "$FM_HOME/engine-report.log" 2>&1
+    result
+    ;;
+  replay)
+    unreported=$(printf '%s\n' "$drain" | awk -F '\t' '
+      /^REPORTED: row [0-9]+ / { split($0, w, " "); done[w[3]] = 1; next }
+      NF >= 5 && $2 ~ /^[0-9]+$/ { rows[++n] = $2 }
+      END { for (i = 1; i <= n; i++) if (!(rows[i] in done)) { printf "%s%s", sep, rows[i]; sep = "," } }')
+    if [ -n "$unreported" ]; then
+      "$FM_REPO/bin/fm-branch-report.sh" --task "$task" --verdict routine --summary "stub handled $task" \
+        --rows "$unreported" >> "$FM_HOME/engine-report.log" 2>&1
+    fi
+    # shellcheck disable=SC2086 # the printed acknowledgement arguments
+    [ -z "$ack" ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack >> "$FM_HOME/engine-ack.log" 2>&1
+    result
+    ;;
 esac
 SH
 chmod +x "$STUB"

@@ -2925,6 +2925,79 @@ EOF
   pass "Pi branch: an acknowledgement with no saved report keeps the alert, and the report binds it before the acknowledgement clears it"
 }
 
+# Replay on the Pi path (bin/fm-wake-grant.sh "Replay"): a turn that saved
+# its report and stopped before acknowledging leaves the alert queued; the next
+# turn sees it marked REPORTED, a second report is refused, and a turn that
+# only acknowledges it still settles as handled.
+test_pi_branch_replay_acknowledges_without_a_second_report() {
+  local repo home out status
+  repo="$TMP_ROOT/report-replay-root"
+  home="$TMP_ROOT/report-replay-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { dispatch, fire, home, defaultSessionCtx }; })()`);
+const { dispatch, fire, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+const stored = () => readFileSync(`${home}/state/branch-outcomes.jsonl`, "utf8").trim().split("\n").length;
+let turn = 0;
+let replayed = null;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  turn += 1;
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = drained.details.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  if (turn === 1) {
+    const first = await report.execute("report", { task: "branch-driver", verdict: "captain", summary: "PR is ready" }, undefined, undefined, {});
+    if (first.isError) throw new Error(`the first report failed: ${JSON.stringify(first)}`);
+    return; // stopped before the acknowledgement
+  }
+  if (!drained.details.stdout.includes("REPORTED: row")) {
+    throw new Error(`the replay's drain did not mark the alert reported: ${drained.details.stdout}`);
+  }
+  const again = await report.execute("again", { task: "branch-driver", verdict: "captain", summary: "PR is ready" }, undefined, undefined, {});
+  if (!again.isError || !again.content[0].text.includes("already reported")) {
+    throw new Error(`a second report on the replayed alert was not refused: ${JSON.stringify(again)}`);
+  }
+  const acked = await bash.execute("ack", { command: `bin/fm-wake-drain.sh --ack-through ${ack[1]} --recovery-generation ${ack[2]}` }, undefined, undefined, {});
+  if (acked.isError) throw new Error(`the replay's acknowledgement failed: ${JSON.stringify(acked.details)}`);
+  replayed = true;
+};
+await fire("session_start", {}, defaultSessionCtx);
+const first = dispatch("signal: reported, then stopped");
+if (!first.accepted) throw new Error("the first wake was not accepted");
+await first.settlement;
+if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("fixture: the unacknowledged alert left the queue");
+if (stored() !== 1) throw new Error(`fixture: expected one saved outcome, got ${stored()}`);
+const second = dispatch("signal: reported, then stopped");
+if (!second.accepted) throw new Error("the replayed wake was not accepted");
+await second.settlement;
+if (!replayed) throw new Error("the replay turn never ran");
+if (queued() !== "") throw new Error(`the replayed alert was not consumed: ${queued()}`);
+if (stored() !== 1) throw new Error(`the replay saved a second outcome: ${stored()}`);
+process.exit(0);
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "a replayed Pi wake must be acknowledged without a second report and settle as handled: $out"
+  pass "Pi branch: a replayed wake already reported is acknowledged without a second report and settles as handled"
+}
+
 test_settled_branch_prompt_releases_unacknowledged_grant() {
   local repo home out status
   repo="$TMP_ROOT/settled-grant-root"
@@ -6424,6 +6497,7 @@ test_branch_report_refuses_a_task_the_wake_did_not_name
 test_branch_predrain_recheck_excludes_new_main_owned_row_without_deferring_eligible_work
 test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
 test_pi_branch_acknowledgement_requires_a_saved_report
+test_pi_branch_replay_acknowledges_without_a_second_report
 test_settled_branch_prompt_releases_unacknowledged_grant
 test_post_construction_provider_error_falls_back_latches_and_recovers_on_cooldown
 test_selection_change_does_not_corrupt_inflight_provider_state

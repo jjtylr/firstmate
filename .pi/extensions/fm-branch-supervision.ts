@@ -1353,7 +1353,7 @@ export default function (pi: ExtensionAPI) {
           // store is touched, so a report that cannot be bound saves nothing.
           let coverRows: string[] = [];
           if (grantGeneration !== null) {
-            const checked = await runGrantCommand(["cover-check", grantGeneration, task, ...rows]);
+            const checked = await runGrantCommand(["cover-check", grantGeneration, task, "--reserve", summary, ...rows]);
             if (!checked.ok) {
               return { content: [{ type: "text", text: checked.detail }], details: undefined, isError: true };
             }
@@ -1376,7 +1376,7 @@ export default function (pi: ExtensionAPI) {
               return {
                 content: [{
                   type: "text",
-                  text: `recorded seq ${appended.stdout}, but it could not be bound to row(s) ${coverRows.join(" ")}, so they stay queued: ${covered.detail}`,
+                  text: `recorded seq ${appended.stdout}, but it could not be bound to row(s) ${coverRows.join(" ")} yet (${covered.detail}); do not report it again: the acknowledgement finishes the binding, and the alerts stay queued until it does`,
                 }],
                 details: undefined,
                 isError: true,
@@ -1672,6 +1672,16 @@ ${context.command}
         // A row can still arrive between this re-check and the model starting
         // the drain; that residual is accepted by the confused-agent-grade boundary.
         const reportRevisionBeforePrompt = durableReportRevision;
+        // A replayed wake whose every granted alert was already answered by a
+        // saved outcome (an earlier turn saved its report, then stopped before
+        // acknowledging) needs only the acknowledgement, not a second report
+        // (bin/fm-wake-grant.sh "Replay").
+        const preBound = await runGrantCommand(["bound", String(acceptedGeneration)]);
+        const preBoundRows = new Set(
+          preBound.ok ? preBound.stdout.split("\n").map((line) => line.split("\t")[0]).filter(Boolean) : [],
+        );
+        const replayOnly = scope.eligibleSeqs.length > 0
+          && scope.eligibleSeqs.every((seq) => preBoundRows.has(String(seq)));
         const entryOffset = sessionManager.getEntries().length;
         wakeTaskScope = unscopedWake
           ? null
@@ -1698,7 +1708,7 @@ ${context.command}
           }
           throw new Error(detail);
         }
-        if (durableReportRevision <= reportRevisionBeforePrompt) {
+        if (durableReportRevision <= reportRevisionBeforePrompt && !replayOnly) {
           throw new Error("supervision branch prompt settled but produced no durable outcome for its claimed wake rows");
         }
         recordDurableBranchReport(branchForWake.generation, branchForWake.selectionRevision);
