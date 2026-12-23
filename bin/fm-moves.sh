@@ -92,19 +92,28 @@
 #       for a reserved spec starts it): for each live reservation whose choices
 #       or holds changed since they were last sent, read the issue (at most once
 #       per FM_MOVES_FORWARD_READ_SECS, 20) and, once it is open with its
-#       `build` label, write one delivery into the building home's
-#       state/move-inbox/. A delivery is acknowledged (`delivered`) only when
+#       `build` label, commit one delivery to this record, then write it into
+#       the building home's state/move-inbox/. The body read at the first
+#       delivery is the reservation's Release: a later read with another body
+#       refuses the reservation, and a read without the label withdraws the
+#       Release so the next labelled read is a fresh one. A committed delivery
+#       missing from the inbox and not received is written again. A delivery
+#       is acknowledged (`delivered`, also after `not-received`) only when
 #       the building home's receipt carries its seq and digest; a refused one,
 #       or one not taken within FM_MOVES_FORWARD_ACK_SECS (120), wakes this
 #       home's firstmate once (`check: move-forward`).
 #   fm-moves.sh receive
 #       In the building home (the watcher and every launch run it): take the
-#       deliveries in seq order. One that matches this home's acceptance and the
-#       tracking home's live reservation, carries its release proof and names
-#       choices this home can run is recorded as the receipt and its moves are
+#       deliveries in seq order. One the tracking home did not commit (its
+#       record's seq and digest) is set aside as .uncommitted and changes
+#       nothing. One that matches this home's acceptance and the tracking
+#       home's live reservation, carries its release proof and names choices
+#       this home can run (an account only when its entry here has the sha256
+#       the delivery gives) is recorded as the receipt and its moves are
 #       recorded here under their own ids (`via`); any other is recorded as a
 #       refused receipt with the reason and applies nothing. A repeated or
-#       older delivery changes nothing.
+#       older delivery changes nothing. A delivery file is removed only after
+#       its receipt is stored.
 #   fm-moves.sh release-check <owner/repo#N> --task <id> [--copy <spec-copy.json>]
 #       bin/fm-spawn.sh's check after its fresh spec copy: for an accepted spec
 #       the copy (or one bounded read) must be open, carry `build`, and have the
@@ -135,11 +144,14 @@
 # first review started. A reserved build adds "reservations" (tracking home:
 # {"<spec>":{rev, builder, builder_key, task, repo, at, state (pending, sent,
 # delivered, refused, not-received or retired), seq, digest, content_digest,
-# read_at, sent_at, receipt_at, reason}}), "accepts" (building home:
+# release (the Release first delivered under: {label, body_sha256, read_at}),
+# record (the committed delivery itself), read_at, sent_at, receipt_at,
+# reason}}), "accepts" (building home:
 # {"<spec>":{tracker, tracker_key, task, repo, at}}) and "receipts" (building
 # home: {"<spec>":{seq, tracker_key, reservation_rev, task, repo, release:
-# {label, body_sha256, read_at}, moves: [{kind, id, value}], holds,
-# received_at, digest, refused}}); a home key is the cksum of the home's
+# {label, body_sha256, read_at}, moves: [{kind, id, value}], holds, accounts
+# ({<id>: sha256 of the tracking home's entry}), received_at, digest,
+# refused}}); a home key is the cksum of the home's
 # physical state directory, and the version before keeps all three untouched.
 # A file
 # that exists but is empty is a lost record, not an empty one: it is left alone. Written atomically under a lock, so a handler and main's dispatch
@@ -595,9 +607,12 @@ cmd_retire_park() {  # <park-move-id>: its hold is lifted, so no later unpark li
   store "$doc"
 }
 
+# GitHub reads a spec's repository in any case, so a setting is found under any
+# spelling of it, as the reservation checks match it.
 setting_of() {  # <document> <spec> <model|account|level>: the value in force, or nothing
   printf '%s' "$1" | jq -r --arg s "$2" --arg k "$3" \
-    '[.moves[] | select(.kind == $k and .spec == $s and .state != "refused")] | sort_by(.seq) | last | .value // empty'
+    '[.moves[] | select(.kind == $k and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase) and .state != "refused")]
+     | sort_by(.seq) | last | .value // empty'
 }
 
 # The spec's review level. GitHub reads a repository name in any case, and a
@@ -718,6 +733,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
   # and still current there, and never in the tracking home itself.
   got=$(receive_doc "$doc") || exit 1
   if [ "$got" != "$doc" ]; then store "$got"; doc=$got; fi
+  receive_settle "$doc"
   rc=0
   reserved_check "$doc" "$spec" "$task" || rc=$?
   if [ "$rc" -eq 75 ]; then
@@ -753,7 +769,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
   # The setting is in force from this launch on, so its open move is made.
   ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
     [["model", "account", "level"][] as $k | [.moves[] | select(.kind == $k and .state != "refused"
-        and (.spec == $s or ($k == "level" and (.spec | ascii_downcase) == ($s | ascii_downcase))))]
+        and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase))]
      | sort_by(.seq) | last // empty | select(.state == "received") | .id]')
   if [ "$ids" != '[]' ]; then
     out=$(printf '%s' "$doc" | jq -c --argjson ids "$ids" --arg at "$(now)" '
@@ -941,15 +957,59 @@ delivery_content() {  # <document> <reservation entry> <holds document>
                | {item, hold_kind, move: (.move // null), held_at: (.held_at // null)}]}'
 }
 
+# delivery_content plus `accounts`: for each account id its moves name, the
+# sha256 of the entry this home resolves it to, so the building home can tell
+# that the same id names the same account there (an id is derived per home).
+delivery_full() {  # <document> <reservation entry> <holds document>
+  local out id entry map='{}'
+  out=$(delivery_content "$1" "$2" "$3") || return 1
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    entry=$(resolve_account "$id" legacy) || continue
+    map=$(printf '%s' "$map" | jq -c --arg i "$id" --arg h "$(printf '%s' "$entry" | sha_of)" '.[$i] = $h')
+  done < <(printf '%s' "$out" | jq -r '[.moves[] | select(.kind == "account" and (.value | type) == "string") | .value] | unique | .[]')
+  printf '%s' "$out" | jq -cS --argjson a "$map" '. + {accounts: $a}'
+}
+
+# Why <id> does not name, in this home, the account the tracking home's
+# delivery means by it (its entry's sha256 in `accounts`), or nothing.
+account_mismatch() {  # <id> <accounts map json>
+  local entry want
+  want=$(printf '%s' "$2" | jq -r --arg i "$1" '.[$i] // empty' 2>/dev/null)
+  [ -n "$want" ] || { printf 'missing proof of which account %s is in the tracking home' "$1"; return 0; }
+  entry=$(resolve_account "$1" legacy) || { printf '%s' "$entry"; return 0; }
+  [ "$(printf '%s' "$entry" | sha_of)" = "$want" ] \
+    || printf 'account %s names a different account here than in the tracking home' "$1"
+}
+
 # Wake the tracking home's firstmate once for one delivery's outcome.
 tell_forward() {  # <spec> <seq> <what>
   fm_wake_append check "move-forward:$1:$2" "check: move-forward - $1: $3" 2>/dev/null || true
 }
 
+# Where a committed delivery lands in its building home's inbox.
+delivery_path() {  # <reservation entry>
+  printf '%s/state/move-inbox/%s--%s--%s.json' "$(printf '%s' "$1" | jq -r .value.builder)" "$(own_key)" \
+    "$(lc "$(printf '%s' "$1" | jq -r .key)" | tr '/#' '--')" "$(printf '%s' "$1" | jq -r .value.seq)"
+}
+
+# Write the reservation's committed delivery (its `record`) into the building
+# home's inbox, whole through a temporary file.
+deliver_record() {  # <reservation entry>
+  local path tmp
+  path=$(delivery_path "$1")
+  tmp="$(dirname "$path")/.$(own_key)--$(printf '%s' "$1" | jq -r .value.seq).tmp.$$"
+  if ! { mkdir -p "$(dirname "$path")" && printf '%s' "$1" | jq -cS '.value.record' > "$tmp" && mv -f "$tmp" "$path"; }; then
+    rm -f "$tmp"
+    echo "fm-moves: could not deliver $(printf '%s' "$1" | jq -r .key) to $(dirname "$path")" >&2
+    return 1
+  fi
+}
+
 # The tracking home's delivery pass (the watcher runs it, and a recorded setting
 # move for a reserved spec starts it). The issue is read outside the lock.
 cmd_forward() {
-  local doc pending tmpd spec res e read_at changed=0 holds out cdig rec dig file bdoc rcpt now_s seq
+  local doc pending tmpd spec res e read_at changed=0 holds out cdig rec dig file bdoc rcpt now_s seq sha bound rel
   [ -f "$FILE" ] || return 0
   doc=$(load) || exit 1
   if ! printf '%s' "$doc" | jq -e '(.reservations // {}) | any(.state != "retired")' >/dev/null; then
@@ -971,7 +1031,7 @@ cmd_forward() {
   trap "rm -rf '$tmpd'" EXIT
   while IFS= read -r e; do
     [ -n "$e" ] || continue
-    cdig=$(delivery_content "$doc" "$e" "$holds" | sha_of)
+    cdig=$(delivery_full "$doc" "$e" "$holds" | sha_of)
     [ "$cdig" != "$(printf '%s' "$e" | jq -r '.value.content_digest // ""')" ] || continue
     read_at=$(printf '%s' "$e" | jq -r '.value.read_at // 0')
     [ $((now_s - read_at)) -ge "${FM_MOVES_FORWARD_READ_SECS:-20}" ] || continue
@@ -987,7 +1047,7 @@ cmd_forward() {
     spec=$(printf '%s' "$e" | jq -r .key)
     res=$(entry_of "$doc" reservations "$spec")
     [ -n "$res" ] && [ "$(printf '%s' "$res" | jq -r .value.state)" != retired ] || continue
-    out=$(delivery_content "$doc" "$res" "$holds")
+    out=$(delivery_full "$doc" "$res" "$holds")
     cdig=$(printf '%s' "$out" | sha_of)
     file="$tmpd/$(lc "$spec" | tr '/#' '--')"
     if [ "$cdig" != "$(printf '%s' "$res" | jq -r '.value.content_digest // ""')" ]; then
@@ -999,13 +1059,27 @@ cmd_forward() {
       [ -f "$file.json" ] || continue
       if ! jq -e '.state == "open" and (.labels | index("build"))' "$file.json" >/dev/null 2>&1; then
         doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" \
-          '.reservations[$k] |= (.read_at = $t | .reason = "waiting: the spec is not released (open, with its build label)")'); changed=1
+          '.reservations[$k] |= (.read_at = $t | .reason = "waiting: the spec is not released (open, with its build label)"
+             | if .release != null then .release = null | .state = "pending" else . end)'); changed=1
+        continue
+      fi
+      # The release this reservation was first delivered under is kept: a
+      # later choice or hold never blesses a body edited since that Release.
+      # A removed label withdraws it, and the next labelled read is a fresh one.
+      sha=$(jq -j .body "$file.json" | sha_of)
+      bound=$(printf '%s' "$res" | jq -r '.value.release.body_sha256 // ""')
+      if [ -n "$bound" ] && [ "$bound" != "$sha" ]; then
+        if [ "$(printf '%s' "$res" | jq -r .value.state)" != refused ]; then
+          tell_forward "$spec" "release-$(printf '%s' "$res" | jq -r .value.rev)" "its body changed since its Release, so nothing more is delivered and nothing launches until a fresh Release (the build label removed and added again after sign-off) or a new reservation"
+        fi
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" --arg at "$(now)" \
+          '.reservations[$k] |= (.read_at = $t | .state = "refused" | .at = $at
+             | .reason = "the spec'"'"'s body changed since its Release; a fresh Release is needed")'); changed=1
         continue
       fi
       seq=$(( $(printf '%s' "$res" | jq -r '.value.seq // 0') + 1 ))
-      # A forward interrupted after it delivered but before it recorded the
-      # sending leaves the building home's receipt ahead of this record: the
-      # next delivery goes past it, so it is taken and can be acknowledged.
+      # A receipt already ahead of this record (a record restored from before a
+      # delivery) is passed, so the next delivery is taken and acknowledged.
       bdoc=$(read_other "$(printf '%s' "$res" | jq -r .value.builder)/state") || bdoc=
       rcpt=
       [ -z "$bdoc" ] || rcpt=$(entry_of "$bdoc" receipts "$spec")
@@ -1013,11 +1087,11 @@ cmd_forward() {
           '.value.tracker_key == $tk and (.value.seq | type == "number") and .value.seq >= $seq' >/dev/null; then
         seq=$(( $(printf '%s' "$rcpt" | jq -r .value.seq) + 1 ))
       fi
-      rec=$(printf '%s' "$out" | jq -cS --argjson seq "$seq" --arg sha "$(jq -j .body "$file.json" | sha_of)" \
-        --argjson ra "$(jq -r .read_at "$file.json")" '. + {seq: $seq, release: {label: "build", body_sha256: $sha, read_at: $ra}}')
+      rel=$(printf '%s' "$res" | jq -c --arg sha "$sha" --argjson ra "$(jq -r .read_at "$file.json")" \
+        '.value.release // {label: "build", body_sha256: $sha, read_at: $ra}')
+      rec=$(printf '%s' "$out" | jq -cS --argjson seq "$seq" --argjson rel "$rel" '. + {seq: $seq, release: $rel}')
       dig=$(printf '%s' "$rec" | sha_of)
-      local inbox key target
-      inbox="$(printf '%s' "$res" | jq -r .value.builder)/state/move-inbox"
+      local key target
       key=$(printf '%s' "$res" | jq -r .value.builder_key)
       # The builder named at reserve time must still be the same local home.
       if ! target=$(local_home_state "$(printf '%s' "$res" | jq -r .value.builder)") || [ "$(home_key "$target")" != "$key" ]; then
@@ -1025,21 +1099,20 @@ cmd_forward() {
           '.reservations[$k] |= (.read_at = $t | .reason = "the building home is no longer a local home reachable from this one")'); changed=1
         continue
       fi
-      if ! { mkdir -p "$inbox" && printf '%s\n' "$rec" > "$inbox/.$(own_key)--$seq.tmp.$$" \
-          && mv -f "$inbox/.$(own_key)--$seq.tmp.$$" "$inbox/$(own_key)--$(lc "$spec" | tr '/#' '--')--$seq.json"; }; then
-        rm -f "$inbox/.$(own_key)--$seq.tmp.$$"
-        echo "fm-moves: could not deliver $spec to $inbox" >&2
-        continue
-      fi
+      # The delivery is committed here before it is written there: the
+      # building home takes only a delivery this record already holds.
       doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" --argjson seq "$seq" \
-        --arg dig "$dig" --arg cdig "$cdig" --arg at "$(now)" \
-        '.reservations[$k] |= (.read_at = $t | .seq = $seq | .digest = $dig | .content_digest = $cdig
-                               | .sent_at = $t | .state = "sent" | .reason = null | .at = $at)')
-      changed=1
+        --arg dig "$dig" --arg cdig "$cdig" --arg at "$(now)" --argjson rec "$rec" --argjson rel "$rel" \
+        '.reservations[$k] |= (.read_at = $t | .seq = $seq | .digest = $dig | .content_digest = $cdig | .release = $rel
+                               | .record = $rec | .sent_at = $t | .state = "sent" | .reason = null | .at = $at)')
+      store "$doc"
+      changed=0
       res=$(entry_of "$doc" reservations "$spec")
+      deliver_record "$res" || continue
     fi
     # The acknowledgement: only the builder's own receipt of this exact delivery.
-    [ "$(printf '%s' "$res" | jq -r .value.state)" = sent ] || continue
+    # A late receipt after `not-received` is acknowledged the same way.
+    case "$(printf '%s' "$res" | jq -r .value.state)" in sent|not-received) ;; *) continue ;; esac
     seq=$(printf '%s' "$res" | jq -r .value.seq)
     bdoc=$(read_other "$(printf '%s' "$res" | jq -r .value.builder)/state") || bdoc=
     rcpt=
@@ -1055,7 +1128,12 @@ cmd_forward() {
           --arg at "$(now)" '.reservations[$k] |= (.state = "delivered" | .receipt_at = $r | .reason = null | .at = $at)')
       fi
       changed=1
-    elif [ $((now_s - $(printf '%s' "$res" | jq -r '.value.sent_at // 0'))) -ge "${FM_MOVES_FORWARD_ACK_SECS:-120}" ]; then
+    elif [ ! -e "$(delivery_path "$res")" ] && printf '%s' "$res" | jq -e '.value.record | type == "object"' >/dev/null; then
+      # Committed here but not in the building home's inbox and not received
+      # (a forward cut off between the two): the same delivery is written again.
+      deliver_record "$res" || true
+    elif [ "$(printf '%s' "$res" | jq -r .value.state)" = sent ] \
+        && [ $((now_s - $(printf '%s' "$res" | jq -r '.value.sent_at // 0'))) -ge "${FM_MOVES_FORWARD_ACK_SECS:-120}" ]; then
       doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --arg at "$(now)" \
         '.reservations[$k] |= (.state = "not-received" | .reason = "the building home has not taken the delivery; its watcher is stopped or its version cannot receive one" | .at = $at)')
       tell_forward "$spec" "$seq" "delivery $seq of its choices has not been received by the building home; check that home's watcher and version"
@@ -1110,6 +1188,15 @@ receive_doc() {  # <document>
           .value.state != "retired" and .value.rev == $r.reservation_rev and .value.builder_key == $ok
           and .value.task == $r.task and .value.repo == $r.repo' >/dev/null; then
         why="the tracking home's live reservation does not match this delivery"
+      elif printf '%s' "$tres" | jq -e --argjson seq "$seq" '(.value.seq // 0) > $seq' >/dev/null; then
+        # The tracking home has committed a newer delivery: this one is old.
+        rm -f "$f"; continue
+      elif ! printf '%s' "$tres" | jq -e --argjson seq "$seq" --arg d "$dig" '.value.seq == $seq and .value.digest == $d' >/dev/null; then
+        # Not a delivery the tracking home committed (written by anything
+        # else, or by a version that does not commit first): it grants nothing
+        # and leaves the receipt as it was.
+        mv -f "$f" "$f.uncommitted" 2>/dev/null || rm -f "$f"
+        continue
       else
         why=$(supported "$rec" "$(printf '%s' "$acc" | jq -r .key)")
       fi
@@ -1119,12 +1206,13 @@ receive_doc() {  # <document>
       --arg at "$(now)" --arg key "$( [ -n "$acc" ] && printf '%s' "$acc" | jq -r .key || printf '%s' "$spec")" '
       .receipts = ((.receipts // {}) | with_entries(select(.key | ascii_downcase != ($key | ascii_downcase))))
       | .receipts[$key] = {seq: $r.seq, tracker_key: $r.tracker_key, reservation_rev: $r.reservation_rev,
-                           task: $r.task, repo: $r.repo, release: $r.release, moves: $latest, holds: $r.holds,
+                           task: $r.task, repo: $r.repo, release: $r.release, moves: $latest, holds: $r.holds, accounts: ($r.accounts // {}),
                            received_at: $at, digest: $dig, refused: (if $why == "" then null else $why end)}') \
       || { echo "fm-moves: could not record the receipt of $f" >&2; continue; }
     [ -n "$why" ] || doc=$(apply_delivered "$doc" "$rec" "$(printf '%s' "$acc" | jq -r .key)") \
       || { echo "fm-moves: could not apply the delivered moves of $f" >&2; continue; }
-    rm -f "$f"
+    # The file stays until the receipt is stored: the caller's settle pass
+    # removes it then, as a repeated delivery.
   done
   printf '%s' "$doc"
 }
@@ -1138,7 +1226,11 @@ supported() {  # <record> <spec>
   account=$(printf '%s' "$latest" | jq -r '.[] | select(.kind == "account") | .value // empty')
   level=$(printf '%s' "$latest" | jq -r '.[] | select(.kind == "level") | .value // empty')
   if [ -n "$model" ]; then why=$(refuse_model "$model"); [ -z "$why" ] || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
-  if [ -n "$account" ]; then why=$(resolve_account "$account") || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
+  if [ -n "$account" ]; then
+    why=$(resolve_account "$account") || { printf 'unsupported receiver: %s' "$why"; return 0; }
+    why=$(account_mismatch "$account" "$(printf '%s' "$1" | jq -c '.accounts // {}')")
+    [ -z "$why" ] || { printf 'unsupported receiver: %s' "$why"; return 0; }
+  fi
   if [ -n "$level" ]; then why=$(refuse_level "$level"); [ -z "$why" ] || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
   why=$(refuse_pair "$model" "$account"); [ -z "$why" ] || printf 'unsupported receiver: %s' "$why"
 }
@@ -1176,6 +1268,14 @@ cmd_receive() {
   doc=$(load) || exit 1
   out=$(receive_doc "$doc") || exit 1
   [ "$out" = "$doc" ] || store "$out"
+  receive_settle "$out"
+}
+
+# After the receipts are stored, the deliveries they took are removed (a second
+# pass finds each one repeated). A crash before this leaves them to be found
+# repeated next time; a crash before the store leaves them to be taken again.
+receive_settle() {  # <stored document>
+  receive_doc "$1" >/dev/null 2>&1 || true
 }
 
 # The launch check of a reserved spec, with the lock held. Sets WHY and
@@ -1212,6 +1312,21 @@ reserved_check() {  # <document> <spec> <task>
     WHY="the receipt is for an older reservation of $spec; waiting for the current one"
     return 75
   fi
+  # The receipt must be of the delivery the tracking home committed, under the
+  # Release it still holds.
+  case "$(printf '%s' "$tres" | jq -r .value.state)" in
+    refused) WHY="the tracking home refuses $spec's delivery: $(printf '%s' "$tres" | jq -r '.value.reason // "no reason given"')"; return 1 ;;
+    pending) WHY="the tracking home has no current Release of $spec delivered${tres:+ ($(printf '%s' "$tres" | jq -r '.value.reason // "waiting"'))}"; return 75 ;;
+  esac
+  if printf '%s' "$tres" | jq -e --argjson r "$rcpt" '(.value.seq // 0) > $r.value.seq' >/dev/null; then
+    WHY="a newer delivery of $spec from the tracking home has not been received here yet"
+    return 75
+  fi
+  if ! printf '%s' "$tres" | jq -e --argjson r "$rcpt" '.value.seq == $r.value.seq and .value.digest == $r.value.digest
+      and .value.release.body_sha256 == $r.value.release.body_sha256' >/dev/null; then
+    WHY="the receipt of $spec is not of a delivery its tracking home committed"
+    return 1
+  fi
   theirs=$(printf '%s' "$tdoc" | jq -c --arg s "$(lc "$spec")" "$JQ_LATEST"' .moves | latest($s)')
   if [ "$theirs" != "$(printf '%s' "$rcpt" | jq -c '.value.moves')" ]; then
     WHY="a newer choice for $spec in the tracking home has not been received here yet"
@@ -1221,6 +1336,11 @@ reserved_check() {  # <document> <spec> <task>
   if [ "$mine" != "$theirs" ]; then
     WHY="conflict: this home's own choices for $spec ($mine) differ from the tracking home's ($theirs)"
     return 1
+  fi
+  got=$(printf '%s' "$theirs" | jq -r '.[] | select(.kind == "account") | .value // empty')
+  if [ -n "$got" ]; then
+    got=$(account_mismatch "$got" "$(printf '%s' "$rcpt" | jq -c '.value.accounts // {}')")
+    if [ -n "$got" ]; then WHY="$got; $spec's delivered account cannot be used here"; return 1; fi
   fi
   tholds=$(jq -c --arg s "$(lc "$spec")" '[(.holds // [])[] | select(((.spec // "") | ascii_downcase) == $s and .hold_kind != "limits")]' \
     "$(printf '%s' "$acc" | jq -r .value.tracker)/state/holds.json" 2>/dev/null) || tholds=

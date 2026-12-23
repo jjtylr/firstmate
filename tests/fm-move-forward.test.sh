@@ -371,26 +371,27 @@ bridge_note() {  # <home> <message-id> <text>
 receipt() { jq -r --arg s "$SPEC" ".receipts[\$s]$2" "$1/state/moves.json"; }
 
 test_records_survive_a_restart_and_an_interrupted_delivery() {
-  local before out
+  local out
   setup restart
   reserve_both
   choose mv-a account claude-account-2
   issue '["spec","build"]'
-  # The tracking home's forward is cut off after it delivered and before it
-  # recorded the sending: its record is the one from before the forward.
-  cp "$MATE/state/moves.json" "$TMP_ROOT/$CASE/before.json"
+  # The tracking home's forward is cut off after it committed the delivery and
+  # before the file reached the building home: the inbox has none of it.
   mv_ "$MATE" forward || fail "forward failed"
-  cp "$TMP_ROOT/$CASE/before.json" "$MATE/state/moves.json"
+  find "$ROOTH/state/move-inbox" -name '*.json' -delete
   # A partly written delivery left by another cut-off forward.
   printf '{"v":1,' > "$ROOTH/state/move-inbox/.cut-off--9.tmp.123"
   # Every command below is a new process, as after a restart of both homes.
-  assert_equals pending "$(res_field "$MATE" .state)" "the reservation survives, not yet sent"
+  assert_equals sent "$(res_field "$MATE" .state)" "the committed delivery survives"
   assert_equals "$TASK" "$(jq -r --arg s "$SPEC" '.accepts[$s].task' "$ROOTH/state/moves.json")" "the acceptance survives"
   mv_ "$ROOTH" receive || fail "receive failed"
-  assert_equals 1 "$(receipt "$ROOTH" .seq)" "the delivery that got through is received"
+  assert_equals null "$(receipt "$ROOTH" .seq)" "nothing was received"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=75" "the building home waits"
   mv_ "$MATE" forward || fail "forward after the restart failed"
-  before=$(res_field "$MATE" .seq)
-  assert_equals 2 "$before" "the next delivery goes past the one already received"
+  assert_equals 1 "$(inbox_count)" "the committed delivery is written again"
+  assert_equals 1 "$(res_field "$MATE" .seq)" "under the same seq"
   mv_ "$ROOTH" receive || fail "receive failed"
   mv_ "$MATE" forward || fail "forward failed"
   assert_equals delivered "$(res_field "$MATE" .state)" "and is acknowledged"
@@ -400,18 +401,135 @@ test_records_survive_a_restart_and_an_interrupted_delivery() {
   pass "a reservation, an acceptance and a delivery survive a restart, and an interrupted delivery is completed, not lost"
 }
 
+# Review round 1, finding 1: the Release a reservation was first delivered
+# under is kept; an edited body is never blessed by a later choice or hold
+# while the label stays, and only a delivery the tracking home committed counts.
+test_a_release_is_bound_and_only_committed_deliveries_count() {
+  local out f
+  setup bound
+  reserve_both
+  choose mv-a account claude-account-2
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "the first Release is delivered"
+  assert_equals "$(jq -j .body "$TMP_ROOT/$CASE/issue.json" | shasum -a 256 | awk '{print $1}')" \
+    "$(res_field "$MATE" .release.body_sha256)" "and the tracking home keeps the body it was released with"
+  # A body edited with the label left on, then a later choice and a hold.
+  issue '["spec","build"]' "An edited body."
+  choose mv-a2 account ordinary
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals refused "$(res_field "$MATE" .state)" "a later choice does not bless the edited body"
+  assert_equals 0 "$(inbox_count)" "nothing more is delivered"
+  assert_contains "$(cat "$MATE/state/.wake-queue" 2>/dev/null)" "body changed since its Release" "the tracking firstmate is told"
+  printf '{"written_at":"2026-12-23T00:00:00Z","holds":[{"item":"w42","spec":"%s","hold_kind":"captain","hold_reason":"Bridge Hold","hold_until":null,"held_at":"2026-12-23T00:00:00Z"}]}\n' "$SPEC" > "$MATE/state/holds.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  printf '{"written_at":"2026-12-23T00:01:00Z","holds":[]}\n' > "$MATE/state/holds.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals refused "$(res_field "$MATE" .state)" "nor does a hold and its resume"
+  assert_equals 0 "$(inbox_count)" "still nothing is delivered"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=1" "the building home's launch is refused"
+  assert_contains "$out" "body changed since its Release" "with the reason"
+  # A delivery that matches what the tracking home would send, written by
+  # anything but its committed forward, grants nothing.
+  f="$ROOTH/state/move-inbox/$(jq -r --arg s "$SPEC" '.reservations[$s].record.tracker_key' "$MATE/state/moves.json")--acme-widgets-42--9.json"
+  jq -cS --arg s "$SPEC" '.reservations[$s].record | .seq = 9 | .moves += [{id: "mv-x", kind: "account", spec: .spec, value: "ordinary", state: "received", reason: null, seq: 99}]' \
+    "$MATE/state/moves.json" > "$f"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_equals 1 "$(receipt "$ROOTH" .seq)" "an uncommitted delivery leaves the receipt as it was"
+  [ -e "$f.uncommitted" ] || fail "the uncommitted delivery was not set aside"
+  assert_equals "" "$(jq -r '.moves[] | select(.id == "mv-x") | .id' "$ROOTH/state/moves.json")" "and applies nothing"
+  # A fresh Release: the label removed, then added again on the new body.
+  issue '["spec"]' "An edited body."
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals pending "$(res_field "$MATE" .state)" "a removed label withdraws the Release"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=75" "and the building home waits"
+  issue '["spec","build"]' "An edited body."
+  mv_ "$MATE" forward || fail "forward failed"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "the fresh Release is delivered"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=0" "and the building home launches"
+  assert_contains "$out" "account=ordinary" "on the choice made since"
+  pass "a Release is bound to the body it was given on, an edit needs a fresh Release, and only committed deliveries count"
+}
+
+# Review round 1, finding 6: a launch spelling the spec in another case gets
+# the delivered choices, and an account id is used only when it names the same
+# account in both homes.
+test_any_spelling_and_only_the_same_account() {
+  local out
+  setup spelling
+  reserve_both
+  choose mv-m model claude-opus-5-5
+  choose mv-a account claude-account-2
+  released
+  out=$(mv_ "$ROOTH" launch "ACME/Widgets#42" claude claude-sonnet-5-5 '' --task "$TASK" 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=0" "a launch spelling the spec in another case goes ahead"
+  assert_contains "$out" "model=claude-opus-5-5" "on the delivered model"
+  assert_contains "$out" "account=op://vault/claude-account-2/credential" "and the delivered account, not its own launch choice"
+  # The same id, derived from another entry in the building home.
+  setup sameid
+  printf 'default ordinary\nop://another-vault/claude-account-2/credential\n' > "$ROOTH/config/claude-accounts"
+  reserve_both
+  choose mv-a account claude-account-2
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_contains "$(receipt "$ROOTH" .refused)" "names a different account here" "an id naming another account there is refused"
+  assert_equals 0 "$(jq '[.moves[] | select(.via)] | length' "$ROOTH/state/moves.json")" "and nothing of it is applied"
+  assert_contains "$(launch "$ROOTH")" "rc=1" "the launch is refused"
+  pass "the spec matches in any case at launch, and an account id counts only when both homes resolve it to the same account"
+}
+
+# Review round 1, finding 7: a receive that fails before its receipt is stored
+# keeps the delivery, and a late receipt after "not received" is acknowledged.
+test_a_failed_receive_keeps_the_delivery_and_a_late_receipt_counts() {
+  local out
+  command -v chflags >/dev/null 2>&1 || { pass "chflags is not available here, so the failed write was not staged"; return 0; }
+  setup keepit
+  reserve_both
+  choose mv-a account claude-account-2
+  FM_MOVES_FORWARD_ACK_SECS=0 released
+  FM_MOVES_FORWARD_ACK_SECS=0 mv_ "$MATE" forward || fail "forward failed"
+  assert_equals not-received "$(res_field "$MATE" .state)" "the delivery is not received yet"
+  chflags uchg "$ROOTH/state/moves.json" || fail "could not lock the record"
+  out=$(mv_ "$ROOTH" receive 2>&1) && fail "a receive whose record could not be written succeeded: $out"
+  chflags nouchg "$ROOTH/state/moves.json"
+  assert_equals 1 "$(inbox_count)" "the delivery is kept when its receipt could not be stored"
+  assert_equals null "$(receipt "$ROOTH" .seq)" "and nothing was received"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_equals 1 "$(receipt "$ROOTH" .seq)" "the next receive takes it"
+  assert_equals 0 "$(inbox_count)" "and removes it only then"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "the late receipt is acknowledged"
+  pass "a delivery is removed only after its receipt is stored, and a receipt after the not-received notice is acknowledged"
+}
+
 test_the_watchers_deliver_a_release_with_no_hand_step() {
   local i
+  local -a sups=()
   setup watched
   reserve_both
   FM_MOVES_NO_AUTO_FORWARD='' choose mv-a account claude-account-2
   FM_MOVES_NO_AUTO_FORWARD='' choose mv-l level standard
+  # Each watcher stops on every notification, by design, and is re-armed as
+  # supervision does, so no unrelated notification ends the delivery early.
   for h in "$MATE" "$ROOTH"; do
     fm_test_track_watcher_state "$h/state"
-    FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" FM_CONFIG_OVERRIDE="$h/config" FM_DATA_OVERRIDE="$h/data" FM_POLL=1 \
-      FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_MOVES_FORWARD_READ_SECS=0 \
-      FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" \
-      "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1 &
+    (
+      while [ ! -e "$TMP_ROOT/$CASE/stop" ]; do
+        FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" FM_CONFIG_OVERRIDE="$h/config" FM_DATA_OVERRIDE="$h/data" FM_POLL=1 \
+          FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_MOVES_FORWARD_READ_SECS=0 \
+          FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" \
+          "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1
+        [ ! -s "$h/state/.wake-queue" ] || { cat "$h/state/.wake-queue" >> "$TMP_ROOT/$CASE/wakes.log"; : > "$h/state/.wake-queue"; }
+        sleep 0.3
+      done
+    ) &
+    sups+=("$!")
   done
   sleep 3
   assert_equals 0 "$(inbox_count)" "the watchers send nothing before Release"
@@ -427,9 +545,11 @@ test_the_watchers_deliver_a_release_with_no_hand_step() {
   i=0
   while [ "$i" -lt 300 ] && [ "$(receipt "$ROOTH" '.moves[] | select(.kind == "level") | .id')" != mv-l2 ]; do sleep 0.1; i=$((i + 1)); done
   assert_equals mv-l2 "$(receipt "$ROOTH" '.moves[] | select(.kind == "level") | .id')" "a later choice is delivered with no hand step"
+  : > "$TMP_ROOT/$CASE/stop"
   for h in "$MATE" "$ROOTH"; do
     FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
   done
+  wait "${sups[@]}" 2>/dev/null || true
   assert_contains "$(launch "$ROOTH")" "rc=0" "the building home launches on them"
   pass "a valid Release reaches the building home through the two watchers alone"
 }
@@ -691,6 +811,9 @@ fm_test_run \
   test_homes_without_reservations_behave_as_before \
   test_the_version_before_reads_the_new_records \
   test_records_survive_a_restart_and_an_interrupted_delivery \
+  test_a_release_is_bound_and_only_committed_deliveries_count \
+  test_any_spelling_and_only_the_same_account \
+  test_a_failed_receive_keeps_the_delivery_and_a_late_receipt_counts \
   test_the_watchers_deliver_a_release_with_no_hand_step \
   test_launch_needs_the_current_release_and_every_matching_fact \
   test_the_tracker_acknowledges_only_the_exact_receipt \

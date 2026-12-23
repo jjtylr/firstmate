@@ -290,11 +290,12 @@ A reservation carries them across with no model turn and no hand copy:
   Text in an issue, a note or an ordinary hold creates neither record and grants nothing.
 
 Each watcher then relays the choices.
-Once the spec's issue is open with its `build` label, the tracking home writes one delivery into the building home's `state/move-inbox/`: every setting move of the spec in order, its current holds, and the release proof, the label and the sha256 of the issue body read then.
-A new choice, hold or Resume sends the next delivery in order, and a newer reservation supersedes an older one.
-The building home records the delivery as its receipt only when it matches its own acceptance and the tracking home's live reservation, carries the release proof and names choices this home can run; it then records the moves under their own ids, so the ordinary launch applies them.
-Otherwise the receipt is refused with the reason and nothing applies.
-The tracking home marks the reservation delivered only once that receipt carries the delivery's number and digest; a refused delivery, or one not taken within two minutes (a stopped watcher, or a building home whose version cannot receive), wakes its firstmate once with `check: move-forward`.
+Once the spec's issue is open with its `build` label, the tracking home records the Release on the reservation, the sha256 of the issue body read then, commits the delivery to its own record, and only then writes it into the building home's `state/move-inbox/`: every setting move of the spec in order, its current holds, that release proof, and for each account it names the sha256 of the account entry the tracking home resolves it to.
+A new choice, hold or Resume sends the next delivery in order under the same Release, and a newer reservation supersedes an older one.
+A body edited since the Release is never carried by a later choice or hold: the reservation is refused, its firstmate is woken, and nothing launches until a fresh Release (the label removed, then added again after sign-off) or a new reservation.
+The building home records the delivery as its receipt only when it is the delivery the tracking home committed (its number and digest), matches its own acceptance and the tracking home's live reservation, carries the release proof and names choices this home can run, an account included only when its own entry for that id has the same sha256; it then records the moves under their own ids, so the ordinary launch applies them, and removes the delivery only after the receipt is stored.
+A delivery the tracking home did not commit is set aside and grants nothing; any other mismatch refuses the receipt with the reason and nothing applies.
+The tracking home marks the reservation delivered only once that receipt carries the delivery's number and digest, also after a late receipt; a committed delivery missing from the inbox and not received is written again; a refused delivery, or one not taken within two minutes (a stopped watcher, or a building home whose version cannot receive), wakes its firstmate once with `check: move-forward`.
 
 Every launch rechecks at start.
 In the building home a launch of the spec must name the accepted task, the delivered choices must still equal the tracking home's current ones and this home's own, and the tracking home's `state/holds.json` must hold nothing on the spec; a missing receipt, a newer choice not yet received or a hold defers a fresh spawn with exit 75, and a refused delivery, a conflict or a retired reservation refuses it.
