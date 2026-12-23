@@ -57,6 +57,14 @@ set_captured_at() {
   tmp=$(jq -c --argjson t "$3" '.captured_at = $t' "$f") && printf '%s\n' "$tmp" > "$f"
 }
 
+# set_changed_at <dir> <session> <epoch>: date every window of a capture as if
+# its session had seen the reading change then.
+set_changed_at() {
+  local f="$1/captures/$2.json" tmp
+  tmp=$(jq -c --argjson t "$3" '.rate_limits |= map_values(.changed_at = $t)' "$f") &&
+    printf '%s\n' "$tmp" > "$f"
+}
+
 collect() {
   local out rc=0
   out=$(FM_ACCOUNT_USAGE_DIR="$1" "$COLLECT" run 2>&1) || rc=$?
@@ -212,6 +220,130 @@ test_collector_newest_reading_wins() {
   pass "collector: the newest reading per account and window wins, and use never goes down inside one window"
 }
 
+test_collector_early_reset_lowers_the_number() {
+  local dir week
+  dir=$(new_dir early-reset)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 79 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 80 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the session's change counts"
+  # The account is reset early: same reset time, much lower use.
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "an early reset with the same reset time lowers the number"
+  latest "$dir" ".accounts[\"$ACCT2\"].seven_day.changed_at | numbers" >/dev/null ||
+    fail "latest.json carries the winner's changed_at"
+  assert_equals '[3]' "$(jq -c '[.providers[0].windows[].percentUsed]' "$dir/snapshots/$ACCT2_SLUG.json")" \
+    "the account's snapshot shows the lower number"
+  assert_contains "$(FM_ACCOUNT_USAGE_DIR="$dir" "$PRINT")" "week 3% (resets " "the one-line print shows the lower number"
+  pass "collector: an early reset in the same window lowers the number at the next capture"
+}
+
+test_collector_unconfirmed_lines_cannot_raise_it() {
+  local dir week
+  dir=$(new_dir unconfirmed)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json idle '' '' 80 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 80 "$week")"
+  set_changed_at "$dir" busy $((NOW - 600))
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the session saw the reset"
+  # An idle session re-shows its old number with a newer captured_at.
+  set_captured_at "$dir" idle $((NOW + 5))
+  capture "$dir" "$ACCT2" "$(status_json idle '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "an idle redraw does not raise it"
+  # A new or resumed session's first line is the cached pre-reset one.
+  capture "$dir" "$ACCT2" "$(status_json resumed '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a cached first line does not raise it"
+  # A session that switches to another account and back shows its cached line.
+  capture "$dir" "" "$(status_json switcher '' '' 10 "$week")"
+  capture "$dir" "" "$(status_json switcher '' '' 11 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json switcher '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "an account switch does not raise it"
+  # A prior capture with no usable pair for the window gives nothing to compare.
+  printf '{"schema":1,"captured_at":%s,"session_id":"bad","account":"%s","rate_limits":{"seven_day":{"used_percentage":"x"}}}\n' \
+    "$((NOW - 600))" "$ACCT2" > "$dir/captures/bad.json"
+  capture "$dir" "$ACCT2" "$(status_json bad '' '' 80 "$week")"
+  printf 'not json\n' > "$dir/captures/broken.json"
+  capture "$dir" "$ACCT2" "$(status_json broken '' '' 80 "$week")"
+  jq -e '.rate_limits.seven_day.changed_at == null' "$dir/captures/bad.json" >/dev/null ||
+    fail "a malformed prior pair gives the new line no time"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a malformed or unreadable prior does not raise it"
+  # The busy session's next change still counts.
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 4 "$week")"
+  collect "$dir"
+  assert_equals 4 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a seen change moves it on"
+  pass "collector: an idle redraw, a cached first line, an account switch, or a malformed prior cannot raise the number"
+}
+
+test_collector_lost_reading_stays_lost() {
+  local dir week
+  dir=$(new_dir lost-stays-lost)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json low '' '' 5 "$week")"
+  set_changed_at "$dir" low $((NOW - 900))
+  capture "$dir" "$ACCT2" "$(status_json high '' '' 80 "$week")"
+  set_changed_at "$dir" high $((NOW - 600))
+  collect "$dir"
+  assert_equals 80 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the newer change wins"
+  rm -f "$dir/captures/high.json"
+  capture "$dir" "$ACCT2" "$(status_json low '' '' 5 "$week")"
+  collect "$dir"
+  assert_equals 80 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" \
+    "an older low reading does not return after the winner's capture goes"
+  pass "collector: a reading that lost stays lost after the winner's capture is gone"
+}
+
+test_collector_same_second_reset_is_not_lost() {
+  local dir week
+  dir=$(new_dir same-second)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json high '' '' 80 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json low '' '' 3 "$week")"
+  set_changed_at "$dir" high $((NOW - 60))
+  set_changed_at "$dir" low $((NOW - 60))
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a tie in change time goes to the lower reading"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "and a later run keeps it"
+  pass "collector: an early reset seen at the same moment as the last high reading is not lost"
+}
+
+test_collector_stuck_old_format_value_clears() {
+  local dir week
+  dir=$(new_dir stuck-old-format)
+  mkdir "$dir/captures"
+  week=$((NOW + 90000))
+  # Written by the version before: no changed_at anywhere, stuck at the pre-reset number.
+  printf '{"schema":1,"accounts":{"%s":{"seven_day":{"used":80,"resets_at":%s,"captured_at":%s,"session":"busy"}}}}\n' \
+    "$ACCT2" "$week" "$((NOW - 600))" > "$dir/latest.json"
+  printf '{"schema":1,"captured_at":%s,"session_id":"%s","account":"%s","rate_limits":{"seven_day":{"used_percentage":80,"resets_at":%s}}}\n' \
+    "$((NOW - 600))" idle "$ACCT2" "$week" > "$dir/captures/idle.json"
+  cp "$dir/captures/idle.json" "$dir/captures/busy.json"
+  sed -i.bak 's/"idle"/"busy"/' "$dir/captures/busy.json" && rm -f "$dir/captures/busy.json.bak"
+  # An old-format idle capture redrawn after the update gains no time.
+  capture "$dir" "$ACCT2" "$(status_json idle '' '' 80 "$week")"
+  jq -e '.rate_limits.seven_day.changed_at == null' "$dir/captures/idle.json" >/dev/null ||
+    fail "an old-format capture redrawn with the same pair gains no time"
+  collect "$dir"
+  assert_equals 80 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "with no time anywhere, the highest stays"
+  # The busy session sees its own number change after the reset.
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a stuck old-format value clears on the first seen change"
+  capture "$dir" "$ACCT2" "$(status_json idle '' '' 80 "$week")"
+  set_captured_at "$dir" idle $((NOW + 5))
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "and the old-format idle capture does not win it back"
+  pass "collector: a stuck value from the version before clears, and an old-format idle capture cannot win"
+}
+
 test_collector_drops_expired_windows() {
   local dir snap
   dir=$(new_dir expired)
@@ -314,7 +446,8 @@ test_token_launcher_exports_the_account_reference() {
 # hand out a stub token and whose curl logs each call, its arguments, its
 # environment, and its stdin, then answers with rate-limit headers (36% of the
 # five-hour window and 45% of the week used). A file `no-headers` in the case
-# makes it answer without them.
+# makes it answer without them, and `five-only` with only the five-hour window
+# at 50%.
 fallback_bin() {
   local case_dir=$1 delay=${2:-0} bin
   bin=$(fm_fakebin "$case_dir")
@@ -328,6 +461,7 @@ printf '%s|%s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${CLAUDE_CODE_OAUTH_TOKEN-unset
 cat >> '$case_dir/curl.stdin'
 sleep $delay
 if [ -f '$case_dir/no-headers' ]; then printf 'HTTP/2 400\r\n\r\n'; exit 0; fi
+if [ -f '$case_dir/five-only' ]; then printf 'HTTP/2 200\r\nanthropic-ratelimit-unified-5h-utilization: 0.5\r\nanthropic-ratelimit-unified-5h-reset: $((NOW + 9000))\r\n\r\n'; exit 0; fi
 printf 'HTTP/2 200\r\nanthropic-ratelimit-unified-5h-utilization: 0.36\r\nanthropic-ratelimit-unified-5h-reset: $((NOW + 9000))\r\nanthropic-ratelimit-unified-7d-utilization: 0.45\r\nanthropic-ratelimit-unified-7d-reset: $((NOW + 90000))\r\n\r\n'
 SH
   chmod +x "$bin/security" "$bin/op" "$bin/curl"
@@ -369,18 +503,36 @@ test_fallback_reads_a_stale_account_once() {
 }
 
 test_fallback_skips_a_fresh_account() {
-  local dir bin out
+  local dir bin out rec
   dir=$(new_dir fallback-fresh)
   bin=$(fallback_bin "$dir")
   capture "$dir/usage" "$ACCT2" "$(status_json s-two 36 $((NOW + 3000)) 45 $((NOW + 90000)))"
-  set_captured_at "$dir/usage" s-two $(($(date +%s) - 1700))
   out=$(fallback "$dir" "$bin") || fail "the fallback should succeed: $out"
-  assert_equals fresh "$out" "a reading under 30 minutes old needs no read"
-  set_captured_at "$dir/usage" s-two $((NOW - 1900))
+  assert_equals read "$out" "a fresh capture from a session does not skip the live read"
   out=$(fallback "$dir" "$bin") || fail "the fallback should succeed: $out"
-  assert_equals read "$out" "a reading over 30 minutes old is refreshed"
-  assert_equals 1 "$(curl_calls "$dir")" "only the stale reading spent a request"
-  pass "fallback: a session's reading under 30 minutes old is used without a request"
+  assert_equals fresh "$out" "a live read under 10 minutes old needs no second read"
+  assert_equals 1 "$(curl_calls "$dir")" "a second dispatch within 10 minutes of a good read sends no request"
+  rec="$dir/usage/captures/fm-fallback-$ACCT2_SLUG.json"
+  printf '%s\n' "$(jq -c --argjson t $(($(date +%s) - 601)) '.rate_limits |= map_values(.changed_at = $t)' "$rec")" > "$rec"
+  printf '%s\n' $(($(date +%s) - 601)) > "$dir/usage/fallback/$ACCT2_SLUG.last"
+  out=$(fallback "$dir" "$bin") || fail "the fallback should succeed: $out"
+  assert_equals read "$out" "a live read over 10 minutes old is read again"
+  assert_equals 2 "$(curl_calls "$dir")" "two requests in all"
+  pass "fallback: only a live read in the last 10 minutes skips the read, never a session's capture"
+}
+
+test_fallback_five_hour_only_reply_fails_on_the_week() {
+  local dir bin out
+  dir=$(new_dir fallback-five-only)
+  bin=$(fallback_bin "$dir")
+  : > "$dir/five-only"
+  out=$(fallback "$dir" "$bin"); expect_code 1 $? "a reply without the weekly window fails"
+  assert_equals "failed: the response carried no weekly usage limit" "$out" "the failure names the missing weekly limit"
+  assert_equals 50 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].five_hour.used")" "what the reply carried is recorded"
+  out=$(fallback "$dir" "$bin")
+  assert_equals limited "$out" "a reply without the week does not count as a fresh read"
+  assert_equals 1 "$(curl_calls "$dir")" "and the ten-minute limit still holds"
+  pass "fallback: a reply without the weekly window records what it carried and fails naming the week"
 }
 
 test_fallback_runs_at_most_once_in_ten_minutes() {
@@ -451,6 +603,11 @@ fm_test_run \
   test_capture_writes_nothing_it_cannot_trust \
   test_collector_uses_current_account_on_a_capture_with_stretches \
   test_collector_newest_reading_wins \
+  test_collector_early_reset_lowers_the_number \
+  test_collector_unconfirmed_lines_cannot_raise_it \
+  test_collector_lost_reading_stays_lost \
+  test_collector_same_second_reset_is_not_lost \
+  test_collector_stuck_old_format_value_clears \
   test_collector_drops_expired_windows \
   test_collector_history_records_changes_only \
   test_snapshot_is_accepted_by_quota_axi \
@@ -459,6 +616,7 @@ fm_test_run \
   test_token_launcher_exports_the_account_reference \
   test_fallback_reads_a_stale_account_once \
   test_fallback_skips_a_fresh_account \
+  test_fallback_five_hour_only_reply_fails_on_the_week \
   test_fallback_runs_at_most_once_in_ten_minutes \
   test_fallback_concurrent_dispatches_share_one_read \
   test_fallback_gives_up_on_a_held_lock

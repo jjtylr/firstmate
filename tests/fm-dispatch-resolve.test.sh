@@ -201,6 +201,12 @@ case "$*" in
     cat "$root/quota.json"
     exit 0 ;;
 esac
+# A 1Password token entry is read from its usage snapshot.
+if [ "$*" = '--provider claude --json' ] && [ -n "${QUOTA_AXI_SNAPSHOT:-}" ]; then
+  [ -f "$QUOTA_AXI_SNAPSHOT" ] || exit 1
+  cat "$QUOTA_AXI_SNAPSHOT"
+  exit 0
+fi
 [ "${FAKE_QUOTA_FAIL:-0}" = 1 ] && exit 1
 [ "${1:-}" = --json ] || exit 2
 cat "${QUOTA_AXI_FIXTURE:?}"
@@ -2307,6 +2313,31 @@ printf '%s\n' "$out" | grep "account=$SECOND_CLAUDE" | grep -q -- '-> eligible, 
   fail "the unmeasurable account is eligible and unranked with its reason disclosed"
 assert_contains "$out" 'unranked (claude)' "the unranked account is summarized in a note"
 pass "an unmeasurable declared account stays eligible with disclosed uncertainty and is never ranked"
+
+# A token account whose number was not checked live keeps its row and its rank,
+# and every dispatch says why, the failed read first and the ten-minute limit after.
+TOKEN_ACCT=op://vault/claude-token/credential
+TOKEN_USAGE="$ACCT_ROOT/usage"
+mkdir -p "$TOKEN_USAGE/snapshots"
+acct_quota "$TOKEN_USAGE/snapshots" claude 90 1.5
+jq --arg a "$TOKEN_ACCT" '. + {account: $a}' "$TOKEN_USAGE/snapshots/quota.json" \
+  > "$TOKEN_USAGE/snapshots/op-vault-claude-token-credential.json"
+printf 'ordinary\n%s\n' "$TOKEN_ACCT" > "$HOME_DIR/config/claude-accounts"
+for attempt in 1 2; do
+  run_accounts true
+  acct_quota "$ACCT_HOME/.claude" claude 60 0.5
+  QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" FM_ACCOUNT_USAGE_DIR="$TOKEN_USAGE" TYPESAFE_API_KEY=$KEY \
+    run code out err "$BRIEF" --project pager
+  expect_code 0 "$code" "a token account not checked live exits 0"
+  assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high' --account '$TOKEN_ACCT'" \
+    "the uncertainty never refuses the account (dispatch $attempt)"
+  case "$attempt" in 1) why='failed: ' ;; *) why='limited' ;; esac
+  printf '%s\n' "$out" | grep "account=$TOKEN_ACCT" |
+    grep -q -- "-> eligible; uncertainty: number not checked live at this dispatch (fallback read: $why" ||
+    fail "the candidate line carries the uncertainty on dispatch $attempt: $out"
+done
+printf 'ordinary\n%s\n' "$SECOND_CLAUDE" > "$HOME_DIR/config/claude-accounts"
+pass "a token account not checked live stays eligible and ranked, and each dispatch discloses why"
 
 # An unmeasurable account alone is not rankable, so the rankable Codex wins.
 run_accounts true
