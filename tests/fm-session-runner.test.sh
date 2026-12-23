@@ -1438,7 +1438,6 @@ test_fix_check_ruling() {
   local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
   local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
   local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
-  local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nSCOPE: clear\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   rule() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" 2>&1; }

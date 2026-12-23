@@ -687,8 +687,8 @@ test_review_is_linked_to_its_build_before_it_starts() {
       || fail "$with: relaunch failed: $out"
     assert_equals 2 "$(review_links 'select(.event == null)' | grep -c .)" "$with: one link line for the failed launch and one for the review, through a relaunch"
     assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "$with: one review.started through a relaunch"
-    grep -q "^proof_hold=review $TASK's findings are not yet handed over" "$HOME_DIR/state/build-1.fix-check" \
-      && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+    { grep -q "^proof_hold=review $TASK's findings are not yet handed over" "$HOME_DIR/state/build-1.fix-check" \
+      && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check"; } \
       || fail "$with: a proven review does not hold its build, the way the version before reads, until its findings are handed over"
     # The review's findings are handed over: one review.findings, for the
     # attempt that started, never for the launch that failed.
@@ -747,8 +747,8 @@ test_review_is_linked_to_its_build_before_it_starts() {
     assert_contains "$out" "cannot be relaunched linked: " "relaunch-$variant: the refusal"
     assert_contains "$out" "$why" "relaunch-$variant: says why"
     assert_absent "$FAKEBIN/.holds-at-launch" "relaunch-$variant: nothing was started"
-    grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
-      && grep -q "^proof_hold=review $TASK relaunch not linked: " "$HOME_DIR/state/build-1.fix-check" \
+    { grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+      && grep -q "^proof_hold=review $TASK relaunch not linked: " "$HOME_DIR/state/build-1.fix-check"; } \
       || fail "relaunch-$variant: the build is not held the way both versions' merge checks read: $(cat "$HOME_DIR/state/build-1.fix-check" 2>/dev/null)"
     assert_grep "check: review-relaunch $TASK" "$HOME_DIR/state/.wake-queue" "relaunch-$variant: firstmate is woken"
     assert_grep "board-tell reviewrelaunch-$TASK-build-1: tell architect-sample" "$HOME_DIR/state/.wake-queue" "relaunch-$variant: a home with no board gets the architect's note as a wake"
@@ -789,7 +789,7 @@ test_review_that_cannot_be_linked_holds_only_its_builds() {
   assert_grep "review-link $TASK@" "$HOME_DIR/state/.wake-queue" "firstmate is woken"
   assert_grep 'board-tell reviewlink-' "$HOME_DIR/state/.wake-queue" "a home with no board gets the architect's note as a wake"
   assert_equals '["told","architect-sample",0]' "$(review_links 'select(.event == "told") | [.event, .to, .sent]')" "the note is recorded"
-  grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+  { grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check"; } \
     || fail "build-1 is not held the way the version before reads"
   grep -q '^proof_hold=review .* not linked: ambiguous' "$HOME_DIR/state/build-2.fix-check" || fail "build-2 is not held"
   assert_absent "$HOME_DIR/state/other.fix-check" "an unrelated build is not held"

@@ -1056,14 +1056,18 @@ _fm_fc_findings() {
 # ledger write that failed) gets it now from its link lines, once each: the
 # ledger leaves out a record it already holds for that attempt.
 _fm_fc_ledger_recover() {
-  local state=$1 data=$2 id=$3 a att
+  local state=$1 data=$2 id=$3 a att model
+  local -a mopt=()
   while IFS= read -r a; do
     [ -n "$a" ] || continue
     att=$(jq -r .attempt <<< "$a")
     if [ "$(jq -r '.started // ""' <<< "$a")" = "" ]; then
+      model=$(jq -r '.reviewer.model // ""' <<< "$a")
+      mopt=()
+      [ -z "$model" ] || mopt=(--model "$model")
       _fm_sr_ledger_checked "$state" review_started "$id" "$id" "$(jq -r '.pr // "-"' <<< "$a")" "$(jq -r '.round // "-"' <<< "$a")" \
         --kind fix-check --attempt "$att" --head "$(jq -r '.head' <<< "$a")" --link "$(jq -r .link <<< "$a")" \
-        --harness "$(jq -r '.reviewer.harness // "-"' <<< "$a")" $([ "$(jq -r '.reviewer.model // ""' <<< "$a")" = "" ] || printf -- '--model %s' "$(jq -r .reviewer.model <<< "$a")") \
+        --harness "$(jq -r '.reviewer.harness // "-"' <<< "$a")" ${mopt[@]+"${mopt[@]}"} \
         && fm_review_link_append "$state" "$data" "$att" '{}' started >/dev/null 2>&1 || true
     fi
     if [ "$(jq -r '.findings != null and .recorded == null' <<< "$a")" = true ]; then

@@ -3352,6 +3352,7 @@ test_ledger_holds_one_pair_per_attempt() {
   # The next check's review.findings cannot be written: its "recorded" line is
   # not written either, and the check after writes it, once.
   fix_push "$case_dir" 'count a resumed piece once too'
+  # shellcheck disable=SC2016 # the $1 and $@ belong to the stand-in script
   printf '#!/usr/bin/env bash\ncase "$1" in review_findings) exit 1 ;; esac\nexec %q "$@"\n' "$ROOT/bin/fm-fleet-ledger.sh" > "$case_dir/ledger-fails"
   chmod +x "$case_dir/ledger-fails"
   FM_SESSION_RUNNER_LEDGER="$case_dir/ledger-fails" fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || true
