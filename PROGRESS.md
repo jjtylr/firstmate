@@ -234,6 +234,13 @@ Risk: none (a merge judged not clean blocks and asks for a review).
   Output is under the task's data folder, `item7/`.
   Version before: no record changes.
 
+## Delivery state (session 7)
+
+- All of items 4 to 7 pass; delivery started in session 7 and was stopped by firstmate's steer (the machine is short of room: no new test or lint run, no push or pull request until firstmate says it has room).
+- Run once at this head so far (output in the task's data folder, `delivery/`): `tests/fm-fleet-ledger.test.sh` `test_review_is_linked_to_its_build_before_it_starts`, passing.
+- Still to run once at this head before the pull request, by `delivery/run.sh` in the task's data folder with its first line removed: `test_review_that_cannot_be_linked_holds_only_its_builds` (fleet ledger); `test_review_links_gate_the_merge`, `test_unproven_links_block_only_their_build`, `test_fix_check_is_linked_and_recorded`, `test_fix_check_once_per_head`, `test_partial_critical_is_checked`, `test_new_scope_widens_the_check`, `test_a_required_review_widens_the_check`, `test_new_paths_keep_stops_levels_and_gates`, `test_two_failures_escalate_once`, `test_one_list_per_round`, `test_answer_and_ruling_are_read_once`, `test_approval_is_tied_to_its_finding`, `test_handover_without_an_address_keeps_the_hold`, `test_merge_shows_fixed_accepted_or_blocked`, `test_handover_lifts_a_hold_only_on_a_clear_verdict` (pr-merge); `test_review_rounds`, `test_round_two_fix_check` (session runner). The first test alone took about 15 minutes.
+- The pull request text is drafted as `pr-body.md` in the task's data folder; its `TESTS_AT_HEAD_REST` marker is replaced with those results, then the branch is pushed and the pull request opened, ready for review.
+
 ## Last good commit
 
 - Item 4: the commit that ticks it in this file (session 3).
