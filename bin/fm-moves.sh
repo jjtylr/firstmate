@@ -83,12 +83,14 @@
 #       local Firstmate home reachable from this one (never a remote home or
 #       another Mac), changing <repo>. A new reserve for the spec raises its
 #       `rev` and supersedes the old; the same one again changes nothing.
-#       unreserve retires it.
+#       unreserve retires it. Refused when <home-dir>'s installed version (its
+#       checkout's bin/fm-moves.sh) lacks the marker below or cannot be read.
 #   fm-moves.sh accept <owner/repo#N> --tracker <home-dir> --task <id> --repo <owner/repo>
 #   fm-moves.sh unaccept <owner/repo#N>
 #       In the building home: take that spec's choices from <home-dir> for task
 #       <id>, whose brief here must name the spec. A changed acceptance drops
-#       the old receipt; unaccept drops both.
+#       the old receipt; unaccept drops both. Refused, like reserve, when this
+#       home's installed version ($FM_HOME/bin/fm-moves.sh) cannot check it.
 #   fm-moves.sh forward
 #       In the tracking home (the watcher runs it, and recording a setting move
 #       for a reserved spec starts it): for each live reservation whose choices
@@ -125,12 +127,17 @@
 #       lane admission lock: takes waiting deliveries, runs the guard, the
 #       reservation check below and, for an accepted spec, the release proof
 #       (the copy or one bounded read must be open, carry `build`, and have the
-#       body the delivery was released with). With --model/--account, the
+#       body the delivery was released with: the body's sha256 is compared with
+#       the signed and delivered one, so a body edited and put back byte for
+#       byte passes, and the edit-time check is forward's, at delivery). With --model/--account, the
 #       model and account in force must still be the ones given, else it exits
 #       75 (`choice` written to FM_MOVES_WAIT_FILE) so the start is made again
 #       on the new choice.
 #   fm-moves.sh guard --task <id> [--brief-spec <spec>] [--project-dir <dir>]
-#       The guard alone, for a builder launch that names no spec.
+#       The guard alone, for a builder launch that names no spec. With no
+#       readable record here and no brief spec, every other local home's
+#       reservations are looked up by this home and <id>: one naming them, or a
+#       record there that exists but cannot be read, refuses the launch.
 #   The guard (launch, guard and release-check): a task this home accepted
 #   builds that spec and no other; a spec the launch or its brief names that
 #   this home reserves, or accepted for another task, is refused; a spec any
@@ -921,6 +928,46 @@ origin_repo() {  # <project-dir>
   printf '%s/%s' "$(lc "$host")" "$path"
 }
 
+# Why <home>'s installed version cannot check a reservation, or nothing when it
+# can: its checkout's bin/fm-moves.sh must carry the reserved-builds marker
+# (the one bin/fm-version.sh's rollback gate reads). A version that cannot be
+# read counts as too old.
+reader_why() {  # <home-dir>
+  local f="$1/bin/fm-moves.sh" rc=0
+  grep -qx '# fm-version-capability: reserved-builds-v1' "$f" 2>/dev/null || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) printf "%s's installed version predates reserved builds, so it cannot check a reservation; update it first" "$1" ;;
+    *) printf "%s's installed version cannot be read (%s), so it counts as too old to check a reservation" "$1" "$f" ;;
+  esac
+}
+
+# The guard of a launch that names no spec, in a home with no readable record:
+# every other local home's reservations are looked up by this home and <task>.
+# Sets WHY and returns 1 when one names them, or when a home's record exists
+# but cannot be read (it counts as a match).
+lost_record_guard() {  # <task>
+  local task=$1 ok row f doc_o hit
+  WHY=
+  ok=$(own_key) || ok=
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    f="$row/moves.json"
+    [ -e "$f" ] || continue
+    if ! doc_o=$(read_other "$row"); then
+      WHY="${row%/state}'s moves record cannot be read, so whether it reserves task $task for this home is unknown"
+      return 1
+    fi
+    hit=$(printf '%s' "$doc_o" | jq -r --arg k "$ok" --arg t "$task" \
+      'first((.reservations // {}) | to_entries[] | select(.value.state != "retired" and .value.builder_key == $k and .value.task == $t) | .key) // empty')
+    if [ -n "$hit" ]; then
+      WHY="${row%/state} reserves task $task for this home to build $hit, and this home has no moves record holding its acceptance; restore state/moves.json or accept it again, and launch it with --spec $hit"
+      return 1
+    fi
+  done < <(other_local_states)
+  return 0
+}
+
 # The reservation guard of a builder launch, keyed on the task as well as the
 # spec, with the lock held when this home has a record. Sets WHY and returns 1
 # when the launch is not the reserved build it would have to be:
@@ -997,7 +1044,7 @@ JQ_LATEST='def latest($s): [.[] | select((.kind == "model" or .kind == "account"
   | group_by(.kind) | map(sort_by(.seq) | last | {kind, id, value}) | sort_by(.kind);'
 
 cmd_reserve() {
-  local spec=${1:-} builder='' task='' repo='' st key doc out res
+  local spec=${1:-} builder='' task='' repo='' st key doc out res why
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1015,6 +1062,8 @@ cmd_reserve() {
   [ -n "$builder" ] || die "reserve needs --builder <home-dir>"
   st=$(local_home_state "$builder") || die "cannot reserve $spec for $builder: $st"
   [ ! "$st" -ef "$STATE" ] || die "the building home is this home; a spec built where it is tracked needs no reservation"
+  why=$(reader_why "${st%/state}")
+  [ -z "$why" ] || die "cannot reserve $spec: $why"
   key=$(home_key "$st")
   lock
   doc=$(load) || exit 1
@@ -1050,7 +1099,7 @@ cmd_unreserve() {
 }
 
 cmd_accept() {
-  local spec=${1:-} tracker='' task='' repo='' st key doc out acc brief_spec
+  local spec=${1:-} tracker='' task='' repo='' st key doc out acc brief_spec why
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1068,6 +1117,8 @@ cmd_accept() {
   [ -n "$tracker" ] || die "accept needs --tracker <home-dir>"
   st=$(local_home_state "$tracker") || die "cannot accept $spec from $tracker: $st"
   [ ! "$st" -ef "$STATE" ] || die "the tracking home is this home; a spec built where it is tracked needs no acceptance"
+  why=$(reader_why "$FM_HOME")
+  [ -z "$why" ] || die "cannot accept $spec: $why"
   # Only work already prepared here is accepted: its brief names this spec.
   if ! declare -F fm_facts_brief_spec >/dev/null; then
     # shellcheck source=bin/fm-dispatch-facts-lib.sh
@@ -1579,7 +1630,12 @@ cmd_guard() {  # --task <id> [--brief-spec <spec>] [--project-dir <dir>]
     shift
   done
   valid_task "$task" || die "guard needs --task <task-id>"
-  if [ -f "$FILE" ]; then doc=$(load) || exit 1; else doc='{"v":1,"moves":[],"order":{}}'; fi
+  if [ -f "$FILE" ]; then
+    doc=$(load) || exit 1
+  else
+    doc='{"v":1,"moves":[],"order":{}}'
+    [ -n "$bspec" ] || lost_record_guard "$task" || die "$WHY; launch refused"
+  fi
   task_guard "$doc" "" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
 }
 
