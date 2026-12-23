@@ -96,6 +96,10 @@
 #   spec, because a build with no spec is on no one's timeline; `--spec none`
 #   says the spec is not a tracker issue and records nothing. Refused on
 #   secondmates and relaunches.
+#   A new ship or scout whose brief names a "Review request: <key>" or a
+#   "Review of: <pull request URL>" passes fm_rr_spawn_gate
+#   (bin/fm-review-request-lib.sh), which refuses a second reviewer for one
+#   review request.
 #   --closes is the optional issue number a no-mistakes ship fixes, stated by the
 #   caller and never inferred. It must agree with the brief's `closes=` token on
 #   the Delivery contract line (bin/fm-brief.sh --closes writes one), is recorded
@@ -1125,6 +1129,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
+# shellcheck source=bin/fm-review-request-lib.sh
+. "$SCRIPT_DIR/fm-review-request-lib.sh"
 # shellcheck source=bin/fm-role-lib.sh
 . "$SCRIPT_DIR/fm-role-lib.sh"
 # shellcheck source=bin/fm-trace-context-lib.sh
@@ -5078,6 +5084,8 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
         [ -n "$SPEC" ] || SPEC=$(fm_facts_pr_spec "$REVIEW_OF") || SPEC=
       fi
     fi
+    # One review request starts one reviewer (bin/fm-review-request-lib.sh).
+    fm_rr_spawn_gate "$FM_HOME" "$ID" "$BRIEF" "$REVIEW_OF" || exit 1
     if [ "$KIND" = ship ] && [ -z "$SPEC" ] && [ "$SPEC_NONE" -eq 0 ] &&
       grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$BRIEF"; then
       echo "error: $BRIEF is a spec build and names no spec; pass --spec <owner>/<repo>#<n> (or the issue URL) so its records name the spec, or --spec none when the spec is not a tracker issue" >&2

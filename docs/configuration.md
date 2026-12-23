@@ -1814,10 +1814,18 @@ Each `route` line names the requesting mate, the reviewing mate, the repository,
 Both mates must be local secondmates of this home; a route naming a remote mate is skipped and noted once.
 A ship task in the requesting mate's home is ready when its newest status is a ready report for its recorded pull request, the pull request is open and not a draft, its head is the task's recorded head, the review context is required on its base branch and not yet a success from that login on that head, and every other check except the guard is green.
 A ready task gets one durable request in `state/review-requests/`, one per repository, pull request, full head commit and review kind, and a request whose task stops being ready is withdrawn with the reason and never sent again.
-`bin/fm-review-request.sh show` prints the requests and any proof the check could not find.
+The reviewing mate claims a request once before it starts the reviewer, with `bin/fm-review-request.sh claim <key> <job-id>` run in its own home, and puts the line `Review request: <key>` in that reviewer's instructions.
+A second claim, a reviewer started without the claim, and a second reviewer for a pull request whose request is already claimed are all refused, so one request never starts two reviewers.
+A review the reviewing mate started some other way is adopted when exactly one of its jobs names that pull request and the request's full head; anything less certain is put to the reviewing mate before any reviewer starts.
+Each sweep works out where every request stands from recorded facts alone: requested, picked up, waiting for capacity, reviewer started, changes needed, or marked.
+Only the review mark on the request's own commit, from the route's login, makes a request marked; a success makes it marked and a failure makes it changes needed, and a message, a status line or the request record itself never does.
+The guard's state is shown on its own beside the verdict, and the requesting mate still merges.
+`bin/fm-review-request.sh show` prints each request with its head, who owes the next action, what that action is, its times, the guard, and any proof the check could not find.
 
 Delivery is off unless the file has the line `deliver on`.
 With `deliver on`, each ready request not yet delivered is sent to the reviewing mate's inbox, retried on later sweeps with the same delivery up to three attempts, and then reported once in a `check: review-request:` wake.
+Each change of where a request stands is then sent once to both mates with the same head, owner, times and next action, and the requesting mate's copy for a verdict points at the reviewing mate's result.
+A request not picked up 30 minutes after delivery, or with no progress for two hours after pickup or start, gets one reminder to the reviewing mate and, after twice that time, one escalation to it and to main; a wait for machine capacity is reported once as a capacity wait instead.
 To turn delivery off, change that line to `deliver off` or remove it: the scan keeps finding, recording and withdrawing requests and sends nothing, and every request is kept.
 Turning delivery back on sends each request that is still ready and not yet delivered, once.
 Removing the file stops the scan and leaves every request in place.

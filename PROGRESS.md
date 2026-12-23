@@ -1,7 +1,7 @@
 # Progress: track a review request through to its verdict
 
 Spec: jjtylr/ripplez#1329. Branch: `fm/ripplez-1329-review-request`, cut from firstmate main at 7c347c49.
-Build shape: session by session. Session 1 planned; session 2 built item 1.
+Build shape: session by session. Session 1 planned; session 2 built item 1, then items 2 and 3 on firstmate's instruction to carry on through to an open pull request.
 
 ## Terms used below
 
@@ -89,7 +89,7 @@ Risk: data
 ## Done when
 
 - [x] 1. Find or create one durable request
-- [ ] 2. Claim, start, verdict and shared view
+- [x] 2. Claim, start, verdict and shared view
 - [ ] 3. Replay, figures, off switch, rollback
 
 ## Notes
@@ -105,13 +105,26 @@ Risk: data
 - The message tells the reviewing mate to run `bin/fm-review-request.sh claim <key> <task>`, which item 2 adds.
 - Not done in item 1, by the plan: claim, phases after `requested`, the shared view, stall escalation other than delivery, and the rollback proof (item 3).
 
+### Item 2: what was built and decided
+
+- `claim <key> <job> [--resolve]` runs in the reviewing mate's home and reads main's request through that home's `.fm-secondmate-parent` binding. It refuses a withdrawn request, a request for another mate, a route main no longer has, a request adopted by another job, an ambiguous request without `--resolve`, and a head that moved, then takes one atomic `mkdir` under `state/review-claims/<key>/`.
+- `bin/fm-spawn.sh` gets one sourced library and one call, `fm_rr_spawn_gate`, right after it reads `Review of:` from the brief, plus a header pointer. That is the only `fm-spawn.sh` change; the PR names it because #1289's build also touches that file.
+- Phases are derived on every pass from facts, never from the record's own phase, so a hand-edited phase is overwritten. changes-needed comes only from a failing or erroring review mark from the route's login. A reviewer's `done:` line is not used, because it can land before the mark and would send a wrong verdict for a few minutes.
+- waiting-capacity reads the existing review-turn wait record in main's `state/review-turns/waits/` (main is the root home of its mates), matched by the reviewer's home and job, so no new record was needed.
+- Adoption is written into main's record (`adopted=1`, `claim_task`), not into the reviewing mate's home, so main never writes into a mate's state. The spawn check reads it too.
+- Notices are one fire-and-forget send per request, name and recipient, counted before each attempt and bounded like the request itself. Every value in a notice is set once, so a resend has the same body and lands on the same inbox record.
+- A withdrawn request that was sent or claimed tells the reviewing mate to stop.
+- Tried and failed: the real spawn refuses in the build host's copy, which has no git history, so the test runs the spawn from a copy of the code root with its own history. A config line granting the home publication did not help, because the history check comes first.
+
 ### Test runs
 
 - `tests/fm-review-request.test.sh`: 8 of 8 pass on the build host (bash 5.3), including the real watcher sweep and the real fm-send inbox.
+- After item 2: 16 of 16 pass, including the real `bin/fm-spawn.sh` refusals and start, and lint on the review-request scripts and test is clean.
 - `tests/fm-pr-check-security.test.sh`: 92 of 92 pass after the ready-report reader moved (871 s on the build host).
 - `bin/fm-lint.sh` on the changed scripts and the new test: clean.
 - The build host refused runs for memory pressure for about 40 minutes of this session; runs went through once it cleared.
 
-- Last good commit: item 1.
+- Last good commit: item 2.
 - Stays out of `bin/fm-pr-merge.sh`, the session runner, the fix check, the outcome and acknowledgement path, `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-capacity.sh`. `bin/fm-spawn.sh` gets one small hook (item 2) and the PR names it.
 - Tests and lint run only on the build host through `bin/fm-offload.sh`, one at a time, under its load rule.
+- Build host quiet window: on 24 December from 07:15 to 08:30 UTC (1:15 to 2:30 AM Central) the build host is held for another project's deciding run, which needs its load under 2. Start no tests, pushes or other jobs on it that would still run at 07:45 UTC, and start none between 07:15 and 08:30 UTC. Stop nothing already running; editing and work elsewhere go on. The window ends by itself at 08:30 UTC, with no all-clear to wait for.

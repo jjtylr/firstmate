@@ -27,8 +27,14 @@
 #   key repo pr_url pr_number head review guard login requester requester_task
 #   reviewer ready_at found_at persisted_at phase phase_at delivery_attempts
 #   last_send_at delivered_at escalated_stall withdrawn_reason missing_proof
-# Times are Unix seconds. phase is requested until a later step moves it, or
-# withdrawn. A reader ignores fields it does not know, so later fields keep
+#   claim_task claimed_at adopted ambiguous picked_up_at capacity_at
+#   reviewer_started_at verdict verdict_at verdict_ref guard_state stall
+#   plus <name>_attempts and <name>_sent_at for each notice sent (see
+#   bin/fm-review-request.sh).
+# Times are Unix seconds. phase is one of requested, picked-up,
+# waiting-capacity, reviewer-started, changes-needed, marked, withdrawn; scan
+# derives it from facts on every pass and records it only for display, timing
+# and notices, so a hand-edited phase is overwritten and proves nothing. A reader ignores fields it does not know, so later fields keep
 # this version readable. state/review-requests/<key>.log takes one line per
 # phase change: <epoch> TAB <phase> TAB <detail>.
 #
@@ -40,11 +46,24 @@
 # route's login is not already a success on that head, and every other check
 # is settled green apart from the review context and the guard.
 #
+# Claim (reviewing mate's home, state/review-claims/<key>/): the directory is
+# made with one atomic mkdir, so one task holds a key; its claim file holds
+# key= task= claimed_at= pr_url= head= review=. Claims are never removed
+# automatically. fm_rr_spawn_gate is the check bin/fm-spawn.sh runs on a new
+# job's brief.
+#
 # Sourcing has no side effects beyond its sourced libraries.
 
 _FM_RR_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=bin/fm-dod-lib.sh
-. "$_FM_RR_LIB_DIR/fm-dod-lib.sh"
+# bin/fm-spawn.sh already holds these when it sources this library.
+if ! declare -F fm_dod_reported_pr_url >/dev/null 2>&1; then
+  # shellcheck source=bin/fm-dod-lib.sh
+  . "$_FM_RR_LIB_DIR/fm-dod-lib.sh"
+fi
+if ! declare -F fm_secondmate_parent_record_parse >/dev/null 2>&1; then
+  # shellcheck source=bin/fm-secondmate-parent-lib.sh
+  . "$_FM_RR_LIB_DIR/fm-secondmate-parent-lib.sh"
+fi
 
 FM_RR_SCHEMA=fm-review-request.v1
 FM_RR_FIELDS='key repo pr_url pr_number head review guard login requester requester_task reviewer ready_at found_at persisted_at phase phase_at delivery_attempts last_send_at delivered_at escalated_stall withdrawn_reason missing_proof'
@@ -181,6 +200,10 @@ fm_rr_ready_at() {  # <status-file> <url>
 #   FM_RR_READY     ready | not-ready | missing | marked | elsewhere
 #   FM_RR_REASON    why, in plain words (empty when ready)
 #   FM_RR_PR_URL FM_RR_PR_NUMBER FM_RR_HEAD FM_RR_READY_AT
+#   FM_RR_MARK      the newest review mark from the login on the head:
+#                   success | failure | error | pending | none (empty unread)
+#   FM_RR_MARK_URL  that mark's target URL, when it has one
+#   FM_RR_GUARD     the guard's state on the head: green | pending | red | absent
 # elsewhere means the task is not a candidate for this route at all (another
 # repository, no pull request, a secondmate or scout record) and is skipped
 # quietly. missing means a fact this check needs could not be read or proven;
@@ -189,6 +212,7 @@ fm_rr_ready() {  # <requester-state> <task> <repo> <review> <guard> <login>
   local state=$1 task=$2 repo=$3 review=$4 guard=$5 login=$6
   local meta kind url head json fields st draft live base statuses mark reds missing
   FM_RR_READY=elsewhere FM_RR_REASON='' FM_RR_PR_URL='' FM_RR_PR_NUMBER='' FM_RR_HEAD='' FM_RR_READY_AT=''
+  FM_RR_MARK='' FM_RR_MARK_URL='' FM_RR_GUARD=''
   meta="$state/$task.meta"
   fm_pr_task_id_valid "$task" && [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
   kind=$(sed -n 's/^kind=//p' "$meta" | tail -1)
@@ -220,6 +244,14 @@ fm_rr_ready() {  # <requester-state> <task> <repo> <review> <guard> <login>
   read -r st draft live base <<EOF_FIELDS
 $fields
 EOF_FIELDS
+  FM_RR_GUARD=$(printf '%s' "$json" | jq -r --arg g "$guard" '
+    [ .statusCheckRollup[]? | select((.name // .context) == $g) ] | last
+    | if . == null then "absent"
+      elif .__typename == "CheckRun" then
+        (if .status != "COMPLETED" then "pending"
+         elif (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED") then "green"
+         else "red" end)
+      else (if .state == "SUCCESS" then "green" elif (.state == "PENDING" or .state == "EXPECTED") then "pending" else "red" end) end' 2>/dev/null) || FM_RR_GUARD=
   if [ "$st" != OPEN ]; then
     FM_RR_READY=not-ready FM_RR_REASON="the pull request is $(printf '%s' "$st" | tr '[:upper:]' '[:lower:]')"
     return 1
@@ -244,10 +276,15 @@ EOF_FIELDS
     || ! mark=$(printf '%s' "$statuses" | jq -sr --arg c "$review" --arg l "$login" '
         [ .[] | if type == "array" then .[] else error("bad") end
           | select(.context == $c and (.creator.login // "") == $l) ]
-        | sort_by(.created_at // "") | last | .state // "none"' 2>/dev/null); then
+        | sort_by(.created_at // "") | last
+        | (.state // "none") + " " + (.target_url // "")' 2>/dev/null); then
     FM_RR_READY=missing FM_RR_REASON="the commit statuses on the head could not be read"
     return 1
   fi
+  FM_RR_MARK_URL=${mark#* }
+  mark=${mark%% *}
+  case "$mark" in success|failure|error|pending) ;; *) mark=none ;; esac
+  FM_RR_MARK=$mark
   if [ "$mark" = success ]; then
     FM_RR_READY=marked FM_RR_REASON="$review from $login is already a success on this head"
     return 1
@@ -268,4 +305,67 @@ EOF_FIELDS
   fi
   FM_RR_READY=ready
   return 0
+}
+
+# The main home a reviewing mate's home reports to, from its local parent
+# binding, or nonzero.
+fm_rr_parent_home() {  # <home>
+  fm_secondmate_parent_record_parse "$1/.fm-secondmate-parent" || return 1
+  [ "$FM_SECONDMATE_PARENT_ROUTE" = local ] || return 1
+  printf '%s\n' "$FM_SECONDMATE_PARENT_HOME"
+}
+
+fm_rr_claim_task() {  # <home> <key>: the task holding the claim, or nonzero
+  local f="$1/state/review-claims/$2/claim" t
+  [ -d "$1/state/review-claims/$2" ] || return 1
+  t=$(fm_rr_get "$f" task 2>/dev/null) || t=
+  printf '%s\n' "${t:-unknown}"
+}
+
+# The check a new job's spawn runs in the reviewing mate's home. A brief line
+# "Review request: <key>" needs that key's claim held by this job and main's
+# request still open; a "Review of: <pull request URL>" whose open request is
+# claimed or adopted by another job is refused, so one request never starts
+# two reviewers. A home with no parent binding and no such line is untouched.
+fm_rr_spawn_gate() {  # <home> <job-id> <brief> <review-of>
+  local home=$1 id=$2 brief=$3 review_of=$4 main='' keys key holder rec dir
+  keys=$(sed -n 's/^Review request: \([a-f0-9]\{16\}\)[[:space:]]*$/\1/p' "$brief" 2>/dev/null | sort -u)
+  [ -n "$keys" ] || [ -n "$review_of" ] || return 0
+  main=$(fm_rr_parent_home "$home" 2>/dev/null) || main=
+  for key in $keys; do
+    holder=$(fm_rr_claim_task "$home" "$key") || {
+      echo "error: $brief names review request $key, which no job here has claimed; run bin/fm-review-request.sh claim $key $id first" >&2
+      return 1
+    }
+    [ "$holder" = "$id" ] || {
+      echo "error: review request $key is claimed by $holder, not $id; one request starts one reviewer" >&2
+      return 1
+    }
+    rec="$main/state/review-requests/$key"
+    if [ -z "$main" ] || [ ! -f "$rec" ] || [ "$(fm_rr_get "$rec" phase 2>/dev/null)" = withdrawn ]; then
+      echo "error: review request $key is withdrawn or unknown to main; do not start its reviewer" >&2
+      return 1
+    fi
+  done
+  case "$review_of" in *://*) ;; *) return 0 ;; esac
+  for dir in "$home/state/review-claims"/*; do
+    [ -f "$dir/claim" ] || continue
+    [ "$(fm_rr_get "$dir/claim" pr_url 2>/dev/null)" = "$review_of" ] || continue
+    holder=$(fm_rr_get "$dir/claim" task 2>/dev/null) || holder=unknown
+    [ "$holder" != "$id" ] || continue
+    rec="$main/state/review-requests/${dir##*/}"
+    [ -n "$main" ] && [ -f "$rec" ] && [ "$(fm_rr_get "$rec" phase 2>/dev/null)" = withdrawn ] && continue
+    echo "error: $review_of has review request ${dir##*/} claimed by $holder; a second reviewer is not started" >&2
+    return 1
+  done
+  [ -n "$main" ] || return 0
+  for rec in "$main/state/review-requests"/*; do
+    fm_rr_key_valid "${rec##*/}" && [ -f "$rec" ] || continue
+    [ "$(fm_rr_get "$rec" pr_url)" = "$review_of" ] && [ "$(fm_rr_get "$rec" adopted 2>/dev/null)" = 1 ] || continue
+    [ "$(fm_rr_get "$rec" phase)" != withdrawn ] || continue
+    holder=$(fm_rr_get "$rec" claim_task)
+    [ "$holder" != "$id" ] || continue
+    echo "error: $review_of has review request ${rec##*/} adopted by $holder; a second reviewer is not started" >&2
+    return 1
+  done
 }
