@@ -243,6 +243,11 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Test: new `test_version_before_reads_no_unjudged_pass` judges the records with the version before's own gate (copied into the test as `version_before_admits`), with no merge check of this version run first: after a pass, and after a clean handover followed by a push.
   Version before: the keys are ones it already reads (`required`, `state`, `pass_head`); the new `held_pass_head` and `reviewed:` text are unseen by it.
   Not run yet (no runs allowed on this machine; stojack loaded); existing tests that may expect an empty record after a clean handover or `state=pass` in the record after a check are still to be found and run.
+- R1.4 (session 8, written, not yet run): the fix-check verdict is chosen by build, round and pull request (`fm_review_proof_pass_attempt` takes the pull request), and `_fm_rp_pass_why` checks the whole link: its pull request is the one being merged, its builder is the build, its spec is the one the build's task record names, as well as the round and head it already checked.
+  History: after the forge confirms a merge, `bin/fm-pr-merge.sh` appends a `landed` line (`fm_review_link_landed`) for every attempt naming that pull request; a landed attempt is left out of every check in `fm_review_proof_problems` and of the verdict, so a later pull request of the same task is judged only on its own evidence and an earlier one's review no longer reads as "judged another pull request".
+  Decision: a review of another pull request that never landed still blocks, as before, since nothing shows it is history.
+  Test: new `test_evidence_counts_only_for_its_pull_request` (a fix check of 301 does not open 302; a landed review of 301 does not block 302).
+  Version before: `landed` is a new event line in `data/review-links.jsonl`, which the version before never opens.
 
 ## Sessions
 

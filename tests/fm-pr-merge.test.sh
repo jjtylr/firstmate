@@ -3297,6 +3297,38 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# A fix check counts only for the pull request it is linked to, and evidence
+# of a pull request that landed is history for the task's later one.
+test_evidence_counts_only_for_its_pull_request() {
+  local case_dir rc
+  # A fix check of pull request 301 (with no review linked, as after a
+  # migrated handover) is no evidence for a later pull request 302 of the
+  # same task at the same head.
+  case_dir=$(fix_case later-pr conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "later-pr: the check did not run"
+  sed -i.bak 's#^pr=.*#pr=https://github.com/example/repo/pull/302#' "$case_dir/state/task-x1.meta"
+  printf 'done [at=2]: PR https://github.com/example/repo/pull/302\n' > "$case_dir/state/task-x1.status"
+  fix_merge "$case_dir" 302
+  expect_code 1 "$rc" "later-pr: a fix check of another pull request does not open the merge"
+  assert_grep 'no fix check of this round has a verdict' "$case_dir/merge.err" "later-pr: the refusal says no check of this pull request has a verdict"
+
+  # A clean review of 301 that landed does not block 302.
+  case_dir=$(review_link_case landed-history)
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  review_round_line "$case_dir" rev-1@s1 1
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "landed: the handover failed"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "landed: 301 merges: $(cat "$case_dir/merge.err")"
+  assert_equals '"https://github.com/example/repo/pull/301"' "$(jq -sc '[.[] | select(.event == "landed")] | map(.pr) | unique | .[0]' "$case_dir/home/data/review-links.jsonl")" "landed: its review is marked landed"
+  sed -i.bak 's#^pr=.*#pr=https://github.com/example/repo/pull/302#' "$case_dir/state/task-x1.meta"
+  printf 'done [at=2]: PR https://github.com/example/repo/pull/302\n' > "$case_dir/state/task-x1.status"
+  fix_merge "$case_dir" 302
+  expect_code 0 "$rc" "landed: 301's landed review does not block 302: $(cat "$case_dir/merge.err")"
+  assert_no_grep 'not this pull request' "$case_dir/merge.err" "landed: no mismatch is reported"
+  pass "a fix check counts only for its own pull request, and a landed pull request's evidence is history"
+}
+
 # version_before_admits <state> <head>: succeed when the version before
 # (origin/main before review proof) would let task-x1 merge at <head>: its own
 # fix-check gate, copied from its bin/fm-pr-merge.sh, judged on the records
@@ -7589,6 +7621,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_evidence_counts_only_for_its_pull_request
 test_version_before_reads_no_unjudged_pass
 test_clean_review_binds_its_head
 test_fix_check_is_linked_and_recorded

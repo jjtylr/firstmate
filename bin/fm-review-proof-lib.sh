@@ -57,6 +57,10 @@
 #               is off); an attempt without it gets the record at its next
 #               relaunch or resumed check, so a restart between the launch and
 #               the record loses nothing and writes nothing twice.
+#   "landed"    the pull request it names merged (bin/fm-pr-merge.sh, after
+#               the forge confirmed it): pr. A landed attempt is history: it
+#               no longer blocks, and it is never evidence for a later pull
+#               request of the same task.
 #   "recorded"  a fix check's review.findings ledger record was written after
 #               its findings line.
 #   "answered"  a fix check's answer, before it was saved: sum, the sha256
@@ -359,6 +363,7 @@ fm_review_links_view() {
         elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
         elif $l.event == "started" then .by[$l.attempt].started = $l.at
         elif $l.event == "recorded" then .by[$l.attempt].recorded = $l.at
+        elif $l.event == "landed" then .by[$l.attempt].landed = ($l | {at, pr})
         elif $l.event == "answered" then .by[$l.attempt].answered = ($l | {at, sum, prompt_sum, profile})
         elif $l.event == "profile" then .by[$l.attempt].profiles = ((.by[$l.attempt].profiles // []) + [$l | {at, harness, model}])
         else . end)
@@ -423,6 +428,9 @@ _fm_rp_relink() {
 #   - a proven review of it whose findings were never handed over, one that
 #     judged another pull request, or one whose reviewer (any profile it ran
 #     on) is no longer distinct from the build;
+#   An attempt whose pull request landed (a "landed" line) is history and
+#   is left out of all of these, so a later pull request of the same task is
+#   judged only on its own evidence;
 #   - a last handed-over round that was clean (nothing to fix) at a head the
 #     pull request has since moved past with anything but clean merges of
 #     its base branch, each judged by its tree (_fm_rp_only_base_merges), or
@@ -477,7 +485,7 @@ fm_review_proof_problems() {
     line=$(jq -r '"\(.kind) \(.attempt) by \(.reviewer.task // "\(.reviewer.harness // "?")/\(.reviewer.model // "?")"): link \(.link): \(.why // "not proven")"' <<< "$a")
     out="$out$line"$'\n'
   done < <(jq -c --arg t "$task" --arg pr "$pr" '.[]
-    | select(.link != "proven" and .launch_failed == null)
+    | select(.link != "proven" and .launch_failed == null and .landed == null)
     | select(.builder == $t or ((.candidates // []) | index($t)) or ($pr != "" and .pr == $pr))' <<< "$view")
   view=$(fm_review_links_view "$data") || return 1
   # Every proven review of this build, each with its findings handed over, of
@@ -496,9 +504,9 @@ fm_review_proof_problems() {
       why=$(fm_review_proof_independent "$state" "$data" "$task" "$rtask" "$rh" "$rm") \
         || out="${out}review $attempt by $rtask: its reviewer is not distinct from the build: $why"$'\n'
     done < <(jq -r '[.reviewer] + (.profiles // []) | .[] | "\(.harness // "")\t\(.model // "")"' <<< "$a")
-  done < <(jq -c --arg t "$task" '.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .launch_failed == null)' <<< "$view")
+  done < <(jq -c --arg t "$task" '.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .launch_failed == null and .landed == null)' <<< "$view")
   # A clean last round holds only for the head it read.
-  latest=$(jq -c --arg t "$task" '[.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .findings != null and .findings.round != null)]
+  latest=$(jq -c --arg t "$task" '[.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .landed == null and .findings != null and .findings.round != null)]
     | sort_by(.findings.round) | last // empty' <<< "$view")
   if [ -n "$latest" ] && [ "$(jq -r '.findings.to_fix' <<< "$latest")" = 0 ] && [ -n "$pr" ]; then
     lhead=$(jq -r '.findings.head // .head // ""' <<< "$latest")
@@ -708,6 +716,21 @@ fm_review_proof_lift() {
     [ "$(fm_review_proof_fc_get "$state" "$id" state)" = pass ] && [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] || return 1
   fi
   fm_review_proof_pin "$state" "$id" "$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)"
+}
+
+# fm_review_link_landed <state> <data> <task> <pr-url>: the forge confirmed
+# that pull request merged: every attempt of the task, or naming it, that
+# names that pull request gets a "landed" line, once.
+fm_review_link_landed() {
+  local state=$1 data=$2 task=$3 pr=$4 a rc=0
+  [ -n "$pr" ] && [ -f "$(_fm_rp_links "$data")" ] || return 0
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    fm_review_link_append "$state" "$data" "$a" "$(jq -cn --arg pr "$pr" '{pr: $pr}')" landed >/dev/null || rc=1
+  done < <(fm_review_links_view "$data" | jq -r --arg t "$task" --arg pr "$pr" '.[]
+    | select(.landed == null and .pr == $pr and (.builder == $t or ((.candidates // []) | index($t))))
+    | .attempt' 2>/dev/null)
+  return "$rc"
 }
 
 # fm_review_link_report <config> <state> <data> <attempt> <link-json>
@@ -1103,25 +1126,35 @@ _fm_rp_reply_accepts() {
     }'
 }
 
-# fm_review_proof_pass_attempt <state> <data> <id> <round>: print the latest
-# verdict of that round's fix check as a JSON object (the attempt with its
-# findings line), or nothing when it has none.
+# fm_review_proof_pass_attempt <state> <data> <id> <round> [<pr-url>]: print
+# the latest verdict of that round's fix check of that pull request (any,
+# when none is given), leaving out a check whose pull request landed, as a
+# JSON object (the attempt with its findings line), or nothing when it has
+# none.
 fm_review_proof_pass_attempt() {
-  fm_review_links_view "$2" | jq -c --arg b "$3" --argjson r "$4" '
-    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .findings != null and .findings.error == null)] | last // empty' 2>/dev/null
+  fm_review_links_view "$2" | jq -c --arg b "$3" --argjson r "$4" --arg pr "${5:-}" '
+    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .landed == null
+      and ($pr == "" or .pr == $pr) and .findings != null and .findings.error == null)] | last // empty' 2>/dev/null
 }
 
 # _fm_rp_pass_why <config> <state> <data> <id> <attempt-json> <head>
-# <answer-bytes> <ruling-bytes>: print why that verdict is not a verified pass
+# <answer-bytes> <ruling-bytes> <pr-url>: print why that verdict is not a
+# verified pass of that pull request (its link must name it, and the spec
+# the build's task record names, as well as the build, round and head)
 # at <head>, nothing when it is one, judging the attempt's answer and the
 # ruling by the bytes the caller read once (fm_review_proof_read; empty for
 # none). A reason that starts `scope: ` is a proven pass whose scope has
 # changed since: it no longer counts, but it is not a pass without proof.
 _fm_rp_pass_why() {
-  local state=$2 data=$3 id=$4 a=$5 head=$6 abytes=$7 rbytes=$8 n sum rh rm ahead why
+  local state=$2 data=$3 id=$4 a=$5 head=$6 abytes=$7 rbytes=$8 pr=${9:-} n sum rh rm ahead why
   [ -n "$a" ] || { printf 'no fix check of this round has a verdict\n'; return 0; }
   ahead=$(jq -r '.findings.head // .head // ""' <<< "$a")
   [ "$(jq -r .link <<< "$a")" = proven ] || { printf 'its latest check %s is not linked proven\n' "$(jq -r .attempt <<< "$a")"; return 0; }
+  [ -n "$pr" ] && [ "$(jq -r '.pr // ""' <<< "$a")" = "$pr" ] \
+    || { printf 'its latest check %s is linked to %s, not this pull request %s\n' "$(jq -r .attempt <<< "$a")" "$(jq -r '.pr // "no pull request"' <<< "$a")" "${pr:-(none recorded)}"; return 0; }
+  [ "$(jq -r '.builder // ""' <<< "$a")" = "$id" ] || { printf 'its latest check %s is linked to another build\n' "$(jq -r .attempt <<< "$a")"; return 0; }
+  [ "$(jq -r '.spec // ""' <<< "$a")" = "$(_fm_rp_meta "${state%/}/$id.meta" spec)" ] \
+    || { printf 'its latest check %s is linked to spec %s, not the spec %s the build names\n' "$(jq -r .attempt <<< "$a")" "$(jq -r '.spec // "none"' <<< "$a")" "$(_fm_rp_meta "${state%/}/$id.meta" spec)"; return 0; }
   [ "$(jq -r '.findings.to_fix' <<< "$a")" = 0 ] || { printf 'its latest check failed at %s\n' "$ahead"; return 0; }
   [ "$ahead" = "$head" ] || { printf 'it passed at %s, but the pull request is at %s\n' "$ahead" "$head"; return 0; }
   rh=$(jq -r '.reviewer.harness // ""' <<< "$a")
@@ -1201,9 +1234,9 @@ _fm_rp_answer_read() {
 fm_review_proof_pass_at() {
   local round a
   round=$(fm_review_proof_fc_get "$2" "$4" round)
-  a=$(fm_review_proof_pass_attempt "$2" "$3" "$4" "${round:-2}")
+  a=$(fm_review_proof_pass_attempt "$2" "$3" "$4" "${round:-2}" "$(_fm_rp_meta "${2%/}/$4.meta" pr)")
   _fm_rp_answer_read "$3" "$4" "$a"
-  [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5" "$FM_RP_BYTES" "${6:-}")" ]
+  [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5" "$FM_RP_BYTES" "${6:-}" "$(_fm_rp_meta "${2%/}/$4.meta" pr)")" ]
 }
 
 # fm_review_proof_verdict <config> <state> <data> <id> <meta> <pr-url> <head>:
@@ -1225,7 +1258,7 @@ fm_review_proof_verdict() {
   fi
   # The answer and the ruling, read once each: everything below judges and
   # shows these bytes, never the files again.
-  a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
+  a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round" "$pr")
   _fm_rp_answer_read "$data" "$id" "$a"
   abytes=$FM_RP_BYTES
   fm_review_proof_read "$data/$id/fix-ruling" || true
@@ -1234,7 +1267,7 @@ fm_review_proof_verdict() {
   if [ -z "$head" ]; then
     pass_why="the pull request's head could not be read"
   else
-    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head" "$abytes" "$rtext")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head" "$abytes" "$rtext" "$pr")
     pass_why=${pass_why#scope: }
     [ -n "$pass_why" ] || answer=$abytes
   fi
@@ -1326,7 +1359,7 @@ fm_review_proof_verdict() {
   # A record that says pass is judged at its own pass_head: a pass that is
   # proven there but not at the current head still holds for that head.
   if [ "$st" = pass ]; then
-    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)" "$abytes" "$rtext")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)" "$abytes" "$rtext" "$pr")
     [ -z "$pass_why" ] || [ "${pass_why#scope: }" != "$pass_why" ] || printf 'UNPROVEN-PASS: %s\n' "$pass_why"
   fi
   [ "${out##*$'\n'}" = 'VERDICT: clear' ]

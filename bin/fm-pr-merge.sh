@@ -2354,6 +2354,10 @@ esac
 # Reached only after the forge confirmed the merge landed: set -e exits on a
 # refused or failed merge above, and a queued forge merge exits without an
 # outcome while its existing poll remains armed.
+# Its review and fix-check evidence is history now: a later pull request of
+# this task is judged only on its own (bin/fm-review-proof-lib.sh "landed").
+fm_review_link_landed "$STATE" "$MERGE_DATA" "$ID" "$URL" \
+  || echo "warning: could not mark task $ID's review evidence for $URL as landed in $MERGE_DATA/review-links.jsonl" >&2
 outcome_rc=0
 fm_merge_outcome_report "$FM_HOME" "$STATE" "$ID" "$URL" self \
   "${FM_PR_MERGE_AUTHORITY:-}" || outcome_rc=$?
