@@ -256,6 +256,13 @@ case "${1:-} ${2:-}" in
         cat "$FM_TEST_GH_VIEW_JSON"
         exit 0
         ;;
+      *" --json state --jq "*)
+        # Another pull request's state, from github-pr-state lines
+        # `<url> <STATE>`; unknown when the case names none.
+        awk -v u="$3" '$1 == u { print $2; found = 1 } END { exit !found }' \
+          "$(dirname "$FM_TEST_GH_HEAD")/github-pr-state" 2>/dev/null || exit 1
+        exit 0
+        ;;
       *" --json title,body "*)
         [ -f "${FM_TEST_GH_TEXT_JSON:-}" ] || exit 1
         cat "$FM_TEST_GH_TEXT_JSON"
@@ -3486,7 +3493,27 @@ test_evidence_counts_only_for_its_pull_request() {
   fix_merge "$case_dir" 302
   expect_code 0 "$rc" "landed: 301's landed review does not block 302: $(cat "$case_dir/merge.err")"
   assert_no_grep 'not this pull request' "$case_dir/merge.err" "landed: no mismatch is reported"
-  pass "a fix check counts only for its own pull request, and a landed pull request's evidence is history"
+
+  # A clean review of 301 that a merge queue, or a merge outside the merge
+  # command, landed: 302 is blocked while the forge shows 301 open or cannot
+  # say, and judged on its own evidence once the forge shows 301 merged.
+  case_dir=$(review_link_case merged-elsewhere)
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  review_round_line "$case_dir" rev-1@s1 1
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "merged-elsewhere: the handover failed"
+  sed -i.bak 's#^pr=.*#pr=https://github.com/example/repo/pull/302#' "$case_dir/state/task-x1.meta"
+  printf 'done [at=2]: PR https://github.com/example/repo/pull/302\n' > "$case_dir/state/task-x1.status"
+  fix_merge "$case_dir" 302
+  expect_code 1 "$rc" "merged-elsewhere: with 301's state unknown its review still blocks 302"
+  assert_grep 'not this pull request' "$case_dir/merge.err" "merged-elsewhere: the refusal names the other pull request"
+  printf 'https://github.com/example/repo/pull/301 OPEN\n' > "$case_dir/github-pr-state"
+  fix_merge "$case_dir" 302
+  expect_code 1 "$rc" "merged-elsewhere: with 301 still open its review blocks 302"
+  printf 'https://github.com/example/repo/pull/301 MERGED\n' > "$case_dir/github-pr-state"
+  fix_merge "$case_dir" 302
+  expect_code 0 "$rc" "merged-elsewhere: once the forge shows 301 merged, its review does not block 302: $(cat "$case_dir/merge.err")"
+  assert_equals '"https://github.com/example/repo/pull/301"' "$(jq -sc '[.[] | select(.event == "landed")] | map(.pr) | unique | .[0]' "$case_dir/home/data/review-links.jsonl")" "merged-elsewhere: its review is marked landed"
+  pass "a fix check counts only for its own pull request, and a landed pull request's evidence is history, however it merged"
 }
 
 # version_before_admits <state> <head>: succeed when the version before

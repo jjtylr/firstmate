@@ -58,7 +58,9 @@
 #               relaunch or resumed check, so a restart between the launch and
 #               the record loses nothing and writes nothing twice.
 #   "landed"    the pull request it names merged (bin/fm-pr-merge.sh, after
-#               the forge confirmed it): pr. A landed attempt is history: it
+#               the forge confirmed it, or fm_review_proof_problems, when the
+#               forge shows another pull request of the task merged): pr.
+#               A landed attempt is history: it
 #               no longer blocks, and it is never evidence for a later pull
 #               request of the same task.
 #   "recorded"  a fix check's review.findings ledger record was written after
@@ -163,6 +165,18 @@ _fm_rp_forge_head() {
   [ -n "${out%%$'\t'*}" ] || return 1
   FM_RP_FORGE_OUT=$out
   printf '%s\n' "$out"
+}
+
+# _fm_rp_forge_state <pr-url>: the pull request's state on the forge (OPEN,
+# CLOSED or MERGED); fails when it cannot be read.
+_fm_rp_forge_state() {
+  local out
+  if declare -F fm_run_timed >/dev/null; then
+    out=$(fm_run_timed "${FM_REVIEW_PROOF_GH_SECS:-30}" gh pr view "$1" --json state --jq .state 2>/dev/null) || return 1
+  else
+    out=$(gh pr view "$1" --json state --jq .state 2>/dev/null) || return 1
+  fi
+  case "$out" in OPEN|CLOSED|MERGED) printf '%s\n' "$out" ;; *) return 1 ;; esac
 }
 
 # _fm_rp_spec_key <spec>: a spec as owner/repo#n, from that form or the
@@ -465,7 +479,9 @@ _fm_rp_relink() {
 #     on) is no longer distinct from the build;
 #   An attempt whose pull request landed (a "landed" line) is history and
 #   is left out of all of these, so a later pull request of the same task is
-#   judged only on its own evidence;
+#   judged only on its own evidence; another pull request of the task that
+#   the forge shows merged gets its "landed" lines here first, so one merged
+#   by a queue or outside bin/fm-pr-merge.sh is history too;
 #   - a last handed-over round that was clean (nothing to fix) at a head the
 #     pull request has since moved past with anything but clean merges of
 #     its base branch, each judged by its tree (_fm_rp_only_base_merges), or
@@ -487,8 +503,22 @@ _fm_rp_relink() {
 # branch update by the merge itself, makes the forge refuse until the new
 # head is judged again.
 fm_review_proof_problems() {
-  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt reviewed=''
+  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt reviewed='' opr
   view=$(fm_review_links_view "$data") || return 1
+  # Another pull request of this task that the forge shows merged is history
+  # even when bin/fm-pr-merge.sh did not see it land (a merge queue that took
+  # it later, or a merge made outside it): its attempts get their "landed"
+  # line now. One whose state cannot be read, or that is still open or was
+  # closed unmerged, is left as it is and keeps blocking below.
+  if [ -n "$pr" ]; then
+    while IFS= read -r opr; do
+      [ -n "$opr" ] || continue
+      [ "$(_fm_rp_forge_state "$opr" 2>/dev/null)" = MERGED ] || continue
+      fm_review_link_landed "$state" "$data" "$task" "$opr" || true
+    done < <(jq -r --arg t "$task" --arg pr "$pr" '[.[] | select(.landed == null and (.pr // "") != "" and .pr != $pr
+      and (.builder == $t or ((.candidates // []) | index($t))))] | map(.pr) | unique | .[]' <<< "$view")
+    view=$(fm_review_links_view "$data") || return 1
+  fi
   # Review workers of this home that name the build and were never linked get
   # a link line now, legacy and missing, so they block, are told to the
   # architect once, and can be handed over like any other review.
