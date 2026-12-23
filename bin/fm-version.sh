@@ -98,10 +98,11 @@
 #
 # RESERVED BUILDS. Moving a home's checkout, by give, back or put-back, refuses a
 # version whose bin/fm-moves.sh lacks reserved builds (its capability marker)
-# while that home holds a live reservation or an acceptance in state/moves.json
-# (an unreadable record counts as one), or another local home's live
-# reservation names it as the building home; --anyway does not skip it. Retire
-# the reservation or drop the acceptance first.
+# while that home holds a live reservation or an acceptance in state/moves.json,
+# or another local home's live reservation names it as the building home; a
+# record in any of those homes that cannot be read (as bin/fm-moves.sh's header
+# defines it, a damaged reservations section included) counts as one. --anyway
+# does not skip it. Retire the reservation or drop the acceptance first.
 #
 # CHECK reads the mate's readings log (bin/fm-mate-status.sh) and records:
 #   passed     one hour of working readings in one session on the commit, with

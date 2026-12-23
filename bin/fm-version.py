@@ -427,15 +427,25 @@ FLEET_HOMES = []
 def reserved_build_reason(home):
     """Why home holds a reserved build (bin/fm-moves.sh "Reserved builds"), or None:
     a live reservation or an acceptance in its own state/moves.json, or a live
-    reservation in another local home that names it as the building home. An
-    unreadable record counts as one, so nothing is assumed away."""
+    reservation in another local home that names it as the building home. A
+    record that cannot be read, in this home or another, counts as one, so
+    nothing is assumed away: it is read as bin/fm-moves.sh's read_other reads
+    another home's record (version 1, a moves list, and a reservations section
+    that is absent or a map of well-formed entries; unknown fields allowed)."""
+    def entry_ok(v):
+        return (isinstance(v, dict) and num(v.get("rev")) and (v.get("seq") is None or num(v.get("seq")))
+                and all(isinstance(v.get(k), str) for k in ("builder", "builder_key", "task", "repo", "state")))
+
+    def num(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
     def load(h):
         p = os.path.join(h, "state", "moves.json")
         try:
             with open(p, "rb") as f:
                 raw = f.read()
         except FileNotFoundError:
-            return {}
+            return {"reservations": {}}
         except OSError as e:
             raise Refused("cannot read %s: %s" % (p, e)) from e
         if not raw.strip():
@@ -444,12 +454,17 @@ def reserved_build_reason(home):
             doc = json.loads(raw)
         except ValueError:
             return None
-        return doc if isinstance(doc, dict) else None
+        if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("moves"), list):
+            return None
+        res = doc.get("reservations")
+        if res is None:
+            doc["reservations"] = {}
+        elif not isinstance(res, dict) or not all(entry_ok(v) for v in res.values()):
+            return None
+        return doc
 
     def live(doc):
-        res = doc.get("reservations")
-        return [k for k, v in (res.items() if isinstance(res, dict) else [])
-                if not isinstance(v, dict) or v.get("state") != "retired"]
+        return [k for k, v in doc["reservations"].items() if v["state"] != "retired"]
 
     own = load(home)
     if own is None:
@@ -465,10 +480,9 @@ def reserved_build_reason(home):
             continue
         doc = load(other)
         if doc is None:
-            continue
-        res = doc.get("reservations") if isinstance(doc.get("reservations"), dict) else {}
-        for k, v in res.items():
-            if not isinstance(v, dict) or v.get("state") == "retired" or not isinstance(v.get("builder"), str):
+            return "%s/state/moves.json cannot be read" % other
+        for k, v in doc["reservations"].items():
+            if v["state"] == "retired":
                 continue
             b = os.path.join(v["builder"], "state")
             if me and os.path.isdir(b) and real(b) == me:
