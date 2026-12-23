@@ -294,4 +294,4 @@ Filled in by item 3.
 
 ## Last good commit
 
-bfb961ef: item 1 passes; items 2-6 unchecked.
+3f16c4ab: items 1 and 2 pass; items 3-6 unchecked.
