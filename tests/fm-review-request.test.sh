@@ -738,6 +738,22 @@ test_forged_evidence_never_clears() {
   scan "$c" || fail "scan failed"
   [ "$(field "$rec" phase)" != marked ] || fail "builder text counted as a review"
   ! bodies "$c" ui | grep -qF ': marked' || fail "forged evidence sent a verdict"
+  # A real mark, then a pass whose forge read fails: show presents no verdict.
+  c=$(make_case stale-proof)
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  mark "$c" "$HEAD_A" success
+  scan "$c" || fail "scan failed"
+  assert_contains "$(show "$c" "$key")" "phase: marked" "show presents the current mark"
+  : > "$c/forge/fail-statuses"
+  scan "$c" || fail "scan failed"
+  out=$(show "$c" "$key")
+  ! printf '%s\n' "$out" | grep -qE 'phase: marked' || fail "show presented a verdict after a failed read: $out"
+  assert_contains "$out" "phase: unproven" "show says the verdict is unproven after a failed read"
+  assert_contains "$out" "commit statuses on the head could not be read" "show names the proof it could not read"
+  rm -f "$c/forge/fail-statuses"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(show "$c" "$key")" "phase: marked" "show presents the mark again once it is read"
   pass "forged, misplaced, conflicting or hand-written evidence never clears a review, and show presents only current proof"
 }
 

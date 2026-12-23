@@ -44,7 +44,9 @@
 # withdrawn and found ready again on the same head is a new occurrence with its
 # own delivery, claim and notices (a missing occurrence reads as 1).
 # mark_state, mark_head, mark_ref and checked_at are the review mark as the
-# last full pass read it; verdict is set only while that proof is current.
+# last full pass read it, and a pass whose read fails empties the first three,
+# so show presents no verdict without current proof; verdict is set only while
+# that proof is current.
 # launched is the set of launch receipts (below) scan has seen start.
 # A reader ignores fields it does not know, so later fields keep this version
 # readable. state/review-requests/<key>.log takes one line per phase change:

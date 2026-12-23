@@ -146,5 +146,5 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 - [x] F1.2. a keyed reviewer start must name the request's own pull request
 - [x] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
 - [x] F1.4. the withdrawal and send prepass keeps within the scan's budget
-- [ ] F1.5. a failed forge read clears the shown verdict
+- [x] F1.5. a failed forge read clears the shown verdict
 - [ ] F1.6. with no route the spawn gate refuses nothing, even a brief naming several requests

@@ -736,11 +736,14 @@ EOF_RECS
       rr_note "$requester" "$task"
       rr_notice_once "read-$requester-$task" "$FM_RR_REASON" \
         "could not check task $task of $requester${FM_RR_PR_URL:+ for $FM_RR_PR_URL}: $FM_RR_REASON; nothing was created or withdrawn, and it is checked again each sweep" || true
-      [ "$RR_DELIVER" = on ] || return 0
       while IFS= read -r rec; do
         [ -n "$rec" ] || continue
         fm_rr_lock "$STATE" "${rec##*/}" || continue
-        rr_stalls "$rec"
+        # The proof last read is no longer current: show no verdict on it.
+        if rr_open "$rec"; then
+          fm_rr_set "$rec" mark_state= mark_head= mark_ref= "missing_proof=$FM_RR_REASON" || true
+        fi
+        [ "$RR_DELIVER" != on ] || rr_stalls "$rec"
         fm_rr_unlock "$STATE" "${rec##*/}" || true
       done <<EOF_RECS
 $(rr_task_records "$requester" "$task" "$review")
