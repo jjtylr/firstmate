@@ -21,7 +21,7 @@ The spec's item 3 is complete when items 8 to 10 are.
 - [x] 6. No PR address, no handover (built before, on https://github.com/jjtylr/firstmate/pull/129)
 - [x] 7. A clean merge judged by its tree (built before, on https://github.com/jjtylr/firstmate/pull/129)
 - [x] 8. Going back a version: the hold written first and lifted last (cause F1.3). Check: interrupt the handover after every write it makes; at each point the merge command from firstmate main and the new one both refuse, and a resumed handover finishes as the same round.
-- [ ] 9. The link's head is the only head (cause F1.4). Check: a findings record whose head differs from the link's is Blocked, and one with no head is Blocked.
+- [x] 9. The link's head is the only head (cause F1.4). Check: a findings record whose head differs from the link's is Blocked, and one with no head is Blocked.
 - [ ] 10. Approval details field by field (cause F1.5). Check: a tab, a line break, a carriage return and other control characters in each term in turn are refused; a hand-written entry with an extra or missing field is Blocked; nothing in the reason can ever show as the risk, owner or follow-up.
 
 ## Why this build exists
@@ -172,6 +172,17 @@ Existing tests to run once after: `test_fix_check_gates_the_merge`, `test_fix_ch
 Version before: no record changes; the version before never opens `data/review-links.jsonl`.
 Risk: data (a wrong head could block a sound merge or pass an unjudged one; it only ever blocks more).
 
+Built (session 4):
+- `bin/fm-review-proof-lib.sh` `_fm_rp_pass_why`: right after the link checks, the head is the link's `.head`; no link head, no findings head, or a findings head that differs each give an ordinary (not `scope:`) reason naming the attempt and both heads, so the finding shows Blocked and the pass counts as unproven. The link head is used for every later comparison and message.
+- `fm_review_proof_problems`: a clean last round's head is the link's `.head`; a findings line naming another head or none blocks with `its round <r> was clean, but its findings record names head <x|(none)> while its link fixed <y>`. The message for no link head keeps its old start (`was clean, but no head it read is recorded`, now `... recorded in its link`), so the existing tests that assert it still hold.
+- `bin/fm-session-runner-lib.sh` `_fm_sr_review_replace`: the round's head is the prior attempt's link head.
+- `_fm_fc_ledger_recover` left as it is (it reports the findings line, it proves nothing), as planned.
+- Docs: `docs/configuration.md` "Review rounds" (the merge-check refusals and the fix-check pass) and the `bin/fm-review-proof-lib.sh` header (the `findings` line and the clean-round entry of `fm_review_proof_problems`).
+- Test: `test_link_head_is_the_only_head` in `tests/fm-pr-merge.test.sh` (helper `link_head_edit`), through the actual `bin/fm-session-runner.sh fix-check`/`review` and `bin/fm-pr-merge.sh`: for a passed fix check and for a clean last review round, the cases `same` (merges at the link's head), `other-head` (the findings line names another head than the link's: refused, Blocked, both heads named) and `no-head` (the findings line has no head: refused, the link head named). `FM_LH_ONLY="fix-no-head review-same ..."` runs only the cases it names. Asserts the exact `R2.1<TAB>Blocked<TAB>...` verdict line (`assert_grep` is a fixed-string grep).
+- Results (offload host, bash 5.3, output in this task's data folder under `item9/`): at the head the whole test passes (`head-4.out`). At cf4ae189 (its `bin/` put back) each of the four blocked cases fails on the finding itself, run one at a time: `fix other-head ... expected exit 1, got 0` (`base-1.out`), `fix no-head` (`base-fix-no-head.out`), `review other-head` (`base-review-other-head.out`), `review no-head` (`base-review-no-head.out`); the two `same` cases pass there too (`base-fix-same.out`, `base-review-same.out`), as a pair should. The existing tests this entry names pass at the head (`head-existing-1.out`, about 4 minutes). Lint of the changed scripts is clean (`lint-1.out`); `bin/fm-doc-audience-check.sh` reports only `PROGRESS.md` (`doc-audience-1.out`), as for item 8.
+- Version before: no record changes; the version before never opens `data/review-links.jsonl`.
+- Tried and failed: the first assertions used `.*` patterns, but `assert_grep` matches fixed strings; the assertions now name the exact verdict line, and print `merge.err` when they fail.
+
 ### 10. Approval details field by field (F1.5)
 
 What the plan asks: each term (reason, risk, owner, follow-up) is taken from the architect's Bridge answer as its own field, never by splitting a line on tabs. `fix-ruling` refuses any term that holds a tab, a line break or any other control character, and says which one. Keep the `entry=` record format for rollback. On read, a ruling entry whose field count is not exactly what this version writes is Blocked. Each term shown must match the Bridge answer byte for byte.
@@ -229,14 +240,16 @@ Before the pull request, once each at the final head, on the offload host, one j
 - Session 1 (planning, claude-opus-5-5): read the brief, the plan (`ruling-39909.md`), the failed fix check's answer, the full review and the earlier notes; traced the three causes in `bin/fm-session-runner-lib.sh`, `bin/fm-review-proof-lib.sh`, `bin/fm-fix-check-lib.sh` and `bin/fm-pr-merge.sh`, and origin/main's merge gate; rewrote this file for this build. Built nothing.
 - Session 2 (planning, claude-opus-5-5): split the shared entry for items 4 to 7 into one plan entry each, with its own Test and Risk line and what items 8 to 10 must keep it passing. Built nothing.
 - Session 3 (build, claude-opus-5-5): built item 8; its test fails at cf4ae189 and passes at the head.
+- Session 4 (build, claude-opus-5-5): built item 9; its test fails at cf4ae189 and passes at the head.
 
 ## Last good commit
 
+- 75167e94: item 9 built and passing.
 - cfacd1b0: item 8 built and passing (cf4ae189 is the start point).
 
 ## Notes for later sessions
 
-- Session 3 built item 8; session 4 builds item 9, session 5 item 10, then delivery; each item needs its own test failing at cf4ae189 first.
+- Session 3 built item 8 and session 4 item 9; session 5 builds item 10, then delivery; each item needs its own test failing at cf4ae189 first.
 - The whole `tests/fm-pr-merge.test.sh` takes more than 20 minutes; always run tests by name.
 - The offload host has bash 3.2 as `bash`; run jobs under `/opt/homebrew/bin/bash` and print `BASH_VERSION` first. Offloaded jobs get no git metadata, so anything that needs another commit (cf4ae189's `bin/`, origin/main's `bin/`) goes with the job as a temporary untracked patch or tarball, removed after.
 - `FM_LOCK_STALE_AFTER` (default 2 seconds) is how long a lock whose holder was killed before it published its pid is waited on; item 8's interrupted runs may leave such a lock, which the next run reclaims.
