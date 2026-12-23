@@ -62,6 +62,9 @@ unset FM_OFFLOAD_TARGET DEVELOPER_DIR
 export FM_OFFLOAD_REMOTE_XCODE=$tmp/Xcode.app/Contents/Developer
 # Never write the live run record. Each run-record case points at its own file.
 export FM_OFFLOAD_RUN_RECORD=$tmp/records/default.jsonl
+# Never run the live placement reader. Placement cases supply their own.
+export FM_OFFLOAD_WHERE=$tmp/no-reader/where.py
+unset FM_OFFLOAD_PYTHON FM_OFFLOAD_WHERE_TIMEOUT
 export FM_HOME=$tmp/home FM_TASK_ID=fixture-task
 mkdir -p "$FM_HOME/state"
 printf 'project=/somewhere/fixtureproj\nkind=ship\n' > "$FM_HOME/state/fixture-task.meta"
@@ -229,7 +232,7 @@ record_ids() { sed -n 's/^{"record":"fm-offload-run-v1","event":"[a-z]*","run_id
 assert_whole_lines() {
   local file=$1 line
   while IFS= read -r line; do
-    [[ $line =~ ^\{\"record\":\"fm-offload-run-v1\",\"event\":\"(start|end)\",\"run_id\":\"offload-[0-9TZ]+-[0-9a-f]{12}\",.*,\"answer\":null\}$ ]] ||
+    [[ $line =~ ^\{\"record\":\"fm-offload-run-v1\",\"event\":\"(start|end)\",\"run_id\":\"offload-[0-9TZ]+-[0-9a-f]{12}\",.*,\"answer\":\{\"answer\":\"(yes|not\ now|unknown)\",.*\}\}$ ]] ||
       fail "broken record line in $file: $line"
   done < "$file"
 }
@@ -245,8 +248,9 @@ start=$(sed -n 1p "$record_dir/ok.jsonl") end=$(sed -n 2p "$record_dir/ok.jsonl"
 iso='"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"'
 [[ $start =~ \"event\":\"start\" && $start == *"\"home\":\"$FM_HOME\",\"task\":\"fixture-task\",\"project\":\"fixtureproj\",\"kind\":\"tests\",\"mac\":\"stojack\""* ]] ||
   fail "start line fields: $start"
-[[ $start =~ \"decided_at_utc\":$iso,\"started_at_utc\":$iso,\"answer\":null\}$ ]] || fail "start line times: $start"
-[[ $end =~ \"event\":\"end\" && $end =~ \"started_at_utc\":$iso,\"ended_at_utc\":$iso,\"exit\":0,\"answer\":null\}$ ]] || fail "end line: $end"
+unread='"answer":{"answer":"unknown","reason":"no placement reader at '"$FM_OFFLOAD_WHERE"'","mac":"stojack","kinds":["tests"],"answers":null}}'
+[[ $start =~ \"decided_at_utc\":$iso,\"started_at_utc\":$iso,\"answer\": && $start == *",$unread" ]] || fail "start line times or answer: $start"
+[[ $end =~ \"event\":\"end\" && $end =~ \"started_at_utc\":$iso,\"ended_at_utc\":$iso,\"exit\":0,\"answer\": && $end == *",$unread" ]] || fail "end line: $end"
 [ "$(stat -f %Lp "$record_dir" 2>/dev/null || stat -c %a "$record_dir")" = 755 ] || fail 'record folder is not readable by every login'
 [ "$(stat -f %Lp "$record_dir/ok.jsonl" 2>/dev/null || stat -c %a "$record_dir/ok.jsonl")" = 644 ] || fail 'record file is not readable by every login'
 grep -q 'true' "$record_dir/ok.jsonl" && fail 'command text was recorded'
@@ -370,3 +374,105 @@ offload -- bash -c 'sleep 300 > /dev/null 2>&1 & printf "%s\n" "$!" > "$1"; exit
 ! leftover_alive "$tmp/gc-end.pid" || fail_leftover "$tmp/gc-end.pid" 'a grandchild outlived a command that ended normally'
 assert_clean
 pass 'stops leftovers when the command ends normally and keeps its exit status'
+
+# --- placement answer ---
+# A stand-in placement reader: it prints FAKE_WHERE_ANSWERS as its answers,
+# logs the kinds it was asked for, and sleeps first when told to.
+mkdir -p "$tmp/reader"
+cat > "$tmp/reader/where.py" <<'PYEOF'
+import json, os, sys, time
+with open(os.environ["FAKE_WHERE_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+time.sleep(float(os.environ.get("FAKE_WHERE_SLEEP", "0")))
+answers = json.loads(os.environ["FAKE_WHERE_ANSWERS"])
+kinds = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--kind"] or ["tests", "build", "simulator"]
+print(json.dumps({"read_at": "2026-12-23T12:00:00Z", "answers": [a for a in answers if a["kind"] in kinds]}, indent=1))
+PYEOF
+export FAKE_WHERE_LOG=$tmp/reader/calls.log
+# Usage: where_answers KIND=ANSWER:RULE[:CORES]... for stojack, as one JSON list.
+where_answers() {
+  local spec k rest value rule cores sep='' out='['
+  for spec in "$@"; do
+    k=${spec%%=*} rest=${spec#*=}
+    IFS=: read -r value rule cores <<< "$rest"
+    out+="$sep{\"mac\":\"stojack\",\"kind\":\"$k\",\"where_toml\":\"abc123def456\",\"answer\":\"$value\",\"rule\":\"$rule\""
+    [ -z "$cores" ] || out+=",\"room\":{\"cores\":4.0,\"gb\":8.0},\"size\":{\"cores\":$cores,\"gb\":1.0}"
+    out+='}'
+    sep=,
+  done
+  printf '%s]' "$out"
+}
+placed() { FM_OFFLOAD_WHERE=$tmp/reader/where.py offload "$@"; }
+swapping=$(where_answers tests=no:swapping build=no:swapping simulator=no:swapping)
+
+for kind_args in '--kind tests' '--kind build' '--kind simulator' ''; do
+  : > "$FAKE_SSH_LOG"
+  rc=0
+  # The word split of kind_args is the point.
+  # shellcheck disable=SC2086
+  FAKE_WHERE_ANSWERS=$swapping FM_OFFLOAD_RUN_RECORD=$record_dir/refused.jsonl placed $kind_args --output "$tmp/refused-out" -- printf 'must not run\n' > "$tmp/refused.out" 2> "$tmp/refused.err" || rc=$?
+  [ "$rc" = 75 ] || fail "a hard no for ${kind_args:-no kind} returned $rc: $(<"$tmp/refused.out") $(<"$tmp/refused.err")"
+  grep -q '^unavailable: stojack is a hard no for .*: swapping$' "$tmp/refused.out" || fail "refusal reason missing: $(<"$tmp/refused.out")"
+  [ ! -s "$FAKE_SSH_LOG" ] || fail "a hard no for ${kind_args:-no kind} contacted SSH"
+  [ ! -e "$tmp/refused-out" ] || fail 'a refused job created its output folder'
+  [ ! -e "$record_dir/refused.jsonl" ] || fail 'a refused job wrote a run record'
+done
+grep -Fxq 'unavailable: stojack is a hard no for tests, build and simulator: swapping' "$tmp/refused.out" || fail "no-kind refusal reason: $(<"$tmp/refused.out")"
+grep -q 'no --kind given' "$tmp/refused.err" || fail 'a missing kind was not pointed out'
+[ "$(grep -c '' "$FAKE_WHERE_LOG")" = 4 ] && [[ $(tail -1 "$FAKE_WHERE_LOG") == *'--kind tests --kind build --kind simulator' ]] ||
+  fail "the reader was not asked for every possible kind: $(<"$FAKE_WHERE_LOG")"
+pass 'refuses with the reason and starts nothing when stojack is a hard no for every kind the job could be'
+
+: > "$FAKE_SSH_LOG"
+rc=0
+FAKE_WHERE_ANSWERS=$swapping placed --target stojack-agentz --kind build -- true > "$tmp/explicit.out" 2>&1 || rc=$?
+[ "$rc" = 75 ] && [ "$(<"$tmp/explicit.out")" = 'unavailable: stojack is a hard no for build: swapping' ] || fail "an explicit target with a hard no returned $rc: $(<"$tmp/explicit.out")"
+rc=0
+FAKE_WHERE_ANSWERS=$swapping FM_OFFLOAD_TARGET=stojack-agentz placed -- true > "$tmp/explicit-env.out" 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "FM_OFFLOAD_TARGET with a hard no returned $rc: $(<"$tmp/explicit-env.out")"
+[ ! -s "$FAKE_SSH_LOG" ] || fail 'an explicit target with a hard no contacted SSH'
+pass 'keeps a hard no with an explicit target'
+
+# Return the answer object of a record's start line.
+# Usage: record_answer FILE [LINE]: the answer object of that line (default the start line).
+record_answer() { sed -n "${2:-1}"'s/.*,"answer":\({.*}\)}$/\1/p' "$1"; }
+: > "$FAKE_SSH_LOG"
+rc=0
+FAKE_WHERE_ANSWERS=$(where_answers tests=no:swapping build=unknown:no-limits simulator=no:swapping) FM_OFFLOAD_RUN_RECORD=$record_dir/mixed.jsonl \
+  placed -- printf 'ran\n' > "$tmp/mixed.out" 2> "$tmp/mixed.err" || rc=$?
+[ "$rc" = 0 ] && [ "$(<"$tmp/mixed.out")" = ran ] || fail "one unknown kind did not run on stojack ($rc): $(<"$tmp/mixed.err")"
+[ "$(<"$FAKE_SSH_LOG")" = stojack-agentz ] || fail 'one unknown kind did not go to stojack'
+[ "$(grep -c 'no --kind given' "$tmp/mixed.err")" = 1 ] || fail 'a missing kind was not pointed out once'
+assert_whole_lines "$record_dir/mixed.jsonl"
+answer=$(record_answer "$record_dir/mixed.jsonl")
+[[ $answer == '{"answer":"unknown","reason":"stojack build: unknown (no-limits)","mac":"stojack","kinds":["tests","build","simulator"],"answers":[{"mac":"stojack","kind":"tests",'* ]] ||
+  fail "one unknown kind was not recorded as unknown: $answer"
+[ "$(record_answer "$record_dir/mixed.jsonl" 2)" = "$answer" ] || fail 'the end line carries another answer'
+pass 'runs on stojack and records unknown when one possible kind is unknown'
+
+rc=0
+FM_OFFLOAD_RUN_RECORD=$record_dir/missing.jsonl offload --kind tests -- true > /dev/null 2>&1 || rc=$?
+[ "$rc" = 0 ] && [[ $(record_answer "$record_dir/missing.jsonl") == '{"answer":"unknown","reason":"no placement reader at '* ]] ||
+  fail "a missing reader did not run as unknown ($rc)"
+rc=0
+started=$SECONDS
+FAKE_WHERE_SLEEP=30 FM_OFFLOAD_WHERE_TIMEOUT=1 FAKE_WHERE_ANSWERS=$swapping FM_OFFLOAD_RUN_RECORD=$record_dir/slow.jsonl \
+  placed --kind tests -- true > "$tmp/slow.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "a reader that timed out stopped the job ($rc): $(<"$tmp/slow.out")"
+[ $((SECONDS - started)) -lt 10 ] || fail 'the reader was not stopped at its time limit'
+[[ $(record_answer "$record_dir/slow.jsonl") == '{"answer":"unknown","reason":"the placement reader did not answer within 1 seconds",'*'"answers":null}' ]] ||
+  fail "a timed-out reader was not recorded as unknown: $(record_answer "$record_dir/slow.jsonl")"
+pass 'keeps the default and records unknown when the reader is missing or times out'
+
+rc=0
+FAKE_WHERE_ANSWERS=$(where_answers build=yes:room:0.0) FM_OFFLOAD_RUN_RECORD=$record_dir/zero.jsonl placed --kind build -- true > "$tmp/zero.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "a 0.00-core yes did not run ($rc): $(<"$tmp/zero.out")"
+answer=$(record_answer "$record_dir/zero.jsonl")
+[[ $answer == '{"answer":"unknown","reason":"stojack build: yes (room), counted as unknown: its size is not above 0.00 cores",'* ]] ||
+  fail "a 0.00-core yes was not recorded as unknown: $answer"
+rc=0
+FAKE_WHERE_ANSWERS=$(where_answers build=yes:room:1.5) FM_OFFLOAD_RUN_RECORD=$record_dir/yes.jsonl placed --kind build -- true > /dev/null 2>&1 || rc=$?
+[ "$rc" = 0 ] && [[ $(record_answer "$record_dir/yes.jsonl") == '{"answer":"yes","reason":"stojack build: yes (room)",'*'"size":{"cores":1.5,"gb":1.0}}]}' ]] ||
+  fail "a sized yes was not recorded whole ($rc): $(record_answer "$record_dir/yes.jsonl")"
+assert_clean
+pass 'records a yes that rests on a 0.00-core size as unknown, and a sized yes as yes'

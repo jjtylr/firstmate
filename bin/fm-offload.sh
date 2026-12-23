@@ -23,6 +23,21 @@ built-in smoak target uses ~/.ssh/agentz_smoak and requires a trusted host key.
 A battery refusal prints "unavailable: smoak on battery" and returns 75
 without starting a job or falling back to another host.
 
+Placement answer: before a job goes to stojack, the placement reader is run
+(FM_OFFLOAD_WHERE, default /Users/Shared/firstmate/where/where.py, as
+`python3 -I where.py read --answers --kind KIND...`; FM_OFFLOAD_PYTHON names
+another interpreter). The kinds read are --kind, or tests, build and simulator
+when it is not given; a missing --kind also prints one line asking for it.
+The whole read is limited to FM_OFFLOAD_WHERE_TIMEOUT seconds (default 5).
+When stojack's answer is "no" for every kind read (a hard rule such as memory
+pressure or swapping), this prints "unavailable: REASON" and returns 75
+without starting a job, with --target or FM_OFFLOAD_TARGET too. Otherwise the
+job goes where it would have gone anyway. The answer is "unknown" whenever the
+reader is missing, fails, times out or gives no single answer, when any kind
+read is unknown, a "not now" from a stale record, or a "yes" whose size is
+0.00 cores, and when the kinds' answers differ; a failed read never stops a
+job. Smoak and other aliases are not read: their answer is "unknown".
+
 Smoak requires a fresh run ID and a one-line project, jobs summary, and rough
 length. Put a batch of jobs in one COMMAND to request a single approval.
 The first call records one paused status and returns 75 without contacting
@@ -79,13 +94,16 @@ Both lines carry: record ("fm-offload-run-v1"), event, run_id (the same on
 both lines), home (FM_HOME), task (FM_TASK_ID), project (--project, else the
 task record's project folder name), kind (--kind as given, else "kind not
 given"), mac (the target's label, e.g. stojack or smoak), decided_at_utc,
-started_at_utc and answer (the placement answer acted on; null until Firstmate
-reads one). The end line adds ended_at_utc and exit (the status this call
-returns). Times are UTC, ISO 8601 with a Z. Unknown values are null. The
-command text is never recorded. Each line is appended whole while holding a
-kernel file lock on offload-runs.lock beside the file, so a killed holder
-never leaves it stuck. A record that cannot be written prints one warning and
-never changes the job or its exit status.
+started_at_utc and answer, last on the line: the placement answer acted on,
+as one object with answer (yes, not now or unknown), reason, mac, kinds (the
+kinds read) and answers (the reader's own answers for that Mac and those
+kinds, as it gave them, or null when none were read). The end line adds
+ended_at_utc and exit (the status this call returns). Times are UTC, ISO 8601
+with a Z. Unknown values are null. The command text is never recorded. Each
+line is appended whole while holding a kernel file lock on offload-runs.lock
+beside the file, so a killed holder never leaves it stuck. A record that
+cannot be written prints one warning and never changes the job or its exit
+status.
 EOF
 }
 
@@ -129,7 +147,6 @@ if [ -z "$target" ]; then
   target=stojack-agentz
 fi
 [[ $target =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die 'target must be an SSH host alias'
-decided_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if [ -n "$device" ] || [ "${#results[@]}" -gt 0 ]; then
   [ -n "$output" ] || die '--result and --simulator require --output'
 fi
@@ -232,7 +249,7 @@ run_record_line() {
   line+=",\"project\":$(json_or_null "$record_project"),\"kind\":$(json_string "${kind:-kind not given}")"
   line+=",\"mac\":$(json_string "$label"),\"decided_at_utc\":\"$decided_at\",\"started_at_utc\":\"$2\""
   if [ "$1" = end ]; then line+=",\"ended_at_utc\":\"$3\",\"exit\":$4"; fi
-  line+=',"answer":null}'
+  line+=",\"answer\":$answer_json}"
   printf '%s' "$line"
 }
 
@@ -285,6 +302,146 @@ case "$(printf '%s' "$target" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
     require_smoak_approval "$@"
     ;;
 esac
+
+# Placement answer (see --help). The reader is run by a small driver that
+# bounds the whole read in time and reduces the reader's answers for the
+# destination and the kinds this job could be to three lines: the answer,
+# its reason, and the object the run record carries.
+read -r -d '' where_driver <<'WHERE' || :
+import json, subprocess, sys
+
+where, mac, limit, kinds = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
+
+
+def done(value, reason, answers=None):
+    reason = " ".join(str(reason).split())
+    record = {"answer": value, "reason": reason, "mac": mac, "kinds": kinds, "answers": answers}
+    sys.stdout.write("%s\n%s\n%s\n" % (value, reason, json.dumps(record, separators=(",", ":"))))
+    sys.exit(0)
+
+
+def listed(words):
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+command = [sys.executable, "-I", where, "read", "--answers", "--timeout", "%g" % max(round(limit * 0.8, 1), 0.1)]
+for kind in kinds:
+    command += ["--kind", kind]
+try:
+    run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         timeout=limit)
+except subprocess.TimeoutExpired:
+    done("unknown", "the placement reader did not answer within %g seconds" % limit)
+except OSError as error:
+    done("unknown", "the placement reader could not run (%s)" % type(error).__name__)
+if run.returncode != 0:
+    done("unknown", "the placement reader failed (exit %d)" % run.returncode)
+try:
+    given = json.loads(run.stdout.decode())["answers"]
+    assert isinstance(given, list)
+except Exception:
+    done("unknown", "the placement reader's output has no answers")
+found = []
+for kind in kinds:
+    match = [a for a in given if isinstance(a, dict) and a.get("mac") == mac and a.get("kind") == kind]
+    if len(match) != 1:
+        done("unknown", "the placement reader gave no single answer for %s %s work" % (mac, kind))
+    found.append(match[0])
+
+
+def judge(a):
+    """The answer acted on, and what the reader said."""
+    value, rule = a.get("answer"), a.get("rule")
+    said = "%s %s: %s (%s%s)" % (mac, a["kind"], value, rule, ": %s" % a["reason"] if a.get("reason") else "")
+    if value == "no":
+        return "no", said
+    if value == "yes":
+        size = a.get("size")
+        cores = size.get("cores") if isinstance(size, dict) else None
+        if isinstance(cores, bool) or not isinstance(cores, (int, float)) or not cores > 0:
+            return "unknown", said + ", counted as unknown: its size is not above 0.00 cores"
+        return "yes", said
+    if value == "not now":
+        if rule == "stale":
+            return "unknown", said + ", counted as unknown: the record is stale"
+        return "not now", said
+    return "unknown", said if value == "unknown" else said + ", counted as unknown"
+
+
+judged = [judge(a) for a in found]
+values = [value for value, _ in judged]
+if all(value == "no" for value in values):
+    rules = {}
+    for a in found:
+        rules.setdefault(str(a.get("rule")), []).append(a["kind"])
+    why = (next(iter(rules)) if len(rules) == 1
+           else "; ".join("%s (%s)" % (rule, listed(ks)) for rule, ks in rules.items()))
+    done("no", "%s is a hard no for %s: %s" % (mac, listed(kinds), why), found)
+if "unknown" in values:
+    done("unknown", "; ".join(why for value, why in judged if value == "unknown"), found)
+if len(set(values)) > 1:
+    done("unknown", "the answers differ by kind: " + "; ".join(why for _, why in judged), found)
+done(values[0], "; ".join(why for _, why in judged), found)
+WHERE
+
+# Print the kinds as a JSON array.
+json_kinds() {
+  local k sep='' out='['
+  for k in "$@"; do out+="$sep\"$k\""; sep=,; done
+  printf '%s]' "$out"
+}
+
+# The answer object for a read that never reached the reader's answers.
+unread_answer() {
+  local mac=$1
+  shift
+  answer_json="{\"answer\":\"unknown\",\"reason\":$(json_string "$where_reason"),\"mac\":$(json_or_null "$mac")"
+  answer_json+=",\"kinds\":$(json_kinds "$@"),\"answers\":null}"
+}
+
+# Usage: read_placement MAC KIND... (MAC empty: not a Mac the reader answers for).
+# Sets where_answer, where_reason and answer_json. Never fails the job.
+read_placement() {
+  local mac=$1 python=${FM_OFFLOAD_PYTHON:-python3} where=${FM_OFFLOAD_WHERE:-/Users/Shared/firstmate/where/where.py}
+  local limit=${FM_OFFLOAD_WHERE_TIMEOUT:-5} said='' value='' reason='' json=''
+  shift
+  where_answer=unknown
+  if [ -z "$mac" ]; then
+    where_reason="the placement reader does not answer for $label"
+  elif [ ! -f "$where" ]; then
+    where_reason="no placement reader at $where"
+  elif ! command -v "$python" >/dev/null 2>&1; then
+    where_reason="no $python to run the placement reader"
+  else
+    [[ $limit =~ ^[0-9]{1,2}([.][0-9]+)?$ && ! $limit =~ ^0+([.]0+)?$ ]] || limit=5
+    said=$("$python" -I -c "$where_driver" "$where" "$mac" "$limit" "$@" 2>/dev/null) || said=''
+    { IFS= read -r value; IFS= read -r reason; IFS= read -r json; } <<< "$said" || :
+    if [[ $value =~ ^(yes|no|not\ now|unknown)$ && $json == '{'*'}' ]]; then
+      where_answer=$value where_reason=$reason answer_json=$json
+      return 0
+    fi
+    where_reason='the placement reader could not be run to an answer'
+  fi
+  unread_answer "$mac" "$@"
+}
+
+label=$target
+[ "$target" != stojack-agentz ] || label=stojack
+if [ -n "$kind" ]; then kinds=("$kind"); else kinds=(tests build simulator); fi
+if [ "$target" = smoak ]; then
+  where_answer=unknown where_reason='smoak is decided by its own checks at the run'
+  unread_answer smoak "${kinds[@]}"
+else
+  [ -n "$kind" ] || printf '%s\n' 'fm-offload: no --kind given: pass --kind tests, build or simulator so placement reads that kind' >&2
+  where_mac=''
+  [ "$label" != stojack ] || where_mac=stojack
+  read_placement "$where_mac" "${kinds[@]}"
+  if [ "$where_answer" = no ]; then
+    printf 'unavailable: %s\n' "$where_reason"
+    exit 75
+  fi
+fi
+decided_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if [ -n "$output" ]; then mkdir -m 700 -- "$output" || die '--output must be a new directory'; fi
 
 # One non-PTY SSH session owns the whole job. A forced SSH wrapper can deny
@@ -432,9 +589,8 @@ REMOTE
 
 ssh_options=(-T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2
   -o ControlPath=none -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o StrictHostKeyChecking=yes)
-ssh_host=$target label=$target
+ssh_host=$target
 case "$target" in
-  stojack-agentz) label=stojack ;;
   smoak)
     ssh_host=smoak.siberian-alewife.ts.net
     ssh_options+=(-l agentz -o HostKeyAlias=smoak -o IdentitiesOnly=yes -i "$HOME/.ssh/agentz_smoak")
