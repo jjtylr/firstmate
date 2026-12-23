@@ -353,4 +353,4 @@ Filled in by item 3.
 
 ## Last good commit
 
-Item 2's commit (item 2 passes; the commit after 148c2499).
+d2d1d2b2 (item 2 passes); notes after it.
