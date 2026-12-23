@@ -433,13 +433,17 @@ fm_review_proof_problems() {
     rtask=${meta##*/}; rtask=${rtask%.meta}
     [ "$rtask" != "$task" ] || continue
     [ "$(_fm_rp_meta "$meta" review_of_task)" = "$task" ] || { [ -n "$pr" ] && [ "$(_fm_rp_meta "$meta" review_of)" = "$pr" ]; } || continue
-    jq -e --arg r "$rtask" 'any(.[]; .kind == "review" and .reviewer.task == $r)' <<< "$view" >/dev/null 2>&1 && continue
+    # Only a link line of that reviewer that names this build, and whose
+    # launch did not fail, accounts for it.
+    jq -e --arg r "$rtask" --arg t "$task" --arg pr "$pr" 'any(.[]; .kind == "review" and .reviewer.task == $r and .launch_failed == null
+      and (.builder == $t or ((.candidates // []) | index($t)) or ($pr != "" and .pr == $pr)))' <<< "$view" >/dev/null 2>&1 && continue
     fm_review_link_append "$state" "$data" "$rtask@legacy" "$(jq -cn --arg r "$rtask" --arg t "$task" --arg pr "$pr" \
       --arg h "$(_fm_rp_meta "$meta" harness)" --arg m "$(_fm_rp_meta "$meta" model)" --arg spec "$(_fm_rp_meta "$state/$task.meta" spec)" '
       def n: if . == "" or . == "default" then null else . end;
       {kind: "review", reviewer: {task: $r, harness: ($h | n), model: ($m | n)}, builder: $t, candidates: [$t], spec: ($spec | n),
        pr: ($pr | n), head: null, round: null, link: "missing", legacy: true, instructed: false,
-       why: "it started before reviews were linked, so nothing shows which head it read or that its findings were handed over; hand them over with bin/fm-session-runner.sh review \($t) <findings-file> --review \($r), or clean the worker up once they were"}')" >/dev/null || true
+       why: "it started before reviews were linked, so nothing shows which head it read or that its findings were handed over; hand them over with bin/fm-session-runner.sh review \($t) <findings-file> --review \($r), or clean the worker up once they were"}')" >/dev/null \
+      || out="${out}review $rtask@legacy by $rtask: link missing: it started before reviews were linked, and its link line could not be recorded in data/review-links.jsonl, so it blocks until that file can be written and its findings are handed over"$'\n'
   done
   view=$(fm_review_links_view "$data") || return 1
   while IFS= read -r a; do

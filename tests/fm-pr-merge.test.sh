@@ -3158,7 +3158,7 @@ test_unproven_links_block_only_their_build() {
 # blocks until firstmate hands it over.
 test_review_counts_only_for_its_build_head_and_reviewer() {
   local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant
-  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge launch-failed legacy; do
+  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge launch-failed legacy legacy-unwritable legacy-failed-launch; do
     case_dir=$(review_link_case "review-counts-$variant")
     head=$(cat "$case_dir/github-head")
     printf 'No findings.\n' > "$case_dir/findings.md"
@@ -3196,7 +3196,7 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
           [ "$variant" = clean-other-merge ] || git -C "$case_dir/wt" update-ref refs/remotes/origin/main HEAD
           git -C "$case_dir/wt" checkout -q -
           if [ "$variant" = clean-edited-merge ]; then
-            git -C "$case_dir/wt" merge -q --no-ff --no-commit side >/dev/null
+            git -C "$case_dir/wt" merge -q --no-ff --no-commit side >/dev/null 2>&1
             printf 'slipped in\n' > "$case_dir/wt/more.txt"
             git -C "$case_dir/wt" add more.txt
             git -C "$case_dir/wt" commit -q --no-edit
@@ -3232,6 +3232,28 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-old 2>&1) || fail "$variant: the handover failed: $out"
         fix_merge "$case_dir" 301
         expect_code 0 "$rc" "$variant: handed over by firstmate, it counts: $(cat "$case_dir/merge.err")" ;;
+      legacy-unwritable)
+        # The same, but its link line cannot be written: it still blocks.
+        fm_write_meta "$case_dir/state/rev-old.meta" window=fm-rev-old "worktree=$case_dir/wt" kind=scout harness=pi model=gpt-6.2 \
+          "review_of=task-x1" "review_of_task=task-x1"
+        mkdir -p "$case_dir/home/data"
+        : > "$case_dir/home/data/review-links.jsonl"
+        chmod 444 "$case_dir/home/data/review-links.jsonl"
+        fix_merge "$case_dir" 301
+        chmod 644 "$case_dir/home/data/review-links.jsonl"
+        expect_code 1 "$rc" "$variant: a review from before links whose link cannot be written blocks the merge"
+        assert_grep 'review rev-old@legacy by rev-old: link missing: it started before reviews were linked, and its link line could not be recorded' "$case_dir/merge.err" "$variant: the refusal says why"
+        grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail "$variant: the refusal is not held for the version before" ;;
+      legacy-failed-launch)
+        # A reviewer whose only link line is a launch that failed, then
+        # running anyway on the task record that names the build: it blocks.
+        review_link_line "$case_dir" rev-old@s0 proven "$head" "$pr" task-x1
+        printf '%s\n' '{"v":1,"at":2,"attempt":"rev-old@s0","event":"launch-failed","status":1}' >> "$case_dir/home/data/review-links.jsonl"
+        fm_write_meta "$case_dir/state/rev-old.meta" window=fm-rev-old "worktree=$case_dir/wt" kind=scout harness=pi model=gpt-6.2 \
+          "review_of=task-x1" "review_of_task=task-x1"
+        fix_merge "$case_dir" 301
+        expect_code 1 "$rc" "$variant: a reviewer with only a failed launch on record blocks the merge"
+        assert_grep 'review rev-old@legacy by rev-old: link missing' "$case_dir/merge.err" "$variant: the refusal says why" ;;
     esac
   done
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
