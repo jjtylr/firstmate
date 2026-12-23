@@ -5187,9 +5187,11 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   REVIEW_LINK_LINE=
   if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ]; then
     command -v jq >/dev/null 2>&1 || { echo "error: review $ID needs jq to be linked to the build it judges (bin/fm-review-proof-lib.sh); refusing to launch it unlinked" >&2; exit 1; }
-    REVIEW_LINK=$(fm_review_link_resolve "$STATE" "$DATA" review "$REVIEW_OF" "$ID" "$HARNESS" "${MODEL:-}" "${SPEC:-}" 2>/dev/null) \
-      && REVIEW_LINK=$(jq -ce '. + {instructed: (.head != null)}' <<< "$REVIEW_LINK" 2>/dev/null) \
-      || { echo "error: review $ID could not be linked to the build it judges ($REVIEW_OF); refusing to launch it unlinked" >&2; exit 1; }
+    if ! REVIEW_LINK=$(fm_review_link_resolve "$STATE" "$DATA" review "$REVIEW_OF" "$ID" "$HARNESS" "${MODEL:-}" "${SPEC:-}" 2>/dev/null) \
+      || ! REVIEW_LINK=$(jq -ce '. + {instructed: (.head != null)}' <<< "$REVIEW_LINK" 2>/dev/null); then
+      echo "error: review $ID could not be linked to the build it judges ($REVIEW_OF); refusing to launch it unlinked" >&2
+      exit 1
+    fi
     # The head is named whenever it is known, so the reviewer was told which
     # commit to read even when its build could not be proven yet.
     REVIEW_LINK_LINE=$(jq -r 'if .link == "proven" then

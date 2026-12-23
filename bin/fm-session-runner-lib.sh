@@ -3646,6 +3646,7 @@ PR: $pr}"
   if [ -n "$fix" ] && [ "$run" = 0 ]; then
     # shellcheck source=bin/fm-task-inbox-lib.sh
     declare -F fm_task_inbox_write_idempotent >/dev/null || . "$(dirname "${BASH_SOURCE[0]}")/fm-task-inbox-lib.sh"
+    # shellcheck disable=SC2016 # the backticks are literal Markdown
     if delivered=$(fm_task_inbox_write_idempotent "$state" "$id" "$(printf 'Review round %s of your build, one list from %s. Add these findings to %s under a `## Review round %s` heading, fix them in order, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n%s\n' \
       "$round" "${rattempts[*]:-the review}" "$path" "$round" "$(cat "$data/$id/review-$round.md")")" 2>/dev/null); then
       delivered=${delivered##*/}
@@ -3657,7 +3658,7 @@ PR: $pr}"
       delivery_note="; its checklist could not be written to $id's steering inbox, so firstmate is woken to send it"
     fi
   elif [ -n "$fix" ]; then
-    delivered=next-session
+    delivered='next-session'
   fi
   if [ -n "$rattempt" ]; then
     local joined=''

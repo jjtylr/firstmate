@@ -747,7 +747,7 @@ fm_fix_check_run() {
       prior=$(jq -r .attempt <<< "$prior_json") reconcile=1
     fi
   fi
-  case "${prior##*:fix-check:}" in '' | *[!0-9]*) prior= reconcile=0 ;; *) n=${prior##*:fix-check:} ;; esac
+  case "${prior##*:fix-check:}" in '' | *[!0-9]*) prior='' reconcile=0 ;; *) n=${prior##*:fix-check:} ;; esac
   prompt=$dir/$n.prompt.md
   # The paths the findings name, and what the fixes changed outside them:
   # that new scope is judged in the same check.
@@ -760,14 +760,14 @@ fm_fix_check_run() {
   fi
   # Each check is an attempt linked to this build, its head and round
   # (bin/fm-review-proof-lib.sh); a reviewer not shown distinct checks nothing.
-  local fc_attempt="$id:fix-check:$n" fc_why fc_link fc_new
+  local fc_attempt="$id:fix-check:$n" fc_why fc_link
   fc_why=$(fm_review_proof_independent "$state" "$data" "$id" "$fc_attempt" "$ph" "$pm") \
     || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's reviewer is not independent of the build: $fc_why"; return 1; }
   fc_link=$(jq -cn --arg id "$id" --arg ph "$ph" --arg pm "$pm" --arg spec "$(fm_meta_get "$meta" spec)" --arg pr "$url" --arg head "$head" --argjson round "$round" '
     def n: if . == "" then null else . end;
     {kind: "fix-check", reviewer: {task: null, harness: $ph, model: ($pm | n)}, builder: $id, candidates: [$id],
      spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null, instructed: true}') || fc_link=
-  if [ -z "$fc_link" ] || ! fc_new=$(fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link"); then
+  if [ -z "$fc_link" ] || ! fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link" >/dev/null; then
     rm -f "$diff"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"
     return 1
@@ -993,6 +993,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     printf 'Outstanding at head %s of %s:\n\n' "$head" "$url"
     printf '%s' "$open"
     [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
+    # shellcheck disable=SC2016 # the backticks are literal Markdown
     printf '\nTo accept a finding rather than have it fixed, answer this question naming each finding you accept by its id (and the part, when you accept only part), with its reason, residual risk, owner and follow-up issue; firstmate records your answer as the ruling (bin/fm-session-runner.sh fix-ruling %s, with `By: architect-%s` and `Answer-to: %s`), reading it from the Bridge. Or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
   } > "$data/$id/fix-check/escalation-$round-$fails.md"
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt= \

@@ -772,7 +772,7 @@ if [ -f "$MERGE_DATA/review-links.jsonl" ] || grep -lqx "review_of_task=$ID" "$S
       echo "error: task $ID has review evidence that is not proven, so it cannot merge:"
       while IFS= read -r review_line; do
         [ -n "$review_line" ] || continue
-        review_about=link
+        review_about='link'
         case "$review_line" in *' were never handed over '*) review_about=findings ;; esac
         if [ "$(fm_review_proof_told "$MERGE_DATA" "$(printf '%s\n' "$review_line" | awk '{ print $2 }')" "$review_about")" = 1 ]; then
           printf '  %s (its architect is told)\n' "$review_line"

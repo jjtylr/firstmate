@@ -240,12 +240,19 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
   Version-before proof (base d6adc5e4, kept in the task's private data folder): it reads a demoted record as not passed (its merge check refuses any state but pass), and reads a ruling with `by=`, `answer_to=` and eight-field entries for its link and what it excuses.
   What tried and failed: the first verdict treated a pass proven at its own head but not the current one as unproven and demoted it; it is now judged at its own `pass_head`. A full `bin/fm-lint.sh` run was stopped at firstmate's request (the Mac was overloaded); only changed files are linted.
 
+- Session 5 (review round 1, claude-opus-5-5): all 19 findings fixed in order, grouped where they were one fix, as listed under "Review round 1".
+  Tests run once each at the end and passing: `tests/fm-pr-merge.test.sh` `test_fix_check_gates_the_merge`, `test_review_links_gate_the_merge`, `test_unproven_links_block_only_their_build`, `test_review_counts_only_for_its_build_head_and_reviewer`, `test_fix_check_is_linked_and_recorded`, `test_partial_critical_is_checked`, `test_fix_check_once_per_head`, `test_new_scope_widens_the_check`, `test_a_required_review_widens_the_check`, `test_new_paths_keep_stops_levels_and_gates`, `test_two_failures_escalate_once`, `test_one_list_per_round`, `test_merge_shows_fixed_accepted_or_blocked`, `test_invalid_fix_check_answers_keep_merge_closed`, `test_fix_check_claims_one_attempt`; `tests/fm-session-runner.test.sh` `test_review_rounds`, `test_round_two_partial_fix_moves_up_a_model`, `test_round_two_fix_check`, `test_fix_check_ruling`, `test_fix_check_reads_the_builds_own_diff`, `test_fix_check_ruling_stays_with_its_round`, `test_ledger_records_quick_checks_and_review_rounds`, `test_light_critical_fix_is_checked_after_round_one`, `test_stop_only_a_plan_can_fix_asks_the_architect`; `tests/fm-fleet-ledger.test.sh` its four review tests. After the lint fixes, the two tests that drive the touched lines once more. ShellCheck on the changed files: no new warnings (`bin/fm-pr-merge.sh` keeps its untouched line-1750 warning).
+  Version-before proof (base d6adc5e4, kept in the task's private data folder): it reads a verdict-held record as not passed and due, reads a ruling with `reply=`/`reply_sum=` for its link and entries, and appends a `review.findings` beside one carrying `list`.
+  Replays rerun against this version (private data folder): both linked builds merge under the version before and are refused here; the same build run through this version merges only once the architect's answer on the Bridge names the accepted findings.
+  What tried and failed: the verdict first demoted a proven pass whose ruling had only changed scope; scope changes now block without demoting. The view first dropped a fix check's `prompt_sum`, so a cut-off verdict could not be finished; it now keeps the whole findings line. The review hold check first ran only when the links file existed, so a reviewer from before links slipped through; it now also runs when a task record names the build.
+
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
 - a3963412 - item 2 (one list, one check per head, proven escalation).
 - 1045b3f8 - item 1 quick-check gaps G1-G6.
 - e447d3fc - item 3 (Fixed, Accepted or Blocked at the merge check).
+- fc43ac5c - review round 1, R1.1 to R1.19 (plus the lint fixes after it).
 
 ## Notes for later sessions
 
