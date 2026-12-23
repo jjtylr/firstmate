@@ -15,7 +15,7 @@ The spec's item 3 is complete when items 4 to 7 are.
 
 - [x] 1. Link each review and fix check (built before, on https://github.com/jjtylr/firstmate/pull/125)
 - [x] 2. One list, one check per head, proven escalation (built before, on https://github.com/jjtylr/firstmate/pull/125)
-- [ ] 4. Read once (the re-plan's 1: causes F1.2 and F1.3)
+- [x] 4. Read once (the re-plan's 1: causes F1.2 and F1.3)
 - [ ] 5. An approval tied to its finding (the re-plan's 2: cause F1.1)
 - [ ] 6. No PR address, no handover (the re-plan's 3: cause F1.4)
 - [ ] 7. A clean merge judged by its tree (the re-plan's 4: cause F1.5)
@@ -107,6 +107,17 @@ Existing tests to run once after: `test_fix_check_once_per_head`, `test_fix_chec
 Version before: no record format changes (the same `answered` and findings lines, the same fix-check record keys); say so in the notes, naming the records checked.
 Risk: data (a wrong sum or a missed read path could block a good merge, or let a swapped answer count).
 
+Built (session 3):
+- `bin/fm-review-proof-lib.sh`: `fm_review_proof_read` reads a file once into `FM_RP_BYTES` (`$(cat; printf x)`, so trailing newlines survive) and `_fm_rp_sha256_bytes` hashes from memory; `_fm_rp_pass_why` takes the answer and ruling bytes, `_fm_rp_ruling_sum` takes the ruling bytes, `fm_review_proof_pass_at` takes the ruling bytes and reads the answer once itself (`_fm_rp_answer_read`); `fm_review_proof_verdict` reads the round's latest verdict attempt's answer and the ruling once at its start, runs the seam, and hands those bytes to both `_fm_rp_pass_why` calls, the `ruling_sum` comparison, the authority check, the accepted and named entries and the FIXED lines (awk now splits the bytes from the environment instead of `getline` from the file).
+- `bin/fm-fix-check-lib.sh`: the ruling is read once into memory before the "already passed" short-circuit, which, the scope sum and `_fm_fc_ruling` (now taking bytes) all use; the snapshot copies only `review-<round>.md`; a saved answer is read once, its sum compared from those bytes, parsed from them (`_fm_fc_answer` reads a process substitution) and the same sum recorded (`_fm_fc_findings` takes it as its 14th argument); a fresh answer is hashed, recorded, saved and parsed from the same in-memory bytes.
+- Test seam `FM_RP_SEAM_AFTER_READ` (only under `FM_TEST_SEAM=1`, as the others): right after the merge check's read and right after the restart path reads a saved answer.
+- Decision: an empty file reads as no file, because no recorded answer or ruling is empty (an empty ruling never matched the round anyway), so no presence flag is carried; a NUL byte cannot be held in a shell variable, so a file with one never matches its recorded sum and blocks.
+- Docs: the "THE VERDICT" header in `bin/fm-review-proof-lib.sh`, `fm_fix_check_run`'s header and `docs/configuration.md` "Review rounds" say the answer and ruling are read once.
+- Version before: no record changes; the answer file's bytes (`<answer>` plus one newline), the `answered` and `findings` link lines (`sum`, `prompt_sum`, `findings_sum`, `ruling_sum`, `checked`, `reviews`), the fix-check record keys and `data/<id>/fix-ruling` are written exactly as before, so origin/main reads them unchanged.
+- Results (output kept under the task's data folder, `item4/`): the new test passes at the head; at b3ab34b9, run one variant at a time (`FM_READ_ONCE_CASE`), each fails on the finding: `restart-answer` records the swapped pass (to_fix 0), `merge-answer` blocks R2.2 ("the passing answer does not hold it FIXED"), `merge-ruling` merges with R2.1 whole Fixed (exit 0, expected 1), `merge-ruling-ok` shows R2.1 "Fixed" instead of "Fixed, Accepted in part".
+  The existing tests named above passed once each at the head; ShellCheck is clean on the two changed `bin/` files and adds nothing new in the test file.
+- Tried and fixed: `assert_grep` and `assert_no_grep` in `tests/lib.sh` are fixed-string, so anchored patterns were vacuous or wrong; the test uses `assert_no_regex` for anchored absences (`'^demoted=.'`, because a cleared record keeps an empty `demoted=` line).
+
 ### 5. An approval tied to its finding
 
 What the re-plan asks: an approval records the sha256 of the finding text it approved, and the head; the merge check works that sha out again over the finding text as it is now; if they differ, the approval is void and the finding is Blocked.
@@ -193,13 +204,15 @@ Risk: none (a merge judged not clean blocks and asks for a review).
 
 - Session 1 (planning, claude-opus-5-5): read the spec, the re-plan and its ruling, the last fix check's answer and https://github.com/jjtylr/firstmate/pull/125's notes; traced the four causes in `bin/fm-review-proof-lib.sh`, `bin/fm-fix-check-lib.sh` and `bin/fm-session-runner-lib.sh`; merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, resolved as this file); wrote this plan.
 - Session 2 (planning, claude-opus-5-5): added the plan entries for items 1 and 2 (built on https://github.com/jjtylr/firstmate/pull/125), each with the tests to run once again at this build's head.
+- Session 3 (build, claude-opus-5-5): built item 4, read once; it passes its check at the head and fails it at b3ab34b9.
 
 ## Last good commit
 
-- None yet for items 4 to 7.
+- Item 4: the commit that ticks it in this file (session 3).
 
 ## Notes for later sessions
 
 - origin/main had moved past https://github.com/jjtylr/firstmate/pull/125's base (d6adc5e4) by #126 and #127; it was merged in during planning so the items build on current code (#126 touches `bin/fm-fix-check-lib.sh`).
 - The whole `tests/fm-pr-merge.test.sh` file takes more than 20 minutes; run its tests by name.
+  Running by name through `bash -c` breaks the file's `BASH_SOURCE`-relative `lib.sh` source; write the stripped file to a temporary script with `lib.sh` sourced by absolute path instead (the session-3 helper is `item4/run-one.sh` under the task's data folder: `run-one.sh <tree> <test-file> <test-name>...`, which also runs a new test against an extracted b3ab34b9 tree).
 - `tests/fm-session-runner.test.sh` `test_a_picked_account_under_the_floor_holds_the_next_session` failed on https://github.com/jjtylr/firstmate/pull/125's base too; it is not this build's.

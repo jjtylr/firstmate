@@ -756,6 +756,11 @@ fm_review_link_started() {
 #             proof (set by hand, or by the version before: run the check
 #             again), a ruling that does not verify, an excused finding with
 #             no verified ruling.
+# The merge check reads the answer and the ruling once each, into memory
+# (fm_review_proof_read), before it judges anything: each checksum is taken
+# over those bytes, and those same bytes are parsed and shown, so a file
+# replaced or withdrawn after that read changes nothing in the verdict. The
+# restart path of the fix check does the same (bin/fm-fix-check-lib.sh).
 # A record that says state=pass with no verified pass is demoted to
 # state=error with demoted=<why> (fm_review_proof_demote), so the version
 # before refuses the merge too; pass_head stays as evidence.
@@ -800,6 +805,32 @@ fm_review_link_started() {
 _fm_rp_sha256() {  # <file>
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }'
   else sha256sum "$1" 2>/dev/null | awk '{ print $1 }'; fi
+}
+
+# _fm_rp_sha256_bytes <bytes>: the sha256 of those bytes, taken from memory,
+# never by opening a file again.
+_fm_rp_sha256_bytes() {
+  printf '%s' "$1" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }'
+}
+
+# fm_review_proof_read <file>: read the file once into FM_RP_BYTES, every byte
+# but a NUL (a shell variable cannot hold one, so a file with one never
+# matches its recorded sum and blocks), and succeed; with no file, or one that
+# cannot be read, leave FM_RP_BYTES empty and fail. An empty file reads as no
+# file. Every later use of that file takes these bytes, never the file again.
+fm_review_proof_read() {
+  local b
+  FM_RP_BYTES=''
+  { b=$(cat -- "$1" && printf x); } 2>/dev/null || return 1
+  FM_RP_BYTES=${b%x}
+  [ -n "$FM_RP_BYTES" ]
+}
+
+# _fm_rp_seam_after_read: a test seam, read only under FM_TEST_SEAM=1: a
+# command run once each path has read its answer and ruling, as a writer
+# replacing or withdrawing them right after that read would.
+_fm_rp_seam_after_read() {
+  if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_RP_SEAM_AFTER_READ:-}" ]; then bash -c "$FM_RP_SEAM_AFTER_READ" || true; fi
 }
 
 # fm_review_proof_fc_set <state> <id> <key=value>...: write the fix-check
@@ -971,12 +1002,14 @@ fm_review_proof_pass_attempt() {
     [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .findings != null and .findings.error == null)] | last // empty' 2>/dev/null
 }
 
-# _fm_rp_pass_why <config> <state> <data> <id> <attempt-json> <head>: print why
-# that verdict is not a verified pass at <head>, nothing when it is one. A
-# reason that starts `scope: ` is a proven pass whose scope has changed since:
-# it no longer counts, but it is not a pass without proof.
+# _fm_rp_pass_why <config> <state> <data> <id> <attempt-json> <head>
+# <answer-bytes> <ruling-bytes>: print why that verdict is not a verified pass
+# at <head>, nothing when it is one, judging the attempt's answer and the
+# ruling by the bytes the caller read once (fm_review_proof_read; empty for
+# none). A reason that starts `scope: ` is a proven pass whose scope has
+# changed since: it no longer counts, but it is not a pass without proof.
 _fm_rp_pass_why() {
-  local state=$2 data=$3 id=$4 a=$5 head=$6 n file sum rh rm ahead why
+  local state=$2 data=$3 id=$4 a=$5 head=$6 abytes=$7 rbytes=$8 n sum rh rm ahead why
   [ -n "$a" ] || { printf 'no fix check of this round has a verdict\n'; return 0; }
   ahead=$(jq -r '.findings.head // .head // ""' <<< "$a")
   [ "$(jq -r .link <<< "$a")" = proven ] || { printf 'its latest check %s is not linked proven\n' "$(jq -r .attempt <<< "$a")"; return 0; }
@@ -987,10 +1020,9 @@ _fm_rp_pass_why() {
   why=$(fm_review_proof_independent "$state" "$data" "$id" "$(jq -r .attempt <<< "$a")" "$rh" "$rm") \
     || { printf 'its checker is not distinct: %s\n' "$why"; return 0; }
   n=$(jq -r '.attempt' <<< "$a"); n=${n##*:fix-check:}
-  file="$data/$id/fix-check/$n.answer.md"
   sum=$(jq -r '.findings.sum // ""' <<< "$a")
   [ -n "$sum" ] || { printf 'the pass at %s has no answer checksum recorded\n' "$ahead"; return 0; }
-  [ -f "$file" ] && [ "$(_fm_rp_sha256 "$file")" = "$sum" ] \
+  [ -n "$abytes" ] && [ "$(_fm_rp_sha256_bytes "$abytes")" = "$sum" ] \
     || { printf 'the answer data/%s/fix-check/%s.answer.md is not the one firstmate recorded\n' "$id" "$n"; return 0; }
   # The pass holds only for the scope its checker saw: the same findings, the
   # same ruling narrowing them (or none), the same reviews of the build, and
@@ -1000,7 +1032,7 @@ _fm_rp_pass_why() {
     || { printf 'scope: the pass at %s records no scope (the findings, ruling, reviews and prompt it judged); check again\n' "$ahead"; return 0; }
   [ "$(jq -r '.findings.findings_sum' <<< "$a")" = "$(_fm_rp_findings_sum "$data" "$id" "$(jq -r .round <<< "$a")")" ] \
     || { printf "scope: the round's findings changed after the check that passed at %s\n" "$ahead"; return 0; }
-  [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$data" "$id")" ] \
+  [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$id" "$rbytes")" ] \
     || { printf 'scope: the ruling that narrows the check changed after the check that passed at %s; check again\n' "$ahead"; return 0; }
   [ "$(jq -r '.findings.reviews' <<< "$a")" = "$(fm_review_proof_review_set "$data" "$id")" ] \
     || { printf 'scope: a review of the build was asked for after the check that passed at %s (%s); its findings must be handed over and checked\n' "$ahead" "$(fm_review_proof_review_set "$data" "$id")"; return 0; }
@@ -1031,24 +1063,38 @@ fm_review_proof_open_reviews() {
     and (.builder == $b or ((.candidates // []) | index($b))) and .findings == null) | .attempt] | join(" ")' 2>/dev/null
 }
 
-# _fm_rp_ruling_sum <state> <data> <id>: the sha256 of the ruling that holds for
-# the current check (its round and base), or nothing when none does.
+# _fm_rp_ruling_sum <state> <id> <ruling-bytes>: the sha256 of the ruling, as
+# read once (fm_review_proof_read), when it holds for the current check (its
+# round and base), or nothing when none does.
 _fm_rp_ruling_sum() {
-  local f="$2/$3/fix-ruling" round
-  [ -f "$f" ] || return 0
-  round=$(fm_review_proof_fc_get "$1" "$3" round)
-  [ "$(sed -n 's/^round=//p' "$f" | head -n 1)" = "${round:-2}" ] || return 0
-  [ "$(sed -n 's/^base=//p' "$f" | head -n 1)" = "$(fm_review_proof_fc_get "$1" "$3" base)" ] || return 0
-  _fm_rp_sha256 "$f"
+  local round
+  [ -n "$3" ] || return 0
+  round=$(fm_review_proof_fc_get "$1" "$2" round)
+  [ "$(printf '%s\n' "$3" | sed -n 's/^round=//p' | head -n 1)" = "${round:-2}" ] || return 0
+  [ "$(printf '%s\n' "$3" | sed -n 's/^base=//p' | head -n 1)" = "$(fm_review_proof_fc_get "$1" "$2" base)" ] || return 0
+  _fm_rp_sha256_bytes "$3"
 }
 
-# fm_review_proof_pass_at <config> <state> <data> <id> <head>: succeed when the
-# round's latest verdict is a verified pass at <head>.
+# _fm_rp_answer_read <data> <id> <attempt-json>: read that attempt's answer
+# file once into FM_RP_BYTES (empty when there is none).
+_fm_rp_answer_read() {
+  local n
+  FM_RP_BYTES=''
+  [ -n "$3" ] || return 0
+  n=$(jq -r '.attempt' <<< "$3"); n=${n##*:fix-check:}
+  case "$n" in '' | *[!0-9]*) return 0 ;; esac
+  fm_review_proof_read "$1/$2/fix-check/$n.answer.md" || true
+}
+
+# fm_review_proof_pass_at <config> <state> <data> <id> <head> <ruling-bytes>:
+# succeed when the round's latest verdict is a verified pass at <head>, with
+# the ruling as the caller read it once; the answer is read once here.
 fm_review_proof_pass_at() {
   local round a
   round=$(fm_review_proof_fc_get "$2" "$4" round)
   a=$(fm_review_proof_pass_attempt "$2" "$3" "$4" "${round:-2}")
-  [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5")" ]
+  _fm_rp_answer_read "$3" "$4" "$a"
+  [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5" "$FM_RP_BYTES" "${6:-}")" ]
 }
 
 # fm_review_proof_verdict <config> <state> <data> <id> <meta> <pr-url> <head>:
@@ -1058,7 +1104,7 @@ fm_review_proof_pass_at() {
 # no verified pass, `UNPROVEN-PASS: <why>`. Exit 0 clear, 1 blocked.
 fm_review_proof_verdict() {
   local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head=$7
-  local round base st findings a pass_why='' answer='' rfile rtext rwhy='' accepted='' n out
+  local round base st findings a pass_why='' answer='' abytes rtext rwhy='' accepted='' out
   [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ] || { printf 'VERDICT: clear\n'; return 0; }
   round=$(fm_review_proof_fc_get "$state" "$id" round); round=${round:-2}
   base=$(fm_review_proof_fc_get "$state" "$id" base)
@@ -1068,16 +1114,20 @@ fm_review_proof_verdict() {
     printf 'R%s\tBlocked\tdata/%s/review-%s.md lists no critical finding to judge\nVERDICT: blocked\n' "$round" "$id" "$round"
     return 1
   fi
+  # The answer and the ruling, read once each: everything below judges and
+  # shows these bytes, never the files again.
+  a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
+  _fm_rp_answer_read "$data" "$id" "$a"
+  abytes=$FM_RP_BYTES
+  fm_review_proof_read "$data/$id/fix-ruling" || true
+  rtext=$FM_RP_BYTES
+  _fm_rp_seam_after_read
   if [ -z "$head" ]; then
     pass_why="the pull request's head could not be read"
   else
-    a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
-    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head" "$abytes" "$rtext")
     pass_why=${pass_why#scope: }
-    if [ -z "$pass_why" ]; then
-      n=$(jq -r .attempt <<< "$a"); n=${n##*:fix-check:}
-      answer="$data/$id/fix-check/$n.answer.md"
-    fi
+    [ -n "$pass_why" ] || answer=$abytes
   fi
   case "$st" in
     stopped) pass_why="the check stopped after its second failure${pass_why:+ ($pass_why)}" ;;
@@ -1087,9 +1137,7 @@ fm_review_proof_verdict() {
   # The ruling.
   local why_file
   why_file=$(mktemp "${TMPDIR:-/tmp}/fm-ruling-why.XXXXXX") || why_file=/dev/null
-  rfile="$data/$id/fix-ruling"
-  if [ -f "$rfile" ]; then
-    rtext=$(cat "$rfile")
+  if [ -n "$rtext" ]; then
     if [ "$(printf '%s\n' "$rtext" | sed -n 's/^round=//p' | head -n 1)" != "$round" ] \
       || [ "$(printf '%s\n' "$rtext" | sed -n 's/^base=//p' | head -n 1)" != "$base" ]; then
       rwhy='the ruling on file was given for another round or base'
@@ -1099,7 +1147,7 @@ fm_review_proof_verdict() {
       else
         rwhy='the ruling on file was not recorded by firstmate'
       fi
-    elif [ "$(_fm_rp_sha256 "$rfile")" != "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
+    elif [ "$(_fm_rp_sha256_bytes "$rtext")" != "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
       rwhy='the ruling on file is not the one firstmate recorded (planted or edited after)'
     elif ! fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext" > "$why_file" 2>&1; then
       rwhy="the ruling does not verify: $(cat "$why_file")"
@@ -1112,14 +1160,15 @@ fm_review_proof_verdict() {
     fi
   fi
   [ "$why_file" = /dev/null ] || rm -f "$why_file"
-  out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_ALL=$(sed -n 's/^entry=//p' "$rfile" 2>/dev/null) \
+  out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_ALL=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p') \
     FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer awk -F '\t' '
     BEGIN {
       n = split(ENVIRON["FM_RP_ACCEPTED"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = (e[2] == "deferred" ? "deferred to " e[3] : "settled (" e[3] ")") "; risk: " e[6] "; owner: " e[7] "; follow-up: " e[8] } }
       n = split(ENVIRON["FM_RP_ALL"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { named[e[1]] = 1; npart[e[1]] = e[4] } }
-      if (ENVIRON["FM_RP_ANSWER"] != "") while ((getline l < ENVIRON["FM_RP_ANSWER"]) > 0) if (l ~ /^R[0-9]+\.[0-9]+: FIXED$/) { sub(/: FIXED$/, "", l); fixed[l] = 1 }
+      n = split(ENVIRON["FM_RP_ANSWER"], a, "\n")
+      for (i = 1; i <= n; i++) { l = a[i]; if (l ~ /^R[0-9]+\.[0-9]+: FIXED$/) { sub(/: FIXED$/, "", l); fixed[l] = 1 } }
       pw = ENVIRON["FM_RP_PASS_WHY"]; rw = ENVIRON["FM_RP_RULING_WHY"]
       m = split(ENVIRON["FM_RP_FINDINGS"], f, "\n")
       for (i = 1; i <= m; i++) {
@@ -1142,8 +1191,7 @@ fm_review_proof_verdict() {
   # A record that says pass is judged at its own pass_head: a pass that is
   # proven there but not at the current head still holds for that head.
   if [ "$st" = pass ]; then
-    a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
-    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)" "$abytes" "$rtext")
     [ -z "$pass_why" ] || [ "${pass_why#scope: }" != "$pass_why" ] || printf 'UNPROVEN-PASS: %s\n' "$pass_why"
   fi
   [ "${out##*$'\n'}" = 'VERDICT: clear' ]

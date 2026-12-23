@@ -414,16 +414,16 @@ fm_fix_check_rule() {
     "$(_fm_fc_excused "$(printf '%s\n' "$parsed" | sed -n 's/^entry=//p')")" "$grant"
 }
 
-# _fm_fc_ruling <state> <data> <id>: the stored ruling for the current check,
-# its link on the first line and its entries after; nothing when none is
-# stored or it was given for another round or base.
+# _fm_fc_ruling <state> <id> <ruling-bytes>: the stored ruling, as read once
+# (fm_review_proof_read), for the current check, its link on the first line
+# and its entries after; nothing when none is stored or it was given for
+# another round or base.
 _fm_fc_ruling() {
-  local file=$2/$3/fix-ruling
-  [ -f "$file" ] || return 0
-  [ "$(sed -n 's/^round=//p' "$file" | head -n 1)" = "$(fm_fix_check_round "$1" "$3")" ] || return 0
-  [ "$(sed -n 's/^base=//p' "$file" | head -n 1)" = "$(fm_fix_check_get "$1" "$3" base)" ] || return 0
-  sed -n 's/^ruling=//p' "$file" | head -n 1
-  sed -n 's/^entry=//p' "$file"
+  [ -n "$3" ] || return 0
+  [ "$(printf '%s\n' "$3" | sed -n 's/^round=//p' | head -n 1)" = "$(fm_fix_check_round "$1" "$2")" ] || return 0
+  [ "$(printf '%s\n' "$3" | sed -n 's/^base=//p' | head -n 1)" = "$(fm_fix_check_get "$1" "$2" base)" ] || return 0
+  printf '%s\n' "$3" | sed -n 's/^ruling=//p' | head -n 1
+  printf '%s\n' "$3" | sed -n 's/^entry=//p'
 }
 
 # _fm_fc_excused <entries>: one line naming what a ruling excuses.
@@ -651,11 +651,13 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 
 # fm_fix_check_run <config> <state> <data> <meta> <id> <now>: run one fix
 # check and act on it. Prints what it decided; returns 1 when the check could
-# not run or the build is already stopped. The round's findings and the
-# ruling are read once, into a private copy, and the prompt, the findings
-# and ruling checksums kept with its verdict, the paths it names and its last
-# finding number all come from those same bytes, so a file changed while the
-# check runs cannot make the recorded scope differ from the one judged.
+# not run or the build is already stopped. The round's findings are read
+# once, into a private copy, and the ruling and a saved answer once, into
+# memory; the prompt, the findings and ruling checksums kept with its verdict,
+# the paths it names, its last finding number, the answer it parses and the
+# answer checksum it records all come from those same bytes, so a file
+# changed or withdrawn after it was read cannot make the recorded verdict or
+# scope differ from the one judged.
 fm_fix_check_run() {
   local snap rc=0
   snap=$(mktemp -d "${TMPDIR:-/tmp}/fm-fix-check-read.XXXXXX") || { echo "error: no temporary folder to read $5's findings into" >&2; return 1; }
@@ -665,16 +667,13 @@ fm_fix_check_run() {
   return "$rc"
 }
 
-_fm_fc_snapshot() {  # <data> <id> <round>: copy the findings and the ruling into $FM_FC_SNAP once
-  local f
-  for f in "review-$3.md" fix-ruling; do
-    [ ! -f "$1/$2/$f" ] || cp -p "$1/$2/$f" "$FM_FC_SNAP/$2/$f" || return 1
-  done
+_fm_fc_snapshot() {  # <data> <id> <round>: copy the findings into $FM_FC_SNAP once (the ruling is read once into memory)
+  [ ! -f "$1/$2/review-$3.md" ] || cp -p "$1/$2/review-$3.md" "$FM_FC_SNAP/$2/review-$3.md"
 }
 
 _fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 read
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size rbytes abytes
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
     return 1
@@ -691,9 +690,14 @@ _fm_fix_check_run() {
   head=$(fm_run_timed 60 gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
   printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' && [[ "$head" != *$'\n'* ]] \
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "the head of $url could not be read from the forge"; return 1; }
+  # The ruling is read once, into memory (bin/fm-review-proof-lib.sh "THE
+  # VERDICT"): the pass below, the scope kept with the verdict and what the
+  # ruling excuses all take these bytes, never the file again.
+  fm_review_proof_read "$data/$id/fix-ruling" || true
+  rbytes=$FM_RP_BYTES
   # A pass holds for its head only with its proof (bin/fm-review-proof-lib.sh
   # "THE VERDICT"); one set by hand, or by the version before, is checked again.
-  if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ] && fm_review_proof_pass_at "$config" "$state" "$data" "$id" "$head"; then
+  if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ] && fm_review_proof_pass_at "$config" "$state" "$data" "$id" "$head" "$rbytes"; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: already passed at %s\n' "$head"
     return 0
@@ -703,7 +707,7 @@ _fm_fix_check_run() {
     printf 'error: the fix check already failed at %s; push the next fixes before checking again\n' "$head" >&2
     return 1
   fi
-  _fm_fc_snapshot "$data" "$id" "$round" || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md and its ruling could not be read"; return 1; }
+  _fm_fc_snapshot "$data" "$id" "$round" || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md could not be read"; return 1; }
   read=$FM_FC_SNAP
   findings=$(fm_fix_check_findings "$read" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
@@ -716,10 +720,10 @@ _fm_fix_check_run() {
   # "findings"): the round's findings, and the ruling narrowing them.
   local scope_fsum scope_rsum
   scope_fsum=$(_fm_rp_findings_sum "$read" "$id" "$round")
-  scope_rsum=$(_fm_rp_ruling_sum "$state" "$read" "$id")
+  scope_rsum=$(_fm_rp_ruling_sum "$state" "$id" "$rbytes")
   # A ruling ("A RULING" above) takes out what it excuses whole, and notes the
   # part it excuses of the rest.
-  ruling=$(_fm_fc_ruling "$state" "$read" "$id")
+  ruling=$(_fm_fc_ruling "$state" "$id" "$rbytes")
   link='' entries='' excused='' notes=''
   if [ -n "$ruling" ]; then
     link=${ruling%%$'\n'*}
@@ -850,8 +854,10 @@ _fm_fix_check_run() {
   if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_FC_SEAM_AFTER_READ:-}" ]; then bash -c "$FM_FC_SEAM_AFTER_READ"; fi
   # An answer is used again only when firstmate recorded its sum, and the sum
   # of the prompt it answers, before saving it, and both still match: an
-  # answer file put there any other way is never taken.
-  local psum asum tmp_answer recorded
+  # answer file put there any other way is never taken. The answer is read
+  # once, into memory: its sum is compared, parsed and recorded from those
+  # bytes, never from the file again.
+  local psum asum='' tmp_answer recorded
   psum=$(_fm_rp_sha256 "$prompt")
   if [ "$reconcile" = 1 ]; then
     recorded=$(jq -c '.findings' <<< "$prior_json")
@@ -860,7 +866,14 @@ _fm_fix_check_run() {
   else
     recorded=
   fi
-  if [ -n "$recorded" ] && [ -f "$dir/$n.answer.md" ] && [ "$(jq -r '.sum // ""' <<< "$recorded")" = "$(_fm_rp_sha256 "$dir/$n.answer.md")" ] \
+  abytes=''
+  if [ -n "$recorded" ]; then
+    fm_review_proof_read "$dir/$n.answer.md" || true
+    abytes=$FM_RP_BYTES
+    _fm_rp_seam_after_read
+    asum=$(_fm_rp_sha256_bytes "$abytes")
+  fi
+  if [ -n "$recorded" ] && [ -n "$abytes" ] && [ "$(jq -r '.sum // ""' <<< "$recorded")" = "$asum" ] \
     && [ "$(jq -r '.prompt_sum // ""' <<< "$recorded")" = "$psum" ] \
     && { [ "$reconcile" = 1 ] || [ "$(jq -r '.profile // ""' <<< "$recorded")" = "$ph/$pm" ]; }; then
     adopt=1
@@ -875,8 +888,9 @@ _fm_fix_check_run() {
       || { _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "$FM_SR_CHECK_WHY"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
     answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
     tmp_answer=$(mktemp "$dir/.answer.XXXXXX") || { "${finish[@]}" _fm_fc_error "$state" "$id" 'no temporary file for the answer'; return 1; }
-    printf '%s\n' "$answer" > "$tmp_answer"
-    asum=$(_fm_rp_sha256 "$tmp_answer")
+    abytes="$answer"$'\n'
+    printf '%s' "$abytes" > "$tmp_answer"
+    asum=$(_fm_rp_sha256_bytes "$abytes")
     if ! fm_review_link_append "$state" "$data" "$fc_attempt" "$(jq -cn --arg s "$asum" --arg p "$psum" --arg pf "$ph/$pm" '{sum: $s, prompt_sum: $p, profile: $pf}')" answered >/dev/null \
       || ! mv -f "$tmp_answer" "$dir/$n.answer.md"; then
       rm -f "$tmp_answer"
@@ -891,7 +905,7 @@ _fm_fix_check_run() {
     } > "$dir/$n.excused.md"
     excused=" Excused, not fixed, by the ruling at $link: $excused."
   fi
-  if [ "$rc" != 0 ] || ! parsed=$(FM_FC_LAST=$last _fm_fc_answer "$findings" "$dir/$n.answer.md" "$scope"); then
+  if [ "$rc" != 0 ] || ! parsed=$(FM_FC_LAST=$last _fm_fc_answer "$findings" <(printf '%s' "$abytes") "$scope"); then
     _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "the answer was not one line per finding and a VERDICT line (exit $rc)"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
@@ -904,7 +918,7 @@ _fm_fix_check_run() {
       || _fm_fc_findings_ledger "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
   else
     _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum" \
-      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)" "$(fm_review_proof_review_set "$data" "$id")"
+      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)" "$(fm_review_proof_review_set "$data" "$id")" "$asum"
   fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
@@ -964,11 +978,13 @@ _fm_fc_answer() {
 }
 
 # _fm_fc_findings <state> <data> <id> <attempt> <round> <head> <still-open>
-# <checked> [prompt-sum findings-sum ruling-sum checked-ids reviews]: one check's verdict as its attempt's findings line and one
-# review.findings record of kind fix-check.
+# <checked> <prompt-sum> <findings-sum> <ruling-sum> <checked-ids> <reviews>
+# <answer-sum>: one check's verdict as its attempt's findings line and one
+# review.findings record of kind fix-check. The answer's sum is the one taken
+# over the bytes that were parsed, never the saved file hashed again.
 _fm_fc_findings() {
   fm_review_link_append "$1" "$2" "$4" \
-    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" --arg psum "${9:-}" \
+    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "${14}" --arg psum "${9:-}" \
       --arg fsum "${10:-}" --arg rsum "${11:-}" --arg checked "${12:-}" --arg reviews "${13:-}" \
       '{round: $round, to_fix: $k, head: $head, sum: $sum} + (if $psum == "" then {} else {prompt_sum: $psum} end)
        + (if $fsum == "" then {} else {findings_sum: $fsum, ruling_sum: $rsum, checked: ($checked | split(" ") | map(select(. != ""))), reviews: $reviews} end)')" findings >/dev/null \

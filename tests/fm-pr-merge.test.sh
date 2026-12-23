@@ -3509,6 +3509,129 @@ test_fix_check_hashes_what_it_judged() {
   pass "a fix check reads its findings and ruling once, and the checksums it keeps are of the bytes the checker judged"
 }
 
+# read_once_swap <case_dir> <file> <command>: arrange for <command> to run
+# once, right after the first read of <file> that hashes it. Two triggers
+# share one marker, so the swap happens once whichever fires first: a shasum
+# stand-in first on the case's PATH, which runs the command after hashing
+# <file> by name (a version that takes its checksum from the file and then
+# opens it again sees the file swapped between those reads), and the test
+# seam FM_RP_SEAM_AFTER_READ, run right after a version that reads once has
+# read it (its checksum is taken from memory, so the stand-in never sees the
+# file named). Undo it with read_once_unswap.
+read_once_swap() {
+  local real
+  real=$(PATH=$BASE_PATH command -v shasum) || fail 'the real shasum was not found'
+  rm -f "$1/swapped"
+  printf '#!/usr/bin/env bash\n[ -e %q ] && exit 0\ntouch %q\n%s\n' "$1/swapped" "$1/swapped" "$3" > "$1/swap-once"
+  # shellcheck disable=SC2016 # the stand-in's own "$@" and $? expand when it runs
+  printf '#!/usr/bin/env bash\n%q "$@"\nrc=$?\nfor a in "$@"; do [ "$a" != %q ] || %q; done\nexit "$rc"\n' "$real" "$2" "$1/swap-once" > "$1/fakebin/shasum"
+  chmod +x "$1/swap-once" "$1/fakebin/shasum"
+}
+read_once_unswap() { rm -f "$1/fakebin/shasum" "$1/swap-once"; }
+
+# Item 4 of ripplez #1249's second build (the re-plan's "read once"): the
+# restarted fix check and the merge check each read the answer and the ruling
+# once, and judge only those bytes. Right after that read the answer is
+# replaced, or the ruling withdrawn; the result follows the bytes that were
+# read and verified, and a partial pass never becomes a whole Fixed.
+# FM_READ_ONCE_CASE=<variant> runs one variant alone.
+test_answer_and_ruling_are_read_once() {
+  local case_dir out rc variant ruling answer_file rfile
+  local two_fail=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  local two_pass=$'R2.1: FIXED\nR2.2: FIXED\nVERDICT: pass'
+  for variant in restart-answer merge-answer merge-ruling merge-ruling-ok; do
+    [ -z "${FM_READ_ONCE_CASE:-}" ] || [ "$FM_READ_ONCE_CASE" = "$variant" ] || continue
+    if [ "$variant" = restart-answer ]; then
+      # A check cut off after its failing answer was recorded and saved.
+      case_dir=$(fix_case "read-once-$variant" conversation "$FIX_FAIL")
+      fix_push "$case_dir" 'count each piece once'
+      touch "$case_dir/answers/1.hold"
+      fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
+      out=$(fix_check_held_pid "$case_dir")
+      kill -9 "$out" 2>/dev/null || true
+      wait 2>/dev/null || true
+      rm -f "$case_dir/answers/1.hold"
+      answer_file=$case_dir/home/data/task-x1/fix-check/1.answer.md
+      printf '%s\n' "$FIX_FAIL" > "$answer_file"
+      jq -cn --arg s "$(sha256_of "$answer_file")" --arg p "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.prompt.md")" \
+        '{v: 1, at: 2, attempt: "task-x1:fix-check:1", event: "answered", sum: $s, prompt_sum: $p, profile: "pi/openai-codex/gpt-6.2-sol"}' \
+        >> "$case_dir/home/data/review-links.jsonl"
+      # The restart; right after its one read, the answer becomes a pass.
+      read_once_swap "$case_dir" "$answer_file" "printf '%s\n' $(printf '%q' "$FIX_PASS") > $(printf '%q' "$answer_file")"
+      out=$(FM_TEST_SEAM=1 FM_RP_SEAM_AFTER_READ="$case_dir/swap-once" fix_runner "$case_dir" fix-check task-x1 2>&1) || true
+      read_once_unswap "$case_dir"
+      assert_present "$case_dir/swapped" "$variant: the answer was swapped after it was read"
+      assert_grep 'R2.1: FIXED' "$answer_file" "$variant: the answer file now holds a pass"
+      assert_equals 1 "$(cat "$case_dir/answers.n")" "$variant: the recorded answer is used, the checker not asked again"
+      assert_equals 1 "$(jq -sr '[.[] | select(.event == "findings" and .attempt == "task-x1:fix-check:1")] | last | .to_fix' "$case_dir/home/data/review-links.jsonl")" \
+        "$variant: the verdict recorded is the fail that was read and verified, not the swapped pass: $out"
+      assert_no_regex '^pass_head=.' "$case_dir/state/task-x1.fix-check" "$variant: no pass is recorded"
+      fix_merge "$case_dir" 301
+      expect_code 1 "$rc" "$variant: the merge is refused"
+      continue
+    fi
+    # Two failed checks stop the build; the architect accepts part of R2.1
+    # on the Bridge and firstmate records it; a third check passes the rest.
+    case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
+      fix_case "read-once-$variant" conversation "$two_fail" "$two_fail" "$two_pass")
+    board_ask_stub "$case_dir"
+    fake_bridge "$case_dir"
+    fix_push "$case_dir" 'count each piece once'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the first failed check is not an error"
+    fix_push "$case_dir" 'count a resumed piece once too'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the second failed check is not an error"
+    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1 PART: the resume path\nSettled by the lock change; fix the rest.'
+    ruling=$case_dir/ruling.md
+    printf '%s\n' 'Ruling: https://github.com/acme/widgets/issues/77#issuecomment-9' 'By: architect-widgets' 'Answer-to: fixcheck-task-x1-r2-2' \
+      'R2.1 | settled abc123 | part: the resume path | the lock change covers it | risk: a resume can still miss a piece | owner: widgets team | follow-up: https://issues.example/acme/widgets/91' \
+      > "$ruling"
+    out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "$variant: the ruling was refused: $out"
+    fix_push "$case_dir" 'release reservations'
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the third check did not pass: $out"
+    answer_file=$case_dir/home/data/task-x1/fix-check/3.answer.md
+    rfile=$case_dir/home/data/task-x1/fix-ruling
+    [ -f "$answer_file" ] && [ -f "$rfile" ] || fail "$variant: the pass's answer or the ruling is missing"
+    case "$variant" in
+      merge-answer)
+        # Right after the merge check's one read, the answer drops R2.2.
+        read_once_swap "$case_dir" "$answer_file" "printf 'R2.1: FIXED\nVERDICT: pass\n' > $(printf '%q' "$answer_file")"
+        FM_TEST_SEAM=1 FM_RP_SEAM_AFTER_READ="$case_dir/swap-once" fix_merge "$case_dir" 301
+        read_once_unswap "$case_dir"
+        assert_present "$case_dir/swapped" "$variant: the answer was swapped after it was read"
+        assert_no_grep 'R2.2: FIXED' "$answer_file" "$variant: the answer file no longer holds R2.2"
+        expect_code 0 "$rc" "$variant: the verdict follows the answer that was read and verified: $(cat "$case_dir/merge.err")"
+        assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed\t' "$variant: R2.2 is Fixed from the verified bytes"
+        assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tFixed, Accepted in part\t' "$variant: R2.1 is fixed with its part accepted"
+        assert_no_regex '^demoted=.' "$case_dir/state/task-x1.fix-check" "$variant: the verified pass is not demoted" ;;
+      merge-ruling)
+        # The ruling does not verify (the Bridge cannot be read), so R2.1's
+        # accepted part is not accepted; right after the read it is withdrawn.
+        fake_bridge_stop "$case_dir"
+        read_once_swap "$case_dir" "$rfile" "rm -f $(printf '%q' "$rfile")"
+        FM_TEST_SEAM=1 FM_RP_SEAM_AFTER_READ="$case_dir/swap-once" fix_merge "$case_dir" 301
+        read_once_unswap "$case_dir"
+        assert_present "$case_dir/swapped" "$variant: the ruling was withdrawn after it was read"
+        assert_absent "$rfile" "$variant: the ruling file is gone"
+        expect_code 1 "$rc" "$variant: a partial pass under a ruling that does not verify never becomes a whole Fixed"
+        assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\tfixed but for the part the resume path, which the ruling does not verify' \
+          "$variant: R2.1 stays Blocked for its part"
+        assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed\t' "$variant: R2.2 is Fixed" ;;
+      merge-ruling-ok)
+        # The ruling verifies; right after the read it is withdrawn.
+        read_once_swap "$case_dir" "$rfile" "rm -f $(printf '%q' "$rfile")"
+        FM_TEST_SEAM=1 FM_RP_SEAM_AFTER_READ="$case_dir/swap-once" fix_merge "$case_dir" 301
+        read_once_unswap "$case_dir"
+        assert_present "$case_dir/swapped" "$variant: the ruling was withdrawn after it was read"
+        assert_absent "$rfile" "$variant: the ruling file is gone"
+        expect_code 0 "$rc" "$variant: the ruling read and verified holds: $(cat "$case_dir/merge.err")"
+        assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tFixed, Accepted in part\tfixed by the pass at this head; accepted in part (the resume path)' \
+          "$variant: R2.1 is Fixed, Accepted in part from the bytes read, never a whole Fixed" ;;
+    esac
+    fake_bridge_stop "$case_dir"
+  done
+  pass "the restarted fix check and the merge check read the answer and the ruling once and judge only those bytes: a swapped answer or a withdrawn ruling after that read changes nothing"
+}
+
 # A handover lifts a build's hold only once nothing keeps the build back:
 # with its fix check required, only when the full verdict at the pull
 # request's head is clear. The pair differs in one fact, whether the pull
@@ -7251,6 +7374,7 @@ test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head
 test_fix_check_hashes_what_it_judged
+test_answer_and_ruling_are_read_once
 test_handover_lifts_a_hold_only_on_a_clear_verdict
 test_new_scope_widens_the_check
 test_a_required_review_widens_the_check
