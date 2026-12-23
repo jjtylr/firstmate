@@ -3448,21 +3448,37 @@ fm_wake_covered_rows_locked() {  # <rows-file> <coverage-file> [<cutoff>]
   ' "$FM_WAKE_QUEUE"
 }
 
-# The identity of the current branch grant: the owner's generation and a
-# checksum of its row-task record (which names every granted row and the
-# outcome-store tail at publication), so a republished identical grant keeps
-# it, an acknowledgement consuming part of the row list keeps it, and any other
-# grant (another turn's rows, a new owner) does not. The branch drain prints it in its acknowledgement command, and the
-# acknowledgement consumes nothing unless the grant is still that one.
-# Callers hold the queue lock; non-zero when there is no complete grant.
+# The grant value bin/fm-wake-grant.sh publish wrote into a row-task record's
+# header (its fourth field: 32 lowercase hex characters, fresh for every
+# publication). Prints it; non-zero when the record has none.
+fm_wake_branch_grant_nonce() {  # <row-tasks-file>
+  local nonce
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  nonce=$(awk -F '\t' 'NR == 1 && NF == 4 && $1 == "fm-branch-grant-tasks-v1" && $4 ~ /^[0-9a-f]+$/ && length($4) == 32 { print $4 } { exit }' "$1" 2>/dev/null) || return 1
+  [ -n "$nonce" ] || return 1
+  printf '%s\n' "$nonce"
+}
+
+# The identity of the current branch grant: the owner's generation, the grant
+# value its publication minted (never reused) and a checksum of its row-task
+# record (which names every granted row and the outcome-store tail at
+# publication). An identical live republish keeps the record and so the token,
+# and an acknowledgement consuming part of the row list keeps it; any other
+# publication - another turn's rows, a new owner, or the same rows published
+# again after a release - mints a new value and so a new token. The branch
+# drain prints it in its acknowledgement command, and the acknowledgement
+# consumes nothing unless the grant is still that one publication.
+# Callers hold the queue lock; non-zero when there is no complete grant, or the
+# record carries no grant value (then no acknowledgement can name it).
 fm_wake_branch_grant_token_locked() {  # <row-tasks-file> <owner-file>
-  local generation sum
+  local generation nonce sum
   [ -f "$1" ] && [ -f "$2" ] && [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
   [ "$(sed -n '1p' "$2" 2>/dev/null)" = fm-branch-eligible-owner-v1 ] || return 1
   generation=$(sed -n '4p' "$2" 2>/dev/null) || return 1
   case "$generation" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  nonce=$(fm_wake_branch_grant_nonce "$1") || return 1
   sum=$(cksum < "$1" | awk '{ print $1 "-" $2 }') || return 1
-  printf '%s.%s\n' "$generation" "$sum"
+  printf '%s.%s.%s\n' "$generation" "$nonce" "$sum"
 }
 
 # Drop coverage lines whose row is no longer queued, so the index never

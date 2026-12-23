@@ -348,6 +348,61 @@ test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row() {
   pass "a branch acknowledgement consumes nothing under another grant, and only the whole rows it read as bound"
 }
 
+# A grant republished under the same generation with the same sequence, task
+# and outcome-store tail is still another publication: an acknowledgement
+# printed under the first consumes nothing under the second, even once the
+# second's row is bound; the second's own acknowledgement consumes it once.
+test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant() {
+  local dir rc=0 ack_a ack_b token_a token_b token_again
+  dir=$(make_case ack-republished)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed: $(cat "$dir/branch.err")"
+  ack_a=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  token_a=$(printf '%s\n' "$ack_a" | sed -n 's/.*--grant \([^ ]*\).*/\1/p')
+  [ -n "$token_a" ] || fail "grant A's acknowledgement names no grant: $ack_a"
+
+  # An identical live republish (no release between) is the same publication.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha || fail "fixture: identical republish failed"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed: $(cat "$dir/branch.err")"
+  token_again=$(sed -n 's/^WAKE_ACK_REQUIRED: .* --grant \([^ ]*\).*/\1/p' "$dir/branch.err")
+  [ "$token_again" = "$token_a" ] || fail "an identical live republish changed the grant token ($token_a -> $token_again)"
+
+  # Grant B: released, a different alpha alert reuses sequence 1, published again.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  awk -F '\t' -v OFS='\t' '$2 == 1 { $5 = "signal: alpha (a different alert)" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" || fail "fixture: replacing the row failed"
+  mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: replacing the row failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha || fail "fixture: grant B publication failed"
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled under B" >/dev/null || fail "the report under B failed"
+
+  # shellcheck disable=SC2086 # Grant A's printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ack_a 2> "$dir/ack.err" || rc=$?
+  expect_code 1 "$rc" "grant A's acknowledgement must be refused under grant B"
+  assert_contains "$(cat "$dir/ack.err")" "no longer current" "the refusal must say the grant changed"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "grant A's acknowledgement consumed grant B's row"
+  [ -n "$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1)" ] || fail "grant B's row is no longer bound after the refusal"
+
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain under B failed: $(cat "$dir/branch.err")"
+  ack_b=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  token_b=$(printf '%s\n' "$ack_b" | sed -n 's/.*--grant \([^ ]*\).*/\1/p')
+  [ -n "$token_b" ] && [ "$token_b" != "$token_a" ] || fail "grants A and B carry the same token ($token_a)"
+  rc=0
+  # shellcheck disable=SC2086 # Grant B's printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ack_b 2> "$dir/ack.err" || rc=$?
+  expect_code 0 "$rc" "grant B's own acknowledgement must succeed: $(cat "$dir/ack.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "grant B's acknowledgement left its bound row queued"
+  rc=0
+  # shellcheck disable=SC2086 # Grant B's printed acknowledgement arguments, again.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ack_b 2> "$dir/ack.err" || rc=$?
+  [ -z "$(queued_seqs "$dir")" ] || fail "a repeated acknowledgement changed the queue"
+  [ "$(store_rows "$dir")" = 1 ] || fail "expected exactly one saved outcome, found $(store_rows "$dir")"
+  pass "an acknowledgement printed under one publication consumes nothing under a republished grant"
+}
+
 # A report whose verdict is saved but whose binding then fails: the report
 # says so and not to report again, the alert stays queued until the
 # acknowledgement, which finishes the binding and consumes the alert once.
@@ -450,5 +505,6 @@ test_main_drain_and_acknowledgement_keep_their_meaning
 test_cleanup_keeps_a_granted_alert_until_it_is_reported
 test_an_unscoped_grant_still_binds_only_the_reported_task
 test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row
+test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant
 test_a_failure_after_the_save_keeps_the_alert_until_the_binding
 test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse

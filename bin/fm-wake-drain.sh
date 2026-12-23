@@ -89,6 +89,8 @@ case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10
 # A branch ack must also name the grant its drain printed (--grant, first on
 # the WAKE_ACK_REQUIRED line); one naming no grant or another grant consumes
 # nothing and exits 1, so it can never adopt a grant published after its drain.
+# The token carries a value each publication mints and never reuses, so even
+# the same rows granted again under the same generation are another grant.
 ACTOR=$(fm_lease_actor) || exit 2
 ELIGIBLE_ROWS_FILE="$STATE/.branch-eligible-rows"
 ELIGIBLE_OWNER_FILE="$STATE/.branch-eligible-owner"

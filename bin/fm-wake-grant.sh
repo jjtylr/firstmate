@@ -16,8 +16,17 @@
 # publish writes the granted sequences to $STATE/.branch-eligible-rows (one per
 # line, the format every version reads) and, beside it, the row-task record
 # $STATE/.branch-eligible-row-tasks: a header line
-# "fm-branch-grant-tasks-v1<TAB><scoped 0|1><TAB><outcome-store last seq>" and
-# one "<seq><TAB><task or ->" line per row. TASK is the task the dispatch owner
+# "fm-branch-grant-tasks-v1<TAB><scoped 0|1><TAB><outcome-store last seq><TAB>
+# <grant value>" and one "<seq><TAB><task or ->" line per row. The grant value
+# is 32 lowercase hex characters read from /dev/urandom, fresh for every
+# record publish writes (publish fails and writes nothing when it cannot be
+# read); it is part of the grant token the branch acknowledgement names
+# (bin/fm-wake-lib.sh fm_wake_branch_grant_token_locked), so an acknowledgement
+# printed under one publication never matches another. Publishing the identical
+# live grant again keeps the record, its value and its token; every other
+# publish (after a release, after its rows were consumed, or over a record with
+# no valid value) writes a new one. A record with no valid value is refused for
+# binding and yields no token, so its acknowledgement consumes nothing. TASK is the task the dispatch owner
 # (.pi/extensions/lib/fm-branch-dispatch.ts) resolved the row to; a row with
 # none (heartbeat, check) is "-". A grant is scoped unless --unscoped is given
 # or a row names no task.
@@ -143,6 +152,23 @@ owner_generation_is() { # <generation>
   [ "$version" = fm-branch-eligible-owner-v1 ] && [ "$generation" = "$1" ]
 }
 
+# A fresh grant value: 32 lowercase hex characters (128 bits) from
+# /dev/urandom, so no two publications share one. Fails when it cannot be read.
+grant_nonce() {
+  local nonce
+  nonce=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
+  case "$nonce" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#nonce}" -eq 32 ] || return 1
+  printf '%s\n' "$nonce"
+}
+
+# The row-task record's header carries a valid grant value (fourth field).
+record_nonce_valid() {  # <row-tasks-file>
+  fm_wake_branch_grant_nonce "$1" >/dev/null
+}
+
 task_ok() { case "$1" in ''|-|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
 
 # The newest outcome-store sequence, read without the store lock: it is only a
@@ -178,7 +204,7 @@ select_rows_locked() {
       while ((getline line < rows) > 0) granted[line] = 1
       if ((getline line < tasks) <= 0) { bad = 1 } else {
         n = split(line, h, "\t")
-        if (n != 3 || h[1] != version || h[2] !~ /^[01]$/) bad = 1
+        if (n != 4 || h[1] != version || h[2] !~ /^[01]$/ || h[4] !~ /^[0-9a-f]+$/ || length(h[4]) != 32) bad = 1
         scoped = h[2]; floor = h[3]
       }
       while ((getline line < tasks) > 0) {
@@ -297,7 +323,8 @@ case "${1:-}" in
     done
     chmod 0600 "$TMP" || exit 1
     rows_valid "$TMP" || exit 2
-    { printf '%s\t%s\t%s\n' "$TASKS_VERSION" "$scoped" "$(store_last_seq)"; printf '%s' "$pairs"; } > "$TMP_TASKS" || exit 1
+    nonce=$(grant_nonce) || { echo "fm-wake-grant: could not read a fresh grant value from /dev/urandom; nothing was published" >&2; exit 1; }
+    { printf '%s\t%s\t%s\t%s\n' "$TASKS_VERSION" "$scoped" "$(store_last_seq)" "$nonce"; printf '%s' "$pairs"; } > "$TMP_TASKS" || exit 1
     chmod 0600 "$TMP_TASKS" || exit 1
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
@@ -320,10 +347,14 @@ case "${1:-}" in
     ' "$FM_WAKE_QUEUE"
     rc=$?
     [ "$rc" -eq 0 ] || exit "$rc"
-    # A republished identical grant keeps its row-task record, so an outcome
-    # saved under it still binds; a new grant, or a record naming other rows
-    # (left by a version that did not write it), gets a fresh one.
-    if [ "$replace" -eq 1 ] || [ ! -f "$BRANCH_TASKS" ] \
+    # A republished identical live grant keeps its row-task record, and so its
+    # grant value and token, so an outcome saved under it still binds. Every
+    # other publish - a new grant, one after a release or after its rows were
+    # consumed, or over a record naming other rows or carrying no valid grant
+    # value (left by an earlier version) - writes a fresh record with a fresh
+    # value, so no acknowledgement printed under an earlier publication
+    # matches it.
+    if [ "$replace" -eq 1 ] || [ ! -f "$BRANCH_TASKS" ] || ! record_nonce_valid "$BRANCH_TASKS" \
       || [ "$(awk -F '\t' 'NR > 1 { print $1 }' "$BRANCH_TASKS" 2>/dev/null)" != "$(cat -- "$TMP")" ]; then
       _fm_atomic_replace "$TMP_TASKS" "$BRANCH_TASKS" || exit 1
       TMP_TASKS=

@@ -12,7 +12,7 @@ Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix che
 - [x] 2. Verdict saved against granted alerts before acknowledgement (built on PR 128)
 - [x] 3. Interrupt and replay finish once; old and new compared (built on PR 128)
 - [x] 4. Same-summary reservations collide on any overlap (F1.2)
-- [ ] 5. Every published grant gets a token never reused (F1.4)
+- [x] 5. Every published grant gets a token never reused (F1.4)
 
 ## How the pieces fit (traced on PR 128, session 1)
 
@@ -211,6 +211,17 @@ Risk: concurrency (a grant republished while an acknowledgement prepared under t
     Outputs: `data/ripplez-1269-exact-grant/item4/` in the firstmate home (`before.out`, `replay-head.out`, `before-ack-head.out`, `rollback.out`).
   - Rollback proved: with an index holding `-<checksum>` lines, 28e7b6ef's branch drain shows both rows as `UNCERTAIN REPORT`, and `origin/main`'s drain and acknowledgement run unchanged (consume both rows, exit 0; it never reads the index).
     Stepping back to 28e7b6ef itself brings back its own collision rule for new reports; that is the earlier version's behaviour, not a record it cannot read.
+- Item 5, as built (session 4 of this build):
+  - `bin/fm-wake-grant.sh publish` mints a grant value for every record it writes: 32 lowercase hex characters from `/dev/urandom` (`od -An -N16 -tx1`); if it cannot be read, publish exits 1 and writes nothing. It is the header's fourth field: `fm-branch-grant-tasks-v1<TAB><scoped><TAB><store last seq><TAB><value>`.
+  - An identical live republish (rows file equal, record's row list equal, record has a valid value) keeps the record, value and token; every other publish writes a new record, including over a record with no valid value.
+  - Token (`fm_wake_branch_grant_token_locked`, `bin/fm-wake-lib.sh`): `<generation>.<value>.<cksum of record>`; new helper `fm_wake_branch_grant_nonce` reads the value. A record with no valid value yields no token, so its acknowledgement is refused.
+  - `select_rows_locked` requires the four-field header with a valid value; `cover`'s floor and `acted` read fields 2 and 3, unchanged.
+  - Acknowledgement (`bin/fm-wake-drain.sh`): no code change needed. `branch_grant_unchanged_locked` already compares the named token exactly at both lock phases, and the test shows the old acknowledgement now consumes nothing. Header comment updated.
+  - Docs: `bin/fm-wake-grant.sh` header (record format, value, when kept or replaced), the token function's comment, `bin/fm-wake-drain.sh` header, `docs/watcher-continuity.md` bullet on the branch's `WAKE_ACK_REQUIRED`. `docs/configuration.md` does not name the record or token, so it is unchanged.
+  - Test: `test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant` in `tests/fm-wake-report-before-ack.test.sh` (the re-plan's exact sequence, plus: an identical live republish keeps the token; A and B tokens differ; B's acknowledgement consumes row 1 once; one saved outcome).
+    At 28e7b6ef it fails (grant A's acknowledgement exits 0 and consumes B's row); at this commit the file passes whole (13/13), `tests/fm-wake-report-replay.test.sh` passes whole (13/13) and `tests/fm-wake-queue.test.sh` passes; `bin/fm-lint.sh` on the changed files is clean.
+    Outputs: `data/ripplez-1269-exact-grant/item5/` in the firstmate home (`before.out`, `before-ack-head.out`, `rollback.out`).
+  - Rollback proved: with a four-field record present, `origin/main`'s branch drain, acknowledgement, release, publish and main drain run unchanged (exit 0); it never reads the record. Stepping back to 28e7b6ef would read a four-field header as malformed and refuse binding (alerts stay queued, nothing is lost) until the grant is released and published again, writing a three-field record; 28e7b6ef was never released.
 
 ## Old and new paths compared
 
@@ -247,8 +258,9 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 - PR 128 sessions 1-6 (claude-opus-5-5): planned and built items 1-3 and fixed review round 1 and the first fix check; their log is on https://github.com/jjtylr/firstmate/pull/128.
 - Session 1 of this build (plan only, claude-opus-5-5 medium): read the re-plan and the second fix check, traced `cover-check --reserve`, `fm_wake_coverage_resolve_locked`, `publish` and `fm_wake_branch_grant_token_locked`, and wrote items 4 and 5. No item built.
 - Session 2 of this build (plan only, claude-opus-5-5 medium): completed the plan entries for items 1-3 (as-built approach, Test and Risk lines naming the existing tests that prove them). No item built.
-- Session 3 of this build (claude-opus-5-5 medium): built item 4; it passes its check. Item 5 is next.
+- Session 3 of this build (claude-opus-5-5 medium): built item 4; it passes its check.
+- Session 4 of this build (claude-opus-5-5 medium): built item 5; it passes its check. Delivery is next.
 
 ## Last good commit
 
-The item 4 commit ("Same-summary reservations collide on any overlap") - items 1-4 pass; item 5 is not built yet.
+The item 5 commit ("Every published grant gets a token never reused") - items 1-5 pass; delivery (merge main, full suites, pull request) is next.
