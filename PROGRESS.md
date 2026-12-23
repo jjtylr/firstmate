@@ -201,4 +201,4 @@ Decisions that differ from the plan, with reasons:
 - Session 2 (build item 1, claude-opus-5-5): item 1 passes.
 - Session 3 (build item 2, claude-opus-5-5): item 2 passes.
 
-Last good commit: the item 2 commit (see the branch log; item 1 was 239c6332).
+Last good commit: c9fcc8a5 (item 2; item 1 was 239c6332).
