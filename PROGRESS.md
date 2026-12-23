@@ -250,7 +250,7 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 - [x] R1.12. Quick check, item 2: The stale-grant case rejects the report and `cover`, but never attempts acknowledgement using the stale grant.
 - [x] R1.13. Quick check, item 2: The test covers a store append failure, not a failure after the verdict is saved but before it is bound to the alert.
 - [x] R1.14. Quick check, item 2: The test uses a valid claim, actor, turn, and recovery token; it does not show that the existing claim, lease, actor, turn, and recovery checks still reject invalid attempts.
-- [ ] R1.15. Quick check, item 2: The main case checks ordinary drain and acknowledgement, but not `BRANCH OUTCOMES` output, escalation delivery, or that silent routine outcomes stay silent.
+- [x] R1.15. Quick check, item 2: The main case checks ordinary drain and acknowledgement, but not `BRANCH OUTCOMES` output, escalation delivery, or that silent routine outcomes stay silent.
 
 ## Last good commit
 

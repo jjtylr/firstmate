@@ -634,7 +634,57 @@ test_branch_outcomes_keep_a_drain_presented_outcome_across_an_index_repair() {
   pass "drain: an outcome the host drain presented but main never acknowledged survives an outcome index repair"
 }
 
+# Report before acknowledgement leaves main's side as it was: after the branch
+# reports a captain escalation, a routine outcome and a silent routine outcome,
+# and acknowledges its alerts, main's drain presents and acknowledges its own
+# rows as before, BRANCH OUTCOMES delivers the escalation with its processing
+# acknowledgement and the visible routine note, and the silent outcome stays
+# in the store without being presented.
+test_report_before_ack_keeps_main_outcomes_and_silence() {
+  local home state drained ack_args rc
+  home="$TMP_ROOT/report-before-ack-main"
+  state="$home/state"
+  mkdir -p "$state" "$home/config"
+  append_wake "$state" signal alpha.status "signal: alpha.status"
+  append_wake "$state" signal beta.status "signal: beta.status"
+  append_wake "$state" signal gamma.status "signal: gamma.status"
+  append_wake "$state" check merged.check.sh "check: merged"
+  grant_turn "$home" t1 "alpha beta gamma" 0 "signal: alpha.status" 1=alpha 2=beta 3=gamma
+  FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" \
+    --task alpha --verdict captain --summary 'PR ready for review' >/dev/null || fail "the escalation report failed"
+  FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" \
+    --task beta --verdict routine --summary 'beta steered back on task' >/dev/null || fail "the routine report failed"
+  FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" \
+    --task gamma --verdict routine --summary 'gamma unchanged' --silent true >/dev/null || fail "the silent report failed"
+  FM_HOME="$home" FM_SUPERVISION_ACTOR=branch "$ROOT/bin/fm-wake-drain.sh" > "$home/branch.out" 2> "$home/branch.err" \
+    || fail "the branch drain failed"
+  ack_args=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$home/branch.err")
+  rc=0
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_HOME="$home" FM_SUPERVISION_ACTOR=branch "$ROOT/bin/fm-wake-drain.sh" $ack_args 2>/dev/null || rc=$?
+  expect_code 0 "$rc" "the branch acknowledgement of three reported alerts must succeed"
+  FM_HOME="$home" bash "$ROOT/bin/fm-wake-grant.sh" release gen-t1 || fail "fixture: release failed"
+
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>"$1"' "$ROOT/bin/fm-wake-drain.sh" "$home/main.err")
+  assert_contains "$drained" $'\tcheck\tmerged.check.sh\t' "main must present its own row"
+  assert_not_contains "$drained" "alpha.status" "main must not see an alert the branch reported and acknowledged"
+  assert_contains "$drained" "BRANCH OUTCOMES" "main's drain must still carry the branch outcomes"
+  assert_contains "$drained" "[seq 1, recorded 0m ago] alpha: PR ready for review" "the escalation must be delivered to main"
+  assert_contains "$drained" "run bin/fm-branch-outcome.sh mark-processed --through 1" "the escalation must carry its processing acknowledgement"
+  assert_contains "$drained" "[seq 2] beta: beta steered back on task" "a visible routine outcome must be listed"
+  assert_not_contains "$drained" "gamma unchanged" "a silent routine outcome must stay silent"
+  assert_grep '"summary":"gamma unchanged","silent":true' "$state/branch-outcomes.jsonl" "the silent outcome must stay in the store"
+  ack_drain_err "$state" "$home/main.err" >/dev/null 2>&1 || fail "main's acknowledgement failed"
+  [ ! -s "$state/.wake-queue" ] || fail "main's acknowledgement left rows: $(cat "$state/.wake-queue")"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" mark-processed --through 1 >/dev/null 2>&1 \
+    || fail "main's processing acknowledgement of the escalation was refused"
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
+  assert_not_contains "$drained" "BRANCH OUTCOMES" "once processed, nothing is presented again"
+  pass "report before acknowledgement: main's drain, escalation delivery and silent routine outcomes keep their meaning"
+}
+
 fm_test_run \
+  test_report_before_ack_keeps_main_outcomes_and_silence \
   test_report_surface_enforces_actor_turn_and_scope \
   test_report_after_the_return_is_queued_for_main \
   test_dispatch_entry_scopes_rows_and_renders_the_away_tail \
