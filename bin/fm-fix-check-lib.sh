@@ -756,7 +756,7 @@ fm_fix_check_run() {
   fc_link=$(jq -cn --arg id "$id" --arg ph "$ph" --arg pm "$pm" --arg spec "$(fm_meta_get "$meta" spec)" --arg pr "$url" --arg head "$head" --argjson round "$round" '
     def n: if . == "" then null else . end;
     {kind: "fix-check", reviewer: {task: null, harness: $ph, model: ($pm | n)}, builder: $id, candidates: [$id],
-     spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null}') || fc_link=
+     spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null, instructed: true}') || fc_link=
   if [ -z "$fc_link" ] || ! fc_new=$(fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link"); then
     rm -f "$diff"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"

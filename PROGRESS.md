@@ -27,10 +27,10 @@ Findings: the task's private `review-1.md` (19, numbered as there).
 - [x] R1.2. A restarted check adopts only its own answer
 - [x] R1.3. Fixed is bound to the scope the checker saw
 - [x] R1.4. Every refusal reaches the version before
-- [ ] R1.5. A review counts only for its PR, head and reviewer
-- [ ] R1.6. No review without its link; old links reconciled
-- [ ] R1.7. A failed launch cannot block a sound build
-- [ ] R1.8. Unique, verified reviewer, build and head
+- [x] R1.5. A review counts only for its PR, head and reviewer
+- [x] R1.6. No review without its link; old links reconciled
+- [x] R1.7. A failed launch cannot block a sound build
+- [x] R1.8. Unique, verified reviewer, build and head
 - [ ] R1.9. Every review joins one delivered list
 - [x] R1.10. Restart-safe starts, rows and outcomes
 - [ ] R1.11. Widening covers newly required reviews
@@ -49,6 +49,9 @@ How each was fixed (session 5):
 - R1.2 and R1.10 together (both are restart boundaries of one check): an answer is first written to a private file, its sha256 and the prompt's sha256 go into an `answered` line, and only then is it saved; a restarted attempt uses a saved answer only when both sums still match, so a planted, well-formed answer is ignored and the reviewer asked again. A verdict recorded but whose outcome was cut off is finished from that verdict (its answer and prompt matching the findings line), never judged again. `started` and `recorded` lines mark that the attempt's `review.started` and `review.findings` ledger records were written, and a resumed check or a relaunched review (`fm_review_link_started`) writes a missing one once. The verdict now also checks the prompt's sum. Tests: `test_fix_check_once_per_head` (rerun, planted, answered, unstarted, unsaved) and `test_review_is_linked_to_its_build_before_it_starts` (a relaunch writes the missing `review.started` once).
 - R1.3: a fix check's findings line now holds `findings_sum` (the round's critical findings as they stood), `ruling_sum` (the ruling in force, or empty) and `checked`; a pass whose findings or ruling changed since is Blocked ("check again"), without being demoted as a pass with no proof. Test: `test_merge_shows_fixed_accepted_or_blocked` (a narrower ruling, an edited finding).
 - R1.4: a merge check that refuses a record the version before reads as a pass holds it (`proof_hold=verdict: ...`, `state=error` for the version before, `held_state=pass` for this one), and lifts that hold itself at the next merge check that finds every finding Fixed or Accepted; a review now holds every build it names from its launch, proven or not, until its findings are handed over, and the handover lifts the hold once nothing else holds the build. Tests: `test_merge_shows_fixed_accepted_or_blocked` (verdict-narrow is held for the version before), `test_review_is_linked_to_its_build_before_it_starts` (a proven review holds its build until the handover).
+- R1.5 and R1.8 together (both are about which review counts): the merge check now asks of every proven review of the build that it judged this pull request and that every profile it ran on (relaunches add a `profile` line) is still distinct; a clean last round holds only for the head it read, unless the only later commits are merges (the base branch merged in). Distinct now means another maker where both makers are known (from the model name, else a one-maker harness), else both models known and different once prefix, date and spelling are set aside, on another harness. A task named in the brief no longer settles two builds on one branch, and recovery needs a head the reviewer's brief named (`instructed: true`; the brief now names the head even for an unproven link).
+- R1.6 and R1.7 together (both are about which attempts block): no review launches without its link (a resolve or write failure refuses the spawn); a review worker whose task record names the build but has no link line (one from before links) gets a `<task>@legacy` missing line and blocks until firstmate hands it over with `--review`, which proves it from its own task record; launch-failed attempts no longer block.
+- Tests for these four: new `test_review_counts_only_for_its_build_head_and_reviewer` (another pull request, a relaunch on the build's maker, a clean round then a change, a clean round then only a base-branch merge, a failed launch, a legacy reviewer), `test_unproven_links_block_only_their_build` (a named task with two builds on the branch, a head the reviewer was never told to read), `test_fix_check_is_linked_and_recorded` (another spelling, another model of the same maker), `test_review_is_linked_to_its_build_before_it_starts` (a link that cannot be written launches nothing).
 
 ## What exists today
 

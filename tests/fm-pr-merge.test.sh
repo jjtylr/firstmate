@@ -2985,7 +2985,8 @@ review_link_line() {
   jq -cn --arg a "$2" --arg link "$3" --arg head "$4" --arg pr "$5" --arg c "${6:-}" '
     {v: 1, at: 1, attempt: $a, kind: "review", reviewer: {task: ($a | sub("@.*"; "")), harness: "pi", model: "gpt-6.2"},
      builder: (if $c == "" then null else $c end), candidates: (if $c == "" then [] else [$c] end), spec: null, pr: $pr,
-     head: (if $head == "-" then null else $head end), round: null, link: $link, why: "the forge could not be read"}' \
+     head: (if $head == "-" then null else $head end), round: null, link: $link, why: "the forge could not be read",
+     instructed: ($head != "-")}' \
     >> "$1/home/data/review-links.jsonl"
 }
 
@@ -3040,7 +3041,8 @@ review_link_json() {
     --argjson c "$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != ""))')" '
     {v: 1, at: 1, attempt: $a, kind: $kind, reviewer: {task: (if $kind == "review" then ($a | sub("@.*"; "")) else null end), harness: "pi", model: "gpt-6.2"},
      builder: (if $b == "-" then null else $b end), candidates: $c, spec: null, pr: $pr,
-     head: (if $head == "-" then null else $head end), round: null, link: $link, why: "planted"}' \
+     head: (if $head == "-" then null else $head end), round: null, link: $link, why: "planted",
+     instructed: ($head != "-" and (env.FM_TEST_UNINSTRUCTED // "") == "")}' \
     >> "$case_dir/home/data/review-links.jsonl"
 }
 
@@ -3057,7 +3059,7 @@ other_task() {
 # same home merges meanwhile.
 test_unproven_links_block_only_their_build() {
   local case_dir head side rc pr=https://github.com/example/repo/pull/301 variant
-  for variant in review-ambiguous review-untied review-unknown-head fix-check-missing fix-check-ambiguous findings-missing; do
+  for variant in review-ambiguous review-hint-ambiguous review-uninstructed review-untied review-unknown-head fix-check-missing fix-check-ambiguous findings-missing; do
     case_dir=$(review_link_case "unproven-$variant")
     head=$(cat "$case_dir/github-head")
     printf 'board=%s\n' "$case_dir/fakebin/board" > "$case_dir/home/config/builder-skills"
@@ -3069,6 +3071,14 @@ test_unproven_links_block_only_their_build() {
         # Two builds on the pull request's branch, the head known: still two.
         other_task "$case_dir" task-x2 fm/task-x1
         review_link_json "$case_dir" review rev-1@s1 ambiguous "$head" "$pr" - task-x1 task-x2 ;;
+      review-hint-ambiguous)
+        # The brief named task-x1, but two builds are on the branch: a named
+        # task never settles it.
+        other_task "$case_dir" task-x2 fm/task-x1
+        review_link_json "$case_dir" review rev-1@s1 missing "$head" "$pr" task-x1 task-x1 ;;
+      review-uninstructed)
+        # The pull request's own head, but the reviewer was never told to read it.
+        FM_TEST_UNINSTRUCTED=1 review_link_json "$case_dir" review rev-1@s1 missing "$head" "$pr" task-x1 task-x1 ;;
       review-untied)
         # One build on the branch, but the head the reviewer was given is not
         # one the pull request holds.
@@ -3089,7 +3099,7 @@ test_unproven_links_block_only_their_build() {
     assert_no_grep "pr merge 301 " "$case_dir/gh.log" "$variant: gh pr merge ran for the affected pull request"
     case "$variant" in
       review-ambiguous) assert_grep 'review rev-1@s1 by rev-1: link ambiguous' "$case_dir/merge.err" "$variant: the refusal names it" ;;
-      review-untied|review-unknown-head) assert_grep 'review rev-1@s1 by rev-1: link missing' "$case_dir/merge.err" "$variant: the refusal names it" ;;
+      review-hint-ambiguous|review-uninstructed|review-untied|review-unknown-head) assert_grep 'review rev-1@s1 by rev-1: link missing' "$case_dir/merge.err" "$variant: the refusal names it" ;;
       fix-check-missing) assert_grep 'fix-check task-x1:fix-check:1 by pi/gpt-6.2: link missing' "$case_dir/merge.err" "$variant: the refusal names it" ;;
       fix-check-ambiguous) assert_grep 'fix-check task-x1:fix-check:1 by pi/gpt-6.2: link ambiguous' "$case_dir/merge.err" "$variant: the refusal names it" ;;
       findings-missing) assert_grep 'were never handed over (bin/fm-session-runner.sh review task-x1' "$case_dir/merge.err" "$variant: the refusal names it" ;;
@@ -3142,6 +3152,80 @@ test_unproven_links_block_only_their_build() {
   pass "missing, ambiguous or untied review and fix-check links block only their build, reach the architect once, retrying an undelivered note, and leave unrelated merges moving"
 }
 
+# A review counts only for the pull request it judged, by a reviewer distinct
+# on every profile it ran on, and a clean last round only for the head it
+# read; a launch that failed blocks nothing; a review from before links
+# blocks until firstmate hands it over.
+test_review_counts_only_for_its_build_head_and_reviewer() {
+  local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant
+  for variant in other-pr profile clean-moved clean-merged launch-failed legacy; do
+    case_dir=$(review_link_case "review-counts-$variant")
+    head=$(cat "$case_dir/github-head")
+    printf 'No findings.\n' > "$case_dir/findings.md"
+    case "$variant" in
+      other-pr)
+        review_round_line "$case_dir" rev-1@s1 1
+        jq -c '.pr = "https://github.com/example/repo/pull/999"' "$case_dir/home/data/review-links.jsonl" > "$case_dir/links.tmp"
+        mv "$case_dir/links.tmp" "$case_dir/home/data/review-links.jsonl"
+        fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+        fix_merge "$case_dir" 301
+        expect_code 1 "$rc" "$variant: a review of another pull request does not count"
+        assert_grep 'it judged https://github.com/example/repo/pull/999, not this pull request' "$case_dir/merge.err" "$variant: the refusal says why" ;;
+      profile)
+        # Relaunched on the build's own maker.
+        review_round_line "$case_dir" rev-1@s1 1
+        printf '%s\n' '{"v":1,"at":2,"attempt":"rev-1@s1","event":"profile","harness":"claude","model":"claude-sonnet-5-5"}' >> "$case_dir/home/data/review-links.jsonl"
+        fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+        fix_merge "$case_dir" 301
+        expect_code 1 "$rc" "$variant: a reviewer relaunched on the build's maker does not count"
+        assert_grep 'its reviewer is not distinct from the build: the reviewer runs claude-sonnet-5-5, from anthropic' "$case_dir/merge.err" "$variant: the refusal says why" ;;
+      clean-moved|clean-merged)
+        review_round_line "$case_dir" rev-1@s1 1
+        fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+        if [ "$variant" = clean-moved ]; then
+          printf 'more\n' > "$case_dir/wt/more.txt"
+          git -C "$case_dir/wt" add more.txt
+          git -C "$case_dir/wt" commit -q -m 'a change after the clean round'
+        else
+          # Only the base branch merged in after the clean round.
+          git -C "$case_dir/wt" checkout -q -b side "$head~0"
+          git -C "$case_dir/wt" commit -q --allow-empty -m 'on the base branch'
+          git -C "$case_dir/wt" checkout -q -
+          git -C "$case_dir/wt" merge -q --no-ff --no-edit side
+        fi
+        add_gh_mocks "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
+        fix_merge "$case_dir" 301
+        if [ "$variant" = clean-moved ]; then
+          expect_code 1 "$rc" "$variant: a change after a clean last round is not reviewed"
+          assert_grep "was clean at $head, but the pull request is at" "$case_dir/merge.err" "$variant: the refusal names both heads"
+        else
+          expect_code 0 "$rc" "$variant: a merge of the base branch alone after a clean round goes ahead: $(cat "$case_dir/merge.err")"
+        fi ;;
+      launch-failed)
+        # A launch that failed, linked missing, reviewed nothing; the retried
+        # review is proven and handed over.
+        review_link_line "$case_dir" rev-1@s0 missing - "$pr"
+        printf '%s\n' '{"v":1,"at":2,"attempt":"rev-1@s0","event":"launch-failed","status":1}' >> "$case_dir/home/data/review-links.jsonl"
+        review_round_line "$case_dir" rev-1@s1 1
+        fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+        fix_merge "$case_dir" 301
+        expect_code 0 "$rc" "$variant: a failed launch blocks nothing: $(cat "$case_dir/merge.err")" ;;
+      legacy)
+        # A review worker launched before links: its task record names the build.
+        fm_write_meta "$case_dir/state/rev-old.meta" window=fm-rev-old "worktree=$case_dir/wt" kind=scout harness=pi model=gpt-6.2 \
+          "review_of=task-x1" "review_of_task=task-x1"
+        fix_merge "$case_dir" 301
+        expect_code 1 "$rc" "$variant: a review from before links blocks the merge"
+        assert_grep 'review rev-old@legacy by rev-old: link missing: it started before reviews were linked' "$case_dir/merge.err" "$variant: the refusal says why"
+        assert_equals 1 "$(jq -sc '[.[] | select(.legacy == true)] | length' "$case_dir/home/data/review-links.jsonl")" "$variant: it is given one link line"
+        out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-old 2>&1) || fail "$variant: the handover failed: $out"
+        fix_merge "$case_dir" 301
+        expect_code 0 "$rc" "$variant: handed over by firstmate, it counts: $(cat "$case_dir/merge.err")" ;;
+    esac
+  done
+  pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
+}
+
 test_fix_check_is_linked_and_recorded() {
   local case_dir head head2 rc out pr=https://github.com/example/repo/pull/301
   case_dir=$(fix_case fix-linked conversation "$FIX_FAIL" "$FIX_PASS")
@@ -3154,7 +3238,7 @@ test_fix_check_is_linked_and_recorded() {
   assert_equals "[\"task-x1:fix-check:1\",\"fix-check\",\"task-x1\",\"acme/widgets#77\",\"$pr\",\"$head\",2,\"proven\",\"pi\",\"openai-codex/gpt-6.2-sol\"]" \
     "$(jq -c 'select(.event == null) | [.attempt, .kind, .builder, .spec, .pr, .head, .round, .link, .reviewer.harness, .reviewer.model]' "$case_dir/links.1")" \
     "the first check's link as it stood when its checker started"
-  assert_equals 1 "$(grep -c . "$case_dir/links.1")" "and its verdict was not yet recorded"
+  assert_equals 0 "$(jq -sc '[.[] | select(.event == "findings" or .event == "answered")] | length' "$case_dir/links.1")" "and its verdict was not yet recorded"
   fix_push "$case_dir" 'count a resumed piece once too'
   head2=$(git -C "$case_dir/wt" rev-parse HEAD)
   fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the second check did not run"
@@ -3180,13 +3264,24 @@ test_fix_check_is_linked_and_recorded() {
     > "$case_dir/home/config/crew-dispatch.json"
   fix_push "$case_dir" 'count each piece once'
   out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a checker on the build's own model ran: $out"
-  assert_contains "$out" "the fix check's reviewer is not independent of the build: the reviewer runs claude-opus-5-5, a model the build was launched on" "the refusal says why"
+  assert_contains "$out" "the fix check's reviewer is not independent of the build: the reviewer runs claude-opus-5-5, from anthropic, the maker of a model the build was launched on" "the refusal says why"
   assert_absent "$case_dir/answers.n" "the checker was never asked"
   assert_equals 0 "$(cat "$case_dir/home/data/review-links.jsonl" 2>/dev/null | jq -sc '[.[] | select(.kind == "fix-check")] | length')" "no fix-check attempt is linked"
   grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail "the check is not recorded as one that could not run"
   fix_merge "$case_dir" 301
   expect_code 1 "$rc" "the merge stays refused"
-  pass "each fix check is linked to its build, spec, pull request, head and round before its distinct checker starts, with one review.started and review.findings; a checker that is not distinct checks nothing"
+  # Another spelling of the build's model, and another model of its maker, are
+  # not distinct either.
+  for model in anthropic/Claude-Opus-5-5 claude-sonnet-5-5; do
+    case_dir=$(fix_case "fix-same-maker-${model##*/}" conversation "$FIX_PASS")
+    printf '%s\n' "{\"rules\":[{\"when\":\"review\",\"use\":{\"harness\":\"pi\",\"model\":\"$model\",\"effort\":\"xhigh\",\"provider\":\"codex\"},\"facts\":[\"review:claude\"]}]}" \
+      > "$case_dir/home/config/crew-dispatch.json"
+    fix_push "$case_dir" 'count each piece once'
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a checker on $model ran: $out"
+    assert_contains "$out" 'from anthropic, the maker of a model the build was launched on' "$model is not distinct"
+    assert_absent "$case_dir/answers.n" "$model: the checker was never asked"
+  done
+  pass "each fix check is linked to its build, spec, pull request, head and round before its distinct checker starts, with one review.started and review.findings; a checker that is not distinct, by model, spelling or maker, checks nothing"
 }
 
 # A round-two finding marked both partial and critical, in either order and
@@ -6819,6 +6914,7 @@ test_climb_merge_pins_the_scored_head
 test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
+test_review_counts_only_for_its_build_head_and_reviewer
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head

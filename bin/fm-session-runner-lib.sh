@@ -3476,6 +3476,12 @@ fm_session_runner_review() {
     if out=$(_fm_rp_relink "$state" "$data" "$rjson" "$(fm_meta_get "$meta" pr)") \
       && fm_review_link_append "$state" "$data" "$rattempt" "$out" relinked >/dev/null; then
       rjson=$(fm_review_links_view "$data" | jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty')
+    elif [ "$(jq -r '.legacy // false' <<< "$rjson")" = true ] && [ -n "$reviewer" ] \
+      && [ "$(fm_meta_get "$state/$(jq -r .reviewer.task <<< "$rjson").meta" review_of_task)" = "$id" ]; then
+      # A review from before links, named here by firstmate, is this build's
+      # by its own task record; the head it read stays unknown.
+      fm_review_link_append "$state" "$data" "$rattempt" "$(jq -c --argjson r "$round" '{builder, candidates, spec, pr, round: $r, link: "proven", why: null}' <<< "$rjson")" relinked >/dev/null \
+        && rjson=$(fm_review_links_view "$data" | jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty')
     fi
   fi
   [ -z "$rjson" ] || rhead=$(jq -r '.head // ""' <<< "$rjson")

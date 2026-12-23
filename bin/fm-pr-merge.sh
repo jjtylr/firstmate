@@ -756,9 +756,12 @@ fi
 # shellcheck source=bin/fm-review-proof-lib.sh
 . "$SCRIPT_DIR/fm-review-proof-lib.sh"
 MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
-if [ -f "$MERGE_DATA/review-links.jsonl" ]; then
+# A review worker whose task record names this build counts even with no
+# link line yet (one from before reviews were linked).
+if [ -f "$MERGE_DATA/review-links.jsonl" ] || grep -lqx "review_of_task=$ID" "$STATE"/*.meta 2>/dev/null \
+  || grep -lqxF "review_of=$URL" "$STATE"/*.meta 2>/dev/null; then
   if ! command -v jq >/dev/null 2>&1; then
-    echo "error: task $ID's reviews are recorded in $MERGE_DATA/review-links.jsonl, which needs jq to read; refusing" >&2
+    echo "error: task $ID's reviews are recorded in $MERGE_DATA/review-links.jsonl and its reviewers' task records, which need jq to read; refusing" >&2
     exit 1
   fi
   if ! review_problems=$(fm_review_proof_problems "$STATE" "$MERGE_DATA" "$ID" "$URL"); then

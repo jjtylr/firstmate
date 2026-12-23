@@ -32,6 +32,7 @@
 #   round      the review round it opens (fix check: the round it checks), or null
 #   link       proven | missing | ambiguous | not-independent
 #   why        what is missing, for a link that is not proven
+#   instructed true when the reviewer's launch brief named that head
 # A later line with the same attempt and an `event` adds to it:
 #   "relinked"  a missing or ambiguous link proven afterwards; carries builder,
 #               candidates, spec, pr, round and link as now known. The head is
@@ -75,9 +76,13 @@
 # the merge check or the handover finds the pull request on that branch.
 # The reviewer is distinct when it is another task and, against every harness
 # and model the build was launched on (data/dispatch-record.jsonl and its task
-# record), its model differs where both models are known and its harness
-# differs where either is not; else not-independent, which no later line can
-# prove.
+# record), its model comes from another maker where both makers are known
+# (from the model's name, else a harness that runs one maker's models), and
+# otherwise both models are known, differ once their provider prefix, date and
+# spelling are taken off, and run on another harness; else not-independent,
+# which no later line can prove. A relaunch on another harness or model adds a
+# "profile" line, and each profile must be distinct. The head is the reviewer's
+# only when its launch brief named it (instructed: true).
 #
 # RECOVERY. fm_review_proof_problems re-proves, once per call, each missing or
 # ambiguous attempt it is about to block on, and appends "relinked" only for a
@@ -160,13 +165,45 @@ _fm_rp_rounds() {
   printf '%s\n' "$n"
 }
 
+# _fm_rp_family <model>: the model's name without its provider prefix, date
+# or bracketed suffix, lower case, so two spellings of one model compare
+# equal; empty when the model is not known.
+_fm_rp_family() {
+  local m
+  m=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$m" in '' | default) return 0 ;; esac
+  m=${m##*/}
+  m=${m%%\[*}
+  m=${m%%:*}
+  printf '%s\n' "$m" | sed -E 's/-(20[0-9]{6}|latest)$//'
+}
+
+# _fm_rp_vendor <harness> <model>: who makes the model the reviewer or build
+# runs, from the model's name when it says, else from a harness that runs one
+# vendor's models only; empty when neither tells.
+_fm_rp_vendor() {
+  case "$(_fm_rp_family "$2")" in
+    claude* | opus* | sonnet* | haiku* | fable*) printf 'anthropic\n'; return 0 ;;
+    gpt* | o[0-9]* | codex*) printf 'openai\n'; return 0 ;;
+    gemini*) printf 'google\n'; return 0 ;;
+    grok*) printf 'xai\n'; return 0 ;;
+    kimi*) printf 'moonshot\n'; return 0 ;;
+  esac
+  case "$1" in
+    claude) printf 'anthropic\n' ;;
+    codex) printf 'openai\n' ;;
+    gemini) printf 'google\n' ;;
+    grok) printf 'xai\n' ;;
+    kimi) printf 'moonshot\n' ;;
+  esac
+}
+
 # fm_review_proof_independent <state> <data> <builder> <reviewer-task>
 # <harness> <model>: succeed when the reviewer is distinct ("PROOF" above);
 # else print why and fail.
 fm_review_proof_independent() {
-  local state=$1 data=$2 builder=$3 rtask=$4 rh=$5 rm=$6 profiles h m path
+  local state=$1 data=$2 builder=$3 rtask=$4 rh=$5 rm=$6 profiles h m path rv bv rf bf
   [ "$rtask" != "$builder" ] || { printf 'the reviewer is the build itself\n'; return 1; }
-  [ "$rm" != default ] || rm=
   [ -n "$rh" ] || { printf "the reviewer's harness is not recorded\n"; return 1; }
   path="${data%/}/dispatch-record.jsonl"
   profiles=$(
@@ -182,13 +219,21 @@ fm_review_proof_independent() {
     [ -z "$h" ] || printf '%s\t%s\n' "$h" "$(_fm_rp_meta "$state/$builder.meta" model)"
   )
   [ -n "$profiles" ] || { printf "the build's harness and model are not recorded, so the reviewer cannot be shown to differ\n"; return 1; }
+  rf=$(_fm_rp_family "$rm")
+  rv=$(_fm_rp_vendor "$rh" "$rm")
   while IFS=$'\t' read -r h m; do
     [ -n "$h" ] || continue
-    [ "$m" != default ] || m=
-    if [ -n "$m" ] && [ -n "$rm" ]; then
-      [ "$m" != "$rm" ] || { printf 'the reviewer runs %s, a model the build was launched on\n' "$rm"; return 1; }
-    elif [ "$h" = "$rh" ]; then
-      printf 'the reviewer runs on %s, as the build did, and the models cannot be told apart\n' "$rh"
+    bf=$(_fm_rp_family "$m")
+    bv=$(_fm_rp_vendor "$h" "$m")
+    # Two makers known: they must differ, so a second spelling, another size
+    # or another runner of the build's own maker is not an independent eye.
+    if [ -n "$rv" ] && [ -n "$bv" ]; then
+      [ "$rv" != "$bv" ] || { printf 'the reviewer runs %s, from %s, the maker of a model the build was launched on (%s/%s)\n' "${rm:-$rh}" "$rv" "$h" "${m:-default}"; return 1; }
+      continue
+    fi
+    # A maker unknown: both models must be known and differ, on another harness.
+    if [ -z "$rf" ] || [ -z "$bf" ] || [ "$h" = "$rh" ] || [ "$rf" = "$bf" ]; then
+      printf 'the reviewer (%s/%s) cannot be shown to differ from the build (%s/%s)\n' "$rh" "${rm:-default}" "$h" "${m:-default}"
       return 1
     fi
   done <<< "$profiles"
@@ -224,7 +269,10 @@ fm_review_link_resolve() {
     repo=$(_fm_rp_repo "$pr")
     cands=$(_fm_rp_candidates "$state" "$branch" "$repo" "$rtask")
     n=$(printf '%s' "$cands" | grep -c .)
-    if [ -n "$hint" ] && ! printf '%s\n' "$cands" | grep -qxF "$hint"; then
+    if [ "$n" -gt 1 ]; then
+      # A task named in the brief never settles two builds on one branch.
+      link=ambiguous why="$n ship tasks of this home are on $pr's branch $branch: $(printf '%s' "$cands" | paste -sd ' ' -)"
+    elif [ -n "$hint" ] && ! printf '%s\n' "$cands" | grep -qxF "$hint"; then
       link=missing why="$hint is not the ship task on $pr's branch $branch in this home"
       cands=$hint builder=$hint
     elif [ -n "$hint" ]; then
@@ -323,6 +371,8 @@ _fm_rp_relink() {
   local state=$1 data=$2 a=$3 pr=$4 head rtask rh rm hint of now kind
   head=$(jq -r '.head // ""' <<< "$a")
   [ -n "$head" ] || return 1
+  # Only a head the reviewer was told to read (its launch brief named it).
+  [ "$(jq -r '.instructed // false' <<< "$a")" = true ] || return 1
   rtask=$(jq -r '.reviewer.task // ""' <<< "$a")
   rh=$(jq -r '.reviewer.harness // ""' <<< "$a")
   rm=$(jq -r '.reviewer.model // ""' <<< "$a")
@@ -351,9 +401,42 @@ _fm_rp_relink() {
 # fm_review_proof_problems <state> <data> <task> <pr-url>: print one line per
 # attempt that keeps this build from merging, re-proving what it can first
 # ("RECOVERY" above); exit 0 when there is none, 1 when there is. Each line is
-# `<kind> <attempt> by <reviewer>: <why>`.
+# `<kind> <attempt> by <reviewer>: <why>`. What keeps a build back:
+#   - an attempt naming it or its pull request whose link is not proven (an
+#     attempt whose launch failed reviewed nothing and is left out);
+#   - a proven review of it whose findings were never handed over, one that
+#     judged another pull request, or one whose reviewer (any profile it ran
+#     on) is no longer distinct from the build;
+#   - a last handed-over round that was clean (nothing to fix) at a head the
+#     pull request has since moved past with commits of its own (merges of
+#     other branches alone do not count);
+#   - a review worker of this home whose task record names the build or its
+#     pull request (review_of_task=, review_of=) but has no link line: one
+#     that started before reviews were linked. It gets a link line,
+#     `<task>@legacy`, missing and legacy, and blocks like any unproven one;
+#     handing its findings over with `bin/fm-session-runner.sh review <build>
+#     <file> --review <its task>` proves it from its own task record (the
+#     head it read stays unknown), or the worker is cleaned up once its
+#     findings were handed over before.
 fm_review_proof_problems() {
-  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line
+  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt
+  view=$(fm_review_links_view "$data") || return 1
+  # Review workers of this home that name the build and were never linked get
+  # a link line now, legacy and missing, so they block, are told to the
+  # architect once, and can be handed over like any other review.
+  for meta in "${state%/}"/*.meta; do
+    [ -f "$meta" ] || continue
+    rtask=${meta##*/}; rtask=${rtask%.meta}
+    [ "$rtask" != "$task" ] || continue
+    [ "$(_fm_rp_meta "$meta" review_of_task)" = "$task" ] || { [ -n "$pr" ] && [ "$(_fm_rp_meta "$meta" review_of)" = "$pr" ]; } || continue
+    jq -e --arg r "$rtask" 'any(.[]; .kind == "review" and .reviewer.task == $r)' <<< "$view" >/dev/null 2>&1 && continue
+    fm_review_link_append "$state" "$data" "$rtask@legacy" "$(jq -cn --arg r "$rtask" --arg t "$task" --arg pr "$pr" \
+      --arg h "$(_fm_rp_meta "$meta" harness)" --arg m "$(_fm_rp_meta "$meta" model)" --arg spec "$(_fm_rp_meta "$state/$task.meta" spec)" '
+      def n: if . == "" or . == "default" then null else . end;
+      {kind: "review", reviewer: {task: $r, harness: ($h | n), model: ($m | n)}, builder: $t, candidates: [$t], spec: ($spec | n),
+       pr: ($pr | n), head: null, round: null, link: "missing", legacy: true, instructed: false,
+       why: "it started before reviews were linked, so nothing shows which head it read or that its findings were handed over; hand them over with bin/fm-session-runner.sh review \($t) <findings-file> --review \($r), or clean the worker up once they were"}')" >/dev/null || true
+  done
   view=$(fm_review_links_view "$data") || return 1
   while IFS= read -r a; do
     [ -n "$a" ] || continue
@@ -365,15 +448,46 @@ fm_review_proof_problems() {
     line=$(jq -r '"\(.kind) \(.attempt) by \(.reviewer.task // "\(.reviewer.harness // "?")/\(.reviewer.model // "?")"): link \(.link): \(.why // "not proven")"' <<< "$a")
     out="$out$line"$'\n'
   done < <(jq -c --arg t "$task" --arg pr "$pr" '.[]
-    | select(.link != "proven")
+    | select(.link != "proven" and .launch_failed == null)
     | select(.builder == $t or ((.candidates // []) | index($t)) or ($pr != "" and .pr == $pr))' <<< "$view")
   view=$(fm_review_links_view "$data") || return 1
-  # The latest proven review of each round must have had its findings handed over;
-  # an earlier one of the same round was replaced by it.
-  out="$out$(jq -r --arg t "$task" '
-    [.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .launch_failed == null)]
-    | group_by(.round) | .[] | last | select(.findings == null)
-    | "review \(.attempt) by \(.reviewer.task): its findings of round \(.round) were never handed over (bin/fm-session-runner.sh review \($t) <findings-file> --review \(.reviewer.task))"' <<< "$view")"
+  # Every proven review of this build, each with its findings handed over, of
+  # this pull request, by a reviewer still distinct on every profile it ran on.
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    attempt=$(jq -r .attempt <<< "$a")
+    rtask=$(jq -r '.reviewer.task // "?"' <<< "$a")
+    if [ "$(jq -r '.findings == null' <<< "$a")" = true ]; then
+      out="${out}review $attempt by $rtask: its findings of round $(jq -r '.round // "?"' <<< "$a") were never handed over (bin/fm-session-runner.sh review $task <findings-file> --review $rtask)"$'\n'
+    fi
+    if [ -n "$pr" ] && [ "$(jq -r '.pr // ""' <<< "$a")" != "" ] && [ "$(jq -r .pr <<< "$a")" != "$pr" ]; then
+      out="${out}review $attempt by $rtask: it judged $(jq -r .pr <<< "$a"), not this pull request $pr"$'\n'
+    fi
+    while IFS=$'\t' read -r rh rm; do
+      why=$(fm_review_proof_independent "$state" "$data" "$task" "$rtask" "$rh" "$rm") \
+        || out="${out}review $attempt by $rtask: its reviewer is not distinct from the build: $why"$'\n'
+    done < <(jq -r '[.reviewer] + (.profiles // []) | .[] | "\(.harness // "")\t\(.model // "")"' <<< "$a")
+  done < <(jq -c --arg t "$task" '.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .launch_failed == null)' <<< "$view")
+  # A clean last round holds only for the head it read.
+  latest=$(jq -c --arg t "$task" '[.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .findings != null and .findings.round != null)]
+    | sort_by(.findings.round) | last // empty' <<< "$view")
+  if [ -n "$latest" ] && [ "$(jq -r '.findings.to_fix' <<< "$latest")" = 0 ] && [ -n "$pr" ]; then
+    lhead=$(jq -r '.findings.head // .head // ""' <<< "$latest")
+    attempt=$(jq -r .attempt <<< "$latest")
+    if [ -n "$lhead" ]; then
+      if ! forge=$(_fm_rp_forge_head "$pr"); then
+        out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): the pull request's head could not be read to compare with the head ${lhead:0:12} its clean round read"$'\n'
+      else
+        phead=${forge#*$'\t'}
+        wt=$(_fm_rp_meta "$state/$task.meta" worktree)
+        if [ "$phead" != "$lhead" ] && ! { [ -n "$wt" ] && git -C "$wt" cat-file -e "$phead^{commit}" 2>/dev/null \
+          && git -C "$wt" merge-base --is-ancestor "$lhead" "$phead" 2>/dev/null \
+          && [ -z "$(git -C "$wt" rev-list --first-parent --no-merges "$lhead..$phead" 2>/dev/null)" ]; }; then
+          out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean at $lhead, but the pull request is at $phead with changes no review read; hand over a review of that head"$'\n'
+        fi
+      fi
+    fi
+  fi
   out=$(printf '%s' "$out" | grep . || true)
   [ -n "$out" ] || return 0
   printf '%s\n' "$out"
