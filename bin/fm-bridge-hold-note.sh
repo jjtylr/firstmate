@@ -64,10 +64,14 @@
 # Each Bridge message id is applied once: applied ids are recorded in
 # state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; an
 # automatic Hold adds `auto:<check-id> held=<n> kept=<n>` and an automatic
-# Resume `auto:<check-id> lifted=<n> kept=<n>`), and a note
-# whose id is already there, or older than a later note already applied for the
-# same spec, is acknowledged and changes nothing, so a redelivered Hold after a
-# later Resume cannot re-hold. The id is recorded only once every item is
+# Resume `auto:<check-id> lifted=<n> kept=<n>`), and a note whose id is already
+# there is acknowledged and changes nothing. Order is kept per stream (the
+# person's plain notes, and each check's notes): a note older than a later
+# applied note of its own stream for the spec changes nothing, so a redelivered
+# Hold after a later Resume cannot re-hold; an automatic Hold older than a later
+# applied plain Resume changes nothing; and a plain Resume leaves a hold an
+# automatic check placed with a later message. A newer note of another stream
+# never hides an older one: each item's ownership settles that order. The id is recorded only once every item is
 # handled: a note that stops part way is left for redelivery, and its retry
 # lifts only holds the check still owns, never one placed meanwhile. A hold on a spec whose task has a running worker
 # also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
@@ -185,8 +189,12 @@ captain_open() {  # <id>: succeed when the item is held for the captain
   "$SCRIPT_DIR/fm-captain-hold.sh" open "$1" >/dev/null 2>&1
 }
 
+auto_owner() {  # <id>: print `<check-id> <message-id>` when an automatic check owns the item's hold
+  "$SCRIPT_DIR/fm-captain-hold.sh" owner "$1" 2>/dev/null
+}
+
 auto_owned() {  # <id>: succeed when an automatic check owns the item's hold
-  "$SCRIPT_DIR/fm-captain-hold.sh" owner "$1" >/dev/null 2>&1
+  auto_owner "$1" >/dev/null
 }
 
 # ---- Bridge moves other than hold and resume ---------------------------------
@@ -346,9 +354,22 @@ APPLIED="$APPLIED_DIR/ids"
 case "$mid" in
   ''|*[!0-9]*) mid= ;;
 esac
+# A note's stream is its sender's: the person's plain notes are one stream and
+# each automatic check's notes another (`auto:<check-id>` in the record).
+if [ -n "$auto" ]; then stream="auto:$auto"; else stream=plain; fi
 if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
-  # Already applied, or a later note for this spec was applied first.
-  awk -v mid="$mid" -v spec="$spec" '$1 == mid || ($2 == spec && $1 + 0 > mid + 0) { found = 1 } END { exit !found }' "$APPLIED" \
+  # Already applied; or a later note of the same stream for this spec was
+  # applied first; or this is an automatic Hold and the person's later Resume
+  # for the spec was applied first. A later note of another stream never hides
+  # this one: ownership, checked under each item's lock, settles that order.
+  awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" '
+    $1 == mid { found = 1 }
+    $2 == spec && $1 + 0 > mid + 0 {
+      s = ($4 ~ /^auto:/) ? $4 : "plain"
+      if (s == stream) found = 1
+      if (verb == "hold" && stream != "plain" && s == "plain" && $3 == "resume") found = 1
+    }
+    END { exit !found }' "$APPLIED" \
     && exit 0
 fi
 applied_extra=''
@@ -454,19 +475,24 @@ case "$verb" in
       record_applied
       exit 0
     fi
-    released=0
+    released=0 newer=0
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
     trap 'rm -f "$decision"; fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
       captain_open "$id" || continue
+      # A delayed Resume leaves a hold an automatic check placed after it.
+      if [ -n "$mid" ] && owner=$(auto_owner "$id") && [ "${owner##* }" -gt "$mid" ]; then
+        newer=$((newer + 1))
+        continue
+      fi
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
       rm -f "$STATE/$id.hold-stop"
       released=1
     done <<< "$ids"
-    if [ "$released" -eq 0 ]; then
+    if [ "$released" -eq 0 ] && [ "$newer" -eq 0 ]; then
       fm_wake_append check "bridge-hold:$spec:$(date +%s)" \
         "check: bridge-hold - the Bridge asked to resume $spec, but no held work-list item names that spec; nothing changed" \
         2>/dev/null || true

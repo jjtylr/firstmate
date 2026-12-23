@@ -369,7 +369,8 @@ test_duplicate_and_older_notes_change_nothing() {
   # A delayed older automatic Resume after the plain Hold replaced the owner.
   bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "delayed resume failed"
   run_captain "$home" open q1 || fail "a delayed older Resume lifted the newer hold"
-  [ -z "$(applied_line "$home" 2)" ] || fail "an older note was applied"
+  assert_equals "2 acme/widgets#42 resume auto:chk lifted=0 kept=1" "$(applied_line "$home" 2)" \
+    "the delayed Resume is recorded as a no-op"
   # The same check's newer Resume is a no-op: the plain Hold owns it now.
   bridge_note "$home" 4 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "resume failed"
   run_captain "$home" open q1 || fail "an automatic Resume lifted a plain Hold"
@@ -435,6 +436,41 @@ test_plain_resume_still_lifts_every_hold() {
   pass "a plain resume still lifts every hold on the spec"
 }
 
+test_a_newer_note_of_another_stream_never_hides_an_older_one() {
+  local home
+  home=$(make_home auto-streams)
+  add_item "$home" a1 acme/widgets#1
+  add_item "$home" b1 acme/widgets#2
+  add_item "$home" c1 acme/widgets#3
+  add_item "$home" d1 acme/widgets#4
+  # A newer automatic Hold that kept the hold does not hide the person's
+  # delayed plain Hold: it still takes over, so the check's Resume leaves it.
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 4 "hold acme/widgets#1 auto chk2" >/dev/null || fail "other check's hold failed"
+  assert_equals "4 acme/widgets#1 hold auto:chk2 held=0 kept=1" "$(applied_line "$home" 4)" "the newer hold was a no-op"
+  bridge_note "$home" 3 "hold acme/widgets#1 keep it" >/dev/null || fail "delayed plain hold failed"
+  assert_equals null "$(hold_entry "$home" a1 .auto)" "the delayed plain Hold took over"
+  bridge_note "$home" 5 "resume acme/widgets#1 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open a1 || fail "the check's Resume lifted the person's Hold"
+  # Another check's newer no-op Resume does not hide this check's delayed one.
+  bridge_note "$home" 11 "hold acme/widgets#2 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 15 "resume acme/widgets#2 if-auto chk2" >/dev/null || fail "other check's resume failed"
+  run_captain "$home" open b1 || fail "another check's Resume lifted the hold"
+  bridge_note "$home" 14 "resume acme/widgets#2 if-auto chk" >/dev/null || fail "delayed resume failed"
+  run_captain "$home" open b1 && fail "the delayed Resume of the owning check was hidden"
+  # The person's later Resume hides a delayed automatic Hold.
+  bridge_note "$home" 22 "resume acme/widgets#3" >/dev/null || fail "plain resume failed"
+  bridge_note "$home" 21 "hold acme/widgets#3 auto chk" >/dev/null || fail "delayed automatic hold failed"
+  run_captain "$home" open c1 && fail "a delayed automatic Hold held after the person's later Resume"
+  # A delayed plain Resume leaves a hold a check placed after it.
+  bridge_note "$home" 32 "hold acme/widgets#4 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 31 "resume acme/widgets#4" >/dev/null || fail "delayed plain resume failed"
+  run_captain "$home" open d1 || fail "a delayed plain Resume lifted a later automatic Hold"
+  assert_equals '"chk"' "$(hold_entry "$home" d1 .auto)" "the later automatic Hold keeps its owner"
+  assert_equals 0 "$(pending_notes "$home")" "every note is acknowledged"
+  pass "a newer note from another stream never hides an older one, and order holds within a stream"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -453,3 +489,4 @@ test_malformed_conditional_resume_is_refused
 test_duplicate_and_older_notes_change_nothing
 test_partial_resume_retry_finishes_without_lifting_a_new_hold
 test_plain_resume_still_lifts_every_hold
+test_a_newer_note_of_another_stream_never_hides_an_older_one
