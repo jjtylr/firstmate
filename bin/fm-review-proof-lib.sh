@@ -1157,9 +1157,16 @@ fm_review_link_started() {
 #     https link (the deferred issue, or follow-up: for a settled one), and
 #     the architect's answer states each of them for that finding, on
 #     `Reason:`, `Risk:`, `Owner:` and `Follow-up:` lines right under its
-#     ACCEPT line (_fm_rp_reply_terms), the same as the entry's once case,
-#     blanks and a final full stop are set aside; a term the answer does not
-#     state, or states otherwise, accepts nothing;
+#     ACCEPT line, each read as its own field (_fm_rp_reply_term_fields),
+#     the same as the ruling file's once case, blanks and a final full stop
+#     are set aside; a term the answer does not state, states otherwise, or
+#     states with a tab, a line break, a carriage return or any other
+#     control character in it accepts nothing (fix-ruling refuses, naming the
+#     term and the character). The entry stores the answer's own terms, byte
+#     for byte, as its fields 5 to 8: still ten tab-separated fields on one
+#     entry= line. At the merge check an entry with more or fewer than ten
+#     fields voids the ruling, and each of fields 5 to 8 must be the answer's
+#     term byte for byte, or the approval is void;
 #   - each approval is tied to its finding: fix-ruling records on the entry
 #     the sha256 of the finding's text (fm_review_proof_finding_sum), having
 #     checked that text is the text of the finding's line in the outstanding
@@ -1240,19 +1247,24 @@ _fm_rp_bridge_question() {
 }
 
 # fm_review_proof_ruling_authority <config> <state> <data> <id> <meta>
-# <pr-url> <ruling-text>: check the ruling's authority (RULING AUTHORITY
-# above, all but its sum, round and base), reading the architect's answer from
-# the Bridge. Prints nothing and succeeds when it holds, setting
+# <pr-url> <ruling-text> [stored]: check the ruling's authority (RULING
+# AUTHORITY above, all but its sum, round and base), reading the architect's
+# answer from the Bridge. Prints nothing and succeeds when it holds, setting
 # FM_RP_REPLY_ID and FM_RP_REPLY_SUM to the answer it read, FM_RP_DECISION to
 # that answer's place on the Bridge, and FM_RP_TERMS to one
 # `<id>\t<reason>\t<risk>\t<owner>\t<follow-up>` line per entry as the
-# architect's answer states them; else prints why and fails. Each entry's
-# reason, residual risk, owner and follow-up must be stated in the answer
-# itself, under the finding's ACCEPT line (_fm_rp_reply_terms), and match the
-# ruling's: text in the ruling file alone is never approval.
+# architect's answer states them, byte for byte; else prints why and fails.
+# Each entry's reason, residual risk, owner and follow-up must be stated in
+# the answer itself, each as its own field under the finding's ACCEPT line
+# (_fm_rp_reply_term_fields), with no control character in it, and match the
+# ruling's: text in the ruling file alone is never approval. A ruling file
+# being recorded is matched once case, blanks and a final full stop are set
+# aside; a stored ruling (`stored`, at every merge check) must have exactly
+# the 10 fields this version writes on each entry, and its fields 5 to 8
+# must be the answer's terms byte for byte.
 fm_review_proof_ruling_authority() {
-  local config=$1 state=$2 data=$3 id=$4 text=$7 by q link asked to number entry eid part round f esc view body terms
-  local -a want=() got=() label=(reason 'residual risk' owner follow-up) tag=(Reason Risk Owner Follow-up)
+  local config=$1 state=$2 data=$3 id=$4 text=$7 mode=${8:-} by q link asked to number entry eid part round f esc view body fields nf
+  local -a want=() got=() label=(reason 'residual risk' owner follow-up) tag=(Reason Risk Owner Follow-up) key=(reason risk owner follow_up)
   local j terms_all=''
   FM_RP_REPLY_ID='' FM_RP_REPLY_SUM='' FM_RP_DECISION='' FM_RP_TERMS=''
   by=$(printf '%s\n' "$text" | sed -n 's/^by=//p' | head -n 1)
@@ -1287,10 +1299,17 @@ fm_review_proof_ruling_authority() {
     || { printf 'question #%s (%s) has no answer from %s on the Bridge (%s)\n' "$number" "$q" "$by" "$(jq -r '.state // "unknown"' <<< "$view" 2>/dev/null)"; return 1; }
   [ "$(jq -r '.reply.answers // ""' <<< "$view")" = "$number" ] \
     || { printf "question #%s's reply #%s does not answer it (it answers %s)\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$(jq -r '.reply.answers // "nothing"' <<< "$view")"; return 1; }
-  body=$(jq -r '.reply.body // ""' <<< "$view")
+  # A shell variable holds no NUL: drop it here as the shell would, without
+  # its warning (a NUL in a term is refused below, from the JSON itself).
+  body=$(jq -r '.reply.body // "" | gsub("\u0000"; "")' <<< "$view")
   [ -n "$body" ] || { printf "the architect's answer to question #%s is empty\n" "$number"; return 1; }
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
+    eid=${entry%%$'\t'*}
+    if [ "$mode" = stored ]; then
+      nf=$(printf '%s\n' "$entry" | awk -F '\t' '{ print NF; exit }')
+      [ "$nf" = 10 ] || { printf 'its entry for %s has %s fields, not the 10 this version writes; record the ruling again\n' "$eid" "$nf"; return 1; }
+    fi
     f=$(printf '%s\n' "$entry" | awk -F '\t' '
       { e = $1 }
       $5 == "" { print e " has no reason"; exit }
@@ -1298,7 +1317,6 @@ fm_review_proof_ruling_authority() {
       $7 == "" { print e " has no owner (owner:)"; exit }
       $8 !~ /^https:\/\/[^[:space:]]+$/ { print e " has no follow-up https link (follow-up:, or the deferred issue)"; exit }')
     [ -z "$f" ] || { printf '%s\n' "$f"; return 1; }
-    eid=${entry%%$'\t'*}
     grep -Fq -- "- [ ] F${eid#R}. " "$esc" || { printf '%s is not in the outstanding list of %s\n' "$eid" "$q"; return 1; }
     # The answer itself accepts the finding, in so many words, and the scope:
     # the scope is the architect's, not the ruling file's.
@@ -1307,18 +1325,36 @@ fm_review_proof_ruling_authority() {
     [ -z "$f" ] || { printf "the architect's answer to question #%s (reply #%s) %s\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$f"; return 1; }
     # The approval's terms are the architect's: each stated in the answer and
     # the same as the ruling's.
-    terms=$(_fm_rp_reply_terms "$body" "$eid")
-    case "$terms" in conflict:*) printf "the architect's answer to question #%s states %s for %s twice, differently\n" "$number" "${terms#conflict:}" "$eid"; return 1 ;; esac
-    # cut, not read: read folds runs of tabs, so an empty term would shift.
+    fields=$(_fm_rp_reply_term_fields "$view" "$eid") && [ -n "$fields" ] \
+      || { printf "the architect's answer to question #%s could not be read for the terms of %s\n" "$number" "$eid"; return 1; }
+    f=$(jq -r 'if has("conflict") then "conflict\t" + .conflict elif has("bad") then "bad\t" + .bad + "\t" + (.char | tostring) else "" end' <<< "$fields")
+    case "$f" in
+      conflict$'\t'*) f=${f#conflict$'\t'}; [ "$f" != follow_up ] || f=follow-up
+        printf "the architect's answer to question #%s states %s for %s twice, differently\n" "$number" "$f" "$eid"; return 1 ;;
+      bad$'\t'*) f=${f#bad$'\t'}
+        for j in 0 1 2 3; do [ "${key[$j]}" != "${f%%$'\t'*}" ] || break; done
+        printf "the architect's answer to question #%s (reply #%s) states the %s for %s with %s in it; each term must be one line of plain text\n" \
+          "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "${label[$j]}" "$eid" "$(_fm_rp_char_name "${f#*$'\t'}")"
+        return 1 ;;
+    esac
+    # Each term is its own field of the answer; none holds a tab or a line
+    # break, so each is taken with its own read.
     for j in 0 1 2 3; do
-      got[j]=$(printf '%s\n' "$terms" | cut -f $((j + 1)))
+      got[j]=$(jq -r --arg k "${key[$j]}" '.[$k] // ""' <<< "$fields")
       want[j]=$(printf '%s\n' "$entry" | cut -f $((j + 5)))
     done
     for j in 0 1 2 3; do
       [ -n "${got[$j]:-}" ] || { printf "the architect's answer to question #%s (reply #%s) does not state the %s for %s (a '%s: ...' line under its ACCEPT line)\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "${label[$j]}" "$eid" "${tag[$j]}"; return 1; }
-      [ "$(_fm_rp_norm "${got[$j]}")" = "$(_fm_rp_norm "${want[$j]:-}")" ] \
-        || { printf "the architect's answer to question #%s states the %s for %s as \"%s\", not the ruling's \"%s\"\n" "$number" "${label[$j]}" "$eid" "${got[$j]}" "${want[$j]:-}"; return 1; }
+      if [ "$mode" = stored ]; then
+        [ "${got[$j]}" = "${want[$j]:-}" ] \
+          || { printf "the architect's answer to question #%s states the %s for %s as \"%s\", not the recorded \"%s\" (byte for byte)\n" "$number" "${label[$j]}" "$eid" "${got[$j]}" "${want[$j]:-}"; return 1; }
+      else
+        [ "$(_fm_rp_norm "${got[$j]}")" = "$(_fm_rp_norm "${want[$j]:-}")" ] \
+          || { printf "the architect's answer to question #%s states the %s for %s as \"%s\", not the ruling's \"%s\"\n" "$number" "${label[$j]}" "$eid" "${got[$j]}" "${want[$j]:-}"; return 1; }
+      fi
     done
+    [[ ${got[3]} =~ ^https://[^[:space:]]+$ ]] \
+      || { printf "the architect's answer to question #%s states the follow-up for %s as \"%s\", which is not one https link\n" "$number" "$eid" "${got[3]}"; return 1; }
     terms_all+="$eid"$'\t'"${got[0]}"$'\t'"${got[1]}"$'\t'"${got[2]}"$'\t'"${got[3]}"$'\n'
   done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
   FM_RP_TERMS=$terms_all
@@ -1403,34 +1439,61 @@ _fm_rp_norm() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/\.$//'
 }
 
-# _fm_rp_reply_terms <reply-body> <R<round>.<k>>: print the terms the
-# architect's reply states for that finding, as
-# `<reason>\t<risk>\t<owner>\t<follow-up>`: the `Reason:`, `Risk:`, `Owner:`
-# and `Follow-up:` lines (any case, an optional leading `- `) right under a
-# line accepting it, up to a blank line or any other line. A term stated
-# twice differently prints `conflict:<term>`.
-_fm_rp_reply_terms() {
-  printf '%s\n' "$1" | awk -v k="${2#R}" '
-    function trim(x) { sub(/^[[:space:]]+/, "", x); sub(/[[:space:]]+$/, "", x); return x }
-    function norm(x) { x = tolower(trim(x)); gsub(/[[:space:]]+/, " ", x); sub(/[.]$/, "", x); return x }
-    BEGIN { kk = k; gsub(/[.]/, "[.]", kk) }
-    {
-      line = $0; sub(/\r$/, "", line)
-      l = line; sub(/^[[:space:]>*-]*/, "", l)
-      if (tolower(l) ~ "^accept[[:space:]]+[rf]" kk "([^0-9]|$)") { inb = 1; next }
-      if (!inb) next
-      if (l ~ /^[[:space:]]*$/) { inb = 0; next }
-      lab = tolower(l); sub(/:.*/, "", lab); lab = trim(lab)
-      if (l !~ /:/ || (lab != "reason" && lab != "risk" && lab != "owner" && lab != "follow-up" && lab != "followup")) { inb = 0; next }
-      if (lab == "followup") lab = "follow-up"
-      v = l; sub(/^[^:]*:/, "", v); v = trim(v)
-      if ((lab in t) && norm(t[lab]) != norm(v)) { bad = lab; exit }
-      t[lab] = v
-    }
-    END {
-      if (bad != "") { print "conflict:" bad; exit }
-      print t["reason"] "\t" t["risk"] "\t" t["owner"] "\t" t["follow-up"]
-    }'
+# _fm_rp_reply_term_fields <question-json> <R<round>.<k>>: the terms the
+# architect's reply states for that finding, each as its own field, read
+# from the Bridge's record as JSON (never through a shell variable, which
+# drops a NUL, and never by splitting on tabs). Prints one JSON object:
+# {reason, risk, owner, follow_up} as strings ("" for a term not stated);
+# {bad: <term>, char: <code point>} for the first term holding a control
+# character (U+0000 to U+001F, U+007F to U+009F: tab, line feed, carriage
+# return, vertical tab, form feed, NUL, escape, next-line among them) or a
+# line or paragraph separator (U+2028, U+2029); {bad: <term>, char: 10,
+# next: <line>} for a term running on to a next line; or {conflict: <term>}
+# for a term stated twice with different bytes. The body is split on line
+# feeds only. The terms are the `Reason:`, `Risk:`, `Owner:` and `Follow-up:`
+# (or `Followup:`) lines (any case, an optional leading `- `, `>` or `*`)
+# right under a line accepting the finding, up to a blank line or another
+# ACCEPT line; each is the text after its label's colon with leading and
+# trailing spaces removed and nothing else removed.
+_fm_rp_reply_term_fields() {
+  jq -c --arg k "${2#R}" '
+    def strip: sub("^[ \t>*-]*"; "");
+    def kre: $k | gsub("[.]"; "[.]");
+    def accepts_it: strip | ascii_downcase | test("^accept[ \t]+[rf]" + kre + "([^0-9]|$)");
+    def accepts_any: strip | ascii_downcase | test("^accept[ \t]+[rf][0-9]+[.][0-9]+");
+    def blank: test("^[ \t\r\u000b\u000c]*$");
+    def badchar: [explode[] | select(. < 32 or (. >= 127 and . < 160) or . == 8232 or . == 8233)] | first;
+    {"reason": "reason", "risk": "risk", "owner": "owner", "follow-up": "follow_up", "followup": "follow_up"} as $keys
+    | reduce ((.reply.body // "") | split("\n"))[] as $line ({inb: false, lt: null, t: {}, err: null};
+        if .err != null then .
+        elif ($line | accepts_it) then .inb = true | .lt = null
+        elif (.inb | not) then .
+        elif ($line | blank) or ($line | accepts_any) then .inb = false | .lt = null
+        else ($line | strip | split(":")) as $p
+          | ($keys[$p[0] | ascii_downcase | gsub("^[ \t]+|[ \t]+$"; "")]) as $key
+          | if ($p | length) > 1 and $key != null then
+              ($p[1:] | join(":") | sub("^ +"; "") | sub(" +$"; "")) as $v
+              | ($v | badchar) as $c
+              | if $c != null then .err = {bad: $key, char: $c}
+                elif .t[$key] != null and .t[$key] != $v then .err = {conflict: $key}
+                else .t[$key] = $v | .lt = $key end
+            elif .lt != null then .err = {bad: .lt, char: 10, next: $line}
+            else .inb = false end
+        end)
+    | if .err != null then .err
+      else {reason: (.t.reason // ""), risk: (.t.risk // ""), owner: (.t.owner // ""), follow_up: (.t.follow_up // "")} end' <<< "$1"
+}
+
+# _fm_rp_char_name <code point>: how a refusal names that character.
+_fm_rp_char_name() {
+  case "$1" in
+    9) printf 'a tab (U+0009)' ;;
+    10) printf 'a line break (U+000A)' ;;
+    13) printf 'a carriage return (U+000D)' ;;
+    8232) printf 'a line separator (U+2028)' ;;
+    8233) printf 'a paragraph separator (U+2029)' ;;
+    *) printf 'the control character U+%04X' "$1" ;;
+  esac
 }
 
 # fm_review_proof_pass_attempt <state> <data> <id> <round> [<pr-url>]: print
@@ -1611,7 +1674,7 @@ fm_review_proof_verdict() {
       fi
     elif [ "$(_fm_rp_sha256_bytes "$rtext")" != "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
       rwhy='the ruling on file is not the one firstmate recorded (planted or edited after)'
-    elif ! fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext" > "$why_file" 2>&1; then
+    elif ! fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext" stored > "$why_file" 2>&1; then
       rwhy="the ruling does not verify: $(cat "$why_file")"
     elif [ "$FM_RP_REPLY_ID" != "$(printf '%s\n' "$rtext" | sed -n 's/^reply=//p' | head -n 1)" ] \
       || [ "$FM_RP_REPLY_SUM" != "$(printf '%s\n' "$rtext" | sed -n 's/^reply_sum=//p' | head -n 1)" ]; then

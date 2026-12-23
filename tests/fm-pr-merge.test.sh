@@ -5051,6 +5051,172 @@ test_approval_is_tied_to_its_finding() {
   pass 'an approval records the sha256 of the finding text it approved and its head, and a finding rewritten after it was approved is Blocked'
 }
 
+# Each approval term is the architect's answer's own field: a term holding a
+# tab, a line break, a carriage return or any other control character is
+# refused, a stored entry with more or fewer than its ten fields is Blocked,
+# each stored term must be the answer's byte for byte, and nothing in the
+# reason can show as the risk, owner or follow-up (ripplez #1249 item 10).
+# FM_TERMS_CASE runs some cases alone, FM_TERMS_SEPS some separators.
+_terms_case() {  # <variant>; prints the case dir, stopped, its question delivered as #7
+  local case_dir fail2=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nSCOPE: clear\nVERDICT: fail'
+  case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
+    fix_case "terms-$1" conversation "$fail2" "$fail2" $'R2.2: FIXED\nSCOPE: clear\nVERDICT: pass')
+  board_ask_stub "$case_dir"
+  fake_bridge "$case_dir"
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$1: the first failed check is not an error"
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$1: the second failed check is not an error"
+  grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail "$1: the question to the architect was not delivered"
+  printf '%s\n' "$case_dir"
+}
+
+# _terms_answer <case_dir> <body> [<json string>]: the architect's answer on
+# the Bridge, each @C@ in <body> replaced by the character the JSON string
+# literal names (so a NUL reaches the Bridge's record, as no shell string can).
+_terms_answer() {
+  local c=${3:-}
+  [ -n "$c" ] || c='""'
+  bridge_reply "$1" 7 architect-widgets architect-widgets "$2"
+  jq -c --argjson c "$c" '.reply.body |= (split("@C@") | join($c))' "$1/bridge/7.json" > "$1/bridge/7.tmp" \
+    && mv "$1/bridge/7.tmp" "$1/bridge/7.json"
+}
+
+# _terms_resum <case_dir>: the fix-check record's ruling_sum set to the
+# ruling file as it now is, so only what was edited in it differs.
+_terms_resum() {
+  sed -i.bak "s/^ruling_sum=.*/ruling_sum=$(shasum -a 256 "$1/home/data/task-x1/fix-ruling" | awk '{ print $1 }')/" "$1/state/task-x1.fix-check"
+}
+
+test_approval_terms_are_fields() {
+  local case_dir out rc ruling variant entry t s i seps json where name
+  local good=$'Ruling: https://github.com/acme/widgets/issues/77#issuecomment-9\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
+  local -a label=(reason 'residual risk' owner follow-up)
+  local -a word=('moved to its own spec' 'a resume can still count twice' 'widgets team' 'https://issues.example/acme/widgets/90')
+  # Where each term holds the character: in place of its first space (the
+  # follow-up has none: before its last path segment).
+  local -a at=('moved@C@to its own spec' 'a@C@resume can still count twice' 'widgets@C@team' 'https://issues.example/acme/widgets@C@/90')
+  local -a atend=('moved to its own spec@C@' 'a resume can still count twice@C@' 'widgets team@C@' 'https://issues.example/acme/widgets/90@C@')
+  # name|json string|where|what the refusal calls it
+  local -a sep=('tab|"\t"|at|a tab (U+0009)' 'line-break|"\n"|at|a line break (U+000A)'
+    'cr|"\r"|at|a carriage return (U+000D)' 'cr-end|"\r"|end|a carriage return (U+000D)'
+    'vt|"\u000b"|at|the control character U+000B' 'ff|"\u000c"|at|the control character U+000C'
+    'nul|"\u0000"|at|the control character U+0000' 'esc|"\u001b"|at|the control character U+001B'
+    'us|"\u001f"|at|the control character U+001F' 'del|"\u007f"|at|the control character U+007F'
+    'nel|"\u0085"|at|the control character U+0085' 'ls|"\u2028"|at|a line separator (U+2028)'
+    'ps|"\u2029"|at|a paragraph separator (U+2029)')
+  ruling_for() {  # <reason> <risk> <owner> <follow-up>
+    printf '%s\n' "$good" "R2.1 | settled abc123 | whole | $1 | risk: $2 | owner: $3 | follow-up: $4"
+  }
+  answer_for() {  # <reason> <risk> <owner> <follow-up>
+    printf 'ACCEPT R2.1\nReason: %s\nRisk: %s\nOwner: %s\nFollow-up: %s\n\nFix the rest.' "$1" "$2" "$3" "$4"
+  }
+  for variant in ${FM_TERMS_CASE:-separators reason-as-risk pair extra-field missing-field byte-for-byte}; do
+    case_dir=$(_terms_case "$variant")
+    ruling=$case_dir/ruling.md
+    case "$variant" in
+      separators)
+        # Each term in turn, each character in turn: refused, naming the term
+        # and the character, and nothing stored. The ruling file states the
+        # same words, the character as a space (in the follow-up, left out).
+        for s in "${sep[@]}"; do
+          IFS='|' read -r seps json where name <<< "$s"
+          case " ${FM_TERMS_SEPS:-$seps} " in *" $seps "*) ;; *) continue ;; esac
+          for i in 0 1 2 3; do
+            local -a w=("${word[@]}") r=("${word[@]}")
+            if [ "$where" = end ]; then w[i]=${atend[$i]}; else w[i]=${at[$i]}; fi
+            [ "$i" = 3 ] || [ "$where" = end ] || r[i]=${w[$i]//@C@/ }
+            _terms_answer "$case_dir" "$(answer_for "${w[@]}")" "$json"
+            ruling_for "${r[@]}" > "$ruling"
+            out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "separators: $seps in the ${label[$i]} was recorded: $out"
+            assert_contains "$out" "states the ${label[$i]} for R2.1 with $name in it" "separators: $seps in the ${label[$i]} is refused, naming both: $out"
+            assert_contains "$out" 'nothing was stored' "separators: $seps in the ${label[$i]}: and nothing was stored"
+            assert_absent "$case_dir/home/data/task-x1/fix-ruling" "separators: $seps in the ${label[$i]} stored nothing"
+          done
+        done
+        ;;
+      reason-as-risk)
+        # The reason holds tabs between four pieces, and the real risk, owner
+        # and follow-up differ. A ruling stating those pieces as its terms is
+        # refused, and no Accepted line ever shows a piece of the reason as
+        # the risk, owner or follow-up.
+        _terms_answer "$case_dir" "$(answer_for $'moved\tpiece risk\tpiece owner\thttps://issues.example/acme/widgets/66' "${word[1]}" "${word[2]}" "${word[3]}")"
+        ruling_for moved 'piece risk' 'piece owner' https://issues.example/acme/widgets/66 > "$ruling"
+        out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "reason-as-risk: a ruling taking the reason's pieces as its terms was recorded: $out"
+        assert_contains "$out" 'states the reason for R2.1 with a tab (U+0009) in it' "reason-as-risk: the refusal names the tab: $out"
+        fix_push "$case_dir" 'release reservations'
+        fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || true
+        fix_merge "$case_dir" 301
+        expect_code 1 "$rc" 'reason-as-risk: the merge is refused'
+        out=$(cat "$case_dir/merge.err" "$case_dir/merge.out")
+        assert_not_contains "$out" 'piece risk' 'reason-as-risk: no line shows a piece of the reason as the risk'
+        assert_not_contains "$out" 'piece owner' 'reason-as-risk: or as the owner'
+        assert_not_contains "$out" 'widgets/66' 'reason-as-risk: or as the follow-up'
+        assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\t' 'reason-as-risk: R2.1 is Blocked'
+        ;;
+      *)
+        # A clean answer. For the pair, a ruling file stating the same terms
+        # in other case and with a final full stop: recorded, and each stored
+        # term is the answer's own bytes, not the ruling file's wording. The
+        # other cases word the ruling file as the answer does, so only their
+        # own edit differs.
+        _terms_answer "$case_dir" "$(answer_for "${word[@]}")"
+        if [ "$variant" = pair ]; then
+          ruling_for 'Moved to its own spec.' 'A resume can still count twice.' 'Widgets Team' "${word[3]}" > "$ruling"
+        else
+          ruling_for "${word[@]}" > "$ruling"
+        fi
+        out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "$variant: the clean ruling was refused: $out"
+        entry=$(sed -n 's/^entry=//p' "$case_dir/home/data/task-x1/fix-ruling")
+        assert_equals 10 "$(printf '%s\n' "$entry" | awk -F '\t' '{ print NF }')" "$variant: the entry has ten fields"
+        for i in 0 1 2 3; do
+          assert_equals "${word[$i]}" "$(printf '%s\n' "$entry" | cut -f $((i + 5)))" "$variant: the stored ${label[$i]} is the answer's, byte for byte"
+        done
+        fix_push "$case_dir" 'release reservations'
+        out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the granted check did not pass: $out"
+        cp "$case_dir/home/data/task-x1/fix-ruling" "$case_dir/ruling.kept"
+        case "$variant" in
+          pair)
+            fix_merge "$case_dir" 301
+            expect_code 0 "$rc" "pair: the merge goes ahead: $(cat "$case_dir/merge.err")"
+            assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\taccepted whole: reason: moved to its own spec; risk: a resume can still count twice; owner: widgets team; follow-up: https://issues.example/acme/widgets/90; decision: question #7' 'pair: R2.1 is Accepted with exactly the answer'"'"'s terms'
+            ;;
+          extra-field|missing-field)
+            # Hand-written: one field more, or the tenth taken off; the
+            # record's sum follows, so only the field count differs.
+            if [ "$variant" = extra-field ]; then
+              awk '/^entry=/ { $0 = $0 "\textra" } { print }' "$case_dir/ruling.kept" > "$case_dir/home/data/task-x1/fix-ruling"
+              t=11
+            else
+              awk -F '\t' -v OFS='\t' '/^entry=/ { NF = 9 } { print }' "$case_dir/ruling.kept" > "$case_dir/home/data/task-x1/fix-ruling"
+              t=9
+            fi
+            _terms_resum "$case_dir"
+            fix_merge "$case_dir" 301
+            expect_code 1 "$rc" "$variant: an entry with $t fields keeps the merge closed"
+            assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\t' "$variant: R2.1 is Blocked"
+            assert_contains "$(verdict_line "$case_dir" R2.1)" "its entry for R2.1 has $t fields, not the 10 this version writes" "$variant: the line names the field count"
+            assert_no_grep 'pr merge' "$case_dir/gh.log" "$variant: gh pr merge ran"
+            ;;
+          byte-for-byte)
+            # The stored owner changed in case only: no longer the answer's bytes.
+            sed 's/	widgets team	/	Widgets team	/' "$case_dir/ruling.kept" > "$case_dir/home/data/task-x1/fix-ruling"
+            cmp -s "$case_dir/ruling.kept" "$case_dir/home/data/task-x1/fix-ruling" && fail 'byte-for-byte: the owner was not edited'
+            _terms_resum "$case_dir"
+            fix_merge "$case_dir" 301
+            expect_code 1 "$rc" 'byte-for-byte: an owner that differs in case keeps the merge closed'
+            assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\t' 'byte-for-byte: R2.1 is Blocked'
+            assert_contains "$(verdict_line "$case_dir" R2.1)" 'states the owner for R2.1 as "widgets team", not the recorded "Widgets team"' 'byte-for-byte: the line names the term'
+            ;;
+        esac
+        ;;
+    esac
+    fake_bridge_stop "$case_dir"
+  done
+  unset -f ruling_for answer_for
+  pass 'each approval term is its own field of the architect'"'"'s answer: a control character in any term is refused, an entry with an extra or missing field is Blocked, stored terms must be the answer'"'"'s byte for byte, and nothing in the reason shows as the risk, owner or follow-up'
+}
+
 fix_runner() {  # <case_dir> <args...>
   local case_dir=$1
   shift
@@ -8173,6 +8339,7 @@ test_two_failures_escalate_once
 test_one_list_per_round
 test_merge_shows_fixed_accepted_or_blocked
 test_approval_is_tied_to_its_finding
+test_approval_terms_are_fields
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge

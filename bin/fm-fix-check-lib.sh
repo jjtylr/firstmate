@@ -160,7 +160,8 @@
 # data/<id>/fix-ruling (round=, base=, ruling=, by= and answer_to= when given,
 # reply= and reply_sum= for the architect's answer the Bridge gave,
 # then one tab-separated entry= line each: id, kind, reference, part, reason,
-# risk, owner, follow-up, the sha256 of the finding's text as the round's
+# risk, owner, follow-up (with authority, these four as the architect's
+# answer states them, byte for byte, no control character in any), the sha256 of the finding's text as the round's
 # findings held it, and the head its outstanding list was sent at, empty for a
 # ruling with no authority; with authority, a finding whose text is not the
 # text of its line in that list is refused), its sha256 as the record's ruling_sum= when its
@@ -389,7 +390,17 @@ fm_fix_check_rule() {
       FM_FC_LINE="- [ ] F${eid#R}. $etext (not fixed: " awk 'index($0, ENVIRON["FM_FC_LINE"]) == 1 { f = 1 } END { exit !f }' "$esc" \
         || { echo "error: the ruling was refused and nothing was stored: $eid's text in data/$id/review-$round.md is not the text the architect was shown in the outstanding list of $q; ask the architect again" >&2; return 1; }
     done < <(printf '%s\n' "$parsed" | sed -n 's/^entry=//p' | cut -f 1)
-    parsed=$(printf '%s\n' "$parsed" | grep -v '^entry='; printf 'reply=%s\nreply_sum=%s\n' "$FM_RP_REPLY_ID" "$FM_RP_REPLY_SUM"; printf '%s\n' "$parsed" | grep '^entry=')
+    # Each entry's reason, risk, owner and follow-up are stored as the
+    # architect's answer states them, byte for byte, not as the ruling file
+    # words them (bin/fm-review-proof-lib.sh "RULING AUTHORITY").
+    parsed=$(printf '%s\n' "$parsed" | grep -v '^entry='; printf 'reply=%s\nreply_sum=%s\n' "$FM_RP_REPLY_ID" "$FM_RP_REPLY_SUM"
+      printf '%s\n' "$parsed" | grep '^entry=' | FM_FC_TERMS=$FM_RP_TERMS awk -F '\t' -v OFS='\t' '
+        BEGIN { n = split(ENVIRON["FM_FC_TERMS"], a, "\n"); for (i = 1; i <= n; i++) if (split(a[i], e, "\t") == 5) t[e[1]] = e[2] "\t" e[3] "\t" e[4] "\t" e[5] }
+        { id = substr($1, 7) }
+        !(id in t) { bad = 1; exit }
+        { print $1, $2, $3, $4, t[id] }
+        END { exit bad }') \
+      || { echo "error: the ruling was refused and nothing was stored: the architect's terms could not be stored for every entry" >&2; return 1; }
   else
     authority=0
   fi
