@@ -129,7 +129,7 @@ test_bridge_hold_resume_and_limits_entries() {
   printf '%s\n' "$home/acct" > "$home/config/claude-accounts"
   printf 'claude\n' > "$home/config/crew-harness"
   now=$(date +%s)
-  jq -n --argjson at "$now" '{state: "low", reset: (($at + 86400) | todate), best: 9, accounts: [],
+  jq -n --argjson at "$now" '{state: "low", reset: (($at + 86400) | todate), best: 9, accounts: [{account: "a", remaining: 9, resetsAt: (($at + 86400) | todate), read_at: $at, error: null, eligible: true}],
     low_since: ($at - 600), checked_at: $at, episode: 1}' > "$home/state/claude-limits.json"
   refresh_in "$home"
   assert_equals '["held_at","hold_kind","hold_reason","hold_until","item","spec"]' \

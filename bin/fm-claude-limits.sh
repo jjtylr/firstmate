@@ -20,7 +20,9 @@
 #   bin/fm-claude-account-quota.sh, runs each account's launch sign-in check
 #   (fm_worker_account_check, the check a launch makes; a check that times out
 #   counts as not finished rather than as ineligible), decides low, ok, or
-#   unknown with fm_claude_limits_decide under the rule in force
+#   unknown with fm_claude_limits_decide under the rule in force (each reading
+#   timed by its provider snapshot's observation, on the tick's one clock,
+#   which it hands the report as FM_ACCOUNT_QUOTA_NOW)
 #   (fm_claude_limits_rule: the standing 15% rule, or a dated
 #   config/claude-limits-exception while it is in force), and rewrites the gate
 #   file whole.
@@ -326,7 +328,7 @@ if [ "$REDECIDE" -eq 1 ]; then
   # The rule changed before the next check: judge the stored readings again
   # under it, measuring nothing and running no sign-in check.
   readings=$(jq -c '.accounts | [.[] | objects]' <<< "$PREV")
-elif report=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-claude-account-quota.sh" 2>&1); then
+elif report=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_ACCOUNT_QUOTA_NOW=$NOW "$SCRIPT_DIR/fm-claude-account-quota.sh" 2>&1); then
   readings=$(printf '%s\n' "$report" | fm_claude_limits_readings "$NOW") || readings=
 else
   readings=

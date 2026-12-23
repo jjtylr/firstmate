@@ -367,7 +367,9 @@ test_the_gate_reads_unknown_for_a_stale_missing_empty_or_invalid_file() {
   reading "$B" 9 "$LATER"
   case "$(gate "$NOW")" in "unknown no gate file") ;; *) fail "a missing file reads unknown: $(gate "$NOW")" ;; esac
   tick "$NOW" || fail "the tick should run"
-  assert_equals "low $LATER" "$(gate "$((NOW + 7200))")" "a gate file two hours old still reads"
+  assert_equals "low $LATER" "$(gate "$((NOW + 1800))")" "a low gate file still reads while its readings are 30 minutes old"
+  printf '{"state":"ok","checked_at":%s}\n' "$NOW" > "$H/state/claude-limits.json"
+  assert_equals go "$(gate "$((NOW + 7200))")" "an ok gate file two hours old still reads"
   case "$(gate "$((NOW + 7201))")" in unknown*stale*) ;; *) fail "a gate file over two hours old reads unknown: $(gate "$((NOW + 7201))")" ;; esac
   : > "$H/state/claude-limits.json"
   case "$(gate "$NOW")" in unknown*) ;; *) fail "an empty file reads unknown" ;; esac
@@ -692,7 +694,7 @@ plant_start_gate() {  # <low|ok> <reset-epoch>
   local now
   now=$(date +%s)
   jq -n --arg s "$1" --argjson c "$now" --argjson r "$2" '{state: $s, why: "", reset: (if $s == "low" then ($r | todate) else null end),
-    best: 9, accounts: [], low_since: $c, next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null}' \
+    best: 9, accounts: [{account: "a", remaining: 9, resetsAt: ($r | todate), read_at: $c, error: null, eligible: true}], low_since: $c, next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null}' \
     > "$H/home/state/claude-limits.json"
 }
 
@@ -1304,6 +1306,90 @@ test_the_gate_and_tick_cross_until_without_a_new_reading() {
   pass "launch and the tick both apply the standing rule from until, with no new reading and one notice"
 }
 
+test_a_low_gate_ages_with_its_readings_when_the_tick_stops() {
+  local until=$((NOW + 3600)) one two
+  new_home low-ages
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  tick "$until" || fail "the tick at until should run"
+  assert_equals low "$(gate_field state)" "fresh 8% on both accounts at until is low"
+  # The tick stops here: no later tick, the readings only age.
+  one=$(gate $((until + 1800)))
+  two=$(gate $((until + 1801)))
+  assert_equals "low $LATER" "$one" "the low gate holds while the readings are 30 minutes old"
+  assert_contains "$two" "unknown" "one second later the readings are too old to hold: $two"
+  assert_equals "$two" "$(gate $((until + 1860)))" "and at 20:01 the same"
+  assert_equals "$two" "$(bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"' _ "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state" "$H/config" $((until + 1801)))" \
+    "a fresh process agrees"
+  fm_claude_limits_account_low "$H/state" "$H/config" "$A" $((until + 1800)) >/dev/null || fail "the picked account holds at 30 minutes"
+  ! fm_claude_limits_account_low "$H/state" "$H/config" "$A" $((until + 1801)) >/dev/null || fail "the picked account frees at the same second as the gate"
+  pass "a recorded low holds only while its readings count, the same second for the gate and the picked account"
+}
+
+test_a_picked_account_with_an_unfinished_sign_in_check_never_holds() {
+  new_home unfinished-check
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  # A sign-in check that times out (an op:// account whose read hangs) leaves
+  # eligible null beside the number the quota read gave; plant exactly that.
+  jq --arg a "$A" '(.accounts[] | select(.account == $a)) |= (.eligible = null | .evidence = "unchecked")' \
+    "$H/state/claude-limits.json" > "$H/state/g" && mv "$H/state/g" "$H/state/claude-limits.json"
+  assert_equals unchecked "$(account_field "$A" evidence)" "its fresh 8% is published as unchecked"
+  assert_equals 8 "$(account_field "$A" remaining)" "beside the number it read"
+  assert_contains "$(gate "$NOW")" "unknown" "the fleet reads that account as unknown"
+  ! fm_claude_limits_account_low "$H/state" "$H/config" "$A" "$NOW" >/dev/null || fail "a picked account with an unfinished sign-in check holds nothing"
+  assert_equals "8 $LATER" "$(fm_claude_limits_account_low "$H/state" "$H/config" "$B" "$NOW")" "a picked account whose check passed still holds at 8%"
+  touch "$A/signed-out"
+  tick $((NOW + 900)) || fail "the next tick should run"
+  assert_equals ineligible "$(account_field "$A" evidence)" "a failed sign-in check is published as ineligible"
+  ! fm_claude_limits_account_low "$H/state" "$H/config" "$A" $((NOW + 900)) >/dev/null || fail "a signed-out picked account is the sign-in check's refusal, not a low wait"
+  pass "a picked account holds only on fresh evidence, as the fleet and the Bridge count it"
+}
+
+# observed <root> <epoch>: stamp that root's snapshot with the time the
+# provider reading was taken (its state.refreshedAt).
+observed() {
+  jq --arg t "$(iso "$2")" '.providers[0].state.refreshedAt = $t' "$1/quota.json" > "$1/q" && mv "$1/q" "$1/quota.json"
+}
+
+test_a_reading_is_timed_by_its_provider_snapshot() {
+  local seen=$((NOW - 1740))
+  new_home observed-at
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  observed "$A" "$seen"
+  observed "$B" "$seen"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals "$seen" "$(account_field "$A" read_at)" "read_at is the snapshot's own time, not the tick's"
+  assert_equals "$(iso "$seen")" "$(account_field "$A" observed_at)" "and is published as observed_at"
+  assert_equals fresh "$(account_field "$A" evidence)" "a 29-minute-old snapshot is still fresh"
+  assert_equals low "$(gate_field state)" "and two of them at 8% decide low"
+  assert_equals "low $LATER" "$(gate $((NOW + 60)))" "the gate holds until the snapshot is 30 minutes old"
+  assert_contains "$(gate $((NOW + 61)))" "unknown" "one second later, by the snapshot's age and not the tick's, it holds nothing"
+  ! fm_claude_limits_account_low "$H/state" "$H/config" "$A" $((NOW + 61)) >/dev/null || fail "nor does the picked account"
+  # A snapshot taken before a reset that has passed is not a reading of the new week.
+  new_home observed-reset
+  reading "$A" 8 "$(iso $((NOW - 60)))"
+  reading "$B" 8 "$(iso $((NOW - 60)))"
+  tick $((NOW - 3600)) || fail "the first tick should run"
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  observed "$A" $((NOW - 120))
+  observed "$B" $((NOW - 120))
+  tick "$NOW" || fail "the tick after the reset should run"
+  assert_equals stale "$(account_field "$A" evidence)" "a snapshot from before the passed reset is stale, though the tick ran after it"
+  assert_equals unknown "$(gate_field state)" "and decides nothing low"
+  # A snapshot that claims a time after the clock counts as read now.
+  new_home observed-future
+  reading "$A" 8 "$LATER"
+  observed "$A" $((NOW + 600))
+  tick "$NOW" || fail "the tick should run"
+  assert_equals "$NOW" "$(account_field "$A" read_at)" "a reading is never newer than the clock that judged it"
+  pass "each reading carries its provider snapshot's time, and every reader ages it by that time on one clock"
+}
+
 test_installing_an_exception_lifts_a_low_gate_once() {
   local reads text
   new_home rule-install
@@ -1709,6 +1795,9 @@ test_the_dated_rule_ends_at_until_and_never_returns
 test_holds_no_never_decides_low
 test_a_picked_account_follows_the_rule_in_force
 test_the_gate_and_tick_cross_until_without_a_new_reading
+test_a_low_gate_ages_with_its_readings_when_the_tick_stops
+test_a_picked_account_with_an_unfinished_sign_in_check_never_holds
+test_a_reading_is_timed_by_its_provider_snapshot
 test_installing_an_exception_lifts_a_low_gate_once
 test_a_faulty_rule_file_wakes_firstmate_once_per_content
 test_the_tick_publishes_the_rule_each_account_and_the_code

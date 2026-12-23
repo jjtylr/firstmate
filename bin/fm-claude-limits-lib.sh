@@ -42,7 +42,10 @@
 # stdin and prints a JSON array with one reading per account, in report order:
 #   {account, remaining, resetsAt, read_at, error}
 # remaining is the account-wide effectivePercentRemaining (null when absent);
-# resetsAt is that row's UTC reset time (null when `-`); read_at is <now-epoch>;
+# resetsAt is that row's UTC reset time (null when `-`); read_at is when the
+# provider snapshot was taken, the row's observedAt (bin/fm-account-quota-lib.sh)
+# as epoch seconds, else <now-epoch>, and never later than <now-epoch>, so the
+# age every reader judges is the reading's own age;
 # error joins the account's uncertainty rows, or names a missing account-wide
 # scope, and is null for a clean reading. A reading that contradicts itself (two
 # different percentages for the chosen scope, or one outside 0 to 100) gets an
@@ -86,13 +89,17 @@
 # or not a JSON object, when its checked_at is older than
 # FM_CLAUDE_LIMITS_STALE_SECONDS (7200, so a dead tick never stops builds for
 # ever), when it records unknown, and when a low file's reset has passed or is
-# missing. When the file's rule key (rule.key, else rule_key; a file with
-# neither, written before dated rules, counts as `standing:15`) is not the key
-# of the rule in force now, the gate does not trust its state: it
-# decides again with fm_claude_limits_decide over the file's own accounts
-# (which also serve as the last known resets) under the rule in force, at the
-# same clock, so a start one second after a rule boundary already gets the new
-# rule's answer. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the clock.
+# missing. The gate does not trust a recorded state, and decides again with
+# fm_claude_limits_decide over the file's own accounts (which also serve as the
+# last known resets) under the rule in force, at the same clock, in two cases:
+# when the file's rule key (rule.key, else rule_key; a file with neither,
+# written before dated rules, counts as `standing:15`) is not the key of the
+# rule in force now, so a start one second after a rule boundary already gets
+# the new rule's answer; and whenever the file records low, so a low reading
+# holds only while it is still within max_age_seconds of now, exactly as long
+# as the decision and fm_claude_limits_account_low count it, however long ago
+# the tick last ran. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the
+# clock.
 #
 # fm_claude_limits_best <state-dir>
 # Prints the gate file's best (the highest remaining percentage measured on a
@@ -102,12 +109,16 @@
 # fm_claude_limits_account_low <state-dir> <config-dir> <account> [<now-epoch>]
 # Succeeds and prints `<remaining> <reset UTC time>` when the rule in force
 # lets a low reading hold and the gate file's reading of that one account,
-# named as config/claude-accounts names it, is clean, taken within the rule's
-# max_age_seconds of now, under the rule's line, and its reset is still ahead.
+# named as config/claude-accounts names it, has fresh evidence at <now-epoch>
+# (fm_claude_limits_evidence: its sign-in check passed, it is clean and
+# numeric, taken within the rule's max_age_seconds of now and not before its
+# last passed reset), is under the rule's line, and its reset is still ahead.
 # It fails while the rule's holds is false, for an account at or above the
-# line, and, like the gate, for a home with no list, a stale file, or a reading
-# that is old, missing or cannot be trusted, so an unknown reading never stops
-# a start. It judges only that one account, never the fleet's best.
+# line, and, like the gate, for a home with no list, a stale file, or any
+# evidence but fresh (an unfinished or failed sign-in check included: a failed
+# one is the sign-in check's own refusal at launch, never a low wait), so an
+# unknown reading never stops a start. It judges only that one account, never
+# the fleet's best.
 #
 # fm_claude_limits_line <config-dir> [<now-epoch>]
 # Prints the line of the rule in force (as fm_claude_limits_rule gives it), for
@@ -150,6 +161,31 @@
 FM_CLAUDE_LIMITS_STANDING_LINE=15
 FM_CLAUDE_LIMITS_STALE_SECONDS=${FM_CLAUDE_LIMITS_STALE_SECONDS:-7200}
 FM_CLAUDE_LIMITS_STANDING_RULE='{"version":1,"kind":"standing","from":null,"until":null,"holds":true,"line":15,"standing_line":15,"max_age_seconds":1800,"next_change":null,"key":"standing:15","error":null}'
+
+# FM_CLAUDE_LIMITS_EVIDENCE_JQ: the jq definitions behind evidence (see
+# fm_claude_limits_evidence), over $p (the last known accounts), $now and $rule,
+# shared by the published evidence and fm_claude_limits_account_low so a picked
+# account holds only on the evidence the fleet and the Bridge count as fresh.
+# shellcheck disable=SC2016 # jq variables, not shell ones.
+FM_CLAUDE_LIMITS_EVIDENCE_JQ='
+    def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
+      elif type == "number" then . else null end;
+    def last_reset($a): ([$p[]? | select(.account == $a) | .resetsAt | epoch | numbers] | first) // null;
+    def evidence:
+      (.error // null) as $e |
+      if .eligible == false then "ineligible"
+      elif $e != null then
+        ($e | tostring) as $t |
+        if ($t | test("rate.?limit"; "i")) then "rate-limited"
+        elif ($t | startswith("contradictory")) then "contradictory"
+        elif ($t | test("reading is .* old")) then "stale"
+        elif ($t | test("not installed|no usage reading|quota row|no applicable quota scope|no account-wide")) then "missing"
+        else "error" end
+      elif .eligible == null then "unchecked"
+      elif (.remaining | type) != "number" then "missing"
+      elif (.read_at | type) != "number" or ($now - .read_at) > $rule.max_age_seconds then "stale"
+      elif (last_reset(.account) as $l | $l != null and $l <= $now and .read_at < $l) then "stale"
+      else "fresh" end;'
 
 fm_claude_limits_rule() {
   local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size
@@ -226,13 +262,14 @@ fm_claude_limits_readings() {
       if (index(rest, "uncertainty: ") > 0) {
         sub(/^.*uncertainty: /, "", rest); printf "%s\terror\t%s\n", account, rest; next
       }
-      scope = ""; remaining = ""; reset = ""
+      scope = ""; remaining = ""; reset = ""; observed = ""
       for (i = 3; i <= NF; i++) {
         if ($i ~ /^scope=/) scope = substr($i, 7)
         else if ($i ~ /^remaining=/) { remaining = substr($i, 11); sub(/%$/, "", remaining) }
+        else if ($i ~ /^observedAt=/) observed = substr($i, 12)
         else if ($i ~ /^resetsAt=/) reset = substr($i, 10)
       }
-      printf "%s\tscope\t%s\t%s\t%s\n", account, scope, remaining, reset
+      printf "%s\tscope\t%s\t%s\t%s\t%s\n", account, scope, remaining, reset, observed
     }
   ' | jq -R -s --argjson now "$now" '
     [split("\n")[] | select(length > 0) | split("\t")] as $lines |
@@ -254,7 +291,8 @@ fm_claude_limits_readings() {
         {account: $a,
          remaining: (if $error == null then $remaining else null end),
          resetsAt: (if $wide == null or ($wide[4] // "-") == "-" or ($wide[4] // "") == "" then null else $wide[4] end),
-         read_at: $now,
+         read_at: (($wide[5] // "") | try fromdateiso8601 catch null
+           | if . == null or . > $now then $now else . end),
          error: $error})
   '
 }
@@ -322,7 +360,7 @@ fm_claude_limits_gate() {
       ((.reset // null) | epoch) as $r |
       if $r == null then "unknown a low gate has no reset time"
       elif $r <= $now then "unknown the reset has passed since the last check"
-      else "low \(.reset)" end
+      else "redecide" end
     elif .state == "unknown" then "unknown \(.why // "the last reading could not be trusted")"
     else "unknown the gate file has no state" end end
   ' "$state/claude-limits.json" 2>/dev/null) || out='unknown the gate file is not valid JSON'
@@ -345,10 +383,11 @@ fm_claude_limits_account_low() {
   jq -er --arg a "$3" --argjson now "$now" --argjson stale "$stale" --argjson rule "$rule" '
     select($rule.holds == true)
     | select((.checked_at | type) == "number" and ($now - .checked_at) <= $stale)
-    | [.accounts[]? | objects | select(.account == $a)] | first // empty
-    | select(.error == null and (.remaining | type) == "number" and .remaining < $rule.line)
-    | select((.read_at | type) == "number" and ($now - .read_at) <= $rule.max_age_seconds)
-    | select((.resetsAt | strings | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) > $now)
+    | (.accounts | if type == "array" then [.[] | objects] else [] end) as $p
+    | '"$FM_CLAUDE_LIMITS_EVIDENCE_JQ"'
+    [$p[] | select(.account == $a)] | first // empty
+    | select(evidence == "fresh" and .remaining < $rule.line)
+    | select((.resetsAt | epoch) as $r | $r != null and $r > $now)
     | "\(.remaining * 10 | round / 10) \(.resetsAt)"' "$1/claude-limits.json" 2>/dev/null
 }
 
@@ -373,25 +412,7 @@ fm_claude_limits_evidence() {
   ids=$(fm_claude_limits_account_rows "$5" | jq -Rsc '
     [split("\n")[] | select(length > 0) | split("\t") | {id: .[0], entry: .[1]}] as $rows
     | reduce $rows[] as $r ({}; .[$r.entry] = (if ([$rows[] | select(.id == $r.id)] | length) == 1 then $r.id else null end))') || ids='{}'
-  jq -c --argjson p "$2" --argjson now "$3" --argjson rule "$4" --argjson ids "$ids" '
-    def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
-      elif type == "number" then . else null end;
-    def last_reset($a): ([$p[]? | select(.account == $a) | .resetsAt | epoch | numbers] | first) // null;
-    def evidence:
-      (.error // null) as $e |
-      if .eligible == false then "ineligible"
-      elif $e != null then
-        ($e | tostring) as $t |
-        if ($t | test("rate.?limit"; "i")) then "rate-limited"
-        elif ($t | startswith("contradictory")) then "contradictory"
-        elif ($t | test("reading is .* old")) then "stale"
-        elif ($t | test("not installed|no usage reading|quota row|no applicable quota scope|no account-wide")) then "missing"
-        else "error" end
-      elif .eligible == null then "unchecked"
-      elif (.remaining | type) != "number" then "missing"
-      elif (.read_at | type) != "number" or ($now - .read_at) > $rule.max_age_seconds then "stale"
-      elif (last_reset(.account) as $l | $l != null and $l <= $now and .read_at < $l) then "stale"
-      else "fresh" end;
+  jq -c --argjson p "$2" --argjson now "$3" --argjson rule "$4" --argjson ids "$ids" "$FM_CLAUDE_LIMITS_EVIDENCE_JQ"'
     [.[]? | objects | . + {id: (if (.account | type) == "string" then $ids[.account] // null else null end),
       observed_at: (.read_at | if type == "number" then todate else null end),
       evidence: evidence}]' <<< "$1"

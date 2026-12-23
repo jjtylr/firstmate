@@ -2827,8 +2827,8 @@ test_a_picked_account_under_the_floor_holds_the_next_session() {
   jq -n '{v: 1, order: {}, moves: [{id: "a", kind: "account", spec: "acme/widgets#42", project: "acme/widgets", state: "made", seq: 1, value: "second"}]}' > "$STATE/moves.json"
   account_left() {
     jq -n --argjson left "$1" --argjson now "$now" '{state: "ok", best: 80, checked_at: $now, accounts: [
-      {account: "ordinary", remaining: 80, resetsAt: ($now + 90000 | todate), read_at: $now, error: null},
-      {account: "op://vault/second/credential", remaining: $left, resetsAt: ($now + 90000 | todate), read_at: $now, error: null}]}' > "$STATE/claude-limits.json"
+      {account: "ordinary", remaining: 80, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true},
+      {account: "op://vault/second/credential", remaining: $left, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true}]}' > "$STATE/claude-limits.json"
   }
   account_left 6
   assert_equals account-wait "$(FM_CLAUDE_LIMITS_NOW=$now run_task "$now")" 'the next session waits while the picked account is too low'
