@@ -1762,7 +1762,7 @@ Eligible there are `target` or `target-*` directories, `.xcresult` bundles, Xcod
 A `target` or `target-*` directory must also prove Cargo made it: a cache directory tag at its top, or else Cargo's own `.rustc_info.json` there as a regular file (not a symlink) that parses as JSON with a `rustc_fingerprint` key, which covers builds made only for an explicit target triple.
 The slot keeps `node_modules` and `.venv`, and never looks inside them, rather than disrupting previews or other tools that may need them later.
 The task folder uses the same directory allowlist with the same Cargo proof and additionally trims `build`, `node_modules`, and `.venv` directories.
-Because a task folder has no Git proof, it removes a `DerivedData` directory only when Xcode's layout shows inside it (`Build/Intermediates.noindex`, or an `info.plist` naming its workspace, at its top or one level down), and it leaves anything whose name contains `backup`.
+Because a task folder has no Git proof, it removes a `DerivedData` directory only when Xcode's layout shows inside it (`Build/Intermediates.noindex`, or an `info.plist` naming its workspace, at its top or one level down), and it leaves anything whose name contains `backup` in any letter case, along with any generated directory that holds such a file or folder at any depth, so a `node_modules` or `.venv` holding one stays too.
 It also trims `.pmtiles` files larger than 16 MiB, and database files (`.db`, `.sqlite`, `.sqlite3`) larger than 16 MiB inside `fixtures/` directories.
 When the trim removes something, it prints one line with how much space it freed.
 Keep instructions, reports, notes and other records outside generated directories; the trim does not delete other files by size alone.

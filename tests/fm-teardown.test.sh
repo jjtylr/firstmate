@@ -2451,7 +2451,13 @@ test_successful_teardown_trims_generated_output() {
     "$task/fixtures" "$task/review/build" "$case_dir/outside/build" \
     "$task/target/aarch64-apple-ios" "$task/target-bad" "$task/dist-web" \
     "$task/app/DerivedData/Build/Intermediates.noindex" "$task/notes/DerivedData" \
-    "$task/backup/DerivedData/Build/Intermediates.noindex"
+    "$task/backup/DerivedData/Build/Intermediates.noindex" \
+    "$task/dist-old/backup/fixture" "$task/app/build/cache/deep/Old-BackUp" "$task/tools/node_modules/pkg"
+  # A backup inside a generated folder keeps that whole folder: a folder in
+  # any letter case, or a file, at any depth.
+  printf 'fixture\n' > "$task/dist-old/backup/fixture/data.json"
+  printf 'old\n' > "$task/app/build/cache/deep/Old-BackUp/state"
+  printf 'copy\n' > "$task/tools/node_modules/pkg/settings.BACKUP"
   cp "$case_dir/rustc_info.json" "$task/target/.rustc_info.json"
   printf 'not json\n' > "$task/target-bad/.rustc_info.json"
   printf 'hand-made\n' > "$task/notes/DerivedData/readme.txt"
@@ -2477,7 +2483,9 @@ test_successful_teardown_trims_generated_output() {
       "$wt/node_modules/pkg/dist/index.js" "$wt/.venv" "$task/brief.md" "$task/launch-brief.md" \
       "$task/notes.txt" "$task/report.md" "$task/review/build" "$task/dist" \
       "$task/target-bad/.rustc_info.json" "$task/notes/DerivedData/readme.txt" \
-      "$task/backup/DerivedData/Build/Intermediates.noindex" "$case_dir/outside/build/keep"; do
+      "$task/backup/DerivedData/Build/Intermediates.noindex" "$case_dir/outside/build/keep" \
+      "$task/dist-old/backup/fixture/data.json" "$task/app/build/cache/deep/Old-BackUp/state" \
+      "$task/tools/node_modules/pkg/settings.BACKUP"; do
     assert_present "$item" "non-artifact removed: $item"
   done
   assert_grep "of generated output from $wt" "$case_dir/stdout" 'no freed-space line for the copy'
