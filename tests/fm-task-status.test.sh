@@ -385,7 +385,22 @@ test_new_brief_after_going_back() {
   pass "fm-task-status.sh: a worker on this version's brief still reports after its home goes back, read by the version before"
 }
 
+# An ordinary wait clears the way the brief says: a working line, accepted with
+# nothing to resolve, and an open keyless blocker is left to its own answer.
+test_a_cleared_wait_records_working() {
+  local home f
+  home=$(make_home wait-clears t1)
+  f="$home/state/t1.status"
+  as_worker "$home" t1 "$GEN" blocked -- "need a login" >/dev/null || fail "blocked failed"
+  as_worker "$home" t1 "$GEN" paused --on job --wait job -- "tests running" >/dev/null || fail "paused failed"
+  as_worker "$home" t1 "$GEN" working -- "tests finished; carrying on" >/dev/null \
+    || fail "the brief's line for a cleared wait was refused"
+  [ "$(open_keys "$f" ship)" = "default " ] || fail "clearing a wait must leave the open blocker alone: $(open_keys "$f" ship)"
+  pass "fm-task-status.sh: a cleared wait is recorded as working and leaves an open blocker to its own answer"
+}
+
 fm_test_run \
+  test_a_cleared_wait_records_working \
   test_new_brief_after_going_back \
   test_writes_one_stamped_line \
   test_refuses_another_task_or_stale_launch \
