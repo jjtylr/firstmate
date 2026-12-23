@@ -21,7 +21,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 7. One shared cover check for every reader, comparing the row's task now; a row that changed task is not covered (seam 4, finding 5)
 - [x] 8. Acknowledge confirms the outcome is in the store; an index ahead of the store consumes nothing (seam 5, finding 7)
 - [x] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
-- [ ] 10. No prune: reservation records are append-only (seam 7, finding 6)
+- [x] 10. No prune: reservation records are append-only (seam 7, finding 6)
 - [ ] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
 - [ ] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
 
@@ -382,6 +382,12 @@ Test: `test_a_reservation_with_no_queued_row_is_still_in_the_index` (a report re
 Decision: the append-only proof is a behavior test, not a scan of the source. Reason: the repo's test rules forbid asserting implementation source bytes.
 Risk: none (the index only grows; its size is a later spec).
 
+Item 10, as built (session 12, claude-opus-5-5; firstmate's note numbered it session 11; passes; commit 2c59e8e4):
+- No code changed: PR 138's `fm_wake_report_prune_locked` and its callers were never carried, and `bin/fm-wake-grant.sh`'s header and `fm_wake_report_index_append_locked` in `bin/fm-wake-lib.sh` already say the index is append-only and compaction is a later change. The sweep for writes to `.wake-report-index` in `bin/` and `.pi/` finds one writer, that function's single `>>` append; nothing truncates, moves, replaces or removes the file, and Pi writes it only through the grant script.
+- `tests/fm-wake-report-seams.test.sh` (seam 7): `test_retired_record_is_still_in_the_index` (carried from PR 138's `tests/fm-wake-report-id.test.sh`, on this file's helpers: the release leaves the reserve line byte for byte and appends one retired line after it, the save is refused and stores nothing, the next grant changes neither); `test_a_reservation_with_no_queued_row_is_still_in_the_index` (the reservation retired, its alert then consumed by main's acknowledgement; then on fresh alerts an activation over a live grant, a republish with another mapping, a deactivation, main's reclaim of a dead owner's grant and a release, each leaving the earlier index as an exact prefix and the reserve line unchanged, with one retired line); `test_every_grant_path_only_appends_to_the_index` (activate, publish, reserve, save, cover, bound, acted, a second reserve, a republish that supersedes it, the branch drain and its acknowledgement, a new generation's release retiring a reservation, deactivate, main's drain reclaiming a dead owner's grant and main's acknowledgement, the index copied before each: each leaves it as an exact prefix; the run records reserve, saved, cover, acted, superseded, consumed and retired lines, so every path was exercised).
+- Not required to fail at b8ba208c (finding 6 is not one of the four), but run there as a check that the test discriminates: the carried case passes, and `test_a_reservation_with_no_queued_row_is_still_in_the_index` fails at its first activation (`activate rewrote the report index instead of appending to it`: PR 138's prune emptied it). Log `logs/item10-b8ba208c.log`.
+- Tests on the test host (bash 5.3.20), log `logs/item10-run1.log`: the three seam-7 cases pass, first run.
+
 ### 11. Republish and rollback as PR 138 built them, rerun here (seam 8)
 
 - Republish: the token is kept only when the new record is byte-identical to the live one (rows, every row's task and checksum, scope); any other publish over the same live rows writes a new record and supersedes open reservations; a publish over a live grant of other rows changes nothing and exits 1; never reports success while keeping the old mapping.
@@ -487,8 +493,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 9 (claude-opus-5-5; firstmate's note numbered it session 8): built item 7 (tests only; its code came with item 2): item 7 passes.
 - Session 10 (claude-opus-5-5; firstmate's note numbered it session 9): built item 8 (tests only; its code came with item 2): item 8 passes.
 - Session 11 (claude-opus-5-5; firstmate's note numbered it session 10): built item 9 (the keep check, routed through task cleanup, unusable-row repair and mail rollback, with its tests): item 9 passes.
+- Session 12 (claude-opus-5-5; firstmate's note numbered it session 11): built item 10 (tests only; no prune was ever carried): item 10 passes.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-698b5ae4 (item 9 passes); notes after it.
+2c59e8e4 (item 10 passes); notes after it.
