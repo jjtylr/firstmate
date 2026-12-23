@@ -724,6 +724,49 @@ test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason() {
   pass "an owner record from an earlier hold never owns a later hold with the same reason"
 }
 
+test_a_newer_resume_lifts_its_check_stranded_hold() {
+  local home real
+  home=$(make_home auto-stranded)
+  add_item "$home" w1 acme/widgets#1
+  add_item "$home" w2 acme/widgets#2
+  real=$TASKS_AXI_BIN
+  # $home/kill-<id>: that item's next hold lands, then the hold script is killed.
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = hold ] && [ -f "$home/kill-\$2" ]; then
+  rm -f "$home/kill-\$2"
+  "$real" "\$@" >/dev/null || exit 1
+  p=\$PPID
+  while [ "\$p" -gt 1 ] && ! ps -o command= -p "\$p" | grep -q 'fm-captain-hold[.]sh'; do
+    p=\$(ps -o ppid= -p "\$p" | tr -d ' ')
+  done
+  [ "\$p" -le 1 ] || kill -9 "\$p"
+  exit 1
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  # The Hold lands but stops before its owner is finished; the same check's
+  # newer Resume arrives before the Hold's retry.
+  : > "$home/kill-w1"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null 2>&1 || true
+  assert_equals true "$(jq .pending "$home/data/w1/hold-owner.json")" "the Hold stopped with a pending owner"
+  bridge_note "$home" 2 "resume acme/widgets#1 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open w1 && fail "the check's newer Resume left its own stranded hold"
+  assert_equals "2 acme/widgets#1 resume auto:chk lifted=1 kept=0" "$(applied_line "$home" 2)" "the lift is recorded"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "the Hold's retry failed"
+  run_captain "$home" open w1 && fail "the Hold's retry held the item again"
+  # A hold someone else places in between stays.
+  : > "$home/kill-w2"
+  bridge_note "$home" 11 "hold acme/widgets#2 auto chk" >/dev/null 2>&1 || true
+  run_captain "$home" hold w2 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  bridge_note "$home" 12 "resume acme/widgets#2 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open w2 || fail "the check's Resume lifted a decision placed after its stranded Hold"
+  assert_contains "$(hold_entry "$home" w2 .hold_reason)" "a decision arrived" "the decision stands"
+  assert_equals "12 acme/widgets#2 resume auto:chk lifted=0 kept=1" "$(applied_line "$home" 12)" "the no-op is recorded"
+  pass "a check's newer Resume lifts its own stranded Hold, and never a hold placed in between"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -749,3 +792,4 @@ test_a_read_error_is_never_taken_as_free
 test_an_unrecorded_note_is_not_acknowledged
 test_an_automatic_note_needs_a_valid_message_id
 test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason
+test_a_newer_resume_lifts_its_check_stranded_hold

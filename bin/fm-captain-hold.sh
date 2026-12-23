@@ -29,7 +29,7 @@
 #     [--auto <check-id> --auto-message <message-id> | --keep-other-holds] [--park <move-id>]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
-#     [--if-auto <check-id> | --if-park <move-id>]
+#     [--if-auto <check-id> [--auto-message <message-id>] | --if-park <move-id>]
 #   fm-captain-hold.sh tagged <task-id> <text>
 #   fm-captain-hold.sh owner <task-id>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
@@ -162,6 +162,10 @@
 # automatic owner: under the task's lock it lifts the hold only while `owner`
 # would name that check for it, and otherwise lifts nothing and exits 3, so an
 # automatic check's Resume never lifts a hold someone placed or took over since.
+# With `--auto-message <message-id>` (the Resume's own message) it also lifts
+# that check's placement from an earlier message that stopped after its hold
+# landed, before its owner was finished: the pending record must still match
+# the hold's stamp and reason, so a hold anyone placed since never matches.
 # `--if-park <move-id>` (with `--release` only) does the same for an Unpark: the
 # hold-owner record must name that Park for the open hold's stamp and reason;
 # a hold with no record at all (a Park from before records were kept) is
@@ -1588,6 +1592,21 @@ own_interrupted_placement() {  # <task-id> <show-output> <check-id> <message-id>
     "$DATA/$1/hold-owner.json" >/dev/null 2>&1
 }
 
+# <check-id>'s placement from a message before <message-id> stopped after its
+# hold landed and before its owner was finished: the record is still pending
+# and matches this open hold's stamp and reason.
+stranded_own_placement() {  # <task-id> <show-output> <check-id> <message-id>
+  local set
+  [ "$(show_field_value "$2" hold_kind)" = captain ] && [ "$(show_field "$2" state)" != "done" ] || return 1
+  [ -f "$DATA/$1/hold-owner.json" ] || return 1
+  set=$(body_hold_set_timestamp "$(show_field_value "$2" body)")
+  [ -n "$set" ] || return 1
+  jq -e --arg set "$set" --arg reason "$(shown_hold_reason "$2")" --arg auto "$3" --argjson before "$4" \
+    'type == "object" and .pending == true and .set == $set and .reason == $reason and .auto == $auto
+      and (.message | type) == "string" and (.message | test("^[0-9]{1,20}$")) and (.message | tonumber) < $before' \
+    "$DATA/$1/hold-owner.json" >/dev/null 2>&1
+}
+
 command_owner() {  # <task-id>
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug task-id "$1"
@@ -2173,7 +2192,7 @@ command_tagged() {  # <task-id> <text>
 }
 
 command_answer() {
-  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged='' if_auto='' owner if_park=
+  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged='' if_auto='' owner if_park='' resume_message=''
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -2183,6 +2202,7 @@ command_answer() {
       --if-tagged) shift; if_tagged=${1:-}; [ -n "$if_tagged" ] || { usage >&2; exit 2; } ;;
       --if-auto) shift; if_auto=${1:-}; [ -n "$if_auto" ] || { usage >&2; exit 2; } ;;
       --if-park) shift; if_park=${1:-}; [ -n "$if_park" ] || { usage >&2; exit 2; } ;;
+      --auto-message) shift; resume_message=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -2191,6 +2211,10 @@ command_answer() {
   if [ -n "$if_auto" ]; then
     [[ $if_auto =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--if-auto must be a check id of letters, digits, '.', '_', ':' or '-': $if_auto"
     [ "$release" = 1 ] && [ -z "$if_tagged" ] || fail "--if-auto takes --release and no --if-tagged"
+  fi
+  if [ -n "$resume_message" ]; then
+    [ -n "$if_auto" ] && [[ $resume_message =~ ^[0-9]{1,20}$ ]] \
+      || fail "--auto-message takes --if-auto and a numeric message id"
   fi
   if [ -n "$if_park" ]; then
     [[ $if_park =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--if-park must be a move id of letters, digits, '.', '_', ':' or '-': $if_park"
@@ -2233,6 +2257,13 @@ command_answer() {
   # the check. No owner, another owner or no hold at all lifts nothing.
   if [ -n "$if_auto" ]; then
     owner=$(hold_owner_of "$id" "$show") || owner=
+    # A Resume from a later message also lifts this check's own placement
+    # that stopped before its owner was finished: the pending record names
+    # the check, an earlier message, and this hold's stamp and reason.
+    if [ "${owner%% *}" != "$if_auto" ] && [ -n "$resume_message" ] \
+      && stranded_own_placement "$id" "$show" "$if_auto" "$resume_message"; then
+      owner="$if_auto"
+    fi
     if [ "${owner%% *}" != "$if_auto" ]; then
       printf 'fm-captain-hold: task %s has no open hold owned by automatic check %s; nothing lifted\n' "$id" "$if_auto" >&2
       exit 3

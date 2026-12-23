@@ -503,7 +503,7 @@ case "$verb" in
         fi
         test_pause
         rc=0
-        err=$("$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release --if-auto "$auto" 2>&1 >/dev/null) || rc=$?
+        err=$("$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release --if-auto "$auto" --auto-message "$mid" 2>&1 >/dev/null) || rc=$?
         case "$rc" in
           0) lifted=$((lifted + 1)); rm -f "$STATE/$id.hold-stop" ;;
           3)
