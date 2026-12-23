@@ -64,7 +64,7 @@ Findings: the task's private `fix-check-1.md` (6, numbered as there; each is the
 - [x] F1.2. A restarted check binds its reviewer profile
 - [x] F1.3. A pass with no recorded scope does not count
 - [x] F1.4. The merge keeps the hold until the verdict clears; spawn holds before launch
-- [ ] F1.5. Only base-branch merges keep a clean round; relaunch records its profile or stops
+- [x] F1.5. Only base-branch merges keep a clean round; relaunch records its profile or stops
 - [ ] F1.6. A legacy reviewer whose link cannot be written still blocks
 
 How each was fixed (session 6):
@@ -73,6 +73,7 @@ How each was fixed (session 6):
 - F1.2: the `answered` receipt now also binds `profile` (`<harness>/<model>`), and a cut-short check is taken up only by the same reviewer profile its link names (with no relaunch `profile` lines); on another profile the check is a new attempt linked to the profile that runs it, and a receipt naming another profile is not adopted. Test: `test_fix_check_once_per_head` (new `other-answer`: asked again; new `other-profile`: a new attempt linked to its own profile).
 - F1.3: the scope checks are no longer conditional: a pass counts only when its findings line holds `findings_sum`, `ruling_sum`, `reviews`, `checked` and `prompt_sum`, and all still match; a pass recorded without them is Blocked "records no scope; check again" (held for the version before, not demoted). Test: `test_merge_shows_fixed_accepted_or_blocked` (a findings line with only the answer's checksum).
 - F1.4: the merge check no longer lifts a hold before judging: the hold stays (this version reads through `held_*`), a hold over review evidence is judged by the link check, a verdict hold by the verdict, and the hold is lifted only once every check has passed, just before the merge; a hold with no review evidence to judge it by still refuses. A fresh review now holds the builds it names right after its link line and before the worker starts, and a hold that cannot be written (or a record that is not a plain file) refuses the spawn, which marks the link launch-failed. Tests: `test_merge_shows_fixed_accepted_or_blocked` (verdict-narrow: the record never shows `state=pass` at any forge read during the second merge check), `test_review_is_linked_to_its_build_before_it_starts` (held at the launch; a build that cannot be held launches nothing).
+- F1.5: a clean last round holds past its head only when every first-parent commit since is a merge whose other parents are all on the base branch (the task's `base_branch`, else origin's default, else main or master, as the build's local copy knows it) and the merge changes nothing of its own (`git diff-tree --cc` empty); a merge of any other branch, an edited merge, or an unreadable base blocks (`_fm_rp_only_base_merges`). A relaunched review now records a new harness or model before its worker starts, and a relaunch that cannot record it stops (committed with F1.4, in `bin/fm-spawn.sh`). Tests: `test_review_counts_only_for_its_build_head_and_reviewer` (new `clean-other-merge` and `clean-edited-merge` refused; `clean-merged` merges only with the base branch holding the merged commit), `test_review_is_linked_to_its_build_before_it_starts` (a relaunch whose profile cannot be recorded relaunches nothing).
 
 ## What exists today
 

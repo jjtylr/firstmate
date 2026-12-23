@@ -3158,7 +3158,7 @@ test_unproven_links_block_only_their_build() {
 # blocks until firstmate hands it over.
 test_review_counts_only_for_its_build_head_and_reviewer() {
   local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant
-  for variant in other-pr profile clean-moved clean-merged launch-failed legacy; do
+  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge launch-failed legacy; do
     case_dir=$(review_link_case "review-counts-$variant")
     head=$(cat "$case_dir/github-head")
     printf 'No findings.\n' > "$case_dir/findings.md"
@@ -3179,7 +3179,7 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         fix_merge "$case_dir" 301
         expect_code 1 "$rc" "$variant: a reviewer relaunched on the build's maker does not count"
         assert_grep 'its reviewer is not distinct from the build: the reviewer runs claude-sonnet-5-5, from anthropic' "$case_dir/merge.err" "$variant: the refusal says why" ;;
-      clean-moved|clean-merged)
+      clean-moved|clean-merged|clean-other-merge|clean-edited-merge)
         review_round_line "$case_dir" rev-1@s1 1
         fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
         if [ "$variant" = clean-moved ]; then
@@ -3187,15 +3187,26 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
           git -C "$case_dir/wt" add more.txt
           git -C "$case_dir/wt" commit -q -m 'a change after the clean round'
         else
-          # Only the base branch merged in after the clean round.
+          # Only the base branch merged in after the clean round; or another
+          # branch, never on the base; or the base, with an edit of the merge's own.
           git -C "$case_dir/wt" checkout -q -b side "$head~0"
-          git -C "$case_dir/wt" commit -q --allow-empty -m 'on the base branch'
+          printf 'from the base\n' > "$case_dir/wt/base.txt"
+          git -C "$case_dir/wt" add base.txt
+          git -C "$case_dir/wt" commit -q -m 'on the base branch'
+          [ "$variant" = clean-other-merge ] || git -C "$case_dir/wt" update-ref refs/remotes/origin/main HEAD
           git -C "$case_dir/wt" checkout -q -
-          git -C "$case_dir/wt" merge -q --no-ff --no-edit side
+          if [ "$variant" = clean-edited-merge ]; then
+            git -C "$case_dir/wt" merge -q --no-ff --no-commit side >/dev/null
+            printf 'slipped in\n' > "$case_dir/wt/more.txt"
+            git -C "$case_dir/wt" add more.txt
+            git -C "$case_dir/wt" commit -q --no-edit
+          else
+            git -C "$case_dir/wt" merge -q --no-ff --no-edit side
+          fi
         fi
         add_gh_mocks "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
         fix_merge "$case_dir" 301
-        if [ "$variant" = clean-moved ]; then
+        if [ "$variant" != clean-merged ]; then
           expect_code 1 "$rc" "$variant: a change after a clean last round is not reviewed"
           assert_grep "was clean at $head, but the pull request is at" "$case_dir/merge.err" "$variant: the refusal names both heads"
         else

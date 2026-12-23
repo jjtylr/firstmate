@@ -412,8 +412,8 @@ _fm_rp_relink() {
 #     judged another pull request, or one whose reviewer (any profile it ran
 #     on) is no longer distinct from the build;
 #   - a last handed-over round that was clean (nothing to fix) at a head the
-#     pull request has since moved past with commits of its own (merges of
-#     other branches alone do not count);
+#     pull request has since moved past with anything but clean merges of
+#     its base branch (_fm_rp_only_base_merges);
 #   - a review worker of this home whose task record names the build or its
 #     pull request (review_of_task=, review_of=) but has no link line: one
 #     that started before reviews were linked. It gets a link line,
@@ -485,8 +485,7 @@ fm_review_proof_problems() {
         phead=${forge#*$'\t'}
         wt=$(_fm_rp_meta "$state/$task.meta" worktree)
         if [ "$phead" != "$lhead" ] && ! { [ -n "$wt" ] && git -C "$wt" cat-file -e "$phead^{commit}" 2>/dev/null \
-          && git -C "$wt" merge-base --is-ancestor "$lhead" "$phead" 2>/dev/null \
-          && [ -z "$(git -C "$wt" rev-list --first-parent --no-merges "$lhead..$phead" 2>/dev/null)" ]; }; then
+          && _fm_rp_only_base_merges "$wt" "$lhead" "$phead" "$(_fm_rp_meta "$state/$task.meta" base_branch)"; }; then
           out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean at $lhead, but the pull request is at $phead with changes no review read; hand over a review of that head"$'\n'
         fi
       fi
@@ -496,6 +495,44 @@ fm_review_proof_problems() {
   [ -n "$out" ] || return 0
   printf '%s\n' "$out"
   return 1
+}
+
+# _fm_rp_only_base_merges <worktree> <from> <to> [<base-branch>]: succeed
+# when <to> is <from> with only the base branch merged in: <from> is an
+# ancestor of <to>, every commit on the first-parent line from <to> back to
+# <from> is a merge, each of its other parents is on the base branch (the
+# task's base_branch, else origin's default, else main or master, as the
+# local copy knows it), and the merge itself changes nothing beyond its
+# parents (no conflict resolution or other edit of its own). A merge of any
+# other branch, or a base that cannot be read, fails.
+_fm_rp_only_base_merges() {
+  local wt=$1 from=$2 to=$3 branch=${4:-} c tip='' line parent
+  local -a refs=() row=()
+  git -C "$wt" merge-base --is-ancestor "$from" "$to" 2>/dev/null || return 1
+  if [ -z "$branch" ]; then
+    branch=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || branch=
+    branch=${branch#origin/}
+  fi
+  if [ -n "$branch" ]; then
+    refs=("refs/remotes/origin/$branch" "refs/heads/$branch")
+  else
+    refs=(refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master)
+  fi
+  for c in "${refs[@]}"; do
+    tip=$(git -C "$wt" rev-parse --verify --quiet "$c^{commit}" 2>/dev/null) && [ -n "$tip" ] && break
+    tip=
+  done
+  [ -n "$tip" ] || return 1
+  while read -r line; do
+    [ -n "$line" ] || continue
+    read -ra row <<< "$line"
+    [ "${#row[@]}" -ge 3 ] || return 1
+    for parent in "${row[@]:2}"; do
+      git -C "$wt" merge-base --is-ancestor "$parent" "$tip" 2>/dev/null || return 1
+    done
+    [ -z "$(git -C "$wt" diff-tree --cc --no-commit-id -p "${row[0]}" 2>/dev/null)" ] || return 1
+  done < <(git -C "$wt" rev-list --first-parent --parents "$from..$to" 2>/dev/null || printf 'x\n')
+  return 0
 }
 
 # fm_review_proof_fc_get <state> <id> <key>: the fix-check record's value as
