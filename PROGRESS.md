@@ -272,6 +272,11 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 - [x] R1.14. Quick check, item 2: The test uses a valid claim, actor, turn, and recovery token; it does not show that the existing claim, lease, actor, turn, and recovery checks still reject invalid attempts.
 - [x] R1.15. Quick check, item 2: The main case checks ordinary drain and acknowledgement, but not `BRANCH OUTCOMES` output, escalation delivery, or that silent routine outcomes stay silent.
 
+## Review round 1 fix check
+
+- [ ] F1.2. `bin/fm-wake-lib.sh:3364` — Replay can silently bind the wrong verdict. After an interrupted reservation for one alert, a later verdict for a different alert on the same task with the same ordinary summary is also after the first reservation’s store floor. The recovery scan matches only task, summary checksum and floor, not the save attempt, verdict or covered rows. The second report can therefore bind both alerts even if it named only its own, and the first disappears on acknowledgement. The two-alert replay test uses different summaries and never exercises the ambiguity. (not fixed: A follow-up verdict on an already-bound alert reserves no rows, so it skips the collision check and can still be replay-bound to a different alert with the same task and summary.)
+- [ ] F1.4. `bin/fm-wake-drain.sh:1043` — A branch ack is not tied to a grant or turn, and after dropping the queue lock it only checks that some eligible-row list exists. It then deletes by the sequence numbers collected before dropping the lock (`:1016,1031,1060`), without intersecting them again with the live grant and the full row identity. A replaced grant is not refused; if a sequence is reused during the gap after removal of the old row, this can delete the replacement alert without a report. The watcher recovery generation does not identify the branch grant. (not fixed: Whole-row revalidation closes the sequence-reuse race, but a tokenless branch acknowledgement still adopts the current grant and cannot reject a grant replaced before it starts.)
+
 ## Last good commit
 
 8a483ab4 (session 5) - every Done-when item and every review round 1 finding passes; this notes commit follows it.
