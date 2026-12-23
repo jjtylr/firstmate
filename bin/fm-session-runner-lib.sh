@@ -3399,7 +3399,10 @@ _fm_sr_review_replace() {
     "$(jq -cn --argjson round "$last" --arg head "$ahead" --arg list "$a" '{round: $round, to_fix: 0, head: $head, list: $list, replaces: true}')" findings >/dev/null \
     || { FM_SR_REPLACE_WHY="the findings of review $a could not be recorded in data/review-links.jsonl"; return 1; }
   _fm_sr_ledger "$state" review_findings "$id" "$last" 0 0 0 "$now" --kind review --attempt "$a" --head "$ahead" --critical 0 --list "$a"
-  fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" || true
+  if ! fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
+    printf 'the hold on %s stays: %s\n' "$id" "$FM_RP_LIFT_WHY"
+    fm_wake_append check "review-handover:$id" "check: review-handover $id: $FM_RP_LIFT_WHY" 2>/dev/null || true
+  fi
   printf 'round %s: clean again at %s (review %s replaces the round'"'"'s proof; no new round)\n' "$last" "$ahead" "$a"
   return 0
 }
@@ -3767,14 +3770,16 @@ PR: $pr}"
   # pull request's head (bin/fm-review-proof-lib.sh fm_review_proof_lift).
   # With no pull request address recorded the hold stays: the handover says
   # why and tells the spec's architect once (about "handover"), while the
-  # findings above stay recorded and delivered to the builder.
+  # findings above stay recorded and delivered to the builder. A build with no
+  # hold whose clean round cannot be pinned gets a hold instead; that is said
+  # here and wakes firstmate.
   if ! fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
     printf 'the hold on %s stays: %s\n' "$id" "$FM_RP_LIFT_WHY"
     local hattempt=${rattempt:-} hjson=''
     [ -n "$hattempt" ] || hattempt=$(fm_review_links_view "$data" 2>/dev/null \
       | jq -r --arg t "$id" '[.[] | select(.kind == "review" and .builder == $t)] | last | .attempt // ""' 2>/dev/null) || hattempt=
     [ -z "$hattempt" ] || hjson=$(fm_review_links_view "$data" 2>/dev/null | jq -c --arg a "$hattempt" '[.[] | select(.attempt == $a)] | last // empty' 2>/dev/null) || hjson=
-    if [ -n "$hjson" ]; then
+    if [ -n "$hjson" ] && [ "${FM_RP_LIFT_NOADDR:-}" = 1 ]; then
       fm_review_link_report "$config" "$state" "$data" "$hattempt" "$hjson" handover || true
     else
       fm_wake_append check "review-handover:$id" "check: review-handover $id: $FM_RP_LIFT_WHY" 2>/dev/null || true

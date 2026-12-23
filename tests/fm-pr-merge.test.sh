@@ -3535,6 +3535,21 @@ test_version_before_reads_no_unjudged_pass() {
   add_gh_mocks "$case_dir" "$head"
   fix_merge "$case_dir" 301
   expect_code 0 "$rc" "clean: this version merges the judged head: $(cat "$case_dir/merge.err")"
+
+  # A clean round handed over while the pull request's head cannot be read:
+  # with no hold before it, the handover writes one rather than reporting
+  # success with neither a hold nor a pin.
+  case_dir=$(review_link_case rollback-unread)
+  head=$(cat "$case_dir/github-head")
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  review_round_line "$case_dir" rev-1@s1 1
+  mv "$case_dir/github-head-branch" "$case_dir/github-head-branch.off"
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" > "$case_dir/handover.out" 2>&1 || fail "unread: the handover failed"
+  assert_grep 'the hold on task-x1 stays' "$case_dir/handover.out" "unread: the handover says the build is held"
+  version_before_admits "$case_dir/state" "$head" && fail "unread: the version before lands a head no check could compare"
+  mv "$case_dir/github-head-branch.off" "$case_dir/github-head-branch"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "unread: once the head can be read, this version's merge check judges and merges it: $(cat "$case_dir/merge.err")"
   pass "the version before reads no fix-check pass until this version judged it, and lands only the head a clean round was judged at"
 }
 

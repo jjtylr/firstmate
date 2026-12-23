@@ -719,21 +719,44 @@ fm_review_proof_pin() {
 # whether or not a fix check is required, because nothing can then show
 # which head the reviews read: its proof_hold= text says so, and the reason
 # is left in FM_RP_LIFT_WHY for the caller to show and report (empty for
-# every other refusal).
+# every other refusal of a build already held).
+# A build with no hold is never left unprotected: when it has no address but
+# has handed-over review evidence, when its review evidence keeps it back, or
+# when the pin cannot be written, a hold is written instead, the reason is
+# left in FM_RP_LIFT_WHY, and the call fails. FM_RP_LIFT_NOADDR is 1 when the
+# reason is the missing address (the one the architect is told of, about
+# "handover"); any other reason only wakes firstmate.
+# shellcheck disable=SC2034 # FM_RP_LIFT_NOADDR is read by bin/fm-session-runner-lib.sh
 fm_review_proof_lift() {
   local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head
   local rv
-  FM_RP_LIFT_WHY=
+  FM_RP_LIFT_WHY='' FM_RP_LIFT_NOADDR=''
   if [ -z "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ]; then
     # Nothing to lift; a clean last round judged at a head is still pinned
-    # for the version before ("THE HOLD" above).
-    [ -n "$pr" ] || return 0
-    rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null) || return 0
-    rv=$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)
-    [ -z "$rv" ] || fm_review_proof_pin "$state" "$id" "$rv"
-    return 0
+    # for the version before ("THE HOLD" above). When that cannot be done -
+    # no pull request address for a build with handed-over review evidence,
+    # review evidence that keeps the build back, or a pin that cannot be
+    # written - a hold is written instead, so the version before is never
+    # left with neither a hold nor a pin.
+    local view
+    if [ -z "$pr" ]; then
+      view=$(fm_review_links_view "$data" 2>/dev/null) || view='[]'
+      jq -e --arg t "$id" 'any(.[]; .kind == "review" and .builder == $t and .landed == null and .findings != null)' <<< "$view" >/dev/null 2>&1 || return 0
+      FM_RP_LIFT_NOADDR=1
+      FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
+    elif ! rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null); then
+      FM_RP_LIFT_WHY="$id's review evidence keeps it back: $(printf '%s' "$rv" | head -n 3 | tr '\n' ' ')run its merge check once that is settled"
+    else
+      rv=$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)
+      [ -z "$rv" ] || fm_review_proof_pin "$state" "$id" "$rv" && return 0
+      FM_RP_LIFT_WHY="the clean last round of $id was judged at $rv, but that head could not be pinned in its fix-check record"
+    fi
+    fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" \
+      || FM_RP_LIFT_WHY="$FM_RP_LIFT_WHY; the hold could not be written either, so do not merge $id until its merge check passes"
+    return 1
   fi
   if [ -z "$pr" ]; then
+    FM_RP_LIFT_NOADDR=1
     FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
     fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" || true
     return 1
