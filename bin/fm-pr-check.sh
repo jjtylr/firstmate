@@ -94,47 +94,6 @@ DEGRADED_WATCH_ENABLED=0
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 
-pr_check_reported_url() (  # <status-file>
-  local line url rest='' n wait word edge named words waits=()
-  [ -f "$1" ] && [ ! -L "$1" ] || exit 1
-  line=$(last_crew_status_line "$1")
-  if [ "$(status_line_verb "$line")" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ]; then
-    rest=$(mktemp) || exit 1
-    trap 'rm -f -- "$rest" "$rest.next"' EXIT
-    cp -- "$1" "$rest" || exit 1
-    while [ "$(status_line_verb "$line")" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ]; do
-      waits+=("$(status_line_note "$line")")
-      n=$(grep -nFx -- "$line" "$rest" | tail -1 | cut -d: -f1)
-      [ -n "$n" ] && head -n "$((n - 1))" "$rest" > "$rest.next" && mv -f -- "$rest.next" "$rest" || exit 1
-      line=$(last_crew_status_line "$rest")
-    done
-  fi
-  [ "$(status_line_verb "$line")" = "done" ] || exit 1
-  url=$(fm_dod_ready_note_url "$(status_line_note "$line")") || exit 1
-  fm_pr_url_parse "$url" || exit 1
-  url=$FM_PR_URL
-  # A later wait keeps the ready report only when every PR it names is this one.
-  if [ -n "$rest" ]; then
-    for wait in "${waits[@]}"; do
-      [ -n "$wait" ] || exit 1
-      named=0
-      read -r -a words <<< "$wait"
-      for word in "${words[@]}"; do
-        word=${word%%#*}
-        edge=${word%%[!\(\[\<\"\']*}
-        word=${word#"$edge"}
-        edge=${word##*[!.,\;:\!?\)\]\>\"\']}
-        word=${word%"$edge"}
-        fm_pr_url_parse "$word" || continue
-        [ "$FM_PR_URL" = "$url" ] || exit 1
-        named=1
-      done
-      [ "$named" = 1 ] || exit 1
-    done
-  fi
-  printf '%s\n' "$url"
-)
-
 pr_check_rotate() {  # <last-id>: start the lines on stdin just after the line for last-id, wrapping
   awk -v last="$1" '{ a[NR] = $0; split($0, f, " "); if (f[1] == last) s = NR } END { for (i = 0; i < NR; i++) print a[(i + s) % NR + 1] }'
 }
@@ -160,7 +119,7 @@ pr_check_scan() {
     fm_pr_task_id_valid "$id" || continue
     kind=$(sed -n 's/^kind=//p' "$meta" | tail -1)
     case "$kind" in secondmate|scout) continue ;; esac
-    url=$(pr_check_reported_url "$STATE/$id.status") || continue
+    url=$(fm_dod_reported_pr_url "$STATE/$id.status") || continue
     recorded=$(grep '^pr=' "$meta" | tail -1 | cut -d= -f2- || true)
     pr_check_pr_retired "$id" "$recorded" && continue
     replaces=
@@ -492,7 +451,7 @@ if [ "${FM_PR_CHECK_SCAN:-}" = 1 ]; then
     MERGE_NOTICE_LOCK_HELD=1
     pr_check_pr_retired "$ID" "$RECORDED_PR" && exit 0
     if [ "$RECORDED_PR" = "${FM_PR_CHECK_SCAN_REPLACES:-}" ]; then
-      reported=$(pr_check_reported_url "$STATE/$ID.status") || exit 0
+      reported=$(fm_dod_reported_pr_url "$STATE/$ID.status") || exit 0
       [ "$reported" = "$URL" ] || exit 0
     fi
   fi

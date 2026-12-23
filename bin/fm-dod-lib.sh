@@ -949,6 +949,52 @@ fm_dod_ready_note_url() {  # <note>
   printf '%s\n' "$url"
 }
 
+# The PR a task's status log reports ready, or nonzero. The newest
+# crew-declared line must be a ready done: line (fm_dod_ready_note_url); the
+# only later crew lines read past are paused: waits whose every PR URL is that
+# ready PR and that name it at least once. bin/fm-pr-check.sh's header owns the
+# rule; bin/fm-pr-check.sh scan and bin/fm-review-request-lib.sh both read it.
+fm_dod_reported_pr_url() (  # <status-file>
+  local line url rest='' n wait word edge named words waits=()
+  [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+  line=$(last_crew_status_line "$1")
+  if [ "$(status_line_verb "$line")" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ]; then
+    rest=$(mktemp) || exit 1
+    trap 'rm -f -- "$rest" "$rest.next"' EXIT
+    cp -- "$1" "$rest" || exit 1
+    while [ "$(status_line_verb "$line")" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ]; do
+      waits+=("$(status_line_note "$line")")
+      n=$(grep -nFx -- "$line" "$rest" | tail -1 | cut -d: -f1)
+      [ -n "$n" ] && head -n "$((n - 1))" "$rest" > "$rest.next" && mv -f -- "$rest.next" "$rest" || exit 1
+      line=$(last_crew_status_line "$rest")
+    done
+  fi
+  [ "$(status_line_verb "$line")" = "done" ] || exit 1
+  url=$(fm_dod_ready_note_url "$(status_line_note "$line")") || exit 1
+  fm_pr_url_parse "$url" || exit 1
+  url=$FM_PR_URL
+  # A later wait keeps the ready report only when every PR it names is this one.
+  if [ -n "$rest" ]; then
+    for wait in "${waits[@]}"; do
+      [ -n "$wait" ] || exit 1
+      named=0
+      read -r -a words <<< "$wait"
+      for word in "${words[@]}"; do
+        word=${word%%#*}
+        edge=${word%%[!\(\[\<\"\']*}
+        word=${word#"$edge"}
+        edge=${word##*[!.,\;:\!?\)\]\>\"\']}
+        word=${word%"$edge"}
+        fm_pr_url_parse "$word" || continue
+        [ "$FM_PR_URL" = "$url" ] || exit 1
+        named=1
+      done
+      [ "$named" = 1 ] || exit 1
+    done
+  fi
+  printf '%s\n' "$url"
+)
+
 # 0 when the status log names <url>. A task's newest ready line replaces its
 # recorded PR only on this proof that the line is newer than that PR; a recorded
 # PR the log never named is the supervisor's own choice.

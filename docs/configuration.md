@@ -16,6 +16,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [quiet parent channel](#quiet-parent-channel-configparent-channel-quiet) |
 | Telling the Bridge whether each home's mate is up | [Mate status job](#mate-status-job-statebridge-statusjson) |
 | Giving one home one exact firstmate version | [Versions](#versions-stateversionsjson) |
+| A required review carried from one mate to another | [Review requests](#review-requests-configreview-route) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
@@ -132,6 +133,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Private secondmate config-reread generations with their retry and quarantine state.
 - Per-task steering-inbox records under `state/<id>.inbox/` (`bin/fm-task-inbox-lib.sh`).
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
+- In main's home, review requests between mates under `state/review-requests/` ([Review requests](#review-requests-configreview-route)).
 - The supervisor clear policy's recorded main endpoint, per-supervisor markers, and `clear.log` under `state/supervisor-clear/` (`bin/fm-supervisor-clear.sh`).
 - The code root's Claude account usage capture under `state/account-usage/` ([Claude account usage capture](#claude-account-usage-capture-stateaccount-usage)).
 - The mate status file `state/bridge-status.json` and its job's records under `state/mate-status/` ([Mate status job](#mate-status-job-statebridge-statusjson)).
@@ -1803,6 +1805,24 @@ It skips persistent secondmate and scout records, a `pr=` the status log never n
 A refused registration, such as a draft, or one cut at the scan's time bound, which reports that the PR merge watch could not be armed, queues one `check: pr-register:` wake for each task, PR and reason before marking it sent, and later sweeps retry without a new wake, so a PR marked ready later is recorded.
 With the file absent, the check sweep does not run the scan, and `pr=` and the merge poll come only from a manual `bin/fm-pr-check.sh <id> <PR url>` run.
 The flag takes effect at the next check sweep, and is a home-local preference that is not inherited by secondmate homes.
+
+## Review requests (config/review-route)
+
+The optional local, gitignored `config/review-route` file in the main home lets main carry a required review from the mate whose pull request needs it to the mate that runs it, with no one relaying messages.
+With the file present, the watcher's check sweep runs `bin/fm-review-request.sh scan`, so the normal path, a lost notification and a restart all reach the same check.
+Each `route` line names the requesting mate, the reviewing mate, the repository, the review mark's status context, the guard check, and the forge login allowed to post the mark, for example `route requester=ui reviewer=rv repo=github.com/example/app review=example/review guard=review-guard login=review-bot`.
+Both mates must be local secondmates of this home; a route naming a remote mate is skipped and noted once.
+A ship task in the requesting mate's home is ready when its newest status is a ready report for its recorded pull request, the pull request is open and not a draft, its head is the task's recorded head, the review context is required on its base branch and not yet a success from that login on that head, and every other check except the guard is green.
+A ready task gets one durable request in `state/review-requests/`, one per repository, pull request, full head commit and review kind, and a request whose task stops being ready is withdrawn with the reason and never sent again.
+`bin/fm-review-request.sh show` prints the requests and any proof the check could not find.
+
+Delivery is off unless the file has the line `deliver on`.
+With `deliver on`, each ready request not yet delivered is sent to the reviewing mate's inbox, retried on later sweeps with the same delivery up to three attempts, and then reported once in a `check: review-request:` wake.
+To turn delivery off, change that line to `deliver off` or remove it: the scan keeps finding, recording and withdrawing requests and sends nothing, and every request is kept.
+Turning delivery back on sends each request that is still ready and not yet delivered, once.
+Removing the file stops the scan and leaves every request in place.
+An invalid file is reported once and makes no requests until it is fixed.
+[`bin/fm-review-request-lib.sh`](../bin/fm-review-request-lib.sh) owns the file format, the request record and the readiness check, and [`bin/fm-review-request.sh`](../bin/fm-review-request.sh) owns the commands.
 
 ## Degraded PR watch (config/pr-degraded-watch)
 

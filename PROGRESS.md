@@ -1,7 +1,7 @@
 # Progress: track a review request through to its verdict
 
 Spec: jjtylr/ripplez#1329. Branch: `fm/ripplez-1329-review-request`, cut from firstmate main at 7c347c49.
-Build shape: session by session. Session 1 (this one) plans only.
+Build shape: session by session. Session 1 planned; session 2 built item 1.
 
 ## Terms used below
 
@@ -88,12 +88,27 @@ Risk: data
 
 ## Done when
 
-- [ ] 1. Find or create one durable request
+- [x] 1. Find or create one durable request
 - [ ] 2. Claim, start, verdict and shared view
 - [ ] 3. Replay, figures, off switch, rollback
 
 ## Notes
 
-- Last good commit: this plan.
+### Item 1 (session 2): what was built and decided
+
+- `bin/fm-review-request-lib.sh` owns the route file, the key, the record and `fm_rr_ready`; `bin/fm-review-request.sh` has `scan` and `show`. `bin/fm-watch.sh` runs `scan` in the check sweep while `config/review-route` exists, right after the PR-record scan, and queues only a cut at the check bound (the scan queues its own notices).
+- Route lines are `route requester=<id> reviewer=<id> repo=<host>/<owner>/<repo> review=<context> guard=<check> login=<login>`, field=value tokens, so the route reads plainly and an unknown or missing field makes the whole file invalid (reported once by a `check: review-request:` wake), never a quiet misroute.
+- The ready-report reader moved from `bin/fm-pr-check.sh` into `bin/fm-dod-lib.sh` as `fm_dod_reported_pr_url`, unchanged, because sourcing `fm-pr-check.sh` runs it. `fm-pr-check.sh` calls the moved function; its header still owns the rule. The PR should name this.
+- Readiness distinguishes `ready`, `not-ready` (withdraws open requests of that task), `missing` (a fact could not be read: nothing created or withdrawn, kept for `show`), `marked` (the review already landed on that head: left for item 2), and `elsewhere` (not a candidate: skipped quietly).
+- Delivery goes only to requests found ready in the same pass, which is the recheck before dispatch. A marked secondmate send with `--fire-and-forget <key>` uses fm-send's idempotent inbox write, and the message body is fixed for a key, so a resend after a lost receipt lands on the same inbox record. Each attempt is counted in the record before it is made; three attempts, then one wake.
+- Each task's last non-ready verdict is kept in `state/review-requests/.task-<mate>--<task>` for `show`. Its fields are tab-separated with `-` for empty, because `read` joins adjacent tabs (that was the one failed test run).
+- The message tells the reviewing mate to run `bin/fm-review-request.sh claim <key> <task>`, which item 2 adds.
+- Not done in item 1, by the plan: claim, phases after `requested`, the shared view, stall escalation other than delivery, and the rollback proof (item 3).
+
+### Test runs
+
+- `tests/fm-review-request.test.sh`: 8 of 8 pass on the build host (bash 5.3), including the real watcher sweep and the real fm-send inbox.
+
+- Last good commit: item 1.
 - Stays out of `bin/fm-pr-merge.sh`, the session runner, the fix check, the outcome and acknowledgement path, `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-capacity.sh`. `bin/fm-spawn.sh` gets one small hook (item 2) and the PR names it.
 - Tests and lint run only on the build host through `bin/fm-offload.sh`, one at a time, under its load rule.

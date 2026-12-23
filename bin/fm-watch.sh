@@ -169,6 +169,12 @@
 #                          fm-pr-check.sh scan could not record, or whose
 #                          merge watch it could not arm in time; the line
 #                          names the task, the PR, and the refusal or timeout
+#   check: review-request: <line>
+#                          with config/review-route present, the check sweep's
+#                          fm-review-request.sh scan could not deliver a review
+#                          request within its bound, found the route file
+#                          invalid or a route's mate unusable, or was cut at
+#                          the check bound; the line names what to look at
 #   check: record hygiene: <lines>
 #                          with config/record-hygiene present, the heartbeat's
 #                          background record-hygiene scan found a new set of
@@ -5273,6 +5279,14 @@ while :; do
       # scan cut at the check bound, the line run_check_capture writes, is queued here.
       [ -z "$FM_CHECK_RESULT" ] || pr_register_reason="check: pr-register: $FM_CHECK_RESULT"
       [ -z "$FM_CHECK_CUT" ] || fm_wake_append check pr-register "check: pr-register: $FM_CHECK_CUT" || exit 1
+    fi
+    # Find or create each required review request and deliver it when its
+    # route says so (bin/fm-review-request.sh owns the scan; it queues its own
+    # notices, so only a cut at the check bound is queued here).
+    if [ -e "$CONFIG/review-route" ] || [ -L "$CONFIG/review-route" ]; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        run_check_capture "$SCRIPT_DIR/fm-review-request.sh" scan || exit 1
+      [ -z "$FM_CHECK_CUT" ] || fm_wake_append check review-request "check: review-request: scan $FM_CHECK_CUT" || exit 1
     fi
     for c in "$STATE"/*.check.sh; do
       watcher_checkpoint
