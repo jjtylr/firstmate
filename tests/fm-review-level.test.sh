@@ -643,7 +643,7 @@ test_a_low_account_is_told_once_per_account_and_reset() {
   now=$(date +%s)
   printf 'one\ntwo\n' > "$home/config/claude-accounts"
   low() { jq -n --argjson now "$now" --argjson r "$1" '{state: "low", reset: ($now + $r | todate), checked_at: $now, accounts: [
-    {account: "one", remaining: 5, resetsAt: ($now + $r | todate), error: null}, {account: "two", remaining: 6, resetsAt: ($now + $r | todate), error: null}]}' > "$home/state/claude-limits.json"; }
+    {account: "one", remaining: 5, resetsAt: ($now + $r | todate), read_at: $now, error: null, eligible: true}, {account: "two", remaining: 6, resetsAt: ($now + $r | todate), read_at: $now, error: null, eligible: true}]}' > "$home/state/claude-limits.json"; }
   told() { grep -c 'check: account-low' "$home/state/.wake-queue" 2>/dev/null || true; }
   low 90000
   moves "$home" record a1 account "$SPEC" --value one >/dev/null

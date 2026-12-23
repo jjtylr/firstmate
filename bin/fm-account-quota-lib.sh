@@ -68,12 +68,17 @@
 # Output (stdout, TOON-style block), one or more lines per declared entry in
 # file order:
 #   <harness>-account-quota:
-#     row: <entry>  root=<dir>  scope=<scope>  status=..  remaining=..%  spendPriority=..  runway=..  usableRunwaySeconds=..  confidence=..  resetsAt=..
+#     row: <entry>  root=<dir>  scope=<scope>  status=..  remaining=..%  spendPriority=..  runway=..  usableRunwaySeconds=..  confidence=..  observedAt=..  resetsAt=..
 #     row: <entry>  root=<dir>  uncertainty: <why this account is not fully measured>
 #   usableRunwaySeconds is that scope's own runway time from the same snapshot,
 #   printed whenever quota-axi reports it and always for projected_exhaustion,
 #   where `-` means the snapshot gave no finite time. confidence is the
 #   runway's projectionConfidence, the default TOON's confidence column.
+#   observedAt is when the provider snapshot behind the row was taken, as UTC:
+#   a token entry's oldest window reading (the time the age check below uses),
+#   else the snapshot's own <harness> refreshedAt; it is left out when the
+#   snapshot names no time. Every age here is measured on one clock,
+#   FM_ACCOUNT_QUOTA_NOW (epoch seconds) when set, else the system clock.
 #   resetsAt, always last, is the latest resetsAt among the windows the scope's
 #   limitingWindowIds name, as UTC (2030-01-07T07:12:00Z), or `-` when none.
 #   Uncertainty names a failed or invalid read, quota-axi's own unknown or
@@ -195,7 +200,8 @@ fm_account_quota_measure() {
 }
 
 fm_account_quota_report() {
-  local harness=$1 config=$2 model=$3 work rc=0
+  local harness=$1 config=$2 model=$3 work rc=0 now=${FM_ACCOUNT_QUOTA_NOW:-}
+  case "$now" in '' | *[!0-9]*) now=$(date +%s) ;; esac
   work=$(mktemp "${TMPDIR:-/tmp}/fm-$harness-account-quota.XXXXXX") || {
     printf 'error: cannot create a scratch directory\n' >&2
     return 2
@@ -211,7 +217,7 @@ fm_account_quota_report() {
     *) rm -f "$work"; return "$rc" ;;
   esac
 
-  jq -rs --arg model "$model" --arg provider "$harness" --argjson now "$(date +%s)" \
+  jq -rs --arg model "$model" --arg provider "$harness" --argjson now "$now" \
     --argjson stale "$FM_ACCOUNT_QUOTA_STALE_SECONDS" "$FM_QUOTA_ROW_JQ"'
     def flat: tostring | gsub("[\t\r\n]"; " ");
     def age: if . < 3600 then "\(. / 60 | floor)m" elif . < 86400 then "\(. / 3600 | floor)h\(. % 3600 / 60 | floor)m"
@@ -237,6 +243,7 @@ fm_account_quota_report() {
         if $row == null then "\($head)  uncertainty: no \($provider) quota row"
         else
           applicable($row) as $rows |
+          ((.refreshed | numbers) // ($row.state.refreshedAt | epoch)) as $observed |
           (.refreshed as $r | .fallback as $f | if $r != null and ($now - $r) > $stale then
             "\($head)  uncertainty: reading is \($now - $r | age) old (reported \($r | todate)); use can only have grown since\(if $f == "read" then "" else " (fallback read: \($f | flat))" end)"
            else empty end),
@@ -248,6 +255,7 @@ fm_account_quota_report() {
             + (if .runway.usableRunwaySeconds != null or .runway.status == "projected_exhaustion"
                then "  usableRunwaySeconds=\(show(.runway.usableRunwaySeconds))" else "" end)
             + ((.runway.projectionConfidence // .confidence) as $c | if $c then "  confidence=\($c | flat)" else "" end)
+            + (if $observed != null then "  observedAt=\($observed | floor | todate)" else "" end)
             + "  resetsAt=\(reset($row; .))")
         end
       end)
