@@ -108,6 +108,9 @@ Risk: data
 ### Test runs
 
 - `tests/fm-review-request.test.sh`: 8 of 8 pass on the build host (bash 5.3), including the real watcher sweep and the real fm-send inbox.
+- `tests/fm-pr-check-security.test.sh`: 92 of 92 pass after the ready-report reader moved (871 s on the build host).
+- `bin/fm-lint.sh` on the changed scripts and the new test: clean.
+- The build host refused runs for memory pressure for about 40 minutes of this session; runs went through once it cleared.
 
 - Last good commit: item 1.
 - Stays out of `bin/fm-pr-merge.sh`, the session runner, the fix check, the outcome and acknowledgement path, `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-capacity.sh`. `bin/fm-spawn.sh` gets one small hook (item 2) and the PR names it.
