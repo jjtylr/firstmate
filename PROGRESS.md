@@ -17,7 +17,7 @@ The spec's item 3 is complete when items 4 to 7 are.
 - [x] 2. One list, one check per head, proven escalation (built before, on https://github.com/jjtylr/firstmate/pull/125)
 - [x] 4. Read once (the re-plan's 1: causes F1.2 and F1.3)
 - [x] 5. An approval tied to its finding (the re-plan's 2: cause F1.1)
-- [ ] 6. No PR address, no handover (the re-plan's 3: cause F1.4)
+- [x] 6. No PR address, no handover (the re-plan's 3: cause F1.4)
 - [ ] 7. A clean merge judged by its tree (the re-plan's 4: cause F1.5)
 
 ## Why this build exists
@@ -216,11 +216,18 @@ Risk: none (a merge judged not clean blocks and asks for a review).
 - Session 2 (planning, claude-opus-5-5): added the plan entries for items 1 and 2 (built on https://github.com/jjtylr/firstmate/pull/125), each with the tests to run once again at this build's head.
 - Session 3 (build, claude-opus-5-5): built item 4, read once; it passes its check at the head and fails it at b3ab34b9.
 - Session 4 (build, claude-opus-5-5): built item 5, an approval tied to its finding; it passes its check at the head and fails it at b3ab34b9.
+- Session 5 (build, claude-opus-5-5): built item 6, no PR address, no handover.
+  `fm_review_proof_lift` keeps the hold first when the address is empty, rewrites its `proof_hold=` to name the missing address, and leaves the reason in `FM_RP_LIFT_WHY`; the handover prints it and tells the architect once through `fm_review_link_report` with the new subject `handover` (id `reviewhandover-<attempt>`, the list's attempt, else the build's latest review; with no review link at all it only wakes firstmate, since a told line needs a link line to fold into).
+  `test_handover_without_an_address_keeps_the_hold` passes at the head and fails at b3ab34b9 ("the hold names the missing address": there the hold is released); the four existing tests the plan names pass once each.
+  Output is under the task's data folder, `item6/`.
+  Version before: origin/main never opens `data/review-links.jsonl`, so the new `told` subject is unseen by it, and the hold keeps `required=1` and `state=error`, which its merge check refuses (`fix_state != pass`).
+  `docs/configuration.md` "Review rounds" and the headers of `fm_review_proof_lift` and `fm_review_link_report` say what ships.
 
 ## Last good commit
 
 - Item 4: the commit that ticks it in this file (session 3).
 - Item 5: the commit that ticks it in this file (session 4).
+- Item 6: the commit that ticks it in this file (session 5).
 
 ## Notes for later sessions
 

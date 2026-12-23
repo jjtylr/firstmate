@@ -97,7 +97,8 @@
 # THE ARCHITECT. Every attempt that keeps a build from merging, an unproven
 # link or findings never handed over, wakes firstmate and is told to the
 # spec's architect once (fm_review_link_report), at the spawn that found it or
-# at the merge check that refused on it.
+# at the merge check that refused on it. So does a handover that keeps a
+# build's hold because no pull request address is recorded for the build.
 #
 # THE HOLD. The merge check of a build with an unproven attempt writes a hold
 # into state/<id>.fix-check, which the version before reads first: required=1,
@@ -607,9 +608,20 @@ fm_review_proof_release() {
 # is required, the full verdict at the pull request's current head finds
 # every finding Fixed or Accepted with a proven pass recorded for that head.
 # Anything else, a head that cannot be read included, keeps the hold.
+# With no pull request address the hold is kept before any other check,
+# whether or not a fix check is required, because nothing can then show
+# which head the reviews read: its proof_hold= text says so, and the reason
+# is left in FM_RP_LIFT_WHY for the caller to show and report (empty for
+# every other refusal).
 fm_review_proof_lift() {
   local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head
+  FM_RP_LIFT_WHY=
   [ -n "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ] || return 0
+  if [ -z "$pr" ]; then
+    FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
+    fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" || true
+    return 1
+  fi
   fm_review_proof_problems "$state" "$data" "$id" "$pr" >/dev/null 2>&1 || return 1
   if [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ]; then
     [ -n "$pr" ] || return 1
@@ -626,9 +638,11 @@ fm_review_proof_lift() {
 }
 
 # fm_review_link_report <config> <state> <data> <attempt> <link-json>
-# [link|findings]: missing evidence for an attempt ("THE ARCHITECT" above)
-# wakes firstmate and tells the spec's architect once per attempt and subject
-# (sender id reviewlink-<attempt> or reviewfindings-<attempt>); the send is
+# [link|findings|handover]: missing evidence for an attempt ("THE ARCHITECT"
+# above) wakes firstmate and tells the spec's architect once per attempt and
+# subject (sender id reviewlink-<attempt>, reviewfindings-<attempt>, or
+# reviewhandover-<attempt> for a handover whose build has no pull request
+# address, so its hold stays); the send is
 # recorded as a "told" line, and an attempt already told of that subject is
 # left alone. Without a board command, or when the send fails, firstmate is
 # woken with the note once, and each later report of the attempt sends it
@@ -644,6 +658,10 @@ fm_review_link_report() {
     why=$(jq -r '"the findings of review round \(.round // "?") were never handed over"' <<< "$json")
     note="The review $attempt of $(jq -r '.builder // "?"' <<< "$json") was never handed over to its builder, so that build cannot merge until its findings are handed over (bin/fm-session-runner.sh review). Evidence: data/review-links.jsonl."
     id="reviewfindings-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
+  elif [ "$about" = handover ]; then
+    why="no pull request address is recorded for $(jq -r '.builder // "?"' <<< "$json")"
+    note="The review $attempt of $(jq -r '.builder // "?"' <<< "$json") was handed over, but no pull request address is recorded for that build, so the head its reviews read cannot be checked and the build stays held from merging until the address is recorded and its merge check or a later handover finds nothing else holding it back. Evidence: data/review-links.jsonl."
+    id="reviewhandover-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
   else
     why=$(jq -r '"\(.link): \(.why // "")"' <<< "$json")
     note="The review $attempt could not be linked to the build it judges ($why), so that build cannot merge until the link is proven or the review is redone. Evidence: data/review-links.jsonl."
@@ -667,7 +685,7 @@ fm_review_link_report() {
   [ "$sent" = 1 ] || [ -n "$told" ] || fm_wake_append check "board-tell:$id" "check: board-tell $id: tell $to: $note (the next merge check of the build sends it again)" 2>/dev/null || true
 }
 
-# fm_review_proof_told <data> <attempt> <link|findings>: print 1 when the
+# fm_review_proof_told <data> <attempt> <link|findings|handover>: print 1 when the
 # architect's note about that attempt was delivered, 0 when not yet.
 fm_review_proof_told() {
   fm_review_links_view "$1" | jq -r --arg a "$2" --arg about "$3" \

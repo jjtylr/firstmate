@@ -3668,6 +3668,57 @@ test_handover_lifts_a_hold_only_on_a_clear_verdict() {
   pass "a handover lifts a hold only once the full verdict at the pull request's head is clear"
 }
 
+# A handover with no pull request address recorded for its build keeps the
+# build's hold (item 6 of the second build of ripplez #1249): nothing then
+# shows which head the reviews read. The handover says why and tells the
+# spec's architect once; the findings are still recorded. The pair differs in
+# one fact, whether the task record names the pull request.
+test_handover_without_an_address_keeps_the_hold() {
+  local case_dir out rc variant hold
+  for variant in no-address address; do
+    case_dir=$(review_link_case "handover-$variant")
+    printf 'board=%s\n' "$case_dir/fakebin/board" > "$case_dir/home/config/builder-skills"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/board.log"\n' "$case_dir" > "$case_dir/fakebin/board"
+    chmod +x "$case_dir/fakebin/board"
+    [ "$variant" = address ] || sed -i.bak '/^pr=/d' "$case_dir/state/task-x1.meta"
+    # The hold the review's launch wrote, and its proven link line.
+    printf '%s\n' held_required= held_state= required=1 state=error "proof_hold=review rev-1's findings are not yet handed over" \
+      > "$case_dir/state/task-x1.fix-check"
+    review_round_line "$case_dir" rev-1@s1 1
+    printf 'No findings.\n' > "$case_dir/findings.md"
+    out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 2>&1) || fail "$variant: the clean round was not handed over: $out"
+    assert_equals '["rev-1@s1",1,0]' "$(jq -sc '[.[] | select(.event == "findings")] | last | [.attempt, .round, .to_fix]' "$case_dir/home/data/review-links.jsonl")" \
+      "$variant: the findings are recorded either way"
+    hold=$(sed -n 's/^proof_hold=//p' "$case_dir/state/task-x1.fix-check")
+    if [ "$variant" = address ]; then
+      # Expected: lifted, the pull request at the head the clean round read.
+      [ -z "$hold" ] || fail "$variant: the hold is kept with the address recorded: $hold"
+      assert_no_grep '^required=1' "$case_dir/state/task-x1.fix-check" "$variant: the record asks for no fix check"
+      case "$out" in *'the hold on task-x1 stays'*) fail "$variant: the handover reports a kept hold: $out" ;; esac
+      [ ! -s "$case_dir/board.log" ] || fail "$variant: the architect was told: $(cat "$case_dir/board.log")"
+      continue
+    fi
+    # Expected: kept, the version before reading it as not passed.
+    assert_contains "$hold" 'no pull request address is recorded for task-x1' "$variant: the hold names the missing address"
+    grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+      || fail "$variant: the version before would not read the hold"
+    assert_contains "$out" 'the hold on task-x1 stays: no pull request address is recorded for task-x1' "$variant: the handover says why"
+    assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: one note to the architect"
+    assert_contains "$(cat "$case_dir/board.log")" 'tell --to architect-repo The review rev-1@s1 of task-x1 was handed over, but no pull request address is recorded' \
+      "$variant: the note says what is missing"
+    assert_contains "$(cat "$case_dir/board.log")" '--id reviewhandover-rev-1-s1' "$variant: under its own id"
+    assert_equals '[["handover",1]]' "$(jq -sc '[.[] | select(.event == "told") | [.about, .sent]]' "$case_dir/home/data/review-links.jsonl")" \
+      "$variant: the delivery is recorded"
+    out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 2>&1) && fail "$variant: a second handover of the review was taken: $out"
+    assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: nobody is told again"
+    # With the address recorded, the merge check judges the hold as before.
+    printf 'pr=https://github.com/example/repo/pull/301\n' >> "$case_dir/state/task-x1.meta"
+    fix_merge "$case_dir" 301
+    expect_code 0 "$rc" "$variant: the merge check with the address recorded lifts the hold: $(cat "$case_dir/merge.err")"
+  done
+  pass "a handover with no pull request address recorded keeps the build's hold, says why, and tells the architect once"
+}
+
 test_new_scope_widens_the_check() {
   local case_dir out rc
   case_dir=$(FIX_FINDINGS='- critical: resume.txt counts a resumed piece twice' \
@@ -7441,6 +7492,7 @@ test_fix_check_once_per_head
 test_fix_check_hashes_what_it_judged
 test_answer_and_ruling_are_read_once
 test_handover_lifts_a_hold_only_on_a_clear_verdict
+test_handover_without_an_address_keeps_the_hold
 test_new_scope_widens_the_check
 test_a_required_review_widens_the_check
 test_new_paths_keep_stops_levels_and_gates

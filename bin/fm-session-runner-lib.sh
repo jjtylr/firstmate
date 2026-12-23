@@ -3687,7 +3687,21 @@ PR: $pr}"
   # verdict hold, is lifted only once nothing keeps the build back: its review
   # evidence, and, when its fix check is required, the full verdict at the
   # pull request's head (bin/fm-review-proof-lib.sh fm_review_proof_lift).
-  fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" || true
+  # With no pull request address recorded the hold stays: the handover says
+  # why and tells the spec's architect once (about "handover"), while the
+  # findings above stay recorded and delivered to the builder.
+  if ! fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
+    printf 'the hold on %s stays: %s\n' "$id" "$FM_RP_LIFT_WHY"
+    local hattempt=${rattempt:-} hjson=''
+    [ -n "$hattempt" ] || hattempt=$(fm_review_links_view "$data" 2>/dev/null \
+      | jq -r --arg t "$id" '[.[] | select(.kind == "review" and .builder == $t)] | last | .attempt // ""' 2>/dev/null) || hattempt=
+    [ -z "$hattempt" ] || hjson=$(fm_review_links_view "$data" 2>/dev/null | jq -c --arg a "$hattempt" '[.[] | select(.attempt == $a)] | last // empty' 2>/dev/null) || hjson=
+    if [ -n "$hjson" ]; then
+      fm_review_link_report "$config" "$state" "$data" "$hattempt" "$hjson" handover || true
+    else
+      fm_wake_append check "review-handover:$id" "check: review-handover $id: $FM_RP_LIFT_WHY" 2>/dev/null || true
+    fi
+  fi
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"
