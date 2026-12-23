@@ -170,4 +170,4 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 
 ## Last good commit
 
-See the item 2 commit at the branch tip (the commit that ticks item 2).
+7b57acaf - item 2 (report saved against its alerts before acknowledgement) passing.
