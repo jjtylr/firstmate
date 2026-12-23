@@ -21,18 +21,27 @@ TMP_ROOT=$(fm_test_tmproot fm-move-forward)
 SPEC=acme/widgets#42
 TASK=build-42
 
-# A stand-in for `gh api repos/<o>/<r>/issues/<n>`: prints <home>/issue.json.
+# A stand-in for `gh api repos/<o>/<r>/issues/<n>`: prints <home>/issue.json;
+# for the Release read (`gh api graphql`), the same issue in GraphQL's shape,
+# its build label added at labeled_at and its body last edited at edited_at.
 make_gh() {  # <dir>
   cat > "$1/gh" <<'SH'
 #!/usr/bin/env bash
-cat "$FM_TEST_ISSUE"
+if [ "${2:-}" = graphql ]; then
+  jq '{data: {repository: {issue: {state: (.state | ascii_upcase), body, lastEditedAt: (.edited_at // null),
+  labels: {nodes: .labels}, timelineItems: {nodes: (if (.labels | map(.name) | index("build")) then
+  [{createdAt: (.labeled_at // "2026-12-23T00:00:00Z"), label: {name: "build"}}] else [] end)}}}}}' "$FM_TEST_ISSUE"
+else
+  cat "$FM_TEST_ISSUE"
+fi
 SH
   chmod +x "$1/gh"
 }
 
-issue() {  # <labels-json> [body] [state]
-  jq -cn --argjson l "$1" --arg b "${2:-The spec body.}" --arg s "${3:-open}" \
-    '{state: $s, title: "Widgets", labels: ($l | map({name: .})), body: $b}' > "$TMP_ROOT/$CASE/issue.json"
+issue() {  # <labels-json> [body] [state] [labeled_at] [edited_at]
+  jq -cn --argjson l "$1" --arg b "${2:-The spec body.}" --arg s "${3:-open}" --arg la "${4:-}" --arg ea "${5:-}" \
+    '{state: $s, title: "Widgets", labels: ($l | map({name: .})), body: $b}
+     + (if $la == "" then {} else {labeled_at: $la} end) + (if $ea == "" then {} else {edited_at: $ea} end)' > "$TMP_ROOT/$CASE/issue.json"
 }
 
 rules() {  # <home>
@@ -358,7 +367,10 @@ spawn_in() {
       FM_MOVES_NO_AUTO_FORWARD=1 fm_test_run_spawn "$home" "$wt" "$FAKEBIN" "$task" --relaunch) || rc=$?
   else
     # The project's origin is the repository the reservation names.
-    [ -d "$proj" ] || { fm_git_init_commit "$proj" && fm_git_add_origin "$proj" "${SPAWN_ORIGIN:-$TMP_ROOT/$CASE/acme/tool.git}"; } >/dev/null 2>&1
+    # Its configured origin is a forge URL, fetched from a local bare copy.
+    [ -d "$proj" ] || { fm_git_init_commit "$proj" && fm_git_add_origin "$proj" "$TMP_ROOT/$CASE/origin.git" \
+      && git -C "$proj" remote set-url origin "${SPAWN_URL:-https://github.com/acme/tool.git}" \
+      && git -C "$proj" config "url.file://$TMP_ROOT/$CASE/origin.git.insteadOf" "${SPAWN_URL:-https://github.com/acme/tool.git}"; } >/dev/null 2>&1
     wt="$TMP_ROOT/$CASE/wt-${home##*/}-$task-$RANDOM$RANDOM"
     git -C "$proj" worktree add --quiet -b "b-${wt##*/}" "$wt" || fail "no worktree for $task"
     mkdir -p "$home/data/$task"
@@ -477,6 +489,56 @@ test_a_release_is_bound_and_only_committed_deliveries_count() {
 # Review round 1, finding 6: a launch spelling the spec in another case gets
 # the delivered choices, and an account id is used only when it names the same
 # account in both homes.
+# Review round 1 fix check, F1.1: the first delivery is bound only to a body
+# not edited since its build label was added, which is the sign-off.
+test_a_body_edited_after_its_label_is_no_release() {
+  local out
+  setup signoff
+  reserve_both
+  choose mv-a account claude-account-2
+  # The label went on at 01:00 and the body was edited at 02:00, before any delivery.
+  issue '["spec","build"]' "A body edited after sign-off." open 2026-12-23T01:00:00Z 2026-12-23T02:00:00Z
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals 0 "$(inbox_count)" "the first forward delivers nothing for a body edited after its label"
+  assert_equals refused "$(res_field "$MATE" .state)" "the reservation is refused"
+  assert_equals null "$(res_field "$MATE" .release)" "and no Release is bound"
+  assert_contains "$(res_field "$MATE" .reason)" "edited after its build label" "with the reason"
+  assert_contains "$(cat "$MATE/state/.wake-queue" 2>/dev/null)" "edited after its build label was added" "the tracking firstmate is told"
+  # A later choice and a hold change do not bless it either.
+  choose mv-a2 account ordinary
+  printf '{"written_at":"2026-12-23T00:00:00Z","holds":[{"item":"w42","spec":"%s","hold_kind":"captain","hold_reason":"Bridge Hold","hold_until":null,"held_at":"2026-12-23T00:00:00Z"}]}\n' "$SPEC" > "$MATE/state/holds.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  printf '{"written_at":"2026-12-23T00:01:00Z","holds":[]}\n' > "$MATE/state/holds.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals 0 "$(inbox_count)" "a later choice or hold delivers nothing"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=75" "the building home waits with no receipt"
+  # An edit exactly at the labelling, or never, is signed off; here the label
+  # is added again after the edit, a fresh Release of the edited body.
+  issue '["spec","build"]' "A body edited after sign-off." open 2026-12-23T03:00:00Z 2026-12-23T02:00:00Z
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals 1 "$(inbox_count)" "a fresh Release after the edit is delivered"
+  assert_equals 2026-12-23T03:00:00Z "$(res_field "$MATE" .release.labeled_at)" "bound to that labelling"
+  assert_equals "$(printf '%s' "A body edited after sign-off." | shasum -a 256 | awk '{print $1}')" \
+    "$(res_field "$MATE" .release.body_sha256)" "and to the body signed off then"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "and acknowledged on receipt"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=0" "the building home launches"
+  assert_contains "$out" "account=ordinary" "on the latest choice"
+  # Edited again after that Release, with a new choice: refused, not rebound.
+  issue '["spec","build"]' "Edited once more." open 2026-12-23T03:00:00Z 2026-12-23T04:00:00Z
+  choose mv-a3 account claude-account-2
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals refused "$(res_field "$MATE" .state)" "an edit after the bound Release refuses the next delivery"
+  assert_equals 2026-12-23T03:00:00Z "$(res_field "$MATE" .release.labeled_at)" "and the bound Release is not replaced"
+  assert_equals 0 "$(inbox_count)" "nothing more is delivered"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=1" "the building home's launch is refused"
+  pass "only a body not edited since its build label was added is a Release, at the first delivery and after"
+}
+
 test_any_spelling_and_only_the_same_account() {
   local out
   setup spelling
@@ -558,11 +620,20 @@ test_the_guard_keys_on_the_task_and_the_repository() {
   reserve_both
   choose mv-l level standard
   released
-  out=$(SPAWN_ORIGIN="$TMP_ROOT/$CASE/acme/other.git" spawn_in "$ROOTH" "$TASK")
+  out=$(SPAWN_URL=https://github.com/acme/other.git spawn_in "$ROOTH" "$TASK")
   assert_contains "$out" "rc=1" "the accepted task in a clone of another repository is refused"
-  assert_contains "$out" "this launch is in acme/other" "with the reason"
+  assert_contains "$out" "this launch is in github.com/acme/other" "with the reason"
   assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
-  pass "a reserved build is guarded by its task and its repository, with --spec none, a lost record or another clone"
+  # The same owner/repo on another forge is another repository.
+  setup guardhost
+  reserve_both
+  choose mv-l level standard
+  released
+  out=$(SPAWN_URL=git@forge.example:acme/tool.git spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "the accepted task in a clone of acme/tool from another forge is refused"
+  assert_contains "$out" "this launch is in forge.example/acme/tool" "with the reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  pass "a reserved build is guarded by its task and its repository, with --spec none, a lost record, another clone or another forge"
 }
 
 # Hold <lock> in the background, as another spawn would; prints its pid.
@@ -944,6 +1015,7 @@ fm_test_run \
   test_the_version_before_reads_the_new_records \
   test_records_survive_a_restart_and_an_interrupted_delivery \
   test_a_release_is_bound_and_only_committed_deliveries_count \
+  test_a_body_edited_after_its_label_is_no_release \
   test_any_spelling_and_only_the_same_account \
   test_a_failed_receive_keeps_the_delivery_and_a_late_receipt_counts \
   test_the_guard_keys_on_the_task_and_the_repository \

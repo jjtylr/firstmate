@@ -95,10 +95,13 @@
 #       or holds changed since they were last sent, read the issue (at most once
 #       per FM_MOVES_FORWARD_READ_SECS, 20) and, once it is open with its
 #       `build` label, commit one delivery to this record, then write it into
-#       the building home's state/move-inbox/. The body read at the first
-#       delivery is the reservation's Release: a later read with another body
-#       refuses the reservation, and a read without the label withdraws the
-#       Release so the next labelled read is a fresh one. A committed delivery
+#       the building home's state/move-inbox/. The Release is the latest
+#       addition of the label (one GraphQL read gives it and the body's last
+#       edit): a body edited after it is no Release and refuses the
+#       reservation. The body read at the first delivery is bound as the
+#       reservation's Release: a later read with another body refuses the
+#       reservation, a read without the label withdraws the Release, and a
+#       later labelling of an unedited body is a fresh one. A committed delivery
 #       missing from the inbox and not received is written again. A delivery
 #       is acknowledged (`delivered`, also after `not-received`) only when
 #       the building home's receipt carries its seq and digest; a refused one,
@@ -133,13 +136,20 @@
 #   this home reserves, or accepted for another task, is refused; a spec any
 #   other local home reserves is refused unless the reservation names this
 #   home and task and this home holds its acceptance; the accepted repository
-#   must be the origin of --project-dir. It runs with or without a record here.
+#   must be the origin of --project-dir, forge host included (a reservation's
+#   owner/repo is on github.com, where its spec is read). It runs with or
+#   without a record here.
 #   The mixed-version interlock: every write gives each spec with a live
 #   reservation or an acceptance one model and one account move marked
 #   `interlock` that the version before cannot apply, so its launch of that
 #   spec refuses and it refuses new model or account moves for it; this
 #   version ignores them, and they go when the reservation is retired or the
-#   acceptance dropped.
+#   acceptance dropped. Those moves cannot reach a launch that names no spec or
+#   spells it in another case, so the rollback itself is gated too:
+#   bin/fm-version.sh refuses to give a home a version without the marker
+#   below while it holds a live reservation or an acceptance, or another local
+#   home's live reservation names it as the building home.
+# fm-version-capability: reserved-builds-v1
 #   The launch check of a reserved spec: in the tracking home a launch of a
 #   spec reserved for another home is refused (exit 1), Resume or not. In the
 #   building home a launch of an accepted spec must name the accepted task and
@@ -165,7 +175,8 @@
 # first review started. A reserved build adds "reservations" (tracking home:
 # {"<spec>":{rev, builder, builder_key, task, repo, at, state (pending, sent,
 # delivered, refused, not-received or retired), seq, digest, content_digest,
-# release (the Release first delivered under: {label, body_sha256, read_at}),
+# release (the Release first delivered under: {label, body_sha256, read_at,
+# labeled_at, edited_at}),
 # record (the committed delivery itself), read_at, sent_at, receipt_at,
 # reason}}), "accepts" (building home:
 # {"<spec>":{tracker, tracker_key, task, repo, at}}) and "receipts" (building
@@ -891,13 +902,23 @@ other_local_states() {
 }
 
 # The owner/repo of a project clone's origin, as a forge names it.
+# The project's origin as <host>/<owner>/<repo>, the host in lower case: the
+# origin URL as configured (an insteadOf alias is how it is fetched, not which
+# repository it is), in https, ssh or scp form. Fails for a local path or a
+# path that is not exactly <owner>/<repo>.
 origin_repo() {  # <project-dir>
-  local u
-  u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
-  u=${u%/}; u=${u%.git}; u=${u//:/\/}
-  u=$(printf '%s' "$u" | awk -F/ 'NF >= 2 { print $(NF-1) "/" $NF }')
-  valid_project "$u" || return 1
-  printf '%s' "$u"
+  local u host path
+  u=$(git -C "$1" config --get remote.origin.url 2>/dev/null) || u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
+  case "$u" in
+    *://*) u=${u#*://}; host=${u%%/*}; path=${u#*/}; [ "$path" != "$u" ] || return 1 ;;
+    *:*) host=${u%%:*}; path=${u#*:}; case "$host" in */*) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
+  host=${host##*@}; host=${host%%:*}
+  case "$host" in '' | file | localhost | *[!A-Za-z0-9.-]*) return 1 ;; esac
+  path=${path%/}; path=${path%.git}; path=${path#/}
+  valid_project "$path" || return 1
+  printf '%s/%s' "$(lc "$host")" "$path"
 }
 
 # The reservation guard of a builder launch, keyed on the task as well as the
@@ -953,9 +974,9 @@ task_guard() {  # <document> <spec or ''> <task> <brief spec or ''> <project dir
              done < <(other_local_states))
   done
   if [ -n "$acc" ] && [ -n "$pdir" ]; then
-    origin=$(origin_repo "$pdir") || { WHY="the project being launched has no origin repository to check against $k's reservation"; return 1; }
-    if [ "$(lc "$origin")" != "$(lc "$(printf '%s' "$acc" | jq -r .value.repo)")" ]; then
-      WHY="task $task's reservation changes $(printf '%s' "$acc" | jq -r .value.repo), and this launch is in $origin"
+    origin=$(origin_repo "$pdir") || { WHY="the project being launched has no forge origin to check against $k's reservation"; return 1; }
+    if [ "$(lc "$origin")" != "github.com/$(lc "$(printf '%s' "$acc" | jq -r .value.repo)")" ]; then
+      WHY="task $task's reservation changes github.com/$(printf '%s' "$acc" | jq -r .value.repo), and this launch is in $origin"
       return 1
     fi
   fi
@@ -1150,6 +1171,32 @@ deliver_record() {  # <reservation entry>
   fi
 }
 
+# One read of a reserved spec's Release, for the tracking home's delivery: the
+# issue's state, labels and body as the spec copy has them, plus when its
+# `build` label was last added (labeled_at) and when its body was last edited
+# (edited_at, null when never), in one GraphQL read through the same command
+# as the spec copy (FM_SPEC_SNAPSHOT_GH, bounded by FM_SPEC_SNAPSHOT_READ_SECS).
+# The Release is that labelling: a body edited after it was not signed off.
+release_read() {  # <owner/repo#N> <out.json>
+  local ref=$1 out=$2 owner repo n raw
+  owner=${ref%%/*}; repo=${ref#*/}; n=${repo#*#}; repo=${repo%%#*}
+  # shellcheck disable=SC2016 # GraphQL variables
+  raw=$(fm_run_timed "${FM_SPEC_SNAPSHOT_READ_SECS:-30}" "${FM_SPEC_SNAPSHOT_GH:-gh}" api graphql \
+    -f query='query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+      issue(number: $number) { state body lastEditedAt labels(first: 100) { nodes { name } }
+        timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt label { name } } } } } } }' \
+    -F owner="$owner" -F name="$repo" -F number="$n" 2>/dev/null) || return 1
+  printf '%s' "$raw" | jq -e --arg ref "$ref" --argjson at "$(date +%s)" '
+    .data.repository.issue | select(type == "object" and (.body | type) == "string")
+    | {ref: $ref, read_at: $at, state: ((.state // "") | ascii_downcase),
+       labels: [(.labels.nodes // [])[] | .name | select(type == "string")],
+       body: (.body | gsub("\r"; "")),
+       labeled_at: ([(.timelineItems.nodes // [])[] | select(.label.name? == "build") | .createdAt | select(type == "string")] | sort | last),
+       edited_at: (.lastEditedAt // null)}' > "$out.tmp" 2>/dev/null && mv -f "$out.tmp" "$out" && return 0
+  rm -f "$out.tmp"
+  return 1
+}
+
 # The tracking home's delivery pass (the watcher runs it, and a recorded setting
 # move for a reserved spec starts it). The issue is read outside the lock.
 cmd_forward() {
@@ -1180,7 +1227,7 @@ cmd_forward() {
     read_at=$(printf '%s' "$e" | jq -r '.value.read_at // 0')
     [ $((now_s - read_at)) -ge "${FM_MOVES_FORWARD_READ_SECS:-20}" ] || continue
     spec=$(printf '%s' "$e" | jq -r .key)
-    fm_spec_snapshot_read "$spec" "$tmpd/$(lc "$spec" | tr '/#' '--').json" || : > "$tmpd/$(lc "$spec" | tr '/#' '--').failed"
+    release_read "$spec" "$tmpd/$(lc "$spec" | tr '/#' '--').json" || : > "$tmpd/$(lc "$spec" | tr '/#' '--').failed"
   done <<< "$pending"
   lock
   # shellcheck disable=SC2064
@@ -1207,11 +1254,32 @@ cmd_forward() {
              | if .release != null then .release = null | .state = "pending" else . end)'); changed=1
         continue
       fi
-      # The release this reservation was first delivered under is kept: a
-      # later choice or hold never blesses a body edited since that Release.
-      # A removed label withdraws it, and the next labelled read is a fresh one.
+      # The Release is the latest addition of the build label, and only a body
+      # not edited since then was signed off: a body edited after it is never
+      # bound, first delivery or not. The release this reservation was first
+      # delivered under is kept, so a later choice or hold never blesses a body
+      # edited since; a removed label withdraws it, and a label added again
+      # after the edit (a later labeled_at) is a fresh Release.
       sha=$(jq -j .body "$file.json" | sha_of)
+      local lat edt
+      lat=$(jq -r '.labeled_at // ""' "$file.json")
+      edt=$(jq -r '.edited_at // ""' "$file.json")
+      if [ -z "$lat" ] || { [ -n "$edt" ] && [[ "$edt" > "$lat" ]]; }; then
+        if [ "$(printf '%s' "$res" | jq -r .value.state)" != refused ]; then
+          tell_forward "$spec" "release-$(printf '%s' "$res" | jq -r .value.rev)-${lat:-none}" "its body was edited after its build label was added (${edt:-unknown} after ${lat:-no labelling found}), so that labelling is no Release of this body: nothing is delivered and nothing launches until the label is removed and added again after sign-off"
+        fi
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" --arg at "$(now)" \
+          '.reservations[$k] |= (.read_at = $t | .state = "refused" | .at = $at
+             | .reason = "the spec'"'"'s body was edited after its build label was added; a fresh Release is needed")'); changed=1
+        continue
+      fi
       bound=$(printf '%s' "$res" | jq -r '.value.release.body_sha256 // ""')
+      if [ -n "$bound" ] && [ "$lat" != "$(printf '%s' "$res" | jq -r '.value.release.labeled_at // ""')" ] \
+          && printf '%s' "$res" | jq -e '.value.release.labeled_at != null' >/dev/null; then
+        # A fresh Release since the bound one: it binds this body.
+        res=$(printf '%s' "$res" | jq -c '.value.release = null')
+        bound=
+      fi
       if [ -n "$bound" ] && [ "$bound" != "$sha" ]; then
         if [ "$(printf '%s' "$res" | jq -r .value.state)" != refused ]; then
           tell_forward "$spec" "release-$(printf '%s' "$res" | jq -r .value.rev)" "its body changed since its Release, so nothing more is delivered and nothing launches until a fresh Release (the build label removed and added again after sign-off) or a new reservation"
@@ -1231,8 +1299,9 @@ cmd_forward() {
           '.value.tracker_key == $tk and (.value.seq | type == "number") and .value.seq >= $seq' >/dev/null; then
         seq=$(( $(printf '%s' "$rcpt" | jq -r .value.seq) + 1 ))
       fi
-      rel=$(printf '%s' "$res" | jq -c --arg sha "$sha" --argjson ra "$(jq -r .read_at "$file.json")" \
-        '.value.release // {label: "build", body_sha256: $sha, read_at: $ra}')
+      rel=$(printf '%s' "$res" | jq -c --arg sha "$sha" --argjson ra "$(jq -r .read_at "$file.json")" --arg lat "$lat" \
+        --arg edt "$edt" '.value.release // {label: "build", body_sha256: $sha, read_at: $ra, labeled_at: $lat,
+          edited_at: (if $edt == "" then null else $edt end)}')
       rec=$(printf '%s' "$out" | jq -cS --argjson seq "$seq" --argjson rel "$rel" '. + {seq: $seq, release: $rel}')
       dig=$(printf '%s' "$rec" | sha_of)
       local key target

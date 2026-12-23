@@ -134,10 +134,19 @@ SH
 #!/usr/bin/env bash
 printf 'treehouse %s\n' "$*" >> "$FM_FAKE_CALL_LOG"
 SH
-  # GitHub: `gh api repos/<o>/<r>/issues/<n>` prints that spec's issue.
+  # GitHub: `gh api repos/<o>/<r>/issues/<n>` prints that spec's issue, and
+  # the Release read (`gh api graphql ... -F number=<n>`) the same issue in
+  # GraphQL's shape, its build label added before any edit.
   cat > "$C/gh" <<'SH'
 #!/usr/bin/env bash
-cat "$FM_FAKE_CASE/issue-${2##*/}.json"
+if [ "${2:-}" = graphql ]; then
+  for a in "$@"; do case "$a" in number=*) n=${a#number=} ;; esac; done
+  jq '{data: {repository: {issue: {state: (.state | ascii_upcase), body, lastEditedAt: (.edited_at // null),
+  labels: {nodes: .labels}, timelineItems: {nodes: (if (.labels | map(.name) | index("build")) then
+  [{createdAt: (.labeled_at // "2026-12-23T00:00:00Z"), label: {name: "build"}}] else [] end)}}}}}' "$FM_FAKE_CASE/issue-$n.json"
+else
+  cat "$FM_FAKE_CASE/issue-${2##*/}.json"
+fi
 SH
   # Host probes: load 1, 60%% memory free, 8 cores, plenty of disk, and a
   # processor window that prints the idle share in <case>/idle and counts runs.
@@ -284,6 +293,8 @@ setup() {
   fm_git_init_commit "$C/project" >/dev/null
   # The project's origin is the repository the reservations name.
   fm_git_add_origin "$C/project" "$C/acme/tool.git" >/dev/null
+  git -C "$C/project" remote set-url origin https://github.com/acme/tool.git
+  git -C "$C/project" config "url.file://$C/acme/tool.git.insteadOf" https://github.com/acme/tool.git
   make_home "$R"
   make_home "$T"
   printf 'on\n' > "$R/config/review-turns"

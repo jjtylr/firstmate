@@ -720,6 +720,38 @@ t_scoped_progress_rollback() {
   pass 'version rollback preserves a scoped reader while opted in or an active build needs it'
 }
 
-ALL_TESTS="t_scoped_progress_rollback t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
+# A home holding a reserved build (bin/fm-moves.sh "Reserved builds") is never
+# given a version without them: that version would launch the spec with
+# `--spec none` or another spelling, past the records' interlock.
+t_reserved_build_rollback() {
+  local mate=fixture-mate home out
+  fresh_fleet clones "$mate"
+  home=$F/$mate
+  printf '%s\n' "$mate" > "$MAIN/config/version-trial-mate"
+  v give "$mate" "$GOOD" >/dev/null 2>&1 || fail 'deploy reserved builds'
+  mkdir -p "$home/state" "$MAIN/state"
+  printf '{"v":1,"moves":[],"accepts":{"acme/widgets#42":{"tracker":"/elsewhere","task":"build-42","repo":"acme/tool"}}}\n' > "$home/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'back refuses a version without reserved builds while the home holds an acceptance'
+  has "$out" 'lacks reserved builds'
+  has "$out" 'has accepted acme/widgets#42'
+  assert_equals "$GOOD" "$(head_of "$home")" 'refusal keeps reserved builds'
+  out=$(v give "$mate" "$BASE" --anyway "testing" 2>&1); expect_code 1 $? '--anyway does not skip it'
+  has "$out" 'lacks reserved builds'
+  # No acceptance there, but main's home reserves a spec with it as the building home.
+  printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","task":"build-42","repo":"acme/tool","state":"sent"}}}\n' "$home" > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'back refuses while another home reserves a build for it'
+  has "$out" "reserves acme/widgets#42 for $home"
+  : > "$home/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 1 $? 'an emptied (lost) record counts as a reserved build'
+  has "$out" 'cannot be read'
+  printf '{"v":1,"moves":[]}\n' > "$home/state/moves.json"
+  printf '{"v":1,"moves":[],"reservations":{"acme/widgets#42":{"rev":1,"builder":"%s","task":"build-42","repo":"acme/tool","state":"retired"}}}\n' "$home" > "$MAIN/state/moves.json"
+  out=$(v back "$mate" 2>&1); expect_code 0 $? "back goes once the reservation is retired: $out"
+  assert_equals "$BASE" "$(head_of "$home")" 'the version before is given'
+  pass 'a home holding a reserved build is never given a version without reserved builds'
+}
+
+ALL_TESTS="t_reserved_build_rollback t_scoped_progress_rollback t_give_rz_moves_only_rz t_a_short_commit_id_an_unknown_mate_a_chan t_dpz_and_main_refused_before_their_time_a t_a_version_whose_mate_never_comes_up_ends t_a_12_minute_first_turn_is_not_put_back t_no_mate_on_either_version t_give_killed_at_each_step_and_run_again t_two_commands_at_once t_a_move_under_way_refuses_another_move t_a_watch_coming_due_during_a_give_and_a_b t_check_each_reason_alone t_dpz_after_a_passing_check t_main_moved_and_put_back t_nothing_else_moves_a_home t_two_passes_to_bliss t_back_in_hard_cases t_real_layout_back_and_put_back t_advance_self"
 read -r -a RUN <<<"${FM_VERSION_TESTS:-$ALL_TESTS}"
 fm_test_run "${RUN[@]}"

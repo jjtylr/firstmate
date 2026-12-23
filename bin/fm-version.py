@@ -418,6 +418,78 @@ def require_progress_reader(home, commit):
         raise Refused("%s lacks the scoped progress notes reader required by %s" % (commit[:12], home))
 
 
+# The local homes of the fleet this command moves (main's and each local second
+# mate's), set once the fleet is read; a reserved build in any of them can name
+# the home being moved as its building home.
+FLEET_HOMES = []
+
+
+def reserved_build_reason(home):
+    """Why home holds a reserved build (bin/fm-moves.sh "Reserved builds"), or None:
+    a live reservation or an acceptance in its own state/moves.json, or a live
+    reservation in another local home that names it as the building home. An
+    unreadable record counts as one, so nothing is assumed away."""
+    def load(h):
+        p = os.path.join(h, "state", "moves.json")
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return {}
+        except OSError as e:
+            raise Refused("cannot read %s: %s" % (p, e)) from e
+        if not raw.strip():
+            return None
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def live(doc):
+        res = doc.get("reservations")
+        return [k for k, v in (res.items() if isinstance(res, dict) else [])
+                if not isinstance(v, dict) or v.get("state") != "retired"]
+
+    own = load(home)
+    if own is None:
+        return "%s/state/moves.json cannot be read" % home
+    if live(own):
+        return "%s reserves %s for another home" % (home, ", ".join(sorted(live(own))))
+    acc = own.get("accepts")
+    if isinstance(acc, dict) and acc:
+        return "%s has accepted %s" % (home, ", ".join(sorted(acc)))
+    me = real(os.path.join(home, "state")) if os.path.isdir(os.path.join(home, "state")) else None
+    for other in FLEET_HOMES:
+        if not os.path.isdir(other) or (me and real(os.path.join(other, "state")) == me) or real(other) == real(home):
+            continue
+        doc = load(other)
+        if doc is None:
+            continue
+        res = doc.get("reservations") if isinstance(doc.get("reservations"), dict) else {}
+        for k, v in res.items():
+            if not isinstance(v, dict) or v.get("state") == "retired" or not isinstance(v.get("builder"), str):
+                continue
+            b = os.path.join(v["builder"], "state")
+            if me and os.path.isdir(b) and real(b) == me:
+                return "%s reserves %s for %s" % (other, k, home)
+    return None
+
+
+def require_reserved_build_reader(home, commit):
+    """Keep a home that holds a reserved build off a version without reserved
+    builds: that version would launch the spec without its delivered choices,
+    after a Hold, or as a second builder. Retire the reservation (unreserve) or
+    drop the acceptance (unaccept) first."""
+    if git(home, "grep", "-q", "^# fm-version-capability: reserved-builds-v1$",
+           commit, "--", "bin/fm-moves.sh")[0] == 0:
+        return
+    why = reserved_build_reason(home)
+    if why:
+        raise Refused("%s lacks reserved builds, and %s; retire the reservation (fm-moves.sh unreserve) or drop the "
+                      "acceptance (fm-moves.sh unaccept) first" % (commit[:12], why))
+
+
 def move_checkout(path, commit, sources):
     """Move one checkout to commit, forward or back, losing nothing; raise Refused otherwise."""
     if not os.path.isdir(path):
@@ -433,6 +505,7 @@ def move_checkout(path, commit, sources):
     if not ensure_commit(path, commit, sources):
         raise Refused("%s cannot get commit %s" % (path, commit))
     require_progress_reader(path, commit)
+    require_reserved_build_reader(path, commit)
     branch = git_out(path, "symbolic-ref", "--quiet", "--short", "HEAD")
     if not branch:
         rc, out = git(path, "checkout", "--quiet", "--detach", commit)
@@ -1373,6 +1446,7 @@ def main(argv):
         rest = rest[:j] + rest[j + 2:]
     try:
         fleet = Fleet(home, root)
+        FLEET_HOMES[:] = [fleet.home] + [m["path"] for m in fleet.mates.values() if m["kind"] == "local"]
         if cmd == "status" and not rest:
             return status(fleet)
         locked = cmd in ("init", "give", "back", "resume", "pass", "advance-self")

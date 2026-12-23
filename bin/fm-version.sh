@@ -96,6 +96,13 @@
 # --anyway "<reason>" skips the gate for that one give, and the reason is
 # recorded with the version.
 #
+# RESERVED BUILDS. Moving a home's checkout, by give, back or put-back, refuses a
+# version whose bin/fm-moves.sh lacks reserved builds (its capability marker)
+# while that home holds a live reservation or an acceptance in state/moves.json
+# (an unreadable record counts as one), or another local home's live
+# reservation names it as the building home; --anyway does not skip it. Retire
+# the reservation or drop the acceptance first.
+#
 # CHECK reads the mate's readings log (bin/fm-mate-status.sh) and records:
 #   passed     one hour of working readings in one session on the commit, with
 #              a reading at least every five minutes; in that hour a note main
