@@ -20,7 +20,20 @@
 #   bin/fm-claude-account-quota.sh, runs each account's launch sign-in check
 #   (fm_worker_account_check, the check a launch makes; a check that times out
 #   counts as not finished rather than as ineligible), decides low, ok, or
-#   unknown with fm_claude_limits_decide, and rewrites the gate file whole.
+#   unknown with fm_claude_limits_decide under the rule in force
+#   (fm_claude_limits_rule: the standing 15% rule, or a dated
+#   config/claude-limits-exception while it is in force), and rewrites the gate
+#   file whole.
+#
+#   Rule boundaries: when the gate file was decided under a rule other than the
+#   one in force (its rule_key differs, as just after an exception is installed
+#   or right after its until), a tick before next_check_at still runs, under the
+#   lock: it judges the stored readings again under the rule in force, measures
+#   nothing, runs no sign-in check, keeps checked_at and next_check_at, and
+#   handles episodes and notices as any tick does. A dated rule file that
+#   cannot be used (its error) appends one `check: claude-limits` wake per
+#   distinct file content (rule_error_told remembers its checksum); the
+#   standing rule applies meanwhile.
 #
 #   Rhythm: the next read is FM_CLAUDE_LIMITS_RECHECK_SECONDS (900) later, or
 #   300 seconds later while any known reset passed within the last hour, and
@@ -44,6 +57,12 @@
 #            already running keep going.
 #     close: <home>'s Claude limits are back (<best>% left). <k> builds that
 #            were waiting may start again.
+#     close while a temporary rule with holds=no is in force:
+#            <home>'s builds no longer wait on Claude limits: a temporary rule
+#            lets them start whatever the accounts have left, until about
+#            <Central time of until>. <k> builds that were waiting may start
+#            again.
+#   <line> is the line of the rule in force.
 #   <k> counts state/claude-limits-blocked/ (one empty file per task the session
 #   runner held at a session boundary); the tick empties that folder when an
 #   episode opens and again after the close notice is recorded. Each also
@@ -74,17 +93,20 @@
 #   {state: low|ok|unknown, why, reset, best,
 #    accounts: [{account, remaining, resetsAt, read_at, error, eligible}],
 #    low_since, next_check_at, checked_at, episode, notice, notice_state,
-#    unknown_told}
+#    unknown_told, rule_key, rule_error_told}
 # Times are epoch seconds except reset and resetsAt (UTC ISO 8601). why names
 # the reason for unknown; reset is the earliest reset while low; best is the
 # highest remaining percentage measured on a launch-eligible account. An
 # account whose new reading carries no reset keeps its last known resetsAt.
 # notice and notice_state are kept as the last tick left them until the next
-# episode opens or closes.
+# episode opens or closes. rule_key is the key of the rule the state was
+# decided under (fm_claude_limits_rule; a file without it counts as
+# `standing:15`); a reader whose rule in force has another key decides again
+# rather than trusting state.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE choose the home;
-# FM_CLAUDE_LIMITS_LINE (15), FM_CLAUDE_LIMITS_RECHECK_SECONDS (900), and
-# FM_CLAUDE_LIMITS_NOW tune the tick. The sign-in check runs `claude` from PATH.
+# FM_CLAUDE_LIMITS_RECHECK_SECONDS (900) and FM_CLAUDE_LIMITS_NOW tune the
+# tick; no environment variable moves the line. The sign-in check runs `claude` from PATH.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -181,6 +203,9 @@ command -v jq >/dev/null 2>&1 || exit 0
 . "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 
 NOW=${FM_CLAUDE_LIMITS_NOW:-$(date +%s)}
+RULE=$(fm_claude_limits_rule "$CONFIG" "$NOW") || RULE=$FM_CLAUDE_LIMITS_STANDING_RULE
+RULE_KEY=$(jq -r '.key' <<< "$RULE")
+LINE=$(jq -r '.line' <<< "$RULE")
 
 # previous_gate: the last gate file as one JSON object, else {}.
 previous_gate() {
@@ -195,6 +220,13 @@ due() {
   # No usable next_check_at reads as due.
   jq -e '(.next_check_at | type) == "number"' <<< "$1" >/dev/null 2>&1 && return 1
   return 0
+}
+
+# rule_moved <gate-json>: succeed when the gate holds readings decided under a
+# rule other than the one in force now.
+rule_moved() {
+  jq -e --arg key "$RULE_KEY" '(.accounts | type) == "array" and (.accounts | length) > 0
+    and ((.rule | objects | .key) // .rule_key // "standing:15") != $key' <<< "$1" >/dev/null 2>&1
 }
 
 BLOCKED="$STATE/claude-limits-blocked"
@@ -246,7 +278,7 @@ write_gate() {
 }
 
 PREV=$(previous_gate)
-if ! due "$PREV"; then
+if ! due "$PREV" && ! rule_moved "$PREV"; then
   # Before the next check only an undelivered notice is handed over again.
   notice_pending "$PREV" && hand_over "$PREV" >/dev/null
   exit 0
@@ -267,10 +299,17 @@ fm_lock_try_acquire "$GATE_LOCK" >/dev/null 2>&1 || exit 0
 LOCK_HELD=1
 # Another tick may have run while this one waited to start.
 PREV=$(previous_gate)
-due "$PREV" || exit 0
+REDECIDE=0
+if ! due "$PREV"; then
+  rule_moved "$PREV" || exit 0
+  REDECIDE=1
+fi
 
-# Measure. A report that fails as a whole is one unreadable reading.
-if report=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-claude-account-quota.sh" 2>&1); then
+if [ "$REDECIDE" -eq 1 ]; then
+  # The rule changed before the next check: judge the stored readings again
+  # under it, measuring nothing and running no sign-in check.
+  readings=$(jq -c '.accounts | [.[] | objects]' <<< "$PREV")
+elif report=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-claude-account-quota.sh" 2>&1); then
   readings=$(printf '%s\n' "$report" | fm_claude_limits_readings "$NOW") || readings=
 else
   readings=
@@ -283,7 +322,7 @@ fi
 # Sign-in checks, one per declared account. The `*` reading (no report at
 # all) has no account to check and counts as eligible, so it reads unknown.
 eligibility='{}'
-if listed=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null); then
+if [ "$REDECIDE" -eq 0 ] && listed=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null); then
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
     root=$entry
@@ -298,16 +337,16 @@ if listed=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null); then
     eligibility=$(jq -c --arg a "$entry" --argjson v "$verdict" '. + {($a): $v}' <<< "$eligibility")
   done <<< "$listed"
 fi
-readings=$(jq -c --argjson e "$eligibility" '
+[ "$REDECIDE" -eq 1 ] || readings=$(jq -c --argjson e "$eligibility" '
   map(.account as $a | . + {eligible: (if $a == "*" then true elif $e | has($a) then $e[$a] else null end)})
 ' <<< "$readings")
 
 previous_accounts=$(jq -c '.accounts // [] | if type == "array" then . else [] end' <<< "$PREV")
-decision=$(fm_claude_limits_decide "$readings" "$previous_accounts" "$NOW") ||
+decision=$(fm_claude_limits_decide "$readings" "$previous_accounts" "$NOW" "$RULE") ||
   decision='{"state":"unknown","why":"the decision could not run","reset":null,"best":null}'
 
 gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$readings" \
-  --argjson pa "$previous_accounts" --argjson now "$NOW" \
+  --argjson pa "$previous_accounts" --argjson now "$NOW" --arg key "$RULE_KEY" --argjson redecide "$REDECIDE" \
   --argjson recheck "$RECHECK" --argjson after "$AFTER_RESET" '
   def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
     elif type == "number" then . else null end;
@@ -327,8 +366,10 @@ gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$rea
    low_since: (if $d.state == "low" then ($low_since // $now)
                elif $d.state == "ok" then null
                else $low_since end),
-   next_check_at: $next,
-   checked_at: $now,
+   next_check_at: (if $redecide == 1 then $prev.next_check_at else $next end),
+   checked_at: (if $redecide == 1 then $prev.checked_at else $now end),
+   rule_key: $key,
+   rule_error_told: ($prev.rule_error_told // null),
    episode: (if $d.state == "low" and $low_since == null then $episode + 1 else $episode end),
    notice: ($prev.notice // null),
    notice_state: ($prev.notice_state // null),
@@ -346,11 +387,15 @@ if [ -n "$transition" ]; then
   episode=$(jq -r '.episode' <<< "$gate")
   if [ "$transition" = open ]; then
     clear_blocked
-    text="$home's builds are waiting: every Claude account it can start a build on has under $FM_CLAUDE_LIMITS_LINE% of the week left. New builds and new sessions wait until the limit resets, about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); builds already running keep going."
+    text="$home's builds are waiting: every Claude account it can start a build on has under $LINE% of the week left. New builds and new sessions wait until the limit resets, about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); builds already running keep going."
   else
     waited=$(find "$BLOCKED" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
     best=$(jq -r '.best | if type == "number" then (. * 10 | round / 10 | tostring) else "?" end' <<< "$gate")
-    text="$home's Claude limits are back ($best% left). ${waited:-0} builds that were waiting may start again."
+    if jq -e '.kind == "temporary" and .holds == false' <<< "$RULE" >/dev/null; then
+      text="$home's builds no longer wait on Claude limits: a temporary rule lets them start whatever the accounts have left, until about $(fm_claude_limits_central "$(jq -r '.until' <<< "$RULE")"). ${waited:-0} builds that were waiting may start again."
+    else
+      text="$home's Claude limits are back ($best% left). ${waited:-0} builds that were waiting may start again."
+    fi
   fi
   gate=$(jq -c --arg key "limits:$(printf '%s' "$home" | tr -c 'A-Za-z0-9._-' '-'):$episode:$transition" \
     --arg kind "$transition" --arg text "$text" --argjson now "$NOW" \
@@ -358,7 +403,7 @@ if [ -n "$transition" ]; then
   wake_key="claude-limits:$transition:$episode"
   if ! fm_wake_queued_keys check 2>/dev/null | grep -Fxq -- "$wake_key"; then
     if [ "$transition" = open ]; then
-      wake_text="check: claude-limits low: every Claude account this home can start a build on is under $FM_CLAUDE_LIMITS_LINE%, so new Claude starts wait until about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); the captain is told by chat notice"
+      wake_text="check: claude-limits low: every Claude account this home can start a build on is under $LINE%, so new Claude starts wait until about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); the captain is told by chat notice"
     else
       wake_text="check: claude-limits back: Claude starts may go again ($best% left on the roomier); the captain is told by chat notice"
     fi
@@ -370,6 +415,19 @@ tell_unknown=0
 if jq -e '.state == "unknown"' <<< "$gate" >/dev/null && ! jq -e '.unknown_told == true' <<< "$gate" >/dev/null; then
   tell_unknown=1
   gate=$(jq -c '.unknown_told = true' <<< "$gate")
+fi
+
+# A dated rule file that cannot be read tells firstmate once per distinct file.
+rule_error=$(jq -r '.error // empty' <<< "$RULE")
+if [ -n "$rule_error" ]; then
+  sum=$(cksum < "$CONFIG/claude-limits-exception" 2>/dev/null | awk '{print $1 "-" $2}')
+  sum=${sum:-unreadable}
+  if ! jq -e --arg s "$sum" '.rule_error_told == $s' <<< "$gate" >/dev/null; then
+    fm_wake_append check "claude-limits:rule:$sum" \
+      "check: claude-limits config/claude-limits-exception is not used ($rule_error), so the standing $FM_CLAUDE_LIMITS_STANDING_LINE% rule applies; fix or remove the file" \
+      2>/dev/null || true
+    gate=$(jq -c --arg s "$sum" '.rule_error_told = $s' <<< "$gate")
+  fi
 fi
 
 # The wake goes first, so a tick that dies before its write repeats the wake

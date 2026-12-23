@@ -605,7 +605,7 @@ account_low() {  # <account id> <entry>
   local low
   low=$(fm_claude_limits_account_low "$STATE" "$CONFIG" "$2") || return 1
   printf 'account %s has %s%% of its week left, under the %s%% a start needs, until about %s' \
-    "$1" "${low%% *}" "$FM_CLAUDE_LIMITS_LINE" "$(fm_claude_limits_central "${low#* }")"
+    "$1" "${low%% *}" "$(fm_claude_limits_line "$CONFIG")" "$(fm_claude_limits_central "${low#* }")"
 }
 
 cmd_floor() {

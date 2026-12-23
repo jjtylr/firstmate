@@ -1662,7 +1662,7 @@ test_bridge_moves_hold_for_a_relaunch() {
   FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
     "$ROOT/bin/fm-moves.sh" record mv-m model acme/widgets#42 --value claude-opus-5-5 >/dev/null || fail "model move not recorded"
   jq -n --arg a "$dir/first" --arg b "$dir/second" --argjson now "$(date +%s)" '{state: "ok", best: 80, checked_at: $now, accounts: [
-    {account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), error: null}, {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), error: null}]}' \
+    {account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), read_at: $now, error: null}, {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), read_at: $now, error: null}]}' \
     > "$dir/home/state/claude-limits.json"
   out=$(run_control "$dir" "$id" relaunch --note "moves"); rc=$?
   [ "$rc" -ne 0 ] || fail "a relaunch onto a picked account under the start floor should refuse"

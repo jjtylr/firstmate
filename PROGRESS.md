@@ -101,13 +101,32 @@ Risk: none (tests and docs; the header edit changes no code).
 
 ## Done when
 
-- [ ] 1. One dated rule for every reader
+- [x] 1. One dated rule for every reader
 - [ ] 2. Publish the rule for the Bridge
 - [ ] 3. Replay both sides of expiry
+
+## Item 1 as built (session 2)
+
+What changed:
+- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_rule` (reads `config/claude-limits-exception` as data with jq, validates it, prints the rule object), `fm_claude_limits_line`, `fm_claude_limits_decide` takes the rule as an optional fourth argument (default the standing rule), `fm_claude_limits_gate` re-decides when the file's rule key is not the rule in force, `fm_claude_limits_account_low` follows the rule (never low while holds is false; needs a reading at most 30 minutes old). `FM_CLAUDE_LIMITS_LINE` and `FM_CLAUDE_LIMITS_FRESH_SECONDS` are gone; the standing line is the constant `FM_CLAUDE_LIMITS_STANDING_LINE`.
+- `bin/fm-claude-limits.sh` tick: decides under the rule, records `rule_key`, re-decides stored readings (no measuring, no sign-in check, keeps `checked_at` and `next_check_at`) when the rule moved before the next check, uses the rule's line in texts, a temporary-rule close notice text, one wake per distinct faulty rule file (`rule_error_told`).
+- `bin/fm-moves.sh` names the rule's line. `docs/configuration.md` gets the "Dated rule" subsection and the account-move floor sentence points at it.
+- Test fixtures in `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh` and `tests/fm-review-level.test.sh` gained `read_at` on their planted picked-account readings, as every real gate file has, because the picked account now needs a fresh reading.
+
+Decisions that differ from the plan, with reasons:
+- A gate file with no rule key counts as `standing:15` rather than always being re-decided: many tests (and the files homes hold at rollout) carry no key; in a standing home that is the rule they were decided under, and in a home with the dated rule the key still differs, so it is re-decided. Every file the new tick writes carries a key.
+- `next_check_at` is not capped at a rule boundary: that would add a quota read at each boundary (the spec forbids extra polling). Instead a tick that sees the rule moved re-decides the stored readings at once, and every reader re-decides on its own, so launch and the tick agree from the first second.
+- The rule object carries `next_change` (the next boundary still ahead), for item 2's Bridge contract.
+- `bin/fm-spawn.sh` and `bin/fm-control.sh` headers are unchanged: they already point at the limits lib as the owner, which now owns the rule (one-owner rule).
+
+Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 3.5 minutes, with seven new cases: rule validation, window strictness and late install, holds=no decide, picked account across until including 0.5/8/14.9/15 and three-hour-old and 31-minute-old readings, gate and tick crossing until with no new reading and a fresh process agreeing, installing an exception closing a low episode once, faulty file wake once per content); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-worker-account.test.sh`, `tests/fm-review-level.test.sh`, and `test_bridge_moves_hold_for_a_relaunch` in `tests/fm-control-relaunch.test.sh`; `bin/fm-lint.sh` on the changed files (the two SC2031 infos it prints for `tests/fm-control-relaunch.test.sh` are on lines this build did not touch).
+
+Open for later items: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified; settle before the PR (item 3).
 
 ## Sessions
 
 - Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
+- Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
 
 ## Last good commit
 

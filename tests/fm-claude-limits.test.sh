@@ -74,7 +74,7 @@ test_exactly_the_line_is_ok_and_one_under_is_low() {
   out=$(FM_CLAUDE_LIMITS_LINE=10 bash -c '. "$1"; fm_claude_limits_decide "$2" "[]" "$3"' _ \
     "$ROOT/bin/fm-claude-limits-lib.sh" \
     "[{\"account\":\"a\",\"remaining\":14,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true}]" "$NOW")
-  assert_equals ok "$(field state "$out")" "the line is one named constant a test can move: $out"
+  assert_equals low "$(field state "$out")" "no environment variable moves the line: $out"
   pass "exactly 15 reads ok and 14 reads low"
 }
 
@@ -224,6 +224,12 @@ tick() {
   HOME="$home/user-home" PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
     FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data" \
     FM_CLAUDE_LIMITS_NOW="$1" "$TICK" tick
+}
+
+# exception <from> <until> <line> <holds>: write the home's dated rule file.
+exception() {
+  printf '# a dated rule for this test home\nfrom=%s\nuntil=%s\nline=%s\nholds=%s\n' "$1" "$2" "$3" "$4" \
+    > "$H/config/claude-limits-exception"
 }
 
 gate_field() { jq -r ".$1 | if . == null then \"null\" else tostring end" "$H/state/claude-limits.json"; }
@@ -517,19 +523,18 @@ test_decide_reads_nothing_and_writes_nothing() {
   pass "the decision and the reading parser read nothing and write nothing"
 }
 
-# decide_over_gate <line>: fm_claude_limits_decide over the gate file's own
-# accounts, as a first tick sees them (no previous accounts).
+# decide_over_gate: fm_claude_limits_decide over the gate file's own accounts,
+# as a first tick sees them (no previous accounts), under the home's rule.
 decide_over_gate() {
-  FM_CLAUDE_LIMITS_LINE=$1 bash -c '. "$1"; fm_claude_limits_decide "$(jq -c .accounts "$2")" "[]" "$3"' _ \
-    "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state/claude-limits.json" "$NOW" |
+  bash -c '. "$1"; fm_claude_limits_decide "$(jq -c .accounts "$2")" "[]" "$3" "$(fm_claude_limits_rule "$4" "$3")"' _ \
+    "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state/claude-limits.json" "$NOW" "$H/config" |
     jq -cS '{state, why, reset, best}'
 }
 
 test_the_tick_records_the_decision_unchanged() {
-  local scenario line want got
+  local scenario want got
   for scenario in low ok exact unreadable signed-out no-reset moved-line; do
     new_home "verdict-$scenario"
-    line=15
     case "$scenario" in
       low) reading "$A" 9 "$LATER"; reading "$B" 12 "$SOON" ;;
       ok) reading "$A" 9 "$LATER"; reading "$B" 40 "$SOON" ;;
@@ -537,14 +542,15 @@ test_the_tick_records_the_decision_unchanged() {
       unreadable) reading "$A" 9 "$LATER" ;;
       signed-out) reading "$A" 90 "$LATER"; reading "$B" 9 "$SOON"; : > "$A/signed-out" ;;
       no-reset) reading "$A" 9 "$LATER"; reading "$B" 9 "-" ;;
-      moved-line) reading "$A" 12 "$LATER"; reading "$B" 3 "$SOON"; line=10 ;;
+      moved-line) reading "$A" 12 "$LATER"; reading "$B" 3 "$SOON"
+        exception "$(iso $((NOW - 3600)))" "$(iso $((NOW + 86400)))" 10 yes ;;
     esac
-    FM_CLAUDE_LIMITS_LINE=$line tick "$NOW" || fail "the $scenario tick should run"
-    want=$(decide_over_gate "$line")
+    tick "$NOW" || fail "the $scenario tick should run"
+    want=$(decide_over_gate)
     got=$(jq -cS '{state, why, reset, best}' "$H/state/claude-limits.json")
     assert_equals "$want" "$got" "the $scenario gate records exactly the decision over its own readings"
   done
-  assert_equals ok "$(gate_field state)" "the moved line is the tick's line too"
+  assert_equals ok "$(gate_field state)" "a dated rule's line is the tick's line too"
   pass "every gate the tick writes is fm_claude_limits_decide's verdict over the readings it records"
 }
 
@@ -1160,6 +1166,178 @@ $(close_text dpz 21 0)" "$(chat "$bridge" dpz)" "dpz's close is on lead-dpz only
   pass "main and a second mate each tell their own lead chat, open and close, never each other's"
 }
 
+# --- The dated rule (config/claude-limits-exception) ---
+
+# rule_of <home> <now>: the rule in force there, from a fresh process.
+rule_of() { bash -c '. "$1"; fm_claude_limits_rule "$2" "$3"' _ "$ROOT/bin/fm-claude-limits-lib.sh" "$1/config" "$2"; }
+
+test_the_dated_rule_file_is_validated_as_data() {
+  local from until bad out
+  new_home rule-parse
+  from=$(iso $((NOW - 86400))); until=$(iso $((NOW + 3600)))
+  exception "$from" "$until" 1 no
+  out=$(rule_of "$H" "$NOW")
+  assert_equals temporary "$(field kind "$out")" "a valid file in its window is the rule: $out"
+  assert_equals false "$(jq -r .holds <<< "$out")" "holds=no reads false"
+  assert_equals 1 "$(field line "$out")" "its line is the file's"
+  assert_equals "$until" "$(field next_change "$out")" "the next change is its until"
+  assert_equals "temporary:1:no:$from:$until" "$(field key "$out")" "the key names every decision field"
+  printf 'from=%s\nuntil=%s\nline=1\nholds=no\n' "${from%:00Z}Z" "${until%:00Z}Z" > "$H/config/claude-limits-exception"
+  assert_equals "$until" "$(field until "$(rule_of "$H" "$NOW")")" "a time without seconds reads the same"
+  for bad in \
+    "missing key until|from=$from\nline=1\nholds=no" \
+    "unknown key note|from=$from\nuntil=$until\nline=1\nholds=no\nnote=x" \
+    "a key is repeated|from=$from\nuntil=$until\nline=1\nline=2\nholds=no" \
+    "until is not a UTC time|from=$from\nuntil=/etc/passwd\nline=1\nholds=no" \
+    "until is not a UTC time|from=$from\nuntil=2030-02-30T00:00Z\nline=1\nholds=no" \
+    "a line is not key=value|from=$from\nuntil=$until\nline=1\nholds=no\n\$(touch $H/ran)" \
+    "line is not a percentage from 0 to 100|from=$from\nuntil=$until\nline=150\nholds=no" \
+    "holds is not yes or no|from=$from\nuntil=$until\nline=1\nholds=maybe" \
+    "until is not after from|from=$until\nuntil=$from\nline=1\nholds=no" \
+    "the window is longer than 31 days|from=$from\nuntil=$(iso $((NOW + 40 * 86400)))\nline=1\nholds=no"; do
+    printf '%b\n' "${bad#*|}" > "$H/config/claude-limits-exception"
+    out=$(rule_of "$H" "$NOW")
+    assert_equals "${bad%%|*}" "$(field error "$out")" "a faulty file names its fault"
+    assert_equals standing:15 "$(field key "$out")" "a faulty file is not used: $out"
+  done
+  head -c 5000 /dev/zero | tr '\0' '#' > "$H/config/claude-limits-exception"
+  assert_equals "the exception file is over 4096 bytes" "$(field error "$(rule_of "$H" "$NOW")")" "a large file is refused"
+  rm -f "$H/config/claude-limits-exception"
+  out=$(rule_of "$H" "$NOW")
+  assert_equals standing:15 "$(field key "$out")" "no file is the standing rule"
+  assert_equals null "$(field error "$out")" "no file is not a fault"
+  assert_absent "$H/ran" "the file is never run"
+  pass "the dated rule file is read as data, and a faulty one leaves the standing rule"
+}
+
+test_the_dated_rule_ends_at_until_and_never_returns() {
+  local until=$((NOW + 3600)) t
+  new_home rule-window
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  assert_equals temporary "$(field kind "$(rule_of "$H" $((until - 1)))")" "one second before until the exception applies"
+  for t in "$until" $((until + 1)) $((until + 30 * 86400)); do
+    assert_equals standing:15 "$(field key "$(rule_of "$H" "$t")")" "at or after until the standing rule is back ($t)"
+  done
+  assert_equals standing:15 "$(field key "$(rule_of "$H" $((NOW - 86400 - 1)))")" "before from the standing rule applies"
+  # Installed late: a file whose window has passed is never applied.
+  exception "$(iso $((NOW - 3 * 86400)))" "$(iso $((NOW - 60)))" 1 no
+  t=$(rule_of "$H" "$NOW")
+  assert_equals standing:15 "$(field key "$t")" "an expired exception installed late is not reinstated"
+  assert_equals null "$(field error "$t")" "an expired exception is not a fault"
+  pass "the dated rule applies only inside its window and an expired one never returns"
+}
+
+test_holds_no_never_decides_low() {
+  local rule out
+  new_home rule-decide
+  exception "$(iso $((NOW - 86400)))" "$(iso $((NOW + 3600)))" 1 no
+  rule=$(rule_of "$H" "$NOW")
+  out=$(fm_claude_limits_decide "[{\"account\":\"a\",\"remaining\":0.5,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true}]" "[]" "$NOW" "$rule")
+  assert_equals ok "$(field state "$out")" "a fresh 0.5% under holds=no is not low: $out"
+  out=$(fm_claude_limits_decide "[{\"account\":\"a\",\"remaining\":null,\"resetsAt\":null,\"read_at\":$NOW,\"error\":\"rate limited\",\"eligible\":true}]" "[]" "$NOW" "$rule")
+  assert_equals unknown "$(field state "$out")" "an unmeasured reading stays unknown, never zero: $out"
+  out=$(fm_claude_limits_decide "[{\"account\":\"a\",\"remaining\":0.5,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true}]" "[]" "$NOW")
+  assert_equals low "$(field state "$out")" "without a rule the standing rule holds: $out"
+  pass "while holds=no is in force no reading decides low"
+}
+
+test_a_picked_account_follows_the_rule_in_force() {
+  local until=$((NOW + 3600)) reset=$((NOW + 4 * 86400)) acct_missing
+  new_home rule-picked
+  printf 'ordinary\n' > "$H/config/claude-accounts"
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  # plant <remaining> <read_at>: one account's reading, checked at that time.
+  plant() {
+    jq -n --argjson left "$1" --argjson at "$2" --arg r "$(iso "$reset")" '{state: "ok", why: "", reset: null, best: 40,
+      accounts: [{account: "picked", remaining: $left, resetsAt: $r, read_at: $at, error: null, eligible: true},
+                 {account: "roomy", remaining: 40, resetsAt: $r, read_at: $at, error: null, eligible: true}],
+      checked_at: $at, next_check_at: ($at + 900), episode: 0}' > "$H/state/claude-limits.json"
+  }
+  acct() { fm_claude_limits_account_low "$H/state" "$H/config" picked "$1"; }
+  plant 0.5 "$((until - 60))"
+  acct $((until - 1)) && fail "a picked account at 0.5% held a start while holds=no is in force"
+  plant 8 "$((until - 60))"
+  acct $((until - 1)) && fail "a picked account at 8% held a start while holds=no is in force"
+  assert_equals "8 $(iso "$reset")" "$(acct "$until")" "at until the standing rule holds a picked account at 8%"
+  plant 14.9 "$until"
+  assert_equals "14.9 $(iso "$reset")" "$(acct "$until")" "14.9% is under the standing line"
+  plant 15 "$until"
+  acct "$until" && fail "exactly 15% is not low"
+  plant 8 "$((until - 3 * 3600))"
+  acct "$until" && fail "a three-hour-old reading held a picked account"
+  plant 8 "$((until - 1801))"
+  acct "$until" && fail "a reading older than 30 minutes held a picked account"
+  acct_missing=$(fm_claude_limits_account_low "$H/state" "$H/config" absent "$until") &&
+    fail "an account with no reading held a start: $acct_missing"
+  assert_equals 15 "$(fm_claude_limits_line "$H/config" "$until")" "the line after until is the standing line"
+  assert_equals 1 "$(fm_claude_limits_line "$H/config" $((until - 1)))" "the line before until is the file's"
+  pass "a picked account waits only when the rule in force holds and its own fresh reading is under the line"
+}
+
+test_the_gate_and_tick_cross_until_without_a_new_reading() {
+  local until=$((NOW + 3600)) reads
+  new_home rule-cross
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  reading "$A" 8 "$LATER"
+  reading "$B" 0.5 "$SOON"
+  tick $((until - 300)) || fail "the tick should run"
+  assert_equals ok "$(gate_field state)" "fresh 8% and 0.5% under holds=no are ok"
+  assert_equals 0 "$(notice_wakes)" "no wait notice before until"
+  assert_equals null "$(gate_field notice)" "no notice is recorded before until"
+  assert_equals go "$(gate $((until - 1)))" "a start one second before until goes"
+  assert_equals "low $SOON" "$(gate "$until")" "a start at until waits, before any tick"
+  assert_equals "low $SOON" "$(bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"' _ "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state" "$H/config" "$until")" \
+    "a fresh process at the same clock agrees (a restart changes nothing)"
+  reads=$(read_count)
+  tick "$until" || fail "the tick at until should run"
+  assert_equals "$reads" "$(read_count)" "the boundary tick measures nothing"
+  assert_equals low "$(gate_field state)" "the tick records low under the standing rule"
+  assert_equals standing:15 "$(gate_field rule_key)" "and the rule it decided under"
+  assert_equals 1 "$(gate_field episode)" "one episode opens"
+  assert_equals 1 "$(notice_wakes)" "one open wake"
+  assert_contains "$(jq -r .notice.text "$H/state/claude-limits.json")" "under 15% of the week left" "the notice names the standing line"
+  tick $((until + 60)) || fail "the next tick should run"
+  assert_equals 1 "$(notice_wakes)" "no second wake in the same episode"
+  assert_equals "$reads" "$(read_count)" "still no extra reading before the next check"
+  pass "launch and the tick both apply the standing rule from until, with no new reading and one notice"
+}
+
+test_installing_an_exception_lifts_a_low_gate_once() {
+  local reads text
+  new_home rule-install
+  reading "$A" 8 "$LATER"
+  reading "$B" 3 "$SOON"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals "low $SOON" "$(gate "$NOW")" "the standing rule holds 8% and 3%"
+  exception "$(iso $((NOW - 60)))" "$(iso $((NOW + 86400)))" 1 no
+  assert_equals go "$(gate $((NOW + 60)))" "an installed exception lifts the gate at once"
+  reads=$(read_count)
+  tick $((NOW + 60)) || fail "the tick should run"
+  assert_equals "$reads" "$(read_count)" "the re-decision measures nothing"
+  assert_equals ok "$(gate_field state)" "the gate records ok"
+  assert_equals close "$(jq -r .notice.kind "$H/state/claude-limits.json")" "the episode closes"
+  text=$(jq -r .notice.text "$H/state/claude-limits.json")
+  assert_contains "$text" "a temporary rule lets them start whatever the accounts have left" "the close notice names the temporary rule: $text"
+  tick $((NOW + 120)) || fail "the tick should run"
+  assert_equals 2 "$(notice_wakes)" "one open and one close wake, no more"
+  pass "installing an exception closes a low episode with one notice and no new reading"
+}
+
+test_a_faulty_rule_file_wakes_firstmate_once_per_content() {
+  new_home rule-fault
+  reading "$A" 40 "$LATER"
+  reading "$B" 40 "$SOON"
+  printf 'from=x\n' > "$H/config/claude-limits-exception"
+  tick "$NOW" || fail "the tick should run"
+  tick $((NOW + 900)) || fail "the tick should run"
+  assert_equals 1 "$(grep -c 'claude-limits:rule:' "$H/state/.wake-queue")" "one wake for one faulty file"
+  assert_equals ok "$(gate_field state)" "the standing rule still decides"
+  printf 'from=y\n' > "$H/config/claude-limits-exception"
+  tick $((NOW + 1800)) || fail "the tick should run"
+  assert_equals 2 "$(grep -c 'claude-limits:rule:' "$H/state/.wake-queue")" "a changed faulty file wakes once more"
+  pass "a faulty rule file wakes firstmate once per distinct file and the standing rule applies"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -1195,5 +1373,12 @@ test_older_queued_notices_go_out_in_order_when_a_later_one_re_arms
 test_a_home_without_a_chat_records_the_notice_unsent_and_still_wakes_firstmate
 test_refused_dispatches_in_an_open_episode_say_nothing_more
 test_two_homes_tell_their_own_chats
+test_the_dated_rule_file_is_validated_as_data
+test_the_dated_rule_ends_at_until_and_never_returns
+test_holds_no_never_decides_low
+test_a_picked_account_follows_the_rule_in_force
+test_the_gate_and_tick_cross_until_without_a_new_reading
+test_installing_an_exception_lifts_a_low_gate_once
+test_a_faulty_rule_file_wakes_firstmate_once_per_content
 
 echo "# all fm-claude-limits tests passed"

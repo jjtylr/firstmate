@@ -271,7 +271,7 @@ Main's dispatch acts on the moves at its next dispatch.
 For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the rest.
 That records the order's revision used and marks a Sooner made when it comes out first, and a Sooner the gates defer stays received with its reason.
 Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`, a level among them.
-When the set account is under the start floor (`FM_CLAUDE_LIMITS_LINE`, 15% of its week, by the reading in `state/claude-limits.json`), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
+When the rule in force lets a low reading hold and the set account is under its line ([Claude limits gate](#claude-limits-gate-stateclaude-limitsjson): 15% of its week unless a dated rule says otherwise, by a reading in `state/claude-limits.json` no more than 30 minutes old), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
 Each sends firstmate one `check: account-low` notification per account and reset, also while every account is low.
 Firstmate then asks the captain on a card whether to wait for the reset or pick another account; no other account is used without that pick.
 An account whose reading is missing, stale or failed is not known to be low, so the launch goes ahead.
@@ -3107,6 +3107,27 @@ The gate reads one of three states:
 - **unknown:** anything else, such as an account that cannot be read, a malformed or old reading, a reset that has passed with no fresh reading, no account that can launch, or `quota-axi` missing.
 
 Unknown never stops a build: starts go on as before, firstmate gets one notification per run of unknown readings, and the captain is not told.
+
+#### Dated rule (config/claude-limits-exception)
+
+The standing rule (a 15% line, and a low reading can hold a start) is fixed in code, and no environment variable moves it.
+To change it for a while, write `config/claude-limits-exception` with these four keys, each exactly once:
+
+```text
+from=2026-12-22T00:00Z
+until=2026-12-29T19:30Z
+line=1
+holds=no
+```
+
+`from` and `until` are UTC times, `line` is a percentage from 0 to 100 with at most one decimal, and `holds` says whether a reading under that line can hold a start.
+The file is read as data, never sourced or run; blank lines and `#` comments are allowed, and it may be at most 4096 bytes.
+It applies only while `from` is at or before now and `until` is after now, so at `until` the standing rule is back by itself, also after a restart, and a file whose `until` has passed is never applied, however late it is installed.
+The window may be at most 31 days.
+A file with a missing, repeated or unknown key, a malformed value, or an `until` that is not after `from` is not used: the standing rule applies and firstmate gets one notification per distinct file.
+While `holds=no` is in force, a low reading alone holds nothing anywhere: no fresh start, relaunch, next session or picked account waits, and no wait notice or account-low notification is sent.
+Every reader (the tick, `bin/fm-spawn.sh`, `bin/fm-control.sh`, the session runner and `bin/fm-moves.sh`) applies the rule in force at its own clock, so a start just after `until` already gets the standing rule's answer before the next tick.
+`fm_claude_limits_rule` in `bin/fm-claude-limits-lib.sh` owns the exact validation and the rule object.
 
 While the gate reads low, these wait:
 
