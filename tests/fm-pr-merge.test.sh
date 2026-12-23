@@ -3611,7 +3611,7 @@ test_two_failures_escalate_once() {
     assert_contains "$full" "Outstanding at head $head of https://github.com/example/repo/pull/301:" "$variant: the question carries the full head"
     assert_contains "$full" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice)' "$variant: and the first outstanding finding"
     assert_contains "$full" '- [ ] F2.2. a crashed worker keeps the lock (not fixed: the lock is never released)' "$variant: and the second"
-    assert_contains "$full" 'naming each finding you accept by its id' "$variant: and how to accept one"
+    assert_contains "$full" 'one line per finding you accept, `ACCEPT <id>` for the whole finding or `ACCEPT <id> PART: <the part>`' "$variant: and how to accept one"
     case "$variant" in
       failed)
         assert_contains "$out" 'could not be sent' 'failed: the stop says the question was not sent'
@@ -3953,8 +3953,9 @@ test_merge_shows_fixed_accepted_or_blocked() {
   # earlier version wrote it, with only the answer's checksum).
   cp "$case_dir/home/data/task-x1/review-2.md.bak" "$case_dir/home/data/task-x1/review-2.md"
   fix_runner "$case_dir" proof task-x1 >/dev/null 2>&1 || fail 'the restored findings and ruling do not clear again'
-  jq -c 'select(.event == "findings")' "$case_dir/home/data/review-links.jsonl" | tail -n 1 \
-    | jq -c 'del(.findings_sum, .ruling_sum, .checked, .reviews)' >> "$case_dir/home/data/review-links.jsonl"
+  out=$(jq -c 'select(.event == "findings")' "$case_dir/home/data/review-links.jsonl" | tail -n 1 \
+    | jq -c 'del(.findings_sum, .ruling_sum, .checked, .reviews)')
+  printf '%s\n' "$out" >> "$case_dir/home/data/review-links.jsonl"
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear for a pass with no scope: $out"
   assert_contains "$out" $'R2.3\tBlocked\tthe pass at '"$head"' records no scope' 'a pass with no recorded scope is Blocked'
   fake_bridge_stop "$case_dir"

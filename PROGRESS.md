@@ -266,6 +266,11 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
   Replays rerun against this version (private data folder): both linked builds merge under the version before and are refused here; the same build run through this version merges only once the architect's answer on the Bridge names the accepted findings.
   What tried and failed: the verdict first demoted a proven pass whose ruling had only changed scope; scope changes now block without demoting. The view first dropped a fix check's `prompt_sum`, so a cut-off verdict could not be finished; it now keeps the whole findings line. The review hold check first ran only when the links file existed, so a reviewer from before links slipped through; it now also runs when a task record names the build.
 
+- Session 6 (review round 1 fix check, claude-opus-5-5): F1.1 to F1.6 fixed in order, one commit each, as listed under "Review round 1 fix check".
+  Tests run once each against the final code and passing: `tests/fm-pr-merge.test.sh` `test_fix_check_gates_the_merge`, `test_review_links_gate_the_merge`, `test_unproven_links_block_only_their_build`, `test_fix_check_is_linked_and_recorded`, `test_fix_check_once_per_head`, `test_a_required_review_widens_the_check`, `test_new_paths_keep_stops_levels_and_gates`, `test_two_failures_escalate_once`, `test_one_list_per_round`, `test_merge_shows_fixed_accepted_or_blocked`, `test_review_counts_only_for_its_build_head_and_reviewer`; `tests/fm-fleet-ledger.test.sh` `test_review_is_linked_to_its_build_before_it_starts`, `test_review_that_cannot_be_linked_holds_only_its_builds`; `tests/fm-session-runner.test.sh` `test_round_two_fix_check`, `test_fix_check_ruling`, `test_fix_check_ruling_stays_with_its_round`. ShellCheck on the changed files: no new warnings beyond the files' usual `A && B || C` notes (`bin/fm-pr-merge.sh` keeps its untouched warning, now at line 1760).
+  Version-before proof: the only record this session changes is the `answered` line of `data/review-links.jsonl` (a new `profile` key), a file the version before never opens (no script of base d6adc5e4 names it); the fix-check record and the ruling keep their keys.
+  What tried and failed: the first F1.4 spawn test asserted with a fixed-string grep anchored by `^`, which never matched; the escalation's new wording first broke `test_two_failures_escalate_once`'s old phrase, now updated.
+
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
@@ -273,6 +278,7 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 - 1045b3f8 - item 1 quick-check gaps G1-G6.
 - e447d3fc - item 3 (Fixed, Accepted or Blocked at the merge check).
 - fc43ac5c - review round 1, R1.1 to R1.19 (plus the lint fixes after it).
+- ac3511d8 - review round 1 fix check, F1.1 to F1.6 (plus the test-wording fix after it).
 
 ## Notes for later sessions
 
