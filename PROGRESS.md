@@ -15,7 +15,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [x] 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths (spec item 2)
 - [x] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
-- [ ] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
+- [x] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
 - [ ] 5. Reserve: no id for a missing, ended or superseded grant, a changed row or task, a failed index write or a duplicate id (seam 2)
 - [ ] 6. Save: refused for an unknown or not-live reservation; a failed store write saves nothing; a lost saved mark is found by id; a late save binds nothing (seam 3)
 - [ ] 7. One shared cover check for every reader, comparing the row's task now; a row that changed task is not covered (seam 4, finding 5)
@@ -256,6 +256,15 @@ Test: `tests/fm-wake-report-seams.test.sh` (new file; the finding case written f
 - Pi entry: `test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending` (carried) and new `test_pi_branch_report_when_reserve_fails_saves_nothing` (the grant script fails or hangs-and-is-killed at reserve under Pi's tool: no outcome, row queued).
 Risk: concurrency (a report process outlives its turn and races the next turn's publish).
 
+Item 4, as built (session 6, claude-opus-5-5; passes; commit cad03fb4):
+- No code changed: the single read of the turn record, the launch grant `FM_BRANCH_REPORT_GRANT` the host exports, and Pi's one synchronous capture of its grant came over in item 2 in their final shape. This item adds the tests.
+- New `tests/fm-wake-report-seams.test.sh` (seam 1; later seams add their cases here): `test_a_report_delayed_past_a_turn_change_reserves_nothing` beside `test_a_report_without_a_turn_change_reserves_its_own_alert`, `test_report_entry_refuses_a_missing_or_unreadable_turn` (no grant, an empty grant, another turn, another grant, the record missing, a symlink, a directory, unreadable; then the changed fact, a matching launch, saves), `test_report_entry_killed_while_blocked_saves_nothing` (then a later report under the same grant saves once).
+- Pi: new `test_pi_branch_report_when_reserve_fails_saves_nothing` (a stand-in `bash` on Pi's PATH fails the grant script's reserve, then hangs it until the test kills it: no outcome, no reservation, the alert queued; changed fact: the grant script works, the report saves once and the acknowledgement clears it); carried `test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending`, rerun.
+- How the finding case holds the report: a copy of `bin/` whose grant script holds at `reserve`, and a `sed` on PATH that holds a read of `grant=` from the turn record by name, whichever comes first, once. At this head the hold point is always `reserve` (the case asserts it), since the report never reads the record a second time; at b8ba208c it is the second read.
+- Finding 4's case, run at b8ba208c (the whole of `bin/`, `tests/` and `.pi/` from `git archive b8ba208c`, with only this test file copied in): it fails there, `not ok - a report delayed past a turn change succeeded: recorded seq 1 [routine] as report ...` (the second read took g2's token and saved under it). At this head all four cases pass. Log `logs/item4-finding4-b8ba208c.log` in the build's notes folder.
+- What failed first: the first run held the test's own `turn_grant` read, not the report (a command substitution in a command's assignment prefix runs with that prefix's PATH), so the finding case passed at b8ba208c for the wrong reason; the case now reads the grant before the held PATH applies, and asserts the hold point.
+- Tests on the test host (bash 5.3.20), logs `logs/item4-run1.log`, `logs/item4-run2.log`, `logs/item4-finding4-b8ba208c.log`: the four seam cases, the five Pi cases named under "Quick-check gaps" and above, and the two new before-ack cases: all pass.
+
 ### 5. Reserve (seam 2)
 
 - Under the queue lock, after the finisher: the live token must equal `--grant` (missing, ended, retired or superseded grant: no id, exit 1). Rows chosen with PR 138's `select_rows_locked` rule (the task's only unanswered row, or the named rows widened to their folded group; a row of another task refused; an unscoped grant's rows that name no task).
@@ -353,6 +362,15 @@ Risk: data.
 - `docs/configuration.md` and every changed script header match what ships.
 - Open the pull request as the brief's Definition of done says; it contains no private names, machines, addresses, accounts or card text.
 
+## Quick-check gaps
+
+Found by the quick check of item 2 (session 3's check) and fixed in session 6, commit cad03fb4; each passes on the test host (logs `logs/item4-run1.log`, `logs/item4-run2.log`).
+- [x] G1. Pi: `test_pi_branch_acknowledgement_requires_a_saved_report` now checks, before the acknowledgement, that the stored outcome is the one submitted (task, verdict, summary, the report tag), that the cover line binds that outcome's sequence to the exact row the grant holds, and that the granted row is still queued byte for byte.
+- [x] G2. Shell: new `test_grouped_alerts_clear_only_the_granted_rows_the_report_names` (two signal alerts the drain groups into one presented line, a third signal alert on its own line, and a fourth that the drain groups with the first two but that arrives after the grant; a report naming the grouped alert reserves both grouped rows by their whole content, and the acknowledgement clears exactly those two and keeps the third and fourth). Pi: new `test_pi_branch_one_report_naming_both_alerts_clears_both_and_a_late_alert_survives` (one report with `rows: [1, 2]` binds both to its one outcome and the acknowledgement clears both once).
+  Decision: two alerts the drain groups into one line are covered together when the report names that line, as the plan's reserve rule says (the drain presents them as one alert and one acknowledgement consumes them together), so the test proves "naming one of two grouped alerts" with the grouped alert the grant never held, and with a same-kind alert the drain shows on its own line. Reason: reading the gap as "naming one row of a grouped pair leaves its partner" would reverse the plan's widening rule; that departure is the architect's to make, and it is not made here.
+- [x] G3. Shell: new `test_a_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending` (the host receipt cannot be written: the report fails after its save; the next reader binds it by id; the alert stays queued; the drain shows it answered and names the report in its printed acknowledgement, which clears it once; the same acknowledgement without the id consumes nothing). Pi: new `test_pi_branch_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending` (the store's cursor write fails once after the save and cover, so Pi's delivery fails and the tool returns an error; the same checks).
+- [x] G4. Pi: the test for G2 appends an alert for the same task after Pi published its grant and before Pi reports and acknowledges, and acknowledges with a cutoff that reaches it: it stays queued, and a repeated acknowledgement does not take it.
+
 ## Decisions
 
 Decisions are recorded under the item they belong to, with their reasons; the reading of the rule's part (b) is under "The rule, in code".
@@ -413,8 +431,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 2 (claude-opus-5-5): updated the plan for the architect's answer of 12:37 PM Central (the rule's wording, save under the grant lock, main's limits, the three replay tests, eleven sessions); carried item 1 from PR 138 and reran its tests: item 1 passes.
 - Session 4 (claude-opus-5-5): built item 2 (with the core of items 4-8 and 10 in their final shape, tests for those still to come): item 2 passes.
 - Session 5 (claude-opus-5-5): built item 3 (the carried replay tests, the architect's three replay tests on the shell and Pi paths, the comparison): item 3 passes. Much of the session waited on the test host, which refused jobs for memory pressure.
+- Session 6 (claude-opus-5-5): fixed the quick-check gaps G1-G4 of item 2 (tests only), then built item 4 (tests only; its code came with item 2): item 4 passes.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-504ce433 (item 3 passes); notes after it.
+cad03fb4 (item 4 passes, gaps G1-G4 fixed); notes after it.
