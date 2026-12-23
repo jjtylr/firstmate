@@ -265,6 +265,10 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Decision: replacement only for a clean round, because a round with critical findings already re-proves each head through its fix check.
   Test: new `test_handover_resumes_and_replaces_without_an_extra_round`.
   Version before: `replaces` is a new key on a findings line in `data/review-links.jsonl`, which the version before never opens.
+- R1.9 (session 8, written, not yet run): `bin/fm-fleet-ledger.sh` writes a `review_started` or `review_findings` given `--attempt` once per event and attempt, checked under its own lock (`review_recorded`), so a restart between the write and the caller's `started` or `recorded` line writes no second record.
+  `_fm_sr_ledger_checked` reports a failed write (`_fm_sr_ledger` keeps ignoring it for every other caller); the fix check writes `started` and `recorded` only after the ledger record was written; `_fm_fc_attempt_error` now also writes the attempt's `review.findings` with `--error <why>` (new option; to-fix counts every finding it was given); and `_fm_fc_ledger_recover`, at the start of each fix check, writes any earlier attempt's missing record from its link lines.
+  Test: new `test_ledger_holds_one_pair_per_attempt` (a repeated `review.started`; an unusable answer's attempt; a failed `review.findings` write recovered once at the next check).
+  Version before: the ledger gains an `error` member on some `review.findings` lines; the version before writes this ledger and never reads that member.
 
 ## Sessions
 

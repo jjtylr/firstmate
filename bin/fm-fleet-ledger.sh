@@ -117,7 +117,12 @@
 # state/.<task>.fleet-ledger-review; the next captured done line of that task
 # writes review.done and removes it. A round with nothing to fix is done at once.
 # cleaned_up removes every state/.<task>.fleet-ledger-* file.
-# Every write holds state/.fleet-ledger.lock.
+# Every write holds state/.fleet-ledger.lock. A review_started or
+# review_findings given --attempt is written once per event and attempt: one
+# already in the ledger is left as it is (exit 0), so a restart between the
+# write and its caller's own record of it writes no second line. A
+# review_findings with --error <why> is the record of an attempt that ended
+# with no verdict; its to-fix counts every finding it was given.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, and FM_CONFIG_OVERRIDE resolve the
 # home exactly as the other bin/ scripts do.
@@ -205,12 +210,15 @@ review_opts() {
       link) case "$2" in proven|missing|ambiguous|not-independent) ;; *) return 1 ;; esac ;;
       head) case "$2" in *[!0-9a-f]*) return 1 ;; esac ;;
       critical) num_ok "$2" || return 1 ;;
+      error) [ "${#2}" -le 400 ] || return 1 ;;
     esac
     case "$key" in
       harness|model)
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg k "$key" --arg v "$2" '$x | .reviewer = ((.reviewer // {}) + {($k): $v})') || return 1 ;;
       critical)
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg v "$2" '$x + {critical: ($v | tonumber)}') || return 1 ;;
+      error)
+        REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg v "$2" '$x + {error: $v}') || return 1 ;;
       joined)
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg v "${2:0:1000}" '$x + {joined: ($v | split(","))}') || return 1 ;;
       *)
@@ -280,9 +288,9 @@ case "$cmd" in
     if [ "$#" -ge 7 ] && [ "${7#--}" = "$7" ]; then
       num_ok "$7" || usage
       AT=$7
-      review_opts 'kind attempt head critical joined list' "${@:8}" || usage
+      review_opts 'kind attempt head critical joined list error' "${@:8}" || usage
     else
-      review_opts 'kind attempt head critical joined list' "${@:7}" || usage
+      review_opts 'kind attempt head critical joined list error' "${@:7}" || usage
     fi
     ;;
   waiting)
@@ -411,6 +419,14 @@ append() {
 launch_members() {
   jq -cn --arg sm "$SPEC_MODEL" --arg why "$MODEL_WHY" \
     '(if $sm == "" then {} else {spec_model: $sm} end) + (if $why == "" then {} else {model_why: $why[0:'"$TEXT_MAX_CHARS"']} end)'
+}
+
+# review_recorded <event> <attempt>: the ledger already holds that event for
+# that attempt (caller holds the lock).
+review_recorded() {
+  [ -n "$2" ] && [ -f "$LEDGER" ] || return 1
+  grep -F -- "$(jq -cn --arg a "$2" '$a')" "$LEDGER" 2>/dev/null \
+    | jq -c --arg e "$1" --arg a "$2" 'select(.event == $e and .attempt == $a)' 2>/dev/null | grep -q .
 }
 
 # --- waits a firstmate script knows -------------------------------------------
@@ -775,11 +791,13 @@ case "$cmd" in
     append build.stopped "$2" "$AT" "{reason: \$reason[0:$TEXT_MAX_CHARS]}" --arg reason "$3" || rc=1
     ;;
   review_started)
+    review_recorded review.started "$REVIEW_ATTEMPT" && exit 0
     append review.started "$2" now \
       '{of: ($of | if . == "-" then null else . end), pr: ($pr | if . == "-" then null else . end), round: ($round | num)} + $extra' \
       --arg of "$3" --arg pr "$4" --arg round "$5" --argjson extra "$REVIEW_EXTRA" || rc=1
     ;;
   review_findings)
+    review_recorded review.findings "$REVIEW_ATTEMPT" && exit 0
     capture_task "$2" || rc=1
     append review.findings "$2" "$AT" \
       '{round: ($round | tonumber), to_fix: ($fix | tonumber), filed: ($filed | tonumber), partial: ($partial | tonumber)} + $extra' \

@@ -3297,6 +3297,44 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# Each fix-check attempt has one review.started and one review.findings in the
+# ledger: a repeated write is left out, an attempt that ended with no verdict
+# gets its record, and a record whose write failed is written at the next
+# check, once.
+test_ledger_holds_one_pair_per_attempt() {
+  local case_dir ledger
+  case_dir=$(fix_case ledger-once conversation $'R2.1: FIXED maybe\nSCOPE: clear\nVERDICT: pass' "$FIX_FAIL" "$FIX_PASS")
+  : > "$case_dir/home/config/fleet-ledger"
+  ledger=$case_dir/state/fleet-ledger.jsonl
+  # The same review.started twice, as a restart between the write and its
+  # caller's own record of it would send it.
+  local i
+  for i in 1 2; do
+    FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
+      "$ROOT/bin/fm-fleet-ledger.sh" review_started task-x1 task-x1 https://github.com/example/repo/pull/301 2 \
+      --kind fix-check --attempt task-x1:fix-check:9 >/dev/null 2>&1 || fail "the review.started write $i failed"
+  done
+  assert_equals 1 "$(jq -sc '[.[] | select(.event == "review.started" and .attempt == "task-x1:fix-check:9")] | length' "$ledger")" 'a repeated review.started is written once'
+  # An answer that cannot be used ends the attempt with no verdict: it still
+  # gets its review.findings.
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail 'an unusable answer passed'
+  assert_equals '[1,1]' "$(jq -sc '[([.[] | select(.event == "review.started" and .attempt == "task-x1:fix-check:1")] | length), ([.[] | select(.event == "review.findings" and .attempt == "task-x1:fix-check:1" and .error != null)] | length)]' "$ledger")" \
+    'the attempt with no verdict has one review.started and one review.findings'
+  # The next check's review.findings cannot be written: its "recorded" line is
+  # not written either, and the check after writes it, once.
+  fix_push "$case_dir" 'count a resumed piece once too'
+  printf '#!/usr/bin/env bash\ncase "$1" in review_findings) exit 1 ;; esac\nexec %q "$@"\n' "$ROOT/bin/fm-fleet-ledger.sh" > "$case_dir/ledger-fails"
+  chmod +x "$case_dir/ledger-fails"
+  FM_SESSION_RUNNER_LEDGER="$case_dir/ledger-fails" fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || true
+  assert_equals 0 "$(jq -sc '[.[] | select(.event == "review.findings" and .attempt == "task-x1:fix-check:2")] | length' "$ledger")" 'the failed write left no record'
+  assert_equals null "$(jq -sc '[.[] | select(.attempt == "task-x1:fix-check:2" and .event == "recorded")] | .[0]' "$case_dir/home/data/review-links.jsonl")" 'and is not marked written'
+  fix_push "$case_dir" 'release reservations'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the third check did not pass'
+  assert_equals 1 "$(jq -sc '[.[] | select(.event == "review.findings" and .attempt == "task-x1:fix-check:2")] | length' "$ledger")" 'the missing record is written at the next check, once'
+  pass "the ledger holds one review.started and one review.findings per fix-check attempt, through repeats, errors and failed writes"
+}
+
 # A handover cut off after its checklist was written is taken up as the same
 # round, and a clean last round whose pull request moved takes a replacement
 # review of the new head without a round past the level's last.
@@ -7722,6 +7760,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_ledger_holds_one_pair_per_attempt
 test_handover_resumes_and_replaces_without_an_extra_round
 test_check_scope_is_taken_before_it_starts
 test_a_retry_opens_its_answer_once

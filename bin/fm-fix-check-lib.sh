@@ -665,9 +665,15 @@ _fm_fc_new_scope() {
 
 # _fm_fc_attempt_error <state> <data> <attempt> <round> <head> <why>: the
 # attempt ended with no verdict; record it, so the next check is a new attempt.
+# Its review.findings ledger record says so too (--error, every finding it
+# was given still open), and "recorded" is written only once that record is.
 _fm_fc_attempt_error() {
+  local n=${7:-0} id=${3%%:fix-check:*}
   fm_review_link_append "$1" "$2" "$3" \
     "$(jq -cn --argjson round "$4" --arg head "$5" --arg why "$6" '{round: $round, to_fix: null, head: $head, error: $why}')" findings >/dev/null 2>&1 || true
+  _fm_sr_ledger_checked "$1" review_findings "$id" "$4" "$n" 0 0 --kind fix-check --attempt "$3" --head "$5" --critical "$n" \
+    --error "$(printf '%s' "$6" | tr '\n' ' ' | cut -c1-300)" \
+    && fm_review_link_append "$1" "$2" "$3" '{}' recorded >/dev/null 2>&1 || true
 }
 
 _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
@@ -714,6 +720,7 @@ _fm_fix_check_run() {
   [ "$(fm_fix_check_get "$state" "$id" state)" != stopped ] \
     || _fm_fc_locked "$state" fm_fix_check_escalate "$config" "$state" "$data" "$meta" "$id" || true
   _fm_fc_locked "$state" _fm_fc_claim "$state" "$id" "$attempt" "$now" || return 1
+  _fm_fc_ledger_recover "$state" "$data" "$id"
   round=$(fm_fix_check_round "$state" "$id")
   url=$(fm_meta_get "$meta" pr)
   [ -n "$url" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" 'the task records no pull request'; return 1; }
@@ -847,9 +854,9 @@ _fm_fix_check_run() {
   # Its review.started record, once: also for a check a restart cut off
   # between its link and that record.
   if [ "$(fm_review_links_view "$data" | jq -r --arg a "$fc_attempt" '[.[] | select(.attempt == $a)] | last | .started // ""')" = "" ]; then
-    _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
-      --link proven --harness "$ph" ${pm:+--model "$pm"}
-    fm_review_link_append "$state" "$data" "$fc_attempt" '{}' started >/dev/null 2>&1 || true
+    _fm_sr_ledger_checked "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
+      --link proven --harness "$ph" ${pm:+--model "$pm"} \
+      && fm_review_link_append "$state" "$data" "$fc_attempt" '{}' started >/dev/null 2>&1 || true
   fi
   {
     printf 'You are checking, once, whether the fixes for some review findings really fix them.\n'
@@ -925,13 +932,13 @@ _fm_fix_check_run() {
     adopt=1
     rc=0
   elif [ "$reconcile" = 1 ]; then
-    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "its recorded verdict's answer or prompt no longer matches what was recorded"
+    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "its recorded verdict's answer or prompt no longer matches what was recorded" "$(printf '%s\n' "$findings" | grep -c .)"
     "${finish[@]}" _fm_fc_error "$state" "$id" "check $n's recorded verdict at $head was cut off before its outcome was saved, and its answer or prompt no longer matches what firstmate recorded; run the check again"
     return 1
   fi
   if [ "$adopt" != 1 ]; then
     _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
-      || { _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "$FM_SR_CHECK_WHY"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
+      || { _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "$FM_SR_CHECK_WHY" "$(printf '%s\n' "$findings" | grep -c .)"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
     answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
     tmp_answer=$(mktemp "$dir/.answer.XXXXXX") || { "${finish[@]}" _fm_fc_error "$state" "$id" 'no temporary file for the answer'; return 1; }
     abytes="$answer"$'\n'
@@ -952,7 +959,7 @@ _fm_fix_check_run() {
     excused=" Excused, not fixed, by the ruling at $link: $excused."
   fi
   if [ "$rc" != 0 ] || ! parsed=$(FM_FC_LAST=$last _fm_fc_answer "$findings" <(printf '%s' "$abytes") "$scope"); then
-    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "the answer was not one line per finding and a VERDICT line (exit $rc)"
+    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "the answer was not one line per finding and a VERDICT line (exit $rc)" "$(printf '%s\n' "$findings" | grep -c .)"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
   fi
@@ -1037,9 +1044,39 @@ _fm_fc_findings() {
     || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
   _fm_fc_findings_ledger "$@"
 }
-_fm_fc_findings_ledger() {  # as _fm_fc_findings: its review.findings record, then "recorded"
-  _fm_sr_ledger "$1" review_findings "$3" "$5" "$7" 0 0 --kind fix-check --attempt "$4" --head "$6" --critical "$8"
-  fm_review_link_append "$1" "$2" "$4" '{}' recorded >/dev/null 2>&1 || true
+# _fm_fc_ledger_recover <state> <data> <id>: every earlier fix-check attempt of
+# the build whose review.started or review.findings ledger record is missing
+# (its "started" or "recorded" line never written, as after a restart or a
+# ledger write that failed) gets it now from its link lines, once each: the
+# ledger leaves out a record it already holds for that attempt.
+_fm_fc_ledger_recover() {
+  local state=$1 data=$2 id=$3 a att
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    att=$(jq -r .attempt <<< "$a")
+    if [ "$(jq -r '.started // ""' <<< "$a")" = "" ]; then
+      _fm_sr_ledger_checked "$state" review_started "$id" "$id" "$(jq -r '.pr // "-"' <<< "$a")" "$(jq -r '.round // "-"' <<< "$a")" \
+        --kind fix-check --attempt "$att" --head "$(jq -r '.head' <<< "$a")" --link "$(jq -r .link <<< "$a")" \
+        --harness "$(jq -r '.reviewer.harness // "-"' <<< "$a")" $([ "$(jq -r '.reviewer.model // ""' <<< "$a")" = "" ] || printf -- '--model %s' "$(jq -r .reviewer.model <<< "$a")") \
+        && fm_review_link_append "$state" "$data" "$att" '{}' started >/dev/null 2>&1 || true
+    fi
+    if [ "$(jq -r '.findings != null and .recorded == null' <<< "$a")" = true ]; then
+      if [ "$(jq -r '.findings.error // ""' <<< "$a")" != "" ]; then
+        _fm_sr_ledger_checked "$state" review_findings "$id" "$(jq -r .findings.round <<< "$a")" 0 0 0 --kind fix-check --attempt "$att" \
+          --head "$(jq -r '.findings.head' <<< "$a")" --error "$(jq -r '.findings.error' <<< "$a" | cut -c1-300)" \
+          && fm_review_link_append "$state" "$data" "$att" '{}' recorded >/dev/null 2>&1 || true
+      else
+        _fm_sr_ledger_checked "$state" review_findings "$id" "$(jq -r .findings.round <<< "$a")" "$(jq -r .findings.to_fix <<< "$a")" 0 0 --kind fix-check \
+          --attempt "$att" --head "$(jq -r '.findings.head' <<< "$a")" \
+          && fm_review_link_append "$state" "$data" "$att" '{}' recorded >/dev/null 2>&1 || true
+      fi
+    fi
+  done < <(fm_review_links_view "$data" | jq -c --arg b "$id" '.[] | select(.kind == "fix-check" and .builder == $b and .head != null
+    and (.started == null or (.findings != null and .recorded == null)))' 2>/dev/null)
+}
+_fm_fc_findings_ledger() {  # as _fm_fc_findings: its review.findings record, then "recorded" once it is written
+  _fm_sr_ledger_checked "$1" review_findings "$3" "$5" "$7" 0 0 --kind fix-check --attempt "$4" --head "$6" --critical "$8" \
+    && fm_review_link_append "$1" "$2" "$4" '{}' recorded >/dev/null 2>&1 || true
 }
 
 # A pass is written behind a verdict hold (bin/fm-review-proof-lib.sh "THE

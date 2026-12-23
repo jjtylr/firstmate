@@ -1043,11 +1043,16 @@ _fm_sr_json_keys() {  # <csv> -> JSON array of strings
 # changes nothing here. FM_SR_CONFIG is the config directory of the pass,
 # review, or check under way.
 _fm_sr_ledger() {
+  _fm_sr_ledger_checked "$@" || true
+}
+# _fm_sr_ledger_checked: the same, but fails when the ledger is on and the
+# record was not written, so a caller marks it written only when it was.
+_fm_sr_ledger_checked() {
   local state=$1 config=${FM_SR_CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}
   shift
   [ -e "$config/fleet-ledger" ] || return 0
   FM_HOME=${FM_HOME:-} FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config \
-    "${FM_SESSION_RUNNER_LEDGER:-$FM_SR_BIN/fm-fleet-ledger.sh}" "$@" >/dev/null 2>&1 || true
+    "${FM_SESSION_RUNNER_LEDGER:-$FM_SR_BIN/fm-fleet-ledger.sh}" "$@" >/dev/null 2>&1
 }
 
 # _fm_sr_ledger_progress <state> <id> <worktree> <tip> [notes-path]: record the
