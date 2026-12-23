@@ -183,7 +183,8 @@ R1, requirement (all in `test_review_owed_until_guard_passes`):
 
 R4, scan (all in `test_discovery_keeps_its_share`, with the earlier `test_scan_budget_and_isolation`):
 
-- Budget: B seconds per pass (default 15, never past the check bound minus 5); the stop-notice retries have at most B/4, the tasks with an open request the rest of the first B/2, and discovery from then to the end; time a side leaves goes to the other.
+- Budget: B seconds per pass (default 15, never past the check bound minus 5); the stop-notice retries and then the tasks with an open request share the first B/2, and discovery runs from then to the end; time a side leaves goes to the other.
+- Tried and failed: giving the stop-notice retries only a quarter of the pass cut real sends on a loaded host, which used up their attempts, so they share the whole first half with the open requests.
   Bound: discovery starts at least one task every pass, so every newly ready build is checked within N passes for N builds without an open request, and within one pass when their checks fit in B/2.
 - Open requests whose lookups block to their timeout, enough to fill every pass: the newly ready build still gets its request in the first pass, and the open side's cursor moves on past the blocked checks in the next.
 - A check that raises: reported once over two passes, and the other task is still checked.

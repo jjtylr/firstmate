@@ -17,8 +17,8 @@
 #   seconds (default 15, never past FM_CHECK_TIMEOUT minus 5). Finding newly
 #   ready builds (tasks with no open request) keeps at least half of it: the
 #   persisted side has the first B/2 seconds, the stop-notice retries and
-#   withdrawals of requests whose task record is gone (no forge reads) at most
-#   B/4 of them and the tasks with an open request the rest; discovery runs
+#   withdrawals of requests whose task record is gone (no forge reads) first
+#   and the tasks with an open request the rest of it; discovery runs
 #   from then to the end of the pass, and what it leaves goes back to the
 #   tasks with an open request (with no newly ready candidates, they have the
 #   whole pass). The retries and each side resume after their own cursor
@@ -902,14 +902,12 @@ rr_scan() {
   RR_PASS_BUDGET=$budget
   # Shares of the pass (see the header's Order and budget): finding newly
   # ready builds keeps at least half; the persisted side (stop-notice retries,
-  # then tasks with an open request) has the first half, the retries at most
-  # a quarter of the pass.
+  # then tasks with an open request) has the first half.
   other_deadline=$((start + budget / 2))
   # No forge reads: stop notices still owed, and requests whose task is gone.
   # Each record has its own send budget, and the retries resume after the
   # record they last finished.
-  pre_deadline=$((start + budget / 4))
-  [ "$pre_deadline" -gt "$start" ] || pre_deadline=$other_deadline
+  pre_deadline=$other_deadline
   cursor=$(cat "$RR_DIR/.cursor-pre" 2>/dev/null || true)
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
