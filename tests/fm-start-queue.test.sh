@@ -418,6 +418,179 @@ test_a_room_wait_yields_to_an_older_one_in_another_home() {
   pass "homes on one Mac take room in the order they were refused"
 }
 
+# A local second mate of <root>, with its own home and backlog.
+make_mate() {  # <root> <mate-dir> <task...>
+  local root=$1 mate=$2 id
+  shift 2
+  make_home "$mate"
+  for id in "$@"; do add_task "$mate" "$id"; done
+  printf -- '- mate - a local mate (home: %s; scope: work; projects: project; added 2026-12-01)\n' "$mate" >> "$root/data/secondmates.md"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$root" > "$mate/.fm-secondmate-parent"
+}
+
+# A stand-in top printing the idle share in <case>/idle, counting its runs.
+idle_top() {  # <idle>
+  printf '%s\n' "$1" > "$CASE_DIR/idle"
+  cat > "$FAKEBIN/top" <<SH
+#!/usr/bin/env bash
+echo run >> "$CASE_DIR/top.runs"
+printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$(cat "$CASE_DIR/idle")"
+SH
+  chmod +x "$FAKEBIN/top"
+}
+
+watch_home() {  # <home>
+  touch "$1/config/quiet-empty-recovery"
+  fm_test_track_watcher_state "$1/state"
+  in_case "$1" env FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_CPU_IDLE_SAMPLE_SECS=1 FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1 &
+}
+
+sample_field() { tr ' ' '\n' < "$1/state/.cpu-idle" 2>/dev/null | sed -n "s/^$2=//p"; }
+
+# The existing watchers keep the one sample current with no hand step, and a
+# spawn in a second mate judges that shared sample, not the mate's own old
+# reading, while it holds the machine's lane admission lock.
+test_the_watchers_keep_the_sample_and_admission_reads_it_under_the_lock() {
+  local mate at1 i out
+  make_case watched
+  mate="$CASE_DIR/mate"
+  make_mate "$H" "$mate" m1
+  idle_top 10.0
+  # The mate's own reading from before one sample per machine would admit.
+  printf 'idle=44.70 secs=60 at=%s\n' "$(date +%s)" > "$mate/state/.cpu-idle"
+  # Each memory probe notes whether the lane admission lock was held then.
+  cat > "$FAKEBIN/sysctl" <<SH
+#!/usr/bin/env bash
+case "\$2" in
+  vm.loadavg) echo "{ 1.00 1.00 1.00 }" ;;
+  kern.memorystatus_level)
+    if [ -d "$H/state/.lane-admission.lock" ]; then echo held >> "$CASE_DIR/lock.log"; else echo free >> "$CASE_DIR/lock.log"; fi
+    echo 60 ;;
+  hw.logicalcpu) echo 8 ;;
+esac
+SH
+  chmod +x "$FAKEBIN/sysctl"
+  watch_home "$H"
+  watch_home "$mate"
+  i=0
+  while [ "$i" -lt 300 ] && [ ! -s "$H/state/.cpu-idle" ]; do sleep 0.1; i=$((i + 1)); done
+  at1=$(sample_field "$H" at)
+  [ -n "$at1" ] || fail "the watchers took no room sample"
+  # The watcher publishes every 30 s and rolls the sample once it is a window old.
+  i=0
+  while [ "$i" -lt 500 ] && [ "$(sample_field "$H" at)" = "$at1" ]; do sleep 0.1; i=$((i + 1)); done
+  [ "$(sample_field "$H" at)" != "$at1" ] || fail "the watchers did not keep the sample current"
+  assert_equals 10.0 "$(sample_field "$H" idle)" "the root home holds the one sample"
+  assert_contains "$(cat "$mate/state/.cpu-idle")" 'idle=44.70 secs=60' "the mate's own old reading is left alone"
+  : > "$CASE_DIR/lock.log"
+  out=$(spawn_task "$mate" m1)
+  assert_contains "$out" "rc=75" "the mate's spawn defers on the shared sample"
+  assert_contains "$out" "cpu-idle: 10.0% of processors idle" "naming the root's reading, not the mate's 44.70"
+  assert_contains "$(cat "$CASE_DIR/lock.log")" held "the verdict was taken while the lane admission lock was held"
+  assert_equals full "$(field "$mate" m1 reason_kind)" "the entry waits on room"
+  # Room opens: the watchers' next sample starts the queued work once.
+  pane_for m1
+  printf '80.0\n' > "$CASE_DIR/idle"
+  i=0
+  while [ "$i" -lt 600 ] && [ ! -f "$mate/state/start-queue/done/m1.entry" ]; do sleep 0.1; i=$((i + 1)); done
+  in_case "$H" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  in_case "$mate" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  assert_present "$mate/state/m1.meta" "the next sample with room starts the work"
+  assert_equals 1 "$(starts)" "once"
+  assert_equals 80.0 "$(sample_field "$H" idle)" "on the root's fresh sample"
+  pass "the existing watchers keep one sample current, and admission judges it under the lane lock"
+}
+
+# After the bounded refresh a reading that is still unusable keeps the work
+# queued with that reason: a processor window that never finishes is cut off
+# at its bound, and a sample without a memory reading is unknown, not room.
+test_an_unusable_reading_after_the_bounded_refresh_stays_queued() {
+  local out i
+  make_case refresh w1
+  printf '#!/usr/bin/env bash\necho run >> "%s/top.runs"\nexec sleep 3017\n' "$CASE_DIR" > "$FAKEBIN/top"
+  chmod +x "$FAKEBIN/top"
+  out=$(FM_CPU_IDLE_SAMPLE_SECS=1 FM_CPU_IDLE_SAMPLE_GRACE=2 spawn_task "$H" w1)
+  assert_contains "$out" "rc=75" "no sample defers the start"
+  assert_contains "$(field "$H" w1 reason)" "unknown: room sample missing" "as unknown"
+  # The refresh the verdict started is cut off at its window plus grace.
+  i=0
+  while [ "$i" -lt 30 ] && ! grep -q run "$CASE_DIR/top.runs" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  i=0
+  while [ "$i" -lt 150 ] && [ -d "$H/state/.cpu-idle-sampler.lock" ]; do sleep 0.1; i=$((i + 1)); done
+  assert_absent "$H/state/.cpu-idle-sampler.lock" "the refresh ended within its bound"
+  if pgrep -f 'sleep 3017' >/dev/null; then pkill -f 'sleep 3017'; fail "the cut-off window left its process running"; fi
+  assert_absent "$H/state/.cpu-idle" "and gave no reading"
+  FM_CPU_IDLE_SAMPLE_SECS=1 FM_CPU_IDLE_SAMPLE_GRACE=2 tick "$H" w1
+  assert_equals queued "$(field "$H" w1 state)" "the work stays queued"
+  assert_equals unknown "$(field "$H" w1 reason_kind)" "as unknown"
+  assert_contains "$(field "$H" w1 reason)" "unknown: room sample missing" "with that reason"
+  # That tick started the next refresh; let it end at its bound too.
+  i=0
+  while [ "$i" -lt 50 ] && [ "$(grep -c run "$CASE_DIR/top.runs")" -lt 2 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_equals 2 "$(grep -c run "$CASE_DIR/top.runs")" "the queue's pass started the next refresh"
+  i=0
+  while [ "$i" -lt 150 ] && { [ -d "$H/state/.cpu-idle-sampler.lock" ] || pgrep -f 'sleep 3017' >/dev/null; }; do sleep 0.1; i=$((i + 1)); done
+  assert_absent "$H/state/.cpu-idle" "the next refresh gave no reading either"
+  # A refresh that finishes but cannot read memory: unknown, never room.
+  idle_top 80.0
+  cat > "$FAKEBIN/sysctl" <<'SH'
+#!/usr/bin/env bash
+case "$2" in
+  vm.loadavg) echo "{ 1.00 1.00 1.00 }" ;;
+  kern.memorystatus_level) exit 1 ;;
+  hw.logicalcpu) echo 8 ;;
+esac
+SH
+  sleep 1
+  in_case "$H" env FM_CPU_IDLE_SAMPLE_SECS=1 "$ROOT/bin/fm-capacity.sh" --sample-cpu
+  assert_contains "$(cat "$H/state/.cpu-idle")" "idle=80.0" "the refresh gave a sample"
+  # The refresh this try starts takes its full window, as a real one does.
+  printf '#!/usr/bin/env bash\nexec sleep 3018\n' > "$FAKEBIN/top"
+  tick "$H" w1
+  tick "$H" w1
+  pkill -f 'sleep 3018' 2>/dev/null || true
+  assert_equals 0 "$(starts)" "a sample without a memory reading starts nothing"
+  assert_equals queued "$(field "$H" w1 state)" "the work stays queued"
+  assert_equals unknown "$(field "$H" w1 reason_kind)" "as unknown"
+  assert_contains "$(field "$H" w1 reason)" "unknown: memory free missing" "with the reading it lacks"
+  assert_equals 2 "$(field "$H" w1 tries)" "tried once on that sample, with no busy loop"
+  pass "after a bounded refresh an unusable reading keeps the work queued with that reason"
+}
+
+# A home's lane cap and a project's capacity hold starts on their own, apart
+# from the Mac's room: on one shared sample with room, the root home's full
+# lane cap holds its start while the mate starts; a full project holds the
+# mate's next start; and a full Mac holds a start with lanes and places free.
+test_home_and_project_limits_are_apart_from_room() {
+  local mate out
+  make_case limits w1 w2
+  mate="$CASE_DIR/mate"
+  make_mate "$H" "$mate" m1 m2
+  printf '1\nmin-cpu-idle 25\nmin-mem-free 20\nmax-load1 48\nadmit-spawns\n' > "$H/config/lane-capacity"
+  fm_write_meta "$H/state/live.meta" "window=firstmate:fm-live" "endpoint_task_id=live" "worktree=$CASE_DIR/absent" \
+    "project=$CASE_DIR/other" "harness=codex" "kind=ship" "mode=no-mistakes" "yolo=off" "spawn_gen=s-live"
+  sample "$H" 80
+  out=$(spawn_task "$H" w1)
+  assert_contains "$out" "rc=75" "the root home's lane cap holds its start"
+  assert_equals lanes "$(field "$H" w1 reason_kind)" "as the home's lanes, not room"
+  assert_contains "$(field "$H" w1 reason)" "full: 1 of 1 lanes" "with the home's own words"
+  assert_equals room "$(in_case "$H" "$ROOT/bin/fm-capacity.sh" --json 2>/dev/null | jq -r '.room.decision')" "while the Mac has room"
+  out=$(spawn_task "$mate" m1)
+  assert_contains "$out" "rc=0" "the mate, with lanes free, starts on the same sample: $out"
+  printf 'project 1\n' > "$H/config/project-capacity"
+  out=$(spawn_task "$mate" m2)
+  assert_contains "$out" "rc=75" "the project's capacity holds the mate's next start"
+  assert_equals project "$(field "$mate" m2 reason_kind)" "as the project's capacity, not room"
+  rm -f "$H/config/project-capacity" "$H/state/live.meta"
+  sample "$H" 10
+  out=$(spawn_task "$H" w2)
+  assert_contains "$out" "rc=75" "a full Mac holds a start with lanes and places free"
+  assert_equals full "$(field "$H" w2 reason_kind)" "as room"
+  assert_equals 1 "$(starts)" "only the mate's start happened"
+  pass "a home's lane cap and a project's capacity hold starts apart from the Mac's room"
+}
+
 fm_test_run \
   test_a_full_mac_leaves_one_entry_and_tries_once_per_sample \
   test_fresh_room_starts_it_once_within_30_seconds \
@@ -430,4 +603,7 @@ fm_test_run \
   test_project_capacity_waits_and_retries_after_backoff \
   test_sooner_then_oldest_goes_first \
   test_a_worker_choice_off_the_plan_fails_visibly \
-  test_a_room_wait_yields_to_an_older_one_in_another_home
+  test_a_room_wait_yields_to_an_older_one_in_another_home \
+  test_the_watchers_keep_the_sample_and_admission_reads_it_under_the_lock \
+  test_an_unusable_reading_after_the_bounded_refresh_stays_queued \
+  test_home_and_project_limits_are_apart_from_room

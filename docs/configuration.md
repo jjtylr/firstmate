@@ -1905,7 +1905,10 @@ With `min-cpu-idle`, the rule that compares the 1-minute load with the core coun
 Every local home on a machine then judges `min-cpu-idle`, `min-mem-free`, and `max-load1` from one room sample kept in the local root home's `state/.cpu-idle`, taken by at most one background sampler for the whole machine while any home's watcher publishes, so homes judging the same minute agree.
 A verdict never waits for that sample, and unknown is not full: a missing, stale, or malformed sample, or a needed reading it lacks, defers the start with `unknown:` and the reading it could not judge while a sampler takes a fresh one, and never admits.
 The published facts and the report show the sample's time, window, age, readings, the limits, the lane counts, the decision (room, full, or unknown), its reasons, and when to look again; `fm-capacity.sh --help` owns the record's fields.
-The sample is the idle share of one 60-second window, the kernel's free-memory percentage, and the 1-minute load, which is a different measure from a machine monitor's minute record of cores in use, free gigabytes, and pressure; a start reads no monitor, so feed one in through `pressure-file` when its verdict should hold starts.
+When the sample shows room, the other limits and checks still hold a start on their own: the live memory and disk floors, a captain reserve, the home's lane cap, a project's capacity, and a fresh pressure beat's level, battery, memory, disk, and load.
+The sample is the idle share of one 60-second window, the kernel's free-memory percentage, and the 1-minute load.
+None of these is the same measure as a machine monitor's minute record (cores in use averaged over 1 and 5 minutes, free gigabytes, pressure, and swapping, with no load average), so no monitor reading is reused, this sampler stays the only one taking these three measures, and the published `room.monitor` member states each difference.
+A start reads no monitor, so a monitor's own "no" holds nothing; feed one in through `pressure-file` when its verdict should hold starts.
 A home's version before these keys refuses them as unknown, so update the home's firstmate first and add the keys after.
 `quota-provider` is the only key that makes the script reach the network, through `quota-axi`, bounded to five seconds.
 

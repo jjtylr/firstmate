@@ -72,7 +72,8 @@
 #   <root>/state/.cpu-idle, one line `idle=<percent> secs=<window> at=<epoch>
 #   mem_free=<percent> mem_measure=memorystatus|meminfo load1=<x> cores=<n>
 #   v=2`, a reading that cannot be taken left out. --sample-cpu measures
-#   FM_CPU_IDLE_SAMPLE_SECS (default 60) seconds - top -l 2 on Darwin, two
+#   FM_CPU_IDLE_SAMPLE_SECS (default 60) seconds - top -l 2 on Darwin, bounded
+#   to that window plus FM_CPU_IDLE_SAMPLE_GRACE (default 30) seconds, two
 #   /proc/stat reads elsewhere - then reads memory (kern.memorystatus_level, or
 #   MemAvailable/MemTotal), load (vm.loadavg or /proc/loadavg), and cores,
 #   under <root>/state/.cpu-idle-sampler.lock, so at most one sampler runs per
@@ -88,11 +89,16 @@
 #   a sample length old, so a home whose watcher publishes keeps a rolling
 #   sample and the spawn gate never waits for one. Per-home lane caps and
 #   per-project limits stay separate from room and keep their own reasons.
-#   The measure differs from a machine monitor's minute record (cores in use
-#   over 1 and 5 minutes, free GB, pressure): this is the idle share of one
-#   60 s window, the kernel's free-memory percentage, and the 1-minute load.
-#   The start reads no monitor and no network service, so a monitor's own
-#   "no" does not hold a start; a pressure-file beat still can.
+#   No machine monitor's minute record is reused, because none of its
+#   readings is the same measure: processor idle here is the idle share of
+#   one sample window ending at the sample time, where the monitor gives cores
+#   in use averaged over 1 and 5 minutes and a 60-minute peak; memory here is
+#   the kernel's free-memory percentage, where the monitor gives free GB,
+#   pressure and swapping; and the monitor has no load average. This sampler
+#   is the only one taking these three measures; the room object's monitor
+#   member states each difference. The start reads no monitor and no network
+#   service, so a monitor's own "no" does not hold a start; a pressure-file
+#   beat still can.
 # The human "Constrained" hold line is printed only when config/lane-capacity
 # exists; without it the report is counts and host figures only, with no
 # dispatch advice.
@@ -146,9 +152,14 @@
 #     mem_free_pct, mem_measure, load1, cores (null when not in the sample),
 #     thresholds {min_cpu_idle, min_mem_free, max_load1}, lanes {home, cap,
 #     machine (every local home's lanes, null when unreadable)}, decision
-#     room|full|unknown, reasons[], next_check_at (when a newer sample is due),
-#     source "root-sample", opz "not read"}; the report adds a matching Room
-#     line.
+#     room|full|unknown, reasons[], next_check_at (the latest time a newer
+#     sample should exist: sample_at + 2 windows + 35 s with a usable sample,
+#     now + 1 window + 5 s while unknown, never in the past),
+#     source "root-sample", monitor {read false, reused [] (no monitor reading
+#     is reused: none is the same measure), differences [{reading
+#     processor|memory|load, start {source, unit, window}, monitor {unit,
+#     window} or null when the monitor has no such reading}]}}; the report
+#     adds a matching Room line.
 # verdict.admit is true only with a valid cap, lanes under it, and no
 # constraint, or in auto mode as below; its reasons are the constraints in
 # words. The document carries labels and derived states only, never paths,
@@ -336,6 +347,8 @@ now=$(date +%s)
 # every local home judges the same minute. room_state_resolve owns where it is.
 CPU_IDLE_SAMPLE_SECS=${FM_CPU_IDLE_SAMPLE_SECS:-60}
 is_uint "$CPU_IDLE_SAMPLE_SECS" && [ "$CPU_IDLE_SAMPLE_SECS" -gt 0 ] || CPU_IDLE_SAMPLE_SECS=60
+CPU_IDLE_SAMPLE_GRACE=${FM_CPU_IDLE_SAMPLE_GRACE:-30}
+is_uint "$CPU_IDLE_SAMPLE_GRACE" || CPU_IDLE_SAMPLE_GRACE=30
 CPU_IDLE_MAX_AGE=${FM_CPU_IDLE_MAX_AGE:-180}
 is_uint "$CPU_IDLE_MAX_AGE" && [ "$CPU_IDLE_MAX_AGE" -gt 0 ] || CPU_IDLE_MAX_AGE=180
 ROOM_FUTURE_SKEW=5
@@ -394,7 +407,9 @@ probe_mem_free_pct() {  # <os>: "<percent> <measure>"
 cpu_idle_measure() {  # <seconds>
   local a b
   if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
-    top -l 2 -s "$1" -n 0 2>/dev/null | awk '
+    # Bounded: a processor window that does not finish within its length plus
+    # FM_CPU_IDLE_SAMPLE_GRACE seconds gives no reading (bin/fm-timeout-lib.sh).
+    fm_run_timed "$(( $1 + CPU_IDLE_SAMPLE_GRACE ))" top -l 2 -s "$1" -n 0 2>/dev/null </dev/null | awk '
       /^CPU usage/ { for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
       END { sub(/%/, "", v); if (v != "") print v }'
     return
@@ -535,6 +550,8 @@ room_read() {
 if [ "$mode" = sample_cpu ]; then
   [ -d "$STATE" ] || exit 0
   room_state_resolve || { echo "fm-capacity: no room sample taken: $ROOM_ERROR" >&2; exit 0; }
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$SCRIPT_DIR/fm-timeout-lib.sh" || exit 0
   cpu_idle_sample
   exit 0
 fi
@@ -1402,8 +1419,15 @@ esac
 # free memory and load, are judged from the one room sample instead.
 room_mode=0
 [ "$cap_mode" = auto ] || [ -z "$min_cpu_idle" ] || room_mode=1
-if [ "$room_mode" -eq 0 ] && [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1"; then
-  add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
+# A fresh beat's load stays an independent check in room mode; the live load
+# probe gives way to the sample's.
+if [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1" \
+  && { [ "$room_mode" -eq 0 ] || { [ "$basis" = beat ] && [ -n "$p_load1" ]; }; }; then
+  if [ "$room_mode" -eq 1 ]; then
+    add_constraint load "load: $lim_load1 from the pressure beat, over its max-load1 $max_load1"
+  else
+    add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
+  fi
 fi
 room_decision=
 room_reasons=
@@ -1506,11 +1530,17 @@ fi
 # judged against, the lane counts kept apart from room, and when to look again.
 room_next_check=
 room_machine_lanes=
+# The next check is the latest time a newer sample should exist. With a usable
+# sample (room or full) the watcher's publish, at most ROOM_PUBLISH_GAP seconds
+# after the sample turns a window old, starts the next sampler, which takes a
+# window. With an unknown reading a sampler starts now. A time already past
+# (a watcher not publishing) gives way to one window from now.
+ROOM_PUBLISH_GAP=30
 if [ "$room_mode" -eq 1 ]; then
-  if [ "$room_decision" = room ] && [ -n "$room_at" ]; then
-    room_next_check=$((room_at + 2 * CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW))
+  if [ "$room_decision" != unknown ] && [ -n "$room_at" ]; then
+    room_next_check=$((room_at + 2 * CPU_IDLE_SAMPLE_SECS + ROOM_PUBLISH_GAP + ROOM_FUTURE_SKEW))
   else
-    room_next_check=$(( ${room_at:-$now} + CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW ))
+    room_next_check=$((now + CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW))
   fi
   [ "$room_next_check" -gt "$now" ] || room_next_check=$((now + CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW))
 fi
@@ -1715,7 +1745,7 @@ doc=$(jq -n \
   --arg room_mode "$room_mode" --arg room_at "$room_at" --arg room_secs "$cpu_idle_secs" --arg room_age "$room_age" \
   --arg room_mem "$room_mem" --arg room_measure "$room_mem_measure" --arg room_load1 "$room_load1" \
   --arg room_cores "$room_cores" --arg room_decision "$room_decision" --arg room_reasons "$room_reasons" \
-  --arg room_next "$room_next_check" --arg room_machine "$room_machine_lanes" '
+  --arg room_next "$room_next_check" --arg room_machine "$room_machine_lanes" --arg os "$os" '
   def num: if . == "" then null else tonumber + 0 end;
   def lines: split("\n") | map(select(. != ""));
   {schema: "fm-lane-capacity.v1", generated_epoch: $now, home: $home, machine: $machine,
@@ -1746,7 +1776,21 @@ doc=$(jq -n \
       lanes: {home: ($lanes | tonumber), cap: (if $cap_status == "ok" then ($target | tonumber) else null end),
         machine: ($room_machine | num)},
       decision: $room_decision, reasons: ($room_reasons | lines), next_check_at: ($room_next | num),
-      source: "root-sample", opz: "not read"} end)}
+      source: "root-sample",
+      monitor: {read: false, reused: [],
+        differences: [
+          {reading: "processor",
+           start: {source: (if $os == "Darwin" then "top -l 2" else "/proc/stat" end), unit: "percent of processor time idle",
+             window: "one \($room_secs | if . == "" then "?" else . end) s window ending at sample_at"},
+           monitor: {unit: "cores in use", window: "1 and 5 minute averages and a 60 minute peak"}},
+          {reading: "memory",
+           start: {source: (if $os == "Darwin" then "kern.memorystatus_level" else "MemAvailable / MemTotal" end), unit: "percent free",
+             window: "one reading at sample_at"},
+           monitor: {unit: "free GB, pressure and swapping", window: "the minute record"}},
+          {reading: "load",
+           start: {source: (if $os == "Darwin" then "vm.loadavg" else "/proc/loadavg" end), unit: "1-minute load average",
+             window: "one reading at sample_at"},
+           monitor: null}]}} end)}
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0
