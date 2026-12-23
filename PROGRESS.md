@@ -108,7 +108,7 @@ This is a constraint on the sender, not a wire change.
 ## Architect ruling (Bridge message 37633, 22 Dec)
 
 1. Wire format unchanged: the Bridge's sender never puts free text straight after the spec, and ripplez #1250 keeps that rule, so the wire note above is settled.
-2. `hold <spec> auto <id> ...` is an automatic Hold only on a note signed by `bridge`; a hold Josh types or one from any other sender is always a plain Hold, whatever its first word, and the malformed-`auto` refusal applies only to notes signed `bridge`.
+2. `hold <spec> auto <id> ...` is an automatic Hold only on a note signed by `bridge`; a hold a person types or one from any other sender is always a plain Hold, whatever its first word, and the malformed-`auto` refusal applies only to notes signed `bridge`.
    The handler already takes only `bridge` notes (any other sender is left for firstmate as an ordinary note), so this held already; item 1 adds `test_auto_hold_only_from_the_bridge`.
 3. Park taking over an automatic hold is approved, within #1248, on these conditions, each shown in isolated-home tests:
    - the Park replaces the automatic owner under the same task lock the conditional Resume uses (item 1: `command_hold` drops the owner under the task's control lock);
