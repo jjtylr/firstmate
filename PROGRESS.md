@@ -7,7 +7,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 ## Done when
 
 - [x] 1. Automatic Hold with a persistent owner
-- [ ] 2. Conditional automatic Resume
+- [x] 2. Conditional automatic Resume
 
 ## What exists today
 
@@ -131,6 +131,23 @@ Built item 1; it passes.
   Kept in the task's private proof log for the PR.
 - Tried and failed: nothing of note.
 
+## Session 3 (item 2)
+
+Built item 2; it passes.
+- `bin/fm-captain-hold.sh answer --release --if-auto <check-id>`: under the task's control lock, the owner record must match the open hold (stamp and reason) and name the check, else nothing is lifted and it exits 3; `--if-auto` without `--release`, with `--if-tagged`, or with a malformed id is refused.
+  The check runs before the replay branch, so an answer interrupted after writing its resolution record and before `unhold` is finished by a retry (the stamp and reason are unchanged, so the owner still matches).
+- `bin/fm-bridge-hold-note.sh`: `resume <spec> if-auto <id>` parsed with a numeric message id required; any other words after a resume's spec are refused, never ignored.
+  Each captain-held item is lifted through `--if-auto`; exit 3 counts as kept while the item is still held, and as already lifted (stale `hold-stop` removed) when it is not.
+  Decision: an item with no captain hold is skipped before the answer, so an automatic Resume on a spec with nothing held needs no attended posture and is a plain recorded no-op.
+  Decision: no wake for a conditional Resume, even when it lifts nothing; the outcome is in the applied record `auto:<id> lifted=<n> kept=<n>`.
+  The decision file is `resume <spec> if-auto <id> (from the Bridge, message <mid>)`, the same on every delivery of one note, so a retry replays rather than recording a second answer.
+  `FM_BRIDGE_HOLD_NOTE_TEST_PAUSE` stops an automatic Resume after it has read an item as held and before the lift, for the race test.
+- `docs/configuration.md` "Bridge hold notes": the conditional Resume, refusal of other words, away posture, interrupted retry, and the rollback order (sender off, drain or set aside waiting `if-auto` notes).
+- Tests run once each, all passing: the six new cases in `tests/fm-bridge-hold-note.test.sh` (the twelve earlier cases passed in the same full run), `tests/fm-bridge-move-note.test.sh` whole (now also showing the old check's Resume leaves a Park in place as a recorded no-op), and the new `test_answer_if_auto_lifts_only_the_named_owner` in `tests/fm-captain-hold-lifecycle.test.sh`.
+  Shellcheck on the changed files: no new findings.
+- Older-version proof: the only record this item changes is `state/bridge-hold-applied/ids`; the previous version's skip rule (fields 1 and 2 only) applied to lines this version writes skips the applied and older ids and applies a newer one.
+- Tried and failed: a first version of the own-hold test asserted an empty wake queue, but the Park in its setup wakes firstmate by design; the queue is now cleared after setup.
+
 ## Last good commit
 
-The item 1 commit (see `git log`).
+The item 2 commit (see `git log`).

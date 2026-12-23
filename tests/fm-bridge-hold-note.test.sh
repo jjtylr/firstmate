@@ -268,6 +268,173 @@ test_auto_hold_only_from_the_bridge() {
   pass "only a note signed by the Bridge can make an automatic Hold"
 }
 
+applied_line() {  # <home> <message-id>: that note's applied record
+  awk -v m="$2" '$1 == m' "$1/state/bridge-hold-applied/ids" 2>/dev/null
+}
+
+test_auto_resume_lifts_only_its_own_hold() {
+  local home
+  home=$(make_home auto-resume-own)
+  add_item "$home" o1 acme/widgets#1
+  add_item "$home" o2 acme/widgets#1
+  add_item "$home" t1 acme/widgets#2
+  add_item "$home" d1 acme/widgets#3
+  add_item "$home" k1 acme/widgets#4
+  add_item "$home" p1 acme/widgets#5
+  add_item "$home" n1 acme/widgets#6
+  printf 'kind=ship\nbackend=herdr\nwindow=s:o1\nharness=claude\nspec=acme/widgets#1\n' > "$home/state/o1.meta"
+  # Its own two holds, one a plain Hold took over, a decision, another
+  # check's hold, a Park, and a hold that has no owner record at all.
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk-a" >/dev/null || fail "automatic hold failed"
+  [ -f "$home/state/o1.hold-stop" ] || fail "the automatic hold left no stop marker"
+  bridge_note "$home" 2 "hold acme/widgets#2 auto chk-a" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 3 "hold acme/widgets#2 mine now" >/dev/null || fail "plain takeover failed"
+  run_captain "$home" hold d1 --reason "a decision is waiting" >/dev/null || fail "decision hold failed"
+  bridge_note "$home" 4 "hold acme/widgets#4 auto chk-b" >/dev/null || fail "other check's hold failed"
+  bridge_note "$home" 5 "park acme/widgets#5 move mv-p" >/dev/null || fail "park failed"
+  bridge_note "$home" 6 "hold acme/widgets#6 auto chk-a" >/dev/null || fail "automatic hold failed"
+  rm -f "$home/data/n1/hold-owner.json"
+  : > "$home/state/.wake-queue"
+
+  bridge_note "$home" 10 "resume acme/widgets#1 if-auto chk-a" >/dev/null || fail "own resume failed"
+  run_captain "$home" open o1 && fail "the check's own hold was not lifted"
+  run_captain "$home" open o2 && fail "every item the check holds is lifted"
+  [ ! -e "$home/state/o1.hold-stop" ] || fail "the lift left the stop marker"
+  [ ! -e "$home/data/o1/hold-owner.json" ] || fail "the lift left the owner record"
+  assert_equals "10 acme/widgets#1 resume auto:chk-a lifted=2 kept=0" "$(applied_line "$home" 10)" "the lift is recorded"
+
+  bridge_note "$home" 11 "resume acme/widgets#2 if-auto chk-a" >/dev/null || fail "resume after takeover failed"
+  bridge_note "$home" 12 "resume acme/widgets#3 if-auto chk-a" >/dev/null || fail "resume on a decision failed"
+  bridge_note "$home" 13 "resume acme/widgets#4 if-auto chk-a" >/dev/null || fail "resume on another check failed"
+  bridge_note "$home" 14 "resume acme/widgets#5 if-auto chk-a" >/dev/null || fail "resume on a Park failed"
+  bridge_note "$home" 15 "resume acme/widgets#6 if-auto chk-a" >/dev/null || fail "resume with no owner failed"
+  for item in t1 d1 k1 p1 n1; do
+    run_captain "$home" open "$item" || fail "an automatic Resume lifted $item, which it does not own"
+  done
+  assert_equals '"chk-b"' "$(hold_entry "$home" k1 .auto)" "another check keeps its hold"
+  assert_equals mv-p "$(hold_entry "$home" p1 .move | tr -d '"')" "the Park keeps its hold"
+  for m in 11 12 13 14 15; do
+    assert_contains "$(applied_line "$home" "$m")" "lifted=0 kept=1" "note $m is acknowledged as a no-op"
+  done
+  assert_equals 0 "$(pending_notes "$home")" "every note is acknowledged"
+  [ ! -s "$home/state/.wake-queue" ] || fail "a no-op automatic Resume woke firstmate: $(cat "$home/state/.wake-queue")"
+  pass "an automatic Resume lifts only its own check's holds"
+}
+
+test_auto_resume_after_takeover_between_read_and_apply() {
+  local home pause pid
+  home=$(make_home auto-resume-race)
+  add_item "$home" r1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  pause="$home/pause"
+  : > "$pause"
+  FM_BRIDGE_HOLD_NOTE_TEST_PAUSE=$pause bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null 2>&1 &
+  pid=$!
+  for _ in $(seq 1 100); do [ -e "$pause.reached" ] && break; sleep 0.1; done
+  [ -e "$pause.reached" ] || { kill "$pid" 2>/dev/null; fail "the resume never reached its pause"; }
+  # The resume has read the item as held by its check; a decision takes it over.
+  run_captain "$home" hold r1 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  rm -f "$pause"
+  wait "$pid" || fail "the paused resume failed"
+  run_captain "$home" open r1 || fail "the resume lifted a hold taken over after it read the item"
+  assert_contains "$(hold_entry "$home" r1 .hold_reason)" "a decision arrived" "the decision's hold stands"
+  assert_equals "2 acme/widgets#42 resume auto:chk lifted=0 kept=1" "$(applied_line "$home" 2)" "the no-op is recorded"
+  pass "a takeover between an automatic Resume's read and its lift wins"
+}
+
+test_malformed_conditional_resume_is_refused() {
+  local home text
+  home=$(make_home auto-resume-malformed)
+  add_item "$home" m1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  for text in "resume acme/widgets#42 if-auto" "resume acme/widgets#42 if-auto bad/id" \
+    "resume acme/widgets#42 if-auto chk extra" "resume acme/widgets#42 junk" \
+    "resume acme/widgets#42 if-auto $(printf 'x%.0s' $(seq 1 65))"; do
+    bridge_note "$home" 2 "$text" >/dev/null 2>&1 || true
+    rm -rf "$home/state/inbox/.requests"
+  done
+  run_captain "$home" open m1 || fail "a malformed resume lifted the hold"
+  assert_equals '"chk"' "$(hold_entry "$home" m1 .auto)" "the owner is unchanged"
+  assert_equals 5 "$(pending_notes "$home")" "each malformed note is left for firstmate"
+  [ -z "$(applied_line "$home" 2)" ] || fail "a malformed note was recorded as applied"
+  pass "a malformed automatic Resume lifts nothing and is left for firstmate"
+}
+
+test_duplicate_and_older_notes_change_nothing() {
+  local home
+  home=$(make_home auto-resume-order)
+  add_item "$home" q1 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 3 "hold acme/widgets#42 keep it" >/dev/null || fail "plain hold failed"
+  # A delayed older automatic Resume after the plain Hold replaced the owner.
+  bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "delayed resume failed"
+  run_captain "$home" open q1 || fail "a delayed older Resume lifted the newer hold"
+  [ -z "$(applied_line "$home" 2)" ] || fail "an older note was applied"
+  # The same check's newer Resume is a no-op: the plain Hold owns it now.
+  bridge_note "$home" 4 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open q1 || fail "an automatic Resume lifted a plain Hold"
+  # A plain resume lifts it; a delayed older automatic Hold cannot re-hold it,
+  # and a redelivered automatic Resume changes nothing.
+  bridge_note "$home" 5 "resume acme/widgets#42" >/dev/null || fail "plain resume failed"
+  run_captain "$home" open q1 && fail "a plain resume did not lift the hold"
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "redelivered hold failed"
+  run_captain "$home" open q1 && fail "a delayed older automatic Hold re-held the item"
+  bridge_note "$home" 6 "hold acme/widgets#42 auto chk" >/dev/null || fail "new automatic hold failed"
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 4 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "redelivered resume failed"
+  run_captain "$home" open q1 || fail "a redelivered older Resume lifted a newer automatic Hold"
+  assert_equals 1 "$(awk '$1 == 4' "$home/state/bridge-hold-applied/ids" | wc -l | tr -d ' ')" "a duplicate is recorded once"
+  assert_equals 0 "$(pending_notes "$home")" "every note is acknowledged"
+  pass "duplicate and older notes never change a newer hold"
+}
+
+test_partial_resume_retry_finishes_without_lifting_a_new_hold() {
+  local home real
+  home=$(make_home auto-resume-partial)
+  add_item "$home" x1 acme/widgets#42
+  add_item "$home" x2 acme/widgets#42
+  add_item "$home" x3 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  # A stand-in tasks-axi refuses x2's lift once: the note stops part way.
+  real=$TASKS_AXI_BIN
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = unhold ] && [ "\$2" = x2 ] && [ ! -e "$home/refused-once" ]; then
+  : > "$home/refused-once"; echo "refused" >&2; exit 1
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null 2>&1 || true
+  run_captain "$home" open x1 && fail "the first item was not lifted"
+  run_captain "$home" open x2 || fail "the refused item was lifted"
+  assert_equals 1 "$(pending_notes "$home")" "the interrupted note is left for a retry"
+  [ -z "$(applied_line "$home" 2)" ] || fail "an interrupted note was recorded as applied"
+  # Meanwhile a decision holds the item already lifted.
+  run_captain "$home" hold x1 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "the retry failed"
+  run_captain "$home" open x1 || fail "the retry lifted the hold placed meanwhile"
+  run_captain "$home" open x2 && fail "the retry did not finish the interrupted lift"
+  run_captain "$home" open x3 && fail "the retry did not lift the last item"
+  assert_equals "2 acme/widgets#42 resume auto:chk lifted=2 kept=1" "$(applied_line "$home" 2)" "the retry is recorded once"
+  pass "an interrupted automatic Resume is finished by its retry without lifting a newer hold"
+}
+
+test_plain_resume_still_lifts_every_hold() {
+  local home
+  home=$(make_home plain-resume)
+  add_item "$home" v1 acme/widgets#42
+  add_item "$home" v2 acme/widgets#42
+  bridge_note "$home" 1 "hold acme/widgets#42 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 2 "resume acme/widgets#42" >/dev/null || fail "plain resume failed"
+  run_captain "$home" open v1 && fail "a plain resume left an automatic hold"
+  run_captain "$home" open v2 && fail "a plain resume left an automatic hold"
+  [ ! -e "$home/data/v1/hold-owner.json" ] || fail "the plain resume left the owner record"
+  pass "a plain resume still lifts every hold on the spec"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -280,3 +447,9 @@ test_reason_text_never_grants_an_owner
 test_malformed_auto_hold_is_refused
 test_release_drops_the_owner
 test_auto_hold_only_from_the_bridge
+test_auto_resume_lifts_only_its_own_hold
+test_auto_resume_after_takeover_between_read_and_apply
+test_malformed_conditional_resume_is_refused
+test_duplicate_and_older_notes_change_nothing
+test_partial_resume_retry_finishes_without_lifting_a_new_hold
+test_plain_resume_still_lifts_every_hold

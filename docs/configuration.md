@@ -222,6 +222,13 @@ Reason text never grants an owner.
 Any other hold on the item ends the automatic ownership: a plain Bridge Hold takes over every automatically held item for the spec (and still holds the first item when it is free), and a decision hold or a Park placed on it takes it over too.
 The applied record of an automatic Hold adds `auto:<check-id> held=<n> kept=<n>`.
 `resume` lifts the hold with `bin/fm-captain-hold.sh answer --release`; when no held item names the spec it changes nothing and wakes firstmate with one line saying so.
+Any other words after the spec are refused and left for firstmate, never ignored.
+An automatic check's Resume is `resume <owner>/<repo>#<N> if-auto <check-id>`, with the same check id and message id rules as its Hold.
+It lifts each item whose hold that check still owns, comparing and releasing in one step under the item's lock (`answer --release --if-auto`), and leaves every other hold as it is, including one a plain Hold, a decision or a Park took over after the check held it; it never falls back to a plain release.
+Leaving every hold in place is an expected outcome: the note is acknowledged with no wake, and its applied record adds `auto:<check-id> lifted=<n> kept=<n>`.
+While the away posture is set the note is left for firstmate, which lifts only with that same `--if-auto` answer.
+A note interrupted part way is not recorded as applied, and its redelivery lifts only holds the check still owns, so a hold placed in between stays.
+A version before this one reads `if-auto` as a plain resume: before going back a version, turn the Bridge's automatic sender off and drain or set aside every waiting `resume ... if-auto` note.
 A release is refused while the away posture is set, and any failed action leaves the note to wake firstmate as an ordinary note.
 Both change `state/holds.json` through `bin/fm-captain-hold.sh`.
 A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not merged (`bin/fm-pr-merge.sh`).

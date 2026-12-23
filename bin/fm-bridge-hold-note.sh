@@ -8,6 +8,7 @@
 #   hold <owner>/<repo>#<N> [reason text]
 #   hold <owner>/<repo>#<N> auto <check-id> [reason text]
 #   resume <owner>/<repo>#<N>
+#   resume <owner>/<repo>#<N> if-auto <check-id>
 # bin/fm-inbox.sh calls this script on a saved note before it wakes firstmate,
 # so a hold takes effect even when firstmate is mid-turn. docs/configuration.md
 # "Bridge hold notes" owns the behavior.
@@ -33,7 +34,15 @@
 # resume lifts the hold on each held item for the spec through
 #        bin/fm-captain-hold.sh answer --release. When no item for the spec is
 #        held it changes nothing and appends one `check: bridge-hold` wake that
-#        says so.
+#        says so. Any other words after the spec are refused, never ignored.
+# resume ... if-auto <check-id> is an automatic check's Resume (same check id
+#        and message id rules as its Hold). It lifts each item whose hold that
+#        check still owns (bin/fm-captain-hold.sh answer --release --if-auto,
+#        which compares and releases in one step under the item's lock) and
+#        leaves every other hold as it is: a plain Hold or Park that took it
+#        over, a decision's, or another check's. Leaving everything held is an
+#        expected outcome, recorded with the note and never woken about. It
+#        never falls back to a plain release.
 #
 # The same handler takes the Bridge's other In flight moves (docs/configuration.md
 # "Bridge move notes"), each signed `bridge`, its first line ending in the move
@@ -54,10 +63,13 @@
 # Hold and resume notes run one at a time per home, under the lock moves take.
 # Each Bridge message id is applied once: applied ids are recorded in
 # state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; an
-# automatic Hold adds `auto:<check-id> held=<n> kept=<n>`), and a note
+# automatic Hold adds `auto:<check-id> held=<n> kept=<n>` and an automatic
+# Resume `auto:<check-id> lifted=<n> kept=<n>`), and a note
 # whose id is already there, or older than a later note already applied for the
 # same spec, is acknowledged and changes nothing, so a redelivered Hold after a
-# later Resume cannot re-hold. A hold on a spec whose task has a running worker
+# later Resume cannot re-hold. The id is recorded only once every item is
+# handled: a note that stops part way is left for redelivery, and its retry
+# lifts only holds the check still owns, never one placed meanwhile. A hold on a spec whose task has a running worker
 # also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
 # turns into `bin/fm-control.sh <id> exit` once the worker's turn has ended; a
 # resume drops it. Every applied note rewrites state/holds.json (bin/fm-holds-refresh.sh).
@@ -111,6 +123,16 @@ if [ "$verb" = hold ] && [[ $extra =~ ^auto([[:space:]]|$) ]]; then
   fi
   auto=${BASH_REMATCH[1]} extra=${BASH_REMATCH[3]:-}
   [[ $mid =~ ^[0-9]{1,20}$ ]] || { echo "fm-bridge-hold-note: an automatic hold needs a numeric message id" >&2; exit 1; }
+fi
+# A Resume is plain, or exactly `resume <spec> if-auto <check-id>`; other words
+# are refused rather than ignored, so a malformed condition never lifts a hold.
+if [ "$verb" = resume ] && [ -n "$extra" ]; then
+  if ! [[ $extra =~ ^if-auto[[:space:]]+([A-Za-z0-9._:-]{1,64})$ ]]; then
+    echo "fm-bridge-hold-note: a resume must be 'resume <spec>' or 'resume <spec> if-auto <check-id>': $first" >&2
+    exit 1
+  fi
+  auto=${BASH_REMATCH[1]} extra=''
+  [[ $mid =~ ^[0-9]{1,20}$ ]] || { echo "fm-bridge-hold-note: an automatic resume needs a numeric message id" >&2; exit 1; }
 fi
 # Typed text never reads as a Park's `[move <id>]` tag.
 extra=$(printf '%s' "$extra" | sed 's/\[move/(move/g' | cut -c1-200)
@@ -330,6 +352,15 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
     && exit 0
 fi
 applied_extra=''
+# FM_BRIDGE_HOLD_NOTE_TEST_PAUSE=<file> lets a test stop an automatic Resume
+# after it has read an item's hold and before it applies the lift, until the
+# test removes <file> (at most ten seconds).
+test_pause() {
+  local n=0
+  [ -n "${FM_BRIDGE_HOLD_NOTE_TEST_PAUSE:-}" ] || return 0
+  : > "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE.reached"
+  while [ -e "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+}
 record_applied() {
   [ -n "$mid" ] || return 0
   mkdir -p "$APPLIED_DIR" && printf '%s %s %s%s\n' "$mid" "$spec" "$verb" "$applied_extra" >> "$APPLIED"
@@ -393,6 +424,36 @@ case "$verb" in
     fi
     ;;
   resume)
+    if [ -n "$auto" ]; then
+      # The decision text is the same on every delivery of this note, so a
+      # retry of an interrupted lift finishes it rather than recording twice.
+      decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
+      trap 'rm -f "$decision"; fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
+      printf 'resume %s if-auto %s (from the Bridge, message %s)\n' "$spec" "$auto" "$mid" > "$decision"
+      lifted=0 kept=0
+      while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if ! captain_open "$id"; then
+          rm -f "$STATE/$id.hold-stop"
+          continue
+        fi
+        test_pause
+        rc=0
+        err=$("$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release --if-auto "$auto" 2>&1 >/dev/null) || rc=$?
+        case "$rc" in
+          0) lifted=$((lifted + 1)); rm -f "$STATE/$id.hold-stop" ;;
+          3)
+            # Someone else's hold stays; a hold this note already lifted on
+            # an earlier, interrupted delivery is simply gone.
+            if captain_open "$id"; then kept=$((kept + 1)); else rm -f "$STATE/$id.hold-stop"; fi
+            ;;
+          *) echo "fm-bridge-hold-note: could not resume $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
+        esac
+      done <<< "$ids"
+      applied_extra=" auto:$auto lifted=$lifted kept=$kept"
+      record_applied
+      exit 0
+    fi
     released=0
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
     trap 'rm -f "$decision"; fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT

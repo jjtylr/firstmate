@@ -2866,6 +2866,33 @@ SH
   pass "marked hold reasons round-trip through public reads, fleet, startup, and return without changing other fields"
 }
 
+test_answer_if_auto_lifts_only_the_named_owner() {
+  local home decision rc
+  home=$(make_home answer-if-auto)
+  tasks_in "$home" add auto-item "Build it" --kind ship --repo widgets >/dev/null || fail "could not add the item"
+  run_captain "$home" hold auto-item --reason "held by a check" --on parked --auto chk-a --auto-message 7 >/dev/null \
+    || fail "automatic hold failed"
+  decision="$home/decision.txt"
+  printf 'resume it\n' > "$decision"
+  rc=0
+  run_captain "$home" answer auto-item --decision-file "$decision" --if-auto chk-a >/dev/null 2>&1 || rc=$?
+  assert_equals 1 "$rc" "--if-auto needs --release"
+  rc=0
+  run_captain "$home" answer auto-item --decision-file "$decision" --release --if-auto chk-b >/dev/null 2>&1 || rc=$?
+  assert_equals 3 "$rc" "another check's condition lifts nothing"
+  run_captain "$home" open auto-item >/dev/null || fail "another check's condition lifted the hold"
+  rc=0
+  run_captain "$home" answer auto-item --decision-file "$decision" --release --if-auto 'bad id' >/dev/null 2>&1 || rc=$?
+  assert_equals 1 "$rc" "a malformed check id is refused"
+  run_captain "$home" answer auto-item --decision-file "$decision" --release --if-auto chk-a >/dev/null \
+    || fail "the owning check's condition did not lift the hold"
+  run_captain "$home" open auto-item >/dev/null && fail "the hold is still open"
+  rc=0
+  run_captain "$home" answer auto-item --decision-file "$decision" --release --if-auto chk-a >/dev/null 2>&1 || rc=$?
+  assert_equals 3 "$rc" "a repeat after the lift lifts nothing"
+  pass "answer --if-auto lifts only a hold the named check still owns"
+}
+
 test_answer_words_are_opt_in
 test_hold_reason_round_trips_awkward_characters
 test_uninventoried_report_decision_refuses_completion
@@ -2909,3 +2936,4 @@ test_verify_names_the_unresolvable_legacy_id_once
 test_verify_resolves_a_pre_collapse_key_through_its_derived_marker
 test_captain_hold_mutations_address_the_beads_backend
 test_hold_creates_a_captain_row_when_beads_requires_due_without_custom_type
+test_answer_if_auto_lifts_only_the_named_owner

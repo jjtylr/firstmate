@@ -146,9 +146,15 @@ test_park_takes_over_an_automatic_hold() {
   bridge_note "$home" 3 "hold acme/widgets#42 auto chk-2" >/dev/null || fail "new automatic hold failed"
   jq -e '(.holds | length) == 1 and .holds[0].move == "mv-p" and (.holds[0].auto == null)' "$file" >/dev/null \
     || fail "a delayed automatic Hold took the park over: $(cat "$file")"
-  bridge_note "$home" 4 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
+  # The old check's Resume leaves the park in place and is a recorded no-op.
+  bridge_note "$home" 5 "resume acme/widgets#42 if-auto chk-1" >/dev/null || fail "automatic resume failed"
+  jq -e '(.holds | length) == 1 and .holds[0].move == "mv-p"' "$file" >/dev/null \
+    || fail "the old check's Resume lifted the park: $(cat "$file")"
+  grep -qx "5 acme/widgets#42 resume auto:chk-1 lifted=0 kept=1" "$home/state/bridge-hold-applied/ids" \
+    || fail "the no-op Resume was not recorded: $(cat "$home/state/bridge-hold-applied/ids")"
+  bridge_note "$home" 6 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
   jq -e '.holds | length == 0' "$file" >/dev/null || fail "unpark did not lift the park's own hold: $(cat "$file")"
-  pass "a park takes over an automatic hold, keeps it across a restart, and unpark lifts it"
+  pass "a park takes over an automatic hold, keeps it across a restart, outlasts that check's Resume, and unpark lifts it"
 }
 
 test_unpark_leaves_a_decision_hold_in_place() {

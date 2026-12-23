@@ -29,6 +29,7 @@
 #     [--auto <check-id> --auto-message <message-id>]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
+#     [--if-auto <check-id>]
 #   fm-captain-hold.sh tagged <task-id> <text>
 #   fm-captain-hold.sh owner <task-id>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
@@ -141,6 +142,10 @@
 # carries <text>, checked under the task's lock, and exits 3 when it does not;
 # `tagged <task-id> <text>` exits 0 when the open captain hold's reason carries
 # it (a Bridge Unpark lifts only the hold its Park tagged).
+# `--if-auto <check-id>` (with `--release` only) is the same one step for an
+# automatic owner: under the task's lock it lifts the hold only while `owner`
+# would name that check for it, and otherwise lifts nothing and exits 3, so an
+# automatic check's Resume never lifts a hold someone placed or took over since.
 # A re-held task may record a new answer on top. On a task already closed outside this script,
 # `answer` records the missing resolution block (the old `repair` path) only
 # when the task still carries the captain-hold provenance tasks-axi preserves
@@ -2012,7 +2017,7 @@ command_tagged() {  # <task-id> <text>
 }
 
 command_answer() {
-  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged=''
+  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged='' if_auto='' owner
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -2020,11 +2025,16 @@ command_answer() {
       --decision-file) shift; decision_file=${1:-} ;;
       --release) release=1 ;;
       --if-tagged) shift; if_tagged=${1:-}; [ -n "$if_tagged" ] || { usage >&2; exit 2; } ;;
+      --if-auto) shift; if_auto=${1:-}; [ -n "$if_auto" ] || { usage >&2; exit 2; } ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  if [ -n "$if_auto" ]; then
+    [[ $if_auto =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--if-auto must be a check id of letters, digits, '.', '_', ':' or '-': $if_auto"
+    [ "$release" = 1 ] && [ -z "$if_tagged" ] || fail "--if-auto takes --release and no --if-tagged"
+  fi
   if [ "$release" = 1 ] && ! release_attended; then
     fail "task $id stays held: $RELEASE_AWAY_REASON"
   fi
@@ -2051,6 +2061,16 @@ command_answer() {
   if [ -n "$if_tagged" ] && ! hold_reason_has "$show" "$if_tagged"; then
     printf 'fm-captain-hold: task %s has no open hold tagged %s; nothing lifted\n' "$id" "$if_tagged" >&2
     exit 3
+  fi
+  # An automatic check's Resume lifts only the hold that check still owns:
+  # the owner record must match this open hold's stamp and reason, and name
+  # the check. No owner, another owner or no hold at all lifts nothing.
+  if [ -n "$if_auto" ]; then
+    owner=$(hold_owner_of "$id" "$show") || owner=
+    if [ "${owner%% *}" != "$if_auto" ]; then
+      printf 'fm-captain-hold: task %s has no open hold owned by automatic check %s; nothing lifted\n' "$id" "$if_auto" >&2
+      exit 3
+    fi
   fi
   if [ "$release" = 1 ]; then outcome=released; else outcome=answered; fi
   # The occurrence the parent line names: the record about to be written is
