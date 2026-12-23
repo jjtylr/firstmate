@@ -79,29 +79,39 @@
 #   "KEYED NOTICES").
 #
 # status
-#   Prints, from the gate file, config/claude-accounts and the clock only, the
-#   gate's state, what fm_claude_limits_gate answers a start now, when it was
+#   Prints, from the gate file, config/claude-accounts, the dated rule file and
+#   the clock only, what fm_claude_limits_gate answers a start now, the rule in
+#   force (kind, until, line, whether a low reading holds, any fault in the
+#   rule file), the gate's state, the code commit the last tick ran, when it was
 #   last checked and is next due, the episode and its last notice, and each
 #   declared account's last reading (remaining percentage, reset, the reading's
-#   age, whether it can launch, any error). It is cached-only: it calls no
+#   age, whether it can launch, any error, and its evidence). It is cached-only: it calls no
 #   quota-axi, reads no 1Password entry or Keychain, makes no request, takes
 #   no lock and writes nothing. A home with no config/claude-accounts says the
 #   gate is off. Exits 0.
 #
 # state/claude-limits.json, written atomically (a unique temporary file in
 # state/, then a rename) and only by the tick:
-#   {state: low|ok|unknown, why, reset, best,
-#    accounts: [{account, remaining, resetsAt, read_at, error, eligible}],
+#   {version: 1, state: low|ok|unknown, why, reset, best, best_account,
+#    accounts: [{account, id, remaining, resetsAt, read_at, observed_at,
+#                evidence, error, eligible}],
 #    low_since, next_check_at, checked_at, episode, notice, notice_state,
-#    unknown_told, rule_key, rule_error_told}
+#    unknown_told, rule, rule_key, code, rule_error_told}
+# version, best_account, rule, code and each account's id, observed_at and
+# evidence are the published contract the Bridge reads; docs/configuration.md
+# "Bridge contract" owns their meaning, and every other field keeps the meaning
+# it had before them, so an older reader reads a new file unchanged. rule is
+# fm_claude_limits_rule's object plus home (the notices' <home>) and scope;
+# code is the short commit of this code root, or null when git cannot say.
+# fm_claude_limits_evidence fills each account's id, observed_at and evidence.
 # Times are epoch seconds except reset and resetsAt (UTC ISO 8601). why names
 # the reason for unknown; reset is the earliest reset while low; best is the
 # highest remaining percentage measured on a launch-eligible account. An
 # account whose new reading carries no reset keeps its last known resetsAt.
 # notice and notice_state are kept as the last tick left them until the next
-# episode opens or closes. rule_key is the key of the rule the state was
-# decided under (fm_claude_limits_rule; a file without it counts as
-# `standing:15`); a reader whose rule in force has another key decides again
+# episode opens or closes. rule.key (and rule_key, the same value) is the key of
+# the rule the state was decided under; a file with neither counts as
+# `standing:15`, and a reader whose rule in force has another key decides again
 # rather than trusting state.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE choose the home;
@@ -147,6 +157,11 @@ status_report() {
   verdict=$(fm_claude_limits_gate "$STATE" "$CONFIG" "$now")
   declared=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null) || declared=
   printf 'gate: %s\n' "$verdict"
+  fm_claude_limits_rule "$CONFIG" "$now" | jq -r '
+    "rule: " + (if .kind == "temporary" then "temporary until \(.until)" else "standing" end)
+      + ", line \(.line)%, " + (if .holds then "a low reading holds a start" else "a low reading holds nothing" end)
+      + (if .next_change and .kind == "standing" then ", a dated rule starts \(.next_change)" else "" end)
+      + (if .error then "; config/claude-limits-exception is not used: \(.error)" else "" end)'
   if [ ! -s "$GATE_FILE" ]; then
     printf 'claude-limits: no gate file yet (the watcher'"'"'s tick has not written one)\n'
     [ -z "$declared" ] || printf '%s\n' "$declared" | sed 's/^/account /; s/$/: never read/'
@@ -168,6 +183,7 @@ status_report() {
         + (if $g.state == "low" then " until \($g.reset // "an unknown reset")"
            elif $g.state == "unknown" then " (\($g.why // "no reason recorded"))" else "" end)
         + (if ($g.best | type) == "number" then "; roomier account \($g.best)% left" else "" end),
+      "code: \($g.code // "not recorded")",
       "checked: \(ago($g.checked_at)); next check \(until($g.next_check_at))",
       "episode: \($g.episode // 0)" + (if ($g.low_since | type) == "number" then ", open since \(ago($g.low_since))" else ", none open" end)
         + (if ($g.notice | type) == "object" then "; last notice \($g.notice.key) (\($g.notice_state // "unrecorded"))" else "" end),
@@ -177,7 +193,8 @@ status_report() {
         + (if .resetsAt then ", resets \(.resetsAt)" else "" end)
         + ", read \(ago(.read_at))"
         + (if .eligible == true then ", can launch" elif .eligible == false then ", cannot launch" else ", launch check unfinished" end)
-        + (if .error then ", error: \(.error)" else "" end)),
+        + (if .error then ", error: \(.error)" else "" end)
+        + (if .evidence then "; evidence \(.evidence)" else "" end)),
       ($declared | split("\n")[] | select(length > 0) as $d |
         select([$accounts[] | .account] | index($d) | not) | "account \($d): declared, never read")
     end' "$GATE_FILE" 2>/dev/null || printf 'claude-limits: the gate file is not valid JSON\n'
@@ -344,9 +361,15 @@ fi
 previous_accounts=$(jq -c '.accounts // [] | if type == "array" then . else [] end' <<< "$PREV")
 decision=$(fm_claude_limits_decide "$readings" "$previous_accounts" "$NOW" "$RULE") ||
   decision='{"state":"unknown","why":"the decision could not run","reset":null,"best":null}'
+# The published fields: each reading's id, evidence and observation time, the
+# rule with this home's name, and the commit this code root runs.
+readings=$(fm_claude_limits_evidence "$readings" "$previous_accounts" "$NOW" "$RULE" "$CONFIG") || exit 1
+published_rule=$(jq -c --arg home "$(home_name)" '{home: $home, scope: "account-wide"} + .' <<< "$RULE")
+code=$(git -C "$FM_ROOT" rev-parse --short=12 HEAD 2>/dev/null) || code=
 
 gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$readings" \
   --argjson pa "$previous_accounts" --argjson now "$NOW" --arg key "$RULE_KEY" --argjson redecide "$REDECIDE" \
+  --argjson rule "$published_rule" --arg code "$code" \
   --argjson recheck "$RECHECK" --argjson after "$AFTER_RESET" '
   def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
     elif type == "number" then . else null end;
@@ -361,14 +384,19 @@ gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$rea
   (if $upcoming != null and $upcoming < $next then $upcoming else $next end) as $next |
   ([$prev.low_since | numbers] | first) as $low_since |
   (($prev.episode | numbers) // 0) as $episode |
-  {state: $d.state, why: $d.why, reset: $d.reset, best: $d.best,
+  {version: 1,
+   state: $d.state, why: $d.why, reset: $d.reset, best: $d.best,
+   best_account: (if ($d.best | type) == "number" then
+     ([$accounts[] | select(.evidence == "fresh" and .remaining == $d.best) | .id] | first) else null end),
    accounts: $accounts,
    low_since: (if $d.state == "low" then ($low_since // $now)
                elif $d.state == "ok" then null
                else $low_since end),
    next_check_at: (if $redecide == 1 then $prev.next_check_at else $next end),
    checked_at: (if $redecide == 1 then $prev.checked_at else $now end),
+   rule: $rule,
    rule_key: $key,
+   code: (if $code == "" then null else $code end),
    rule_error_told: ($prev.rule_error_told // null),
    episode: (if $d.state == "low" and $low_since == null then $episode + 1 else $episode end),
    notice: ($prev.notice // null),

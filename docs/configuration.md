@@ -3146,8 +3146,54 @@ When the gate first reads low (an episode opens) and when it next reads ok (the 
 Delivery is at least once and rarely twice; a home without `config/bridge-chat` sends nothing, records the message unsent, and still wakes firstmate.
 While the gate reads low, `state/holds.json` also lists each waiting Claude item as a display-only `limits` entry ([Holds file](#holds-file-stateholdsjson)).
 
-`bin/fm-claude-limits.sh status` shows the gate, what a start would be told now, and each account's last reading and its age, from the cached file alone: it reads no account and writes nothing.
+`bin/fm-claude-limits.sh status` shows what a start would be told now, the rule in force, the gate, the code commit the last tick ran, and each account's last reading, its age and its evidence, from cached files alone: it reads no account and writes nothing.
 `bin/fm-claude-limits.sh`'s header owns the rhythm, episodes, notices, and the gate file's fields, and `bin/fm-claude-limits-lib.sh` owns the decision rules.
+
+#### Bridge contract
+
+`state/claude-limits.json` also publishes the rule it was decided under, so the Bridge can apply the same rule as the home without guessing.
+The Bridge reads only these fields, and treats every other field as the home's own:
+
+- `version`: the contract version, `1`.
+  A file without `version` is an old record: show its `state` and `reset` as the home wrote them, and judge nothing, because its threshold is unknown.
+  Any other `version` is unsupported: show the record as unreadable and never guess its meaning.
+- `rule.home`: the home's name, as its chat notices use it.
+- `rule.scope`: `account-wide`, the only quota scope the rule judges.
+- `rule.kind`: `standing` or `temporary`.
+- `rule.from` and `rule.until`: the temporary rule's UTC window, or `null` for the standing rule.
+  The temporary rule applies while `from` is at or before the time and `until` is after it; from `until` on, `rule.standing_line` with a low reading able to hold applies, whatever the record says, even before the home writes again.
+- `rule.next_change`: the next rule boundary still ahead when the record was written (a dated rule's `from` or `until`), or `null`.
+- `rule.holds`: whether a low reading can hold a start under this rule.
+- `rule.line`: the threshold, a percentage; a reading strictly under it is low.
+- `rule.standing_line`: the standing threshold, `15`.
+- `rule.max_age_seconds`: the oldest reading, in seconds, that still counts as a measurement (`1800`).
+- `rule.key`: a string that changes whenever any of the above changes.
+- `rule.error`: why a dated rule file is not being used, or `null`; the standing rule applies while it is set.
+- `code`: the short commit of the code the home ran when it wrote the record, or `null`, so what a home runs is known apart from what has merged.
+- `checked_at`: when the home last measured, in epoch seconds.
+- `best_account`: the safe id of the fleet's best eligible account (the highest fresh reading on an account that can launch), or `null`; it is never a build's picked account.
+- `accounts[]`: one reading per declared account, with:
+  - `id`: the account's safe id, the same id account moves use ([Bridge move notes](#bridge-move-notes)), or `null` when it has none; an `op://` reference never appears.
+  - `remaining`: the account-wide percentage left, or `null` when nothing was measured.
+  - `resetsAt`: when the account's quota resets, a UTC time, or `null`.
+  - `observed_at`: when the home read it, a UTC time, or `null`.
+  - `eligible`: `true` when its sign-in check passed, `false` when it failed, `null` when it did not finish.
+  - `evidence`: what the reading was worth when the record was written.
+
+`evidence` is one of:
+
+- `fresh`: a measurement the rule counts.
+- `stale`: read more than `max_age_seconds` before the record, read before its account's last reset, or reported old by `quota-axi`.
+- `missing`: no reading, no account-wide scope or percentage, no usage reading, or no `quota-axi`.
+- `rate-limited`: the provider rate-limited the read.
+- `contradictory`: the reading contradicts itself, such as two different account-wide percentages or one outside 0 to 100.
+- `ineligible`: the account's sign-in check failed, so it cannot start a build.
+- `unchecked`: its sign-in check did not finish.
+- `error`: any other failure to read it.
+
+Only `fresh` is a measurement, and only while `observed_at` is no older than `max_age_seconds` at the time the Bridge judges it; every other class means unknown, never zero, and unknown never holds a build.
+A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
+`fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 
 ### Several Codex accounts (config/codex-accounts)
 

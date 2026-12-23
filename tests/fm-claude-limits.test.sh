@@ -777,7 +777,9 @@ test_status_is_cached_only_and_shows_the_gate_and_each_account() {
   assert_contains "$out" "checked: 10 min ago; next check in 5 min" "status shows the last check's age and the next"
   assert_contains "$out" "account $A: 9% left, resets $LATER, read 10 min ago, can launch" "status shows a measured account's reading and its age"
   assert_contains "$out" "account $B: not measured, read 10 min ago, can launch, error:" "status shows an unmeasured account and its error"
-  assert_contains "$out" "account $H/acct/c: 50% left, resets $LATER, read 10 min ago, cannot launch" "status shows a signed-out account"
+  assert_contains "$out" "account $H/acct/c: 50% left, resets $LATER, read 10 min ago, cannot launch; evidence ineligible" "status shows a signed-out account and its evidence"
+  assert_contains "$out" "rule: standing, line 15%, a low reading holds a start" "status shows the rule in force"
+  assert_contains "$out" "code: $(git -C "$ROOT" rev-parse --short=12 HEAD)" "status shows the code the last tick ran"
   # A low gate, with an account declared since the last tick.
   new_home status-low
   reading "$A" 9 "$LATER"
@@ -1338,6 +1340,98 @@ test_a_faulty_rule_file_wakes_firstmate_once_per_content() {
   pass "a faulty rule file wakes firstmate once per distinct file and the standing rule applies"
 }
 
+# --- the published contract (docs/configuration.md "Bridge contract") ------
+
+test_the_tick_publishes_the_rule_each_account_and_the_code() {
+  local until=$((NOW + 3600)) out
+  new_home publish
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  reading "$A" 8 "$LATER"
+  reading "$B" 0.5 "$SOON"
+  tick "$NOW" || fail "the tick should run"
+  out=$(jq -c '{version, best_account, code, rule: (.rule | {home, scope, kind, from, until, holds, line, standing_line, max_age_seconds, next_change, error})}' "$H/state/claude-limits.json")
+  assert_equals "$(jq -cn --arg until "$(iso "$until")" --arg from "$(iso $((NOW - 86400)))" --arg code "$(git -C "$ROOT" rev-parse --short=12 HEAD)" '{version: 1, best_account: "a", code: $code,
+    rule: {home: "publish", scope: "account-wide", kind: "temporary", from: $from, until: $until, holds: false, line: 1,
+           standing_line: 15, max_age_seconds: 1800, next_change: $until, error: null}}')" "$out" "the record publishes the rule, the best account and the code"
+  assert_equals "a fresh $(iso "$NOW") 8|b fresh $(iso "$NOW") 0.5" \
+    "$(jq -r '[.accounts[] | "\(.id) \(.evidence) \(.observed_at) \(.remaining)"] | join("|")' "$H/state/claude-limits.json")" \
+    "each account carries its safe id, its evidence and when it was read"
+  tick "$until" || fail "the boundary tick should run"
+  out=$(jq -c '{state, best_account, kind: .rule.kind, holds: .rule.holds, line: .rule.line, key: .rule.key, rule_key}' "$H/state/claude-limits.json")
+  assert_equals '{"state":"low","best_account":"a","kind":"standing","holds":true,"line":15,"key":"standing:15","rule_key":"standing:15"}' "$out" \
+    "after until the record publishes the standing rule it was decided under"
+  pass "a tick publishes the rule in force, each account's safe id and evidence, the best account and the code it ran"
+}
+
+test_each_evidence_class_is_told_apart_from_zero() {
+  local readings got want
+  new_home evidence
+  printf 'plain-name\nop://Vault/item-one/credential\n/x/folder-two/\nop://Vault/item-one/other\n' > "$H/config/claude-accounts"
+  assert_equals "$(printf 'plain-name\tplain-name\nitem-one\top://Vault/item-one/credential\nfolder-two\t/x/folder-two/\nitem-one\top://Vault/item-one/other')" \
+    "$(fm_claude_limits_account_rows "$H/config")" "each entry gets its safe id"
+  readings=$(printf 'claude-account-quota:\n%s\n' "$(
+    row plain-name all_models 0 "$SOON"
+    uncertain rate "quota unknown (rate_limited: slow down)"
+    uncertain old "reading is 3h0m old (reported 2029-12-31T21:00:00Z); use can only have grown since"
+    uncertain noscope "no applicable quota scope"
+    row wide all_models 150 "$SOON"
+    row twice all_models 20 "$SOON"; row twice all_models 30 "$SOON"
+    uncertain broken "quota-axi could not read this account"
+    row signedout all_models 40 "$SOON"
+    row unfinished all_models 40 "$SOON"
+    row aged all_models 40 "$SOON")" | fm_claude_limits_readings "$NOW")
+  readings=$(jq -c --argjson now "$NOW" 'map(. + {eligible: (if .account == "signedout" then false elif .account == "unfinished" then null else true end)}
+    | if .account == "aged" then .read_at = ($now - 3 * 3600) else . end)' <<< "$readings")
+  readings=$(jq -c '. + [{account: "*", remaining: null, resetsAt: null, read_at: 1, error: "quota-axi not installed", eligible: true}]' <<< "$readings")
+  got=$(fm_claude_limits_evidence "$readings" "[]" "$NOW" "$FM_CLAUDE_LIMITS_STANDING_RULE" "$H/config" |
+    jq -r '[.[] | "\(.account)=\(.evidence):\(.remaining)"] | join(" ")')
+  want="plain-name=fresh:0 rate=rate-limited:null old=stale:null noscope=missing:null wide=contradictory:null twice=contradictory:null broken=error:null signedout=ineligible:40 unfinished=unchecked:40 aged=stale:40 *=missing:null"
+  assert_equals "$want" "$got" "every class is told apart, and only a fresh reading of 0 reads as 0"
+  got=$(fm_claude_limits_evidence "$readings" "[]" "$NOW" "$FM_CLAUDE_LIMITS_STANDING_RULE" "$H/config")
+  assert_equals plain-name "$(jq -r '.[0].id' <<< "$got")" "a plain name is its own id"
+  assert_equals null "$(jq -r '[.[] | .id | strings] | map(select(. != "plain-name")) | first' <<< "$got")" "unlisted accounts have no id"
+  case "$got" in *op://*) fail "an op:// reference reached the published accounts" ;; esac
+  got=$(fm_claude_limits_evidence '[{"account":"op://Vault/item-one/credential","remaining":40,"resetsAt":null,"read_at":1,"error":null,"eligible":true}]' "[]" "$NOW" "$FM_CLAUDE_LIMITS_STANDING_RULE" "$H/config")
+  assert_equals null "$(jq -r '.[0].id' <<< "$got")" "an id two entries share is not published"
+  got=$(fm_claude_limits_evidence "[{\"account\":\"plain-name\",\"remaining\":40,\"resetsAt\":null,\"read_at\":$((NOW - 10)),\"error\":null,\"eligible\":true}]" \
+    "[{\"account\":\"plain-name\",\"resetsAt\":\"$(iso $((NOW - 5)))\"}]" "$NOW" "$FM_CLAUDE_LIMITS_STANDING_RULE" "$H/config")
+  assert_equals stale "$(jq -r '.[0].evidence' <<< "$got")" "a reading from before a passed reset is stale"
+  assert_equals unknown "$(field state "$(fm_claude_limits_decide "$(printf 'claude-account-quota:\n%s\n' "$(row wide all_models 150 "$SOON")" | fm_claude_limits_readings "$NOW" | jq -c 'map(. + {eligible: true})')" "[]" "$NOW")")" \
+    "a contradictory reading decides nothing"
+  pass "stale, missing, rate-limited, contradictory, ineligible, unchecked and failed readings are each named, and none reads as zero"
+}
+
+test_an_older_reader_reads_a_new_record_unchanged() {
+  local old="$TMP_ROOT/old-reader.sh" scenario t new_answer old_answer stripped
+  git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$old" || fail "the older reader should be in the history"
+  for scenario in low ok unknown temporary; do
+    new_home "older-$scenario"
+    case "$scenario" in
+      low) reading "$A" 9 "$LATER"; reading "$B" 12 "$SOON" ;;
+      ok) reading "$A" 9 "$LATER"; reading "$B" 40 "$SOON" ;;
+      unknown) reading "$A" 9 "$LATER" ;;
+      temporary) reading "$A" 8 "$LATER"; reading "$B" 0.5 "$SOON"
+        exception "$(iso $((NOW - 3600)))" "$(iso $((NOW + 86400)))" 1 no ;;
+    esac
+    tick "$NOW" || fail "the $scenario tick should run"
+    t=$((NOW + 60))
+    new_answer=$(gate "$t")
+    # shellcheck disable=SC2016 # the script expands its own arguments.
+    old_answer=$(env -u FM_CLAUDE_LIMITS_LINE bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"; fm_claude_limits_best "$2"; fm_claude_limits_account_low "$2" "$3" "$5" "$4" || echo none' _ \
+      "$old" "$H/state" "$H/config" "$t" "$A")
+    assert_equals "$new_answer" "$(head -n 1 <<< "$old_answer")" "the older reader gives the $scenario record's gate answer"
+    assert_equals "$(fm_claude_limits_best "$H/state")" "$(sed -n 2p <<< "$old_answer")" "the older reader gives the $scenario record's best"
+    [ "$scenario" = temporary ] ||
+      assert_equals "$(fm_claude_limits_account_low "$H/state" "$H/config" "$A" "$t" || echo none)" "$(sed -n 3p <<< "$old_answer")" \
+        "the older reader judges the $scenario record's account alike"
+    # The new reader reads the record with every published field removed (an old record) the same way.
+    stripped=$(jq -c 'del(.version, .rule, .rule_key, .code, .best_account) | .accounts |= map(del(.id, .evidence, .observed_at))' "$H/state/claude-limits.json")
+    printf '%s\n' "$stripped" > "$H/state/claude-limits.json"
+    assert_equals "$new_answer" "$(gate "$t")" "the new reader reads the $scenario record without its published fields alike"
+  done
+  pass "a record this version writes reads the same to the version before it, and an old record reads the same to this one"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -1380,5 +1474,8 @@ test_a_picked_account_follows_the_rule_in_force
 test_the_gate_and_tick_cross_until_without_a_new_reading
 test_installing_an_exception_lifts_a_low_gate_once
 test_a_faulty_rule_file_wakes_firstmate_once_per_content
+test_the_tick_publishes_the_rule_each_account_and_the_code
+test_each_evidence_class_is_told_apart_from_zero
+test_an_older_reader_reads_a_new_record_unchanged
 
 echo "# all fm-claude-limits tests passed"

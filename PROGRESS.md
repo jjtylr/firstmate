@@ -102,7 +102,7 @@ Risk: none (tests and docs; the header edit changes no code).
 ## Done when
 
 - [x] 1. One dated rule for every reader
-- [ ] 2. Publish the rule for the Bridge
+- [x] 2. Publish the rule for the Bridge
 - [ ] 3. Replay both sides of expiry
 
 ## Item 1 as built (session 2)
@@ -123,10 +123,28 @@ Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 3
 
 Open for later items: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified; settle before the PR (item 3).
 
+## Item 2 as built (session 3)
+
+What changed:
+- `bin/fm-claude-limits.sh` tick writes, beside every existing field: `version: 1`, `rule` (the rule object plus `home` and `scope: "account-wide"`), `code` (12-character commit of the code root, null when git cannot say), `best_account`, and on each account `id`, `observed_at` and `evidence`. `rule_key` stays, equal to `rule.key`.
+- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_account_rows` (the safe-id rule, moved from `bin/fm-moves.sh`, which now calls it) and `fm_claude_limits_evidence` (id, observed_at, evidence class). `fm_claude_limits_readings` now marks a reading that contradicts itself (two different percentages for the chosen account-wide scope, or one outside 0 to 100) with an error starting `contradictory:`, so it is unmeasured instead of judged.
+- `status` prints the rule in force, the code the last tick ran, and each account's evidence (after any error, so older status text keeps its prefix).
+- `docs/configuration.md` "Bridge contract" subsection: every published field, the evidence classes, how to apply the rule over time, old (no `version`) and unsupported (`version` other than 1) records.
+
+Decisions that differ from the plan, with reasons:
+- `remaining` keeps its existing meaning (null whenever the read had an error, else the measured number) rather than being nulled for every class but fresh: changing an existing field's meaning would break the older reader, and `evidence` already says whether to trust it. The contract says only `fresh` is a measurement.
+- `rule.scope` is `account-wide`, not "account-wide weekly": the percentage is quota-axi's account-wide effective remaining, which the code does not tie to one window.
+- `best_account` is the id of a fresh eligible account whose remaining equals `best`, null when `best` is null or that account has no id.
+
+Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 2 minutes) with three new cases (the tick publishes the rule, ids, evidence, best account and code, before and after `until`; every evidence class from fixture report rows, none reading as zero, no `op://` text, shared ids unpublished; the reader from the base commit ddcb2bdd gives the same gate, best and account answers for new low, ok, unknown records and the same gate answer for a temporary-rule record, and the new reader reads records stripped of the published fields alike) and the status case extended; `tests/fm-bridge-move-note.test.sh` (account ids, all pass); `bin/fm-lint.sh` on the changed files.
+
+Known for item 3: the base reader judges a picked account under its own `FM_CLAUDE_LIMITS_LINE` while a temporary rule is in force, so a rollback before expiry needs the hand-set line back (already in the item 3 plan).
+
 ## Sessions
 
 - Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
 - Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
+- Session 3 (claude-opus-5-5, medium): built item 2; it passes its check.
 
 ## Last good commit
 

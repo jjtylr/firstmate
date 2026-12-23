@@ -44,7 +44,9 @@
 # remaining is the account-wide effectivePercentRemaining (null when absent);
 # resetsAt is that row's UTC reset time (null when `-`); read_at is <now-epoch>;
 # error joins the account's uncertainty rows, or names a missing account-wide
-# scope, and is null for a clean reading. A block that says quota-axi is not
+# scope, and is null for a clean reading. A reading that contradicts itself (two
+# different percentages for the chosen scope, or one outside 0 to 100) gets an
+# error starting `contradictory:`. remaining is null whenever error is set. A block that says quota-axi is not
 # installed gives one reading for account `*` carrying that error.
 #
 # fm_claude_limits_decide <readings-json> <previous-accounts-json> <now-epoch> [<rule-json>]
@@ -110,6 +112,35 @@
 # fm_claude_limits_line <config-dir> [<now-epoch>]
 # Prints the line of the rule in force (as fm_claude_limits_rule gives it), for
 # a message that names it.
+#
+# fm_claude_limits_account_rows <config-dir>
+# Prints `<id> TAB <entry>` for each entry of config/claude-accounts that has a
+# safe id (letters, digits, dots and dashes): a plain name is its own id, an
+# op://<vault>/<item>/<field> reference takes its item name, so the reference
+# never leaves the home, and a folder path takes its last component. An id two
+# entries share is printed for both; callers that name an account drop it.
+#
+# fm_claude_limits_evidence <accounts-json> <previous-accounts-json> <now-epoch> <rule-json> <config-dir>
+# Prints the accounts array with three fields added to each reading, for the
+# published gate file (docs/configuration.md "Bridge contract"):
+#   id           the account's safe id (fm_claude_limits_account_rows), null
+#                when it has none or shares it with another entry;
+#   observed_at  read_at as a UTC time, null when there is none;
+#   evidence     what the reading is worth at <now-epoch>, the first that fits:
+#     ineligible     its sign-in check failed (eligible false);
+#     rate-limited   the provider rate-limited the read;
+#     contradictory  the reading contradicts itself (readings `contradictory:`);
+#     stale          quota-axi said the reading is old;
+#     missing        no quota-axi, no usage reading, no quota row, or no
+#                    account-wide scope or percentage;
+#     error          any other error;
+#     unchecked      its sign-in check did not finish (eligible null);
+#     missing        no percentage;
+#     stale          read more than the rule's max_age_seconds ago, or before
+#                    its account's last reset that has passed;
+#     fresh          otherwise: a measured reading fm_claude_limits_decide counts.
+# Only fresh evidence is a measurement; every other class means unknown, never
+# zero.
 #
 # fm_claude_limits_central <UTC time>
 # Prints that time as Central clock time for Josh, as `Sun 13 Dec, 5:00 PM
@@ -213,14 +244,18 @@ fm_claude_limits_readings() {
         (([$rows[] | select(.[1] == "scope" and .[2] == "all_models")] | first) //
          ([$rows[] | select(.[1] == "scope" and .[2] == "all_products")] | first)) as $wide |
         ($wide[3] // "" | tonumber? // null) as $remaining |
+        ([$rows[] | select(.[1] == "scope" and .[2] == $wide[2]) | .[3]] | unique | length) as $versions |
+        (if $errors != "" then $errors
+         elif $wide == null then "no account-wide quota scope"
+         elif $versions > 1 then "contradictory: two different \($wide[2]) readings"
+         elif $remaining == null then "no account-wide percentage"
+         elif $remaining < 0 or $remaining > 100 then "contradictory: \($wide[3])% is outside 0 to 100"
+         else null end) as $error |
         {account: $a,
-         remaining: (if $errors == "" then $remaining else null end),
+         remaining: (if $error == null then $remaining else null end),
          resetsAt: (if $wide == null or ($wide[4] // "-") == "-" or ($wide[4] // "") == "" then null else $wide[4] end),
          read_at: $now,
-         error: (if $errors != "" then $errors
-                 elif $wide == null then "no account-wide quota scope"
-                 elif $remaining == null then "no account-wide percentage"
-                 else null end)})
+         error: $error})
   '
 }
 
@@ -315,6 +350,51 @@ fm_claude_limits_account_low() {
     | select((.read_at | type) == "number" and ($now - .read_at) <= $rule.max_age_seconds)
     | select((.resetsAt | strings | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) > $now)
     | "\(.remaining * 10 | round / 10) \(.resetsAt)"' "$1/claude-limits.json" 2>/dev/null
+}
+
+fm_claude_limits_account_rows() {
+  local list="$1/claude-accounts" line entry id rest
+  [ -f "$list" ] && [ -r "$list" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    entry=${line#default }
+    id=''
+    case "$entry" in
+      '') continue ;;
+      op://*) rest=${entry#op://}; case "$rest" in */*) rest=${rest#*/}; id=${rest%%/*} ;; esac ;;
+      /*) rest=${entry%/}; id=${rest##*/} ;;
+      *) id=$entry ;;
+    esac
+    [[ $id =~ ^[A-Za-z0-9.-]+$ ]] && printf '%s\t%s\n' "$id" "$entry"
+  done < "$list"
+}
+
+fm_claude_limits_evidence() {
+  local ids
+  ids=$(fm_claude_limits_account_rows "$5" | jq -Rsc '
+    [split("\n")[] | select(length > 0) | split("\t") | {id: .[0], entry: .[1]}] as $rows
+    | reduce $rows[] as $r ({}; .[$r.entry] = (if ([$rows[] | select(.id == $r.id)] | length) == 1 then $r.id else null end))') || ids='{}'
+  jq -c --argjson p "$2" --argjson now "$3" --argjson rule "$4" --argjson ids "$ids" '
+    def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
+      elif type == "number" then . else null end;
+    def last_reset($a): ([$p[]? | select(.account == $a) | .resetsAt | epoch | numbers] | first) // null;
+    def evidence:
+      (.error // null) as $e |
+      if .eligible == false then "ineligible"
+      elif $e != null then
+        ($e | tostring) as $t |
+        if ($t | test("rate.?limit"; "i")) then "rate-limited"
+        elif ($t | startswith("contradictory")) then "contradictory"
+        elif ($t | test("reading is .* old")) then "stale"
+        elif ($t | test("not installed|no usage reading|quota row|no applicable quota scope|no account-wide")) then "missing"
+        else "error" end
+      elif .eligible == null then "unchecked"
+      elif (.remaining | type) != "number" then "missing"
+      elif (.read_at | type) != "number" or ($now - .read_at) > $rule.max_age_seconds then "stale"
+      elif (last_reset(.account) as $l | $l != null and $l <= $now and .read_at < $l) then "stale"
+      else "fresh" end;
+    [.[]? | objects | . + {id: (if (.account | type) == "string" then $ids[.account] // null else null end),
+      observed_at: (.read_at | if type == "number" then todate else null end),
+      evidence: evidence}]' <<< "$1"
 }
 
 fm_claude_limits_best() {

@@ -187,25 +187,12 @@ refuse_model() {  # <value> -> reason on stdout when refused
   [ -n "$harnesses" ] || printf '%s is not a model this home'"'"'s dispatch rules (config/crew-dispatch.json) allow builds' "$1"
 }
 
-# The accounts a move may name. Each entry of config/claude-accounts is offered
-# under one safe id (letters, digits, dots and dashes): a plain name is its own
-# id, and an op://<vault>/<item>/<field> reference takes its item name, so the
-# reference itself never leaves the home, and a folder path takes its last
-# component.
+# The accounts a move may name: every entry of config/claude-accounts with a
+# safe id, as fm_claude_limits_account_rows gives it (bin/fm-claude-limits-lib.sh
+# owns the id rule; an op:// reference itself never leaves the home), so the
+# Bridge sees the same ids in the published gate file.
 account_rows() {  # every entry that has an id: <id> TAB <entry>, one per line
-  local list="$CONFIG/claude-accounts" line entry id rest
-  [ -f "$list" ] && [ -r "$list" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    entry=${line#default }
-    id=''
-    case "$entry" in
-      '') continue ;;
-      op://*) rest=${entry#op://}; case "$rest" in */*) rest=${rest#*/}; id=${rest%%/*} ;; esac ;;
-      /*) rest=${entry%/}; id=${rest##*/} ;;
-      *) id=$entry ;;
-    esac
-    [[ $id =~ ^[A-Za-z0-9.-]+$ ]] && printf '%s\t%s\n' "$id" "$entry"
-  done < "$list"
+  fm_claude_limits_account_rows "$CONFIG"
 }
 
 # account_rows without any id that two entries would share: neither is offered,
