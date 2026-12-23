@@ -909,7 +909,7 @@ fm_rr_admit_request() {  # <home> <job> claim|spawn|spawn-url <key> <record> <re
 # this job's claim or refuses a second reviewer. Nothing is checked or written
 # when main has no route file.
 fm_rr_spawn_gate() {  # <home> <job-id> <brief> <review-of> [<review-of-task>]
-  local home=$1 id=$2 brief=$3 review_of=$4 review_task=${5:-} keys n url=''
+  local home=$1 id=$2 brief=$3 review_of=$4 review_task=${5:-} keys n url='' main
   keys=$(sed -n 's/^Review request: \([a-f0-9]\{16\}\)[[:space:]]*$/\1/p' "$brief" 2>/dev/null | sort -u)
   n=$(printf '%s' "$keys" | grep -c . || true)
   case "$review_of" in
@@ -918,6 +918,9 @@ fm_rr_spawn_gate() {  # <home> <job-id> <brief> <review-of> [<review-of-task>]
     *) [ -z "$review_task" ] || url=$(fm_rr_meta "$home/state/$review_task.meta" pr) ;;
   esac
   [ "$n" -gt 0 ] || [ -n "$url" ] || return 0
+  # With no usable route file in main (or no main), the gate refuses nothing.
+  main=$(fm_rr_parent_home "$home" 2>/dev/null) || return 0
+  fm_rr_route_parse "$main/config/review-route" || return 0
   if [ "$n" -gt 1 ]; then
     echo "error: $brief names more than one review request; one reviewer reviews one request" >&2
     return 1

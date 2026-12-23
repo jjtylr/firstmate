@@ -786,7 +786,7 @@ test_shared_view_same_for_both() {
 test_route_removed_refuses_nothing() {
   local c key out
   c=$(make_case route-off)
-  spawn_cleanup rqo-one rqo-two rqo-three rqo-four
+  spawn_cleanup rqo-one rqo-two rqo-three rqo-four rqo-five rqo-six
   spawn_world "$c"
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
@@ -795,11 +795,18 @@ test_route_removed_refuses_nothing() {
   out=$(spawn_review "$c" rqo-two "Review of: $PR7") || fail "an ordinary reviewer was refused with the route off: $out"
   out=$(spawn_review "$c" rqo-three "Review of: $PR7
 Review request: $key") || fail "a reviewer naming an old request was refused with the route off: $out"
-  [ ! -d "$c/rv/state/review-launches" ] || [ -z "$(find "$c/rv/state/review-launches" -type f -name 'rqo-t*')" ] \
+  out=$(spawn_review "$c" rqo-five "Review of: $PR7
+Review request: $key
+Review request: 0123456789abcdef") || fail "a reviewer naming several old requests was refused with the route off: $out"
+  [ ! -d "$c/rv/state/review-launches" ] || [ -z "$(find "$c/rv/state/review-launches" -type f \( -name 'rqo-t*' -o -name 'rqo-five*' \))" ] \
     || fail "the gate wrote launch records with the route off"
   mv "$c/main/config/review-route.off" "$c/main/config/review-route"
   out=$(spawn_review "$c" rqo-four "Review of: $PR7") && fail "turned on again, a second reviewer started beside the claim: $out"
   [ "$(field "$c/rv/state/review-claims/$key/claim" task)" = rqo-one ] || fail "turning the route off and on lost the claim"
+  out=$(spawn_review "$c" rqo-six "Review of: $PR7
+Review request: $key
+Review request: 0123456789abcdef") && fail "turned on again, a brief naming two requests started: $out"
+  assert_contains "$out" "more than one review request" "spawn names the extra request"
   # In a home with no records at all, an ordinary start is untouched.
   c=$(make_case route-off-clean)
   spawn_cleanup rqo-clean
