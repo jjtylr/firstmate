@@ -756,6 +756,7 @@ fi
 # shellcheck source=bin/fm-review-proof-lib.sh
 . "$SCRIPT_DIR/fm-review-proof-lib.sh"
 MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+review_head=
 # A review worker whose task record names this build counts even with no
 # link line yet (one from before reviews were linked).
 if [ -f "$MERGE_DATA/review-links.jsonl" ] || grep -lqx "review_of_task=$ID" "$STATE"/*.meta 2>/dev/null \
@@ -876,7 +877,9 @@ if [ "$(fm_review_proof_fc_get "$STATE" "$ID" required)" = 1 ]; then
 fi
 # Every check above passed: the hold, if any, is lifted now.
 if [ -n "$merge_hold" ]; then
-  fm_review_proof_release "$STATE" "$ID" || { echo "error: could not lift task $ID's review hold; refusing" >&2; exit 1; }
+  # With no fix check required, a clean round's judged head stays pinned for
+  # the version before (bin/fm-review-proof-lib.sh "THE HOLD").
+  fm_review_proof_pin "$STATE" "$ID" "${review_head:-}" || { echo "error: could not lift task $ID's review hold; refusing" >&2; exit 1; }
 fi
 
 # Reading the merge request state needs both tools. Report them together and

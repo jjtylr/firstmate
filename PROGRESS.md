@@ -236,6 +236,13 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   The version before does not read `fix-check-one`, as for every round-one check; that is unchanged.
   `tests/fm-review-level.test.sh` encoded the old gap ("a home with no reviewer was left with a merge nothing can clear"); its three cases now expect the refusal and then a clean round two to clear it (`test_round_one_critical_waits_for_a_check_or_a_second_round`, `test_a_reviewer_whose_program_is_missing_is_no_reviewer`, `test_the_program_is_looked_up_where_the_check_runs`).
   Not run: firstmate asked for no tests or lint on this machine and none on stojack until its load drops; the three tests (at the head and at b3ab34b9) are still to run.
+- R1.3 (session 8, written, not yet run): rollback protection is now written ahead of the merge check, not only by it.
+  A fix check's pass (`_fm_fc_pass`) is written behind a verdict hold (`proof_hold=verdict: a pass at <head> waits ...`, `required=1`, `state=error` for the version before; the pass kept in `held_state`, or in `fix-check-one` for round one), unless a hold already stands for another reason; the merge check lifts it only after the full verdict is clear, and a handover only when its full verdict is.
+  When a hold is lifted with no fix check required after a clean last round, or a handover of a build with no hold finds its clean round judged at a head, the record is pinned (`fm_review_proof_pin`): `required=1`, `state=pass`, `pass_head=<judged head>`, `proof_hold=reviewed: ...`, the record's own values kept as `held_*` (with `held_pass_head`); the version before merges only that head, this version reads no fix check required, and a new hold on a pinned record sets `state=error` again.
+  Decision: reuse the existing hold keys, not a new record, because the version before already refuses them and this version already reads through them everywhere.
+  Test: new `test_version_before_reads_no_unjudged_pass` judges the records with the version before's own gate (copied into the test as `version_before_admits`), with no merge check of this version run first: after a pass, and after a clean handover followed by a push.
+  Version before: the keys are ones it already reads (`required`, `state`, `pass_head`); the new `held_pass_head` and `reviewed:` text are unseen by it.
+  Not run yet (no runs allowed on this machine; stojack loaded); existing tests that may expect an empty record after a clean handover or `state=pass` in the record after a check are still to be found and run.
 
 ## Sessions
 

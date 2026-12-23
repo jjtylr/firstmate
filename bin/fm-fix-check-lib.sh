@@ -1026,7 +1026,16 @@ _fm_fc_findings_ledger() {  # as _fm_fc_findings: its review.findings record, th
   fm_review_link_append "$1" "$2" "$4" '{}' recorded >/dev/null 2>&1 || true
 }
 
+# A pass is written behind a verdict hold (bin/fm-review-proof-lib.sh "THE
+# HOLD"), so the version before, which would land it at its head without
+# judging a ruling or its scope, reads it as not passed until a merge check
+# (or a handover) finds the full verdict clear and lifts the hold. A hold
+# already standing for another reason is kept as it is.
 _fm_fc_pass() {  # <state> <data> <id> <head>
+  case "$(sed -n 's/^proof_hold=//p' "$1/$3.fix-check" 2>/dev/null | head -n 1)" in
+    '' | reviewed:*)
+      fm_review_proof_hold "$1" "$3" "verdict: a pass at $4 waits for the merge check's full verdict at that head" || return 1 ;;
+  esac
   fm_fix_check_set "$1" "$3" state=pass "head=$4" "pass_head=$4" started= pid= attempt= reason=
 }
 

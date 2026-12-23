@@ -111,6 +111,17 @@
 # and by a merge check that refuses a record the version before would read as
 # a pass (proof_hold=verdict: ..., judged again at each merge check), so every
 # refusal of this version is a refusal of the version before too.
+# A fix check's pass is itself written behind the same hold
+# (proof_hold=verdict: a pass waits ..., bin/fm-fix-check-lib.sh _fm_fc_pass),
+# so the version before never reads a pass this version has not judged in
+# full at merge time; the merge check, or a handover whose full verdict is
+# clear, lifts it. When a hold is lifted and no fix check is required but a
+# clean last round was judged at a head (fm_review_proof_problems'
+# `reviewed-head`), the record is pinned instead of emptied
+# (fm_review_proof_pin): required=1, state=pass, pass_head=<that head>,
+# proof_hold=reviewed: ..., the record's own values kept as held_*. The
+# version before then merges only that head; this version reads no fix check
+# required, and a new hold on a pinned record sets state=error again.
 
 _fm_rp_links() { printf '%s/review-links.jsonl' "${1%/}"; }
 
@@ -602,10 +613,16 @@ _fm_rp_kv_write() {  # <file> <key=value>...: fails on a record that is not a pl
 
 # fm_review_proof_hold <state> <id> <why> / fm_review_proof_release <state> <id>
 fm_review_proof_hold() {
-  local file="${1%/}/$2.fix-check" why
+  local file="${1%/}/$2.fix-check" why held
   why=$(printf '%s' "$3" | tr '\n' ' ' | cut -c1-400)
-  if [ -n "$(_fm_rp_meta "$file" proof_hold)" ]; then
-    _fm_rp_kv_write "$file" "proof_hold=$why"
+  held=$(_fm_rp_meta "$file" proof_hold)
+  if [ -n "$held" ]; then
+    case "$held" in
+      # A pinned record reads as a pass to the version before: a hold makes it
+      # an error again, keeping what the pin kept.
+      reviewed:*) _fm_rp_kv_write "$file" required=1 state=error pass_head= "proof_hold=$why" ;;
+      *) _fm_rp_kv_write "$file" "proof_hold=$why" ;;
+    esac
   else
     _fm_rp_kv_write "$file" "held_required=$(_fm_rp_meta "$file" required)" "held_state=$(_fm_rp_meta "$file" state)" \
       required=1 state=error "proof_hold=$why"
@@ -614,8 +631,35 @@ fm_review_proof_hold() {
 fm_review_proof_release() {
   local file="${1%/}/$2.fix-check"
   [ -n "$(_fm_rp_meta "$file" proof_hold)" ] || return 0
-  _fm_rp_kv_write "$file" "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
-    proof_hold= held_required= held_state=
+  if grep -q '^held_pass_head=' "$file" 2>/dev/null; then
+    _fm_rp_kv_write "$file" "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
+      "pass_head=$(_fm_rp_meta "$file" held_pass_head)" proof_hold= held_required= held_state= held_pass_head=
+  else
+    _fm_rp_kv_write "$file" "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
+      proof_hold= held_required= held_state=
+  fi
+}
+
+# fm_review_proof_pin <state> <id> <reviewed-head>: lift the build's hold, if
+# any, leaving the clean last round's head pinned for the version before
+# ("THE HOLD" above): only when no fix check is required in either record,
+# else this is fm_review_proof_release.
+fm_review_proof_pin() {
+  local file="${1%/}/$2.fix-check" head=$3 hreq hstate hpass
+  if [ -z "$head" ] || [ "$(fm_review_proof_fc_get "$1" "$2" required)" = 1 ] \
+    || [ "$(_fm_rp_fc_raw "${1%/}/$2.fix-check-one" required)" = 1 ]; then
+    fm_review_proof_release "$1" "$2"
+    return
+  fi
+  if [ -n "$(_fm_rp_meta "$file" proof_hold)" ]; then
+    hreq=$(_fm_rp_meta "$file" held_required); hstate=$(_fm_rp_meta "$file" held_state)
+    if grep -q '^held_pass_head=' "$file" 2>/dev/null; then hpass=$(_fm_rp_meta "$file" held_pass_head)
+    else hpass=$(_fm_rp_meta "$file" pass_head); fi
+  else
+    hreq=$(_fm_rp_meta "$file" required); hstate=$(_fm_rp_meta "$file" state); hpass=$(_fm_rp_meta "$file" pass_head)
+  fi
+  _fm_rp_kv_write "$file" "held_required=$hreq" "held_state=$hstate" "held_pass_head=$hpass" \
+    required=1 state=pass "pass_head=$head" "proof_hold=reviewed: the clean last round was judged at $head; the version before merges only that head"
 }
 
 # fm_review_proof_lift <config> <state> <data> <id> <meta> <pr-url>: lift the
@@ -625,6 +669,9 @@ fm_review_proof_release() {
 # is required, the full verdict at the pull request's current head finds
 # every finding Fixed or Accepted with a proven pass recorded for that head.
 # Anything else, a head that cannot be read included, keeps the hold.
+# When nothing is required and the last round was clean, the hold is lifted
+# into a pin of the head that round was judged at (fm_review_proof_pin), and
+# a build with no hold is pinned the same way.
 # With no pull request address the hold is kept before any other check,
 # whether or not a fix check is required, because nothing can then show
 # which head the reviews read: its proof_hold= text says so, and the reason
@@ -632,14 +679,23 @@ fm_review_proof_release() {
 # every other refusal).
 fm_review_proof_lift() {
   local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head
+  local rv
   FM_RP_LIFT_WHY=
-  [ -n "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ] || return 0
+  if [ -z "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ]; then
+    # Nothing to lift; a clean last round judged at a head is still pinned
+    # for the version before ("THE HOLD" above).
+    [ -n "$pr" ] || return 0
+    rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null) || return 0
+    rv=$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)
+    [ -z "$rv" ] || fm_review_proof_pin "$state" "$id" "$rv"
+    return 0
+  fi
   if [ -z "$pr" ]; then
     FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
     fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" || true
     return 1
   fi
-  fm_review_proof_problems "$state" "$data" "$id" "$pr" >/dev/null 2>&1 || return 1
+  rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null) || return 1
   if [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ]; then
     [ -n "$pr" ] || return 1
     if declare -F fm_run_timed >/dev/null; then
@@ -651,7 +707,7 @@ fm_review_proof_lift() {
     fm_review_proof_verdict "$config" "$state" "$data" "$id" "$meta" "$pr" "$head" >/dev/null 2>&1 || return 1
     [ "$(fm_review_proof_fc_get "$state" "$id" state)" = pass ] && [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] || return 1
   fi
-  fm_review_proof_release "$state" "$id"
+  fm_review_proof_pin "$state" "$id" "$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)"
 }
 
 # fm_review_link_report <config> <state> <data> <attempt> <link-json>

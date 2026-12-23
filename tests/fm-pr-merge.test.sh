@@ -3297,6 +3297,55 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# version_before_admits <state> <head>: succeed when the version before
+# (origin/main before review proof) would let task-x1 merge at <head>: its own
+# fix-check gate, copied from its bin/fm-pr-merge.sh, judged on the records
+# alone, with no merge check of this version run first.
+version_before_admits() {
+  local rec="$1/task-x1.fix-check" st ph
+  [ ! -f "$1/task-x1.fix-check-one" ] || grep -qx 'required=1' "$rec" 2>/dev/null || rec="$1/task-x1.fix-check-one"
+  [ -f "$rec" ] && grep -qx 'required=1' "$rec" || return 0
+  st=$(sed -n 's/^state=//p' "$rec" | head -n 1)
+  ph=$(sed -n 's/^pass_head=//p' "$rec" | head -n 1)
+  [ "$st" = pass ] && [ "$ph" = "$2" ]
+}
+
+# A home rolled back to the version before never lands a fix-check pass this
+# version has not judged in full, nor a push made after a clean handover.
+test_version_before_reads_no_unjudged_pass() {
+  local case_dir head head2 rc
+  # A fix check passes: until a merge check of this version judges the full
+  # verdict, the version before reads no pass.
+  case_dir=$(fix_case rollback-pass conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the check did not run"
+  assert_equals pass "$(sed -n 's/^held_state=//p' "$case_dir/state/task-x1.fix-check")" "this version reads the pass behind the hold"
+  version_before_admits "$case_dir/state" "$head" && fail "pass: the version before lands a pass no merge check judged"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "pass: this version's merge check judges it and merges: $(cat "$case_dir/merge.err")"
+  version_before_admits "$case_dir/state" "$head" || fail "pass: once judged, the version before reads the pass at its head"
+
+  # A clean round handed over, then a push: the version before lands only the
+  # head that round was judged at.
+  case_dir=$(review_link_case rollback-clean)
+  head=$(cat "$case_dir/github-head")
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  review_round_line "$case_dir" rev-1@s1 1
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "clean: the handover failed"
+  printf 'unreviewed\n' > "$case_dir/wt/late.txt"
+  git -C "$case_dir/wt" add late.txt
+  git -C "$case_dir/wt" commit -q -m 'a push after the clean handover'
+  head2=$(git -C "$case_dir/wt" rev-parse HEAD)
+  version_before_admits "$case_dir/state" "$head2" && fail "clean: the version before lands a push no review read"
+  version_before_admits "$case_dir/state" "$head" || fail "clean: the version before still lands the head the clean round was judged at"
+  # This version reads no fix check required from the pin.
+  add_gh_mocks "$case_dir" "$head"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "clean: this version merges the judged head: $(cat "$case_dir/merge.err")"
+  pass "the version before reads no fix-check pass until this version judged it, and lands only the head a clean round was judged at"
+}
+
 # A clean last round is proven only for the head its judgment read on the
 # forge: a push between that judgment and the forge's mergeability read leaves
 # the merge refused, never bound to the newer, unreviewed head.
@@ -7540,6 +7589,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_version_before_reads_no_unjudged_pass
 test_clean_review_binds_its_head
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
