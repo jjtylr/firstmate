@@ -71,9 +71,16 @@
 #   appends one `check: claude-limits` wake (key claude-limits:<kind>:<episode>,
 #   skipped while that key is still queued). Nothing is said for an unknown
 #   reading, a moved reset, or another refused start in the same episode.
+#   An episode also closes, whatever the readings say, on the first tick under
+#   a rule that lets no low reading hold (holds=no), so a wait the rule lifted
+#   never outlives it and the next low after that rule ends opens a new
+#   episode with its own open notice. When that episode's open notice was never
+#   handed over (notice_state pending), its notice_state becomes superseded and
+#   no close notice is made: the captain hears of neither; firstmate still gets
+#   the close wake.
 #   notice_state records the delivery: pending until handed over, then what
 #   `notice --key` printed (queued, sent, refused <why>, or unsent <why> for a
-#   home with no config/bridge-chat). While it reads pending or queued every
+#   home with no config/bridge-chat), or superseded (above). While it reads pending or queued every
 #   tick hands the notice over again, before next_check_at too (the one thing
 #   an early tick does; it writes nothing then), which restarts a sender that
 #   gave up after 30 minutes of failure; the key keeps it from being queued
@@ -371,7 +378,7 @@ code=$(git -C "$FM_ROOT" rev-parse --short=12 HEAD 2>/dev/null) || code=
 
 gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$readings" \
   --argjson pa "$previous_accounts" --argjson now "$NOW" --arg key "$RULE_KEY" --argjson redecide "$REDECIDE" \
-  --argjson rule "$published_rule" --arg code "$code" \
+  --argjson rule "$published_rule" --arg code "$code" --argjson holds "$(jq '.holds' <<< "$RULE")" \
   --argjson recheck "$RECHECK" --argjson after "$AFTER_RESET" '
   def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
     elif type == "number" then . else null end;
@@ -392,7 +399,7 @@ gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$rea
      ([$accounts[] | select(.evidence == "fresh" and .remaining == $d.best) | .id] | first) else null end),
    accounts: $accounts,
    low_since: (if $d.state == "low" then ($low_since // $now)
-               elif $d.state == "ok" then null
+               elif $d.state == "ok" or $holds == false then null
                else $low_since end),
    next_check_at: (if $redecide == 1 then $prev.next_check_at else $next end),
    checked_at: (if $redecide == 1 then $prev.checked_at else $now end),
@@ -407,12 +414,30 @@ gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$rea
 ')
 
 # Opening and closing an episode: one immutable notice each.
-transition=$(jq -r --argjson prev "$PREV" '
+# A rule that lets no low reading hold closes an open episode whatever the
+# readings say, so a wait the rule lifted never outlives it.
+transition=$(jq -r --argjson prev "$PREV" --argjson rule "$RULE" '
   ([$prev.low_since | numbers] | length > 0) as $open |
   if .state == "low" and ($open | not) then "open"
-  elif .state == "ok" and $open then "close"
+  elif (.state == "ok" or $rule.holds == false) and $open then "close"
   else "" end' <<< "$gate")
-if [ -n "$transition" ]; then
+# An open notice never handed over is superseded by its episode's close: the
+# wait it would announce is already over, so neither goes to the chat.
+superseded=0
+if [ "$transition" = close ] && jq -e '.episode as $e | .notice.kind == "open" and .notice_state == "pending"
+    and (.notice.key | endswith(":\($e):open"))' <<< "$gate" >/dev/null 2>&1; then
+  superseded=1
+fi
+if [ "$superseded" -eq 1 ]; then
+  gate=$(jq -c '.notice_state = "superseded"' <<< "$gate")
+  episode=$(jq -r '.episode' <<< "$gate")
+  wake_key="claude-limits:close:$episode"
+  if ! fm_wake_queued_keys check 2>/dev/null | grep -Fxq -- "$wake_key"; then
+    fm_wake_append check "$wake_key" \
+      "check: claude-limits back: Claude starts may go again before the wait notice reached the chat, so the captain is told nothing" \
+      2>/dev/null || true
+  fi
+elif [ -n "$transition" ]; then
   home=$(home_name)
   episode=$(jq -r '.episode' <<< "$gate")
   if [ "$transition" = open ]; then

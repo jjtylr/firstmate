@@ -3127,6 +3127,7 @@ It applies only while `from` is at or before now and `until` is after now, so at
 The window may be at most 31 days.
 A file with a missing, repeated or unknown key, a malformed value, or an `until` that is not after `from` is not used: the standing rule applies and firstmate gets one notification per distinct file.
 While `holds=no` is in force, a low reading alone holds nothing anywhere: no fresh start, relaunch, next session or picked account waits, and no wait notice or account-low notification is sent.
+A wait already under way when such a rule takes effect ends with it, even when its readings have since aged out: the captain gets one message that builds may start again, or none at all when the wait message had not yet gone out, and the next low reading after the rule ends starts a new wait with its own message.
 Every reader (the tick, `bin/fm-spawn.sh`, `bin/fm-control.sh`, the session runner and `bin/fm-moves.sh`) applies the rule in force at its own clock, so a start just after `until` already gets the standing rule's answer before the next tick.
 `fm_claude_limits_rule` in `bin/fm-claude-limits-lib.sh` owns the exact validation and the rule object.
 

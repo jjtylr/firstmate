@@ -1424,6 +1424,73 @@ test_installing_an_exception_lifts_a_low_gate_once() {
   pass "installing an exception closes a low episode with one notice and no new reading"
 }
 
+# chat_down <home>: the chat sink cannot be started, so every notice stays
+# pending; chat_up undoes it. Each hand-over attempt is logged.
+chat_down() {
+  printf '#!/bin/sh\necho "$*" >> "%s/handovers"\nexit 1\n' "$1" > "$1/fakebin/python3"
+  chmod +x "$1/fakebin/python3"
+}
+handovers() { [ -f "$H/handovers" ] && wc -l < "$H/handovers" | tr -d ' ' || echo 0; }
+
+test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice() {
+  local until=$((NOW + 86400)) before
+  new_home rule-lifts-aged
+  chat_down "$H"
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals low "$(gate_field state)" "the standing rule holds fresh 8%"
+  assert_equals pending "$(gate_field notice_state)" "the open notice could not be handed over"
+  # The next read fails, so the episode stays open on readings that age out.
+  rm -f "$A/quota.json" "$B/quota.json"
+  tick $((NOW + 900)) || fail "the tick should run"
+  assert_equals unknown "$(gate_field state)" "no fresh reading is unknown"
+  assert_equals 1 "$(gate_field episode)" "the episode stays open"
+  exception "$(iso $((NOW + 1000)))" "$(iso "$until")" 1 no
+  before=$(handovers)
+  tick $((NOW + 1000)) || fail "the tick under the new rule should run"
+  assert_equals unknown "$(gate_field state)" "the readings are still unknown"
+  assert_equals null "$(gate_field low_since)" "but the rule lifted the wait, so the episode closes"
+  assert_equals open "$(jq -r .notice.kind "$H/state/claude-limits.json")" "no close notice is made"
+  assert_equals superseded "$(gate_field notice_state)" "the open notice is superseded"
+  assert_equals "$before" "$(handovers)" "and is never handed to the chat"
+  case "$(gate $((NOW + 1000)))" in low*) fail "starts go under the rule" ;; esac
+  # A restart, and later ticks under the rule, say nothing more.
+  tick $((NOW + 1060)) || fail "a fresh tick should run"
+  tick $((NOW + 1900)) || fail "a later tick should run"
+  assert_equals "$before" "$(handovers)" "nothing is handed over after a restart"
+  assert_equals superseded "$(gate_field notice_state)" "and the record stays superseded"
+  assert_equals 2 "$(notice_wakes)" "firstmate had one open and one close wake"
+  # At the rule's end a fresh low opens a new episode with its own open notice.
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  rm -f "$H/fakebin/python3"
+  tick "$until" || fail "the tick at until should run"
+  assert_equals low "$(gate_field state)" "after the end fresh 8% holds"
+  assert_equals 2 "$(gate_field episode)" "in a new episode"
+  assert_equals open "$(jq -r .notice.kind "$H/state/claude-limits.json")" "with its own open notice"
+  assert_contains "$(gate_field notice.key)" ":2:open" "keyed to the new episode"
+  assert_not_contains "$(gate_field notice_state)" "pending" "and handed over: $(gate_field notice_state)"
+  pass "a wait the rule lifts closes though its readings aged out, its undelivered notice never goes out, and the next low after the rule opens anew"
+}
+
+test_a_wait_the_rule_lifts_after_its_notice_went_out_is_closed_once() {
+  new_home rule-lifts-told
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  assert_contains "$(gate_field notice_state)" "unsent" "a home with no chat records its open notice as handed over"
+  rm -f "$A/quota.json" "$B/quota.json"
+  tick $((NOW + 900)) || fail "the tick should run"
+  exception "$(iso $((NOW + 1000)))" "$(iso $((NOW + 86400)))" 1 no
+  tick $((NOW + 1000)) || fail "the tick under the new rule should run"
+  assert_equals close "$(jq -r .notice.kind "$H/state/claude-limits.json")" "an open notice that went out gets its close notice"
+  assert_contains "$(jq -r .notice.text "$H/state/claude-limits.json")" "a temporary rule lets them start" "naming the rule"
+  tick $((NOW + 1060)) || fail "a fresh tick should run"
+  assert_equals 2 "$(notice_wakes)" "once"
+  pass "a told wait the rule lifts is closed with one notice, though its readings aged out"
+}
+
 test_a_faulty_rule_file_wakes_firstmate_once_per_content() {
   new_home rule-fault
   reading "$A" 40 "$LATER"
@@ -1812,6 +1879,8 @@ test_a_low_gate_ages_with_its_readings_when_the_tick_stops
 test_a_picked_account_with_an_unfinished_sign_in_check_never_holds
 test_a_reading_is_timed_by_its_provider_snapshot
 test_installing_an_exception_lifts_a_low_gate_once
+test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice
+test_a_wait_the_rule_lifts_after_its_notice_went_out_is_closed_once
 test_a_faulty_rule_file_wakes_firstmate_once_per_content
 test_the_tick_publishes_the_rule_each_account_and_the_code
 test_each_evidence_class_is_told_apart_from_zero
