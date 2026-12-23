@@ -69,7 +69,9 @@ write_brief() {  # <home> <id> <spec or empty> [review-of]
 }
 
 make_home() {  # <home>
-  mkdir -p "$1/state" "$1/config" "$1/data" "$1/projects"
+  mkdir -p "$1/state" "$1/config" "$1/data" "$1/projects" "$1/bin"
+  # The home's installed version is this one (a home's checkout carries its bin/).
+  ln -s "$ROOT/bin/fm-moves.sh" "$1/bin/fm-moves.sh"
   touch "$1/state/.last-watcher-beat" "$1/config/quiet-empty-recovery"
   printf 'codex\n' > "$1/config/crew-harness"
   printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$1/data/backlog.md"

@@ -63,6 +63,10 @@ setup() {  # <case>
   ROOTH="$TMP_ROOT/$1/root"
   MATE="$TMP_ROOT/$1/mate"
   mkdir -p "$ROOTH"/{state,config,data/"$TASK"} "$MATE"/{state,config,data}
+  # Each home's installed version is this one (a home's checkout carries its bin/).
+  mkdir -p "$ROOTH/bin" "$MATE/bin"
+  ln -s "$ROOT/bin/fm-moves.sh" "$ROOTH/bin/fm-moves.sh"
+  ln -s "$ROOT/bin/fm-moves.sh" "$MATE/bin/fm-moves.sh"
   rules "$ROOTH"
   rules "$MATE"
   printf -- '- mate - Tracks widgets. (home: %s; scope: Widgets; projects: widgets; added 2026-12-01)\n' "$MATE" > "$ROOTH/data/secondmates.md"
@@ -1001,6 +1005,106 @@ test_a_bridge_resume_in_the_tracking_home_starts_nothing_there() {
   pass "a Bridge Resume in the tracking home never makes it a second builder, and the same-home start is unchanged"
 }
 
+# Review round 2, finding 1: the launch checks the body's checksum against the
+# signed and delivered one, not its edit history. An edit left in place
+# refuses; the same edit put back is the signed body and launches.
+test_an_edit_put_back_is_the_signed_body() {
+  local out signed copy
+  setup putback
+  reserve_both
+  choose mv-l level standard
+  issue '["spec","build"]' "The signed body." open 2026-12-23T01:00:00Z
+  mv_ "$MATE" forward || fail "forward failed"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "the Release is delivered and acknowledged"
+  signed=$(printf '%s' "The signed body." | shasum -a 256 | awk '{print $1}')
+  # Edited after delivery and left in place.
+  issue '["spec","build"]' "The signed body, edited." open 2026-12-23T01:00:00Z 2026-12-23T02:00:00Z
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "an edit left in place refuses the launch"
+  assert_contains "$out" "body has changed since the release" "with its reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  # The same edit put back, byte for byte (the issue now shows a later edit).
+  issue '["spec","build"]' "The signed body." open 2026-12-23T01:00:00Z 2026-12-23T03:00:00Z
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=0" "the edit put back launches: $out"
+  assert_present "$ROOTH/state/$TASK.meta" "with a task record"
+  copy=$(find "$ROOTH/data/$TASK/spec" -maxdepth 1 -name '[0-9]*.json' | sort -V | tail -1)
+  [ -n "$copy" ] || fail "the launch kept no copy of the body it launched"
+  assert_equals "The signed body." "$(jq -j .body "$copy")" "the launched body is the signed body"
+  assert_equals "$signed" "$(jq -j .body "$copy" | shasum -a 256 | awk '{print $1}')" "the launched body's sha256 is the signed one"
+  assert_equals "$signed" "$(receipt "$ROOTH" .release.body_sha256)" "so is the delivered receipt's"
+  assert_equals "$signed" "$(res_field "$MATE" .release.body_sha256)" "and the tracking home's bound Release"
+  pass "the launch judges the body by its checksum: an edit left in place refuses, the same edit put back launches on the signed body"
+}
+
+# Review round 2, finding 2: with no readable record here and no spec named,
+# the guard looks the task up in every local home's reservations.
+test_a_lost_record_and_no_spec_still_finds_the_reservation() {
+  local out
+  setup lostnospec
+  reserve_both
+  choose mv-l level standard
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  # The brief names no spec and the launch says --spec none.
+  printf "# Task\n## Captain's intent\nBuild the widgets.\n\n## Firstmate spec\nNo spec.\n" > "$ROOTH/data/$TASK/brief.md"
+  rm -f "$ROOTH/state/moves.json"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "the reserved task with no record here and no spec is refused"
+  assert_contains "$out" "reserves task $TASK for this home" "with the missing fact"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  # An unreserved task in the same state launches as before.
+  mkdir -p "$ROOTH/data/plain-task"
+  printf "# Task\n## Captain's intent\nBuild something else.\n\n## Firstmate spec\nNo spec.\n" > "$ROOTH/data/plain-task/brief.md"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" plain-task)
+  assert_contains "$out" "rc=0" "an unreserved task in the same state launches: $out"
+  # A reservation record that cannot be read counts as a match.
+  rm -f "$ROOTH/state/plain-task.meta"
+  : > "$FAKEBIN/.spawn-window"
+  printf 'not json' > "$MATE/state/moves.json"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "with the tracking home's record unreadable the task is refused"
+  assert_contains "$out" "cannot be read" "with that fact"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  pass "a lost record and no spec still find the task's reservation, an unreadable one refuses, and an unreserved task launches"
+}
+
+# Review round 2, finding 5: a reservation is made and accepted only for a
+# building home whose installed version can check it.
+test_reserve_and_accept_need_a_building_home_that_checks_reservations() {
+  local out base
+  setup readerver
+  base=$(git -C "$ROOT" merge-base HEAD origin/main 2>/dev/null || git -C "$ROOT" merge-base HEAD main 2>/dev/null) \
+    || fail "the version before cannot be found in this clone"
+  rm -f "$ROOTH/bin/fm-moves.sh"
+  git -C "$ROOT" show "$base:bin/fm-moves.sh" > "$ROOTH/bin/fm-moves.sh" || fail "could not read the version before"
+  out=$(mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "reserve refuses a building home on the version before"
+  assert_contains "$out" "cannot check a reservation" "with its reason"
+  assert_equals null "$(jq -r --arg s "$SPEC" '(.reservations // {})[$s]' "$MATE/state/moves.json" 2>/dev/null || echo null)" "and records none"
+  out=$(mv_ "$ROOTH" accept "$SPEC" --tracker "$MATE" --task "$TASK" --repo acme/tool 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "accept refuses in a building home on the version before"
+  assert_contains "$out" "cannot check a reservation" "with its reason"
+  # A version that cannot be read counts as too old.
+  chmod 000 "$ROOTH/bin/fm-moves.sh"
+  out=$(mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "reserve refuses a building home whose version cannot be read"
+  assert_contains "$out" "cannot be read" "with its reason"
+  rm -f "$ROOTH/bin/fm-moves.sh"
+  out=$(mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "and one with no installed version to read"
+  out=$(mv_ "$ROOTH" accept "$SPEC" --tracker "$MATE" --task "$TASK" --repo acme/tool 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "so does accept"
+  # The current version.
+  ln -s "$ROOT/bin/fm-moves.sh" "$ROOTH/bin/fm-moves.sh"
+  reserve_both
+  assert_equals pending "$(res_field "$MATE" .state)" "on the current version the reservation is made"
+  assert_equals "$TASK" "$(jq -r --arg s "$SPEC" '.accepts[$s].task' "$ROOTH/state/moves.json")" "and accepted"
+  pass "reserve and accept refuse a building home whose installed version is older or cannot be read, and work on the current one"
+}
+
 fm_test_run \
   test_release_delivers_both_choices_once_and_is_acknowledged \
   test_the_watcher_command_receives_at_launch_without_a_separate_pass \
@@ -1026,4 +1130,7 @@ fm_test_run \
   test_issue_text_a_note_or_an_ordinary_hold_grants_nothing \
   test_later_moves_and_holds_arrive_in_order \
   test_the_actual_start_and_relaunch_refuse_without_the_release \
-  test_a_bridge_resume_in_the_tracking_home_starts_nothing_there
+  test_a_bridge_resume_in_the_tracking_home_starts_nothing_there \
+  test_an_edit_put_back_is_the_signed_body \
+  test_a_lost_record_and_no_spec_still_finds_the_reservation \
+  test_reserve_and_accept_need_a_building_home_that_checks_reservations
