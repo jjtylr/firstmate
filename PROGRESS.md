@@ -21,6 +21,19 @@ Do not touch `bin/fm-session-runner-lib.sh`, `bin/fm-bridge-hold-note.sh` or `bi
 - The outcome store validator (`last_seq` in `bin/fm-branch-outcome.sh`) accepts only three exact key sets, so the previous version would refuse the whole store if a row gained a field.
   Any binding between an outcome and the alerts it covers therefore must NOT be a new field on outcome rows.
 
+## Quick-check gaps
+
+- [x] G1. The ship and scout brief test now also asserts each brief has dropped the old append recipe: no `>> '<task>.status'` append, no ledger or doorbell call, and no `echo` recipe line.
+- [x] G2. New `tests/fm-spawn-compact-adviser-disable.test.sh` case: a real ship and scout spawn of a scaffolded brief starts an agent that runs the brief's own status command with only the environment the launch gives it; the agent sees the task id and the task record's launch token, and the line is written.
+- [x] G3. The decision test now refuses `resolved --key apx` and a keyless `resolved` while a different decision (`api`) is open, and that decision stays open.
+- [x] G4. A completion now leaves a supervisor-raised decision open, and the test checks it after a successful `done`.
+  This needed a fold change, not only a test: `bin/fm-classify-lib.sh` folded a ship or scout's `done`/`failed` as clearing every open decision, supervisor-raised ones included, which contradicts "a completion never closes another decision".
+  The fold now clears only the task's own decisions (`_fm_decision_key_own`), in both the whole-file and the line-by-line fold, and the cursor fold version moves to 10 so cursors folded under the old rule are rebuilt.
+  New `tests/fm-classify-decision-key.test.sh` case covers both folds and the per-key reader; `docs/fleet-ledger.md` says the same.
+  Rollback: the previous version reads the same status file and simply clears the supervisor decision on completion as it always did; a version-10 cursor does not match its version 9, so it rebuilds.
+- [x] G5. New `tests/fm-task-status.test.sh` case runs the real watcher (`bin/fm-watch.sh`) after a status whose ledger and doorbell calls both failed: it wakes once naming the status, records the line once in the ledger, and a later watcher round neither wakes again nor records it twice.
+- [x] G6. New `tests/fm-task-status.test.sh` case unpacks the previous version's `bin/` (the merge base with `origin/main`), scaffolds a brief with it, runs that brief's own append recipe as written, and checks the lines read as the same open decision the status command then sees and resolves.
+
 ## Plan
 
 ### 1. Short status command for new launch briefs

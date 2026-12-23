@@ -296,8 +296,43 @@ test_in_memory_fold_matches_the_text_set_fold() {
   pass "the in-memory whole-file fold matches the text-set fold in membership and order"
 }
 
+# A ship or scout completion closes only the decisions the task raised itself:
+# a decision a supervisor raised about the task (a reserved namespace) stays
+# open across done or failed, in both folds and in the per-key reader.
+test_completion_keeps_supervisor_raised_decisions() {
+  local dir f kind terminal acc line
+  dir=$(case_dir completion-keeps-supervisor)
+  f="$dir/task.status"
+  for kind in ship scout; do
+    printf 'kind=%s\n' "$kind" > "$dir/task.meta"
+    for terminal in 'done' failed; do
+      {
+        printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n'
+        printf 'blocked [key=remote-reply-continuity-m1]: mirror broke\n'
+        printf 'needs-decision [key=api]: REST or RPC\n'
+        printf 'blocked: need a login\n'
+        printf '%s: finished\n' "$terminal"
+      } > "$f"
+      [ "$(status_open_decisions "$f" "$kind" | cut -f1 | tr '\n' ' ')" = "pending-reply-r1 remote-reply-continuity-m1 " ] \
+        || fail "$kind $terminal: the whole-file fold must keep only the supervisor-raised decisions"
+      acc=''
+      while IFS= read -r line || [ -n "$line" ]; do
+        _fm_decision_fold_line "$acc" "$line" resolved captain-held "$kind" '' acc
+      done < "$f"
+      [ "$(printf '%s\n' "$acc" | cut -f1 | tr '\n' ' ')" = "pending-reply-r1 remote-reply-continuity-m1 " ] \
+        || fail "$kind $terminal: the text-set fold must keep only the supervisor-raised decisions"
+      [ "$(status_key_closing_verb "$f" pending-reply-r1)" = needs-decision ] \
+        || fail "$kind $terminal: the per-key reader must still see the supervisor decision open"
+      [ "$(status_key_closing_verb "$f" api)" = "$terminal" ] \
+        || fail "$kind $terminal: the task's own decision must read as closed by the completion"
+    done
+  done
+  pass "a ship or scout completion closes only its own decisions and keeps supervisor-raised ones open"
+}
+
 test_in_memory_fold_matches_the_text_set_fold
 test_stated_key_is_honored_in_both_positions
+test_completion_keeps_supervisor_raised_decisions
 test_bare_keyless_line_still_folds_to_default
 test_resolution_closes_across_positions
 test_blocked_is_position_tolerant_like_needs_decision

@@ -39,11 +39,13 @@
 #     character is refused, so a note can never inject a second status line,
 #     and a note may not open with "[" so it cannot pose as a head tag.
 #   - done and failed never close another decision. bin/fm-classify-lib.sh folds
-#     a ship or scout's done or failed as clearing every open decision, and
-#     that meaning stays for every reader; this command instead refuses done
-#     or failed while a decision the task raised itself is still open, naming
-#     each key. A decision a supervisor raised about the task (its reserved
-#     namespaces) is not the worker's to close and does not block completion.
+#     a ship or scout's done or failed as clearing the task's own open
+#     decisions, and that meaning stays for every reader (an older brief's
+#     line included); this command instead refuses done or failed while a
+#     decision the task raised itself is still open, naming each key. A
+#     decision a supervisor raised about the task (its reserved namespaces) is
+#     not the worker's to close, does not block completion, and stays open
+#     after it.
 #
 # The appended line is the record. After it is written the command runs the
 # same opt-in notifications the recipe runs: the fleet ledger's `appended`
