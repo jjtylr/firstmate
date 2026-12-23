@@ -632,12 +632,17 @@ function makeOffer(message, projects = [approvedProject], heartbeat = false, eli
   };
   return offer;
 }
+// Each dispatched wake is a new alert, as a real queue row always is (its
+// epoch and sequence differ): the epoch advances per dispatch, so a report on
+// an earlier wake never reads as having answered this one.
+let dispatchEpoch = 0;
 function dispatch(message, projects, heartbeat, eligible) {
   const offer = makeOffer(message, projects, heartbeat, eligible);
   if (offer.eligible) {
+    dispatchEpoch += 1;
     const row = offer.heartbeat
-      ? "1\t1\theartbeat\theartbeat\theartbeat\n"
-      : `1\t1\tsignal\tbranch-driver.status\t${message}\n`;
+      ? `${dispatchEpoch}\t1\theartbeat\theartbeat\theartbeat\n`
+      : `${dispatchEpoch}\t1\tsignal\tbranch-driver.status\t${message}\n`;
     writeFileSync(`${home}/state/.wake-queue`, row);
   }
   bus.emit("fm-branch-supervision:dispatch", offer);
@@ -797,7 +802,7 @@ if (captainRecord.summary !== "PR https://example.com/pr/9 checks green, ready f
 const rows = readFileSync(`${home}/state/branch-outcomes.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 if (rows.length !== 3) throw new Error(`expected 3 store rows, got ${rows.length}`);
 if (rows[0].verdict !== "routine" || rows[2].verdict !== "captain") throw new Error("store verdicts out of order");
-if (rows[0].wake !== "signal: working") throw new Error("store lost the wake reason");
+if (!/^signal: working \[report=[0-9a-f]{32}\]$/.test(rows[0].wake)) throw new Error("store lost the wake reason");
 if (outcomeScript(["unread"]) !== "") throw new Error("merged outcomes were not marked read");
 
 // 5. Main-side surfaces: the on-demand store reader tool and the merge-note

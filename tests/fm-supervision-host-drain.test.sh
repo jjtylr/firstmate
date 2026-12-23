@@ -70,7 +70,7 @@ test_report_surface_enforces_actor_turn_and_scope() {
   assert_contains "$out" "recorded seq 1 [captain] as report " "the report must name its store sequence and report id"
   assert_contains "$out" "add --report " "the report must say to name its id in the acknowledgement"
   assert_grep '"task":"alpha"' "$state/branch-outcomes.jsonl" "the outcome store did not receive the report"
-  assert_grep '"wake":"signal: alpha.status"' "$state/branch-outcomes.jsonl" "the report did not default its wake to the turn's wake"
+  assert_grep '"wake":"signal: alpha.status [report=' "$state/branch-outcomes.jsonl" "the report did not default its wake to the turn's wake, tagged with its report id"
   [ "$(cat "$state/.supervision-host-receipts")" = "$(printf 't1\t1\tcaptain\talpha')" ] \
     || fail "the host receipt was not written: $(cat "$state/.supervision-host-receipts")"
   local wake_queue_before
@@ -79,7 +79,7 @@ test_report_surface_enforces_actor_turn_and_scope() {
     --task alpha --verdict routine --summary 'still busy, nothing new, no action taken' --silent true 2>&1); rc=$?
   expect_code 0 "$rc" "a task-level routine no-change outcome may be silent"
   assert_contains "$out" "silent outcome remains in the outcome store" "silent task outcome response lost its durability note"
-  assert_grep '"task":"alpha","wake":"signal: alpha.status","verdict":"routine","summary":"still busy, nothing new, no action taken","silent":true' \
+  assert_re '"task":"alpha","wake":"signal: alpha.status \[report=[0-9a-f]{32}\]","verdict":"routine","summary":"still busy, nothing new, no action taken","silent":true' \
     "$state/branch-outcomes.jsonl" "the silent task outcome was not stored"
   [ "$(cat "$state/.wake-queue" 2>/dev/null || true)" = "$wake_queue_before" ] \
     || fail "a silent task outcome queued a captain notification"
@@ -138,7 +138,7 @@ test_report_after_the_return_is_queued_for_main() {
     --task alpha --verdict routine --summary 'still building; nothing new has happened; no action was taken' --silent true 2>&1); rc=$?
   expect_code 0 "$rc" "a silent report after the return must be recorded"
   assert_contains "$out" "silent outcome remains in the outcome store" "the post-return silent report lost its durability note"
-  assert_grep '"task":"alpha","wake":"signal: alpha.status","verdict":"routine","summary":"still building; nothing new has happened; no action was taken","silent":true' \
+  assert_re '"task":"alpha","wake":"signal: alpha.status \[report=[0-9a-f]{32}\]","verdict":"routine","summary":"still building; nothing new has happened; no action was taken","silent":true' \
     "$state/branch-outcomes.jsonl" "the post-return silent outcome was not retained"
   [ "$(cat "$state/.wake-queue")" = "$queue_before" ] || fail "a silent report after the return queued another check wake"
   drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" 2>&1)

@@ -11,7 +11,7 @@ Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix che
 Nothing that passed on PR 128 or PR 132 counts here until it passes on this branch.
 
 - [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
-- [ ] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
+- [x] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
 - [ ] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
 - [ ] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
 - [ ] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
@@ -174,7 +174,11 @@ Item 2, as built (session 4, claude-opus-5-5):
   The branch's printed acknowledgement adds `--report <id>` for every report already covering a presented row (a turn that reported and stopped before acknowledging).
   Pruning (`fm_wake_report_prune_locked`) runs at the end of every branch acknowledgement.
 - Left for item 3 (removed from what PR 132 carried): the drain's `REPORTED` and `UNCERTAIN REPORT` lines, the finisher, the host's `record_replayed_receipts`, Pi's replay-only acceptance, the lease guard's `acted` records, and the replay test cases (host and Pi).
-- Tests: see the session's results below.
+- Fixture change: `tests/fm-pi-branch-extension.test.sh`'s `dispatch` helper wrote the byte-identical row `1<TAB>1<TAB>signal...` for every wake, so a second wake was the same whole row an earlier report had answered and reserve correctly refused it as a replay. It now advances the row's epoch per dispatch (sequence stays 1), as real rows always differ. Two other assertions pinned the untagged wake text (`"wake":"signal: working"`, `"wake":"signal: alpha.status"`) and now expect the `[report=<id>]` tag.
+- Test helpers: `fm_test_report_branch_grant` reserves, saves and covers through the real script and prints the id; `fm_test_ack_reports <state>` prints `--report <id>` for each reservation; the host stub names the ids its turn's reports printed.
+- Tests run on Stojack (bash 5.3.20), logs under `data/ripplez-1269-report-id/s4/` in the firstmate home, all pass:
+  `tests/fm-wake-report-before-ack.test.sh` whole (15 cases, run1); `tests/fm-supervision-host-drain.test.sh` whole and `tests/fm-supervision-host.test.sh` whole (29, run3); `tests/fm-pi-branch-extension.test.sh` whole (run4, includes `test_pi_branch_acknowledgement_requires_a_saved_report` and `test_pi_branch_two_alerts_and_a_failed_report`); the changed cases of `tests/fm-wake-queue.test.sh` (eight branch acknowledgement cases), `tests/fm-wake-drain-outcome-backstop.test.sh` and `tests/fm-inactive-reconcile.test.sh` (run2).
+- What failed first: run2's host suite timed out once waiting for a host to stop on TERM while Stojack ran far over its load limit; the whole file passed on run3 with no change. Run2/run3 found the two wake-text assertions and the Pi fixture above.
 
 ### 3. Interrupt and replay finish once, by report id; old and new paths compared
 
@@ -286,6 +290,7 @@ Filled in by item 3.
 - Session 1 (plan only, claude-opus-5-5 medium): read the spec, ruling 39856, the failed check of PR 132, ruling 39290, and PR 132's code at 875718f9 (grant, wake library, drain, report surfaces, Pi extension, dispatch, lease guard); wrote this plan. No item built.
 - Session 2 (plan only, claude-opus-5-5 medium): added the `Test:` lines items 3 and 4 lacked. No item built.
 - Session 3 (claude-opus-5-5 medium): built item 1; it passes (see "Item 1, as built").
+- Session 4 (claude-opus-5-5 medium): built item 2; it passes (see "Item 2, as built").
 
 ## Last good commit
 
