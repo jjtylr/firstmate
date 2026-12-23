@@ -104,6 +104,10 @@ review() {  # <home> <finding>...
   printf -- '- %s\n' "$@" > "$home/findings.md"
   in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" 2>&1
 }
+clean_review() {  # <home>: a round with nothing to fix
+  printf 'No findings.\n' > "$1/findings.md"
+  in_home "$1" fm-session-runner.sh review w1 "$1/findings.md" 2>&1
+}
 merge() {  # <home> [pr-url] [forge merge flags...]
   local home=$1 url=${2:-$PR}
   shift $(( $# > 2 ? 2 : $# ))
@@ -437,20 +441,23 @@ test_heavy_applies_until_the_issue_is_closed_and_again_once_reopened() {
   pass "a heavy spec needs its proofs for as long as its issue is not closed"
 }
 
-test_round_one_asks_for_a_check_only_where_a_reviewer_resolves() {
+test_round_one_critical_waits_for_a_check_or_a_second_round() {
   local home out
   home=$(level_home no-reviewer)
   rm -f "$home/config/crew-dispatch.json"
   out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
   assert_contains "$out" 'no reviewer for a fix check' "the handover says what is not checked"
+  assert_contains "$out" 'need a second round before the pull request merges' "and that a second round is what clears it"
   fix "$home"
-  out=$(merge "$home") || fail "a home with no reviewer was left with a merge nothing can clear: $out"
+  out=$(merge "$home") && fail "a round-one critical fix with no reviewer merged with neither a check nor a second round: $out"
+  out=$(clean_review "$home") || fail "round two was refused: $out"
+  out=$(merge "$home") || fail "a second round did not clear the merge: $out"
   # The builder's family comes from its harness when no rule lists its model.
   home=$(level_home reviewer)
   sed -i.bak 's/^model=.*/model=claude-unlisted/' "$home/state/w1.meta"
   review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
   merge "$home" >/dev/null && fail "a home with a reviewer skipped the check"
-  pass "round one's critical fix is asked to pass a check only in a home that can run one"
+  pass "round one's critical fix waits for a fix check where a reviewer resolves, else for a second round"
 }
 
 test_a_failed_round_one_check_can_be_picked_up_by_the_version_before() {
@@ -504,7 +511,9 @@ test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
   out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
   assert_contains "$out" 'no reviewer for a fix check (its program pi-signed is not installed' "the handover names the missing program"
   fix "$home"
-  out=$(merge "$home") || fail "a home without the reviewer's program was left with a merge nothing can clear: $out"
+  merge "$home" >/dev/null && fail "a home without the reviewer's program merged with neither a check nor a second round"
+  clean_review "$home" >/dev/null || fail "round two was refused"
+  out=$(merge "$home") || fail "a second round did not clear the merge: $out"
   # A build's copy that cannot be entered does not show the program is missing.
   home=$(level_home no-copy)
   sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
@@ -520,7 +529,7 @@ test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
   fix "$home"
   in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 && fail "a failing reviewer passed the check"
   merge "$home" >/dev/null && fail "a reviewer that fails when run let the merge through"
-  pass "a review rule whose program is missing asks for no check; one that fails when run still does"
+  pass "a review rule whose program is missing leaves a second round to clear the merge; one that fails when run still holds it"
 }
 
 test_the_program_is_looked_up_where_the_check_runs() {
@@ -554,7 +563,9 @@ test_the_program_is_looked_up_where_the_check_runs() {
   out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
   assert_contains "$out" 'its program pi-signed is not installed' "round one counts it as missing"
   fix "$home"
-  merge "$home" >/dev/null || fail "round one asked for a check that cannot run"
+  merge "$home" >/dev/null && fail "round one's critical fix merged with neither a check nor a second round"
+  clean_review "$home" >/dev/null || fail "round two was refused"
+  merge "$home" >/dev/null || fail "a second round did not clear the merge"
   home=$(level_home program-elsewhere-two)
   sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
   mkdir "$home/tools"
@@ -694,7 +705,7 @@ test_the_text_the_merge_supplies_is_read
 test_a_rehearsal_counts_only_for_its_own_spec_with_its_evidence
 test_a_heavy_level_that_no_longer_applies_costs_nothing
 test_heavy_applies_until_the_issue_is_closed_and_again_once_reopened
-test_round_one_asks_for_a_check_only_where_a_reviewer_resolves
+test_round_one_critical_waits_for_a_check_or_a_second_round
 test_a_failed_round_one_check_can_be_picked_up_by_the_version_before
 test_a_critical_fix_only_partly_done_is_checked_again
 test_a_reviewer_whose_program_is_missing_is_no_reviewer

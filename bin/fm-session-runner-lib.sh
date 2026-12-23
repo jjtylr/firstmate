@@ -3611,12 +3611,15 @@ PR: $pr}"
   # Critical fixes are checked before the pull request merges
   # (bin/fm-fix-check-lib.sh). Round two has itself looked again at round one's
   # fixes, so it replaces their check. Where a round two may still come, round
-  # one's check is asked for only in a home that can run it; elsewhere nothing
-  # but a second round could clear the merge.
+  # one's check is recorded as required even in a home with no reviewer to run
+  # it, so the merge waits for one of the two routes: a fix check once a
+  # reviewer is configured, or a second round handed over.
   [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
+  local noreviewer=''
   if [ "$critical" -gt 0 ] && [ "$round" != "$last" ] && ! out=$(fm_fix_check_reviewer "$config" "$meta"); then
-    fixcheck="; this home has no reviewer for a fix check ($out), so nothing but a second round looks at its $critical critical fix(es) before the pull request merges"
-  elif [ "$critical" -gt 0 ]; then
+    noreviewer=$out
+  fi
+  if [ "$critical" -gt 0 ]; then
     # The fixes are judged from the head the review read, when it is proven
     # and in the build's copy, else from the branch tip as before.
     f=
@@ -3625,7 +3628,9 @@ PR: $pr}"
     fi
     [ -n "$f" ] || f=$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)
     fm_fix_check_require "$state" "$id" "$f" "$round" "$([ "$round" = "$last" ] || printf 1)"
-    if [ "$round" != "$last" ]; then
+    if [ -n "$noreviewer" ]; then
+      fixcheck="; its $critical critical fix(es) need a second round before the pull request merges, since this home has no reviewer for a fix check ($noreviewer); the merge waits until one is handed over, or until a reviewer is configured and bin/fm-session-runner.sh fix-check $id passes"
+    elif [ "$round" != "$last" ]; then
       fixcheck="; its $critical critical fix(es) need a second round, or a fix check (bin/fm-session-runner.sh fix-check $id), before the pull request merges"
     elif [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
       fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"

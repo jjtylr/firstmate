@@ -232,6 +232,10 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Decision: a branch update is not judged again inside the same command; the update stays and the next merge check judges the new head by its tree, as a fix-check pass already does.
   Test: `test_clean_review_binds_its_head` passes at the head and fails at b3ab34b9 (`pushed: a push after the clean review was judged is not merged: expected exit 1, got 0`); `test_review_counts_only_for_its_build_head_and_reviewer` and `test_review_links_gate_the_merge` pass at the head (output under the task's data folder, `round1/`).
   Lint of the changed files was stopped when firstmate asked for no runs on this machine; still to run.
+- R1.2 (session 8, written, not yet run): a round-one critical handover in a home with no reviewer for a fix check now records round one's requirement anyway (`fm_fix_check_require`, in `state/<id>.fix-check-one` as before), so the merge refuses until round two is handed over (which drops it) or a reviewer is configured and the fix check passes; the handover says a second round is needed and why.
+  The version before does not read `fix-check-one`, as for every round-one check; that is unchanged.
+  `tests/fm-review-level.test.sh` encoded the old gap ("a home with no reviewer was left with a merge nothing can clear"); its three cases now expect the refusal and then a clean round two to clear it (`test_round_one_critical_waits_for_a_check_or_a_second_round`, `test_a_reviewer_whose_program_is_missing_is_no_reviewer`, `test_the_program_is_looked_up_where_the_check_runs`).
+  Not run: firstmate asked for no tests or lint on this machine and none on stojack until its load drops; the three tests (at the head and at b3ab34b9) are still to run.
 
 ## Sessions
 
