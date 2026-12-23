@@ -57,11 +57,12 @@ set_captured_at() {
   tmp=$(jq -c --argjson t "$3" '.captured_at = $t' "$f") && printf '%s\n' "$tmp" > "$f"
 }
 
-# set_changed_at <dir> <session> <epoch>: date every window's last change of a
-# capture as if its reading had changed then.
+# set_changed_at <dir> <session> <epoch>: date every window of a capture as if
+# its session had seen the reading change then.
 set_changed_at() {
   local f="$1/captures/$2.json" tmp
-  tmp=$(jq -c --argjson t "$3" '.rate_limits |= map_values(.changed_at = $t)' "$f") && printf '%s\n' "$tmp" > "$f"
+  tmp=$(jq -c --argjson t "$3" '.rate_limits |= map_values(del(.seen_at) | .changed_at = $t)' "$f") &&
+    printf '%s\n' "$tmp" > "$f"
 }
 
 collect() {
@@ -85,8 +86,9 @@ test_capture_records_each_account_label() {
   assert_equals '{"five_hour":{"used_percentage":36,"resets_at":'$((NOW + 3000))'},"seven_day":{"used_percentage":45,"resets_at":'$((NOW + 90000))'}}' \
     "$(jq -c '.rate_limits | map_values({used_percentage, resets_at})' <<<"$rec")" "the capture keeps both windows"
   jq -e '.captured_at | type == "number"' <<<"$rec" >/dev/null || fail "the capture records its time"
-  jq -e '.captured_at as $t | [.rate_limits[].changed_at] == [$t, $t]' <<<"$rec" >/dev/null ||
-    fail "a session's first capture dates each window's change at its capture time"
+  jq -e '.captured_at as $t | [.rate_limits[] | .seen_at >= $t and .seen_at < $t + 5 and .changed_at == null]
+    == [true, true]' <<<"$rec" >/dev/null ||
+    fail "a session's first capture marks each window first seen at its capture time, not changed"
   assert_equals ordinary "$(jq -r .account "$dir/captures/s-main.json")" "no label means the ordinary account"
   printf '%s' "$(status_json s-cfg 1 $((NOW + 3000)) '' '')" |
     env -u FM_CLAUDE_ACCOUNT FM_ACCOUNT_USAGE_DIR="$dir" CLAUDE_CONFIG_DIR="$TMP_ROOT/work-claude" "$CAPTURE"
@@ -212,6 +214,7 @@ test_collector_newest_reading_wins() {
   assert_equals $((NOW - 60)) "$(latest "$dir" ".accounts[\"$ACCT2\"].five_hour.captured_at")" "the kept reading carries its capture time"
   # A later window supersedes the old one even though its use is lower.
   capture "$dir" "$ACCT2" "$(status_json next-window 2 $((NOW + 18000)) 43 $((NOW + 90000)))"
+  set_changed_at "$dir" next-window "$NOW"
   collect "$dir"
   assert_equals "2 $((NOW + 18000))" "$(latest "$dir" ".accounts[\"$ACCT2\"].five_hour | \"\(.used) \(.resets_at)\"" | tr -d '"')" \
     "a new five-hour window replaces the previous one"
@@ -224,6 +227,63 @@ test_collector_newest_reading_wins() {
   collect "$dir"
   assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].five_hour.used")" "a higher newest value still wins"
   pass "collector: the most recently changed reading per account and window wins, and a re-shown older value never lowers it"
+}
+
+test_collector_same_second_reset_is_not_lost() {
+  local dir week
+  dir=$(new_dir same-second)
+  week=$((NOW + 90000))
+  # Two sessions whose changes carry the same time: inside one window the
+  # lower can only be the reading after a reset.
+  capture "$dir" "$ACCT2" "$(status_json high '' '' 80 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json low '' '' 3 "$week")"
+  set_changed_at "$dir" high $((NOW - 60))
+  set_changed_at "$dir" low $((NOW - 60))
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a tie in change time goes to the lower reading"
+  capture "$dir" "$ACCT2" "$(status_json low '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a later redraw keeps it"
+  # The same order on the real clock, one capture straight after another.
+  dir=$(new_dir same-second-clock)
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 79 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 80 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json other '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" \
+    "a reset reading right after the last high one, within the same second, is kept"
+  pass "collector: an early reset reported in the same second as the last high reading is not lost"
+}
+
+test_collector_cached_first_line_cannot_undo_a_reset() {
+  local dir week
+  dir=$(new_dir cached-first-line)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 80 "$week")"
+  set_changed_at "$dir" busy $((NOW - 600))
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the session saw the reset"
+  # A new or resumed session with no capture of its own shows the pre-reset line.
+  capture "$dir" "$ACCT2" "$(status_json resumed '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a cached first line does not undo the reset"
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 3 "$week")"
+  set_captured_at "$dir" busy $((NOW + 1))
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "nor do later runs"
+  # A session that switched to another account and back shows its cached line for this one.
+  capture "$dir" "$ACCT2" "$(status_json switcher '' '' 80 "$week")"
+  set_changed_at "$dir" switcher $((NOW - 900))
+  capture "$dir" "" "$(status_json switcher '' '' 10 "$week")"
+  capture "$dir" "$ACCT2" "$(status_json switcher '' '' 80 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "switching back with a cached line does not undo it"
+  # The busy session's next change still counts.
+  capture "$dir" "$ACCT2" "$(status_json busy '' '' 4 "$week")"
+  collect "$dir"
+  assert_equals 4 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a seen change moves it on"
+  pass "collector: a cached first line from a new, resumed, or switched-back session cannot undo a reset"
 }
 
 test_collector_drops_expired_windows() {
@@ -553,12 +613,40 @@ test_collector_stuck_old_format_record_clears() {
   capture "$dir" "$ACCT2" "$(status_json fresh '' '' 3 "$week")"
   collect "$dir"
   assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the first dated reading clears the stuck number"
-  latest "$dir" ".accounts[\"$ACCT2\"].seven_day" | jq -e '.changed_at | type == "number"' >/dev/null ||
-    fail "the record carries the kept reading's time of change"
+  latest "$dir" ".accounts[\"$ACCT2\"].seven_day" | jq -e '.seen_at | type == "number"' >/dev/null ||
+    fail "the record carries the kept reading's time"
   assert_equals 1 "$(latest "$dir" .schema)" "the record keeps schema 1"
   collect "$dir"
   assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the next run keeps the dated reading"
   pass "collector: a stuck old-format record clears at the first dated reading"
+}
+
+test_fallback_repeat_vendor_read_counts_as_new() {
+  local dir bin out fb
+  dir=$(new_dir fallback-repeat)
+  bin=$(fallback_bin "$dir")
+  fb="fm-fallback-$ACCT2_SLUG"
+  out=$(fallback "$dir" "$bin") || fail "the first fallback read should succeed: $out"
+  jq -e '[.rate_limits[] | .changed_at | type] == ["number", "number"]' "$dir/usage/captures/$fb.json" >/dev/null ||
+    fail "a vendor read counts as a changed reading"
+  set_changed_at "$dir/usage" "$fb" $((NOW - 3600))
+  set_captured_at "$dir/usage" "$fb" $((NOW - 3600))
+  # A session later saw the week reach 80, then the account was reset early.
+  capture "$dir/usage" "$ACCT2" "$(status_json s 50 $((NOW + 9000)) 80 $((NOW + 90000)))"
+  set_changed_at "$dir/usage" s $((NOW - 1900))
+  set_captured_at "$dir/usage" s $((NOW - 1900))
+  printf '%s\n' $((NOW - 700)) > "$dir/usage/fallback/$ACCT2_SLUG.last"
+  # Rebuild the record from the aged captures, as a collector run would.
+  rm -f "$dir/usage/latest.json"
+  collect "$dir/usage"
+  assert_equals 80 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.used")" "the session's newer change leads"
+  # The vendor now answers 45% again, the same pair as its first read.
+  out=$(fallback "$dir" "$bin") || fail "the second fallback read should succeed: $out"
+  assert_equals read "$out" "the stale reading is read again"
+  assert_equals 45 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.used")" \
+    "a vendor read repeating an earlier pair still replaces the higher reading"
+  assert_equals 36 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].five_hour.used")" "and the five-hour window too"
+  pass "fallback: a vendor read that repeats an earlier answer still counts as the newest reading"
 }
 
 fm_test_run \
@@ -574,6 +662,8 @@ fm_test_run \
   test_collector_idle_reshow_does_not_raise_again \
   test_collector_old_format_idle_capture_does_not_win \
   test_collector_stuck_old_format_record_clears \
+  test_collector_same_second_reset_is_not_lost \
+  test_collector_cached_first_line_cannot_undo_a_reset \
   test_collector_drops_expired_windows \
   test_collector_history_records_changes_only \
   test_snapshot_is_accepted_by_quota_axi \
@@ -584,4 +674,5 @@ fm_test_run \
   test_fallback_skips_a_fresh_account \
   test_fallback_runs_at_most_once_in_ten_minutes \
   test_fallback_concurrent_dispatches_share_one_read \
-  test_fallback_gives_up_on_a_held_lock
+  test_fallback_gives_up_on_a_held_lock \
+  test_fallback_repeat_vendor_read_counts_as_new

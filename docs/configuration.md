@@ -4420,9 +4420,10 @@ Without an array, a parseable previous capture's `account` and `captured_at` see
 Readers attributing session usage should use `accounts` when present and fall back to `account` with `captured_at` otherwise.
 The collector still uses only the current account and its latest limits.
 
-Each window under a capture's `rate_limits` also carries `changed_at`, the epoch time that session's used percent or reset time for the window last changed; a redraw with the same numbers keeps it, and a capture written before the field existed gains it only when its numbers change.
-Each `latest.json` window entry carries the kept reading's `changed_at` beside `used`, `resets_at`, `captured_at`, and `session`, and both files keep `schema: 1`.
-Inside one window the most recently changed reading is kept, so an account reset before its reset time shows its lower use at the next capture, while a session idly re-showing its old numbers cannot raise them again; `captured_at` stays the newest capture of the window.
+Each window under a capture's `rate_limits` also carries one of two times in epoch seconds: `changed_at`, when that session saw the window's used percent or reset time change, or when the fallback read got it from the vendor, or `seen_at`, when the session first showed the window with nothing earlier to compare, which may be a cached line.
+A redraw with the same numbers keeps the time it had, and a capture written before these fields gains one only when its numbers change.
+Each `latest.json` window entry carries the kept reading's `changed_at` or `seen_at` beside `used`, `resets_at`, `captured_at`, and `session`, and both files keep `schema: 1`.
+Inside one window the most recently changed reading is kept and a first sighting can only lower it, so an account reset before its reset time shows its lower use at the next capture, while neither an idle session re-showing old numbers nor a new session showing a cached line can raise it again; `captured_at` stays the newest capture of the window.
 The [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh) header owns the full merge rule, including how readings without `changed_at` rank.
 
 A reading is only as fresh as the last session on that account, or the last fallback read: with neither, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.

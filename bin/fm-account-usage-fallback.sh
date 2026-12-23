@@ -19,8 +19,10 @@
 # The read is bin/fm-claude-token-launch.sh's `limits` mode, which owns the
 # token fetch and the request, bounded by FM_ACCOUNT_USAGE_FALLBACK_SECONDS
 # (default 25). Its windows are recorded through bin/fm-account-usage-capture.sh
-# as session `fm-fallback-<account slug>` under the op:// label, then the
-# collector runs once so the account's snapshot carries the reading at once.
+# as session `fm-fallback-<account slug>` under the op:// label, marked as a
+# live vendor response so each window counts as newly changed even when it
+# repeats an earlier read, then the collector runs once so the account's
+# snapshot carries the reading at once.
 #
 # Files, in <capture folder>/fallback/: <slug>.lock (the lock directory) and
 # <slug>.last (the epoch of the last attempt).
@@ -123,7 +125,7 @@ rm -f "$err"
 
 session="fm-fallback-$slug"
 jq -cn --arg s "$session" --argjson w "$limits" '{session_id: $s, rate_limits: $w}' |
-  FM_CLAUDE_ACCOUNT=$ref "$SCRIPT_DIR/fm-account-usage-capture.sh"
+  FM_CLAUDE_ACCOUNT=$ref FM_ACCOUNT_USAGE_VENDOR_READ=1 "$SCRIPT_DIR/fm-account-usage-capture.sh"
 jq -e --argjson now "$now" '.captured_at >= $now' "$dir/captures/$session.json" >/dev/null 2>&1 ||
   { printf 'failed: the reading could not be recorded\n'; exit 1; }
 "$SCRIPT_DIR/fm-account-usage-collect.sh" run >/dev/null 2>&1 ||

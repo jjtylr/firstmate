@@ -11,12 +11,20 @@
 #   {"schema":1,"captured_at":<epoch>,"session_id":"...","account":"<label>",
 #    "rate_limits":{"five_hour":{"used_percentage":N,"resets_at":E,"changed_at":<epoch>}, ...},
 #    "accounts":[{"account":"<label>","since":<epoch>}, ...]}
-# A window's changed_at is when this session's (used_percentage, resets_at) pair
-# for it last changed: a redraw with the same pair, on the same account as the
-# prior capture, keeps the prior changed_at, and leaves it out when the prior
-# capture had none (an older capture), so an idle session redrawing old numbers
-# never looks like a new reading; any other window is dated now. captured_at
-# stays the time of the latest write.
+# Each window carries at most one of two times, in epoch seconds with jq's
+# sub-second clock, which fm-account-usage-lib.sh's merge ranks:
+#   - changed_at: when this session saw the window's (used_percentage,
+#     resets_at) pair change from the pair in its prior capture on the same
+#     account, or, with FM_ACCOUNT_USAGE_VENDOR_READ=1 (set by
+#     fm-account-usage-fallback.sh for a live vendor response), when it was read;
+#   - seen_at: when this session first showed the window with no prior pair to
+#     compare (a new session, a new account stretch, or a missing or
+#     unreadable prior capture), which may be a cached line rather than a new
+#     reading.
+# A redraw with the same pair on the same account keeps the prior time as it
+# was, and none when the prior capture had none (one written before these
+# fields), so an idle session redrawing old numbers never looks like a new
+# reading. captured_at stays the time of the latest write.
 # `accounts` lists stretches in capture order; `since` is the first capture
 # time of the stretch. Carry it forward unchanged on the same account, or
 # append a stretch on a switch, keeping at most 16 (dropping the oldest).
@@ -44,7 +52,7 @@ exec >/dev/null 2>&1
 set +e
 
 capture_main() {
-  local script_dir dir account now input guess path prior=0 parsed sid action record merged tmp refresh dated
+  local script_dir dir account now input guess path prior=0 parsed sid action record merged tmp refresh dated vendor
   # cd -P and $PWD give the physical folder without a command substitution.
   script_dir=${BASH_SOURCE[0]%/*}
   [ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
@@ -76,26 +84,28 @@ capture_main() {
   else
     path=/dev/null
   fi
-  # dated_from($old): a fresh record dates every window's changed_at now; a
-  # window whose (used_percentage, resets_at) pair matches the prior capture on
-  # the same account keeps that capture's changed_at instead, or none when it
-  # had none, so an idle redraw never looks like a new reading.
+  vendor=false
+  [ "${FM_ACCOUNT_USAGE_VENDOR_READ:-}" != 1 ] || vendor=true
+  # dated_from($old): date each window against the prior capture $old (or {}),
+  # with jq's sub-second clock. See the header for the rule.
   # shellcheck disable=SC2016
   dated='def dated_from($old):
-    (if $old.account == .account then (($old.rate_limits | objects) // {}) else {} end) as $p
+    now as $t
+    | (if $old.account == .account then (($old.rate_limits | objects) // {}) else {} end) as $p
     | .rate_limits |= with_entries(.key as $k | (($p[$k] | objects) // null) as $o
-        | if $o != null and $o.used_percentage == .value.used_percentage
-             and $o.resets_at == .value.resets_at
-          then .value |= (if ($o.changed_at | type) == "number"
-                          then .changed_at = $o.changed_at else del(.changed_at) end)
-          else . end);'
+        | .value |= (del(.changed_at, .seen_at)
+            | if $vendor then .changed_at = $t
+              elif $o == null then .seen_at = $t
+              elif $o.used_percentage == .used_percentage and $o.resets_at == .resets_at
+              then . + ($o | {changed_at, seen_at} | with_entries(select((.value | type) == "number")))
+              else .changed_at = $t end));'
   # Prints the session id, then write, skip, or merge (the guess was wrong),
   # then the record. A missing, unreadable, or invalid prior capture leaves the
   # fresh record intact.
   # The here-string feeds the whole group, so the command substitution holds
   # one simple command and starts jq without an extra shell.
   { parsed=$(jq -r -c --arg account "$account" --argjson now "$now" --arg guess "$guess" \
-    --argjson prior "$prior" --argjson refresh "$refresh" --rawfile previous "$path" "$dated"'
+    --argjson vendor "$vendor" --argjson prior "$prior" --argjson refresh "$refresh" --rawfile previous "$path" "$dated"'
     objects
     | (.session_id | strings | select(test("^[A-Za-z0-9._-]{1,128}$"))) as $sid
     | ((.rate_limits // {}) | objects) as $rl
@@ -106,7 +116,7 @@ capture_main() {
                 and (.value.resets_at | type) == "number"))) as $w
     | select($w != {})
     | {schema: 1, captured_at: $now, session_id: $sid,
-       account: $account, rate_limits: ($w | map_values(.changed_at = $now)),
+       account: $account, rate_limits: $w,
        accounts: [{account: $account, since: $now}]} as $fresh
     | if $prior == 1 and $sid == $guess then
         ((try ($previous | fromjson | objects) catch {}) // {}) as $old
@@ -122,7 +132,7 @@ capture_main() {
            then "skip" else "write" end) as $action
         | $sid, $action, ($record | tojson)
       else
-        $sid, (if $sid == $guess then "write" else "merge" end), ($fresh | tojson)
+        $sid, (if $sid == $guess then "write" else "merge" end), ($fresh | dated_from({}) | tojson)
       end'); } <<<"$input" || return 0
   [ -n "$parsed" ] || return 0
   sid=${parsed%%$'\n'*}
@@ -135,7 +145,7 @@ capture_main() {
   path="$dir/captures/$sid.json"
   if [ "$action" = merge ] && [ -f "$path" ] && [ ! -L "$path" ]; then
     # The guessed id missed: merge the prior capture as a second step.
-    merged=$(jq -c --rawfile previous "$path" "$dated"'
+    merged=$(jq -c --argjson vendor "$vendor" --rawfile previous "$path" "$dated"'
       ((try ($previous | fromjson | objects) catch {}) // {}) as $old
       | dated_from($old)
       | (($old.accounts | arrays | select(length > 0 and all(.[];
