@@ -3163,13 +3163,15 @@ The Bridge reads only these fields, and treats every other field as the home's o
 - `rule.scope`: `account-wide`, the only quota scope the rule judges.
 - `rule.kind`: `standing` or `temporary`.
 - `rule.from` and `rule.until`: the temporary rule's UTC window, or `null` for the standing rule.
-  The temporary rule applies while `from` is at or before the time and `until` is after it; from `until` on, `rule.standing_line` with a low reading able to hold applies, whatever the record says, even before the home writes again.
+  The temporary rule applies while `from` is at or before the time and `until` is after it.
 - `rule.next_change`: the next rule boundary still ahead when the record was written (a dated rule's `from` or `until`), or `null`.
+- `rule.next`: the rule that takes effect at `rule.next_change`, with its own `kind`, `from`, `until`, `holds`, `line` and `key`, or `null` when no change is ahead.
 - `rule.holds`: whether a low reading can hold a start under this rule.
 - `rule.line`: the threshold, a percentage; a reading strictly under it is low.
 - `rule.standing_line`: the standing threshold, `15`.
 - `rule.max_age_seconds`: the oldest reading, in seconds, that still counts as a measurement (`1800`).
-- `rule.key`: a string that changes whenever any of the above changes.
+- `rule.key`: a decision key, not a revision of the record: two rules with the same key judge every reading alike (same `kind`, `line`, `holds`, `from` and `until`), and `next_change`, `next` and `error` never change it.
+  Compare keys to tell whether two records were judged by the same rule; compare `checked_at` to tell which is newer.
 - `rule.error`: why a dated rule file is not being used, or `null`; the standing rule applies while it is set.
 - `code`: the short commit of the code the home ran when it wrote the record, or `null`, so what a home runs is known apart from what has merged.
 - `checked_at`: when the home last measured, in epoch seconds.
@@ -3194,6 +3196,15 @@ The Bridge reads only these fields, and treats every other field as the home's o
 - `error`: any other failure to read it.
 
 Only `fresh` is a measurement, and only while `observed_at` is no older than `max_age_seconds` at the time the Bridge judges it; every other class means unknown, never zero, and unknown never holds a build.
+
+The rule in force at a time `t` comes from the record alone, so the Bridge switches at a boundary at the same instant as the home, before the home writes again:
+
+1. Start with the record's `rule`.
+2. When `rule.next_change` is set and `t` is at or after it, use `rule.next` instead.
+3. When the rule chosen is `temporary` and `t` is at or after its `until`, use the standing rule: `line` is `rule.standing_line` and a low reading can hold.
+
+A record written before a dated rule's `from` therefore already carries that rule in `rule.next`, and a record written under it carries the standing rule in `rule.next`.
+The home writes no record ahead of a boundary on purpose: no quota is read for it.
 A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
 `fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 

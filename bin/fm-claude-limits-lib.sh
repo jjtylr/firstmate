@@ -16,7 +16,7 @@
 # Prints the rule in force at <now-epoch> (default FM_CLAUDE_LIMITS_NOW, else
 # the clock) as one JSON object:
 #   {version: 1, kind: standing|temporary, from, until, holds, line,
-#    standing_line: 15, max_age_seconds: 1800, next_change, key, error}
+#    standing_line: 15, max_age_seconds: 1800, next_change, next, key, error}
 # config/claude-limits-exception is data, read with jq and never sourced or
 # run: at most 4096 bytes of `key=value` lines, blank lines and `#` comments,
 # with exactly these four keys, each once:
@@ -33,10 +33,15 @@
 # of the file's text. kind is temporary only
 # while the file is in force; from, until (UTC) and line, holds then come from
 # the file, and are null, null, 15, true otherwise. next_change is the next
-# boundary still ahead (a valid file's from or until), else null. key is a
-# canonical string of the decision-relevant fields (`standing:15`, or
-# `temporary:<line>:<yes|no>:<from>:<until>`), so a reader can tell whether a
-# gate file was decided under the rule in force now.
+# boundary still ahead (a valid file's from or until), else null, and next is
+# the rule that takes effect there, as {kind, from, until, holds, line, key}
+# (the temporary rule before from, the standing rule before until), else null.
+# key is a decision key, not a revision of the record: the canonical string of
+# the fields that decide (`standing:15`, or
+# `temporary:<line>:<yes|no>:<from>:<until>`), the same for any two rules that
+# judge every reading alike, so a reader can tell whether a gate file was
+# decided under the rule in force now; next_change, next and error never
+# change it.
 #
 # fm_claude_limits_readings <now-epoch>
 # Reads a `claude-account-quota:` block (bin/fm-claude-account-quota.sh) on
@@ -161,7 +166,7 @@
 
 FM_CLAUDE_LIMITS_STANDING_LINE=15
 FM_CLAUDE_LIMITS_STALE_SECONDS=${FM_CLAUDE_LIMITS_STALE_SECONDS:-7200}
-FM_CLAUDE_LIMITS_STANDING_RULE='{"version":1,"kind":"standing","from":null,"until":null,"holds":true,"line":15,"standing_line":15,"max_age_seconds":1800,"next_change":null,"key":"standing:15","error":null}'
+FM_CLAUDE_LIMITS_STANDING_RULE='{"version":1,"kind":"standing","from":null,"until":null,"holds":true,"line":15,"standing_line":15,"max_age_seconds":1800,"next_change":null,"next":null,"key":"standing:15","error":null}'
 
 # FM_CLAUDE_LIMITS_EVIDENCE_JQ: the jq definitions behind evidence (see
 # fm_claude_limits_evidence), over $p (the last known accounts), $now and $rule,
@@ -236,13 +241,15 @@ fm_claude_limits_rule() {
       elif ($f.holds | IN("yes", "no") | not) then fault("holds is not yes or no")
       elif $until <= $from then fault("until is not after from")
       elif ($until - $from) > 31 * 86400 then fault("the window is longer than 31 days")
-      elif $now < $from then $standing + {next_change: ($from | todate)}
-      elif $now >= $until then $standing
       else
         ($f.line | tonumber) as $line |
-        $standing + {kind: "temporary", from: ($from | todate), until: ($until | todate),
-          holds: ($f.holds == "yes"), line: $line, next_change: ($until | todate),
-          key: "temporary:\($line):\($f.holds):\($from | todate):\($until | todate)"}
+        {kind: "temporary", from: ($from | todate), until: ($until | todate),
+          holds: ($f.holds == "yes"), line: $line,
+          key: "temporary:\($line):\($f.holds):\($from | todate):\($until | todate)"} as $temporary |
+        ($standing | {kind, from, until, holds, line, key}) as $back |
+        if $now < $from then $standing + {next_change: ($from | todate), next: $temporary}
+        elif $now >= $until then $standing
+        else $standing + $temporary + {next_change: ($until | todate), next: $back} end
       end
     end'
 }

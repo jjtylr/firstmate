@@ -1509,6 +1509,85 @@ test_a_faulty_rule_file_wakes_firstmate_once_per_content() {
 
 # --- the published contract (docs/configuration.md "Bridge contract") ------
 
+# --- the Bridge contract, read as docs/configuration.md "Bridge contract" says -
+# A reader of the published record alone, written from the documented steps,
+# so a case can show the Bridge and the home give the same answer.
+
+# bridge_rule <record-json> <t>: the rule in force at <t>, by the contract's
+# three steps, as {kind, from, until, holds, line, key}.
+bridge_rule() {
+  jq -c --argjson t "$2" '
+    def ep: sub("\\.[0-9]+"; "") | fromdateiso8601;
+    .rule as $r
+    | (if $r.next_change != null and $t >= ($r.next_change | ep) then $r.next else $r end) as $c
+    | if $c.kind == "temporary" and $t >= ($c.until | ep)
+      then {kind: "standing", from: null, until: null, holds: true, line: $r.standing_line, key: "standing:\($r.standing_line)"}
+      else $c | {kind, from, until, holds, line, key} end' <<< "$1"
+}
+
+# bridge_picked <record-json> <t> <id>: what the Bridge makes of a picked
+# account at <t>: old (no version), unsupported (another version), unknown
+# (no fresh reading), low, or room.
+bridge_picked() {
+  local rule=null
+  if jq -e '.version == 1' <<< "$1" >/dev/null 2>&1; then rule=$(bridge_rule "$1" "$2"); fi
+  jq -r --argjson t "$2" --arg id "$3" --argjson rule "$rule" '
+    def ep: sub("\\.[0-9]+"; "") | fromdateiso8601;
+    if has("version") | not then "old"
+    elif .version != 1 then "unsupported"
+    else .rule.max_age_seconds as $age
+      | ([.accounts[] | select(.id == $id)] | first) as $a
+      | if $a == null or $a.evidence != "fresh" or $a.observed_at == null or ($t - ($a.observed_at | ep)) > $age then "unknown"
+        elif $rule.holds != true then "room"
+        elif $a.remaining < $rule.line and $a.resetsAt != null and ($a.resetsAt | ep) > $t then "low"
+        else "room" end
+    end' <<< "$1"
+}
+
+# home_picked <t> <entry>: the home's own answer for that account, in the same words.
+home_picked() {
+  if fm_claude_limits_account_low "$H/state" "$H/config" "$2" "$1" >/dev/null; then echo low; else echo not-low; fi
+}
+
+test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone() {
+  local from=$((NOW + 600)) until=$((NOW + 4200)) record t want
+  new_home bridge-boundary
+  exception "$(iso "$from")" "$(iso "$until")" 1 no
+  reading "$A" 8 "$LATER"
+  reading "$B" 8 "$LATER"
+  tick "$NOW" || fail "the tick before from should run"
+  record=$(cat "$H/state/claude-limits.json")
+  assert_equals standing "$(jq -r .rule.kind <<< "$record")" "the record before from is under the standing rule"
+  assert_equals "$(rule_of "$H" "$from" | jq -c '{kind, from, until, holds, line, key}')" "$(jq -c .rule.next <<< "$record")" \
+    "and already carries the dated rule that starts at from"
+  for t in $((from - 1)) "$from"; do
+    assert_equals "$(rule_of "$H" "$t" | jq -c '{kind, from, until, holds, line, key}')" "$(bridge_rule "$record" "$t")" \
+      "at $(iso "$t") the Bridge reads the home's rule from a record written before it"
+  done
+  assert_equals low "$(bridge_picked "$record" $((from - 1)) a)" "a second before from, fresh 8% holds for the Bridge"
+  assert_equals low "$(home_picked $((from - 1)) "$A")" "and for the home"
+  assert_equals room "$(bridge_picked "$record" "$from" a)" "at from it holds nothing for the Bridge, with no new record"
+  assert_equals not-low "$(home_picked "$from" "$A")" "nor for the home"
+  # A record written under the dated rule carries the standing rule for its until.
+  tick $((until - 1200)) || fail "a tick under the dated rule should run"
+  record=$(cat "$H/state/claude-limits.json")
+  assert_equals temporary "$(jq -r .rule.kind <<< "$record")" "the record under the dated rule names it"
+  assert_equals '{"kind":"standing","from":null,"until":null,"holds":true,"line":15,"key":"standing:15"}' "$(jq -c .rule.next <<< "$record")" \
+    "and the standing rule that follows it"
+  for t in $((until - 1)) "$until"; do
+    assert_equals "$(rule_of "$H" "$t" | jq -c '{kind, from, until, holds, line, key}')" "$(bridge_rule "$record" "$t")" \
+      "at $(iso "$t") the Bridge reads the home's rule"
+    want=$(home_picked "$t" "$A")
+    case "$want:$(bridge_picked "$record" "$t" a)" in low:low | not-low:room) ;; *) fail "at $(iso "$t") the Bridge and the home disagree on the picked account" ;; esac
+  done
+  assert_equals low "$(bridge_picked "$record" "$until" a)" "at until fresh 8% holds again, before the home writes"
+  # The key is a decision key: a coming rule, or a fault, does not change it.
+  assert_equals standing:15 "$(rule_of "$H" "$NOW" | jq -r .key)" "a standing rule with a dated one ahead keeps the standing key"
+  rm -f "$H/config/claude-limits-exception"
+  assert_equals standing:15 "$(rule_of "$H" "$NOW" | jq -r .key)" "and has the same key as no dated rule at all"
+  pass "a record written on either side of a boundary gives the Bridge the home's rule and answer at that boundary"
+}
+
 test_the_tick_publishes_the_rule_each_account_and_the_code() {
   local until=$((NOW + 3600)) out
   new_home publish
@@ -1883,6 +1962,7 @@ test_installing_an_exception_lifts_a_low_gate_once
 test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice
 test_a_wait_the_rule_lifts_after_its_notice_went_out_is_closed_once
 test_a_faulty_rule_file_wakes_firstmate_once_per_content
+test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone
 test_the_tick_publishes_the_rule_each_account_and_the_code
 test_each_evidence_class_is_told_apart_from_zero
 test_an_older_reader_reads_a_new_record_unchanged
