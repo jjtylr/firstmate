@@ -9,7 +9,8 @@
 # The one read of every declared entry, in file order, that both the report
 # below and bin/fm-dispatch-resolve.sh consume, so no second measurement path
 # exists. Prints one JSON object per line, {account, root, snapshot} for a read
-# that returned a valid snapshot or {account, root, error} for one that did not.
+# that returned a valid snapshot or {account, root, error} for one that did not;
+# a token entry adds refreshed and fallback, and uncertain when not read live.
 # Returns 0 on success, 3 (nothing printed) when quota-axi is not installed,
 # and 2, with one error, for a missing jq, an absent list, or a list that
 # bin/fm-worker-account-lib.sh refuses.
@@ -46,11 +47,14 @@
 #     quota-axi --provider claude --json
 # with CLAUDE_CODE_OAUTH_TOKEN removed, so no login can answer for it; root=
 # names the snapshot file. Just before that read, bin/fm-account-usage-fallback.sh
-# runs for the entry, which spends one tiny request on the account only when no
-# reading is newer than 30 minutes and none was attempted in the last 10; its
-# header owns those limits and the lock. A snapshot whose oldest window reading
-# is over 30 minutes old adds an uncertainty row with its age, and the
-# fallback's outcome when it did not read; a missing snapshot is uncertainty.
+# runs for the entry, which spends one tiny request on the account unless a live
+# read was recorded or attempted in the last 10 minutes; its header owns those
+# limits and the lock. When its outcome is neither `read` nor `fresh`, the entry
+# carries `uncertain` and the report adds an uncertainty row saying the number
+# was not checked live and why, whatever the reading's age; the row and its
+# ranking stay, so this never refuses a dispatch. A snapshot whose oldest window
+# reading is over 30 minutes old adds an uncertainty row with its age; a missing
+# snapshot is uncertainty.
 # This never fetches a token itself or attempts an ambient read. quota-axi exits
 # nonzero when it cannot measure a provider, for example when the vendor
 # rate-limits the quota endpoint, yet still prints a valid snapshot naming that
@@ -188,7 +192,10 @@ fm_account_quota_measure() {
     else
       jq -c --arg account "$entry" --arg root "$root" --arg fallback "$fallback" --arg refreshed "$refreshed" '
         {account: $account, root: $root, snapshot: .}
-        + (if $refreshed == "" then {} else {refreshed: ($refreshed | tonumber), fallback: $fallback} end)' "$work/snapshot.json"
+        + (if $refreshed == "" then {} else {refreshed: ($refreshed | tonumber)} end)
+        + (if $fallback == "" then {} else {fallback: $fallback} end)
+        + (if $fallback == "" or $fallback == "read" or $fallback == "fresh" then {}
+           else {uncertain: "number not checked live at this dispatch (fallback read: \($fallback))"} end)' "$work/snapshot.json"
     fi || {
       printf 'error: cannot record the quota reading for %s\n' "$entry" >&2
       rc=2
@@ -244,8 +251,9 @@ fm_account_quota_report() {
         else
           applicable($row) as $rows |
           ((.refreshed | numbers) // ($row.state.refreshedAt | epoch)) as $observed |
-          (.refreshed as $r | .fallback as $f | if $r != null and ($now - $r) > $stale then
-            "\($head)  uncertainty: reading is \($now - $r | age) old (reported \($r | todate)); use can only have grown since\(if $f == "read" then "" else " (fallback read: \($f | flat))" end)"
+          (if .uncertain then "\($head)  uncertainty: \(.uncertain | flat)" else empty end),
+          (.refreshed as $r | if $r != null and ($now - $r) > $stale then
+            "\($head)  uncertainty: reading is \($now - $r | age) old (reported \($r | todate))"
            else empty end),
           (if (["known", "partial"] | index($row.quotaSemantics.status)) == null then
             "\($head)  uncertainty: quota \(show($row.quotaSemantics.status))\(if $row.state.status then " (\($row.state.status | flat): \(show($row.state.error)))" else "" end)"

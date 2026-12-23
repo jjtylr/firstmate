@@ -11,20 +11,16 @@
 #   {"schema":1,"captured_at":<epoch>,"session_id":"...","account":"<label>",
 #    "rate_limits":{"five_hour":{"used_percentage":N,"resets_at":E,"changed_at":<epoch>}, ...},
 #    "accounts":[{"account":"<label>","since":<epoch>}, ...]}
-# Each window carries at most one of two times, in epoch seconds with jq's
-# sub-second clock, which fm-account-usage-lib.sh's merge ranks:
-#   - changed_at: when this session saw the window's (used_percentage,
-#     resets_at) pair change from the pair in its prior capture on the same
-#     account, or, with FM_ACCOUNT_USAGE_VENDOR_READ=1 (set by
-#     fm-account-usage-fallback.sh for a live vendor response), when it was read;
-#   - seen_at: when this session first showed the window with no prior pair to
-#     compare (a new session, a new account stretch, or a prior capture that is
-#     missing, unreadable, or has no numeric pair for the window), which may be
-#     a cached line rather than a new reading.
-# A redraw with the same pair on the same account keeps the prior time as it
-# was, and none when the prior capture had none (one written before these
-# fields), so an idle session redrawing old numbers never looks like a new
-# reading. captured_at stays the time of the latest write.
+# A window carries changed_at, in epoch seconds with jq's sub-second clock,
+# which fm-account-usage-lib.sh's merge ranks, only when this session saw the
+# window's (used_percentage, resets_at) pair change from a numeric pair in its
+# prior capture on the same account, or, with FM_ACCOUNT_USAGE_VENDOR_READ=1
+# (set by fm-account-usage-fallback.sh for a live vendor response), when it was
+# read. A first sight, an account switch, or a missing or malformed prior pair
+# gets no time, because a session's first line may be a cached one. A redraw
+# with the same pair keeps the prior changed_at, or none, so an idle session
+# redrawing old numbers never looks like a new reading. Any other time a prior
+# capture carried is dropped. captured_at stays the time of the latest write.
 # `accounts` lists stretches in capture order; `since` is the first capture
 # time of the stretch. Carry it forward unchanged on the same account, or
 # append a stretch on a switch, keeping at most 16 (dropping the oldest).
@@ -95,11 +91,11 @@ capture_main() {
     | .rate_limits |= with_entries(.key as $k
         | (($p[$k] | objects | select((.used_percentage | type) == "number"
              and (.resets_at | type) == "number")) // null) as $o
-        | .value |= (del(.changed_at, .seen_at)
+        | .value |= ({used_percentage, resets_at}
             | if $vendor then .changed_at = $t
-              elif $o == null then .seen_at = $t
+              elif $o == null then .
               elif $o.used_percentage == .used_percentage and $o.resets_at == .resets_at
-              then . + ($o | {changed_at, seen_at} | with_entries(select((.value | type) == "number")))
+              then . + ($o | {changed_at} | with_entries(select((.value | type) == "number")))
               else .changed_at = $t end));'
   # Prints the session id, then write, skip, or merge (the guess was wrong),
   # then the record. A missing, unreadable, or invalid prior capture leaves the
