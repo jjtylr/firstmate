@@ -14,8 +14,10 @@
 #   route requester=<mate-id> reviewer=<mate-id> repo=<host>/<owner>/<repo>
 #         review=<status-context> guard=<check-name> login=<forge-login>
 # Blank or whitespace-only lines and lines starting with # are ignored. Every
-# route field is one token of [A-Za-z0-9._/:@-]. Any other line makes the
-# whole file invalid, so a typo never quietly delivers to the wrong mate.
+# route field is one token of [A-Za-z0-9._/:@-], and each repository has at
+# most one route. Any other line, a second route for one repository, or a file
+# that is not a readable regular file makes the whole file refused, so a typo
+# never quietly delivers to the wrong mate.
 # review is the mark the reviewing mate posts (the only proof of review);
 # guard is the required check that waits for that mark.
 #
@@ -33,9 +35,13 @@
 #   withdrawn_from missing_proof claim_task claimed_at adopted ambiguous picked_up_at
 #   capacity_at reviewer_started_at launched checked_at mark_state mark_head
 #   mark_ref verdict verdict_at verdict_ref guard_state guard_told guard_seq
-#   stall stop_owed, plus o<occurrence>_<notice>_attempts, _sent_at and
+#   stall stop_owed route ended, plus o<occurrence>_<notice>_attempts, _sent_at and
 #   _escalated for each notice (see bin/fm-review-request.sh). stop_owed lists
-#   the earlier occurrences whose stop notices are still to be sent.
+#   the earlier occurrences whose stop notices are still to be sent. route
+#   is the normalized route line the occurrence was made for (a record without
+#   it reads its route from requester, reviewer, repo, review, guard and
+#   login); ended=route-changed marks a withdrawal because that route is no
+#   longer the current one.
 # Times are Unix seconds. phase is one of requested, picked-up,
 # waiting-capacity, reviewer-started, changes-needed, marked, withdrawn; scan
 # derives it from facts on every pass and records it only for display, timing
@@ -137,7 +143,7 @@ fm_rr_now() {
 
 # Parse config/review-route. Sets FM_RR_DELIVER (on|off), FM_RR_ROUTES (one
 # normalized "requester reviewer repo review guard login" line per route) and,
-# on failure, FM_RR_ROUTE_ERROR. Returns 1 when the file is absent, 2 invalid.
+# on failure, FM_RR_ROUTE_ERROR. Returns 1 when the file is absent, 2 refused.
 fm_rr_route_parse() {  # <config-file>
   local file=$1 line n=0 deliver_seen=0 tok k v requester reviewer repo review guard login
   FM_RR_DELIVER=off
@@ -193,6 +199,10 @@ fm_rr_route_parse() {  # <config-file>
         [ "$review" != "$guard" ] || { FM_RR_ROUTE_ERROR="line $n: the review mark and the guard must differ"; return 2; }
         printf '%s' "$repo" | grep -Eq '^[a-z0-9.-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' \
           || { FM_RR_ROUTE_ERROR="line $n: repo must be <host>/<owner>/<repo>"; return 2; }
+        if printf '%s' "$FM_RR_ROUTES" | awk -v r="$repo" '$3 == r { f = 1 } END { exit !f }'; then
+          FM_RR_ROUTE_ERROR="line $n: a second route for $repo; each repository has at most one route"
+          return 2
+        fi
         FM_RR_ROUTES="$FM_RR_ROUTES$requester $reviewer $repo $review $guard $login"$'\n'
         ;;
       *)
@@ -201,6 +211,41 @@ fm_rr_route_parse() {  # <config-file>
         ;;
     esac
   done < "$file"
+}
+
+# The route a request was made for, as one normalized route line. A record
+# with no route field (written before it was saved) reads from its own fields.
+fm_rr_route_of() {  # <record>
+  local r
+  r=$(fm_rr_f "$1" route)
+  [ -n "$r" ] || r="$(fm_rr_f "$1" requester) $(fm_rr_f "$1" reviewer) $(fm_rr_f "$1" repo) $(fm_rr_f "$1" review) $(fm_rr_f "$1" guard) $(fm_rr_f "$1" login)"
+  printf '%s\n' "$r"
+}
+
+# 0 when the current route configuration (main's config/review-route) still names the route <record>
+# was made for. Otherwise sets FM_RR_ROUTE_REASON (the configuration was
+# removed or refused, the repository has no route, or its route changed) and
+# returns 1. The file is read afresh on every call.
+fm_rr_route_check() {  # <config-file> <record>
+  local file=$1 rec=$2 rc=0 saved repo cur
+  FM_RR_ROUTE_REASON=''
+  saved=$(fm_rr_route_of "$rec")
+  repo=$(fm_rr_f "$rec" repo)
+  fm_rr_route_parse "$file" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) FM_RR_ROUTE_REASON="the review route configuration was removed"; return 1 ;;
+    *) FM_RR_ROUTE_REASON="the review route configuration is refused ($FM_RR_ROUTE_ERROR)"; return 1 ;;
+  esac
+  cur=$(printf '%s' "$FM_RR_ROUTES" | awk -v r="$repo" '$3 == r')
+  if [ -z "$cur" ]; then
+    FM_RR_ROUTE_REASON="the configuration no longer routes $repo"
+    return 1
+  fi
+  if [ "$cur" != "$saved" ]; then
+    FM_RR_ROUTE_REASON="the route for $repo changed from ($saved) to ($cur)"
+    return 1
+  fi
 }
 
 # One field of a record, or nonzero when the record or field is absent.
@@ -647,20 +692,24 @@ _fm_rr_stronger() {  # <state> <state>: live, launching, ended, none in that ord
   esac
 }
 
-# The recheck at claim, dispatch, start and result: main still routes the
-# request's mates, both are local, and the readiness check passes now for the
-# request's own head. Sets the fm_rr_ready globals and FM_RR_RECHECK_REASON.
+# The recheck at claim, dispatch, start and result: main's current
+# configuration still names the route the request was made for
+# (fm_rr_route_check; FM_RR_RECHECK_ROUTE=1 when it does not), the requesting
+# mate is local, and the readiness check passes now for the request's own
+# head. Sets the fm_rr_ready globals and FM_RR_RECHECK_REASON.
 fm_rr_recheck() {  # <main> <record>
   local main=$1 rec=$2 requester reviewer repo review guard login rhome key
   FM_RR_RECHECK_REASON=''
+  FM_RR_RECHECK_ROUTE=''
   FM_RR_READY=''
-  requester=$(fm_rr_f "$rec" requester) reviewer=$(fm_rr_f "$rec" reviewer) repo=$(fm_rr_f "$rec" repo)
-  review=$(fm_rr_f "$rec" review) guard=$(fm_rr_f "$rec" guard) login=$(fm_rr_f "$rec" login)
-  if ! fm_rr_route_parse "$main/config/review-route" \
-    || ! printf '%s' "$FM_RR_ROUTES" | grep -qxF "$requester $reviewer $repo $review $guard $login"; then
-    FM_RR_RECHECK_REASON="main no longer routes this review from $requester to $reviewer"
+  if ! fm_rr_route_check "$main/config/review-route" "$rec"; then
+    FM_RR_RECHECK_ROUTE=1
+    FM_RR_RECHECK_REASON="route changed: $FM_RR_ROUTE_REASON; nothing starts on the old route"
     return 1
   fi
+  read -r requester reviewer repo review guard login <<EOF_ROUTE
+$(fm_rr_route_of "$rec")
+EOF_ROUTE
   rhome=$(fm_rr_mate_home "$main" "$requester") || { FM_RR_RECHECK_REASON="main does not record $requester as a local mate"; return 1; }
   fm_rr_ready "$rhome/state" "$(fm_rr_f "$rec" requester_task)" "$repo" "$review" "$guard" "$login" || true
   case "$FM_RR_READY" in
@@ -703,6 +752,50 @@ fm_rr_receipt_write() {  # <home> <job> <url> <head> <key>
   fi
 }
 
+# The claims in <home> for <url>, by their own record and never by route: one
+# "<key> <task> <head>" line each, with task and head empty for an incomplete
+# claim. A released or replaced claim is moved aside and is not listed.
+fm_rr_claims_for_url() {  # <home> <url>
+  local d c
+  for d in "$1/state/review-claims"/*; do
+    fm_rr_key_valid "${d##*/}" && { [ -d "$d" ] || [ -L "$d" ]; } || continue
+    c="$d/claim"
+    if [ ! -f "$c" ] || [ -L "$c" ]; then
+      printf '%s  \n' "${d##*/}"
+      continue
+    fi
+    [ "$(fm_rr_f "$c" pr_url)" = "$2" ] || continue
+    printf '%s %s %s\n' "${d##*/}" "$(fm_rr_f "$c" task)" "$(fm_rr_f "$c" head)"
+  done
+}
+
+# 0 when no claim held by another job covers <url> at <live> (the pull
+# request's head on the forge, or empty when it could not be read). Any claim
+# for the pull request blocks a start whose head cannot be read, and an
+# incomplete claim blocks every start. Sets FM_RR_CLAIM_BLOCK on refusal.
+fm_rr_claims_allow() {  # <home> <job> <url> <live>
+  local k t h
+  FM_RR_CLAIM_BLOCK=''
+  while read -r k t h; do
+    [ -n "$k" ] || continue
+    if [ -z "$t" ]; then
+      FM_RR_CLAIM_BLOCK="the claim $k here is incomplete; run bin/fm-review-request.sh repair $k"
+      return 1
+    fi
+    [ "$t" != "$2" ] || continue
+    if [ -z "$4" ]; then
+      FM_RR_CLAIM_BLOCK="$3 has a claim here ($k, by $t), and its head cannot be read from the forge now; no reviewer is started without that proof"
+      return 1
+    fi
+    if [ "$h" = "$4" ]; then
+      FM_RR_CLAIM_BLOCK="$3 at $4 is already claimed here by $t ($k); a second reviewer is not started"
+      return 1
+    fi
+  done <<EOF_CLAIMS
+$(fm_rr_claims_for_url "$1" "$3")
+EOF_CLAIMS
+}
+
 fm_rr_admit_lock() {  # <home>
   mkdir -p "$1/state/review-claims" || return 1
   fm_lock_acquire_wait_max "$1/state/review-claims/.admit.lock" "$FM_RR_ADMIT_WAIT"
@@ -730,12 +823,19 @@ fm_rr_admit() {  # <home> <job> claim|spawn ...
     return 1
   fi
   fm_rr_route_parse "$main/config/review-route" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    # With no usable route the gate refuses no start.
-    [ "$mode" = spawn ] && return 0
-    echo "error: main has no valid review route, so it takes no claims" >&2
-    return 1
-  fi
+  case "$rc:$mode" in
+    0:*) ;;
+    # With no route file the gate refuses no start and writes nothing.
+    1:spawn) return 0 ;;
+    1:*) echo "error: main has no review route, so it takes no claims" >&2; return 1 ;;
+    *:claim) echo "error: main's review route configuration is refused ($FM_RR_ROUTE_ERROR), so it takes no claims" >&2; return 1 ;;
+    *)
+      if [ -n "$key" ]; then
+        echo "error: main's review route configuration is refused ($FM_RR_ROUTE_ERROR), so review request $key starts nothing; a review by hand names only its pull request" >&2
+        return 1
+      fi
+      ;;
+  esac
   routes=$FM_RR_ROUTES
   if [ -n "$key" ]; then
     rec="$main/state/review-requests/$key"
@@ -769,22 +869,22 @@ fm_rr_admit() {  # <home> <job> claim|spawn ...
     fm_rr_admit_unlock "$home"
     return "$rc"
   fi
-  # A start reviewing a pull request with no request line.
+  # A start reviewing a pull request with no request line. Every claim here
+  # for the pull request is found by its own record, never by route, and a
+  # claim by another job on the live head refuses the start.
   [ -n "$url" ] && fm_pr_url_parse "$url" || return 0
   url=$FM_PR_URL
-  while read -r rq rv repo review guard login; do
-    [ -n "$rq" ] && [ "$FM_PR_HOST/$FM_PR_PATH" = "$repo" ] || continue
-    rvhome=$(fm_rr_mate_home "$main" "$rv") || continue
-    [ "$(fm_rr_physical "$rvhome")" = "$(fm_rr_physical "$home")" ] || continue
-    line="$rq $rv $repo $review $guard $login"
-    break
-  done <<EOF_ROUTES
-$routes
-EOF_ROUTES
-  [ -n "${line:-}" ] || return 0
-  read -r rq rv repo review guard login <<EOF_LINE
+  line=''
+  if [ "$rc" -eq 0 ]; then
+    line=$(printf '%s' "$routes" | awk -v r="$FM_PR_HOST/$FM_PR_PATH" '$3 == r')
+    if [ -n "$line" ]; then
+      read -r rq rv repo review guard login <<EOF_LINE
 $line
 EOF_LINE
+      rvhome=$(fm_rr_mate_home "$main" "$rv") && [ "$(fm_rr_physical "$rvhome")" = "$(fm_rr_physical "$home")" ] || line=''
+    fi
+  fi
+  [ -n "$line" ] || [ -n "$(fm_rr_claims_for_url "$home" "$url")" ] || return 0
   number=$FM_PR_NUMBER
   fm_pr_github_host_export "$FM_PR_HOST"
   fm_rr_admit_lock "$home" || { echo "error: the review admission lock is busy; try again" >&2; return 1; }
@@ -795,6 +895,22 @@ EOF_LINE
 $fields
 EOF_FIELDS
     fm_pr_head_valid "$live" || live=''
+  fi
+  if ! fm_rr_claims_allow "$home" "$job" "$url" "$live"; then
+    fm_rr_admit_unlock "$home"
+    echo "error: $FM_RR_CLAIM_BLOCK" >&2
+    return 1
+  fi
+  if [ -z "$line" ]; then
+    # Not a route this home reviews now (or the configuration is refused): an
+    # ordinary review, recorded as a launch so later starts can see it.
+    if ! fm_rr_receipt_write "$home" "$job" "$url" "$live" ''; then
+      fm_rr_admit_unlock "$home"
+      echo "error: could not record the reviewer's launch" >&2
+      return 1
+    fi
+    fm_rr_admit_unlock "$home"
+    return 0
   fi
   if [ -z "$live" ]; then
     for rec in "$main/state/review-requests"/*; do
@@ -918,9 +1034,10 @@ fm_rr_spawn_gate() {  # <home> <job-id> <brief> <review-of> [<review-of-task>]
     *) [ -z "$review_task" ] || url=$(fm_rr_meta "$home/state/$review_task.meta" pr) ;;
   esac
   [ "$n" -gt 0 ] || [ -n "$url" ] || return 0
-  # With no usable route file in main (or no main), the gate refuses nothing.
+  # With no route file in main (or no main), the gate refuses nothing. A
+  # refused configuration still refuses a start that names a request.
   main=$(fm_rr_parent_home "$home" 2>/dev/null) || return 0
-  fm_rr_route_parse "$main/config/review-route" || return 0
+  [ -e "$main/config/review-route" ] || [ -L "$main/config/review-route" ] || return 0
   if [ "$n" -gt 1 ]; then
     echo "error: $brief names more than one review request; one reviewer reviews one request" >&2
     return 1

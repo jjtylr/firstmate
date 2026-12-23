@@ -36,6 +36,14 @@
 #   new request. When a fact the check needs cannot be read, nothing is
 #   created, withdrawn or advanced, the stall ladder still runs, and the
 #   missing proof is kept for show.
+#   Routes: each request saves the route it was made for (route=). A pass
+#   ends an open request as route changed (withdrawn, ended=route-changed,
+#   both mates told) when its repository's route is no longer that one, and
+#   delivery and every phase or verdict notice reread the file first and do
+#   the same, so nothing goes out on an old route; the next pass opens a new
+#   occurrence on the current route. A refused file makes and delivers no
+#   request, ends every open request as route changed and retries the stop
+#   notices owed, and is reported once.
 #   Phase: every pass derives the phase of each request from facts alone. The
 #   review mark comes first: marked is a success, and changes-needed a failure
 #   or error, of the route's mark posted by the route's login on the request's
@@ -127,6 +135,7 @@ export FM_HOME
 
 RR_DIR=$(fm_rr_dir "$STATE")
 RR_DELIVER=off
+RR_REFUSED=''
 RR_TASK_DEADLINE=0
 num_or() {  # <value> <default>
   case "$1" in ''|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac
@@ -274,6 +283,7 @@ rr_next_action() {  # <record> <phase>
     reviewer-started) printf 'finish the review and post the %s mark on the head\n' "$(rr_f "$rec" review)" ;;
     changes-needed) printf 'fix the review findings and freeze a new head\n' ;;
     marked) printf 'rerun the %s check if it has not passed, then merge\n' "$(rr_f "$rec" guard)" ;;
+    route-changed) printf 'nothing on the old route; main passes the review by hand until a healthy pass opens it on the current route\n' ;;
     *) printf 'none\n' ;;
   esac
 }
@@ -389,7 +399,7 @@ rr_stop_settled() {  # <record> <occurrence> <name>
 # send). Retried on later passes like any notice. Lock held.
 rr_withdraw_notices() {  # <record>
   local rec=$1 occ owed left='' o
-  [ "$RR_DELIVER" = on ] || return 0
+  [ "$RR_DELIVER" = on ] || [ "$RR_DELIVER" = stops ] || return 0
   owed=$(rr_f "$rec" stop_owed)
   for o in $owed; do
     rr_send "$rec" reviewer_withdrawn "$(rr_f "$rec" reviewer)" '' '' "$o"
@@ -405,31 +415,59 @@ rr_withdraw_notices() {  # <record>
   rr_send "$rec" requester_withdrawn "$(rr_f "$rec" requester)" '' '' "$occ"
 }
 
+# Withdraw an open request (lock held), with [<ended>] naming a special end
+# such as route-changed.
+rr_withdraw_held() {  # <record> <reason> [<ended>]
+  local rec=$1
+  rr_open "$rec" || return 0
+  fm_rr_set "$rec" phase=withdrawn "phase_at=$(rr_now)" "withdrawn_reason=$2" "withdrawn_from=$(rr_f "$rec" phase)" \
+    "ended=${3:-}" verdict= verdict_at= verdict_ref= && rr_log "$rec" withdrawn "$2" || true
+}
+
 rr_withdraw() {  # <record> <reason>
   local rec=$1 key
   key=${rec##*/}
   fm_rr_lock "$STATE" "$key" || return 0
-  if rr_open "$rec"; then
-    fm_rr_set "$rec" phase=withdrawn "phase_at=$(rr_now)" "withdrawn_reason=$2" "withdrawn_from=$(rr_f "$rec" phase)" \
-      verdict= verdict_at= verdict_ref= && rr_log "$rec" withdrawn "$2" || true
-  fi
+  rr_withdraw_held "$rec" "$2"
   rr_withdraw_notices "$rec"
   fm_rr_unlock "$STATE" "$key" || true
+}
+
+# End an open request whose saved route is no longer the current one (lock
+# held). Both mates are told; nothing starts on the old route, and the next
+# healthy pass opens a new occurrence on the current route. A reviewer already
+# running is not stopped: the new occurrence reconciles it, and only the mark
+# proves its review.
+rr_end_route() {  # <record> <reason>
+  rr_withdraw_held "$1" "route changed: $2" route-changed
+  rr_withdraw_notices "$1"
+}
+
+# 0 when the configuration, read afresh, still names the record's saved
+# route; otherwise the request ends as route changed (lock held) and 1.
+rr_route_holds() {  # <record>
+  fm_rr_route_check "$CONFIG/review-route" "$1" && return 0
+  rr_end_route "$1" "$FM_RR_ROUTE_REASON"
+  return 1
 }
 
 # Create the request for the ready task just checked, or open a new
 # occurrence of a withdrawn one on the same head.
 rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <key>
-  local key=$8 rec now occ owed
+  local key=$8 rec now occ owed route
   rec="$RR_DIR/$key"
+  route="$1 $2 $3 $4 $5 $6"
   fm_rr_lock "$STATE" "$key" || return 0
   now=$(rr_now)
   if [ ! -e "$rec" ]; then
     fm_rr_set "$rec" "key=$key" "repo=$3" "pr_url=$FM_RR_PR_URL" "pr_number=$FM_RR_PR_NUMBER" \
       "head=$FM_RR_HEAD" "review=$4" "guard=$5" "login=$6" "requester=$1" "requester_task=$7" \
-      "reviewer=$2" "ready_at=${FM_RR_READY_AT:-$now}" "found_at=$now" "persisted_at=$now" \
+      "reviewer=$2" "route=$route" "ready_at=${FM_RR_READY_AT:-$now}" "found_at=$now" "persisted_at=$now" \
       phase=requested "phase_at=$now" occurrence=1 "opened_at=$now" delivery_attempts=0 \
       && rr_log "$rec" requested "found ready" || true
+  elif rr_open "$rec" && [ "$(fm_rr_route_of "$rec")" != "$route" ]; then
+    # Made for another route: it ends here, and the next pass reopens it on this one.
+    rr_end_route "$rec" "the route for $3 is now ($route), not ($(fm_rr_route_of "$rec"))"
   elif [ "$(fm_rr_get "$rec" phase 2>/dev/null)" = withdrawn ]; then
     occ=$(rr_occ "$rec")
     owed=$(rr_f "$rec" stop_owed)
@@ -439,6 +477,7 @@ rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <
       owed="$owed${owed:+ }$occ"
     fi
     fm_rr_set "$rec" phase=requested "phase_at=$now" "occurrence=$((occ + 1))" "opened_at=$now" "stop_owed=$owed" \
+      "requester=$1" "reviewer=$2" "guard=$5" "login=$6" "route=$route" ended= \
       "requester_task=$7" "ready_at=${FM_RR_READY_AT:-$now}" withdrawn_reason= withdrawn_from= missing_proof= \
       delivery_attempts=0 last_send_at= delivered_at= escalated_stall= stall= claim_task= claimed_at= \
       adopted= ambiguous= picked_up_at= capacity_at= reviewer_started_at= verdict= verdict_at= \
@@ -586,6 +625,9 @@ rr_stalls() {  # <record>
 rr_notify() {  # <record>
   local rec=$1 key phase reviewer requester body ambiguous seq guard
   key=${rec##*/}
+  # Results and phase notices go only on the saved route while it is current.
+  rr_open "$rec" || return 0
+  rr_route_holds "$rec" || return 0
   phase=$(rr_f "$rec" phase)
   reviewer=$(rr_f "$rec" reviewer)
   requester=$(rr_f "$rec" requester)
@@ -652,6 +694,8 @@ rr_deliver() {  # <record>
   [ "$(rr_f "$rec" phase)" = requested ] && [ -z "$(rr_num "$rec" delivered_at)" ] \
     && [ -z "$(rr_f "$rec" claim_task)" ] && [ -z "$(rr_f "$rec" ambiguous)" ] || return 0
   rr_time_left || return 0
+  # Dispatch goes only to the saved route, and only while it is the current one.
+  rr_route_holds "$rec" || return 0
   attempts=$(rr_num "$rec" delivery_attempts)
   attempts=${attempts:-0}
   reviewer=$(rr_f "$rec" reviewer)
@@ -769,8 +813,25 @@ rr_rotate() {  # <cursor>
 # The no-forge part of a pass for one record: withdraw it when its task
 # record is gone, and retry the stop notices it owes.
 rr_prepass_one() {  # <record>
-  local rec=$1 home
+  local rec=$1 home cur
   if rr_open "$rec"; then
+    if [ -n "$RR_REFUSED" ]; then
+      fm_rr_lock "$STATE" "${rec##*/}" || return 0
+      rr_end_route "$rec" "the review route configuration is refused ($RR_REFUSED)"
+      fm_rr_unlock "$STATE" "${rec##*/}" || true
+      return 0
+    fi
+    cur=$(printf '%s' "$FM_RR_ROUTES" | awk -v r="$(rr_f "$rec" repo)" '$3 == r')
+    if [ "$cur" != "$(fm_rr_route_of "$rec")" ]; then
+      fm_rr_lock "$STATE" "${rec##*/}" || return 0
+      if [ -z "$cur" ]; then
+        rr_end_route "$rec" "the configuration no longer routes $(rr_f "$rec" repo)"
+      else
+        rr_end_route "$rec" "the route for $(rr_f "$rec" repo) is now ($cur), not ($(fm_rr_route_of "$rec"))"
+      fi
+      fm_rr_unlock "$STATE" "${rec##*/}" || true
+      return 0
+    fi
     home=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" requester)") || return 0
     if [ ! -f "$home/state/$(rr_f "$rec" requester_task).meta" ]; then
       rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
@@ -778,7 +839,7 @@ rr_prepass_one() {  # <record>
       rr_withdraw_notices "$rec"
       fm_rr_unlock "$STATE" "${rec##*/}" || true
     fi
-  elif [ "$RR_DELIVER" = on ] && fm_rr_lock "$STATE" "${rec##*/}"; then
+  elif { [ "$RR_DELIVER" = on ] || [ "$RR_DELIVER" = stops ]; } && fm_rr_lock "$STATE" "${rec##*/}"; then
     rr_withdraw_notices "$rec"
     fm_rr_unlock "$STATE" "${rec##*/}" || true
   fi
@@ -792,12 +853,17 @@ rr_scan() {
   mkdir -p "$RR_DIR"
   trap 'rr_scan_exit $?' EXIT
   if [ "$rc" -ne 0 ]; then
+    # A refused configuration makes no request, delivers and admits nothing,
+    # and ends every open request as route changed, telling both mates; every
+    # record is kept, and main passes reviews by hand until it is fixed.
     rr_notice_once route-invalid "$FM_RR_ROUTE_ERROR" \
-      "config/review-route is invalid ($FM_RR_ROUTE_ERROR); no review requests are made until it is fixed" || true
-    return 0
+      "config/review-route is refused ($FM_RR_ROUTE_ERROR); no review requests are made or delivered and open ones end as route changed until it is fixed, so pass reviews by hand" || true
+    RR_REFUSED=$FM_RR_ROUTE_ERROR
+    RR_DELIVER=stops
+  else
+    rr_notice_clear route-invalid
+    RR_DELIVER=$FM_RR_DELIVER
   fi
-  rr_notice_clear route-invalid
-  RR_DELIVER=$FM_RR_DELIVER
   rr_bound_forge
   budget=$(num_or "${FM_CHECK_TIMEOUT:-}" 30)
   budget=$((budget - 5))
@@ -836,6 +902,7 @@ $(rr_records | rr_rotate "$cursor")
 EOF_RECS
   RR_TASK_DEADLINE=0
   [ "$pre_cut" = 1 ] || rr_notice_clear prepass-cut
+  [ -z "$RR_REFUSED" ] || return 0
   # The tasks to check: those with an open request first, then the rest.
   while read -r requester reviewer repo review guard login; do
     [ -n "$requester" ] || continue
@@ -957,6 +1024,12 @@ rr_repair() {  # <key> [--release]
 rr_shown_phase() {  # <record>
   local rec=$1 phase ms
   phase=$(rr_f "$rec" phase)
+  # An open request whose saved route is no longer the current one has ended,
+  # even before a pass records it (with the file removed, none will).
+  if rr_open "$rec" && ! fm_rr_route_check "$CONFIG/review-route" "$rec"; then
+    printf 'route-changed\n'
+    return 0
+  fi
   ms=$(rr_f "$rec" mark_state)
   if [ "$(rr_f "$rec" mark_head)" != "$(rr_f "$rec" head)" ]; then ms=''; fi
   case "$phase:$ms" in
@@ -974,7 +1047,13 @@ rr_show_one() {  # <record>
     v=$(rr_f "$rec" "$f")
     [ -z "$v" ] || printf '  %s: %s\n' "$f" "$v"
   done
-  if [ "$phase" = unproven ]; then
+  printf '  route: %s\n' "$(fm_rr_route_of "$rec")"
+  if [ "$phase" = route-changed ]; then
+    fm_rr_route_check "$CONFIG/review-route" "$rec" || true
+    printf '  phase: route changed (%s; the record says %s, and nothing starts on the old route)\n' "$FM_RR_ROUTE_REASON" "$(rr_f "$rec" phase)"
+  elif [ "$(rr_f "$rec" ended)" = route-changed ]; then
+    printf '  phase: route changed (%s)\n' "$(rr_f "$rec" withdrawn_reason)"
+  elif [ "$phase" = unproven ]; then
     printf '  phase: unproven (the record says %s, but no current %s mark on this head backs it)\n' "$(rr_f "$rec" phase)" "$(rr_f "$rec" review)"
   else
     printf '  phase: %s\n' "$phase"

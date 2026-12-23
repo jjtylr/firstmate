@@ -1812,6 +1812,11 @@ The optional local, gitignored `config/review-route` file in the main home lets 
 With the file present, the watcher's check sweep runs `bin/fm-review-request.sh scan`, so the normal path, a lost notification and a restart all reach the same check.
 Each `route` line names the requesting mate, the reviewing mate, the repository, the review mark's status context, the guard check that waits for that mark, and the forge login allowed to post the mark, for example `route requester=ui reviewer=rv repo=github.com/example/app review=example/review guard=review-guard login=review-bot`.
 Both mates must be local secondmates of this home; a route naming a remote mate is skipped and noted once.
+Each repository has at most one route: a file that names two routes for one repository, or that cannot be read as a regular file, is refused whole.
+A refused file makes and delivers no request and takes no claim or start that names a request; it ends every open request as route changed, tells both mates, keeps every record, and main passes reviews by hand until the file is fixed.
+Each request saves the route it was made for, and at delivery, claim, reviewer start and verdict that route must still be the current one; if it was changed or removed, the request ends as route changed with both mates told, nothing is sent or started on the old route, and the next healthy sweep opens it again on the current route.
+A reviewer already running is never stopped; the new opening takes it as its reviewer, and only the review mark proves its review.
+A reviewer started by naming only the pull request is refused whenever another job's claim in that home covers the pull request's current head, whatever route the claim was made on.
 A review is required when the guard is a required check on the pull request's base branch and, on the head, it is waiting for the review mark or failing on a review mark that is not a success; the review mark itself need not be a required check, and the guard never counts as the review.
 A guard that has not reported on the head, or that failed with no review mark there, is not asking for a review, and `bin/fm-review-request.sh show` says so for that build.
 A ship task in the requesting mate's home is ready for that review when it has reported its recorded pull request ready (a later working update does not hide that report; a later stop or wait does), it is not held on its backlog, the pull request is open, not a draft, on the task's branch and at its recorded head, the review mark from the route's login is not yet a success on that head, and every other check is green.
@@ -1834,10 +1839,10 @@ A request not picked up 30 minutes after delivery, or with no progress for two h
 Each sweep first retries owed stop notices within at most half its time, then checks the tasks with an open request first, each part resuming where the last sweep stopped; it gives each task a few seconds of forge reads and a few seconds of sends of its own, and reports once a read that fails, a damaged record or a sweep cut short, so one slow or broken task or send never holds up the others.
 To turn delivery off, change that line to `deliver off` or remove it: the scan keeps finding, recording and withdrawing requests and sends nothing, and every request and claim is kept.
 Turning delivery back on sends each request that is still ready and not yet delivered, once.
-Removing the file stops the scan and turns the admission check off: no reviewer start is refused and none is recorded, while every request, claim and recorded start is left in place.
+Removing the file stops the scan and turns the admission check off: no reviewer start is refused and none is recorded, while every request, claim and recorded start is left in place, and `show` lists each open request as route changed.
 When the file returns, a claim made before still holds its request, so a reviewer started while the file was gone does not become a second reviewer for a claimed request; free a claim whose reviewer is no longer running with `repair --release`.
 `bin/fm-review-request.sh report` prints, for the newest ten requests, the time from ready to pickup by the reviewing mate, the requests never claimed, and the reviewer starts recorded for each request's head, which stay counted after the reviewers are cleaned up; it only reads, fails when a mate's records cannot be read, and is not part of any merge step.
-An invalid file is reported once and makes no requests until it is fixed.
+A refused file is reported once.
 [`bin/fm-review-request-lib.sh`](../bin/fm-review-request-lib.sh) owns the file format, the records, the readiness check and the admission check, and [`bin/fm-review-request.sh`](../bin/fm-review-request.sh) owns the commands.
 
 ## Degraded PR watch (config/pr-degraded-watch)

@@ -332,7 +332,7 @@ test_invalid_route_reported_once() {
   scan "$c" || fail "scan failed"
   scan "$c" || fail "scan failed"
   [ -z "$(records "$c")" ] || fail "an invalid route file made a request"
-  [ "$(grep -c 'config/review-route is invalid' "$c/main/state/.wake-queue")" = 1 ] \
+  [ "$(grep -c 'config/review-route is refused' "$c/main/state/.wake-queue")" = 1 ] \
     || fail "an invalid route file was not reported exactly once"
   c=$(make_case blank-route-line)
   printf '   \t \ndeliver on\n  \nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
@@ -816,6 +816,158 @@ Review request: 0123456789abcdef") && fail "turned on again, a brief naming two 
   pass "with no route the gate refuses nothing, and a claim made before still holds when it is turned on again"
 }
 
+# Ruling 41925 R0: one route per repository. A configuration that names two
+# routes for one repository, or that cannot be read (unreadable, a directory,
+# a pipe that would block a read), is refused whole: it makes and delivers
+# nothing, takes no claims and no keyed start, ends every open request as
+# route changed with both mates told, and keeps every record.
+test_route_config_refused() {
+  local c key rec out variant
+  for variant in two-routes unreadable directory pipe; do
+    c=$(make_case "route-refused-$variant")
+    scan "$c" || fail "scan failed"
+    key=$(key_of "$c")
+    rec=$(rec_of "$c" "$key")
+    case "$variant" in
+      two-routes)
+        printf 'deliver on\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\nroute requester=ui reviewer=rv2 repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
+          > "$c/main/config/review-route" ;;
+      unreadable) chmod 000 "$c/main/config/review-route" ;;
+      directory) rm -f "$c/main/config/review-route"; mkdir "$c/main/config/review-route" ;;
+      pipe) rm -f "$c/main/config/review-route"; mkfifo "$c/main/config/review-route" ;;
+    esac
+    ready_task "$c" t2 https://github.com/acme/app/pull/9 "$HEAD_B"
+    pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
+    scan "$c" || fail "$variant: scan failed"
+    [ "$(field "$rec" phase)" = withdrawn ] && [ "$(field "$rec" ended)" = route-changed ] \
+      || fail "$variant: a refused configuration left the request open: $(field "$rec" phase)"
+    assert_contains "$(field "$rec" withdrawn_reason)" "route configuration is refused" "$variant: the end names the refusal"
+    assert_contains "$(bodies "$c" rv)" "is withdrawn: route changed" "$variant: the reviewing mate is told"
+    assert_contains "$(bodies "$c" ui)" "is withdrawn: route changed" "$variant: the requesting mate is told"
+    [ "$(records "$c" | wc -l | tr -d ' ')" = 1 ] || fail "$variant: a refused configuration made a request"
+    grep -q 'config/review-route is refused' "$c/main/state/.wake-queue" || fail "$variant: the refusal was not reported"
+    out=$(claim "$c" "$key" rqr-one 2>&1) && fail "$variant: a refused configuration took a claim: $out"
+    assert_contains "$out" "refused" "$variant: the claim names the refusal"
+    assert_contains "$(show "$c" "$key")" "phase: route changed" "$variant: show says the request ended as route changed"
+    [ -f "$rec" ] || fail "$variant: the record was not kept"
+    [ "$variant" != unreadable ] || chmod 600 "$c/main/config/review-route"
+  done
+  pass "a configuration with two routes for one repository, or one that cannot be read, is refused whole and ends open requests as route changed"
+}
+
+# Register one more local reviewing mate, rv2.
+add_rv2() {  # <case>
+  local c=$1
+  mkdir -p "$c/rv2/state"
+  printf -- '- rv2 - second review mate (home: %s; scope: phone reviews; projects: app; added 2026-12-01)\n' "$c/rv2" >> "$c/main/data/secondmates.md"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$c/main" > "$c/rv2/.fm-secondmate-parent"
+  fm_write_secondmate_meta "$c/main/state/rv2.meta" "$c/rv2" "sess:fm-rv2"
+  printf '@%s|0|fm-rv2\n' "$(printf 'fm-rv2' | cksum | cut -d' ' -f1)" >> "$c/forge/windows"
+}
+
+route_line() {  # <reviewer> <login> [<review>]
+  printf 'route requester=ui reviewer=%s repo=github.com/acme/app review=%s guard=review-guard login=%s\n' "$1" "${3:-acme/review}" "$2"
+}
+
+# Ruling 41925 R0: each request keeps the route it was made for. At dispatch,
+# claim, start and result the saved route must be the current one; a changed
+# route, a removed route line or a removed file ends it as route changed,
+# nothing is sent or started on the old route, and a healthy pass opens it on
+# the current route.
+test_route_change_ends_request() {
+  local c key rec out
+  # Changed reviewer before dispatch: the old reviewer is never sent the request.
+  c=$(make_case route-changed-dispatch)
+  add_rv2 "$c"
+  { printf 'deliver off\n'; route_line rv review-bot; } > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  rec=$(rec_of "$c" "$key")
+  { printf 'deliver on\n'; route_line rv2 review-bot; } > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  scan "$c" || fail "scan failed"
+  [ "$(inbox_count "$c")" = 0 ] || fail "the request went to the old reviewer after its route changed"
+  assert_contains "$(field "$rec" route)" "ui rv2 github.com/acme/app" "the request saves its route"
+  assert_contains "$(bodies "$c" rv2)" "Review request $key: requested" "the request goes to the current route's reviewer"
+  [ "$(field "$rec" reviewer)" = rv2 ] && [ "$(field "$rec" occurrence)" = 2 ] || fail "the request was not opened on the current route"
+  grep -q 'route changed' "$rec.log" || fail "the old occurrence did not end as route changed"
+
+  # Changed login after delivery and a claim: both mates are told, and the old claim starts nothing.
+  c=$(make_case route-changed-claimed)
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  rec=$(rec_of "$c" "$key")
+  claim "$c" "$key" rqc-one > /dev/null || fail "claim failed"
+  { printf 'deliver on\n'; route_line rv other-bot; } > "$c/main/config/review-route"
+  out=$(claim "$c" "$key" rqc-one 2>&1) && fail "a claim held on a changed route: $out"
+  assert_contains "$out" "route changed" "the claim names the route change"
+  assert_contains "$(show "$c" "$key")" "phase: route changed" "show says route changed before any pass"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(bodies "$c" rv)" "is withdrawn: route changed" "the reviewing mate hears the route change"
+  assert_contains "$(bodies "$c" ui)" "is withdrawn: route changed" "the requesting mate hears the route change"
+  [ "$(field "$rec" login)" = other-bot ] || fail "the next pass did not open the request on the current route"
+
+  # The repository's route line removed: the request ends.
+  c=$(make_case route-line-removed)
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  { printf 'deliver on\n'; printf 'route requester=ui reviewer=rv repo=github.com/acme/other review=acme/review guard=review-guard login=review-bot\n'; } \
+    > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = withdrawn ] && [ "$(field "$rec" ended)" = route-changed ] || fail "a request whose route was removed stayed open"
+  assert_contains "$(field "$rec" withdrawn_reason)" "no longer routes github.com/acme/app" "the end names the removed route"
+
+  # The file removed: show says route changed, and nothing is claimed.
+  c=$(make_case route-file-removed)
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  rm -f "$c/main/config/review-route"
+  assert_contains "$(show "$c" "$key")" "route configuration was removed" "show says the route file was removed"
+  out=$(claim "$c" "$key" rqc-two 2>&1) && fail "a claim was taken with the route file removed: $out"
+
+  # A verdict on a changed route goes nowhere on the old route.
+  c=$(make_case route-changed-result)
+  add_rv2 "$c"
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  claim "$c" "$key" rqc-three > /dev/null || fail "claim failed"
+  scan "$c" || fail "scan failed"
+  mark "$c" "$HEAD_A" success
+  { printf 'deliver on\n'; route_line rv2 review-bot; } > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  ! bodies "$c" rv | grep -qF "$key: marked" || fail "the verdict went to the old reviewer"
+  pass "a changed, removed or missing route ends the request as route changed, and nothing is sent or started on the old route"
+}
+
+# Ruling 41925 R0: the spawn gate looks up claims by repository, pull request,
+# full head and review kind, never by route, so a start by pull request alone
+# is refused whenever another job's claim covers that head; a refused
+# configuration refuses a keyed start, while a review by hand still starts.
+test_url_start_checks_every_claim() {
+  local c key out
+  c=$(make_case url-claims)
+  spawn_cleanup rqu-one rqu-two rqu-three rqu-four
+  spawn_world "$c"
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  claim "$c" "$key" rqu-one > /dev/null || fail "claim failed"
+  # The route's review kind changes, so the route's key no longer names the claim.
+  { printf 'deliver on\n'; route_line rv review-bot acme/review2; } > "$c/main/config/review-route"
+  out=$(spawn_review "$c" rqu-two "Review of: $PR7") && fail "a start by pull request alone began beside another route's claim: $out"
+  assert_contains "$out" "already claimed here by rqu-one" "the start names the claim"
+  # Refused configuration: the claim still refuses a second reviewer, a keyed start is refused,
+  # and a review by hand of another pull request starts.
+  { printf 'deliver on\n'; route_line rv review-bot; route_line rv2 review-bot; } > "$c/main/config/review-route"
+  out=$(spawn_review "$c" rqu-three "Review of: $PR7") && fail "a refused configuration let a second reviewer start: $out"
+  out=$(spawn_review "$c" rqu-one "Review of: $PR7
+Review request: $key") && fail "a refused configuration let a keyed start begin: $out"
+  assert_contains "$out" "refused" "the keyed start names the refusal"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
+  out=$(spawn_review "$c" rqu-four "Review of: https://github.com/acme/app/pull/9") || fail "a review by hand was refused: $out"
+  [ "$(find "$c/rv/state" -maxdepth 1 -name 'rqu-*.meta' | wc -l | tr -d ' ')" = 1 ] || fail "more than the review by hand started"
+  pass "a start by pull request alone is refused by any claim on its head, and a refused configuration starts no keyed reviewer"
+}
+
 fm_test_run \
   test_watcher_sweep_runs_the_scan \
   test_ready_sweep_creates_one_request \
@@ -835,4 +987,7 @@ fm_test_run \
   test_verdict_when_requester_offline_and_guard_fails \
   test_forged_evidence_never_clears \
   test_shared_view_same_for_both \
-  test_route_removed_refuses_nothing
+  test_route_removed_refuses_nothing \
+  test_route_config_refused \
+  test_route_change_ends_request \
+  test_url_start_checks_every_claim

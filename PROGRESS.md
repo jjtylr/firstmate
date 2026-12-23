@@ -155,11 +155,22 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 The second fix check failed at 7dd7e61c; the architect's ruling 41925 (with its addition 41931) gives one closed list of corrections, built in this order on this branch.
 The addition is a hard limit on every change: nothing may start a reviewer for a repository or route the configuration does not name, or for a commit that is not the pull request's current head.
 
-- [ ] R0. routes: one route per repository, a refused configuration ends open requests, the saved route must equal the current one at dispatch, claim, start and result, and the spawn gate looks up claims by key, never by route
+- [x] R0. routes: one route per repository, a refused configuration ends open requests, the saved route must equal the current one at dispatch, claim, start and result, and the spawn gate looks up claims by key, never by route
 - [ ] R1. requirement: a review is owed while the required guard has not passed on the head and no current mark is there; an unreadable guard or required-checks read leaves the need unknown and the request open
 - [ ] R4. scan: a stated budget per pass with at least half reserved for finding newly ready builds, each side with its own cursor
 - [ ] R5. show: state, head and result link from one mark record, never an older link
 
 ### Seams, variants and tests
 
-Filled in as each item is built.
+Every test named here was run first at 7dd7e61c (failing) and then at the new head (passing); the logs are kept with the task's private records.
+
+R0, routes:
+
+- Route read in the scan.
+  Refused for two routes on one repository, unreadable (raised), a directory in its place (raised), and a pipe in its place (a read that would block; the file is refused before any read): `test_route_config_refused`.
+  Changed reviewer before dispatch, changed login after delivery and a claim, the repository's route line removed, and the file removed (shown by `show`, no claim taken): `test_route_change_ends_request`.
+- Dispatch: the saved route must be the current one, so a changed reviewer is never sent the request and the next pass opens it on the current route: `test_route_change_ends_request` (first case).
+- Claim: refused on a changed route, a removed file and a refused file: `test_route_change_ends_request`, `test_route_config_refused`.
+- Start: a keyed start under a refused file is refused, and a start by pull request alone is refused by another job's claim on the head whatever route made it: `test_url_start_checks_every_claim`.
+- Result: no verdict goes to the old reviewer after the route changes: `test_route_change_ends_request` (last case).
+- Decision: with the route file removed altogether the start check still refuses nothing and writes nothing (round one's F1.6, which the second fix check passed), and `show` lists each open request as route changed; a claim refuses a start by pull request alone while the file exists, valid or refused.
