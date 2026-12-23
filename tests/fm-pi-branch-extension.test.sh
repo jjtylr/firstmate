@@ -2966,6 +2966,83 @@ EOF
   pass "Pi branch: an acknowledgement with no saved report keeps the alert, and the report binds it before the acknowledgement clears it"
 }
 
+# Finding 7 on the Pi path: after fm_branch_report saves and covers its
+# alert, the outcome store is put back as a restore from before the save
+# leaves it (there was none), so the index is ahead of the store. The
+# acknowledgement naming the report, run through Pi's bash tool, consumes
+# nothing and the alert stays queued; changed fact, with the store intact
+# again the same acknowledgement consumes it once.
+test_pi_acknowledgement_refuses_an_index_ahead_of_the_store() {
+  local repo home out status
+  repo="$TMP_ROOT/index-ahead-root"
+  home="$TMP_ROOT/index-ahead-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { dispatch, fire, home, defaultSessionCtx }; })()`);
+const { dispatch, fire, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, existsSync, renameSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const store = `${home}/state/branch-outcomes.jsonl`;
+const index = () => (existsSync(`${home}/state/.wake-report-index`) ? readFileSync(`${home}/state/.wake-report-index`, "utf8") : "");
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+const consumed = () => index().split("\n").filter((line) => line.startsWith("fm-wake-report-v1\tconsumed\t"));
+let ran = false;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*)$/m);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  const outcome = await report.execute("report", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
+  if (outcome.isError) throw new Error(`the report failed: ${JSON.stringify(outcome)}`);
+  const reportId = outcome.content[0].text.match(/--report ([0-9a-f]{32})/)?.[1];
+  if (!reportId) throw new Error(`the report did not name its report id: ${JSON.stringify(outcome)}`);
+  if (!index().includes(`\tsaved\t${reportId}\t`) || !index().includes(`\tcover\t${reportId}\t`)) {
+    throw new Error("fixture: the report must have saved and cover lines");
+  }
+  const before = queued();
+  renameSync(store, `${home}/store.after-save`);
+  const ahead = await bash.execute("ack-ahead", { command: `${ack[1]} --report ${reportId}` }, undefined, undefined, {});
+  if (queued() !== before) throw new Error(`an acknowledgement consumed an alert whose outcome is not in the store: ${queued()}`);
+  if (!ahead.isError || !ahead.details.stderr.includes("row(s) 1 have no saved report")) {
+    throw new Error(`the acknowledgement over an index ahead of the store did not refuse: ${JSON.stringify(ahead.details)}`);
+  }
+  if (consumed().length !== 0) throw new Error(`a consumed line was written: ${consumed()}`);
+  if (existsSync(store)) throw new Error("the acknowledgement wrote to the store");
+  renameSync(`${home}/store.after-save`, store);
+  const intact = await bash.execute("ack", { command: `${ack[1]} --report ${reportId}` }, undefined, undefined, {});
+  if (intact.isError) throw new Error(`the acknowledgement with the store intact failed: ${JSON.stringify(intact.details)}`);
+  if (consumed().length !== 1 || consumed()[0].split("\t")[2] !== reportId) throw new Error(`the alert was not consumed exactly once: ${consumed()}`);
+  await bash.execute("ack-again", { command: `${ack[1]} --report ${reportId}` }, undefined, undefined, {});
+  if (consumed().length !== 1) throw new Error(`a repeated acknowledgement consumed again: ${consumed()}`);
+  ran = true;
+};
+await fire("session_start", {}, defaultSessionCtx);
+const offer = dispatch("signal: index ahead of the store");
+if (!offer.accepted) throw new Error("eligible wake was not accepted");
+await offer.settlement;
+if (!ran) throw new Error("the branch prompt never ran to its end");
+if (queued() !== "") throw new Error(`the reported alert was not consumed: ${queued()}`);
+process.exit(0);
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "the Pi acknowledgement must confirm the outcome is in the store: $out"
+  pass "Pi branch: an index ahead of the store consumes nothing; with the store intact the alert is consumed once"
+}
+
 # The same rule on Pi's own report tool with two alerts for one task in one
 # grant: a report naming neither is refused before saving, a report naming one
 # binds exactly that alert to its saved outcome, the acknowledgement keeps the
@@ -7153,6 +7230,7 @@ test_branch_report_refuses_a_task_the_wake_did_not_name
 test_branch_predrain_recheck_excludes_new_main_owned_row_without_deferring_eligible_work
 test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
 test_pi_branch_acknowledgement_requires_a_saved_report
+test_pi_acknowledgement_refuses_an_index_ahead_of_the_store
 test_pi_branch_two_alerts_and_a_failed_report
 test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending
 test_pi_branch_one_report_naming_both_alerts_clears_both_and_a_late_alert_survives

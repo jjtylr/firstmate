@@ -35,6 +35,17 @@
 # store. While the store cannot be read no reader binds anything, and a row
 # already gone is a no-op.
 #
+# Seam 5, the acknowledgement: the branch acknowledgement consumes a row only
+# when the outcome its named report saved is in the store itself, read at
+# both lock phases through the shared check, never from the index's saved
+# and cover lines alone; so an index ahead of the store (the store restored
+# from before the save) consumes nothing and the row shows as an uncertain
+# report. Each row it consumes is recorded in the index with the live grant's
+# token and the reservation's token. An unreadable store, another
+# publication's token, no report id, an unknown id, or an acknowledgement
+# killed while it waits for the queue lock or between its two lock phases
+# consumes nothing.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -1254,6 +1265,203 @@ test_every_reader_uses_the_shared_check() {
 }
 
 
+# --- Seam 5: the acknowledgement confirms the outcome is in the store ---
+
+# One alert for alpha under g1, whose report on it is reserved, saved and
+# covered; then the branch drain. ACK_ID is the report id.
+acked_case() {  # <name>
+  ACK_DIR=$(alpha_case "$1")
+  grant_turn "$ACK_DIR" g1 alpha 0 1=alpha
+  ACK_ID=$(report_rows "$ACK_DIR" g1 alpha 1)
+}
+
+# Finding 7: alpha's report is saved and covered, then the outcome store is
+# put back as a restore from before the save leaves it (there was none), so
+# the index's saved and cover lines are ahead of the store. The drain's own
+# acknowledgement, and one naming alpha's report, consume nothing; the row
+# shows as an uncertain report.
+test_an_index_ahead_of_the_store_consumes_nothing() {
+  local dir id out rc=0
+  acked_case index-ahead
+  dir=$ACK_DIR id=$ACK_ID
+  [ -n "$(index_kind_of "$dir" saved "$id")" ] && [ -n "$(index_kind_of "$dir" cover "$id")" ] \
+    || fail "fixture: the report must have saved and cover lines"
+  mv "$dir/state/branch-outcomes.jsonl" "$dir/store.after-save"
+  branch_drain "$dir"
+  out=$(branch_ack "$dir" "$id") || rc=$?
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement consumed a row whose outcome is not in the store (the index alone said it was saved)"
+  [ "$rc" -ne 0 ] || fail "the acknowledgement must fail when it consumes nothing: $out"
+  assert_contains "$out" "row(s) 1 have no saved report" "the acknowledgement must say the row stays queued"
+  assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "a row whose outcome is not in the store must not read as answered"
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "the row must show as an uncertain report"
+  assert_not_contains "$ACK_ARGS" "--report" "the printed acknowledgement must name no report whose outcome is not in the store"
+  branch_ack "$dir" > /dev/null || true
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the printed acknowledgement consumed the row"
+  [ -z "$(index_lines "$dir" consumed)" ] || fail "a consumed line was written: $(index_lines "$dir" consumed)"
+  [ ! -e "$dir/state/branch-outcomes.jsonl" ] || fail "the acknowledgement wrote to the store: $(cat "$dir/state/branch-outcomes.jsonl")"
+  pass "an index ahead of the store consumes nothing: the row stays queued as an uncertain report and the store is unchanged"
+}
+
+# The same case with one fact changed: the store is left intact, so the
+# acknowledgement naming alpha's report consumes the row once.
+test_an_outcome_in_the_store_is_consumed_once() {
+  local dir id out rc=0
+  acked_case store-intact
+  dir=$ACK_DIR id=$ACK_ID
+  branch_drain "$dir"
+  assert_contains "$ACK_ARGS" "--report $id" "the printed acknowledgement must name alpha's report"
+  out=$(branch_ack "$dir" "$id") || rc=$?
+  expect_code 0 "$rc" "the acknowledgement must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the row stayed queued: $(queued_seqs "$dir")"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the row was not consumed exactly once"
+  branch_ack "$dir" "$id" > /dev/null || true
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "a repeated acknowledgement consumed again"
+  [ "$(store_rows "$dir")" = 1 ] || fail "a second outcome was saved"
+  pass "with its outcome in the store the row is consumed once, and a repeat consumes nothing more"
+}
+
+# The consumed line names the live grant's token and the reservation's: in a
+# replay under a later grant they differ; changed fact, acknowledged in the
+# grant it was reserved under, they are equal.
+test_an_acknowledgement_records_both_tokens() {
+  local dir id how tok1 tok2 sum line
+  for how in replay same-grant; do
+    acked_case "both-tokens-$how"
+    dir=$ACK_DIR id=$ACK_ID
+    tok1=$(turn_grant "$dir")
+    tok2=$tok1
+    if [ "$how" = replay ]; then
+      FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+      grant_turn "$dir" g2 alpha 0 1=alpha
+      tok2=$(turn_grant "$dir")
+      [ -n "$tok2" ] && [ "$tok2" != "$tok1" ] || fail "fixture: the later grant must have its own token"
+    fi
+    sum=$(row_sum "$dir" 1)
+    branch_drain "$dir"
+    branch_ack "$dir" > /dev/null || fail "$how: the acknowledgement failed: $(cat "$dir/ack.err")"
+    [ -z "$(queued_seqs "$dir")" ] || fail "$how: the row stayed queued"
+    line=$(index_lines "$dir" consumed)
+    [ "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" = 1 ] || fail "$how: expected one consumed line: $line"
+    [ "$(printf '%s\n' "$line" | cut -f3-6)" = "$id	$tok2	$tok1	1:$sum" ] \
+      || fail "$how: the consumed line must name the report, the live token, the reservation's token and the row: $line"
+    printf '%s\n' "$line" | cut -f7 | grep -qE '^[0-9]+$' || fail "$how: the consumed line has no time: $line"
+  done
+  pass "each consumed row is recorded with the live grant's token and the reservation's: different in a replay, equal in its own grant"
+}
+
+# An acknowledgement that must refuse: non-zero exit, the queue and the
+# index byte for byte, no consumed line.
+expect_ack_refused() {  # <dir> <what> <ack-args> [<report-id>...]
+  local dir=$1 what=$2 queue index out rc=0
+  ACK_ARGS=$3
+  shift 3
+  queue=$(cksum < "$dir/state/.wake-queue")
+  index=$(index_bytes "$dir")
+  out=$(branch_ack "$dir" "$@") || rc=$?
+  [ "$rc" -ne 0 ] || fail "$what: the acknowledgement succeeded: $out"
+  [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "$what: the queue changed: $(queued_seqs "$dir")"
+  [ "$(index_bytes "$dir")" = "$index" ] || fail "$what: the index changed: $(cat "$dir/state/.wake-report-index")"
+  [ -z "$(index_lines "$dir" consumed)" ] || fail "$what: a consumed line was written"
+}
+
+test_acknowledgement_refuses_without_a_store_token_or_id() {
+  local dir id store ack bare old
+  acked_case ack-refusals
+  dir=$ACK_DIR id=$ACK_ID
+  store="$dir/state/branch-outcomes.jsonl"
+  branch_drain "$dir"
+  ack=$ACK_ARGS
+  bare=$(printf '%s\n' "$ack" | sed 's/--report [0-9a-f]* *//g')
+  assert_contains "$ack" "--report $id" "fixture: the printed acknowledgement must name alpha's report"
+  cp "$store" "$dir/store.saved"
+  chmod 0000 "$store"
+  if [ -r "$store" ]; then
+    echo "# skip: an unreadable file is still readable here (running as root); the mode-000 case is not run" >&2
+  else
+    expect_ack_refused "$dir" "store unreadable" "$ack"
+  fi
+  chmod 0600 "$store"
+  rm -f "$store"
+  mkfifo "$store" || fail "fixture: mkfifo failed"
+  expect_ack_refused "$dir" "store is a FIFO" "$ack"
+  rm -f "$store"
+  cp "$dir/store.saved" "$store"
+  expect_ack_refused "$dir" "no report id" "$bare"
+  assert_contains "$(cat "$dir/ack.err")" "names no saved report" "no report id: the refusal must say so"
+  expect_ack_refused "$dir" "an unknown report id" "$bare" "$(printf '%032d' 7)"
+  assert_contains "$(cat "$dir/ack.err")" "not a report this home holds" "unknown id: the refusal must say so"
+  # Another publication's token: g1's printed acknowledgement after g1 ended
+  # and g2 was granted the same row for the same task.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  old=$ack
+  expect_ack_refused "$dir" "another publication's token" "$old"
+  assert_contains "$(cat "$dir/ack.err")" "no longer current" "another token: the refusal must say so"
+  # Changed fact: g2's own acknowledgement consumes the row once.
+  branch_drain "$dir"
+  branch_ack "$dir" > /dev/null || fail "g2's acknowledgement failed: $(cat "$dir/ack.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "g2's acknowledgement left the row queued"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the row was not consumed exactly once"
+  pass "an unreadable store, a FIFO store, no report id, an unknown id and another publication's token each consume nothing; the live grant's own acknowledgement then consumes once"
+}
+
+# Killed while blocked: once while the test holds the wake-queue lock, and
+# once between the acknowledgement's two lock phases. Each consumes nothing;
+# changed fact, the same acknowledgement run to its end consumes once.
+test_acknowledgement_killed_while_blocked_consumes_nothing() {
+  local dir id holder ack_pid queue
+  acked_case ack-killed
+  dir=$ACK_DIR id=$ACK_ID
+  branch_drain "$dir"
+  queue=$(cksum < "$dir/state/.wake-queue")
+  (
+    # shellcheck disable=SC2030,SC2031 # This holder's own STATE only.
+    export STATE="$dir/state"
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_acquire_wait "$dir/state/.wake-queue.lock" || exit 1
+    : > "$dir/queue-held"
+    for _ in $(seq 600); do [ ! -e "$dir/queue-release" ] || break; sleep 0.1; done
+    fm_lock_release "$dir/state/.wake-queue.lock"
+  ) &
+  holder=$!
+  until [ -e "$dir/queue-held" ]; do
+    kill -0 "$holder" 2>/dev/null || fail "could not hold the wake-queue lock"
+    sleep 0.1
+  done
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS > /dev/null 2> "$dir/ack.err" &
+  ack_pid=$!
+  sleep 1
+  kill -0 "$ack_pid" 2>/dev/null || fail "the acknowledgement did not wait for the queue lock: $(cat "$dir/ack.err")"
+  kill -KILL "$ack_pid" 2>/dev/null
+  wait "$ack_pid" 2>/dev/null || true
+  : > "$dir/queue-release"
+  wait "$holder" || fail "could not release the wake-queue lock"
+  [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "an acknowledgement killed at the lock changed the queue"
+  [ -z "$(index_lines "$dir" consumed)" ] || fail "an acknowledgement killed at the lock wrote a consumed line"
+
+  # Killed between its two lock phases (the lock dropped while receipts are
+  # retired).
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_WAKE_DRAIN_TEST_DELAY_IN_ACK=30 FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS \
+    > /dev/null 2> "$dir/ack.err" &
+  ack_pid=$!
+  sleep 2
+  kill -0 "$ack_pid" 2>/dev/null || fail "the acknowledgement did not pause between its lock phases: $(cat "$dir/ack.err")"
+  kill -KILL "$ack_pid" 2>/dev/null
+  wait "$ack_pid" 2>/dev/null || true
+  [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "an acknowledgement killed between its lock phases changed the queue"
+  [ -z "$(index_lines "$dir" consumed)" ] || fail "an acknowledgement killed between its lock phases wrote a consumed line"
+
+  branch_ack "$dir" > /dev/null || fail "the acknowledgement run to its end failed: $(cat "$dir/ack.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the acknowledgement run to its end left the row queued"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the row was not consumed exactly once"
+  [ "$(index_lines "$dir" consumed | cut -f3)" = "$id" ] || fail "the consumed line must name alpha's report"
+  pass "an acknowledgement killed at the queue lock or between its lock phases consumes nothing; run to its end it consumes once"
+}
+
+
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
 test_report_entry_refuses_a_missing_or_unreadable_turn
@@ -1275,3 +1483,8 @@ test_a_row_with_the_same_task_is_covered_once
 test_cover_readers_bind_nothing_when_the_store_cannot_be_read
 test_cover_of_a_row_already_gone_is_a_no_op
 test_every_reader_uses_the_shared_check
+test_an_index_ahead_of_the_store_consumes_nothing
+test_an_outcome_in_the_store_is_consumed_once
+test_an_acknowledgement_records_both_tokens
+test_acknowledgement_refuses_without_a_store_token_or_id
+test_acknowledgement_killed_while_blocked_consumes_nothing
