@@ -67,7 +67,9 @@
 # A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
 # scorer last accepted, and is refused until its run has finished. A task whose
 # review had critical findings to check (bin/fm-fix-check-lib.sh) expects the
-# head its fix check passed on, and is refused until that check passes. A task
+# head its fix check passed on, and is refused, with one Fixed, Accepted or
+# Blocked line per finding, until every finding is Fixed or Accepted at the
+# pull request's current head (bin/fm-review-proof-lib.sh "THE VERDICT"). A task
 # with a review or fix check not proven linked to it, or whose latest review of
 # a round never had its findings handed over, is refused and held
 # (bin/fm-review-proof-lib.sh).
@@ -782,26 +784,49 @@ if [ "$(fm_review_proof_fc_get "$STATE" "$ID" required)" = 1 ]; then
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_round=two
   ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
-  if [ "$fix_state" = stopped ]; then
-    fix_q=$(sed -n 's/^escalation=//p' "$FIX_CHECK_RECORD" | head -n 1)
-    fix_sent=$(sed -n 's/^escalation_sent=//p' "$FIX_CHECK_RECORD" | head -n 1)
-    fix_failed=$(sed -n 's/^escalation_failed=//p' "$FIX_CHECK_RECORD" | head -n 1)
-    if [ -z "$fix_q" ]; then fix_esc=''
-    elif [ -n "$fix_sent" ]; then fix_esc="; its architect was asked ($fix_q, delivered to $(sed -n 's/^escalation_to=//p' "$FIX_CHECK_RECORD" | head -n 1) at $fix_sent)"
-    elif [ -n "$fix_failed" ]; then fix_esc="; its question to the architect ($fix_q) was not delivered: $fix_failed"
-    else fix_esc="; its question to the architect ($fix_q) is not yet sent: bin/fm-session-runner.sh fix-check $ID sends it"
+  # Each critical finding is Fixed, Accepted or Blocked at the pull request's
+  # current head (bin/fm-review-proof-lib.sh "THE VERDICT"); anything Blocked
+  # refuses, and a pass recorded with no proof stops counting for either version.
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "error: task $ID's fix check is judged from $MERGE_DATA/review-links.jsonl, which needs jq to read; refusing" >&2
+    exit 1
+  fi
+  fix_live=$(fm_run_timed 60 gh pr view "$URL" --json headRefOid --jq .headRefOid 2>/dev/null) || fix_live=
+  fm_pr_head_valid "$fix_live" || fix_live=
+  if ! fix_verdict=$(fm_review_proof_verdict "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$STATE" "$MERGE_DATA" "$ID" "$META" "$URL" "$fix_live"); then
+    fix_unproven=$(printf '%s\n' "$fix_verdict" | sed -n 's/^UNPROVEN-PASS: //p')
+    if [ -n "$fix_unproven" ]; then
+      fm_review_proof_demote "$STATE" "$ID" "$fix_unproven" \
+        || echo "warning: could not mark task $ID's unproven fix-check pass in its record" >&2
     fi
-    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice$fix_esc; refusing" >&2
+    if [ "$fix_state" = stopped ]; then
+      fix_q=$(sed -n 's/^escalation=//p' "$FIX_CHECK_RECORD" | head -n 1)
+      fix_sent=$(sed -n 's/^escalation_sent=//p' "$FIX_CHECK_RECORD" | head -n 1)
+      fix_failed=$(sed -n 's/^escalation_failed=//p' "$FIX_CHECK_RECORD" | head -n 1)
+      if [ -z "$fix_q" ]; then fix_esc=''
+      elif [ -n "$fix_sent" ]; then fix_esc="; its architect was asked ($fix_q, delivered to $(sed -n 's/^escalation_to=//p' "$FIX_CHECK_RECORD" | head -n 1) at $fix_sent)"
+      elif [ -n "$fix_failed" ]; then fix_esc="; its question to the architect ($fix_q) was not delivered: $fix_failed"
+      else fix_esc="; its question to the architect ($fix_q) is not yet sent: bin/fm-session-runner.sh fix-check $ID sends it"
+      fi
+      echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice$fix_esc; refusing" >&2
+    elif [ "$fix_state" = pass ] && [ -n "$fix_live" ] && [ "$fix_live" != "$fix_head" ] && [ -z "$fix_unproven" ]; then
+      echo "error: task $ID's pull request is at $fix_live, not the expected head $fix_head: the fix check of review round $fix_round passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head; refusing" >&2
+    else
+      echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}) at the pull request's head ${fix_live:-(unread)}, so not every finding is Fixed or Accepted$([ -z "$fix_unproven" ] || printf '; its recorded pass had no proof and no longer counts'); run bin/fm-session-runner.sh fix-check $ID$([ "$fix_round" = two ] || printf ', or hand over a second review round where the level has one'); refusing" >&2
+    fi
+    printf '%s\n' "$fix_verdict" | grep -v '^UNPROVEN-PASS: ' | sed 's/^/  /' >&2
     exit 1
   fi
   if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then
-    echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID$([ "$fix_round" = two ] || printf ', or hand over a second review round where the level has one'); refusing" >&2
+    echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID; refusing" >&2
     exit 1
   fi
   if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$fix_head" ]; then
     echo "error: task $ID's fix check passed at $fix_head, not the expected head $EXPECTED_HEAD; refusing" >&2
     exit 1
   fi
+  printf 'review round %s critical findings at %s:\n' "$fix_round" "$fix_head"
+  printf '%s\n' "$fix_verdict" | sed 's/^/  /'
   EXPECTED_HEAD=$fix_head
   EXPECTED_HEAD_WHY="the fix check of review round $fix_round passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
 fi

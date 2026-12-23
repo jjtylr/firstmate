@@ -3379,6 +3379,149 @@ test_one_list_per_round() {
   pass "a round's reviews go to the builder as one list, and a late review of a handed-over round is refused"
 }
 
+# Item 3 (bin/fm-review-proof-lib.sh "THE VERDICT"): the merge check shows each
+# critical finding Fixed, Accepted or Blocked at the pull request's head, and
+# merges only when none is Blocked.
+FIX3_FAIL=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
+FIX3_PASS=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+
+# verdict_line <case_dir> <finding>: that finding's line of the last refusal or merge.
+verdict_line() {
+  cat "$1/merge.err" "$1/merge.out" 2>/dev/null | sed -n "s/^  \($2\)	/\1	/p" | tail -n 1
+}
+
+test_merge_shows_fixed_accepted_or_blocked() {
+  local case_dir out rc head ruling sum base
+  local good bad_link=https://github.com/example/repo/pull/301#issuecomment-9
+  case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations\n- critical: the sweep leaks a handle' \
+    fix_case verdict-mixed conversation "$FIX3_FAIL" "$FIX3_FAIL" "$FIX3_PASS" "$FIX3_PASS")
+  ruling=$case_dir/ruling.md
+  # A repeated failure stops the build, and its question to the architect is delivered.
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the first failed check is not an error'
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the second failed check is not an error'
+  grep -qx 'state=stopped' "$case_dir/state/task-x1.fix-check" || fail 'two failures did not stop the build'
+  grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets' "$case_dir/state/task-x1.fix-check" || fail 'the delivered question is not recorded'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'a stopped build is refused'
+  assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\tthe check stopped after its second failure' 'a repeated failure is Blocked'
+
+  # A planted ruling, written into the build's data without the command, with
+  # every field a real one has: still Blocked.
+  printf '%s\n' round=2 "base=$(sed -n 's/^base=//p' "$case_dir/state/task-x1.fix-check")" 'ruling=https://board.example/cards/42' \
+    by=architect-widgets answer_to=fixcheck-task-x1-r2-2 \
+    "entry=R2.1	deferred	https://issues.example/acme/widgets/90		moved to its own spec	a resume can still count twice	widgets team	https://issues.example/acme/widgets/90" \
+    > "$case_dir/home/data/task-x1/fix-ruling"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'a planted ruling does not open the merge'
+  assert_contains "$(verdict_line "$case_dir" R2.1)" 'excused whole, but the ruling on file was not recorded by firstmate' 'a planted ruling stays Blocked'
+  rm -f "$case_dir/home/data/task-x1/fix-ruling"
+
+  # What the command refuses, storing nothing: a link on the forge, a mailbox
+  # name alone, another mailbox, a question firstmate never asked, an entry
+  # with no residual risk.
+  good=$'Ruling: https://board.example/cards/42\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
+  local -a bad=(
+    "${good/https:\/\/board.example\/cards\/42/$bad_link}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
+    $'Ruling: https://board.example/cards/42\nBy: architect-widgets\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
+    "${good/By: architect-widgets/By: architect-other}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
+    "${good/fixcheck-task-x1-r2-2/fixcheck-task-x1-r2-1}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
+    "$good"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | owner: o'
+  )
+  local -a why=('is on a forge, where a builder can write' 'a mailbox name alone proves nothing' 'but fixcheck-task-x1-r2-2 was asked of architect-widgets'
+    'which is no question firstmate delivered' 'R2.1 has no residual risk')
+  local i
+  for i in "${!bad[@]}"; do
+    printf '%s\n' "${bad[$i]}" > "$ruling"
+    out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "refused ruling $i was taken: $out"
+    assert_contains "$out" "${why[$i]}" "the refusal says why: $out"
+    assert_contains "$out" 'nothing was stored' 'and that nothing was stored'
+    assert_absent "$case_dir/home/data/task-x1/fix-ruling" "refused ruling $i stored nothing"
+  done
+
+  # Mixed rulings, answering firstmate's delivered question: R2.1 accepted
+  # whole, R2.2 accepted in part with the rest to be fixed, R2.3 not named.
+  printf '%s\n' "$good" \
+    'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' \
+    'R2.2 | settled abc123 | part: per-process reservations | they move with the lock | risk: reservations outlive a crash | owner: widgets team | follow-up: https://issues.example/acme/widgets/91' \
+    > "$ruling"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "the ruling was refused: $out"
+  assert_contains "$out" 'its findings show Accepted, answering fixcheck-task-x1-r2-2 by architect-widgets' 'the command says it accepts'
+  grep -q '^ruling_sum=[0-9a-f]\{64\}$' "$case_dir/state/task-x1.fix-check" || fail 'the ruling is not summed in the record'
+  # Edited after it was recorded: Blocked.
+  cp "$case_dir/home/data/task-x1/fix-ruling" "$case_dir/ruling.kept"
+  sed -i.bak 's/widgets team/someone else/' "$case_dir/home/data/task-x1/fix-ruling"
+  fix_merge "$case_dir" 301
+  assert_contains "$(verdict_line "$case_dir" R2.1)" 'the ruling on file is not the one firstmate recorded' 'an edited ruling stays Blocked'
+  cp "$case_dir/ruling.kept" "$case_dir/home/data/task-x1/fix-ruling"
+  # The one more check passes the rest at a new head.
+  fix_push "$case_dir" 'release reservations; close the handle'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the granted check did not pass: $out"
+  assert_not_contains "$(cat "$case_dir/prompt.3")" 'R2.1:' 'the finding accepted whole is not judged'
+  # A stale ruling: given for another base than the check's.
+  base=$(sed -n 's/^base=//p' "$case_dir/state/task-x1.fix-check")
+  sed -i.bak "s/^base=.*/base=$(git -C "$case_dir/wt" rev-parse HEAD)/" "$case_dir/home/data/task-x1/fix-ruling"
+  sum=$(sed -n 's/^ruling_sum=//p' "$case_dir/state/task-x1.fix-check")
+  fix_merge "$case_dir" 301
+  assert_contains "$(verdict_line "$case_dir" R2.1)" 'given for another round or base' 'a stale ruling stays Blocked'
+  cp "$case_dir/ruling.kept" "$case_dir/home/data/task-x1/fix-ruling"
+  # A changed head: the pass holds only for its own.
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  fix_push "$case_dir" 'one more change'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'a push after the pass refuses the merge'
+  assert_contains "$(verdict_line "$case_dir" R2.3)" "it passed at $head, but the pull request is at $(git -C "$case_dir/wt" rev-parse HEAD)" 'a pass at an old head is Blocked'
+  assert_equals 'state=pass' "$(grep '^state=' "$case_dir/state/task-x1.fix-check")" 'a pass proven for its own head is not demoted'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check at the new head did not pass: $out"
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) || fail "proof says blocked: $out"
+  assert_contains "$out" $'R2.1\tAccepted\taccepted whole: deferred to https://issues.example/acme/widgets/90; risk: a resume can still count twice; owner: widgets team' 'proof shows the accepted finding'
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "the merge goes ahead with every finding Fixed or Accepted: $(cat "$case_dir/merge.err")"
+  assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\t' 'R2.1 is Accepted, not Fixed'
+  assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed, Accepted in part\tfixed by the pass at this head; accepted in part (per-process reservations)' 'R2.2 is fixed with a part accepted'
+  assert_contains "$(verdict_line "$case_dir" R2.3)" $'R2.3\tFixed\t' 'R2.3 is Fixed'
+  assert_grep "match-head-commit $head" "$case_dir/gh.log" 'at the head the check passed on'
+  [ "$sum" = "$(sed -n 's/^ruling_sum=//p' "$case_dir/state/task-x1.fix-check")" ] || fail 'the ruling sum moved'
+
+  # A ruling with no authority still narrows the check, as before, but its
+  # findings stay Blocked.
+  case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
+    fix_case verdict-narrow conversation $'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail' $'R2.2: FIXED\nVERDICT: pass')
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'narrow: the failed check is not an error'
+  printf '%s\n' 'Ruling: https://board.example/cards/7' 'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved' > "$ruling"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "narrow: the ruling was refused: $out"
+  assert_contains "$out" 'the findings it excuses stay Blocked' 'narrow: the command says so'
+  fix_push "$case_dir" 'release reservations'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'narrow: the check did not pass'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'narrow: a finding excused with no authority keeps the merge closed'
+  assert_contains "$(verdict_line "$case_dir" R2.1)" 'excused whole, but the ruling answers no question firstmate asked the architect' 'narrow: R2.1 is Blocked'
+  assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed' 'narrow: R2.2 is Fixed'
+
+  # The replays' reset: a failed check set to pass by hand, with a reason.
+  case_dir=$(fix_case verdict-hand conversation "$FIX_FAIL" "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'hand: the failed check is not an error'
+  sed -i.bak -e 's/^state=.*/state=pass/' -e "s/^pass_head=.*/pass_head=$head/" -e 's/^reason=.*/reason=checked by a scout by hand/' "$case_dir/state/task-x1.fix-check"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'hand: a pass set by hand is refused'
+  assert_grep 'its recorded pass had no proof and no longer counts' "$case_dir/merge.err" 'hand: the refusal says so'
+  assert_contains "$(verdict_line "$case_dir" R2.1)" "its latest check failed at $head" 'hand: the finding is Blocked'
+  grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail 'hand: the record is not demoted, so the version before would merge'
+  grep -q '^demoted=its latest check failed' "$case_dir/state/task-x1.fix-check" || fail 'hand: the demotion is not recorded'
+  grep -qx "pass_head=$head" "$case_dir/state/task-x1.fix-check" || fail 'hand: the evidence of the reset is not kept'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "hand: the head the check failed at was checked again: $out"
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'hand: the real check did not pass'
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "hand: a real pass merges: $(cat "$case_dir/merge.err")"
+  pass "the merge check shows each critical finding Fixed, Accepted or Blocked at the head, takes Accepted only from firstmate's recorded ruling answering its delivered question, and no planted, edited or stale ruling, hand reset or old pass stands in"
+}
+
 fix_runner() {  # <case_dir> <args...>
   local case_dir=$1
   shift
@@ -6482,6 +6625,7 @@ test_fix_check_once_per_head
 test_new_scope_widens_the_check
 test_two_failures_escalate_once
 test_one_list_per_round
+test_merge_shows_fixed_accepted_or_blocked
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge

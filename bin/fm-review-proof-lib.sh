@@ -39,8 +39,8 @@
 #   "findings"  the attempt's findings were handed over: round, to_fix, head,
 #               and list, the attempt whose handover was the round's one list
 #               when several reviews were handed over together; for a fix
-#               check, its verdict, or error (to_fix null) when it ended
-#               without one.
+#               check, its verdict, with sum, the sha256 of its answer file,
+#               or error (to_fix null) when it ended without one.
 #   "told"      the architect was told of missing evidence: about (link, or
 #               findings for a review whose findings were never handed over;
 #               a line without it is about the link), to, sent (0 or 1).
@@ -272,7 +272,7 @@ fm_review_links_view() {
         elif .by[$l.attempt] == null then .
         elif $l.event == "relinked" then
           .by[$l.attempt] += ($l | {builder, candidates, spec, pr, round, link, why}) | .by[$l.attempt].relinked = $l.at
-        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end))
+        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end) + (if has("sum") then {sum} else {} end))
         elif $l.event == "told" then .by[$l.attempt].told[$l.about // "link"] = ($l | {at, to, sent})
         elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
         else . end)
@@ -480,4 +480,270 @@ fm_review_link_hold_named() {
     [ -n "$t" ] && [ -f "${state%/}/$t.meta" ] || continue
     fm_review_proof_hold "$state" "$t" "$why" || true
   done < <(jq -r '[.builder // empty] + (.candidates // []) | unique | .[]' <<< "$json")
+}
+
+# ---------------------------------------------------------------------------
+# THE VERDICT (Fixed, Accepted or Blocked). The merge check of a build whose
+# fix check is required (bin/fm-fix-check-lib.sh) and
+# `bin/fm-session-runner.sh proof <task-id>` show one line per critical
+# finding of the checked round, and the merge goes ahead only when every line
+# is Fixed or Accepted:
+#   Fixed     the latest verdict of that round's fix check is a pass at the
+#             pull request's current head, its attempt is linked proven, its
+#             reviewer is still distinct from every profile the build ran on,
+#             its answer file data/<id>/fix-check/<n>.answer.md is the one
+#             firstmate recorded (its sha256 is the `sum` of the attempt's
+#             findings line) and holds `<id>: FIXED` for that finding.
+#   Accepted  a verified ruling (RULING AUTHORITY below) excuses it whole; one
+#             excused in part is `Fixed, Accepted in part` when the rest is
+#             Fixed. An accepted finding is never counted as fixed.
+#   Blocked   everything else, with its reason: no check, a failed or
+#             errored check, a stop, a pass at another head, a pass with no
+#             proof (set by hand, or by the version before: run the check
+#             again), a ruling that does not verify, an excused finding with
+#             no verified ruling.
+# A record that says state=pass with no verified pass is demoted to
+# state=error with demoted=<why> (fm_review_proof_demote), so the version
+# before refuses the merge too; pass_head stays as evidence.
+#
+# RULING AUTHORITY. The fix-ruling record data/<id>/fix-ruling (written only by
+# `bin/fm-session-runner.sh fix-ruling`) holds round=, base=, ruling=, by=,
+# answer_to= and tab-separated entry= lines (id, deferred|settled, reference,
+# part, reason, risk, owner, follow-up). A ruling accepts findings only when
+# all of these hold:
+#   - its sha256 is the fix-check record's ruling_sum=, which only the
+#     fix-ruling command writes, so a file planted or edited afterwards fails;
+#   - its round and base are the fix-check record's, so a stale one fails;
+#   - answer_to= is a question firstmate itself delivered for this check: one
+#     of the record's asked= entries, `<question id>@<to>`, written when a
+#     stop's escalation is sent; by= is that question's <to>, the spec's
+#     architect; and that question's outstanding list
+#     (data/<id>/fix-check/escalation-<round>-<n>.md) names the finding;
+#   - its ruling= link is https and not on a forge (github.com, gitlab.com,
+#     bitbucket.org, codeberg.org, any host in config/github-hosts, the
+#     pull request's host, the project's origin host), so no pull request,
+#     comment, commit or file a builder can write stands for the decision;
+#   - each entry has its reason, a residual risk, an owner and a follow-up
+#     https link (the deferred issue, or follow-up: for a settled one).
+# A mailbox name alone, a builder's status line, or text in a pull request,
+# comment, commit, local copy or state file proves nothing.
+
+_fm_rp_sha256() {  # <file>
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }'
+  else sha256sum "$1" 2>/dev/null | awk '{ print $1 }'; fi
+}
+
+# fm_review_proof_fc_set <state> <id> <key=value>...: write the fix-check
+# record as bin/fm-fix-check-lib.sh's fm_fix_check_set does, through a hold.
+fm_review_proof_fc_set() {
+  local file kv hold
+  local -a kvs=()
+  file=$(fm_review_proof_fc_file "$1" "$2")
+  hold=$(_fm_rp_meta "$file" proof_hold)
+  shift 2
+  for kv in "$@"; do
+    case "$kv" in required=*|state=*) [ -z "$hold" ] || kv="held_$kv" ;; esac
+    kvs+=("$kv")
+  done
+  _fm_rp_kv_write "$file" "${kvs[@]}"
+}
+
+# _fm_rp_forge_host <host> <config> <meta> <pr-url>: succeed when the host is
+# a forge's (RULING AUTHORITY above).
+_fm_rp_forge_host() {
+  local host=$1 h project origin
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  case "$host" in github.com|*.github.com|gitlab.com|bitbucket.org|codeberg.org) return 0 ;; esac
+  if [ -f "$2/github-hosts" ]; then
+    while IFS= read -r h; do
+      h=$(printf '%s' "$h" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+      [ -z "$h" ] || [ "$h" != "$host" ] || return 0
+    done < "$2/github-hosts"
+  fi
+  [ "$(_fm_rp_repo "$4" | cut -d/ -f1)" != "$host" ] || return 0
+  project=$(_fm_rp_meta "$3" project)
+  origin=$(git -C "$project" remote get-url origin 2>/dev/null) || origin=
+  [ -z "$origin" ] || [ "$(_fm_rp_repo "$origin" | cut -d/ -f1)" != "$host" ] || return 0
+  return 1
+}
+
+# fm_review_proof_ruling_authority <config> <state> <data> <id> <meta>
+# <pr-url> <ruling-text>: check the ruling's authority fields (RULING
+# AUTHORITY above, all but its sum, round and base). Prints nothing and
+# succeeds when they hold; else prints why and fails.
+fm_review_proof_ruling_authority() {
+  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 text=$7 by q link host asked entry eid round f esc
+  by=$(printf '%s\n' "$text" | sed -n 's/^by=//p' | head -n 1)
+  q=$(printf '%s\n' "$text" | sed -n 's/^answer_to=//p' | head -n 1)
+  link=$(printf '%s\n' "$text" | sed -n 's/^ruling=//p' | head -n 1)
+  if [ -z "$by" ] && [ -z "$q" ]; then
+    printf 'it names no question of firstmate it answers and no architect (By: and Answer-to:)\n'; return 1
+  fi
+  [ -n "$by" ] || { printf 'it answers %s but names no architect (By:)\n' "$q"; return 1; }
+  [ -n "$q" ] || { printf 'it names %s but answers no question firstmate asked (Answer-to:); a mailbox name alone proves nothing\n' "$by"; return 1; }
+  asked=$(fm_review_proof_fc_get "$state" "$id" asked | tr ',' '\n' | sed -n "s/^$(printf '%s' "$q" | sed 's/[.[\*^$/]/\\&/g')@//p" | head -n 1)
+  [ -n "$asked" ] || { printf 'it answers %s, which is no question firstmate delivered for this fix check\n' "$q"; return 1; }
+  [ "$asked" = "$by" ] || { printf 'it is by %s, but %s was asked of %s\n' "$by" "$q" "$asked"; return 1; }
+  case "$link" in https://*) ;; *) printf 'its Ruling: link is not https\n'; return 1 ;; esac
+  host=${link#https://}; host=${host%%[/:?#]*}
+  if _fm_rp_forge_host "$host" "$config" "$meta" "$pr"; then
+    printf 'its Ruling: link %s is on a forge, where a builder can write; the decision must be where the architect wrote it\n' "$link"; return 1
+  fi
+  round=$(fm_review_proof_fc_get "$state" "$id" round)
+  round=${round:-2}
+  esc="$data/$id/fix-check/escalation-${q##*-r}.md"
+  [ "${q#fixcheck-"$id"-r"$round"-}" != "$q" ] && [ -f "$esc" ] \
+    || { printf 'the outstanding list of %s is not in data/%s/fix-check\n' "$q" "$id"; return 1; }
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    f=$(printf '%s\n' "$entry" | awk -F '\t' '
+      { e = $1 }
+      $5 == "" { print e " has no reason"; exit }
+      $6 == "" { print e " has no residual risk (risk:)"; exit }
+      $7 == "" { print e " has no owner (owner:)"; exit }
+      $8 !~ /^https:\/\/[^[:space:]]+$/ { print e " has no follow-up https link (follow-up:, or the deferred issue)"; exit }')
+    [ -z "$f" ] || { printf '%s\n' "$f"; return 1; }
+    eid=${entry%%$'\t'*}
+    grep -Fq -- "- [ ] F${eid#R}. " "$esc" || { printf '%s is not in the outstanding list of %s\n' "$eid" "$q"; return 1; }
+  done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
+  return 0
+}
+
+# fm_review_proof_pass_attempt <state> <data> <id> <round>: print the latest
+# verdict of that round's fix check as a JSON object (the attempt with its
+# findings line), or nothing when it has none.
+fm_review_proof_pass_attempt() {
+  fm_review_links_view "$2" | jq -c --arg b "$3" --argjson r "$4" '
+    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .findings != null and .findings.error == null)] | last // empty' 2>/dev/null
+}
+
+# _fm_rp_pass_why <config> <state> <data> <id> <attempt-json> <head>: print why
+# that verdict is not a verified pass at <head>, nothing when it is one.
+_fm_rp_pass_why() {
+  local state=$2 data=$3 id=$4 a=$5 head=$6 n file sum rh rm ahead why
+  [ -n "$a" ] || { printf 'no fix check of this round has a verdict\n'; return 0; }
+  ahead=$(jq -r '.findings.head // .head // ""' <<< "$a")
+  [ "$(jq -r .link <<< "$a")" = proven ] || { printf 'its latest check %s is not linked proven\n' "$(jq -r .attempt <<< "$a")"; return 0; }
+  [ "$(jq -r '.findings.to_fix' <<< "$a")" = 0 ] || { printf 'its latest check failed at %s\n' "$ahead"; return 0; }
+  [ "$ahead" = "$head" ] || { printf 'it passed at %s, but the pull request is at %s\n' "$ahead" "$head"; return 0; }
+  rh=$(jq -r '.reviewer.harness // ""' <<< "$a")
+  rm=$(jq -r '.reviewer.model // ""' <<< "$a")
+  why=$(fm_review_proof_independent "$state" "$data" "$id" "$(jq -r .attempt <<< "$a")" "$rh" "$rm") \
+    || { printf 'its checker is not distinct: %s\n' "$why"; return 0; }
+  n=$(jq -r '.attempt' <<< "$a"); n=${n##*:fix-check:}
+  file="$data/$id/fix-check/$n.answer.md"
+  sum=$(jq -r '.findings.sum // ""' <<< "$a")
+  [ -n "$sum" ] || { printf 'the pass at %s has no answer checksum recorded\n' "$ahead"; return 0; }
+  [ -f "$file" ] && [ "$(_fm_rp_sha256 "$file")" = "$sum" ] \
+    || { printf 'the answer data/%s/fix-check/%s.answer.md is not the one firstmate recorded\n' "$id" "$n"; return 0; }
+  [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] \
+    || { printf "the fix-check record does not hold the pass for %s\n" "$head"; return 0; }
+  return 0
+}
+
+# fm_review_proof_pass_at <config> <state> <data> <id> <head>: succeed when the
+# round's latest verdict is a verified pass at <head>.
+fm_review_proof_pass_at() {
+  local round a
+  round=$(fm_review_proof_fc_get "$2" "$4" round)
+  a=$(fm_review_proof_pass_attempt "$2" "$3" "$4" "${round:-2}")
+  [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5")" ]
+}
+
+# fm_review_proof_verdict <config> <state> <data> <id> <meta> <pr-url> <head>:
+# print one `<finding>\t<Fixed|Accepted|Fixed, Accepted in part|Blocked>\t<why>`
+# line per critical finding of the checked round ("THE VERDICT" above), then
+# `VERDICT: clear` or `VERDICT: blocked`, and, when the record says pass with
+# no verified pass, `UNPROVEN-PASS: <why>`. Exit 0 clear, 1 blocked.
+fm_review_proof_verdict() {
+  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head=$7
+  local round base st findings a pass_why='' answer='' rfile rtext rwhy='' accepted='' n out
+  [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ] || { printf 'VERDICT: clear\n'; return 0; }
+  round=$(fm_review_proof_fc_get "$state" "$id" round); round=${round:-2}
+  base=$(fm_review_proof_fc_get "$state" "$id" base)
+  st=$(fm_review_proof_fc_get "$state" "$id" state)
+  findings=$(sed -n "s/^- \[ \] \(R$round\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p" "$data/$id/review-$round.md" 2>/dev/null)
+  if [ -z "$findings" ]; then
+    printf 'R%s\tBlocked\tdata/%s/review-%s.md lists no critical finding to judge\nVERDICT: blocked\n' "$round" "$id" "$round"
+    return 1
+  fi
+  if [ -z "$head" ]; then
+    pass_why="the pull request's head could not be read"
+  else
+    a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head")
+    if [ -z "$pass_why" ]; then
+      n=$(jq -r .attempt <<< "$a"); n=${n##*:fix-check:}
+      answer="$data/$id/fix-check/$n.answer.md"
+    fi
+  fi
+  case "$st" in
+    stopped) pass_why="the check stopped after its second failure${pass_why:+ ($pass_why)}" ;;
+    pass) ;;
+    *) [ -n "$pass_why" ] || pass_why="the check is ${st:-due}" ;;
+  esac
+  # The ruling.
+  rfile="$data/$id/fix-ruling"
+  if [ -f "$rfile" ]; then
+    rtext=$(cat "$rfile")
+    if [ "$(printf '%s\n' "$rtext" | sed -n 's/^round=//p' | head -n 1)" != "$round" ] \
+      || [ "$(printf '%s\n' "$rtext" | sed -n 's/^base=//p' | head -n 1)" != "$base" ]; then
+      rwhy='the ruling on file was given for another round or base'
+    elif [ -z "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
+      if [ -z "$(printf '%s\n' "$rtext" | sed -n 's/^by=//p')" ]; then
+        rwhy='the ruling answers no question firstmate asked the architect (By: and Answer-to:), so it only narrowed the check'
+      else
+        rwhy='the ruling on file was not recorded by firstmate'
+      fi
+    elif [ "$(_fm_rp_sha256 "$rfile")" != "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
+      rwhy='the ruling on file is not the one firstmate recorded (planted or edited after)'
+    elif ! rwhy=$(fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext"); then
+      rwhy="the ruling does not verify: $rwhy"
+    else
+      rwhy=
+      accepted=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p')
+    fi
+  fi
+  out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_ALL=$(sed -n 's/^entry=//p' "$rfile" 2>/dev/null) \
+    FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer awk -F '\t' '
+    BEGIN {
+      n = split(ENVIRON["FM_RP_ACCEPTED"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = (e[2] == "deferred" ? "deferred to " e[3] : "settled (" e[3] ")") "; risk: " e[6] "; owner: " e[7] "; follow-up: " e[8] } }
+      n = split(ENVIRON["FM_RP_ALL"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { named[e[1]] = 1; npart[e[1]] = e[4] } }
+      if (ENVIRON["FM_RP_ANSWER"] != "") while ((getline l < ENVIRON["FM_RP_ANSWER"]) > 0) if (l ~ /^R[0-9]+\.[0-9]+: FIXED$/) { sub(/: FIXED$/, "", l); fixed[l] = 1 }
+      pw = ENVIRON["FM_RP_PASS_WHY"]; rw = ENVIRON["FM_RP_RULING_WHY"]
+      m = split(ENVIRON["FM_RP_FINDINGS"], f, "\n")
+      for (i = 1; i <= m; i++) {
+        id = f[i]; sub(/\t.*/, "", id); if (id == "") continue
+        if (id in acc && part[id] == "") { print id "\tAccepted\taccepted whole: " how[id]; continue }
+        if (pw == "" && (id in fixed)) {
+          if (id in acc) print id "\tFixed, Accepted in part\tfixed by the pass at this head; accepted in part (" part[id] "): " how[id]
+          else if (id in named && npart[id] != "") { print id "\tBlocked\tfixed but for the part " npart[id] ", which " (rw != "" ? rw : "no verified ruling accepts"); bad = 1 }
+          else print id "\tFixed\tthe pass at this head holds it FIXED"
+          continue
+        }
+        bad = 1
+        if (id in named && npart[id] == "") print id "\tBlocked\texcused whole, but " (rw != "" ? rw : "no verified ruling accepts it")
+        else if (pw != "") print id "\tBlocked\t" pw
+        else print id "\tBlocked\tthe passing answer does not hold it FIXED"
+      }
+      print (bad ? "VERDICT: blocked" : "VERDICT: clear")
+    }')
+  printf '%s\n' "$out"
+  # A record that says pass is judged at its own pass_head: a pass that is
+  # proven there but not at the current head still holds for that head.
+  if [ "$st" = pass ]; then
+    a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
+    pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)")
+    [ -z "$pass_why" ] || printf 'UNPROVEN-PASS: %s\n' "$pass_why"
+  fi
+  [ "${out##*$'\n'}" = 'VERDICT: clear' ]
+}
+
+# fm_review_proof_demote <state> <id> <why>: a pass with no proof stops
+# counting, for this version and the version before ("THE VERDICT" above).
+fm_review_proof_demote() {
+  fm_review_proof_fc_set "$1" "$2" state=error "demoted=$(printf '%s' "$3" | tr '\n' ' ' | cut -c1-300)" \
+    "reason=the recorded pass had no proof: $(printf '%s' "$3" | tr '\n' ' ' | cut -c1-300)"
 }

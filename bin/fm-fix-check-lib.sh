@@ -46,6 +46,9 @@
 #   reason=<text>  why the latest check could not run (state=error)
 #   escalation=<question id>, escalation_to=, escalation_sent=<epoch>,
 #   escalation_failed=<why>  the latest stop's escalation (ESCALATION)
+#   asked=<question id>@<to>,...  every escalation of this check delivered
+#   ruling_sum=<sha256>  the ruling fix-ruling recorded with its authority
+#   demoted=<why>  a pass the merge check found no proof for (state=error)
 #
 # THE CHECK (fm_fix_check_run). It reads the pull request's head from the
 # forge, gives a fresh headless, read-only reviewer (the review profile of
@@ -116,6 +119,12 @@
 # the link to where the architect wrote it, and one line per finding:
 #   <id> | deferred <https issue link> | whole | <reason>
 #   <id> | settled <reference> | part: <the part ruled on> | <reason>
+# For its findings to show Accepted at the merge check it also has
+# `By: architect-<repo>` and `Answer-to: <question id>` lines, and each entry
+# ends `| risk: <residual risk> | owner: <owner>`, plus `| follow-up: <https
+# issue link>` when settled; bin/fm-review-proof-lib.sh "RULING AUTHORITY"
+# owns what they must prove, and a ruling naming either line is refused,
+# storing nothing, unless they do. One with neither only narrows the check.
 # The id is R<round>.<k> or F<round>.<k>; blank and `#` lines are skipped. A
 # finding excused whole is not judged. One excused in part is judged, and the
 # reviewer is told that part is out of scope. A finding the ruling does not
@@ -123,8 +132,10 @@
 # an id that is not one of that round's critical findings, names one twice,
 # lacks an entry's reference or reason, would excuse every finding whole (that
 # needs a decision), or the task has no fix check required. It is stored as
-# data/<id>/fix-ruling (round=, base=, ruling=, then one tab-separated entry=
-# line each) and holds only for the round and base of the record it was given
+# data/<id>/fix-ruling (round=, base=, ruling=, by= and answer_to= when given,
+# then one tab-separated entry= line each: id, kind, reference, part, reason,
+# risk, owner, follow-up), its sha256 as the record's ruling_sum= when its
+# authority was proven, and holds only for the round and base of the record it was given
 # for, so a later round's check ignores it; the review files are not changed.
 # A new ruling, not the same one again, grants one more check: a stopped check
 # becomes due again, so a run's next pass starts it and a pass lets the run
@@ -207,7 +218,7 @@ fm_fix_check_reviewer() {
 fm_fix_check_require() {
   [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
   fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason= \
-    escalation= escalation_to= escalation_sent= escalation_failed=
+    escalation= escalation_to= escalation_sent= escalation_failed= asked= ruling_sum= demoted=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -236,6 +247,18 @@ _fm_fc_ruling_parse() {
       if (l !~ /^https:\/\/[^[:space:]]+$/) { refuse("its Ruling: line is not one https:// link to where the architect wrote it"); next }
       link = l; next
     }
+    tolower($0) ~ /^[[:space:]]*by:/ {
+      if (by != "") { refuse("it has more than one By: line"); next }
+      l = $0; sub(/^[^:]*:/, "", l); by = trim(l)
+      if (by !~ /^[A-Za-z0-9._-]+$/) { refuse("its By: line is not one mailbox name"); next }
+      next
+    }
+    tolower($0) ~ /^[[:space:]]*answer-to:/ {
+      if (q != "") { refuse("it has more than one Answer-to: line"); next }
+      l = $0; sub(/^[^:]*:/, "", l); q = trim(l)
+      if (q !~ /^[A-Za-z0-9._-]+$/) { refuse("its Answer-to: line is not one question id"); next }
+      next
+    }
     {
       rest = $0
       for (i = 1; i <= 3; i++) {
@@ -243,7 +266,18 @@ _fm_fc_ruling_parse() {
         if (!p) { refuse("line " NR " is not `<id> | deferred <issue link> or settled <reference> | whole or part: <what> | <reason>`"); next }
         fld[i] = trim(substr(rest, 1, p - 1)); rest = substr(rest, p + 1)
       }
-      reason = trim(rest)
+      # After the reason: `| risk: <residual risk>`, `| owner: <owner>` and,
+      # for a settled finding, `| follow-up: <https issue link>`.
+      risk = ""; owner = ""; follow = ""
+      np = split(rest, piece, "|"); reason = trim(piece[1])
+      for (i = 2; i <= np; i++) {
+        t = trim(piece[i]); lt = tolower(t)
+        if (lt ~ /^risk:/) { risk = trim(substr(t, 6)); continue }
+        if (lt ~ /^owner:/) { owner = trim(substr(t, 7)); continue }
+        if (lt ~ /^follow-up:/) { follow = trim(substr(t, 11)); continue }
+        reason = reason "|" piece[i]
+      }
+      reason = trim(reason)
       id = fld[1]
       if (id ~ /^F[0-9]+\.[0-9]+$/) id = "R" substr(id, 2)
       if (!(id in known)) { refuse(fld[1] " is not one of this round'"'"'s critical findings"); next }
@@ -263,7 +297,9 @@ _fm_fc_ruling_parse() {
         if (part == "") { refuse(fld[1] " is excused in part without naming the part"); next }
       } else { refuse(fld[1] " says neither whole nor part: <what>"); next }
       if (reason == "") { refuse(fld[1] " has no reason"); next }
-      entry[++m] = id "\t" kind "\t" ref "\t" part "\t" reason
+      if (follow == "" && kind == "deferred") follow = ref
+      if (follow != "" && follow !~ /^https:\/\/[^[:space:]]+$/) { refuse(fld[1] "'"'"'s follow-up is not one https:// link"); next }
+      entry[++m] = id "\t" kind "\t" ref "\t" part "\t" reason "\t" risk "\t" owner "\t" follow
       if (part == "") whole++
     }
     END {
@@ -272,16 +308,19 @@ _fm_fc_ruling_parse() {
       if (!bad && whole == total) refuse("it would excuse every finding whole, so no check would remain; that needs a decision, not a ruling")
       if (bad) { print why; exit 1 }
       print "ruling=" link
+      if (by != "") print "by=" by
+      if (q != "") print "answer_to=" q
       for (i = 1; i <= m; i++) print "entry=" entry[i]
     }') || { printf '%s\n' "$out"; return 1; }
-  printf '%s\n' "$out" | sed -n '1p'
-  printf '%s\n' "$out" | sed '1d' | LC_ALL=C sort
+  printf '%s\n' "$out" | grep -v '^entry='
+  printf '%s\n' "$out" | grep '^entry=' | LC_ALL=C sort
 }
 
-# fm_fix_check_rule <state> <data> <id> <ruling-file>: record a ruling for the
-# current check ("A RULING" above). Run it under the session-runner lock.
+# fm_fix_check_rule <config> <state> <data> <id> <ruling-file>: record a
+# ruling for the current check ("A RULING" above). Run it under the
+# session-runner lock.
 fm_fix_check_rule() {
-  local state=$1 data=$2 id=$3 input=$4 round base findings parsed new file tmp grant=''
+  local config=$1 state=$2 data=$3 id=$4 input=$5 meta=$2/$4.meta round base findings parsed new file tmp grant=''
   if [ "$(fm_fix_check_get "$state" "$id" required)" != 1 ]; then
     echo "error: $id has no fix check required, so it takes no ruling; nothing was stored" >&2
     return 1
@@ -293,6 +332,16 @@ fm_fix_check_rule() {
   [ -n "$findings" ] || { echo "error: data/$id/review-$round.md lists no critical finding; nothing was stored" >&2; return 1; }
   parsed=$(_fm_fc_ruling_parse "$input" "$findings") \
     || { echo "error: the ruling was refused and nothing was stored: $parsed" >&2; return 1; }
+  # Authority (bin/fm-review-proof-lib.sh "RULING AUTHORITY"): a ruling that
+  # names an architect or a question must prove both, or nothing is stored; one
+  # that names neither only narrows the check, and its findings stay Blocked.
+  local authority=1 awhy
+  if printf '%s\n' "$parsed" | grep -q '^by=\|^answer_to='; then
+    awhy=$(fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" "$parsed") \
+      || { echo "error: the ruling was refused and nothing was stored: $awhy" >&2; return 1; }
+  else
+    authority=0
+  fi
   new=$(printf 'round=%s\nbase=%s\n%s' "$round" "$base" "$parsed")
   file=$data/$id/fix-ruling
   if [ -f "$file" ] && [ "$(cat "$file")" = "$new" ]; then
@@ -305,6 +354,11 @@ fm_fix_check_rule() {
     echo "error: could not store the ruling" >&2
     return 1
   fi
+  if [ "$authority" = 1 ]; then
+    fm_fix_check_set "$state" "$id" "ruling_sum=$(_fm_rp_sha256 "$file")"
+  else
+    fm_fix_check_set "$state" "$id" ruling_sum=
+  fi
   if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
     fm_fix_check_set "$state" "$id" state=due fail_head= started= pid= attempt= reason=
     grant="; the stopped check may run once more at the pull request's head"
@@ -316,6 +370,11 @@ fm_fix_check_rule() {
   elif [ -n "$(fm_fix_check_get "$state" "$id" fail_head)" ]; then
     fm_fix_check_set "$state" "$id" fail_head=
     grant="; the head the check failed at may be checked once more"
+  fi
+  if [ "$authority" = 1 ]; then
+    grant="$grant; at the merge check its findings show Accepted, answering $(printf '%s\n' "$parsed" | sed -n 's/^answer_to=//p') by $(printf '%s\n' "$parsed" | sed -n 's/^by=//p')"
+  else
+    grant="$grant; it answers no question firstmate asked the architect (By: and Answer-to:), so at the merge check the findings it excuses stay Blocked"
   fi
   printf '%s: the ruling at %s is recorded for review round %s'"'"'s fix check (%s)%s\n' \
     "$id" "$(printf '%s\n' "$parsed" | sed -n 's/^ruling=//p')" "$round" \
@@ -579,7 +638,9 @@ fm_fix_check_run() {
   head=$(fm_run_timed 60 gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
   printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' && [[ "$head" != *$'\n'* ]] \
     || { "${finish[@]}" _fm_fc_error "$state" "$id" "the head of $url could not be read from the forge"; return 1; }
-  if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ]; then
+  # A pass holds for its head only with its proof (bin/fm-review-proof-lib.sh
+  # "THE VERDICT"); one set by hand, or by the version before, is checked again.
+  if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ] && fm_review_proof_pass_at "$config" "$state" "$data" "$id" "$head"; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: already passed at %s\n' "$head"
     return 0
@@ -784,7 +845,8 @@ _fm_fc_answer() {
 # review.findings record of kind fix-check.
 _fm_fc_findings() {
   fm_review_link_append "$1" "$2" "$4" \
-    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" '{round: $round, to_fix: $k, head: $head}')" findings >/dev/null \
+    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" \
+      '{round: $round, to_fix: $k, head: $head, sum: $sum}')" findings >/dev/null \
     || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
   _fm_sr_ledger "$1" review_findings "$3" "$5" "$7" 0 0 --kind fix-check --attempt "$4" --head "$6" --critical "$8"
 }
@@ -839,7 +901,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     printf 'Outstanding at head %s of %s:\n\n' "$head" "$url"
     printf '%s' "$open"
     [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
-    printf '\nAnswer with a ruling (bin/fm-session-runner.sh fix-ruling %s) that names this question, %s, or leave the build stopped.\n' "$id" "$qid"
+    printf '\nAnswer with a ruling for firstmate to record (bin/fm-session-runner.sh fix-ruling %s) carrying `By: architect-%s` and `Answer-to: %s`, with each finding'"'"'s reason, residual risk, owner and follow-up issue, or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
   } > "$data/$id/fix-check/escalation-$round-$fails.md"
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt= \
     "escalation=$qid" escalation_to= escalation_sent= escalation_failed=
@@ -858,7 +920,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
 # check's escalation that is not yet sent or failed, once ("ESCALATION"
 # above). Run it under the session-runner lock. Never fails the caller.
 fm_fix_check_escalate() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 qid file text repo cmd as via out rc=0 why
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 qid file text repo cmd as via out rc=0 why asked
   [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ] || return 0
   qid=$(fm_fix_check_get "$state" "$id" escalation)
   [ -n "$qid" ] || return 0
@@ -884,7 +946,9 @@ fm_fix_check_escalate() {
     [ "$rc" = 0 ] || why="$cmd $via exited $rc"
   fi
   if [ -z "${why:-}" ]; then
-    fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_sent=$(date +%s)"
+    asked=$(fm_fix_check_get "$state" "$id" asked)
+    fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_sent=$(date +%s)" \
+      "asked=${asked:+$asked,}$qid@architect-$repo"
     return 0
   fi
   # The wake is queued before the failure is recorded, so a reader that sees

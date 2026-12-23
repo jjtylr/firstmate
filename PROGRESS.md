@@ -8,7 +8,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 
 - [x] 1. Link each review and fix check
 - [x] 2. One list, one check per head, proven escalation
-- [ ] 3. Fixed, Accepted or Blocked at the merge check
+- [x] 3. Fixed, Accepted or Blocked at the merge check
 
 ## Quick-check gaps
 
@@ -166,7 +166,17 @@ Decisions:
   Residual risk, stated in the PR: every agent on the Mac runs as one user, so a process that rewrites both the ruling and firstmate's own record together is not stopped by this; the check stops planted text, hand resets and stale rulings, which is what the replays show.
 - A ruling recorded before a stop (with no escalation to answer) is refused; reason: the stop's escalation is the one place firstmate asks the architect about these findings, and a ruling must answer it.
 
-Test: `tests/fm-review-proof.test.sh` - `test_verdict_*` through the actual `bin/fm-pr-merge.sh` with fake `gh`: a pass at an old head is Blocked after a push; mixed rulings (one whole, one in part with the rest fixed, one unnamed and fixed) merge only with every line Fixed or Accepted; a planted ruling file, a ruling edited after recording, a ruling with a forge link, a ruling by another mailbox, a ruling with no `Answer-to`, and an old-format ruling all stay Blocked; a hand-set `state=pass` (the replays' reset) is Blocked and demoted so the version-before merge block also refuses; a repeated failure stays Blocked through a further pass; a pass recorded by the version before is recovered from its unique answer file, and two candidate answers are Blocked.
+Built (session 4), and where it differs from the approach above:
+- The verdict lives in `bin/fm-review-proof-lib.sh` ("THE VERDICT", "RULING AUTHORITY"), shared by the merge check and the new `fm-session-runner.sh proof <task-id>`.
+- A pass is proven by its fix-check attempt's findings line, which now carries `sum` (sha256 of `<n>.answer.md`), not by new keys in the fix-check record; the record's `pass_head` must still match. The fix check's "already passed" short-circuit applies only to a proven pass, so a pass set by hand or by the version before is checked again.
+- Delivered escalations are kept as `asked=<question>@<to>` in the fix-check record (the latest stop's `escalation=` is overwritten by a later stop); a ruling's `By:` must be the `<to>` of its `Answer-to:` question, and each finding it names must be in that question's outstanding list.
+- A ruling without `By:` and `Answer-to:` is still stored and narrows the check, as #112 does, but its findings stay Blocked; a ruling naming either is refused, storing nothing, unless the whole authority chain holds. Reason: keeps #112's early narrowing (a ruling after one failure) working while Accepted needs firstmate's own chain.
+- No recovery of a version-before pass from answer files: answer files are as writable as the record, so such a pass is Blocked and the check re-run, the safer of the two.
+- A demoted pass gets `state=error`, `demoted=` and `reason=`, keeping `pass_head` as evidence; a pass proven for its own head but not the current one is not demoted.
+- The refusal keeps the old phrases ("have not passed their fix check", "not the expected head ... again for the new head") and prints the table under them.
+
+Test: `tests/fm-pr-merge.test.sh` `test_merge_shows_fixed_accepted_or_blocked`, through the actual `bin/fm-pr-merge.sh`: a repeated failure is Blocked; a planted ruling, an edited ruling and a stale ruling stay Blocked; a forge link, a mailbox name alone, another mailbox, an unasked question and a missing residual risk are refused storing nothing; mixed rulings merge only with R2.1 Accepted, R2.2 Fixed with a part Accepted, R2.3 Fixed; a pass at an old head is Blocked after a push; `proof` shows the lines; a ruling with no authority leaves its finding Blocked; the replays' hand-set pass is refused and demoted so the version before refuses too.
+Planned test (kept for reference): `tests/fm-review-proof.test.sh` - `test_verdict_*` through the actual `bin/fm-pr-merge.sh` with fake `gh`: a pass at an old head is Blocked after a push; mixed rulings (one whole, one in part with the rest fixed, one unnamed and fixed) merge only with every line Fixed or Accepted; a planted ruling file, a ruling edited after recording, a ruling with a forge link, a ruling by another mailbox, a ruling with no `Answer-to`, and an old-format ruling all stay Blocked; a hand-set `state=pass` (the replays' reset) is Blocked and demoted so the version-before merge block also refuses; a repeated failure stays Blocked through a further pass; a pass recorded by the version before is recovered from its unique answer file, and two candidate answers are Blocked.
 Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wrong demotion could block a good merge, never pass a bad one).
 
 ## Delivery notes
@@ -188,10 +198,16 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
   Version-before proof (base d6adc5e4, kept in the task's private data folder): it reads a `critical: partial:` line as a critical finding, reads a stopped record carrying the escalation keys as stopped and refuses a further check, and its merge check refuses on `state=stopped`.
   What tried and failed: the first escalation recorded its failure before queuing the wake, so a reader could see the failure before firstmate was told; the order is now wake first. Case-only fixture names collided on the Mac's case-blind disk; fixtures are numbered instead.
 
+- Session 4 (quick-check gaps G1-G6 and item 3, claude-opus-5-5): gaps fixed as listed above (commit 1045b3f8); item 3 built and passing.
+  Tests run once each and passing: `tests/fm-fleet-ledger.test.sh` its four review tests; `tests/fm-pr-merge.test.sh` `test_review_links_gate_the_merge`, `test_unproven_links_block_only_their_build`, `test_fix_check_is_linked_and_recorded`, `test_fix_check_once_per_head`, `test_one_list_per_round`, `test_fix_check_gates_the_merge`, `test_two_failures_escalate_once`, `test_new_scope_widens_the_check`, `test_invalid_fix_check_answers_keep_merge_closed`, `test_fix_check_claims_one_attempt`, `test_merge_shows_fixed_accepted_or_blocked`; `tests/fm-session-runner.test.sh` `test_round_two_fix_check`, `test_fix_check_ruling`, `test_fix_check_ruling_stays_with_its_round`, `test_fix_check_reads_the_builds_own_diff`, `test_light_critical_fix_is_checked_after_round_one`. Shellcheck on the changed files only: no new warnings.
+  Version-before proof (base d6adc5e4, kept in the task's private data folder): it reads a demoted record as not passed (its merge check refuses any state but pass), and reads a ruling with `by=`, `answer_to=` and eight-field entries for its link and what it excuses.
+  What tried and failed: the first verdict treated a pass proven at its own head but not the current one as unproven and demoted it; it is now judged at its own `pass_head`. A full `bin/fm-lint.sh` run was stopped at firstmate's request (the Mac was overloaded); only changed files are linted.
+
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
 - a3963412 - item 2 (one list, one check per head, proven escalation).
+- 1045b3f8 - item 1 quick-check gaps G1-G6.
 
 ## Notes for later sessions
 

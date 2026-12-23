@@ -7,6 +7,7 @@
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh fix-ruling <task-id> <ruling-file>
+#        fm-session-runner.sh proof <task-id>
 #        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
 #        fm-session-runner.sh looked <task-id>
@@ -73,6 +74,13 @@
 # new ruling grants). It exits 1 with the reason, storing nothing, when the
 # ruling is refused.
 #
+# proof prints, without changing anything, one Fixed, Accepted or Blocked line
+# per critical finding of the build's checked review round at its pull
+# request's current head, as the merge check judges them
+# (bin/fm-review-proof-lib.sh "THE VERDICT"), then where the evidence is kept.
+# It exits 0 when every finding is Fixed or Accepted or no check is asked
+# for, 1 when any is Blocked.
+#
 # spec-accept answers a build held because its spec's Build shape line or
 # Done-when numbering changed (bin/fm-spec-snapshot-lib.sh "STOP CASES"): it
 # reads the spec once more and makes that line and numbering the ones the build
@@ -125,18 +133,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]... | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]... | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | proof <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:4 | go-on:6 | review:[3-9] | check:[6-8] | fix-check:2 | fix-ruling:3 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
+  report:2 | go-on:4 | go-on:6 | review:[3-9] | check:[6-8] | fix-check:2 | fix-ruling:3 | proof:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  case "$1" in review | looked | spec-accept | fix-check | fix-ruling | go-on) ;; *) exit 0 ;; esac
+  case "$1" in review | looked | spec-accept | fix-check | fix-ruling | proof | go-on) ;; *) exit 0 ;; esac
   echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
@@ -246,8 +254,21 @@ case "$1" in
     ;;
   fix-ruling)
     [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
-    _fm_fc_locked "$STATE" fm_fix_check_rule "$STATE" "$DATA" "$2" "$3"
+    _fm_fc_locked "$STATE" fm_fix_check_rule "$CONFIG" "$STATE" "$DATA" "$2" "$3"
     exit $?
+    ;;
+  proof)
+    [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
+    url=$(fm_meta_get "$STATE/$2.meta" pr)
+    head=
+    [ -z "$url" ] || head=$(fm_run_timed 60 gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
+    printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' || head=
+    out=$(fm_review_proof_verdict "$CONFIG" "$STATE" "$DATA" "$2" "$STATE/$2.meta" "$url" "$head") && rc=0 || rc=1
+    printf '%s at %s:\n' "$2" "${head:-(head unread)}"
+    printf '%s\n' "$out" | sed 's/^/  /'
+    printf 'evidence: %s/review-links.jsonl, %s/%s/review-<n>.md, %s/%s/fix-check/, %s/%s/fix-ruling, %s/%s.fix-check\n' \
+      "$DATA" "$DATA" "$2" "$DATA" "$2" "$DATA" "$2" "$STATE" "$2"
+    exit "$rc"
     ;;
   spec-accept)
     id=$2
