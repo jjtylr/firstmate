@@ -65,10 +65,28 @@ Built on https://github.com/jjtylr/firstmate/pull/125; nothing new here.
 Test: its tests run once at this build's final head (see "Final run").
 Risk: concurrency.
 
-### 4. to 7. Read once; an approval tied to its finding; no PR address, no handover; a clean merge judged by its tree
+### 4. Read once
 
-Built on https://github.com/jjtylr/firstmate/pull/129 (with review round 1's fixes and its first fix check's F1.3 and F1.4 fixes); nothing new here except where items 8 to 10 change the same functions.
-Test: `test_answer_and_ruling_are_read_once` (4), `test_approval_is_tied_to_its_finding` (5), `test_handover_without_an_address_keeps_the_hold` (6), `test_review_counts_only_for_its_build_head_and_reviewer` (7), all in `tests/fm-pr-merge.test.sh`, run once at this build's final head.
+Built on https://github.com/jjtylr/firstmate/pull/129: the restarted fix check and the merge check each read the architect's answer and the ruling once and judge only the bytes they read and verified, so an answer replaced or a ruling withdrawn right after that read cannot change the result, and a partial pass never becomes a whole Fixed. Nothing new here; item 10 changes how a ruling entry's terms are stored, and this test must still pass after it.
+Test: `test_answer_and_ruling_are_read_once` in `tests/fm-pr-merge.test.sh`, run once at this build's final head.
+Risk: data.
+
+### 5. An approval tied to its finding
+
+Built on https://github.com/jjtylr/firstmate/pull/129: `fix-ruling` records the sha256 of the finding text the architect approved and the head on the ruling entry, and the merge check works the sum out again over the text as it is now, so an approval never carries over to a changed finding. Nothing new here; item 10 adds fields to the same entry, and the sum and head must keep their places so this test still passes.
+Test: `test_approval_is_tied_to_its_finding` in `tests/fm-pr-merge.test.sh`, run once at this build's final head.
+Risk: data.
+
+### 6. No PR address, no handover
+
+Built on https://github.com/jjtylr/firstmate/pull/129: a handover for a build whose task record names no pull request keeps the build's hold, says why, tells the spec's architect once and still records the findings, because nothing then shows which head the reviews read. Nothing new here; item 8 reorders the same handover, and this refusal must still come before any hold is lifted.
+Test: `test_handover_without_an_address_keeps_the_hold` in `tests/fm-pr-merge.test.sh`, run once at this build's final head.
+Risk: data.
+
+### 7. A clean merge judged by its tree
+
+Built on https://github.com/jjtylr/firstmate/pull/129: a review counts only for the pull request it judged, by a reviewer distinct on every profile it ran on, and a clean last round counts only for the head it read, or for a merge of main whose tree is exactly what `git merge-tree --write-tree` gives (nothing edited in the merge). Nothing new here; item 9 narrows which head a findings record may carry, and every variant of this test must keep its result.
+Test: `test_review_counts_only_for_its_build_head_and_reviewer` in `tests/fm-pr-merge.test.sh`, run once at this build's final head.
 Risk: data.
 
 ### 8. Going back a version: the hold written first and lifted last (F1.3)
@@ -198,6 +216,7 @@ Before the pull request, once each at the final head, on the offload host, one j
 ## Sessions
 
 - Session 1 (planning, claude-opus-5-5): read the brief, the plan (`ruling-39909.md`), the failed fix check's answer, the full review and the earlier notes; traced the three causes in `bin/fm-session-runner-lib.sh`, `bin/fm-review-proof-lib.sh`, `bin/fm-fix-check-lib.sh` and `bin/fm-pr-merge.sh`, and origin/main's merge gate; rewrote this file for this build. Built nothing.
+- Session 2 (planning, claude-opus-5-5): split the shared entry for items 4 to 7 into one plan entry each, with its own Test and Risk line and what items 8 to 10 must keep it passing. Built nothing.
 
 ## Last good commit
 
@@ -205,7 +224,7 @@ Before the pull request, once each at the final head, on the offload host, one j
 
 ## Notes for later sessions
 
-- Session 2 builds item 8, session 3 item 9, session 4 item 10, then delivery; each item needs its own test failing at cf4ae189 first.
+- Session 3 builds item 8, session 4 item 9, session 5 item 10, then delivery; each item needs its own test failing at cf4ae189 first.
 - The whole `tests/fm-pr-merge.test.sh` takes more than 20 minutes; always run tests by name.
 - The offload host has bash 3.2 as `bash`; run jobs under `/opt/homebrew/bin/bash` and print `BASH_VERSION` first. Offloaded jobs get no git metadata, so anything that needs another commit (cf4ae189's `bin/`, origin/main's `bin/`) goes with the job as a temporary untracked patch or tarball, removed after.
 - `FM_LOCK_STALE_AFTER` (default 2 seconds) is how long a lock whose holder was killed before it published its pid is waited on; item 8's interrupted runs may leave such a lock, which the next run reclaims.
