@@ -3350,12 +3350,12 @@ sha256_of() { shasum -a 256 "$1" | awk '{ print $1 }'; }
 # other way is never taken.
 test_fix_check_once_per_head() {
   local case_dir pid rc out variant n
-  for variant in rerun planted answered unstarted unsaved; do
+  for variant in rerun planted answered other-answer unstarted other-profile unsaved; do
     case_dir=$(fix_case "fix-restart-$variant" conversation "$FIX_PASS" "$FIX_PASS")
     : > "$case_dir/home/config/fleet-ledger"
     fix_push "$case_dir" 'count each piece once'
     case "$variant" in
-      rerun|planted|answered)
+      rerun|planted|answered|other-answer)
         touch "$case_dir/answers/1.hold"
         fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
         pid=$(fix_check_held_pid "$case_dir")
@@ -3367,13 +3367,27 @@ test_fix_check_once_per_head() {
         if [ "$variant" = planted ]; then
           # A whole, passing answer that firstmate never recorded.
           printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
-        elif [ "$variant" = answered ]; then
-          # The answer was recorded, then saved, and the restart came before its verdict.
+        elif [ "$variant" = answered ] || [ "$variant" = other-answer ]; then
+          # The answer was recorded, then saved, and the restart came before
+          # its verdict; other-answer's receipt names another reviewer profile.
           printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
           jq -cn --arg s "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.answer.md")" \
             --arg p "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.prompt.md")" \
-            '{v: 1, at: 2, attempt: "task-x1:fix-check:1", event: "answered", sum: $s, prompt_sum: $p}' >> "$case_dir/home/data/review-links.jsonl"
+            --arg pf "$([ "$variant" = answered ] && echo pi/openai-codex/gpt-6.2-sol || echo codex/gpt-6.2)" \
+            '{v: 1, at: 2, attempt: "task-x1:fix-check:1", event: "answered", sum: $s, prompt_sum: $p, profile: $pf}' >> "$case_dir/home/data/review-links.jsonl"
         fi ;;
+      other-profile)
+        # A check cut short on another reviewer profile: its answer, recorded
+        # for its prompt, is not taken up by this profile.
+        mkdir -p "$case_dir/home/data/task-x1/fix-check"
+        printf 'other prompt\n' > "$case_dir/home/data/task-x1/fix-check/1.prompt.md"
+        printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
+        jq -cn --arg head "$(git -C "$case_dir/wt" rev-parse HEAD)" --arg s "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.answer.md")" '
+          {v: 1, at: 1, attempt: "task-x1:fix-check:1", kind: "fix-check", reviewer: {task: null, harness: "codex", model: "gpt-6.2"},
+           builder: "task-x1", candidates: ["task-x1"], spec: "acme/widgets#77", pr: "https://github.com/example/repo/pull/301",
+           head: $head, round: 2, link: "proven", why: null},
+          {v: 1, at: 2, attempt: "task-x1:fix-check:1", event: "answered", sum: $s, prompt_sum: "x", profile: "codex/gpt-6.2"}' >> "$case_dir/home/data/review-links.jsonl"
+        printf 'state=running\npid=999999\nattempt=gone\n' >> "$case_dir/state/task-x1.fix-check" ;;
       unstarted)
         # The link was written, and the restart came before review.started.
         jq -cn --arg head "$(git -C "$case_dir/wt" rev-parse HEAD)" '
@@ -3390,14 +3404,24 @@ test_fix_check_once_per_head() {
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the check after the restart did not pass: $out"
     case "$variant" in
       answered|unsaved) n=1 ;;
-      *) n=$([ "$variant" = unstarted ] && echo 1 || echo 2) ;;
+      unstarted|other-profile) n=1 ;;
+      *) n=2 ;;
     esac
     assert_equals "$n" "$(cat "$case_dir/answers.n")" "$variant: the reviewer was asked $n time(s)"
-    assert_equals '["task-x1:fix-check:1"]' \
-      "$(jq -sc '[.[] | select(.event == null) | .attempt]' "$case_dir/home/data/review-links.jsonl")" "$variant: the restart is the same attempt"
-    assert_equals '[["review.started","task-x1:fix-check:1"],["review.findings","task-x1:fix-check:1"]]' \
-      "$(jq -sc '[.[] | select(.kind == "fix-check") | [.event, .attempt]]' "$case_dir/state/fleet-ledger.jsonl")" \
-      "$variant: one review.started and one review.findings through the restart"
+    if [ "$variant" = other-profile ]; then
+      # Another profile's check is never taken up: this one is a new attempt,
+      # linked to the profile that judged it.
+      assert_equals '["task-x1:fix-check:1","task-x1:fix-check:2"]' \
+        "$(jq -sc '[.[] | select(.event == null) | .attempt]' "$case_dir/home/data/review-links.jsonl")" "$variant: a new attempt"
+      assert_equals 'pi' "$(jq -sr '[.[] | select(.event == null and .attempt == "task-x1:fix-check:2")][0].reviewer.harness' "$case_dir/home/data/review-links.jsonl")" \
+        "$variant: linked to the profile that judged it"
+    else
+      assert_equals '["task-x1:fix-check:1"]' \
+        "$(jq -sc '[.[] | select(.event == null) | .attempt]' "$case_dir/home/data/review-links.jsonl")" "$variant: the restart is the same attempt"
+      assert_equals '[["review.started","task-x1:fix-check:1"],["review.findings","task-x1:fix-check:1"]]' \
+        "$(jq -sc '[.[] | select(.kind == "fix-check") | [.event, .attempt]]' "$case_dir/state/fleet-ledger.jsonl")" \
+        "$variant: one review.started and one review.findings through the restart"
+    fi
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: asking again at the passed head failed: $out"
     assert_contains "$out" 'already passed at' "$variant: a head is not judged twice"
     fix_merge "$case_dir" 301

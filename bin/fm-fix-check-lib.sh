@@ -738,9 +738,16 @@ fm_fix_check_run() {
   # the same attempt, and its answer, when it has a whole one, is used as it is.
   # A check whose verdict was recorded but whose outcome a restart cut off is
   # finished from that verdict, never judged again.
+  # Only a check by the same reviewer profile (harness and model) is taken up:
+  # a check on another profile is a new attempt, linked to the profile it runs
+  # on, so a resumed check never keeps another reviewer's link or answer.
   local prior='' prior_json adopt=0 reconcile=0
   prior_json=$(fm_review_links_view "$data" | jq -c --arg b "$id" --argjson r "$round" --arg h "$head" '
     [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .head == $h)] | last // empty' 2>/dev/null) || prior_json=
+  if [ -n "$prior_json" ] && { [ "$(jq -r '.reviewer.harness // ""' <<< "$prior_json")" != "$ph" ] \
+    || [ "$(jq -r '.reviewer.model // ""' <<< "$prior_json")" != "$pm" ] || [ "$(jq -r '.profiles // [] | length' <<< "$prior_json")" != 0 ]; }; then
+    prior_json=
+  fi
   if [ -n "$prior_json" ]; then
     if [ "$(jq -r '.findings == null' <<< "$prior_json")" = true ]; then
       prior=$(jq -r .attempt <<< "$prior_json")
@@ -826,7 +833,8 @@ fm_fix_check_run() {
     recorded=
   fi
   if [ -n "$recorded" ] && [ -f "$dir/$n.answer.md" ] && [ "$(jq -r '.sum // ""' <<< "$recorded")" = "$(_fm_rp_sha256 "$dir/$n.answer.md")" ] \
-    && [ "$(jq -r '.prompt_sum // ""' <<< "$recorded")" = "$psum" ]; then
+    && [ "$(jq -r '.prompt_sum // ""' <<< "$recorded")" = "$psum" ] \
+    && { [ "$reconcile" = 1 ] || [ "$(jq -r '.profile // ""' <<< "$recorded")" = "$ph/$pm" ]; }; then
     adopt=1
     rc=0
   elif [ "$reconcile" = 1 ]; then
@@ -841,7 +849,7 @@ fm_fix_check_run() {
     tmp_answer=$(mktemp "$dir/.answer.XXXXXX") || { "${finish[@]}" _fm_fc_error "$state" "$id" 'no temporary file for the answer'; return 1; }
     printf '%s\n' "$answer" > "$tmp_answer"
     asum=$(_fm_rp_sha256 "$tmp_answer")
-    if ! fm_review_link_append "$state" "$data" "$fc_attempt" "$(jq -cn --arg s "$asum" --arg p "$psum" '{sum: $s, prompt_sum: $p}')" answered >/dev/null \
+    if ! fm_review_link_append "$state" "$data" "$fc_attempt" "$(jq -cn --arg s "$asum" --arg p "$psum" --arg pf "$ph/$pm" '{sum: $s, prompt_sum: $p, profile: $pf}')" answered >/dev/null \
       || ! mv -f "$tmp_answer" "$dir/$n.answer.md"; then
       rm -f "$tmp_answer"
       "${finish[@]}" _fm_fc_error "$state" "$id" "check $n's answer could not be recorded"

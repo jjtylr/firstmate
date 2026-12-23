@@ -60,9 +60,11 @@
 #   "recorded"  a fix check's review.findings ledger record was written after
 #               its findings line.
 #   "answered"  a fix check's answer, before it was saved: sum, the sha256
-#               of the answer, and prompt_sum, of the prompt it answers. A
-#               check a restart cut short uses a saved answer only when both
-#               still match.
+#               of the answer, prompt_sum, of the prompt it answers, and
+#               profile, the <harness>/<model> that gave it. A check a
+#               restart cut short is taken up only on its own reviewer
+#               profile, and uses a saved answer only when all three still
+#               match; on another profile it is a new attempt.
 #   "profile"   a relaunched review now runs on another harness or model:
 #               harness, model. Each must be distinct from the build too.
 # The version before never opens this file.
@@ -345,7 +347,7 @@ fm_review_links_view() {
         elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
         elif $l.event == "started" then .by[$l.attempt].started = $l.at
         elif $l.event == "recorded" then .by[$l.attempt].recorded = $l.at
-        elif $l.event == "answered" then .by[$l.attempt].answered = ($l | {at, sum, prompt_sum})
+        elif $l.event == "answered" then .by[$l.attempt].answered = ($l | {at, sum, prompt_sum, profile})
         elif $l.event == "profile" then .by[$l.attempt].profiles = ((.by[$l.attempt].profiles // []) + [$l | {at, harness, model}])
         else . end)
     | [.order[] as $a | .by[$a]]' "$file"

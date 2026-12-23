@@ -61,7 +61,7 @@ How each was fixed (session 5):
 Findings: the task's private `fix-check-1.md` (6, numbered as there; each is the part of a round-one fix the check found not done).
 
 - [x] F1.1. An approval must explicitly accept the finding and its scope
-- [ ] F1.2. A restarted check binds its reviewer profile
+- [x] F1.2. A restarted check binds its reviewer profile
 - [ ] F1.3. A pass with no recorded scope does not count
 - [ ] F1.4. The merge keeps the hold until the verdict clears; spawn holds before launch
 - [ ] F1.5. Only base-branch merges keep a clean round; relaunch records its profile or stops
@@ -70,6 +70,7 @@ Findings: the task's private `fix-check-1.md` (6, numbered as there; each is the
 How each was fixed (session 6):
 
 - F1.1: the architect's reply on the Bridge must hold `ACCEPT <id>` (whole) or `ACCEPT <id> PART: <the part>` for each accepted finding, with the ruling entry's own scope, and every other line naming the finding must be such a line (`_fm_rp_reply_accepts`); a mention, a rejection, a take-back or another scope accepts nothing. The escalation tells the architect the form. Reason: a free-text mention could not tell approval from rejection. Test: `test_merge_shows_fixed_accepted_or_blocked` (a rejection, a part where the ruling says whole, an accept taken back, all refused storing nothing).
+- F1.2: the `answered` receipt now also binds `profile` (`<harness>/<model>`), and a cut-short check is taken up only by the same reviewer profile its link names (with no relaunch `profile` lines); on another profile the check is a new attempt linked to the profile that runs it, and a receipt naming another profile is not adopted. Test: `test_fix_check_once_per_head` (new `other-answer`: asked again; new `other-profile`: a new attempt linked to its own profile).
 
 ## What exists today
 
