@@ -3297,6 +3297,51 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# A handover cut off after its checklist was written is taken up as the same
+# round, and a clean last round whose pull request moved takes a replacement
+# review of the new head without a round past the level's last.
+test_handover_resumes_and_replaces_without_an_extra_round() {
+  local case_dir out rc head2
+  # Cut off: review-1.md is written, but rev-1's findings were never recorded.
+  case_dir=$(review_link_case handover-resume)
+  review_round_line "$case_dir" rev-1@s1 1
+  mkdir -p "$case_dir/home/data/task-x1"
+  printf '# Review round 1 of task-x1\n\nNothing to fix before merge in this round.\n' > "$case_dir/home/data/task-x1/review-1.md"
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" 2>&1) || fail "resume: the handover was refused: $out"
+  assert_contains "$out" 'round 1:' "resume: the same round is taken up again"
+  assert_equals 1 "$(jq -sc '[.[] | select(.attempt == "rev-1@s1" and .event == "findings")] | .[0].round' "$case_dir/home/data/review-links.jsonl")" "resume: rev-1's findings are recorded as round one's"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "resume: the build merges: $(cat "$case_dir/merge.err")"
+
+  # Replace: two clean rounds, then a push; a review of the new head replaces
+  # round two's proof.
+  case_dir=$(review_link_case handover-replace)
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  review_round_line "$case_dir" rev-1@s1 1
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "replace: round one was refused"
+  review_round_line "$case_dir" rev-2@s1 2
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "replace: round two was refused"
+  printf 'later\n' > "$case_dir/wt/later.txt"
+  git -C "$case_dir/wt" add later.txt
+  git -C "$case_dir/wt" commit -q -m 'an ordinary change after the last round'
+  head2=$(git -C "$case_dir/wt" rev-parse HEAD)
+  add_gh_mocks "$case_dir" "$head2"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "replace: the moved head needs a review"
+  review_round_line "$case_dir" rev-3@s1 3
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-3 2>&1) || fail "replace: the replacement review was refused: $out"
+  assert_contains "$out" "clean again at $head2" "replace: it replaces round two's proof"
+  assert_absent "$case_dir/home/data/task-x1/review-3.md" "replace: no third round is written"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "replace: the new head merges: $(cat "$case_dir/merge.err")"
+  # One with findings stays refused: rounds still stop at the level's last.
+  review_round_line "$case_dir" rev-4@s1 3
+  printf -- '- the log is noisy\n' > "$case_dir/findings2.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings2.md" --review rev-4 2>&1) && fail "replace: a replacement with findings was taken: $out"
+  pass "an interrupted handover resumes its round, and a clean last round takes a replacement review of a moved head"
+}
+
 # A fix check's scope is fixed before its checker starts: a review asked for
 # while it runs is not credited to its pass, and with no path the findings
 # name, every file the fixes change needs the checker's scope verdict.
@@ -7677,6 +7722,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_handover_resumes_and_replaces_without_an_extra_round
 test_check_scope_is_taken_before_it_starts
 test_a_retry_opens_its_answer_once
 test_evidence_counts_only_for_its_pull_request

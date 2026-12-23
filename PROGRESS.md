@@ -260,6 +260,11 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Findings that name no path now ask for a scope verdict on every file the fixes change (`_fm_fc_new_scope` with no named paths lists every changed file; the prompt says the findings name no path), so an answer without a `SCOPE:` line is not used.
   Consequence for the tests: most fix-check fixtures name no path, so their answers in `tests/fm-pr-merge.test.sh` and `tests/fm-session-runner.test.sh` now carry `SCOPE: clear` before the verdict (a mechanical change: every `\nVERDICT:` in an answer not already carrying a `SCOPE:` line); `tests/fm-review-level.test.sh` pushes empty commits, so no scope is asked there and its answers are unchanged.
   Test: new `test_check_scope_is_taken_before_it_starts` (a review added through `FM_FC_SEAM_AFTER_READ` right after the prompt is built is not in the pass's recorded set and the pass stops counting; a pathless finding's prompt lists the changed file as possible new scope, and an answer with no scope verdict is refused).
+- R1.8 (session 8, written, not yet run): a build not run session by session counts its round from its checklist files, so a handover cut off after `review-<n>.md` was written and before the round's findings line now takes up round n again when a review of round n is still not handed over and none of round n's reviews was (`fm_session_runner_review`); a session-by-session build already advanced its round only at the end.
+  A clean last round whose pull request moved takes a replacement: `_fm_sr_review_replace` accepts, past the level's last round, exactly one proven review of the build not yet handed over, at another head than the round's, with no findings, and records its findings as the same round's (`replaces: true`), with its `review.findings` record, then lifts or pins the hold; no file or round is added, and a replacement with findings, or one not proven, stays refused, so the cap does not loosen.
+  Decision: replacement only for a clean round, because a round with critical findings already re-proves each head through its fix check.
+  Test: new `test_handover_resumes_and_replaces_without_an_extra_round`.
+  Version before: `replaces` is a new key on a findings line in `data/review-links.jsonl`, which the version before never opens.
 
 ## Sessions
 

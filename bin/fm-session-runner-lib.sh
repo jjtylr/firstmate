@@ -3348,6 +3348,57 @@ fm_session_runner_task() {
 # file, round two's bug issues, and the round's fleet ledger record. Nothing
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
+# _fm_sr_review_replace <config> <state> <data> <meta> <id> <file> <last>
+# <now> <reviewer>: hand over a review that replaces the proof of the last
+# permitted round, when that round was handed over clean (nothing to fix)
+# and the review is of the build, not yet handed over, proven, at another
+# head than the round's: its findings are recorded as that same round's
+# (findings line with replaces: true), so the merge check judges the newer
+# head, and no round is added. The findings must be clean too; anything to
+# fix stays refused, as a round past the level's last is. Fails with
+# FM_SR_REPLACE_WHY empty when this is no replacement (the caller refuses
+# the extra round as before), or set to why the replacement is refused.
+_fm_sr_review_replace() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 last=$7 now=$8 reviewer=$9 view rview prior a ajson ahead r
+  local -a as=()
+  FM_SR_REPLACE_WHY=
+  view=$(fm_review_links_view "$data" 2>/dev/null) || return 1
+  rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and .launch_failed == null and .landed == null and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
+  prior=$(jq -c --argjson l "$last" '[.[] | select(.findings != null and .findings.round == $l)] | last // empty' <<< "$rview")
+  [ -n "$prior" ] && [ "$(jq -r '.findings.to_fix' <<< "$prior")" = 0 ] || return 1
+  if [ -n "$reviewer" ]; then
+    for r in $reviewer; do
+      a=$(jq -r --arg r "$r" '[.[] | select(.reviewer.task == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
+      [ -n "$a" ] || return 1
+      as+=("$a")
+    done
+  else
+    while IFS= read -r a; do [ -z "$a" ] || as+=("$a"); done < <(jq -r '.[] | select(.findings == null) | .attempt' <<< "$rview")
+  fi
+  [ "${#as[@]}" = 1 ] || return 1
+  a=${as[0]}
+  ajson=$(jq -c --arg a "$a" '[.[] | select(.attempt == $a)] | last' <<< "$rview")
+  if [ "$(jq -r .link <<< "$ajson")" != proven ]; then
+    FM_SR_REPLACE_WHY="review $a would replace the proof of $id's clean round $last, but its link is not proven ($(jq -r '.why // "not proven"' <<< "$ajson")); a replacement must be proven"
+    return 1
+  fi
+  ahead=$(jq -r '.head // ""' <<< "$ajson")
+  if [ -z "$ahead" ] || [ "$ahead" = "$(jq -r '.findings.head // .head // ""' <<< "$prior")" ]; then
+    return 1
+  fi
+  if grep -Eq '^[-*][[:space:]]+' "$file" || ! tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*'; then
+    FM_SR_REPLACE_WHY="review $a of $id's new head $ahead has findings, and $id has had its last review round ($last); file what remains as bug issues, or ask the spec's architect for a decision"
+    return 1
+  fi
+  fm_review_link_append "$state" "$data" "$a" \
+    "$(jq -cn --argjson round "$last" --arg head "$ahead" --arg list "$a" '{round: $round, to_fix: 0, head: $head, list: $list, replaces: true}')" findings >/dev/null \
+    || { FM_SR_REPLACE_WHY="the findings of review $a could not be recorded in data/review-links.jsonl"; return 1; }
+  _fm_sr_ledger "$state" review_findings "$id" "$last" 0 0 0 "$now" --kind review --attempt "$a" --head "$ahead" --critical 0 --list "$a"
+  fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" || true
+  printf 'round %s: clean again at %s (review %s replaces the round'"'"'s proof; no new round)\n' "$last" "$ahead" "$a"
+  return 0
+}
+
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviewer=${10:-}
   local rattempt='' rjson='' rhead='' rc_find view
@@ -3398,6 +3449,15 @@ fm_session_runner_review() {
     for f in "$data/$id"/review-[0-9]*.md; do
       [ ! -f "$f" ] || round=$((round + 1))
     done
+    # A handover cut off after it wrote its checklist but before it recorded
+    # the round's findings is taken up again as the same round: the round's
+    # file is there, a review of that round is still not handed over, and
+    # none of its reviews was.
+    if [ "$round" -gt 1 ] && fm_review_links_view "$data" 2>/dev/null | jq -e --arg b "$id" --argjson r "$((round - 1))" '
+      [.[] | select(.kind == "review" and .launch_failed == null and (.builder == $b or ((.candidates // []) | index($b))))]
+      | (any(.[]; .round == $r and .findings == null)) and (all(.[]; (.findings.round // null) != $r))' >/dev/null 2>&1; then
+      round=$((round - 1))
+    fi
   fi
   # The spec's review level sets the last round (bin/fm-moves.sh owns it).
   levelspec=$(fm_meta_get "$meta" spec)
@@ -3413,6 +3473,14 @@ fm_session_runner_review() {
     levelspec=
   fi
   [ "$level" != light ] || last=1
+  # A clean last round whose pull request has since moved needs a review of
+  # the new head; that review replaces the round's proof, not a new round.
+  if [ "$round" -gt "$last" ] && _fm_sr_review_replace "$config" "$state" "$data" "$meta" "$id" "$file" "$last" "$now" "$reviewer"; then
+    return 0
+  elif [ "$round" -gt "$last" ] && [ -n "${FM_SR_REPLACE_WHY:-}" ]; then
+    printf 'error: %s\n' "$FM_SR_REPLACE_WHY" >&2
+    return 1
+  fi
   if [ "$round" -gt "$last" ]; then
     if [ "$last" = 1 ]; then
       echo "error: $levelspec is at the light review level, which has one review round; file what remains as bug issues, or have its level raised for a second round" >&2
