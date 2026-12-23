@@ -30,9 +30,19 @@
 #     supersedes the old one; readings whose reset time is within an hour of it
 #     belong to that same window (a later five-hour window starts at least five
 #     hours on, a later week seven days on);
-#   - inside one window the newest reading wins, except that it never lowers
-#     the used percent: use only grows until the reset, so a lower newer value
-#     is a session re-showing numbers from its last reply, not a new reading;
+#   - inside one window the most recently changed reading wins: the one with
+#     the latest changed_at, the time its session's (used, resets_at) pair last
+#     changed (fm-account-usage-capture.sh), ties going to the higher used
+#     percent and then the newer capture. An account reset early keeps its
+#     reset time, so the lower reading after it wins, while a session idly
+#     re-showing its old numbers keeps its old changed_at and cannot raise the
+#     number again; captured_at cannot tell the two apart, because a redraw
+#     refreshes it;
+#   - a capture or latest.json entry without changed_at (written before it
+#     existed) ranks below any entry with it; when no entry in the window has
+#     it, the highest used percent wins, newest capture first among equals;
+#   - the kept entry carries the winning reading's changed_at, when it has
+#     one, so the next merge can compare against it;
 #   - captured_at is the newest capture of that window, so the age printed is
 #     how recently any session confirmed it.
 
@@ -111,7 +121,7 @@ def reading: (.used | type) == "number" and (.resets_at | type) == "number"
     | ($c.rate_limits[$w] // empty) | objects
     | {account: $c.account, window: $w, used: .used_percentage,
        resets_at: .resets_at, captured_at: $c.captured_at,
-       session: $c.session_id})) as $new
+       changed_at: .changed_at, session: $c.session_id})) as $new
 | (($old + $new) | map(select(reading and .resets_at > $now)
     | .used |= (if . < 0 then 0 elif . > 100 then 100 else . end))) as $all
 | ([$prev.accounts // {} | keys[]] + [$all[].account] | unique) as $accounts
@@ -119,11 +129,14 @@ def reading: (.used | type) == "number" and (.resets_at | type) == "number"
     ($g | map(.resets_at) | max) as $top
     | ($g | map(select(.resets_at >= $top - $slack))) as $cur
     | ($cur | max_by(.captured_at)) as $newest
-    | ($cur | map(.used) | max) as $used
-    | ($cur | map(select(.used == $used)) | max_by(.captured_at)) as $best
-    | .[$newest.account][$newest.window] = {
-        used: $used, resets_at: $newest.resets_at,
-        captured_at: $newest.captured_at, session: $best.session})
+    | ($cur | map(select((.changed_at | type) == "number"))) as $dated
+    | (if $dated == [] then $cur | max_by([.used, .captured_at])
+       else $dated | max_by([.changed_at, .used, .captured_at]) end) as $best
+    | .[$newest.account][$newest.window] = ({
+        used: $best.used, resets_at: $newest.resets_at,
+        captured_at: $newest.captured_at, session: $best.session}
+        + if ($best.changed_at | type) == "number"
+          then {changed_at: $best.changed_at} else {} end))
 | . as $kept
 | {schema: 1, accounts: (reduce $accounts[] as $a ({}; .[$a] = ($kept[$a] // {})))}
 '
