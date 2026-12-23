@@ -270,6 +270,7 @@ test_branch_ack_retires_inactive_outcome_receipt() {
     || { cat "$err"; fail "branch presentation did not require durable acknowledgement"; }
   FM_HOME="$MAIN" fm_test_report_branch_grant "$MAIN/state" branch-ack >/dev/null \
     || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   FM_SUPERVISION_ACTOR=branch FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" \
     FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --grant "$(fm_test_ack_grant "$err")" $(fm_test_ack_reports "$MAIN/state") --ack-through "$seq" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
