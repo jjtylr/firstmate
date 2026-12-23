@@ -238,10 +238,14 @@ case "${1:-} ${2:-}" in
         ;;
       *headRefName,headRefOid*)
         [ -f "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch" ] || exit 1
-        # The third field is isCrossRepository: false unless the case says the
-        # head branch is in a fork (github-cross-repo).
-        printf '%s\t%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")" \
-          "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-cross-repo" 2>/dev/null || echo false)"
+        # When asked, a third field: isCrossRepository, false unless the case
+        # says the head branch is in a fork (github-cross-repo).
+        case " $* " in
+          *isCrossRepository*)
+            printf '%s\t%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")" \
+              "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-cross-repo" 2>/dev/null || echo false)" ;;
+          *) printf '%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")" ;;
+        esac
         exit 0
         ;;
       *headRefOid*)
