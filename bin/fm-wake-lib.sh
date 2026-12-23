@@ -3413,9 +3413,12 @@ fm_wake_coverage_state_locked() {  # <rows-file> <coverage-file>
   ' "$FM_WAKE_QUEUE"
 }
 
-# Print, one per line, the sequences named in <rows-file> that are queued, at
-# or below <cutoff> (empty: any), and bound in <coverage-file> to a saved
-# outcome. Callers hold the queue lock. A missing coverage file covers nothing.
+# Print, one per line, the queue rows (whole lines) named in <rows-file> that
+# are queued, at or below <cutoff> (empty: any), and bound in <coverage-file>
+# to a saved outcome. A caller that drops the lock between reading this set and
+# consuming it re-reads it and consumes only the rows in both, compared whole,
+# so a row that left and a different row that took its sequence are never
+# confused. Callers hold the queue lock. A missing coverage file covers nothing.
 fm_wake_covered_rows_locked() {  # <rows-file> <coverage-file> [<cutoff>]
   awk -F '\t' -v rows="$1" -v cover="$2" -v cutoff="${3:-}" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
     BEGIN {
@@ -3426,8 +3429,25 @@ fm_wake_covered_rows_locked() {  # <rows-file> <coverage-file> [<cutoff>]
       }
     }
     NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) && (cutoff == "" || $2 + 0 <= cutoff + 0) \
-      && (($2 SUBSEP $1 SUBSEP $3 SUBSEP $4 SUBSEP $5) in bound) { print $2 }
+      && (($2 SUBSEP $1 SUBSEP $3 SUBSEP $4 SUBSEP $5) in bound) { print }
   ' "$FM_WAKE_QUEUE"
+}
+
+# The identity of the current branch grant: the owner's generation and a
+# checksum of its row-task record (which names every granted row and the
+# outcome-store tail at publication), so a republished identical grant keeps
+# it, an acknowledgement consuming part of the row list keeps it, and any other
+# grant (another turn's rows, a new owner) does not. The branch drain prints it in its acknowledgement command, and the
+# acknowledgement consumes nothing unless the grant is still that one.
+# Callers hold the queue lock; non-zero when there is no complete grant.
+fm_wake_branch_grant_token_locked() {  # <row-tasks-file> <owner-file>
+  local generation sum
+  [ -f "$1" ] && [ -f "$2" ] && [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
+  [ "$(sed -n '1p' "$2" 2>/dev/null)" = fm-branch-eligible-owner-v1 ] || return 1
+  generation=$(sed -n '4p' "$2" 2>/dev/null) || return 1
+  case "$generation" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  sum=$(cksum < "$1" | awk '{ print $1 "-" $2 }') || return 1
+  printf '%s.%s\n' "$generation" "$sum"
 }
 
 # Drop coverage lines whose row is no longer queued, so the index never

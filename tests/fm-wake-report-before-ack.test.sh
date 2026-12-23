@@ -42,14 +42,13 @@ report() {  # <dir> <generation> <report-args...>
 # Run the branch drain, then its printed acknowledgement; prints the ack's
 # stderr and returns its exit status.
 branch_drain_and_ack() {  # <dir>
-  local dir=$1 sequence generation rc=0
+  local dir=$1 rc=0
   FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
     || fail "branch drain failed: $(cat "$dir/branch.err")"
-  sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/branch.err")
-  generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
-  [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain printed no acknowledgement: $(cat "$dir/branch.err")"
-  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
-    --ack-through "$sequence" --recovery-generation "$generation" 2> "$dir/ack.err" || rc=$?
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  [ -n "$ACK_ARGS" ] || fail "branch drain printed no acknowledgement: $(cat "$dir/branch.err")"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS 2> "$dir/ack.err" || rc=$?
   cat "$dir/ack.err"
   return "$rc"
 }
@@ -262,6 +261,69 @@ test_an_unscoped_grant_still_binds_only_the_reported_task() {
   pass "an unscoped grant lets a report answer its own task's alerts and those naming no task, never another task's"
 }
 
+test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row() {
+  local dir rc=0 pid
+  dir=$(make_case ack-grant)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  assert_contains "$ACK_ARGS" "--grant g1." "the branch acknowledgement must name its grant"
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" >/dev/null || fail "the report failed"
+
+  # A later grant replaces this one: the old turn's acknowledgement is refused.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "fixture: re-activation failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 1=alpha || fail "fixture: re-publication failed"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS 2> "$dir/ack.err" || rc=$?
+  expect_code 1 "$rc" "an acknowledgement printed under a replaced grant must be refused"
+  assert_contains "$(cat "$dir/ack.err")" "no longer current" "the refusal must say the grant changed"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "a replaced grant's acknowledgement consumed the alert"
+
+  # The grant is replaced while the acknowledgement has dropped the lock.
+  dir=$(make_case ack-grant-gap)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" >/dev/null || fail "the report failed"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_WAKE_DRAIN_TEST_DELAY_IN_ACK=2 FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS \
+    2> "$dir/ack.err" &
+  pid=$!
+  sleep 1
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "fixture: re-activation failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 1=alpha || fail "fixture: re-publication failed"
+  rc=0
+  wait "$pid" || rc=$?
+  expect_code 1 "$rc" "a grant replaced during the acknowledgement must stop it"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the acknowledgement consumed a row under a replaced grant"
+
+  # The bound alert leaves and a different alert takes its sequence while the
+  # acknowledgement has dropped the lock: the new alert stays.
+  dir=$(make_case ack-row-reused)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" >/dev/null || fail "the report failed"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_WAKE_DRAIN_TEST_DELAY_IN_ACK=2 FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS \
+    2> "$dir/ack.err" &
+  pid=$!
+  sleep 1
+  awk -F '\t' -v OFS='\t' '$2 == 1 { $5 = "signal: alpha (a different alert)" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: replacing the row failed"
+  rc=0
+  wait "$pid" || rc=$?
+  grep -q 'a different alert' "$dir/state/.wake-queue" \
+    || fail "the acknowledgement consumed a different alert that took the bound alert's sequence (exit $rc)"
+  pass "a branch acknowledgement consumes nothing under another grant, and only the whole rows it read as bound"
+}
+
 test_acknowledgement_without_a_saved_report_keeps_the_alert
 test_one_report_clears_only_the_alerts_it_names
 test_a_failed_report_leaves_its_alert_pending
@@ -271,3 +333,4 @@ test_a_report_binds_only_its_own_task_and_grant
 test_main_drain_and_acknowledgement_keep_their_meaning
 test_cleanup_keeps_a_granted_alert_until_it_is_reported
 test_an_unscoped_grant_still_binds_only_the_reported_task
+test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row

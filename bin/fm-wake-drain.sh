@@ -16,6 +16,8 @@
 # bin/fm-wake-grant.sh cover, is created and removed under the queue lock, so one
 # found while taking that lock was left by a drain that died mid-write; each
 # locked drain rotates such leftovers away before doing anything else.
+# FM_WAKE_DRAIN_TEST_DELAY_IN_ACK (tests only) sleeps that many seconds while an
+# acknowledgement has dropped the queue lock to retire receipts.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
 # With config/bridge-signals, every drain first writes the home's heartbeat
@@ -91,7 +93,9 @@ MAIN_ROWS_FILE="$STATE/.main-eligible-rows"
 # Which granted rows a saved outcome answers (bin/fm-wake-grant.sh cover).
 ROW_OUTCOMES_FILE="$STATE/.wake-row-outcomes"
 ACK_ROWS_TMP=
+ACK_TAKE_TMP=
 ACK_COVERED=
+ACK_GRANT_NOW=
 UNREPORTED_ROWS=
 # The rows main was actually shown with their WAKE_ACK_REQUIRED line. The claim
 # above is written before presentation, so only this record proves main saw them.
@@ -222,10 +226,24 @@ record_main_presented_rows_locked() {
   DRAIN_TMP=
 }
 
-# Write the in-memory bound-row set (ACK_COVERED) to a scratch file for awk.
+# Write the sequences of the in-memory bound-row set (ACK_COVERED, whole queue
+# rows) to a scratch file for awk.
 write_ack_rows_locked() {
   ACK_ROWS_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
-  [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" > "$ACK_ROWS_TMP" || return 1
+  [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" | awk -F '\t' '{ print $2 }' > "$ACK_ROWS_TMP" || return 1
+}
+
+# The branch acknowledgement is bound to one grant: the one its drain printed
+# (--grant), and the same one on both sides of the point where it drops the
+# queue lock. Prints the refusal and fails when the grant is another.
+branch_grant_unchanged_locked() {  # <expected-token or empty>
+  local now
+  now=$(fm_wake_branch_grant_token_locked "$STATE/.branch-eligible-row-tasks" "$ELIGIBLE_OWNER_FILE") || now=
+  if [ -z "$now" ] || { [ -n "$1" ] && [ "$now" != "$1" ]; }; then
+    echo "wake drain: this acknowledgement belongs to a wake grant that is no longer current, so nothing was acknowledged; run bin/fm-wake-drain.sh again and use the WAKE_ACK_REQUIRED command it prints" >&2
+    return 1
+  fi
+  ACK_GRANT_NOW=$now
 }
 
 # Remove exactly the sequences listed in <taken-file> from <rows-file>.
@@ -308,6 +326,13 @@ presented_max_row() { # <rows-file>
   fi
 }
 
+ACK_GRANT=
+if [ "${1:-}" = --grant ]; then
+  ACK_GRANT=${2:-}
+  case "$ACK_GRANT" in ''|*[!A-Za-z0-9._-]*) echo "wake drain: invalid grant" >&2; exit 2 ;; esac
+  [ "${3:-}" = --ack-through ] || { echo "wake drain: --grant belongs to an acknowledgement" >&2; exit 2; }
+  shift 2
+fi
 case "${1:-}" in
   '') ;;
   --ack-through)
@@ -319,7 +344,7 @@ case "${1:-}" in
     case "$ACK_GENERATION" in ''|*[!A-Za-z0-9._-]*) echo "wake drain: invalid recovery generation" >&2; exit 2 ;; esac
     [ "$#" -eq 4 ] || { echo "wake drain: unexpected acknowledgement arguments" >&2; exit 2; }
     ;;
-  *) echo "usage: fm-wake-drain.sh [--ack-through SEQUENCE --recovery-generation GENERATION]" >&2; exit 2 ;;
+  *) echo "usage: fm-wake-drain.sh [[--grant GRANT] --ack-through SEQUENCE --recovery-generation GENERATION]" >&2; exit 2 ;;
 esac
 
 # First thing in a handling turn, before any acknowledgement: the watcher may be
@@ -948,6 +973,7 @@ cleanup() {
   [ -z "$DRAIN_TMP" ] || rm -f -- "$DRAIN_TMP" 2>/dev/null || true
   [ -z "$DRAIN_VIEW_TMP" ] || rm -f -- "$DRAIN_VIEW_TMP" 2>/dev/null || true
   [ -z "$ACK_ROWS_TMP" ] || rm -f -- "$ACK_ROWS_TMP" 2>/dev/null || true
+  [ -z "$ACK_TAKE_TMP" ] || rm -f -- "$ACK_TAKE_TMP" 2>/dev/null || true
   if [ "$DRAIN_LOCK_HELD" = true ]; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   fi
@@ -1011,6 +1037,7 @@ if [ -n "$ACK_THROUGH" ]; then
     # finished here first (bin/fm-wake-grant.sh "Replay"), so its alert is
     # consumed once without a second report; a reservation it cannot finish
     # leaves its alert queued.
+    branch_grant_unchanged_locked "$ACK_GRANT" || exit 1
     fm_wake_coverage_resolve_locked "$ROW_OUTCOMES_FILE" \
       || echo "wake drain: the outcome store could not be read to finish an interrupted report; its alert stays queued" >&2
     ACK_COVERED=$(fm_wake_covered_rows_locked "$ELIGIBLE_ROWS_FILE" "$ROW_OUTCOMES_FILE" "$ACK_THROUGH") || exit 1
@@ -1030,6 +1057,10 @@ if [ -n "$ACK_THROUGH" ]; then
   fi
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
+  case "${FM_WAKE_DRAIN_TEST_DELAY_IN_ACK:-0}" in
+    0|''|*[!0-9]*) ;;
+    *) sleep "$FM_WAKE_DRAIN_TEST_DELAY_IN_ACK" ;;
+  esac
   if ! acknowledge_inactive_outcomes acknowledge "$ACK_FINGERPRINTS" \
     || ! acknowledge_inactive_outcomes acknowledge-notice "$ACK_NOTICE_FINGERPRINTS"; then
     echo "wake drain: inactive outcome receipt could not be recorded safely" >&2
@@ -1041,6 +1072,16 @@ if [ -n "$ACK_THROUGH" ]; then
   chmod 0600 "$DRAIN_TMP" || exit 1
   if [ "$ACTOR" = branch ]; then
     require_branch_eligible_rows || exit 1
+    # The lock was dropped while the receipts were retired: consume only rows
+    # still under the same grant, still queued and still bound, each compared
+    # as the whole row read before, never by its sequence alone.
+    branch_grant_unchanged_locked "$ACK_GRANT_NOW" || exit 1
+    ACK_TAKE_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || exit 1
+    fm_wake_covered_rows_locked "$ELIGIBLE_ROWS_FILE" "$ROW_OUTCOMES_FILE" "$ACK_THROUGH" > "$ACK_TAKE_TMP" || exit 1
+    ACK_COVERED=$(printf '%s\n' "$ACK_COVERED" | awk -v still_rows="$ACK_TAKE_TMP" '
+      BEGIN { while ((getline line < still_rows) > 0) still[line] = 1 }
+      $0 != "" && ($0 in still)
+    ') || exit 1
     write_ack_rows_locked || exit 1
     # Delete a row only when its sequence is <= cutoff, it is named in the
     # extension's eligible snapshot, AND a saved outcome is bound to it
@@ -1056,10 +1097,14 @@ if [ -n "$ACK_THROUGH" ]; then
       }
       NF >= 5 && $2 ~ /^[0-9]+$/ && $2 <= cutoff && ($2 in keep) && !($2 in covered) { printf "%s%s", sep, $2; sep = " " }
     ' "$FM_WAKE_QUEUE") || exit 1
-    awk -F '\t' -v seqs="$ACK_ROWS_TMP" '
-      BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) take[line] = 1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ || !($2 in take) { print }
+    : > "$ACK_TAKE_TMP" || exit 1
+    [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" > "$ACK_TAKE_TMP" || exit 1
+    awk -v take_rows="$ACK_TAKE_TMP" '
+      BEGIN { while ((getline line < take_rows) > 0) take[line] = 1 }
+      !($0 in take) { print }
     ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
+    rm -f -- "$ACK_TAKE_TMP"
+    ACK_TAKE_TMP=
     fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ACK_ROWS_TMP" || {
       echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
       exit 1
@@ -1251,8 +1296,16 @@ case "$RECOVERY_MARKER_TOKEN" in
 esac
 # Record main's rows as presented only once their acknowledgement line is out;
 # a failed print or record only keeps the guard on its ordinary drain warning.
-if printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s\n' \
-  "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2 && [ "$ACTOR" = main ]; then
+# The branch's command names its grant (branch_grant_unchanged_locked), first,
+# so every reader of the line's --ack-through and --recovery-generation tail
+# reads it unchanged.
+PRESENTED_GRANT=
+if [ "$ACTOR" = branch ]; then
+  PRESENTED_GRANT=$(fm_wake_branch_grant_token_locked "$STATE/.branch-eligible-row-tasks" "$ELIGIBLE_OWNER_FILE" 2>/dev/null) || PRESENTED_GRANT=
+  [ -z "$PRESENTED_GRANT" ] || PRESENTED_GRANT="--grant $PRESENTED_GRANT "
+fi
+if printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh %s--ack-through %s --recovery-generation %s\n' \
+  "$PRESENTED_GRANT" "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2 && [ "$ACTOR" = main ]; then
   record_main_presented_rows_locked || rm -f -- "$MAIN_PRESENTED_FILE" || true
 fi
 fm_lock_release "$FM_WAKE_QUEUE_LOCK"
