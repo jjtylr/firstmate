@@ -22,7 +22,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 8. Acknowledge confirms the outcome is in the store; an index ahead of the store consumes nothing (seam 5, finding 7)
 - [x] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
 - [x] 10. No prune: reservation records are append-only (seam 7, finding 6)
-- [ ] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
+- [x] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
 - [ ] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
 
 Tangles: items 2, 5, 6, 7 and 8 share one index, one grant record and one shared check.
@@ -395,6 +395,12 @@ Item 10, as built (session 12, claude-opus-5-5; firstmate's note numbered it ses
 Test: `test_a_republish_with_another_mapping_or_scope_gets_a_new_token` and `test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant` (carried); `tests/fm-wake-report-id.test.sh` `test_previous_version_reads_this_versions_records` (rebuilt: one home built by this version holding an id-tagged outcome with its saved and cover lines, a reservation retired by a release, one superseded by a republish, an unsaved reservation, an `acted` line, the row-task record with checksums, and a `[closes=own]` completion beside a supervisor's open decision; then main's scripts: the store's `list`, `unread`, `present`, `lookup` and `processed-init` work and show the tag, main appends after it; main's supervision drain runs under this version's grant; main refuses `--grant/--report` as a usage error that consumes nothing; main's grant publish, release, activate and deactivate run; main's own drain presents every alert and its acknowledgement consumes them; main reads `[closes=own]` as `done`; the index is byte-identical afterwards) and `test_this_version_runs_on_a_home_the_previous_version_left`; both need the previous tree in `FM_TEST_PREVIOUS_BIN` (`git archive origin/main bin` unpacked) and report a skip without it, so the run passes it. Plus a run of the old append recipe from a brief rendered by main against this version's home (`test_old_brief_recipe_still_works`, item 1).
 Risk: data (a record main cannot read would stop main's drain on rollback).
 
+Item 11, as built (session 13, claude-opus-5-5; firstmate's note numbered it session 12; passes):
+- No code changed: republish (token kept only for a byte-identical record, any other publish over the live rows supersedes) came with item 2 and its carried tests are in `tests/fm-wake-report-before-ack.test.sh`.
+- New `tests/fm-wake-report-id.test.sh`, rebuilt from PR 138's rollback cases on this branch's interfaces (the report takes its grant from `FM_BRANCH_REPORT_GRANT`, item 4). `test_previous_version_reads_this_versions_records`: one home built by this version holds an id-tagged outcome with its saved and cover lines, an unsaved reservation retired by a release, one superseded by an unscoped republish, an `acted` line, the row-task record with checksums, this version's turn record (`generation=`, `grant=`), and a `[closes=own]` completion beside a supervisor's open decision. Then main's scripts: the store's `list`, `unread`, `present`, `lookup` and `processed-init` show the tag and main appends after it; main's report command records an outcome under this version's turn record (added here: PR 138 did not cover the turn record); main's branch drain runs under this version's grant and refuses `--grant/--report` as a usage error that consumes nothing; main's publish, release, activate and deactivate run; main's own drain presents every alert and its acknowledgement consumes them; main reads `[closes=own]` as the latest, terminal `done`; the index is byte-identical afterwards. `test_this_version_runs_on_a_home_the_previous_version_left`: this version activates, publishes, reports, drains (`REPORTED`, printed acknowledgement naming the report) and acknowledges on that home, appending to its index without rewriting it, and on a home only main ever ran.
+- The run needs the previous tree: `git archive 19f1581a bin` unpacked into a temporary folder in the offload copy (`FM_TEST_PREVIOUS_BIN`), removed after; the old-brief test needs a git bundle of HEAD and origin/main fetched into the copy.
+- Tests on the test host (bash 5.3.20): logs `logs/item11-run1.log` (both rollback cases and both carried republish cases pass, first run; the old-brief case failed only for want of git history in the copy) and `logs/item11-run2.log` (`test_old_brief_recipe_still_works` passes with the bundle).
+
 ### 12. The two critical sequences carried from PR 138 (plan, Tests)
 
 Carry PR 138's `tests/fm-wake-report-id.test.sh` sequence cases and rerun them at this head, and again at 875718f9 where both first cases must still fail.
@@ -494,8 +500,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 10 (claude-opus-5-5; firstmate's note numbered it session 9): built item 8 (tests only; its code came with item 2): item 8 passes.
 - Session 11 (claude-opus-5-5; firstmate's note numbered it session 10): built item 9 (the keep check, routed through task cleanup, unusable-row repair and mail rollback, with its tests): item 9 passes.
 - Session 12 (claude-opus-5-5; firstmate's note numbered it session 11): built item 10 (tests only; no prune was ever carried): item 10 passes.
+- Session 13 (claude-opus-5-5; firstmate's note numbered it session 12): built item 11 (tests only; the rollback cases rebuilt in `tests/fm-wake-report-id.test.sh`): item 11 passes (commit ae6394a8).
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-2c59e8e4 (item 10 passes); notes after it.
+ae6394a8 (item 11 passes); notes after it.
