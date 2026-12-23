@@ -1,219 +1,269 @@
-# Claude limits rule - build notes
+# Save each report before clearing its alert: built against every seam at once
 
-Spec: jjtylr/ripplez#1268, "Firstmate: share the rule for low build accounts".
-Branch: `fm/ripplez-1268-allowance-rule`.
-Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1268`.
-Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1268-allowance-rule/`, never into the worktree.
-Build shape: session by session. Session 1 planned; sessions 2-4 each build one item, in order 1, 2, 3.
-
-## What exists today (traced in session 1)
-
-- The Claude limits gate is `bin/fm-claude-limits.sh tick` (the only writer of `state/claude-limits.json`, run by the watcher about once a minute) plus the pure reader `bin/fm-claude-limits-lib.sh`.
-  The line is the environment variable `FM_CLAUDE_LIMITS_LINE` (default 15), read separately by every process that sources the lib.
-- Readers of the gate: `bin/fm-spawn.sh` (fresh Claude ship or scout, exit 75), `bin/fm-control.sh relaunch` (refuses before stopping the worker), `bin/fm-session-runner-lib.sh` `_fm_sr_limits_low` (limits-wait at a session boundary), and `bin/fm-holds-refresh.sh` (display-only `limits` hold entries).
-  All of them call `fm_claude_limits_gate`, which trusts the `state` the tick wrote; the file does not record which line it was decided under.
-- The picked account (a Bridge `account` move on a spec) goes through `bin/fm-moves.sh` `account_low` -> `fm_claude_limits_account_low`, which compares that account's stored reading against the reader's own `FM_CLAUDE_LIMITS_LINE`, and checks only the file's `checked_at` (2 hours), not the reading's age (30 minutes in the decision).
-  `fm-moves.sh launch` (called by every spawn and relaunch of a spec's worker) exits 75 and `fm-moves.sh floor` (called by the session runner) prints account-wait; both wake main once per account and reset with `check: account-low`, which leads to a card.
-- So two thresholds exist today: the tick's process environment decides the fleet gate, and whichever process runs `fm-moves.sh` decides the picked-account floor.
-  A process that does not inherit the hand-set line uses 15, which is how a picked account at 8% held a build while the fleet gate (decided with the hand-set line) did not.
-  The freshness windows differ too (30 minutes for the gate decision, 2 hours for the picked account).
-- PR https://github.com/jjtylr/firstmate/pull/125 changes `bin/fm-session-runner-lib.sh` but none of its limits code (`_fm_sr_limits_low`, `_fm_sr_account_low`, the limits-wait block), so the overlap is the header only.
-  Merge the default branch in before the PR opens.
-- Tests: `tests/fm-claude-limits.test.sh` (decide, tick, gate), `tests/fm-watch-claude-limits.test.sh`, plus limits cases in `tests/fm-project-capacity.test.sh` (spawn), `tests/fm-control-relaunch.test.sh` (relaunch), `tests/fm-session-runner.test.sh` (limits-wait, account-wait), `tests/fm-worker-account.test.sh` (moves floor and launch), `tests/fm-holds-refresh.test.sh`.
-  `tests/fm-claude-limits.test.sh` sets `FM_CLAUDE_LIMITS_LINE=10` in two places; those move to the config file.
-
-## Plan
-
-### 1. One dated rule for every reader
-
-Approach:
-- New home config file `config/claude-limits-exception`: plain `key=value` lines and `#` comments, read as data with awk/sed, never sourced or run.
-  Keys, all required, no others: `from` and `until` (UTC, `YYYY-MM-DDTHH:MMZ` or `...:SSZ`), `line` (a percentage 0-100, at most one decimal), `holds` (`yes` or `no`).
-  The rollout writes `from=<rollout time>`, `until=2026-12-29T19:30:00Z`, `line=1`, `holds=no`, taken from main's approved note at rollout (not from this repository).
-- New lib function `fm_claude_limits_rule <config-dir> [<now>]` prints the effective rule as one JSON object:
-  `{version: 1, kind: standing|temporary, from, until, holds, line, standing_line: 15, max_age_seconds: 1800, key, error}`.
-  Temporary applies only while `from <= now < until` (strict: at exactly `until` the standing rule is back).
-  Outside the window, with no file, or with a file that fails validation, the rule is standing: `holds: true`, `line: 15`, and `error` names a validation failure (null otherwise).
-  `key` is a canonical string of kind, line, holds, from, until, so readers can tell whether a gate file was decided under the rule in force now.
-- Validation refuses the whole file (standing rule plus `error`) for: a missing, repeated or unknown key, a malformed time or number, `until <= from`, a window longer than 31 days, a file over 4 KB, or a key whose value names a path or contains anything other than the documented characters.
-  A file whose `until` has already passed is not an error: it is simply not in force, so an exception installed late is never reinstated.
-- The standing line becomes a fixed 15 in code. `FM_CLAUDE_LIMITS_LINE` is no longer read anywhere, because a per-process environment value is what made two thresholds; the only way to change the rule is the dated config file.
-  (Rollout order in the PR: install the config file first, which the old code ignores; then fast-forward the code; then remove the hand-set line. No home is without the exception before it ends.)
-- `fm_claude_limits_decide` takes the rule JSON as a fourth argument. With `holds: false` the state is never low: measured readings give ok (best as before), unmeasured ones give unknown as before. With `holds: true` the strict `< line` boundary applies as today.
-- `fm_claude_limits_gate`: when the gate file's recorded rule key (item 2 adds `rule` to the file) is missing or differs from the rule in force now, the reader re-decides from the file's stored `accounts` with the current rule and the same clock (stored accounts serve as both readings and previous accounts, so a reading from before a passed reset counts as unmeasured). Otherwise it trusts the file as today. So a launch one second after `until` applies the standing rule even before the next tick, and an installed exception lifts a low file at once.
-  Item 1 records a minimal `rule_key` on the file so this works on its own; item 2 replaces it with the published `rule` object (and keeps reading `rule_key`).
-- `fm_claude_limits_account_low` uses the current rule: never low while `holds` is false; otherwise the reading must be clean, numeric, under the current line, read within `max_age_seconds` (1800) of now, with its reset still ahead, in a file not older than the stale limit. Same freshness as the decision, so a stale or missing picked-account reading never holds.
-- The tick: decides with `fm_claude_limits_rule "$CONFIG" "$NOW"`; caps `next_check_at` at the next rule boundary (`from` or `until`) still to come; when the file's rule key differs from the rule in force, it re-decides from the stored readings without measuring (no extra quota polling) and handles episodes and notices as usual; uses the rule's line in notice and wake text.
-  An episode closed because a temporary rule says low cannot hold gets one close notice whose text says builds may start again under a temporary rule until `<Central time>`; it is still the one close notice of that episode.
-  A rule file that fails validation gets one `check: claude-limits` wake per distinct file content (key from its checksum) so firstmate can fix it; nothing reaches the captain.
-- `fm-moves.sh` `account_low` text uses the rule's line. The session runner, `fm-spawn.sh` and `fm-control.sh` need no code change because they read through the lib; their headers and the runner header get one sentence each pointing at the dated rule (runner header edit waits until after merging main, see item 3).
-- Unchanged on purpose: a provider refusal or rate-limited quota read stays an unmeasured reading (unknown, never low, never retried sooner than the normal rhythm); no account is ever switched; `--despite-limits` keeps its meaning; the operator's own transfer procedure (`fm-control.sh relaunch --account`) is untouched.
-
-Decisions and reasons:
-- Config file, not environment: the spec says "use configuration for the dated exception", and the environment is per process, which is the defect.
-- All four keys required: the record must state its window and whether low can hold, so nothing defaults silently.
-- 31-day cap on the window: the rule is meant to be temporary; a mistyped year must not create a standing exception.
-- Reader re-decides on a rule mismatch rather than trusting the file or failing open: gives the same answer at the same clock in launch, relaunch, the runner and moves, without waiting for a tick.
-- An invalid file falls back to the standing rule (not to "no hold"): the safe reading of a broken exception is "no exception"; firstmate is woken once to fix it.
-
-Test: `tests/fm-claude-limits.test.sh` new cases - rule parsing (valid, missing key, unknown key, bad time, window over 31 days, until <= from, path-like value), temporary window strictness at `until - 1` / `until` / `until + 1`, an expired file installed late stays standing, `holds=no` never decides low (fresh 0.5%), account_low never low under `holds=no` and not low for a reading older than 30 minutes, a gate file decided under the temporary rule reads low at `until` with fresh 8% readings and no tick in between, a restart (fresh process, same clock) gives the same answer, and the existing `FM_CLAUDE_LIMITS_LINE=10` cases rewritten to the config file. Plus the existing limits cases in `tests/fm-worker-account.test.sh` and `tests/fm-session-runner.test.sh` (account-wait, limits-wait) run once.
-Risk: none (the decision changes; the gate file keeps every field it has, and item 2 proves old readers).
-
-### 2. Publish the rule for the Bridge
-
-Approach:
-- The tick writes the effective rule into `state/claude-limits.json`, adding fields only (every existing field keeps its name, type and meaning, so the older reader works unchanged):
-  - `version: 1` (the contract version; a file without it is an old record),
-  - `rule: {home, scope: "account-wide weekly", kind, from, until, holds, line, standing_line, max_age_seconds, key, error}`, where `home` is the name the notices already use (`config/bridge-chat` `lead=`, else the home folder's name),
-  - `code`: the commit the home's code root runs (short hash, or null when it cannot be read), so what a home actually runs is recorded apart from what has merged,
-  - per account: `id` (the existing safe id from `fm-moves.sh` account ids: plain name, `op://` item name, or folder name; null when the entry has none) and `evidence`: `fresh`, `stale`, `missing`, `rate-limited`, `contradictory`, `error`, `ineligible` or `unchecked`, plus `observed_at` (the reading time as UTC) beside the existing `read_at` and `resetsAt`,
-  - `best_account`: the safe id of the account behind `best` (the fleet's best eligible measured account), kept separate from any picked account.
-- Evidence classes, so nothing unmeasured reads as zero: `rate-limited` for a provider rate limit; `stale` for a reading older than `max_age_seconds` or from before its account's last passed reset, or quota-axi's own "reading is ... old"; `missing` for no row, no account-wide scope or percentage, no usage snapshot, or quota-axi not installed; `contradictory` for a percentage outside 0-100 or two different account-wide readings for one account in one report; `ineligible` / `unchecked` for a failed or unfinished sign-in check; `error` for anything else; `remaining` stays null for every class but `fresh` (and `contradictory` is treated as unmeasured by the decision).
-- The shared safe-id function moves from `fm-moves.sh` into a lib both scripts source (or the lib gets a copy that `fm-moves.sh` calls), so the Bridge sees the same ids its account moves use; `op://` references never appear in the new fields.
-- `bin/fm-claude-limits.sh status` prints the rule in force (kind, window, holds, line, any error) and the code commit.
-- `docs/configuration.md` "Claude limits gate" gets: the dated rule file (keys, validation, expiry, late installation), and one "Bridge contract" subsection listing every field above, the meaning of each evidence class, how a reader applies the rule over time (temporary while `from <= t < until`, then `standing_line` with `holds: true`), that a record without `version` is an old record whose threshold is unknown (show state and reset, judge nothing), and that a `version` other than 1 is unsupported and must be shown as unreadable, never guessed.
-  The section on account moves (line 274) drops `FM_CLAUDE_LIMITS_LINE` for the rule. Script headers match.
-- Example records for the Ripplez builder, with neutral account names, in the PR description: an old record (today's shape), a new record under the temporary rule, a new record after expiry, and an unsupported `version: 2` record.
-
-Decisions and reasons:
-- Add to the existing file rather than a second file: the spec asks to publish the rule "with the existing home limits reading", and one atomic write keeps the rule and the readings it judged consistent.
-- Safe ids, not entries: entries can be `op://` references, which must not leave the home in a record meant for the Bridge.
-
-Test: `tests/fm-claude-limits.test.sh` new cases - a tick writes `version`, `rule`, `code`, `best_account` and per-account `id`/`evidence`/`observed_at`; each evidence class from a fixture report (rate-limited, stale age, missing scope, out-of-range percentage, signed-out, unfinished check) with `remaining` null; no `op://` text in the new fields; the old reader (`git show <base>:bin/fm-claude-limits-lib.sh`, sourced from a temp copy) reads a new file and gives the same gate answer as before for ok, low and unknown files, and a new reader reads an old file (no `rule`) by re-deciding.
-Risk: data (changes a record other versions and the Bridge read; proven backwards compatible by the old-reader case).
-
-### 3. Replay both sides of expiry
-
-Approach:
-- New test file `tests/fm-claude-limits-rule.test.sh` (registered in `bin/fm-test-run.sh` beside the other limits tests) that builds two disposable homes (a main home and a second mate home, each with `config/claude-accounts` of two neutral accounts, a stand-in quota-axi and claude as in `tests/fm-claude-limits.test.sh`, and the same `config/claude-limits-exception`), and replays one clock at `until - 60`, `until` and `until + 60` for fresh readings of 0.5%, 8%, 14.9% and exactly 15%, and a three-hour-old reading.
-- For each case it records, in each home: the tick's decision and notices, the fresh-launch answer (`fm-spawn.sh` limits gate, using the `tests/fm-project-capacity.test.sh` pattern), the relaunch answer (`fm-control.sh relaunch` gate, using the `tests/fm-control-relaunch.test.sh` pattern), the session runner's boundary answer (`limits-wait` / `account-wait` / go), and the picked-account answer (`fm-moves.sh floor` and `launch`), and asserts they agree.
-- Expected: before expiry nothing holds, no notice, no `account-low` or `claude-limits low` wake, including at 0.5%; after expiry 0.5%, 8% and 14.9% hold, exactly 15% does not, and the three-hour-old reading holds nothing (unknown); a picked account at 8% beside a roomier fleet holds only that spec after expiry, never before.
-- Recovery: after expiry with a low episode open, a reset with fresh readings at or over 15% gives exactly one close notice; repeated ticks, a restart (fresh processes) and a stale reading in between add none.
-- Rollback: the older reader (base commit's `bin/fm-claude-limits-lib.sh`) reads each new gate file and gives the same fleet answer as the new reader with the standing rule; note in the PR that a rollback before expiry needs the hand-set line back, since the older reader has no dated rule.
-- Merge the default branch in (PR https://github.com/jjtylr/firstmate/pull/125 if landed), then make the one-sentence session runner header edit, rerun the runner's limits cases once.
-- The PR description carries the replay table on both sides of expiry, the example records from item 2, the rollout steps in order (write the config file in each home with `config/claude-accounts`, from main's approved note; fast-forward; remove the hand-set line; check `fm-claude-limits.sh status` shows the temporary rule and the code commit), and a table for firstmate to fill at rollout of what each home actually runs, separate from the merge.
-
-Decisions and reasons:
-- A separate replay test file: the replay crosses spawn, relaunch, the runner and moves, which no single existing test file covers; the per-script cases stay in their own files.
-
-Test: `tests/fm-claude-limits-rule.test.sh` (the replay above), plus `tests/fm-session-runner.test.sh` limits cases after the merge of main.
-Risk: none (tests and docs; the header edit changes no code).
+Spec: jjtylr/ripplez#1269, read 2026-12-23T18:23:48Z (body unchanged since its sign-off), as re-planned by its architect on 23 December at 12:20 PM Central after the fix check of https://github.com/jjtylr/firstmate/pull/138 failed at b8ba208c.
+That plan keeps the report-id design (the architect's plan of 23 December, 5:16 AM Central) and adds a failure table, by seam, that this build is built against as a whole.
+Branch: `fm/ripplez-1269-every-seam`, cut fresh from `origin/main` at 19f1581a.
+Delivered as one new direct pull request in jjtylr/firstmate whose body says `Closes jjtylr/ripplez#1269`, links https://github.com/jjtylr/firstmate/pull/128, https://github.com/jjtylr/firstmate/pull/132 and https://github.com/jjtylr/firstmate/pull/138, lists the four failed checks as found, holds the failure table with each row's test, compares the old and new paths, states the rollback proof, and says what was carried over and rerun here.
+PR 128, PR 132, PR 138 and their branches stay open and untouched; nothing is pushed there.
+Files other builds own stay untouched: the session runner (`bin/fm-session-runner-lib.sh`), the fix check and `bin/fm-pr-merge.sh` (ripplez #1249), `bin/fm-bridge-hold-note.sh` and `bin/fm-captain-hold.sh` (ripplez #1248), `bin/fm-capacity.sh` and `bin/fm-spawn.sh` (ripplez #1289), except the five one-line `FM_TASK_LAUNCH` exports in `bin/fm-spawn.sh` that item 1 needs (as PR 138 carried them); review-request tracking (ripplez #1329).
 
 ## Done when
 
-- [x] 1. One dated rule for every reader
-- [x] 2. Publish the rule for the Bridge
-- [x] 3. Replay both sides of expiry
+Nothing that passed on PR 128, PR 132 or PR 138 counts here until it passes on this branch.
+Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its order (seam 1 is item 4, seam 8 is item 11); 12 is the part of the plan no spec item covers (the two critical sequences carried from PR 138).
 
-## Item 1 as built (session 2)
+- [ ] 1. Short status command for new ship and scout launch briefs (spec item 1)
+- [ ] 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths (spec item 2)
+- [ ] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
+- [ ] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
+- [ ] 5. Reserve: no id for a missing, ended or superseded grant, a changed row or task, a failed index write or a duplicate id (seam 2)
+- [ ] 6. Save: refused for an unknown or not-live reservation; a failed store write saves nothing; a lost saved mark is found by id; a late save binds nothing (seam 3)
+- [ ] 7. One shared cover check for every reader, comparing the row's task now; a row that changed task is not covered (seam 4, finding 5)
+- [ ] 8. Acknowledge confirms the outcome is in the store; an index ahead of the store consumes nothing (seam 5, finding 7)
+- [ ] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
+- [ ] 10. No prune: reservation records are append-only (seam 7, finding 6)
+- [ ] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
+- [ ] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
 
-What changed:
-- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_rule` (reads `config/claude-limits-exception` as data with jq, validates it, prints the rule object), `fm_claude_limits_line`, `fm_claude_limits_decide` takes the rule as an optional fourth argument (default the standing rule), `fm_claude_limits_gate` re-decides when the file's rule key is not the rule in force, `fm_claude_limits_account_low` follows the rule (never low while holds is false; needs a reading at most 30 minutes old). `FM_CLAUDE_LIMITS_LINE` and `FM_CLAUDE_LIMITS_FRESH_SECONDS` are gone; the standing line is the constant `FM_CLAUDE_LIMITS_STANDING_LINE`.
-- `bin/fm-claude-limits.sh` tick: decides under the rule, records `rule_key`, re-decides stored readings (no measuring, no sign-in check, keeps `checked_at` and `next_check_at`) when the rule moved before the next check, uses the rule's line in texts, a temporary-rule close notice text, one wake per distinct faulty rule file (`rule_error_told`).
-- `bin/fm-moves.sh` names the rule's line. `docs/configuration.md` gets the "Dated rule" subsection and the account-move floor sentence points at it.
-- Test fixtures in `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh` and `tests/fm-review-level.test.sh` gained `read_at` on their planted picked-account readings, as every real gate file has, because the picked account now needs a fresh reading.
+Tangles: items 2, 5, 6, 7 and 8 share one index, one grant record and one shared check.
+Item 2 carries PR 138's core onto this branch with the shared check and the keep check already in their final shape (see "The rule, in code"); items 5-8 then add each seam's refusals and their tests, and may adjust item 2's code, rerunning item 2's tests.
+Item 1 is independent; item 3 needs items 2 and 6-8; items 11 and 12 run last because they read the final record formats.
+Recommended session order: 1, 2, 5, 6, 7, 8, 4, 10, 9, 3, 12, 11, then the Definition of done.
 
-Decisions that differ from the plan, with reasons:
-- A gate file with no rule key counts as `standing:15` rather than always being re-decided: many tests (and the files homes hold at rollout) carry no key; in a standing home that is the rule they were decided under, and in a home with the dated rule the key still differs, so it is re-decided. Every file the new tick writes carries a key.
-- `next_check_at` is not capped at a rule boundary: that would add a quota read at each boundary (the spec forbids extra polling). Instead a tick that sees the rule moved re-decides the stored readings at once, and every reader re-decides on its own, so launch and the tick agree from the first second.
-- The rule object carries `next_change` (the next boundary still ahead), for item 2's Bridge contract.
-- `bin/fm-spawn.sh` and `bin/fm-control.sh` headers are unchanged: they already point at the limits lib as the owner, which now owns the rule (one-owner rule).
+## Why the earlier builds stopped
 
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 3.5 minutes, with seven new cases: rule validation, window strictness and late install, holds=no decide, picked account across until including 0.5/8/14.9/15 and three-hour-old and 31-minute-old readings, gate and tick crossing until with no new reading and a fresh process agreeing, installing an exception closing a low episode once, faulty file wake once per content); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-worker-account.test.sh`, `tests/fm-review-level.test.sh`, and `test_bridge_moves_hold_for_a_relaunch` in `tests/fm-control-relaunch.test.sh`; `bin/fm-lint.sh` on the changed files (the two SC2031 infos it prints for `tests/fm-control-relaunch.test.sh` are on lines this build did not touch).
+- PR 128 matched a saved outcome to an interrupted report by task, summary checksum and the outcome store's tail; its checks found same-summary reports replay could confuse and a grant token two publications could share.
+- PR 132 hardened that matching and gave every grant a fresh random value; its check failed on two critical sequences (a late save bound to another report's alert; a delayed report clearing a replacement alert that reused its sequence) and a republish that kept the old mapping.
+- PR 138 gave every report its own id from reserve through save to cover; its check passed both critical sequences and found no matching by summary, floor or time, but failed on four seams:
+  - Finding 4 (critical): the shell report command checks the turn in one read of the host's turn file, then reads that file again for the grant, so a report delayed across a host turnover pairs its stale turn with the next turn's grant.
+  - Finding 5 (critical): the readers that decide which rows a report answers compare the row's bytes, token and id but not the row's task now, so a row whose task mapping changed with its bytes unchanged inherits the old task's coverage.
+  - Finding 6 (not critical): grant ending prunes the report index, which the plan rules append-only.
+  - Finding 7 (critical in a mismatched home): the branch acknowledgement trusts the index's saved and cover lines without confirming the outcome is still in the store.
+  - Finding 8 (critical under the queue rule): task cleanup removes a released alert whose report is uncertain.
+- The architect's diagnosis: each round fixed the instance found and not the rule at every seam. This build implements the rule once and routes every seam through it.
 
-Open for later items: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified; settle before the PR (item 3).
+## Words
 
-## Item 2 as built (session 3)
+- A *row* is one queued alert line in `state/.wake-queue` (epoch, sequence, kind, key, payload); its *row checksum* is `cksum` of the whole line (`<crc>-<length>`).
+- The *grant* is the supervision branch's claim on rows: `state/.branch-eligible-rows` (sequences, the format every version reads), the owner record `state/.branch-eligible-owner`, and the *row-task record* `state/.branch-eligible-row-tasks` this build writes beside them.
+- The *grant token* identifies one publication: `<owner generation>.<grant value>.<cksum of the row-task record>`, the grant value being 32 hex characters from `/dev/urandom`, fresh per record.
+- A *report id* is 32 lowercase hex characters from `/dev/urandom`, minted by reserve, never reused.
+- The *report index* is the append-only file `state/.wake-report-index` (`bin/fm-wake-grant.sh`'s header owns its format).
+- The *outcome store* is `state/branch-outcomes.jsonl` (`bin/fm-branch-outcome.sh`); a report's outcome carries the tag `[report=<id>]` at the end of its `wake` text, never a new JSON key (main's validator accepts only three exact key sets).
+- The *launch* of a report is what it was started under: on the shell path the host turn id (`FM_BRANCH_REPORT_TURN`), on Pi `pi:<accepted generation>`; its *actor* is `branch`.
+- The *task now* of a row is the task the live grant's row-task record maps it to (`-` for a row that names none). A row with no live grant has no task now.
+- *Confirmed in the store*: the outcome store holds a terminated row whose `wake` ends in that exact tag, at the outcome sequence the index's `saved` line names, for the reservation's task.
 
-What changed:
-- `bin/fm-claude-limits.sh` tick writes, beside every existing field: `version: 1`, `rule` (the rule object plus `home` and `scope: "account-wide"`), `code` (12-character commit of the code root, null when git cannot say), `best_account`, and on each account `id`, `observed_at` and `evidence`. `rule_key` stays, equal to `rule.key`.
-- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_account_rows` (the safe-id rule, moved from `bin/fm-moves.sh`, which now calls it) and `fm_claude_limits_evidence` (id, observed_at, evidence class). `fm_claude_limits_readings` now marks a reading that contradicts itself (two different percentages for the chosen account-wide scope, or one outside 0 to 100) with an error starting `contradictory:`, so it is unmeasured instead of judged.
-- `status` prints the rule in force, the code the last tick ran, and each account's evidence (after any error, so older status text keeps its prefix).
-- `docs/configuration.md` "Bridge contract" subsection: every published field, the evidence classes, how to apply the rule over time, old (no `version`) and unsupported (`version` other than 1) records.
+## The rule, in code
 
-Decisions that differ from the plan, with reasons:
-- `remaining` keeps its existing meaning (null whenever the read had an error, else the measured number) rather than being nulled for every class but fresh: changing an existing field's meaning would break the older reader, and `evidence` already says whether to trust it. The contract says only `fresh` is a measurement.
-- `rule.scope` is `account-wide`, not "account-wide weekly": the percentage is quota-axi's account-wide effective remaining, which the code does not tie to one window.
-- `best_account` is the id of a fresh eligible account whose remaining equals `best`, null when `best` is null or that account has no id.
+The architect's rule: a queued row leaves the queue only when, at the moment it is consumed, (a) a saved outcome carrying report id R is present in the outcome store itself; (b) R's reservation is live under the exact grant token, task, actor and launch it was reserved with; (c) that reservation recorded this exact row, its whole content and the row's task as it is now; and (d) the acknowledgement names that grant token and R. Otherwise the row stays queued, and where a report for it is in doubt it shows as `UNCERTAIN REPORT`. Each operation fails closed when it blocks or times out, raises or cannot parse, finds its input missing, or finds it stale.
 
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 2 minutes) with three new cases (the tick publishes the rule, ids, evidence, best account and code, before and after `until`; every evidence class from fixture report rows, none reading as zero, no `op://` text, shared ids unpublished; the reader from the base commit ddcb2bdd gives the same gate, best and account answers for new low, ok, unknown records and the same gate answer for a temporary-rule record, and the new reader reads records stripped of the published fields alike) and the status case extended; `tests/fm-bridge-move-note.test.sh` (account ids, all pass); `bin/fm-lint.sh` on the changed files.
+How each part is read here:
+- (a) is `fm_wake_report_outcome <store> <id>` (the one store reader, by exact tag), checked against the `saved` line's outcome sequence and the reservation's task, at the moment of the check, never from the index alone.
+- (b) "live" means: the reservation's `saved` line was written while its grant was live (save's check, or the finisher or retire seeing the tagged outcome before the grant ended), and no `retired`, `superseded` or `late` line came before that `saved` line; actor and launch are checked at save and cover against the reservation's.
+  Decision: a reservation saved while its own grant was live stays able to cover its exact rows under a later grant (replay), as PR 138 built it.
+  Reason: spec item 3 requires a replay to finish the recorded work once without a second report, and every host turn publishes a new token (the host releases the grant after each turn), so requiring the reservation's own token to still be live at consumption would make every interrupted report force a second report; the architect's plan keeps PR 138's replay ("The report-id design stays"), and the check named replay of the same unchanged task under a new token as distinct from finding 5. A stale report still cannot use this: it can only save while its own grant is live (item 6), its launch is pinned at entry (item 4), and it covers only the exact rows, contents and tasks it reserved (item 7).
+- (c) the reserve line records each row as `<seq>:<row checksum>:<task now at reserve>`; the shared check compares all three with the queue and the live row-task record at the moment of the check.
+- (d) the branch acknowledgement names `--grant <token>` equal to the live token at both lock phases, and `--report <R>`.
 
-Known for item 3: the base reader judges a picked account under its own `FM_CLAUDE_LIMITS_LINE` while a temporary rule is in force, so a rollback before expiry needs the hand-set line back (already in the item 3 plan).
+One function implements (a)-(c) for every reader: `fm_wake_report_answered_locked` in `bin/fm-wake-lib.sh`.
+Inputs: the index, the store, the live row-task record (or none), an optional list of report ids, an optional row filter (granted rows file, cutoff).
+Output: one line `<seq><TAB><row checksum><TAB><outcome seq><TAB><report id>` per queued row that a report answers under all three parts (the first saved such report in index order, so the answer is deterministic).
+It returns non-zero, printing nothing, when the index, the store or the queue cannot be read or parsed (fail closed: the caller consumes nothing and binds nothing).
+Cover lines stay as a record of which report answered a row first (reserve's replay test and the drain's presentation read them through this function), but a cover line never answers a row by itself: the function re-checks (a)-(c) every time, so a stale cover line cannot clear a row whose task, content or store row changed.
 
-## Quick-check gaps
+One function implements the keep check for every other remover: `fm_wake_report_keep_rows_locked` in `bin/fm-wake-lib.sh`.
+It prints every queued row (whole line) that must not be removed: a row named (by sequence and whole-row checksum) by a reservation or an `acted` line, unless a reservation naming it is saved and confirmed in the store.
+Non-zero, printing nothing, when the index, store or queue cannot be read; the caller then removes nothing.
+Decision: a row with several reservations is removable once one of them is saved and confirmed. Reason: the harm the rule prevents is a row leaving with no saved report of its own; one confirmed report answers it, and a row the branch acknowledged by that report would leave anyway.
+Decision: an `acted` line with no confirmed saved report also keeps the row. Reason: the rule keeps any row whose report is in doubt, and an action recorded with no report is the doubt PR 138 already shows as `UNCERTAIN REPORT`.
 
-- [x] G1. `test_the_rollout_rule_ends_on_29_december_at_19_30_utc` (`tests/fm-claude-limits.test.sh`) installs the rollout file with the approved values (`from=2026-12-22T00:00Z`, `until=2026-12-29T19:30Z`, `line=1`, `holds=no`) and proves it is in force at 19:29:59 UTC on 29 December 2026, the standing rule from 19:30:00 (and one second and one day later), across a fresh process, and never after a late install. Reading main's approved note is a rollout step, not code: the public repository must never parse that private note, so the code reads only `config/claude-limits-exception`; `docs/configuration.md` "Dated rule" now says the operator writes the file from the instruction approved at the time and nothing else is read for it, and the PR's rollout steps name the note as the source.
-- [x] G2. `test_a_dated_rule_lets_the_next_session_start_until_it_ends` (`tests/fm-session-runner.test.sh`) runs the real tick at 0.5% and a real runner pass: one minute before `until` the next session starts (one relaunch); at `until`, with no new tick, the same reading gives limits-wait. The replay (`test_replay_both_sides_of_the_rule_end_in_two_homes`) runs real fresh spawns (`bin/fm-spawn.sh`) at 0.5%, 8%, 14.9% and 15% on both sides: before `until` each goes on past the limits gate, from `until` each under 15% is deferred.
-- [x] G3. Both tests above check the wake queue at every point before `until`: no `account-low` wake (the one that asks for a card) and no `claude-limits` wake (the wait alert), no recorded notice, and no build marked as waiting; after `until` exactly one of each.
-- [x] G4. `test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry`: with the dated rule in force, a provider rate limit on both accounts is published as `rate-limited` with no percentage, the gate reads unknown (not room, not low), the next read keeps the normal 15-minute rhythm, two early ticks read nothing more, no wait notice is sent, and firstmate is told once; after `until` the same refusal beside a fresh 0.5% reading still decides nothing low.
+### Every reader that decides which rows a report answers
 
-## Item 3 as built (session 4)
+Each one goes through `fm_wake_report_answered_locked`; none keeps its own matching.
+- R1. The branch acknowledgement's consumed set, at both lock phases (`fm_wake_report_covered_rows_locked` on PR 138; `bin/fm-wake-drain.sh`).
+- R2. The ids the drain adds as `--report` to a replayed wake's printed acknowledgement (`fm_wake_report_covering_ids_locked` on PR 138).
+- R3. The drain's `REPORTED` and `UNCERTAIN REPORT` lines, both actors (`fm_wake_report_row_states_locked` on PR 138): `REPORTED` only from this function; with no live grant (main's view) nothing is `REPORTED`, and a row with a saved report prints `UNCERTAIN REPORT ... saved as outcome S (report R) for task T, not confirmed for this alert as it is now`.
+- R4. The finisher's cover step (`fm_wake_report_finish_locked`): appends a `cover` line only for a row this function answers under the live grant; with no live grant it records `saved` or `late` and covers nothing.
+- R5. `fm-wake-grant.sh cover` (prints the rows this report answers).
+- R6. `fm-wake-grant.sh bound GENERATION`, and through it the host's `record_replayed_receipts` and Pi's replay-only acceptance.
+- R7. `fm-wake-grant.sh reserve`'s replay test (a chosen row already answered under this token: rows `-`; under another token: refuse as a replay).
+- R8. The keep check (item 9) reads "saved and confirmed" through the same store reader and `saved` parsing, not its own.
+Each session that touches one of these re-greps `bin/` and `.pi/` for `wake-report-index`, `REPORT_INDEX`, `cover`, `bound` and `[report=` and adds any reader found to this list and to the shared function.
 
-What changed (tests and one doc sentence; no code):
-- `tests/fm-claude-limits.test.sh`: four new cases. The rollout rule's exact end (G1). A provider refusal under the rule (G4). Recovery after the end: fresh 8% and 0.5% are ok before `until` and low at it (one open notice), a missing then a refused reading in between give unknown and no notice, fresh 15% and 40% after the reset close the episode with one notice, and later ticks and a fresh process add none. The replay: two homes (`main`, `mate`) with the rollout file, the same clock at 19:29 UTC, 19:30 UTC and 19:31 UTC on 29 December 2026, fresh readings of 0.5%, 8%, 14.9% and exactly 15% on both accounts, and a reading three hours old; at each point the real tick, a real fresh Claude spawn, a real relaunch (both from the gate spy root, each reading the gate once), and the picked account's `fm-moves.sh floor` and `launch` must agree, the two homes must give the same answers, and the reader from before dated rules (ddcb2bdd) must give the same fleet answer on each record the tick wrote.
-- `tests/fm-session-runner.test.sh`: the runner case (G2, G3).
-- `docs/configuration.md` "Dated rule": one sentence on where the file comes from (G1).
+### Every path that removes a queued row or an index record
 
-Decisions that differ from the plan, with reasons:
-- The replay lives in `tests/fm-claude-limits.test.sh`, not a new file: that file already has the real spawn and relaunch fixture (`start_home`, `run_start`) and the tick stand-ins, so a new file would copy them.
-- A spawn the gate lets go on is stopped by a full project capacity (`config/project-capacity` admits one worker, held by the recorded task) right after the gate: a whole launch through the stand-in terminal waits 60 seconds on its worktree check, which made the replay take about 15 minutes. The capacity deferral proves the spawn passed the limits gate and launches nothing.
-- A relaunch the gate lets go on then stops at the stand-in pane's composer check, after the gate; the case reads the gate verdict from the spy and the absence of the limits refusal.
-- No session runner header edit: the runner header already points at `bin/fm-claude-limits.sh` and the lib as the owners of the gate and rule, the same reason the spawn and control headers were left alone in item 1, and it keeps this branch off the header lines PR https://github.com/jjtylr/firstmate/pull/125 changes.
-- Main had not moved past this branch's base (ddcb2bdd) and PR 125 was still open, so there was nothing to merge in.
+- D1. The branch acknowledgement (`bin/fm-wake-drain.sh`, `--grant ... --report ...`): consumes only the rows R1 answers, at both lock phases (items 2 and 8).
+- D2. Main's acknowledgement (`bin/fm-wake-drain.sh` without `--grant`): left outside the report check on purpose, as spec item 2 requires ("Main's own drain, escalation and silent routine outcomes keep their meaning"). Main consumes only rows it was presented, with the report state R3 prints, and never a row a live branch grant holds. Named in the pull request as the one intended exemption.
+- D3. Task cleanup (`fm_wake_queue_prune_task` in `bin/fm-wake-lib.sh`, called from `bin/fm-teardown.sh` for the task and for a secondmate's child task): keep check (item 9).
+- D4. Main's repair of unusable rows (`retire_unconsumable_rows_locked` in `bin/fm-wake-drain.sh`): keep check (a row with no sequence cannot be named by a reservation, so it passes; routed anyway so no remover is outside it).
+- D5. Mail's rollback of the row it just appended (`mail_rollback_wake_locked` in `bin/fm-mail.sh`, within one hold of the queue lock): keep check, same reason; if the keep check blocks or keeps the row, the rollback fails as it already does on a failed write.
+- D6. Grant ending and replacement: release, activate, deactivate, a republish that writes a new record (`bin/fm-wake-grant.sh`), and main's reclaim of a dead owner's grant (`reclaim_stale_branch_grant_locked`). They remove grant files, never a queued row and never an index line; each finishes its reports and appends `retired`/`superseded` only (items 9, 10).
+- D7. Index rewriting: PR 138's `fm_wake_report_prune_locked` and its five callers. Not carried (item 10); nothing on this branch rewrites, truncates or deletes the index.
+- Not removers, checked: the drain's `: > "$FM_WAKE_QUEUE"` runs only when the queue is already empty; `fm_wake_restore_queue` puts drained rows back.
+Each session that touches a remover re-greps `bin/` and `.pi/` for writes to `.wake-queue` (`_fm_atomic_replace`, `mv`, `>`, `rm`) and to `.wake-report-index`, and adds any path found here.
 
-Replay results (both homes identical; "went on" means past the limits gate):
+## How to run tests
 
-| Reading | 19:29 UTC | 19:30 UTC | 19:31 UTC |
-| --- | --- | --- | --- |
-| 0.5% fresh | went on, picked account goes, no notice | held: spawn deferred, relaunch refused, picked account waits, one alert and one account notice | held, no further notice |
-| 8% fresh | went on | held | held |
-| 14.9% fresh | went on | held | held |
-| 15% fresh | went on | went on | went on |
-| 0.5% three hours old | went on (unknown) | went on (unknown) | went on (unknown) |
+- Never run tests or lint on this Mac (it serves production). Run them on the test host through `bin/fm-offload.sh --kind tests` (by path from this worktree; see `--help`), one job at a time, only when its one-minute load is under 24. Have each job print `BASH_VERSION` first (bash 5.3 at `/opt/homebrew/bin/bash`).
+- A timeout under load, or a refusal for memory, is neither a fault nor a pass: rerun just that test when the host is quiet.
+- During the build run only the cases an item changes; the whole named files and `bin/fm-lint.sh` (split into parts) run once, at the final head, in the Definition of done.
+- The offload copy has no git history: spawn and brief tests need a `git bundle` of HEAD and origin/main sent with the job and committed on top of the copied tree, and `TMPDIR` under `/tmp` (PR 138 found this).
+- A test that must fail at an earlier head (findings 4, 5, 7, 8 at b8ba208c; the two critical sequences at 875718f9) is written so that it drives only interfaces both trees have, and is run by unpacking `git archive <sha>` of the whole tree into a temporary folder, copying in only the new test file, and running it there; it uses only helpers present in that tree's `tests/` (or defines its own). The log of both runs goes in the build's notes folder outside the worktree, and both results go into the pull request.
+- Logs and scratch stay outside the worktree, in the build's notes folder in the firstmate home.
 
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pass, 4 min 42 s); the two picked-account and dated-rule cases of `tests/fm-session-runner.test.sh` (pass, 12 s); `bin/fm-lint.sh` on both test files (clean). `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified, as it does for the `PROGRESS.md` main already tracks from earlier builds.
+## Plan
 
-## Review round 1
+### 1. Short status command for new ship and scout launch briefs
 
-- [x] R1.1. critical: `bin/fm-claude-limits-lib.sh:319–325` trusts a same-rule cached `low` for up to two hours by `checked_at` without aging the underlying readings. If the tick stops after recording a fresh 8% at 19:30 and the reset is still ahead, a 20:01 launch/relaunch/session still waits; both the picked-account helper and Bridge contract reject the same reading after 30 minutes. The replay's three-hour case dies at the two-hour outer check and misses this window.
-- [x] R1.2. critical: `bin/fm-claude-limits-lib.sh:349–352` lets a clean numeric reading hold a picked account even when its sign-in check was unfinished (`eligible: null`). The tick can save a fresh 8% and `evidence: unchecked` together when that check times out; the fleet and Bridge treat that reading as unknown, but `fm-moves.sh floor` and `launch` can defer and ask for a card. Apply the same evidence rule, leaving actual sign-in refusals to the sign-in check.
-- [x] R1.3. critical: `bin/fm-claude-limits-lib.sh:257` stamps every observation with the tick's time, not the provider snapshot's observation time. The quota reporter knows a token-backed snapshot's `refreshedAt` (`bin/fm-account-quota-lib.sh:164,240`) but does not carry it on a measured row, and uses a separate wall clock for the initial age check (`:214`). A 29-minute-old snapshot accepted by the tick can hold well after its 30-minute lifetime and can look newer than a reset. Publish and compare the original observation with one clock.
-- [x] R1.4. critical: `bin/fm-claude-limits-lib.sh:168–180` treats any on-disk text beginning with `!` as a trusted internal I/O diagnostic, copies the rest verbatim into `rule.error`, and sends it on a wake (`bin/fm-claude-limits.sh:455`). A malformed exception starting with `!` and containing a private path or reference puts it directly in an allowlisted Bridge field. Use a separate error value and emit only fixed diagnostics, never file contents.
-- [x] R1.5. `bin/fm-claude-limits.sh:392–411,474` preserves the old episode and hands over its pending open notice if an exception takes effect after the readings aged out: redecision is `unknown`, not `ok`, even though policy lifted the wait. The pending notice can announce a wait during `holds=no`, and if the episode survives until expiry the next `low` does not produce a new open notice. Resolve or supersede the policy-lifted wait independently of measurement recovery; cover pending notices and a restart.
-- [x] R1.6. `bin/fm-session-runner-lib.sh:2584,2596` passes the session's captured `now` to the fleet gate but not to the picked-account check; `bin/fm-moves.sh:580,593–595` then evaluates the rule independently for the decision, explanation and notification. A pass straddling expiry can allow by the fleet's earlier clock while a fresh picked reading holds by the later clock, or refuse under one snapshot without its matching notice. The runner test injects `FM_CLAUDE_LIMITS_NOW` into both paths, hiding the real split.
-- [x] R1.7. `docs/configuration.md:3164–3171` cannot give the Bridge parity at the start of a valid future exception: the standing record contains `next_change` but no upcoming line or `holds`, and may remain on disk past `from` until the next tick, while local readers switch immediately. Also `rule.key` does not change for every documented field (e.g. an added future `next_change` or a new error both leave `standing:15`). Define what to do at both boundaries with a pre-boundary record, and specify the key as a decision key rather than a record revision.
-- [x] R1.8. `tests/fm-claude-limits.test.sh:1419–1426,1657–1662` only proves file readability, not rollback parity: it skips the old picked reader while the exception applies, strips fields from new records instead of comparing a real old-writer baseline, and compares the fleet only after each fresh boundary write. The stated rollback (restore the old 1% line) still blocks a fresh picked account at 0.5%; after expiry the old fleet reader accepts a still-cached temporary `ok` record until it is recomputed. Document and prove a rollback that covers both transitions instead of equating readable records with equivalent decisions.
-- [x] R1.9. Quick check, item 2: The publication test checks the rule fields and observation time, but not the published reset or eligibility fields, or that path- and credential-backed accounts expose only their existing safe IDs in the Bridge fields.
-- [x] R1.10. Quick check, item 2: Backwards compatibility is shown only for the fixtures tested. The old reader is not compared on an old-format baseline, and the picked-account comparison is skipped under the temporary rule.
-- [x] R1.11. Quick check, item 2: The evidence fixtures prove helper classification, but not that the tick publishes each non-fresh class correctly or that the Bridge treats each as unknown rather than zero.
-- [x] R1.12. Quick check, item 2: The `op://` check uses a fixture without such a reference in its readings. It does not prove that the Bridge fields exclude arbitrary paths, credential references, or executable policy.
-- [x] R1.13. Quick check, item 2: The test does not verify that the single documented Bridge contract matches the published record and its semantics.
-- [x] R1.14. Quick check, item 2: The test does not prove that old, new, and unsupported-version example records were supplied to the Ripplez builder.
+Carry PR 138's item 1 as built (it came from PR 132 and passed there), then rerun every test here.
+- Files: `bin/fm-task-status.sh` (new), `bin/fm-brief.sh` (rule 4 renders the command; a one-line plain append for a home stepped back; ship and scout briefs record a cleared wait as `working`), `bin/fm-classify-lib.sh` (`[closes=own]`, `clear-own`, fold version 10), `bin/fm-fleet-ledger.sh` header, `bin/backends/t3code.sh` comment, `docs/configuration.md` (`FM_TASK_LAUNCH`), `docs/fleet-ledger.md`, `docs/scripts.md`, `docs/t3code-backend.md`, and in `bin/fm-spawn.sh` exactly the five one-line `FM_TASK_LAUNCH` exports (pane export, launch-env allowlist, Bridge env, T3 env, polytoken keep-list).
+- Take them with `git diff 19f1581a b8ba208c -- <path>` per file and apply only item 1's hunks (read each hunk; none of the grant, index or replay code comes with them). Main moved since PR 138's base, so resolve each hunk against main by hand where it does not apply.
+- Approach as built: `fm-task-status.sh <state>/<task>.status <config-dir> <verb> [--key] [--on] [--wait job] [--until] [--] <note>`; stamps the time; under the task record's lock checks `FM_TASK_ID` equals the status file's task and `FM_TASK_LAUNCH` equals the record's `spawn_gen`; validates verb, wait tags, `--until` (must read back as written, so February 30 is refused) and decision key; refuses a multiline note or a forged head; writes `[closes=own]` on `done`/`failed` so a completion never closes a supervisor's decision; appends; then runs the ledger and doorbell. A doorbell failure after the write is recovered once by the watcher's ordinary status scan. A launch with no `FM_TASK_LAUNCH` is refused with the plain append line it can still use.
+- Decisions carried, decided again here with PR 138's reasons (restate in "Item 1, as built" when building): command form with both paths; rule 4 maps every status line elsewhere in the brief in one sentence; `FM_TASK_LAUNCH` rides beside `FM_TASK_ID`; supervisor-reserved keys (`pending-reply-`, `remote-reply-continuity-`, `captain-hold-`) do not block completion and stay open through `[closes=own]`; secondmate charters keep the old recipe (the spec names only ship and scout briefs).
+- Old briefs already running keep the old append recipe and it keeps working unchanged (`test_old_brief_recipe_still_works`).
+Test: `tests/fm-task-status.test.sh` whole: `test_writes_one_stamped_line`, `test_refuses_another_task_or_stale_launch`, `test_refuses_injection_and_bad_tags`, `test_decision_rules`, `test_notification_failure_recovers_once`, `test_watcher_recovers_failed_notification_once`, `test_old_brief_recipe_still_works`, `test_reads_like_the_recipe_line`, `test_rendered_brief_command_works`, `test_new_brief_after_going_back`, `test_a_cleared_wait_records_working`, `test_checks_hold_through_the_append`; PR 138's cases in `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-spawn-compact-adviser-disable.test.sh` (`test_relaunch_gives_the_replacement_a_fresh_launch_token`, `test_launch_exports_task_launch_token`), and its `FM_TASK_LAUNCH` fixture lines in `tests/fm-backend-t3code.test.sh` and `tests/fm-polytoken-harness.test.sh`.
+Rollback for this item: main's `status_open_decisions` on a status file holding a supervisor decision and a `done [closes=own]` line reads it as `done` (item 11 runs it).
+Risk: concurrency (the command and a spawn or relaunch can write the task record at once; it holds the record's lock across its checks and append).
 
-### Review round 1 as fixed (session 5)
+### 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths
 
-- R1.1: the gate decides a recorded low again at every read (stored readings, same clock), so a low holds only while its readings are within 30 minutes, the same second as the picked account. Test `test_a_low_gate_ages_with_its_readings_when_the_tick_stops`. Planted low gate files in other tests now carry a fresh account, as every real file does.
-- R1.2: `fm_claude_limits_account_low` uses the published evidence rule (one shared jq definition, `FM_CLAUDE_LIMITS_EVIDENCE_JQ`): only `fresh` evidence can hold, so an unfinished or failed sign-in check never makes a low wait. Test `test_a_picked_account_with_an_unfinished_sign_in_check_never_holds` (plants the timed-out check, because only an op:// check can time out). Picked-account fixtures gained `eligible: true`.
-- R1.3: the quota report prints `observedAt` (a token entry's capture time, else the snapshot's refreshedAt) before `resetsAt`, and measures every age on `FM_ACCOUNT_QUOTA_NOW`, which the tick sets to its clock; readings use it as `read_at`, never later than the clock. Test `test_a_reading_is_timed_by_its_provider_snapshot`; `tests/fm-claude-account-quota.test.sh`, `tests/fm-codex-account-quota.test.sh`, `tests/fm-dispatch-resolve.test.sh` pass unchanged.
-- R1.4: file I/O faults are a separate fixed value, and an unknown key is named only as "a key is not from, until, line or holds". Test extended: a file starting with `!` holding a path and a reference reaches neither the record nor the wake.
-- R1.5: a rule with `holds=no` closes an open episode whatever the readings say; an open notice never handed over becomes `superseded` and no close notice is made. Tests `test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice` (pending notice, restart, new episode after the end) and `..._after_its_notice_went_out_is_closed_once`.
-- R1.6: `fm-moves.sh` reads its clock once (`LIMITS_NOW`) and judges, names the line and decides the wake from one reading; the session runner passes its pass clock. Test `test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock` runs with no injected clock while the wall clock is past `until`.
-- R1.7: the rule carries `next` (the rule at `next_change`); the contract gives three steps to pick the rule at any time from one record, and defines the key as a decision key. Test `test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone` with a reference reader written from the contract (`bridge_rule`, `bridge_picked`).
-- R1.8 and R1.10 (done together): "Rolling back" in `docs/configuration.md`: line 0, not 1, while `holds=no` is in force; at `until` remove it and set `next_check_at` to 0. Test `test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end` runs the older tick and reader (ddcb2bdd, from `git archive`) on their own records (the old baseline) and on this version's, for 0.5, 8, 14.9 and 15, and shows why the step is needed. The older-reader test no longer skips the picked account under the dated rule.
-- R1.9, R1.11, R1.12 (done together): `test_a_tick_publishes_every_evidence_class_and_only_safe_ids` runs a real tick over eight accounts (fresh, rate-limited, missing, contradictory, error, stale by snapshot age, signed out, op:// entry), checks resets, sign-in results, observation time, best account, the Bridge reading each non-fresh one as unknown, and that the contract fields hold no path or reference and the rule only its documented names.
-- R1.13: `test_the_documented_bridge_contract_is_the_published_record` parses the contract's field and evidence lists from `docs/configuration.md` and compares them with a written record and the evidence code; the replay now also checks the Bridge's reading at every point.
-- R1.14: `docs/examples/claude-limits/{old,temporary,standing,unsupported}.json`, written by real ticks (old by the older code) with neutral accounts, linked from the contract and classified in `docs/documentation-audiences.json`; `test_the_example_records_for_the_bridge_match_what_each_version_writes`.
+Carry PR 138's core (its items 2 and 4 as built at b8ba208c), rebuilt on the shared check and the keep check from the start.
+- Grant record (`bin/fm-wake-grant.sh publish GENERATION [--unscoped] SEQUENCE[=TASK]...`): rows file unchanged; row-task record header `fm-branch-grant-tasks-v1<TAB><scoped 0|1><TAB><grant value>` and one line per row `<seq><TAB><task or -><TAB><row checksum at publish>`.
+  Decision: the row checksum joins the row-task record. Reason: seam 2 refuses a row whose content differs from the grant's, which needs the grant's content; the token is a checksum of the record, so a different alert reusing a sequence now also gets a new token. No released version reads this record.
+  `token GENERATION` prints the live token; a record without a valid value yields none; publish writes nothing and exits 1 when it cannot read a value.
+- Report index lines (`fm-wake-report-v1<TAB><kind><TAB>...`, one `printf >>` per line under the queue lock, through one writer `fm_wake_report_index_append_locked`):
+  `reserve <id> <token> <task> <actor> <launch> <epoch> <rows>` with rows `<seq>:<checksum>:<task now>` joined by `,` or `-`;
+  `saved <id> <outcome seq>`; `cover <id> <outcome seq> <seq>:<checksum>`; `late <id> <outcome seq>`; `retired <id> <reason> <epoch>`; `superseded <id> <new token> <epoch>`; `acted <token> <task> <seq>:<checksum> <epoch> <action>`.
+- `reserve --grant TOKEN --task TASK --actor ACTOR --launch LAUNCH [SEQUENCE...]`, `save ID --actor --launch -- <append args>`, `cover ID --actor --launch`, `bound GENERATION`, `acted TASK ACTION` as PR 138 built them, with the refusals of items 5 and 6, the readers of R5-R7 through `fm_wake_report_answered_locked`, and no prune anywhere.
+- Outcome tag (`bin/fm-branch-outcome.sh`): `append --report ID` writes `<wake> [report=<id>]`; a `--wake` containing `[report=` is refused (exit 2); `bin/fm-branch-report.sh` rewrites `[report=` to `(report=` in a defaulted wake reason.
+- Drain (`bin/fm-wake-drain.sh`): the branch acknowledgement is `--grant <token> [--report <id>]... --ack-through N --recovery-generation G`, `--report` accepted anywhere; no `--report`, or an id with no `reserve` line, consumes nothing (exit 1); the token must equal the live token at both lock phases; the consumed set is R1 at both phases, intersected whole; other granted rows at or below the cutoff stay queued and are named (exit 3). Main refuses `--report` as a usage error that consumes nothing. Inactive-outcome and secondmate stall receipts retire only for consumed rows.
+- Report surfaces: `bin/fm-branch-report.sh` (`--rows`; reserve, save, cover; prints `recorded seq N [verdict] as report <id>; add --report <id> to the WAKE_ACK_REQUIRED command`) with item 4's single read; Pi `fm_branch_report` (optional `rows`; reserve, `save`, cover inside the existing ownership block, launch `pi:<accepted generation>`); `bin/fm-branch-prompt.sh` steps 4 and 5; `bin/fm-supervision-host.sh` publishes with the dispatch's `grant=` line; `.pi/extensions/lib/fm-branch-dispatch.ts` and `bin/fm-branch-dispatch.mjs` pass each row's task (`SEQUENCE=TASK`).
+- Lease guard (`bin/fm-lease-lib.sh`): before a branch action runs `fm-wake-grant.sh acted`; an action that cannot be recorded is refused.
+- `fm_wake_queue_prune_task` uses the keep check (item 9) plus PR 138's "a row the live grant holds is kept".
+- Docs: `bin/fm-wake-grant.sh` header owns the record, index and tag formats (rewritten: append-only, no prune); `bin/fm-wake-drain.sh`, `bin/fm-branch-outcome.sh`, `bin/fm-branch-report.sh`, `bin/fm-lease-lib.sh` headers; `docs/watcher-continuity.md` "Per-actor acknowledgement" (one paragraph pointing at the grant script's header); `docs/pi-supervision-branch.md`, `docs/supervision-host.md`, `docs/scripts.md`; `.agents/skills/operational-home-layout/SKILL.md` names the two new state files; `docs/configuration.md` only where it names these files.
+- Tests carried and rebuilt on this interface: `tests/fm-wake-report-before-ack.test.sh`, the helpers in `tests/lib.sh` (`fm_test_report_branch_grant`, `fm_test_ack_reports`), `tests/wake-helpers.sh`, `tests/supervision-host-helpers.sh`, and PR 138's edits to existing tests that acknowledged as the branch with no report (`tests/fm-wake-queue.test.sh`, `tests/fm-supervision-host.test.sh`, `tests/fm-supervision-host-drain.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-inactive-reconcile.test.sh`, `tests/fm-pi-branch-extension.test.sh`, its dispatch fixture advancing each row's epoch).
+Test: `tests/fm-wake-report-before-ack.test.sh` whole on this branch: `test_acknowledgement_without_a_saved_report_keeps_the_alert`, `test_an_unknown_report_id_consumes_nothing`, `test_one_report_clears_only_the_alerts_it_names` (two alerts, one report naming one: the other stays; a report naming both clears both once), `test_a_failed_report_leaves_its_alert_pending`, `test_a_grant_ending_during_the_save_leaves_the_alert_pending`, `test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending`, `test_a_stale_grant_binds_nothing`, `test_an_alert_arriving_after_the_grant_survives`, `test_a_report_binds_only_its_own_task_and_grant`, `test_main_drain_and_acknowledgement_keep_their_meaning`, `test_cleanup_keeps_a_granted_alert_until_it_is_reported`, `test_an_unscoped_grant_still_binds_only_the_reported_task`, `test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row`, `test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant`, `test_a_report_cannot_save_or_cover_under_another_actor_or_launch`, `test_a_forged_report_tag_is_refused`, `test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse`; Pi: `tests/fm-pi-branch-extension.test.sh` `test_pi_branch_acknowledgement_requires_a_saved_report` (direct and unknown-id acknowledgements through Pi's bash tool refused, then `fm_branch_report`, then the acknowledgement naming its id clears it), `test_pi_branch_two_alerts_and_a_failed_report`, `test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending`; host: `tests/fm-supervision-host-drain.test.sh` `test_report_surface_enforces_actor_turn_and_scope` and `test_report_before_ack_keeps_main_outcomes_and_silence`; and the changed cases of the existing files listed above.
+Risk: data (a wrong binding lets an acknowledgement clear an alert whose outcome was never saved).
 
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (59 cases, all pass, 5 min 26 s); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-holds-refresh.test.sh`, `tests/fm-bridge-signals.test.sh`, `tests/fm-review-level.test.sh`, `tests/fm-worker-account.test.sh`; `bin/fm-lint.sh` on the changed shell files (clean).
+### 3. Interrupt and replay finish once; old and new paths compared
+
+- One finisher, `fm_wake_report_finish_locked`, runs under the queue lock first in every reader (reserve, cover, bound, the drain's presentation for both actors, the branch acknowledgement) and in every path that ends or replaces a grant (D6). It marks `saved` a reservation under the live token whose tagged outcome the store holds for its task, marks `late` one whose grant ended first, and appends `cover` lines only through `fm_wake_report_answered_locked` under the live grant. A store it cannot read finishes nothing and binds nothing.
+- Drain presentation (R3): `REPORTED: row N is already answered by saved outcome S (report R); acknowledge it, and do not report or act on it again`, or `UNCERTAIN REPORT: row N ...` naming an action, a late save, an unconfirmed report, or a report saved for a task or content the row no longer has.
+- Host `record_replayed_receipts` and Pi's replay-only acceptance read `bound` (R6). The prompt's replay lines as PR 138 printed them.
+- Lease release after an acknowledgement: no change (activation releases every branch lease; a second release is a no-op).
+- Old and new comparison: copy PR 138's comparison script from the build notes in the firstmate home into this build's notes folder, point it at main and at this branch, on the same fabricated examples: worker status (20 honest updates, stale launch, another task, forged `done` in a multiline note: calls, rule-4 instruction bytes, output bytes, ms per call, lines written, updates missed, duplicates, wrong lines accepted; brief bytes, `<epoch>` to type, command bytes) and the supervision branch (one alert; acknowledged before the report, which then fails; two alerts, one report; replay after a saved report; both critical sequences; and new rows for findings 4, 5, 7 and 8: calls, instruction bytes per turn times turns, output bytes, ms, outcomes saved, alerts still queued, missed, duplicates). No real model runs, so tokens are reported as not measured unless a real measurement is found. Say that the audit's 914 direct writes and 60 unguarded command sequences are opportunities, not lost alerts or promised savings. Tables go under "Old and new paths compared" here and in the pull request; rerun at the final head if code changed after.
+Test: `tests/fm-wake-report-replay.test.sh` whole, rebuilt from PR 138's file: `test_interrupt_before_the_save_reports_once_on_replay`, `test_interrupt_after_the_save_finishes_without_a_second_report` (stopped between the store append and the `saved` line, and between `saved` and `cover`), `test_acknowledgement_alone_finishes_an_interrupted_report`, `test_interrupt_after_binding_and_after_ack` (stopped between the acknowledgement and the lease release: replay consumes nothing twice and releases once), `test_interrupted_report_finishes_only_its_own_alert`, `test_unreadable_store_keeps_the_alert_visible`, `test_same_summary_reports_are_simply_two_ids`, `test_follow_up_report_never_finishes_another_alert` (both orders), `test_interrupt_after_an_action_before_the_report` (an `acted` row replays `UNCERTAIN REPORT` naming the action; an action that cannot be recorded is refused), `test_replay_skips_an_action_proved_complete` (a real steer through `bin/fm-send.sh` with a stubbed pane runs exactly once across replay; with one fact changed, stopped before the report, the replay shows `UNCERTAIN REPORT ... steer` and does not steer again), `test_no_match_by_summary_floor_or_time`; host: `tests/fm-supervision-host.test.sh` `test_replayed_wake_already_reported_is_handled_without_a_second_report`, `test_turn_killed_between_save_and_acknowledgement_is_recovered_by_the_restart`, `test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart` (stub engine modes `stop-after-save`, `stop-after-ack`, `captain-noack`, `replay`); and the comparison tables filled in.
+Risk: data (a replay that covers the wrong row clears an alert without its own report).
+
+### 4. Entering a report: the launch carries its own grant, read once (finding 4)
+
+- Host (`bin/fm-supervision-host.sh`): read the token before writing the turn file (as now) and export `FM_BRANCH_REPORT_GRANT="$token"` beside `FM_BRANCH_REPORT_TURN` in the engine subshell; unset it with the others at start-up. The turn file keeps `grant=` for the host's own readers and for an older report command, never as this command's source of the grant.
+- `bin/fm-branch-report.sh`: the launch is `FM_SUPERVISION_ACTOR` + `FM_BRANCH_REPORT_TURN` + `FM_BRANCH_REPORT_GRANT`, taken from the environment once. The turn file is read exactly once, into a variable (`snapshot=$(cat -- "$TURN_FILE")` after the regular-file check); every field (`turn`, `tasks`, `unscoped`, `rows`, `wake`, `posture`, `grant`) is parsed from that snapshot. Refuse with nothing reserved or saved when: the grant is missing from the environment; the snapshot's `turn` is not the launch's turn; the snapshot's `grant` is not the launch's grant (the turn changed since launch); the file is missing, not regular, or cannot be read or parsed. Reserve runs under the launch's grant, so a report delayed after its single read past a turnover finds its token no longer live and reserve refuses (exit 1); the row stays queued.
+  Decision: refuse when `FM_BRANCH_REPORT_GRANT` is absent rather than fall back to the file. Reason: the file is the second read the finding names; a host of the previous version that exports no grant pairs with a report command of the previous version, and a mixed pair only refuses (the row stays queued for main).
+- Pi (`fm_branch_report`): the token, generation and task scope are set together for one prompt from one `token` read (as PR 138); the tool takes the prompt's grant and scope in one synchronous read at its start, before any await, and reserve runs under that captured token. A prompt whose grant cannot be read never opens; a report outside any wake prompt (a heartbeat follow-up) saves an untagged outcome that binds no alert, as main's meaning requires.
+Test (new file `tests/fm-wake-report-seams.test.sh`, written first, must fail at b8ba208c):
+- `test_a_report_delayed_past_a_turn_change_reserves_nothing`: one home, task alpha, alert r1 queued; grant g1 published `1=alpha`, its token read, the turn file written for turn g1.1 with that token; the report starts for alpha with `FM_BRANCH_REPORT_TURN=g1.1` and `FM_BRANCH_REPORT_GRANT=<g1 token>` and is held at the first of two points: a `sed` shim in front of the copied `bin/` that blocks the first time it is asked for `grant=` from the turn file, and an `fm-wake-grant.sh` shim that blocks at `reserve`. While it is held, the test releases g1, queues the replacement alert r2 for alpha, activates and publishes g2 `2=alpha`, and rewrites the turn file for turn g2.1 with g2's token; then it lets the report go, and runs g2's branch drain and its printed acknowledgement with `--report <id>` for any id the report printed.
+  Expect: the report fails, the store holds no outcome, the index holds no reservation, r2 is still queued and r1 too, and the acknowledgement consumes nothing. At b8ba208c the second read takes g2's token, the report reserves r2 under g2, saves and covers it, and the acknowledgement clears r2: the test fails there.
+- `test_a_report_without_a_turn_change_reserves_its_own_alert` (one fact changed: no turnover while it is held): the same report reserves r1 under g1, saves once, covers r1, and g1's acknowledgement clears r1 once.
+- Shell entry, blocks/raises/missing/stale: `test_report_entry_refuses_a_missing_or_unreadable_turn` (no grant in the environment; turn file missing, a symlink, unreadable; `turn` differs; `grant` differs) — each refuses, nothing reserved or saved, the row stays queued; `test_report_entry_killed_while_blocked_saves_nothing` (held at reserve and killed: nothing reserved, nothing saved, row queued).
+- Pi entry: `test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending` (carried) and new `test_pi_branch_report_when_reserve_fails_saves_nothing` (the grant script fails or hangs-and-is-killed at reserve under Pi's tool: no outcome, row queued).
+Risk: concurrency (a report process outlives its turn and races the next turn's publish).
+
+### 5. Reserve (seam 2)
+
+- Under the queue lock, after the finisher: the live token must equal `--grant` (missing, ended, retired or superseded grant: no id, exit 1). Rows chosen with PR 138's `select_rows_locked` rule (the task's only unanswered row, or the named rows widened to their folded group; a row of another task refused; an unscoped grant's rows that name no task).
+- Each chosen row's whole current checksum must equal the row-task record's checksum, and its task in the record must be the report's task (or `-` in an unscoped grant): otherwise not reserved, exit 4 naming the row.
+- The id: 32 hex from `/dev/urandom`; an id already present anywhere in the index refuses (exit 1, nothing written) rather than retrying.
+  Decision: refuse, not re-mint. Reason: the table says refuse, and a collision means the random source is broken; the caller saves nothing.
+- The `reserve` line is written in one append; if the write fails, no id is printed and the command exits 1, so save has no id to use (and an id with no `reserve` line is refused by save in any case).
+Test (in `tests/fm-wake-report-seams.test.sh`): `test_reserve_refuses_without_a_live_grant` (no grant; released; superseded by a republish with another mapping; a token from another generation: no id, index unchanged); `test_reserve_refuses_a_row_whose_content_or_task_differs` (the queued row rewritten with the same sequence after publish; a row mapped to beta for an alpha report: not reserved); `test_reserve_index_write_failure_gives_no_id` (index made unwritable, or a directory: no id, exit 1, then save of any id refuses); `test_reserve_refuses_an_id_already_in_the_index` (a `/dev/urandom` stand-in through a test-only `FM_WAKE_REPORT_ID_SOURCE` read only when `FM_TEST_MODE=1`, returning an id the index already holds: refused, nothing appended); `test_reserve_killed_while_waiting_for_the_lock_writes_nothing` (the test holds the queue lock; the reserve is killed: no line).
+Risk: data.
+
+### 6. Save (seam 3)
+
+- Under the queue lock: refuse (exit 1, nothing appended to the store) unless the id's `reserve` line exists exactly once, has no `saved`/`late`/`retired`/`superseded` line, its token is the live token, and actor, launch and `--task` match the reservation. Release the lock, run the store append (store lock only; never nested under the queue lock), take the lock again: if still live, append `saved`; if the grant ended meanwhile, append `late` and exit 1 saying it answers no alert (the outcome is kept).
+- A store write that fails or is killed: nothing saved, no `saved` line, row queued. A store append that landed but whose `saved` line was lost: the finisher finds the outcome by id (item 3). A late save binds nothing and clears nothing; its row stays queued and shows `UNCERTAIN REPORT ... after its grant ended`.
+Test: `test_save_refuses_an_unknown_or_not_live_reservation` (unknown id; an id whose grant was released; another actor or launch or task: nothing in the store); `test_save_store_failure_saves_nothing` (the store shim exits non-zero, and separately is held and killed: no outcome, no `saved` line, row queued, acknowledgement consumes nothing); `test_save_lost_saved_mark_is_found_by_id` (the `saved` append fails after the store append: the next reader writes `saved` by id and the acknowledgement clears the row once; one outcome); `test_save_after_retire_is_late_and_clears_nothing` (carried `test_save_after_retirement_is_kept_and_covers_nothing`, plus superseded); and carried `test_a_grant_ending_during_the_save_leaves_the_alert_pending`, `test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending`.
+Risk: data.
+
+### 7. One shared cover check for every reader, comparing the row's task now (finding 5)
+
+- Implement `fm_wake_report_answered_locked` (see "The rule, in code") and route R1-R8 through it; remove `fm_wake_report_covered_rows_locked`, `fm_wake_report_covering_ids_locked` and the matching inside `fm_wake_report_row_states_locked`, the finisher and the grant script's `cover`, `bound` and `reserve` so nothing keeps a private copy. Each reader passes the live row-task record; a reader with no live grant gets no answered rows.
+- The reserved task of each row is the record's task at reserve; the check requires it to equal the row's task in the live record now, besides the whole-row checksum, the `saved` line and the store row. A row already gone is a no-op. An unreadable or blocked store or index binds nothing (the function returns non-zero and the caller consumes and covers nothing).
+Test (written first, must fail at b8ba208c):
+- `test_a_row_that_changed_task_with_unchanged_bytes_stays_queued`: one home, alert r1 (a stale row whose bytes do not name its task); grant g1 `1=alpha`; alpha's report on r1 reserves, saves and covers under g1; no acknowledgement; g1 released; g2 activated and published `1=beta` (the same row bytes, now mapped to beta); g2's branch drain and its printed acknowledgement, plus an acknowledgement naming alpha's report id explicitly.
+  Expect: r1 still queued; the drain shows it `UNCERTAIN REPORT` naming alpha's saved report, never `REPORTED`; `bound g2` prints nothing; the printed acknowledgement adds no `--report`. At b8ba208c the drain shows `REPORTED`, adds alpha's id, and the acknowledgement clears r1: the test fails there.
+- `test_a_row_with_the_same_task_is_covered_once` (one fact changed: g2 is published `1=alpha`): the drain shows `REPORTED`, its printed acknowledgement names alpha's id and clears r1 once; no second outcome.
+- Blocks/fails: `test_cover_readers_bind_nothing_when_the_store_cannot_be_read` (store mode 000, and a FIFO in its place: every reader R1-R6 answers nothing; acknowledgement consumes nothing; row shown `UNCERTAIN REPORT`); `test_cover_of_a_row_already_gone_is_a_no_op`; `test_every_reader_uses_the_shared_check` (one fixture with one answered and three unanswered rows, each unanswered for one reason: changed bytes, changed task, store row missing; asserts the same answer from R1 the acknowledgement, R2 the printed ids, R3 the presentation, R5 `cover`, R6 `bound`, R7 `reserve`'s replay refusal).
+Risk: data.
+
+### 8. Acknowledge confirms the outcome is in the store (finding 7)
+
+- The acknowledgement's consumed set is R1 from the shared check, which confirms the outcome carrying R is present in the store at both lock phases; it no longer trusts the index's `saved` and `cover` lines alone. Store unreadable or blocked, a token mismatch, no id or an unknown id: consumes nothing (exit 1); an index ahead of the store (a `saved` line whose outcome is not in the store): consumes nothing and the drain shows `UNCERTAIN REPORT`.
+Test (written first, must fail at b8ba208c):
+- `test_an_index_ahead_of_the_store_consumes_nothing`: one home, alert r1, grant g1 `1=alpha`; alpha reports on r1 (reserve, save, cover); the outcome store is then replaced by its copy from before the save (as a restore leaves it); the branch drain and its printed acknowledgement naming alpha's id.
+  Expect: r1 still queued, shown `UNCERTAIN REPORT`; exit non-zero; the store unchanged. At b8ba208c the acknowledgement consumes r1: the test fails there.
+- `test_an_outcome_in_the_store_is_consumed_once` (one fact changed: the store is left intact): consumed once; a second run of the same acknowledgement consumes nothing more.
+- Blocks/fails (shell): `test_acknowledgement_refuses_without_a_store_token_or_id` (store unreadable; a FIFO; the token of another publication; no `--report`; an unknown id: nothing consumed each time); `test_acknowledgement_killed_while_blocked_consumes_nothing` (the test holds the queue lock; the acknowledgement is killed).
+- Pi: new `test_pi_acknowledgement_refuses_an_index_ahead_of_the_store` (through Pi's bash tool after `fm_branch_report`, the store restored to before the save: nothing consumed; with the store intact, consumed once); carried `test_pi_branch_acknowledgement_requires_a_saved_report` for the no-id and unknown-id cases on Pi.
+Risk: data.
+
+### 9. One keep check for every other path that removes a queued row (finding 8)
+
+- Implement `fm_wake_report_keep_rows_locked` (see "The rule, in code") and route D3, D4 and D5 through it: each remover computes its removal set as before, subtracts every row the keep check prints (compared whole), and removes nothing if the keep check returns non-zero. `fm_wake_queue_prune_task` keeps both the rows a live grant holds and the rows the keep check prints.
+- D6 grant-ending paths: confirm each removes no queued row and no index line (they finish reports, then append `retired`/`superseded`).
+Test (written first, must fail at b8ba208c):
+- `test_cleanup_keeps_a_released_alert_whose_report_is_uncertain`: one home, alpha's alert r1 (a signal on `alpha.status`, which task cleanup removes), grant g1 `1=alpha`; alpha's report reserves r1 and is killed before its save; g1 released (the reservation is retired); task cleanup for alpha (`fm_wake_queue_prune_task <state> alpha`).
+  Expect: r1 still queued; main's drain presents it with `UNCERTAIN REPORT`. At b8ba208c cleanup removes r1: the test fails there.
+- `test_cleanup_removes_a_released_alert_whose_report_is_saved` (one fact changed: the report saved and its outcome is confirmed in the store before the release): cleanup removes r1.
+- Blocks/fails: `test_cleanup_removes_nothing_when_the_keep_check_fails` (index unreadable; store unreadable: queue byte-identical); `test_cleanup_keeps_an_alert_with_an_action_and_no_report`; `test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check` (each path's own case still works, and a fixture row named by an unsaved reservation is kept); `test_grant_ending_paths_remove_no_row_and_no_index_line` (release, activate, deactivate, a republish with a new record, and main's reclaim of a dead owner's grant, each on a home holding an unsaved reservation: queue rows and every index line kept, a `retired`/`superseded` line appended).
+Risk: data.
+
+### 10. No prune: reservation records are append-only (finding 6)
+
+- Do not carry `fm_wake_report_prune_locked` or any of its callers (release, activate, deactivate, republish, main's reclaim, and PR 138's earlier acknowledgement call). Nothing on this branch rewrites, truncates or deletes `state/.wake-report-index`; the header says so and names compaction as its own later spec.
+Test: `test_a_reservation_with_no_queued_row_is_still_in_the_index` (a report reserved and retired whose row then left through main's acknowledgement; after release, activate, deactivate, republish and reclaim the index still holds its `reserve` line and every earlier line byte for byte, as a prefix of the file); carried `test_retired_record_is_still_in_the_index`; and a source check in the same file that no code under `bin/` or `.pi/` writes the index other than by `>>` through `fm_wake_report_index_append_locked`.
+Risk: none (the index only grows; its size is a later spec).
+
+### 11. Republish and rollback as PR 138 built them, rerun here (seam 8)
+
+- Republish: the token is kept only when the new record is byte-identical to the live one (rows, every row's task and checksum, scope); any other publish over the same live rows writes a new record and supersedes open reservations; a publish over a live grant of other rows changes nothing and exits 1; never reports success while keeping the old mapping.
+- Rollback: records this version writes stay readable by main (19f1581a). Records changed: the outcome store row (tag inside `wake`), the status file (`[closes=own]`), the report index and row-task record (new files main ignores), the host turn file (`grant=`), the launch environment (`FM_TASK_LAUNCH`, `FM_BRANCH_REPORT_GRANT`).
+Test: `test_a_republish_with_another_mapping_or_scope_gets_a_new_token` and `test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant` (carried); `tests/fm-wake-report-id.test.sh` `test_previous_version_reads_this_versions_records` (rebuilt: one home built by this version holding an id-tagged outcome with its saved and cover lines, a reservation retired by a release, one superseded by a republish, an unsaved reservation, an `acted` line, the row-task record with checksums, and a `[closes=own]` completion beside a supervisor's open decision; then main's scripts: the store's `list`, `unread`, `present`, `lookup` and `processed-init` work and show the tag, main appends after it; main's supervision drain runs under this version's grant; main refuses `--grant/--report` as a usage error that consumes nothing; main's grant publish, release, activate and deactivate run; main's own drain presents every alert and its acknowledgement consumes them; main reads `[closes=own]` as `done`; the index is byte-identical afterwards) and `test_this_version_runs_on_a_home_the_previous_version_left`; both need the previous tree in `FM_TEST_PREVIOUS_BIN` (`git archive origin/main bin` unpacked) and report a skip without it, so the run passes it. Plus a run of the old append recipe from a brief rendered by main against this version's home (`test_old_brief_recipe_still_works`, item 1).
+Risk: data (a record main cannot read would stop main's drain on rollback).
+
+### 12. The two critical sequences carried from PR 138 (plan, Tests)
+
+Carry PR 138's `tests/fm-wake-report-id.test.sh` sequence cases and rerun them at this head, and again at 875718f9 where both first cases must still fail.
+Test:
+- `test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued`: one grant, alpha's distinct alerts r1 and r2; A reports r1 with summary S and is held before its save; B reports r1 with S, saves and covers; C reports r2 with S and is killed before its save; A is released, saves and finishes; replay (release, activate a new generation, publish, branch drain, printed acknowledgement). Expect r2 still queued and `UNCERTAIN REPORT`, never `REPORTED`; r1 consumed once; exactly two outcomes. Fails at 875718f9 (replay binds A's outcome to r2).
+- `test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once` (one fact changed: A's save lands right after B reserves, before C reserves): r1 covered once by A; B covers nothing; r2 queued and uncertain; two outcomes.
+- `test_delayed_report_binds_nothing_to_the_replacement_alert`: A reserves r1 under grant A and is held; grant A released and grant B published for a different alert reusing sequence 1; A saves. Expect the replacement still queued however the acknowledgement is run; A's outcome kept and late. Fails at 875718f9 (the replacement reads `REPORTED`).
+- `test_delayed_report_without_a_replacement_covers_its_own_alert` (one fact changed: no release, no replacement): A binds and covers its own row once.
+- The file's fixture must also write `FM_BRANCH_REPORT_GRANT` (item 4) and still run unchanged at 875718f9 (which ignores it).
+Risk: data.
+
+### Delivery (after items 1-12 pass)
+
+- Merge `origin/main` into the branch; if PR 133 (ripplez #1289) landed, re-check the five `FM_TASK_LAUNCH` lines in `bin/fm-spawn.sh`.
+- Sweep every row of the failure table against the code (each seam's refusal is in the code and has its test), and re-grep for readers and removers (lists above).
+- At the final head, once each on the test host: the test files PR 138's body names (`tests/fm-task-status.test.sh`, `tests/fm-wake-report-before-ack.test.sh`, `tests/fm-wake-report-replay.test.sh`, `tests/fm-wake-report-id.test.sh` with the previous tree, `tests/fm-spawn-compact-adviser-disable.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-wake-queue.test.sh`, `tests/fm-backend-t3code.test.sh`, `tests/fm-inactive-reconcile.test.sh`, `tests/fm-polytoken-harness.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-supervision-host-drain.test.sh`, `tests/fm-supervision-host.test.sh`, `tests/fm-pi-branch-extension.test.sh`) plus `tests/fm-wake-report-seams.test.sh`, and `bin/fm-lint.sh` split into parts.
+- `docs/configuration.md` and every changed script header match what ships.
+- Open the pull request as the brief's Definition of done says; it contains no private names, machines, addresses, accounts or card text.
+
+## Decisions
+
+Decisions are recorded under the item they belong to, with their reasons; the reading of the rule's part (b) is under "The rule, in code".
+
+## Old and new paths compared
+
+Filled in by item 3.
 
 ## Sessions
 
-- Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
-- Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
-- Session 3 (claude-opus-5-5, medium): built item 2; it passes its check.
-- Session 4 (claude-opus-5-5, medium): fixed quick-check gaps G1-G4 on item 1, built item 3; it passes its check.
-- Session 5 (claude-opus-5-5, medium): fixed review round 1, R1.1-R1.14.
+- Session 1 (planning, claude-opus-5-5): read the spec, the architect's plan and failure table, the failed check of PR 138, and PR 138's code at b8ba208c; wrote this plan. Nothing built.
 
 ## Last good commit
 
-c909e6bd (review round 1 fixed)
+None yet (plan only).
