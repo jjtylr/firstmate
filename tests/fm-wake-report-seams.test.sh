@@ -9,6 +9,12 @@
 # nothing under the next turn's grant, and every missing, unreadable or stale
 # input refuses with nothing reserved or saved.
 #
+# Seam 2, reserve: bin/fm-wake-grant.sh reserve mints no report id for a
+# grant that is missing, ended, superseded or from another generation, for a
+# row whose content or task differs from what the grant recorded, when the
+# report index cannot be written, or when the id it minted is already in the
+# index; and a reserve killed while it waits for the grant lock writes nothing.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -307,7 +313,272 @@ test_report_entry_killed_while_blocked_saves_nothing() {
   pass "a report killed while held at its reserve reserves and saves nothing, and the alert stays queued"
 }
 
+
+# Seam 2: reserve. Each refusal prints no id, writes nothing to the index, and
+# leaves the alert queued; each changed-fact case reserves.
+
+# Run the grant script's reserve for alpha's branch launch; stdout is what it
+# printed, stderr goes to reserve.err. Returns its exit status.
+reserve_as() {  # <dir> <token> [<seq>...]
+  local dir=$1 token=$2
+  shift 2
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1 "$@" \
+    2> "$dir/reserve.err"
+}
+
+index_bytes() {  # <dir>
+  if [ -d "$1/state/.wake-report-index" ]; then echo directory
+  elif [ -e "$1/state/.wake-report-index" ]; then cksum < "$1/state/.wake-report-index"
+  else echo absent; fi
+}
+
+# A reserve that must refuse: exit <code>, no id printed, the index unchanged,
+# nothing saved and alpha's alert still queued.
+expect_reserve_refused() {  # <dir> <code> <what> <token> [<seq>...]
+  local dir=$1 code=$2 what=$3 token=$4 before out rc=0
+  shift 4
+  before=$(index_bytes "$dir")
+  out=$(reserve_as "$dir" "$token" "$@") || rc=$?
+  expect_code "$code" "$rc" "$what: $out $(cat "$dir/reserve.err")"
+  [ -z "$out" ] || fail "$what: an id was printed: $out"
+  [ "$(index_bytes "$dir")" = "$before" ] || fail "$what: the index changed: $(cat "$dir/state/.wake-report-index")"
+  [ "$(store_rows "$dir")" = 0 ] || fail "$what: an outcome was saved"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "$what: the queue changed: $(queued_seqs "$dir")"
+}
+
+# One alert for alpha, queued at sequence 1.
+alpha_case() {  # <name>
+  local dir
+  dir=$(make_case "$1")
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  printf '%s\n' "$dir"
+}
+
+test_reserve_refuses_without_a_live_grant() {
+  local dir token out rc=0
+  # No grant at all: a token in the right shape names nothing live.
+  dir=$(alpha_case reserve-no-grant)
+  expect_reserve_refused "$dir" 1 "a reserve with no grant" g1.0123456789abcdef0123456789abcdef.1-1
+
+  # The grant was released.
+  dir=$(alpha_case reserve-released)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  expect_reserve_refused "$dir" 1 "a reserve under a released grant" "$token"
+
+  # The grant was superseded by a republish mapping the row to another task.
+  dir=$(alpha_case reserve-superseded)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || fail "fixture: the republish failed"
+  [ "$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g1)" != "$token" ] || fail "fixture: the republish kept the token"
+  expect_reserve_refused "$dir" 1 "a reserve under a superseded grant" "$token"
+
+  # A token from another generation: g1's, after g2 granted the same alert.
+  dir=$(alpha_case reserve-other-generation)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  [ "$(turn_grant "$dir")" != "$token" ] || fail "fixture: the next generation reused the token"
+  expect_reserve_refused "$dir" 1 "a reserve under another generation's token" "$token"
+
+  # Changed fact: the same reserve under g2's live token reserves the alert.
+  out=$(reserve_as "$dir" "$(turn_grant "$dir")") || rc=$?
+  expect_code 0 "$rc" "a reserve under the live token must succeed: $(cat "$dir/reserve.err")"
+  [ "${out#* }" = 1 ] || fail "the live reserve must name row 1: $out"
+  [ "$(index_lines "$dir" reserve | wc -l | tr -d ' ')" = 1 ] || fail "the live reserve must write one reservation"
+  pass "reserve mints no id under a missing, released, superseded or other generation's grant, and reserves under the live one"
+}
+
+test_reserve_refuses_a_row_whose_content_or_task_differs() {
+  local dir token out rc=0 sum
+  # The queued row was rewritten under the same sequence after the grant.
+  dir=$(alpha_case reserve-content-changed)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 1 { $5 = "signal: alpha, rewritten" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: rewriting the row failed"
+  expect_reserve_refused "$dir" 4 "a reserve naming a rewritten row" "$token" 1
+  assert_contains "$(cat "$dir/reserve.err")" "content changed" "the refusal must say the row changed"
+  expect_reserve_refused "$dir" 4 "a reserve choosing a rewritten row" "$token"
+
+  # The grant maps the row to beta: alpha's report may not take it.
+  dir=$(alpha_case reserve-other-task)
+  grant_turn "$dir" g1 alpha 0 1=beta
+  token=$(turn_grant "$dir")
+  expect_reserve_refused "$dir" 4 "a reserve naming a row mapped to beta" "$token" 1
+  assert_contains "$(cat "$dir/reserve.err")" "belongs to beta" "the refusal must name the row's task"
+  expect_reserve_refused "$dir" 4 "a reserve choosing with no alpha row" "$token"
+
+  # An unscoped grant lets a report take only rows that name no task.
+  dir=$(alpha_case reserve-unscoped-other-task)
+  grant_turn "$dir" g1 alpha 1 --unscoped 1=beta
+  expect_reserve_refused "$dir" 4 "an unscoped reserve naming beta's row" "$(turn_grant "$dir")" 1
+
+  # Changed fact: the row untouched and mapped to alpha is reserved with its
+  # whole checksum and its task now.
+  dir=$(alpha_case reserve-row-matches)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  sum=$(row_sum "$dir" 1)
+  out=$(reserve_as "$dir" "$(turn_grant "$dir")" 1) || rc=$?
+  expect_code 0 "$rc" "a reserve naming the granted row must succeed: $(cat "$dir/reserve.err")"
+  [ "$(index_lines "$dir" reserve | awk -F '\t' '{ print $9 }')" = "1:$sum:alpha" ] \
+    || fail "the reservation must record the row's checksum and task: $(index_lines "$dir" reserve)"
+  # And in an unscoped grant, a row that names no task.
+  dir=$(alpha_case reserve-unscoped-free)
+  grant_turn "$dir" g1 alpha 1 --unscoped 1
+  rc=0
+  out=$(reserve_as "$dir" "$(turn_grant "$dir")" 1) || rc=$?
+  expect_code 0 "$rc" "an unscoped reserve of a row naming no task must succeed: $(cat "$dir/reserve.err")"
+  [ "$(index_lines "$dir" reserve | awk -F '\t' '{ print $9 }')" = "1:$(row_sum "$dir" 1):-" ] \
+    || fail "the unscoped reservation must record the row with no task: $(index_lines "$dir" reserve)"
+  pass "reserve refuses a row whose content changed or that the grant maps to another task, and reserves the granted row whole"
+}
+
+# A 16-byte id source: od turns 16 copies of <char> into its hex id.
+id_source() {  # <file> <char>
+  printf '%16s' '' | tr ' ' "$2" > "$1"
+}
+
+# The id od prints for an id_source file of <hex pair> bytes.
+id_of_source() {  # <hex pair>
+  printf '%16s' '' | sed "s/ /$1/g"
+}
+
+test_reserve_index_write_failure_gives_no_id() {
+  local dir token out rc=0 id
+  id=$(id_of_source 41)
+  # The index exists but cannot be written.
+  dir=$(alpha_case reserve-index-readonly)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  id_source "$dir/id" A
+  : > "$dir/state/.wake-report-index"
+  chmod 0444 "$dir/state/.wake-report-index"
+  if [ -w "$dir/state/.wake-report-index" ]; then
+    echo "# skip: a read-only file is still writable here (running as root); the directory case still runs" >&2
+  else
+    FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id" expect_reserve_refused "$dir" 1 "a reserve whose index cannot be written" "$token" 1
+    assert_contains "$(cat "$dir/reserve.err")" "could not be written" "the refusal must say the index could not be written"
+  fi
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" save "$id" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "saved without a reservation" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a save of an id the index never recorded must refuse: $out"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a save with no reservation stored an outcome"
+  chmod 0600 "$dir/state/.wake-report-index"
+
+  # The index is a directory.
+  dir=$(alpha_case reserve-index-directory)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  id_source "$dir/id" A
+  rm -f "$dir/state/.wake-report-index"
+  mkdir "$dir/state/.wake-report-index"
+  FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id" expect_reserve_refused "$dir" 1 "a reserve whose index is a directory" "$token" 1
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" save "$id" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "saved without a reservation" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a save beside an index that is a directory must refuse: $out"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a save beside an index that is a directory stored an outcome"
+
+  # Changed fact: a writable index records the reservation, and its id saves.
+  dir=$(alpha_case reserve-index-writable)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id_source "$dir/id" A
+  rc=0
+  out=$(FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id" reserve_as "$dir" "$(turn_grant "$dir")" 1) || rc=$?
+  expect_code 0 "$rc" "a reserve with a writable index must succeed: $(cat "$dir/reserve.err")"
+  [ "$out" = "$id 1" ] || fail "the reserve must print its id and row: $out"
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" save "$id" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "saved under its reservation" 2>&1) || rc=$?
+  expect_code 0 "$rc" "the reserved id must save: $out"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the reserved id did not save exactly one outcome"
+  pass "reserve gives no id when the index cannot be written, and a save of that id refuses"
+}
+
+test_reserve_refuses_an_id_already_in_the_index() {
+  local dir token out rc=0 first second before
+  first=$(id_of_source 41)
+  second=$(id_of_source 42)
+  dir=$(make_case reserve-duplicate-id)
+  append_wake "$dir/state" signal alpha-1.status "signal: alpha 1" || fail "append failed"
+  append_wake "$dir/state" signal alpha-2.status "signal: alpha 2" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha 2=alpha
+  token=$(turn_grant "$dir")
+  id_source "$dir/id-a" A
+  id_source "$dir/id-b" B
+  out=$(FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id-a" reserve_as "$dir" "$token" 1) \
+    || fail "fixture: the first reserve failed: $(cat "$dir/reserve.err")"
+  [ "$out" = "$first 1" ] || fail "fixture: the first reserve printed $out"
+
+  # The source yields the same id again: refused, nothing appended.
+  before=$(index_bytes "$dir")
+  out=$(FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id-a" reserve_as "$dir" "$token" 2) || rc=$?
+  expect_code 1 "$rc" "a reserve minting an id already in the index must refuse: $out"
+  [ -z "$out" ] || fail "a duplicate id was printed: $out"
+  [ "$(index_bytes "$dir")" = "$before" ] || fail "a duplicate id appended to the index: $(cat "$dir/state/.wake-report-index")"
+  assert_contains "$(cat "$dir/reserve.err")" "already in the report index" "the refusal must say the id is taken"
+  [ "$(queued_seqs "$dir")" = "1 2" ] || fail "the queue changed: $(queued_seqs "$dir")"
+
+  # Changed fact: a fresh id reserves the second alert.
+  rc=0
+  out=$(FM_TEST_MODE=1 FM_WAKE_REPORT_ID_SOURCE="$dir/id-b" reserve_as "$dir" "$token" 2) || rc=$?
+  expect_code 0 "$rc" "a reserve with a fresh id must succeed: $(cat "$dir/reserve.err")"
+  [ "$out" = "$second 2" ] || fail "the fresh reserve printed $out"
+  [ "$(index_lines "$dir" reserve | wc -l | tr -d ' ')" = 2 ] || fail "expected two reservations"
+  pass "reserve refuses an id already in the index and appends nothing; a fresh id reserves"
+}
+
+test_reserve_killed_while_waiting_for_the_lock_writes_nothing() {
+  local dir token holder reserve_pid out rc=0
+  dir=$(alpha_case reserve-killed-at-lock)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  token=$(turn_grant "$dir")
+  (
+    export STATE="$dir/state"
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_acquire_wait "$dir/state/.wake-queue.lock" || exit 1
+    : > "$dir/queue-held"
+    # Bounded, so a failed assertion cannot strand this holder.
+    for _ in $(seq 600); do [ ! -e "$dir/queue-release" ] || break; sleep 0.1; done
+    fm_lock_release "$dir/state/.wake-queue.lock"
+  ) &
+  holder=$!
+  until [ -e "$dir/queue-held" ]; do
+    kill -0 "$holder" 2>/dev/null || fail "could not hold the wake-queue lock"
+    sleep 0.1
+  done
+  # The grant script itself in the background, so the kill reaches it.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1 1 \
+    > "$dir/reserve.out" 2> "$dir/reserve.err" &
+  reserve_pid=$!
+  sleep 1
+  kill -0 "$reserve_pid" 2>/dev/null || fail "the reserve did not wait for the grant lock: $(cat "$dir/reserve.out" "$dir/reserve.err")"
+  kill -KILL "$reserve_pid" 2>/dev/null
+  wait "$reserve_pid" 2>/dev/null || true
+  : > "$dir/queue-release"
+  wait "$holder" || fail "could not release the wake-queue lock"
+  [ ! -s "$dir/reserve.out" ] || fail "the killed reserve printed an id: $(cat "$dir/reserve.out")"
+  expect_nothing_recorded "$dir" 1 "a reserve killed while waiting for the grant lock"
+
+  # Changed fact: once the lock is free the same reserve records its alert.
+  out=$(reserve_as "$dir" "$token" 1) || rc=$?
+  expect_code 0 "$rc" "a reserve after the lock is free must succeed: $(cat "$dir/reserve.err")"
+  [ "$(index_lines "$dir" reserve | wc -l | tr -d ' ')" = 1 ] || fail "expected exactly one reservation"
+  pass "a reserve killed while it waits for the grant lock writes nothing; the next reserve records its alert"
+}
+
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
 test_report_entry_refuses_a_missing_or_unreadable_turn
 test_report_entry_killed_while_blocked_saves_nothing
+test_reserve_refuses_without_a_live_grant
+test_reserve_refuses_a_row_whose_content_or_task_differs
+test_reserve_index_write_failure_gives_no_id
+test_reserve_refuses_an_id_already_in_the_index
+test_reserve_killed_while_waiting_for_the_lock_writes_nothing

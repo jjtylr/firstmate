@@ -965,7 +965,7 @@ test_turn_killed_between_save_and_acknowledgement_is_recovered_by_the_restart() 
 # is killed while the engine blocks right after its acknowledgement. The
 # restart releases the lease once; the alert is not granted or reported again.
 test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart() {
-  local home
+  local home real_rm
   home=$(make_home away-killed-after-ack away)
   echo stop-after-ack > "$home/stub-mode"
   start_host "$home"
@@ -975,12 +975,26 @@ test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_r
   assert_no_grep 'demo.status' "$home/state/.wake-queue" "fixture: the killed turn must have acknowledged its alert"
   FM_HOME="$home" "$LEASE" check demo >/dev/null 2>&1 || fail "fixture: the killed turn must leave its lease held"
 
+  # Count each real removal of the left lease across the restart: the host
+  # releases the branch's leases at activation and again around each turn,
+  # and the left lease must go exactly once.
+  real_rm=$(command -v rm) || fail "fixture: no rm on PATH"
+  cat > "$home/fakebin/rm" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in */.lease-demo) [ -e "\$a" ] && printf 'removed\n' >> '$home/lease-removals' ;; esac
+done
+exec '$real_rm' "\$@"
+STUB
+  chmod +x "$home/fakebin/rm"
   echo replay > "$home/stub-mode"
   rm -f "$home/host.rc"
   start_host "$home"
   wait_until 250 sh -c '! FM_HOME="$1" "$2" check demo >/dev/null 2>&1' _ "$home" "$LEASE" \
     || fail "after-ack: the restart did not release the killed turn's lease: $(FM_HOME="$home" "$LEASE" check demo)"
   sleep 2
+  [ "$(awk 'END { print NR }' "$home/lease-removals" 2>/dev/null)" = 1 ] \
+    || fail "after-ack: the left lease was released $(awk 'END { print NR }' "$home/lease-removals" 2>/dev/null) times, not once"
   [ ! -e "$home/engine-call.2" ] || fail "the restart ran another turn for an acknowledged alert: $(cat "$home/engine-drain.2" 2>/dev/null)"
   [ "$(grep -c '"task":"demo"' "$home/state/branch-outcomes.jsonl")" -eq 1 ] \
     || fail "the restart saved a second outcome: $(cat "$home/state/branch-outcomes.jsonl")"

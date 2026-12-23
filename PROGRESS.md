@@ -16,7 +16,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths (spec item 2)
 - [x] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
 - [x] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
-- [ ] 5. Reserve: no id for a missing, ended or superseded grant, a changed row or task, a failed index write or a duplicate id (seam 2)
+- [x] 5. Reserve: no id for a missing, ended or superseded grant, a changed row or task, a failed index write or a duplicate id (seam 2)
 - [ ] 6. Save: refused for an unknown or not-live reservation; a failed store write saves nothing; a lost saved mark is found by id; a late save binds nothing (seam 3)
 - [ ] 7. One shared cover check for every reader, comparing the row's task now; a row that changed task is not covered (seam 4, finding 5)
 - [ ] 8. Acknowledge confirms the outcome is in the store; an index ahead of the store consumes nothing (seam 5, finding 7)
@@ -276,6 +276,14 @@ Test: `tests/fm-wake-report-seams.test.sh` `test_reserve_refuses_without_a_live_
 Each case: `test_reserve_refuses_without_a_live_grant` (no grant; released; superseded by a republish with another mapping; a token from another generation: no id, index unchanged); `test_reserve_refuses_a_row_whose_content_or_task_differs` (the queued row rewritten with the same sequence after publish; a row mapped to beta for an alpha report: not reserved); `test_reserve_index_write_failure_gives_no_id` (index made unwritable, or a directory: no id, exit 1, then save of any id refuses); `test_reserve_refuses_an_id_already_in_the_index` (a `/dev/urandom` stand-in through a test-only `FM_WAKE_REPORT_ID_SOURCE` read only when `FM_TEST_MODE=1`, returning an id the index already holds: refused, nothing appended); `test_reserve_killed_while_waiting_for_the_lock_writes_nothing` (the test holds the queue lock; the reserve is killed: no line).
 Risk: data.
 
+Item 5, as built (session 7, claude-opus-5-5; passes):
+- No code changed: reserve's refusals (live token, whole-row checksum against the row-task record, the row's task in the record, a minted id already in the index, a failed index write) came over in item 2 in their final shape. This item adds the tests, in `tests/fm-wake-report-seams.test.sh` (seam 2).
+- Cases, each with its changed fact: `test_reserve_refuses_without_a_live_grant` (no grant, released, superseded by a republish mapping the row to beta, a token from the previous generation; changed fact: the live token reserves row 1); `test_reserve_refuses_a_row_whose_content_or_task_differs` (the row rewritten under the same sequence, named and chosen; mapped to beta, named and chosen; an unscoped grant's row mapped to beta; changed fact: the untouched row is reserved as `1:<checksum>:alpha`, and an unscoped grant's row that names no task as `1:<checksum>:-`); `test_reserve_index_write_failure_gives_no_id` (a read-only index and an index that is a directory: exit 1, no id, then a save of the id the source would have minted refuses and stores nothing; changed fact: a writable index records it and that id saves once); `test_reserve_refuses_an_id_already_in_the_index` (the test-only id source returns an id already reserved: exit 1, index byte-identical; changed fact: a fresh id reserves); `test_reserve_killed_while_waiting_for_the_lock_writes_nothing` (the test holds the queue lock, the reserve waits and is killed: no id, nothing recorded; changed fact: once the lock is free it reserves).
+- Each refusal also checks the index is unchanged, nothing is stored and the alert stays queued.
+- Decision: the read-only-index case reports a skip if a read-only file is still writable (a root run) and the directory case still runs. Reason: chmod does not stop root; on the test host it ran (no skip in the log).
+- Tests on the test host (bash 5.3.20), logs `logs/item5-run1.log` and `logs/item5-run2.log` in the build's notes folder: the five seam-2 cases, and the G5 and G6 cases below: all pass.
+- What failed first: nothing; run 2 reran only the index case after its helper stopped printing `cksum` errors for a directory.
+
 ### 6. Save, and ending a grant (seam 3, as the architect's answer amends it)
 
 Save (`fm-wake-grant.sh save ID --actor ACTOR --launch LAUNCH -- <append args>`):
@@ -371,6 +379,10 @@ Found by the quick check of item 2 (session 3's check) and fixed in session 6, c
 - [x] G3. Shell: new `test_a_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending` (the host receipt cannot be written: the report fails after its save; the next reader binds it by id; the alert stays queued; the drain shows it answered and names the report in its printed acknowledgement, which clears it once; the same acknowledgement without the id consumes nothing). Pi: new `test_pi_branch_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending` (the store's cursor write fails once after the save and cover, so Pi's delivery fails and the tool returns an error; the same checks).
 - [x] G4. Pi: the test for G2 appends an alert for the same task after Pi published its grant and before Pi reports and acknowledges, and acknowledges with a cutoff that reaches it: it stays queued, and a repeated acknowledgement does not take it.
 
+Found by the quick check of item 3 and fixed in session 7 (tests only); each passes on the test host (log `logs/item5-run1.log`).
+- [x] G5. `test_replay_skips_an_action_proved_complete`: the replay turn no longer hard-codes its skip. It decides only from what production hands it: it acts unless `fm-wake-grant.sh bound` (the reader the host's `record_replayed_receipts` and Pi's replay-only acceptance use to decide a replayed turn needs only its acknowledgement) answers the row, or the drain marks it `UNCERTAIN REPORT`, and it acknowledges with the drain's printed command alone, which must name the report id itself. The proved case checks `bound` answers row 1 by that report; the unproved case checks `bound` answers nothing; a new control (an alert nothing answered or touched) shows the same turn does steer, so the skips come from the production readers.
+- [x] G6. Release exactly once after an acknowledgement: a stand-in `rm` first on PATH logs each removal of an existing lease file. Shell (`test_interrupt_after_binding_and_after_ack`, through `replay_grant_after_ack`): the first release removes the left lease once; main then claims the task; a second release removes nothing and leaves main's lease byte for byte; one removal in all. Host (`test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart`): across the restart, which releases the branch's leases at activation and again around turns, the killed turn's lease is removed exactly once.
+
 ## Decisions
 
 Decisions are recorded under the item they belong to, with their reasons; the reading of the rule's part (b) is under "The rule, in code".
@@ -432,6 +444,7 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 4 (claude-opus-5-5): built item 2 (with the core of items 4-8 and 10 in their final shape, tests for those still to come): item 2 passes.
 - Session 5 (claude-opus-5-5): built item 3 (the carried replay tests, the architect's three replay tests on the shell and Pi paths, the comparison): item 3 passes. Much of the session waited on the test host, which refused jobs for memory pressure.
 - Session 6 (claude-opus-5-5): fixed the quick-check gaps G1-G4 of item 2 (tests only), then built item 4 (tests only; its code came with item 2): item 4 passes.
+- Session 7 (claude-opus-5-5; firstmate's note numbered it session 6): fixed the quick-check gaps G5 and G6 of item 3 (tests only), then built item 5 (tests only; its code came with item 2): item 5 passes.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit

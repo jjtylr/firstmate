@@ -216,11 +216,49 @@ test_acknowledgement_alone_finishes_an_interrupted_report() {
   pass "replay: the acknowledgement alone finishes an interrupted report, once"
 }
 
+# A stand-in for rm, first on PATH, that logs each removal of an existing
+# lease file for <task> before doing it, so a test counts how many times that
+# lease was actually released (not merely that it is gone afterwards).
+lease_removal_counter() {  # <dir> <task>
+  local real
+  real=$(command -v rm) || fail "fixture: no rm on PATH"
+  mkdir -p "$1/rmbin"
+  cat > "$1/rmbin/rm" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in */.lease-$2) [ -e "\$a" ] && printf 'removed\n' >> '$1/lease-removals' ;; esac
+done
+exec '$real' "\$@"
+STUB
+  chmod +x "$1/rmbin/rm"
+}
+
+lease_removals() {  # <dir>
+  if [ -f "$1/lease-removals" ]; then awk 'END { print NR }' "$1/lease-removals"; else echo 0; fi
+}
+
 # After the acknowledgement nothing is queued, so a restart only releases the
-# leases; its grant has no alert to publish.
+# leases; its grant has no alert to publish. The restart's release runs twice
+# (as the host releases at activation and again after a turn), and the left
+# lease must be removed exactly once: the second release finds nothing of the
+# branch's to remove and leaves main's lease, taken in between, untouched.
 replay_grant_after_ack() {  # <dir>
-  as_branch "$1" g3 "$LEASE" release-actor --actor branch || fail "replay: releasing the branch leases failed"
-  as_branch "$1" g3 "$LEASE" release-actor --actor branch || fail "replay: a second release must be a no-op"
+  local main_lease
+  lease_removal_counter "$1" alpha
+  PATH="$1/rmbin:$PATH" as_branch "$1" g3 "$LEASE" release-actor --actor branch \
+    || fail "replay: releasing the branch leases failed"
+  [ "$(lease_removals "$1")" = 1 ] || fail "replay: the first release must remove the left lease once, removed $(lease_removals "$1")"
+  FM_HOME="$1" "$LEASE" check alpha >/dev/null 2>&1 && fail "replay: the left lease survived its release"
+  FM_STATE_OVERRIDE="$1/state" FM_HOME="$1" FM_SUPERVISION_ACTOR=main FM_LEASE_HOLDER_PID=$$ \
+    "$LEASE" claim alpha >/dev/null 2>&1 || fail "fixture: main could not claim the released task"
+  main_lease=$(cat "$1/state/.lease-alpha")
+  PATH="$1/rmbin:$PATH" as_branch "$1" g3 "$LEASE" release-actor --actor branch \
+    || fail "replay: a second release must be a no-op"
+  [ "$(lease_removals "$1")" = 1 ] || fail "replay: the lease was released $(lease_removals "$1") times, not once"
+  [ "$(cat "$1/state/.lease-alpha" 2>/dev/null)" = "$main_lease" ] \
+    || fail "replay: the second release took main's lease"
+  FM_STATE_OVERRIDE="$1/state" FM_HOME="$1" FM_SUPERVISION_ACTOR=main "$LEASE" release alpha \
+    || fail "fixture: main could not release its lease"
   FM_STATE_OVERRIDE="$1/state" "$GRANT" activate "$$" g3 || fail "replay: activation failed"
   FM_STATE_OVERRIDE="$1/state" "$GRANT" publish g3 1=alpha >/dev/null 2>&1 \
     && fail "replay: an acknowledged alert must not be grantable again"
@@ -430,6 +468,7 @@ test_interrupt_after_binding_and_after_ack() {
   # Interrupted after the acknowledgement, before the lease release.
   replay_grant_after_ack "$dir"
   FM_HOME="$dir" "$LEASE" check alpha >/dev/null 2>&1 && fail "the restart must release the lease left after the acknowledgement"
+  [ "$(lease_removals "$dir")" = 1 ] || fail "the lease left after the acknowledgement was released $(lease_removals "$dir") times"
   [ "$(store_rows "$dir")" = 1 ] || fail "the replays saved another outcome"
   [ -z "$(queued "$dir")" ] || fail "an acknowledged alert came back"
   pass "replay: after the cover the alert is acknowledged without a second report, and a lease left after the acknowledgement is released once"
@@ -643,15 +682,20 @@ steers_run() {  # <dir>
   find "$1/state/alpha.inbox" -maxdepth 1 -name '*.msg' 2>/dev/null | awk 'END { print NR }'
 }
 
-# The branch's replay rule from bin/fm-branch-prompt.sh: act on a row only when
-# the drain neither marks it REPORTED (answered, with its action proved by the
-# saved report) nor UNCERTAIN REPORT (check before acting again).
+# The replay turn, deciding only from what production hands it: the row is
+# acted on unless the grant's own `bound` reader (the reader the host's
+# record_replayed_receipts and Pi's replay-only acceptance use to decide that a
+# replayed turn needs only its acknowledgement) answers it, or the drain's
+# presentation marks it UNCERTAIN REPORT (bin/fm-branch-prompt.sh: check before
+# acting again). Nothing here names the report id or the expected outcome, so
+# a production path that stopped answering the row would make this turn steer
+# again. Leaves the bound rows in BOUND_ROWS.
 replay_turn_acts() {  # <dir> <generation>
-  local out
-  out=$(cat "$1/branch.out")
-  case "$out" in
-    *"REPORTED: row 1 "*|*"UNCERTAIN REPORT: row 1 "*) return 0 ;;
-  esac
+  BOUND_ROWS=$(FM_STATE_OVERRIDE="$1/state" "$GRANT" bound "$2") || fail "the grant's bound reader failed"
+  if printf '%s\n' "$BOUND_ROWS" | awk -F '\t' '$1 == 1 { found = 1 } END { exit !found }'; then
+    return 0
+  fi
+  case "$(cat "$1/branch.out")" in *"UNCERTAIN REPORT: row 1 "*) return 0 ;; esac
   steer "$1" "$2" "please rebase onto main" || fail "the replay's steer failed: $(cat "$1/steer.err")"
 }
 
@@ -680,6 +724,9 @@ test_replay_skips_an_action_proved_complete() {
     "an action proved by its saved report must replay as already reported"
   assert_not_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT" "a proved action must not replay as uncertain"
   replay_turn_acts "$dir" g2
+  [ "$BOUND_ROWS" = "$(printf '1\t1\t%s' "$id")" ] \
+    || fail "the bound reader must answer the proved row by its report: '$BOUND_ROWS'"
+  assert_contains "$ACK_ARGS" "--report $id" "the drain's printed acknowledgement must name the saved report itself"
   branch_ack "$dir" g2 || rc=$?
   expect_code 0 "$rc" "the replay's printed acknowledgement must consume the proved alert: $(cat "$dir/ack.err")"
   [ "$(steers_run "$dir")" = 1 ] || fail "the replay repeated a proved steer: it ran $(steers_run "$dir") times"
@@ -697,11 +744,22 @@ test_replay_skips_an_action_proved_complete() {
   assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1 had an action (steer (fm-send))" \
     "an action with no saved report must replay as uncertain"
   replay_turn_acts "$dir" g2
+  [ -z "$BOUND_ROWS" ] || fail "the bound reader answered an action with no saved report: '$BOUND_ROWS'"
   [ "$(steers_run "$dir")" = 1 ] || fail "the replay steered again without checking"
   rc=0
   branch_ack "$dir" g2 || rc=$?
   [ "$rc" -ne 0 ] || fail "an alert acted on but never reported must not be acknowledged"
   [ "$(queued "$dir")" = 1 ] || fail "an alert acted on but never reported left the queue"
+
+  # Control: the same replay turn on an alert nothing answered and nothing
+  # touched steers, so the skips above come from the production readers.
+  dir=$(alerts_case action-untouched 1)
+  steer_stubs "$dir"
+  replay_grant "$dir"
+  as_branch "$dir" g2 "$LEASE" claim alpha >/dev/null 2>&1 || fail "fixture: lease claim failed"
+  branch_drain "$dir" g2
+  replay_turn_acts "$dir" g2
+  [ "$(steers_run "$dir")" = 1 ] || fail "the replay turn must steer an alert nothing answered: it ran $(steers_run "$dir") times"
   pass "replay: a real steer proved by its saved report runs once across the replay; without the report it replays as uncertain"
 }
 
