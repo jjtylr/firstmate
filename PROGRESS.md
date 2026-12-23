@@ -276,7 +276,7 @@ Test: `tests/fm-wake-report-seams.test.sh` `test_reserve_refuses_without_a_live_
 Each case: `test_reserve_refuses_without_a_live_grant` (no grant; released; superseded by a republish with another mapping; a token from another generation: no id, index unchanged); `test_reserve_refuses_a_row_whose_content_or_task_differs` (the queued row rewritten with the same sequence after publish; a row mapped to beta for an alpha report: not reserved); `test_reserve_index_write_failure_gives_no_id` (index made unwritable, or a directory: no id, exit 1, then save of any id refuses); `test_reserve_refuses_an_id_already_in_the_index` (a `/dev/urandom` stand-in through a test-only `FM_WAKE_REPORT_ID_SOURCE` read only when `FM_TEST_MODE=1`, returning an id the index already holds: refused, nothing appended); `test_reserve_killed_while_waiting_for_the_lock_writes_nothing` (the test holds the queue lock; the reserve is killed: no line).
 Risk: data.
 
-Item 5, as built (session 7, claude-opus-5-5; passes):
+Item 5, as built (session 7, claude-opus-5-5; passes; commit b4a78b28):
 - No code changed: reserve's refusals (live token, whole-row checksum against the row-task record, the row's task in the record, a minted id already in the index, a failed index write) came over in item 2 in their final shape. This item adds the tests, in `tests/fm-wake-report-seams.test.sh` (seam 2).
 - Cases, each with its changed fact: `test_reserve_refuses_without_a_live_grant` (no grant, released, superseded by a republish mapping the row to beta, a token from the previous generation; changed fact: the live token reserves row 1); `test_reserve_refuses_a_row_whose_content_or_task_differs` (the row rewritten under the same sequence, named and chosen; mapped to beta, named and chosen; an unscoped grant's row mapped to beta; changed fact: the untouched row is reserved as `1:<checksum>:alpha`, and an unscoped grant's row that names no task as `1:<checksum>:-`); `test_reserve_index_write_failure_gives_no_id` (a read-only index and an index that is a directory: exit 1, no id, then a save of the id the source would have minted refuses and stores nothing; changed fact: a writable index records it and that id saves once); `test_reserve_refuses_an_id_already_in_the_index` (the test-only id source returns an id already reserved: exit 1, index byte-identical; changed fact: a fresh id reserves); `test_reserve_killed_while_waiting_for_the_lock_writes_nothing` (the test holds the queue lock, the reserve waits and is killed: no id, nothing recorded; changed fact: once the lock is free it reserves).
 - Each refusal also checks the index is unchanged, nothing is stored and the alert stays queued.
@@ -449,4 +449,4 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 
 ## Last good commit
 
-cad03fb4 (item 4 passes, gaps G1-G4 fixed); notes after it.
+b4a78b28 (item 5 passes, gaps G5-G6 fixed); notes after it.
