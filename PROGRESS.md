@@ -259,8 +259,8 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 - Session 1 of this build (plan only, claude-opus-5-5 medium): read the re-plan and the second fix check, traced `cover-check --reserve`, `fm_wake_coverage_resolve_locked`, `publish` and `fm_wake_branch_grant_token_locked`, and wrote items 4 and 5. No item built.
 - Session 2 of this build (plan only, claude-opus-5-5 medium): completed the plan entries for items 1-3 (as-built approach, Test and Risk lines naming the existing tests that prove them). No item built.
 - Session 3 of this build (claude-opus-5-5 medium): built item 4; it passes its check.
-- Session 4 of this build (claude-opus-5-5 medium): built item 5; it passes its check. Delivery is next.
+- Session 4 of this build (claude-opus-5-5 medium): built item 5; it passes its check. Then delivery, on firstmate's instruction: merged `origin/main` (05c93912; only `PROGRESS.md` conflicted, these notes kept); ran the nine suites once at that head: eight pass (fm-task-status, fm-wake-report-before-ack, fm-wake-report-replay, fm-spawn-compact-adviser-disable, fm-classify-decision-key, fm-brief, fm-supervision-host, fm-supervision-host-drain); fm-pi-branch-extension failed one case on its 2.5 s wait while nine suites shared a loaded machine, then passed whole alone (57 ok). Nothing under `.pi/` or that test changed between 28e7b6ef and this head. Lint on X was stopped at firstmate's request (machine memory) and moved to stojack via `bin/fm-offload.sh`. Outputs: `data/ripplez-1269-exact-grant/final-head/` in the firstmate home.
 
 ## Last good commit
 
-The item 5 commit ("Every published grant gets a token never reused") - items 1-5 pass; delivery (merge main, full suites, pull request) is next.
+The item 5 commit ("Every published grant gets a token never reused") - items 1-5 pass; main merged at 05c93912 and the suites run; lint (on stojack) and the pull request are next.
