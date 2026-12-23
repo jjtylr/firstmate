@@ -31,7 +31,7 @@
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
 #     [--if-auto <check-id> [--auto-message <message-id>] | --if-park <move-id>]
 #   fm-captain-hold.sh tagged <task-id> <text>
-#   fm-captain-hold.sh owner <task-id>
+#   fm-captain-hold.sh owner <task-id> [--placed]
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
 #   fm-captain-hold.sh merge-yes <owner>/<repo>#<N>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
@@ -117,7 +117,10 @@
 # a tag; a Park's record never names an automatic owner. An answer that lifts or closes the hold removes it too. `owner
 # <task-id>` prints `<check-id> <message-id>` for a task whose open hold has a
 # matching owner record, exits 1 when it has none, and exits 2 when the task
-# cannot be read; it writes nothing.
+# cannot be read; it writes nothing. With `--placed` a matching record still
+# `pending` (a placement stopped after its hold landed) counts too; a plain
+# Bridge Hold or Resume uses it, as `--keep-other-holds` does, so a hold that
+# is only a check's is never mistaken for someone else's.
 # `merge-yes` proves the captain's yes to the last merge of a spec at the heavy
 # review level (bin/fm-review-level.sh). The question is a card whose key is
 # `merge-<N>`, held here for that spec with `--on josh --card`, and whose
@@ -1560,19 +1563,24 @@ write_hold_owner() {  # <task-id> <show-output> <check-id> <message-id>
 }
 
 # Print `<check-id> <message-id>` when <show-output>'s open captain hold is
-# the one its owner record names; fail otherwise.
-hold_owner_of() {  # <task-id> <show-output>
-  local id=$1 show=$2 set reason
+# the one its owner record names; return 1 otherwise. With `placed`, a record
+# still `pending` counts too: the check's placement landed and stopped before
+# its owner was finished, so the hold is still only that check's.
+hold_owner_of() {  # <task-id> <show-output> [placed]
+  local id=$1 show=$2 set reason out placed=false
+  [ "${3:-}" != placed ] || placed=true
   [ "$(show_field_value "$show" hold_kind)" = captain ] && [ "$(show_field "$show" state)" != "done" ] || return 1
   [ -f "$DATA/$id/hold-owner.json" ] || return 1
   set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
   [ -n "$set" ] || return 1
   reason=$(shown_hold_reason "$show")
-  jq -er --arg set "$set" --arg reason "$reason" \
-    'select(type == "object" and .set == $set and .reason == $reason and (.pending // false) == false
+  out=$(jq -r --arg set "$set" --arg reason "$reason" --argjson placed "$placed" \
+    'select(type == "object" and .set == $set and .reason == $reason and ($placed or (.pending // false) == false)
       and (.auto | type) == "string" and (.auto | test("^[A-Za-z0-9._:-]{1,64}$"))
       and (.message | type) == "string" and (.message | test("^[0-9]{1,20}$")))
-     | "\(.auto) \(.message)"' "$DATA/$id/hold-owner.json" 2>/dev/null
+     | "\(.auto) \(.message)"' "$DATA/$id/hold-owner.json" 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
 }
 
 # The open captain hold on <task-id> is this check's own placement from this
@@ -1618,12 +1626,14 @@ finish_stranded_placement() {  # <task-id>
   fi
 }
 
-command_owner() {  # <task-id>
-  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+command_owner() {  # <task-id> [--placed]
+  local placed=''
+  [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --placed ]; } || { usage >&2; exit 2; }
+  [ "$#" -eq 1 ] || placed=placed
   validate_slug task-id "$1"
   require_tasks_axi
   task_show "$1" || { printf 'fm-captain-hold: cannot read task %s\n' "$1" >&2; exit 2; }
-  hold_owner_of "$1" "$TASK_SHOW_OUTPUT"
+  hold_owner_of "$1" "$TASK_SHOW_OUTPUT" $placed
 }
 
 command_classify() {
@@ -1942,10 +1952,11 @@ command_hold() {
       printf 'fm-captain-hold: task %s is already held; automatic check %s holds nothing\n' "$id" "$auto" >&2
       exit 3
     fi
-    # --keep-other-holds takes over only an automatic check's hold: an open
-    # captain hold no check owns stays as it is, checked under the same lock
-    # an automatic Resume compares and releases under.
-    if [ "$keep_other" = 1 ] && [ "$existing_hold_kind" = captain ] && ! hold_owner_of "$id" "$show" >/dev/null; then
+    # --keep-other-holds takes over only an automatic check's hold, finished
+    # or still pending: an open captain hold no check placed stays as it is,
+    # checked under the same lock an automatic Resume compares and releases
+    # under.
+    if [ "$keep_other" = 1 ] && [ "$existing_hold_kind" = captain ] && ! hold_owner_of "$id" "$show" placed >/dev/null; then
       printf 'fm-captain-hold: task %s is held and no automatic check owns the hold; nothing taken over\n' "$id" >&2
       exit 3
     fi

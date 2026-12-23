@@ -64,12 +64,14 @@
 # Hold and resume notes run one at a time per home, under the lock moves take.
 # Each Bridge message id is applied once: applied ids are recorded in
 # state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; an
-# automatic Hold adds `auto:<check-id> held=<n> kept=<n>` and an automatic
-# Resume `auto:<check-id> lifted=<n> kept=<n>`), and a note whose id is already
+# automatic Hold adds `auto:<check-id> held=<n> kept=<n>`, an automatic
+# Resume `auto:<check-id> lifted=<n> kept=<n>`, and a plain note `decided=<0|1>`,
+# whether it held or released any item), and a note whose id is already
 # there is acknowledged and changes nothing. Order is kept per stream (the
 # person's plain notes, and each check's notes): a note older than a later
 # applied note of its own stream for the spec changes nothing, so a redelivered
-# Hold after a later Resume cannot re-hold; an automatic Hold older than a later
+# Hold after a later Resume cannot re-hold, except that a plain note recorded
+# `decided=0` hides nothing; an automatic Hold older than a later
 # applied plain Resume changes nothing; and a plain Resume leaves a hold an
 # automatic check placed with a later message. A newer note of another stream
 # never hides an older one: each item's ownership settles that order. The id is recorded only once every item is
@@ -201,11 +203,12 @@ held_or_fail() {  # <id>: 0 held, 1 not held; exits 1 when it cannot tell
   esac
 }
 
-auto_owner() {  # <id>: print `<check-id> <message-id>` when an automatic check owns the item's hold
-  "$SCRIPT_DIR/fm-captain-hold.sh" owner "$1" 2>/dev/null
+auto_owner() {  # <id>: print `<check-id> <message-id>` when an automatic check placed the item's hold
+  # --placed: a placement whose owner is still pending is that check's too.
+  "$SCRIPT_DIR/fm-captain-hold.sh" owner "$1" --placed 2>/dev/null
 }
 
-auto_owned() {  # <id>: succeed when an automatic check owns the item's hold
+auto_owned() {  # <id>: succeed when an automatic check placed the item's hold
   auto_owner "$1" >/dev/null
 }
 
@@ -392,13 +395,16 @@ if [ -n "$auto" ]; then stream="auto:$auto"; else stream=plain; fi
 if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
   # Already applied; or a later note of the same stream for this spec was
   # applied first; or this is an automatic Hold and the person's later Resume
-  # for the spec was applied first. A later note of another stream never hides
-  # this one: ownership, checked under each item's lock, settles that order.
+  # for the spec was applied first. A later plain note hides an older one only
+  # when it decided a hold (`decided=0` records one that changed nothing; a
+  # record without the field, from an older version, counts as deciding).
+  # A later note of another stream never hides this one: ownership, checked
+  # under each item's lock, settles that order.
   awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" '
     $1 == mid { found = 1 }
     $2 == spec && $1 + 0 > mid + 0 {
       s = ($4 ~ /^auto:/) ? $4 : "plain"
-      if (s == stream) found = 1
+      if (s == stream && !(s == "plain" && $4 == "decided=0")) found = 1
       if (verb == "hold" && stream != "plain" && s == "plain" && $3 == "resume") found = 1
     }
     END { exit !found }' "$APPLIED" \
@@ -466,6 +472,7 @@ case "$verb" in
       # is only an automatic one is decided again under the item's lock
       # (--keep-other-holds), so a decision placed meanwhile is never replaced.
       first_id=$(printf '%s\n' "$ids" | sed -n 1p)
+      decided=0
       while IFS= read -r id; do
         [ -n "$id" ] || continue
         if [ "$id" != "$first_id" ]; then
@@ -480,11 +487,13 @@ case "$verb" in
         rc=0
         err=$(hold_item "$id" --keep-other-holds 2>&1) || rc=$?
         case "$rc" in
-          0|3) ;;
+          0) decided=1 ;;
+          3) ;;
           *) echo "fm-bridge-hold-note: could not hold $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
         esac
       done <<< "$ids"
       mark_hold_stop "$first_id"
+      applied_extra=" decided=$decided"
     fi
     ;;
   resume)
@@ -539,6 +548,7 @@ case "$verb" in
       rm -f "$STATE/$id.hold-stop"
       released=1
     done <<< "$ids"
+    applied_extra=" decided=$released"
     if [ "$released" -eq 0 ] && [ "$newer" -eq 0 ]; then
       fm_wake_append check "bridge-hold:$spec:$(date +%s)" \
         "check: bridge-hold - the Bridge asked to resume $spec, but no held work-list item names that spec; nothing changed" \
