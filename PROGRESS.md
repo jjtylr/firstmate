@@ -150,7 +150,7 @@ Risk: data
 - Session 2 (plan): completed the plan entries for items 1 and 2 with their approach and Test lines.
 - Session 3 (build, claude-opus-5-5): item 3 built and passing.
 - Session 4 (build, claude-opus-5-5): item 4 built and passing.
-- Session 5 (delivery, claude-opus-5-5): merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, kept this build's notes); fixed the awkward-characters test; wrote the pull request text to the task's private `pr-body.md`. Waiting for room on the build machine to run the three suites and lint at the final head, then push and open the pull request.
+- Session 5 (delivery, claude-opus-5-5): merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, kept this build's notes); fixed the awkward-characters test; wrote the pull request text to the task's private `pr-body.md`. Then, as firstmate steered (no full suites on the shared machine), ran once at this head: the item 3 and item 4 tests with the two record cases (hold-note), the seven Park/Unpark cases (move-note), and lint on the changed shell files, all passing; outputs in the task's private `final/`. The three files are not run whole here; the fresh check runs them.
 
 ## Last good commit
 
