@@ -330,14 +330,28 @@
 #   relaunch and a --secondmate spawn are never counted against either capacity
 #   and never read the limits gate.
 #   Start queue: a project, lane, lane-lock or review-turn deferral of a fresh
-#   ship or scout also leaves one entry with this spawn's own arguments, and the
-#   home's watcher runs this spawn again with them once when room opens
+#   ship or scout whose backlog item is dispatchable also leaves one entry with
+#   this spawn's own arguments (the deferral says whether it was recorded), and
+#   the home's watcher runs this spawn again with them once when room opens
 #   (bin/fm-start-queue.sh owns the record, the order and the claim). A start
-#   the queue makes sets FM_START_QUEUE_CLAIM; one of a spec build must then
-#   launch on the spec's Models line choice (the planning model and effort for
-#   a session-by-session build's first session, else the builder's) unless a
-#   Bridge model move or a recorded --dispatch-override says otherwise, and
-#   any other spawn of a task the queue is starting defers with exit 75.
+#   the queue makes sets FM_START_QUEUE_CLAIM; it names itself in the claim,
+#   notes there before creating any endpoint, local copy or record that it has
+#   begun, notes the room sample its lane admission judged, and defers when
+#   another entry should go first (fm-start-queue.sh ahead). One of a spec
+#   build launches on the spec's Models line choice (the planning model and
+#   effort for a session-by-session build's first session, else the
+#   builder's), resolved from the fresh copy on the recorded harness when the
+#   dispatch rules run that model there, unless a Bridge model move or a
+#   recorded --dispatch-override says otherwise; an unreadable Models line or
+#   a model the rules do not run there fails. Any other spawn of a task the
+#   queue is starting, or whose cut-off start awaits settling, defers with
+#   exit 75.
+#   Reserved builds: every fresh ship or scout and relaunch of a builder runs
+#   bin/fm-moves.sh's guard (task, launch spec, brief spec) and, after the
+#   fresh spec copy and lane admission, its full recheck (release-check: hold,
+#   reservation, committed delivery, release proof, the project's repository,
+#   and the model and account resolved); a choice superseded while it waited
+#   defers so it starts again on the new one.
 #   With no harness arg, a crewmate/scout spawn resolves the CREW harness only when
 #   config/crew-dispatch.json is absent. When that file exists, crewmate/scout
 #   spawns require an explicit harness so firstmate cannot silently skip dispatch
@@ -3747,7 +3761,7 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ]; th
     MOVES_WAIT=$(mktemp "${TMPDIR:-/tmp}/fm-spawn-moves.XXXXXX" 2>/dev/null) || MOVES_WAIT=
     MOVES_LAUNCH=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA FM_MOVES_WAIT_FILE=$MOVES_WAIT \
       "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}" ${MOVES_DESPITE:+"$MOVES_DESPITE"} --task "$ID" \
-      ${MOVES_BRIEF_SPEC:+--brief-spec "$MOVES_BRIEF_SPEC"}) || {
+      ${MOVES_BRIEF_SPEC:+--brief-spec "$MOVES_BRIEF_SPEC"} --report-moved) || {
       MOVES_STATUS=$?
       MOVES_WAIT_KIND=$(cat "$MOVES_WAIT" 2>/dev/null) || MOVES_WAIT_KIND=
       [ -z "$MOVES_WAIT" ] || rm -f "$MOVES_WAIT"
@@ -3765,8 +3779,12 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ]; th
       exit 1
     }
     [ -z "$MOVES_WAIT" ] || rm -f "$MOVES_WAIT"
-    MOVES_MODEL=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^model=//p')
-    MOVES_ACCOUNT=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^account=//p')
+    # Only a value a move set counts as the move's (the launch also echoes the
+    # values it was given).
+    MOVES_MODEL=
+    MOVES_ACCOUNT=
+    [ "$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^moved_model=//p')" != 1 ] || MOVES_MODEL=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^model=//p')
+    [ "$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^moved_account=//p')" != 1 ] || MOVES_ACCOUNT=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^account=//p')
     if [ -n "$MOVES_MODEL" ] && [ "$MOVES_MODEL" != "${MODEL:-}" ]; then
       [ "$RAW_LAUNCH" -eq 0 ] || { echo "error: a move sets model $MOVES_MODEL for $MOVES_SPEC, and a raw launch command cannot carry it; launch with --harness" >&2; exit 1; }
       echo "note: the Bridge's model move for $MOVES_SPEC sets $MOVES_MODEL; launching on it${MODEL:+ instead of $MODEL}" >&2
@@ -5281,7 +5299,9 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
     # recorded harness when this home's dispatch rules run that model there.
     # Anything else fails visibly; nothing falls back to another choice.
     QUEUE_CHANGE=
-    if [ -z "${MOVES_MODEL:-}" ] && [ "${MODEL:-}" != "$QUEUE_WANT_MODEL" ]; then
+    # Only a model a Bridge move actually set stands over the plan.
+    QUEUE_MOVE_MODEL=${MOVES_MODEL:-}
+    if [ -z "$QUEUE_MOVE_MODEL" ] && [ "${MODEL:-}" != "$QUEUE_WANT_MODEL" ]; then
       if [ "$RAW_LAUNCH" -eq 0 ] && [ -f "$CONFIG/crew-dispatch.json" ] &&
         jq -e --arg m "$QUEUE_WANT_MODEL" --arg h "$HARNESS" '
           ([(.rules // [])[] | .use] + [.default // empty] + [(.tiers // {})[] | .use])

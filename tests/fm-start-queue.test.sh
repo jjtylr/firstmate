@@ -253,6 +253,7 @@ crashed_entry() {  # <home> <id> <claim-at>
   rm -f "$1/state/start-queue/$2.entry.bak"
   printf 'claim_pid=999999\nclaim_at=%s\n' "$3" >> "$1/state/start-queue/$2.entry"
   mkdir -p "$1/state/start-queue/$2.claim"
+  printf '999999\n' > "$1/state/start-queue/$2.claim/pid"
 }
 
 test_a_crash_after_the_spawn_is_reconciled_as_started() {
@@ -723,6 +724,7 @@ test_a_start_cut_off_at_each_boundary_is_never_doubled() {
   # 2. Cut off after its provisional record, before it committed the backlog move.
   make_case cut-record w1
   real=$(command -v tasks-axi)
+  # shellcheck disable=SC2016 # the stand-in's own variables
   printf '#!/usr/bin/env bash\nif [ "${1:-}" = start ] && [ -e "%s/hang-start" ]; then printf "%%s\\n" "$$" > "%s/calls.log.hang-pid"; while [ -e "%s/hang-start" ]; do sleep 0.2; done; fi\nexec "%s" "$@"\n' \
     "$CASE_DIR" "$CASE_DIR" "$CASE_DIR" "$real" > "$FAKEBIN/tasks-axi"
   chmod +x "$FAKEBIN/tasks-axi"
@@ -939,7 +941,12 @@ test_a_queued_spec_build_launches_on_its_plan() {
   meta="$H/state/w1.meta"
   assert_equals claude-opus-5-5 "$(sed -n 's/^model=//p' "$meta" | head -n 1)" "on the spec's planning model, recorded"
   assert_equals high "$(sed -n 's/^effort=//p' "$meta" | head -n 1)" "and the planning effort, recorded"
-  grep -q 'claude-opus-5-5' "$CASE_DIR/calls.log" || fail "the worker was not launched on the planning model: $(tail -5 "$CASE_DIR/calls.log")"
+  # The backend gets the launch script the stand-in terminal was told to run.
+  local script
+  script=$(sed -n "s/.*send-keys .* -l \. '\([^']*launch[^']*\.sh\)'.*/\1/p" "$CASE_DIR/calls.log" | tail -n 1)
+  [ -f "$script" ] || fail "no launch script was handed to the backend: $(tail -5 "$CASE_DIR/calls.log")"
+  grep -q 'claude-opus-5-5' "$script" || fail "the worker was not launched on the planning model: $(grep -n 'model\|opus\|sonnet' "$script" | head -5)"
+  grep -q 'high' "$script" || fail "the worker was not launched at the planning effort"
   # Only the effort differs: resolved to the plan's, never another.
   plan_case plan-effort
   sample "$H" 10
@@ -980,9 +987,10 @@ test_a_queued_spec_build_launches_on_its_plan() {
 # and wakes no model while it waits; room and holds that change while a start
 # waits for the lane admission lock are judged again under it.
 hold_lane_lock() {  # <root-home> <release-file>
-  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$1/state/.lane-admission.lock" || exit 1
-    : > "$1/state/.lane-admission.lock.held"
-    while [ ! -e "$2" ]; do sleep 0.2; done; fm_lock_release "$1/state/.lane-admission.lock" ) >/dev/null 2>&1 &
+  # shellcheck disable=SC2016 # the inner script's own variables
+  bash -c '. "$1"; fm_lock_acquire_wait "$2/state/.lane-admission.lock" || exit 1
+    : > "$2/state/.lane-admission.lock.held"
+    while [ ! -e "$3" ]; do sleep 0.2; done; fm_lock_release "$2/state/.lane-admission.lock"' _ "$ROOT/bin/fm-wake-lib.sh" "$1" "$2" >/dev/null 2>&1 &
 }
 
 test_the_watcher_skips_to_the_next_eligible_entry_and_rechecks_under_the_lock() {

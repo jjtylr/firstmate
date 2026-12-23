@@ -63,6 +63,7 @@
 #       judge the reading, name the line and decide the wake on one clock,
 #       FM_CLAUDE_LIMITS_NOW when set, else the clock read once at start.
 #   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits] [--task <id>]
+#                [--brief-spec <spec>] [--project-dir <dir>] [--report-moved]
 #       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
 #       relaunched, and bin/fm-control.sh, both naming the task). For a
 #       reserved spec it first takes any waiting delivery (receive) and then
@@ -72,7 +73,8 @@
 #       (exit 1, reason on stderr) a set model the dispatch rules do not run on
 #       <harness>, a set account on a harness other than claude, and a setting
 #       that is no longer allowed. The account printed is the list's own entry. Marks the open setting moves made,
-#       a level move with them. Exits 75, changing nothing, when the set
+#       a level move with them; with --report-moved, moved_model= and
+#       moved_account= also say (1) whether a move set the value printed. Exits 75, changing nothing, when the set
 #       account is under the start floor: the build waits for the captain's
 #       choice and never moves to another account. --despite-limits skips that check.
 #   fm-moves.sh reserve <owner/repo#N> --builder <home-dir> --task <id> --repo <owner/repo>
@@ -115,10 +117,29 @@
 #       older delivery changes nothing. A delivery file is removed only after
 #       its receipt is stored.
 #   fm-moves.sh release-check <owner/repo#N> --task <id> [--copy <spec-copy.json>]
-#       bin/fm-spawn.sh's check after its fresh spec copy: for an accepted spec
-#       the copy (or one bounded read) must be open, carry `build`, and have the
-#       body the delivery was released with. Exits 0 at once for a spec not
-#       accepted here.
+#                [--brief-spec <spec>] [--project-dir <dir>] [--model <m> --account <a>]
+#       bin/fm-spawn.sh's recheck at start, after its fresh spec copy and the
+#       lane admission lock: takes waiting deliveries, runs the guard, the
+#       reservation check below and, for an accepted spec, the release proof
+#       (the copy or one bounded read must be open, carry `build`, and have the
+#       body the delivery was released with). With --model/--account, the
+#       model and account in force must still be the ones given, else it exits
+#       75 (`choice` written to FM_MOVES_WAIT_FILE) so the start is made again
+#       on the new choice.
+#   fm-moves.sh guard --task <id> [--brief-spec <spec>] [--project-dir <dir>]
+#       The guard alone, for a builder launch that names no spec.
+#   The guard (launch, guard and release-check): a task this home accepted
+#   builds that spec and no other; a spec the launch or its brief names that
+#   this home reserves, or accepted for another task, is refused; a spec any
+#   other local home reserves is refused unless the reservation names this
+#   home and task and this home holds its acceptance; the accepted repository
+#   must be the origin of --project-dir. It runs with or without a record here.
+#   The mixed-version interlock: every write gives each spec with a live
+#   reservation or an acceptance one model and one account move marked
+#   `interlock` that the version before cannot apply, so its launch of that
+#   spec refuses and it refuses new model or account moves for it; this
+#   version ignores them, and they go when the reservation is retired or the
+#   acceptance dropped.
 #   The launch check of a reserved spec: in the tracking home a launch of a
 #   spec reserved for another home is refused (exit 1), Resume or not. In the
 #   building home a launch of an accepted spec must name the accepted task and
@@ -736,7 +757,7 @@ cmd_setting() {
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
 cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task <id>]
   local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low reading doc set_model set_account harnesses reason out ids entry
-  local despite='' task='' got rc bspec='' pdir=''
+  local despite='' task='' got rc bspec='' pdir='' report=''
   [ "$#" -ge 4 ] || { usage >&2; exit 2; }
   shift 4
   while [ "$#" -gt 0 ]; do
@@ -745,6 +766,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
       --task) shift; task=${1:-} ;;
       --brief-spec) shift; bspec=${1:-} ;;
       --project-dir) shift; pdir=${1:-} ;;
+      --report-moved) report=1 ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -755,6 +777,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
     # the spec still stops a launch that is not its build.
     task_guard '{"v":1,"moves":[],"order":{}}' "$spec" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
     printf 'model=%s\naccount=%s\n' "$model" "$account"
+    [ -z "$report" ] || printf 'moved_model=\nmoved_account=\n'
     return 0
   fi
   lock
@@ -809,6 +832,9 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
     store "$out"
   fi
   printf 'model=%s\naccount=%s\n' "$model" "$account"
+  # --report-moved: also say whether a move set each value printed.
+  [ -z "$report" ] || printf 'moved_model=%s\nmoved_account=%s\n' \
+    "$([ -n "$set_model" ] && printf 1)" "$([ -n "$set_account" ] && printf 1)"
 }
 
 # ---- Reserved builds: a spec tracked in one home and built in another ----

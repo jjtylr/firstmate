@@ -567,8 +567,9 @@ test_the_guard_keys_on_the_task_and_the_repository() {
 
 # Hold <lock> in the background, as another spawn would; prints its pid.
 hold_lock() {  # <lock> <release-file>
-  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$1" || exit 1; : > "$1.held"
-    while [ ! -e "$2" ]; do sleep 0.2; done; fm_lock_release "$1" ) >/dev/null 2>&1 &
+  # shellcheck disable=SC2016 # the inner script's own variables
+  bash -c '. "$1"; fm_lock_acquire_wait "$2" || exit 1; : > "$2.held"
+    while [ ! -e "$3" ]; do sleep 0.2; done; fm_lock_release "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$1" "$2" >/dev/null 2>&1 &
   printf '%s\n' "$!"
 }
 

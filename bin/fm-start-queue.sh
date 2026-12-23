@@ -16,14 +16,21 @@
 #   v=1 task= home=<physical home> spec=<owner/repo#N or empty>
 #   argv=<the spawn's own arguments, a JSON array>
 #   state=queued|starting|failed
-#   reason_kind=full|unknown|lanes|project|lock|turn|other reason=<the spawn's words>
-#   first_refused_at= last_try_at= last_sample_at= since_at= tries=
+#   reason_kind=full|unknown|lanes|project|lock|turn|choice|priority|other
+#   reason=<the spawn's words> skip=held (set while the backlog item is held,
+#   blocked or unreadable, so other homes do not wait behind it)
+#   first_refused_at= first_full_at= last_try_at= last_sample_at= since_at= tries=
 #   blocked_full_s= blocked_unknown_s= blocked_other_s= room_seen_at=
 #   claim_pid= claim_at= error=
 # blocked_full_s counts the seconds the entry waited on a full Mac,
 # blocked_unknown_s on an unknown reading and blocked_other_s on everything
-# else, each added when the reason changes or the entry ends. room_seen_at is
-# the time of the sample the start that succeeded was tried on. A started
+# else, each added when the reason changes or the entry ends. first_full_at is
+# the first refusal for a full Mac; room_seen_at is the time of the sample the
+# successful start judged under the lane admission lock (the spawn notes it in
+# the claim as room-at), else the sample it was tried on.
+# A claim, state/start-queue/<task>.claim/, holds pid (the tick, then the run),
+# spawn-pid (the spawn names itself there), stage (the spawn writes it before it
+# creates any endpoint, local copy or record) and room-at. A started
 # entry moves to state/start-queue/done/<task>.entry with started_at= (kept 7
 # days), so the timings stay readable. The local root home keeps a
 # machine-wide index, state/start-queue-index/<home key>--<task> holding
@@ -33,19 +40,23 @@
 # COMMANDS
 #   fm-start-queue.sh note <task> <reason-kind> <reason> -- <spawn arguments...>
 #       bin/fm-spawn.sh's capacity deferral of a fresh ship or scout, after its
-#       brief and dispatch record passed. Creates the entry, or updates its
+#       brief and dispatch record passed and its backlog item (where the
+#       backlog decides dispatch) proved dispatchable. Creates the entry, or updates its
 #       reason and timings, keeping first_refused_at. A spawn the queue itself
 #       runs (FM_START_QUEUE_CLAIM set) writes `<kind>\t<reason>` to
 #       FM_START_QUEUE_REASON_FILE instead, and the tick records it.
 #   fm-start-queue.sh started <task>
 #       The spawn launched <task> by hand: its entry, if any, moves to done/.
-#   fm-start-queue.sh tick
+#   fm-start-queue.sh tick [--wait]
 #       The watcher's pass (no model turn; one directory test when empty).
-#       First, an entry left `starting` by a claim whose process is gone is
-#       reconciled before any retry: a task record newer than the claim means
-#       it started; no record and a Queued (or absent) backlog item means
-#       nothing started, so it is queued again; anything else fails with
-#       "start uncertain: <what was found>" and is never retried blind. Then
+#       First, an entry left `starting`, or left with a claim, whose tick,
+#       run and spawn are all gone is reconciled before any retry: a task
+#       record no older than the claim with its backlog item In flight (or no
+#       backlog) means it started; no newer record, no stage and a Queued (or
+#       absent) backlog item means nothing was made, so it is queued again;
+#       anything else (a record never committed, or a start cut off after it
+#       began creating its endpoint) fails with "start uncertain: <what was
+#       found>" and is never retried blind. Then
 #       at most one entry is tried, the first due one in order (open Sooners
 #       through bin/fm-moves.sh pick --no-record, then oldest refusal): a room
 #       wait (full, unknown) is due only on a root room sample newer than the
@@ -54,23 +65,34 @@
 #       another reason (an account under its floor, a tracking home's release
 #       choices) after ten times that; a held or blocked backlog item is skipped and says so;
 #       a room wait yields to an older one queued in another local home whose
-#       watcher beat in the last 45 seconds. An entry whose task holds the live
-#       review turn (bin/fm-review-turn-lib.sh) is due at once and yields to
-#       none, so the review starts inside its turn. An entry whose task already
+#       watcher beat in the last 45 seconds, unless that one is skipped or was
+#       already tried on the same sample. An entry whose task holds the live
+#       review turn (bin/fm-review-turn-lib.sh) is tried first and yields to
+#       none, so the review starts inside its turn. A sample time that is
+#       missing its window or lies in the future is never the watermark. An entry whose task already
 #       has its record (started by a launch outside the queue) moves to done/. The try claims the entry
-#       (state=starting, claim_pid) and runs bin/fm-spawn.sh with the recorded
-#       arguments, bounded by FM_START_QUEUE_SPAWN_SECS (900); the spawn
-#       rechecks room, authorization, holds, priority and review turns under
-#       its own locks. Exit 0 moves the entry to done/ and queues one
+#       (state=starting, claim_pid) and starts its run detached (`run`), so a
+#       slow start never holds the tick; --wait stays until that run ends. The
+#       run executes bin/fm-spawn.sh with the recorded arguments, bounded by
+#       FM_START_QUEUE_SPAWN_SECS (900); the spawn rechecks room,
+#       authorization, holds, priority (`ahead`) and review turns under its
+#       own locks. Exit 0 moves the entry to done/ and queues one
 #       `check: queued-start <task> started` wake so firstmate confirms the
 #       worker; exit 75 queues it again with the new reason; a refusal only
 #       because another spawn holds this home's task set or the project's
-#       worktree-pool lock queues it again to wait out that lock; any other exit
+#       worktree-pool lock, or because the item was held or blocked while it
+#       waited, queues it again; any other exit
 #       marks it failed with the spawn's last error line and queues one
 #       `check: queued-start <task> failed: <fact>` wake. While room waits are
 #       queued and the root sample is older than its window plus 10 seconds,
 #       the tick starts the one sampler (bin/fm-capacity.sh --sample-cpu, which
 #       never runs two).
+#   fm-start-queue.sh run <task> <sample-at>
+#       One claimed entry's start and outcome (the tick starts it).
+#   fm-start-queue.sh ahead <task>
+#       For bin/fm-spawn.sh under the lane admission lock: prints the entry
+#       that should start before <task> (the review turn's holder, then the
+#       tick's order, or an older wait in another home) and exits 0, or exits 1.
 #   fm-start-queue.sh list
 #       Each entry, one key=value line per field, entries separated by a blank line.
 #   fm-start-queue.sh drop <task>
@@ -380,10 +402,11 @@ reconcile() {  # <entry-file> <now>
 
 # The queued entries in the order they are tried: open Sooners first (per
 # project, bin/fm-moves.sh pick --no-record), then the oldest refusal.
-ordered() {
+ordered() {  # [<task> to include whatever its state]
   local f rows ranked project specs first
   rows=$(for f in "$Q"/*.entry; do
-    [ -f "$f" ] && [ "$(get "$f" state)" = queued ] || continue
+    [ -f "$f" ] || continue
+    [ "$(get "$f" state)" = queued ] || [ "$(get "$f" task)" = "${1:-}" ] || continue
     printf '%s\t%s\t%s\n' "$(get "$f" first_refused_at)" "$(get "$f" spec)" "$f"
   done | sort -n)
   [ -n "$rows" ] || return 0
@@ -621,7 +644,7 @@ cmd_tick() {
   done < <(
     # The live review turn's holder goes first: its turn is short.
     [ -z "$turn_task" ] || printf '%s\n' "$Q/$turn_task.entry"
-    ordered | { [ -z "$turn_task" ] && cat || grep -vxF "$Q/$turn_task.entry"; })
+    if [ -z "$turn_task" ]; then ordered; else ordered | grep -vxF "$Q/$turn_task.entry"; fi)
   sampler_if_needed "$room_waits" "$sat"
   # --wait: stay until the run this pass started has recorded its outcome.
   if [ "$wait" = 1 ] && [ -n "$RUN_PID" ]; then
@@ -650,7 +673,7 @@ cmd_ahead() {  # <task>
     [ -z "$(get "$f" skip)" ] && [ ! -d "$Q/$t.claim" ] || continue
     is_due "$f" "$(get "$f" reason_kind)" "$sat" "$now" || continue
     printf '%s\n' "$t"; exit 0
-  done < <(ordered)
+  done < <(ordered "$task")
   case "$(get "$Q/$task.entry" reason_kind)" in
     full|unknown)
       if yields_to_older "$task" "$(get "$Q/$task.entry" first_refused_at)" "$sat"; then
