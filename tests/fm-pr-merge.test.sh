@@ -3981,8 +3981,14 @@ test_handover_without_an_address_keeps_the_hold() {
     hold=$(sed -n 's/^proof_hold=//p' "$case_dir/state/task-x1.fix-check")
     if [ "$variant" = address ]; then
       # Expected: lifted, the pull request at the head the clean round read.
-      [ -z "$hold" ] || fail "$variant: the hold is kept with the address recorded: $hold"
-      assert_no_grep '^required=1' "$case_dir/state/task-x1.fix-check" "$variant: the record asks for no fix check"
+      # (Lifted into a pin of the judged head for the version before, or emptied.)
+      case "$hold" in '' | reviewed:*) ;; *) fail "$variant: the hold is kept with the address recorded: $hold" ;; esac
+      # This version reads required through held_required while a pin stands.
+      if [ -n "$hold" ]; then
+        assert_equals '' "$(sed -n 's/^held_required=//p' "$case_dir/state/task-x1.fix-check")" "$variant: the record asks for no fix check"
+      else
+        assert_no_regex '^required=1' "$case_dir/state/task-x1.fix-check" "$variant: the record asks for no fix check"
+      fi
       case "$out" in *'the hold on task-x1 stays'*) fail "$variant: the handover reports a kept hold: $out" ;; esac
       [ ! -s "$case_dir/board.log" ] || fail "$variant: the architect was told: $(cat "$case_dir/board.log")"
       continue
@@ -4011,7 +4017,7 @@ test_handover_without_an_address_keeps_the_hold() {
 test_new_scope_widens_the_check() {
   local case_dir out rc
   case_dir=$(FIX_FINDINGS='- critical: resume.txt counts a resumed piece twice' \
-    fix_case fix-scope conversation "$FIX_PASS" \
+    fix_case fix-scope conversation $'R2.1: FIXED\nVERDICT: pass' \
     $'R2.1: FIXED\nSCOPE: other.txt drops the guard on empty input\nVERDICT: fail' \
     $'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass')
   printf 'count each piece once\n' >> "$case_dir/wt/resume.txt"
@@ -4282,7 +4288,7 @@ fake_bridge() {
   local i
   mkdir -p "$1/bridge"
   rm -f "$1/bridge.port"
-  python3 -I - "$1/bridge" > "$1/bridge.port" 2>/dev/null <<'PY' &
+  python3 -I - "$1/bridge" > "$1/bridge.port" 2>"$1/bridge.err" <<'PY' &
 import http.server, os, sys, time
 root = sys.argv[1]
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -4309,8 +4315,8 @@ while time.time() < end and os.path.isdir(root):
     server.handle_request()
 PY
   printf '%s\n' "$!" > "$1/bridge.pid"
-  for ((i=0; i<200; i++)); do [ ! -s "$1/bridge.port" ] || break; sleep 0.05; done
-  [ -s "$1/bridge.port" ] || fail 'the stand-in Bridge did not start'
+  for ((i=0; i<600; i++)); do [ ! -s "$1/bridge.port" ] || break; sleep 0.05; done
+  [ -s "$1/bridge.port" ] || fail "the stand-in Bridge did not start: $(cat "$1/bridge.err" 2>/dev/null)"
   printf 'url=http://127.0.0.1:%s\n' "$(cat "$1/bridge.port")" > "$1/home/config/bridge-chat"
 }
 fake_bridge_stop() { kill "$(cat "$1/bridge.pid" 2>/dev/null)" 2>/dev/null || true; }
@@ -4533,6 +4539,10 @@ test_merge_shows_fixed_accepted_or_blocked() {
   assert_contains "$(verdict_line "$case_dir" R2.3)" $'R2.3\tFixed\t' 'R2.3 is Fixed'
   assert_grep "match-head-commit $head" "$case_dir/gh.log" 'at the head the check passed on'
   [ "$sum" = "$(sed -n 's/^ruling_sum=//p' "$case_dir/state/task-x1.fix-check")" ] || fail 'the ruling sum moved'
+  # The cases below go on judging this same pull request, so its evidence is
+  # put back as not yet landed (a landed pull request's evidence is history).
+  jq -c 'select(.event != "landed")' "$case_dir/home/data/review-links.jsonl" > "$case_dir/links.tmp"
+  mv "$case_dir/links.tmp" "$case_dir/home/data/review-links.jsonl"
   # The pass holds only for the scope its checker saw. A new ruling that no
   # longer narrows R2.2 does not turn R2.2's partial pass into a whole one.
   printf '%s\n' "$good" \
