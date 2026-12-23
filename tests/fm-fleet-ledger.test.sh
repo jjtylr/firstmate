@@ -638,7 +638,7 @@ review_link_case() {  # <name> <builder>... (each gets a task record)
   cat > "$FAKEBIN/gh" <<SH
 #!/usr/bin/env bash
 case "\$*" in
-  "pr view https://github.com/acme/sample/pull/31 --json headRefName,headRefOid "*) printf 'fm/build-1\t%s\n' "$REVIEW_HEAD" ;;
+  "pr view https://github.com/acme/sample/pull/31 --json headRefName,headRefOid,isCrossRepository "*) printf 'fm/build-1\t%s\tfalse\n' "$REVIEW_HEAD" ;;
   *"--json body"*) printf 'Closes #7\n' ;;
   *) exit 1 ;;
 esac

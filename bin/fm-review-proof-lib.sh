@@ -143,17 +143,32 @@ _fm_rp_repo() {
 }
 
 # _fm_rp_forge_head <pr-url>: print "<branch>\t<full sha>" read from the forge.
+# FM_RP_FORGE_CROSS is left as the forge's isCrossRepository for it: true
+# when the head branch lives in another repository (a fork), false when in
+# the pull request's own, empty when the forge did not say; and
+# FM_RP_FORGE_OUT as what it printed, for a caller that ran it without a
+# subshell to keep both.
 _fm_rp_forge_head() {
   local out
+  FM_RP_FORGE_CROSS='' FM_RP_FORGE_OUT=''
   if declare -F fm_run_timed >/dev/null; then
-    out=$(fm_run_timed "${FM_REVIEW_PROOF_GH_SECS:-30}" gh pr view "$1" --json headRefName,headRefOid --jq '[.headRefName, .headRefOid] | @tsv' 2>/dev/null) || return 1
+    out=$(fm_run_timed "${FM_REVIEW_PROOF_GH_SECS:-30}" gh pr view "$1" --json headRefName,headRefOid,isCrossRepository --jq '[.headRefName, .headRefOid, (.isCrossRepository | tostring)] | @tsv' 2>/dev/null) || return 1
   else
-    out=$(gh pr view "$1" --json headRefName,headRefOid --jq '[.headRefName, .headRefOid] | @tsv' 2>/dev/null) || return 1
+    out=$(gh pr view "$1" --json headRefName,headRefOid,isCrossRepository --jq '[.headRefName, .headRefOid, (.isCrossRepository | tostring)] | @tsv' 2>/dev/null) || return 1
   fi
   [[ "$out" != *$'\n'* && "$out" == *$'\t'* ]] || return 1
+  case "$out" in *$'\t'*$'\t'*) FM_RP_FORGE_CROSS=${out##*$'\t'}; out=${out%$'\t'*} ;; esac
+  case "$FM_RP_FORGE_CROSS" in true|false|'') ;; *) FM_RP_FORGE_CROSS= ;; esac
   printf '%s' "${out#*$'\t'}" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' || return 1
   [ -n "${out%%$'\t'*}" ] || return 1
+  FM_RP_FORGE_OUT=$out
   printf '%s\n' "$out"
+}
+
+# _fm_rp_spec_key <spec>: a spec as owner/repo#n, from that form or the
+# issue's URL; anything else as it is.
+_fm_rp_spec_key() {
+  printf '%s\n' "$1" | sed -E 's#^https://github\.com/([^/]+/[^/]+)/issues/([0-9]+).*$#\1\#\2#' | tr '[:upper:]' '[:lower:]'
 }
 
 # _fm_rp_candidates <state> <branch> <repo> <exclude-task>: the ship tasks of
@@ -281,15 +296,26 @@ fm_review_link_resolve() {
     else
       why="no task $of in this home"
     fi
-  elif ! forge=$(_fm_rp_forge_head "$pr"); then
+  elif ! _fm_rp_forge_head "$pr" > /dev/null; then
     link=missing why="the head of $pr could not be read from the forge"
     builder=$hint cands=$hint
   else
+    forge=$FM_RP_FORGE_OUT
     branch=${forge%%$'\t'*} head=${forge#*$'\t'}
     repo=$(_fm_rp_repo "$pr")
     cands=$(_fm_rp_candidates "$state" "$branch" "$repo" "$rtask")
     n=$(printf '%s' "$cands" | grep -c .)
-    if [ "$n" -gt 1 ]; then
+    if [ -z "$hint" ] && [ "$n" = 1 ] && [ "$FM_RP_FORGE_CROSS" != false ]; then
+      # A branch name proves the build only for a head in the pull
+      # request's own repository: a fork's branch of the same name, or a
+      # forge that does not say, is attributed to no build here.
+      link=missing cands=''
+      why="$pr's head branch $branch is $([ "$FM_RP_FORGE_CROSS" = true ] && printf 'in a fork' || printf 'not shown to be in %s' "$repo"), so its name proves no build of this home"
+    elif [ -z "$hint" ] && [ "$n" = 1 ] && [ -n "$(_fm_rp_meta "$state/$cands.meta" pr)" ] && [ "$(_fm_rp_meta "$state/$cands.meta" pr)" != "$pr" ]; then
+      link=missing
+      why="the ship task on $pr's branch $branch, $cands, records another pull request ($(_fm_rp_meta "$state/$cands.meta" pr)), so the review is attributed to no build"
+      cands=''
+    elif [ "$n" -gt 1 ]; then
       # A task named in the brief never settles two builds on one branch.
       link=ambiguous why="$n ship tasks of this home are on $pr's branch $branch: $(printf '%s' "$cands" | paste -sd ' ' -)"
     elif [ -n "$hint" ] && ! printf '%s\n' "$cands" | grep -qxF "$hint"; then
@@ -308,8 +334,17 @@ fm_review_link_resolve() {
   if [ "$link" = proven ]; then
     why=$(fm_review_proof_independent "$state" "$data" "$builder" "$rtask" "$rh" "$rm") || link=not-independent
   fi
+  # The build's own spec is the authority: a review naming another spec is
+  # attributed to no build, and the spec its link carries is the build's.
+  if [ -n "$builder" ] && [ -f "$state/$builder.meta" ] && [ -n "$(_fm_rp_meta "$state/$builder.meta" spec)" ]; then
+    if [ -n "$spec" ] && [ "$(_fm_rp_spec_key "$spec")" != "$(_fm_rp_spec_key "$(_fm_rp_meta "$state/$builder.meta" spec)")" ]; then
+      link=missing why="the review names spec $spec, but $builder is the build of spec $(_fm_rp_meta "$state/$builder.meta" spec), so it is attributed to no build"
+      builder='' cands=''
+    else
+      spec=$(_fm_rp_meta "$state/$builder.meta" spec)
+    fi
+  fi
   if [ -n "$builder" ] && [ -f "$state/$builder.meta" ]; then
-    [ -n "$spec" ] || spec=$(_fm_rp_meta "$state/$builder.meta" spec)
     [ "$kind" != review ] || round=$(( $(_fm_rp_rounds "$data" "$builder") + 1 ))
   fi
   jq -cn --arg kind "$kind" --arg rtask "$rtask" --arg rh "$rh" --arg rm "$rm" --arg builder "$builder" \

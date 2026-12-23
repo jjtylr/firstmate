@@ -269,6 +269,10 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   `_fm_sr_ledger_checked` reports a failed write (`_fm_sr_ledger` keeps ignoring it for every other caller); the fix check writes `started` and `recorded` only after the ledger record was written; `_fm_fc_attempt_error` now also writes the attempt's `review.findings` with `--error <why>` (new option; to-fix counts every finding it was given); and `_fm_fc_ledger_recover`, at the start of each fix check, writes any earlier attempt's missing record from its link lines.
   Test: new `test_ledger_holds_one_pair_per_attempt` (a repeated `review.started`; an unusable answer's attempt; a failed `review.findings` write recovered once at the next check).
   Version before: the ledger gains an `error` member on some `review.findings` lines; the version before writes this ledger and never reads that member.
+- R1.10 (session 8, written, not yet run): `fm_review_link_resolve` now attributes a review found only by its pull request's branch name to that one ship task only when the forge shows the head in the pull request's own repository (`isCrossRepository` false, read with the head in `_fm_rp_forge_head`; a fork, or a forge that does not say, attributes it to no build) and that task records no other pull request; and the build's own spec wins over the review's: a review naming another spec is attributed to no build (link missing, no candidates, so no build is held and no build's architect is told).
+  Test stand-ins for the forge now print the third field (`tests/fm-pr-merge.test.sh`, false unless `github-cross-repo` says true; `tests/fm-fleet-ledger.test.sh`).
+  Test: new `test_a_fork_branch_proves_no_build` (through the merge check's re-proof: a fork's branch is not relinked to the build; the same review on the repository's own branch is).
+  `bin/fm-spawn.sh` is unchanged (ripplez #1289 edits it).
 
 ## Sessions
 

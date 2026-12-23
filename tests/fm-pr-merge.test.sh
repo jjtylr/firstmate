@@ -238,7 +238,10 @@ case "${1:-} ${2:-}" in
         ;;
       *headRefName,headRefOid*)
         [ -f "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch" ] || exit 1
-        printf '%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")"
+        # The third field is isCrossRepository: false unless the case says the
+        # head branch is in a fork (github-cross-repo).
+        printf '%s\t%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")" \
+          "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-cross-repo" 2>/dev/null || echo false)"
         exit 0
         ;;
       *headRefOid*)
@@ -3295,6 +3298,27 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
     esac
   done
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
+}
+
+# A branch name proves a build only for a head in the pull request's own
+# repository: a review of a pull request whose head is a fork's branch of the
+# same name is attributed to no build, even when one ship task here is on it.
+test_a_fork_branch_proves_no_build() {
+  local case_dir head variant rc
+  for variant in fork own; do
+    case_dir=$(review_link_case "fork-$variant")
+    head=$(cat "$case_dir/github-head")
+    [ "$variant" = own ] || printf 'true\n' > "$case_dir/github-cross-repo"
+    review_link_line "$case_dir" rev-1@s1 missing "$head" https://github.com/example/repo/pull/301
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "$variant: a review never handed over keeps the merge refused"
+    if [ "$variant" = fork ]; then
+      assert_equals 0 "$(jq -sc '[.[] | select(.event == "relinked")] | length' "$case_dir/home/data/review-links.jsonl")" "fork: the review is not relinked to the build on a fork's branch name"
+    else
+      assert_equals '"task-x1"' "$(jq -sc '[.[] | select(.event == "relinked")] | .[0].builder' "$case_dir/home/data/review-links.jsonl")" "own: the review is relinked to the build on its own repository's branch"
+    fi
+  done
+  pass "a fork's branch of the same name proves no build"
 }
 
 # Each fix-check attempt has one review.started and one review.findings in the
@@ -7760,6 +7784,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_a_fork_branch_proves_no_build
 test_ledger_holds_one_pair_per_attempt
 test_handover_resumes_and_replaces_without_an_extra_round
 test_check_scope_is_taken_before_it_starts
