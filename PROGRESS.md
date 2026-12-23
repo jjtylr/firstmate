@@ -103,7 +103,7 @@ Risk: none (tests and docs; the header edit changes no code).
 
 - [x] 1. One dated rule for every reader
 - [x] 2. Publish the rule for the Bridge
-- [ ] 3. Replay both sides of expiry
+- [x] 3. Replay both sides of expiry
 
 ## Item 1 as built (session 2)
 
@@ -140,11 +140,45 @@ Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 2
 
 Known for item 3: the base reader judges a picked account under its own `FM_CLAUDE_LIMITS_LINE` while a temporary rule is in force, so a rollback before expiry needs the hand-set line back (already in the item 3 plan).
 
+## Quick-check gaps
+
+- [x] G1. `test_the_rollout_rule_ends_on_29_december_at_19_30_utc` (`tests/fm-claude-limits.test.sh`) installs the rollout file with the approved values (`from=2026-12-22T00:00Z`, `until=2026-12-29T19:30Z`, `line=1`, `holds=no`) and proves it is in force at 19:29:59 UTC on 29 December 2026, the standing rule from 19:30:00 (and one second and one day later), across a fresh process, and never after a late install. Reading main's approved note is a rollout step, not code: the public repository must never parse that private note, so the code reads only `config/claude-limits-exception`; `docs/configuration.md` "Dated rule" now says the operator writes the file from the instruction approved at the time and nothing else is read for it, and the PR's rollout steps name the note as the source.
+- [x] G2. `test_a_dated_rule_lets_the_next_session_start_until_it_ends` (`tests/fm-session-runner.test.sh`) runs the real tick at 0.5% and a real runner pass: one minute before `until` the next session starts (one relaunch); at `until`, with no new tick, the same reading gives limits-wait. The replay (`test_replay_both_sides_of_the_rule_end_in_two_homes`) runs real fresh spawns (`bin/fm-spawn.sh`) at 0.5%, 8%, 14.9% and 15% on both sides: before `until` each goes on past the limits gate, from `until` each under 15% is deferred.
+- [x] G3. Both tests above check the wake queue at every point before `until`: no `account-low` wake (the one that asks for a card) and no `claude-limits` wake (the wait alert), no recorded notice, and no build marked as waiting; after `until` exactly one of each.
+- [x] G4. `test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry`: with the dated rule in force, a provider rate limit on both accounts is published as `rate-limited` with no percentage, the gate reads unknown (not room, not low), the next read keeps the normal 15-minute rhythm, two early ticks read nothing more, no wait notice is sent, and firstmate is told once; after `until` the same refusal beside a fresh 0.5% reading still decides nothing low.
+
+## Item 3 as built (session 4)
+
+What changed (tests and one doc sentence; no code):
+- `tests/fm-claude-limits.test.sh`: four new cases. The rollout rule's exact end (G1). A provider refusal under the rule (G4). Recovery after the end: fresh 8% and 0.5% are ok before `until` and low at it (one open notice), a missing then a refused reading in between give unknown and no notice, fresh 15% and 40% after the reset close the episode with one notice, and later ticks and a fresh process add none. The replay: two homes (`main`, `mate`) with the rollout file, the same clock at 19:29 UTC, 19:30 UTC and 19:31 UTC on 29 December 2026, fresh readings of 0.5%, 8%, 14.9% and exactly 15% on both accounts, and a reading three hours old; at each point the real tick, a real fresh Claude spawn, a real relaunch (both from the gate spy root, each reading the gate once), and the picked account's `fm-moves.sh floor` and `launch` must agree, the two homes must give the same answers, and the reader from before dated rules (ddcb2bdd) must give the same fleet answer on each record the tick wrote.
+- `tests/fm-session-runner.test.sh`: the runner case (G2, G3).
+- `docs/configuration.md` "Dated rule": one sentence on where the file comes from (G1).
+
+Decisions that differ from the plan, with reasons:
+- The replay lives in `tests/fm-claude-limits.test.sh`, not a new file: that file already has the real spawn and relaunch fixture (`start_home`, `run_start`) and the tick stand-ins, so a new file would copy them.
+- A spawn the gate lets go on is stopped by a full project capacity (`config/project-capacity` admits one worker, held by the recorded task) right after the gate: a whole launch through the stand-in terminal waits 60 seconds on its worktree check, which made the replay take about 15 minutes. The capacity deferral proves the spawn passed the limits gate and launches nothing.
+- A relaunch the gate lets go on then stops at the stand-in pane's composer check, after the gate; the case reads the gate verdict from the spy and the absence of the limits refusal.
+- No session runner header edit: the runner header already points at `bin/fm-claude-limits.sh` and the lib as the owners of the gate and rule, the same reason the spawn and control headers were left alone in item 1, and it keeps this branch off the header lines PR https://github.com/jjtylr/firstmate/pull/125 changes.
+- Main had not moved past this branch's base (ddcb2bdd) and PR 125 was still open, so there was nothing to merge in.
+
+Replay results (both homes identical; "went on" means past the limits gate):
+
+| Reading | 19:29 UTC | 19:30 UTC | 19:31 UTC |
+| --- | --- | --- | --- |
+| 0.5% fresh | went on, picked account goes, no notice | held: spawn deferred, relaunch refused, picked account waits, one alert and one account notice | held, no further notice |
+| 8% fresh | went on | held | held |
+| 14.9% fresh | went on | held | held |
+| 15% fresh | went on | went on | went on |
+| 0.5% three hours old | went on (unknown) | went on (unknown) | went on (unknown) |
+
+Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pass, 4 min 42 s); the two picked-account and dated-rule cases of `tests/fm-session-runner.test.sh` (pass, 12 s); `bin/fm-lint.sh` on both test files (clean). `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified, as it does for the `PROGRESS.md` main already tracks from earlier builds.
+
 ## Sessions
 
 - Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
 - Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
 - Session 3 (claude-opus-5-5, medium): built item 2; it passes its check.
+- Session 4 (claude-opus-5-5, medium): fixed quick-check gaps G1-G4 on item 1, built item 3; it passes its check.
 
 ## Last good commit
 

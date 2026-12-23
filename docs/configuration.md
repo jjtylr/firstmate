@@ -3120,6 +3120,7 @@ line=1
 holds=no
 ```
 
+The operator writes it from the instruction approved at the time; nothing else, such as a note or an environment variable, is read for the rule.
 `from` and `until` are UTC times, `line` is a percentage from 0 to 100 with at most one decimal, and `holds` says whether a reading under that line can hold a start.
 The file is read as data, never sourced or run; blank lines and `#` comments are allowed, and it may be at most 4096 bytes.
 It applies only while `from` is at or before now and `until` is after now, so at `until` the standing rule is back by itself, also after a restart, and a file whose `until` has passed is never applied, however late it is installed.

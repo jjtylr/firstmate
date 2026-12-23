@@ -1432,6 +1432,243 @@ test_an_older_reader_reads_a_new_record_unchanged() {
   pass "a record this version writes reads the same to the version before it, and an old record reads the same to this one"
 }
 
+# --- the replay across the rule's end -----------------------------------------
+# The rule a home installs at rollout (docs/configuration.md "Dated rule"):
+# below any reading, low allowance holds nothing until 29 December 2026 at
+# 19:30 UTC, and the standing 15% rule is back from that second on. The values
+# are the approved instruction's; the file the operator writes from it is the
+# one thing every reader consults.
+ROLLOUT_FROM=2026-12-22T00:00Z
+ROLLOUT_UNTIL=2026-12-29T19:30Z
+ROLLOUT_END=$(jq -rn '"2026-12-29T19:30:00Z" | fromdateiso8601')
+ROLLOUT_RESET=$((ROLLOUT_END + 2 * 86400))
+
+rollout_rule() {
+  printf '# the dated rule written at rollout\nfrom=%s\nuntil=%s\nline=1\nholds=no\n' "$ROLLOUT_FROM" "$ROLLOUT_UNTIL" > "$1/claude-limits-exception"
+}
+
+test_the_rollout_rule_ends_on_29_december_at_19_30_utc() {
+  local out t
+  new_home rollout-rule
+  rollout_rule "$H/config"
+  out=$(rule_of "$H" $((ROLLOUT_END - 1)))
+  assert_equals "temporary false 1 2026-12-29T19:30:00Z" "$(jq -r '"\(.kind) \(.holds) \(.line) \(.until)"' <<< "$out")" \
+    "one second before 19:30 UTC on 29 December no reading can hold a start"
+  for t in "$ROLLOUT_END" $((ROLLOUT_END + 1)) $((ROLLOUT_END + 86400)); do
+    out=$(rule_of "$H" "$t")
+    assert_equals "standing true 15 null" "$(jq -r '"\(.kind) \(.holds) \(.line) \(.error)"' <<< "$out")" "from 19:30 UTC the standing 15% rule is back ($t)"
+  done
+  # A restart is a fresh process reading the same file at the same clock.
+  assert_equals standing:15 "$(field key "$(bash -c '. "$1"; fm_claude_limits_rule "$2" "$3"' _ "$ROOT/bin/fm-claude-limits-lib.sh" "$H/config" "$ROLLOUT_END")")" \
+    "a restarted reader agrees at the expiry"
+  # Installed late, after it ended, the same file is never in force.
+  new_home rollout-late
+  rollout_rule "$H/config"
+  assert_equals standing:15 "$(field key "$(rule_of "$H" $((ROLLOUT_END + 60)))")" "the rule installed after its end is not reinstated"
+  pass "the rollout rule holds nothing until 29 December 2026 at 19:30 UTC, then the standing rule is back, across a restart and a late install"
+}
+
+# rate_limited <root>: the provider refuses that root's read, as quota-axi
+# reports a vendor rate limit (exit 1 with the state named).
+rate_limited() {
+  jq -n '{schemaVersion: 5, providers: [{provider: "claude",
+    state: {status: "rate_limited", error: "Claude quota endpoint rate limited"},
+    quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$1/quota.json"
+  : > "$1/exit-1"
+}
+
+test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry() {
+  local until=$((NOW + 3600))
+  new_home refusal
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  rate_limited "$A"
+  rate_limited "$B"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals unknown "$(gate_field state)" "a refused read is not room: the gate is unknown"
+  assert_equals "rate-limited null|rate-limited null" "$(jq -r '[.accounts[] | "\(.evidence) \(.remaining)"] | join("|")' "$H/state/claude-limits.json")" \
+    "each refused read is published as rate-limited, never as a percentage"
+  assert_equals "$((NOW + 900))" "$(gate_field next_check_at)" "the next read keeps the normal rhythm"
+  tick $((NOW + 60)) || fail "an early tick should run"
+  tick $((NOW + 600)) || fail "an early tick should run"
+  assert_equals 2 "$(read_count)" "no read is retried before the normal next check"
+  case "$(gate $((NOW + 60)))" in unknown*) ;; *) fail "the gate reads the refusal as unknown: $(gate $((NOW + 60)))" ;; esac
+  assert_equals 0 "$(notice_wakes)" "a refusal opens no wait and sends no wait notice"
+  assert_equals 1 "$(wake_count)" "firstmate is told once that the limits cannot be read"
+  # The same refusal beside a fresh 0.5% reading after the rule's end decides
+  # nothing low on its own: the refused account could be the roomier.
+  rm -f "$B/exit-1"
+  reading "$B" 0.5 "$SOON"
+  tick "$until" || fail "the tick after until should run"
+  assert_equals unknown "$(gate_field state)" "a refusal beside a fresh low reading is unknown after the rule's end"
+  case "$(gate "$until")" in unknown*) ;; *) fail "a start after the end is not held by a refusal: $(gate "$until")" ;; esac
+  assert_equals 0 "$(notice_wakes)" "still no wait notice"
+  pass "a provider refusal under the dated rule stays an unknown, unmeasured read with no retry before the normal next check, and never makes a wait"
+}
+
+test_recovery_after_the_rule_end_tells_once_per_episode() {
+  local until=$((NOW + 3600)) soon=$((NOW + 2 * 3600)) next
+  next=$((soon + 7 * 86400))
+  new_home recovery
+  exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+  reading "$A" 8 "$(iso "$soon")"
+  reading "$B" 0.5 "$(iso "$soon")"
+  tick $((until - 300)) || fail "the tick before until should run"
+  assert_equals ok "$(gate_field state)" "before the end fresh 8% and 0.5% are ok"
+  tick "$until" || fail "the tick at until should run"
+  assert_equals low "$(gate_field state)" "at the end the same readings are low"
+  assert_equals 1 "$(notice_wakes)" "one wait notice opens the episode"
+  # In between: one account's reading goes stale (no read), then a refused read.
+  rm -f "$A/quota.json"
+  tick $((until + 900)) || fail "the tick should run"
+  assert_equals unknown "$(gate_field state)" "a missing reading beside a low one is unknown, not low"
+  rate_limited "$A"
+  tick $((until + 1800)) || fail "the tick should run"
+  assert_equals 1 "$(notice_wakes)" "stale and refused reads add no notice"
+  # The reset passes and both accounts read fresh at or over 15%.
+  rm -f "$A/exit-1"
+  reading "$A" 15 "$(iso "$next")"
+  reading "$B" 40 "$(iso "$next")"
+  tick "$soon" || fail "the tick at the reset should run"
+  assert_equals ok "$(gate_field state)" "fresh readings at or over 15% after the reset are ok"
+  assert_equals 2 "$(notice_wakes)" "one close notice ends the episode"
+  tick $((soon + 900)) || fail "the next tick should run"
+  tick $((soon + 1800)) || fail "the next tick should run"
+  assert_equals go "$(bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"' _ "$ROOT/bin/fm-claude-limits-lib.sh" "$H/state" "$H/config" $((soon + 1800)))" \
+    "a restarted reader agrees"
+  assert_equals 2 "$(notice_wakes)" "later ticks and a restart add no notice"
+  assert_equals 1 "$(gate_field episode)" "it was one episode"
+  pass "after the rule's end, stale and refused reads make no wait and recovery tells once per episode"
+}
+
+# replay_home <name>: a start_home whose accounts a stand-in quota-axi reads
+# from each root's quota.json, with the rollout rule, and a spec whose account
+# move picked acct-b. Sets H.
+replay_home() {
+  start_home "$1"
+  cat > "$H/fakebin/quota-axi" <<'SH'
+#!/usr/bin/env bash
+[ -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/quota.json" ] || exit 1
+cat "$CLAUDE_CONFIG_DIR/quota.json"
+SH
+  chmod +x "$H/fakebin/quota-axi"
+  # The project admits one worker and task-r holds it, so a spawn the limits
+  # gate lets go on stops at the capacity check just after it (exit 75 with the
+  # capacity line), launching nothing.
+  printf 'project 1\n' > "$H/home/config/project-capacity"
+  rollout_rule "$H/home/config"
+  jq -n '{v: 1, order: {}, moves: [{id: "a", kind: "account", spec: "acme/widgets#42", project: "acme/widgets", state: "made", seq: 1, value: "acct-b"}]}' \
+    > "$H/home/state/moves.json"
+}
+
+# replay_tick <now>: the real tick of the replay home at <now>.
+replay_tick() {
+  HOME="$H/user-home" PATH="$H/fakebin:$PATH" FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" \
+    FM_CONFIG_OVERRIDE="$H/home/config" FM_DATA_OVERRIDE="$H/home/data" FM_BRIDGE_CHAT_NO_SPAWN=1 \
+    FM_CLAUDE_LIMITS_NOW="$1" "$TICK" tick
+}
+
+# replay_moves <now> <floor|launch>: the picked account's own answer, from the
+# real fm-moves.sh, as `wait` or `go`.
+replay_moves() {
+  local rc=0
+  if [ "$2" = floor ]; then
+    FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" FM_CONFIG_OVERRIDE="$H/home/config" FM_CLAUDE_LIMITS_NOW="$1" \
+      "$ROOT/bin/fm-moves.sh" floor 'acme/widgets#42' >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 0 ] && echo wait || echo go
+  else
+    FM_HOME="$H/home" FM_STATE_OVERRIDE="$H/home/state" FM_CONFIG_OVERRIDE="$H/home/config" FM_CLAUDE_LIMITS_NOW="$1" \
+      "$ROOT/bin/fm-moves.sh" launch 'acme/widgets#42' claude default acct-b >/dev/null 2>&1 || rc=$?
+    case "$rc" in 75) echo wait ;; 0) echo go ;; *) echo "error $rc" ;; esac
+  fi
+}
+
+# replay_starts <now> <n>: a fresh Claude spawn of task <n> and a relaunch of
+# task-r, each from the spy root at <now>. Prints `<spawn verdict>|<relaunch
+# verdict>` as each took it from its one fm_claude_limits_gate read, with
+# `waited` when the limits held it and `went-on` when they let it go on.
+replay_starts() {
+  local out rc spawn relaunch
+  mkdir -p "$H/home/data/$2"
+  cp "$H/home/data/task-l/brief.md" "$H/home/data/$2/brief.md"
+  : > "$H/gate.log"
+  rc=0
+  out=$(FM_CLAUDE_LIMITS_NOW=$1 run_start spawn "$2" "$H/project" --mode no-mistakes --yolo off --harness claude) || rc=$?
+  case "$rc:$out" in
+    75:*"deferred: Claude limits are low"*) spawn=waited ;;
+    *"Claude limits"*) spawn="odd: $out" ;;
+    75:*"deferred: project project admits 1 worker(s)"*) spawn=went-on ;;
+    *) spawn="failed: $out" ;;
+  esac
+  rc=0
+  out=$(FM_CLAUDE_LIMITS_NOW=$1 run_start control task-r relaunch --note "next session") || rc=$?
+  # A relaunch the gate lets go on is then stopped by the stand-in pane, whose
+  # composer cannot be proven empty; that refusal comes after the gate.
+  case "$rc:$out" in 1:*"refused: Claude limits are low"*) relaunch=waited ;; *"Claude limits"*) relaunch="odd: $out" ;; *) relaunch=went-on ;; esac
+  [ "$(wc -l < "$H/gate.log" | tr -d ' ')" = 2 ] || fail "the spawn and the relaunch should each read the gate once at $1: $(cat "$H/gate.log")"
+  printf '%s %s|%s %s\n' "$spawn" "$(sed -n 1p "$H/gate.log" | cut -f2 | cut -d' ' -f1)" "$relaunch" "$(sed -n 2p "$H/gate.log" | cut -f2 | cut -d' ' -f1)"
+}
+
+# The replay: two homes with the same rule, the same clock on each side of the
+# rule's end, fresh readings of 0.5%, 8%, 14.9% and exactly 15% on both
+# accounts, and a reading three hours old. At each clock it records the real
+# tick, a fresh Claude spawn, a relaunch, and the picked account's floor and
+# launch, and checks that they agree with each other and across the homes.
+test_replay_both_sides_of_the_rule_end_in_two_homes() {
+  local home pct t n=0 want starts tick_state wakes old answers='' main_answers=''
+  [ -s "$TMP_ROOT/old-reader.sh" ] || git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$TMP_ROOT/old-reader.sh" ||
+    fail "the older reader should be in the history"
+  for home in main mate; do
+    replay_home "replay-$home"
+    for pct in 0.5 8 14.9 15 old; do
+      rm -f "$H/home/state/claude-limits.json" "$H/home/state/.wake-queue" "$H/home/state/.wake-queue.seq" "$H/home/state/.account-low-told"
+      if [ "$pct" = old ]; then
+        reading "$H/acct-a" 0.5 "$(iso "$ROLLOUT_RESET")"
+        reading "$H/acct-b" 0.5 "$(iso "$ROLLOUT_RESET")"
+        replay_tick $((ROLLOUT_END - 60 - 3 * 3600)) || fail "the early tick should run"
+      else
+        reading "$H/acct-a" "$pct" "$(iso "$ROLLOUT_RESET")"
+        reading "$H/acct-b" "$pct" "$(iso "$ROLLOUT_RESET")"
+      fi
+      for t in $((ROLLOUT_END - 60)) "$ROLLOUT_END" $((ROLLOUT_END + 60)); do
+        n=$((n + 1))
+        [ "$pct" = old ] || replay_tick "$t" || fail "the $pct% tick at $t should run"
+        tick_state=$(jq -r .state "$H/home/state/claude-limits.json")
+        starts=$(replay_starts "$t" "task-$n")
+        if [ "$pct" = old ]; then
+          want="went-on unknown|went-on unknown go go"
+        elif [ "$t" -lt "$ROLLOUT_END" ] || [ "$pct" = 15 ]; then
+          want="went-on go|went-on go go go"
+        else
+          want="waited low|waited low wait wait"
+        fi
+        assert_equals "$want" "$starts $(replay_moves "$t" floor) $(replay_moves "$t" launch)" \
+          "$home home, $pct% at $(iso "$t"): the spawn, the relaunch and the picked account agree"
+        [ "$pct" = old ] || [ "$tick_state" = "$(case "$want" in waited*) echo low ;; *) echo ok ;; esac)" ] ||
+          fail "$home home, $pct% at $(iso "$t"): the tick recorded $tick_state"
+        wakes=$(cut -f5 "$H/home/state/.wake-queue" 2>/dev/null)
+        if [ "$t" -lt "$ROLLOUT_END" ] || [ "$pct" = 15 ] || [ "$pct" = old ]; then
+          assert_not_contains "$wakes" 'account-low' "$home home, $pct% at $(iso "$t"): no card is asked for the picked account"
+          assert_not_contains "$wakes" 'claude-limits' "$home home, $pct% at $(iso "$t"): no limits alert goes out"
+        else
+          assert_equals 1 "$(grep -c 'account-low' <<< "$wakes")" "$home home, $pct% at $(iso "$t"): the picked account is told of once"
+          assert_equals 1 "$(grep -Ec 'claude-limits:open:' "$H/home/state/.wake-queue")" "$home home, $pct% at $(iso "$t"): one wait alert in the episode"
+        fi
+        # Rollback: the reader before dated rules gives the fleet answer the
+        # new one gives, on the record the tick wrote at this clock.
+        if [ "$pct" != old ]; then
+          # shellcheck disable=SC2016 # the script expands its own arguments.
+          old=$(env -u FM_CLAUDE_LIMITS_LINE bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"' _ "$TMP_ROOT/old-reader.sh" "$H/home/state" "$H/home/config" "$t")
+          assert_equals "$(fm_claude_limits_gate "$H/home/state" "$H/home/config" "$t")" "$old" "$home home, $pct% at $(iso "$t"): the older reader agrees"
+        fi
+        answers="$answers$pct@$t=$starts;"
+      done
+    done
+    [ "$home" = main ] && n=0 && main_answers=$answers && answers=''
+  done
+  assert_equals "$main_answers" "$answers" "the two homes give the same answers at the same clock"
+  pass "on both sides of the rule's end, launch, relaunch, the tick and the picked account agree in two homes, and the older reader agrees with each record"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -1477,5 +1714,9 @@ test_a_faulty_rule_file_wakes_firstmate_once_per_content
 test_the_tick_publishes_the_rule_each_account_and_the_code
 test_each_evidence_class_is_told_apart_from_zero
 test_an_older_reader_reads_a_new_record_unchanged
+test_the_rollout_rule_ends_on_29_december_at_19_30_utc
+test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry
+test_recovery_after_the_rule_end_tells_once_per_episode
+test_replay_both_sides_of_the_rule_end_in_two_homes
 
 echo "# all fm-claude-limits tests passed"

@@ -2848,6 +2848,43 @@ test_a_picked_account_under_the_floor_holds_the_next_session() {
   pass 'a picked account under the start floor holds the next session and asks once'
 }
 
+# The dated rule (config/claude-limits-exception, docs/configuration.md "Dated
+# rule"), crossed by the real tick and a real pass: below 1% the next session
+# starts while the rule is in force, with no wait, mark or notice, and at its
+# until the standing 15% rule makes the same reading wait again.
+test_a_dated_rule_lets_the_next_session_start_until_it_ends() {
+  local until=$((T0 + HOUR + 1200)) t
+  for t in $((until - 60)) "$until"; do
+    reset
+    session_one
+    printf '%s\n' "$ACCOUNT" > "$CONFIG/claude-accounts"
+    printf 'from=%s\nuntil=%s\nline=1\nholds=no\n' "$(jq -rn --argjson t "$((T0 - 86400))" '$t | todate')" \
+      "$(jq -rn --argjson t "$until" '$t | todate')" > "$CONFIG/claude-limits-exception"
+    printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
+    jq -n '{v: 1, order: {}, moves: [{id: "a", kind: "account", spec: "acme/widgets#42", project: "acme/widgets", state: "made", seq: 1, value: "claude"}]}' > "$STATE/moves.json"
+    rm -f "$STATE/.account-low-told"
+    : > "$CALLS"
+    limits_tick $((until - 300)) 0.5 || fail 'the gate tick should run'
+    FM_TEST_NEXT_START=$t
+    if [ "$t" -lt "$until" ]; then
+      assert_equals ok "$(jq -r .state "$STATE/claude-limits.json")" 'a fresh 0.5% under the dated rule is recorded ok'
+      assert_equals relaunched "$(FM_CLAUDE_LIMITS_NOW=$t run_task "$t")" 'below 1% the next session starts while the dated rule is in force'
+      assert_equals 1 "$(relaunches)" 'exactly one relaunch'
+      assert_equals '' "$(find "$STATE/claude-limits-blocked" -type f 2>/dev/null)" 'no build is marked as waiting'
+      assert_not_contains "$(wakes)" 'account-low' 'no card is asked for the picked account'
+      assert_not_contains "$(wakes)" 'claude-limits' 'no limits alert goes out'
+      assert_equals null "$(jq -r .notice "$STATE/claude-limits.json")" 'and no notice is recorded'
+    else
+      assert_equals limits-wait "$(FM_CLAUDE_LIMITS_NOW=$t run_task "$t")" 'at until the standing rule makes the same reading wait, before any new tick'
+      assert_equals 0 "$(relaunches)" 'no session starts'
+      [ -f "$STATE/claude-limits-blocked/w1" ] || fail 'the waiting build is marked for the notice'
+      assert_equals 1 "$(wakes | grep -c 'account claude has 0.5% of its week left, under the 15%')" 'the picked account is told of once, under the standing line'
+    fi
+  done
+  rm -f "$CONFIG/claude-limits-exception" "$STATE/moves.json" "$STATE/.account-low-told"
+  pass 'a dated rule lets the next session start below 1% until it ends, and at its until the standing 15% rule waits again'
+}
+
 test_light_critical_fix_is_checked_after_round_one() {
   local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nVERDICT: pass'
   export FM_TEST_WORKTREE=$WORKTREE
@@ -4493,6 +4530,7 @@ test_one_session_spec_gives_one_set_of_instructions
 test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
 test_limits_wait_at_an_item_boundary
 test_a_picked_account_under_the_floor_holds_the_next_session
+test_a_dated_rule_lets_the_next_session_start_until_it_ends
 test_light_critical_fix_is_checked_after_round_one
 test_limits_wait_at_a_review_handoff
 test_limits_wait_at_a_fix_check_handoff
