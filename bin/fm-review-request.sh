@@ -279,16 +279,19 @@ rr_view() {  # <record>
   esac
 }
 
-# Send one notice of the record's current occurrence. Its text is fixed when
-# first sent; each attempt is counted first. After MAX_SENDS failed attempts
+# Send one notice of the record's current occurrence (or of <occurrence>). Its
+# text is fixed when first sent; each attempt is counted first, and a scan
+# pass tries each notice at most once. After MAX_SENDS failed attempts
 # one check wake names it, and only a retry notice is tried again. The caller
 # holds the key's lock and delivery is on.
-rr_send() {  # <record> <name> <target> <body> [retry]
+rr_send() {  # <record> <name> <target> <body> [retry] [<occurrence>]
   local rec=$1 name=$2 target=$3 body=$4 retry=${5:-} key occ n attempts rc=0 snap tmp id
   key=${rec##*/}
-  occ=$(rr_occ "$rec")
+  occ=${6:-$(rr_occ "$rec")}
   n="o${occ}_$name"
   [ -z "$(rr_f "$rec" "${n}_sent_at")" ] || return 0
+  # One attempt per notice per pass, however many steps of the pass reach it.
+  [ -z "${RR_PASS_START:-}" ] || [ "$(rr_num "$rec" "${n}_tried_at")" != "$RR_PASS_START" ] || return 0
   attempts=$(rr_num "$rec" "${n}_attempts")
   attempts=${attempts:-0}
   if [ "$attempts" -ge "$MAX_SENDS" ]; then
@@ -305,7 +308,7 @@ rr_send() {  # <record> <name> <target> <body> [retry]
     { printf '%s' "$body" > "$tmp" && mv -f -- "$tmp" "$snap"; } || { rm -f -- "$tmp"; return 0; }
   fi
   body=$(cat "$snap")
-  fm_rr_set "$rec" "${n}_attempts=$((attempts + 1))" || return 0
+  fm_rr_set "$rec" "${n}_attempts=$((attempts + 1))" ${RR_PASS_START:+"${n}_tried_at=$RR_PASS_START"} || return 0
   if [ "$occ" = 1 ]; then id=$(rr_id "$key" "$name"); else id=$(rr_id "$key" "$occ-$name"); fi
   FM_HOME="$FM_HOME" "$SEND" "$target" --fire-and-forget "$id" "$body" > /dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -315,21 +318,58 @@ rr_send() {  # <record> <name> <target> <body> [retry]
   fi
 }
 
-# The stop notices of a withdrawn request, to both mates when it had been sent
-# or claimed. Retried on later passes like any notice. Lock held.
-rr_withdraw_notices() {  # <record>
-  local rec=$1 key body attempts
-  [ "$RR_DELIVER" = on ] && [ "$(rr_f "$rec" phase)" = withdrawn ] || return 0
-  # A request already marked needs no stop notice when its pull request moves on.
-  [ "$(rr_f "$rec" withdrawn_from)" != marked ] || return 0
+# 0 when the current occurrence, withdrawn, owes its mates a stop notice: it
+# had been sent or claimed, and was not already marked (a marked request needs
+# no stop notice when its pull request moves on).
+rr_stop_owed() {  # <record>
+  local rec=$1 attempts
+  [ "$(rr_f "$rec" phase)" = withdrawn ] && [ "$(rr_f "$rec" withdrawn_from)" != marked ] || return 1
   attempts=$(rr_num "$rec" delivery_attempts)
-  [ "${attempts:-0}" -gt 0 ] || [ -n "$(rr_f "$rec" claim_task)" ] || return 0
-  key=${rec##*/}
+  [ "${attempts:-0}" -gt 0 ] || [ -n "$(rr_f "$rec" claim_task)" ]
+}
+
+# The fixed text of the current occurrence's stop notices, written once.
+rr_stop_text() {  # <record>
+  local rec=$1 occ name snap tmp body
+  occ=$(rr_occ "$rec")
   body=$(printf 'Review request %s is withdrawn: %s\nPull request: %s\nHead: %s\nRequested by: %s (task %s); reviewed by: %s\nNo reviewer is started for this head now; a review already running is no longer needed for it.' \
-    "$key" "$(rr_f "$rec" withdrawn_reason)" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" \
+    "${rec##*/}" "$(rr_f "$rec" withdrawn_reason)" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" \
     "$(rr_f "$rec" requester)" "$(rr_f "$rec" requester_task)" "$(rr_f "$rec" reviewer)")
-  rr_send "$rec" reviewer_withdrawn "$(rr_f "$rec" reviewer)" "$body"
-  rr_send "$rec" requester_withdrawn "$(rr_f "$rec" requester)" "$body"
+  mkdir -p "$rec.d" || return 1
+  for name in reviewer_withdrawn requester_withdrawn; do
+    snap="$rec.d/$occ-$name"
+    [ ! -f "$snap" ] || continue
+    tmp=$(mktemp "$rec.d/.new.XXXXXX") || return 1
+    { printf '%s' "$body" > "$tmp" && mv -f -- "$tmp" "$snap"; } || { rm -f -- "$tmp"; return 1; }
+  done
+}
+
+# 0 when the <occurrence>'s stop notice <name> is settled: sent, or given up
+# on and reported.
+rr_stop_settled() {  # <record> <occurrence> <name>
+  [ -n "$(rr_f "$1" "o$2_$3_sent_at")" ] || [ -n "$(rr_f "$1" "o$2_$3_escalated")" ]
+}
+
+# The stop notices of a withdrawn request, to both mates when it had been sent
+# or claimed, and those an earlier occurrence still owes (stop_owed lists
+# them; a request reopened on its head keeps owing the stop it could not
+# send). Retried on later passes like any notice. Lock held.
+rr_withdraw_notices() {  # <record>
+  local rec=$1 occ owed left='' o
+  [ "$RR_DELIVER" = on ] || return 0
+  owed=$(rr_f "$rec" stop_owed)
+  for o in $owed; do
+    rr_send "$rec" reviewer_withdrawn "$(rr_f "$rec" reviewer)" '' '' "$o"
+    rr_send "$rec" requester_withdrawn "$(rr_f "$rec" requester)" '' '' "$o"
+    rr_stop_settled "$rec" "$o" reviewer_withdrawn && rr_stop_settled "$rec" "$o" requester_withdrawn \
+      || left="$left${left:+ }$o"
+  done
+  [ "$left" = "$owed" ] || fm_rr_set "$rec" "stop_owed=$left" || true
+  rr_stop_owed "$rec" || return 0
+  rr_stop_text "$rec" || return 0
+  occ=$(rr_occ "$rec")
+  rr_send "$rec" reviewer_withdrawn "$(rr_f "$rec" reviewer)" '' '' "$occ"
+  rr_send "$rec" requester_withdrawn "$(rr_f "$rec" requester)" '' '' "$occ"
 }
 
 rr_withdraw() {  # <record> <reason>
@@ -347,7 +387,7 @@ rr_withdraw() {  # <record> <reason>
 # Create the request for the ready task just checked, or open a new
 # occurrence of a withdrawn one on the same head.
 rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <key>
-  local key=$8 rec now occ
+  local key=$8 rec now occ owed
   rec="$RR_DIR/$key"
   fm_rr_lock "$STATE" "$key" || return 0
   now=$(rr_now)
@@ -359,7 +399,13 @@ rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <
       && rr_log "$rec" requested "found ready" || true
   elif [ "$(fm_rr_get "$rec" phase 2>/dev/null)" = withdrawn ]; then
     occ=$(rr_occ "$rec")
-    fm_rr_set "$rec" phase=requested "phase_at=$now" "occurrence=$((occ + 1))" "opened_at=$now" \
+    owed=$(rr_f "$rec" stop_owed)
+    # A stop this occurrence still owes stays owed after the request reopens.
+    if rr_stop_owed "$rec" && rr_stop_text "$rec" \
+      && ! { rr_stop_settled "$rec" "$occ" reviewer_withdrawn && rr_stop_settled "$rec" "$occ" requester_withdrawn; }; then
+      owed="$owed${owed:+ }$occ"
+    fi
+    fm_rr_set "$rec" phase=requested "phase_at=$now" "occurrence=$((occ + 1))" "opened_at=$now" "stop_owed=$owed" \
       "requester_task=$7" "ready_at=${FM_RR_READY_AT:-$now}" withdrawn_reason= withdrawn_from= missing_proof= \
       delivery_attempts=0 last_send_at= delivered_at= escalated_stall= stall= claim_task= claimed_at= \
       adopted= ambiguous= picked_up_at= capacity_at= reviewer_started_at= verdict= verdict_at= \
@@ -635,6 +681,8 @@ rr_process_task() {  # <requester> <reviewer> <repo> <review> <guard> <login> <r
       if [ -f "$rec" ] && rr_open "$rec" && fm_rr_lock "$STATE" "$key"; then
         rr_derive "$rec" "$rvhome"
         if [ "$RR_DELIVER" = on ]; then
+          # A stop an earlier occurrence still owes goes before the new request.
+          rr_withdraw_notices "$rec"
           rr_deliver "$rec"
           rr_notify "$rec"
         fi
@@ -698,13 +746,18 @@ rr_scan() {
   [ "$budget" -gt 0 ] || budget=1
   start=$(date +%s)
   deadline=$((start + budget))
+  RR_PASS_START=$start$$
   # No forge reads: stop notices still owed, and requests whose task is gone.
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     if rr_open "$rec"; then
       home=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" requester)") || continue
-      [ -f "$home/state/$(rr_f "$rec" requester_task).meta" ] \
-        || rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
+      if [ ! -f "$home/state/$(rr_f "$rec" requester_task).meta" ]; then
+        rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
+      elif [ "$RR_DELIVER" = on ] && [ -n "$(rr_f "$rec" stop_owed)" ] && fm_rr_lock "$STATE" "${rec##*/}"; then
+        rr_withdraw_notices "$rec"
+        fm_rr_unlock "$STATE" "${rec##*/}" || true
+      fi
     elif [ "$RR_DELIVER" = on ] && fm_rr_lock "$STATE" "${rec##*/}"; then
       rr_withdraw_notices "$rec"
       fm_rr_unlock "$STATE" "${rec##*/}" || true

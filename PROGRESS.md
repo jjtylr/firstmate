@@ -54,6 +54,8 @@ Decisions that hold across items:
 - **Automatic delivery is off unless `config/review-route` has `deliver on`.**
   Off still records and keeps every request.
   With no route file, the admission check refuses nothing and writes nothing.
+- **Each notice is tried at most once per scan pass**, and a stop notice an occurrence could not send stays listed in `stop_owed` after the head reopens.
+  Reason: the pass that reopens a head used to spend the old stop's retries and then forget it (fix check F1.3).
 - **Delivery reuses `bin/fm-send.sh --fire-and-forget`** with a delivery id fixed for the key and occurrence and a text fixed when first sent, so a resend lands on the record already in the inbox.
 - **Shared view through each mate's existing inbox.**
   Each phase is sent to both mates with the same head, owner, times and next action; `show` prints the same view.
@@ -140,7 +142,7 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 
 - [x] F1.1. readiness accepts only a guard that waits for the mark or fails on it; an absent guard or one failing with no mark is skipped and shown
 - [x] F1.2. a keyed reviewer start must name the request's own pull request
-- [ ] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
+- [x] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
 - [ ] F1.4. the withdrawal and send prepass keeps within the scan's budget
 - [ ] F1.5. a failed forge read clears the shown verdict
 - [ ] F1.6. with no route the spawn gate refuses nothing, even a brief naming several requests

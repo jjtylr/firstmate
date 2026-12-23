@@ -177,7 +177,25 @@ test_withdrawal_notice_retried() {
   ! bodies "$c" rv | grep -qF "is withdrawn" || fail "the failed stop notice reached the inbox"
   scan "$c" || fail "scan failed"
   assert_contains "$(bodies "$c" rv)" "Review request ${rec##*/} is withdrawn" "the stop notice is retried and lands"
-  pass "a withdrawal notice whose send fails is retried on the next pass"
+
+  # The stop fails again on the pass that reopens the same head: it stays owed.
+  c=$(make_case withdraw-retry-reopen)
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  pr_json OPEN true "$HEAD_A" > "$c/forge/pr-7.json"
+  send=$(failing_send "$c")
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$send" || fail "scan failed"
+  pr_json OPEN false "$HEAD_A" > "$c/forge/pr-7.json"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$send" || fail "scan failed"
+  [ "$(field "$rec" occurrence)" = 2 ] || fail "the ready head did not reopen the request"
+  [ "$(field "$rec" stop_owed)" = 1 ] || fail "the first occurrence's unsent stop was not kept owed"
+  ! bodies "$c" rv | grep -qF "is withdrawn" || fail "the failed stop notice reached the inbox"
+  scan "$c" || fail "scan failed"
+  [ "$(bodies "$c" rv | grep -cF "Review request ${rec##*/} is withdrawn")" = 1 ] || fail "the owed stop was not sent once after the reopen"
+  [ -z "$(field "$rec" stop_owed)" ] || fail "a sent stop stayed owed"
+  scan "$c" || fail "scan failed"
+  [ "$(bodies "$c" rv | grep -cF "Review request ${rec##*/} is withdrawn")" = 1 ] || fail "the stop was sent again"
+  pass "a withdrawal notice whose send fails is retried on the next pass, also after its head reopens"
 }
 
 # Readiness: the guard decides a review is required, the mark alone proves it,

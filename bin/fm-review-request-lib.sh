@@ -33,8 +33,9 @@
 #   withdrawn_from missing_proof claim_task claimed_at adopted ambiguous picked_up_at
 #   capacity_at reviewer_started_at launched checked_at mark_state mark_head
 #   mark_ref verdict verdict_at verdict_ref guard_state guard_told guard_seq
-#   stall, plus o<occurrence>_<notice>_attempts, _sent_at and _escalated for
-#   each notice (see bin/fm-review-request.sh).
+#   stall stop_owed, plus o<occurrence>_<notice>_attempts, _sent_at and
+#   _escalated for each notice (see bin/fm-review-request.sh). stop_owed lists
+#   the earlier occurrences whose stop notices are still to be sent.
 # Times are Unix seconds. phase is one of requested, picked-up,
 # waiting-capacity, reviewer-started, changes-needed, marked, withdrawn; scan
 # derives it from facts on every pass and records it only for display, timing
