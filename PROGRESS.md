@@ -348,6 +348,14 @@ Item 6, as built (session 8):
 - Pull request (direct-PR, ready, not draft): what this is and what changed in plain words; PR 128 and PR 132 as the starting point and why each stopped; what was carried over from PR 132 and rerun here; the old and new comparison; the two critical sequences and finding 3 with their before and after results; the rollback proof; the suites and lint at the final head; `Closes jjtylr/ripplez#1269`.
   Public repository: neutral names only, no private project details, machine names or people.
 
+Delivery, as done (session 8, continued on firstmate's instruction):
+- origin/main moved during the session (PR 134, cleanup library, its test, one `docs/configuration.md` paragraph); merged at 77a5afb0 with no conflict and nothing this build touches.
+- Matching check: no pairing by summary, store tail, floor or time is left. The branch acknowledgement consumes only granted rows a named report id covers whole (`fm_wake_report_covered_rows_locked`, re-read after the lock drop); a saved outcome is found only by its exact `[report=<id>]` tag (`fm_wake_report_outcome`), which no other wake text may contain; Pi's replay-only acceptance reads `bound` (cover lines by id). The one summary comparison left (`sameOutcome` in the Pi extension) is main's display de-duplication, not a binding.
+- Suites at 9feb31cc (test host, bash 5.3.20, history bundle with the job; log `s8/final-run2.log`): 14 of the 15 files pass whole (526 cases, no skips). `tests/fm-polytoken-harness.test.sh`: its three local-HTTP-stub cases fail on that host the same way on main (`s8/final-polytoken-run3.log`, `s8/s8-diag.sh` output); its other 27 cases pass (`s8/final-polytoken-rest.log`).
+- Lint: one full run exceeded 45 minutes; the full canonical set then ran in six partitions (`s8/final-lint-p1..6.log`), and the 11 changed files not linted clean there were linted by explicit path at 0db36a4e, `lint rc=0` (`s8/last-lint2.log`). Fixed in this build's test lines: a quoted `done`, an `if` for a two-step fixture, exemption comments on intended word splits (`--report` pairs, a report example's fields, a stub's literal `$1`). Remaining findings are in files this branch does not change and match main. Partition 5 timed out after `tests/fm-daemon.test.sh` alone took 24 minutes under memory pressure. No `actionlint` on the host, so workflow lint did not run (no workflow changed).
+- Fails first at 195e4e89 (`s8/last-run1.log`): both critical first cases and finding 3 fail at 875718f9 and pass here; both changed-fact cases pass at both. `tests/fm-wake-report-id.test.sh` whole passes at 195e4e89.
+- Comparison not rerun (memory pressure on the host, firstmate's instruction to go straight on to the pull request): since its run at 407b152d only the republish rule and main's cleanup library changed, which no example uses.
+
 ## Decisions
 
 Decisions with their reasons are written beside each item above; add each new one there when building, and what was tried and failed under the item's session below.
@@ -406,8 +414,8 @@ Rerun at the final head if code changes after this.
 - Session 5 (claude-opus-5-5 medium): closed quick-check gaps G1-G4 in item 1; built item 3; it passes (see "Item 3, as built").
 - Session 6 (claude-opus-5-5 medium): closed quick-check gaps G5-G8 in item 2; built item 4; it passes (see "Item 4, as built").
 - Session 7 (claude-opus-5-5 medium): closed quick-check gaps G9-G11 in item 3; built item 5; it passes (see "Item 5, as built").
-- Session 8 (claude-opus-5-5 medium): built item 6; it passes (see "Item 6, as built").
+- Session 8 (claude-opus-5-5 medium): built item 6; it passes (see "Item 6, as built"); then, on firstmate's instruction, the Delivery section (see "Delivery, as done").
 
 ## Last good commit
 
-The commit carrying this line: items 1-6 pass, quick-check gaps G1-G11 closed; next is Delivery.
+The commit carrying this line: items 1-6 pass, quick-check gaps G1-G11 closed, Delivery done; the pull request is open.
