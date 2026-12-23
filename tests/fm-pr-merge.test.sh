@@ -3916,6 +3916,14 @@ test_merge_shows_fixed_accepted_or_blocked() {
   sed -i.bak 's/the sweep leaks a handle/the sweep leaks a handle and a socket/' "$case_dir/home/data/task-x1/review-2.md"
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear after the findings changed: $out"
   assert_contains "$out" $'R2.3\tBlocked\tthe round'"'"'s findings changed after the check that passed at' 'a pass of other findings is Blocked'
+  # Nor does a pass that recorded no scope at all (its findings line as an
+  # earlier version wrote it, with only the answer's checksum).
+  cp "$case_dir/home/data/task-x1/review-2.md.bak" "$case_dir/home/data/task-x1/review-2.md"
+  fix_runner "$case_dir" proof task-x1 >/dev/null 2>&1 || fail 'the restored findings and ruling do not clear again'
+  jq -c 'select(.event == "findings")' "$case_dir/home/data/review-links.jsonl" | tail -n 1 \
+    | jq -c 'del(.findings_sum, .ruling_sum, .checked, .reviews)' >> "$case_dir/home/data/review-links.jsonl"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear for a pass with no scope: $out"
+  assert_contains "$out" $'R2.3\tBlocked\tthe pass at '"$head"' records no scope' 'a pass with no recorded scope is Blocked'
   fake_bridge_stop "$case_dir"
 
   # A ruling with no authority still narrows the check, as before, but its

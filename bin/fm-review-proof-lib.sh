@@ -876,20 +876,20 @@ _fm_rp_pass_why() {
   [ -n "$sum" ] || { printf 'the pass at %s has no answer checksum recorded\n' "$ahead"; return 0; }
   [ -f "$file" ] && [ "$(_fm_rp_sha256 "$file")" = "$sum" ] \
     || { printf 'the answer data/%s/fix-check/%s.answer.md is not the one firstmate recorded\n' "$id" "$n"; return 0; }
-  # The pass holds only for the scope its checker saw: the same findings, and
-  # the same ruling narrowing them (or none), as now.
-  if [ "$(jq -r '.findings | has("findings_sum")' <<< "$a")" = true ]; then
-    [ "$(jq -r '.findings.findings_sum' <<< "$a")" = "$(_fm_rp_findings_sum "$data" "$id" "$(jq -r .round <<< "$a")")" ] \
-      || { printf "scope: the round's findings changed after the check that passed at %s\n" "$ahead"; return 0; }
-    [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$data" "$id")" ] \
-      || { printf 'scope: the ruling that narrows the check changed after the check that passed at %s; check again\n' "$ahead"; return 0; }
-  fi
-  if [ "$(jq -r '.findings | has("reviews")' <<< "$a")" = true ]; then
-    [ "$(jq -r '.findings.reviews' <<< "$a")" = "$(fm_review_proof_review_set "$data" "$id")" ] \
-      || { printf 'scope: a review of the build was asked for after the check that passed at %s (%s); its findings must be handed over and checked\n' "$ahead" "$(fm_review_proof_review_set "$data" "$id")"; return 0; }
-  fi
-  sum=$(jq -r '.findings.prompt_sum // ""' <<< "$a")
-  [ -z "$sum" ] || [ "$(_fm_rp_sha256 "$data/$id/fix-check/$n.prompt.md")" = "$sum" ] \
+  # The pass holds only for the scope its checker saw: the same findings, the
+  # same ruling narrowing them (or none), the same reviews of the build, and
+  # the prompt it answered. A pass that recorded none of these (one from
+  # before they were kept) is not proven for any scope: check again.
+  [ "$(jq -r '.findings | has("findings_sum") and has("ruling_sum") and has("reviews") and has("checked") and ((.prompt_sum // "") != "")' <<< "$a")" = true ] \
+    || { printf 'scope: the pass at %s records no scope (the findings, ruling, reviews and prompt it judged); check again\n' "$ahead"; return 0; }
+  [ "$(jq -r '.findings.findings_sum' <<< "$a")" = "$(_fm_rp_findings_sum "$data" "$id" "$(jq -r .round <<< "$a")")" ] \
+    || { printf "scope: the round's findings changed after the check that passed at %s\n" "$ahead"; return 0; }
+  [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$data" "$id")" ] \
+    || { printf 'scope: the ruling that narrows the check changed after the check that passed at %s; check again\n' "$ahead"; return 0; }
+  [ "$(jq -r '.findings.reviews' <<< "$a")" = "$(fm_review_proof_review_set "$data" "$id")" ] \
+    || { printf 'scope: a review of the build was asked for after the check that passed at %s (%s); its findings must be handed over and checked\n' "$ahead" "$(fm_review_proof_review_set "$data" "$id")"; return 0; }
+  sum=$(jq -r '.findings.prompt_sum' <<< "$a")
+  [ "$(_fm_rp_sha256 "$data/$id/fix-check/$n.prompt.md")" = "$sum" ] \
     || { printf 'the prompt data/%s/fix-check/%s.prompt.md is not the one the answer was given to\n' "$id" "$n"; return 0; }
   [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] \
     || { printf "the fix-check record does not hold the pass for %s\n" "$head"; return 0; }
