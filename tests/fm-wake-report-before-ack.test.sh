@@ -75,6 +75,14 @@ test_acknowledgement_without_a_saved_report_keeps_the_alert() {
 
   out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha is healthy" 2>&1) \
     || fail "the report failed: $out"
+  # Before the acknowledgement: the verdict is in the durable store, and that
+  # exact alert (its whole queued row) is bound to it.
+  [ "$(jq -c '[.seq, .task, .verdict, .summary]' "$dir/state/branch-outcomes.jsonl")" = '[1,"alpha","routine","alpha is healthy"]' ] \
+    || fail "the saved verdict is not in the store as reported: $(cat "$dir/state/branch-outcomes.jsonl")"
+  [ "$(awk -F '\t' '{ print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 }' "$dir/state/.wake-queue")" \
+    = "$(awk -F '\t' '$1 == "fm-wake-row-outcome-v1" && $7 == 1 && $8 == "alpha" { print $3 "\t" $2 "\t" $4 "\t" $5 "\t" $6 }' "$dir/state/.wake-row-outcomes")" ] \
+    || fail "the saved verdict is not bound to the exact queued alert: $(cat "$dir/state/.wake-row-outcomes")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the report itself must not clear the alert"
   rc=0
   out=$(branch_drain_and_ack "$dir") || rc=$?
   expect_code 0 "$rc" "the acknowledgement after a saved report must succeed: $out"
@@ -136,6 +144,9 @@ test_a_stale_grant_binds_nothing() {
   dir=$(make_case stale-grant)
   append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
   grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/branch.err")
   # A new owner takes supervision; the old turn's record still names g1.
   FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "fixture: re-activation failed"
   FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 1=alpha || fail "fixture: re-publication failed"
@@ -149,8 +160,12 @@ test_a_stale_grant_binds_nothing() {
   FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover g1 "$seq" alpha 1 2>/dev/null || rc=$?
   expect_code 1 "$rc" "binding under a stale grant must be refused"
   [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "a stale grant bound an alert"
+  rc=0
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $ACK_ARGS 2> "$dir/ack.err" || rc=$?
+  expect_code 1 "$rc" "the old turn's acknowledgement under a stale grant must be refused"
   [ "$(queued_seqs "$dir")" = 1 ] || fail "a stale grant let its alert clear"
-  pass "a stale grant refuses the report and the binding, and its alert stays pending"
+  pass "a stale grant refuses the report, the binding and the acknowledgement, and its alert stays pending"
 }
 
 test_an_alert_arriving_after_the_grant_survives() {
@@ -326,6 +341,98 @@ test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row() {
   pass "a branch acknowledgement consumes nothing under another grant, and only the whole rows it read as bound"
 }
 
+# A report whose verdict is saved but whose binding then fails: the report
+# says so and not to report again, the alert stays queued until the
+# acknowledgement, which finishes the binding and consumes the alert once.
+test_a_failure_after_the_save_keeps_the_alert_until_the_binding() {
+  local dir out rc=0 root
+  dir=$(make_case bind-fails)
+  root="$dir/root"
+  mkdir -p "$root"
+  cp -R "$ROOT/bin" "$root/bin" || fail "fixture: copying the scripts failed"
+  # The copy's grant script fails only the binding step.
+  mv "$root/bin/fm-wake-grant.sh" "$root/bin/fm-wake-grant-real.sh" || fail "fixture: wrapping failed"
+  # shellcheck disable=SC2016 # Expanded by the wrapper.
+  printf '#!/usr/bin/env bash\n[ "$1" != cover ] || { echo "binding failed (fixture)" >&2; exit 1; }\nexec "${0%%/*}/fm-wake-grant-real.sh" "$@"\n' \
+    > "$root/bin/fm-wake-grant.sh" || fail "fixture: wrapping failed"
+  chmod +x "$root/bin/fm-wake-grant.sh" || fail "fixture: wrapping failed"
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=g1.1 \
+    "$root/bin/fm-branch-report.sh" --task alpha --verdict routine --summary "alpha handled" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a report whose binding failed must say so"
+  assert_contains "$out" "do not report it again" "the failure must tell the branch not to report again"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the verdict must stay saved"
+  ! grep -q '^fm-wake-row-outcome-v1' "$dir/state/.wake-row-outcomes" 2>/dev/null || fail "fixture: the binding must have failed"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert left the queue before its binding"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "the saved verdict must be recognised before acknowledging"
+  expect_code 0 "$rc" "the acknowledgement must finish the binding and consume the alert: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the alert stayed queued"
+  [ "$(store_rows "$dir")" = 1 ] || fail "finishing the binding must not save a second verdict"
+  pass "a failure after the save keeps the alert queued until the acknowledgement finishes the binding, once"
+}
+
+# The existing guards still refuse: a report from a shell that is not the
+# branch, or from a turn that is over; an acknowledgement with the wrong
+# recovery generation; a grant over rows main already claimed; and a branch
+# action on a task main holds the lease for (nothing is recorded or cleared).
+test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse() {
+  local dir out rc=0 sequence
+  dir=$(make_case existing-checks)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=main FM_BRANCH_REPORT_TURN=g1.1 \
+    "$REPORT" --task alpha --verdict routine --summary "from main" >/dev/null 2>&1 || rc=$?
+  expect_code 3 "$rc" "a report from an actor that is not the branch must be refused"
+  rc=0
+  report "$dir" g0 --task alpha --verdict routine --summary "from an old turn" >/dev/null 2>&1 || rc=$?
+  expect_code 3 "$rc" "a report from a turn that is over must be refused"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a refused report was saved"
+
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" >/dev/null || fail "the report failed"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) .*/\1/p' "$dir/branch.err")
+  # Recovery: consuming a reported row is bound to its sequence, and retiring
+  # the recovery episode to its generation, so a wrong generation consumes
+  # the reported alert but leaves the episode pending.
+  cp "$dir/state/.watcher-down" "$dir/marker.before" || fail "fixture: no recovery episode"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" \
+    --recovery-generation not-the-generation > /dev/null 2> "$dir/ack.err" || rc=$?
+  expect_code 0 "$rc" "the reported alert's acknowledgement must succeed"
+  assert_contains "$(cat "$dir/ack.err")" "a newer recovery episode is pending" "a wrong generation must not retire the episode"
+  cmp -s "$dir/marker.before" "$dir/state/.watcher-down" || fail "a wrong recovery generation retired the recovery episode"
+  append_wake "$dir/state" signal alpha.status "signal: alpha again" || fail "append failed"
+  grant_turn "$dir" g2 alpha 0 2=alpha
+
+  # Lease: main holds alpha's lease, so the branch's action on alpha is
+  # refused before anything is recorded against its alert.
+  printf '%s\n' "$$" > "$dir/state/.lock"
+  FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" FM_SUPERVISION_ACTOR=main FM_LEASE_HOLDER_PID=$$ \
+    "$ROOT/bin/fm-lease.sh" claim alpha >/dev/null 2>&1 || fail "fixture: main's lease claim failed"
+  rc=0
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" FM_SUPERVISION_ACTOR=branch FM_LEASE_HOLDER_PID=$$ \
+    bash -c '. "$1/bin/fm-lease-lib.sh" && fm_lease_guard alpha "steer (fm-send)"' guard "$ROOT" 2>&1) || rc=$?
+  expect_code 6 "$rc" "a branch action on a task main holds must be refused: $out"
+  ! grep -q '^fm-wake-row-acted-v1' "$dir/state/.wake-row-outcomes" 2>/dev/null || fail "a refused action was recorded"
+  # Claim: main already holds a row, so a branch grant over it is refused.
+  append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
+  printf '3\n' > "$dir/state/.main-eligible-rows"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g3 || fail "fixture: activation failed"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g3 3=beta 2>/dev/null || rc=$?
+  expect_code 3 "$rc" "a grant over a row main claimed must be refused"
+  rm -f "$dir/state/.main-eligible-rows"
+
+  [ "$(queued_seqs "$dir")" = "2 3" ] || fail "refused attempts changed the queue: $(queued_seqs "$dir")"
+  pass "the existing claim, lease, actor, turn and recovery checks still refuse, and refused attempts save or clear nothing"
+}
+
 test_acknowledgement_without_a_saved_report_keeps_the_alert
 test_one_report_clears_only_the_alerts_it_names
 test_a_failed_report_leaves_its_alert_pending
@@ -336,3 +443,5 @@ test_main_drain_and_acknowledgement_keep_their_meaning
 test_cleanup_keeps_a_granted_alert_until_it_is_reported
 test_an_unscoped_grant_still_binds_only_the_reported_task
 test_an_acknowledgement_is_bound_to_its_grant_and_each_whole_row
+test_a_failure_after_the_save_keeps_the_alert_until_the_binding
+test_the_existing_claim_lease_actor_turn_and_recovery_checks_still_refuse
