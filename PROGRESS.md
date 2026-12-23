@@ -3,7 +3,7 @@
 Spec: jjtylr/ripplez#1289, "Firstmate: start a released build once when its Mac has room".
 Branch: `fm/ripplez-1289-start-when-room`.
 Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1289`.
-Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1289-start-when-room/`, never into the worktree.
+Proof and scratch output go to the task folder outside the repository, never into the worktree.
 Build shape: session by session (vital).
 Session 1 planned; sessions 2-5 each build one item, in order 1, 2, 3, 4.
 Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium (no range, so no Size or Model lines).
@@ -24,12 +24,12 @@ Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium (no range, so no
   So when the spec is tracked in one home and built in another, the choices never reach the builder; a mate copied them by hand, and two handoffs took 117 and 121 seconds after Release.
 - `bin/fm-spawn.sh` gate order for a fresh ship or scout: dispatch-record match, moves launch (around line 3690), Claude limits gate, project capacity, lane capacity under the machine-wide lane admission lock `<root>/state/.lane-admission.lock` with review turns (around lines 4840-5000), then the fresh spec copy (`fm_spec_snapshot_start`, refuses a missing `build` label) and the backlog transition, which refuses a held or blocked item; the lane lock is held through metadata publication.
   Every capacity refusal exits 75 with "dispatch it again", and nothing remembers to: a model turn has to retry at a later heartbeat, or a local retry script does.
-- `bin/fm-capacity.sh` (fixed cap with `min-cpu-idle`, `min-mem-free`, `max-load1`, `admit-spawns`, the setting X uses) reads the processor-idle reading from each home's own `state/.cpu-idle` (`idle= secs= at=`), taken by `--sample-cpu` under that home's own `state/.cpu-idle-sampler.lock`.
-  Four homes on X therefore keep four readings of the same Mac taken at different minutes (31.12%, 44.70%, 24.82% and a stale 43.33% were seen), and can disagree whether the Mac is full.
+- `bin/fm-capacity.sh` (fixed cap with `min-cpu-idle`, `min-mem-free`, `max-load1`, `admit-spawns`, the setting the shared build Mac uses) reads the processor-idle reading from each home's own `state/.cpu-idle` (`idle= secs= at=`), taken by `--sample-cpu` under that home's own `state/.cpu-idle-sampler.lock`.
+  Four homes on the shared build Mac therefore keep four readings of the same Mac taken at different minutes (31.12%, 44.70%, 24.82% and a stale 43.33% were seen), and can disagree whether the Mac is full.
   Memory (`kern.memorystatus_level` on Darwin, MemAvailable/MemTotal on Linux) and load (`vm.loadavg` 1-minute) are read live at each verdict; an unknown memory or load reading adds no constraint today, so an unknown reading can admit.
 - Review turns (`bin/fm-review-turn-lib.sh`, root home `config/review-turns`) already give a waiting review one turn and send `check: review-turn-retry` wakes; they classify only measured pressure as machine-full (`fm_review_turn_pressure`).
 - The watcher polls every 15 s (`FM_POLL`), publishes `state/lane-capacity.json` at most every 30 s and runs the review-turn retry scan; it only queues wakes for the model and never spawns.
-- Opz's watch publishes each Mac's minute record on the Bridge (cores in use over 1 and 5 minutes, 60-minute peak, free GB, pressure, swapping); its `where.py` answers "unknown" for every kind of work until per-Mac limits exist after 24 Dec 19:00Z.
+- The machine monitor publishes each Mac's minute record (cores in use over 1 and 5 minutes, 60-minute peak, free GB, pressure, swapping); its placement reader answers "unknown" for every kind of work until per-Mac limits exist after 24 Dec 19:00Z.
   Per main's correction on the issue, item 2 keeps firstmate's own reading and its limits (25% idle, 20% free memory, load under 48) and the PR explains the difference.
 - Open PRs beside this one: https://github.com/jjtylr/firstmate/pull/124 (hold note, captain hold, holds refresh, inbox, configuration doc), https://github.com/jjtylr/firstmate/pull/125 (fix check, fleet ledger, pr-merge, review proof, session runner, fm-spawn.sh +126 -17, configuration doc), https://github.com/jjtylr/firstmate/pull/128 (wake drain, wake grant, wake lib, brief, classify, fleet ledger, fm-spawn.sh +16 -7).
   This build edits `bin/fm-spawn.sh`, `bin/fm-watch.sh`, `bin/fm-moves.sh`, `bin/fm-capacity.sh` and `docs/configuration.md`; keep those edits in small, separate hunks, and merge the default branch in before the PR opens.
@@ -99,9 +99,9 @@ Approach:
   `next_check_at` is the sample time plus the window plus a few seconds when the decision is not room.
   Older readers ignore the new member.
 - Per-project limits (`config/project-capacity`) and per-home lane caps stay separate from room and keep their own refusal words.
-- Opz's minute readings are not reused, because the measures differ: firstmate's start limit is the share of processor time idle over one 60 s `top -l 2` window, `kern.memorystatus_level` as percent free, and the 1-minute load average, while Opz's record gives cores in use averaged over 1 and 5 minutes, a 60-minute peak, free GB, pressure and swapping.
-  The difference is stated once in the `fm-capacity.sh` header and in docs/configuration.md "Lane capacity", and the published `room.opz` says firstmate's start did not read it.
-  A hard "no" from Opz's reader is not honoured by firstmate's start, which reads no network service; firstmate's own memory and load readings are its check, and the existing `pressure-file` key remains the way to feed a local beat in.
+- the machine monitor's minute readings are not reused, because the measures differ: firstmate's start limit is the share of processor time idle over one 60 s `top -l 2` window, `kern.memorystatus_level` as percent free, and the 1-minute load average, while the machine monitor's record gives cores in use averaged over 1 and 5 minutes, a 60-minute peak, free GB, pressure and swapping.
+  The difference is stated once in the `fm-capacity.sh` header and in docs/configuration.md "Lane capacity", and the published `room.opz` (since renamed `room.monitor`) says firstmate's start did not read it.
+  A hard "no" from the machine monitor's reader is not honoured by firstmate's start, which reads no network service; firstmate's own memory and load readings are its check, and the existing `pressure-file` key remains the way to feed a local beat in.
   The PR says this plainly.
 
 Decisions and reasons:
@@ -148,7 +148,7 @@ Approach:
 - Timings printed by the test, each measured separately from the records: release to receipt (reservation `delivered.receipt_at` minus the label read), time truly blocked for room (`blocked_full_s`, apart from `blocked_unknown_s`), and fresh room to start (`room_seen_at` to the record's spawn time).
 - Mixed versions and rollback: run the previous version's `fm-moves.sh`, `fm-capacity.sh` and `fm-spawn.sh` (from `git show <base>:<file>` into a temp root) against records the new version wrote (`state/moves.json` with `reservations`, `accepts` and `receipts`; the extended `.cpu-idle` line; `lane-capacity.json` with `room`; `state/start-queue/`), and show each reads them; a new tracking home with an old building home marks the delivery `not-received`; a new building home with an old tracking home refuses to launch with "no receipt".
 - Retiring local retry scripts: a stand-in retry loop running `fm-spawn.sh` beside the queue starts nothing twice; docs/configuration.md says the queue replaces such scripts and how to remove one (the live homes' scripts are retired by firstmate after the merge, out of scope here).
-- Docs: docs/configuration.md "Bridge move notes" (reservations, delivery, receipts), "Lane capacity" (one root sample, unknown, `room`, Opz difference), a new short "Start queue" section, plus script headers; `bin/fm-doc-audience-check.sh` and `bin/fm-lint.sh` on the changed files.
+- Docs: docs/configuration.md "Bridge move notes" (reservations, delivery, receipts), "Lane capacity" (one root sample, unknown, `room`, monitor difference), a new short "Start queue" section, plus script headers; `bin/fm-doc-audience-check.sh` and `bin/fm-lint.sh` on the changed files.
 - The next ordinary handoff after install is checked live by firstmate after the merge, separately from this proof.
 
 Decisions and reasons:
@@ -246,8 +246,8 @@ Real faults the replay found, fixed (each with its own test in `tests/fm-start-q
 - A waiting review given the review turn was not tried until the next sample (a room wait that yields marks the sample used), so with real 60 s samples its 20 s turn expired; the turn's holder is now due at once and yields to none (`test_the_review_turn_holder_is_tried_at_once`).
 - A retry script left running can make a review's try inside its turn meet the project lock, which ends the turn (existing review-turn rule); docs/configuration.md "Start queue" now says so, which is the reason to retire such scripts.
 
-Passes: `tests/fm-start-when-room-replay.test.sh` (both tests, about five minutes) and `tests/fm-start-queue.test.sh` (18 tests), each run once on stojack through `bin/fm-offload.sh`; the one queue test that was then corrected (`test_a_started_task_is_not_queued_again`, which first wrote its stale entry into a folder that did not exist) passed again on its own; `bin/fm-lint.sh --fast` on every changed script and test is clean there.
-Tests no longer run on X (steer of 09:39Z, a production service missed requests while X was full); stojack runs use a copy made a Git repository of its own first, because the copy has no history and the self-repository publication gate cannot otherwise tell the test project from firstmate.
+Passes: `tests/fm-start-when-room-replay.test.sh` (both tests, about five minutes) and `tests/fm-start-queue.test.sh` (18 tests), each run once on the second build Mac through `bin/fm-offload.sh`; the one queue test that was then corrected (`test_a_started_task_is_not_queued_again`, which first wrote its stale entry into a folder that did not exist) passed again on its own; `bin/fm-lint.sh --fast` on every changed script and test is clean there.
+Tests no longer run on the shared build Mac (steer of 09:39Z, a production service missed requests while it was full); Runs there use a copy made a Git repository of its own first, because the copy has no history and the self-repository publication gate cannot otherwise tell the test project from firstmate.
 Measured in the passing replay (task folder `item4/replay-proof.txt`): release to receipt 21 s for each reserved spec (the forward reads an issue at most every 20 s); time truly blocked on a full Mac 91 s and 107 s, with 0 s on an unknown reading and 15 s and 0 s on other waits; fresh room to start 2 s and 7 s; 17 samples in all against 10 and 8 tries (5 of them each from the retry script), and the held build tried twice.
 Decisions, with reasons:
 - The retry script competes through refusal, restart and recovery but is retired before the review's opening: left running, it costs the review its turn (above), which is why the docs say to remove it.
