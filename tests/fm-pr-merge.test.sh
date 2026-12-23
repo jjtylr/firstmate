@@ -3517,30 +3517,46 @@ review_round_line() {
 }
 
 test_one_list_per_round() {
-  local case_dir out rc
+  local case_dir out rc inbox
   case_dir=$(review_link_case one-list)
   : > "$case_dir/home/config/fleet-ledger"
   review_round_line "$case_dir" rev-1@s1 1
   review_round_line "$case_dir" rev-2@s1 1
-  printf '%s\n' '- a log line is noisy' '- a name is unclear' > "$case_dir/findings.md"
-  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" 2>&1) && fail "two reviews of one round were handed over as if one"
-  assert_contains "$out" 'more than one review not yet handed over' 'two open reviews of a round are refused without naming them'
-  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 2>&1) && fail 'the latest review of the round was left out'
-  assert_contains "$out" 'the latest review of round 1 of task-x1 is rev-2@s1' 'naming only the earlier one is refused'
-  [ ! -e "$case_dir/home/data/task-x1/review-1.md" ] || fail 'a refused handover wrote a round'
-  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 --review rev-2 2>&1) || fail "the one list was not taken: $out"
-  assert_equals '[["rev-1@s1",1,"rev-2@s1"],["rev-2@s1",1,"rev-2@s1"]]' \
-    "$(jq -sc '[.[] | select(.event == "findings") | [.attempt, .round, .list]]' "$case_dir/home/data/review-links.jsonl")" \
-    'both reviews are closed by the one list'
-  assert_equals '[["rev-2@s1",["rev-1@s1"],2]]' \
-    "$(jq -sc '[.[] | select(.event == "review.findings") | [.attempt, .joined, .to_fix]]' "$case_dir/state/fleet-ledger.jsonl")" \
-    'one review.findings names the list and the review it joined'
-  # A review of round one that arrives after round one was handed over.
   review_round_line "$case_dir" rev-3@s1 1
-  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-3 2>&1) && fail "a late review opened a second list for its round: $out"
-  assert_contains "$out" 'judged round 1 of task-x1, which was already handed over from rev-1@s1, rev-2@s1' 'the late review is refused, naming the handover'
+  printf '%s\n' '- a log line is noisy' '- critical: a name hides a race' '- the retry has no limit' > "$case_dir/findings.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" 2>&1) && fail "three reviews of one round were handed over as if one"
+  assert_contains "$out" 'more than one review not yet handed over' 'open reviews of a round are refused without naming them'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-3 2>&1) && fail 'naming only the latest review left two out'
+  assert_contains "$out" 'also has review(s) rev-1@s1 rev-2@s1 not yet handed over' 'naming only the latest is refused, naming the others'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 --review rev-3 2>&1) && fail 'a review of the round was left out'
+  assert_contains "$out" 'also has review(s) rev-2@s1 not yet handed over' 'leaving any review out is refused'
+  [ ! -e "$case_dir/home/data/task-x1/review-1.md" ] || fail 'a refused handover wrote a round'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 --review rev-2 --review rev-3 2>&1) || fail "the one list was not taken: $out"
+  assert_equals '[["rev-1@s1",1,"rev-3@s1"],["rev-2@s1",1,"rev-3@s1"],["rev-3@s1",1,"rev-3@s1"]]' \
+    "$(jq -sc '[.[] | select(.event == "findings") | [.attempt, .round, .list]]' "$case_dir/home/data/review-links.jsonl")" \
+    'every review is closed by the one list'
+  assert_equals '[["rev-1@s1",null,"rev-3@s1",3],["rev-2@s1",null,"rev-3@s1",3],["rev-3@s1",["rev-1@s1","rev-2@s1"],"rev-3@s1",3]]' \
+    "$(jq -sc '[.[] | select(.event == "review.findings") | [.attempt, .joined, .list, .to_fix]]' "$case_dir/state/fleet-ledger.jsonl")" \
+    'one review.findings per review, the list naming the reviews it joined'
+  # The same builder receives the one list, with every finding, once.
+  inbox=$(find "$case_dir/state/task-x1.inbox" -maxdepth 1 -name '*.msg' | sort)
+  assert_equals 1 "$(printf '%s\n' "$inbox" | grep -c .)" 'one message to the builder'
+  out=$(cat "$inbox")
+  assert_contains "$out" 'Review round 1 of your build, one list from rev-1@s1 rev-2@s1 rev-3@s1' 'the message says it is one list from every review'
+  assert_contains "$out" '- [ ] R1.1. a log line is noisy' 'with the first finding'
+  assert_contains "$out" '- [ ] R1.2. critical: a name hides a race' 'the second'
+  assert_contains "$out" '- [ ] R1.3. the retry has no limit' 'and the third'
+  assert_equals "\"${inbox##*/}\"" "$(jq -sc '[.[] | select(.event == "findings") | .delivered] | unique | .[0]' "$case_dir/home/data/review-links.jsonl")" \
+    'the delivery is recorded with the handover'
+  # A review of round one that arrives after round one was handed over.
+  review_round_line "$case_dir" rev-4@s1 1
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-4 2>&1) && fail "a late review opened a second list for its round: $out"
+  assert_contains "$out" 'judged round 1 of task-x1, which was already handed over from rev-1@s1, rev-2@s1, rev-3@s1' 'the late review is refused, naming the handover'
   [ ! -e "$case_dir/home/data/task-x1/review-2.md" ] || fail 'the late review opened round two'
-  pass "a round's reviews go to the builder as one list, and a late review of a handed-over round is refused"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'the late review, never handed over, keeps the merge closed'
+  assert_grep 'review rev-4@s1 by rev-4: its findings of round 1 were never handed over' "$case_dir/merge.err" 'and an earlier review left without findings would too'
+  pass "a round's reviews go to the same builder as one delivered list naming every review, each review gets its own record, and a late review of a handed-over round is refused"
 }
 
 # Item 3 (bin/fm-review-proof-lib.sh "THE VERDICT"): the merge check shows each

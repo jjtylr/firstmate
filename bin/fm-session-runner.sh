@@ -46,10 +46,11 @@
 # one model up from the spec's builder, when the spec names one. A third round
 # is refused, and so is a second at the light review level (bin/fm-moves.sh level). It prints what it did and exits 1 with the reason when the round
 # cannot be taken. Any other finished ship build, spec build or not, takes the
-# same command: its round is recorded and its checklist written, and firstmate
-# sends that checklist to the worker. A round is one list: --review
-# <reviewer-task>, given once per review, names the reviews whose findings the
-# file holds, and must take in the round's latest; without it, the one review
+# same command: its round is recorded and its checklist written, and the
+# command delivers that checklist to the worker as one message in its steering
+# inbox. A round is one list: --review <reviewer-task>, given once per review,
+# names the reviews whose findings the file holds, and must name every review
+# of the round not yet handed over; without it, the one review
 # of that build and round whose findings are not yet handed over
 # (bin/fm-review-proof-lib.sh), and two or more such reviews are refused until
 # each is named. One review's findings are handed over once, and a review of a

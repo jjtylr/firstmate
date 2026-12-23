@@ -56,7 +56,7 @@
 #                      [--harness <harness>] [--model <model>]
 #   fm-fleet-ledger.sh review_findings <task> <round> <to-fix> <filed> <partial> [<at>]
 #                      [--kind <review|fix-check>] [--attempt <id>] [--head <sha>]
-#                      [--critical <n>] [--joined <attempt>,...]
+#                      [--critical <n>] [--joined <attempt>,...] [--list <attempt>]
 #   fm-fleet-ledger.sh waiting <task> <fm:name|bridge:ask:<id>> <on|clear>
 #                      [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]
 #
@@ -107,9 +107,12 @@
 # The optional review pairs (bin/fm-review-proof-lib.sh is their producer) add
 # the members kind, attempt, head, link and reviewer {harness, model} to
 # review.started, and kind, attempt, head, critical and joined (the other
-# reviews of the same round whose findings this one list holds) to
-# review.findings; a pair not given is left out. A review_findings of kind fix-check is the
-# verdict of one fix check: it opens and closes no review round.
+# reviews of the same round whose findings this one list holds) and list (the
+# review whose record stands for the round's one list) to review.findings; a
+# pair not given is left out. Each review of a round gets its own
+# review.findings; one whose list names another review, like a review_findings
+# of kind fix-check (the verdict of one fix check), opens and closes no review
+# round.
 # review_findings with something to fix saves the round in
 # state/.<task>.fleet-ledger-review; the next captured done line of that task
 # writes review.done and removes it. A round with nothing to fix is done at once.
@@ -135,7 +138,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> [--kind <k>] [--attempt <id>] [--head <sha>] [--link <l>] [--harness <h>] [--model <m>] | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] [--kind <k>] [--attempt <id>] [--head <sha>] [--critical <n>] [--joined <attempts>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> [--kind <k>] [--attempt <id>] [--head <sha>] [--link <l>] [--harness <h>] [--model <m>] | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] [--kind <k>] [--attempt <id>] [--head <sha>] [--critical <n>] [--joined <attempts>] [--list <attempt>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -186,6 +189,8 @@ launch_opts() {
 # object of the optional review members, and REVIEW_KIND.
 REVIEW_EXTRA='{}'
 REVIEW_KIND=review
+REVIEW_LIST=''
+REVIEW_ATTEMPT=''
 review_opts() {
   local allowed=$1 key
   shift
@@ -195,6 +200,8 @@ review_opts() {
     case " $allowed " in *" $key "*) ;; *) return 1 ;; esac
     case "$key" in
       kind) case "$2" in review|fix-check) REVIEW_KIND=$2 ;; *) return 1 ;; esac ;;
+      list) REVIEW_LIST=$2 ;;
+      attempt) REVIEW_ATTEMPT=$2 ;;
       link) case "$2" in proven|missing|ambiguous|not-independent) ;; *) return 1 ;; esac ;;
       head) case "$2" in *[!0-9a-f]*) return 1 ;; esac ;;
       critical) num_ok "$2" || return 1 ;;
@@ -273,9 +280,9 @@ case "$cmd" in
     if [ "$#" -ge 7 ] && [ "${7#--}" = "$7" ]; then
       num_ok "$7" || usage
       AT=$7
-      review_opts 'kind attempt head critical joined' "${@:8}" || usage
+      review_opts 'kind attempt head critical joined list' "${@:8}" || usage
     else
-      review_opts 'kind attempt head critical joined' "${@:7}" || usage
+      review_opts 'kind attempt head critical joined list' "${@:7}" || usage
     fi
     ;;
   waiting)
@@ -777,7 +784,7 @@ case "$cmd" in
     append review.findings "$2" "$AT" \
       '{round: ($round | tonumber), to_fix: ($fix | tonumber), filed: ($filed | tonumber), partial: ($partial | tonumber)} + $extra' \
       --arg round "$3" --arg fix "$4" --arg filed "$5" --arg partial "$6" --argjson extra "$REVIEW_EXTRA" || rc=1
-    if [ "$REVIEW_KIND" = fix-check ]; then
+    if [ "$REVIEW_KIND" = fix-check ] || { [ -n "$REVIEW_LIST" ] && [ "$REVIEW_LIST" != "$REVIEW_ATTEMPT" ]; }; then
       :
     elif [ "$4" -gt 0 ]; then
       printf '%s\n' "$3" > "$(review_path "$2")" || rc=1

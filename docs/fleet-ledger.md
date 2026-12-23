@@ -62,7 +62,7 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 | `build.step_up`    | `item`, `from`, `to`                                        | A stuck item, a review round, or a whole job moves up a model. |
 | `build.stopped`    | `reason`                                                    | A session-by-session build stops and starts no further session. |
 | `review.started`   | `of`, `pr`, `round`, and optionally `kind`, `attempt`, `head`, `link`, `reviewer` | A worker is launched to review a task or pull request, or a fix check starts. |
-| `review.findings`  | `round`, `to_fix`, `filed`, `partial`, and optionally `kind`, `attempt`, `head`, `critical`, `joined` | A review round's findings are handed to the build, or a fix check gives its verdict. |
+| `review.findings`  | `round`, `to_fix`, `filed`, `partial`, and optionally `kind`, `attempt`, `head`, `critical`, `joined`, `list` | A review round's findings are handed to the build, or a fix check gives its verdict. |
 | `review.done`      | `round`                                                     | The build reports that round's fixes done, or the round had nothing to fix. |
 
 `task.dispatched` members: `kind` is `ship`, `scout`, or `secondmate`; `project` is the project directory name, or `null` for a remote second mate; `harness` names the agent tool; `model` is the requested model, or `null` for the tool's default.
@@ -99,7 +99,7 @@ When the review is linked (`bin/fm-review-proof-lib.sh`), `of`, `pr` and `round`
 A fix check's `review.started` has the build as both `task` and `of`.
 Each attempt gets one `review.started`: a restart between a review's launch, or a fix check's link, and that record is repaired at the review's next relaunch or the check's next run, never written twice.
 `review.findings` and `review.done` are about the reviewed build's task.
-On `review.findings`, `attempt` and `head` name the review the findings came from, `joined` the round's other reviews whose findings the same one list holds, and `critical` counts the critical findings; one of `kind` `fix-check` is one check's verdict, with `to_fix` the findings still not fixed, and opens or closes no round.
+On `review.findings`, `attempt` and `head` name the review the findings came from, `list` the review whose record stands for the round's one list, `joined` (on that record) the round's other reviews whose findings the same list holds, and `critical` counts the critical findings; each review of a round gets its own record, and only the list's opens or closes the round; one of `kind` `fix-check` is one check's verdict, with `to_fix` the findings still not fixed, and opens or closes no round.
 `to_fix` is the number of findings the build must fix, `filed` the number filed as `bug` issues instead, and `partial` how many of `to_fix` are round one's fixes found only partly done.
 They are written when firstmate hands the round over with `bin/fm-session-runner.sh review`, which takes any finished ship build; findings sent to a worker only as a message are not recorded.
 

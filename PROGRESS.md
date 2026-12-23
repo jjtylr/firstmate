@@ -31,13 +31,13 @@ Findings: the task's private `review-1.md` (19, numbered as there).
 - [x] R1.6. No review without its link; old links reconciled
 - [x] R1.7. A failed launch cannot block a sound build
 - [x] R1.8. Unique, verified reviewer, build and head
-- [ ] R1.9. Every review joins one delivered list
+- [x] R1.9. Every review joins one delivered list
 - [x] R1.10. Restart-safe starts, rows and outcomes
 - [ ] R1.11. Widening covers newly required reviews
 - [x] R1.12. Escalation delivery is retried and reconciled
 - [x] R1.13. Authenticated architect route
 - [ ] R1.14. Missing test cases
-- [ ] R1.15. Test: the builder receives one list
+- [x] R1.15. Test: the builder receives one list
 - [ ] R1.16. Test: widening for a required review
 - [ ] R1.17. Test: the checker sees the partial critical
 - [ ] R1.18. Test: full escalation delivered once
@@ -52,6 +52,7 @@ How each was fixed (session 5):
 - R1.5 and R1.8 together (both are about which review counts): the merge check now asks of every proven review of the build that it judged this pull request and that every profile it ran on (relaunches add a `profile` line) is still distinct; a clean last round holds only for the head it read, unless the only later commits are merges (the base branch merged in). Distinct now means another maker where both makers are known (from the model name, else a one-maker harness), else both models known and different once prefix, date and spelling are set aside, on another harness. A task named in the brief no longer settles two builds on one branch, and recovery needs a head the reviewer's brief named (`instructed: true`; the brief now names the head even for an unproven link).
 - R1.6 and R1.7 together (both are about which attempts block): no review launches without its link (a resolve or write failure refuses the spawn); a review worker whose task record names the build but has no link line (one from before links) gets a `<task>@legacy` missing line and blocks until firstmate hands it over with `--review`, which proves it from its own task record; launch-failed attempts no longer block.
 - Tests for these four: new `test_review_counts_only_for_its_build_head_and_reviewer` (another pull request, a relaunch on the build's maker, a clean round then a change, a clean round then only a base-branch merge, a failed launch, a legacy reviewer), `test_unproven_links_block_only_their_build` (a named task with two builds on the branch, a head the reviewer was never told to read), `test_fix_check_is_linked_and_recorded` (another spelling, another model of the same maker), `test_review_is_linked_to_its_build_before_it_starts` (a link that cannot be written launches nothing).
+- R1.9 and R1.15 together (one list, delivered): a handover with `--review` must name every review of the round not yet handed over, not just the latest; every proven review of the build must have its findings handed over before the merge (no longer only each round's latest); each review gets its own `review.findings` record with `list` (the list's own record alone opens or closes the round, new `--list` in `fm-fleet-ledger.sh`); a build not run session by session gets the one list as one message in its steering inbox (`fm_task_inbox_write_idempotent`, so a re-run never sends it twice), recorded as `delivered` on the handover, and a failed write wakes firstmate; the argument cap on `review` is gone. Test: `test_one_list_per_round` (three reviews, naming only the latest or leaving one out is refused, one delivered message holds every finding, a late review keeps the merge closed).
 
 ## What exists today
 

@@ -3453,8 +3453,11 @@ fm_session_runner_review() {
       fi
       rattempts+=("$rattempt")
     done
-    if [ -n "$rlatest" ] && ! printf '%s\n' "${rattempts[@]}" | grep -qxF "$rlatest"; then
-      echo "error: the latest review of round $round of $id is $rlatest; name it with --review too, with its findings in the file" >&2
+    # Every review of the round not yet handed over joins this one list.
+    rothers=$(jq -r --argjson r "$round" '.[] | select((.round == $r or .round == null) and .findings == null) | .attempt' <<< "$rview" \
+      | grep -vxF -f <(printf '%s\n' "${rattempts[@]}") | paste -sd ' ' -)
+    if [ -n "$rothers" ]; then
+      echo "error: round $round of $id also has review(s) $rothers not yet handed over; a round is one list, so put their findings in the file too and name each with --review" >&2
       return 1
     fi
     # The latest named review's head and link stand for the list.
@@ -3627,16 +3630,45 @@ PR: $pr}"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
+  # The one list goes to the same builder: into its steering inbox when it is
+  # not run session by session (a durable record the watcher rings for until
+  # the worker acknowledges it), else as its next session's checklist.
+  local delivered='' delivery_note=''
+  if [ -n "$fix" ] && [ "$run" = 0 ]; then
+    # shellcheck source=bin/fm-task-inbox-lib.sh
+    declare -F fm_task_inbox_write_idempotent >/dev/null || . "$(dirname "${BASH_SOURCE[0]}")/fm-task-inbox-lib.sh"
+    if delivered=$(fm_task_inbox_write_idempotent "$state" "$id" "$(printf 'Review round %s of your build, one list from %s. Add these findings to %s under a `## Review round %s` heading, fix them in order, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n%s\n' \
+      "$round" "${rattempts[*]:-the review}" "$path" "$round" "$(cat "$data/$id/review-$round.md")")" 2>/dev/null); then
+      delivered=${delivered##*/}
+      delivery_note="; the one list is delivered to $id's steering inbox ($delivered)"
+    else
+      delivered=
+      fm_wake_append check "session-runner:$id:review-$round-undelivered" \
+        "check: session-runner $id: review round $round's checklist could not be written to its steering inbox; send $data/$id/review-$round.md to its worker (bin/fm-send.sh)" 2>/dev/null || true
+      delivery_note="; its checklist could not be written to $id's steering inbox, so firstmate is woken to send it"
+    fi
+  elif [ -n "$fix" ]; then
+    delivered=next-session
+  fi
   if [ -n "$rattempt" ]; then
     local joined=''
     for r in "${rattempts[@]}"; do
       [ "$r" = "$rattempt" ] || joined="${joined:+$joined,}$r"
-      fm_review_link_append "$state" "$data" "$r" \
-        "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" --arg list "$rattempt" '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end), list: $list}')" findings >/dev/null \
-        || echo "warning: could not record that review $r's findings were handed over" >&2
     done
-    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
-      --kind review --attempt "$rattempt" ${rhead:+--head "$rhead"} --critical "$critical" ${joined:+--joined "$joined"}
+    for r in "${rattempts[@]}"; do
+      fm_review_link_append "$state" "$data" "$r" \
+        "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" --arg list "$rattempt" --arg d "$delivered" \
+          '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end), list: $list} + (if $d == "" then {} else {delivered: $d} end)')" findings >/dev/null \
+        || echo "warning: could not record that review $r's findings were handed over" >&2
+      # One review.findings per review: the list's own carries the round.
+      if [ "$r" = "$rattempt" ]; then
+        _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
+          --kind review --attempt "$r" ${rhead:+--head "$rhead"} --critical "$critical" ${joined:+--joined "$joined"} --list "$rattempt"
+      else
+        _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
+          --kind review --attempt "$r" ${rhead:+--head "$rhead"} --critical "$critical" --list "$rattempt"
+      fi
+    done
   else
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" --critical "$critical"
   fi
@@ -3655,8 +3687,8 @@ PR: $pr}"
     return 0
   fi
   if [ "$run" = 0 ]; then
-    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, so send them to its worker (bin/fm-send.sh); %s filed as bug issues; see %s%s\n' \
-      "$round" "$k" "$id" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
+    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session%s; %s filed as bug issues; see %s%s\n' \
+      "$round" "$k" "$id" "$delivery_note" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
     return 0
   fi
   mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
