@@ -351,4 +351,4 @@ The three fixes went into one commit, because each changes `bin/fm-moves.sh`, it
 - Session 6 (review round 1, claude-opus-5-5): all 24 findings fixed and ticked.
 - Session 7 (review round 1 fix check, claude-opus-5-5): F1.1, F1.2 and F1.5 fixed and ticked.
 
-Last good commit: 1b7c2bf3 (review round 1; item 4 4811c8b9, gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
+Last good commit: bf0f412c (fix check; review round 1 1b7c2bf3; item 4 4811c8b9, gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
