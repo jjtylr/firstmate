@@ -24,7 +24,9 @@ for a in "$@"; do case "$a" in -*) ;; *) last=$a ;; esac; done
 case "${1:-} ${2:-}" in
   "pr view")
     n=${3##*/}
-    [ ! -e "$FAKE_FORGE/fail-pr" ] && [ -f "$FAKE_FORGE/pr-$n.json" ] || exit 1
+    # A slow forge for one pull request: hang until the caller's bound stops it.
+    [ ! -e "$FAKE_FORGE/slow-$n" ] || perl -e 'select(undef, undef, undef, 60)'
+    [ ! -e "$FAKE_FORGE/fail-pr" ] && [ ! -e "$FAKE_FORGE/fail-pr-$n" ] && [ -f "$FAKE_FORGE/pr-$n.json" ] || exit 1
     cat "$FAKE_FORGE/pr-$n.json"; exit 0 ;;
 esac
 [ "${1:-}" = api ] || exit 1
@@ -39,7 +41,9 @@ case "$last" in
   *) exit 1 ;;
 esac
 SH
-  # A terminal stub that lets fm-send ring the reviewing mate's doorbell.
+  # A terminal stub that lets fm-send ring the reviewing mate's doorbell. A
+  # job's endpoint is live while its window is listed in $FAKE_FORGE/windows
+  # (one "<window-id>|<index>|<name>" row per window; see live_job).
   cat > "$fb/tmux" <<'SH'
 #!/usr/bin/env bash
 case "${1:-}" in
@@ -47,7 +51,13 @@ case "${1:-}" in
     for a in "$@"; do case "$a" in *cursor_y*) printf '1\n'; exit 0 ;; esac; done
     printf 'fakepane\n' ;;
   capture-pane) printf '╭────╮\n│    │\n╰────╯\n' ;;
-  list-windows) printf '%s\n' fm-rv fm-ui ;;
+  list-windows)
+    case "$*" in
+      *'#{window_id}|'*) cat "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;
+      *'#{window_id}'*) cut -d'|' -f1 "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;
+      *) printf '%s\n' fm-rv fm-ui; cut -d'|' -f3 "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;
+    esac ;;
+  list-panes) cut -d'|' -f1 "${FAKE_FORGE:-/nonexistent}/panes" 2>/dev/null ;;
 esac
 exit 0
 SH
@@ -56,9 +66,12 @@ SH
   printf '%s\n' "$fb"
 }
 
+# Every synthetic task works on this branch, and every fake pull request is on it.
+BRANCH=fm/review-me
+
 # pr_json <state> <draft> <head> [build-status build-conclusion [guard-status guard-conclusion]]
 pr_json() {
-  printf '{"state":"%s","isDraft":%s,"headRefOid":"%s","baseRefName":"main","statusCheckRollup":[' "$1" "$2" "$3"
+  printf '{"state":"%s","isDraft":%s,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":[' "$1" "$2" "$3" "${PR_BRANCH:-$BRANCH}"
   printf '{"__typename":"CheckRun","name":"build","status":"%s","conclusion":%s,"startedAt":"2026-01-01T00:00:00Z"},' \
     "${4:-COMPLETED}" "${5:-\"SUCCESS\"}"
   printf '{"__typename":"CheckRun","name":"review-guard","status":"%s","conclusion":%s,"startedAt":"2026-01-01T00:00:00Z"}]}\n' \
@@ -82,7 +95,9 @@ make_case() {
     printf 'deliver on\n'
     printf 'route requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n'
   } > "$c/main/config/review-route"
-  printf '{"protected":true,"protection":{"required_status_checks":{"contexts":["build","acme/review","review-guard"],"checks":[]}}}\n' \
+  # The real gate shape: the guard is required; the review mark is a separate
+  # status the guard reads, never itself required.
+  printf '{"protected":true,"protection":{"required_status_checks":{"contexts":["build","review-guard"],"checks":[]}}}\n' \
     > "$c/forge/branch.json"
   pr_json OPEN false "$HEAD_A" > "$c/forge/pr-7.json"
   ready_task "$c" t1 "$PR7" "$HEAD_A"
@@ -90,7 +105,7 @@ make_case() {
 }
 
 ready_task() {  # <case> <task> <url> <head>
-  fm_write_meta "$1/ui/state/$2.meta" "window=sess:fm-$2" "kind=ship" "mode=direct-PR" "pr=$3" "pr_head=$4"
+  fm_write_meta "$1/ui/state/$2.meta" "window=sess:fm-$2" "kind=ship" "mode=direct-PR" "branch=$BRANCH" "pr=$3" "pr_head=$4"
   printf 'working [at=900]: building\ndone [at=1000]: PR %s\n' "$3" > "$1/ui/state/$2.status"
 }
 
@@ -105,7 +120,7 @@ scan() {
 show() {  # <case> [args...]
   local c=$1
   shift
-  env PATH="$c/fakebin:$PATH" FM_HOME="$c/main" bash "$RR" show "$@"
+  env PATH="$c/fakebin:$PATH" FAKE_FORGE="$c/forge" FM_HOME="$c/main" bash "$RR" show "$@"
 }
 
 records() { find "$1/main/state/review-requests" -maxdepth 1 -type f -name '[0-9a-f]*' ! -name '*.log' 2>/dev/null | sort; }
@@ -155,16 +170,59 @@ notice() {  # <case> <mate> <phase>
   done
 }
 
-# A job in the reviewing mate's home, as a spawn records it.
+# A job in the reviewing mate's home with a record and a live endpoint but no
+# launch receipt: a reviewer started before admission covered it.
 reviewer_job() {  # <case> <job> <brief-text>
   fm_write_meta "$1/rv/state/$2.meta" "window=sess:fm-$2" "kind=ship" "review_of=$PR7"
   mkdir -p "$1/rv/data/$2"
   printf '%s\n' "$3" > "$1/rv/data/$2/launch-brief.md"
+  live_job "$1" "$2"
+}
+
+# Make a reviewing-mate job's recorded endpoint live, or dead.
+live_job() {  # <case> <job>
+  local w id
+  w=$(sed -n 's/^window=//p' "$1/rv/state/$2.meta" | tail -1)
+  case "$w" in
+    %*) printf '%s|0|fm-%s\n' "$w" "$2" >> "$1/forge/panes" ;;
+    *:@*) id=${w#*:}; printf '%s|0|fm-%s\n' "$id" "$2" >> "$1/forge/windows" ;;
+    *:*) printf '@%s|0|%s\n' "$(printf '%s' "$2" | cksum | cut -d' ' -f1)" "${w#*:}" >> "$1/forge/windows" ;;
+    @*) printf '%s|0|fm-%s\n' "$w" "$2" >> "$1/forge/windows" ;;
+  esac
+}
+dead_job() {  # <case> <job>
+  local w
+  w=$(sed -n 's/^window=//p' "$1/rv/state/$2.meta" | tail -1)
+  w=${w#*:}
+  for f in "$1/forge/windows" "$1/forge/panes"; do
+    [ -f "$f" ] || continue
+    grep -vF -e "$w|" -e "|$w" -e "fm-$2" "$f" > "$f.new" || true
+    mv -f "$f.new" "$f"
+  done
+}
+
+# A launch receipt as the admission writes it, for a spawn with pid <pid>.
+receipt() {  # <case> <job> <head> <key> <pid> [<admitted-at>]
+  mkdir -p "$1/rv/state/review-launches"
+  printf 'job=%s\npr_url=%s\nhead=%s\nkey=%s\nadmitted_at=%s\npid=%s\n' "$2" "$PR7" "$3" "$4" "${6:-$(date +%s)}" "$5" \
+    > "$1/rv/state/review-launches/$2.${6:-$(date +%s)}.$5"
+}
+
+# A task held on the requesting mate's backlog, as bin/fm-holds-refresh.sh publishes it.
+hold_task() {  # <case> <task>
+  printf '{"written_at":"2026-12-01T00:00:00Z","holds":[{"item":"%s","spec":null,"hold_kind":"captain","hold_reason":"owner decides"}]}\n' \
+    "$2" > "$1/ui/state/holds.json"
 }
 
 mark() {  # <case> <head> <state> [login]
   printf '[{"context":"acme/review","state":"%s","creator":{"login":"%s"},"created_at":"2026-01-02T00:00:00Z","target_url":"https://example.invalid/review/run-1"}]\n' \
     "$3" "${4:-review-bot}" > "$1/forge/statuses-$2.json"
+}
+
+repair() {  # <case> <args...>: repair in the reviewing mate's home
+  local c=$1
+  shift
+  env PATH="$c/fakebin:$PATH" FAKE_FORGE="$c/forge" FM_HOME="$c/rv" bash "$RR" repair "$@"
 }
 
 # The reviewing mate's home made ready for the real bin/fm-spawn.sh.
@@ -183,6 +241,12 @@ spawn_world() {  # <case>
   git -C "$c/project" fetch --quiet origin
   git -C "$c/project" worktree add --quiet --detach "$c/pool" "$(git -C "$c/project" rev-parse HEAD)"
   make_spawn_fakebin "$c/spawnfake" > /dev/null
+  # The spawn's terminal stub knows only its own window; the admission's
+  # endpoint reads also see the windows this case made live.
+  mkdir -p "$c/spawnwrap"
+  printf '#!/usr/bin/env bash\ncase "$*" in\n  list-windows*"#{window_id}|"*) cat "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;\n  list-windows*"#{window_name}"*) cut -d"|" -f3 "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;\nesac\nexec "%s" "$@"\n' \
+    "$c/spawnfake/fakebin/tmux" > "$c/spawnwrap/tmux"
+  chmod +x "$c/spawnwrap/tmux"
 }
 
 # The spawn compares a project's history with its code root's, so it runs from
@@ -218,9 +282,14 @@ EOF
   FAKE_FORGE="$c/forge" FM_ROOT_OVERRIDE='' FM_HOME="$c/rv" HOME="$c/rv/user-home" CLAUDE_CONFIG_DIR='' \
     FM_STATE_OVERRIDE="$c/rv/state" FM_DATA_OVERRIDE="$c/rv/data" FM_PROJECTS_OVERRIDE="$c/rv/projects" \
     FM_CONFIG_OVERRIDE="$c/rv/config" FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$c/pool" TMUX="${TMUX:-fake,1,0}" \
-    PATH="$c/spawnfake/fakebin:$c/fakebin:$PATH" \
-    "$(code_copy)/bin/fm-spawn.sh" "$id" "$c/project" --mode direct-PR --yolo off 2>&1
+    PATH="$c/spawnwrap:$c/spawnfake/fakebin:$c/fakebin:$PATH" \
+    "$(code_copy)/bin/fm-spawn.sh" "$id" "$c/project" --mode direct-PR --yolo off 2>&1 || return
+  # The started reviewer's endpoint is live for main's reads.
+  [ ! -f "$c/rv/state/$id.meta" ] || live_job "$c" "$id"
 }
+
+# Reviewer starts the launch receipts record for <head> in the reviewing home.
+receipts_for() { find "$1/rv/state/review-launches" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | xargs grep -l "^head=$2\$" 2>/dev/null | wc -l | tr -d ' '; }
 # bin/fm-spawn.sh makes /tmp/fm-<id> for each job; the suite removes them.
 spawn_cleanup() {  # <job>...
   local id

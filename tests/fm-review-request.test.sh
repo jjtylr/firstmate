@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # fm-review-request: main finds or creates one durable review request when a
-# requesting mate's pull request is ready for a required review, and delivers
-# it to the reviewing mate when its route says so.
+# requesting mate's pull request is ready for a required review, delivers it
+# to the reviewing mate when its route says so, admits one reviewer for it, and
+# carries where it stands and its verdict to both mates.
 #
 # Every case builds disposable homes (main, a requesting mate, a reviewing
-# mate) with synthetic tasks and a fake forge served from files. Delivery runs
-# through the real bin/fm-send.sh into the reviewing mate's durable inbox, with
-# a stubbed terminal, unless a case swaps in a send that fails on purpose.
+# mate) with synthetic tasks and a fake forge served from files, in the real
+# gate shape: the guard is a required check and the review mark is not.
+# Delivery runs through the real bin/fm-send.sh into the mate's durable inbox,
+# with a stubbed terminal, unless a case swaps in a send that fails on purpose.
 set -u
 
 # shellcheck source=tests/fixtures.sh
@@ -15,13 +17,17 @@ TMP_ROOT=$(fm_test_tmproot fm-review-request)
 # shellcheck source=tests/review-request-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/review-request-helpers.sh"
 
+rec_of() { printf '%s/main/state/review-requests/%s\n' "$1" "$2"; }  # <case> <key>
+
 # Item 1: a ready frozen commit yields one request and one delivery by the next
-# pass; the stopped-twin shape with the same pending guard yields none.
+# pass, in the real gate shape; the stopped-twin shape with the same pending
+# guard yields none.
 test_ready_sweep_creates_one_request() {
   local c rec body
   c=$(make_case ready-sweep)
+  grep -q acme/review "$c/forge/branch.json" && fail "the fixture requires the review mark itself"
   # The stopped twin: same repository, same pending guard, but stopped after its report.
-  fm_write_meta "$c/ui/state/twin.meta" "window=sess:fm-twin" "kind=ship" "pr=https://github.com/acme/app/pull/8" "pr_head=$HEAD_B"
+  fm_write_meta "$c/ui/state/twin.meta" "window=sess:fm-twin" "kind=ship" "branch=$BRANCH" "pr=https://github.com/acme/app/pull/8" "pr_head=$HEAD_B"
   printf 'done [at=1000]: PR https://github.com/acme/app/pull/8\nblocked [at=1100]: stopped by the owner\n' > "$c/ui/state/twin.status"
   pr_json OPEN false "$HEAD_B" > "$c/forge/pr-8.json"
   scan "$c" || fail "scan failed"
@@ -36,35 +42,35 @@ test_ready_sweep_creates_one_request() {
   body=$(cat "$c"/main/state/rv.inbox/*.msg)
   assert_contains "$body" "Review request ${rec##*/}" "message names the key"
   assert_contains "$body" "Head: $HEAD_A" "message names the full head"
+  assert_contains "$body" "Owner of the next action: rv" "the request carries the shared view"
   scan "$c" || fail "second scan failed"
   [ "$(records "$c" | wc -l | tr -d ' ')" = 1 ] && [ "$(inbox_count "$c")" = 1 ] \
     || fail "a second pass made another request or delivery"
-  pass "a ready frozen commit gets one request and one delivery; the stopped twin gets none"
+  pass "a ready frozen commit in the real gate shape gets one request and one delivery; the stopped twin gets none"
 }
 
-# Failure row 1: no notification, and the ready report buried under a later
-# working update. Readiness comes from durable facts, not prose, and the
+# Failure row 1: no notification, and the newest line a working update after
+# the ready report. Readiness comes from typed status and the forge, and the
 # request is written before the send.
 test_lost_wake_or_buried_request() {
   local c rec send
   c=$(make_case lost-wake)
-  # A working update after the ready report means the task is not ready.
-  printf 'done [at=1000]: PR %s\nworking [at=1100]: PR %s is ready, please review it\n' "$PR7" "$PR7" > "$c/ui/state/t1.status"
-  scan "$c" || fail "scan failed"
-  [ -z "$(records "$c")" ] || fail "prose naming the pull request made a request"
-  # The review wait the worker declares after its report keeps it ready.
-  printf 'done [at=1000]: PR %s\npaused [on=reviewer] [at=1100]: waiting for review of %s\n' "$PR7" "$PR7" > "$c/ui/state/t1.status"
+  printf 'done [at=1000]: PR %s\nworking [at=1100]: tidying notes while the review runs\n' "$PR7" > "$c/ui/state/t1.status"
   send=$(failing_send "$c")
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$send" || fail "scan failed"
   rec=$(records "$c")
-  [ -n "$rec" ] || fail "a ready task with no notification got no request"
+  [ -n "$rec" ] || fail "a ready build whose newest line is a working update got no request"
   [ -n "$(field "$rec" persisted_at)" ] && [ "$(field "$rec" delivery_attempts)" = 1 ] \
     && [ -z "$(field "$rec" delivered_at)" ] || fail "the request was not persisted before the failed send: $(cat "$rec")"
   [ "$(inbox_count "$c")" = 0 ] || fail "the failed send reached the inbox"
   scan "$c" || fail "rerun failed"
   [ -n "$(field "$rec" delivered_at)" ] && [ "$(inbox_count "$c")" = 1 ] \
     || fail "the rerun did not send the persisted request once"
-  pass "a lost notification or a buried request is found from durable facts and sent once"
+  # A later stop, unlike a working update, does withdraw it.
+  printf 'blocked [at=1200]: stopped\n' >> "$c/ui/state/t1.status"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = withdrawn ] || fail "a later stop did not withdraw the request"
+  pass "a lost notification or a request under a working update is found from durable facts and sent once"
 }
 
 # Failure row 2: a lost receipt is retried with the same delivery up to the
@@ -79,7 +85,6 @@ test_lost_receipt_concurrent_restart() {
   rec=$(records "$c")
   [ "$(field "$rec" delivery_attempts)" = 2 ] || fail "each unconfirmed send was not counted"
   [ "$(inbox_count "$c")" = 1 ] || fail "a resend after a lost receipt made a second inbox record: $(inbox_count "$c")"
-  # The restart: the real send now confirms and lands on the same record.
   scan "$c" || fail "restart scan failed"
   [ -n "$(field "$rec" delivered_at)" ] && [ "$(inbox_count "$c")" = 1 ] \
     || fail "the confirmed resend did not land on the one record"
@@ -106,10 +111,11 @@ test_lost_receipt_concurrent_restart() {
   pass "lost receipts retry the same delivery with a bound, and concurrent or restarted scans send once"
 }
 
-# Failure row 6, dispatch part: closed, draft, held or replaced head before
-# dispatch sends nothing, withdraws the request and stops redelivery.
+# Failure row 6, dispatch part: closed, draft, a real backlog hold or a
+# replaced head before dispatch sends nothing and withdraws the request; a
+# request found ready again on its head is a new occurrence sent again.
 test_withdrawn_before_dispatch() {
-  local c rec new
+  local c rec new shape
   for shape in closed draft held; do
     c=$(make_case "withdraw-$shape")
     printf 'deliver off\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
@@ -120,7 +126,7 @@ test_withdrawn_before_dispatch() {
     case "$shape" in
       closed) pr_json CLOSED false "$HEAD_A" > "$c/forge/pr-7.json" ;;
       draft) pr_json OPEN true "$HEAD_A" > "$c/forge/pr-7.json" ;;
-      held) printf 'paused [at=1200]: holding until the owner decides\n' >> "$c/ui/state/t1.status" ;;
+      held) hold_task "$c" t1 ;;
     esac
     sed -i.bak 's/^deliver off$/deliver on/' "$c/main/config/review-route"
     scan "$c" || fail "scan failed"
@@ -129,6 +135,14 @@ test_withdrawn_before_dispatch() {
     scan "$c" || fail "scan failed"
     [ "$(inbox_count "$c")" = 0 ] || fail "$shape: a withdrawn request was redelivered"
   done
+  assert_contains "$(field "$rec" withdrawn_reason)" "held on its backlog" "the real hold is named"
+  # The hold lifts on the same head: a new occurrence, delivered on its own.
+  rm -f "$c/ui/state/holds.json"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = requested ] && [ "$(field "$rec" occurrence)" = 2 ] \
+    || fail "a request ready again on its head is not a new occurrence: $(cat "$rec")"
+  [ "$(inbox_count "$c")" = 1 ] || fail "the new occurrence was not delivered"
+
   c=$(make_case withdraw-replaced)
   scan "$c" || fail "scan failed"
   rec=$(records "$c")
@@ -143,40 +157,77 @@ test_withdrawn_before_dispatch() {
   assert_contains "$(field "$rec" withdrawn_reason)" "head" "old request names the replaced head"
   [ "$(bodies "$c" rv | grep -c 'Before starting a reviewer')" = 2 ] || fail "expected the old delivery and one for the new head"
   assert_contains "$(bodies "$c" rv)" "is withdrawn: the pull request head is $HEAD_B" "the reviewing mate is told the old head is withdrawn"
+  assert_contains "$(bodies "$c" ui)" "is withdrawn: the pull request head is $HEAD_B" "the requesting mate is told too"
   rm -f "$c/ui/state/t1.meta"
   scan "$c" || fail "scan failed"
   [ "$(field "$new" phase)" = withdrawn ] || fail "a request whose task record is gone was not withdrawn"
-  pass "a closed, draft, held, replaced or vanished task is withdrawn before dispatch and never redelivered"
+  pass "closed, draft, held, replaced or vanished tasks are withdrawn before dispatch; a lifted hold opens a new occurrence"
 }
 
-# Failure row 8, readiness part: missing, stale, conflicting or forged evidence
-# makes no request, and show names the missing proof.
+# A withdrawal notice whose send fails is retried on later passes.
+test_withdrawal_notice_retried() {
+  local c rec send
+  c=$(make_case withdraw-retry)
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  pr_json OPEN true "$HEAD_A" > "$c/forge/pr-7.json"
+  send=$(failing_send "$c")
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$send" || fail "scan failed"
+  [ "$(field "$rec" phase)" = withdrawn ] || fail "the draft did not withdraw the request"
+  ! bodies "$c" rv | grep -qF "is withdrawn" || fail "the failed stop notice reached the inbox"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(bodies "$c" rv)" "Review request ${rec##*/} is withdrawn" "the stop notice is retried and lands"
+  pass "a withdrawal notice whose send fails is retried on the next pass"
+}
+
+# Readiness: the guard decides a review is required, the mark alone proves it,
+# and missing, stale or forged evidence makes no request; show names why.
 test_missing_or_forged_evidence_readiness() {
   local c out
   c=$(make_case missing-head)
-  fm_write_meta "$c/ui/state/t1.meta" "window=sess:fm-t1" "kind=ship" "pr=$PR7"
+  fm_write_meta "$c/ui/state/t1.meta" "window=sess:fm-t1" "kind=ship" "branch=$BRANCH" "pr=$PR7"
   scan "$c" || fail "scan failed"
   [ -z "$(records "$c")" ] || fail "a task with no recorded head made a request"
-  out=$(show "$c")
-  assert_contains "$out" "no full head commit" "show names the missing head"
+  assert_contains "$(show "$c")" "no full head commit" "show names the missing head"
 
   c=$(make_case unreadable-required)
   : > "$c/forge/fail-branch"
   scan "$c" || fail "scan failed"
+  scan "$c" || fail "scan failed"
   [ -z "$(records "$c")" ] || fail "unreadable required checks made a request"
   assert_contains "$(show "$c")" "required checks on main could not be read" "show names the unreadable proof"
+  [ "$(grep -c 'could not check task t1' "$c/main/state/.wake-queue")" = 1 ] || fail "the failed read was not reported exactly once"
 
-  c=$(make_case not-required)
+  c=$(make_case guard-not-required)
   printf '{"protected":true,"protection":{"required_status_checks":{"contexts":["build"],"checks":[]}}}\n' > "$c/forge/branch.json"
   scan "$c" || fail "scan failed"
-  [ -z "$(records "$c")" ] || fail "a pull request that does not require the review made a request"
+  [ -z "$(records "$c")" ] || fail "a pull request whose base does not require the guard made a request"
+  out=$(show "$c")
+  assert_contains "$out" "skipped, no review required" "show says the build was skipped"
+  assert_contains "$out" "review-guard is not a required check" "show says why"
+
+  c=$(make_case guard-green)
+  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"SUCCESS"' > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  [ -z "$(records "$c")" ] || fail "a guard that already passed made a request"
+  assert_contains "$(show "$c")" "already passed on this head without the review mark" "show says the guard passed"
 
   c=$(make_case other-mate)
   rm -f "$c/ui/state/t1.meta" "$c/ui/state/t1.status"
-  fm_write_meta "$c/rv/state/t9.meta" "window=sess:fm-t9" "kind=ship" "pr=$PR7" "pr_head=$HEAD_A"
+  fm_write_meta "$c/rv/state/t9.meta" "window=sess:fm-t9" "kind=ship" "branch=$BRANCH" "pr=$PR7" "pr_head=$HEAD_A"
   printf 'done [at=1000]: PR %s\n' "$PR7" > "$c/rv/state/t9.status"
   scan "$c" || fail "scan failed"
   [ -z "$(records "$c")" ] || fail "a task in another mate's home made a request"
+
+  c=$(make_case other-branch)
+  PR_BRANCH=someone-else pr_json OPEN false "$HEAD_A" > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  [ -z "$(records "$c")" ] || fail "a pull request on a branch the task does not own made a request"
+
+  c=$(make_case scout-task)
+  fm_write_meta "$c/ui/state/t1.meta" "window=sess:fm-t1" "kind=scout" "branch=$BRANCH" "pr=$PR7" "pr_head=$HEAD_A"
+  scan "$c" || fail "scan failed"
+  [ -z "$(records "$c")" ] || fail "a task that is not a ship made a request"
 
   c=$(make_case other-pr)
   printf 'done [at=1000]: PR https://github.com/acme/app/pull/8\n' > "$c/ui/state/t1.status"
@@ -189,14 +240,12 @@ test_missing_or_forged_evidence_readiness() {
   [ -z "$(records "$c")" ] || fail "a pull request whose own checks are unfinished made a request"
 
   c=$(make_case already-marked)
-  printf '[{"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-02T00:00:00Z"}]\n' \
-    > "$c/forge/statuses-$HEAD_A.json"
+  mark "$c" "$HEAD_A" success
   scan "$c" || fail "scan failed"
   [ -z "$(records "$c")" ] || fail "a head already marked made a request"
 
   c=$(make_case forged-mark)
-  printf '[{"context":"acme/review","state":"success","creator":{"login":"someone-else"},"created_at":"2026-01-02T00:00:00Z"}]\n' \
-    > "$c/forge/statuses-$HEAD_A.json"
+  mark "$c" "$HEAD_A" success someone-else
   scan "$c" || fail "scan failed"
   [ -n "$(records "$c")" ] || fail "a mark from another login was taken as the review"
 
@@ -205,7 +254,7 @@ test_missing_or_forged_evidence_readiness() {
   : > "$c/forge/fail-pr"
   scan "$c" || fail "scan failed"
   [ "$(field "$(records "$c")" phase)" = requested ] || fail "an unreadable forge withdrew a request"
-  pass "missing, conflicting or forged evidence makes no request, and show names what is missing"
+  pass "the guard decides a review is required, and missing, conflicting or forged evidence makes no request"
 }
 
 # Delivery off records and keeps every request and sends nothing; turning it
@@ -228,16 +277,14 @@ test_delivery_off_keeps_records() {
   scan "$c" || fail "scan failed"
   scan "$c" || fail "scan failed"
   [ "$(inbox_count "$c")" = 2 ] || fail "turning delivery on did not send each request once"
-  printf 'route requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\ndeliver off\n' \
-    > "$c/main/config/review-route"
-  ready_task "$c" t1 "$PR7" "$HEAD_A"
   rm -f "$c/main/config/review-route"
   scan "$c" || fail "scan with no route file failed"
   [ "$(records "$c" | wc -l | tr -d ' ')" = 2 ] || fail "removing the route file lost requests"
   pass "delivery off keeps every request and sends nothing; on sends each outstanding request once"
 }
 
-# An invalid route file makes no request and is reported once.
+# An invalid route file makes no request and is reported once; a blank or
+# whitespace-only line is just a blank line.
 test_invalid_route_reported_once() {
   local c
   c=$(make_case invalid-route)
@@ -247,7 +294,56 @@ test_invalid_route_reported_once() {
   [ -z "$(records "$c")" ] || fail "an invalid route file made a request"
   [ "$(grep -c 'config/review-route is invalid' "$c/main/state/.wake-queue")" = 1 ] \
     || fail "an invalid route file was not reported exactly once"
-  pass "an invalid route file makes no request and is reported once"
+  c=$(make_case blank-route-line)
+  printf '   \t \ndeliver on\n  \nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
+    > "$c/main/config/review-route"
+  scan "$c" || fail "a whitespace-only route line stopped the scan"
+  [ -n "$(records "$c")" ] || fail "a whitespace-only route line hid the route"
+  pass "an invalid route file is reported once, and a whitespace-only line is ignored"
+}
+
+# Failure row 4 and the scan's own isolation: one slow forge read or one
+# damaged record stops only its own task; the scan resumes from where it
+# stopped; and a request already persisted is sent before new discovery.
+test_scan_budget_and_isolation() {
+  local c rec k9 out
+  c=$(make_case fair)
+  ready_task "$c" t2 https://github.com/acme/app/pull/9 "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
+  : > "$c/forge/slow-7"
+  out=$(scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=2 FM_REVIEW_REQUEST_SCAN_BUDGET=12) || fail "scan failed"
+  [ "$(records "$c" | wc -l | tr -d ' ')" = 1 ] || fail "the slow lookup starved the other task: $(records "$c")"
+  k9=$(records "$c")
+  [ "$(field "$k9" pr_number)" = 9 ] && [ -n "$(field "$k9" delivered_at)" ] || fail "the other task was not delivered"
+  assert_contains "$(show "$c")" "the pull request could not be read from the forge" "the slow read is shown as missing proof"
+  rm -f "$c/forge/slow-7"
+  scan "$c" || fail "scan failed"
+  [ "$(records "$c" | wc -l | tr -d ' ')" = 2 ] || fail "the slow task was not checked once the forge answered"
+
+  # A damaged record field is reported once and its task still moves.
+  c=$(make_case damaged)
+  printf 'deliver off\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
+    > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  rec=$(records "$c")
+  sed -i.bak 's/^phase_at=.*/phase_at=12x/' "$rec"
+  printf 'delivered_at=garbage\n' >> "$rec"
+  sed -i.bak 's/^deliver off$/deliver on/' "$c/main/config/review-route"
+  scan "$c" || fail "a damaged record stopped the scan"
+  scan "$c" || fail "a damaged record stopped the scan"
+  [ "$(grep -c "request ${rec##*/} has a damaged delivered_at" "$c/main/state/.wake-queue")" = 1 ] \
+    || fail "the damaged field was not reported exactly once"
+  [ "$(inbox_count "$c")" = 1 ] || fail "the request with a damaged field was not delivered"
+
+  # The cursor: a pass cut short resumes after the last task it checked.
+  c=$(make_case cursor)
+  ready_task "$c" t2 https://github.com/acme/app/pull/9 "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-9.json"
+  printf 'deliver off\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
+    > "$c/main/config/review-route"
+  scan "$c" || fail "scan failed"
+  [ "$(cat "$c/main/state/review-requests/.cursor")" = "1 ui t2" ] || fail "the cursor does not name the last task checked"
+  pass "one slow read or damaged record stops only its own task, and the scan resumes from its cursor"
 }
 
 # The normal path: the watcher's own check sweep runs the scan while
@@ -278,14 +374,15 @@ test_claim_once_then_start() {
   key=$(key_of "$c")
   out=$(spawn_review "$c" rqrv-early "Review of: $PR7
 Review request: $key") && fail "a reviewer started without a claim: $out"
-  assert_contains "$out" "no job here has claimed" "spawn names the missing claim"
+  assert_contains "$out" "is not claimed by rqrv-early" "spawn names the missing claim"
   claim "$c" "$key" rqrv-one > /dev/null || fail "the first claim failed"
+  [ -f "$c/rv/state/review-claims/$key/claim" ] || fail "the claim was not published whole"
   claim "$c" "$key" rqrv-one > /dev/null || fail "the same job's claim did not succeed again"
   rc=0; out=$(claim "$c" "$key" rqrv-two 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "a second job claimed the same request"
   assert_contains "$out" "already claimed by rqrv-one" "second claim names the holder"
   scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = picked-up ] || fail "a claim did not make the request picked up"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = picked-up ] || fail "a claim did not make the request picked up"
   out=$(spawn_review "$c" rqrv-two "Review of: $PR7
 Review request: $key") && fail "a job without the claim started: $out"
   assert_contains "$out" "claimed by rqrv-one" "spawn names the holder"
@@ -295,27 +392,39 @@ Review request: $key") || fail "the claimed reviewer did not start: $out"
   out=$(spawn_review "$c" rqrv-three "Review of: $PR7") && fail "a second reviewer for the claimed pull request started: $out"
   assert_contains "$out" "a second reviewer is not started" "spawn refuses the second reviewer"
   scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = reviewer-started ] || fail "the started reviewer was not seen"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = reviewer-started ] || fail "the started reviewer was not seen"
   [ "$(find "$c/rv/state" -maxdepth 1 -name 'rqrv-*.meta' | wc -l | tr -d ' ')" = 1 ] || fail "more than one reviewer started"
+  [ "$(receipts_for "$c" "$HEAD_A")" = 1 ] || fail "the start was not recorded as one launch"
   pass "one claim before starting, and one request never starts two reviewers"
 }
 
-# Failure row 3: a review that reached the reviewing mate another way is
-# adopted when it is a proven match; ambiguity goes to the owner before any start.
+# Failure row 3: a manual review started after delivery and before the next
+# scan, by URL or by task id, is admitted as the request's reviewer and the
+# delivered request cannot start a second; unproven jobs make the request
+# ambiguous, and only one of them can resolve it.
 test_manual_review_adopted() {
   local c key out rc
-  c=$(make_case adopt-one)
-  reviewer_job "$c" manual1 "Review of: $PR7 at $HEAD_A"
+  c=$(make_case adopt-gap)
+  spawn_cleanup rqm-manual rqm-requested rqm-task
+  spawn_world "$c"
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
-  [ "$(field "$c/main/state/review-requests/$key" adopted)" = 1 ] \
-    && [ "$(field "$c/main/state/review-requests/$key" claim_task)" = manual1 ] || fail "the proven manual review was not adopted"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = reviewer-started ] || fail "the adopted review is not shown as started"
-  rc=0; claim "$c" "$key" other > /dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "another job claimed an adopted request"
-  if bodies "$c" rv | grep -qF 'Before starting a reviewer'; then
-    fail "an adopted request was also delivered as a new request"
-  fi
+  [ -n "$(field "$(rec_of "$c" "$key")" delivered_at)" ] || fail "the request was not delivered"
+  out=$(spawn_review "$c" rqm-manual "Review of: $PR7") || fail "the manual reviewer did not start: $out"
+  [ "$(field "$c/rv/state/review-claims/$key/claim" task)" = rqm-manual ] || fail "the manual start was not admitted as the request's reviewer"
+  rc=0; out=$(claim "$c" "$key" rqm-requested 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "the delivered request was claimed beside the manual reviewer"
+  out=$(spawn_review "$c" rqm-requested "Review of: $PR7
+Review request: $key") && fail "the delivered request started a second reviewer: $out"
+  # A task-id "Review of:" goes through the same decision.
+  fm_write_meta "$c/rv/state/rqm-ref.meta" "kind=ship" "pr=$PR7"
+  out=$(spawn_review "$c" rqm-task "Review of: rqm-ref") && fail "a task-id review started a second reviewer: $out"
+  assert_contains "$out" "a second reviewer is not started" "the task-id start is refused"
+  rm -f "$c/rv/state/rqm-ref.meta"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$(rec_of "$c" "$key")" claim_task)" = rqm-manual ] && [ "$(field "$(rec_of "$c" "$key")" phase)" = reviewer-started ] \
+    || fail "the manual reviewer is not shown as the request's started reviewer"
+  [ "$(find "$c/rv/state" -maxdepth 1 -name 'rqm-*.meta' | wc -l | tr -d ' ')" = 1 ] || fail "more than one reviewer started"
 
   c=$(make_case adopt-ambiguous)
   reviewer_job "$c" manual1 "Review of: $PR7 at $HEAD_A"
@@ -323,48 +432,71 @@ test_manual_review_adopted() {
   scan "$c" || fail "scan failed"
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
-  [ -z "$(field "$c/main/state/review-requests/$key" adopted)" ] || fail "an ambiguous match was adopted"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = requested ] || fail "an ambiguous match counted as started"
+  [ -z "$(field "$(rec_of "$c" "$key")" claim_task)" ] || fail "an unproven match was adopted from its instructions"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = requested ] || fail "an ambiguous match counted as started"
   assert_contains "$(bodies "$c" rv)" "Do not start another reviewer" "the owner is asked to choose"
+  ! bodies "$c" rv | grep -qF 'Before starting a reviewer' || fail "an ambiguous request was delivered as a new request"
   [ "$(grep -c 'matches several or unproven review jobs' "$c/main/state/.wake-queue")" = 1 ] || fail "the ambiguity did not wake main once"
   rc=0; out=$(claim "$c" "$key" manual1 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "claim did not refuse an ambiguous request"
   assert_contains "$out" "--resolve" "claim names how to resolve"
+  rc=0; out=$(claim "$c" "$key" stranger --resolve 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "--resolve accepted a job that was never a candidate"
   claim "$c" "$key" manual1 --resolve > /dev/null || fail "the owner could not resolve the ambiguity"
   scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" claim_task)" = manual1 ] || fail "the owner's choice was not taken"
-  pass "a proven manual review is adopted, and an ambiguous one waits for its owner"
+  [ "$(field "$(rec_of "$c" "$key")" claim_task)" = manual1 ] || fail "the owner's choice was not taken"
+  pass "a manual start after delivery becomes the one reviewer, and an unproven match waits for its owner"
 }
 
-# Failure row 4: a restart between claim, launch and receipt reconciles the
-# actual reviewer and never starts another on timeout alone.
+# Failure row 4: an interruption inside the claim or inside the launch, then a
+# restart, reconciles the actual reviewer, never starts another on timeout
+# alone, and has a supported repair.
 test_restart_between_claim_launch_receipt() {
-  local c key now
+  local c key now out rc pid
   c=$(make_case restart-claim)
+  spawn_cleanup rqr-two
+  spawn_world "$c"
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
-  claim "$c" "$key" rq1 > /dev/null || fail "claim failed"
-  # Stopped before launch: the claim stands, nothing is started.
+  # Inside the claim: the old version could leave a claim directory with no holder.
+  mkdir -p "$c/rv/state/review-claims/$key"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(field "$(rec_of "$c" "$key")" missing_proof)" "incomplete" "the incomplete claim is named"
+  rc=0; out=$(claim "$c" "$key" rq1 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] && assert_contains "$out" "repair" "an incomplete claim points at repair"
+  repair "$c" "$key" --release > /dev/null || fail "repair could not release the incomplete claim"
+  claim "$c" "$key" rq1 > /dev/null || fail "claim after repair failed"
+  # Inside the launch: the spawn stopped after its admission, before any record.
+  receipt "$c" rq1 "$HEAD_A" "$key" 999999
   now=$(date +%s)
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 100)) || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = picked-up ] || fail "the claim before launch was not reconciled"
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 8000)) || fail "scan failed"
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 16000)) || fail "scan failed"
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 24000)) || fail "scan failed"
+  for step in 100 8000 16000 24000; do
+    scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + step)) || fail "scan failed"
+  done
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = picked-up ] || fail "the stopped launch was not reconciled as picked up"
+  assert_contains "$(field "$(rec_of "$c" "$key")" missing_proof)" "stopped before the job started" "the stopped launch is named"
   [ "$(field "$c/rv/state/review-claims/$key/claim" task)" = rq1 ] || fail "a timeout changed the claim"
   [ -z "$(find "$c/rv/state" -maxdepth 1 -name '*.meta')" ] || fail "a timeout started a reviewer"
   [ "$(grep -c "request $key .* has been picked-up" "$c/main/state/.wake-queue")" = 1 ] || fail "the stall was not escalated exactly once"
-  # Launched, then stopped before any receipt: the actual reviewer is found.
-  reviewer_job "$c" rq1 "Review request: $key"
+  # A launch still in progress blocks any other start.
+  perl -e '$0 = "fm-spawn.sh rq1"; sleep 60' &
+  pid=$!
+  receipt "$c" rq1 "$HEAD_A" "$key" "$pid" "$(( $(date +%s) + 5 ))"
+  out=$(spawn_review "$c" rqr-two "Review of: $PR7") && fail "a second reviewer started while a launch was in progress: $out"
+  rc=0; out=$(repair "$c" "$key" --release 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] && assert_contains "$out" "launching" "repair refuses while the launch is in progress"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  # Launched, then stopped before main saw it: the actual reviewer is found.
+  fm_write_meta "$c/rv/state/rq1.meta" "window=sess:fm-rq1" "kind=ship" "review_of=$PR7"
+  live_job "$c" rq1
   scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = reviewer-started ] || fail "the launched reviewer was not reconciled"
-  [ "$(field "$c/main/state/review-requests/$key" claim_task)" = rq1 ] || fail "the reconciled reviewer is not the claim holder"
-  pass "a restart between claim, launch and receipt finds the actual reviewer and never starts another"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = reviewer-started ] || fail "the launched reviewer was not reconciled"
+  [ "$(field "$(rec_of "$c" "$key")" claim_task)" = rq1 ] || fail "the reconciled reviewer is not the claim holder"
+  pass "an interruption inside claim or launch finds the actual reviewer, never starts another, and repair needs proof"
 }
 
 # Failure row 5: no pickup or stale progress gets bounded recovery, then one
-# escalation per stall to the owing mate; a capacity wait is reported apart;
-# unrelated work continues.
+# escalation per stall to the owing mate; a valid capacity wait is reported
+# apart and a stale one is not; unrelated work continues.
 test_no_pickup_or_stale_escalates_once() {
   local c key now k2 n
   c=$(make_case stall)
@@ -378,28 +510,40 @@ test_no_pickup_or_stale_escalates_once() {
   claim "$c" "$k2" rq9 > /dev/null || fail "claim of the other request failed"
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 1000)) || fail "scan failed"
   ! bodies "$c" rv | grep -qF "Reminder: review request $key" || fail "a reminder came before the grace"
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 1900)) || fail "scan failed"
-  assert_contains "$(bodies "$c" rv)" "Reminder: review request $key" "one reminder after the grace"
+  # The reminder's first send fails and is retried.
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 1900)) FM_REVIEW_REQUEST_SEND="$(failing_send "$c")" || fail "scan failed"
+  ! bodies "$c" rv | grep -qF "Reminder: review request $key" || fail "the failed reminder reached the inbox"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 2000)) || fail "scan failed"
+  assert_contains "$(bodies "$c" rv)" "Reminder: review request $key" "the reminder is retried after a failed send"
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 3700)) || fail "scan failed"
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 9000)) || fail "scan failed"
   [ "$(grep -c "request $key .* has been requested" "$c/main/state/.wake-queue")" = 1 ] || fail "no pickup was not escalated exactly once"
   n=$(bodies "$c" rv | grep -c "Reminder: review request $key")
   [ "$n" = 1 ] || fail "the reminder was sent $n times"
-  assert_contains "$(bodies "$c" rv)" "Review request $key has been requested" "the owing mate hears of the escalation"
-  [ "$(field "$c/main/state/review-requests/$k2" phase)" = picked-up ] || fail "the unrelated request did not progress"
-  # A capacity wait is reported once, as a capacity wait.
-  mkdir -p "$c/main/state/review-turns/waits"
-  printf 'home=%s\ntask=rq9\nreview_of=x\ndeferred_at=1\n' "$c/rv" > "$c/main/state/review-turns/waits/abc--rq9"
+  assert_contains "$(bodies "$c" rv)" "Review request $key has been requested with no progress" "the owing mate hears of the escalation"
+  [ "$(field "$(rec_of "$c" "$k2")" phase)" = picked-up ] || fail "the unrelated request did not progress"
+  # A capacity wait for another pull request does not count.
+  mkdir -p "$c/main/state/review-turns/waits" "$c/rv/data/rq9"
+  printf 'Review request: %s\n' "$k2" > "$c/rv/data/rq9/brief.md"
+  printf 'home=%s\ntask=rq9\nreview_of=https://github.com/acme/app/pull/99\ndeferred_at=%s\n' "$c/rv" "$((now + 9000))" > "$c/main/state/review-turns/waits/abc--rq9"
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 9100)) || fail "scan failed"
+  [ "$(field "$(rec_of "$c" "$k2")" phase)" = picked-up ] || fail "a capacity wait for another pull request was counted"
+  # A valid, unexpired one does, and is reported once as a capacity wait.
+  printf 'home=%s\ntask=rq9\nreview_of=https://github.com/acme/app/pull/9\ndeferred_at=%s\n' "$c/rv" "$((now + 9000))" > "$c/main/state/review-turns/waits/abc--rq9"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 9200)) || fail "scan failed"
   scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 30000)) || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$k2" phase)" = waiting-capacity ] || fail "the capacity wait was not seen"
+  [ "$(field "$(rec_of "$c" "$k2")" phase)" = waiting-capacity ] || fail "the capacity wait was not seen"
   [ "$(grep -c "request $k2 .* waiting for machine capacity" "$c/main/state/.wake-queue")" = 1 ] || fail "the capacity wait was not reported once"
   [ "$(grep -c "request $k2 .* has been" "$c/main/state/.wake-queue")" = 0 ] || fail "a capacity wait was reported as a stall"
-  pass "no pickup or stale progress escalates once per stall, and a capacity wait is reported apart"
+  # An expired wait no longer counts.
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_NOW=$((now + 9000 + 90000)) || fail "scan failed"
+  [ "$(field "$(rec_of "$c" "$k2")" phase)" = picked-up ] || fail "an expired capacity wait was still counted"
+  pass "no pickup or stale progress escalates once per stall, and only a valid capacity wait is reported apart"
 }
 
-# Failure row 6, later parts: withdrawal or a new head between claim, start
-# and result stops each step, and a stale result cannot clear a newer head.
+# Failure row 6, later parts: a draft, a hold or a new head between claim and
+# start stops the start with no scan in between, and a stale result cannot
+# clear a newer head.
 test_withdraw_at_claim_start_result() {
   local c key out rc newkey
   c=$(make_case withdraw-claim)
@@ -411,14 +555,19 @@ test_withdraw_at_claim_start_result() {
   rc=0; out=$(claim "$c" "$key" rqw1 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "a claim went through for a replaced head"
   pr_json OPEN false "$HEAD_A" > "$c/forge/pr-7.json"
+  hold_task "$c" t1
+  rc=0; out=$(claim "$c" "$key" rqw1 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] && assert_contains "$out" "held" "a claim on a held task is refused"
+  rm -f "$c/ui/state/holds.json"
   claim "$c" "$key" rqw1 > /dev/null || fail "claim failed"
-  printf 'paused [at=1300]: holding until the owner decides\n' >> "$c/ui/state/t1.status"
-  scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = withdrawn ] || fail "a held task did not withdraw its request"
-  assert_contains "$(bodies "$c" rv)" "Review request $key is withdrawn" "the reviewing mate is told to stop"
+  # The pull request goes back to draft; the start comes before any scan.
+  pr_json OPEN true "$HEAD_A" > "$c/forge/pr-7.json"
   out=$(spawn_review "$c" rqw1 "Review of: $PR7
-Review request: $key") && fail "a reviewer started for a withdrawn request: $out"
-  assert_contains "$out" "withdrawn" "spawn names the withdrawal"
+Review request: $key") && fail "a reviewer started for a pull request back in draft: $out"
+  assert_contains "$out" "draft" "spawn names the draft"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = withdrawn ] || fail "the draft did not withdraw the request"
+  assert_contains "$(bodies "$c" rv)" "Review request $key is withdrawn" "the reviewing mate is told to stop"
   # A result on the old head cannot clear the new head.
   mark "$c" "$HEAD_A" success
   ready_task "$c" t1 "$PR7" "$HEAD_B"
@@ -426,29 +575,36 @@ Review request: $key") && fail "a reviewer started for a withdrawn request: $out
   scan "$c" || fail "scan failed"
   for newkey in $(records "$c"); do [ "$(field "$newkey" head)" = "$HEAD_B" ] && break; done
   [ "$(field "$newkey" phase)" = requested ] || fail "the old head's mark cleared the new head"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = withdrawn ] || fail "the old request came back"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = withdrawn ] || fail "the old request came back"
   ! bodies "$c" ui | grep -qF ': marked' || fail "a stale result was sent as a verdict"
-  pass "withdrawal or a new head stops claim, start and result, and a stale result never clears a new head"
+  pass "a draft, hold or new head stops claim and start with no scan between, and a stale result never clears a new head"
 }
 
-# Failure row 7: with the requesting mate offline at the verdict, the verdict is
-# recovered without another review; a failing guard stays visible.
+# Failure row 7: the requesting mate offline through every bounded attempt at
+# the verdict still gets it when it comes back, without another review; a
+# guard that changes after the verdict is told to both mates.
 test_verdict_when_requester_offline_and_guard_fails() {
-  local c key send out
+  local c key out i
   c=$(make_case verdict-offline)
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
   claim "$c" "$key" rqv1 > /dev/null || fail "claim failed"
-  reviewer_job "$c" rqv1 "Review request: $key"
+  receipt "$c" rqv1 "$HEAD_A" "$key" 999999
+  fm_write_meta "$c/rv/state/rqv1.meta" "window=sess:fm-rqv1" "kind=ship" "review_of=$PR7"
+  live_job "$c" rqv1
   scan "$c" || fail "scan failed"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = reviewer-started ] || fail "the reviewer was not seen started"
   mark "$c" "$HEAD_A" success
   pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json"
   # shellcheck disable=SC2016 # the stand-in's own arguments, expanded when it runs
   printf '#!/usr/bin/env bash\n[ "$1" != ui ] || exit 1\nexec "%s" "$@"\n' "$ROOT/bin/fm-send.sh" > "$c/offline-send"
   chmod +x "$c/offline-send"
-  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$c/offline-send" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = marked ] || fail "the mark did not make the request marked"
+  for i in 1 2 3 4 5; do
+    scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_SEND="$c/offline-send" || fail "scan failed"
+  done
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = marked ] || fail "the mark did not make the request marked"
   [ -z "$(notice "$c" ui marked)" ] || fail "an offline mate received the verdict"
+  grep -q "the requester_marked notice was not delivered" "$c/main/state/.wake-queue" || fail "the long outage was not reported"
   scan "$c" || fail "scan failed"
   out=$(notice "$c" ui marked)
   assert_contains "$out" "Result: https://example.invalid/review/run-1" "the verdict points at the reviewing mate's result"
@@ -461,6 +617,11 @@ test_verdict_when_requester_offline_and_guard_fails() {
   assert_contains "$out" "next action: rerun the review-guard check" "show names the guard rerun"
   scan "$c" || fail "scan failed"
   [ "$(bodies "$c" ui | grep -c ": marked$")" = 1 ] || fail "the verdict was sent more than once"
+  # The guard reruns green later: both mates hear of it.
+  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"SUCCESS"' > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  assert_contains "$(bodies "$c" ui)" "the review-guard check is now green" "the requesting mate hears the guard change"
+  assert_contains "$(bodies "$c" rv)" "the review-guard check is now green" "the reviewing mate hears the guard change"
   # Changes needed is a failing mark from the same login.
   c=$(make_case verdict-changes)
   scan "$c" || fail "scan failed"
@@ -468,19 +629,20 @@ test_verdict_when_requester_offline_and_guard_fails() {
   claim "$c" "$key" rqv2 > /dev/null || fail "claim failed"
   mark "$c" "$HEAD_A" failure
   scan "$c" || fail "scan failed"
-  [ "$(field "$c/main/state/review-requests/$key" phase)" = changes-needed ] || fail "a failing mark did not mean changes needed"
+  [ "$(field "$(rec_of "$c" "$key")" phase)" = changes-needed ] || fail "a failing mark did not mean changes needed"
   assert_contains "$(notice "$c" ui changes-needed)" "fix the review findings" "the requesting mate is told what it owes"
-  pass "a verdict reaches an offline requesting mate later without another review, and a failing guard stays visible"
+  pass "a verdict outlasts a long outage of the requesting mate, and a later guard change reaches both mates"
 }
 
-# Failure row 8, proof part: a forged mark, a mark on another head, a record set
-# to marked by hand, or a builder line saying it was reviewed never clears.
+# Failure row 8, proof part: a forged mark, a mark on another head, statuses
+# that conflict at one time, a record set to marked by hand, or a builder line
+# saying it was reviewed never clears, and show presents only current proof.
 test_forged_evidence_never_clears() {
-  local c key rec
+  local c key rec out
   c=$(make_case forged-clear)
   scan "$c" || fail "scan failed"
   key=$(key_of "$c")
-  rec="$c/main/state/review-requests/$key"
+  rec=$(rec_of "$c" "$key")
   mark "$c" "$HEAD_A" success someone-else
   scan "$c" || fail "scan failed"
   [ "$(field "$rec" phase)" = requested ] || fail "a mark from another login cleared the review"
@@ -488,15 +650,29 @@ test_forged_evidence_never_clears() {
   mark "$c" "$HEAD_B" success
   scan "$c" || fail "scan failed"
   [ "$(field "$rec" phase)" = requested ] || fail "a mark on another head cleared the review"
+  # A newer failure and an older success at the same time: the forge lists the
+  # newer one first.
+  printf '[{"context":"acme/review","state":"failure","creator":{"login":"review-bot"},"created_at":"2026-01-02T00:00:00Z","target_url":"https://example.invalid/review/run-2"},{"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-02T00:00:00Z","target_url":"https://example.invalid/review/run-1"}]\n' \
+    > "$c/forge/statuses-$HEAD_A.json"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = changes-needed ] || fail "an older success beat a newer failure at the same time: $(field "$rec" phase)"
+  rm -f "$c/forge/statuses-$HEAD_A.json"
+  scan "$c" || fail "scan failed"
+  [ "$(field "$rec" phase)" = requested ] && [ -z "$(field "$rec" verdict)" ] || fail "a verdict survived a pass with no proof"
+  # Set to marked by hand: show does not present it, and the next pass undoes it.
   sed -i.bak 's/^phase=.*/phase=marked/' "$rec"
   printf 'verdict=marked\n' >> "$rec"
+  out=$(show "$c" "$key")
+  ! printf '%s\n' "$out" | grep -qE 'phase: marked|verdict: marked' || fail "show presented a hand-written verdict: $out"
+  assert_contains "$out" "phase: unproven" "show says the hand-written phase is unproven"
   scan "$c" || fail "scan failed"
   [ "$(field "$rec" phase)" = requested ] || fail "a hand-edited record kept its marked phase"
+  ! show "$c" "$key" | grep -qE 'phase: marked|verdict: marked' || fail "show presented a verdict after the pass"
   printf 'done [at=1500]: PR %s reviewed and approved\n' "$PR7" >> "$c/ui/state/t1.status"
   scan "$c" || fail "scan failed"
   [ "$(field "$rec" phase)" != marked ] || fail "builder text counted as a review"
   ! bodies "$c" ui | grep -qF ': marked' || fail "forged evidence sent a verdict"
-  pass "forged, misplaced or hand-written evidence never clears a review"
+  pass "forged, misplaced, conflicting or hand-written evidence never clears a review, and show presents only current proof"
 }
 
 # Both mates get the same head, owner, times and next action for each phase,
@@ -508,7 +684,6 @@ test_shared_view_same_for_both() {
   key=$(key_of "$c")
   claim "$c" "$key" rqs1 > /dev/null || fail "claim failed"
   scan "$c" || fail "scan failed"
-  # Each mate's copy has its own delivery id before the view; the view is shared.
   a=$(notice "$c" ui picked-up)
   a="Review request ${a#*Review request }"
   b=$(notice "$c" rv picked-up)
@@ -524,15 +699,45 @@ test_shared_view_same_for_both() {
   pass "both mates and show carry the same head, owner, times and next action"
 }
 
+# With config/review-route removed, leftover claim and launch records refuse
+# no ordinary reviewer; turned on again, a live claim still holds.
+test_route_removed_refuses_nothing() {
+  local c key out
+  c=$(make_case route-off)
+  spawn_cleanup rqo-one rqo-two rqo-three rqo-four
+  spawn_world "$c"
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  claim "$c" "$key" rqo-one > /dev/null || fail "claim failed"
+  mv "$c/main/config/review-route" "$c/main/config/review-route.off"
+  out=$(spawn_review "$c" rqo-two "Review of: $PR7") || fail "an ordinary reviewer was refused with the route off: $out"
+  out=$(spawn_review "$c" rqo-three "Review of: $PR7
+Review request: $key") || fail "a reviewer naming an old request was refused with the route off: $out"
+  [ ! -d "$c/rv/state/review-launches" ] || [ -z "$(find "$c/rv/state/review-launches" -type f -name 'rqo-t*')" ] \
+    || fail "the gate wrote launch records with the route off"
+  mv "$c/main/config/review-route.off" "$c/main/config/review-route"
+  out=$(spawn_review "$c" rqo-four "Review of: $PR7") && fail "turned on again, a second reviewer started beside the claim: $out"
+  [ "$(field "$c/rv/state/review-claims/$key/claim" task)" = rqo-one ] || fail "turning the route off and on lost the claim"
+  # In a home with no records at all, an ordinary start is untouched.
+  c=$(make_case route-off-clean)
+  spawn_cleanup rqo-clean
+  spawn_world "$c"
+  rm -f "$c/main/config/review-route"
+  out=$(spawn_review "$c" rqo-clean "Review of: $PR7") || fail "an ordinary reviewer was refused in a clean home: $out"
+  pass "with no route the gate refuses nothing, and a claim made before still holds when it is turned on again"
+}
+
 fm_test_run \
   test_watcher_sweep_runs_the_scan \
   test_ready_sweep_creates_one_request \
   test_lost_wake_or_buried_request \
   test_lost_receipt_concurrent_restart \
   test_withdrawn_before_dispatch \
+  test_withdrawal_notice_retried \
   test_missing_or_forged_evidence_readiness \
   test_delivery_off_keeps_records \
   test_invalid_route_reported_once \
+  test_scan_budget_and_isolation \
   test_claim_once_then_start \
   test_manual_review_adopted \
   test_restart_between_claim_launch_receipt \
@@ -540,4 +745,5 @@ fm_test_run \
   test_withdraw_at_claim_start_result \
   test_verdict_when_requester_offline_and_guard_fails \
   test_forged_evidence_never_clears \
-  test_shared_view_same_for_both
+  test_shared_view_same_for_both \
+  test_route_removed_refuses_nothing

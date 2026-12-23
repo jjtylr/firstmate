@@ -97,9 +97,10 @@
 #   says the spec is not a tracker issue and records nothing. Refused on
 #   secondmates and relaunches.
 #   A new ship or scout whose brief names a "Review request: <key>" or a
-#   "Review of: <pull request URL>" passes fm_rr_spawn_gate
-#   (bin/fm-review-request-lib.sh), which refuses a second reviewer for one
-#   review request.
+#   "Review of:" pull request (by URL or task id) passes fm_rr_spawn_gate
+#   (bin/fm-review-request-lib.sh), the one admission decision that refuses a
+#   second reviewer for one review request; it refuses nothing while main has
+#   no review route.
 #   --closes is the optional issue number a no-mistakes ship fixes, stated by the
 #   caller and never inferred. It must agree with the brief's `closes=` token on
 #   the Delivery contract line (bin/fm-brief.sh --closes writes one), is recorded
@@ -5085,7 +5086,7 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       fi
     fi
     # One review request starts one reviewer (bin/fm-review-request-lib.sh).
-    fm_rr_spawn_gate "$FM_HOME" "$ID" "$BRIEF" "$REVIEW_OF" || exit 1
+    fm_rr_spawn_gate "$FM_HOME" "$ID" "$BRIEF" "$REVIEW_OF" "$REVIEW_OF_TASK" || exit 1
     if [ "$KIND" = ship ] && [ -z "$SPEC" ] && [ "$SPEC_NONE" -eq 0 ] &&
       grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$BRIEF"; then
       echo "error: $BRIEF is a spec build and names no spec; pass --spec <owner>/<repo>#<n> (or the issue URL) so its records name the spec, or --spec none when the spec is not a tracker issue" >&2

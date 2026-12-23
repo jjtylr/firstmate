@@ -3,51 +3,61 @@
 # reviewing mate and back to its verdict, through main, without anyone
 # relaying messages.
 #
-# bin/fm-review-request-lib.sh owns the route file, the request record, the
-# claim record, the request key, the readiness check and the spawn check;
-# docs/configuration.md "Review requests" owns the operator switch.
+# bin/fm-review-request-lib.sh owns the route file, the request, claim and
+# launch records, the request key, the readiness check, the reviewer
+# derivation and the admission decision; docs/configuration.md "Review
+# requests" owns the operator switch.
 #
 # scan (main home) - bin/fm-watch.sh runs it in every check sweep while
 # config/review-route exists, so the normal path, a lost notification and a
 # restart all reach the same readiness check. For each route it reads the
 # requesting mate's local home (its data/secondmates.md record; a remote mate
 # is skipped and noted once) and checks every task there.
+#   Order and budget: a pass first retries notices of withdrawn requests and
+#   withdraws requests whose task record is gone (no forge reads), then
+#   checks the tasks that already have an open request, then every other
+#   task, each group resuming after the task the last pass stopped at
+#   (state/review-requests/.cursor). Each task gets its own budget of
+#   FM_REVIEW_REQUEST_TASK_BUDGET seconds (default 8) for its forge reads, and
+#   the whole pass stops starting tasks FM_REVIEW_REQUEST_SCAN_BUDGET seconds
+#   (default 15, never past FM_CHECK_TIMEOUT minus 5) after it starts. Each
+#   task runs on its own, so one damaged record or failed read stops only that
+#   task; a failed forge read, a failed task, a damaged number in a record and
+#   a scan that stops early are each reported once in a check wake.
 #   Find or create: a ready task gets one durable request, created if absent
 #   under the key's lock and written before any send. A request whose task
 #   stopped being ready is withdrawn with the reason (closed, draft, replaced
-#   head, a later status line, the task record gone), its reviewing mate is
-#   told to stop when it was sent or claimed, and it is never sent again; a
-#   replaced head is a new request. When a fact the check needs cannot be
-#   read, nothing is created, withdrawn or advanced, and the missing proof is
-#   kept for show.
-#   Phase: every pass derives the phase of each request it found from facts
-#   alone, never from messages or the record's own phase field. marked is a
-#   success, and changes-needed a failure or error, of the route's review mark
-#   posted by the route's login on the request's own head. Otherwise
-#   reviewer-started is a job in the reviewing mate's home holding the claim
-#   (or adopted) with "Review request: <key>" in its instructions;
-#   waiting-capacity is a claim whose job has no record yet and that has a
-#   review-turn wait in this home's state/review-turns/waits/; picked-up is any
-#   other claim; requested is no claim. A head with a mark is a different
-#   request from a newer head, so an old result never clears a new head. The
-#   guard's state is read and shown separately and never proves anything.
-#   Adoption: a request with no claim whose reviewing mate already runs
-#   exactly one job with "Review of: <the pull request>" whose instructions
-#   name the request's full head is adopted for that job. Two such jobs, or
-#   one whose instructions do not name the head, is ambiguous: one notice to
-#   the reviewing mate and one check wake, and claim refuses until the owner
-#   claims one job with --resolve.
-#   Delivery (only with "deliver on", only for a request this same pass found
-#   ready or marked): the request goes to the reviewing mate through
-#   bin/fm-send.sh --fire-and-forget with a delivery id fixed for the key and
-#   a body fixed for the key, so a resend after a lost receipt lands on the
-#   record already in the mate's inbox. Each phase is then told to both mates
-#   once, the same view (head, owner of the next action, times, next action);
-#   the requesting mate's notice for marked or changes-needed is the verdict
-#   and points at the reviewing mate's result. Every send is counted in the
-#   record before it is made and attempted at most FM_REVIEW_REQUEST_MAX_SENDS
-#   (default 3) times, one per sweep; after the last failed attempt one check
-#   wake names it and the request is kept.
+#   head, held, the guard no longer required, a later stop, the task record
+#   gone); a request found ready again on the same head opens a new
+#   occurrence with its own delivery, claim and notices; a replaced head is a
+#   new request. When a fact the check needs cannot be read, nothing is
+#   created, withdrawn or advanced, the stall ladder still runs, and the
+#   missing proof is kept for show.
+#   Phase: every pass derives the phase of each request from facts alone. The
+#   review mark comes first: marked is a success, and changes-needed a failure
+#   or error, of the route's mark posted by the route's login on the request's
+#   own head, newest first in the forge's order. Otherwise fm_rr_reviewer_for
+#   names the reviewer: reviewer-started is a claimed or adopted job whose
+#   launch receipt shows it started (live or ended); picked-up is a claim with
+#   no started launch (the launch in progress, stopped, or not yet made);
+#   waiting-capacity is a claim whose job has no record yet and a valid,
+#   unexpired review-turn wait in this home's state/review-turns/waits/ for
+#   this pull request and this request; requested is no claim. The guard's
+#   state is read and shown separately and never proves anything.
+#   Delivery (only with "deliver on"): right after a task's readiness passes
+#   in a pass, its request goes to the reviewing mate through bin/fm-send.sh
+#   --fire-and-forget with a delivery id fixed for the key and occurrence and
+#   a body fixed when first sent (kept in state/review-requests/<key>.d/), so
+#   a resend after a lost receipt lands on the record already in the mate's
+#   inbox. Each phase is then told to both mates once, the same view (head,
+#   owner of the next action, times, next action); the requesting mate's
+#   notice for marked or changes-needed is the verdict and points at the
+#   reviewing mate's result; a later change of the guard is told to both; a
+#   withdrawal is told to both mates when the request had been sent or
+#   claimed and was not already marked. Every send is counted in the record before it is made; after
+#   FM_REVIEW_REQUEST_MAX_SENDS (default 3) failed attempts one check wake
+#   names it. A verdict keeps being retried each pass while its head is
+#   current; other notices stop there.
 #   Stalls (with delivery on): a request delivered and not picked up after
 #   FM_REVIEW_REQUEST_PICKUP_GRACE seconds (default 1800), or picked up or
 #   started with no new phase after FM_REVIEW_REQUEST_STALL seconds (default
@@ -59,34 +69,42 @@
 #   With "deliver off" (or no deliver line) scan still records, withdraws and
 #   derives phases, sends nothing, and keeps every request, so turning
 #   delivery back on sends what is outstanding.
-#   Scan stops starting new work FM_CHECK_TIMEOUT (default 30) minus 5
-#   seconds after it starts.
 #
 # claim <key> <job-id> [--resolve] (reviewing mate's home) - claim the request
-# once before starting its reviewer. It reads main's request through this
-# home's local parent binding and refuses unless the request is open, names
-# this home's mate as the reviewer on a route main still has, is not adopted
-# by another job, is not ambiguous (unless --resolve), and the readiness check
-# still passes for the request's head. The claim is one atomic mkdir; a claim
-# already held by the same job succeeds again, and one held by another job
-# refuses naming it.
+# once before starting its reviewer, through the admission decision
+# (fm_rr_admit). It refuses unless main still routes the request to this home
+# and the readiness check passes now for the request's head, and refuses a
+# request another job claimed or already started. --resolve picks one of the
+# jobs an ambiguous request names, and only one of those.
+#
+# repair <key> [--release] (reviewing mate's home) - print the request's claim
+# and what became of its reviewer's launch. --release moves aside a claim that
+# is incomplete or whose job has no live or launching endpoint, or marks the
+# launch receipts of an ended adopted job released, so the request can be
+# claimed again; it refuses while the reviewer is live or launching. Nothing
+# is released on time alone.
 #
 # show [<key> | --pr <url>] - print the requests (all open ones by default)
-# with their head, phase, owner, next action, times, guard and any missing
-# proof, plus each task whose last check found missing proof. It only reads.
+# with their head, phase, owner, next action, times, guard and the review
+# proof as last read, plus each task the last check skipped because a fact
+# was missing or no review is required. A marked or changes-needed phase is
+# shown only while the last read mark on this head backs it. It only reads.
 #
 # report [--last <n>] (main home) - the figures for the newest <n> requests by
 # ready time (default 10): for each, the seconds from ready to delivered, to
 # picked up (the ready-to-dispatch time) and to reviewer started, whether it
-# was ever claimed, and how many reviewer jobs in the reviewing mate's home
-# carry its key (an adopted job counts once); then the count, the median
-# ready-to-dispatch time, the unclaimed requests and the duplicate starts (each
-# start past the first). It only reads, and nothing on the merge path calls
-# it. The live first handoff and the figures over ten eligible builds are read
-# with it after the route is turned on in a live home.
+# was ever claimed, the recorded reviewer starts for its head (launch receipts
+# seen started, kept after cleanup), and launches whose outcome is uncertain;
+# then the count, the median ready-to-dispatch time, the unclaimed requests
+# and the duplicate starts (each start past the first). It exits 1 when a
+# reviewing home cannot be read, so a missing count never reads as zero. It
+# only reads, and nothing on the merge path calls it. The live first handoff
+# and the figures over ten eligible builds are read with it after the route is
+# turned on in a live home.
 #
 # Usage: fm-review-request.sh scan
 #        fm-review-request.sh claim <key> <job-id> [--resolve]
+#        fm-review-request.sh repair <key> [--release]
 #        fm-review-request.sh show [<key> | --pr <url>]
 #        fm-review-request.sh report [--last <n>]
 set -eu
@@ -103,18 +121,19 @@ export FM_HOME
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-review-request-lib.sh
 . "$SCRIPT_DIR/fm-review-request-lib.sh"
-# shellcheck source=bin/fm-secondmate-registry-lib.sh
-. "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
 
 RR_DIR=$(fm_rr_dir "$STATE")
-RR_READY_KEYS=' '
 RR_DELIVER=off
-MAX_SENDS=${FM_REVIEW_REQUEST_MAX_SENDS:-3}
-case "$MAX_SENDS" in ''|*[!0-9]*|0) MAX_SENDS=3 ;; esac
-PICKUP_GRACE=${FM_REVIEW_REQUEST_PICKUP_GRACE:-1800}
-case "$PICKUP_GRACE" in ''|*[!0-9]*) PICKUP_GRACE=1800 ;; esac
-STALL=${FM_REVIEW_REQUEST_STALL:-7200}
-case "$STALL" in ''|*[!0-9]*) STALL=7200 ;; esac
+RR_TASK_DEADLINE=0
+num_or() {  # <value> <default>
+  case "$1" in ''|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac
+}
+MAX_SENDS=$(num_or "${FM_REVIEW_REQUEST_MAX_SENDS:-}" 3)
+[ "$MAX_SENDS" -gt 0 ] || MAX_SENDS=3
+PICKUP_GRACE=$(num_or "${FM_REVIEW_REQUEST_PICKUP_GRACE:-}" 1800)
+STALL=$(num_or "${FM_REVIEW_REQUEST_STALL:-}" 7200)
+TASK_BUDGET=$(num_or "${FM_REVIEW_REQUEST_TASK_BUDGET:-}" 8)
+SCAN_BUDGET=$(num_or "${FM_REVIEW_REQUEST_SCAN_BUDGET:-}" 15)
 SEND="$SCRIPT_DIR/fm-send.sh"
 if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_REVIEW_REQUEST_SEND:-}" ]; then
   SEND=$FM_REVIEW_REQUEST_SEND
@@ -122,32 +141,29 @@ fi
 
 die() { echo "error: $*" >&2; exit 2; }
 
-rr_now() {
-  if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_REVIEW_REQUEST_NOW:-}" ]; then
-    printf '%s\n' "$FM_REVIEW_REQUEST_NOW"
-  else
-    date +%s
-  fi
-}
+rr_now() { fm_rr_now; }
 
 rr_iso() {  # <epoch>: UTC time, or nothing for an empty epoch
   [ -n "${1:-}" ] || return 0
   date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s\n' "$1"
 }
 
-rr_log() { fm_rr_log "$1" "$2" "$3"; }  # <record> <phase> <detail>
+rr_log() { fm_rr_log "$1" "$2" "$3" || true; }  # <record> <phase> <detail>
+rr_f() { fm_rr_f "$1" "$2"; }
 
 rr_id() {  # <key> <name>: a 16-hex delivery id fixed for this key and notice
   printf '%s\0%s' "$1" "$2" | fm_pr_sha256 /dev/stdin | cut -c1-16
 }
 
-rr_physical() { (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P); }
-
-# The local home of a registered mate, or nonzero (remote or unregistered).
-rr_mate_home() {  # <mate-id>
-  secondmate_registry_line_for_id "$DATA/secondmates.md" "$1" || return 1
-  [ "$SECONDMATE_REGISTRY_REMOTE" = 0 ] || return 1
-  printf '%s\n' "$SECONDMATE_REGISTRY_HOME"
+# Every forge read in a scan is bounded by the current task's budget, so one
+# slow lookup costs only its own task.
+rr_bound_forge() {
+  gh() {
+    local left
+    left=$((RR_TASK_DEADLINE - $(date +%s)))
+    [ "$left" -gt 0 ] || return 124
+    fm_run_timed "$left" command gh "$@"
+  }
 }
 
 # Queue one check wake per distinct <marker-text> under <marker-name>.
@@ -160,6 +176,26 @@ rr_notice_once() {  # <marker-name> <marker-text> <wake-line>
   tmp=$(mktemp "$RR_DIR/.notice.XXXXXX") || return 0
   { printf '%s\n' "$2" > "$tmp" && mv -f -- "$tmp" "$marker"; } || rm -f -- "$tmp"
 }
+
+rr_notice_clear() { rm -f -- "$RR_DIR/.notice-$1"; }  # <marker-name>
+
+# A whole number field of a record, or empty. A damaged value is reported
+# once and treated as unset.
+rr_num() {  # <record> <field>
+  local v
+  v=$(rr_f "$1" "$2")
+  case "$v" in
+    '') printf '\n' ;;
+    *[!0-9]*)
+      rr_notice_once "damaged-${1##*/}-$2" "$v" \
+        "request ${1##*/} has a damaged $2 ($v) in its record; the scan treats it as unset" || true
+      printf '\n'
+      ;;
+    *) printf '%s\n' "$v" ;;
+  esac
+}
+
+rr_occ() { local o; o=$(rr_num "$1" occurrence); printf '%s\n' "${o:-1}"; }  # <record>
 
 rr_note_file() { printf '%s/.task-%s--%s\n' "$RR_DIR" "$1" "$2"; }  # <requester> <task>
 
@@ -175,7 +211,7 @@ rr_note() {  # <requester> <task>
 
 rr_open() {  # <record>: 0 when the request is not withdrawn
   local phase
-  phase=$(fm_rr_get "$1" phase) || return 1
+  phase=$(fm_rr_get "$1" phase 2>/dev/null) || return 1
   [ "$phase" != withdrawn ]
 }
 
@@ -188,8 +224,6 @@ rr_records() {  # every record path, one per line
   done
 }
 
-rr_f() { fm_rr_get "$1" "$2" 2>/dev/null || true; }  # <record> <field>: value or empty
-
 # Who owes the next action in a phase.
 rr_owner_role() {  # <phase>
   case "$1" in
@@ -199,9 +233,9 @@ rr_owner_role() {  # <phase>
   esac
 }
 
-rr_next_action() {  # <record>
+rr_next_action() {  # <record> <phase>
   local rec=$1
-  case "$(rr_f "$rec" phase)" in
+  case "$2" in
     requested) printf 'claim the request, then start its reviewer\n' ;;
     picked-up) printf 'start the claimed reviewer with "Review request: %s" in its instructions\n' "${rec##*/}" ;;
     waiting-capacity) printf 'start the claimed reviewer when the machine has room\n' ;;
@@ -212,28 +246,28 @@ rr_next_action() {  # <record>
   esac
 }
 
-rr_owner() {  # <record>: the mate that owes the next action
-  case "$(rr_owner_role "$(rr_f "$1" phase)")" in
+rr_owner() {  # <record> <phase>: the mate that owes the next action
+  case "$(rr_owner_role "$2")" in
     reviewer) rr_f "$1" reviewer ;;
     requester) rr_f "$1" requester ;;
     *) printf 'none\n' ;;
   esac
 }
 
-# The shared view both mates get for the request's current phase. Every value
-# in it is set once, so a resend of the same notice has the same body.
+# The shared view both mates get for the request's current phase.
 rr_view() {  # <record>
-  local rec=$1 phase t
+  local rec=$1 phase t v
   phase=$(rr_f "$rec" phase)
   printf 'Review request %s: %s\n' "${rec##*/}" "$phase"
   printf 'Pull request: %s\n' "$(rr_f "$rec" pr_url)"
   printf 'Head: %s\n' "$(rr_f "$rec" head)"
   printf 'Requested by: %s (task %s); reviewed by: %s\n' "$(rr_f "$rec" requester)" "$(rr_f "$rec" requester_task)" "$(rr_f "$rec" reviewer)"
-  printf 'Owner of the next action: %s\n' "$(rr_owner "$rec")"
-  printf 'Next action: %s\n' "$(rr_next_action "$rec")"
+  printf 'Owner of the next action: %s\n' "$(rr_owner "$rec" "$phase")"
+  printf 'Next action: %s\n' "$(rr_next_action "$rec" "$phase")"
   for t in ready_at:Ready delivered_at:Delivered picked_up_at:'Picked up' capacity_at:'Waiting for capacity' \
     reviewer_started_at:'Reviewer started' verdict_at:Verdict; do
-    [ -z "$(rr_f "$rec" "${t%%:*}")" ] || printf '%s: %s\n' "${t#*:}" "$(rr_iso "$(rr_f "$rec" "${t%%:*}")")"
+    v=$(rr_num "$rec" "${t%%:*}")
+    [ -z "$v" ] || printf '%s: %s\n' "${t#*:}" "$(rr_iso "$v")"
   done
   [ -z "$(rr_f "$rec" claim_task)" ] || printf 'Reviewer job: %s\n' "$(rr_f "$rec" claim_task)"
   case "$phase" in
@@ -245,28 +279,57 @@ rr_view() {  # <record>
   esac
 }
 
-# Send one notice at most MAX_SENDS times, each attempt counted first, then
-# report it once. The caller holds the key's lock and delivery is on.
-rr_send() {  # <record> <name> <target> <body>
-  local rec=$1 name=$2 target=$3 body=$4 key attempts rc=0
+# Send one notice of the record's current occurrence. Its text is fixed when
+# first sent; each attempt is counted first. After MAX_SENDS failed attempts
+# one check wake names it, and only a retry notice is tried again. The caller
+# holds the key's lock and delivery is on.
+rr_send() {  # <record> <name> <target> <body> [retry]
+  local rec=$1 name=$2 target=$3 body=$4 retry=${5:-} key occ n attempts rc=0 snap tmp id
   key=${rec##*/}
-  [ -z "$(rr_f "$rec" "${name}_sent_at")" ] || return 0
-  attempts=$(rr_f "$rec" "${name}_attempts")
-  case "$attempts" in ''|*[!0-9]*) attempts=0 ;; esac
+  occ=$(rr_occ "$rec")
+  n="o${occ}_$name"
+  [ -z "$(rr_f "$rec" "${n}_sent_at")" ] || return 0
+  attempts=$(rr_num "$rec" "${n}_attempts")
+  attempts=${attempts:-0}
   if [ "$attempts" -ge "$MAX_SENDS" ]; then
-    if [ -z "$(rr_f "$rec" "${name}_escalated")" ] && fm_wake_append check review-request \
+    if [ -z "$(rr_f "$rec" "${n}_escalated")" ] && fm_wake_append check review-request \
       "check: review-request: request $key for $(rr_f "$rec" pr_url): the $name notice was not delivered to $target after $attempts attempts; the request is kept"; then
-      fm_rr_set "$rec" "${name}_escalated=1" || true
+      fm_rr_set "$rec" "${n}_escalated=1" || true
     fi
-    return 0
+    [ "$retry" = retry ] || return 0
   fi
-  fm_rr_set "$rec" "${name}_attempts=$((attempts + 1))" || return 0
-  FM_HOME="$FM_HOME" "$SEND" "$target" --fire-and-forget "$(rr_id "$key" "$name")" "$body" > /dev/null 2>&1 || rc=$?
+  snap="$rec.d/$occ-$name"
+  if [ ! -f "$snap" ]; then
+    mkdir -p "$rec.d" || return 0
+    tmp=$(mktemp "$rec.d/.new.XXXXXX") || return 0
+    { printf '%s' "$body" > "$tmp" && mv -f -- "$tmp" "$snap"; } || { rm -f -- "$tmp"; return 0; }
+  fi
+  body=$(cat "$snap")
+  fm_rr_set "$rec" "${n}_attempts=$((attempts + 1))" || return 0
+  if [ "$occ" = 1 ]; then id=$(rr_id "$key" "$name"); else id=$(rr_id "$key" "$occ-$name"); fi
+  FM_HOME="$FM_HOME" "$SEND" "$target" --fire-and-forget "$id" "$body" > /dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    fm_rr_set "$rec" "${name}_sent_at=$(rr_now)" && rr_log "$rec" "$(rr_f "$rec" phase)" "$name sent to $target" || true
+    fm_rr_set "$rec" "${n}_sent_at=$(rr_now)" && rr_log "$rec" "$(rr_f "$rec" phase)" "$name sent to $target" || true
   else
-    rr_log "$rec" "$(rr_f "$rec" phase)" "$name attempt $((attempts + 1)) to $target unconfirmed" || true
+    rr_log "$rec" "$(rr_f "$rec" phase)" "$name attempt $((attempts + 1)) to $target unconfirmed"
   fi
+}
+
+# The stop notices of a withdrawn request, to both mates when it had been sent
+# or claimed. Retried on later passes like any notice. Lock held.
+rr_withdraw_notices() {  # <record>
+  local rec=$1 key body attempts
+  [ "$RR_DELIVER" = on ] && [ "$(rr_f "$rec" phase)" = withdrawn ] || return 0
+  # A request already marked needs no stop notice when its pull request moves on.
+  [ "$(rr_f "$rec" withdrawn_from)" != marked ] || return 0
+  attempts=$(rr_num "$rec" delivery_attempts)
+  [ "${attempts:-0}" -gt 0 ] || [ -n "$(rr_f "$rec" claim_task)" ] || return 0
+  key=${rec##*/}
+  body=$(printf 'Review request %s is withdrawn: %s\nPull request: %s\nHead: %s\nRequested by: %s (task %s); reviewed by: %s\nNo reviewer is started for this head now; a review already running is no longer needed for it.' \
+    "$key" "$(rr_f "$rec" withdrawn_reason)" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" \
+    "$(rr_f "$rec" requester)" "$(rr_f "$rec" requester_task)" "$(rr_f "$rec" reviewer)")
+  rr_send "$rec" reviewer_withdrawn "$(rr_f "$rec" reviewer)" "$body"
+  rr_send "$rec" requester_withdrawn "$(rr_f "$rec" requester)" "$body"
 }
 
 rr_withdraw() {  # <record> <reason>
@@ -274,22 +337,17 @@ rr_withdraw() {  # <record> <reason>
   key=${rec##*/}
   fm_rr_lock "$STATE" "$key" || return 0
   if rr_open "$rec"; then
-    fm_rr_set "$rec" phase=withdrawn "phase_at=$(rr_now)" "withdrawn_reason=$2" \
-      && rr_log "$rec" withdrawn "$2" || true
+    fm_rr_set "$rec" phase=withdrawn "phase_at=$(rr_now)" "withdrawn_reason=$2" "withdrawn_from=$(rr_f "$rec" phase)" \
+      verdict= verdict_at= verdict_ref= && rr_log "$rec" withdrawn "$2" || true
   fi
-  # Tell a reviewing mate that has the request to stop.
-  if [ "$RR_DELIVER" = on ] && [ "$(rr_f "$rec" phase)" = withdrawn ] \
-    && { [ -n "$(rr_f "$rec" delivered_at)" ] || [ -n "$(rr_f "$rec" claim_task)" ]; }; then
-    rr_send "$rec" n_reviewer_withdrawn "$(rr_f "$rec" reviewer)" \
-      "$(printf 'Review request %s is withdrawn: %s\nPull request: %s\nHead: %s\nDo not start its reviewer; a review already running is no longer needed for this head.' \
-        "$key" "$(rr_f "$rec" withdrawn_reason)" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)")"
-  fi
+  rr_withdraw_notices "$rec"
   fm_rr_unlock "$STATE" "$key" || true
 }
 
-# Create or reopen the request for the ready task just checked.
+# Create the request for the ready task just checked, or open a new
+# occurrence of a withdrawn one on the same head.
 rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <key>
-  local key=$8 rec now
+  local key=$8 rec now occ
   rec="$RR_DIR/$key"
   fm_rr_lock "$STATE" "$key" || return 0
   now=$(rr_now)
@@ -297,11 +355,16 @@ rr_ensure() {  # <requester> <reviewer> <repo> <review> <guard> <login> <task> <
     fm_rr_set "$rec" "key=$key" "repo=$3" "pr_url=$FM_RR_PR_URL" "pr_number=$FM_RR_PR_NUMBER" \
       "head=$FM_RR_HEAD" "review=$4" "guard=$5" "login=$6" "requester=$1" "requester_task=$7" \
       "reviewer=$2" "ready_at=${FM_RR_READY_AT:-$now}" "found_at=$now" "persisted_at=$now" \
-      phase=requested "phase_at=$now" delivery_attempts=0 \
+      phase=requested "phase_at=$now" occurrence=1 "opened_at=$now" delivery_attempts=0 \
       && rr_log "$rec" requested "found ready" || true
   elif [ "$(fm_rr_get "$rec" phase 2>/dev/null)" = withdrawn ]; then
-    fm_rr_set "$rec" phase=requested "phase_at=$now" withdrawn_reason= missing_proof= \
-      && rr_log "$rec" requested "ready again" || true
+    occ=$(rr_occ "$rec")
+    fm_rr_set "$rec" phase=requested "phase_at=$now" "occurrence=$((occ + 1))" "opened_at=$now" \
+      "requester_task=$7" "ready_at=${FM_RR_READY_AT:-$now}" withdrawn_reason= withdrawn_from= missing_proof= \
+      delivery_attempts=0 last_send_at= delivered_at= escalated_stall= stall= claim_task= claimed_at= \
+      adopted= ambiguous= picked_up_at= capacity_at= reviewer_started_at= verdict= verdict_at= \
+      verdict_ref= verdict_guard= guard_told= \
+      && rr_log "$rec" requested "ready again: occurrence $((occ + 1))" || true
   fi
   fm_rr_unlock "$STATE" "$key" || true
 }
@@ -314,83 +377,82 @@ rr_brief_names() {  # <home> <job> <fixed-text>: 0 when the job's instructions c
   return 1
 }
 
-# Adopt a review the reviewing mate started some other way, or flag ambiguity.
-rr_adopt() {  # <record> <reviewer-home>
-  local rec=$1 rvhome=$2 meta job url head cands='' proven='' n=0 p=0
-  url=$(rr_f "$rec" pr_url)
-  head=$(rr_f "$rec" head)
-  for meta in "$rvhome/state"/*.meta; do
-    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
-    case "$(sed -n 's/^kind=//p' "$meta" | tail -1)" in secondmate|scout) continue ;; esac
-    [ "$(sed -n 's/^review_of=//p' "$meta" | tail -1)" = "$url" ] || continue
-    job=${meta##*/}
-    job=${job%.meta}
-    cands="$cands${cands:+ }$job"
-    n=$((n + 1))
-    if rr_brief_names "$rvhome" "$job" "$head"; then
-      proven=$job
-      p=$((p + 1))
-    fi
-  done
-  [ "$n" -gt 0 ] || return 0
-  if [ "$n" -eq 1 ] && [ "$p" -eq 1 ]; then
-    fm_rr_set "$rec" adopted=1 "claim_task=$proven" "claimed_at=$(rr_now)" ambiguous= \
-      && rr_log "$rec" "$(rr_f "$rec" phase)" "adopted reviewer job $proven" || true
+# A valid capacity wait for the request's claimed job: the existing
+# review-turn wait record (bin/fm-review-turn-lib.sh) for that home and job,
+# for this pull request, unexpired, with the job not yet started and its
+# instructions naming this request.
+rr_capacity_valid() {  # <record> <reviewer-home> <job>
+  local rec=$1 rvhome=$2 job=$3 w deferred now
+  now=$(rr_now)
+  for w in "$STATE/review-turns/waits/"*"--$job"; do
+    [ -f "$w" ] && [ ! -L "$w" ] || continue
+    [ "$(fm_rr_physical "$(fm_rr_f "$w" home)")" = "$(fm_rr_physical "$rvhome")" ] || continue
+    [ "$(fm_rr_f "$w" task)" = "$job" ] && [ "$(fm_rr_f "$w" review_of)" = "$(rr_f "$rec" pr_url)" ] || continue
+    deferred=$(fm_rr_f "$w" deferred_at)
+    case "$deferred" in ''|*[!0-9]*) continue ;; esac
+    [ "$((now - deferred))" -lt "$FM_RR_CAPACITY_MAX_AGE" ] || continue
+    [ ! -e "$rvhome/state/$job.meta" ] || continue
+    rr_brief_names "$rvhome" "$job" "Review request: ${rec##*/}" || continue
     return 0
-  fi
-  [ "$(rr_f "$rec" ambiguous)" != "$cands" ] || return 0
-  fm_rr_set "$rec" "ambiguous=$cands" && rr_log "$rec" "$(rr_f "$rec" phase)" "ambiguous reviewer jobs: $cands" || true
+  done
+  return 1
 }
 
 # Derive the request's phase from this pass's facts. The caller holds the lock.
 rr_derive() {  # <record> <reviewer-home>
-  local rec=$1 rvhome=$2 now phase old claim='' claimed='' ref w sets=()
+  local rec=$1 rvhome=$2 now phase old job missing='' ref sets=() launched w
   now=$(rr_now)
   old=$(rr_f "$rec" phase)
-  claim=$(fm_rr_claim_task "$rvhome" "${rec##*/}" 2>/dev/null) || claim=
-  if [ -n "$claim" ]; then
-    claimed=$(fm_rr_get "$rvhome/state/review-claims/${rec##*/}/claim" claimed_at 2>/dev/null) || claimed=
-    [ "$(rr_f "$rec" claim_task)" = "$claim" ] || sets+=("claim_task=$claim" "claimed_at=${claimed:-$now}" adopted= ambiguous=)
-  elif [ "$(rr_f "$rec" adopted)" = 1 ]; then
-    claim=$(rr_f "$rec" claim_task)
-  else
-    rr_adopt "$rec" "$rvhome"
-    [ "$(rr_f "$rec" adopted)" != 1 ] || claim=$(rr_f "$rec" claim_task)
+  fm_rr_reviewer_for "$rvhome" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" "${rec##*/}" "$(rr_occ "$rec")" "$(rr_num "$rec" opened_at)"
+  job=$FM_RR_REVIEWER_JOB
+  if [ "$job" != "$(rr_f "$rec" claim_task)" ]; then
+    sets+=("claim_task=$job")
+    if [ -n "$job" ]; then sets+=("claimed_at=$now"); else sets+=(claimed_at=); fi
   fi
+  if [ "$FM_RR_REVIEWER_HOW" = adopted ]; then sets+=(adopted=1); else sets+=(adopted=); fi
+  sets+=("ambiguous=$FM_RR_AMBIGUOUS" "extra_starts=$FM_RR_EXTRA_STARTS")
+  launched=$(rr_f "$rec" launched)
+  for w in $FM_RR_STARTED; do launched=$(_fm_rr_word_add "$launched" "$w"); done
+  sets+=("launched=$launched")
   case "$FM_RR_MARK" in
     success) phase=marked ;;
     failure|error) phase='changes-needed' ;;
     *)
-      if [ -z "$claim" ]; then
-        phase=requested
-      elif [ -f "$rvhome/state/$claim.meta" ]; then
-        if [ "$(rr_f "$rec" adopted)" = 1 ] || rr_brief_names "$rvhome" "$claim" "Review request: ${rec##*/}"; then
-          phase='reviewer-started'
-        else
-          phase='picked-up'
-          sets+=("missing_proof=reviewer job $claim does not carry Review request: ${rec##*/}")
-        fi
-      else
+      if [ "$FM_RR_CLAIM_STATE" = incomplete ]; then
         phase='picked-up'
-        for w in "$STATE/review-turns/waits/"*"--$claim"; do
-          [ -f "$w" ] || continue
-          [ "$(rr_physical "$(fm_rr_get "$w" home 2>/dev/null || echo /nonexistent)")" = "$(rr_physical "$rvhome")" ] || continue
-          phase='waiting-capacity'
-        done
+        missing="the claim for this request is incomplete; run bin/fm-review-request.sh repair ${rec##*/} in the reviewing home"
+      elif [ -z "$job" ]; then
+        phase=requested
+      else
+        case "$FM_RR_REVIEWER_LAUNCH" in
+          live|ended) phase='reviewer-started' ;;
+          launching) phase='picked-up'; missing="the launch of reviewer job $job is still in progress" ;;
+          none) phase='picked-up'; missing="the launch of reviewer job $job stopped before the job started; the claim stands (bin/fm-review-request.sh repair releases it)" ;;
+          *)
+            if rr_capacity_valid "$rec" "$rvhome" "$job"; then
+              phase='waiting-capacity'
+            else
+              phase='picked-up'
+            fi
+            ;;
+        esac
       fi
       ;;
   esac
-  [ -z "$claim" ] || [ -n "$(rr_f "$rec" picked_up_at)" ] || sets+=("picked_up_at=$now")
-  [ "$phase" != waiting-capacity ] || [ -n "$(rr_f "$rec" capacity_at)" ] || sets+=("capacity_at=$now")
-  [ "$phase" != reviewer-started ] || [ -n "$(rr_f "$rec" reviewer_started_at)" ] || sets+=("reviewer_started_at=$now")
+  sets+=("missing_proof=$missing")
+  [ -z "$job" ] || [ -n "$(rr_num "$rec" picked_up_at)" ] || sets+=("picked_up_at=$now")
+  [ "$phase" != waiting-capacity ] || [ -n "$(rr_num "$rec" capacity_at)" ] || sets+=("capacity_at=$now")
+  [ "$phase" != reviewer-started ] || [ -n "$(rr_num "$rec" reviewer_started_at)" ] || sets+=("reviewer_started_at=$now")
+  sets+=("checked_at=$now" "mark_state=${FM_RR_MARK:-none}" "mark_head=$(rr_f "$rec" head)" "mark_ref=$FM_RR_MARK_URL")
   case "$phase" in
     marked|changes-needed)
       if [ "$(rr_f "$rec" verdict)" != "$phase" ]; then
         ref=$FM_RR_MARK_URL
         [ -n "$ref" ] || ref="the $(rr_f "$rec" review) mark from $(rr_f "$rec" login) on $(rr_f "$rec" head)"
-        sets+=("verdict=$phase" "verdict_at=$now" "verdict_ref=$ref" "verdict_guard=${FM_RR_GUARD:-unread}")
+        sets+=("verdict=$phase" "verdict_at=$now" "verdict_ref=$ref" "verdict_guard=${FM_RR_GUARD:-unread}" "guard_told=${FM_RR_GUARD:-unread}")
       fi
       ;;
+    *) sets+=(verdict= verdict_at= verdict_ref= verdict_guard=) ;;
   esac
   sets+=("guard_state=${FM_RR_GUARD:-unread}")
   [ "$phase" = "$old" ] || sets+=("phase=$phase" "phase_at=$now")
@@ -398,35 +460,16 @@ rr_derive() {  # <record> <reviewer-home>
   [ "$phase" = "$old" ] || rr_log "$rec" "$phase" "from $old"
 }
 
-# Notices, verdict and stalls for one request found this pass. Lock held.
-rr_notify() {  # <record>
-  local rec=$1 key phase phase_at reviewer requester now base grace age stall_id body ambiguous
+# The stall ladder for one open request. Lock held, delivery on.
+rr_stalls() {  # <record>
+  local rec=$1 key phase phase_at reviewer now base grace age stall_id sid
   key=${rec##*/}
   phase=$(rr_f "$rec" phase)
-  phase_at=$(rr_f "$rec" phase_at)
+  phase_at=$(rr_num "$rec" phase_at)
   reviewer=$(rr_f "$rec" reviewer)
-  requester=$(rr_f "$rec" requester)
   now=$(rr_now)
   case "$phase" in
-    requested)
-      [ -z "$(rr_f "$rec" delivered_at)" ] || rr_send "$rec" n_requester_requested "$requester" "$(rr_view "$rec")"
-      ;;
-    picked-up|waiting-capacity|reviewer-started|changes-needed|marked)
-      body=$(rr_view "$rec")
-      rr_send "$rec" "n_requester_${phase//-/_}" "$requester" "$body"
-      rr_send "$rec" "n_reviewer_${phase//-/_}" "$reviewer" "$body"
-      ;;
-  esac
-  ambiguous=$(rr_f "$rec" ambiguous)
-  if [ -n "$ambiguous" ] && [ "$(rr_f "$rec" adopted)" != 1 ] && [ -z "$(rr_f "$rec" claim_task)" ]; then
-    rr_send "$rec" n_reviewer_ambiguous "$reviewer" \
-      "$(printf 'Review request %s for %s (head %s) matches review jobs already here (%s), and which one reviews this head cannot be proven.\nDo not start another reviewer. Claim the one that reviews this head: bin/fm-review-request.sh claim %s <job-id> --resolve' \
-        "$key" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" "$ambiguous" "$key")"
-    rr_notice_once "ambiguous-$key" "$ambiguous" \
-      "request $key for $(rr_f "$rec" pr_url) matches several or unproven review jobs at $reviewer ($ambiguous); $reviewer was asked to claim one, and no reviewer is started for it until then" || true
-  fi
-  case "$phase" in
-    requested) base=$(rr_f "$rec" delivered_at); grace=$PICKUP_GRACE ;;
+    requested) base=$(rr_num "$rec" delivered_at); grace=$PICKUP_GRACE ;;
     picked-up|reviewer-started) base=$phase_at; grace=$STALL ;;
     waiting-capacity)
       rr_notice_once "capacity-$key" "$phase_at" \
@@ -438,246 +481,395 @@ rr_notify() {  # <record>
   [ -n "$base" ] || return 0
   age=$((now - base))
   stall_id="$phase@$phase_at"
+  sid="${phase}-${phase_at}"
   case "$(rr_f "$rec" stall)" in
-    "$stall_id:escalated") return 0 ;;
+    "$stall_id:escalated")
+      rr_send "$rec" "escalate-$sid" "$reviewer" "$(printf 'Review request %s has been %s with no progress and was escalated to main.\n%s' "$key" "$phase" "$(rr_view "$rec")")"
+      ;;
     "$stall_id:reminded")
+      rr_send "$rec" "remind-$sid" "$reviewer" "$(printf 'Reminder: review request %s has been %s since %s.\n%s' "$key" "$phase" "$(rr_iso "$base")" "$(rr_view "$rec")")"
       [ "$age" -ge $((2 * grace)) ] || return 0
       fm_wake_append check review-request \
-        "check: review-request: request $key for $(rr_f "$rec" pr_url) has been $phase for ${age}s with no progress; $reviewer owes the next action ($(rr_next_action "$rec")); nothing was restarted" || return 0
+        "check: review-request: request $key for $(rr_f "$rec" pr_url) has been $phase for ${age}s with no progress; $reviewer owes the next action ($(rr_next_action "$rec" "$phase")); nothing was restarted" || return 0
       fm_rr_set "$rec" "stall=$stall_id:escalated" && rr_log "$rec" "$phase" "stall escalated" || true
-      FM_HOME="$FM_HOME" "$SEND" "$reviewer" --fire-and-forget "$(rr_id "$key" "escalate-$stall_id")" \
-        "$(printf 'Review request %s has been %s for %ss with no progress and was escalated to main.\n%s' "$key" "$phase" "$age" "$(rr_view "$rec")")" \
-        > /dev/null 2>&1 || true
+      rr_send "$rec" "escalate-$sid" "$reviewer" "$(printf 'Review request %s has been %s with no progress and was escalated to main.\n%s' "$key" "$phase" "$(rr_view "$rec")")"
       ;;
     *)
       [ "$age" -ge "$grace" ] || return 0
       fm_rr_set "$rec" "stall=$stall_id:reminded" && rr_log "$rec" "$phase" "stall reminder" || return 0
-      FM_HOME="$FM_HOME" "$SEND" "$reviewer" --fire-and-forget "$(rr_id "$key" "remind-$stall_id")" \
-        "$(printf 'Reminder: review request %s has been %s for %ss.\n%s' "$key" "$phase" "$age" "$(rr_view "$rec")")" \
-        > /dev/null 2>&1 || true
+      rr_send "$rec" "remind-$sid" "$reviewer" "$(printf 'Reminder: review request %s has been %s since %s.\n%s' "$key" "$phase" "$(rr_iso "$base")" "$(rr_view "$rec")")"
       ;;
   esac
 }
 
-rr_message() {  # <record>
-  local rec=$1
-  printf 'Review request %s\n' "$(fm_rr_get "$rec" key)"
-  printf 'Pull request: %s\n' "$(fm_rr_get "$rec" pr_url)"
-  printf 'Head: %s\n' "$(fm_rr_get "$rec" head)"
-  printf 'Review: %s\n' "$(fm_rr_get "$rec" review)"
-  printf 'Requested by: %s (task %s)\n' "$(fm_rr_get "$rec" requester)" "$(fm_rr_get "$rec" requester_task)"
-  printf 'Before starting a reviewer, claim it: bin/fm-review-request.sh claim %s <review-task-id>\n' "$(fm_rr_get "$rec" key)"
-  printf "Put this line in that reviewer's instructions: Review request: %s\n" "$(fm_rr_get "$rec" key)"
-  printf 'Only a %s success from %s on that head proves the review; this message proves nothing.\n' \
-    "$(fm_rr_get "$rec" review)" "$(fm_rr_get "$rec" login)"
+# Notices, verdict and guard changes for one request found this pass, then
+# its stalls. Lock held, delivery on.
+rr_notify() {  # <record>
+  local rec=$1 key phase reviewer requester body ambiguous seq guard
+  key=${rec##*/}
+  phase=$(rr_f "$rec" phase)
+  reviewer=$(rr_f "$rec" reviewer)
+  requester=$(rr_f "$rec" requester)
+  body=$(rr_view "$rec")
+  case "$phase" in
+    requested)
+      [ -z "$(rr_num "$rec" delivered_at)" ] || rr_send "$rec" requester_requested "$requester" "$body"
+      ;;
+    picked-up|waiting-capacity|reviewer-started)
+      rr_send "$rec" "requester_${phase//-/_}" "$requester" "$body"
+      rr_send "$rec" "reviewer_${phase//-/_}" "$reviewer" "$body"
+      ;;
+    changes-needed|marked)
+      # The verdict is retried while this head is current.
+      rr_send "$rec" "requester_${phase//-/_}" "$requester" "$body" retry
+      rr_send "$rec" "reviewer_${phase//-/_}" "$reviewer" "$body"
+      guard=$(rr_f "$rec" guard_state)
+      if [ -n "$guard" ] && [ "$guard" != "$(rr_f "$rec" guard_told)" ]; then
+        seq=$(rr_num "$rec" guard_seq)
+        seq=$(( ${seq:-0} + 1 ))
+        fm_rr_set "$rec" "guard_seq=$seq" "guard_told=$guard" || true
+        rr_log "$rec" "$phase" "guard $(rr_f "$rec" guard) is now $guard"
+      fi
+      seq=$(rr_num "$rec" guard_seq)
+      if [ -n "$seq" ]; then
+        body=$(printf 'Review request %s: the %s check is now %s on head %s (only the %s mark proves the review).\n%s' \
+          "$key" "$(rr_f "$rec" guard)" "$(rr_f "$rec" guard_told)" "$(rr_f "$rec" head)" "$(rr_f "$rec" review)" "$body")
+        rr_send "$rec" "requester_guard_$seq" "$requester" "$body" retry
+        rr_send "$rec" "reviewer_guard_$seq" "$reviewer" "$body"
+      fi
+      ;;
+  esac
+  ambiguous=$(rr_f "$rec" ambiguous)
+  if [ -n "$ambiguous" ] && [ -z "$(rr_f "$rec" claim_task)" ]; then
+    rr_send "$rec" reviewer_ambiguous "$reviewer" \
+      "$(printf 'Review request %s for %s (head %s) matches review jobs already here (%s), and which one reviews this head cannot be proven.\nDo not start another reviewer. Claim the one that reviews this head: bin/fm-review-request.sh claim %s <job-id> --resolve' \
+        "$key" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" "$ambiguous" "$key")"
+    rr_notice_once "ambiguous-$key" "$ambiguous" \
+      "request $key for $(rr_f "$rec" pr_url) matches several or unproven review jobs at $reviewer ($ambiguous); $reviewer was asked to claim one, and no reviewer is started for it until then" || true
+  fi
+  if [ -n "$(rr_f "$rec" extra_starts)" ]; then
+    rr_notice_once "extra-$key" "$(rr_f "$rec" extra_starts)" \
+      "request $key for $(rr_f "$rec" pr_url) has more than one reviewer job running for its head at $reviewer ($(rr_f "$rec" claim_task) and $(rr_f "$rec" extra_starts)); nothing was stopped" || true
+  fi
+  rr_stalls "$rec"
 }
 
-rr_deliver() {  # <record>
-  local rec=$1 key attempts reviewer msg err rc=0
+rr_message() {  # <record>: the request as the reviewing mate gets it
+  local rec=$1 key
   key=${rec##*/}
-  fm_rr_lock "$STATE" "$key" || return 0
-  if ! rr_open "$rec"; then
-    fm_rr_unlock "$STATE" "$key" || true
-    return 0
-  fi
-  if [ "$(fm_rr_get "$rec" phase)" != requested ] || [ -n "$(rr_f "$rec" delivered_at)" ] \
-    || [ -n "$(rr_f "$rec" claim_task)" ] || [ -n "$(rr_f "$rec" ambiguous)" ]; then
-    rr_notify "$rec"
-    fm_rr_unlock "$STATE" "$key" || true
-    return 0
-  fi
-  attempts=$(rr_f "$rec" delivery_attempts)
-  case "$attempts" in ''|*[!0-9]*) attempts=0 ;; esac
+  rr_view "$rec"
+  printf 'Review: %s\n' "$(rr_f "$rec" review)"
+  printf 'Before starting a reviewer, claim it: bin/fm-review-request.sh claim %s <review-task-id>\n' "$key"
+  printf "Put this line in that reviewer's instructions: Review request: %s\n" "$key"
+  printf 'Only a %s success from %s on that head proves the review; this message proves nothing.\n' \
+    "$(rr_f "$rec" review)" "$(rr_f "$rec" login)"
+}
+
+# Send the request itself when it is open, requested and not yet delivered.
+# Called right after this pass's readiness check of its task. Lock held.
+rr_deliver() {  # <record>
+  local rec=$1 key attempts reviewer msg err rc=0 occ id snap tmp
+  key=${rec##*/}
+  [ "$(rr_f "$rec" phase)" = requested ] && [ -z "$(rr_num "$rec" delivered_at)" ] \
+    && [ -z "$(rr_f "$rec" claim_task)" ] && [ -z "$(rr_f "$rec" ambiguous)" ] || return 0
+  attempts=$(rr_num "$rec" delivery_attempts)
+  attempts=${attempts:-0}
   reviewer=$(rr_f "$rec" reviewer)
   if [ "$attempts" -ge "$MAX_SENDS" ]; then
-    if [ -z "$(rr_f "$rec" escalated_stall)" ]; then
-      if fm_wake_append check review-request \
-        "check: review-request: request $key for $(rr_f "$rec" pr_url) was not delivered to $reviewer after $attempts attempts; the request is kept"; then
-        fm_rr_set "$rec" escalated_stall=delivery && rr_log "$rec" requested "delivery escalated" || true
-      fi
+    if [ -z "$(rr_f "$rec" escalated_stall)" ] && fm_wake_append check review-request \
+      "check: review-request: request $key for $(rr_f "$rec" pr_url) was not delivered to $reviewer after $attempts attempts; the request is kept"; then
+      fm_rr_set "$rec" escalated_stall=delivery && rr_log "$rec" requested "delivery escalated" || true
     fi
-    fm_rr_unlock "$STATE" "$key" || true
     return 0
   fi
+  occ=$(rr_occ "$rec")
+  snap="$rec.d/$occ-request"
+  if [ ! -f "$snap" ]; then
+    mkdir -p "$rec.d" || return 0
+    tmp=$(mktemp "$rec.d/.new.XXXXXX") || return 0
+    { rr_message "$rec" > "$tmp" && mv -f -- "$tmp" "$snap"; } || { rm -f -- "$tmp"; return 0; }
+  fi
+  msg=$(cat "$snap")
   # Count the attempt before making it, so a stop mid-send never makes one free.
-  if ! fm_rr_set "$rec" "delivery_attempts=$((attempts + 1))" "last_send_at=$(rr_now)"; then
-    fm_rr_unlock "$STATE" "$key" || true
-    return 0
-  fi
-  msg=$(rr_message "$rec")
-  err=$(FM_HOME="$FM_HOME" "$SEND" "$reviewer" --fire-and-forget "$key" "$msg" 2>&1 >/dev/null) || rc=$?
+  fm_rr_set "$rec" "delivery_attempts=$((attempts + 1))" "last_send_at=$(rr_now)" || return 0
+  if [ "$occ" = 1 ]; then id=$key; else id=$(rr_id "$key" "request-$occ"); fi
+  err=$(FM_HOME="$FM_HOME" "$SEND" "$reviewer" --fire-and-forget "$id" "$msg" 2>&1 >/dev/null) || rc=$?
   if [ "$rc" -eq 0 ]; then
     fm_rr_set "$rec" "delivered_at=$(rr_now)" && rr_log "$rec" requested "delivered to $reviewer" || true
-    rr_notify "$rec"
   else
-    rr_log "$rec" requested "send attempt $((attempts + 1)) unconfirmed: $(printf '%s' "$err" | head -1)" || true
+    rr_log "$rec" requested "send attempt $((attempts + 1)) unconfirmed: $(printf '%s' "$err" | head -1)"
   fi
-  fm_rr_unlock "$STATE" "$key" || true
 }
 
-rr_scan_route() {  # <requester> <reviewer> <repo> <review> <guard> <login> <deadline>
-  local requester=$1 reviewer=$2 repo=$3 review=$4 guard=$5 login=$6 deadline=$7
-  local home rvhome rstate meta task key rec rtask rhead
-  if ! rvhome=$(rr_mate_home "$reviewer") || ! secondmate_registry_line_for_id "$DATA/secondmates.md" "$requester"; then
-    rr_notice_once "route-$requester-$reviewer" "unusable" \
-      "route from $requester to $reviewer names a mate with no single local record in data/secondmates.md; no requests are made for it" || true
-    return 0
-  fi
-  if [ "$SECONDMATE_REGISTRY_REMOTE" = 1 ]; then
-    rr_notice_once "route-$requester-$reviewer" "remote" \
-      "route names requester $requester, a remote home; review requests cover local homes only" || true
-    return 0
-  fi
-  home=$SECONDMATE_REGISTRY_HOME
-  rstate="$home/state"
-  [ -d "$rstate" ] && [ ! -L "$rstate" ] || return 0
-  for meta in "$rstate"/*.meta; do
-    [ "$(date +%s)" -lt "$deadline" ] || return 0
-    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
-    task=${meta##*/}
-    task=${task%.meta}
-    fm_rr_ready "$rstate" "$task" "$repo" "$review" "$guard" "$login" || true
-    case "$FM_RR_READY" in
-      elsewhere) continue ;;
-      ready|marked)
-        rm -f -- "$(rr_note_file "$requester" "$task")"
-        key=$(fm_rr_key "$repo" "$FM_RR_PR_NUMBER" "$FM_RR_HEAD" "$review") || continue
-        [ "$FM_RR_READY" = marked ] || rr_ensure "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$task" "$key"
-        rec="$RR_DIR/$key"
-        if [ -f "$rec" ] && rr_open "$rec" && fm_rr_lock "$STATE" "$key"; then
-          RR_READY_KEYS="$RR_READY_KEYS$key "
-          rr_derive "$rec" "$rvhome" || true
-          fm_rr_unlock "$STATE" "$key" || true
-        elif [ -f "$rec" ]; then
-          # Another pass holds the key; do not withdraw it as replaced.
-          RR_READY_KEYS="$RR_READY_KEYS$key "
-        fi
-        ;;
-      *) rr_note "$requester" "$task" ;;
-    esac
-    # Withdraw this task's other open requests, unless a fact was unreadable.
-    [ "$FM_RR_READY" != missing ] || continue
-    while IFS= read -r rec; do
-      [ -n "$rec" ] || continue
-      [ "$(rr_f "$rec" requester)" = "$requester" ] && [ "$(rr_f "$rec" requester_task)" = "$task" ] \
-        && [ "$(rr_f "$rec" review)" = "$review" ] || continue
-      case "$RR_READY_KEYS" in *" ${rec##*/} "*) continue ;; esac
-      rr_open "$rec" || continue
-      if [ "$FM_RR_READY" = ready ] || [ "$FM_RR_READY" = marked ]; then
-        rr_withdraw "$rec" "head replaced by $FM_RR_HEAD"
-      else
-        rr_withdraw "$rec" "$FM_RR_REASON"
-      fi
-    done <<EOF_RECS
-$(rr_records)
-EOF_RECS
-  done
-  # A request whose task record is gone is withdrawn too.
+# This task's open requests other than <keep>, one path per line.
+rr_task_records() {  # <requester> <task> <review> [<keep-key>]
+  local rec
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    [ "$(rr_f "$rec" requester)" = "$requester" ] && [ "$(rr_f "$rec" review)" = "$review" ] || continue
+    [ "$(rr_f "$rec" requester)" = "$1" ] && [ "$(rr_f "$rec" requester_task)" = "$2" ] \
+      && [ "$(rr_f "$rec" review)" = "$3" ] || continue
+    [ "${rec##*/}" != "${4:-}" ] || continue
     rr_open "$rec" || continue
-    rtask=$(rr_f "$rec" requester_task)
-    rhead=$(rr_f "$rec" head)
-    [ -f "$rstate/$rtask.meta" ] || rr_withdraw "$rec" "the task record is gone (head $rhead)"
+    printf '%s\n' "$rec"
   done <<EOF_RECS
 $(rr_records)
 EOF_RECS
 }
 
+# Check one task of one route, with its own forge budget, and act on it.
+rr_process_task() {  # <requester> <reviewer> <repo> <review> <guard> <login> <rvhome> <rstate> <task> <deadline>
+  local requester=$1 reviewer=$2 repo=$3 review=$4 guard=$5 login=$6 rvhome=$7 rstate=$8 task=$9 deadline=${10}
+  local key='' rec now
+  now=$(date +%s)
+  RR_TASK_DEADLINE=$((now + TASK_BUDGET))
+  [ "$RR_TASK_DEADLINE" -le "$deadline" ] || RR_TASK_DEADLINE=$deadline
+  fm_rr_ready "$rstate" "$task" "$repo" "$review" "$guard" "$login" || true
+  case "$FM_RR_READY" in
+    elsewhere) return 0 ;;
+    ready|marked)
+      rm -f -- "$(rr_note_file "$requester" "$task")"
+      rr_notice_clear "read-$requester-$task"
+      key=$(fm_rr_key "$repo" "$FM_RR_PR_NUMBER" "$FM_RR_HEAD" "$review")
+      [ "$FM_RR_READY" = marked ] || rr_ensure "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$task" "$key"
+      rec="$RR_DIR/$key"
+      if [ -f "$rec" ] && rr_open "$rec" && fm_rr_lock "$STATE" "$key"; then
+        rr_derive "$rec" "$rvhome"
+        if [ "$RR_DELIVER" = on ]; then
+          rr_deliver "$rec"
+          rr_notify "$rec"
+        fi
+        fm_rr_unlock "$STATE" "$key" || true
+      fi
+      while IFS= read -r rec; do
+        [ -z "$rec" ] || rr_withdraw "$rec" "head replaced by $FM_RR_HEAD"
+      done <<EOF_RECS
+$(rr_task_records "$requester" "$task" "$review" "$key")
+EOF_RECS
+      ;;
+    missing)
+      rr_note "$requester" "$task"
+      rr_notice_once "read-$requester-$task" "$FM_RR_REASON" \
+        "could not check task $task of $requester${FM_RR_PR_URL:+ for $FM_RR_PR_URL}: $FM_RR_REASON; nothing was created or withdrawn, and it is checked again each sweep" || true
+      [ "$RR_DELIVER" = on ] || return 0
+      while IFS= read -r rec; do
+        [ -n "$rec" ] || continue
+        fm_rr_lock "$STATE" "${rec##*/}" || continue
+        rr_stalls "$rec"
+        fm_rr_unlock "$STATE" "${rec##*/}" || true
+      done <<EOF_RECS
+$(rr_task_records "$requester" "$task" "$review")
+EOF_RECS
+      ;;
+    *)
+      rr_note "$requester" "$task"
+      rr_notice_clear "read-$requester-$task"
+      while IFS= read -r rec; do
+        [ -z "$rec" ] || rr_withdraw "$rec" "$FM_RR_REASON"
+      done <<EOF_RECS
+$(rr_task_records "$requester" "$task" "$review")
+EOF_RECS
+      ;;
+  esac
+}
+
+# <lines> rotated to start after <cursor> (lines sort as text).
+rr_rotate() {  # <cursor>
+  sort -u | awk -v c="$1" '$0 > c { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }'
+}
+
 rr_scan() {
-  local rc=0 budget start deadline requester reviewer repo review guard login rec
+  local rc=0 start deadline budget requester reviewer repo review guard login rec home rvhome line task cursor
+  local first='' rest='' n=0 entry ctmp
   fm_rr_route_parse "$CONFIG/review-route" || rc=$?
   [ "$rc" -ne 1 ] || return 0
   mkdir -p "$RR_DIR"
+  trap 'rr_scan_exit $?' EXIT
   if [ "$rc" -ne 0 ]; then
     rr_notice_once route-invalid "$FM_RR_ROUTE_ERROR" \
       "config/review-route is invalid ($FM_RR_ROUTE_ERROR); no review requests are made until it is fixed" || true
     return 0
   fi
-  rm -f -- "$RR_DIR/.notice-route-invalid"
+  rr_notice_clear route-invalid
   RR_DELIVER=$FM_RR_DELIVER
-  budget=${FM_CHECK_TIMEOUT:-30}
-  case "$budget" in ''|*[!0-9]*) budget=30 ;; esac
+  rr_bound_forge
+  budget=$(num_or "${FM_CHECK_TIMEOUT:-}" 30)
+  budget=$((budget - 5))
+  [ "$budget" -le "$SCAN_BUDGET" ] || budget=$SCAN_BUDGET
+  [ "$budget" -gt 0 ] || budget=1
   start=$(date +%s)
-  deadline=$((start + budget - 5))
-  while read -r requester reviewer repo review guard login; do
-    [ -n "$requester" ] || continue
-    rr_scan_route "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$deadline"
-  done <<EOF_ROUTES
-$FM_RR_ROUTES
-EOF_ROUTES
-  [ "$RR_DELIVER" = on ] || return 0
-  # Send only for what this same pass found: the recheck before dispatch.
+  deadline=$((start + budget))
+  # No forge reads: stop notices still owed, and requests whose task is gone.
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    case "$RR_READY_KEYS" in *" ${rec##*/} "*) ;; *) continue ;; esac
-    [ "$(date +%s)" -lt "$deadline" ] || return 0
-    rr_deliver "$rec"
+    if rr_open "$rec"; then
+      home=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" requester)") || continue
+      [ -f "$home/state/$(rr_f "$rec" requester_task).meta" ] \
+        || rr_withdraw "$rec" "the task record is gone (head $(rr_f "$rec" head))"
+    elif [ "$RR_DELIVER" = on ] && fm_rr_lock "$STATE" "${rec##*/}"; then
+      rr_withdraw_notices "$rec"
+      fm_rr_unlock "$STATE" "${rec##*/}" || true
+    fi
   done <<EOF_RECS
 $(rr_records)
 EOF_RECS
+  # The tasks to check: those with an open request first, then the rest.
+  while read -r requester reviewer repo review guard login; do
+    [ -n "$requester" ] || continue
+    n=$((n + 1))
+    if ! rvhome=$(fm_rr_mate_home "$FM_HOME" "$reviewer") || ! secondmate_registry_line_for_id "$DATA/secondmates.md" "$requester"; then
+      rr_notice_once "route-$requester-$reviewer" "unusable" \
+        "route from $requester to $reviewer names a mate with no single local record in data/secondmates.md; no requests are made for it" || true
+      continue
+    fi
+    if [ "$SECONDMATE_REGISTRY_REMOTE" = 1 ]; then
+      rr_notice_once "route-$requester-$reviewer" "remote" \
+        "route names requester $requester, a remote home; review requests cover local homes only" || true
+      continue
+    fi
+    home=$SECONDMATE_REGISTRY_HOME
+    [ -d "$home/state" ] && [ ! -L "$home/state" ] || continue
+    for rec in "$home/state"/*.meta; do
+      [ -f "$rec" ] && [ ! -L "$rec" ] || continue
+      task=${rec##*/}
+      task=${task%.meta}
+      entry="$n $requester $task"
+      if [ -n "$(rr_task_records "$requester" "$task" "$review")" ]; then
+        first="$first$entry"$'\n'
+      else
+        rest="$rest$entry"$'\n'
+      fi
+    done
+  done <<EOF_ROUTES
+$FM_RR_ROUTES
+EOF_ROUTES
+  cursor=$(cat "$RR_DIR/.cursor" 2>/dev/null || true)
+  while read -r n requester task; do
+    [ -n "$n" ] || continue
+    [ "$(date +%s)" -lt "$deadline" ] || {
+      rr_notice_once scan-cut "cut" \
+        "the scan reached its ${budget}s budget before checking every task; it resumes from there next sweep" || true
+      return 0
+    }
+    line=$(printf '%s' "$FM_RR_ROUTES" | sed -n "${n}p")
+    read -r requester reviewer repo review guard login <<EOF_LINE
+$line
+EOF_LINE
+    rvhome=$(fm_rr_mate_home "$FM_HOME" "$reviewer") || continue
+    home=$(fm_rr_mate_home "$FM_HOME" "$requester") || continue
+    rc=0
+    ( rr_process_task "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$rvhome" "$home/state" "$task" "$deadline" ) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rr_notice_once "task-failed-$requester-$task" "$rc" \
+        "checking task $task of $requester stopped with exit $rc; the other tasks were still checked" || true
+    else
+      rr_notice_clear "task-failed-$requester-$task"
+    fi
+    if ctmp=$(mktemp "$RR_DIR/.cursor.XXXXXX"); then
+      { printf '%s %s %s\n' "$n" "$requester" "$task" > "$ctmp" && mv -f -- "$ctmp" "$RR_DIR/.cursor"; } || rm -f -- "$ctmp"
+    fi
+  done <<EOF_TASKS
+$(printf '%s' "$first" | rr_rotate "$cursor")
+$(printf '%s' "$rest" | rr_rotate "$cursor")
+EOF_TASKS
+  rr_notice_clear scan-cut
+}
+
+rr_scan_exit() {  # <status>
+  trap - EXIT
+  [ "$1" -eq 0 ] && return 0
+  rr_notice_once scan-failed "$1" "the review-request scan stopped with exit $1; requests are kept and it runs again next sweep" || true
+  exit "$1"
 }
 
 rr_claim() {  # <key> <job> [--resolve]
-  local key=${1:-} job=${2:-} resolve=${3:-} main rec reviewer rvhome requester rhome holder dir tmp
+  local key=${1:-} job=${2:-} resolve=${3:-}
   fm_rr_key_valid "$key" || die "not a request key: $key"
   fm_pr_task_id_valid "$job" || die "not a job id: $job"
   [ -z "$resolve" ] || [ "$resolve" = --resolve ] || die "unknown option: $resolve"
-  main=$(fm_rr_parent_home "$FM_HOME") || die "this home has no local parent home to read the request from"
+  fm_rr_admit "$FM_HOME" "$job" claim "$key" "$resolve" || exit 1
+}
+
+rr_repair() {  # <key> [--release]
+  local key=${1:-} release=${2:-} main rec url head occ opened r rc=0
+  fm_rr_key_valid "$key" || die "not a request key: $key"
+  [ -z "$release" ] || [ "$release" = --release ] || die "unknown option: $release"
+  main=$(fm_rr_parent_home "$FM_HOME") || die "this home has no local parent home holding review requests"
   rec="$main/state/review-requests/$key"
-  [ -f "$rec" ] && [ ! -L "$rec" ] || die "main has no review request $key"
-  [ "$(rr_f "$rec" phase)" != withdrawn ] || die "review request $key is withdrawn: $(rr_f "$rec" withdrawn_reason)"
-  reviewer=$(rr_f "$rec" reviewer)
-  requester=$(rr_f "$rec" requester)
-  DATA="$main/data"
-  rvhome=$(rr_mate_home "$reviewer") || die "main does not record $reviewer as a local mate"
-  [ "$(rr_physical "$rvhome")" = "$(rr_physical "$FM_HOME")" ] || die "review request $key is for $reviewer, not this home"
-  fm_rr_route_parse "$main/config/review-route" || die "main has no valid review route"
-  printf '%s' "$FM_RR_ROUTES" | grep -qxF "$requester $reviewer $(rr_f "$rec" repo) $(rr_f "$rec" review) $(rr_f "$rec" guard) $(rr_f "$rec" login)" \
-    || die "main no longer routes this review from $requester to $reviewer"
-  if [ "$(rr_f "$rec" adopted)" = 1 ] && [ "$(rr_f "$rec" claim_task)" != "$job" ]; then
-    die "review request $key is already adopted by job $(rr_f "$rec" claim_task)"
+  url=$(fm_rr_f "$rec" pr_url) head=$(fm_rr_f "$rec" head) occ=$(fm_rr_f "$rec" occurrence) opened=$(fm_rr_f "$rec" opened_at)
+  if [ -z "$url" ]; then
+    url=$(fm_rr_f "$STATE/review-claims/$key/claim" pr_url) head=$(fm_rr_f "$STATE/review-claims/$key/claim" head)
   fi
-  if [ -n "$(rr_f "$rec" ambiguous)" ] && [ -z "$resolve" ]; then
-    die "review request $key matches jobs already here ($(rr_f "$rec" ambiguous)); claim the one that reviews this head with --resolve, and start no other"
+  fm_rr_admit_lock "$FM_HOME" || die "the review admission lock is busy; try again"
+  fm_rr_reviewer_for "$FM_HOME" "$url" "$head" "$key" "$occ" "$opened"
+  printf 'request %s\n  claim: %s\n  reviewer: %s (%s)\n  launch: %s\n' "$key" "$FM_RR_CLAIM_STATE" \
+    "${FM_RR_REVIEWER_JOB:-none}" "$FM_RR_REVIEWER_HOW" "${FM_RR_REVIEWER_LAUNCH:-no launch recorded}"
+  [ -z "$FM_RR_AMBIGUOUS" ] || printf '  ambiguous: %s\n' "$FM_RR_AMBIGUOUS"
+  if [ -n "$release" ]; then
+    case "$FM_RR_REVIEWER_LAUNCH" in
+      live|launching)
+        echo "error: reviewer job $FM_RR_REVIEWER_JOB is $FM_RR_REVIEWER_LAUNCH; stop it before releasing its request" >&2
+        rc=1
+        ;;
+      *)
+        if [ "$FM_RR_CLAIM_STATE" != none ]; then
+          mv -- "$STATE/review-claims/$key" "$STATE/review-claims/.released-$key-$(rr_now)-$$" || rc=1
+          [ "$rc" -ne 0 ] || printf 'released the claim on %s\n' "$key"
+        elif [ "$FM_RR_REVIEWER_HOW" = adopted ]; then
+          for r in "$STATE/review-launches/$FM_RR_REVIEWER_JOB".*; do
+            [ -f "$r" ] && [ "$(fm_rr_f "$r" pr_url)" = "$url" ] && [ "$(fm_rr_f "$r" head)" = "$head" ] || continue
+            fm_rr_set "$r" released=1 || rc=1
+          done
+          [ "$rc" -ne 0 ] || printf 'released adopted job %s from %s\n' "$FM_RR_REVIEWER_JOB" "$key"
+        else
+          printf 'nothing to release on %s\n' "$key"
+        fi
+        ;;
+    esac
   fi
-  rhome=$(rr_mate_home "$requester") || die "main does not record $requester as a local mate"
-  fm_rr_ready "$rhome/state" "$(rr_f "$rec" requester_task)" "$(rr_f "$rec" repo)" "$(rr_f "$rec" review)" \
-    "$(rr_f "$rec" guard)" "$(rr_f "$rec" login)" || true
-  case "$FM_RR_READY" in
-    ready) ;;
-    marked) die "review request $key is already marked on its head" ;;
-    *) die "review request $key is not ready now: ${FM_RR_REASON:-the task is no longer a candidate}" ;;
+  fm_rr_admit_unlock "$FM_HOME"
+  return "$rc"
+}
+
+# The phase show presents: a verdict phase only while the last read mark on
+# this head backs it.
+rr_shown_phase() {  # <record>
+  local rec=$1 phase ms
+  phase=$(rr_f "$rec" phase)
+  ms=$(rr_f "$rec" mark_state)
+  if [ "$(rr_f "$rec" mark_head)" != "$(rr_f "$rec" head)" ]; then ms=''; fi
+  case "$phase:$ms" in
+    marked:success|changes-needed:failure|changes-needed:error) printf '%s\n' "$phase" ;;
+    marked:*|changes-needed:*) printf 'unproven\n' ;;
+    *) printf '%s\n' "$phase" ;;
   esac
-  [ "$(fm_rr_key "$(rr_f "$rec" repo)" "$FM_RR_PR_NUMBER" "$FM_RR_HEAD" "$(rr_f "$rec" review)")" = "$key" ] \
-    || die "review request $key is for head $(rr_f "$rec" head), but the pull request is now at $FM_RR_HEAD"
-  dir="$STATE/review-claims/$key"
-  mkdir -p "$STATE/review-claims"
-  if mkdir "$dir" 2>/dev/null; then
-    tmp=$(mktemp "$dir/.claim.XXXXXX")
-    printf 'key=%s\ntask=%s\nclaimed_at=%s\npr_url=%s\nhead=%s\nreview=%s\n' \
-      "$key" "$job" "$(rr_now)" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)" "$(rr_f "$rec" review)" > "$tmp"
-    mv -f -- "$tmp" "$dir/claim"
-    printf 'claimed review request %s for %s; start it with "Review request: %s" in its instructions\n' "$key" "$job" "$key"
-    return 0
-  fi
-  holder=$(fm_rr_claim_task "$FM_HOME" "$key") || holder=unknown
-  [ "$holder" = "$job" ] || { echo "error: review request $key is already claimed by $holder" >&2; exit 1; }
-  printf 'review request %s is already claimed by %s\n' "$key" "$job"
 }
 
 rr_show_one() {  # <record>
-  local rec=$1 f v
+  local rec=$1 f v phase ms
+  phase=$(rr_shown_phase "$rec")
   printf 'request %s\n' "${rec##*/}"
-  for f in pr_url head review requester requester_task reviewer phase phase_at; do
+  for f in pr_url head review requester requester_task reviewer occurrence; do
     v=$(rr_f "$rec" "$f")
     [ -z "$v" ] || printf '  %s: %s\n' "$f" "$v"
   done
-  printf '  owner: %s\n' "$(rr_owner "$rec")"
-  printf '  next action: %s\n' "$(rr_next_action "$rec")"
+  if [ "$phase" = unproven ]; then
+    printf '  phase: unproven (the record says %s, but no current %s mark on this head backs it)\n' "$(rr_f "$rec" phase)" "$(rr_f "$rec" review)"
+  else
+    printf '  phase: %s\n' "$phase"
+  fi
+  [ -z "$(rr_f "$rec" phase_at)" ] || printf '  phase_at: %s\n' "$(rr_f "$rec" phase_at)"
+  printf '  owner: %s\n' "$(rr_owner "$rec" "$phase")"
+  printf '  next action: %s\n' "$(rr_next_action "$rec" "$phase")"
+  ms=$(rr_f "$rec" mark_state)
+  if [ -n "$ms" ] && [ "$(rr_f "$rec" mark_head)" = "$(rr_f "$rec" head)" ]; then
+    printf '  proof: the %s mark from %s is %s on this head, as read at %s\n' "$(rr_f "$rec" review)" \
+      "$(rr_f "$rec" login)" "$ms" "$(rr_iso "$(rr_num "$rec" checked_at)")"
+  else
+    printf '  proof: no %s mark read for this head\n' "$(rr_f "$rec" review)"
+  fi
+  case "$phase" in marked|changes-needed) printf '  result: %s\n' "$(rr_f "$rec" verdict_ref)" ;; esac
   for f in ready_at found_at persisted_at delivery_attempts delivered_at claim_task claimed_at adopted ambiguous \
-    picked_up_at capacity_at reviewer_started_at verdict verdict_at verdict_ref guard_state stall escalated_stall \
+    extra_starts picked_up_at capacity_at reviewer_started_at guard_state stall escalated_stall \
     withdrawn_reason missing_proof; do
     v=$(rr_f "$rec" "$f")
     [ -z "$v" ] || printf '  %s: %s\n' "$f" "$v"
@@ -710,7 +902,11 @@ EOF_RECS
   for f in "$RR_DIR"/.task-*; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     IFS=$'\t' read -r at verdict url head reason < "$f" || continue
-    [ "$verdict" = missing ] || [ -n "$want_pr" ] || continue
+    case "$verdict" in
+      missing) ;;
+      not-required) verdict='skipped, no review required' ;;
+      *) [ -n "$want_pr" ] || continue ;;
+    esac
     [ -z "$want_key" ] || continue
     [ -z "$want_pr" ] || [ "$url" = "$want_pr" ] || continue
     f=${f##*/.task-}
@@ -720,31 +916,37 @@ EOF_RECS
   [ "$shown" = 1 ] || echo "no review requests"
 }
 
-rr_starts() {  # <record>: reviewer jobs carrying the key in the reviewing mate's home
-  local rec=$1 rvhome meta job n=0 adopted
-  rvhome=$(rr_mate_home "$(rr_f "$rec" reviewer)") || { printf '0\n'; return 0; }
-  adopted=$(rr_f "$rec" adopted)
-  for meta in "$rvhome/state"/*.meta; do
-    [ -f "$meta" ] || continue
-    job=${meta##*/}
-    job=${job%.meta}
-    if rr_brief_names "$rvhome" "$job" "Review request: ${rec##*/}" \
-      || { [ "$adopted" = 1 ] && [ "$job" = "$(rr_f "$rec" claim_task)" ]; }; then
-      n=$((n + 1))
-    fi
-  done
-  printf '%s\n' "$n"
+# The recorded reviewer starts for the request's head: launch receipts scan
+# saw start (kept in the record after cleanup) and any receipt started now;
+# then the uncertain ones (no record seen, the spawn gone). Prints
+# "<starts> <uncertain>", or fails when the reviewing home cannot be read.
+rr_starts() {  # <record>
+  local rec=$1 rvhome launched path job st uncertain=0 n=0 w
+  rvhome=$(fm_rr_mate_home "$FM_HOME" "$(rr_f "$rec" reviewer)") || return 1
+  [ -d "$rvhome/state" ] || return 1
+  launched=$(rr_f "$rec" launched)
+  while read -r path job st; do
+    [ -n "$path" ] || continue
+    case "$st" in
+      live|ended|launching) launched=$(_fm_rr_word_add "$launched" "${path##*/}") ;;
+      none|superseded) case " $launched " in *" ${path##*/} "*) ;; *) uncertain=$((uncertain + 1)) ;; esac ;;
+    esac
+  done <<EOF_RECEIPTS
+$(fm_rr_receipts_for "$rvhome" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" head)")
+EOF_RECEIPTS
+  for w in $launched; do n=$((n + 1)); done
+  printf '%s %s\n' "$n" "$uncertain"
 }
 
 rr_since() {  # <record> <from-field> <to-field>: seconds, or -
   local a b
-  a=$(rr_f "$1" "$2")
-  b=$(rr_f "$1" "$3")
+  a=$(rr_num "$1" "$2")
+  b=$(rr_num "$1" "$3")
   if [ -n "$a" ] && [ -n "$b" ]; then printf '%s\n' "$((b - a))"; else printf -- '-\n'; fi
 }
 
 rr_report() {
-  local last=10 rec n=0 unclaimed=0 dups=0 starts dispatch times='' median claimed newest
+  local last=10 rec n=0 unclaimed=0 dups=0 starts uncertain unreadable=0 dispatch times='' median claimed newest
   case "${1:-}" in
     '') ;;
     --last) last=${2:-}; case "$last" in ''|*[!0-9]*|0) die "--last needs a positive number" ;; esac ;;
@@ -752,31 +954,43 @@ rr_report() {
   esac
   [ -d "$RR_DIR" ] || { echo "no review requests"; return 0; }
   # The newest <last> requests by ready time.
-  newest=$(rr_records | while IFS= read -r rec; do printf '%s\t%s\n' "$(rr_f "$rec" ready_at)" "$rec"; done \
+  newest=$(rr_records | while IFS= read -r rec; do printf '%s\t%s\n' "$(rr_num "$rec" ready_at)" "$rec"; done \
     | sort -rn | head -n "$last" | cut -f2-)
-  printf 'request\tpull request\tphase\tready->delivered\tready->picked up\tready->reviewer started\tclaimed\tstarts\n'
+  printf 'request\tpull request\tphase\tready->delivered\tready->picked up\tready->reviewer started\tclaimed\tstarts\tuncertain launches\n'
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     n=$((n + 1))
-    starts=$(rr_starts "$rec")
-    [ "$starts" -le 1 ] || dups=$((dups + starts - 1))
+    if read -r starts uncertain <<EOF_STARTS
+$(rr_starts "$rec" || printf '? ?\n')
+EOF_STARTS
+    then :; fi
+    if [ "$starts" = '?' ]; then
+      unreadable=$((unreadable + 1))
+    elif [ "$starts" -gt 1 ]; then
+      dups=$((dups + starts - 1))
+    fi
     claimed=yes
-    [ -n "$(rr_f "$rec" claim_task)" ] || { claimed=no; unclaimed=$((unclaimed + 1)); }
+    [ -n "$(rr_f "$rec" picked_up_at)" ] || { claimed=no; unclaimed=$((unclaimed + 1)); }
     dispatch=$(rr_since "$rec" ready_at picked_up_at)
     [ "$dispatch" = - ] || times="$times$dispatch"$'\n'
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${rec##*/}" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" phase)" \
-      "$(rr_since "$rec" ready_at delivered_at)" "$dispatch" "$(rr_since "$rec" ready_at reviewer_started_at)" "$claimed" "$starts"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${rec##*/}" "$(rr_f "$rec" pr_url)" "$(rr_f "$rec" phase)" \
+      "$(rr_since "$rec" ready_at delivered_at)" "$dispatch" "$(rr_since "$rec" ready_at reviewer_started_at)" "$claimed" "$starts" "$uncertain"
   done <<EOF_RECS
 $newest
 EOF_RECS
   median=$(printf '%s' "$times" | sort -n | awk 'NF { a[++n] = $1 } END { if (!n) print "-"; else if (n % 2) print a[(n + 1) / 2]; else print int((a[n / 2] + a[n / 2 + 1]) / 2) }')
   printf 'requests: %s\nmedian ready-to-dispatch seconds: %s\nunclaimed requests: %s\nduplicate starts: %s\n' "$n" "$median" "$unclaimed" "$dups"
+  if [ "$unreadable" -gt 0 ]; then
+    printf 'starts unreadable: %s requests (their reviewing home could not be read)\n' "$unreadable"
+    return 1
+  fi
 }
 
 case "${1:-}" in
   report) shift; rr_report "$@" ;;
   scan) [ "$#" -eq 1 ] || die "usage: fm-review-request.sh scan"; rr_scan ;;
   claim) shift; { [ "$#" -ge 2 ] && [ "$#" -le 3 ]; } || die "usage: fm-review-request.sh claim <key> <job-id> [--resolve]"; rr_claim "$@" ;;
+  repair) shift; { [ "$#" -ge 1 ] && [ "$#" -le 2 ]; } || die "usage: fm-review-request.sh repair <key> [--release]"; rr_repair "$@" ;;
   show) shift; rr_show "$@" ;;
-  *) die "usage: fm-review-request.sh scan | claim <key> <job-id> [--resolve] | show [<key> | --pr <url>] | report [--last <n>]" ;;
+  *) die "usage: fm-review-request.sh scan | claim <key> <job-id> [--resolve] | repair <key> [--release] | show [<key> | --pr <url>] | report [--last <n>]" ;;
 esac
