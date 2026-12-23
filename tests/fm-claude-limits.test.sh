@@ -1648,7 +1648,7 @@ test_each_evidence_class_is_told_apart_from_zero() {
 }
 
 test_an_older_reader_reads_a_new_record_unchanged() {
-  local old="$TMP_ROOT/old-reader.sh" scenario t new_answer old_answer stripped
+  local old="$TMP_ROOT/old-reader.sh" scenario t new_answer old_answer stripped line
   git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$old" || fail "the older reader should be in the history"
   for scenario in low ok unknown temporary; do
     new_home "older-$scenario"
@@ -1663,19 +1663,111 @@ test_an_older_reader_reads_a_new_record_unchanged() {
     t=$((NOW + 60))
     new_answer=$(gate "$t")
     # shellcheck disable=SC2016 # the script expands its own arguments.
-    old_answer=$(env -u FM_CLAUDE_LIMITS_LINE bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"; fm_claude_limits_best "$2"; fm_claude_limits_account_low "$2" "$3" "$5" "$4" || echo none' _ \
+    # Under the dated rule the older code runs with the rollback line of 0
+    # (docs/configuration.md "Rolling back"); otherwise with no line set.
+    line=15
+    [ "$scenario" != temporary ] || line=0
+    old_answer=$(FM_CLAUDE_LIMITS_LINE=$line bash -c '. "$1"; fm_claude_limits_gate "$2" "$3" "$4"; fm_claude_limits_best "$2"; fm_claude_limits_account_low "$2" "$3" "$5" "$4" || echo none' _ \
       "$old" "$H/state" "$H/config" "$t" "$A")
     assert_equals "$new_answer" "$(head -n 1 <<< "$old_answer")" "the older reader gives the $scenario record's gate answer"
     assert_equals "$(fm_claude_limits_best "$H/state")" "$(sed -n 2p <<< "$old_answer")" "the older reader gives the $scenario record's best"
-    [ "$scenario" = temporary ] ||
-      assert_equals "$(fm_claude_limits_account_low "$H/state" "$H/config" "$A" "$t" || echo none)" "$(sed -n 3p <<< "$old_answer")" \
-        "the older reader judges the $scenario record's account alike"
+    assert_equals "$(fm_claude_limits_account_low "$H/state" "$H/config" "$A" "$t" || echo none)" "$(sed -n 3p <<< "$old_answer")" \
+      "the older reader judges the $scenario record's account alike"
     # The new reader reads the record with every published field removed (an old record) the same way.
     stripped=$(jq -c 'del(.version, .rule, .rule_key, .code, .best_account) | .accounts |= map(del(.id, .evidence, .observed_at))' "$H/state/claude-limits.json")
     printf '%s\n' "$stripped" > "$H/state/claude-limits.json"
     assert_equals "$new_answer" "$(gate "$t")" "the new reader reads the $scenario record without its published fields alike"
   done
   pass "a record this version writes reads the same to the version before it, and an old record reads the same to this one"
+}
+
+# --- rolling back to the code before dated rules -----------------------------
+# The older code (ddcb2bdd) runs from its own copy of bin/, with the rollback
+# steps docs/configuration.md "Rolling back" gives: while the dated rule is in
+# force, FM_CLAUDE_LIMITS_LINE=0 in every process; at its until, that line
+# removed and the gate file's next_check_at set to 0, so the older tick decides
+# again under 15 at once.
+OLD_ROOT="$TMP_ROOT/old-root"
+old_root() {
+  [ -x "$OLD_ROOT/bin/fm-claude-limits.sh" ] && return 0
+  mkdir -p "$OLD_ROOT"
+  git -C "$ROOT" archive ddcb2bdd bin | tar -x -C "$OLD_ROOT" || fail "the older code should be in the history"
+}
+
+# old_tick <now> <home> <line|unset>: one tick of the older code.
+old_tick() {
+  local home=$2
+  if [ "$3" = unset ]; then
+    env -u FM_CLAUDE_LIMITS_LINE HOME="$home/user-home" PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+      FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data" FM_CLAUDE_LIMITS_NOW="$1" "$OLD_ROOT/bin/fm-claude-limits.sh" tick
+  else
+    HOME="$home/user-home" PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_CLAUDE_LIMITS_LINE="$3" \
+      FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data" FM_CLAUDE_LIMITS_NOW="$1" "$OLD_ROOT/bin/fm-claude-limits.sh" tick
+  fi
+}
+
+# old_read <home> <now> <line|unset> <entry>: the older gate and picked-account
+# answers for that home, one per line.
+old_read() {
+  # shellcheck disable=SC2016 # the script expands its own arguments.
+  local script='. "$1"; fm_claude_limits_gate "$2/state" "$2/config" "$3"; fm_claude_limits_account_low "$2/state" "$2/config" "$4" "$3" || echo none'
+  if [ "$3" = unset ]; then
+    env -u FM_CLAUDE_LIMITS_LINE bash -c "$script" _ "$OLD_ROOT/bin/fm-claude-limits-lib.sh" "$1" "$2" "$4"
+  else
+    FM_CLAUDE_LIMITS_LINE=$3 bash -c "$script" _ "$OLD_ROOT/bin/fm-claude-limits-lib.sh" "$1" "$2" "$4"
+  fi
+}
+
+# new_read <home> <now> <entry>: this version's answers, in the same shape.
+new_read() {
+  fm_claude_limits_gate "$1/state" "$1/config" "$2"
+  fm_claude_limits_account_low "$1/state" "$1/config" "$3" "$2" || echo none
+}
+
+# rollback_end <home>: the rollback step at the rule's until.
+rollback_end() {
+  jq '.next_check_at = 0' "$1/state/claude-limits.json" > "$1/state/g" && mv "$1/state/g" "$1/state/claude-limits.json"
+}
+
+test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end() {
+  local until=$((NOW + 3600)) pct t1 t2 hn ho hc an ao
+  old_root
+  for pct in 0.5 8 14.9 15; do
+    t1=$((until - 600)); t2=$until
+    # The same accounts in three homes: one on this version, one rolled back
+    # before the rule began (its records are the older code's own, the old
+    # baseline), one rolled back from this version's records just before until.
+    for home in new old cached; do
+      new_home "rollback-$home-${pct/./-}"
+      exception "$(iso $((NOW - 86400)))" "$(iso "$until")" 1 no
+      reading "$A" "$pct" "$LATER"
+      reading "$B" "$pct" "$LATER"
+      case "$home" in new) hn=$H ;; old) ho=$H ;; cached) hc=$H ;; esac
+    done
+    # While the rule is in force: this version beside the older code at line 0.
+    tick "$t1" "$hn" || fail "the tick should run"
+    tick "$t1" "$hc" || fail "the tick should run"
+    old_tick "$t1" "$ho" 0 || fail "the older tick should run"
+    an=$(new_read "$hn" "$t1" "$hn/acct/a")
+    assert_equals "$an" "$(old_read "$ho" "$t1" 0 "$ho/acct/a")" "$pct% before until: the older code on its own records decides alike"
+    assert_equals "$an" "$(old_read "$hc" "$t1" 0 "$hc/acct/a")" "$pct% before until: the older code on this version's records decides alike"
+    # At until: this version needs no step; the rolled-back homes take theirs.
+    tick "$t2" "$hn" || fail "the tick at until should run"
+    an=$(new_read "$hn" "$t2" "$hn/acct/a")
+    if [ "$pct" != 15 ]; then
+      assert_equals go "$(old_read "$hc" "$t2" unset "$hc/acct/a" | head -n 1)" \
+        "$pct% at until: without the step the older code trusts the cached record, which is why the step exists"
+    fi
+    for ho_or_hc in "$ho" "$hc"; do
+      rollback_end "$ho_or_hc"
+      old_tick "$t2" "$ho_or_hc" unset || fail "the older tick at until should run"
+    done
+    ao=$(old_read "$ho" "$t2" unset "$ho/acct/a")
+    assert_equals "$an" "$ao" "$pct% at until: the older code on its own records decides alike after the step"
+    assert_equals "$an" "$(old_read "$hc" "$t2" unset "$hc/acct/a")" "$pct% at until: and on records this version wrote"
+    case "$pct:$(head -n 1 <<< "$an")" in 15:go | 0.5:low* | 8:low* | 14.9:low*) ;; *) fail "$pct% at until reads $an" ;; esac
+  done
+  pass "rolled back with the documented steps, the older code makes the same fleet and picked-account decisions on both sides of the rule's end"
 }
 
 # --- the replay across the rule's end -----------------------------------------
@@ -1966,6 +2058,7 @@ test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone
 test_the_tick_publishes_the_rule_each_account_and_the_code
 test_each_evidence_class_is_told_apart_from_zero
 test_an_older_reader_reads_a_new_record_unchanged
+test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end
 test_the_rollout_rule_ends_on_29_december_at_19_30_utc
 test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry
 test_recovery_after_the_rule_end_tells_once_per_episode

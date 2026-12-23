@@ -3131,6 +3131,20 @@ A wait already under way when such a rule takes effect ends with it, even when i
 Every reader (the tick, `bin/fm-spawn.sh`, `bin/fm-control.sh`, the session runner and `bin/fm-moves.sh`) applies the rule in force at its own clock, so a start just after `until` already gets the standing rule's answer before the next tick.
 `fm_claude_limits_rule` in `bin/fm-claude-limits-lib.sh` owns the exact validation and the rule object.
 
+##### Rolling back
+
+The code before dated rules ignores `config/claude-limits-exception` and reads its line from `FM_CLAUDE_LIMITS_LINE` in each process's environment instead, holding a reading strictly under it.
+To roll a home back to that code and keep the same decisions:
+
+1. While a dated rule with `holds=no` is in force, set `FM_CLAUDE_LIMITS_LINE=0` in every environment that runs the watcher, the session runner and spawns, before the code goes back.
+   A line of `1` is not the same: the older code would still hold a fresh 0.5% picked account.
+   Records this version wrote need no change: none says low while such a rule is in force.
+2. At the rule's `until`, remove that line, so the older code applies 15 again, and set `next_check_at` to `0` in `state/claude-limits.json`.
+   Without that step the older gate keeps trusting a record decided under the dated rule for up to 15 minutes; with it the older tick decides again under 15 within a minute.
+3. With no dated rule in force, rolling back needs no step.
+
+The older code also judges a picked account's reading for up to 2 hours where this version stops at 30 minutes; while the tick runs every 15 minutes the two give the same answer.
+
 While the gate reads low, these wait:
 
 - A fresh Claude ship or scout spawn: `bin/fm-spawn.sh` defers it with exit 75 before anything is created, and its work-list item stays queued; a batch reports it as a limits deferral.
