@@ -367,7 +367,7 @@ test_new_brief_after_going_back() {
   [ -n "$cmd" ] && [ -n "$fallback" ] || fail "the brief must carry the command and its fallback"
   # Go back: the code root now holds the version before.
   base=$(git -C "$ROOT" merge-base HEAD origin/main 2>/dev/null) || fail "no previous version (origin/main) to compare with"
-  rm -rf "$root/bin" && mkdir -p "$root" || fail "could not remove this version"
+  rm -rf "${root:?}/bin" || fail "could not remove this version"
   git -C "$ROOT" archive "$base" bin | tar -x -C "$root" || fail "could not unpack the previous version"
   fm_write_meta "$home/state/$id.meta" kind=ship "spawn_gen=$GEN"
   f="$home/state/$id.status"
