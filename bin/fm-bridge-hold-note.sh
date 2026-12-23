@@ -34,7 +34,8 @@
 # resume lifts the hold on each held item for the spec through
 #        bin/fm-captain-hold.sh answer --release. When no item for the spec is
 #        held it changes nothing and appends one `check: bridge-hold` wake that
-#        says so. Any other words after the spec are refused, never ignored.
+#        says so. Any other words after the spec, or on a later line, are
+#        refused, never ignored.
 # resume ... if-auto <check-id> is an automatic check's Resume (same check id
 #        and message id rules as its Hold). It lifts each item whose hold that
 #        check still owns (bin/fm-captain-hold.sh answer --release --if-auto,
@@ -80,8 +81,13 @@
 # automatic check placed with a later message. A newer note of another stream
 # never hides an older one: each item's ownership settles that order. The id is recorded only once every item is
 # handled: a note that stops part way is left for redelivery, and its retry
-# lifts only holds the check still owns, never one placed meanwhile. A hold on a spec whose task has a running worker
-# also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
+# lifts only holds the check still owns, never one placed meanwhile. Until
+# then its steps are kept in state/bridge-hold-applied/partial (see PARTIAL
+# below): the retry counts every item it already decided and never releases
+# a hold placed on it since, and a delayed older note reads those steps as it
+# reads applied records. A hold on a spec whose task has a running worker
+# (each item a plain Hold holds or takes over, and each an automatic Hold
+# holds) also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
 # turns into `bin/fm-control.sh <id> exit` once the worker's turn has ended; a
 # resume drops it. Every applied note rewrites state/holds.json (bin/fm-holds-refresh.sh).
 #
@@ -137,6 +143,12 @@ if [ "$verb" = hold ] && [[ $extra =~ ^auto([[:space:]]|$) ]]; then
 fi
 # A Resume is plain, or exactly `resume <spec> if-auto <check-id>`; other words
 # are refused rather than ignored, so a malformed condition never lifts a hold.
+# The whole body is the command: anything on a later line is refused too, so a
+# condition after a line break is never read as a plain Resume.
+if [ "$verb" = resume ] && [ -n "$(printf '%s\n' "$message" | sed 1d | tr -d '[:space:]')" ]; then
+  echo "fm-bridge-hold-note: a resume is one line, 'resume <spec>' or 'resume <spec> if-auto <check-id>': $first" >&2
+  exit 1
+fi
 if [ "$verb" = resume ] && [ -n "$extra" ]; then
   if ! [[ $extra =~ ^if-auto[[:space:]]+([A-Za-z0-9._:-]{1,64})$ ]]; then
     echo "fm-bridge-hold-note: a resume must be 'resume <spec>' or 'resume <spec> if-auto <check-id>': $first" >&2
@@ -297,16 +309,25 @@ move_note() {  # <verb> <first line>
 # point a park can reach; one already held for a decision is already stopped,
 # so the park is made without a second hold and its unpark lifts nothing.
 # Each step can be repeated: a hold this park already placed is found by its
-# tag, so a park interrupted after holding is only marked made.
+# tag, so a park interrupted after holding only writes its record if that is
+# still missing (fm-captain-hold.sh hold --park finishes it) and is marked made.
 move_park() {  # <move-id> <spec>
-  local id=$1 spec=$2 items item kind rc err
+  local id=$1 spec=$2 items item kind rc err reason
   items=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; return 1; }
   item=$(printf '%s\n' "$items" | sed -n 1p)
   if [ -z "$item" ]; then
     "$MOVES" refused "$id" "no open work item for $spec: it has merged, or has not been released" >/dev/null || return 1
     return 0
   fi
-  if ! "$CAPTAIN" tagged "$item" "[move $id]" >/dev/null 2>&1; then
+  reason="Bridge Park: the captain parked $spec from the Bridge"
+  if "$CAPTAIN" tagged "$item" "[move $id]" >/dev/null 2>&1; then
+    rc=0
+    err=$("$CAPTAIN" hold "$item" --reason "$reason" --park "$id" --on parked --keep-other-holds 2>&1 >/dev/null) || rc=$?
+    case "$rc" in
+      0|3) ;;
+      *) echo "fm-bridge-hold-note: could not finish the park's hold on $item: $(printf '%s' "$err" | tail -n 1)" >&2; return 1 ;;
+    esac
+  else
     if [ -f "$STATE/$item.meta" ]; then
       kind=$(sed -n 's/^kind=//p' "$STATE/$item.meta" | head -n 1)
       if [ "$kind" = ship ]; then
@@ -320,7 +341,7 @@ move_park() {  # <move-id> <spec>
     # lock (--keep-other-holds), so a decision placed meanwhile stays.
     test_pause
     rc=0
-    err=$("$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge" --park "$id" --on parked \
+    err=$("$CAPTAIN" hold "$item" --reason "$reason" --park "$id" --on parked \
       --keep-other-holds 2>&1 >/dev/null) || rc=$?
     case "$rc" in
       0) ;;
@@ -390,6 +411,13 @@ trap 'fm_lock_release "$STATE/.bridge-moves.lock" || true' EXIT
 # Apply each Bridge message id once, in the order the notes were stored.
 APPLIED_DIR="$STATE/bridge-hold-applied"
 APPLIED="$APPLIED_DIR/ids"
+# What a note not yet recorded in ids has done so far, so its retry keeps each
+# item's actual result and a delayed older note sees it: one line per step,
+# `<mid> <spec> <verb> <step>`, where <step> is `auto:<check-id>` (an automatic
+# note has started), `try=<item> <hold identity or ->` (a plain note is about
+# to change the item) or `decided=<item>` (it held or released the item).
+# A note's lines are removed once its id is recorded in ids.
+PARTIAL="$APPLIED_DIR/partial"
 case "$mid" in
   ''|*[!0-9]*) mid= ;;
 esac
@@ -399,19 +427,25 @@ if [ -n "$auto" ]; then stream="auto:$auto"; else stream=plain; fi
 # hidden: the items a later plain note decided, which a delayed plain Hold
 # leaves alone (one id per line).
 hidden=''
-if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
+if [ -n "$mid" ] && { [ -f "$APPLIED" ] || [ -f "$PARTIAL" ]; }; then
   # Skip the whole note when it was already applied; or a later note of the
-  # same check for this spec was applied first; or this is an automatic Hold
-  # and the person's later Resume for the spec was applied first.
+  # same check for this spec was applied or started first; or this is an
+  # automatic Hold and the person's later Resume for the spec released an item
+  # first.
   # A later plain note decided the items its `decided=<id>,...` lists (none
-  # when the list is empty); a record without the field, from the version
-  # before, decided every item. A delayed plain Hold is skipped only on the
-  # items a later plain note decided; a delayed plain Resume is skipped whole
-  # when a later plain note decided any item.
+  # when the list is empty), and the items its unrecorded steps decided; a
+  # record without the field, from the version before, decided every item. A
+  # delayed plain Hold is skipped only on the items a later plain note
+  # decided; a delayed plain Resume is skipped whole when a later plain note
+  # decided any item.
   # A later note of another stream never hides this one: ownership, checked
   # under each item's lock, settles that order.
-  hidden=$(awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" '
-    $1 == mid { whole = 1 }
+  files=()
+  [ ! -f "$APPLIED" ] || files+=("$APPLIED")
+  [ ! -f "$PARTIAL" ] || files+=("$PARTIAL")
+  hidden=$(awk -v mid="$mid" -v spec="$spec" -v stream="$stream" -v verb="$verb" -v ids="$APPLIED" '
+    FILENAME == ids && $1 == mid { whole = 1; next }
+    FILENAME != ids && ($1 == mid || $4 !~ /^(auto:|decided=.)/) { next }
     $2 == spec && $1 + 0 > mid + 0 {
       s = ($4 ~ /^auto:/) ? $4 : "plain"
       if (s == stream && s != "plain") whole = 1
@@ -427,7 +461,7 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
     END {
       if (whole) { print "-"; exit }
       for (h in hide) print h
-    }' "$APPLIED") || { echo "fm-bridge-hold-note: could not read $APPLIED" >&2; exit 1; }
+    }' "${files[@]}") || { echo "fm-bridge-hold-note: could not read $APPLIED_DIR" >&2; exit 1; }
   [ "$hidden" != - ] || exit 0
 fi
 applied_extra=''
@@ -440,7 +474,49 @@ record_applied() {
     echo "fm-bridge-hold-note: could not record message $mid as applied in $APPLIED" >&2
     exit 1
   fi
+  # The note's own steps are in its record now; a stop before this rewrite
+  # leaves lines that only repeat what the record says.
+  if [ -f "$PARTIAL" ]; then
+    if ! { awk -v m="$mid" '$1 != m' "$PARTIAL" > "$PARTIAL.tmp.$$" && mv -f "$PARTIAL.tmp.$$" "$PARTIAL"; } 2>/dev/null; then
+      rm -f -- "${PARTIAL:?}.tmp.$$"
+    fi
+  fi
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
+}
+
+# This note's steps (see PARTIAL). A step that cannot be recorded fails the
+# note before it changes the item, so the retry never loses what it did.
+step_add() {  # <step...>
+  [ -n "$mid" ] || return 0
+  if ! { mkdir -p "$APPLIED_DIR" && printf '%s %s %s %s\n' "$mid" "$spec" "$verb" "$*" >> "$PARTIAL"; } 2>/dev/null; then
+    echo "fm-bridge-hold-note: could not record the progress of message $mid in $PARTIAL" >&2
+    exit 1
+  fi
+}
+step_done() {  # <step>: this note already recorded <step>
+  [ -n "$mid" ] && [ -f "$PARTIAL" ] \
+    && awk -v m="$mid" -v s="$spec" -v f="$1" '$1 == m && $2 == s && $4 == f { found = 1 } END { exit !found }' "$PARTIAL"
+}
+step_tried() {  # <item>: print the hold identity this note's last try on <item> recorded
+  [ -n "$mid" ] && [ -f "$PARTIAL" ] \
+    && awk -v m="$mid" -v s="$spec" -v f="try=$1" '$1 == m && $2 == s && $4 == f { v = $5; found = 1 } END { if (found) print v; exit !found }' "$PARTIAL"
+}
+is_hidden() {  # <item>
+  printf '%s\n' "$hidden" | grep -qxF -- "$1"
+}
+# The open captain hold's identity, `<hold-set stamp>#<resolution records>`;
+# returns 1 when the item is not held, and fails the note when it cannot tell.
+hold_identity() {  # <id>
+  local out rc=0
+  out=$("$SCRIPT_DIR/fm-captain-hold.sh" open "$1" --identity 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) printf '%s\n' "$out" ;;
+    1) return 1 ;;
+    *) echo "fm-bridge-hold-note: cannot tell whether $1 is held (exit $rc); nothing changed for it" >&2; exit 1 ;;
+  esac
+}
+drop_hold_stop() {  # <id>
+  rm -f -- "${STATE:?}/${1:?}.hold-stop"
 }
 
 if [ -n "$auto" ]; then
@@ -461,6 +537,11 @@ hold_item() {  # <id> [hold args...]: hold <id> with this note's reason
   shift
   "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" --on parked "$@" >/dev/null
 }
+
+# An automatic note that has started is newer than every earlier note of its
+# check, even before it is recorded: an older one arriving meanwhile changes
+# nothing.
+[ -z "$auto" ] || step_done "auto:$auto" || step_add "auto:$auto"
 
 case "$verb" in
   hold)
@@ -494,13 +575,31 @@ case "$verb" in
       # is taken over, so that check's Resume leaves it held. Whether a hold
       # is only an automatic one is decided again under the item's lock
       # (--keep-other-holds), so a decision placed meanwhile is never replaced.
+      # Each item this note holds or takes over is a step of its own, so a
+      # retry after a stop keeps it decided and asks its worker to stop.
       first_id=$(printf '%s\n' "$ids" | sed -n 1p)
       decided='' open=0
       while IFS= read -r id; do
         [ -n "$id" ] || continue
+        # This note decided the item on an earlier, interrupted delivery.
+        if step_done "decided=$id"; then
+          open=1 decided=${decided:+$decided,}$id
+          if held_or_fail "$id" && ! is_hidden "$id"; then mark_hold_stop "$id"; fi
+          continue
+        fi
         # A later plain note already decided this item: this Hold is older.
-        if printf '%s\n' "$hidden" | grep -qxF -- "$id"; then continue; fi
+        if is_hidden "$id"; then continue; fi
         open=1
+        # This note stopped after trying the item: a hold on it that is no
+        # automatic check's is this note's own (or one that replaced it).
+        if step_tried "$id" >/dev/null && held_or_fail "$id"; then
+          rc=0; auto_owned "$id" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) step_add "decided=$id"; decided=${decided:+$decided,}$id; mark_hold_stop "$id"; continue ;;
+            *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
+          esac
+        fi
         if [ "$id" != "$first_id" ]; then
           rc=0; auto_owned "$id" || rc=$?
           case "$rc" in
@@ -510,10 +609,11 @@ case "$verb" in
           esac
         fi
         test_pause
+        step_add "try=$id -"
         rc=0
         err=$(hold_item "$id" --keep-other-holds 2>&1) || rc=$?
         case "$rc" in
-          0) decided=${decided:+$decided,}$id ;;
+          0) step_add "decided=$id"; decided=${decided:+$decided,}$id; mark_hold_stop "$id" ;;
           3) ;;
           *) echo "fm-bridge-hold-note: could not hold $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
         esac
@@ -521,7 +621,7 @@ case "$verb" in
       # Every open item was decided by a later plain note: the whole Hold is
       # older and is not recorded, as a duplicate is not.
       [ "$open" -eq 1 ] || exit 0
-      printf '%s\n' "$hidden" | grep -qxF -- "$first_id" || mark_hold_stop "$first_id"
+      is_hidden "$first_id" || mark_hold_stop "$first_id"
       applied_extra=" decided=$decided"
     fi
     ;;
@@ -536,18 +636,18 @@ case "$verb" in
       while IFS= read -r id; do
         [ -n "$id" ] || continue
         if ! held_or_fail "$id"; then
-          rm -f "$STATE/$id.hold-stop"
+          drop_hold_stop "$id"
           continue
         fi
         test_pause
         rc=0
         err=$("$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release --if-auto "$auto" --auto-message "$mid" 2>&1 >/dev/null) || rc=$?
         case "$rc" in
-          0) lifted=$((lifted + 1)); rm -f "$STATE/$id.hold-stop" ;;
+          0) lifted=$((lifted + 1)); drop_hold_stop "$id" ;;
           3)
             # Someone else's hold stays; a hold this note already lifted on
             # an earlier, interrupted delivery is simply gone.
-            if held_or_fail "$id"; then kept=$((kept + 1)); else rm -f "$STATE/$id.hold-stop"; fi
+            if held_or_fail "$id"; then kept=$((kept + 1)); else drop_hold_stop "$id"; fi
             ;;
           *) echo "fm-bridge-hold-note: could not resume $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
         esac
@@ -562,7 +662,31 @@ case "$verb" in
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
-      held_or_fail "$id" || continue
+      # This note released the item on an earlier, interrupted delivery: it
+      # stays decided, and a hold placed on it since is left alone.
+      if step_done "decided=$id"; then
+        released=${released:+$released,}$id
+        held_or_fail "$id" || drop_hold_stop "$id"
+        continue
+      fi
+      if ! cur=$(hold_identity "$id"); then
+        # Free now: a try that stopped part way had released it.
+        if step_tried "$id" >/dev/null; then
+          step_add "decided=$id"; released=${released:+$released,}$id; drop_hold_stop "$id"
+        fi
+        continue
+      fi
+      # A try that stopped part way: the hold it found is still there (same
+      # stamp and records), or its release stopped after writing its record
+      # (same stamp, one record more), and the release is applied again;
+      # anything else is a hold placed after this note released the item.
+      if tried=$(step_tried "$id"); then
+        if [ "$cur" != "$tried" ] && { [ "${cur%%#*}" != "${tried%%#*}" ] \
+          || [ "${cur##*#}" != "$(( ${tried##*#} + 1 ))" ]; }; then
+          step_add "decided=$id"; released=${released:+$released,}$id
+          continue
+        fi
+      fi
       # A delayed Resume leaves a hold an automatic check placed after it.
       if [ -n "$mid" ]; then
         rc=0; owner=$(auto_owner "$id") || rc=$?
@@ -572,9 +696,11 @@ case "$verb" in
           *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
         esac
       fi
+      step_add "try=$id $cur"
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
-      rm -f "$STATE/$id.hold-stop"
+      step_add "decided=$id"
+      drop_hold_stop "$id"
       released=${released:+$released,}$id
     done <<< "$ids"
     applied_extra=" decided=$released"

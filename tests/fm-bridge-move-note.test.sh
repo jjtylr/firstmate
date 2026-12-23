@@ -334,6 +334,20 @@ test_unpark_lifts_only_its_own_park_occurrence() {
   rm -f "$home/data/p3/hold-owner.json"
   bridge_note "$home" 6 "unpark acme/widgets#44 move mv-w" >/dev/null || fail "unpark failed"
   run_captain "$home" open p3 && fail "the unpark left an older Park's own hold"
+  # A hold placed after an older Park's hold was lifted, with no record and
+  # the Park's own sentence word for word, is not that Park's: its stamp is
+  # later than the Park was made.
+  tasks_in "$home" add p5 "Build five" --kind ship --repo widgets --body "Spec acme/widgets#46" >/dev/null || fail "add"
+  bridge_note "$home" 9 "park acme/widgets#46 move mv-s" >/dev/null || fail "park failed"
+  printf 'released by hand\n' > "$home/released"
+  run_captain "$home" answer p5 --decision-file "$home/released" --release >/dev/null || fail "release failed"
+  FM_CAPTAIN_HOLD_NOW=2099-01-01T00:00:00Z run_captain "$home" hold p5 --reason "a later hold" >/dev/null \
+    || fail "later hold failed"
+  tasks_in "$home" hold p5 --reason "Bridge Park: the captain parked acme/widgets#46 from the Bridge [move mv-s]" \
+    --kind captain >/dev/null || fail "raw reason failed"
+  rm -f "$home/data/p5/hold-owner.json"
+  bridge_note "$home" 10 "unpark acme/widgets#46 move mv-z" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p5 || fail "the unpark lifted a later hold that only copied an older Park's sentence"
   # An older decision, with no record, whose reason merely contains the tag.
   tasks_in "$home" add p4 "Build four" --kind ship --repo widgets --body "Spec acme/widgets#45" >/dev/null || fail "add"
   bridge_note "$home" 7 "park acme/widgets#45 move mv-x" >/dev/null || fail "park failed"
