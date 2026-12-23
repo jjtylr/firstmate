@@ -54,6 +54,11 @@
 # reservation whose outcome was saved (bin/fm-wake-lib.sh
 # fm_wake_coverage_resolve_locked): the first stored outcome after the
 # recorded store tail with the same task and summary checksum binds the row.
+# When a report reserves while another report on the same task with the same
+# summary is still unconfirmed on other rows, a saved outcome could belong to
+# either, so both reservations record "-" as their checksum: neither is
+# finished by matching the store, each binds only through its own cover, and
+# an interrupted one stays an uncertain report rather than a guess.
 # So a report interrupted after its save is finished once on replay and its
 # alert reads as already reported, never reported twice; a reservation with
 # no saved outcome stays and the drain shows the alert as an uncertain report
@@ -322,10 +327,26 @@ case "${1:-}" in
       || { echo "report refused: the outcome store could not be read to tell whether an earlier report on these alerts was saved" >&2; exit 1; }
     chosen=$(select_rows_locked "$task" "$@") || exit "$?"
     if [ -n "$reserve" ] && [ -n "$chosen" ]; then
-      TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
-      { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" '
+      # Another report on this task with the same summary, started on other
+      # rows and still unconfirmed, could not be told apart from this one by
+      # its saved outcome; neither is then finished by matching the store, so
+      # each binds only through its own cover or stays an uncertain report.
+      if [ -f "$ROW_OUTCOMES" ] && awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v sum="$reserve" '
           BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
-          !($1 == resv && ($2 in want)) { print }
+          $1 == resv && NF == 10 && !($2 in want) && $8 == task && $9 == sum { found = 1 }
+          END { exit !found }
+        ' "$ROW_OUTCOMES"; then
+        alike=$reserve
+        reserve=-
+      else
+        alike=
+      fi
+      TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+      { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v OFS='\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v alike="$alike" '
+          BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+          $1 == resv && ($2 in want) { next }
+          alike != "" && $1 == resv && NF == 10 && $8 == task && $9 == alike { $9 = "-" }
+          { print }
         ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
       awk -F '\t' -v chosen="$chosen" -v floor="$(store_last_seq)" -v task="$task" -v sum="$reserve" \
         -v now="$(date +%s)" -v version="$FM_WAKE_ROW_RESERVE_VERSION" '

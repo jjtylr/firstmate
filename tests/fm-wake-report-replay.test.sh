@@ -246,7 +246,32 @@ test_unreadable_store_keeps_the_alert_visible() {
   pass "replay: an unconfirmable report keeps its alert queued and visible to both drains, and no second report is saved"
 }
 
+# An interrupted report on one alert, then a report on another alert of the
+# same task with the same summary: the saved outcome could be either, so it
+# binds only the alert its own report named, and the first stays uncertain.
+test_same_summary_on_another_alert_binds_only_its_own() {
+  local dir out rc=0
+  dir=$(make_case same-summary)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  printf '%s\n' "$$" > "$dir/state/.lock"
+  grant_turn "$dir" g1 alpha 1=alpha 2=alpha
+  as_branch "$dir" g1 "$GRANT" cover-check g1 alpha --reserve "nothing to do" 1 >/dev/null || fail "reservation failed"
+  out=$(as_branch "$dir" g1 "$REPORT" --task alpha --verdict routine --summary "nothing to do" --rows 2 2>&1) \
+    || fail "the report on the second alert failed: $out"
+  branch_drain "$dir" g1
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "the first alert must stay an uncertain report"
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 2" "the second alert must read as reported"
+  rc=0
+  branch_ack "$dir" g1 || rc=$?
+  expect_code 3 "$rc" "the alert whose report was never confirmed must stay queued"
+  [ "$(queued "$dir")" = 1 ] || fail "the second report cleared the first alert: queue holds $(queued "$dir")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "expected one saved outcome, got $(store_rows "$dir")"
+  pass "replay: a report with the same summary on another alert binds only the alert it named"
+}
+
 fm_test_run \
+  test_same_summary_on_another_alert_binds_only_its_own \
   test_interrupt_before_the_save_reports_once_on_replay \
   test_interrupt_after_the_save_finishes_without_a_second_report \
   test_acknowledgement_alone_finishes_an_interrupted_report \
