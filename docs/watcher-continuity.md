@@ -311,6 +311,7 @@ Which report answers which alert is decided by the report's own id, never by its
 - A report answers the rows it names, or by default its task's only unanswered row; only its own task's rows, plus, in an unscoped grant, rows that name no task; and several rows only when it names them all.
 - The branch's `WAKE_ACK_REQUIRED` command names its grant (`--grant`) and the branch adds `--report <id>` for each report it made; the drain already names a report saved by an earlier, interrupted turn.
   The acknowledgement consumes nothing when it names no grant, another grant, no report, or an id the index does not hold, and otherwise consumes only granted rows at or below its cutoff that a named report covers whole; any other granted row there stays queued and granted, and it exits 3 naming it.
+- A report interrupted between its steps is finished once, by its id alone, by whichever reader or grant-ending path runs next; the drain then shows its alert `REPORTED` and names the report on the acknowledgement, and an alert a report or a recorded branch action was started on with no saved report shows as `UNCERTAIN REPORT` and stays queued until a report answers it.
 - Main's drain and acknowledgement are unchanged, need no report, and refuse `--report`.
 - A task cleanup (`bin/fm-teardown.sh`) removes the task's queued alerts except those a branch grant holds, so a branch that cleans a task up while handling its alert can still report and acknowledge it.
 

@@ -1696,6 +1696,17 @@ ${context.command}
         // A row can still arrive between this re-check and the model starting
         // the drain; that residual is accepted by the confused-agent-grade boundary.
         const reportRevisionBeforePrompt = durableReportRevision;
+        // A replayed wake whose every granted alert a saved report already
+        // answers (an earlier turn saved its report, then stopped before
+        // acknowledging) needs only the acknowledgement, not a second report;
+        // the alerts are found by the covering report ids
+        // (bin/fm-wake-grant.sh "Replay").
+        const preBound = await runGrantCommand(["bound", String(acceptedGeneration)]);
+        const preBoundRows = new Set(
+          preBound.ok ? preBound.stdout.split("\n").map((line) => line.split("\t")[0]).filter(Boolean) : [],
+        );
+        const replayOnly = scope.eligibleSeqs.length > 0
+          && scope.eligibleSeqs.every((seq) => preBoundRows.has(String(seq)));
         // Every report in this prompt is reserved under the token this grant
         // was published with; with none, no report can bind an alert.
         const grantToken = await runGrantCommand(["token", String(acceptedGeneration)]);
@@ -1726,7 +1737,7 @@ ${context.command}
           }
           throw new Error(detail);
         }
-        if (durableReportRevision <= reportRevisionBeforePrompt) {
+        if (durableReportRevision <= reportRevisionBeforePrompt && !replayOnly) {
           throw new Error("supervision branch prompt settled but produced no durable outcome for its claimed wake rows");
         }
         recordDurableBranchReport(branchForWake.generation, branchForWake.selectionRevision);

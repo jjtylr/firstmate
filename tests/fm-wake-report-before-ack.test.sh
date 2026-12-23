@@ -455,9 +455,11 @@ test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant() {
   ack_b=$ACK_ARGS
   token_b=$(printf '%s\n' "$ack_b" | sed -n 's/.*--grant \([^ ]*\).*/\1/p')
   [ -n "$token_b" ] && [ "$token_b" != "$token_a" ] || fail "grants A and B carry the same token ($token_a)"
+  # Report A's alert left the queue when the different alert took its
+  # sequence, and its grant ended, so report A is no longer held at all.
   rc=0
   branch_ack "$dir" "$id_a" >/dev/null || rc=$?
-  expect_code 3 "$rc" "grant B's acknowledgement naming only report A must keep B's different alert"
+  [ "$rc" -ne 0 ] || fail "grant B's acknowledgement naming only report A must keep B's different alert"
   [ "$(queued_seqs "$dir")" = 1 ] || fail "report A cleared grant B's different alert"
   id_b=$(report_id "$dir" g1 --task alpha --verdict routine --summary "alpha handled under B")
   [ -n "$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1)" ] || fail "grant B's row is not covered by its own report"

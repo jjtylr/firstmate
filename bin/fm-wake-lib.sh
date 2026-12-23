@@ -3422,30 +3422,144 @@ fm_wake_report_known_locked() {  # <index> <id>
   ' "$1"
 }
 
+# Append one record to the report index (bin/fm-wake-grant.sh's header owns
+# the format): one write of one line. Callers hold the queue lock.
+fm_wake_report_index_append_locked() {  # <index> <field>...
+  local index=$1 IFS=$'\t'
+  shift
+  printf '%s\t%s\n' "$FM_WAKE_REPORT_INDEX_VERSION" "$*" >> "$index" || return 1
+  chmod 0600 "$index" 2>/dev/null || true
+}
+
+# Finish every interrupted report, by its own id and nothing else
+# (bin/fm-wake-grant.sh "Replay"). First, a reservation made under
+# <live-token> with no saved line, whose tagged outcome the store holds for its
+# reserved task, gets its saved line: the save completed while the reservation
+# was live and its process stopped before recording it. Then each saved report
+# covers each row it reserved that is still queued whole (same sequence, same
+# whole-row checksum) and that no report covers yet, in the order the reports
+# were saved, once its outcome is confirmed to carry its id and task. A
+# reservation not under <live-token> is never marked saved here (each path
+# that ends a grant finishes its reports first). Callers hold the queue lock;
+# the store is only read. Non-zero when the store or index could not be read
+# or written; whatever could be finished still is.
+fm_wake_report_finish_locked() {  # <index> <store> <live-token>
+  local index=$1 store=$2 live=${3:-} rc=0 id task found sums out_seq row pending candidates
+  local covered=' ' checked=' ' bad=' '
+  [ -f "$index" ] && [ ! -L "$index" ] || return 0
+  if [ -n "$live" ]; then
+    pending=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" -v live="$live" '
+      $1 != v { next }
+      $2 == "reserve" && NF == 9 && $4 == live && !($3 in task) { task[$3] = $5; order[++n] = $3 }
+      $2 == "saved" && NF == 4 { saved[$3] = 1 }
+      END { for (i = 1; i <= n; i++) if (!(order[i] in saved)) print order[i] "\t" task[order[i]] }
+    ' "$index") || return 1
+    while IFS=$'\t' read -r id task; do
+      [ -n "$id" ] || continue
+      found=$(fm_wake_report_outcome "$store" "$id") || { rc=1; continue; }
+      [ -n "$found" ] && [ "${found#*$'\t'}" = "$task" ] || continue
+      fm_wake_report_index_append_locked "$index" saved "$id" "${found%%$'\t'*}" || return 1
+    done <<< "$pending"
+  fi
+  sums=$(fm_wake_report_row_sums_locked '*') || return 1
+  candidates=$(FM_REPORT_SUMS=$sums awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
+    BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") queued[p[1] ":" p[2]] = 1 } }
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 && !($3 in rows) { rows[$3] = $9; task[$3] = $5 }
+    $2 == "saved" && NF == 4 && !($3 in saved) { saved[$3] = $4; order[++c] = $3 }
+    $2 == "cover" && NF == 5 { covered[$5] = 1 }
+    END {
+      for (i = 1; i <= c; i++) {
+        id = order[i]
+        if (!(id in rows) || rows[id] == "-") continue
+        k = split(rows[id], r, ",")
+        for (j = 1; j <= k; j++) if ((r[j] in queued) && !(r[j] in covered)) print id "\t" saved[id] "\t" task[id] "\t" r[j]
+      }
+    }
+  ' "$index") || return 1
+  while IFS=$'\t' read -r id out_seq task row; do
+    [ -n "$id" ] || continue
+    case "$covered" in *" $row "*) continue ;; esac
+    case "$bad" in *" $id "*) continue ;; esac
+    case "$checked" in
+      *" $id "*) ;;
+      *)
+        found=$(fm_wake_report_outcome "$store" "$id") || { rc=1; bad="$bad$id "; continue; }
+        [ "$found" = "$out_seq"$'\t'"$task" ] || { bad="$bad$id "; continue; }
+        checked="$checked$id "
+        ;;
+    esac
+    fm_wake_report_index_append_locked "$index" cover "$id" "$out_seq" "$row" || return 1
+    covered="$covered$row "
+  done <<< "$candidates"
+  return "$rc"
+}
+
+# What the index says about each queued row named in <rows-file>, for the
+# drain's presentation: one line per row that has something to say, matched by
+# its sequence and whole-row checksum only:
+#   <seq><TAB>reported<TAB><outcome seq><TAB><report id>
+#       a saved report covers the row (read as fm_wake_report_covered_rows_locked
+#       reads a cover);
+#   <seq><TAB>acted<TAB><epoch><TAB><action>
+#       no report covers it, and an action was recorded against it (the latest);
+#   <seq><TAB>started<TAB><epoch>
+#       no report covers it, and a report reserved it that never covered it
+#       (the latest such reservation).
+# Callers hold the queue lock. A missing index says nothing.
+fm_wake_report_row_states_locked() {  # <rows-file> <index>
+  local rows=$1 index=$2 sums
+  [ -f "$rows" ] && [ -f "$index" ] || return 0
+  sums=$(fm_wake_report_row_sums_locked "$(cat -- "$rows")") || return 1
+  FM_REPORT_SUMS=$sums awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
+    BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") { seqs[++q] = p[1]; rowkey[p[1]] = p[1] ":" p[2] } } }
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 { k = split($9, r, ","); for (j = 1; j <= k; j++) { reserved[$3 SUBSEP r[j]] = 1; started[r[j]] = $8 } }
+    $2 == "saved" && NF == 4 { saved[$3] = $4 }
+    $2 == "cover" && NF == 5 { cover[++c] = $3 SUBSEP $4 SUBSEP $5 }
+    $2 == "acted" && NF == 7 { acted[$5] = $6 "\t" $7 }
+    END {
+      for (i = 1; i <= c; i++) {
+        split(cover[i], f, SUBSEP)
+        if (((f[1] SUBSEP f[3]) in reserved) && (f[1] in saved) && saved[f[1]] == f[2] && !(f[3] in answer)) answer[f[3]] = f[2] "\t" f[1]
+      }
+      for (i = 1; i <= q; i++) {
+        s = seqs[i]; key = rowkey[s]
+        if (key in answer) print s "\treported\t" answer[key]
+        else if (key in acted) print s "\tacted\t" acted[key]
+        else if (key in started) print s "\tstarted\t" started[key]
+      }
+    }
+  ' "$index"
+}
+
 # Drop every line of each dead report from <index>: a report whose grant token
 # is not <live-token> and none of whose reserved rows (by sequence and whole
-# row) is still queued. Every other line is kept byte for byte, in order. A
-# later save under a dropped id finds no reservation and binds nothing, as a
-# late save does. Callers hold the queue lock; non-zero only when the index
+# row) is still queued; likewise each action record whose token is not
+# <live-token> and whose row is no longer queued whole. Every other line is
+# kept byte for byte, in order. A later save under a dropped id finds no
+# reservation and binds nothing, as a late save does. Callers hold the queue lock; non-zero only when the index
 # exists and could not be rewritten.
 fm_wake_report_prune_locked() {  # <index> <live-token>
   local index=$1 live=${2:-} seqs sums tmp
   [ -f "$index" ] && [ ! -L "$index" ] || return 0
   seqs=$(awk -F '\t' -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
     $1 == version && $2 == "reserve" && NF == 9 && $9 != "-" { k = split($9, r, ","); for (j = 1; j <= k; j++) { split(r[j], p, ":"); print p[1] } }
+    $1 == version && $2 == "acted" && NF == 7 { split($5, p, ":"); print p[1] }
   ' "$index" | sort -u) || return 1
   sums=
   [ -z "$seqs" ] || sums=$(fm_wake_report_row_sums_locked "$seqs") || return 1
   tmp=$(mktemp "$index.tmp.XXXXXX") || return 1
   FM_REPORT_SUMS=$sums awk -F '\t' -v live="$live" -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
     BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") queued[p[1] ":" p[2]] = 1 } }
-    { line[NR] = $0; id[NR] = ($1 == version ? $3 : "") }
+    { line[NR] = $0; id[NR] = ($1 == version && $2 != "acted" ? $3 : "") }
+    $1 == version && $2 == "acted" && NF == 7 && !($3 == live && live != "") && !($5 in queued) { gone[NR] = 1 }
     $1 == version && $2 == "reserve" && NF == 9 {
       alive = (live != "" && $4 == live)
       if (!alive && $9 != "-") { k = split($9, r, ","); for (j = 1; j <= k; j++) if (r[j] in queued) alive = 1 }
       if (!alive) dead[$3] = 1
     }
-    END { for (i = 1; i <= NR; i++) if (id[i] == "" || !(id[i] in dead)) print line[i] }
+    END { for (i = 1; i <= NR; i++) if (!(i in gone) && (id[i] == "" || !(id[i] in dead))) print line[i] }
   ' "$index" > "$tmp" || { rm -f -- "$tmp"; return 1; }
   if cmp -s "$tmp" "$index"; then
     rm -f -- "$tmp"

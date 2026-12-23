@@ -94,7 +94,8 @@ Handle it start to finish in one turn sequence:
 5. Acknowledge: after the report succeeds, run the exact `--ack-through` command the drain printed as WAKE_ACK_REQUIRED, adding `--report <id>` for each report you made in this turn.
    The acknowledgement clears only alerts a named report answers; any it names as unreported stay queued until you report them and acknowledge again.
 6. Release every lease you claimed: `bin/fm-lease.sh release <task>`.
-A crash after the report but before acknowledgement re-presents the wake, and its printed acknowledgement already names the saved report's id: run it, and neither report nor act on that alert again (a second report is refused).
+A crash after the report but before acknowledgement re-presents the wake, and the drain marks each alert already answered `REPORTED`; its printed acknowledgement already names that report's id: run it, and neither report nor act on that alert again (a second report is refused).
+An alert marked `UNCERTAIN REPORT` had a report or an action (a steer, a lifecycle control, a cleanup) started that was never followed by a saved report: check whether what it handled already happened before acting again, then report it.
 
 A heartbeat wake asks you to review the whole fleet the way MAIN would on an ordinary heartbeat: reconcile suspicious tasks and PR state from the fleet view, update the backlog, and report verdict routine with a one-line summary when nothing changed.
 Set silent true only when that review changed nothing, took no action, and found nothing worth a routine note; omit it or set it false after any successful automatic recovery, backlog reconciliation, or other real routine action.

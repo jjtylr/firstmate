@@ -179,7 +179,7 @@ Every accepted path that cannot reach a working branch rejects its settlement to
 The watcher retains delivery ownership and routes the wake to main as a follow-up, which counts as delivered once Pi accepts it.
 A broken branch declines later offers, so they take that path directly.
 
-After wake rows are claimed, a branch prompt counts as handled only when `fm_branch_report` appends a durable outcome before that prompt settles.
+After wake rows are claimed, a branch prompt counts as handled only when `fm_branch_report` appends a durable outcome before that prompt settles, or when a saved report from an earlier, interrupted prompt already answers every claimed row (`bin/fm-wake-grant.sh` "Replay").
 A settled provider error, or a settled prompt with no report, releases the grant and rejects delivery ownership back to the watcher.
 
 #### Report scoping

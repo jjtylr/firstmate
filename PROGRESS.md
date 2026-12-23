@@ -12,7 +12,7 @@ Nothing that passed on PR 128 or PR 132 counts here until it passes on this bran
 
 - [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [x] 2. Verdict saved against the granted alerts, by report id, before they are acknowledged (spec item 2)
-- [ ] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
+- [x] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
 - [ ] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
 - [ ] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
 - [ ] 6. Rollback: main reads a home holding id-tagged outcome rows and the append-only reservation records (plan, Tests)
@@ -229,6 +229,26 @@ Test: critical sequence 1 in `tests/fm-wake-report-id.test.sh`: `test_late_save_
 During the session run only the files this item changes.
 Risk: data (a replay that covers the wrong row clears an alert without its own report).
 
+Item 3, as built (session 5, claude-opus-5-5):
+- `bin/fm-wake-lib.sh`: `fm_wake_report_finish_locked` (the one finisher), `fm_wake_report_row_states_locked` (what the drain prints per row), `fm_wake_report_index_append_locked` (the one index writer, used by the grant script too); pruning also drops `acted` lines whose token is not live and whose row is gone.
+- The finisher runs first in `reserve` (a store it cannot read refuses the reservation), `cover`, `bound`, the drain's presentation (both actors) and branch acknowledgement, and in every path that ends or replaces a grant: `activate`, `publish` of a new record, `release`, `deactivate`, and main's reclaim of a dead owner's grant.
+  Decision: the grant-ending paths finish their reports now, not in item 4. Reason: without it, a save that landed while its grant was live but stopped before its saved line would be left uncertain after the release that every replay starts with, forcing a second report, which spec item 3 forbids; item 4 adds the `retired`/`superseded`/`late` lines on top.
+- `cover` keeps its refusals (actor, launch, saved line, tag) and then lets the finisher do the covering; it prints the rows this report covers.
+- `save`: when another reader's finisher recorded this save's saved line while the append ran, save treats it as its own success.
+  Reason: found while wiring the finisher into `reserve`; without it a concurrent drain would make an honest save report "answers no alert".
+- `acted TASK ACTION` (carried from PR 132's R1.5 onto the index): `acted <token> <task> <seq>:<sum> <epoch> <action>` for each granted, queued row of the task (unscoped grant with none: rows that name no task); no live grant records nothing; a failed write makes `fm_lease_guard` refuse the action (exit 3).
+- Drain: after the presented rows, `REPORTED: row N is already answered by saved outcome S (report <id>); ...`, or `UNCERTAIN REPORT: row N had an action (...) started at ...` (an acted line wins), or `UNCERTAIN REPORT: row N had a report started at ... that is not confirmed saved; ...`.
+- Host `record_replayed_receipts` and Pi's replay-only acceptance restored from PR 132, reading `bound`'s three fields; prompt lines for `REPORTED` and `UNCERTAIN REPORT` restored.
+- Decision: pruning moved from the branch acknowledgement to the grant-ending paths (and main's reclaim), with no live token.
+  Reason: `test_interrupted_report_finishes_only_its_own_alert` found that an acknowledgement exiting 3 pruned a report the same printed acknowledgement still names, so running it again after the remaining report was refused ("not a report this home holds"); once a grant has ended none of its printed acknowledgements can succeed, so nothing pruned then is still named. A pruned reservation still binds nothing (a save under it finds no record), and a report whose rows are still queued is never pruned.
+  `test_an_old_acknowledgement_consumes_nothing_under_a_republished_grant` now expects the refusal of report A (pruned when its grant ended) rather than exit 3; the queue assertion is unchanged.
+- Docs: `bin/fm-wake-grant.sh` header ("Replay", "Actions", the acted line, pruning), `bin/fm-wake-drain.sh` header, `bin/fm-lease-lib.sh` header, `docs/watcher-continuity.md` (one bullet), `docs/supervision-host.md` and `docs/pi-supervision-branch.md` (one clause each).
+- Tests: new `tests/fm-wake-report-id.test.sh` (critical sequence 1, both cases) and `tests/fm-wake-report-replay.test.sh` (the ten cases), host `test_replayed_wake_already_reported_is_handled_without_a_second_report` with stub modes `captain-noack` and `replay`.
+  The unreadable-store case makes the store unreadable (mode 000) rather than appending a non-JSON line as PR 132 did: the reader finds a report's row by its exact tag, so a bad line elsewhere does not hide it.
+- Fails first (Stojack, `s5/seq1-run1.log`): at 875718f9 `test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued` fails: the replay drain prints `REPORTED: row 2 is already answered by saved outcome 2` (A's late outcome bound to C's alert), as the check described. At head both cases pass.
+- Tests run on Stojack (bash 5.3.20), logs under `data/ripplez-1269-report-id/s5/` in the firstmate home, all pass: `tests/fm-wake-report-id.test.sh` and `tests/fm-wake-report-replay.test.sh` whole (`replay-run3`), `tests/fm-wake-report-before-ack.test.sh` whole (`replay-run3`), `tests/fm-supervision-host-drain.test.sh` and `tests/fm-pi-branch-extension.test.sh` whole (`item2-rerun-b`), `tests/fm-supervision-host.test.sh` whole across `item2-rerun-b`, `host-run2` and `host-run3` (the one failure in `item2-rerun-b` was this session's own assertion using a fixed-string matcher for a pattern), the seven branch-acknowledgement cases of `tests/fm-wake-queue.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-inactive-reconcile.test.sh`, `tests/fm-branch-supervision.test.sh` and `tests/fm-approval-failover.test.sh` (lease guard callers) whole (`item2-rerun-a`).
+- Comparison script: `data/ripplez-1269-report-id/s5/compare.sh` in the firstmate home (PR 128's, given the turn record's grant token, `--report <id>` on acknowledgements, and rows for the two critical sequences); output `s5/compare-run1.log`. Rerun at the final head.
+
 ### 4. Reservation records are append-only; a late save binds nothing
 
 Plan part 4, and with it the check's second sequence.
@@ -292,7 +312,36 @@ Decisions with their reasons are written beside each item above; add each new on
 
 ## Old and new paths compared
 
-Filled in by item 3.
+Old is main at a8dae9ef, new is this branch at item 3; same fabricated examples, throwaway homes, run on Stojack under load (`s5/compare.sh`, output `s5/compare-run1.log`).
+No real model ran, so tokens are not measured; output bytes stand in for what a model would read.
+The audit's 914 direct writes and 60 unguarded command sequences are opportunities, not lost alerts or promised savings.
+
+Worker status, old recipe against the new command (20 runs each):
+
+| path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes | output bytes | ms per status | stale launch lines written | other task lines written | forged `done` lines |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| old | 11099 | 3386 | 11 | 794 | 0 | 17 | 1 | 1 | 1 |
+| new | 11214 | 3379 | 11 | 208 | 45 | 120 | 0 | 0 | 0 |
+
+Supervision branch, one turn each:
+
+| example | path | calls | output bytes | ms | outcomes saved | alerts still queued | lost / duplicates |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| one alert | old | 3 | 241 | 2087 | 1 | 0 | 0 lost, 0 duplicates |
+| one alert | new | 3 | 420 | 2671 | 1 | 0 | 0 lost, 0 duplicates |
+| acknowledged before the report, which then fails | old | 3 | 303 | 1630 | 0 | 0 | 1 lost, 0 duplicates |
+| acknowledged before the report, which then fails | new | 3 | 612 | 2119 | 0 | 1 | 0 lost, 0 duplicates |
+| two alerts, one report | old | 3 | 291 | 1913 | 1 | 0 | 1 lost, 0 duplicates |
+| two alerts, one report | new | 3 | 771 | 2806 | 1 | 1 | 0 lost, 0 duplicates |
+| replay after a saved report | old | 5 | 478 | 3217 | 2 | 0 | 0 lost, 1 duplicate |
+| replay after a saved report | new | 5 | 960 | 4431 | 1 | 0 | 0 lost, 0 duplicates |
+| critical sequence 1 | old | 5 | 356 | 3095 | 2 | 0 | 1 lost, 0 duplicates |
+| critical sequence 1 | new | 5 | 1329 | 5982 | 2 | 1 | 0 lost, 0 duplicates |
+| critical sequence 2 | old | 3 | 261 | 2671 | 1 | 0 | 1 lost, 0 duplicates |
+| critical sequence 2 | new | 3 | 799 | 2948 | 1 | 1 | 0 lost, 0 duplicates |
+
+"Lost" is an alert cleared with no saved report of its own; in both critical sequences the alert that stays queued is the one with no saved report (sequence 1's r2, sequence 2's replacement alert).
+Branch prompt bytes: old 43699, new 44415.
 
 ## Sessions
 
@@ -300,6 +349,7 @@ Filled in by item 3.
 - Session 2 (plan only, claude-opus-5-5 medium): added the `Test:` lines items 3 and 4 lacked. No item built.
 - Session 3 (claude-opus-5-5 medium): built item 1; it passes (see "Item 1, as built").
 - Session 4 (claude-opus-5-5 medium): built item 2; it passes (see "Item 2, as built").
+- Session 5 (claude-opus-5-5 medium): closed quick-check gaps G1-G4 in item 1; built item 3; it passes (see "Item 3, as built").
 
 ## Last good commit
 

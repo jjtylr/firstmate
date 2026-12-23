@@ -879,6 +879,38 @@ test_report_without_acknowledgement_hands_the_wake_to_main() {
   pass "host: a turn that reports but leaves its granted rows queued hands the wake to main"
 }
 
+# A turn that saved its report and stopped before acknowledging hands its wake
+# back; on the replay the next turn only acknowledges the alert already
+# reported (no second report: its printed acknowledgement names the saved
+# report's id) and still counts as handled.
+test_replayed_wake_already_reported_is_handled_without_a_second_report() {
+  local home
+  home=$(make_home away-replay away)
+  echo captain-noack > "$home/stub-mode"
+  start_host "$home"
+  wait_until 150 watcher_live "$home" || fail "replay: the host never started a watcher cycle"
+  append_status "$home" 'reported, then stopped before the acknowledgement'
+  wait_until_deadline 60 host_exited "$home" || fail "replay: the first turn was counted handled without its acknowledgement"
+  [ "$(grep -c '"task":"demo"' "$home/state/branch-outcomes.jsonl")" -eq 1 ] || fail "fixture: the first turn did not report once"
+  assert_grep 'demo.status' "$home/state/.wake-queue" "fixture: the unacknowledged alert must stay queued"
+
+  echo replay > "$home/stub-mode"
+  rm -f "$home/host.rc"
+  start_host "$home"
+  wait_until 250 sh -c '! grep -qs "demo.status" "$1"' _ "$home/state/.wake-queue" \
+    || fail "replay: the reported alert was never acknowledged: $(cat "$home/state/.supervision-host.log"; cat "$home"/engine-drain.* 2>/dev/null)"
+  assert_grep 'REPORTED: row' "$home/engine-drain.2" "the replay's drain must mark the alert already reported"
+  grep -Eq 'WAKE_ACK_REQUIRED: .*--report [0-9a-f]{32} ' "$home/engine-drain.2" \
+    || fail "the replay's printed acknowledgement must name the saved report's id: $(cat "$home/engine-drain.2")"
+  [ "$(grep -c '"task":"demo".*"summary":"stub escalated demo"' "$home/state/branch-outcomes.jsonl")" -eq 1 ] \
+    || fail "the replay reported the already-reported alert again: $(cat "$home/state/branch-outcomes.jsonl")"
+  [ "$(grep -c '"task":"demo"' "$home/state/branch-outcomes.jsonl")" -eq 1 ] \
+    || fail "the replay saved a second outcome: $(cat "$home/state/branch-outcomes.jsonl")"
+  wait_until 100 grep -qs '	handled	' "$home/state/.supervision-host.log" \
+    || fail "the replay turn that only acknowledged was not counted handled: $(cat "$home/state/.supervision-host.log")"
+  pass "host: a replayed wake whose alert was already reported is acknowledged without a second report and counts as handled"
+}
+
 test_return_during_a_failed_turn_still_hands_its_outcomes_to_main() {
   local home
   home=$(make_home away-return-fail away)
@@ -944,5 +976,6 @@ fm_test_run \
   test_outcome_after_the_return_survives_a_host_killed_at_the_turn_end \
   test_next_host_clears_a_turn_its_killed_predecessor_left \
   test_report_without_acknowledgement_hands_the_wake_to_main \
+  test_replayed_wake_already_reported_is_handled_without_a_second_report \
   test_return_during_a_failed_turn_still_hands_its_outcomes_to_main \
   test_incomplete_engine_result_hands_the_wake_to_main
