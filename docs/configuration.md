@@ -1901,8 +1901,11 @@ An unknown key, a repeated single key, or a malformed value makes the whole file
 
 A pressure file is any producer of the `lookout.beat` 1.x shape, read by its own file age on this machine; a missing, stale, or unreadable one is skipped with its reason and the host's own probes stand in, so a broken beat never blocks anything.
 `captain-idle` reads input idle time locally and publishes only `present`, `idle`, or `away` (an away record), never the idle time itself.
-With `min-cpu-idle`, the rule that compares the 1-minute load with the core count no longer holds a start back; the processors' idle share does, read from a reading kept in `state/.cpu-idle` that a background sampler refreshes while the watcher publishes.
-A verdict never waits for that reading: with none from the last three minutes it defers and says so while a sampler takes one.
+With `min-cpu-idle`, the rule that compares the 1-minute load with the core count no longer holds a start back; the processors' idle share does.
+Every local home on a machine then judges `min-cpu-idle`, `min-mem-free`, and `max-load1` from one room sample kept in the local root home's `state/.cpu-idle`, taken by at most one background sampler for the whole machine while any home's watcher publishes, so homes judging the same minute agree.
+A verdict never waits for that sample, and unknown is not full: a missing, stale, or malformed sample, or a needed reading it lacks, defers the start with `unknown:` and the reading it could not judge while a sampler takes a fresh one, and never admits.
+The published facts and the report show the sample's time, window, age, readings, the limits, the lane counts, the decision (room, full, or unknown), its reasons, and when to look again; `fm-capacity.sh --help` owns the record's fields.
+The sample is the idle share of one 60-second window, the kernel's free-memory percentage, and the 1-minute load, which is a different measure from a machine monitor's minute record of cores in use, free gigabytes, and pressure; a start reads no monitor, so feed one in through `pressure-file` when its verdict should hold starts.
 A home's version before these keys refuses them as unknown, so update the home's firstmate first and add the keys after.
 `quota-provider` is the only key that makes the script reach the network, through `quota-axi`, bounded to five seconds.
 

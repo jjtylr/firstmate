@@ -161,7 +161,7 @@ Risk: concurrency.
 ## Done when
 
 - [x] 1. Reserved builds get their choices
-- [ ] 2. One sample of each Mac's room
+- [x] 2. One sample of each Mac's room
 - [ ] 3. Start from the queue when room opens
 - [ ] 4. Replay the whole path
 
@@ -180,9 +180,25 @@ Decisions that differ from the plan, with reasons:
 - `FM_MOVES_NO_AUTO_FORWARD` stops `record` from starting a background forward, so tests drive forwarding by hand.
 - `bin/fm-doc-audience-check.sh` flags only `PROGRESS.md` as unclassified; it is these build notes, to drop or classify before the PR.
 
+## Item 2 as built (session 3)
+
+Passes: `tests/fm-capacity.test.sh` (all tests, four new: `test_room_sample_is_shared_by_local_homes`, `test_room_limits_either_side`, `test_room_unknown_readings`, `test_room_document_and_report`, and `test_cpu_idle_start_limit` rewritten), plus `tests/fm-review-turns.test.sh` and `tests/fm-lane-capacity-integration.test.sh` once each; `bin/fm-lint.sh --fast` on the changed scripts is clean.
+Those two neighbouring tests each had one failure, both from this Mac's load (1-minute load 45, then 230 on 64 cores), not this change: review turns missed a wall-clock bound (retry within 26 s, came at 29 s) in homes without `min-cpu-idle`, which never take the room path; the auto-mode integration test saw its live processor and swap gates closed, and the base commit's `fm-capacity.sh` fails the same test earlier on "cpu: load 229.77 on 64 cores". Rerun both on a quiet machine before the PR.
+Changed: `bin/fm-capacity.sh` only (room sample in the root home, the room verdict, the `room` object and `Room:` report line, header), and docs/configuration.md "Lane capacity".
+Readable by the version before: the base commit's `fm-capacity.sh` run against a home holding the new sample line gives the same verdict as the new version (admit at 30.5% idle, defer at 20.5%); proof in the task folder `item2-old-reader/proof.txt`.
+The published document only gains a `room` member; the one other reader (`bin/fm-watch.sh`) reads only the file's age.
+
+Decisions that differ from the plan, with reasons:
+- Room mode is keyed on `min-cpu-idle` alone: with it set, `min-mem-free` and `max-load1` are judged from the sample; a home without `min-cpu-idle` keeps judging `max-load1` (beat or live load) and `min-mem-free` live as before, so beat-fed homes and existing tests are unchanged.
+- Unknown readings defer under their own constraint name `unknown` (reason `unknown: <reading> <missing|stale Ns (limit Ns)|invalid|unreadable (why)>`), distinct from `cpu-idle`, `memory` and `load`; `fm_review_turn_pressure` already treats any unlisted reason as not machine-full, so it needed no edit.
+- The sampler lock now also treats a lock made under 10 s ago whose holder has not yet written its pid as live, closing a race where two samplers started at once (the test starts four together and sees one reading).
+- The live probes for the report's first line and the independent probe checks (memory under 10%, disk, beats, reserve, battery, lane cap) are unchanged; only the three room limits read the sample.
+- A second mate's own old `state/.cpu-idle` is left in place and no longer read; rolling back puts the version before on it, which takes a fresh reading once.
+
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
 - Session 2 (build item 1, claude-opus-5-5): item 1 passes.
+- Session 3 (build item 2, claude-opus-5-5): item 2 passes.
 
-Last good commit: 239c6332 (item 1).
+Last good commit: the item 2 commit (see the branch log; item 1 was 239c6332).

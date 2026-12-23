@@ -558,21 +558,15 @@ test_watcher_publishes_only_when_opted_in() {
   pass "the watcher publishes lane facts only for an opted-in home"
 }
 
-# The idle-processor start limit: min-cpu-idle reads a recent average from
-# state, so the spawn gate never waits a sample length, and with no reading it
-# defers and says so while a background sampler takes one.
+# The idle-processor start limit: min-cpu-idle reads a recent sample from
+# state, so the spawn gate never waits a sample length, and with no sample it
+# defers as unknown and says so while a background sampler takes one.
 test_cpu_idle_start_limit() {
   local home fakebin out rc i started
   home=$(make_home cpu-idle 1 0)
   # Load 30 on 8 cores would hold a start back under the load-against-cores rule.
   fakebin=$(make_probes "$TMP_ROOT/p-cpu-idle" 30.00 60 8 20971520)
-  cat > "$fakebin/top" <<SH
-#!/usr/bin/env bash
-v=\$(cat "$fakebin/idle")
-printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$v" "\$v"
-SH
-  chmod +x "$fakebin/top"
-  printf '85.0\n' > "$fakebin/idle"
+  make_top "$fakebin" 85.0
   cat > "$home/config/lane-capacity" <<CFG
 6
 min-cpu-idle 25
@@ -582,29 +576,33 @@ admit-spawns
 CFG
   started=$(date +%s)
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
-  expect_code 75 "$rc" "a spawn with no idle reading yet"
-  assert_contains "$out" 'cpu-idle: no processor-idle reading from the last 180s yet, so this start waits while one is taken' \
-    "the deferral must say there is no reading"
+  expect_code 75 "$rc" "a spawn with no room sample yet"
+  assert_contains "$out" 'unknown: room sample missing, so this start waits while a fresh sample is taken' \
+    "the deferral must say the sample is missing"
   [ $(( $(date +%s) - started )) -lt 20 ] || fail "the spawn gate waited for a sample"
   i=0
   while [ "$i" -lt 100 ] && [ ! -s "$home/state/.cpu-idle" ]; do sleep 0.1; i=$((i + 1)); done
-  assert_contains "$(cat "$home/state/.cpu-idle" 2>/dev/null)" 'idle=85.0 secs=1 at=' "the background sampler must keep its reading"
+  out=$(cat "$home/state/.cpu-idle" 2>/dev/null)
+  assert_contains "$out" 'idle=85.0 secs=1 at=' "the background sampler must keep its reading"
+  assert_contains "$out" ' mem_free=60 mem_measure=memorystatus load1=30.00 cores=8 v=2' \
+    "the sample must carry the same minute's memory, load and cores"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
-  expect_code 0 "$rc" "an idle host admits although load is over the core count"
-  printf 'idle=12.5 secs=60 at=%s\n' "$(date +%s)" > "$home/state/.cpu-idle"
+  expect_code 0 "$rc" "an idle host admits although load is over the core count: $out"
+  write_sample "$home" 'idle=12.5 secs=60' 'mem_free=60 load1=30'
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "a busy reading"
   assert_contains "$out" 'cpu-idle: 12.5% of processors idle over 60s, under min-cpu-idle 25' "the deferral must give the reading"
-  printf 'idle=90 secs=60 at=%s\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
+  printf 'idle=90 secs=60 at=%s mem_free=60 load1=30 v=2\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "an old reading"
-  assert_contains "$out" 'no processor-idle reading from the last 180s' "an old reading must not count"
+  assert_contains "$out" 'unknown: room sample stale 600s (limit 180s)' "an old reading must not count"
   i=0
   while [ "$i" -lt 100 ] && ! grep -q 'idle=85.0' "$home/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-  fakebin=$(make_probes "$TMP_ROOT/p-cpu-idle-mem" 30.00 15 8 20971520)
+  write_sample "$home" 'idle=85.0 secs=60' 'mem_free=15 mem_measure=memorystatus load1=30'
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "too little free memory"
   assert_contains "$out" 'memory: 15% free, under min-mem-free 20' "the memory floor must be named"
+  write_sample "$home" 'idle=85.0 secs=60' 'mem_free=60 mem_measure=memorystatus load1=30'
   assert_equals '{"min_avail_gb":null,"min_disk_gb":null,"max_load1":48,"min_cpu_idle":25,"cpu_idle":85,"min_mem_free":20}' \
     "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '.limits')" \
     "the document must carry the new limits and the reading"
@@ -618,7 +616,181 @@ CFG
   printf '6\nmin-cpu-idle 120\n' > "$home/config/lane-capacity"
   out=$(run_capacity "$home" "$fakebin"); rc=$?
   expect_code 1 "$rc" "an out-of-range percentage"
-  pass "min-cpu-idle reads a kept reading, defers without one, and replaces the load-against-cores rule"
+  pass "min-cpu-idle reads a kept sample, defers as unknown without one, and replaces the load-against-cores rule"
+}
+
+# make_top <fakebin> <idle>: a stand-in top printing that idle share; it counts
+# its runs in <fakebin>/top.runs and sleeps <fakebin>/top.sleep seconds first.
+make_top() {
+  cat > "$1/top" <<SH
+#!/usr/bin/env bash
+echo run >> "$1/top.runs"
+[ ! -f "$1/top.sleep" ] || sleep "\$(cat "$1/top.sleep")"
+v=\$(cat "$1/idle")
+printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$v"
+SH
+  chmod +x "$1/top"
+  printf '%s\n' "$2" > "$1/idle"
+}
+
+# write_sample <home> <head fields> <tail fields>: a sample taken now.
+write_sample() {
+  printf '%s at=%s %s v=2\n' "$2" "$(date +%s)" "$3" > "$1/state/.cpu-idle"
+}
+
+room_config() {  # <home>
+  printf '40\nmin-cpu-idle 25\nmin-mem-free 20\nmax-load1 48\nadmit-spawns\n' > "$1/config/lane-capacity"
+}
+
+# make_machine <name>: a root home with three local second mates, each with its
+# own processor-idle reading as homes kept them before one sample per machine.
+make_machine() {
+  local m="$TMP_ROOT/$1" root mate n=0
+  root=$(make_home "$1/root" 1 0)
+  room_config "$root"
+  mkdir -p "$root/data"
+  : > "$root/data/secondmates.md"
+  for mate in a b c; do
+    mate=$(make_home "$1/mate-$mate" 1 0)
+    room_config "$mate"
+    printf '%s\n' schema=fm-secondmate-parent.v1 route=local "parent_home=$root" > "$mate/.fm-secondmate-parent"
+    printf -- '- mate-%s - a local mate (home: %s; scope: work %s; projects: p%s; added 2026-09-01)\n' "$n" "$mate" "$n" "$n" \
+      >> "$root/data/secondmates.md"
+    n=$((n + 1))
+  done
+  printf 'idle=31.12 secs=60 at=%s\n' "$(( $(date +%s) - 20 ))" > "$root/state/.cpu-idle"
+  printf 'idle=44.70 secs=60 at=%s\n' "$(( $(date +%s) - 50 ))" > "$m/mate-a/state/.cpu-idle"
+  printf 'idle=24.82 secs=60 at=%s\n' "$(( $(date +%s) - 10 ))" > "$m/mate-b/state/.cpu-idle"
+  printf 'idle=43.33 secs=60 at=%s\n' "$(( $(date +%s) - 900 ))" > "$m/mate-c/state/.cpu-idle"
+  printf '%s\n' "$m"
+}
+
+# Four homes on one machine read one sample: the replay of four old readings
+# (31.12, 44.70, 24.82, and a stale 43.33) agrees once one sample exists, and
+# four concurrent samplers take one reading.
+test_room_sample_is_shared_by_local_homes() {
+  local m fakebin h out rc views=
+  m=$(make_machine machine)
+  fakebin=$(make_probes "$TMP_ROOT/p-machine" 30.00 60 8 20971520)
+  make_top "$fakebin" 30.0
+  printf '2\n' > "$fakebin/top.sleep"
+  # The old per-home readings disagreed: the mate reading 24.82 would refuse.
+  for h in root mate-a mate-b mate-c; do
+    PATH="$fakebin:$BASE_PATH" FM_HOME="$m/$h" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --sample-cpu &
+  done
+  wait
+  assert_equals 1 "$(grep -c run "$fakebin/top.runs" 2>/dev/null)" "four homes sampling at once must take one reading"
+  assert_contains "$(cat "$m/root/state/.cpu-idle")" 'idle=30.0 secs=1 at=' "the one sample must land in the root home"
+  for h in mate-a mate-b mate-c; do
+    assert_contains "$(cat "$m/$h/state/.cpu-idle")" 'secs=60' "a second mate's own old reading must be left alone ($h)"
+  done
+  for h in root mate-a mate-b mate-c; do
+    out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$m/$h" "$CAPACITY" --json 2>/dev/null | jq -c '[.room.cpu_idle_pct, .room.decision, .room.sample_at, .room.lanes.machine]')
+    views="$views$out
+"
+    rc=0; PATH="$fakebin:$BASE_PATH" FM_HOME="$m/$h" "$CAPACITY" --spawn-gate >/dev/null 2>&1 || rc=$?
+    expect_code 0 "$rc" "home $h on the shared sample"
+  done
+  assert_equals 1 "$(printf '%s' "$views" | sort -u | grep -c .)" "all four homes must report the same room: $views"
+  assert_contains "$views" '[30,"room",' "the shared reading must be the root's sample"
+  assert_contains "$views" ',4]' "the machine lane count must cover all four homes"
+  # The same fresh sample under the limit refuses in every home alike.
+  write_sample "$m/root" 'idle=24.82 secs=60' 'mem_free=60 mem_measure=memorystatus load1=30 cores=8'
+  for h in root mate-a mate-b mate-c; do
+    out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$m/$h" "$CAPACITY" --spawn-gate 2>&1); rc=$?
+    expect_code 75 "$rc" "home $h on a busy shared sample"
+    assert_contains "$out" 'cpu-idle: 24.82% of processors idle over 60s, under min-cpu-idle 25' "home $h must name the shared reading"
+  done
+  pass "four local homes read one sample per machine, agree on it, and four samplers take one reading"
+}
+
+# Either side of each limit: 25% idle, 20% free memory, load 48.
+test_room_limits_either_side() {
+  local home fakebin rc out
+  home=$(make_home room-edges 1 0)
+  room_config "$home"
+  fakebin=$(make_probes "$TMP_ROOT/p-room-edges" 99.00 1 8 20971520)
+  check() {  # <expected exit> <idle> <mem> <load> <reason>
+    write_sample "$home" "idle=$2 secs=60" "mem_free=$3 mem_measure=memorystatus load1=$4"
+    rc=0; out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+    expect_code "$1" "$rc" "idle $2, memory $3, load $4: $out"
+    [ -z "$5" ] || assert_contains "$out" "$5" "idle $2, memory $3, load $4"
+  }
+  # The live probes (load 99, 1% memory over the 10% floor) are not the room
+  # readings: memory is still an independent check, so give it room here.
+  fakebin=$(make_probes "$TMP_ROOT/p-room-edges2" 99.00 50 8 20971520)
+  check 75 24.9 50 10 'cpu-idle: 24.9% of processors idle over 60s, under min-cpu-idle 25'
+  check 0 25.0 50 10 ''
+  check 75 50 19.9 10 'memory: 19.9% free, under min-mem-free 20'
+  check 0 50 20 10 ''
+  check 0 50 50 47.9 ''
+  check 75 50 50 48 'load: 48 over its max-load1 48'
+  pass "each room limit refuses just under (or at, for load) and admits just inside"
+}
+
+# Unknown is not full: a missing, stale, future, malformed, or out-of-range
+# reading defers as unknown with its reason and starts one sampler.
+test_room_unknown_readings() {
+  local home fakebin rc out now
+  home=$(make_home room-unknown 1 0)
+  room_config "$home"
+  fakebin=$(make_probes "$TMP_ROOT/p-room-unknown" 1.00 50 8 20971520)
+  make_top "$fakebin" 80.0
+  printf '30\n' > "$fakebin/top.sleep"
+  now=$(date +%s)
+  unknown() {  # <line> <reason>
+    printf '%s\n' "$1" > "$home/state/.cpu-idle"
+    rc=0; out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+    expect_code 75 "$rc" "an unknown reading ($1)"
+    assert_contains "$out" "$2" "the unknown reason for: $1"
+  }
+  unknown "idle=50 secs=60 at=$((now - 400)) mem_free=50 load1=1 v=2" 'unknown: room sample stale'
+  unknown "idle=50 secs=60 at=$((now + 3600)) mem_free=50 load1=1 v=2" 'unknown: room sample invalid'
+  unknown "idle=50 secs=60 at=soon mem_free=50 load1=1 v=2" 'unknown: room sample invalid'
+  unknown "idle=150 secs=60 at=$now mem_free=50 load1=1 v=2" 'unknown: processor idle invalid'
+  unknown "secs=60 at=$now mem_free=50 load1=1 v=2" 'unknown: processor idle missing'
+  # Memory and load that used to admit when unreadable now hold the start.
+  unknown "idle=50 secs=60 at=$now load1=1 v=2" 'unknown: memory free missing'
+  unknown "idle=50 secs=60 at=$now mem_free=x load1=1 v=2" 'unknown: memory free invalid'
+  unknown "idle=50 secs=60 at=$now mem_free=50 v=2" 'unknown: load missing'
+  unknown "idle=50 secs=60 at=$now mem_free=50 load1=-3 v=2" 'unknown: load invalid'
+  # An old sample line (before this version) has no memory or load.
+  unknown "idle=50 secs=60 at=$now" 'unknown: memory free missing'
+  assert_not_contains "$out" 'full' "an unknown reading must not be called full"
+  assert_equals 1 "$(grep -c run "$fakebin/top.runs" 2>/dev/null)" "a run of unknown verdicts must start one sampler"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '[.room.decision, .room.reasons, .verdict.admit]')
+  assert_equals '["unknown",["unknown: memory free missing","unknown: load missing"],false]' "$out" "the document must say unknown and why"
+  rm -f "$home/state/.cpu-idle"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '[.room.decision, .room.reasons]')
+  assert_equals '["unknown",["unknown: room sample missing"]]' "$out" "a missing sample must be unknown"
+  pkill -f "$fakebin/top" 2>/dev/null
+  pass "missing, stale, future, malformed, and out-of-range readings defer as unknown, never as full, with one sampler"
+}
+
+# The room facts: the document's room object and the report's Room line carry
+# every reading, limit, lane count, the decision, its reason, and the next check.
+test_room_document_and_report() {
+  local home fakebin out now
+  home=$(make_home room-doc 2 0)
+  room_config "$home"
+  fakebin=$(make_probes "$TMP_ROOT/p-room-doc" 1.00 50 8 20971520)
+  now=$(date +%s)
+  printf 'idle=21.5 secs=60 at=%s mem_free=44 mem_measure=memorystatus load1=12.5 cores=8 v=2\n' "$((now - 30))" > "$home/state/.cpu-idle"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c --argjson at "$((now - 30))" '.room
+    | [.sample_at == $at, .window_s, (.age_s >= 30 and .age_s < 40), .cpu_idle_pct, .mem_free_pct, .mem_measure, .load1, .cores,
+       .thresholds, .lanes.home, .lanes.cap, .lanes.machine, .decision, .reasons, (.next_check_at > $at), .source, .opz]')
+  assert_equals '[true,60,true,21.5,44,"memorystatus",12.5,8,{"min_cpu_idle":25,"min_mem_free":20,"max_load1":48},2,40,2,"full",["cpu-idle: 21.5% of processors idle over 60s, under min-cpu-idle 25"],true,"root-sample","not read"]' \
+    "$out" "the room object must carry every fact"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'Room: sample taken ' "the report must show the sample time"
+  assert_contains "$out" '60s window, 3' "the report must show the window and age"
+  assert_contains "$out" '21.5% processors idle (min-cpu-idle 25), 44% memory free by memorystatus (min-mem-free 20), load 12.5 (max-load1 48); lanes 2 here of 40, 2 on this machine; full: cpu-idle: 21.5% of processors idle over 60s, under min-cpu-idle 25; next check ' \
+    "the report's Room line must give the readings, limits, lanes, decision and reason"
+  printf '6\n' > "$home/config/lane-capacity"
+  assert_equals null "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '.room')" \
+    "a home without min-cpu-idle publishes no room object"
+  assert_not_contains "$(run_capacity "$home" "$fakebin")" 'Room:' "a home without min-cpu-idle prints no Room line"
+  pass "the room object and Room line carry the sample, limits, lanes, decision, reason and next check"
 }
 
 test_no_target_prints_counts_only
@@ -635,6 +807,10 @@ test_beat_with_missing_fields
 test_cap_only_memory_rule_unchanged
 test_limits_and_admit
 test_cpu_idle_start_limit
+test_room_sample_is_shared_by_local_homes
+test_room_limits_either_side
+test_room_unknown_readings
+test_room_document_and_report
 test_fixed_cap_scenarios
 test_publish_document
 test_captain_and_quota
