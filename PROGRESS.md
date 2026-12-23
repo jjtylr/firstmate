@@ -161,6 +161,21 @@ Existing tests that acknowledged as the branch with no report save one first thr
 During the session run only the files this item changes.
 Risk: data (a wrong binding lets an acknowledgement clear an alert whose outcome was never saved).
 
+Item 2, as built (session 4, claude-opus-5-5):
+- Base: applied PR 132's diff (ceedf8be..875718f9) for the grant, wake library, drain, report surfaces, dispatch, Pi extension and their tests, then removed every summary, floor and collision path and rebuilt binding on report ids. Nothing of `fm_wake_coverage_resolve_locked`, `fm_wake_summary_sum`, `.wake-row-outcomes` or `cover-check` remains.
+- Row-task record header is three fields (`fm-branch-grant-tasks-v1`, scoped, value); no floor. Token as planned.
+- `bin/fm-wake-grant.sh`: `token`, `reserve`, `save`, `cover`, `bound` as planned; its header owns the record, index and tag formats.
+  Decision: `save` checks `--task` in the append arguments equals the reserved task. Reason: the security line binds reports to their task, and save is where the task reaches the store.
+  Decision: when the grant ended between save's check and its append, `save` keeps the outcome, records no `saved` line, prints the seq and exits 1 ("answers no alert"). Reason: an outcome saved after its grant ended must cover nothing; item 4 turns this into a `late` line.
+  Decision: `cover` covers only rows still queued whole, never requires the token to be live. Reason: item 3's replay covers under a later grant; a stale report still cannot cover, because it can only save while its own grant is live.
+- Outcome tag: `append --report ID` writes `<wake> [report=<id>]`; any `--wake` containing `[report=` is refused (exit 2). `fm_wake_report_outcome` finds a row by the exact tag immediately before `","verdict":"`, which escaped text cannot imitate, ignoring an unterminated last line.
+  Decision: `bin/fm-branch-report.sh` rewrites `[report=` to `(report=` in a defaulted wake reason. Reason: a status line quoted in the turn's wake reason must not make an honest report fail as a forged tag.
+- Drain: `--report <id>` is taken out of the arguments wherever it appears; a branch acknowledgement with none, or naming an id with no `reserve` line, consumes nothing (exit 1); main refuses `--report` (exit 2). Consumption is `fm_wake_report_covered_rows_locked`: granted, at or below the cutoff, and covered by a named id whose reserve line names that exact `<seq>:<checksum>` and whose `saved` line names the covering outcome.
+  The branch's printed acknowledgement adds `--report <id>` for every report already covering a presented row (a turn that reported and stopped before acknowledging).
+  Pruning (`fm_wake_report_prune_locked`) runs at the end of every branch acknowledgement.
+- Left for item 3 (removed from what PR 132 carried): the drain's `REPORTED` and `UNCERTAIN REPORT` lines, the finisher, the host's `record_replayed_receipts`, Pi's replay-only acceptance, the lease guard's `acted` records, and the replay test cases (host and Pi).
+- Tests: see the session's results below.
+
 ### 3. Interrupt and replay finish once, by report id; old and new paths compared
 
 Plan part 3 (replay by id only, `UNCERTAIN REPORT`), from part 6 the lease-guard action records, the R1.2 case and the comparison tables.

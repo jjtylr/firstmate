@@ -1104,7 +1104,7 @@ health_record() {  # <engine-error 0|1> <reports>
 # when the turn failed on the engine itself. Runs in the host's own shell,
 # never a subshell, because it advances the host's grant and turn state.
 handle_wake() {  # <reason-lines>
-  local reason=$1 first scope status corrupted rows tasks unscoped rc turn readback
+  local reason=$1 first scope status corrupted rows tasks unscoped grant token rc turn readback
   local receipts usage result errors unacked mirror
   LAST_TURN=
   ENGINE_ERROR=0
@@ -1128,6 +1128,7 @@ handle_wake() {  # <reason-lines>
   rows=$(printf '%s\n' "$scope" | sed -n 's/^rows=//p')
   tasks=$(printf '%s\n' "$scope" | sed -n 's/^tasks=//p')
   unscoped=$(printf '%s\n' "$scope" | sed -n 's/^unscoped=//p')
+  grant=$(printf '%s\n' "$scope" | sed -n 's/^grant=//p')
   if [ "$corrupted" = 1 ]; then
     HANDLE_WHY="a queued wake could not be read or resolved to a task record, so its scope is unknown"
     return 1
@@ -1143,8 +1144,10 @@ handle_wake() {  # <reason-lines>
     fi
     GRANT_ACTIVE=1
   fi
-  # shellcheck disable=SC2086 # rows is a space-separated list of sequence numbers.
-  "$SCRIPT_DIR/fm-wake-grant.sh" publish "$GEN" $rows >/dev/null 2>&1
+  # The grant line carries each row's task, so a report is bound only to its
+  # own task's alerts (bin/fm-wake-grant.sh); it lists the same rows.
+  # shellcheck disable=SC2086 # grant is a space-separated list of row arguments.
+  "$SCRIPT_DIR/fm-wake-grant.sh" publish "$GEN" $grant >/dev/null 2>&1
   rc=$?
   case "$rc" in
     0) ;;
@@ -1165,8 +1168,12 @@ handle_wake() {  # <reason-lines>
   turn="$GEN.$TURN_SEQ"
   LAST_TURN=$turn
   : > "$RECEIPTS"
-  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\nposture=%s\n' \
-    "$turn" "$rows" "$tasks" "${unscoped:-0}" "$first" "$TURN_POSTURE" > "$TURN_FILE"
+  # The grant token this turn was granted under: every report in the turn is
+  # reserved under it (bin/fm-wake-grant.sh reserve), so a report typed after
+  # another publication binds nothing.
+  token=$("$SCRIPT_DIR/fm-wake-grant.sh" token "$GEN" 2>/dev/null) || token=
+  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\nposture=%s\ngeneration=%s\ngrant=%s\n' \
+    "$turn" "$rows" "$tasks" "${unscoped:-0}" "$first" "$TURN_POSTURE" "$GEN" "$token" > "$TURN_FILE"
   readback=
   if [ "$TURN_POSTURE" = away ]; then
     readback=$(mktemp "$STATE/.supervision-host-readback.XXXXXX") || readback=

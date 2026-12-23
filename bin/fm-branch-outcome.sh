@@ -14,6 +14,13 @@
 #     a processing turn. Its nonempty wake is an idempotency key: appending the
 #     same notice returns its existing sequence. A different summary for that
 #     key refuses. Notice creation requires config/pr-follow.
+#     A supervision-branch report's row carries its report id as the tag
+#     "[report=<id>]" at the end of `wake` (append --report; the id is 32
+#     lowercase hex characters minted by bin/fm-wake-grant.sh reserve, whose
+#     header owns what it binds). It is visible text inside the existing
+#     field, not a new key, so every reader and earlier version reads the row
+#     as before. No other --wake may contain "[report=", so no caller can
+#     forge another report's tag.
 #     Every read and append validates the complete log as a gap-free sequence;
 #     malformed, duplicate, or reordered rows fail closed.
 #     Existing lines are never rewritten, reordered, or deleted by any
@@ -87,8 +94,9 @@
 #
 # Usage:
 #   fm-branch-outcome.sh append --task <id> --verdict routine|captain|notice \
-#       --summary <text> [--wake <text>] [--silent true|false]
-#     Append one outcome record; prints the assigned seq.
+#       --summary <text> [--wake <text>] [--silent true|false] [--report <id>]
+#     Append one outcome record; prints the assigned seq. --report (routine
+#     and captain only) appends the report-id tag to the wake.
 #   fm-branch-outcome.sh notices
 #     Print notices not yet displayed, independently of model-facing cursors.
 #   fm-branch-outcome.sh mark-notices --through <seq>
@@ -178,7 +186,7 @@ RECORDED_AGO_JQ='def recorded_ago: ([$now - .epoch, 0] | max) as $s
     else "\($s / 86400 | floor)d" end;'
 
 usage() {
-  echo "usage: fm-branch-outcome.sh append --task <id> --verdict routine|captain|notice --summary <text> [--wake <text>] [--silent true|false] | notices | mark-notices --through <seq> | unread | mark-read --through <seq> | unprocessed | mark-processed --through <seq> | present | processed-init [--held-lock] | list [--recent <n>] | lookup --seqs <n,...> | startup-replay | seed-tail" >&2
+  echo "usage: fm-branch-outcome.sh append --task <id> --verdict routine|captain|notice --summary <text> [--wake <text>] [--silent true|false] [--report <id>] | notices | mark-notices --through <seq> | unread | mark-read --through <seq> | unprocessed | mark-processed --through <seq> | present | processed-init [--held-lock] | list [--recent <n>] | lookup --seqs <n,...> | startup-replay | seed-tail" >&2
   exit 2
 }
 
@@ -518,8 +526,10 @@ case "$CMD" in
     SUMMARY=''
     WAKE=''
     SILENT=false
+    REPORT_ID=''
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --report) REPORT_ID=${2:-}; shift 2 || usage ;;
         --task) TASK=${2:-}; shift 2 || usage ;;
         --verdict) VERDICT=${2:-}; shift 2 || usage ;;
         --summary) SUMMARY=${2:-}; shift 2 || usage ;;
@@ -539,6 +549,14 @@ case "$CMD" in
     if [ "$SILENT" = true ] && [ "$VERDICT" != routine ]; then
       echo "error: silent outcomes must have the routine verdict" >&2
       exit 2
+    fi
+    case "$WAKE" in
+      *'[report='*) echo "error: a wake text may not contain a report tag" >&2; exit 2 ;;
+    esac
+    if [ -n "$REPORT_ID" ]; then
+      case "$REPORT_ID" in *[!0-9a-f]*) usage ;; esac
+      [ "${#REPORT_ID}" -eq 32 ] && [ "$VERDICT" != notice ] || usage
+      WAKE="${WAKE:+$WAKE }[report=$REPORT_ID]"
     fi
     fm_lock_acquire_wait "$LOCK"
     if ! LAST_SEQ=$(last_seq); then

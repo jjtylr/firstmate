@@ -3228,6 +3228,12 @@ fm_wake_restore_queue() {
 # Prune pending durable wakes for <task-id> and its recorded <target> from
 # the wake queue. Removes stale wakes for <target>, signal wakes for the task's
 # status or turn-ended files, and task-specific check wakes.
+# A row the supervision branch's grant ($state/.branch-eligible-rows) still
+# holds is kept: the branch may be cleaning up this task as part of handling
+# that very alert, and the alert must stay queued until its report is saved
+# and the branch acknowledges it (docs/watcher-continuity.md "Per-actor
+# acknowledgement"). A grant left by a dead owner is reclaimed by main's next
+# drain, which then presents and consumes the kept row as usual.
 fm_wake_queue_prune_task() {  # <state> <task-id> [target]
   local state=$1 task=$2 target=${3:-}
   local queue="$state/.wake-queue" lock="$state/.wake-queue.lock" tmp
@@ -3236,7 +3242,9 @@ fm_wake_queue_prune_task() {  # <state> <task-id> [target]
   fm_lock_acquire_wait "$lock" || return 1
   tmp=$(mktemp "$state/.wake-queue.prune.XXXXXX") || { fm_lock_release "$lock"; return 1; }
   chmod 0600 "$tmp" 2>/dev/null || true
-  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" '
+  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" -v granted_rows="$state/.branch-eligible-rows" '
+    BEGIN { while ((getline line < granted_rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1 }
+    NF >= 5 && ($2 in granted) { print; next }
     NF >= 5 {
       if ($3 == "stale" && target != "" && $4 == target) next
       if ($3 == "signal" && ($4 == task || $4 == task ".status" || $4 == task ".turn-ended" || $4 == state "/" task ".status" || $4 == state "/" task ".turn-ended")) next
@@ -3290,6 +3298,198 @@ fm_wake_print_deduped() {
 # 0 when <rows-file> is a non-empty list of distinct sequence numbers.
 fm_wake_grant_rows_valid() {  # <rows-file>
   [ -s "$1" ] && awk 'BEGIN { ok=1 } !/^[0-9]+$/ || seen[$0]++ { ok=0 } END { exit !ok }' "$1"
+}
+
+# Report-before-acknowledgement (docs/watcher-continuity.md "Per-actor
+# acknowledgement"). bin/fm-wake-grant.sh is the one writer of the grant's
+# row-task record ($STATE/.branch-eligible-row-tasks) and of the append-only
+# report index ($STATE/.wake-report-index), and its header owns both formats;
+# these are the shared readers. Which report answers which alert is decided
+# only by the report's own id, never by summary, store position or time.
+FM_WAKE_REPORT_INDEX_VERSION=fm-wake-report-v1
+
+# The checksum naming one whole queue row (epoch, sequence, kind, key and
+# payload, the line without its newline), so a different alert that reuses a
+# sequence never matches: "<crc>-<length>" from cksum.
+fm_wake_report_row_sum() {  # <queue-line>
+  printf '%s' "$1" | cksum | awk '{ print $1 "-" $2 }'
+}
+
+# 0 when <id> is a well-formed report id: 32 lowercase hex characters.
+fm_wake_report_id_valid() {  # <id>
+  case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#1}" -eq 32 ]
+}
+
+# Print "<seq><TAB><row checksum>" for every queued row whose sequence is in
+# <seq-list> (space or newline separated), or for every queued row when the
+# list is "*". Callers hold the queue lock.
+fm_wake_report_row_sums_locked() {  # <seq-list|*>
+  local line seq sum
+  FM_REPORT_WANT=$1 awk -F '\t' '
+    BEGIN { want = ENVIRON["FM_REPORT_WANT"]; all = (want == "*"); n = split(want, w, /[ \n]+/); for (i = 1; i <= n; i++) if (w[i] != "") s[w[i]] = 1 }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && (all || ($2 in s)) { print }
+  ' "$FM_WAKE_QUEUE" 2>/dev/null | while IFS= read -r line; do
+    seq=$(printf '%s' "$line" | cut -f2)
+    sum=$(fm_wake_report_row_sum "$line") || exit 1
+    printf '%s\t%s\n' "$seq" "$sum"
+  done
+}
+
+# The saved outcome a report made, found by its id alone: prints
+# "<seq><TAB><task>" for the store row whose wake ends in the exact tag
+# "[report=<id>]" (bin/fm-branch-outcome.sh append --report). The tag is the
+# last text of the row's wake, which the store writes immediately before its
+# verdict, and a quote inside any field is escaped, so no summary or wake text
+# can imitate it. An unterminated last line (an append still being written)
+# is ignored. Prints nothing when no row carries the tag; non-zero when the
+# store cannot be read.
+fm_wake_report_outcome() {  # <store> <report-id>
+  local store=$1 id=$2 row
+  fm_wake_report_id_valid "$id" || return 1
+  [ -e "$store" ] || return 0
+  [ -f "$store" ] && [ -r "$store" ] || return 1
+  row=$(
+    if [ -z "$(tail -c 1 "$store" 2>/dev/null)" ]; then cat -- "$store"; else sed '$d' "$store"; fi \
+      | awk -v tag="[report=$id]\",\"verdict\":\"" 'index($0, tag) && /^\{"seq":[0-9]+,/ { print; exit }'
+  ) || return 1
+  [ -n "$row" ] || return 0
+  printf '%s\n' "$row" | jq -r '[(.seq | tostring), .task] | @tsv' 2>/dev/null
+}
+
+# Print the whole queue rows named in <rows-file> that are queued, at or below
+# <cutoff> (empty: any), and answered by one of the report ids in <ids>
+# (space separated): the id has a reserve line naming that exact row (its
+# sequence and whole-row checksum), a saved line, and a cover line for that row
+# and that saved outcome. A caller that drops the lock between reading this
+# set and consuming it re-reads it and consumes only the rows in both,
+# compared whole. Callers hold the queue lock. A missing index covers nothing.
+fm_wake_report_covered_rows_locked() {  # <rows-file> <index> <ids> [<cutoff>]
+  local rows=$1 index=$2 ids=$3 cutoff=${4:-} sums
+  [ -f "$rows" ] && [ -f "$index" ] && [ -n "$ids" ] || return 0
+  sums=$(fm_wake_report_row_sums_locked "$(cat -- "$rows")") || return 1
+  FM_REPORT_SUMS=$sums awk -F '\t' -v rows="$rows" -v index_file="$index" -v ids="$ids" -v cutoff="$cutoff" \
+    -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
+    BEGIN {
+      while ((getline line < rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1
+      n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") sum[p[1]] = p[2] }
+      n = split(ids, il, " "); for (i = 1; i <= n; i++) if (il[i] != "") named[il[i]] = 1
+      while ((getline line < index_file) > 0) {
+        m = split(line, f, "\t")
+        if (f[1] != version || !(f[3] in named)) continue
+        if (f[2] == "reserve" && m == 9) { k = split(f[9], r, ","); for (j = 1; j <= k; j++) reserved[f[3] SUBSEP r[j]] = 1 }
+        else if (f[2] == "saved" && m == 4) saved[f[3]] = f[4]
+        else if (f[2] == "cover" && m == 5) cover[++c] = f[3] SUBSEP f[4] SUBSEP f[5]
+      }
+      for (i = 1; i <= c; i++) {
+        split(cover[i], v, SUBSEP)
+        if ((v[1] SUBSEP v[3]) in reserved && (v[1] in saved) && saved[v[1]] == v[2]) answered[v[3]] = 1
+      }
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) && (cutoff == "" || $2 + 0 <= cutoff + 0) \
+      && ($2 in sum) && (($2 ":" sum[$2]) in answered) { print }
+  ' "$FM_WAKE_QUEUE"
+}
+
+# Print, once each, the report ids that answer (as fm_wake_report_covered_rows_locked
+# reads it) a queued row named in <rows-file>, so a replayed wake's
+# acknowledgement can name them. Callers hold the queue lock.
+fm_wake_report_covering_ids_locked() {  # <rows-file> <index>
+  local rows=$1 index=$2 sums
+  [ -f "$rows" ] && [ -f "$index" ] || return 0
+  sums=$(fm_wake_report_row_sums_locked "$(cat -- "$rows")") || return 1
+  FM_REPORT_SUMS=$sums awk -F '\t' -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
+    BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") queued[p[1] ":" p[2]] = 1 } }
+    $1 != version { next }
+    $2 == "reserve" && NF == 9 { k = split($9, r, ","); for (j = 1; j <= k; j++) reserved[$3 SUBSEP r[j]] = 1 }
+    $2 == "saved" && NF == 4 { saved[$3] = $4 }
+    $2 == "cover" && NF == 5 { cover[++c] = $3 SUBSEP $4 SUBSEP $5 }
+    END {
+      for (i = 1; i <= c; i++) {
+        split(cover[i], v, SUBSEP)
+        if ((v[3] in queued) && ((v[1] SUBSEP v[3]) in reserved) && saved[v[1]] == v[2] && !(v[1] in seen)) { seen[v[1]] = 1; print v[1] }
+      }
+    }
+  ' "$index"
+}
+
+# 0 when <index> holds a reserve line for report id <id>.
+fm_wake_report_known_locked() {  # <index> <id>
+  [ -f "$1" ] || return 1
+  awk -F '\t' -v version="$FM_WAKE_REPORT_INDEX_VERSION" -v id="$2" '
+    $1 == version && $2 == "reserve" && $3 == id && NF == 9 { found = 1; exit }
+    END { exit !found }
+  ' "$1"
+}
+
+# Drop every line of each dead report from <index>: a report whose grant token
+# is not <live-token> and none of whose reserved rows (by sequence and whole
+# row) is still queued. Every other line is kept byte for byte, in order. A
+# later save under a dropped id finds no reservation and binds nothing, as a
+# late save does. Callers hold the queue lock; non-zero only when the index
+# exists and could not be rewritten.
+fm_wake_report_prune_locked() {  # <index> <live-token>
+  local index=$1 live=${2:-} seqs sums tmp
+  [ -f "$index" ] && [ ! -L "$index" ] || return 0
+  seqs=$(awk -F '\t' -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
+    $1 == version && $2 == "reserve" && NF == 9 && $9 != "-" { k = split($9, r, ","); for (j = 1; j <= k; j++) { split(r[j], p, ":"); print p[1] } }
+  ' "$index" | sort -u) || return 1
+  sums=
+  [ -z "$seqs" ] || sums=$(fm_wake_report_row_sums_locked "$seqs") || return 1
+  tmp=$(mktemp "$index.tmp.XXXXXX") || return 1
+  FM_REPORT_SUMS=$sums awk -F '\t' -v live="$live" -v version="$FM_WAKE_REPORT_INDEX_VERSION" '
+    BEGIN { n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") queued[p[1] ":" p[2]] = 1 } }
+    { line[NR] = $0; id[NR] = ($1 == version ? $3 : "") }
+    $1 == version && $2 == "reserve" && NF == 9 {
+      alive = (live != "" && $4 == live)
+      if (!alive && $9 != "-") { k = split($9, r, ","); for (j = 1; j <= k; j++) if (r[j] in queued) alive = 1 }
+      if (!alive) dead[$3] = 1
+    }
+    END { for (i = 1; i <= NR; i++) if (id[i] == "" || !(id[i] in dead)) print line[i] }
+  ' "$index" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if cmp -s "$tmp" "$index"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if [ ! -s "$tmp" ]; then
+    rm -f -- "$tmp" "$index"
+    return 0
+  fi
+  if ! chmod 0600 "$tmp" || ! _fm_atomic_replace "$tmp" "$index"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# The grant value bin/fm-wake-grant.sh publish wrote into a row-task record's
+# header (its third field: 32 lowercase hex characters, fresh for every
+# record). Prints it; non-zero when the record has none.
+fm_wake_branch_grant_nonce() {  # <row-tasks-file>
+  local nonce
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  nonce=$(awk -F '\t' 'NR == 1 && NF == 3 && $1 == "fm-branch-grant-tasks-v1" && $2 ~ /^[01]$/ && $3 ~ /^[0-9a-f]+$/ && length($3) == 32 { print $3 } { exit }' "$1" 2>/dev/null) || return 1
+  [ -n "$nonce" ] || return 1
+  printf '%s\n' "$nonce"
+}
+
+# The identity of the current branch grant, "<owner generation>.<grant
+# value>.<cksum of the row-task record>": the value is minted per record and
+# never reused, so another turn's rows, a new owner, or the same rows
+# published again after a release each make another token. Every report is
+# reserved under the token live at the time, and the branch acknowledgement
+# names the token its drain printed and consumes nothing under another.
+# Callers hold the queue lock; non-zero when there is no complete grant or the
+# record carries no grant value (then nothing can be reported or acknowledged
+# against it).
+fm_wake_branch_grant_token_locked() {  # <row-tasks-file> <owner-file>
+  local generation nonce sum
+  [ -f "$1" ] && [ -f "$2" ] && [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
+  [ "$(sed -n '1p' "$2" 2>/dev/null)" = fm-branch-eligible-owner-v1 ] || return 1
+  generation=$(sed -n '4p' "$2" 2>/dev/null) || return 1
+  case "$generation" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  nonce=$(fm_wake_branch_grant_nonce "$1") || return 1
+  sum=$(cksum < "$1" | awk '{ print $1 "-" $2 }') || return 1
+  printf '%s.%s.%s\n' "$generation" "$nonce" "$sum"
 }
 
 # 0 when <owner-file> holds the supported record, names a live process whose

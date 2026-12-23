@@ -113,6 +113,7 @@ case "$mode" in
     [ "$mode" != return-first ] || "$FM_REPO/bin/fm-afk-contract.sh" archive >> "$FM_HOME/engine-return.log" 2>&1
     [ "$mode" != go-away ] || "$FM_REPO/bin/fm-afk-contract.sh" enter --words 'gone mid-turn' >> "$FM_HOME/engine-return.log" 2>&1
     "$FM_REPO/bin/fm-lease.sh" claim "$task" >> "$FM_HOME/engine-lease.log" 2>&1
+    report_mark=$(wc -l < "$FM_HOME/engine-report.log" 2>/dev/null || echo 0)
     [ "$mode" != hold-lease ] || "$FM_REPO/bin/fm-lease.sh" check "$task" >> "$FM_HOME/engine-lease.log" 2>&1
     if [ "$mode" = captain ] || [ "$mode" = captain-last ] || [ "$mode" = captain-held ] \
       || [ "$mode" = captain-close-before-return ]; then
@@ -139,8 +140,11 @@ case "$mode" in
     if [ "$mode" = return-lookup-fail ]; then
       printf 'not-json\n' >> "$STATE/branch-outcomes.jsonl"
     fi
+    # The acknowledgement names the report ids this turn's reports printed.
+    reports=$(tail -n "+$((report_mark + 1))" "$FM_HOME/engine-report.log" 2>/dev/null \
+      | sed -n 's/.*add --report \([0-9a-f]*\) to the WAKE_ACK_REQUIRED.*/--report \1/p' | tr '\n' ' ')
     # shellcheck disable=SC2086 # the printed acknowledgement arguments
-    [ -z "$ack" ] || [ "$mode" = noack ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack >> "$FM_HOME/engine-ack.log" 2>&1
+    [ -z "$ack" ] || [ "$mode" = noack ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack $reports >> "$FM_HOME/engine-ack.log" 2>&1
     case "$mode" in captain-close-before-return)
       watcher=$(cat "$STATE/.watch.lock/pid" 2>/dev/null || true)
       [ -z "$watcher" ] || kill -TERM "$watcher" 2>/dev/null || true

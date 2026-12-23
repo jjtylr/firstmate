@@ -163,6 +163,13 @@ export interface UnreadWakeScope {
    * non-heartbeat wake claims it in the away posture.
    */
   heartbeatSeqs: string[];
+  /**
+   * The task each eligible signal or stale row resolves to, by sequence. A
+   * heartbeat or check row names no task and is absent. The grant records
+   * this (bin/fm-wake-grant.sh publish) so a report is bound only to its own
+   * task's alerts before the branch may acknowledge them.
+   */
+  taskBySeq: Record<string, string>;
   taskByWakeKey: Record<string, string>;
 }
 
@@ -176,6 +183,7 @@ const EMPTY_SCOPE: UnreadWakeScope = {
   needsDecisionKeys: [],
   checkSeqs: [],
   heartbeatSeqs: [],
+  taskBySeq: {},
   taskByWakeKey: {},
 };
 const UNSAFE_SCOPE: UnreadWakeScope = {
@@ -188,6 +196,7 @@ const UNSAFE_SCOPE: UnreadWakeScope = {
   needsDecisionKeys: [],
   checkSeqs: [],
   heartbeatSeqs: [],
+  taskBySeq: {},
   taskByWakeKey: {},
 };
 
@@ -439,6 +448,7 @@ export function scopeForUnreadWake(state: string, heartbeat: boolean, afk = fals
   const needsDecisionKeys: string[] = [];
   const checkSeqs: string[] = [];
   const heartbeatSeqs: string[] = [];
+  const taskBySeq: Record<string, string> = {};
   const staleDecisionOwnership = new Map<string, boolean>();
   const resolveVerb = process.env.FM_CLASSIFY_RESOLVE_VERB || "resolved";
   const heldVerb = process.env.FM_CLASSIFY_CAPTAIN_HELD_VERB || "captain-held";
@@ -571,6 +581,7 @@ export function scopeForUnreadWake(state: string, heartbeat: boolean, afk = fals
     projects.add(project);
     eligibleTasks.add(task);
     eligibleSeqs.push(seq);
+    taskBySeq[seq] = task;
   }
   const eligible = eligibleSeqs.length > 0;
   // Reached only after every row passed classification without a veto. A scan
@@ -590,6 +601,7 @@ export function scopeForUnreadWake(state: string, heartbeat: boolean, afk = fals
     needsDecisionKeys,
     checkSeqs,
     heartbeatSeqs,
+    taskBySeq,
     taskByWakeKey: Object.fromEntries(taskByKey),
   };
 }
@@ -695,14 +707,24 @@ export async function activateEligibleRowsOwner(
   return (await runGrantScript(state, grantScript, ["activate", String(ownerPid), generation])) === 0;
 }
 
+// grantRowArgs is the publish argument list for one scan: each row as
+// SEQUENCE=TASK, or the bare sequence for a row that names no task, after
+// --unscoped when the prompt is not scoped by task (bin/fm-wake-grant.sh).
+export function grantRowArgs(seqs: readonly string[], taskBySeq: Record<string, string>, unscoped: boolean): string[] {
+  const rows = seqs.map((seq) => (taskBySeq[seq] ? `${seq}=${taskBySeq[seq]}` : seq));
+  return unscoped ? ["--unscoped", ...rows] : rows;
+}
+
 export async function writeEligibleRowsSnapshot(
   state: string,
   seqs: readonly string[],
   grantScript: string,
   generation: string,
+  taskBySeq: Record<string, string> = {},
+  unscoped = false,
 ): Promise<EligibleRowsSnapshotResult> {
   if (seqs.length === 0 || seqs.some((seq) => !/^[0-9]+$/.test(seq))) return "error";
-  const status = await runGrantScript(state, grantScript, ["publish", generation, ...seqs]);
+  const status = await runGrantScript(state, grantScript, ["publish", generation, ...grantRowArgs(seqs, taskBySeq, unscoped)]);
   if (status === 0) return "published";
   if (status === 3) return "main-owned";
   return "error";

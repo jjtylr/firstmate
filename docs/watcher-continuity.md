@@ -300,6 +300,22 @@ Every presented row is claimed to exactly one actor under the durable queue lock
   A branch drain never reclaims: it drains the grant just published for its turn, and its sandbox may be unable to inspect the host pid.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+### Report before acknowledgement
+
+A branch acknowledgement clears only the granted rows a saved report answers, so no alert leaves the queue before its report is in the outcome store.
+Which report answers which alert is decided by the report's own id, never by its summary, store position or time.
+
+- The grant records each row's task beside the row list, in `state/.branch-eligible-row-tasks`; the row list keeps its format, and every publication carries a value minted for it alone, so its token names exactly one publication.
+- Each report surface (Pi's `fm_branch_report`, `bin/fm-branch-report.sh`) first reserves the exact rows the report answers under its turn's grant token, which mints the report id; then saves the outcome tagged with that id; then covers the reserved rows that are still queued whole.
+  A report that cannot reserve saves nothing, and an outcome saved after its grant ended answers no alert.
+- A report answers the rows it names, or by default its task's only unanswered row; only its own task's rows, plus, in an unscoped grant, rows that name no task; and several rows only when it names them all.
+- The branch's `WAKE_ACK_REQUIRED` command names its grant (`--grant`) and the branch adds `--report <id>` for each report it made; the drain already names a report saved by an earlier, interrupted turn.
+  The acknowledgement consumes nothing when it names no grant, another grant, no report, or an id the index does not hold, and otherwise consumes only granted rows at or below its cutoff that a named report covers whole; any other granted row there stays queued and granted, and it exits 3 naming it.
+- Main's drain and acknowledgement are unchanged, need no report, and refuse `--report`.
+- A task cleanup (`bin/fm-teardown.sh`) removes the task's queued alerts except those a branch grant holds, so a branch that cleans a task up while handling its alert can still report and acknowledge it.
+
+`bin/fm-wake-grant.sh` owns the row-task record, the report index and the binding rules in its header.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.
