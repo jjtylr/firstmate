@@ -8,7 +8,9 @@
 # entry of config/claude-accounts just before it reads that account's snapshot;
 # nothing runs it on a timer. It reads only when all of these hold:
 #   - the account's newest reading, merged from the latest record and any newer
-#     captures (fm-account-usage-lib.sh), is older than 30 minutes or absent;
+#     captures (fm-account-usage-lib.sh), is older than 30 minutes or absent,
+#     or one of its windows is marked unconfirmed_at (a higher first sighting
+#     the merge would not take on its own);
 #   - no read for this account was attempted in the last 10 minutes, counting
 #     failed attempts, so dispatches never spend more than one request per
 #     account per 10 minutes;
@@ -66,11 +68,12 @@ file_mtime() {
   stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null
 }
 
-is_fresh() { # -> 0 when the account's newest reading is under FRESH_SECONDS old
+is_fresh() { # -> 0 when the account's newest reading is under FRESH_SECONDS old and no window awaits a check
   local now newest
   now=$(date +%s)
   newest=$(fm_account_usage_merge "$dir" "$now" 2>/dev/null |
-    jq -r --arg a "$ref" '[(.accounts[$a] // {})[] | .captured_at] | max // 0' 2>/dev/null)
+    jq -r --arg a "$ref" '[(.accounts[$a] // {})[]] as $w
+      | if any($w[]; .unconfirmed_at != null) then 0 else [$w[].captured_at] | max // 0 end' 2>/dev/null)
   case "$newest" in '' | *[!0-9]*) return 1 ;; esac
   [ $((now - newest)) -lt "$FRESH_SECONDS" ]
 }

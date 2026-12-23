@@ -65,6 +65,14 @@ set_changed_at() {
     printf '%s\n' "$tmp" > "$f"
 }
 
+# set_seen_at <dir> <session> <epoch>: date every window of a capture as if
+# its session had first shown it then.
+set_seen_at() {
+  local f="$1/captures/$2.json" tmp
+  tmp=$(jq -c --argjson t "$3" '.rate_limits |= map_values(del(.changed_at) | .seen_at = $t)' "$f") &&
+    printf '%s\n' "$tmp" > "$f"
+}
+
 collect() {
   local out rc=0
   out=$(FM_ACCOUNT_USAGE_DIR="$1" "$COLLECT" run 2>&1) || rc=$?
@@ -284,6 +292,47 @@ test_collector_cached_first_line_cannot_undo_a_reset() {
   collect "$dir"
   assert_equals 4 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "a seen change moves it on"
   pass "collector: a cached first line from a new, resumed, or switched-back session cannot undo a reset"
+}
+
+test_collector_rejected_older_reading_stays_rejected() {
+  local dir week
+  dir=$(new_dir rejected-older)
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json idle '' '' 1 "$week")"
+  set_seen_at "$dir" idle $((NOW - 900))
+  capture "$dir" "$ACCT2" "$(status_json base '' '' 80 "$week")"
+  set_changed_at "$dir" base $((NOW - 600))
+  capture "$dir" "$ACCT2" "$(status_json third '' '' 3 "$week")"
+  set_seen_at "$dir" third $((NOW - 300))
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "the newest lower first sighting leads"
+  # The session that saw 80 moves to another account, so its capture no longer counts here.
+  capture "$dir" "" "$(status_json base '' '' 10 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" \
+    "a reading older than the one it lost to stays rejected once that one is gone"
+  rm -f "$dir/captures/idle.json"
+  capture "$dir" "$ACCT2" "$(status_json third '' '' 3 "$week")"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "and later runs keep it"
+  pass "collector: a reading once rejected as older stays rejected after the reading that beat it is gone"
+}
+
+test_capture_partial_prior_is_a_first_sighting() {
+  local dir week
+  dir=$(new_dir partial-prior)
+  mkdir "$dir/captures"
+  week=$((NOW + 90000))
+  capture "$dir" "$ACCT2" "$(status_json s '' '' 3 "$week")"
+  set_changed_at "$dir" s $((NOW - 60))
+  printf '{"schema":1,"captured_at":%s,"session_id":"p","account":"%s","rate_limits":{"seven_day":{}}}\n' \
+    "$((NOW - 600))" "$ACCT2" > "$dir/captures/p.json"
+  capture "$dir" "$ACCT2" "$(status_json p '' '' 80 "$week")"
+  jq -e '.rate_limits.seven_day | (.seen_at | type) == "number" and .changed_at == null' "$dir/captures/p.json" >/dev/null ||
+    fail "a prior window with no usable pair makes the new line a first sighting"
+  collect "$dir"
+  assert_equals 3 "$(latest "$dir" ".accounts[\"$ACCT2\"].seven_day.used")" "so its cached high does not undo the reset"
+  pass "capture: a prior capture whose window has no usable pair counts as a first sighting"
 }
 
 test_collector_drops_expired_windows() {
@@ -649,6 +698,50 @@ test_fallback_repeat_vendor_read_counts_as_new() {
   pass "fallback: a vendor read that repeats an earlier answer still counts as the newest reading"
 }
 
+test_fallback_checks_a_higher_first_reading() {
+  local dir bin out i
+  dir=$(new_dir fallback-unconfirmed)
+  bin=$(fallback_bin "$dir")
+  # The account was confirmed at 3% after a reset and that session closed;
+  # a new session is the only one showing its real 45%.
+  capture "$dir/usage" "$ACCT2" "$(status_json s 1 $((NOW + 9000)) 3 $((NOW + 90000)))"
+  set_changed_at "$dir/usage" s $((NOW - 60))
+  collect "$dir/usage"
+  rm -f "$dir/usage/captures/s.json"
+  capture "$dir/usage" "$ACCT2" "$(status_json n 36 $((NOW + 9000)) 45 $((NOW + 90000)))"
+  collect "$dir/usage"
+  assert_equals 3 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.used")" "a higher first sighting does not raise it alone"
+  latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day" | jq -e '.unconfirmed_at | type == "number"' >/dev/null ||
+    fail "the window is marked for a check"
+  for i in 1 2 3; do
+    set_captured_at "$dir/usage" n $((NOW - 400))
+    capture "$dir/usage" "$ACCT2" "$(status_json n 36 $((NOW + 9000)) 45 $((NOW + 90000)))"
+    collect "$dir/usage"
+    latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day" | jq -e '.unconfirmed_at | type == "number"' >/dev/null ||
+      fail "unchanged redraw $i does not confirm the older number"
+  done
+  out=$(fallback "$dir" "$bin") || fail "the fallback should read: $out"
+  assert_equals read "$out" "a pending check is read though every capture is fresh"
+  assert_equals 45 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.used")" \
+    "a vendor read agreeing with the higher reading corrects the number without a percent change"
+  assert_equals null "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.unconfirmed_at")" "and clears the check"
+  out=$(fallback "$dir" "$bin")
+  assert_equals fresh "$out" "once confirmed, the next dispatch needs no read"
+  # A real first reading of 100% cannot rise again; the vendor read confirms it.
+  dir=$(new_dir fallback-unconfirmed-full)
+  bin=$(fallback_bin "$dir")
+  sed 's/7d-utilization: 0.45/7d-utilization: 1/' "$bin/curl" > "$bin/curl.new" && mv "$bin/curl.new" "$bin/curl" && chmod +x "$bin/curl"
+  capture "$dir/usage" "$ACCT2" "$(status_json s '' '' 3 $((NOW + 90000)))"
+  set_changed_at "$dir/usage" s $((NOW - 60))
+  collect "$dir/usage"
+  rm -f "$dir/usage/captures/s.json"
+  capture "$dir/usage" "$ACCT2" "$(status_json full '' '' 100 $((NOW + 90000)))"
+  out=$(fallback "$dir" "$bin") || fail "the fallback should read: $out"
+  assert_equals read "$out" "a pending 100% first reading is read too"
+  assert_equals 100 "$(latest "$dir/usage" ".accounts[\"$ACCT2\"].seven_day.used")" "and the vendor's 100% is shown"
+  pass "fallback: a newer, higher first reading is checked by a vendor read, which corrects the number"
+}
+
 fm_test_run \
   test_capture_records_each_account_label \
   test_capture_keeps_first_time_for_each_account_stretch \
@@ -664,6 +757,8 @@ fm_test_run \
   test_collector_stuck_old_format_record_clears \
   test_collector_same_second_reset_is_not_lost \
   test_collector_cached_first_line_cannot_undo_a_reset \
+  test_collector_rejected_older_reading_stays_rejected \
+  test_capture_partial_prior_is_a_first_sighting \
   test_collector_drops_expired_windows \
   test_collector_history_records_changes_only \
   test_snapshot_is_accepted_by_quota_axi \
@@ -675,4 +770,5 @@ fm_test_run \
   test_fallback_runs_at_most_once_in_ten_minutes \
   test_fallback_concurrent_dispatches_share_one_read \
   test_fallback_gives_up_on_a_held_lock \
-  test_fallback_repeat_vendor_read_counts_as_new
+  test_fallback_repeat_vendor_read_counts_as_new \
+  test_fallback_checks_a_higher_first_reading

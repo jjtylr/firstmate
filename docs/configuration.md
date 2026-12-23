@@ -4394,7 +4394,7 @@ It is opt-in on two fronts: a status-line command must call the capture, and the
   A session started on a token by any other launcher carries no label and is recorded as `ordinary`.
 - The collector, [`bin/fm-account-usage-collect.sh`](../bin/fm-account-usage-collect.sh), runs every 300 seconds once installed with `bin/fm-account-usage-collect.sh install` (macOS LaunchAgent `dev.firstmate.account-usage`; `uninstall` removes it).
 - [`bin/fm-account-usage.sh`](../bin/fm-account-usage.sh) prints one line per account: each window's used percent, its reset, and how long ago a session last reported it.
-- The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs only when the dispatch quota read reaches a 1Password entry whose newest reading is over 30 minutes old.
+- The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs only when the dispatch quota read reaches a 1Password entry whose newest reading is over 30 minutes old or awaits a check.
   It spends one tiny request on that account's token, at most once in ten minutes per account, and records the result as a capture; nothing runs it on a timer.
 
 The folder is `<code root>/state/account-usage`, or `FM_ACCOUNT_USAGE_DIR` when set.
@@ -4422,8 +4422,9 @@ The collector still uses only the current account and its latest limits.
 
 Each window under a capture's `rate_limits` also carries one of two times in epoch seconds: `changed_at`, when that session saw the window's used percent or reset time change, or when the fallback read got it from the vendor, or `seen_at`, when the session first showed the window with nothing earlier to compare, which may be a cached line.
 A redraw with the same numbers keeps the time it had, and a capture written before these fields gains one only when its numbers change.
-Each `latest.json` window entry carries the kept reading's `changed_at` or `seen_at` beside `used`, `resets_at`, `captured_at`, and `session`, and both files keep `schema: 1`.
-Inside one window the most recently changed reading is kept and a first sighting can only lower it, so an account reset before its reset time shows its lower use at the next capture, while neither an idle session re-showing old numbers nor a new session showing a cached line can raise it again; `captured_at` stays the newest capture of the window.
+Each `latest.json` window entry carries the kept reading's `changed_at` or `seen_at` beside `used`, `resets_at`, `captured_at`, and `session`, plus `unconfirmed_at` while a check is pending, and both files keep `schema: 1`.
+Inside one window each merge continues from the kept entry and applies only newer readings in time order: a changed reading replaces it, a first sighting replaces it only when lower, so an account reset before its reset time shows its lower use at the next capture, and a higher first sighting marks the window `unconfirmed_at` instead of raising the number.
+A window marked `unconfirmed_at` makes the fallback read the vendor at the next dispatch quota read even while the captures look fresh, and that read settles the number; `captured_at` stays the newest capture of the window.
 The [`bin/fm-account-usage-lib.sh`](../bin/fm-account-usage-lib.sh) header owns the full merge rule, including how readings without `changed_at` rank.
 
 A reading is only as fresh as the last session on that account, or the last fallback read: with neither, the last value stays, shown with its age, and a window whose reset has passed is dropped rather than shown.

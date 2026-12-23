@@ -18,9 +18,9 @@
 #     account, or, with FM_ACCOUNT_USAGE_VENDOR_READ=1 (set by
 #     fm-account-usage-fallback.sh for a live vendor response), when it was read;
 #   - seen_at: when this session first showed the window with no prior pair to
-#     compare (a new session, a new account stretch, or a missing or
-#     unreadable prior capture), which may be a cached line rather than a new
-#     reading.
+#     compare (a new session, a new account stretch, or a prior capture that is
+#     missing, unreadable, or has no numeric pair for the window), which may be
+#     a cached line rather than a new reading.
 # A redraw with the same pair on the same account keeps the prior time as it
 # was, and none when the prior capture had none (one written before these
 # fields), so an idle session redrawing old numbers never looks like a new
@@ -92,7 +92,9 @@ capture_main() {
   dated='def dated_from($old):
     now as $t
     | (if $old.account == .account then (($old.rate_limits | objects) // {}) else {} end) as $p
-    | .rate_limits |= with_entries(.key as $k | (($p[$k] | objects) // null) as $o
+    | .rate_limits |= with_entries(.key as $k
+        | (($p[$k] | objects | select((.used_percentage | type) == "number"
+             and (.resets_at | type) == "number")) // null) as $o
         | .value |= (del(.changed_at, .seen_at)
             | if $vendor then .changed_at = $t
               elif $o == null then .seen_at = $t

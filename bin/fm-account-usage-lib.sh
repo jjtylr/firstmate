@@ -30,27 +30,31 @@
 #     supersedes the old one; readings whose reset time is within an hour of it
 #     belong to that same window (a later five-hour window starts at least five
 #     hours on, a later week seven days on);
-#   - inside one window, readings rank by the times fm-account-usage-capture.sh
-#     records: changed_at (the session saw its own pair change, or a live
-#     vendor read) and seen_at (a session's first sight, possibly a cached
-#     line). The base is the changed_at reading with the latest time, ties
-#     going to the lower used percent, because inside one window a lower value
-#     can only come after a reset, then the newer capture. An account reset
-#     early keeps its reset time, so the first change seen after it wins,
-#     while a session idly re-showing old numbers keeps its old time and
-#     cannot raise the number again; captured_at cannot tell the two apart,
-#     because a redraw refreshes it;
-#   - a seen_at reading may lower the number but never raise it: taken in
-#     time order from the base's time on (or from the first, with no base),
-#     each one replaces the current reading only when its used percent is
-#     lower. So a new or resumed session showing a cached pre-reset line
-#     cannot undo a reset, and a new session's genuine first reading that is
-#     higher waits for its next change;
+#   - inside one window, readings are ordered by the time
+#     fm-account-usage-capture.sh records: changed_at (the session saw its own
+#     pair change, or a live vendor read) or seen_at (a session's first sight,
+#     possibly a cached line). Starting from the previous latest.json entry,
+#     every timed reading newer than that entry's own time (or as old and
+#     lower) is applied in time order, an exact tie applying the higher percent first so the lower one,
+#     which inside one window can only come after a reset, ends up kept:
+#       - a changed_at reading replaces the kept one;
+#       - a seen_at reading replaces it when nothing is kept yet or when it is
+#         lower, so the first reading after an early reset counts at once;
+#       - a higher seen_at reading does not raise the number, because it may be
+#         a cached pre-reset line; it marks the window unconfirmed_at its time,
+#         which makes fm-account-usage-fallback.sh read the vendor even while
+#         the captures look fresh, and a later changed_at reading clears it.
+#     Because only readings newer than the kept entry's time count, a reading
+#     once passed over stays passed over after its session's capture is gone,
+#     and an idle session re-showing old numbers keeps its old time and cannot
+#     raise the number again; captured_at cannot order them, because a redraw
+#     refreshes it;
 #   - a capture or latest.json entry with neither time (written before they
-#     existed) ranks below any entry with one; when no entry in the window has
-#     one, the highest used percent wins, newest capture first among equals;
-#   - the kept entry carries the winning reading's changed_at or seen_at, so
-#     the next merge ranks it the same way;
+#     existed) ranks below any timed entry; when no entry in the window has a
+#     time, the highest used percent wins, newest capture first among equals;
+#   - the kept entry carries the winning reading's changed_at or seen_at, and
+#     unconfirmed_at while a check is pending, so the next merge continues from
+#     it;
 #   - captured_at is the newest capture of that window, so the age printed is
 #     how recently any session confirmed it.
 
@@ -124,7 +128,7 @@ def reading: (.used | type) == "number" and (.resets_at | type) == "number"
   and (.captured_at | type) == "number" and (.account | type) == "string";
 (($prev.accounts // {}) | to_entries
   | map(.key as $a | (.value // {}) | to_entries[]
-    | {account: $a, window: .key} + (.value | objects))) as $old
+    | {account: $a, window: .key} + (.value | objects) + {saved: true})) as $old
 | ($caps | map(objects | . as $c | windows[] as $w
     | ($c.rate_limits[$w] // empty) | objects
     | {account: $c.account, window: $w, used: .used_percentage,
@@ -137,18 +141,25 @@ def reading: (.used | type) == "number" and (.resets_at | type) == "number"
     ($g | map(.resets_at) | max) as $top
     | ($g | map(select(.resets_at >= $top - $slack))) as $cur
     | ($cur | max_by(.captured_at)) as $newest
-    | ($cur | map(select((.changed_at | type) == "number"))) as $changed
-    | ($cur | map(select((.changed_at | type) != "number" and (.seen_at | type) == "number"))) as $seen
-    | (if $changed == [] then null
-       else $changed | max_by([.changed_at, -.used, .captured_at]) end) as $base
-    | (reduce ($seen | map(select($base == null or .seen_at >= $base.changed_at))
-          | sort_by([.seen_at, -.used]))[] as $s
-        ($base; if . == null or $s.used < .used then $s else . end)) as $dated
-    | ($dated // ($cur | max_by([.used, .captured_at]))) as $best
+    | ($cur | map(. + (if (.changed_at | type) == "number" then {t: .changed_at, changed: true}
+        elif (.seen_at | type) == "number" then {t: .seen_at, changed: false}
+        else {} end))) as $ev
+    | ($ev | map(select(.saved and .t != null)) | max_by(.t)) as $kept
+    | (reduce ($ev | map(select(.saved | not) | select(.t != null and ($kept == null or .t > $kept.t
+          or (.t == $kept.t and .used < $kept.used))))
+          | sort_by([.t, -.used]))[] as $e
+        ({best: $kept, check: (if $kept == null then null else (($kept.unconfirmed_at | numbers) // null) end)};
+         if $e.changed then
+           {best: $e, check: (if .check != null and .check > $e.t then .check else null end)}
+         elif .best == null or $e.used < .best.used then .best = $e
+         elif $e.used > .best.used then .check = $e.t
+         else . end)) as $r
+    | ($r.best // ($cur | max_by([.used, .captured_at]))) as $best
     | .[$newest.account][$newest.window] = ({
         used: $best.used, resets_at: $newest.resets_at,
         captured_at: $newest.captured_at, session: $best.session}
-        + ($best | {changed_at, seen_at} | with_entries(select((.value | type) == "number")))))
+        + ($best | {changed_at, seen_at} | with_entries(select((.value | type) == "number")))
+        + (if $r.check != null then {unconfirmed_at: $r.check} else {} end)))
 | . as $kept
 | {schema: 1, accounts: (reduce $accounts[] as $a ({}; .[$a] = ($kept[$a] // {})))}
 '
