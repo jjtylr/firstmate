@@ -2626,7 +2626,8 @@ test_changed_words_at_early_boundaries() {
 limits_gate() {
   printf '%s\n' "$ACCOUNT" > "$CONFIG/claude-accounts"
   jq -n --arg s "$1" --argjson now "$2" '{state: $s, why: (if $s == "unknown" then "an account could not be read" else null end),
-    reset: (($now + 3 * 86400) | todate), best: 9, accounts: [], low_since: $now,
+    reset: (($now + 3 * 86400) | todate), best: 9, low_since: $now,
+    accounts: [{account: "a", remaining: 9, resetsAt: (($now + 3 * 86400) | todate), read_at: $now, error: null, eligible: true}],
     next_check_at: ($now + 900), checked_at: $now, episode: 1, notice: null, unknown_told: false}' > "$STATE/claude-limits.json"
 }
 
@@ -2883,6 +2884,31 @@ test_a_dated_rule_lets_the_next_session_start_until_it_ends() {
   done
   rm -f "$CONFIG/claude-limits-exception" "$STATE/moves.json" "$STATE/.account-low-told"
   pass 'a dated rule lets the next session start below 1% until it ends, and at its until the standing 15% rule waits again'
+}
+
+test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock() {
+  # The wall clock is just past the rule's until while the pass judges a
+  # moment before it, and nothing injects FM_CLAUDE_LIMITS_NOW: the fleet gate
+  # and the picked account must still agree on the pass clock.
+  local until t
+  until=$(( $(date +%s) - 100 ))
+  t=$((until - 60))
+  reset
+  session_one
+  printf '%s\n' "$ACCOUNT" > "$CONFIG/claude-accounts"
+  printf 'from=%s\nuntil=%s\nline=1\nholds=no\n' "$(jq -rn --argjson t "$((until - 86400))" '$t | todate')" \
+    "$(jq -rn --argjson t "$until" '$t | todate')" > "$CONFIG/claude-limits-exception"
+  printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
+  jq -n '{v: 1, order: {}, moves: [{id: "a", kind: "account", spec: "acme/widgets#42", project: "acme/widgets", state: "made", seq: 1, value: "claude"}]}' > "$STATE/moves.json"
+  rm -f "$STATE/.account-low-told"
+  : > "$CALLS"
+  limits_tick $((until - 300)) 0.5 || fail 'the gate tick should run'
+  FM_TEST_NEXT_START=$t
+  assert_equals relaunched "$(unset FM_CLAUDE_LIMITS_NOW; run_task "$t")" \
+    'a pass before until starts the next session though the wall clock is past it'
+  assert_not_contains "$(wakes)" 'account-low' 'and the picked account is judged on the same clock: no card is asked'
+  rm -f "$CONFIG/claude-limits-exception" "$STATE/moves.json" "$STATE/.account-low-told"
+  pass 'one session-runner pass judges the fleet gate and the picked account on one clock'
 }
 
 test_light_critical_fix_is_checked_after_round_one() {
@@ -4531,6 +4557,7 @@ test_run_under_way_keeps_its_checks_when_the_spec_says_one_session
 test_limits_wait_at_an_item_boundary
 test_a_picked_account_under_the_floor_holds_the_next_session
 test_a_dated_rule_lets_the_next_session_start_until_it_ends
+test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock
 test_light_critical_fix_is_checked_after_round_one
 test_limits_wait_at_a_review_handoff
 test_limits_wait_at_a_fix_check_handoff

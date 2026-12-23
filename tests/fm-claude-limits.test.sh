@@ -607,7 +607,8 @@ test_the_gate_never_validates_the_account_list() {
   chmod +x "$d/fakebin/"*
   for state in low ok unknown; do
     jq -n --arg s "$state" --argjson c "$NOW" --arg r "$SOON" '{state: $s, why: (if $s == "unknown" then "a: no reading" else "" end),
-      reset: (if $s == "low" then $r else null end), best: 9, accounts: [], low_since: null,
+      reset: (if $s == "low" then $r else null end), best: 9, low_since: null,
+      accounts: [{account: "a", remaining: 9, resetsAt: $r, read_at: $c, error: null, eligible: true}],
       next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null}' > "$d/state/claude-limits.json"
     printf '%s\n' "default /abs/a" /abs/b > "$d/config/claude-accounts"
     want=$(PATH="$d/fakebin:$PATH" fm_claude_limits_gate "$d/state" "$d/config" "$NOW")
