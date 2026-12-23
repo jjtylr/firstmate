@@ -46,6 +46,13 @@
 # killed while it waits for the queue lock or between its two lock phases
 # consumes nothing.
 #
+# Seam 6, every other remover: task cleanup, main's repair of unusable rows
+# and mail's rollback go through one keep check (bin/fm-wake-lib.sh
+# fm_wake_report_keep_rows_locked), so a released alert whose report is
+# uncertain, or that the branch acted on with no saved report, stays queued;
+# when the check cannot read its records nothing is removed; and ending or
+# replacing a grant removes no queued row and no index line.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -1462,6 +1469,233 @@ test_acknowledgement_killed_while_blocked_consumes_nothing() {
 }
 
 
+# --- Seam 6: one keep check for every other path that removes a queued row ---
+
+# Task cleanup's queue prune for alpha (bin/fm-teardown.sh runs it); its
+# stderr goes to prune.err and its exit status is returned.
+prune_alpha() {  # <dir>
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  FM_STATE_OVERRIDE="$1/state" bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_queue_prune_task "$2" alpha fm-alpha' \
+    prune "$ROOT" "$1/state" 2> "$1/prune.err"
+}
+
+# Main's drain (presentation only); stdout and stderr go to main.out and
+# main.err.
+main_drain() {  # <dir>
+  FM_STATE_OVERRIDE="$1/state" FM_SUPERVISION_ACTOR=main "$DRAIN" > "$1/main.out" 2> "$1/main.err" \
+    || fail "main drain failed: $(cat "$1/main.err")"
+}
+
+# A fabricated reserve line naming the queued row <seq> by its whole-row
+# checksum, for a row no real reserve could name (unusable, or one an older
+# poll queued); its report is never saved.
+fabricate_reservation() {  # <dir> <seq>
+  printf 'fm-wake-report-v1\treserve\t%s\t%s\talpha\tbranch\tg1.1\t%s\t%s\n' \
+    0123456789abcdef0123456789abcdef g1.0123456789abcdef0123456789abcdef.1-1 "$(date +%s)" \
+    "$2:$(row_sum "$1" "$2"):alpha" >> "$1/state/.wake-report-index"
+}
+
+# Finding 8: alpha's report reserved its alert and stopped before its save;
+# the grant was released, so the reservation is retired and no grant holds
+# the row. Task cleanup must keep it, and main's drain shows it as an
+# uncertain report.
+test_cleanup_keeps_a_released_alert_whose_report_is_uncertain() {
+  local dir id rc=0
+  dir=$(alpha_case cleanup-uncertain)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  [ -n "$(index_kind_of "$dir" retired "$id")" ] || fail "fixture: the reservation was not retired: $(cat "$dir/state/.wake-report-index")"
+  [ ! -e "$dir/state/.branch-eligible-rows" ] || fail "fixture: the grant still holds the row"
+  prune_alpha "$dir" || rc=$?
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "task cleanup removed a released alert whose report is uncertain"
+  expect_code 0 "$rc" "the cleanup's prune must succeed when it keeps a row: $(cat "$dir/prune.err")"
+  main_drain "$dir"
+  assert_contains "$(cat "$dir/main.out")" "UNCERTAIN REPORT: row 1" "main must be shown the kept alert as an uncertain report"
+  [ "$(store_rows "$dir")" = 0 ] || fail "cleanup saved an outcome"
+  pass "task cleanup keeps a released alert whose report is uncertain, and main's drain shows it as an uncertain report"
+}
+
+# The same case with one fact changed: the report saved its outcome before
+# the release, so cleanup removes the alert.
+test_cleanup_removes_a_released_alert_whose_report_is_saved() {
+  local dir id
+  dir=$(alpha_case cleanup-saved)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  save_as "$dir" "$id" branch g1.1 alpha > /dev/null || fail "fixture: save failed: $(cat "$dir/save.err")"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  prune_alpha "$dir" || fail "the cleanup's prune failed: $(cat "$dir/prune.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "task cleanup kept an alert whose report is saved and in the store: $(queued_seqs "$dir")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the saved outcome must stay in the store"
+  pass "task cleanup removes a released alert whose report is saved and in the store"
+}
+
+test_cleanup_removes_nothing_when_the_keep_check_fails() {
+  local dir id queue rc
+  dir=$(alpha_case cleanup-keep-fails)
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  save_as "$dir" "$id" branch g1.1 alpha > /dev/null || fail "fixture: save failed: $(cat "$dir/save.err")"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  queue=$(cksum < "$dir/state/.wake-queue")
+
+  # The index cannot be read (a FIFO in its place, readable even as root).
+  mv "$dir/state/.wake-report-index" "$dir/index.real"
+  mkfifo "$dir/state/.wake-report-index"
+  rc=0; prune_alpha "$dir" || rc=$?
+  rm -f "$dir/state/.wake-report-index"; mv "$dir/index.real" "$dir/state/.wake-report-index"
+  [ "$rc" -ne 0 ] || fail "the prune must fail when the index cannot be read"
+  [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "the prune removed rows while the index could not be read"
+  assert_contains "$(cat "$dir/prune.err")" "were not cleaned up" "the prune must say the alerts were not cleaned up"
+
+  # The store cannot be read (a directory in its place).
+  mv "$dir/state/branch-outcomes.jsonl" "$dir/store.real"
+  mkdir "$dir/state/branch-outcomes.jsonl"
+  rc=0; prune_alpha "$dir" || rc=$?
+  rmdir "$dir/state/branch-outcomes.jsonl"; mv "$dir/store.real" "$dir/state/branch-outcomes.jsonl"
+  [ "$rc" -ne 0 ] || fail "the prune must fail when the store cannot be read"
+  [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "the prune removed rows while the store could not be read"
+
+  # The store unreadable by mode, where that holds (not as root).
+  chmod 0000 "$dir/state/branch-outcomes.jsonl"
+  if [ ! -r "$dir/state/branch-outcomes.jsonl" ]; then
+    rc=0; prune_alpha "$dir" || rc=$?
+    chmod 0600 "$dir/state/branch-outcomes.jsonl"
+    [ "$rc" -ne 0 ] || fail "the prune must fail when the store is unreadable"
+    [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "the prune removed rows while the store was unreadable"
+  else
+    chmod 0600 "$dir/state/branch-outcomes.jsonl"
+  fi
+
+  # Control: with both readable the same prune removes both of alpha's rows.
+  prune_alpha "$dir" || fail "the prune failed with readable records: $(cat "$dir/prune.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "with readable records the prune must remove alpha's rows: $(queued_seqs "$dir")"
+  pass "task cleanup removes nothing, and fails, while the report index or the outcome store cannot be read"
+}
+
+test_cleanup_keeps_an_alert_with_an_action_and_no_report() {
+  local dir id
+  dir=$(alpha_case cleanup-acted)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" acted alpha "steer alpha" || fail "fixture: acted failed"
+  [ -n "$(index_lines "$dir" acted)" ] || fail "fixture: no acted line was recorded"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  prune_alpha "$dir" || fail "the cleanup's prune failed: $(cat "$dir/prune.err")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "task cleanup removed an alert the branch acted on with no report"
+  main_drain "$dir"
+  assert_contains "$(cat "$dir/main.out")" "UNCERTAIN REPORT: row 1" "main must be shown the acted-on alert as uncertain"
+
+  # Changed fact: a report on the alert is saved too, so cleanup removes it.
+  dir=$(alpha_case cleanup-acted-reported)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" acted alpha "steer alpha" || fail "fixture: acted failed"
+  id=$(reserve_alpha "$dir")
+  save_as "$dir" "$id" branch g1.1 alpha > /dev/null || fail "fixture: save failed: $(cat "$dir/save.err")"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  prune_alpha "$dir" || fail "the cleanup's prune failed: $(cat "$dir/prune.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "an acted-on alert with a saved report must be removed by cleanup"
+  pass "task cleanup keeps an alert the branch acted on with no saved report, and removes it once a report is saved"
+}
+
+test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check() {
+  local dir fakebin out rc reserved row
+  # Main's repair of unusable rows: a row with no usable fields that a
+  # reservation names is kept; another unusable row is still retired.
+  for reserved in yes no; do
+    dir=$(alpha_case "unusable-$reserved")
+    printf '1700000000\t7\tcheck\n' >> "$dir/state/.wake-queue"
+    printf 'garbage-row\n' >> "$dir/state/.wake-queue"
+    [ "$reserved" = no ] || fabricate_reservation "$dir" 7
+    main_drain "$dir"
+    grep -q '^garbage-row$' "$dir/state/.wake-queue" && fail "$reserved: the repair kept an unusable row no report names"
+    if [ "$reserved" = yes ]; then
+      grep -q $'^1700000000\t7\tcheck$' "$dir/state/.wake-queue" || fail "the repair retired an unusable row a reservation names"
+    else
+      grep -q $'^1700000000\t7\tcheck$' "$dir/state/.wake-queue" && fail "the repair kept an unusable row no report names"
+    fi
+    grep -q $'\tsignal\talpha.status\t' "$dir/state/.wake-queue" || fail "$reserved: the repair removed a usable row"
+  done
+
+  # Mail's rollback of the row its poll just queued: no real report can
+  # reserve that row inside the poll's one hold of the queue lock, so the
+  # fixture predicts it (a stand-in date fixes its epoch) and a fabricated
+  # reservation names it. The keep check keeps it, so the rollback fails and
+  # the row stays queued to be delivered; with no reservation the rollback
+  # removes it, as it always has.
+  for reserved in yes no; do
+    dir=$(make_case "mail-rollback-$reserved")
+    fakebin="$dir/mailbin"
+    mkdir -p "$fakebin"
+    printf '#!/usr/bin/env bash\nprintf '"'"'uidvalidity\\t90009\\n'"'"'\nprintf '"'"'66\\t2026-09-05T00:00:00Z\\tsender@example.com\\tHello\\tok\\n'"'"'\n' > "$fakebin/python3"
+    printf '#!/usr/bin/env bash\nif [ "$*" = +%%s ]; then echo 1700000000; else exec %s "$@"; fi\n' "$(command -v date)" > "$fakebin/date"
+    chmod +x "$fakebin/python3" "$fakebin/date"
+    row=$(printf '1700000000\t1\tcheck\tmail:90009/66\tcheck: mail 66 - mail from sender@example.com - Hello')
+    if [ "$reserved" = yes ]; then
+      printf 'fm-wake-report-v1\treserve\t%s\t%s\talpha\tbranch\tg1.1\t%s\t%s\n' \
+        0123456789abcdef0123456789abcdef g1.0123456789abcdef0123456789abcdef.1-1 1700000000 \
+        "1:$(printf '%s' "$row" | cksum | awk '{ print $1 "-" $2 }'):alpha" > "$dir/state/.wake-report-index"
+    fi
+    printf 'uidvalidity=90009\n' > "$dir/state/.mail-seen"
+    : > "$dir/state/.mail-woken"
+    chmod 0400 "$dir/state/.mail-seen" "$dir/state/.mail-woken"
+    if [ -w "$dir/state/.mail-seen" ]; then
+      echo "# skip: a read-only file is still writable here (running as root); the mail rollback case is not run" >&2
+      chmod 0600 "$dir/state/.mail-seen" "$dir/state/.mail-woken"
+      continue
+    fi
+    rc=0
+    out=$(env -u FM_STATE_OVERRIDE FM_MAIL_USER=test FM_MAIL_PASS=pass FM_IMAP_HOST=imap.test FM_SMTP_HOST=smtp.test \
+      FM_HOME="$dir" PATH="$fakebin:$PATH" "$ROOT/bin/fm-mail.sh" poll 2>&1) || rc=$?
+    chmod 0600 "$dir/state/.mail-seen" "$dir/state/.mail-woken"
+    if [ "$reserved" = yes ]; then
+      assert_contains "$out" "could not be rolled back" "the rollback must fail when the keep check keeps its row: $out"
+      [ "$(cat "$dir/state/.wake-queue")" = "$row" ] || fail "the rollback removed a row a report reserved (queue: $(cat "$dir/state/.wake-queue" 2>/dev/null))"
+    else
+      assert_contains "$out" "rolled back (journal and cursor writes failed)" "with no reservation the rollback must still work: $out"
+      ! grep -q 'check: mail 66' "$dir/state/.wake-queue" || fail "with no reservation the rollback must remove the mail's row"
+    fi
+  done
+  pass "main's repair of unusable rows and mail's rollback keep a row a report reserved and otherwise work as before"
+}
+
+test_grant_ending_paths_remove_no_row_and_no_index_line() {
+  local dir id how queue size owner want
+  for how in release activate deactivate republish reclaim; do
+    dir=$(alpha_case "ending-$how")
+    owner=$$
+    if [ "$how" = reclaim ]; then
+      sleep 300 &
+      owner=$!
+    fi
+    FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$owner" g1 || fail "$how: fixture activation failed"
+    FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha || fail "$how: fixture publication failed"
+    write_turn "$dir" g1 alpha 0 1
+    id=$(reserve_alpha "$dir")
+    queue=$(cksum < "$dir/state/.wake-queue")
+    cp "$dir/state/.wake-report-index" "$dir/index.before"
+    size=$(wc -c < "$dir/index.before" | tr -d ' ')
+    want=retired
+    case "$how" in
+      release) FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "release failed" ;;
+      activate) FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "activate failed" ;;
+      deactivate) FM_STATE_OVERRIDE="$dir/state" "$GRANT" deactivate "$$" g1 || fail "deactivate failed" ;;
+      republish) FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || fail "republish failed"; want=superseded ;;
+      reclaim)
+        kill "$owner" 2>/dev/null; wait "$owner" 2>/dev/null || true
+        main_drain "$dir"
+        ;;
+    esac
+    [ "$(cksum < "$dir/state/.wake-queue")" = "$queue" ] || fail "$how: a grant-ending path changed the queue"
+    head -c "$size" "$dir/state/.wake-report-index" | cmp -s - "$dir/index.before" \
+      || fail "$how: a grant-ending path rewrote the index instead of appending to it"
+    [ -n "$(index_kind_of "$dir" "$want" "$id")" ] || fail "$how: the open reservation got no $want line: $(cat "$dir/state/.wake-report-index")"
+  done
+  pass "release, activate, deactivate, a republish and main's reclaim remove no queued row and no index line; each closes the open reservation by appending"
+}
+
+
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
 test_report_entry_refuses_a_missing_or_unreadable_turn
@@ -1488,3 +1722,9 @@ test_an_outcome_in_the_store_is_consumed_once
 test_an_acknowledgement_records_both_tokens
 test_acknowledgement_refuses_without_a_store_token_or_id
 test_acknowledgement_killed_while_blocked_consumes_nothing
+test_cleanup_keeps_a_released_alert_whose_report_is_uncertain
+test_cleanup_removes_a_released_alert_whose_report_is_saved
+test_cleanup_removes_nothing_when_the_keep_check_fails
+test_cleanup_keeps_an_alert_with_an_action_and_no_report
+test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check
+test_grant_ending_paths_remove_no_row_and_no_index_line

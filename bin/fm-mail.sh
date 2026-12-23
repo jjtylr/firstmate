@@ -290,8 +290,18 @@ mail_rollback_wake_locked() {
   # the uid surfaced without a wake. If the journal cannot be verified and
   # cleaned, fail the rollback so the row stays queued and is delivered -
   # never suppressed.
-  local wake_key=$1 generation=$2 id=$3 clean_key tmp jtmp
+  local wake_key=$1 generation=$2 id=$3 clean_key tmp jtmp held
   clean_key=$(printf '%s' "$wake_key" | fm_wake_clean_field)
+  # The keep check (bin/fm-wake-lib.sh fm_wake_report_keep_rows_locked) runs
+  # first, before any record is touched: when it cannot read the report index
+  # or outcome store, or keeps a row with this key (a report reserved it or an
+  # action named it with no saved report), the rollback fails and the row
+  # stays queued and is delivered, exactly as on a failed queue write.
+  held=$(fm_wake_report_keep_rows_locked "${FM_WAKE_QUEUE%/*}/.wake-report-index" "${FM_WAKE_QUEUE%/*}/branch-outcomes.jsonl") || return 1
+  if [ -n "$held" ] && printf '%s\n' "$held" | awk -F '\t' -v key="$clean_key" \
+      'NF >= 5 && $3 == "check" && $4 == key { found=1 } END { exit found ? 0 : 1 }'; then
+    return 1
+  fi
   # Journal evidence: only when this uid has an entry must it be removed now.
   # When the journal is unwritable (the usual reason both records failed) no
   # entry exists and there is nothing to clean.

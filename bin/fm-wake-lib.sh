@@ -3234,16 +3234,30 @@ fm_wake_restore_queue() {
 # and the branch acknowledges it (docs/watcher-continuity.md "Per-actor
 # acknowledgement"). A grant left by a dead owner is reclaimed by main's next
 # drain, which then presents and consumes the kept row as usual.
+# Every row the keep check (fm_wake_report_keep_rows_locked) prints is kept
+# too, so a released alert whose report is uncertain stays queued for main's
+# drain to show as an UNCERTAIN REPORT; when the keep check cannot read the
+# queue, the report index or the outcome store, nothing is removed and this
+# returns non-zero.
 fm_wake_queue_prune_task() {  # <state> <task-id> [target]
   local state=$1 task=$2 target=${3:-}
-  local queue="$state/.wake-queue" lock="$state/.wake-queue.lock" tmp
+  local queue="$state/.wake-queue" lock="$state/.wake-queue.lock" tmp kept
   [ -f "$queue" ] || return 0
   [ -s "$queue" ] || return 0
   fm_lock_acquire_wait "$lock" || return 1
+  if ! kept=$(fm_wake_report_keep_rows_locked "$state/.wake-report-index" "$state/branch-outcomes.jsonl" "$queue"); then
+    echo "wake queue: task $task's queued alerts were not cleaned up: the report index or outcome store could not be read, so whether a report for them was saved is unknown" >&2
+    fm_lock_release "$lock"
+    return 1
+  fi
   tmp=$(mktemp "$state/.wake-queue.prune.XXXXXX") || { fm_lock_release "$lock"; return 1; }
   chmod 0600 "$tmp" 2>/dev/null || true
-  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" -v granted_rows="$state/.branch-eligible-rows" '
-    BEGIN { while ((getline line < granted_rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1 }
+  FM_REPORT_KEEP=$kept awk -F '\t' -v task="$task" -v target="$target" -v state="$state" -v granted_rows="$state/.branch-eligible-rows" '
+    BEGIN {
+      while ((getline line < granted_rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1
+      n = split(ENVIRON["FM_REPORT_KEEP"], kl, "\n"); for (i = 1; i <= n; i++) if (kl[i] != "") keep[kl[i]] = 1
+    }
+    ($0 in keep) { print; next }
     NF >= 5 && ($2 in granted) { print; next }
     NF >= 5 {
       if ($3 == "stale" && target != "" && $4 == target) next
@@ -3482,6 +3496,82 @@ fm_wake_report_answered_locked() {  # <index> <store> <row-tasks|-> [<ids|-> [<r
     out="$out$seq"$'\t'"$sum"$'\t'"$out_seq"$'\t'"$id"$'\n'
   done <<< "$candidates"
   [ -z "$out" ] || printf '%s' "$out"
+}
+
+# The keep check (bin/fm-wake-grant.sh "The rule"): every path that removes a
+# queued row other than an acknowledgement - task cleanup
+# (fm_wake_queue_prune_task), main's repair of unusable rows
+# (bin/fm-wake-drain.sh retire_unconsumable_rows_locked) and mail's rollback
+# of the row it just appended (bin/fm-mail.sh mail_rollback_wake_locked) -
+# subtracts what this prints from what it removes. It prints each queued line
+# of <queue> (default $FM_WAKE_QUEUE) that a reserve line or an acted line
+# names by sequence and whole-row checksum, unless a reservation naming it is
+# saved and confirmed: its first saved line stands before any retired,
+# superseded or late line for it, and the store holds its tagged outcome
+# (fm_wake_report_outcome) at that outcome sequence for its reserved task.
+# One confirmed report answers the row whatever else reserved it; a row whose
+# report is uncertain (reserved with nothing saved, saved only late, an
+# action recorded with no report, or a saved line whose outcome the store no
+# longer holds) is kept, and main's drain shows it as an UNCERTAIN REPORT.
+# Prints nothing when there is no queue or no index. Non-zero, printing
+# nothing, when the queue, the index or the store cannot be read: the caller
+# then removes nothing. Callers hold the queue lock; nothing is written.
+fm_wake_report_keep_rows_locked() {  # <index> <store> [<queue>]
+  local index=$1 store=$2 queue=${3:-$FM_WAKE_QUEUE}
+  local parsed kind key id out_seq task keys found named='' cleared=' ' candidates line seq sum keep=''
+  [ -e "$queue" ] || [ -L "$queue" ] || return 0
+  [ -f "$queue" ] && [ ! -L "$queue" ] && [ -r "$queue" ] || return 1
+  [ -e "$index" ] || [ -L "$index" ] || return 0
+  [ -f "$index" ] && [ ! -L "$index" ] && [ -r "$index" ] || return 1
+  if [ -e "$store" ] || [ -L "$store" ]; then
+    [ -f "$store" ] && [ ! -L "$store" ] && [ -r "$store" ] || return 1
+  fi
+  # "N<TAB><seq>:<sum>" for every row a reservation or an action names, and
+  # "S<TAB><id><TAB><outcome seq><TAB><task><TAB><seq>:<sum>,..." for every
+  # reservation saved while it was live.
+  parsed=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 && !($3 in rrows) {
+      rtask[$3] = $5; rrows[$3] = ""
+      k = split($9, r, ",")
+      for (j = 1; j <= k; j++) {
+        if (split(r[j], p, ":") != 3 || p[1] !~ /^[0-9]+$/) continue
+        print "N\t" p[1] ":" p[2]
+        rrows[$3] = rrows[$3] (rrows[$3] == "" ? "" : ",") p[1] ":" p[2]
+      }
+      next
+    }
+    $2 == "acted" && NF == 7 && $5 ~ /^[0-9]+:/ { print "N\t" $5; next }
+    $2 == "saved" && NF == 4 && ($3 in rrows) && !($3 in saved) && !($3 in ended) { saved[$3] = $4; order[++c] = $3; next }
+    ($2 == "retired" || $2 == "superseded") && NF == 5 { ended[$3] = 1; next }
+    $2 == "late" && NF == 4 { ended[$3] = 1; next }
+    END { for (i = 1; i <= c; i++) { id = order[i]; if (rrows[id] != "") print "S\t" id "\t" saved[id] "\t" rtask[id] "\t" rrows[id] } }
+  ' "$index") || return 1
+  while IFS=$'\t' read -r kind key out_seq task keys; do
+    case "$kind" in
+      N) named="$named$key"$'\n' ;;
+      S)
+        id=$key
+        found=$(fm_wake_report_outcome "$store" "$id") || return 1
+        [ "$found" = "$out_seq"$'\t'"$task" ] || continue
+        cleared="$cleared${keys//,/ } "
+        ;;
+    esac
+  done <<< "$parsed"
+  [ -n "$named" ] || return 0
+  candidates=$(FM_REPORT_NAMED=$named awk -F '\t' '
+    BEGIN { n = split(ENVIRON["FM_REPORT_NAMED"], nl, "\n"); for (i = 1; i <= n; i++) { split(nl[i], p, ":"); if (p[1] != "") s[p[1]] = 1 } }
+    ($2 in s) { print }
+  ' "$queue") || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    seq=$(printf '%s' "$line" | cut -f2)
+    sum=$(fm_wake_report_row_sum "$line") || return 1
+    printf '%s' "$named" | grep -Fqx -- "$seq:$sum" || continue
+    case "$cleared" in *" $seq:$sum "*) continue ;; esac
+    keep="$keep$line"$'\n'
+  done <<< "$candidates"
+  [ -z "$keep" ] || printf '%s' "$keep"
 }
 
 # The report ids that answer (fm_wake_report_answered_locked) a queued row

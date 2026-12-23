@@ -318,6 +318,8 @@ Which report answers which alert is decided by the report's own id, never by its
 - Main's acknowledgement is the one exemption from the report rule, so main's drain, escalations and silent routine outcomes keep their meaning: it needs no report, refuses `--report` and `--grant` as usage errors that consume nothing, never takes a row a live branch grant holds, and leaves queued a row the index names that main's drain did not show it, until the next drain shows it (`bin/fm-wake-drain.sh` header).
   Main never reads an alert as `REPORTED`; a row with a report in doubt is shown to main as `UNCERTAIN REPORT`.
 - A task cleanup (`bin/fm-teardown.sh`) removes the task's queued alerts except those a branch grant holds, so a branch that cleans a task up while handling its alert can still report and acknowledge it.
+- Every other path that removes a queued alert - task cleanup, main's repair of unusable rows, and mail's rollback of the alert it just queued - goes through one keep check (`bin/fm-wake-lib.sh` `fm_wake_report_keep_rows_locked`): an alert a report reserved or a branch action named stays queued unless a report reserving it is saved and its outcome is in the outcome store, so a released alert whose report is uncertain waits for main's drain to show it as `UNCERTAIN REPORT`; when the check cannot read its records, that path removes nothing.
+  Ending or replacing a grant removes no queued alert and no index line.
 
 `bin/fm-wake-grant.sh` owns the row-task record, the report index and the binding rules in its header.
 

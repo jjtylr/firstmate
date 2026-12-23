@@ -152,6 +152,14 @@
 # answers anything, so its alert stays queued and the drain shows it as an
 # UNCERTAIN REPORT. Two reports on one row under one grant are two ids;
 # neither ends the other.
+# Other removers. Every path that removes a queued row other than an
+# acknowledgement - task cleanup, main's repair of unusable rows and mail's
+# rollback - keeps each row bin/fm-wake-lib.sh fm_wake_report_keep_rows_locked
+# prints: a row a reserve or acted line names, unless a reservation naming it
+# is saved (before any retired, superseded or late line) and its tagged
+# outcome is in the store. When that check cannot read its records nothing is
+# removed. Ending or replacing a grant removes grant files only, never a
+# queued row or an index line.
 # Actions. bin/fm-lease-lib.sh fm_lease_guard runs acted TASK ACTION for the
 # supervision branch before every steer, lifecycle control, cleanup or
 # approval failover it takes on TASK: each granted, queued row the row-task

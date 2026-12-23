@@ -241,11 +241,21 @@ reclaim_stale_branch_grant_locked() {
 # reported and never fatal: the usable rows are still presentable and
 # acknowledgeable, and failing the whole drain would strand them too.
 retire_unconsumable_rows_locked() {
-  local retired unusable queued kept
+  local retired unusable queued kept held
   [ -f "$FM_WAKE_QUEUE" ] || return 0
+  # The keep check (bin/fm-wake-lib.sh fm_wake_report_keep_rows_locked)
+  # applies here too, so no remover is outside it: a row a report reserved
+  # or an action named stays queued unless its report is saved and confirmed.
+  # When it cannot read the queue, index or store nothing is retired.
+  if ! held=$(fm_wake_report_keep_rows_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE"); then
+    printf 'wake drain: unusable queue row(s), if any, were not retired: the report index or outcome store could not be read; continuing with the rows that remain usable\n' >&2
+    return 0
+  fi
   if DRAIN_TMP=$(mktemp "$STATE/.wake-queue.retire.XXXXXX") \
     && chmod 0600 "$DRAIN_TMP" \
-    && unusable=$(awk -F '\t' -v keep="$DRAIN_TMP" '
+    && unusable=$(FM_REPORT_KEEP=$held awk -F '\t' -v keep="$DRAIN_TMP" '
+      BEGIN { n = split(ENVIRON["FM_REPORT_KEEP"], kl, "\n"); for (i = 1; i <= n; i++) if (kl[i] != "") held[kl[i]] = 1 }
+      ($0 in held) { print > keep; next }
       NF >= 5 && $2 ~ /^[0-9]+$/ { print > keep; next }
       { shown++; if (shown <= 20) printf "wake drain:   %s\n", $0 }
       END { if (shown > 20) printf "wake drain:   ... %d further unusable row(s) not shown\n", shown - 20 }
