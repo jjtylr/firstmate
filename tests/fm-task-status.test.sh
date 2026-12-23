@@ -399,7 +399,49 @@ test_a_cleared_wait_records_working() {
   pass "fm-task-status.sh: a cleared wait is recorded as working and leaves an open blocker to its own answer"
 }
 
+# The launch and decision checks hold through the append: a relaunch that
+# replaces the launch while a write is in flight waits for it under the task
+# record's lock, and a decision another writer opens while the checks run is
+# seen before the completion is written.
+test_checks_hold_through_the_append() {
+  local home f pid rc
+  home=$(make_home atomic t1)
+  f="$home/state/t1.status"
+  FM_TASK_STATUS_TEST_DELAY_BEFORE_APPEND=2 as_worker "$home" t1 "$GEN" working -- "in flight" >/dev/null &
+  pid=$!
+  sleep 1
+  # A relaunch publishes its new launch token under the task record's lock.
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  FM_STATE_OVERRIDE="$home/state" bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    lock=$(fm_meta_lock_path "$2/t1.meta") && fm_lock_acquire_wait "$lock" || exit 1
+    grep -q "in flight" "$2/t1.status" && printf seen > "$2/relaunch-saw-line"
+    printf "kind=ship\nspawn_gen=s1790000001.1.2\n" > "$2/t1.meta"
+    fm_lock_release "$lock"
+  ' relaunch "$ROOT" "$home/state" || fail "the relaunch fixture failed"
+  wait "$pid" || fail "the write in flight failed"
+  [ -e "$home/state/relaunch-saw-line" ] || fail "the relaunch replaced the launch before the write in flight landed"
+  rc=0
+  as_worker "$home" t1 "$GEN" working -- "after the relaunch" >/dev/null 2>&1 || rc=$?
+  expect_code 3 "$rc" "the replaced launch must be refused once the relaunch published"
+  [ "$(line_count "$f")" = 1 ] || fail "expected exactly the in-flight line: $(cat "$f")"
+
+  home=$(make_home atomic-decision t2)
+  f="$home/state/t2.status"
+  rc=0
+  FM_TASK_STATUS_TEST_DELAY_BEFORE_APPEND=2 as_worker "$home" t2 "$GEN" 'done' -- "finished" >/dev/null 2>&1 &
+  pid=$!
+  sleep 1
+  printf 'needs-decision [key=late] [at=%s]: a question raised meanwhile\n' "$(date +%s)" >> "$f"
+  wait "$pid" || rc=$?
+  expect_code 2 "$rc" "a completion must be refused when a decision opened while it was checked"
+  ! grep -q '^done' "$f" || fail "the completion was written over a decision opened meanwhile"
+  [ "$(open_keys "$f" ship)" = "late " ] || fail "the decision opened meanwhile must stay open"
+  pass "fm-task-status.sh: a relaunch waits for a write in flight, and a decision opened during the checks is seen"
+}
+
 fm_test_run \
+  test_checks_hold_through_the_append \
   test_a_cleared_wait_records_working \
   test_new_brief_after_going_back \
   test_writes_one_stamped_line \

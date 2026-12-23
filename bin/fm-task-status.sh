@@ -62,6 +62,14 @@
 # appends again: the watcher's ordinary status scan and the ledger's
 # offset-based capture pick the line up exactly once on their next pass.
 #
+# The launch and decision checks and the append run under the task record's
+# lock (bin/fm-wake-lib.sh fm_meta_lock_path), the one bin/fm-spawn.sh holds
+# while it publishes a relaunch's new launch token, so a write in flight lands
+# before the relaunch or is refused by it; a busy lock past
+# FM_TASK_STATUS_LOCK_WAIT seconds (default 120) writes nothing (exit 1). A
+# writer that takes no lock (an older recipe, firstmate's own lines) is caught
+# by re-reading the file's size just before the append and checking again.
+#
 # Exit status: 0 recorded; 1 the append itself failed (nothing written);
 # 2 usage or validation refused (nothing written); 3 the task or launch
 # binding refused (nothing written).
@@ -192,6 +200,17 @@ fi
 [ -n "${FM_TASK_ID:-}" ] || refuse 3 "refused: this shell is not a firstmate task launch (FM_TASK_ID is unset)"
 [ "$FM_TASK_ID" = "$TASK" ] || refuse 3 "refused: this launch is task '$FM_TASK_ID', not '$TASK'"
 META="$STATE/$TASK.meta"
+[ -d "$STATE" ] || refuse 1 "state directory is missing; nothing written"
+# The checks below and the append run under the task record's own lock, the
+# one a spawn or relaunch holds while it publishes a new launch token
+# (bin/fm-spawn.sh), so a write in flight either lands before a relaunch
+# replaces its launch or sees the new token and is refused.
+# shellcheck source=bin/fm-wake-lib.sh
+FM_STATE_OVERRIDE=$STATE . "$SCRIPT_DIR/fm-wake-lib.sh"
+META_LOCK=$(fm_meta_lock_path "$META") || refuse 2 "not a task status file: $STATUS_FILE"
+fm_lock_acquire_wait_bounded "$META_LOCK" "${FM_TASK_STATUS_LOCK_WAIT:-120}" \
+  || refuse 1 "the task record stayed busy (a launch or relaunch is under way); nothing written, so run the command again"
+trap 'fm_lock_release "$META_LOCK"' EXIT
 { [ -f "$META" ] && [ ! -L "$META" ] && [ -r "$META" ]; } || refuse 3 "refused: task '$TASK' has no readable task record"
 GEN_COUNT=$(awk -F= '$1 == "spawn_gen" { n++ } END { print n + 0 }' "$META" 2>/dev/null) || GEN_COUNT=0
 [ "$GEN_COUNT" = 1 ] || refuse 3 "refused: task record for '$TASK' does not carry exactly one launch"
@@ -208,7 +227,13 @@ fi
 
 KIND=$(awk -F= '$1 == "kind" { sub(/^[^=]*=/, ""); print; exit }' "$META" 2>/dev/null) || KIND=
 
-# Decision rules against the task's current open set.
+# Decision rules against the task's current open set. A writer that does not
+# take the task record's lock (an older brief's recipe, firstmate's own lines)
+# can still append while the rules are checked, so the status file's size is
+# read before them and again just before the append, and any change runs the
+# rules again over what it added.
+status_size() { if [ -e "$STATUS_FILE" ]; then wc -c < "$STATUS_FILE" | tr -d ' '; else printf 0; fi; }
+check_decision_rules() {
 if [ "$VERB" = 'done' ] || [ "$VERB" = failed ] || [ "$VERB" = "$RESOLVE" ]; then
   OPEN=$(status_open_decisions "$STATUS_FILE" "$KIND")
 fi
@@ -232,6 +257,7 @@ $OPEN
 EOF
   [ -z "$own" ] || refuse 2 "$VERB would close open decision(s): $own; get the answer, or record '$RESOLVE --key <key>' for each, first"
 fi
+}
 
 HEAD=$VERB
 [ -z "$KEY" ] || HEAD="$HEAD [key=$KEY]"
@@ -247,10 +273,20 @@ EPOCH=$(date +%s) || refuse 1 "cannot read the clock; nothing written"
 case "$EPOCH" in ''|*[!0-9]*) refuse 1 "cannot read the clock; nothing written" ;; esac
 LINE="$HEAD [at=$EPOCH]: $BODY"
 
-[ -d "$STATE" ] || refuse 1 "state directory is missing; nothing written"
 [ ! -L "$STATUS_FILE" ] || refuse 1 "the status file is a symlink; nothing written"
+checked=0
+while :; do
+  size=$(status_size)
+  check_decision_rules
+  case "${FM_TASK_STATUS_TEST_DELAY_BEFORE_APPEND:-0}" in 0|''|*[!0-9]*) ;; *) sleep "$FM_TASK_STATUS_TEST_DELAY_BEFORE_APPEND" ;; esac
+  [ "$(status_size)" != "$size" ] || break
+  checked=$((checked + 1))
+  [ "$checked" -lt 5 ] || refuse 1 "the status file kept changing while the line was checked; nothing written, so run the command again"
+done
 # One write of one newline-ended line to an append-only file.
 printf '%s\n' "$LINE" >> "$STATUS_FILE" || refuse 1 "could not append to $STATUS_FILE; nothing written"
+trap - EXIT
+fm_lock_release "$META_LOCK"
 printf 'recorded: %s\n' "$LINE"
 
 notify_failed=
