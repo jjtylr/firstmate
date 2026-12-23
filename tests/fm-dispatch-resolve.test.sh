@@ -2320,7 +2320,8 @@ TOKEN_ACCT=op://vault/claude-token/credential
 TOKEN_USAGE="$ACCT_ROOT/usage"
 mkdir -p "$TOKEN_USAGE/snapshots"
 acct_quota "$TOKEN_USAGE/snapshots" claude 90 1.5
-mv "$TOKEN_USAGE/snapshots/quota.json" "$TOKEN_USAGE/snapshots/op-vault-claude-token-credential.json"
+jq --arg a "$TOKEN_ACCT" '. + {account: $a}' "$TOKEN_USAGE/snapshots/quota.json" \
+  > "$TOKEN_USAGE/snapshots/op-vault-claude-token-credential.json"
 printf 'ordinary\n%s\n' "$TOKEN_ACCT" > "$HOME_DIR/config/claude-accounts"
 for attempt in 1 2; do
   run_accounts true

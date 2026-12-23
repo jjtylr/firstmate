@@ -463,6 +463,87 @@ test_token_entry_first_sight_reaches_dispatch_through_the_live_read() {
   pass "a genuine full first sight behind a confirmed low reading reaches dispatch through the live read"
 }
 
+test_token_entry_held_collector_keeps_the_uncertainty() {
+  local out snap attempt
+  new_case token-held-collector
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  snap="$CASE/usage/snapshots/$ACCT2_SLUG.json"
+  token_reading 36 3 0
+  # Another collector run has merged these inputs and still holds the lock.
+  mkdir "$CASE/usage/.collect.lock"
+  token_read_succeeds 0.36 1.0
+  for attempt in 1 2; do
+    out=$(run_tool)
+    assert_contains "$out" "row: $ACCT2  root=$snap  scope=all_models  status=known  remaining=64%" \
+      "the snapshot still holds the older number (dispatch $attempt)"
+    assert_contains "$out" "row: $ACCT2  root=$snap  uncertainty: number not checked live at this dispatch (fallback read: " \
+      "a live read the snapshot does not carry yet is not called checked (dispatch $attempt)"
+  done
+  assert_contains "$out" "(fallback read: limited)" "the throttled retry still says the number was not checked live"
+  assert_equals 1 "$(wc -l < "$CASE/curl.calls" | tr -d ' ')" "one request in ten minutes"
+  rmdir "$CASE/usage/.collect.lock"
+  FM_ACCOUNT_USAGE_DIR="$CASE/usage" "$COLLECT" run || fail "the collector should run"
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$snap  scope=all_models  status=known  remaining=0%" \
+    "once a collector run carries the live reading, dispatch shows it"
+  assert_not_contains "$out" "uncertainty" "and then calls it checked"
+  assert_equals 1 "$(wc -l < "$CASE/curl.calls" | tr -d ' ')" "still one request"
+  assert_no_lingering_token "$CASE"
+  pass "a live read is called checked only once the snapshot dispatch reads carries it"
+}
+
+test_token_entry_collector_failure_after_the_live_read_keeps_the_uncertainty() {
+  local out attempt
+  new_case token-collector-fails
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  token_reading 36 3 0
+  # The collector now fails after it has merged: it cannot append its history.
+  rm -f "$CASE/usage/history.jsonl"
+  mkdir "$CASE/usage/history.jsonl"
+  token_read_succeeds 0.36 1.0
+  for attempt in 1 2; do
+    out=$(run_tool)
+    assert_contains "$out" "uncertainty: number not checked live at this dispatch (fallback read: " \
+      "a live read whose collector run failed is not called checked (dispatch $attempt)"
+  done
+  assert_contains "$out" "(fallback read: limited)" "nor is it on the throttled retry"
+  assert_equals 1 "$(wc -l < "$CASE/curl.calls" | tr -d ' ')" "one request in ten minutes"
+  assert_no_lingering_token "$CASE"
+  pass "a live read recorded before the collector failed keeps its uncertainty on every retry"
+}
+
+test_token_entries_sharing_a_file_name_never_share_a_number() {
+  local out other=op://firstmate-claude/account-2/credential snap
+  new_case token-collision
+  printf '%s\n' "$ACCT2" "$other" > "$HOME_DIR/config/claude-accounts"
+  snap="$CASE/usage/snapshots/$ACCT2_SLUG.json"
+  token_reading 36 45 0
+  token_read_succeeds 0.36 0.45
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$snap  scope=all_models  status=known  remaining=55%" \
+    "the account the reading came from shows it"
+  assert_not_contains "$out" "row: $other  root=$snap  scope=" "the other account never shows that number"
+  assert_contains "$out" "row: $other  root=$snap  uncertainty: " "the other account is disclosed as uncertain"
+  assert_contains "$out" "belongs to another account" "the uncertainty names the shared file"
+  assert_no_lingering_token "$CASE"
+  pass "two references that shorten to one file name never use each other's reading"
+}
+
+test_token_entry_unparseable_snapshot_keeps_the_fallback_reason() {
+  local out
+  new_case token-broken-snapshot
+  printf '%s\n' "$ACCT2" > "$HOME_DIR/config/claude-accounts"
+  token_reading 36 45 0
+  printf 'not json\n' > "$CASE/usage/snapshots/$ACCT2_SLUG.json"
+  out=$(run_tool)
+  assert_contains "$out" "row: $ACCT2  root=$CASE/usage/snapshots/$ACCT2_SLUG.json  uncertainty: " \
+    "an unparseable snapshot is uncertainty"
+  assert_contains "$out" "(fallback read: failed: Claude account $ACCT2: login Keychain item" \
+    "and still says why the live read did not happen"
+  assert_not_contains "$out" "scope=" "no number is shown"
+  pass "an unparseable snapshot keeps the fallback's reason in its uncertainty"
+}
+
 test_token_entry_flags_a_stale_reading_with_its_age() {
   local out
   new_case token-stale
@@ -548,6 +629,10 @@ test_a_rate_limited_ordinary_is_not_read_twice
 test_token_entry_reads_its_fresh_snapshot
 test_token_entry_five_hour_only_reply_is_uncertain
 test_token_entry_first_sight_reaches_dispatch_through_the_live_read
+test_token_entry_held_collector_keeps_the_uncertainty
+test_token_entry_collector_failure_after_the_live_read_keeps_the_uncertainty
+test_token_entries_sharing_a_file_name_never_share_a_number
+test_token_entry_unparseable_snapshot_keeps_the_fallback_reason
 test_token_entry_flags_a_stale_reading_with_its_age
 test_token_entry_is_refreshed_by_the_fallback_read
 test_token_entry_without_a_reading_is_uncertain

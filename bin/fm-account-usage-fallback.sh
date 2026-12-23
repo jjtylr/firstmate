@@ -25,16 +25,21 @@
 # live vendor response so each window counts as newly changed even when it
 # repeats an earlier read, then the collector runs once so the account's
 # snapshot carries the reading at once. A reply without the weekly window is
-# still recorded for what it carried, then reported as failed.
+# still recorded for what it carried, then reported as failed. A read counts
+# (`read`, and `fresh` after it) only once latest.json and the snapshot carry it
+# for this exact account (is_fresh below); until then a retry inside the 10
+# minutes is `limited`.
 #
 # Files, in <capture folder>/fallback/: <slug>.lock (the lock directory) and
 # <slug>.last (the epoch of the last attempt).
 #
 # Prints one word: `fresh` (a live read with the weekly window was recorded
-# within 10 minutes), `limited` (an attempt ran
+# within 10 minutes and the snapshot carries it), `limited` (an attempt ran
 # within 10 minutes), `busy` (the lock stayed held), or `read` (a new reading
-# was recorded), and exits 0; a failed read prints `failed: <reason>` and exits
-# 1. The reason never carries the token. Exits 2 on a bad argument.
+# reached the snapshot), and exits 0. A failed read prints `failed: <reason>`,
+# and a reading recorded that the snapshot does not carry yet, for example
+# because another collector run held its lock, prints `unconfirmed: <reason>`;
+# both exit 1. The reason never carries the token. Exits 2 on a bad argument.
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
@@ -69,10 +74,20 @@ file_mtime() {
   stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null
 }
 
-is_fresh() { # -> 0 when a live read with the weekly window was recorded within MIN_INTERVAL_SECONDS
-  jq -e --argjson now "$(date +%s)" --argjson within "$MIN_INTERVAL_SECONDS" \
-    '(.rate_limits.seven_day.changed_at | numbers) as $t | $now - $t < $within' \
-    "$dir/captures/fm-fallback-$slug.json" >/dev/null 2>&1
+# is_fresh -> 0 when this exact account's live read with the weekly window was
+# recorded within MIN_INTERVAL_SECONDS and the snapshot dispatch reads carries
+# it: latest.json keeps that reading or a newer change for this account, and the
+# snapshot names this account and shows latest.json's weekly number. Two
+# references can shorten to one file name, so each file's own account is checked.
+is_fresh() {
+  jq -e -n --arg a "$ref" --argjson now "$(date +%s)" --argjson within "$MIN_INTERVAL_SECONDS" \
+    --slurpfile c "$dir/captures/fm-fallback-$slug.json" --slurpfile l "$dir/latest.json" \
+    --slurpfile s "$dir/snapshots/$slug.json" '
+    ($c[0] | select(.account == $a) | .rate_limits.seven_day.changed_at | numbers) as $t
+    | ($l[0].accounts[$a].seven_day // {}) as $k
+    | $now - $t < $within and (($k.changed_at | numbers) >= $t) and $s[0].account == $a
+      and ([$s[0].providers[]?.windows[]? | select(.id == "seven_day") | .percentUsed] == [$k.used])' \
+    >/dev/null 2>&1
 }
 
 take_lock() {
@@ -132,4 +147,7 @@ jq -e --argjson now "$now" '.captured_at >= $now' "$dir/captures/$session.json" 
   { printf 'failed: the collector did not run\n'; exit 1; }
 jq -e '.seven_day' >/dev/null 2>&1 <<<"$limits" ||
   { printf 'failed: the response carried no weekly usage limit\n'; exit 1; }
+# The collector exits quietly when another run holds its lock, and that run may
+# have merged before this reading was written.
+is_fresh || { printf 'unconfirmed: the usage snapshot does not carry the live reading yet\n'; exit 1; }
 echo read

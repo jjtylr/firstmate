@@ -53,8 +53,10 @@
 # carries `uncertain` and the report adds an uncertainty row saying the number
 # was not checked live and why, whatever the reading's age; the row and its
 # ranking stay, so this never refuses a dispatch. A snapshot whose oldest window
-# reading is over 30 minutes old adds an uncertainty row with its age; a missing
-# snapshot is uncertainty.
+# reading is over 30 minutes old adds an uncertainty row with its age. A missing
+# or unparseable snapshot, or one naming another account (two references can
+# shorten to one file name), is an error row with no number, carrying the
+# fallback outcome.
 # This never fetches a token itself or attempts an ambient read. quota-axi exits
 # nonzero when it cannot measure a provider, for example when the vendor
 # rate-limits the quota endpoint, yet still prints a valid snapshot naming that
@@ -163,13 +165,18 @@ fm_account_quota_measure() {
       [ -n "$fallback" ] || fallback='failed: the fallback read did not finish'
       root=$(fm_account_usage_snapshot_path "$entry") || root='(no usage capture folder)'
       if [ ! -f "$root" ]; then
-        error="no usage reading for this account yet (fallback read: $fallback)"
+        error="no usage reading for this account yet"
+      elif ! jq -e 'type == "object"' "$root" >/dev/null 2>&1; then
+        error="the usage snapshot cannot be parsed"
+      elif ! jq -e --arg a "$entry" '.account == $a' "$root" >/dev/null 2>&1; then
+        error="the usage snapshot belongs to another account whose reference shortens to the same file name"
       elif fm_run_timed "$seconds" env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$work/no-login" \
           QUOTA_AXI_SNAPSHOT="$root" quota-axi --provider "$harness" --json > "$work/snapshot.json" 2>/dev/null </dev/null; then
         fm_quota_json_valid < "$work/snapshot.json" || error="quota-axi returned an invalid snapshot"
       elif ! fm_quota_json_valid < "$work/snapshot.json"; then
         error="quota-axi could not read this account's usage snapshot"
       fi
+      [ -z "$error" ] || error="$error (fallback read: $fallback)"
       refreshed=$(jq -r '[.providers[]?.state.refreshedAt | strings | fromdate?] | min // empty' "$root" 2>/dev/null) || refreshed=
     elif fm_run_timed "$seconds" env -u QUOTA_AXI_SNAPSHOT "$var=$root" \
         quota-axi --provider "$harness" --profile-only --json > "$work/snapshot.json" 2>/dev/null </dev/null; then

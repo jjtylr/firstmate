@@ -4396,6 +4396,7 @@ It is opt-in on two fronts: a status-line command must call the capture, and the
 - [`bin/fm-account-usage.sh`](../bin/fm-account-usage.sh) prints one line per account: each window's used percent, its reset, and how long ago a session last reported it.
 - The fallback read, [`bin/fm-account-usage-fallback.sh`](../bin/fm-account-usage-fallback.sh), runs whenever the dispatch quota read reaches a 1Password entry, unless a live read of that account carrying its weekly limit was recorded in the last ten minutes.
   It spends one tiny request on that account's token, at most once in ten minutes per account, and records the result as a capture; nothing runs it on a timer.
+  A read counts as checked only once the snapshot dispatch reads carries it for that exact account, so a collector run that merged before the read, or a collector failure, leaves the dispatch's uncertainty in place until a later run carries it.
 
 The folder is `<code root>/state/account-usage`, or `FM_ACCOUNT_USAGE_DIR` when set.
 It follows the code root the status-line command names rather than `FM_HOME`, because every session on the machine writes to it whichever home dispatched that session.
@@ -4407,6 +4408,8 @@ It follows the code root the status-line command names rather than `FM_HOME`, be
 | `history.jsonl` | One line each time an account window's used percent or reset time changes |
 | `snapshots/<account>.json` | A `quota-axi` cache-format file per account, read with `QUOTA_AXI_SNAPSHOT=<file> quota-axi --provider claude --json` |
 | `fallback/<account>.last`, `fallback/<account>.lock` | The time of the fallback read's last attempt for that account, and the lock concurrent dispatches share |
+
+Two references that shorten to the same `<account>` file name share these files; dispatch uses a snapshot or fallback capture only for the account it names, and reports the other account as uncertain with no number.
 
 Each session capture keeps `schema: 1` and the same top-level `account`, `captured_at`, `session_id`, and `rate_limits` fields; `account` is still the current label.
 It adds an ordered `accounts` array of stretches, with `since` in epoch seconds at the first capture of each stretch:
