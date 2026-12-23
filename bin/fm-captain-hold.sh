@@ -26,7 +26,7 @@
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
 #     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]] \
-#     [--auto <check-id> --auto-message <message-id>]
+#     [--auto <check-id> --auto-message <message-id> | --keep-other-holds]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
 #     [--if-auto <check-id>]
@@ -98,9 +98,13 @@
 # reason text alone never grants one. Every hold without `--auto` removes the
 # record before it holds, so a plain Hold, a decision hold, or a Park placed on
 # an automatically held task takes it over; a hold that fails puts the record
-# back. An answer that lifts or closes the hold removes it too. `owner
+# back. `--keep-other-holds` limits a hold to a task with no open captain hold
+# or one an automatic check owns: under the task's lock it holds nothing and
+# exits 3 when any other captain hold is open, so a Park or a plain Bridge Hold
+# never replaces a decision that took the hold over a moment before. An answer that lifts or closes the hold removes it too. `owner
 # <task-id>` prints `<check-id> <message-id>` for a task whose open hold has a
-# matching owner record and exits 1 otherwise; it writes nothing.
+# matching owner record, exits 1 when it has none, and exits 2 when the task
+# cannot be read; it writes nothing.
 # `merge-yes` proves the captain's yes to the last merge of a spec at the heavy
 # review level (bin/fm-review-level.sh). The question is a card whose key is
 # `merge-<N>`, held here for that spec with `--on josh --card`, and whose
@@ -1498,7 +1502,7 @@ command_owner() {  # <task-id>
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug task-id "$1"
   require_tasks_axi
-  task_show "$1" || return 1
+  task_show "$1" || { printf 'fm-captain-hold: cannot read task %s\n' "$1" >&2; exit 2; }
   hold_owner_of "$1" "$TASK_SHOW_OUTPUT"
 }
 
@@ -1732,7 +1736,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
-  local auto='' auto_message=''
+  local auto='' auto_message='' keep_other=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1748,6 +1752,7 @@ command_hold() {
       --steps) steps=1 ;;
       --auto) shift; auto=${1:-} ;;
       --auto-message) shift; auto_message=${1:-} ;;
+      --keep-other-holds) keep_other=1 ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1757,6 +1762,7 @@ command_hold() {
     [[ $auto =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--auto must be a check id of letters, digits, '.', '_', ':' or '-': $auto"
     [[ $auto_message =~ ^[0-9]{1,20}$ ]] || fail "--auto needs --auto-message <numeric message id>"
     [ -z "$card" ] && [ -z "$until" ] || fail "--auto takes no --card or --until"
+    [ "$keep_other" = 0 ] || fail "--auto already keeps every other hold; it takes no --keep-other-holds"
   fi
   if [ -n "$card" ] && [ -e "$CONFIG/bridge-signals" ]; then
     mkdir -p "$STATE" && acquire_card_claim_lock
@@ -1795,6 +1801,13 @@ command_hold() {
     if [ -n "$auto" ] && [ -n "$existing_hold_kind" ] \
       && { [ "$existing_held" = yes ] || [ "$existing_hold_kind" = captain ]; }; then
       printf 'fm-captain-hold: task %s is already held; automatic check %s holds nothing\n' "$id" "$auto" >&2
+      exit 3
+    fi
+    # --keep-other-holds takes over only an automatic check's hold: an open
+    # captain hold no check owns stays as it is, checked under the same lock
+    # an automatic Resume compares and releases under.
+    if [ "$keep_other" = 1 ] && [ "$existing_hold_kind" = captain ] && ! hold_owner_of "$id" "$show" >/dev/null; then
+      printf 'fm-captain-hold: task %s is held and no automatic check owns the hold; nothing taken over\n' "$id" >&2
       exit 3
     fi
     # A date-expired hold keeps its captain annotation and is still open.

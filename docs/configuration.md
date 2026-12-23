@@ -220,6 +220,7 @@ It holds every open item for the spec that has no hold at all, as that check's o
 The owner is recorded in `data/<task-id>/hold-owner.json`, bound to that hold's `Captain hold set:` stamp and its reason, and counts only while the open hold still matches both; `bin/fm-captain-hold.sh` owns the record and `state/holds.json` shows it as `auto`.
 Reason text never grants an owner.
 Any other hold on the item ends the automatic ownership: a plain Bridge Hold takes over every automatically held item for the spec (and still holds the first item when it is free), and a decision hold or a Park placed on it takes it over too.
+A plain Hold and a Park decide that a hold is only an automatic one again under the item's lock (`bin/fm-captain-hold.sh hold --keep-other-holds`), so a decision placed after they read the item is never replaced.
 The applied record of an automatic Hold adds `auto:<check-id> held=<n> kept=<n>`.
 `resume` lifts the hold with `bin/fm-captain-hold.sh answer --release`; when no held item names the spec it changes nothing and wakes firstmate with one line saying so.
 Any other words after the spec are refused and left for firstmate, never ignored.
@@ -251,7 +252,7 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
 - `park <owner>/<repo>#N` and `unpark <owner>/<repo>#N` act at once.
   Park holds the spec's work item with `--on parked` and a reason tagged `[move <id>]`; unpark lifts only the hold that tag names, checking the tag and lifting under the task's one lock, and finishes any park on the spec still in progress first.
   A park or unpark interrupted before its hold was placed or lifted stays `received`, and the redelivered note finishes it.
-  A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec an automatic check holds is not, so the park takes that hold over; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
+  A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec an automatic check holds is not, so the park takes that hold over, deciding which it is under the item's lock so a decision placed meanwhile stays; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
 - `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.
   The model must be one a profile in [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson) names, and never a Fable model; an account is named by the id `choices` gives it (below), which `bin/fm-moves.sh` resolves to a line of [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts), and a model and an account set on one spec must go together (the model runs on `claude`); anything else is refused with the reason, and a newer move of one kind on one spec supersedes the older.
   They are the builder's settings: a review of the spec (a brief with a `Review of:` line, recorded as `review_of=`) keeps its own model and account, relaunches included.

@@ -471,6 +471,40 @@ test_a_newer_note_of_another_stream_never_hides_an_older_one() {
   pass "a newer note from another stream never hides an older one, and order holds within a stream"
 }
 
+# Deliver a note that stops before it applies its change; a decision lands on
+# <item> while it waits, then the note finishes.
+note_with_decision_meanwhile() {  # <home> <message-id> <text> <item>
+  local home=$1 pause="$1/pause" pid
+  rm -f "$pause.reached"
+  : > "$pause"
+  FM_BRIDGE_HOLD_NOTE_TEST_PAUSE=$pause bridge_note "$home" "$2" "$3" >/dev/null 2>&1 &
+  pid=$!
+  for _ in $(seq 1 100); do [ -e "$pause.reached" ] && break; sleep 0.1; done
+  [ -e "$pause.reached" ] || { kill "$pid" 2>/dev/null; fail "the note never reached its pause"; }
+  run_captain "$home" hold "$4" --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  rm -f "$pause"
+  wait "$pid" || fail "the paused note failed"
+}
+
+test_a_decision_placed_meanwhile_is_never_taken_over() {
+  local home
+  home=$(make_home auto-takeover-race)
+  add_item "$home" h1 acme/widgets#1
+  add_item "$home" p1 acme/widgets#2
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "automatic hold failed"
+  bridge_note "$home" 2 "hold acme/widgets#2 auto chk" >/dev/null || fail "automatic hold failed"
+  # A plain Hold read the item as the check's; a decision took it over first.
+  note_with_decision_meanwhile "$home" 3 "hold acme/widgets#1 mine" h1
+  assert_contains "$(hold_entry "$home" h1 .hold_reason)" "a decision arrived" "the plain Hold left the decision"
+  # A Park read the item as the check's; a decision took it over first.
+  note_with_decision_meanwhile "$home" 4 "park acme/widgets#2 move mv-p" p1
+  assert_contains "$(hold_entry "$home" p1 .hold_reason)" "a decision arrived" "the Park left the decision"
+  bridge_note "$home" 5 "unpark acme/widgets#2 move mv-u" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p1 || fail "the Unpark lifted the decision"
+  assert_equals 0 "$(pending_notes "$home")" "every note is acknowledged"
+  pass "a plain Hold or a Park never replaces a decision placed after it read the item"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -490,3 +524,4 @@ test_duplicate_and_older_notes_change_nothing
 test_partial_resume_retry_finishes_without_lifting_a_new_hold
 test_plain_resume_still_lifts_every_hold
 test_a_newer_note_of_another_stream_never_hides_an_older_one
+test_a_decision_placed_meanwhile_is_never_taken_over

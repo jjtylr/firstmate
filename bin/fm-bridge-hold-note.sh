@@ -197,6 +197,17 @@ auto_owned() {  # <id>: succeed when an automatic check owns the item's hold
   auto_owner "$1" >/dev/null
 }
 
+# FM_BRIDGE_HOLD_NOTE_TEST_PAUSE=<file> lets a test stop a note after it has
+# read an item's hold and before it applies its change (an automatic Resume's
+# lift, a plain Hold's or a Park's hold), until the test removes <file> (at
+# most ten seconds).
+test_pause() {
+  local n=0
+  [ -n "${FM_BRIDGE_HOLD_NOTE_TEST_PAUSE:-}" ] || return 0
+  : > "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE.reached"
+  while [ -e "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+}
+
 # ---- Bridge moves other than hold and resume ---------------------------------
 MOVES="$SCRIPT_DIR/fm-moves.sh"
 CAPTAIN="$SCRIPT_DIR/fm-captain-hold.sh"
@@ -269,7 +280,7 @@ move_note() {  # <verb> <first line>
 # Each step can be repeated: a hold this park already placed is found by its
 # tag, so a park interrupted after holding is only marked made.
 move_park() {  # <move-id> <spec>
-  local id=$1 spec=$2 items item kind
+  local id=$1 spec=$2 items item kind rc err
   items=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; return 1; }
   item=$(printf '%s\n' "$items" | sed -n 1p)
   if [ -z "$item" ]; then
@@ -285,13 +296,21 @@ move_park() {  # <move-id> <spec>
       fi
     fi
     # An automatic check's hold is not a stop of the Park's own: the Park
-    # takes it over, so that check's Resume cannot lift the Park.
-    if captain_open "$item" && ! auto_owned "$item"; then
-      "$MOVES" made "$id" >/dev/null || return 1
-      return 0
-    fi
-    "$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked >/dev/null \
-      || { echo "fm-bridge-hold-note: could not hold $item" >&2; return 1; }
+    # takes it over, so that check's Resume cannot lift the Park. Any other
+    # captain hold already stops the spec; that is decided under the item's
+    # lock (--keep-other-holds), so a decision placed meanwhile stays.
+    test_pause
+    rc=0
+    err=$("$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked \
+      --keep-other-holds 2>&1 >/dev/null) || rc=$?
+    case "$rc" in
+      0) ;;
+      3)
+        "$MOVES" made "$id" >/dev/null || return 1
+        return 0
+        ;;
+      *) echo "fm-bridge-hold-note: could not hold $item: $(printf '%s' "$err" | tail -n 1)" >&2; return 1 ;;
+    esac
   fi
   "$MOVES" made "$id" --hold-item "$item" >/dev/null || return 1
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
@@ -373,15 +392,6 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
     && exit 0
 fi
 applied_extra=''
-# FM_BRIDGE_HOLD_NOTE_TEST_PAUSE=<file> lets a test stop an automatic Resume
-# after it has read an item's hold and before it applies the lift, until the
-# test removes <file> (at most ten seconds).
-test_pause() {
-  local n=0
-  [ -n "${FM_BRIDGE_HOLD_NOTE_TEST_PAUSE:-}" ] || return 0
-  : > "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE.reached"
-  while [ -e "$FM_BRIDGE_HOLD_NOTE_TEST_PAUSE" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
-}
 record_applied() {
   [ -n "$mid" ] || return 0
   mkdir -p "$APPLIED_DIR" && printf '%s %s %s%s\n' "$mid" "$spec" "$verb" "$applied_extra" >> "$APPLIED"
@@ -433,13 +443,27 @@ case "$verb" in
       applied_extra=" auto:$auto held=$held kept=$kept"
     else
       # The first item is held as before; every item an automatic check holds
-      # is taken over, so that check's Resume leaves it held.
+      # is taken over, so that check's Resume leaves it held. Whether a hold
+      # is only an automatic one is decided again under the item's lock
+      # (--keep-other-holds), so a decision placed meanwhile is never replaced.
       first_id=$(printf '%s\n' "$ids" | sed -n 1p)
       while IFS= read -r id; do
         [ -n "$id" ] || continue
-        if auto_owned "$id" || { [ "$id" = "$first_id" ] && ! captain_open "$id"; }; then
-          hold_item "$id" || { echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1; }
+        if [ "$id" != "$first_id" ]; then
+          rc=0; auto_owned "$id" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) continue ;;
+            *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
+          esac
         fi
+        test_pause
+        rc=0
+        err=$(hold_item "$id" --keep-other-holds 2>&1) || rc=$?
+        case "$rc" in
+          0|3) ;;
+          *) echo "fm-bridge-hold-note: could not hold $id: $(printf '%s' "$err" | tail -n 1)" >&2; exit 1 ;;
+        esac
       done <<< "$ids"
       mark_hold_stop "$first_id"
     fi
