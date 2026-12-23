@@ -1757,10 +1757,14 @@ The [captain-hold policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#poli
 
 After successful ship or scout cleanup, Firstmate trims recognized generated output in both the returned Treehouse pool slot and that home's `data/<task-id>/` folder.
 The slot must be idle and unleased, and Firstmate holds its project allocation lock until the trim finishes.
-Only ignored `target` or `target-*` directories with a cache directory tag, `.xcresult` bundles, and `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and `.uv-cache` directories are eligible in the slot.
-The slot keeps `node_modules` and `.venv` rather than disrupting previews or other tools that may need them later.
-The task folder uses the same directory allowlist and additionally trims `build`, `dist`, `node_modules`, and `.venv` directories.
+In the slot, a candidate must be ignored by Git with nothing tracked or unignored inside it.
+Eligible there are `target` or `target-*` directories, `.xcresult` bundles, Xcode `DerivedData` directories, `dist` or `dist-*` directories, and `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and `.uv-cache` directories.
+A `target` or `target-*` directory must also prove Cargo made it: a cache directory tag at its top, or else Cargo's own `.rustc_info.json` there as a regular file (not a symlink) that parses as JSON with a `rustc_fingerprint` key, which covers builds made only for an explicit target triple.
+The slot keeps `node_modules` and `.venv`, and never looks inside them, rather than disrupting previews or other tools that may need them later.
+The task folder uses the same directory allowlist with the same Cargo proof and additionally trims `build`, `node_modules`, and `.venv` directories.
+Because a task folder has no Git proof, it removes a `DerivedData` directory only when Xcode's layout shows inside it (`Build/Intermediates.noindex`, or an `info.plist` naming its workspace, at its top or one level down), and it leaves anything whose name contains `backup`.
 It also trims `.pmtiles` files larger than 16 MiB, and database files (`.db`, `.sqlite`, `.sqlite3`) larger than 16 MiB inside `fixtures/` directories.
+When the trim removes something, it prints one line with how much space it freed.
 Keep instructions, reports, notes and other records outside generated directories; the trim does not delete other files by size alone.
 It does not follow symlinks or cross filesystems, and leaves nested Git repositories and worktrees intact because they can contain unique local Git history or changes.
 If the trim cannot verify that a folder is safe to clean, or removal fails, it warns without failing cleanup.
