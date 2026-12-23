@@ -14,7 +14,7 @@ Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium (no range, so no
 - **Building home**: the home whose worker builds the spec, for example main building a firstmate change for a spec tracked by a second mate.
 - **Release**: the spec issue carrying its `build` label (the Bridge writes it after the architect's sign-off and the undo window).
   Release proof here is the label plus the sha256 of the issue body read at that moment.
-- **Choices**: the spec's `model` and `account` moves (bin/fm-moves.sh), the two settings the Bridge sends before Release.
+- **Choices**: the spec's setting moves (bin/fm-moves.sh): the `account` and `level` moves the Bridge sends before Release, and a `model` move when one is set.
 - **Room**: physical room on this Mac (processor idle, free memory, load), as opposed to a home's lane cap or a project's capacity.
 
 ## What exists today (traced in session 1)
@@ -37,6 +37,15 @@ Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium (no range, so no
 
 ## Plan
 
+### The plan's main assumption, confirmed
+
+The plan assumes the Bridge sends a reserved spec's release choices to the tracking home only.
+Firstmate confirmed it for this spec on 23 December: the Bridge sent both release choices, the account and the review level, as notes from sender `bridge` only to the tracking home, one second apart.
+The building home received neither; a person copied both across by hand about two minutes later, and both homes now hold them under the same move ids and values.
+That hand copy is the step item 1 removes, so item 1 keeps its shape.
+Because the two choices were the account and the level, delivery carries every setting move of the spec (model, account and level), and the launch check compares all three.
+
+
 ### 1. Reserved builds get their choices
 
 Approach:
@@ -56,7 +65,7 @@ Approach:
   A record that fails is kept as `receipts{...}.refused` with the exact reason (conflict, unsupported receiver, missing proof, task not prepared), never applied.
 - Acknowledgement: the tracking home's next `forward` reads `<builder>/state/moves.json` read-only and marks the reservation `delivered` with `{seq, digest, receipt_at}` only when the builder's receipt carries the same `seq` and digest; a refusal there is marked `refused` with its reason and wakes the tracking home's firstmate once per `seq` (`check: move-forward <spec> <reason>`).
   A record not taken within 120 s (an older builder version, a stopped watcher) is marked `not-received` and wakes the tracking firstmate once; it is retried, never assumed.
-- Recheck at start: `fm-moves.sh launch` for a spec with an `accepts` entry (building home) refuses unless, read fresh at that moment: a non-refused receipt exists; its reservation rev, task and repo equal the tracker's live reservation and this launch's task; its move ids and values equal the tracker's live latest non-refused model and account moves (a new choice supersedes until its own receipt lands); and the tracker's live `state/holds.json` has no hold on the spec.
+- Recheck at start: `fm-moves.sh launch` for a spec with an `accepts` entry (building home) refuses unless, read fresh at that moment: a non-refused receipt exists; its reservation rev, task and repo equal the tracker's live reservation and this launch's task; its move ids and values equal the tracker's live latest non-refused model, account and level moves (a new choice supersedes until its own receipt lands); and the tracker's live `state/holds.json` has no hold on the spec.
   A second check, `fm-moves.sh release-check <spec> --task <id> --copy <spec-copy.json>`, runs in `bin/fm-spawn.sh` right after the fresh spec copy is taken (still under the lane lock): the copy must carry the `build` label and its body sha256 must equal the receipt's `release.body_sha256`.
   A spawn with no spec copy (not a spec build) takes one bounded read for this check.
   Every refusal names the missing fact and exits 75 for a wait that clears itself (receipt not yet delivered, tracker hold) and 1 for a conflict (changed body, label removed, different task, unsupported receiver).
@@ -72,7 +81,7 @@ Decisions and reasons:
 - Live read-only checks of the tracker's records at launch, besides the receipt: a receipt can be stale the moment after it is written, and "recheck at start" asks for the current truth.
 - Holds are read, not mirrored into the building home's backlog: mirroring would need edits to `bin/fm-captain-hold.sh`, and a mirrored hold needs a mirrored resume that can drift.
 
-Test: new `tests/fm-move-forward.test.sh` with two disposable homes (root plus a local second mate) and a stand-in `gh` (`FM_SPEC_SNAPSHOT_GH`): reserve plus accept, then model and account moves recorded in the tracking home, then the label added, gives one receipt and one acknowledgement; `fm-moves.sh launch` in the building home prints the delivered model and account; a new choice supersedes (launch refuses until the new receipt, then prints the new values); a changed body, a removed label, no receipt, a receipt for another task, an account the building home cannot resolve, and a tracker hold each refuse with their reason; a Resume in the tracking home leaves `launch` there refusing; a repeated delivery changes nothing; homes with no reservation behave as before.
+Test: new `tests/fm-move-forward.test.sh` with two disposable homes (root plus a local second mate) and a stand-in `gh` (`FM_SPEC_SNAPSHOT_GH`): reserve plus accept, then account and level moves (and a model move) recorded in the tracking home, then the label added, gives one receipt and one acknowledgement; `fm-moves.sh launch` in the building home prints the delivered model and account and `fm-moves.sh level` there gives the delivered level; a new choice supersedes (launch refuses until the new receipt, then prints the new values); a changed body, a removed label, no receipt, a receipt for another task, an account the building home cannot resolve, and a tracker hold each refuse with their reason; a Resume in the tracking home leaves `launch` there refusing; a repeated delivery changes nothing; homes with no reservation behave as before.
 Plus the existing `tests/fm-bridge-move-note.test.sh` and `tests/fm-worker-account.test.sh`, run once each.
 Risk: data (a stale or wrong receipt could put a build on the wrong account).
 
