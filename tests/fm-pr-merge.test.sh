@@ -3615,6 +3615,226 @@ test_clean_review_binds_its_head() {
   pass "a clean review round binds the merge to the head it was judged at"
 }
 
+# The version before review proof: origin/main's own bin/ at that commit, from
+# FM_VERSION_BEFORE_TREE (a tree holding its bin/) or extracted from this
+# repository's history. Prints the tree; fails when neither is there.
+VERSION_BEFORE_COMMIT=a8dae9efc3933ae9b9b9931a2b671a445667d463
+version_before_tree() {
+  local t="$TMP_ROOT/version-before"
+  if [ -n "${FM_VERSION_BEFORE_TREE:-}" ] && [ -x "$FM_VERSION_BEFORE_TREE/bin/fm-pr-merge.sh" ]; then
+    printf '%s\n' "$FM_VERSION_BEFORE_TREE"
+    return 0
+  fi
+  if [ ! -x "$t/bin/fm-pr-merge.sh" ]; then
+    mkdir -p "$t"
+    git -C "$ROOT" archive "$VERSION_BEFORE_COMMIT" bin 2>/dev/null | tar -x -C "$t" 2>/dev/null || true
+  fi
+  [ -x "$t/bin/fm-pr-merge.sh" ] || return 1
+  printf '%s\n' "$t"
+}
+
+# before_merge <case_dir> <tree|->: the version before's merge command on
+# task-x1's pull request 301 (or, with -, its copied gate at the forge's
+# head); sets rc.
+before_merge() {
+  set +e
+  if [ "$2" = - ]; then
+    version_before_admits "$1/state" "$(cat "$1/github-head")"
+    rc=$?
+    [ "$rc" = 0 ] || echo "the version before's gate: have not passed their fix check (copied gate)" > "$1/merge-before.err"
+  else
+    ( PR_MERGE="$2/bin/fm-pr-merge.sh"; run_pr_merge "$1" task-x1 https://github.com/example/repo/pull/301 ) \
+      > "$1/merge-before.out" 2> "$1/merge-before.err"
+    rc=$?
+  fi
+  set -e
+}
+
+# The trap that interrupts a handover after a given write. Before each simple
+# command it asks whether any record in the case's state or home changed
+# since the last change it saw (lock folders, their holders' pid files and
+# temporary files are not records); when one has, it counts one write, and at the stop number it kills
+# the handover's whole process group, so the handover dies right after that
+# write. set -T carries it into functions, subshells and command
+# substitutions, and BASH_ENV into every bash script the handover runs.
+iw_trap_file() {
+  local f="$TMP_ROOT/interrupt-after-write.bash"
+  [ -f "$f" ] || cat > "$f" <<'SH'
+set -T
+__fm_iw_check() {
+  local __fm_iw_n __fm_iw_f
+  [ -n "${FM_IW_COUNT:-}" ] || return 0
+  __fm_iw_f=$(find "$FM_IW_STATE" "$FM_IW_HOME" \( -name '*.lock' -o -name '*.owner.*' -o -name pid -o -name pid-start -o -name pid-identity \
+    -o -name '*.tmp' -o -name '*.tmp.*' -o -name 'tmp.*' \) -prune \
+    -o -type f -newer "$FM_IW_STAMP" -print -quit 2>/dev/null)
+  [ -n "$__fm_iw_f" ] || return 0
+  touch "$FM_IW_STAMP"
+  __fm_iw_n=$(( $(cat "$FM_IW_COUNT") + 1 ))
+  printf '%s\n' "$__fm_iw_n" > "$FM_IW_COUNT"
+  printf '%s %s\n' "$__fm_iw_n" "${__fm_iw_f##*/}" >> "$FM_IW_COUNT.log"
+  if [ -n "${FM_IW_STOP:-}" ] && [ "$__fm_iw_n" -ge "$FM_IW_STOP" ]; then kill -KILL 0; fi
+  return 0
+}
+trap '__fm_iw_check' DEBUG
+SH
+  printf '%s\n' "$f"
+}
+
+# iw_runner <case_dir> <stop|''> <args...>: bin/fm-session-runner.sh as
+# fix_runner runs it, in its own process group under the trap; sets rc and
+# leaves the count of writes it saw in <case_dir>/iw.count.
+iw_runner() {
+  local case_dir=$1 stop=$2 trapf
+  shift 2
+  trapf=$(iw_trap_file)
+  printf '0\n' > "$case_dir/iw.count"
+  : > "$case_dir/iw.count.log"
+  touch "$case_dir/iw.stamp"
+  set +e
+  FM_IW_STATE="$case_dir/state" FM_IW_HOME="$case_dir/home" FM_IW_STAMP="$case_dir/iw.stamp" \
+    FM_IW_COUNT="$case_dir/iw.count" FM_IW_STOP="$stop" BASH_ENV="$trapf" \
+    FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
+    FM_DATA_OVERRIDE="$case_dir/home/data" FM_TEST_CASE="$case_dir" FM_TEST_GH_LOG="$case_dir/gh.log" \
+    FM_TEST_GH_HEAD="$case_dir/github-head" FM_TEST_GH_VIEW_JSON="$case_dir/github-view.json" \
+    PATH="$case_dir/fakebin:$PATH" perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' \
+    "$ROOT/bin/fm-session-runner.sh" "$@" > "$case_dir/iw.out" 2>&1
+  rc=$?
+  set -e
+}
+
+# iw_fixture <case_dir> <scenario>: the build as it stands before its
+# handover; prints the handover's arguments after the findings file.
+iw_fixture() {
+  local case_dir=$1
+  : > "$case_dir/home/config/fleet-ledger"
+  case "$2" in
+    clean)
+      # Not run session by session, no hold before the handover, a clean round.
+      review_round_line "$case_dir" rev-1@s1 1
+      printf 'No findings.\n' > "$case_dir/findings.md"
+      ;;
+    critical)
+      # Held by its reviews' launch; two reviews handed over as one list, with
+      # a critical finding.
+      review_round_line "$case_dir" rev-1@s1 1
+      review_round_line "$case_dir" rev-2@s1 1
+      printf '%s\n' held_required= held_state= required=1 state=error "proof_hold=review rev-2@s1's findings are not yet handed over" \
+        > "$case_dir/state/task-x1.fix-check"
+      printf '%s\n' '- critical: a name hides a race' '- a log line is noisy' > "$case_dir/findings.md"
+      printf '%s\n' --review rev-1 --review rev-2
+      ;;
+    session)
+      # Run session by session, its last session open, a clean round.
+      review_round_line "$case_dir" rev-1@s1 1
+      printf 'session=3\nopen=0\noutcome=running\nphase=build\nround=0\nround_mark=0\nplanned=0\n' > "$case_dir/state/task-x1.session-runner"
+      printf 'No findings.\n' > "$case_dir/findings.md"
+      ;;
+  esac
+}
+
+# iw_finished <case_dir> <scenario> <tree|-> <what>: after a handover that
+# finished, both merge commands behave as after one never interrupted.
+iw_finished() {
+  local case_dir=$1 scenario=$2 vb=$3 what=$4
+  assert_no_regex '^handover_[a-z]*=.' "$case_dir/state/task-x1.fix-check" "$what: no handover marker is left"
+  fix_merge "$case_dir" 301
+  if [ "$scenario" = critical ]; then
+    expect_code 1 "$rc" "$what: the new merge command refuses while the fix check is due"
+    assert_grep 'have not passed their fix check' "$case_dir/merge.err" "$what: because the fix check is due"
+    before_merge "$case_dir" "$vb"
+    expect_code 1 "$rc" "$what: the version before refuses while the fix check is due"
+  else
+    expect_code 0 "$rc" "$what: the new merge command merges: $(cat "$case_dir/merge.err")"
+    before_merge "$case_dir" "$vb"
+    expect_code 0 "$rc" "$what: the version before merges the pinned head: $(cat "$case_dir/merge-before.err")"
+  fi
+}
+
+# Item 8 (bin/fm-review-proof-lib.sh "THE HANDOVER"): a handover interrupted
+# after any write it makes leaves the merge refused by this version and by
+# the version before, and the same handover run again finishes as the same
+# round. FM_IW_SCENARIOS picks scenarios (clean critical session).
+test_handover_interrupted_after_every_write() {
+  local scenario case_dir vb n i rc args out snap what
+  vb=$(version_before_tree) || {
+    vb=-
+    echo "note: the version before's merge command ($VERSION_BEFORE_COMMIT) is not available here; its copied fix-check gate (version_before_admits) judges in its place"
+  }
+  for scenario in ${FM_IW_SCENARIOS:-clean critical session}; do
+    case_dir=$(review_link_case "interrupt-$scenario")
+    args=$(iw_fixture "$case_dir" "$scenario")
+    rm -rf "$case_dir.pristine"
+    cp -R "$case_dir" "$case_dir.pristine"
+    # The writes the handover makes, counted on a run left to finish.
+    # shellcheck disable=SC2086 # args are separate words
+    iw_runner "$case_dir" '' review task-x1 "$case_dir/findings.md" $args
+    expect_code 0 "$rc" "$scenario: the handover runs: $(cat "$case_dir/iw.out")"
+    n=$(cat "$case_dir/iw.count")
+    cp "$case_dir/iw.count.log" "$case_dir.pristine.writes"
+    echo "$scenario: writes: $(tr '\n' ' ' < "$case_dir.pristine.writes")"
+    [ "$n" -gt 3 ] || fail "$scenario: only $n writes were seen, so the trap watched nothing"
+    iw_finished "$case_dir" "$scenario" "$vb" "$scenario uninterrupted"
+    i=1
+    while [ "$i" -le "$n" ]; do
+      rm -rf "$case_dir"
+      cp -R "$case_dir.pristine" "$case_dir"
+      # shellcheck disable=SC2086
+      iw_runner "$case_dir" "$i" review task-x1 "$case_dir/findings.md" $args
+      [ "$rc" != 0 ] || fail "$scenario: the handover was not interrupted after write $i of $n: $(cat "$case_dir/iw.out")"
+      if [ "$i" = "$n" ]; then
+        # After its last write, the lift, the handover has finished.
+        iw_finished "$case_dir" "$scenario" "$vb" "$scenario after write $i of $n"
+        i=$((i + 1))
+        continue
+      fi
+      snap="$case_dir.snap"
+      rm -rf "$snap"
+      mkdir -p "$snap"
+      cp -R "$case_dir/state" "$case_dir/home" "$snap/"
+      what="$scenario: after write $i of $n ($(sed -n "${i}s/^[0-9]* //p" "$case_dir.pristine.writes"))"
+      before_merge "$case_dir" "$vb"
+      expect_code 1 "$rc" "$what the version before refuses"
+      assert_grep 'have not passed their fix check (error)' "$case_dir/merge-before.err" \
+        "$what the version before reads the handover's hold"
+      fix_merge "$case_dir" 301
+      expect_code 1 "$rc" "$what the new merge command refuses"
+      assert_grep 'handover of review round 1 was cut off before it finished' "$case_dir/merge.err" \
+        "$what the new merge command refuses because the handover was cut off: $(head -n 3 "$case_dir/merge.err")"
+      rm -rf "${case_dir:?}/state" "${case_dir:?}/home"
+      cp -R "$snap/state" "$snap/home" "$case_dir/"
+      # The same handover, run again, finishes as the same round.
+      # shellcheck disable=SC2086
+      out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" $args 2>&1) \
+        || fail "$scenario: after write $i of $n the handover could not be finished: $out"
+      assert_contains "$out" 'round 1:' "$scenario: after write $i of $n it finishes round 1"
+      assert_absent "$case_dir/home/data/task-x1/review-2.md" "$scenario: after write $i of $n no second round is written"
+      if [ "$scenario" = critical ]; then
+        assert_equals '[["rev-1@s1",1],["rev-2@s1",1]]' \
+          "$(jq -sc '[.[] | select(.event == "findings") | [.attempt, .round]]' "$case_dir/home/data/review-links.jsonl")" \
+          "$scenario: after write $i of $n one findings line per review of the list"
+        assert_equals '["rev-1@s1","rev-2@s1"]' \
+          "$(jq -sc '[.[] | select(.event == "review.findings") | .attempt] | sort' "$case_dir/state/fleet-ledger.jsonl")" \
+          "$scenario: after write $i of $n one review.findings per review"
+        assert_equals 1 "$(find "$case_dir/state/task-x1.inbox" -maxdepth 1 -name '*.msg' | grep -c .)" \
+          "$scenario: after write $i of $n one message to the builder"
+      else
+        assert_equals '[["rev-1@s1",1]]' \
+          "$(jq -sc '[.[] | select(.event == "findings") | [.attempt, .round]]' "$case_dir/home/data/review-links.jsonl")" \
+          "$scenario: after write $i of $n one findings line"
+        assert_equals '["rev-1@s1"]' \
+          "$(jq -sc '[.[] | select(.event == "review.findings") | .attempt] | sort' "$case_dir/state/fleet-ledger.jsonl")" \
+          "$scenario: after write $i of $n one review.findings"
+      fi
+      [ "$scenario" != session ] || assert_equals 1 "$(sed -n 's/^round=//p' "$case_dir/state/task-x1.session-runner")" \
+        "$scenario: after write $i of $n the run records round 1"
+      iw_finished "$case_dir" "$scenario" "$vb" "$scenario resumed after write $i of $n"
+      i=$((i + 1))
+    done
+    echo "$scenario: interrupted after each of its $n writes"
+  done
+  pass "a handover interrupted after any write leaves both merge commands refusing, and run again finishes as the same round"
+}
+
 test_fix_check_is_linked_and_recorded() {
   local case_dir head head2 rc out pr=https://github.com/example/repo/pull/301
   case_dir=$(fix_case fix-linked conversation "$FIX_FAIL" "$FIX_PASS")
@@ -7849,6 +8069,7 @@ test_a_retry_opens_its_answer_once
 test_evidence_counts_only_for_its_pull_request
 test_version_before_reads_no_unjudged_pass
 test_clean_review_binds_its_head
+test_handover_interrupted_after_every_write
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head

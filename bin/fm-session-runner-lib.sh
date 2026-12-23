@@ -3348,71 +3348,108 @@ fm_session_runner_task() {
 # hands one review round's findings to a run. Prints what it did; returns 1
 # with the reason when the round cannot be taken, having changed nothing but
 # finishing a run whose done line the passes had not yet read.
+# Its first write is the hold the version before refuses, and its last write
+# lifts it, so a handover cut off after any write leaves the merge refused by
+# both versions; run again with the same findings file, it takes up the round
+# it was handing over and finishes it as that round (bin/fm-review-proof-lib.sh
+# "THE HANDOVER"). A handover refused before it records any review's findings
+# takes that hold back.
 # A spec build that is not run session by session (its brief carries the spec
 # build section and it has no run record) gets the same round: the checklist
 # file, round two's bug issues, and the round's fleet ledger record. Nothing
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
 # _fm_sr_review_replace <config> <state> <data> <meta> <id> <file> <last>
-# <now> <reviewer>: hand over a review that replaces the proof of the last
-# permitted round, when that round was handed over clean (nothing to fix)
-# and the review is of the build, not yet handed over, proven, at another
+# <now> <reviewer> [<attempt>]: hand over a review that replaces the proof of
+# the last permitted round, when that round was handed over clean (nothing to
+# fix) and the review is of the build, not yet handed over, proven, at another
 # head than the round's: its findings are recorded as that same round's
 # (findings line with replaces: true), so the merge check judges the newer
 # head, and no round is added. The findings must be clean too; anything to
 # fix stays refused, as a round past the level's last is. Fails with
 # FM_SR_REPLACE_WHY empty when this is no replacement (the caller refuses
 # the extra round as before), or set to why the replacement is refused.
+# With <attempt>, it finishes that replacement, which a handover cut off
+# before its last write had already chosen.
 _fm_sr_review_replace() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 last=$7 now=$8 reviewer=$9 view rview prior a ajson ahead r
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 last=$7 now=$8 reviewer=$9 resume=${10:-} view rview prior a ajson ahead r
   local -a as=()
   FM_SR_REPLACE_WHY=
   view=$(fm_review_links_view "$data" 2>/dev/null) || return 1
   rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and .launch_failed == null and .landed == null and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
-  prior=$(jq -c --argjson l "$last" '[.[] | select(.findings != null and .findings.round == $l)] | last // empty' <<< "$rview")
-  [ -n "$prior" ] && [ "$(jq -r '.findings.to_fix' <<< "$prior")" = 0 ] || return 1
-  if [ -n "$reviewer" ]; then
-    for r in $reviewer; do
-      a=$(jq -r --arg r "$r" '[.[] | select(.reviewer.task == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
-      [ -n "$a" ] || return 1
-      as+=("$a")
-    done
+  if [ -n "$resume" ]; then
+    a=$resume
+    ajson=$(jq -c --arg a "$a" '[.[] | select(.attempt == $a)] | last // empty' <<< "$rview")
+    [ -n "$ajson" ] || { FM_SR_REPLACE_WHY="review $a, whose replacement of $id's clean round $last was being handed over, is no longer recorded for $id"; return 1; }
+    ahead=$(jq -r '.head // ""' <<< "$ajson")
   else
-    while IFS= read -r a; do [ -z "$a" ] || as+=("$a"); done < <(jq -r '.[] | select(.findings == null) | .attempt' <<< "$rview")
+    prior=$(jq -c --argjson l "$last" '[.[] | select(.findings != null and .findings.round == $l)] | last // empty' <<< "$rview")
+    [ -n "$prior" ] && [ "$(jq -r '.findings.to_fix' <<< "$prior")" = 0 ] || return 1
+    if [ -n "$reviewer" ]; then
+      for r in $reviewer; do
+        a=$(jq -r --arg r "$r" '[.[] | select(.reviewer.task == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
+        [ -n "$a" ] || return 1
+        as+=("$a")
+      done
+    else
+      while IFS= read -r a; do [ -z "$a" ] || as+=("$a"); done < <(jq -r '.[] | select(.findings == null) | .attempt' <<< "$rview")
+    fi
+    [ "${#as[@]}" = 1 ] || return 1
+    a=${as[0]}
+    ajson=$(jq -c --arg a "$a" '[.[] | select(.attempt == $a)] | last' <<< "$rview")
+    if [ "$(jq -r .link <<< "$ajson")" != proven ]; then
+      FM_SR_REPLACE_WHY="review $a would replace the proof of $id's clean round $last, but its link is not proven ($(jq -r '.why // "not proven"' <<< "$ajson")); a replacement must be proven"
+      return 1
+    fi
+    ahead=$(jq -r '.head // ""' <<< "$ajson")
+    if [ -z "$ahead" ] || [ "$ahead" = "$(jq -r '.findings.head // .head // ""' <<< "$prior")" ]; then
+      return 1
+    fi
+    if grep -Eq '^[-*][[:space:]]+' "$file" || ! tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*'; then
+      FM_SR_REPLACE_WHY="review $a of $id's new head $ahead has findings, and $id has had its last review round ($last); file what remains as bug issues, or ask the spec's architect for a decision"
+      return 1
+    fi
+    fm_review_proof_handover_list "$state" "$id" "replace:$a" "$a" \
+      || { FM_SR_REPLACE_WHY="the handover of review $a could not be marked in $id's fix-check record"; return 1; }
   fi
-  [ "${#as[@]}" = 1 ] || return 1
-  a=${as[0]}
-  ajson=$(jq -c --arg a "$a" '[.[] | select(.attempt == $a)] | last' <<< "$rview")
-  if [ "$(jq -r .link <<< "$ajson")" != proven ]; then
-    FM_SR_REPLACE_WHY="review $a would replace the proof of $id's clean round $last, but its link is not proven ($(jq -r '.why // "not proven"' <<< "$ajson")); a replacement must be proven"
-    return 1
+  if [ "$(jq -r '.findings == null' <<< "$ajson")" = true ]; then
+    fm_review_link_append "$state" "$data" "$a" \
+      "$(jq -cn --argjson round "$last" --arg head "$ahead" --arg list "$a" '{round: $round, to_fix: 0, head: $head, list: $list, replaces: true}')" findings >/dev/null \
+      || { FM_SR_REPLACE_WHY="the findings of review $a could not be recorded in data/review-links.jsonl"; return 1; }
   fi
-  ahead=$(jq -r '.head // ""' <<< "$ajson")
-  if [ -z "$ahead" ] || [ "$ahead" = "$(jq -r '.findings.head // .head // ""' <<< "$prior")" ]; then
-    return 1
-  fi
-  if grep -Eq '^[-*][[:space:]]+' "$file" || ! tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*'; then
-    FM_SR_REPLACE_WHY="review $a of $id's new head $ahead has findings, and $id has had its last review round ($last); file what remains as bug issues, or ask the spec's architect for a decision"
-    return 1
-  fi
-  fm_review_link_append "$state" "$data" "$a" \
-    "$(jq -cn --argjson round "$last" --arg head "$ahead" --arg list "$a" '{round: $round, to_fix: 0, head: $head, list: $list, replaces: true}')" findings >/dev/null \
-    || { FM_SR_REPLACE_WHY="the findings of review $a could not be recorded in data/review-links.jsonl"; return 1; }
+  FM_SR_HANDOVER_FORWARD=1
   _fm_sr_ledger "$state" review_findings "$id" "$last" 0 0 0 "$now" --kind review --attempt "$a" --head "$ahead" --critical 0 --list "$a"
-  if ! fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
+  if ! fm_review_proof_lift_decide "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
     printf 'the hold on %s stays: %s\n' "$id" "$FM_RP_LIFT_WHY"
     fm_wake_append check "review-handover:$id" "check: review-handover $id: $FM_RP_LIFT_WHY" 2>/dev/null || true
+  fi
+  if ! fm_review_proof_lift_apply "$state" "$id"; then
+    FM_SR_REPLACE_WHY="the last write of the handover of review $a, which lifts $id's handover hold, failed; the build stays held, and running the same handover again finishes it"
+    return 1
   fi
   printf 'round %s: clean again at %s (review %s replaces the round'"'"'s proof; no new round)\n' "$last" "$ahead" "$a"
   return 0
 }
 
+# _fm_sr_handover_refused <state> <data> <id>: a handover refused before it
+# recorded any review's findings takes its hold back
+# (fm_review_proof_handover_undo); one that has recorded any keeps it, so only
+# the same handover, run again, lifts it.
+_fm_sr_handover_refused() {
+  local list
+  [ "${FM_SR_HANDOVER_FORWARD:-0}" != 1 ] || return 0
+  list=$(fm_review_proof_handover_get "$1" "$3" list)
+  list=${list#replace:}
+  if [ -n "$list" ] && [ "$list" != none ] && fm_review_links_view "$2" 2>/dev/null \
+    | jq -e --arg l "$list" '($l | split(" ")) as $as | any(.[]; (.attempt as $a | $as | index($a)) and .findings != null)' >/dev/null 2>&1; then
+    return 0
+  fi
+  fm_review_proof_handover_undo "$1" "$3" || true
+}
+
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviewer=${10:-}
-  local rattempt='' rjson='' rhead='' rc_find view
-  local -a rattempts=()
-  local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label bare=0
+  local brief round since='' run=1 f path mround hsum rc
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
     return 1
@@ -3435,7 +3472,20 @@ fm_session_runner_review() {
     echo "error: $id is a climb whose latest version has not been scored and delivered, so a review round cannot start" >&2
     return 1
   fi
-  if [ "$run" = 0 ]; then
+  # A handover cut off before its last write is taken up again as the round
+  # it was handing over, from the same findings file (bin/fm-review-proof-lib.sh
+  # "THE HANDOVER"); it had already passed the checks below.
+  [ -f "$file" ] && [ -r "$file" ] || { echo "error: the findings file $file cannot be read; nothing changed" >&2; return 1; }
+  hsum=$(_fm_rp_sha256 "$file")
+  [ -n "$hsum" ] || { echo "error: the findings file $file cannot be read; nothing changed" >&2; return 1; }
+  mround=$(fm_review_proof_handover_round "$state" "$id")
+  if [ -n "$mround" ]; then
+    if [ "$hsum" != "$(fm_review_proof_handover_get "$state" "$id" sum)" ]; then
+      echo "error: $id's handover of review round $mround from another findings file was cut off before it finished; run bin/fm-session-runner.sh review $id again with that same file to finish it; nothing changed" >&2
+      return 1
+    fi
+    round=$mround
+  elif [ "$run" = 0 ]; then
     if ! _fm_sr_done "$state" "$meta" "$id"; then
       echo "error: $id has not finished its build (no done line or recorded PR yet), so a review round cannot start" >&2
       return 1
@@ -3446,11 +3496,10 @@ fm_session_runner_review() {
       echo "error: $id has not finished its build or its last review round (no done line yet), so a review round cannot start" >&2
       return 1
     fi
-    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
-      || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
-    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
   fi
-  if [ "$run" = 1 ]; then
+  if [ -n "$mround" ]; then
+    :
+  elif [ "$run" = 1 ]; then
     round=$(( $(fm_session_runner_get "$state" "$id" round) + 1 ))
   else
     round=1
@@ -3467,6 +3516,37 @@ fm_session_runner_review() {
       round=$((round - 1))
     fi
   fi
+  # The first write: the hold the version before refuses, with the handover's
+  # marker; the last write, in _fm_sr_review_take, lifts it.
+  if [ -z "$mround" ] && ! fm_review_proof_handover_begin "$state" "$id" "$round" "$hsum"; then
+    echo "error: the hold that opens $id's handover could not be written to its fix-check record; nothing changed" >&2
+    return 1
+  fi
+  FM_SR_HANDOVER_FORWARD=0
+  _fm_sr_review_take "$config" "$state" "$data" "$meta" "$id" "$file" "$spec" "$area" "$now" "$reviewer" "$path" "$brief" "$run" "$round"
+  rc=$?
+  [ "$rc" != 0 ] || return 0
+  # 2: refused with the marker left as it stands.
+  [ "$rc" = 2 ] || _fm_sr_handover_refused "$state" "$data" "$id"
+  return 1
+}
+
+# _fm_sr_review_take <config> <state> <data> <meta> <id> <file> <spec> <area>
+# <now> <reviewer> <path> <brief> <run> <round>: the rest of
+# fm_session_runner_review, after its first write.
+_fm_sr_review_take() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviewer=${10} path=${11} brief=${12} run=${13} round=${14}
+  local rattempt='' rjson='' rhead='' rc_find view mlist mlead
+  local -a rattempts=()
+  local findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
+  local f fixcheck='' level=standard levelspec last=2 unmet=0 unchecked='' label bare=0
+  if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" outcome)" != finished ]; then
+    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
+      || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
+    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
+  fi
+  mlist=$(fm_review_proof_handover_get "$state" "$id" list)
+  mlead=$(fm_review_proof_handover_get "$state" "$id" lead)
   # The spec's review level sets the last round (bin/fm-moves.sh owns it).
   levelspec=$(fm_meta_get "$meta" spec)
   [ -n "$levelspec" ] || levelspec=$spec
@@ -3483,7 +3563,8 @@ fm_session_runner_review() {
   [ "$level" != light ] || last=1
   # A clean last round whose pull request has since moved needs a review of
   # the new head; that review replaces the round's proof, not a new round.
-  if [ "$round" -gt "$last" ] && _fm_sr_review_replace "$config" "$state" "$data" "$meta" "$id" "$file" "$last" "$now" "$reviewer"; then
+  if [ "$round" -gt "$last" ] && _fm_sr_review_replace "$config" "$state" "$data" "$meta" "$id" "$file" "$last" "$now" "$reviewer" \
+    "$(case "$mlist" in replace:*) printf '%s' "${mlist#replace:}" ;; esac)"; then
     return 0
   elif [ "$round" -gt "$last" ] && [ -n "${FM_SR_REPLACE_WHY:-}" ]; then
     printf 'error: %s\n' "$FM_SR_REPLACE_WHY" >&2
@@ -3513,7 +3594,20 @@ fm_session_runner_review() {
   local rview rfirst r rr rlatest="" rothers
   rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and .launch_failed == null and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
   rlatest=$(jq -r --argjson r "$round" '[.[] | select(.round == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
-  if [ -n "$reviewer" ]; then
+  if [ -n "$mlist" ]; then
+    # A handover taken up again hands over the list it had chosen; named
+    # reviews must be that list.
+    [ "$mlist" = none ] || read -r -a rattempts <<< "$mlist"
+    if [ -n "$reviewer" ]; then
+      out=$(for r in $reviewer; do jq -r --arg r "$r" '[.[] | select(.reviewer.task == $r)] | last | .attempt // "?"' <<< "$rview"; done | LC_ALL=C sort -u | paste -sd ' ' -)
+      if [ "$out" != "$(printf '%s\n' ${rattempts[@]+"${rattempts[@]}"} | LC_ALL=C sort -u | paste -sd ' ' -)" ]; then
+        echo "error: $id's handover of review round $round, cut off before it finished, hands over the reviews ${mlist}; run it again naming those, or none; nothing changed" >&2
+        return 2
+      fi
+    fi
+    rattempt=$mlead
+    [ -z "$rattempt" ] || rjson=$(jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty' <<< "$rview")
+  elif [ -n "$reviewer" ]; then
     for r in $reviewer; do
       rjson=$(jq -c --arg r "$r" '[.[] | select(.reviewer.task == $r)] | last // empty' <<< "$rview")
       [ -n "$rjson" ] || { echo "error: no review by $r of $id is recorded in data/review-links.jsonl" >&2; return 1; }
@@ -3551,6 +3645,10 @@ fm_session_runner_review() {
       return 1
     fi
     [ -z "$rattempt" ] || rattempts=("$rattempt")
+  fi
+  if [ -z "$mlist" ] && ! fm_review_proof_handover_list "$state" "$id" "${rattempts[*]:-none}" "$rattempt"; then
+    echo "error: the reviews of $id's handover could not be marked in its fix-check record" >&2
+    return 1
   fi
   # A reviewer that is not independent of the build reviews nothing for it,
   # alone or in one list with others.
@@ -3718,9 +3816,6 @@ PR: $pr}"
   fi
   [ "$bare" = 0 ] || [ -z "$unchecked" ] \
     || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $bare partly done fix(es) not marked critical before the pull request merges"
-  while IFS=$'\t' read -r _ _ entry; do
-    [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
-  done <<< "$gap_rows"
   # The one list goes to the same builder: into its steering inbox when it is
   # not run session by session (a durable record the watcher rings for until
   # the worker acknowledges it), else as its next session's checklist.
@@ -3742,13 +3837,17 @@ PR: $pr}"
   elif [ -n "$fix" ]; then
     delivered='next-session'
   fi
+  FM_SR_HANDOVER_FORWARD=1
   if [ -n "$rattempt" ]; then
     local joined=''
     for r in ${rattempts[@]+"${rattempts[@]}"}; do
       [ "$r" = "$rattempt" ] || joined="${joined:+$joined,}$r"
     done
+    view=$(fm_review_links_view "$data" 2>/dev/null) || view='[]'
     for r in ${rattempts[@]+"${rattempts[@]}"}; do
-      fm_review_link_append "$state" "$data" "$r" \
+      # A handover taken up again records no second findings line.
+      jq -e --arg a "$r" 'any(.[]; .attempt == $a and .findings != null)' <<< "$view" >/dev/null 2>&1 \
+        || fm_review_link_append "$state" "$data" "$r" \
         "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" --arg list "$rattempt" --arg d "$delivered" \
           '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end), list: $list} + (if $d == "" then {} else {delivered: $d} end)')" findings >/dev/null \
         || echo "warning: could not record that review $r's findings were handed over" >&2
@@ -3764,16 +3863,20 @@ PR: $pr}"
   else
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" --critical "$critical"
   fi
+  while IFS=$'\t' read -r _ _ entry; do
+    [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
+  done <<< "$gap_rows"
   # The hold a review put on this build at its launch, or a merge check's
   # verdict hold, is lifted only once nothing keeps the build back: its review
   # evidence, and, when its fix check is required, the full verdict at the
-  # pull request's head (bin/fm-review-proof-lib.sh fm_review_proof_lift).
+  # pull request's head (bin/fm-review-proof-lib.sh fm_review_proof_lift);
+  # the decision is made here and written as the handover's last write below.
   # With no pull request address recorded the hold stays: the handover says
   # why and tells the spec's architect once (about "handover"), while the
-  # findings above stay recorded and delivered to the builder. A build with no
-  # hold whose clean round cannot be pinned gets a hold instead; that is said
-  # here and wakes firstmate.
-  if ! fm_review_proof_lift "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
+  # findings above stay recorded and delivered to the builder. A build whose
+  # only hold is the handover's own and whose clean round cannot be pinned
+  # keeps a hold; that is said here and wakes firstmate.
+  if ! fm_review_proof_lift_decide "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" && [ -n "${FM_RP_LIFT_WHY:-}" ]; then
     printf 'the hold on %s stays: %s\n' "$id" "$FM_RP_LIFT_WHY"
     local hattempt=${rattempt:-} hjson=''
     [ -n "$hattempt" ] || hattempt=$(fm_review_links_view "$data" 2>/dev/null \
@@ -3790,6 +3893,19 @@ PR: $pr}"
       fm_session_runner_set "$state" "$id" "round=$round"
       _fm_sr_write_report "$data" "$state" "$id"
     fi
+  elif [ "$run" = 1 ]; then
+    mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
+    fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
+      "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
+      outcome=running reason= idle_streak=0 fix_check=0
+    _fm_sr_ledger_resumed "$state" "$id"
+  fi
+  # The last write: what the lift decided, with the handover's marker gone.
+  if ! fm_review_proof_lift_apply "$state" "$id"; then
+    echo "error: the last write of $id's handover of review round $round, which lifts its handover hold, failed; the build stays held, and running the same handover again finishes it" >&2
+    return 1
+  fi
+  if [ -z "$fix" ]; then
     printf 'round %s: nothing to fix; %s finding(s) filed as bug issues\n' "$round" "$(printf '%s' "$bugs" | grep -c .)"
     return 0
   fi
@@ -3798,11 +3914,6 @@ PR: $pr}"
       "$round" "$k" "$id" "$delivery_note" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
     return 0
   fi
-  mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
-  fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
-    "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
-    outcome=running reason= idle_streak=0 fix_check=0
-  _fm_sr_ledger_resumed "$state" "$id"
   printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s%s\n' "$round" "$k" \
     "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
     "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"

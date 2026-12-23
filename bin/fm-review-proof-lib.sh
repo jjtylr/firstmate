@@ -685,43 +685,42 @@ _fm_rp_kv_write() {  # <file> <key=value>...: fails on a record that is not a pl
 }
 
 # fm_review_proof_hold <state> <id> <why> / fm_review_proof_release <state> <id>
-fm_review_proof_hold() {
-  local file="${1%/}/$2.fix-check" why held
-  why=$(printf '%s' "$3" | tr '\n' ' ' | cut -c1-400)
+# _fm_rp_hold_kvs, _fm_rp_release_kvs and _fm_rp_pin_kvs print, one per line,
+# the keys each writes, so the handover can write one of them and lift its
+# own marker in the same replacement of the record ("THE HANDOVER" below).
+_fm_rp_hold_kvs() {  # <file> <why>
+  local file=$1 why held
+  why=$(printf '%s' "$2" | tr '\n' ' ' | cut -c1-400)
   held=$(_fm_rp_meta "$file" proof_hold)
   if [ -n "$held" ]; then
     case "$held" in
       # A pinned record reads as a pass to the version before: a hold makes it
       # an error again, keeping what the pin kept.
-      reviewed:*) _fm_rp_kv_write "$file" required=1 state=error pass_head= "proof_hold=$why" ;;
-      *) _fm_rp_kv_write "$file" "proof_hold=$why" ;;
+      reviewed:*) printf '%s\n' required=1 state=error pass_head= "proof_hold=$why" ;;
+      *) printf '%s\n' "proof_hold=$why" ;;
     esac
   else
-    _fm_rp_kv_write "$file" "held_required=$(_fm_rp_meta "$file" required)" "held_state=$(_fm_rp_meta "$file" state)" \
+    printf '%s\n' "held_required=$(_fm_rp_meta "$file" required)" "held_state=$(_fm_rp_meta "$file" state)" \
       required=1 state=error "proof_hold=$why"
   fi
+  # A hold written while a handover runs stands on its own: the handover no
+  # longer lifts it as the hold it made itself.
+  [ -z "$(_fm_rp_meta "$file" handover_round)" ] || printf 'handover_own=\n'
 }
-fm_review_proof_release() {
-  local file="${1%/}/$2.fix-check"
+_fm_rp_release_kvs() {  # <file>
+  local file=$1
   [ -n "$(_fm_rp_meta "$file" proof_hold)" ] || return 0
+  printf '%s\n' "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
+    proof_hold= held_required= held_state=
   if grep -q '^held_pass_head=' "$file" 2>/dev/null; then
-    _fm_rp_kv_write "$file" "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
-      "pass_head=$(_fm_rp_meta "$file" held_pass_head)" proof_hold= held_required= held_state= held_pass_head=
-  else
-    _fm_rp_kv_write "$file" "required=$(_fm_rp_meta "$file" held_required)" "state=$(_fm_rp_meta "$file" held_state)" \
-      proof_hold= held_required= held_state=
+    printf '%s\n' "pass_head=$(_fm_rp_meta "$file" held_pass_head)" held_pass_head=
   fi
 }
-
-# fm_review_proof_pin <state> <id> <reviewed-head>: lift the build's hold, if
-# any, leaving the clean last round's head pinned for the version before
-# ("THE HOLD" above): only when no fix check is required in either record,
-# else this is fm_review_proof_release.
-fm_review_proof_pin() {
+_fm_rp_pin_kvs() {  # <state> <id> <reviewed-head>
   local file="${1%/}/$2.fix-check" head=$3 hreq hstate hpass
   if [ -z "$head" ] || [ "$(fm_review_proof_fc_get "$1" "$2" required)" = 1 ] \
     || [ "$(_fm_rp_fc_raw "${1%/}/$2.fix-check-one" required)" = 1 ]; then
-    fm_review_proof_release "$1" "$2"
+    _fm_rp_release_kvs "$file"
     return
   fi
   if [ -n "$(_fm_rp_meta "$file" proof_hold)" ]; then
@@ -731,8 +730,115 @@ fm_review_proof_pin() {
   else
     hreq=$(_fm_rp_meta "$file" required); hstate=$(_fm_rp_meta "$file" state); hpass=$(_fm_rp_meta "$file" pass_head)
   fi
-  _fm_rp_kv_write "$file" "held_required=$hreq" "held_state=$hstate" "held_pass_head=$hpass" \
+  printf '%s\n' "held_required=$hreq" "held_state=$hstate" "held_pass_head=$hpass" \
     required=1 state=pass "pass_head=$head" "proof_hold=reviewed: the clean last round was judged at $head; the version before merges only that head"
+}
+_fm_rp_kvs_write() {  # <file> <kvs, one per line>: nothing to write succeeds
+  local -a kvlist=()
+  local kv
+  while IFS= read -r kv; do [ -z "$kv" ] || kvlist+=("$kv"); done <<< "$2"
+  [ "${#kvlist[@]}" -gt 0 ] || return 0
+  _fm_rp_kv_write "$1" "${kvlist[@]}"
+}
+fm_review_proof_hold() {
+  local file="${1%/}/$2.fix-check"
+  _fm_rp_kvs_write "$file" "$(_fm_rp_hold_kvs "$file" "$3")"
+}
+# A record a handover is still writing is left alone (and this fails): only
+# the handover's own last write lifts its hold ("THE HANDOVER" below).
+fm_review_proof_release() {
+  local file="${1%/}/$2.fix-check"
+  [ -z "$(_fm_rp_meta "$file" handover_round)" ] || return 1
+  _fm_rp_kvs_write "$file" "$(_fm_rp_release_kvs "$file")"
+}
+
+# fm_review_proof_pin <state> <id> <reviewed-head>: lift the build's hold, if
+# any, leaving the clean last round's head pinned for the version before
+# ("THE HOLD" above): only when no fix check is required in either record,
+# else this is fm_review_proof_release. It too leaves a record a handover is
+# still writing alone, and fails.
+fm_review_proof_pin() {
+  local file="${1%/}/$2.fix-check"
+  [ -z "$(_fm_rp_meta "$file" handover_round)" ] || return 1
+  _fm_rp_kvs_write "$file" "$(_fm_rp_pin_kvs "$1" "$2" "$3")"
+}
+
+# THE HANDOVER. A review round's handover (bin/fm-session-runner-lib.sh
+# fm_session_runner_review) makes its first write the hold the version before
+# refuses, and lifts it only in its last write, so a handover cut off after
+# any write leaves both versions refusing the merge. The first write
+# (fm_review_proof_handover_begin) puts into state/<id>.fix-check, in one
+# replacement of the record, a hold when none stands (the record's own
+# required and state kept as held_*, as "THE HOLD" says, and
+# proof_hold=handover: ...), or a hold over a pin (as fm_review_proof_hold
+# does), and the marker: handover_round=<n> (the round being handed over),
+# handover_sum=<sha256 of the findings file>, handover_own=1 when the hold is
+# the handover's own (none stood before), and, once the round's one list is
+# known, handover_list=<its review attempts, or none> and
+# handover_lead=<the attempt that stands for the list>, or
+# handover_list=replace:<attempt> for a review replacing a clean last
+# round's proof. The version before reads only required=1 and state=error
+# from it, and refuses.
+# While the marker stands, the merge check refuses before anything else,
+# fm_review_proof_release and fm_review_proof_pin leave the record alone, and
+# a hold written by anyone else clears handover_own, so the handover never
+# lifts a hold it did not make. A handover run again finds the marker, takes
+# up that round, and must be given the same findings file; reviews of its
+# list whose findings are already recorded for the round get no second line.
+# A handover refused before it records a review's findings takes its marker
+# back in one write (fm_review_proof_handover_undo): its own hold is lifted
+# into the record's own values, a hold that stood stays (a pin stays a hold
+# with handover-refused text, judged again by the merge check). Its last
+# write (fm_review_proof_lift_apply) applies what the lift decided
+# (fm_review_proof_lift_decide): a pin, a release, a hold with its reason, or
+# the hold kept, in the same replacement that removes every handover_* key,
+# so the pin is on disk before, never after, the hold goes.
+
+# fm_review_proof_handover_round <state> <id>: the round a handover cut off
+# before it finished is handing over, or nothing.
+fm_review_proof_handover_round() { _fm_rp_meta "${1%/}/$2.fix-check" handover_round; }
+fm_review_proof_handover_get() { _fm_rp_meta "${1%/}/$2.fix-check" "handover_$3"; }
+
+# fm_review_proof_handover_begin <state> <id> <round> <findings-sum>
+fm_review_proof_handover_begin() {
+  local file="${1%/}/$2.fix-check" held why
+  why="handover: review round $3 of $2 is being handed over and has not finished"
+  held=$(_fm_rp_meta "$file" proof_hold)
+  if [ -z "$held" ]; then
+    _fm_rp_kv_write "$file" "held_required=$(_fm_rp_meta "$file" required)" "held_state=$(_fm_rp_meta "$file" state)" \
+      required=1 state=error "proof_hold=$why" "handover_round=$3" "handover_sum=$4" handover_own=1 handover_list= handover_lead=
+  else
+    case "$held" in
+      reviewed:*) _fm_rp_kv_write "$file" required=1 state=error pass_head= "proof_hold=$why" \
+        "handover_round=$3" "handover_sum=$4" handover_own= handover_list= handover_lead= ;;
+      *) _fm_rp_kv_write "$file" "handover_round=$3" "handover_sum=$4" handover_own= handover_list= handover_lead= ;;
+    esac
+  fi
+}
+
+# fm_review_proof_handover_list <state> <id> <list> [<lead>]
+fm_review_proof_handover_list() {
+  _fm_rp_kv_write "${1%/}/$2.fix-check" "handover_list=$3" "handover_lead=${4:-}"
+}
+
+_FM_RP_HANDOVER_CLEAR='handover_round=
+handover_sum=
+handover_own=
+handover_list=
+handover_lead='
+
+# fm_review_proof_handover_undo <state> <id>
+fm_review_proof_handover_undo() {
+  local file="${1%/}/$2.fix-check" kvs='' held
+  [ -n "$(_fm_rp_meta "$file" handover_round)" ] || return 0
+  held=$(_fm_rp_meta "$file" proof_hold)
+  if [ "$(_fm_rp_meta "$file" handover_own)" = 1 ]; then
+    kvs=$(_fm_rp_release_kvs "$file")
+  elif [ "${held#handover:}" != "$held" ]; then
+    kvs="proof_hold=handover refused: review round $(_fm_rp_meta "$file" handover_round) of $2 was not handed over; its merge check judges its evidence again"
+  fi
+  _fm_rp_kvs_write "$file" "$(printf '%s\n' "$kvs" | grep -v '^handover_')
+$_FM_RP_HANDOVER_CLEAR"
 }
 
 # fm_review_proof_lift <config> <state> <data> <id> <meta> <pr-url>: lift the
@@ -756,12 +862,16 @@ fm_review_proof_pin() {
 # left in FM_RP_LIFT_WHY, and the call fails. FM_RP_LIFT_NOADDR is 1 when the
 # reason is the missing address (the one the architect is told of, about
 # "handover"); any other reason only wakes firstmate.
+# It is fm_review_proof_lift_decide, which writes no fix-check record and
+# leaves the decision in FM_RP_LIFT_KVS (a build whose hold the handover made
+# itself is decided as a build with no hold), then fm_review_proof_lift_apply,
+# its one write, which also removes a handover's marker ("THE HANDOVER").
 # shellcheck disable=SC2034 # FM_RP_LIFT_NOADDR is read by bin/fm-session-runner-lib.sh
-fm_review_proof_lift() {
-  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head
+fm_review_proof_lift_decide() {
+  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head file="$2/$4.fix-check"
   local rv
-  FM_RP_LIFT_WHY='' FM_RP_LIFT_NOADDR=''
-  if [ -z "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ]; then
+  FM_RP_LIFT_WHY='' FM_RP_LIFT_NOADDR='' FM_RP_LIFT_KVS='' FM_RP_LIFT_PINNED=''
+  if [ -z "$(_fm_rp_meta "$file" proof_hold)" ] || [ "$(_fm_rp_meta "$file" handover_own)" = 1 ]; then
     # Nothing to lift; a clean last round judged at a head is still pinned
     # for the version before ("THE HOLD" above). When that cannot be done -
     # no pull request address for a build with handed-over review evidence,
@@ -771,24 +881,31 @@ fm_review_proof_lift() {
     local view
     if [ -z "$pr" ]; then
       view=$(fm_review_links_view "$data" 2>/dev/null) || view='[]'
-      jq -e --arg t "$id" 'any(.[]; .kind == "review" and .builder == $t and .landed == null and .findings != null)' <<< "$view" >/dev/null 2>&1 || return 0
+      if ! jq -e --arg t "$id" 'any(.[]; .kind == "review" and .builder == $t and .landed == null and .findings != null)' <<< "$view" >/dev/null 2>&1; then
+        FM_RP_LIFT_KVS=$(_fm_rp_release_kvs "$file")
+        return 0
+      fi
       FM_RP_LIFT_NOADDR=1
       FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
     elif ! rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null); then
       FM_RP_LIFT_WHY="$id's review evidence keeps it back: $(printf '%s' "$rv" | head -n 3 | tr '\n' ' ')run its merge check once that is settled"
     else
       rv=$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)
-      [ -z "$rv" ] || fm_review_proof_pin "$state" "$id" "$rv" && return 0
-      FM_RP_LIFT_WHY="the clean last round of $id was judged at $rv, but that head could not be pinned in its fix-check record"
+      if [ -z "$rv" ]; then
+        FM_RP_LIFT_KVS=$(_fm_rp_release_kvs "$file")
+        return 0
+      fi
+      FM_RP_LIFT_KVS=$(_fm_rp_pin_kvs "$state" "$id" "$rv")
+      FM_RP_LIFT_PINNED=$rv
+      return 0
     fi
-    fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" \
-      || FM_RP_LIFT_WHY="$FM_RP_LIFT_WHY; the hold could not be written either, so do not merge $id until its merge check passes"
+    FM_RP_LIFT_KVS=$(_fm_rp_hold_kvs "$file" "$FM_RP_LIFT_WHY")
     return 1
   fi
   if [ -z "$pr" ]; then
     FM_RP_LIFT_NOADDR=1
     FM_RP_LIFT_WHY="no pull request address is recorded for $id, so the head its reviews read cannot be checked; record the address (pr= in its task record) and hand the review over again, or run its merge check"
-    fm_review_proof_hold "$state" "$id" "$FM_RP_LIFT_WHY" || true
+    FM_RP_LIFT_KVS=$(_fm_rp_hold_kvs "$file" "$FM_RP_LIFT_WHY")
     return 1
   fi
   rv=$(fm_review_proof_problems "$state" "$data" "$id" "$pr" 2>/dev/null) || return 1
@@ -803,7 +920,34 @@ fm_review_proof_lift() {
     fm_review_proof_verdict "$config" "$state" "$data" "$id" "$meta" "$pr" "$head" >/dev/null 2>&1 || return 1
     [ "$(fm_review_proof_fc_get "$state" "$id" state)" = pass ] && [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] || return 1
   fi
-  fm_review_proof_pin "$state" "$id" "$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)"
+  FM_RP_LIFT_KVS=$(_fm_rp_pin_kvs "$state" "$id" "$(printf '%s\n' "$rv" | sed -n 's/^reviewed-head //p' | head -n 1)")
+}
+
+# fm_review_proof_lift_apply <state> <id>: write what the decision left in
+# FM_RP_LIFT_KVS (nothing, for a hold kept as it stands) and remove a
+# handover's marker, in one replacement of the record.
+fm_review_proof_lift_apply() {
+  local file="${1%/}/$2.fix-check" kvs
+  kvs=$(printf '%s\n' "${FM_RP_LIFT_KVS:-}" | grep -v '^handover_')
+  [ -n "$(_fm_rp_meta "$file" handover_round)" ] && kvs="$kvs
+$_FM_RP_HANDOVER_CLEAR"
+  _fm_rp_kvs_write "$file" "$kvs"
+}
+
+fm_review_proof_lift() {
+  local rc=0
+  fm_review_proof_lift_decide "$@" || rc=1
+  if ! fm_review_proof_lift_apply "$2" "$4"; then
+    if [ "$rc" = 0 ] && [ -n "${FM_RP_LIFT_PINNED:-}" ]; then
+      FM_RP_LIFT_WHY="the clean last round of $4 was judged at $FM_RP_LIFT_PINNED, but that head could not be pinned in its fix-check record"
+      fm_review_proof_hold "$2" "$4" "$FM_RP_LIFT_WHY" && { FM_RP_LIFT_PINNED=; return 1; }
+    fi
+    [ -z "$FM_RP_LIFT_WHY" ] || FM_RP_LIFT_WHY="$FM_RP_LIFT_WHY; the record could not be written, so do not merge $4 until its merge check passes"
+    FM_RP_LIFT_PINNED=
+    return 1
+  fi
+  FM_RP_LIFT_PINNED=
+  return "$rc"
 }
 
 # fm_review_link_landed <state> <data> <task> <pr-url>: the forge confirmed

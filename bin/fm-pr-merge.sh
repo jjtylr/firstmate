@@ -757,6 +757,14 @@ fi
 . "$SCRIPT_DIR/fm-review-proof-lib.sh"
 MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 review_head=
+# A handover cut off before its last write still holds the build, and only
+# that handover, run again, lifts its hold (bin/fm-review-proof-lib.sh
+# "THE HANDOVER").
+merge_handover=$(fm_review_proof_handover_round "$STATE" "$ID")
+if [ -n "$merge_handover" ]; then
+  echo "error: task $ID's handover of review round $merge_handover was cut off before it finished; run bin/fm-session-runner.sh review $ID again with the same findings file to finish it; refusing" >&2
+  exit 1
+fi
 # A review worker whose task record names this build counts even with no
 # link line yet (one from before reviews were linked).
 if [ -f "$MERGE_DATA/review-links.jsonl" ] || grep -lqx "review_of_task=$ID" "$STATE"/*.meta 2>/dev/null \

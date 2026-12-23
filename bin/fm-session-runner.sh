@@ -55,6 +55,9 @@
 # (bin/fm-review-proof-lib.sh), and two or more such reviews are refused until
 # each is named. One review's findings are handed over once, and a review of a
 # round already handed over is refused, naming that round's handover.
+# A handover cut off part way keeps the build held from merging; run it again
+# with the same findings file to finish that same round
+# (bin/fm-review-proof-lib.sh "THE HANDOVER").
 #
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json. A pass
