@@ -166,4 +166,10 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 
 ## Last good commit
 
-- Item 1 commit on this branch (see `git log`).
+- 160ebe1b - item 1 (link each review and fix check).
+
+## Notes for later sessions
+
+- `tests/fm-session-runner.test.sh` `test_a_picked_account_under_the_floor_holds_the_next_session` fails on the base commit too (expected `account-wait`, got `relaunched`); it is not caused by this build.
+- The whole `tests/fm-pr-merge.test.sh` file takes more than 20 minutes; run its affected tests by name.
+- `bin/fm-doc-audience-check.sh` reports this `PROGRESS.md` as unclassified; it is the build's notes file, to be dealt with at delivery.
