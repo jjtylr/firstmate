@@ -3297,6 +3297,29 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# A retry at the head a check passed on, whose pass no longer holds (its scope
+# changed), opens that check's saved answer once: the bytes the pass was
+# judged from are the bytes the same attempt is taken up with.
+test_a_retry_opens_its_answer_once() {
+  local case_dir
+  case_dir=$(fix_case retry-once conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the check did not pass"
+  assert_present "$case_dir/home/data/task-x1/fix-check/1.answer.md" "the pass's answer is saved"
+  sed -i.bak 's/^\(- \[ \] R2\.1\. critical: .*\)$/\1, and loses one/' "$case_dir/home/data/task-x1/review-2.md"
+  # Every read of a saved answer goes through cat (fm_review_proof_read).
+  cat > "$case_dir/fakebin/cat" <<'SH'
+#!/usr/bin/env bash
+for a in "$@"; do case "$a" in *fix-check/*.answer.md) printf '%s\n' "$a" >> "$FM_TEST_CASE/answer-opens" ;; esac; done
+exec /bin/cat "$@"
+SH
+  chmod +x "$case_dir/fakebin/cat"
+  fix_runner "$case_dir" fix-check task-x1 > "$case_dir/retry.out" 2>&1 || true
+  rm -f "$case_dir/fakebin/cat"
+  assert_equals 1 "$(grep -c 'fix-check/1.answer.md' "$case_dir/answer-opens" 2>/dev/null || true)" "the retry opens the saved answer once: $(cat "$case_dir/retry.out")"
+  pass "a retry whose pass no longer holds opens the saved answer once"
+}
+
 # A fix check counts only for the pull request it is linked to, and evidence
 # of a pull request that landed is history for the task's later one.
 test_evidence_counts_only_for_its_pull_request() {
@@ -7629,6 +7652,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_a_retry_opens_its_answer_once
 test_evidence_counts_only_for_its_pull_request
 test_version_before_reads_no_unjudged_pass
 test_clean_review_binds_its_head

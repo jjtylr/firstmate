@@ -727,6 +727,9 @@ _fm_fix_check_run() {
   rbytes=$FM_RP_BYTES
   # A pass holds for its head only with its proof (bin/fm-review-proof-lib.sh
   # "THE VERDICT"); one set by hand, or by the version before, is checked again.
+  # The answer it reads is kept (FM_RP_PASS_AT_*), so the same attempt taken
+  # up below is judged from those bytes, never opened a second time.
+  FM_RP_PASS_AT_ATTEMPT='' FM_RP_PASS_AT_BYTES=''
   if [ "$(fm_fix_check_get "$state" "$id" pass_head)" = "$head" ] && fm_review_proof_pass_at "$config" "$state" "$data" "$id" "$head" "$rbytes"; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: already passed at %s\n' "$head"
@@ -898,8 +901,12 @@ _fm_fix_check_run() {
   fi
   abytes=''
   if [ -n "$recorded" ]; then
-    fm_review_proof_read "$dir/$n.answer.md" || true
-    abytes=$FM_RP_BYTES
+    if [ -n "$FM_RP_PASS_AT_ATTEMPT" ] && [ "$FM_RP_PASS_AT_ATTEMPT" = "$fc_attempt" ]; then
+      abytes=$FM_RP_PASS_AT_BYTES
+    else
+      fm_review_proof_read "$dir/$n.answer.md" || true
+      abytes=$FM_RP_BYTES
+    fi
     _fm_rp_seam_after_read
     asum=$(_fm_rp_sha256_bytes "$abytes")
   fi

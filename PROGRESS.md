@@ -254,6 +254,8 @@ Findings of review round 1 of https://github.com/jjtylr/firstmate/pull/129, numb
   Decision: the answer's own lines, not a new Bridge field, because the Bridge record holds only the reply's text, and the existing `ACCEPT` line already ties scope to the answer the same way.
   Test: `test_merge_shows_fixed_accepted_or_blocked` gets two refused rulings (an owner the answer does not state; an answer stating no terms) and its Accepted assertions are updated to the new line; the read-once and approval tests' answers now state their terms.
   Version before: no record change (the ruling's `entry=` and `reply=`/`reply_sum=` are unchanged).
+- R1.6 (session 8, written, not yet run): `fm_review_proof_pass_at` leaves the answer bytes it read and their attempt id (`FM_RP_PASS_AT_BYTES`, `FM_RP_PASS_AT_ATTEMPT`); when its pass no longer holds and the fix check takes up that same attempt (to reconcile or adopt it), it uses those bytes and never opens the answer again.
+  Test: new `test_a_retry_opens_its_answer_once` (a pass, then its findings change, then a retry at the same head: the answer file is opened once, counted through a `cat` stand-in, since `fm_review_proof_read` reads with `cat`). Its failing side is shown at the reviewed head c2d2318c, where the same retry opens it twice; b3ab34b9 read the answer by other means before item 4.
 
 ## Sessions
 

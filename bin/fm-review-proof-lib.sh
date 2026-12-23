@@ -1299,12 +1299,17 @@ _fm_rp_answer_read() {
 
 # fm_review_proof_pass_at <config> <state> <data> <id> <head> <ruling-bytes>:
 # succeed when the round's latest verdict is a verified pass at <head>, with
-# the ruling as the caller read it once; the answer is read once here.
+# the ruling as the caller read it once; the answer is read once here, and
+# left for the caller as FM_RP_PASS_AT_BYTES with its attempt id in
+# FM_RP_PASS_AT_ATTEMPT, so a caller going on with that same attempt uses
+# these bytes and never opens the answer again.
 fm_review_proof_pass_at() {
   local round a
   round=$(fm_review_proof_fc_get "$2" "$4" round)
   a=$(fm_review_proof_pass_attempt "$2" "$3" "$4" "${round:-2}" "$(_fm_rp_meta "${2%/}/$4.meta" pr)")
   _fm_rp_answer_read "$3" "$4" "$a"
+  FM_RP_PASS_AT_BYTES=$FM_RP_BYTES
+  FM_RP_PASS_AT_ATTEMPT=$([ -z "$a" ] || jq -r '.attempt // ""' <<< "$a")
   [ -z "$(_fm_rp_pass_why "$1" "$2" "$3" "$4" "$a" "$5" "$FM_RP_BYTES" "${6:-}" "$(_fm_rp_meta "${2%/}/$4.meta" pr)")" ]
 }
 
