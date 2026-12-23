@@ -13,17 +13,24 @@
 # restart all reach the same readiness check. For each route it reads the
 # requesting mate's local home (its data/secondmates.md record; a remote mate
 # is skipped and noted once) and checks every task there.
-#   Order and budget: a pass first retries the stop notices requests owe and
-#   withdraws requests whose task record is gone (no forge reads), within at
-#   most half the pass and resuming after the record it last finished
-#   (state/review-requests/.cursor-pre); it then checks the tasks that already
-#   have an open request, then every other task, each group resuming after
-#   the task the last pass stopped at (state/review-requests/.cursor). Each
-#   task gets its own budget of FM_REVIEW_REQUEST_TASK_BUDGET seconds (default
-#   8) for its forge reads, and each record and task another of
-#   FM_REVIEW_REQUEST_SEND_BUDGET seconds (default 8) for its sends; the whole
-#   pass stops starting tasks FM_REVIEW_REQUEST_SCAN_BUDGET seconds (default
-#   15, never past FM_CHECK_TIMEOUT minus 5) after it starts. Each
+#   Order and budget: a pass has a budget of B = FM_REVIEW_REQUEST_SCAN_BUDGET
+#   seconds (default 15, never past FM_CHECK_TIMEOUT minus 5). Finding newly
+#   ready builds (tasks with no open request) keeps at least half of it: the
+#   persisted side has the first B/2 seconds, the stop-notice retries and
+#   withdrawals of requests whose task record is gone (no forge reads) at most
+#   B/4 of them and the tasks with an open request the rest; discovery runs
+#   from then to the end of the pass, and what it leaves goes back to the
+#   tasks with an open request (with no newly ready candidates, they have the
+#   whole pass). The retries and each side resume after their own cursor
+#   (state/review-requests/.cursor-pre, .cursor-open and .cursor-new; a
+#   cursor naming a task that is gone resumes at the next one that exists, in
+#   stable order), and the cursor moves past every task whatever its check
+#   did. Each task gets FM_REVIEW_REQUEST_TASK_BUDGET seconds (default 8) for
+#   its forge reads and FM_REVIEW_REQUEST_SEND_BUDGET seconds (default 8) for
+#   its sends, both cut at its side's end. Discovery always starts at least
+#   one task per pass, so every newly ready build is checked within N passes
+#   for N builds without an open request, and within one pass when their
+#   checks fit in half the budget. Each
 #   task runs on its own, so one damaged record or failed read stops only that
 #   task; a failed forge read, a failed task, a damaged number in a record and
 #   a scan that stops early are each reported once in a check wake.
@@ -137,6 +144,9 @@ RR_DIR=$(fm_rr_dir "$STATE")
 RR_DELIVER=off
 RR_REFUSED=''
 RR_TASK_DEADLINE=0
+RR_PASS_DEADLINE=0
+RR_PASS_BUDGET=0
+RR_CHECKED=' '
 num_or() {  # <value> <default>
   case "$1" in ''|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac
 }
@@ -744,6 +754,10 @@ EOF_RECS
 rr_process_task() {  # <requester> <reviewer> <repo> <review> <guard> <login> <rvhome> <rstate> <task> <deadline>
   local requester=$1 reviewer=$2 repo=$3 review=$4 guard=$5 login=$6 rvhome=$7 rstate=$8 task=$9 deadline=${10}
   local key='' rec now
+  # Test seam: a check that raises, for the cursor and report tests.
+  if [ "${FM_TEST_SEAM:-}" = 1 ] && [ "${FM_REVIEW_REQUEST_RAISE_TASK:-}" = "$9" ]; then
+    exit 3
+  fi
   now=$(date +%s)
   RR_TASK_DEADLINE=$((now + TASK_BUDGET))
   [ "$RR_TASK_DEADLINE" -le "$deadline" ] || RR_TASK_DEADLINE=$deadline
@@ -853,7 +867,7 @@ rr_prepass_one() {  # <record>
 }
 
 rr_scan() {
-  local rc=0 start deadline pre_deadline pre_cut=0 now budget requester reviewer repo review guard login rec home rvhome line task cursor
+  local rc=0 start deadline other_deadline pre_deadline pre_cut=0 now budget requester reviewer repo review guard login rec home rvhome line task cursor
   local first='' rest='' n=0 entry
   fm_rr_route_parse "$CONFIG/review-route" || rc=$?
   [ "$rc" -ne 1 ] || return 0
@@ -879,10 +893,18 @@ rr_scan() {
   start=$(date +%s)
   deadline=$((start + budget))
   RR_PASS_START=$start$$
+  RR_PASS_DEADLINE=$deadline
+  RR_PASS_BUDGET=$budget
+  # Shares of the pass (see the header's Order and budget): finding newly
+  # ready builds keeps at least half; the persisted side (stop-notice retries,
+  # then tasks with an open request) has the first half, the retries at most
+  # a quarter of the pass.
+  other_deadline=$((start + budget / 2))
   # No forge reads: stop notices still owed, and requests whose task is gone.
-  # This part has at most half the pass, each record its own task budget,
-  # and it resumes after the record it last finished.
-  pre_deadline=$((start + (budget + 1) / 2))
+  # Each record has its own send budget, and the retries resume after the
+  # record they last finished.
+  pre_deadline=$((start + budget / 4))
+  [ "$pre_deadline" -gt "$start" ] || pre_deadline=$other_deadline
   cursor=$(cat "$RR_DIR/.cursor-pre" 2>/dev/null || true)
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
@@ -940,14 +962,36 @@ EOF_RECS
   done <<EOF_ROUTES
 $FM_RR_ROUTES
 EOF_ROUTES
-  cursor=$(cat "$RR_DIR/.cursor" 2>/dev/null || true)
+  [ -n "$rest" ] || other_deadline=$deadline
+  RR_CHECKED=' '
+  # The persisted side to its share, then discovery to the end of the pass,
+  # then whatever discovery left back to the persisted side.
+  rr_scan_side open "$first" "$other_deadline" || true
+  rr_scan_side new "$rest" "$deadline" || true
+  rr_scan_side open "$first" "$deadline" || true
+}
+
+# Check one side's tasks (open: tasks with an open request; new: the rest) in
+# stable order, resuming after the side's cursor (state/review-requests/
+# .cursor-<side>; a cursor naming a task that is gone resumes at the next one
+# that exists), until <side-deadline>. Every task's own reads and sends stop
+# at that deadline. The cursor moves past each task whatever its check did
+# (passed, failed, blocked to its timeout, or raised), and a raised check is
+# reported once. A task already checked in this pass is not checked again.
+# Returns 1 when the side was cut before it checked every task.
+rr_scan_side() {  # open|new <entries> <side-deadline>
+  local side=$1 entries=$2 sdeadline=$3 cursor n requester task line reviewer repo review guard login rvhome home rc
+  [ -n "$entries" ] || return 0
+  cursor=$(cat "$RR_DIR/.cursor-$side" 2>/dev/null || true)
   while read -r n requester task; do
     [ -n "$n" ] || continue
-    [ "$(date +%s)" -lt "$deadline" ] || {
-      rr_notice_once scan-cut "cut" \
-        "the scan reached its ${budget}s budget before checking every task; it resumes from there next sweep" || true
-      return 0
-    }
+    case "$RR_CHECKED" in *" $n/$requester/$task "*) continue ;; esac
+    if [ "$(date +%s)" -ge "$sdeadline" ]; then
+      [ "$sdeadline" -lt "$RR_PASS_DEADLINE" ] || rr_notice_once "scan-cut-$side" "cut" \
+        "the scan reached its ${RR_PASS_BUDGET}s budget before checking every $([ "$side" = new ] && echo 'task without an open request' || echo 'task with an open request'); it resumes from there next sweep" || true
+      return 1
+    fi
+    RR_CHECKED="$RR_CHECKED$n/$requester/$task "
     line=$(printf '%s' "$FM_RR_ROUTES" | sed -n "${n}p")
     read -r requester reviewer repo review guard login <<EOF_LINE
 $line
@@ -955,19 +999,21 @@ EOF_LINE
     rvhome=$(fm_rr_mate_home "$FM_HOME" "$reviewer") || continue
     home=$(fm_rr_mate_home "$FM_HOME" "$requester") || continue
     rc=0
-    ( rr_process_task "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$rvhome" "$home/state" "$task" "$deadline" ) || rc=$?
+    if [ -f "$home/state/$task.meta" ]; then
+      ( rr_process_task "$requester" "$reviewer" "$repo" "$review" "$guard" "$login" "$rvhome" "$home/state" "$task" "$sdeadline" ) || rc=$?
+    fi
     if [ "$rc" -ne 0 ]; then
       rr_notice_once "task-failed-$requester-$task" "$rc" \
         "checking task $task of $requester stopped with exit $rc; the other tasks were still checked" || true
     else
       rr_notice_clear "task-failed-$requester-$task"
     fi
-    rr_cursor_put "$RR_DIR/.cursor" "$n $requester $task"
+    rr_cursor_put "$RR_DIR/.cursor-$side" "$n $requester $task"
   done <<EOF_TASKS
-$(printf '%s' "$first" | rr_rotate "$cursor")
-$(printf '%s' "$rest" | rr_rotate "$cursor")
+$(printf '%s' "$entries" | rr_rotate "$cursor")
 EOF_TASKS
-  rr_notice_clear scan-cut
+  [ "$sdeadline" -lt "$RR_PASS_DEADLINE" ] || rr_notice_clear "scan-cut-$side"
+  return 0
 }
 
 rr_scan_exit() {  # <status>

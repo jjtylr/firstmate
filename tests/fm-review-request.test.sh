@@ -360,7 +360,7 @@ test_scan_budget_and_isolation() {
   printf 'deliver off\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
     > "$c/main/config/review-route"
   scan "$c" || fail "scan failed"
-  [ "$(cat "$c/main/state/review-requests/.cursor")" = "1 ui t2" ] || fail "the cursor does not name the last task checked"
+  [ "$(cat "$c/main/state/review-requests/.cursor-new")" = "1 ui t2" ] || fail "the cursor does not name the last task checked"
 
   # A send that hangs costs only its own record or task, within the pass.
   c=$(make_case hanging-send)
@@ -1015,6 +1015,63 @@ test_review_owed_until_guard_passes() {
   pass "a review is owed until the guard passes or a current mark lands, and an unreadable guard or required-checks read leaves the request open"
 }
 
+# Ruling 41925 R4: each pass has a stated budget, and finding newly ready
+# builds keeps at least half of it with its own cursor, so open requests that
+# would fill every pass never starve discovery. Each side's cursor moves on
+# whether a check passes, fails, blocks to its timeout or raises; a task that
+# is gone is skipped, a stale cursor resumes at the next task that exists, and
+# each failure is reported once.
+test_discovery_keeps_its_share() {
+  local c i head n rec out
+  c=$(make_case share)
+  for i in 2 3 4; do
+    head=$(printf '%040d' "$i")
+    ready_task "$c" "t$i" "https://github.com/acme/app/pull/1$i" "$head"
+    pr_json OPEN false "$head" > "$c/forge/pr-1$i.json"
+  done
+  for i in 1 2 3; do
+    [ "$(records "$c" | wc -l | tr -d ' ')" = 4 ] && break
+    scan "$c" FM_CHECK_TIMEOUT=60 FM_REVIEW_REQUEST_SCAN_BUDGET=50 || fail "scan failed"
+  done
+  [ "$(records "$c" | wc -l | tr -d ' ')" = 4 ] || fail "the four open requests were not made"
+  # Every open request's lookup now blocks to its timeout, enough to fill the pass.
+  : > "$c/forge/slow-7"
+  for i in 2 3 4; do : > "$c/forge/slow-1$i"; done
+  head=$(printf '%040d' 9)
+  ready_task "$c" t9 https://github.com/acme/app/pull/19 "$head"
+  pr_json OPEN false "$head" > "$c/forge/pr-19.json"
+  scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=3 FM_REVIEW_REQUEST_SCAN_BUDGET=8 || fail "scan failed"
+  n=$(records "$c" | while read -r rec; do field "$rec" pr_number; done | grep -c '^19$' || true)
+  [ "$n" = 1 ] || fail "open requests filling the pass starved the newly ready build"
+  [ -s "$c/main/state/review-requests/.cursor-open" ] || fail "the open side kept no cursor"
+  out=$(cat "$c/main/state/review-requests/.cursor-open")
+  scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=3 FM_REVIEW_REQUEST_SCAN_BUDGET=8 || fail "scan failed"
+  [ "$(cat "$c/main/state/review-requests/.cursor-open")" != "$out" ] || fail "the open side's cursor did not move past a check that blocked"
+
+  # A check that raises: reported once, and the cursor moves past it.
+  c=$(make_case share-raise)
+  ready_task "$c" t2 https://github.com/acme/app/pull/12 "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-12.json"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_RAISE_TASK=t1 || fail "scan failed"
+  scan "$c" FM_TEST_SEAM=1 FM_REVIEW_REQUEST_RAISE_TASK=t1 || fail "scan failed"
+  [ "$(grep -c 'checking task t1 of ui stopped with exit 3' "$c/main/state/.wake-queue")" = 1 ] || fail "a raised check was not reported exactly once"
+  [ "$(records "$c" | wc -l | tr -d ' ')" = 1 ] || fail "a raised check stopped the other task"
+
+  # A stale cursor names a task that is gone: the pass resumes at the next task that exists.
+  c=$(make_case share-stale)
+  printf 'deliver off\nroute requester=ui reviewer=rv repo=github.com/acme/app review=acme/review guard=review-guard login=review-bot\n' \
+    > "$c/main/config/review-route"
+  ready_task "$c" t2 https://github.com/acme/app/pull/12 "$HEAD_B"
+  pr_json OPEN false "$HEAD_B" > "$c/forge/pr-12.json"
+  printf '1 ui t15\n' > "$c/main/state/review-requests/.cursor-new" 2>/dev/null || { mkdir -p "$c/main/state/review-requests"; printf '1 ui t15\n' > "$c/main/state/review-requests/.cursor-new"; }
+  : > "$c/forge/gh.log"
+  scan "$c" || fail "scan failed"
+  [ "$(grep '^pr view' "$c/forge/gh.log" | head -1)" = "pr view https://github.com/acme/app/pull/12 --json state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup" ] \
+    || fail "a stale cursor did not resume at the next task that exists: $(grep '^pr view' "$c/forge/gh.log" | head -1)"
+  [ "$(records "$c" | wc -l | tr -d ' ')" = 2 ] || fail "a stale cursor lost a task"
+  pass "discovery keeps at least half of every pass with its own cursor, and each cursor moves on past a failed, blocked or raised check"
+}
+
 fm_test_run \
   test_watcher_sweep_runs_the_scan \
   test_ready_sweep_creates_one_request \
@@ -1038,4 +1095,5 @@ fm_test_run \
   test_route_config_refused \
   test_route_change_ends_request \
   test_url_start_checks_every_claim \
-  test_review_owed_until_guard_passes
+  test_review_owed_until_guard_passes \
+  test_discovery_keeps_its_share
