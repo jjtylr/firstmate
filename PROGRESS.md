@@ -15,7 +15,7 @@ Nothing that passed on PR 128 or PR 132 counts here until it passes on this bran
 - [x] 3. Interrupt and replay finish once, by report id; old and new paths compared (spec item 3)
 - [x] 4. Reservation records are append-only; a late save under a superseded or retired reservation binds nothing (plan part 4)
 - [x] 5. A republish keeps the grant token only when byte-identical (plan part 5, the check's third finding)
-- [ ] 6. Rollback: main reads a home holding id-tagged outcome rows and the append-only reservation records (plan, Tests)
+- [x] 6. Rollback: main reads a home holding id-tagged outcome rows and the append-only reservation records (plan, Tests)
 
 Items 2-5 are tangled through one index and one grant record: build them in the order 2, 3, 4, 5, and each later item may adjust code the earlier one wrote, rerunning the earlier item's tests.
 Item 1 is independent of them; item 6 runs last because it reads the final record formats.
@@ -330,6 +330,14 @@ Item 5, as built (session 7, claude-opus-5-5):
 Test: that case, run once against main at a8dae9ef (or the main merged before delivery).
 Risk: data (a record main cannot read would stall its outcome store after `fm-version.sh back`).
 
+Item 6, as built (session 8):
+- Two cases in `tests/fm-wake-report-id.test.sh`; each says `# SKIP` when `FM_TEST_PREVIOUS_BIN` is unset, so the suite still runs without a previous tree.
+  `test_previous_version_reads_this_versions_records`: this branch's own scripts write, in one throwaway home, an id-tagged outcome row with its saved and cover lines, a reservation retired by a release, one superseded by an unscoped republish, an acted line, the row-task record, and a `[closes=own]` done beside a supervisor's open `pending-reply-` decision (this branch's fold keeps that decision open). Main's scripts then: `fm-branch-outcome.sh list`, `unread`, `present` and `lookup --seqs 1` all show the `[report=<id>]` tag; `processed-init` succeeds; main appends its own outcome (seq 2) to the store holding the tagged row; main's branch drain runs under this branch's live grant and presents its rows; main refuses this branch's `--grant ... --report ...` acknowledgement with exit 2 and consumes nothing; main's grant `publish`, `release`, `activate`, `publish`, `deactivate` all run; main's own drain presents all three rows and its printed acknowledgement consumes them; main's status fold reads the `[closes=own]` line as the latest, terminal `done` and, by its own older meaning, leaves no decision open; the report index is byte-identical afterwards (main never reads or rewrites it).
+  `test_this_version_runs_on_a_home_the_previous_version_left`: forward again, this branch activates, publishes, reports, drains (alert shown `REPORTED`) and acknowledges by id on the home main just left (stale row-task record and index lines, main's untagged outcome row), and on a home only main ever ran (no index, no row-task record).
+- Decision: a stale row-task record main leaves behind (main's release removes only the rows file) is not cleaned by this branch outside activate. Reason: every host and Pi start runs activate, which removes it before anything publishes, and the forward case proves that path; a reservation made before the rollback cannot save afterwards because the live token changes with the owner generation.
+- What failed first: run 1 failed on the test's own assertion (expected a trailing space after `open=`); run 2 failed because the forward case did not write the host's turn record the report command requires. Both were test fixes; no script changed.
+- Tests (Stojack, bash 5.3.20, previous tree `git archive origin/main bin` at a8dae9ef, runner `data/ripplez-1269-report-id/s8/run.sh`, log `s8/item6-run3.log` in the firstmate home): both cases pass.
+
 ### Delivery (after items 1-6 pass)
 
 - Before the pull request: `git merge origin/main` (if PR 133 has landed, re-check the five `FM_TASK_LAUNCH` lines in `bin/fm-spawn.sh` after the merge); resolve keeping both sides' meaning; stop with `needs-decision [on=architect]` if a conflict touches the files other builds own.
@@ -398,7 +406,8 @@ Rerun at the final head if code changes after this.
 - Session 5 (claude-opus-5-5 medium): closed quick-check gaps G1-G4 in item 1; built item 3; it passes (see "Item 3, as built").
 - Session 6 (claude-opus-5-5 medium): closed quick-check gaps G5-G8 in item 2; built item 4; it passes (see "Item 4, as built").
 - Session 7 (claude-opus-5-5 medium): closed quick-check gaps G9-G11 in item 3; built item 5; it passes (see "Item 5, as built").
+- Session 8 (claude-opus-5-5 medium): built item 6; it passes (see "Item 6, as built").
 
 ## Last good commit
 
-The commit carrying this line: items 1-5 pass, quick-check gaps G1-G11 closed; item 6 unchecked.
+The commit carrying this line: items 1-6 pass, quick-check gaps G1-G11 closed; next is Delivery.

@@ -359,10 +359,199 @@ test_retired_record_is_still_in_the_index() {
   pass "a retired reservation keeps its reserve line byte for byte, gains a retired line, and saves nothing"
 }
 
+# Rollback (AGENTS.md "How we work": a version leaves the home's records
+# readable by the version before it). FM_TEST_PREVIOUS_BIN names the bin/ of
+# the previous version (for example `git archive origin/main bin` unpacked);
+# unset, these cases say they were skipped.
+PREV=${FM_TEST_PREVIOUS_BIN:-}
+
+as_prev() {  # <dir> <script> [args...]: a previous-version script, as main
+  local dir=$1 script=$2
+  shift 2
+  FM_STATE_OVERRIDE="$dir/state" FM_HOME="$dir" "$PREV/$script" "$@"
+}
+
+file_sum() { if [ -f "$1" ]; then cksum < "$1"; else echo absent; fi; }
+
+# This version's status command for task alpha, bound to its launch.
+task_status() {  # <dir> <verb> <note>
+  FM_TASK_ID=alpha FM_TASK_LAUNCH=s1790000000.111.222 FM_HOME="$1" \
+    "$BIN/fm-task-status.sh" "$1/state/alpha.status" "$1/config" "$2" -- "$3"
+}
+
+prev_status_view() {  # <bin> <status-file>: open decision keys, then the latest verb and terminal
+  bash -c '. "$1/fm-classify-lib.sh"
+    printf "open=%s\n" "$(status_open_decisions "$2" ship | cut -f1 | tr "\n" " ")"
+    l=$(last_status_line "$2"); printf "latest=%s" "$(status_line_verb "$l")"; status_is_terminal_verb "$l" && printf " terminal"; echo' \
+    _ "$1" "$2"
+}
+
+# Every record this version adds or changes, written by this version's own
+# scripts in one home: an id-tagged outcome row and its saved and cover lines,
+# a reservation retired by a release, one superseded by a republish with
+# another scope, an acted line, the row-task record, and a [closes=own]
+# completion beside a supervisor's open decision. Then the previous version
+# runs on that home: every outcome-store read, an append, the branch drain and
+# grant life cycle, main's drain and acknowledgement, and the status fold. It
+# refuses this version's acknowledgement as a usage error that consumes
+# nothing, and it never rewrites the report index.
+test_previous_version_reads_this_versions_records() {
+  [ -n "$PREV" ] || { pass "previous version reads this version's records # SKIP FM_TEST_PREVIOUS_BIN unset"; return 0; }
+  local dir id_a token1 token2 id_r id_s out rc index_sum view ack seq_main sub
+  dir=$(make_case rollback)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
+  mkdir -p "$dir/config"
+  printf 'kind=ship\nspawn_gen=s1790000000.111.222\n' > "$dir/state/alpha.meta"
+
+  grant_turn "$dir" g1
+  report "$dir" a 1 "alpha is healthy" || fail "report A failed: $(cat "$dir/report-a.out")"
+  id_a=$(id_of "$dir" a)
+  [ -n "$id_a" ] || fail "report A printed no report id: $(cat "$dir/report-a.out")"
+  token1=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g1) || fail "fixture: no token"
+  id_r=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token1" --task alpha --actor branch --launch g1.1 2) \
+    || fail "fixture: reserve on row 2 failed"
+  id_r=${id_r%% *}
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" acted alpha steer || fail "fixture: acted failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "fixture: activate g2 failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 2=alpha 3=beta || fail "fixture: publish g2 failed"
+  token2=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g2) || fail "fixture: no token g2"
+  id_s=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$token2" --task alpha --actor branch --launch g2.1 2) \
+    || fail "fixture: reserve under g2 failed"
+  id_s=${id_s%% *}
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 --unscoped 2 3 || fail "fixture: republish g2 failed"
+  token2=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g2) || fail "fixture: no token after the republish"
+  task_status "$dir" working "setup done" >/dev/null || fail "fixture: working status refused"
+  printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n' >> "$dir/state/alpha.status"
+  task_status "$dir" done "PR https://example.invalid/pr/1" >/dev/null || fail "fixture: done status refused"
+
+  # The home holds every new record.
+  [ "$(index_kind "$dir" reserve | wc -l | tr -d ' ')" = 3 ] || fail "expected three reservations: $(cat "$dir/state/.wake-report-index")"
+  [ "$(index_kind "$dir" saved | cut -f3)" = "$id_a" ] || fail "report A has no saved line"
+  [ "$(index_kind "$dir" cover | cut -f3)" = "$id_a" ] || fail "report A has no cover line"
+  [ "$(index_kind "$dir" retired | cut -f3,4)" = "$id_r	released" ] || fail "the release retired nothing"
+  [ "$(index_kind "$dir" superseded | cut -f3)" = "$id_s" ] || fail "the republish superseded nothing"
+  [ -n "$(index_kind "$dir" acted)" ] || fail "no acted line"
+  head -n 1 "$dir/state/.branch-eligible-row-tasks" | grep -q '^fm-branch-grant-tasks-v1	0	' || fail "no unscoped row-task record"
+  grep -q "\[report=$id_a\]\"" "$dir/state/branch-outcomes.jsonl" || fail "the outcome row carries no report tag"
+  tail -n 1 "$dir/state/alpha.status" | grep -q '^done \[closes=own\] \[at=' || fail "no [closes=own] completion"
+  view=$(prev_status_view "$BIN" "$dir/state/alpha.status")
+  assert_contains "$view" "open=pending-reply-r1 " "this version keeps the supervisor's decision open after the completion"
+  index_sum=$(file_sum "$dir/state/.wake-report-index")
+
+  # The previous version reads the outcome store, tag and all.
+  for sub in list unread present "lookup --seqs 1"; do
+    # shellcheck disable=SC2086 # The subcommand and its arguments.
+    out=$(as_prev "$dir" fm-branch-outcome.sh $sub 2>&1) || fail "the previous version's outcome $sub failed: $out"
+    assert_contains "$out" "[report=$id_a]" "the previous version's outcome $sub must show the tagged row"
+  done
+  out=$(as_prev "$dir" fm-branch-outcome.sh processed-init 2>&1) || fail "the previous version's processed-init failed: $out"
+  seq_main=$(as_prev "$dir" fm-branch-outcome.sh append --task alpha --verdict routine --summary "after the rollback" 2>&1) \
+    || fail "the previous version could not append to a store holding a tagged row: $seq_main"
+  [ "$seq_main" = 2 ] || fail "the previous version's append got seq '$seq_main', expected 2"
+
+  # Its branch drain runs under this version's grant; this version's
+  # acknowledgement is a usage error to it and consumes nothing.
+  as_branch "$dir" g2 "$PREV/fm-wake-drain.sh" > "$dir/prev-branch.out" 2> "$dir/prev-branch.err" \
+    || fail "the previous version's branch drain failed: $(cat "$dir/prev-branch.err")"
+  assert_contains "$(cat "$dir/prev-branch.out")" "signal: beta" "the previous version's branch drain must present the granted rows"
+  ack=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/prev-branch.err")
+  [ -n "$ack" ] || fail "the previous version's branch drain printed no acknowledgement: $(cat "$dir/prev-branch.err")"
+  rc=0
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  as_branch "$dir" g2 "$PREV/fm-wake-drain.sh" --grant "$token2" --report "$id_a" $ack > /dev/null 2> "$dir/prev-ack.err" || rc=$?
+  expect_code 2 "$rc" "the previous version must refuse this version's acknowledgement as a usage error: $(cat "$dir/prev-ack.err")"
+  [ "$(queued "$dir")" = "1 2 3" ] || fail "the refused acknowledgement consumed rows: '$(queued "$dir")'"
+
+  # Its grant life cycle runs over the row-task record and the index.
+  as_prev "$dir" fm-wake-grant.sh publish g2 2 3 || fail "the previous version's publish of the live rows failed"
+  as_prev "$dir" fm-wake-grant.sh release g2 || fail "the previous version's release failed"
+  as_prev "$dir" fm-wake-grant.sh activate "$$" g3 || fail "the previous version's activate failed"
+  as_prev "$dir" fm-wake-grant.sh publish g3 1 || fail "the previous version's publish failed"
+  as_prev "$dir" fm-wake-grant.sh deactivate "$$" g3 || fail "the previous version's deactivate failed"
+
+  # Its main drain presents every row and its acknowledgement consumes them.
+  as_prev "$dir" fm-wake-drain.sh > "$dir/prev-main.out" 2> "$dir/prev-main.err" \
+    || fail "the previous version's main drain failed: $(cat "$dir/prev-main.err")"
+  out=$(cat "$dir/prev-main.out")
+  assert_contains "$out" "signal: alpha" "the previous version's main drain must present row 1"
+  assert_contains "$out" "stale: fm-alpha" "the previous version's main drain must present row 2"
+  assert_contains "$out" "signal: beta" "the previous version's main drain must present row 3"
+  ack=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/prev-main.err")
+  [ -n "$ack" ] || fail "the previous version's main drain printed no acknowledgement: $(cat "$dir/prev-main.err")"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  as_prev "$dir" fm-wake-drain.sh $ack 2> "$dir/prev-main-ack.err" || fail "the previous version's main acknowledgement failed: $(cat "$dir/prev-main-ack.err")"
+  [ -z "$(queued "$dir")" ] || fail "the previous version's main acknowledgement left rows: '$(queued "$dir")'"
+
+  # Its status fold reads the [closes=own] completion as done, terminal.
+  view=$(prev_status_view "$PREV" "$dir/state/alpha.status")
+  assert_contains "$view" "latest=done terminal" "the previous version must read the [closes=own] line as the latest, terminal event"
+  [ "$(printf '%s\n' "$view" | sed -n 1p)" = "open=" ] \
+    || fail "the previous version keeps its own meaning, a completion closes every decision: $view"
+
+  [ "$(file_sum "$dir/state/.wake-report-index")" = "$index_sum" ] || fail "the previous version changed the report index"
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected the tagged outcome and the previous version's own, got $(store_rows "$dir")"
+  cp -R "$dir" "$TMP_ROOT/rollback-left" || fail "fixture: could not keep the home the previous version left"
+  pass "the previous version reads and runs on a home holding id-tagged outcomes, the report index and the row-task record"
+}
+
+# Forward again: this version on the home the previous version left (a stale
+# row-task record and index lines from before, an untagged outcome row), and
+# on a home only the previous version ever ran (no index, no row-task record).
+# Each activates, publishes, reports and acknowledges as on a fresh home.
+forward_round() {  # <dir> <seq> <summary>
+  local dir=$1 row=$2 id token
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g9 || fail "this version's activate failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g9 "$row=alpha" || fail "this version's publish failed"
+  token=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g9) || fail "this version's grant has no token"
+  printf 'turn=g9.1\nrows=%s\ntasks=alpha\nunscoped=0\nwake=fixture wake\nposture=attended\ngeneration=g9\ngrant=%s\n' \
+    "$row" "$token" > "$dir/state/.supervision-host-turn"
+  as_branch "$dir" g9 "$REPORT" --task alpha --verdict routine --summary "$3" --rows "$row" > "$dir/report-f.out" 2>&1 \
+    || fail "this version's report failed: $(cat "$dir/report-f.out")"
+  id=$(id_of "$dir" f)
+  [ -n "$id" ] || fail "this version's report printed no id: $(cat "$dir/report-f.out")"
+  as_branch "$dir" g9 "$DRAIN" > "$dir/fwd.out" 2> "$dir/fwd.err" || fail "this version's drain failed: $(cat "$dir/fwd.err")"
+  assert_contains "$(cat "$dir/fwd.out")" "REPORTED: row $row" "this version's drain must show the alert answered by its report"
+  ACK_ARGS=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$dir/fwd.err")
+  [ -n "$ACK_ARGS" ] || fail "this version's drain printed no acknowledgement: $(cat "$dir/fwd.err")"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  as_branch "$dir" g9 "$DRAIN" $ACK_ARGS > /dev/null 2> "$dir/fwd-ack.err" || fail "this version's acknowledgement failed: $(cat "$dir/fwd-ack.err")"
+  [ -z "$(queued "$dir")" ] || fail "this version's acknowledgement left rows: '$(queued "$dir")'"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" deactivate "$$" g9 || fail "this version's deactivate failed"
+}
+
+test_this_version_runs_on_a_home_the_previous_version_left() {
+  [ -n "$PREV" ] || { pass "this version runs on a home the previous version left # SKIP FM_TEST_PREVIOUS_BIN unset"; return 0; }
+  local dir seq
+  dir="$TMP_ROOT/rollback-left"
+  [ -d "$dir" ] || fail "fixture: the rollback case left no home"
+  append_wake "$dir/state" signal alpha.status "signal: alpha again" || fail "append failed"
+  seq=$(awk -F '\t' 'END { print $2 }' "$dir/state/.wake-queue")
+  forward_round "$dir" "$seq" "alpha is healthy again"
+  [ "$(store_rows "$dir")" = 3 ] || fail "expected one more outcome, got $(store_rows "$dir")"
+
+  dir=$(make_case prev-only)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  as_prev "$dir" fm-wake-grant.sh activate "$$" g1 || fail "the previous version's activate failed"
+  as_prev "$dir" fm-wake-grant.sh publish g1 1 || fail "the previous version's publish failed"
+  as_prev "$dir" fm-wake-grant.sh deactivate "$$" g1 || fail "the previous version's deactivate failed"
+  as_prev "$dir" fm-branch-outcome.sh append --task alpha --verdict routine --summary "before the upgrade" > /dev/null \
+    || fail "the previous version's append failed"
+  [ ! -e "$dir/state/.wake-report-index" ] && [ ! -e "$dir/state/.branch-eligible-row-tasks" ] \
+    || fail "fixture: the previous version wrote a record of this version"
+  forward_round "$dir" 1 "alpha is healthy"
+  [ "$(store_rows "$dir")" = 2 ] || fail "expected one more outcome, got $(store_rows "$dir")"
+  pass "this version activates, publishes, reports and acknowledges on a home the previous version left"
+}
+
 fm_test_run \
   test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued \
   test_first_report_saved_before_the_third_reserves_covers_its_own_alert_once \
   test_delayed_report_binds_nothing_to_the_replacement_alert \
   test_delayed_report_without_a_replacement_covers_its_own_alert \
   test_save_after_retirement_is_kept_and_covers_nothing \
-  test_retired_record_is_still_in_the_index
+  test_retired_record_is_still_in_the_index \
+  test_previous_version_reads_this_versions_records \
+  test_this_version_runs_on_a_home_the_previous_version_left
