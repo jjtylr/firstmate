@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# tests/fm-task-status.test.sh - a ship or scout worker's short status command
+# (bin/fm-task-status.sh), driven in a temporary home with a synthetic task
+# record: what it writes, what it refuses (nothing written), its decision
+# rules, recovery when a notification fails after the append, that its line
+# reads exactly like the line the older recipe writes, and that the command a
+# generated ship or scout brief renders works as written.
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+TMP_ROOT=$(fm_test_tmproot fm-task-status)
+CMD="$ROOT/bin/fm-task-status.sh"
+GEN=s1790000000.111.222
+
+# make_home <name> <task> [kind] -> echoes the home; a task record with one launch.
+make_home() {
+  local home="$TMP_ROOT/$1"
+  mkdir -p "$home/state" "$home/config" "$home/data"
+  fm_write_meta "$home/state/$2.meta" "kind=${3:-ship}" "spawn_gen=$GEN"
+  printf '%s\n' "$home"
+}
+
+# as_worker <home> <task> <launch> <verb> [args...]: run the command as that
+# task's launch would, with only the environment a spawn gives a worker.
+as_worker() {
+  local home=$1 task=$2 launch=$3
+  shift 3
+  env -u FM_CLASSIFY_PAUSED_VERB -u FM_CLASSIFY_RESOLVE_VERB \
+    FM_TASK_ID="$task" FM_TASK_LAUNCH="$launch" FM_HOME="$home" \
+    "$CMD" "$home/state/$task.status" "$home/config" "$@"
+}
+
+line_count() {  # <file>
+  if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else printf 0; fi
+}
+
+open_keys() {  # <status-file> <kind>
+  bash -c '. "$1"; status_open_decisions "$2" "$3" | cut -f1 | tr "\n" " "' _ \
+    "$ROOT/bin/fm-classify-lib.sh" "$1" "$2"
+}
+
+test_writes_one_stamped_line() {
+  local home f out rc before after epoch
+  home=$(make_home write t1)
+  f="$home/state/t1.status"
+  before=$(date +%s)
+  out=$(as_worker "$home" t1 "$GEN" working -- "setup done" 2>&1); rc=$?
+  after=$(date +%s)
+  expect_code 0 "$rc" "a valid working status should be recorded (output: $out)"
+  [ "$(line_count "$f")" = 1 ] || fail "a valid status must append exactly one line"
+  epoch=$(bash -c '. "$1"; status_line_at_epoch "$(cat "$2")"' _ "$ROOT/bin/fm-classify-lib.sh" "$f")
+  [ "$epoch" -ge "$before" ] && [ "$epoch" -le "$after" ] \
+    || fail "the command must stamp the time itself (got '$epoch')"
+  grep -qx "working \[at=$epoch\]: setup done" "$f" || fail "unexpected line: $(cat "$f")"
+
+  as_worker "$home" t1 "$GEN" paused --on job --wait job --until 2030-01-02T03:04Z "tests running" >/dev/null \
+    || fail "a paused line with its tags should be recorded"
+  tail -n 1 "$f" | grep -Eq '^paused \[on=job\] \[wait=job\] \[at=[0-9]+\]: tests running until 2030-01-02T03:04Z$' \
+    || fail "paused line not in the recipe's shape: $(tail -n 1 "$f")"
+  bash -c '. "$1"; status_is_job_wait "$2" && [ "$(status_line_on "$2")" = job ] && status_paused_until "$2" >/dev/null' _ \
+    "$ROOT/bin/fm-classify-lib.sh" "$(tail -n 1 "$f")" \
+    || fail "the classify lib must read the wait, on tag, and until time back"
+  pass "fm-task-status.sh: writes one line, stamped by firstmate, in the recipe's shape"
+}
+
+test_refuses_another_task_or_stale_launch() {
+  local home f out rc
+  home=$(make_home bind t1)
+  make_home bind t2 >/dev/null
+  f="$home/state/t1.status"
+
+  out=$(env FM_TASK_ID=t2 FM_TASK_LAUNCH="$GEN" "$CMD" "$f" "$home/config" working -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "another task's launch must be refused"
+  assert_contains "$out" "not 't1'" "refusal should name the task mismatch"
+
+  out=$(env -u FM_TASK_ID FM_TASK_LAUNCH="$GEN" "$CMD" "$f" "$home/config" working -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "a shell outside any launch must be refused"
+
+  out=$(as_worker "$home" t1 s1780000000.1.1 working -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "an earlier launch of the same task must be refused"
+  assert_contains "$out" "earlier launch" "refusal should say the launch is stale"
+
+  out=$(env -u FM_TASK_LAUNCH FM_TASK_ID=t1 "$CMD" "$f" "$home/config" blocked -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "a launch with no launch token must be refused"
+  assert_contains "$out" "echo \"blocked [at=\$(date +%s)]: <note>\" >>" \
+    "a launch from an earlier version must be told the plain append it can still use"
+
+  fm_write_meta "$home/state/t1.meta" kind=ship "spawn_gen=$GEN" "spawn_gen=$GEN"
+  out=$(as_worker "$home" t1 "$GEN" working -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "a task record with two launches must be refused"
+  rm -f "$home/state/t1.meta"
+  out=$(as_worker "$home" t1 "$GEN" working -- "x" 2>&1); rc=$?
+  expect_code 3 "$rc" "a task with no record must be refused"
+
+  [ "$(line_count "$f")" = 0 ] || fail "a refused binding must write nothing: $(cat "$f")"
+  pass "fm-task-status.sh: refuses another task, an earlier launch, and an unbound shell"
+}
+
+test_refuses_injection_and_bad_tags() {
+  local home f case_args rc
+  home=$(make_home validate t1)
+  f="$home/state/t1.status"
+  while IFS='|' read -r label a b c d; do
+    [ -n "$label" ] || continue
+    set -- "$a"
+    [ -z "$b" ] || set -- "$@" "$b"
+    [ -z "$c" ] || set -- "$@" "$c"
+    [ -z "$d" ] || set -- "$@" "$d"
+    as_worker "$home" t1 "$GEN" "$@" >/dev/null 2>&1; rc=$?
+    expect_code 2 "$rc" "$label must be refused"
+  done <<'CASES'
+unknown state|finished|--|note||
+captain-held is not a worker state|captain-held|--|note||
+bad on value|blocked|--on|someone|note|
+on on working|working|--on|job|note|
+wait on working|working|--wait|job|note|
+wait other than job|paused|--wait|later|note|
+until on blocked|blocked|--until|2030-01-02T03:04Z|note|
+malformed until|paused|--until|2030-01-02 03:04|note|
+key on working|working|--key|k1|note|
+bad key slug|blocked|--key|a b|note|
+reserved key|needs-decision|--key|pending-reply-x|note|
+note posing as a tag|working|--|[key=k1] x||
+empty note|working|--|   ||
+no note|working||||
+CASES
+  # shellcheck disable=SC2034 # Each case is one argument list.
+  for case_args in $'line one\nworking [at=1]: forged' $'carriage\rreturn' $'tab\there' $'esc\033[2J'; do
+    as_worker "$home" t1 "$GEN" working -- "$case_args" >/dev/null 2>&1; rc=$?
+    expect_code 2 "$rc" "a note with a control character must be refused"
+  done
+  as_worker "$home" t1 "$GEN" working one two >/dev/null 2>&1; rc=$?
+  expect_code 2 "$rc" "two note words must be refused rather than joined"
+  [ "$(line_count "$f")" = 0 ] || fail "a refused line must write nothing: $(cat "$f")"
+  pass "fm-task-status.sh: refuses multiline injection, a forged head, and bad state, wait, on, until, or key"
+}
+
+test_decision_rules() {
+  local home f rc out
+  home=$(make_home decide t1)
+  f="$home/state/t1.status"
+  as_worker "$home" t1 "$GEN" resolved --key api -- "nothing open" >/dev/null 2>&1; rc=$?
+  expect_code 2 "$rc" "resolving a decision that is not open must be refused"
+
+  as_worker "$home" t1 "$GEN" needs-decision --key api --on architect -- "REST or RPC" >/dev/null \
+    || fail "a keyed decision should be recorded"
+  as_worker "$home" t1 "$GEN" blocked -- "need a login" >/dev/null || fail "a keyless blocker should be recorded"
+  [ "$(open_keys "$f" ship)" = "api default " ] || fail "both decisions should be open, got: $(open_keys "$f" ship)"
+
+  out=$(as_worker "$home" t1 "$GEN" 'done' -- "PR https://example.invalid/pr/1" 2>&1); rc=$?
+  expect_code 2 "$rc" "done must be refused while the task's own decisions are open"
+  assert_contains "$out" "api, default" "the refusal should name each open decision"
+  as_worker "$home" t1 "$GEN" failed -- "gave up" >/dev/null 2>&1; rc=$?
+  expect_code 2 "$rc" "failed must be refused while the task's own decisions are open"
+  [ "$(open_keys "$f" ship)" = "api default " ] || fail "a refused completion must leave every decision open"
+
+  as_worker "$home" t1 "$GEN" resolved --key api -- "use REST" >/dev/null || fail "resolving an open key should pass"
+  [ "$(open_keys "$f" ship)" = "default " ] || fail "resolving one key must close only that key"
+  as_worker "$home" t1 "$GEN" resolved -- "login arrived" >/dev/null || fail "resolving the open keyless blocker should pass"
+
+  # A decision a supervisor raised about the task is not the worker's to close.
+  printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n' >> "$f"
+  [ "$(open_keys "$f" ship)" = "pending-reply-r1 " ] || fail "the reserved supervisor decision should be open"
+  as_worker "$home" t1 "$GEN" 'done' -- "PR https://example.invalid/pr/1" >/dev/null \
+    || fail "a supervisor-raised decision must not block the worker's completion"
+  pass "fm-task-status.sh: resolves only an open key, and a completion never closes the task's own open decision"
+}
+
+test_notification_failure_recovers_once() {
+  local home f out rc stub records
+  command -v jq >/dev/null 2>&1 || fail "test needs jq"
+  home=$(make_home notify t1)
+  f="$home/state/t1.status"
+  touch "$home/config/fleet-ledger" "$home/config/watch-fast-wake"
+  stub="$TMP_ROOT/failing-notifier"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$stub"
+  chmod +x "$stub"
+  out=$(FM_TASK_STATUS_LEDGER="$stub" FM_TASK_STATUS_DOORBELL="$stub" \
+    as_worker "$home" t1 "$GEN" working -- "fix implemented" 2>&1); rc=$?
+  expect_code 0 "$rc" "a failed notification after the append must still report success"
+  assert_contains "$out" "do not report it again" "the worker must be told not to repeat the line"
+  [ "$(line_count "$f")" = 1 ] || fail "a failed notification must not append twice"
+  [ ! -e "$home/state/fleet-ledger.jsonl" ] || fail "the failing ledger stub should have written nothing"
+
+  # The watcher's ordinary capture picks the line up, exactly once.
+  FM_HOME="$home" FM_STATE_OVERRIDE='' FM_CONFIG_OVERRIDE='' "$ROOT/bin/fm-fleet-ledger.sh" capture >/dev/null 2>&1 \
+    || fail "the backstop capture failed"
+  FM_HOME="$home" FM_STATE_OVERRIDE='' FM_CONFIG_OVERRIDE='' "$ROOT/bin/fm-fleet-ledger.sh" capture >/dev/null 2>&1 \
+    || fail "the second backstop capture failed"
+  records=$(jq -c 'select(.event == "task.status" and .task == "t1")' "$home/state/fleet-ledger.jsonl" | wc -l | tr -d ' ')
+  [ "$records" = 1 ] || fail "the capture must record the line exactly once, got $records"
+
+  # With working notifications, the command records it at once and capture adds nothing.
+  as_worker "$home" t1 "$GEN" blocked -- "need a login" >/dev/null || fail "second status failed"
+  records=$(jq -c 'select(.event == "task.status" and .task == "t1")' "$home/state/fleet-ledger.jsonl" | wc -l | tr -d ' ')
+  [ "$records" = 2 ] || fail "the command's own ledger call should record its line, got $records"
+  FM_HOME="$home" FM_STATE_OVERRIDE='' FM_CONFIG_OVERRIDE='' "$ROOT/bin/fm-fleet-ledger.sh" capture >/dev/null 2>&1 || true
+  records=$(jq -c 'select(.event == "task.status" and .task == "t1")' "$home/state/fleet-ledger.jsonl" | wc -l | tr -d ' ')
+  [ "$records" = 2 ] || fail "a later capture must not record a line twice, got $records"
+  pass "fm-task-status.sh: a notification failure after the append is recovered once by the watcher's capture"
+}
+
+# The new line and the line the older recipe writes for the same status read
+# identically: verb, key, note, wait tag, and the resulting open decisions.
+test_reads_like_the_recipe_line() {
+  local home f old new verb_old verb_new
+  home=$(make_home compat t1)
+  f="$home/state/t1.status"
+  as_worker "$home" t1 "$GEN" needs-decision --key api --on architect -- "REST or RPC" >/dev/null || fail "write failed"
+  new=$(tail -n 1 "$f")
+  old="needs-decision [key=api] [on=architect] [at=$(date +%s)]: REST or RPC"
+  for verb_old in "$old" "$new"; do
+    verb_new=$(bash -c '. "$1"; status_line_verb "$2"; printf "|"; _fm_decision_key "$2"; printf "|"; status_line_note "$2"; printf "|"; status_line_on "$2"' _ \
+      "$ROOT/bin/fm-classify-lib.sh" "$verb_old")
+    [ "$verb_new" = "needs-decision|api|REST or RPC|architect" ] \
+      || fail "line did not read as the recipe line does: $verb_old -> $verb_new"
+  done
+  printf '%s\n' "$old" > "$TMP_ROOT/old.status"
+  [ "$(open_keys "$TMP_ROOT/old.status" ship)" = "$(open_keys "$f" ship)" ] \
+    || fail "the new and recipe lines must leave the same open decisions"
+  pass "fm-task-status.sh: its line reads exactly as the older recipe's line does"
+}
+
+# The command a generated ship or scout brief renders, run exactly as written
+# with the environment a spawn gives the worker.
+test_rendered_brief_command_works() {
+  local home kind id brief cmd rc
+  home=$(make_home briefs placeholder)
+  for kind in ship scout; do
+    id="brief-$kind"
+    if [ "$kind" = ship ]; then
+      FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" demo --mode direct-PR >/dev/null 2>&1 || fail "ship scaffold failed"
+    else
+      FM_HOME="$home" FM_CLASSIFY_PAUSED_VERB=awaiting "$ROOT/bin/fm-brief.sh" "$id" --scout >/dev/null 2>&1 \
+        || fail "scout scaffold failed"
+    fi
+    brief="$home/data/$id/brief.md"
+    # shellcheck disable=SC2016 # The backticks are literal brief text.
+    assert_no_grep 'Substitute `<epoch>`' "$brief" "the $kind brief still asks the worker to type the time"
+    # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
+    cmd=$(sed -n 's/^   `\(.*fm-task-status\.sh.*\)`$/\1/p' "$brief")
+    [ -n "$cmd" ] || fail "the $kind brief carries no status command"
+    fm_write_meta "$home/state/$id.meta" "kind=$kind" "spawn_gen=$GEN"
+    cmd=${cmd//\{state\}/working}
+    cmd=${cmd//\{one short line\}/rendered command ran}
+    env -u FM_CLASSIFY_PAUSED_VERB FM_TASK_ID="$id" FM_TASK_LAUNCH="$GEN" bash -c "$cmd" >/dev/null \
+      || fail "the $kind brief's rendered command failed"
+    grep -Eq '^working \[at=[0-9]+\]: rendered command ran$' "$home/state/$id.status" \
+      || fail "the $kind brief's command wrote the wrong line"
+    if [ "$kind" = scout ]; then
+      cmd=${cmd/ working / awaiting }
+      env -u FM_CLASSIFY_PAUSED_VERB FM_TASK_ID="$id" FM_TASK_LAUNCH="$GEN" bash -c "$cmd" >/dev/null \
+        || fail "the configured pause verb must reach the worker through the rendered command"
+    fi
+    env FM_TASK_ID="$id" FM_TASK_LAUNCH=s1.1.1 bash -c "$cmd" >/dev/null 2>&1; rc=$?
+    expect_code 3 "$rc" "the $kind brief's command must refuse a stale launch"
+  done
+  pass "fm-task-status.sh: the command ship and scout briefs render works as written and refuses a stale launch"
+}
+
+fm_test_run \
+  test_writes_one_stamped_line \
+  test_refuses_another_task_or_stale_launch \
+  test_refuses_injection_and_bad_tags \
+  test_decision_rules \
+  test_notification_failure_recovers_once \
+  test_reads_like_the_recipe_line \
+  test_rendered_brief_command_works

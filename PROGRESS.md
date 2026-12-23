@@ -112,7 +112,7 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 
 ## Done when
 
-- [ ] 1. Short status command for new launch briefs
+- [x] 1. Short status command for new launch briefs
 - [ ] 2. Verdict saved against granted alerts before acknowledgement
 - [ ] 3. Interrupt and replay finish once; old and new compared
 
@@ -122,10 +122,26 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 - Alert-to-outcome binding in a sidecar coverage file, never a new outcome-store field (see item 2).
 - The branch keeps its own acknowledgement step; the drain enforces the order. Reason: reuses the existing ack, recovery-generation and receipt code instead of moving acknowledgement into the report path.
 - Explicit rows may cross tasks only in an unscoped (heartbeat) grant. Reason: keeps the existing task-scope security for signal and stale wakes.
+- Item 1, as built (session 2):
+  - Command form is `fm-task-status.sh <state>/<task>.status <config-dir> <verb> [--key] [--on] [--wait job] [--until] [--] <note>` rather than `--task <id>`.
+    Reason: the brief must name the exact status file and config directory anyway (a home may override `state/` and `config/` separately), and the task is the file's name; `FM_TASK_ID` must equal it.
+  - Rule 4 maps every `<state> [tags] [at=<epoch>]: <note>` line elsewhere in the brief onto the command in one sentence, instead of rewriting each of those lines.
+    Reason: those lines live in several owners (`bin/fm-dod-lib.sh`, `bin/fm-session-runner-lib.sh`, which another build owns, and the ask-user block); one mapping keeps the brief short and leaves them unchanged.
+  - `FM_TASK_LAUNCH` rides beside `FM_TASK_ID` (pane export lines, the launch-env allowlist, the Bridge env, the T3 env, the polytoken keep-list), not as a new `export` inside the launch command.
+    Reason: a launch-command export would change the exact launch text that many harness tests pin; the pane export path is the one `FM_TASK_ID` already proves on every backend.
+  - `done`/`failed` are refused only while a decision the task raised itself is open; a supervisor-reserved decision (`pending-reply-`, `remote-reply-continuity-`, `captain-hold-`) does not block completion.
+    Reason: the worker cannot close those keys, so refusing on them would leave it unable to finish.
+  - A launch with no `FM_TASK_LAUNCH` (started by an earlier version, e.g. after a rollback) is refused with the plain append line it can still use, so it is never left with no way to report.
+  - A non-default pause or resolve verb is carried on the rendered command as an environment assignment, because the worker's environment does not hold firstmate's.
+  - Secondmate charters keep the old recipe (the spec names only ship and scout launch briefs).
 
 ## Sessions
 
 - Session 1 (plan only): traced the code above and wrote this plan. No item built.
+- Session 2 (claude-opus-5-5): built item 1.
+  First tried exporting `FM_TASK_LAUNCH` at the head of the launch command next to `FM_TASK_INBOX`; dropped it because it changes the exact launch line harness tests pin, and moved it to the `FM_TASK_ID` channels.
+  Checks run once each: `tests/fm-task-status.test.sh` (new, 7/7), `tests/fm-brief.test.sh` (54/54), `tests/fm-spawn-compact-adviser-disable.test.sh` (new launch-token case included), `tests/fm-backend-t3code.test.sh`, `tests/fm-polytoken-harness.test.sh`; shellcheck on every changed script and test.
+  Rollback: the parent commit's `bin/fm-classify-lib.sh` reads each line the command writes (verb, key, wait tag) and folds the same open decisions; the status format, task record and ledger records are unchanged, and the T3 env block only gains a key its `FM_T3CODE_ENV_KEYS` list names, which the previous version already removes on respawn.
 
 ## Last good commit
 

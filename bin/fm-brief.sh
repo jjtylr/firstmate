@@ -170,9 +170,14 @@
 # the worker's own background work, pipeline or long command; blocked when
 # firstmate must act. The first-sight alert remains; repeats use the long cadence.
 # Emission-time syntax and legacy unknown-time handling are owned by
-# bin/fm-classify-lib.sh; each scaffold renders the stamp as a literal <epoch>
-# placeholder the worker replaces with a numeric Unix time as it appends, so a
-# scaffold never emits a substitution a file-write tool would copy through.
+# bin/fm-classify-lib.sh. Ship and scout rule 4 renders bin/fm-task-status.sh
+# with the task's status file and the home's config directory filled in: that
+# command stamps the time and binds the line to the task and its current
+# launch, and the brief maps every `<state> [tags] [at=<epoch>]: <note>` line
+# it names onto the command's state, options, and note. A secondmate charter
+# keeps the plain append recipe, whose literal <epoch> placeholder the worker
+# replaces with a numeric Unix time, so no scaffold emits a substitution a
+# file-write tool would copy through.
 # Every scaffold also carries the steering-inbox receive-and-ack section:
 # process state/<id>.inbox/*.msg in order and acknowledge each by moving it to
 # handled/ (record, doorbell, and ladder owned by bin/fm-task-inbox-lib.sh).
@@ -558,6 +563,28 @@ DOORBELL_APPEND=$(fm_watcher_doorbell_shell_cmd "$FM_ROOT/bin/fm-watch-doorbell.
 # paying zero forks when disabled. A host without either option runs only the
 # append; the watcher poll and backstop capture remain authoritative.
 STATUS_APPEND="echo \"{state} [at=<epoch>]: {one short line}\" >> $STATUS_FILE && { [ ! -e $(shell_quote "$CONFIG/fleet-ledger") ] || $(shell_quote "$FM_ROOT/bin/fm-fleet-ledger.sh") appended $(shell_quote "$CONFIG") $STATUS_FILE >/dev/null 2>&1 || true; } && $DOORBELL_APPEND"
+# A ship or scout worker's status command (bin/fm-task-status.sh owns its
+# contract): firstmate stamps the time and binds the line to this task and its
+# current launch, and the command runs the same opt-in ledger and doorbell
+# notifications STATUS_APPEND runs. A secondmate charter keeps STATUS_APPEND.
+# A non-default pause or resolve verb is carried on the command, because the
+# worker's own environment does not hold firstmate's.
+TASK_STATUS_CMD="$(shell_quote "$FM_ROOT/bin/fm-task-status.sh") $STATUS_FILE $(shell_quote "$CONFIG")"
+if [ -n "${FM_CLASSIFY_RESOLVE_VERB:-}" ] && [ "$FM_CLASSIFY_RESOLVE_VERB" != "$FM_CLASSIFY_RESOLVE_VERB_DEFAULT" ]; then
+  TASK_STATUS_CMD="FM_CLASSIFY_RESOLVE_VERB=$(shell_quote "$FM_CLASSIFY_RESOLVE_VERB") $TASK_STATUS_CMD"
+fi
+if [ "$PAUSED_VERB" != "$FM_CLASSIFY_PAUSED_VERB_DEFAULT" ]; then
+  TASK_STATUS_CMD="FM_CLASSIFY_PAUSED_VERB=$(shell_quote "$PAUSED_VERB") $TASK_STATUS_CMD"
+fi
+RESOLVE_VERB=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
+IFS= read -r -d '' TASK_STATUS_RULE <<EOF || true
+4. Report status with one command; firstmate stamps the time and checks the line:
+   \`$TASK_STATUS_CMD {state} -- "{one short line}"\`
+   States: working, needs-decision, blocked, $PAUSED_VERB, done, failed, $RESOLVE_VERB.
+   Wherever this brief says to append a line such as \`blocked [key=<slug>] [on=<value>] [at=<epoch>]: {why}\`, run the command with that state, each tag as an option (\`--key <slug>\`, \`--on <value>\`, \`--wait job\`, \`--until <YYYY-MM-DDTHH:MMZ>\`) and the text after the colon as the note; never type the time.
+   It refuses \`done\` or \`failed\` while a decision you opened is still open, and a refused command wrote nothing.
+EOF
+TASK_STATUS_RULE=${TASK_STATUS_RULE%$'\n'}
 INBOX_DIR=$(shell_quote "$STATE/$ID.inbox")
 
 # config/brief-status-first (docs/configuration.md) opts this home into the
@@ -855,11 +882,8 @@ The report is the only thing that survives, so anything worth keeping must be in
 2. Stay inside this worktree; outside it, write only the report and status file below, except for the task's empty-inventory attestation through \`fm-captain-hold.sh complete --none\`, exactly as specified under Definition of done.
 3. Use gh-axi for GitHub operations and playwright-cli for browser operations.
    Run playwright-cli from this worktree as \`playwright-cli -s=$ID ...\`, open it with \`open --browser=chromium\` (Playwright's own headless Chromium, not the installed Chrome app), and run \`playwright-cli -s=$ID close\` as soon as you finish with the browser; cleanup closes a session left open under that name.
-4. Report status by appending one line:
-   \`$STATUS_APPEND\`
-   States: working, needs-decision, blocked, $PAUSED_VERB, done, failed.
-   Substitute \`<epoch>\` with the current Unix time in seconds - run \`date +%s\` and write the number it printed; a stamp that is not plain digits records no time at all.
-   Each append wakes firstmate, so report sparingly: only phase changes a supervisor
+$TASK_STATUS_RULE
+   Each status wakes firstmate, so report sparingly: only phase changes a supervisor
    would act on and the needs-decision/blocked/paused/done/failed states. No step-by-step
    FYI progress lines; firstmate reads your pane for that.
    Whenever you mention a PR anywhere - a status line, your terminal, a summary - write its full
@@ -959,11 +983,8 @@ $RULE1
    Leave the worktree clean before reporting done.
 3. $FORGE_RULE_LINE
    Run playwright-cli from \`$DATA/$ID/\` as \`playwright-cli -s=$ID ...\`, open it with \`open --browser=chromium\` (Playwright's own headless Chromium, not the installed Chrome app), and run \`playwright-cli -s=$ID close\` as soon as you finish with the browser; cleanup closes a session left open under that name.
-4. Report status by appending one line:
-   \`$STATUS_APPEND\`
-   States: working, needs-decision, blocked, $PAUSED_VERB, done, failed.
-   Substitute \`<epoch>\` with the current Unix time in seconds - run \`date +%s\` and write the number it printed; a stamp that is not plain digits records no time at all.
-   Each append wakes firstmate, so report sparingly: only phase changes a supervisor
+$TASK_STATUS_RULE
+   Each status wakes firstmate, so report sparingly: only phase changes a supervisor
    would act on (setup done, bug reproduced, fix implemented, validation passed) and the
    needs-decision/blocked/paused/done/failed states. No step-by-step FYI progress lines;
    firstmate reads your pane for that.

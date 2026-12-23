@@ -932,7 +932,7 @@ test_crewmate_scaffolds_open_with_status_then_work() {
     esac
     count=$(grep -ci 'first action' "$brief")
     [ "$count" = 1 ] || fail "$kind scaffold names $count first actions, want only the opening line"
-    assert_grep "4. Report status by appending one line:" "$brief" \
+    assert_grep "4. Report status with one command; firstmate stamps the time and checks the line:" "$brief" \
       "$kind scaffold lost the rule 4 status protocol the opening points to"
   done
   pass "fm-brief.sh: ship and scout scaffolds open with status-then-work"
@@ -1253,24 +1253,40 @@ test_pause_verb_override_renders_all_brief_scaffolds() {
         ;;
     esac
     brief="$home/data/$id/brief.md"
-    # Fill the scaffold's generated status-append command the way a worker does
-    # and run it. The stamp must be a value the worker supplies, so the command
-    # may not carry an unevaluated substitution that a file-write tool would
-    # copy through verbatim.
-    # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
-    append=$(sed -n '/`echo "{state}/s/.*`\(echo .*\)`.*/\1/p' "$brief")
-    now=$(date +%s)
-    append=${append//\{state\}/done}
-    append=${append//\{one short line\}/test event}
-    append=${append//<epoch>/$now}
-    case "$append" in
-      *"\$("*) fail "$kind scaffold left an unevaluated command in its status-append line" ;;
-    esac
+    # Fill the scaffold's generated status command the way a worker does and
+    # run it. A secondmate charter's recipe takes a stamp the worker supplies,
+    # so it may not carry an unevaluated substitution that a file-write tool
+    # would copy through verbatim; a ship or scout brief's bin/fm-task-status.sh
+    # command stamps the time itself, bound to the launch a spawn gives it.
     mkdir -p "$home/state"
-    bash -c "$append" || fail "generated status command failed"
+    now=$(date +%s)
+    case "$kind" in
+      secondmate)
+        # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
+        append=$(sed -n '/`echo "{state}/s/.*`\(echo .*\)`.*/\1/p' "$brief")
+        append=${append//\{state\}/done}
+        append=${append//\{one short line\}/test event}
+        append=${append//<epoch>/$now}
+        case "$append" in
+          *"\$("*) fail "$kind scaffold left an unevaluated command in its status-append line" ;;
+        esac
+        bash -c "$append" || fail "generated status command failed"
+        ;;
+      *)
+        # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
+        append=$(sed -n 's/^   `\(.*fm-task-status\.sh.*\)`$/\1/p' "$brief")
+        [ -n "$append" ] || fail "$kind scaffold carries no status command"
+        append=${append//\{state\}/awaiting}
+        append=${append//\{one short line\}/test event}
+        printf 'kind=%s\nspawn_gen=s1.2.3\n' "${kind%%:*}" > "$home/state/$id.meta"
+        env -u FM_CLASSIFY_PAUSED_VERB FM_TASK_ID="$id" FM_TASK_LAUNCH=s1.2.3 bash -c "$append" >/dev/null \
+          || fail "$kind generated status command failed"
+        ;;
+    esac
     epoch=$(bash -c '. "$1"; status_line_at_epoch "$(cat "$2")"' _ \
       "$ROOT/bin/fm-classify-lib.sh" "$home/state/$id.status")
-    [ "$epoch" = "$now" ] || fail "$kind scaffold did not record the worker's event time"
+    [ "$epoch" -ge "$now" ] && [ "$epoch" -le "$(date +%s)" ] \
+      || fail "$kind scaffold did not record the event time"
     # Every status signal the brief instructs a worker to append is a template
     # the worker fills in and writes verbatim, with or without a shell, not only
     # rule 4's echo: substitute each one's named placeholders and read the stamp
@@ -1302,7 +1318,7 @@ $templates
 SIGNALS
     [ "$signals" -ge 4 ] \
       || fail "$kind brief instructed only $signals stamped status signals"
-    assert_grep "States: working, needs-decision, blocked, awaiting, done, failed." "$brief" \
+    assert_grep "States: working, needs-decision, blocked, awaiting, done, failed" "$brief" \
       "$kind brief did not render the configured pause verb in its states list"
     # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
     assert_grep 'Use `awaiting: {why}`' "$brief" \
