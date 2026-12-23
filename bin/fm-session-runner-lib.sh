@@ -2585,15 +2585,16 @@ _fm_sr_limits_low() {
   return 1
 }
 
-# _fm_sr_account_low <config> <state> <meta>: succeed, printing why, when the
-# account the Bridge's moves set on the task's spec is under the start floor.
+# _fm_sr_account_low <config> <state> <meta> <now>: succeed, printing why, when
+# the account the Bridge's moves set on the task's spec is under the start
+# floor at <now>, the same clock the pass reads the fleet gate on.
 _fm_sr_account_low() {
   local spec
   [ "$(fm_meta_get "$3" harness)" = claude ] || return 1
   [ -e "$1/claude-accounts" ] && [ -s "$2/moves.json" ] || return 1
   spec=$(fm_meta_get "$3" spec)
   [ -n "$spec" ] || return 1
-  FM_STATE_OVERRIDE=$2 FM_CONFIG_OVERRIDE=$1 "$FM_SR_BIN/fm-moves.sh" floor "$spec" 2>/dev/null
+  FM_STATE_OVERRIDE=$2 FM_CONFIG_OVERRIDE=$1 FM_CLAUDE_LIMITS_NOW=$4 "$FM_SR_BIN/fm-moves.sh" floor "$spec" 2>/dev/null
 }
 
 _fm_sr_blocked_rec() { printf '%s/%s.session-runner-blocked' "$1" "$2"; }
@@ -3038,7 +3039,7 @@ fm_session_runner_task() {
   # same intent. The wait is not counted against the hour cap.
   # The picked account is read first, so its notice goes out also while every
   # account is low (bin/fm-moves.sh floor sends it, once per account and reset).
-  why=$(_fm_sr_account_low "$config" "$state" "$meta") || why=
+  why=$(_fm_sr_account_low "$config" "$state" "$meta" "$now") || why=
   if _fm_sr_limits_low "$config" "$state" "$meta" "$now"; then
     mkdir -p "$state/claude-limits-blocked" && touch "$state/claude-limits-blocked/$id"
     _fm_sr_blocked_note "$state" "$id" "$now" 1 '' limits

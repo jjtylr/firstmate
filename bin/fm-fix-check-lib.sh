@@ -832,6 +832,9 @@ _fm_fix_check_run() {
     fi
     printf '\nYou may read files under this directory to see code in full; it may not be at that head, so the diff above is what you judge.\n\n'
     printf 'Answer with one line per finding, in this exact shape, and then a last line, with nothing after it:\n\n'
+    printf '%s\n' "$findings" | awk -F '\t' '{ ids = ids (NR > 1 ? ", " : "") $1 }
+      END { print "Answer exactly these ids, each once: " ids "."
+            print "Give no line for any other id, even one the diff or a notes file in it names.\n" }'
     printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": FIXED" }' | head -n 1
     printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
     if [ "$scope" = 1 ]; then
