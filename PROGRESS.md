@@ -2,7 +2,7 @@
 
 Spec: the tracker issue this pull request closes.
 Build shape: session by session.
-Session 1 planned; session 2 built items 1 to 3; session 3 fixed review round 1, which reworked the readiness check, the admission of reviewers and the scan.
+Session 1 planned; session 2 built items 1 to 3; session 3 fixed review round 1, which reworked the readiness check, the admission of reviewers and the scan; session 4 fixes what the fix check of round 1 found still open.
 
 ## Terms used below
 
@@ -38,11 +38,12 @@ Decisions that hold across items:
 
 - **Main holds the request, not either mate.**
   Reason: the spec says "through main", main already supervises both mates and can read both local homes, and it is the one place a restart of either mate cannot lose the record.
-- **A review is required when the guard is a required check on the base branch and has not passed on the head.**
+- **A review is required when the guard is a required check on the base branch and, on the head, waits for the mark (pending) or fails on a mark that is not a success.**
+  A guard that has not reported, or that failed with no mark on the head, is not asking for a review, and `show` lists that build as skipped with the reason.
   The review mark need not be required, and the guard never proves the review.
   Reason: on the intended repository the guard is the required check and the mark is a separate status the guard reads (review round 1, finding 1).
 - **Readiness is one function, `fm_rr_ready`**, called from the watcher's check sweep in main (normal path and restart) and again at claim, at every reviewer start and right before every send.
-  It reads only durable facts: the task record (a ship with `pr=`, `pr_head=` and `branch=`), the task's typed status lines (a later working update does not hide the ready report; a later stop or wait does), its backlog hold, and the forge (open, not a draft, on the task's branch, at the recorded head, the guard required and not green, no success mark, every other check green).
+  It reads only durable facts: the task record (a ship with `pr=`, `pr_head=` and `branch=`), the task's typed status lines (a later working update does not hide the ready report; a later stop or wait does), its backlog hold, and the forge (open, not a draft, on the task's branch, at the recorded head, the guard required and waiting or failing on the mark, no success mark, every other check green).
   It never parses prose.
 - **Every claim and every reviewer start passes one admission check** (`fm_rr_admit`) under one lock in the reviewing mate's home.
   It rechecks readiness, derives the request's reviewer with the same function scan shows (`fm_rr_reviewer_for`), and refuses a second reviewer.
@@ -134,3 +135,12 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 - [x] R1.9. count recorded launches and keep them after cleanup; a missing count fails
 - [x] R1.10. failure-table tests exercise the real case for every row; pin the rollback test
 - [x] R1.11. take private details out of PROGRESS.md and correct its coverage claims
+
+## Review round 1 fix check
+
+- [x] F1.1. readiness accepts only a guard that waits for the mark or fails on it; an absent guard or one failing with no mark is skipped and shown
+- [ ] F1.2. a keyed reviewer start must name the request's own pull request
+- [ ] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
+- [ ] F1.4. the withdrawal and send prepass keeps within the scan's budget
+- [ ] F1.5. a failed forge read clears the shown verdict
+- [ ] F1.6. with no route the spawn gate refuses nothing, even a brief naming several requests

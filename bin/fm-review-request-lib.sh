@@ -56,8 +56,10 @@
 # its typed status lines, where a later working update does not hide it), its
 # backlog hold (state/holds.json, bin/fm-holds-refresh.sh), and the forge: the
 # pull request is open, not a draft, on the task's branch, at the recorded
-# head; the guard is a required check on its base branch and is not green on
-# that head; the review mark from the route's login is not already a success
+# head; the guard is a required check on its base branch and on that head it
+# is waiting (pending), or failing on a review mark that is not a success (an
+# absent guard, or one failing with no mark to read, asks for nothing); the
+# review mark from the route's login is not already a success
 # there; and every other check is settled green. The guard decides that a
 # review is required; it never proves one.
 #
@@ -297,8 +299,9 @@ fm_rr_mark_from() {  # <statuses-json-pages> <context> <login>
 #   FM_RR_GUARD     the guard's state on the head: green | pending | red | absent
 # elsewhere means the task is not a candidate for this route at all (another
 # repository, no pull request, not a ship) and is skipped quietly. not-required
-# means the base branch does not require the guard, or the guard already
-# passed, so no review is asked. missing means a fact this check needs could
+# means the guard is not asking for the review: the base branch does not
+# require it, or on the head it already passed, has not reported, or failed
+# with no review mark to fail on. missing means a fact this check needs could
 # not be read or proven; nothing is requested or withdrawn on it. Returns 0
 # only when ready.
 fm_rr_ready() {  # <requester-state> <task> <repo> <review> <guard> <login>
@@ -392,9 +395,19 @@ EOF_FIELDS
     FM_RR_READY=marked FM_RR_REASON="$review from $login is already a success on this head"
     return 1
   fi
+  # The guard asks for the review only while it waits for the mark (pending),
+  # or fails on a mark the reviewing mate posted that is not a success. A guard
+  # that has not reported, or that failed with no mark on the head to fail
+  # on, is not asking for the review.
   case "$FM_RR_GUARD" in
     '') FM_RR_READY=missing FM_RR_REASON="the $guard check could not be read"; return 1 ;;
+    absent) FM_RR_READY=not-required FM_RR_REASON="the required $guard check has not reported on this head, so it is not asking for the review"; return 1 ;;
     green) FM_RR_READY=not-required FM_RR_REASON="the required $guard check already passed on this head without the review mark, so no review is asked"; return 1 ;;
+    red)
+      if [ "$mark" = none ]; then
+        FM_RR_READY=not-required FM_RR_REASON="the required $guard check failed with no $review mark on this head, so it failed for a reason other than the review"
+        return 1
+      fi ;;
   esac
   if ! reds=$(github_checks_not_green "$json"); then
     FM_RR_READY=missing FM_RR_REASON="the pull request's checks could not be read"

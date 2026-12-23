@@ -212,6 +212,28 @@ test_missing_or_forged_evidence_readiness() {
   [ -z "$(records "$c")" ] || fail "a guard that already passed made a request"
   assert_contains "$(show "$c")" "already passed on this head without the review mark" "show says the guard passed"
 
+  # The guard asks for the review only while it waits or fails on the mark.
+  c=$(make_case guard-absent)
+  printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","headRefName":"%s","baseRefName":"main","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z"}]}\n' \
+    "$HEAD_A" "$BRANCH" > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  [ -z "$(records "$c")" ] || fail "a head the guard has not reported on made a request"
+  out=$(show "$c")
+  assert_contains "$out" "skipped, no review required" "show says the build with no guard was skipped"
+  assert_contains "$out" "has not reported on this head" "show says the guard has not reported"
+
+  c=$(make_case guard-red-unrelated)
+  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json"
+  scan "$c" || fail "scan failed"
+  [ -z "$(records "$c")" ] || fail "a guard that failed with no review mark made a request"
+  assert_contains "$(show "$c")" "failed for a reason other than the review" "show says the guard failed for another reason"
+
+  c=$(make_case guard-red-on-mark)
+  pr_json OPEN false "$HEAD_A" COMPLETED '"SUCCESS"' COMPLETED '"FAILURE"' > "$c/forge/pr-7.json"
+  mark "$c" "$HEAD_A" failure
+  scan "$c" || fail "scan failed"
+  [ -n "$(records "$c")" ] || fail "a guard failing on a review mark that is not a success made no request"
+
   c=$(make_case other-mate)
   rm -f "$c/ui/state/t1.meta" "$c/ui/state/t1.status"
   fm_write_meta "$c/rv/state/t9.meta" "window=sess:fm-t9" "kind=ship" "branch=$BRANCH" "pr=$PR7" "pr_head=$HEAD_A"
