@@ -182,4 +182,4 @@ Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pas
 
 ## Last good commit
 
-92e7b1fe (item 2)
+7d866333 (item 3 and gaps G1-G4)
