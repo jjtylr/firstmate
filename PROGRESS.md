@@ -19,6 +19,30 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 - [x] G5. The merge check now tells the architect of each refusing attempt once (`fm_review_proof_report_problems`, ids `reviewlink-` and `reviewfindings-`); the test asserts one delivered note per case, recorded `sent=1`, and none on a second refusal. The spawn test asserts a delivered note for a missing link with a board command, once through a relaunch.
 - [x] G6. In each of those cases an unrelated build's pull request in the same home merges while the affected one stays refused, and is not held.
 
+## Review round 1
+
+Findings: the task's private `review-1.md` (19, numbered as there).
+
+- [ ] R1.1. Accepted authenticates the architect's decision
+- [ ] R1.2. A restarted check adopts only its own answer
+- [ ] R1.3. Fixed is bound to the scope the checker saw
+- [ ] R1.4. Every refusal reaches the version before
+- [ ] R1.5. A review counts only for its PR, head and reviewer
+- [ ] R1.6. No review without its link; old links reconciled
+- [ ] R1.7. A failed launch cannot block a sound build
+- [ ] R1.8. Unique, verified reviewer, build and head
+- [ ] R1.9. Every review joins one delivered list
+- [ ] R1.10. Restart-safe starts, rows and outcomes
+- [ ] R1.11. Widening covers newly required reviews
+- [ ] R1.12. Escalation delivery is retried and reconciled
+- [ ] R1.13. Authenticated architect route
+- [ ] R1.14. Missing test cases
+- [ ] R1.15. Test: the builder receives one list
+- [ ] R1.16. Test: widening for a required review
+- [ ] R1.17. Test: the checker sees the partial critical
+- [ ] R1.18. Test: full escalation delivered once
+- [ ] R1.19. Test: stops, levels and gates kept together
+
 ## What exists today
 
 - A review worker is a fresh ship or scout whose brief carries `Review of: <task id or PR URL>` (`bin/fm-dispatch-facts-lib.sh` `fm_facts_read`).
