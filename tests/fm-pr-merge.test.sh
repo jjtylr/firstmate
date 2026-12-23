@@ -3297,6 +3297,31 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# A fix check's scope is fixed before its checker starts: a review asked for
+# while it runs is not credited to its pass, and with no path the findings
+# name, every file the fixes change needs the checker's scope verdict.
+test_check_scope_is_taken_before_it_starts() {
+  local case_dir out
+  case_dir=$(fix_case scope-at-start conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  # Right after the prompt is built, a review of the build is asked for.
+  FM_TEST_SEAM=1 FM_FC_SEAM_AFTER_READ="printf '%s\n' '{\"v\":1,\"at\":2,\"attempt\":\"rev-late@s1\",\"kind\":\"review\",\"reviewer\":{\"task\":\"rev-late\",\"harness\":\"pi\",\"model\":\"gpt-6.2\"},\"builder\":\"task-x1\",\"candidates\":[\"task-x1\"],\"spec\":null,\"pr\":\"https://github.com/example/repo/pull/301\",\"head\":null,\"round\":null,\"link\":\"proven\",\"why\":null}' >> '$case_dir/home/data/review-links.jsonl'" \
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "late-review: the check did not pass"
+  assert_equals '""' "$(jq -sc '[.[] | select(.event == "findings" and (.attempt | test("fix-check")))] | last | .reviews' "$case_dir/home/data/review-links.jsonl")" \
+    "late-review: the pass records the reviews as they stood when it started"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "late-review: a review asked for mid-check was credited to the pass: $out"
+  assert_contains "$out" 'a review of the build was asked for after the check' "late-review: the pass stops counting"
+  # The findings name no path: the checker is asked for its scope verdict on
+  # the file the fixes changed, and an answer without one is refused.
+  assert_contains "$(cat "$case_dir/prompt.1")" 'The findings name no file path' 'no-path: the prompt says so'
+  assert_contains "$(cat "$case_dir/prompt.1")" 'which no finding names: resume.txt.' 'no-path: and lists every changed file as possible new scope'
+  case_dir=$(fix_case scope-no-path conversation $'R2.1: FIXED\nVERDICT: pass')
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail "no-path: an answer with no scope verdict passed"
+  grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail "no-path: the answer with no scope verdict is not recorded as one that could not be used"
+  pass "a check's reviews are taken before it starts, and findings naming no path still get a scope verdict"
+}
+
 # A retry at the head a check passed on, whose pass no longer holds (its scope
 # changed), opens that check's saved answer once: the bytes the pass was
 # judged from are the bytes the same attempt is taken up with.
@@ -3694,8 +3719,8 @@ read_once_unswap() { rm -f "$1/fakebin/shasum" "$1/swap-once"; }
 # FM_READ_ONCE_CASE=<variant> runs one variant alone.
 test_answer_and_ruling_are_read_once() {
   local case_dir out rc variant ruling answer_file rfile
-  local two_fail=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
-  local two_pass=$'R2.1: FIXED\nR2.2: FIXED\nVERDICT: pass'
+  local two_fail=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nSCOPE: clear\nVERDICT: fail'
+  local two_pass=$'R2.1: FIXED\nR2.2: FIXED\nSCOPE: clear\nVERDICT: pass'
   for variant in restart-answer merge-answer merge-ruling merge-ruling-ok; do
     [ -z "${FM_READ_ONCE_CASE:-}" ] || [ "$FM_READ_ONCE_CASE" = "$variant" ] || continue
     if [ "$variant" = restart-answer ]; then
@@ -3751,7 +3776,7 @@ test_answer_and_ruling_are_read_once() {
     case "$variant" in
       merge-answer)
         # Right after the merge check's one read, the answer drops R2.2.
-        read_once_swap "$case_dir" "$answer_file" "printf 'R2.1: FIXED\nVERDICT: pass\n' > $(printf '%q' "$answer_file")"
+        read_once_swap "$case_dir" "$answer_file" "printf 'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass\n' > $(printf '%q' "$answer_file")"
         FM_TEST_SEAM=1 FM_RP_SEAM_AFTER_READ="$case_dir/swap-once" fix_merge "$case_dir" 301
         read_once_unswap "$case_dir"
         assert_present "$case_dir/swapped" "$variant: the answer was swapped after it was read"
@@ -4001,7 +4026,7 @@ test_new_paths_keep_stops_levels_and_gates() {
 # delivery is recorded with the Bridge's number for the question and named at
 # the merge check. A failed send is tried again until it is delivered, and a
 # send the Bridge took before a restart cut off its receipt asks nothing twice.
-FIX2_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nR2.2: NOT FIXED - the lock is never released\nVERDICT: fail'
+FIX2_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nR2.2: NOT FIXED - the lock is never released\nSCOPE: clear\nVERDICT: fail'
 test_two_failures_escalate_once() {
   local case_dir out rc head variant full
   for variant in delivered failed restart lost; do
@@ -4134,8 +4159,8 @@ test_one_list_per_round() {
 # Item 3 (bin/fm-review-proof-lib.sh "THE VERDICT"): the merge check shows each
 # critical finding Fixed, Accepted or Blocked at the pull request's head, and
 # merges only when none is Blocked.
-FIX3_FAIL=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
-FIX3_PASS=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+FIX3_FAIL=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
+FIX3_PASS=$'R2.2: FIXED\nR2.3: FIXED\nSCOPE: clear\nVERDICT: pass'
 
 # verdict_line <case_dir> <finding>: that finding's line of the last refusal or merge.
 verdict_line() {
@@ -4430,7 +4455,7 @@ test_merge_shows_fixed_accepted_or_blocked() {
   # A ruling with no authority still narrows the check, as before, but its
   # findings stay Blocked.
   case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
-    fix_case verdict-narrow conversation $'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail' $'R2.2: FIXED\nVERDICT: pass')
+    fix_case verdict-narrow conversation $'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nSCOPE: clear\nVERDICT: fail' $'R2.2: FIXED\nSCOPE: clear\nVERDICT: pass')
   fix_push "$case_dir" 'count each piece once'
   fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'narrow: the failed check is not an error'
   printf '%s\n' 'Ruling: https://board.example/cards/7' 'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved' > "$ruling"
@@ -4494,12 +4519,12 @@ SH
 # works the sum out again over the text as it is now (ripplez #1249 item 5).
 test_approval_is_tied_to_its_finding() {
   local case_dir out rc ruling variant esc_head entry want
-  local fail2=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  local fail2=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nSCOPE: clear\nVERDICT: fail'
   local good=$'Ruling: https://github.com/acme/widgets/issues/77#issuecomment-9\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
   # FM_APPROVAL_CASE runs one variant alone (to show each finding against an older build).
   for variant in ${FM_APPROVAL_CASE:-unchanged rewritten}; do
     case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
-      fix_case "approval-$variant" conversation "$fail2" "$fail2" $'R2.2: FIXED\nVERDICT: pass')
+      fix_case "approval-$variant" conversation "$fail2" "$fail2" $'R2.2: FIXED\nSCOPE: clear\nVERDICT: pass')
     board_ask_stub "$case_dir"
     fake_bridge "$case_dir"
     ruling=$case_dir/ruling.md
@@ -4633,9 +4658,9 @@ n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
 if grep -Fqx -- "+verified-${FM_TEST_CASE##*-}" "$FM_TEST_CASE/prompt.$n"; then
-  printf 'R2.1: FIXED\nVERDICT: pass\n'
+  printf 'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass\n'
 else
-  printf 'R2.1: NOT FIXED - fixture assertion does not pass\nVERDICT: fail\n'
+  printf 'R2.1: NOT FIXED - fixture assertion does not pass\nSCOPE: clear\nVERDICT: fail\n'
 fi
 SH
       printf '## Plan\n### 1. %s\nTest: verify-%s\n## Done when\n- [x] 1. %s\n## Review round 2\n- [x] R2.1. fixture %s\n' \
@@ -4708,8 +4733,8 @@ SH
   pass 'scoped builds merge in either order without repeating proof for either head'
 )
 
-FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
-FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
+FIX_PASS=$'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass'
+FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nSCOPE: clear\nVERDICT: fail'
 
 test_fix_check_claims_one_attempt() {
   local case_dir pid i rc variant answer
@@ -4758,11 +4783,11 @@ test_invalid_fix_check_answers_keep_merge_closed() {
   local kind case_dir rc i
   for kind in run conversation; do
     case_dir=$(fix_case "fix-invalid-$kind" "$kind" "$FIX_PASS" \
-      $'R2.1: NOT FIXED - still broken\nR2.1: FIXED\nVERDICT: pass' \
-      $'R2.1: FIXED maybe\nVERDICT: pass' \
-      $'R2.1: FIXED\nVERDICT: fail\nVERDICT: pass' \
-      $'R2.1: FIXED\nR2.99: FIXED\nVERDICT: pass' \
-      $'R2.1: NOT FIXED - \nVERDICT: fail' "$FIX_PASS")
+      $'R2.1: NOT FIXED - still broken\nR2.1: FIXED\nSCOPE: clear\nVERDICT: pass' \
+      $'R2.1: FIXED maybe\nSCOPE: clear\nVERDICT: pass' \
+      $'R2.1: FIXED\nSCOPE: clear\nVERDICT: fail\nSCOPE: clear\nVERDICT: pass' \
+      $'R2.1: FIXED\nR2.99: FIXED\nSCOPE: clear\nVERDICT: pass' \
+      $'R2.1: NOT FIXED - \nSCOPE: clear\nVERDICT: fail' "$FIX_PASS")
     printf '124\n' > "$case_dir/answers/1.exit"
     fix_push "$case_dir" 'count each piece once'
     for i in 1 2 3 4 5 6; do
@@ -7652,6 +7677,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_check_scope_is_taken_before_it_starts
 test_a_retry_opens_its_answer_once
 test_evidence_counts_only_for_its_pull_request
 test_version_before_reads_no_unjudged_pass

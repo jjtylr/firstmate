@@ -749,6 +749,11 @@ _fm_fix_check_run() {
   local open_reviews
   open_reviews=$(fm_review_proof_open_reviews "$data" "$id")
   [ -z "$open_reviews" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "review(s) $open_reviews of the build are not yet handed over; hand their findings over (bin/fm-session-runner.sh review $id <findings-file> --review <reviewer>) before the corrections are checked"; return 1; }
+  # The build's reviews as they stand now, before the checker is given its
+  # prompt: the verdict records this set, so a review asked for while the
+  # check runs is not credited to it and makes its pass stop counting.
+  local scope_reviews
+  scope_reviews=$(fm_review_proof_review_set "$data" "$id")
   # The scope this check sees, kept with its verdict (bin/fm-review-proof-lib.sh
   # "findings"): the round's findings, and the ruling narrowing them.
   local scope_fsum scope_rsum
@@ -821,10 +826,10 @@ _fm_fix_check_run() {
   local named extra='' scope=0 last
   last=$(sed -n "s/^- \[[ x]\] R$round\.\([0-9][0-9]*\)\. .*/\1/p" "$read/$id/review-$round.md" 2>/dev/null | sort -n | tail -n 1)
   named=$(_fm_fc_named_paths "$findings")
-  if [ -n "$named" ]; then
-    extra=$(_fm_fc_new_scope "$named" "$diff")
-    [ -z "$extra" ] || scope=1
-  fi
+  # With no path the findings name, nothing the fixes change can be told to be
+  # theirs: every changed file is judged as possible new scope.
+  extra=$(_fm_fc_new_scope "$named" "$diff")
+  [ -z "$extra" ] || scope=1
   # Each check is an attempt linked to this build, its head and round
   # (bin/fm-review-proof-lib.sh); a reviewer not shown distinct checks nothing.
   local fc_attempt="$id:fix-check:$n" fc_why fc_link
@@ -862,7 +867,11 @@ _fm_fix_check_run() {
     fi
     cat "$diff"
     printf '\n```\n\n'
-    printf 'The findings name these paths: %s.\n' "$(printf '%s\n' "$named" | paste -sd ',' - | sed 's/,/, /g')"
+    if [ -n "$named" ]; then
+      printf 'The findings name these paths: %s.\n' "$(printf '%s\n' "$named" | paste -sd ',' - | sed 's/,/, /g')"
+    else
+      printf 'The findings name no file path, so no changed file can be told to be part of their fixes.\n'
+    fi
     if [ "$scope" = 1 ]; then
       printf 'The fixes also change these files, which no finding names: %s.\n' "$(printf '%s\n' "$extra" | paste -sd ',' - | sed 's/,/, /g')"
       printf 'That is new scope: judge whether those changes are needed by the fixes and break nothing.\n'
@@ -955,7 +964,7 @@ _fm_fix_check_run() {
       || _fm_fc_findings_ledger "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
   else
     _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum" \
-      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)" "$(fm_review_proof_review_set "$data" "$id")" "$asum"
+      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)" "$scope_reviews" "$asum"
   fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1

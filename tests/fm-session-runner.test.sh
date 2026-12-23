@@ -1361,7 +1361,7 @@ wait_fix_state() {  # <state>
 
 test_round_two_fix_check() {
   local out rc findings=$TMP_ROOT/findings.md
-  local pass=$'R2.1: FIXED\nVERDICT: pass' fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  local pass=$'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass' fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nSCOPE: clear\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   # fixed <hour> <checklist-lines...>: the fix session commits, pushes, reports done, and stops.
@@ -1436,9 +1436,9 @@ test_round_two_fix_check() {
 test_fix_check_ruling() {
   local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept
   local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
-  local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
-  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
-  local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+  local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
+  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nSCOPE: clear\nVERDICT: fail'
+  local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nSCOPE: clear\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   rule() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" 2>&1; }
@@ -1544,7 +1544,7 @@ test_fix_check_ruling() {
 # merging main brought in (bin/fm-fix-check-lib.sh "THE CHECK").
 test_fix_check_reads_the_builds_own_diff() {
   local findings=$TMP_ROOT/findings.md out rc prompt objects
-  local pass=$'R2.1: FIXED\nVERDICT: pass'
+  local pass=$'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
@@ -1640,7 +1640,7 @@ test_fix_check_reads_the_builds_own_diff() {
 # A ruling holds only for the round and base it was given for.
 test_fix_check_ruling_stays_with_its_round() {
   local findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md out
-  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - no timeout\nSCOPE: clear\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   round_one_done
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
@@ -2921,7 +2921,7 @@ test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock() {
 }
 
 test_light_critical_fix_is_checked_after_round_one() {
-  local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nVERDICT: pass'
+  local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nSCOPE: clear\nVERDICT: pass'
   export FM_TEST_WORKTREE=$WORKTREE
   round_one_done
   # Take the finished build back to before its round one, at the light level.
@@ -2981,7 +2981,7 @@ test_limits_wait_at_a_review_handoff() {
 }
 
 test_limits_wait_at_a_fix_check_handoff() {
-  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nSCOPE: clear\nVERDICT: fail'
   limits_gh
   export FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
