@@ -750,12 +750,14 @@ fm_review_link_started() {
 #             findings line) and holds `<id>: FIXED` for that finding.
 #   Accepted  a verified ruling (RULING AUTHORITY below) excuses it whole; one
 #             excused in part is `Fixed, Accepted in part` when the rest is
-#             Fixed. An accepted finding is never counted as fixed.
+#             Fixed. An accepted finding is never counted as fixed. Its line
+#             names the head the approval was given at.
 #   Blocked   everything else, with its reason: no check, a failed or
 #             errored check, a stop, a pass at another head, a pass with no
 #             proof (set by hand, or by the version before: run the check
 #             again), a ruling that does not verify, an excused finding with
-#             no verified ruling.
+#             no verified ruling, an approval void because the finding's text
+#             changed after it was given.
 # The merge check reads the answer and the ruling once each, into memory
 # (fm_review_proof_read), before it judges anything: each checksum is taken
 # over those bytes, and those same bytes are parsed and shown, so a file
@@ -768,8 +770,8 @@ fm_review_link_started() {
 # RULING AUTHORITY. The fix-ruling record data/<id>/fix-ruling (written only by
 # `bin/fm-session-runner.sh fix-ruling`) holds round=, base=, ruling=, by=,
 # answer_to= and tab-separated entry= lines (id, deferred|settled, reference,
-# part, reason, risk, owner, follow-up). A ruling accepts findings only when
-# all of these hold:
+# part, reason, risk, owner, follow-up, finding sum, head). A ruling accepts
+# findings only when all of these hold:
 #   - its sha256 is the fix-check record's ruling_sum=, which only the
 #     fix-ruling command writes, so a file planted or edited afterwards fails;
 #   - its round and base are the fix-check record's, so a stale one fails;
@@ -796,7 +798,14 @@ fm_review_link_started() {
 #     authority is the Bridge's reply, so the link's host proves nothing
 #     either way);
 #   - each entry has its reason, a residual risk, an owner and a follow-up
-#     https link (the deferred issue, or follow-up: for a settled one).
+#     https link (the deferred issue, or follow-up: for a settled one);
+#   - each approval is tied to its finding: fix-ruling records on the entry
+#     the sha256 of the finding's text (fm_review_proof_finding_sum), having
+#     checked that text is the text of the finding's line in the outstanding
+#     list the architect was shown, and that list's full head; the merge check
+#     works the sum out again over the text as it is now, and a missing or
+#     different sum voids that one approval, so the finding is Blocked (a
+#     finding accepted in part stays Blocked for the part).
 # An escalation sent as a one-way note (no roster id to ask from) has no
 # answer on the Bridge to read, so nothing it led to shows Accepted.
 # A mailbox name alone, a builder's status line, or text in a pull request,
@@ -811,6 +820,15 @@ _fm_rp_sha256() {  # <file>
 # never by opening a file again.
 _fm_rp_sha256_bytes() {
   printf '%s' "$1" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }'
+}
+
+# fm_review_proof_finding_sum <findings-tsv> <R<round>.<k>>: the sha256 of
+# that finding's text as the round's findings list holds it (the
+# `R<round>.<k>\t<text>` lines fm_fix_check_findings prints: the text after
+# `critical: `, no trailing newline). An approval records it when the ruling
+# is recorded and the merge check works it out again (RULING AUTHORITY).
+fm_review_proof_finding_sum() {
+  _fm_rp_sha256_bytes "$(printf '%s\n' "$1" | awk -F '\t' -v k="$2" '$1 == k { sub(/^[^\t]*\t/, ""); print; exit }')"
 }
 
 # fm_review_proof_read <file>: read the file once into FM_RP_BYTES, every byte
@@ -1160,11 +1178,31 @@ fm_review_proof_verdict() {
     fi
   fi
   [ "$why_file" = /dev/null ] || rm -f "$why_file"
-  out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_ALL=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p') \
+  # Each approval holds only for the finding text it was given for: its
+  # recorded sum is worked out again over the text as it is now, and a
+  # missing or different one voids that approval (RULING AUTHORITY).
+  local void='' kept='' e eid esum ehead
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    eid=${e%%$'\t'*}
+    esum=$(printf '%s\n' "$e" | cut -f 9)
+    ehead=$(printf '%s\n' "$e" | cut -f 10)
+    if [ -z "$esum" ]; then
+      void+="$eid"$'\t'"the approval records no finding text it was given for, so it cannot be tied to the finding as it is now; ask the architect again"$'\n'
+    elif [ "$esum" != "$(fm_review_proof_finding_sum "$findings" "$eid")" ]; then
+      void+="$eid"$'\t'"its text in data/$id/review-$round.md changed after the architect approved it at ${ehead:-an unrecorded head}; ask the architect again"$'\n'
+    else
+      kept+="$e"$'\n'
+    fi
+  done <<< "$accepted"
+  accepted=$kept
+  out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_VOID=$void FM_RP_ALL=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p') \
     FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer awk -F '\t' '
     BEGIN {
       n = split(ENVIRON["FM_RP_ACCEPTED"], a, "\n")
-      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = (e[2] == "deferred" ? "deferred to " e[3] : "settled (" e[3] ")") "; risk: " e[6] "; owner: " e[7] "; follow-up: " e[8] } }
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { acc[e[1]] = 1; part[e[1]] = e[4]; how[e[1]] = (e[2] == "deferred" ? "deferred to " e[3] : "settled (" e[3] ")") "; risk: " e[6] "; owner: " e[7] "; follow-up: " e[8] "; approved at " e[10] } }
+      n = split(ENVIRON["FM_RP_VOID"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") void[e[1]] = e[2] }
       n = split(ENVIRON["FM_RP_ALL"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], e, "\t"); if (e[1] != "") { named[e[1]] = 1; npart[e[1]] = e[4] } }
       n = split(ENVIRON["FM_RP_ANSWER"], a, "\n")
@@ -1173,6 +1211,12 @@ fm_review_proof_verdict() {
       m = split(ENVIRON["FM_RP_FINDINGS"], f, "\n")
       for (i = 1; i <= m; i++) {
         id = f[i]; sub(/\t.*/, "", id); if (id == "") continue
+        if (id in void) {
+          bad = 1
+          if (pw == "" && (id in fixed) && npart[id] != "") print id "\tBlocked\tfixed but for the part " npart[id] ", whose approval is void: " void[id]
+          else print id "\tBlocked\tthe approval is void: " void[id]
+          continue
+        }
         if (id in acc && part[id] == "") { print id "\tAccepted\taccepted whole: " how[id]; continue }
         if (pw == "" && (id in fixed)) {
           if (id in acc) print id "\tFixed, Accepted in part\tfixed by the pass at this head; accepted in part (" part[id] "): " how[id]

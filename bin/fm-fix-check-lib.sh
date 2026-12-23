@@ -160,7 +160,10 @@
 # data/<id>/fix-ruling (round=, base=, ruling=, by= and answer_to= when given,
 # reply= and reply_sum= for the architect's answer the Bridge gave,
 # then one tab-separated entry= line each: id, kind, reference, part, reason,
-# risk, owner, follow-up), its sha256 as the record's ruling_sum= when its
+# risk, owner, follow-up, the sha256 of the finding's text as the round's
+# findings held it, and the head its outstanding list was sent at, empty for a
+# ruling with no authority; with authority, a finding whose text is not the
+# text of its line in that list is refused), its sha256 as the record's ruling_sum= when its
 # authority was proven, and holds only for the round and base of the record it was given
 # for, so a later round's check ignores it; the review files are not changed.
 # A new ruling, not the same one again, grants one more check: a stopped check
@@ -346,7 +349,7 @@ _fm_fc_ruling_parse() {
 # ruling for the current check ("A RULING" above). Run it under the
 # session-runner lock.
 fm_fix_check_rule() {
-  local config=$1 state=$2 data=$3 id=$4 input=$5 meta=$2/$4.meta round base findings parsed new file tmp grant=''
+  local config=$1 state=$2 data=$3 id=$4 input=$5 meta=$2/$4.meta round base findings parsed new file tmp grant='' ehead='' eid
   if [ "$(fm_fix_check_get "$state" "$id" required)" != 1 ]; then
     echo "error: $id has no fix check required, so it takes no ruling; nothing was stored" >&2
     return 1
@@ -371,10 +374,37 @@ fm_fix_check_rule() {
       return 1
     fi
     rm -f "$awhy"
+    # The approval is of the finding as the architect was shown it: its text
+    # in the round's findings is the text of its line in the outstanding list,
+    # and the head recorded is the one that list was sent at.
+    local q esc etext
+    q=$(printf '%s\n' "$parsed" | sed -n 's/^answer_to=//p' | head -n 1)
+    esc=$data/$id/fix-check/escalation-${q##*-r}.md
+    ehead=$(sed -n 's/^Outstanding at head \([0-9a-f]\{40,64\}\) of .*/\1/p' "$esc" 2>/dev/null | head -n 1)
+    [ -n "$ehead" ] || { echo "error: the ruling was refused and nothing was stored: the outstanding list of $q names no full head" >&2; return 1; }
+    while IFS= read -r eid; do
+      [ -n "$eid" ] || continue
+      etext=$(printf '%s\n' "$findings" | awk -F '\t' -v k="$eid" '$1 == k { sub(/^[^\t]*\t/, ""); print; exit }')
+      FM_FC_LINE="- [ ] F${eid#R}. $etext (not fixed: " awk 'index($0, ENVIRON["FM_FC_LINE"]) == 1 { f = 1 } END { exit !f }' "$esc" \
+        || { echo "error: the ruling was refused and nothing was stored: $eid's text in data/$id/review-$round.md is not the text the architect was shown in the outstanding list of $q; ask the architect again" >&2; return 1; }
+    done < <(printf '%s\n' "$parsed" | sed -n 's/^entry=//p' | cut -f 1)
     parsed=$(printf '%s\n' "$parsed" | grep -v '^entry='; printf 'reply=%s\nreply_sum=%s\n' "$FM_RP_REPLY_ID" "$FM_RP_REPLY_SUM"; printf '%s\n' "$parsed" | grep '^entry=')
   else
     authority=0
   fi
+  # Each entry carries the sha256 of the finding text it was given for and the
+  # head it was ruled at (none for a ruling with no authority), so an approval
+  # never carries over to a rewritten finding (bin/fm-review-proof-lib.sh
+  # "RULING AUTHORITY").
+  local line tied=''
+  while IFS= read -r line; do
+    case "$line" in
+      entry=*) eid=${line#entry=}; eid=${eid%%$'\t'*}
+        tied+="$line"$'\t'"$(fm_review_proof_finding_sum "$findings" "$eid")"$'\t'"$ehead"$'\n' ;;
+      *) tied+="$line"$'\n' ;;
+    esac
+  done <<< "$parsed"
+  parsed=${tied%$'\n'}
   new=$(printf 'round=%s\nbase=%s\n%s' "$round" "$base" "$parsed")
   file=$data/$id/fix-ruling
   if [ -f "$file" ] && [ "$(cat "$file")" = "$new" ]; then

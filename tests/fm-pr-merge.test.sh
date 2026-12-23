@@ -4272,6 +4272,71 @@ SH
   pass "the merge check shows each critical finding Fixed, Accepted or Blocked at the head, takes Accepted only from firstmate's recorded ruling answering its delivered question, and no planted, edited or stale ruling, hand reset or old pass stands in"
 }
 
+# An approval holds only for the finding text the architect approved: fix-ruling
+# records that text's sha256 and the head on the entry, and the merge check
+# works the sum out again over the text as it is now (ripplez #1249 item 5).
+test_approval_is_tied_to_its_finding() {
+  local case_dir out rc ruling variant esc_head entry want
+  local fail2=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  local good=$'Ruling: https://github.com/acme/widgets/issues/77#issuecomment-9\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
+  # FM_APPROVAL_CASE runs one variant alone (to show each finding against an older build).
+  for variant in ${FM_APPROVAL_CASE:-unchanged rewritten}; do
+    case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations' \
+      fix_case "approval-$variant" conversation "$fail2" "$fail2" $'R2.2: FIXED\nVERDICT: pass')
+    board_ask_stub "$case_dir"
+    fake_bridge "$case_dir"
+    ruling=$case_dir/ruling.md
+    fix_push "$case_dir" 'count each piece once'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the first failed check is not an error"
+    fix_push "$case_dir" 'count a resumed piece once too'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the second failed check is not an error"
+    grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail "$variant: the question to the architect was not delivered"
+    esc_head=$(sed -n 's/^Outstanding at head \([0-9a-f]*\) of .*/\1/p' "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")
+    [ -n "$esc_head" ] || fail "$variant: the outstanding list names no head"
+    bridge_reply "$case_dir" 7 architect-widgets architect-widgets $'ACCEPT R2.1\nDeferred to issue 90.'
+    printf '%s\n' "$good" \
+      'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' > "$ruling"
+    if [ "$variant" = unchanged ]; then
+      # At recording: the finding's text is no longer the text the architect
+      # was shown in the outstanding list, so nothing is stored.
+      cp "$case_dir/home/data/task-x1/review-2.md" "$case_dir/review-2.kept"
+      sed -i.bak 's/resume can double-count a piece/resume can double-count a piece and drop another/' "$case_dir/home/data/task-x1/review-2.md"
+      out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "a ruling for a finding rewritten since the architect saw it was taken: $out"
+      assert_contains "$out" "R2.1's text in data/task-x1/review-2.md is not the text the architect was shown" 'the refusal says the text changed'
+      assert_contains "$out" 'nothing was stored' 'and that nothing was stored'
+      assert_absent "$case_dir/home/data/task-x1/fix-ruling" 'a rewritten finding stored no ruling'
+      cp "$case_dir/review-2.kept" "$case_dir/home/data/task-x1/review-2.md"
+    fi
+    out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "$variant: the ruling was refused: $out"
+    if [ "$variant" = unchanged ]; then
+      # The entry carries the sha256 of the text approved and the head it was approved at.
+      entry=$(sed -n 's/^entry=//p' "$case_dir/home/data/task-x1/fix-ruling")
+      want=$(printf '%s' 'resume can double-count a piece' | shasum -a 256 | awk '{ print $1 }')
+      assert_equals "$want" "$(printf '%s\n' "$entry" | cut -f 9)" "the approval records the sum of the finding's text"
+      assert_equals "$esc_head" "$(printf '%s\n' "$entry" | cut -f 10)" 'the approval records the head it was given at'
+    fi
+    fix_push "$case_dir" 'release reservations'
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the granted check did not pass: $out"
+    if [ "$variant" = rewritten ]; then
+      # The finding is rewritten under the same id after the approval.
+      sed -i.bak 's/resume can double-count a piece/resume can double-count a piece and drop another/' "$case_dir/home/data/task-x1/review-2.md"
+    fi
+    fix_merge "$case_dir" 301
+    if [ "$variant" = rewritten ]; then
+      expect_code 1 "$rc" 'rewritten: a finding rewritten after its approval keeps the merge closed'
+      assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\tthe approval is void: its text in data/task-x1/review-2.md changed after the architect approved it at '"$esc_head" 'rewritten: R2.1 is Blocked, not Accepted'
+      assert_no_grep 'pr merge' "$case_dir/gh.log" 'rewritten: gh pr merge ran'
+    else
+      expect_code 0 "$rc" "unchanged: the merge goes ahead: $(cat "$case_dir/merge.err")"
+      assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tAccepted\taccepted whole: deferred to https://issues.example/acme/widgets/90' 'unchanged: R2.1 stays Accepted'
+      assert_contains "$(verdict_line "$case_dir" R2.1)" "approved at $esc_head" 'unchanged: the Accepted line names the head it was approved at'
+      assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed\t' 'unchanged: R2.2 is Fixed'
+    fi
+    fake_bridge_stop "$case_dir"
+  done
+  pass 'an approval records the sha256 of the finding text it approved and its head, and a finding rewritten after it was approved is Blocked'
+}
+
 fix_runner() {  # <case_dir> <args...>
   local case_dir=$1
   shift
@@ -7382,6 +7447,7 @@ test_new_paths_keep_stops_levels_and_gates
 test_two_failures_escalate_once
 test_one_list_per_round
 test_merge_shows_fixed_accepted_or_blocked
+test_approval_is_tied_to_its_finding
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge

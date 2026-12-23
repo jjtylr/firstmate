@@ -16,7 +16,7 @@ The spec's item 3 is complete when items 4 to 7 are.
 - [x] 1. Link each review and fix check (built before, on https://github.com/jjtylr/firstmate/pull/125)
 - [x] 2. One list, one check per head, proven escalation (built before, on https://github.com/jjtylr/firstmate/pull/125)
 - [x] 4. Read once (the re-plan's 1: causes F1.2 and F1.3)
-- [ ] 5. An approval tied to its finding (the re-plan's 2: cause F1.1)
+- [x] 5. An approval tied to its finding (the re-plan's 2: cause F1.1)
 - [ ] 6. No PR address, no handover (the re-plan's 3: cause F1.4)
 - [ ] 7. A clean merge judged by its tree (the re-plan's 4: cause F1.5)
 
@@ -146,6 +146,16 @@ Existing tests to run once after: `test_merge_shows_fixed_accepted_or_blocked`, 
 Version before: the `entry=` line gets fields 9 and 10; prove that origin/main's ruling readers read a ten-field entry for its link and what it excuses exactly as an eight-field one, by running origin/main's `fix-check` against such a ruling in a temporary root.
 Risk: data (a wrong text normalization would void every approval: it blocks, never passes).
 
+Built (session 4):
+- `bin/fm-review-proof-lib.sh`: `fm_review_proof_finding_sum <findings-tsv> <id>` is the one helper both sides use: the sha256 of the finding's text as the round's findings list holds it (the text after `critical: `, no trailing newline), hashed from memory.
+- `bin/fm-fix-check-lib.sh` `fm_fix_check_rule`: with authority (By: and Answer-to:), after the authority check, the escalation's full head is read from its `Outstanding at head ...` line and each entry's finding text must be the text of its `- [ ] F<round>.<k>. <text> (not fixed: ` line in that outstanding list, else the ruling is refused, storing nothing; then every entry gets field 9 (the finding sum) and field 10 (the head; empty for a ruling with no authority, which never shows Accepted anyway).
+- `fm_review_proof_verdict`: each accepted entry's field 9 is compared with the sum worked out again over the finding text as it is now (from the findings it already read); a missing or different sum voids that one approval: the finding is `Blocked` with `the approval is void: its text in data/<id>/review-<round>.md changed after the architect approved it at <head>; ask the architect again` (or `fixed but for the part ..., whose approval is void: ...` for a finding accepted in part whose rest passed); an Accepted line ends `; approved at <head>`.
+- Fix-check excusing (`_fm_fc_ruling`, `_fm_fc_excused`) is unchanged, as planned.
+- Docs: `fm_fix_check_rule`'s "A RULING" header, "THE VERDICT" and "RULING AUTHORITY" in `bin/fm-review-proof-lib.sh`, and `docs/configuration.md` "Review rounds".
+- Results (under the task's data folder, `item5/`): `test_approval_is_tied_to_its_finding` passes at the head (`head.out`); at b3ab34b9, one variant at a time (`FM_APPROVAL_CASE`), it fails on the finding: `rewritten` shows R2.1 `Accepted` after its text was rewritten (`base-rewritten.out`), and `unchanged` records a ruling for a finding whose text differs from the escalation's line (`base-unchanged.out`).
+  The existing tests named above passed once each at the head (`existing-*.out`); ShellCheck is clean on the two changed `bin/` files and adds nothing in the new test.
+- Version before: origin/main's `test_fix_check_ruling` was run from an extracted origin/main tree with its stored ruling's entries given fields 6 to 10 as this build writes them (`version-before.patch`, `version-before.out`); origin/main's fix check still left out the finding excused whole, judged the rest and wrote the same excused text, so it reads a ten-field entry as its own five-field one (it uses fields 1 to 5 only).
+
 ### 6. No PR address, no handover
 
 What the re-plan asks: with no pull request address recorded, a handover refuses, the rollback hold stays, and the reason is shown and reaches the architect, as item 1 says for missing evidence.
@@ -205,10 +215,12 @@ Risk: none (a merge judged not clean blocks and asks for a review).
 - Session 1 (planning, claude-opus-5-5): read the spec, the re-plan and its ruling, the last fix check's answer and https://github.com/jjtylr/firstmate/pull/125's notes; traced the four causes in `bin/fm-review-proof-lib.sh`, `bin/fm-fix-check-lib.sh` and `bin/fm-session-runner-lib.sh`; merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, resolved as this file); wrote this plan.
 - Session 2 (planning, claude-opus-5-5): added the plan entries for items 1 and 2 (built on https://github.com/jjtylr/firstmate/pull/125), each with the tests to run once again at this build's head.
 - Session 3 (build, claude-opus-5-5): built item 4, read once; it passes its check at the head and fails it at b3ab34b9.
+- Session 4 (build, claude-opus-5-5): built item 5, an approval tied to its finding; it passes its check at the head and fails it at b3ab34b9.
 
 ## Last good commit
 
 - Item 4: the commit that ticks it in this file (session 3).
+- Item 5: the commit that ticks it in this file (session 4).
 
 ## Notes for later sessions
 
