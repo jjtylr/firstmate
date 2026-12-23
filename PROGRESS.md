@@ -175,7 +175,7 @@ All in `tests/fm-move-forward.test.sh` (19 tests, all green in session 4), plus 
 
 - [x] 1. Reserved builds get their choices
 - [x] 2. One sample of each Mac's room
-- [ ] 3. Start from the queue when room opens
+- [x] 3. Start from the queue when room opens
 - [ ] 4. Replay the whole path
 
 ## Item 1 as built (session 2)
@@ -208,10 +208,28 @@ Decisions that differ from the plan, with reasons:
 - The live probes for the report's first line and the independent probe checks (memory under 10%, disk, beats, reserve, battery, lane cap) are unchanged; only the three room limits read the sample.
 - A second mate's own old `state/.cpu-idle` is left in place and no longer read; rolling back puts the version before on it, which takes a fresh reading once.
 
+## Item 3 as built (session 4)
+
+Passes: new `tests/fm-start-queue.test.sh` (12 tests, about 2.5 minutes; fresh room to task record took 6-8 s through the real watcher), plus `tests/fm-project-capacity.test.sh` (27 ok) and `tests/fm-review-turns.test.sh` (21 ok) once each; `bin/fm-lint.sh --fast` on the changed scripts is clean.
+Changed: new `bin/fm-start-queue.sh` (note, started, tick, list, drop; header owns the record), `bin/fm-spawn.sh` (keeps its own arguments, `spawn_queue_wait` beside every capacity deferral, keeps the lane gate's words in both paths so room, unknown and lanes are told apart, the claim guard, the worker-choice check for a queued spec build, `started` on a hand-run success, header), `bin/fm-watch.sh` (one detached tick per poll when an entry exists), `bin/fm-capacity.sh` (the sampler rings the doorbell of homes holding entries), docs/configuration.md "Start queue" (plus cross-references from "Lane capacity" and "Project capacity").
+Readable by the version before: the queue's records are new files (`state/start-queue/`, `<root>/state/start-queue-index/`) that the base commit never names (`git grep start-queue` there finds nothing), so it ignores them; no existing record changed shape. Item 4 runs the old scripts against them.
+
+Decisions that differ from the plan, with reasons:
+- A `lanes` reason besides `full` and `unknown`: a home's lane cap, disk, battery or reserve is not the Mac's room, so it is retried on the 30 s back-off instead of on a new sample.
+- A spawn the queue runs does not write the entry itself: it writes its deferral reason to `FM_START_QUEUE_REASON_FILE` and the tick records it, so the tick alone owns the entry while it holds the claim.
+- A deferral for anything other than capacity (an account under its floor, a tracking home's choices) is not queued by the spawn; when it happens to a queued replay the entry waits as `other` on ten times the back-off (300 s), so it never loops.
+- A replay refused only because another task's spawn holds the home's task-set lock waits again rather than failing, and a replay refused because a hand-run spawn already started the task is recorded as that one start, with no failure notice.
+- The worker-choice check sits in `bin/fm-spawn.sh` after the fresh spec copy, not in the tick: before a first launch no spec copy exists, and the spawn reads one under its locks; a recorded `--dispatch-override` reason stands, like a Bridge model move, because it is not a silent fallback.
+- Review turns are not reordered by the queue: the spawn's own review-turn logic still decides under the lane lock, and a yield is queued as a `turn` wait.
+- The tick reads the backlog and the Sooner order only when some entry is due, so a queue waiting on a full Mac costs a few file reads per watcher poll.
+- The test home opts into `config/quiet-empty-recovery`: the watcher stops on any notification by design, and a fresh disposable home raises one for its startup.
+- Not tested here, left for item 4: a positive replay on the spec's planning model (the test harness is codex, which cannot run a Claude model), review turns through the queue, and mixed versions.
+
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
 - Session 2 (build item 1, claude-opus-5-5): item 1 passes.
 - Session 3 (build item 2, claude-opus-5-5): item 2 passes.
+- Session 4 (quick-check gaps G1-G8, then item 3, claude-opus-5-5): the gaps are closed (one real fault fixed in `forward`), and item 3 passes.
 
-Last good commit: c9fcc8a5 (item 2; item 1 was 239c6332).
+Last good commit: the item 3 commit at the tip (gaps 650b84f9, item 2 c9fcc8a5, item 1 239c6332).

@@ -329,6 +329,15 @@
 #   which the batch sets per pair), and exits 75 when nothing else failed. A
 #   relaunch and a --secondmate spawn are never counted against either capacity
 #   and never read the limits gate.
+#   Start queue: a project, lane, lane-lock or review-turn deferral of a fresh
+#   ship or scout also leaves one entry with this spawn's own arguments, and the
+#   home's watcher runs this spawn again with them once when room opens
+#   (bin/fm-start-queue.sh owns the record, the order and the claim). A start
+#   the queue makes sets FM_START_QUEUE_CLAIM; one of a spec build must then
+#   launch on the spec's Models line choice (the planning model and effort for
+#   a session-by-session build's first session, else the builder's) unless a
+#   Bridge model move or a recorded --dispatch-override says otherwise, and
+#   any other spawn of a task the queue is starting defers with exit 75.
 #   With no harness arg, a crewmate/scout spawn resolves the CREW harness only when
 #   config/crew-dispatch.json is absent. When that file exists, crewmate/scout
 #   spawns require an explicit harness so firstmate cannot silently skip dispatch
@@ -905,6 +914,9 @@ esac
 
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
+# The spawn's own arguments, which a capacity deferral queues to start again
+# when room opens (bin/fm-start-queue.sh).
+SPAWN_ARGV=("$@")
 
 BUILDER_PROBE=
 if [ "${1:-}" = --builder-probe ]; then
@@ -2670,6 +2682,16 @@ if [ "$RELAUNCH" -eq 0 ]; then
   #
   # Refusing rather than waiting is the fail-closed direction: the home may be
   # moments from removal, so there is nothing worth waiting for.
+  # A start the queue is making of this task is the one start: another waits.
+  if [ -z "${FM_START_QUEUE_CLAIM:-}" ] && [ -d "$STATE/start-queue/$ID.claim" ]; then
+    SPAWN_QUEUE_PID=$(cat "$STATE/start-queue/$ID.claim/pid" 2>/dev/null) || SPAWN_QUEUE_PID=
+    if { [ -n "$SPAWN_QUEUE_PID" ] && kill -0 "$SPAWN_QUEUE_PID" 2>/dev/null; } ||
+      { [ -z "$SPAWN_QUEUE_PID" ] && SPAWN_QUEUE_AT=$(stat -f %m "$STATE/start-queue/$ID.claim" 2>/dev/null || stat -c %Y "$STATE/start-queue/$ID.claim" 2>/dev/null) &&
+        [ $(( $(date +%s) - SPAWN_QUEUE_AT )) -lt 10 ]; }; then
+      echo "deferred: the start queue is starting task $ID now; this spawn starts nothing (bin/fm-start-queue.sh list shows it)" >&2
+      exit 75
+    fi
+  fi
   SPAWN_TASK_SET_LOCK=$(fm_task_set_lock_path "$STATE") || {
     echo "error: could not resolve the task-set lock for $STATE" >&2
     exit 1
@@ -4857,6 +4879,15 @@ spawn_ledger_capacity_wait() {  # [<on> <origin task>]
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" \
     waiting "$ID" fm:capacity "${1:-capacity}" ${spec_args[@]+"${spec_args[@]}"} || true
 }
+# A fresh ship or scout deferred for capacity keeps one start-queue entry, and
+# the home's watcher starts it once when room opens (bin/fm-start-queue.sh
+# owns the record; docs/configuration.md "Start queue").
+spawn_queue_wait() {  # <full|unknown|lanes|project|lock|turn> <reason>
+  [ -z "$BUILDER_PROBE" ] && [ "$RELAUNCH" -eq 0 ] || return 0
+  { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } || return 0
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    "$SCRIPT_DIR/fm-start-queue.sh" note "$ID" "$1" "$2" -- "${SPAWN_ARGV[@]}" </dev/null >/dev/null 2>&1 || true
+}
 # Project capacity admission (bin/fm-project-capacity-lib.sh owns the
 # declaration, what holds a place, and why this is race-safe). A fresh worker
 # for a project whose declared capacity is already held is deferred here, before
@@ -4924,6 +4955,7 @@ if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
   if [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
     echo "deferred: project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine ($FM_PROJECT_CAPACITY_FILE) and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place ($FM_PROJECT_CAPACITY_OCCUPANT_IDS); task $ID was not launched and its backlog item stays queued - dispatch it again once one of them records its ready PR or is cleaned up" >&2
     spawn_ledger_capacity_wait
+    spawn_queue_wait project "project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) and $FM_PROJECT_CAPACITY_OCCUPANTS hold a place"
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
   fi
 fi
@@ -4955,6 +4987,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   fi
   if ! fm_lock_acquire_wait_max "$SPAWN_LANE_ADMISSION_LOCK" 120; then
     echo "deferred: another spawn on this machine held the lane admission lock for 120 s; task $ID was not launched and its backlog item stays queued - dispatch it again" >&2
+    spawn_queue_wait lock "another spawn on this machine held the lane admission lock for 120 s"
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
   fi
   SPAWN_LANE_ADMISSION_LOCK_HELD=1
@@ -4972,8 +5005,9 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null 2>&1 1>&3 3>&-) || SPAWN_LANE_RC=$?; } 3>&1
     [ -z "$SPAWN_LANE_ERR" ] || printf '%s\n' "$SPAWN_LANE_ERR" >&2
   else
-    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-      "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null || SPAWN_LANE_RC=$?
+    { SPAWN_LANE_ERR=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null 2>&1 1>&3 3>&-) || SPAWN_LANE_RC=$?; } 3>&1
+    [ -z "$SPAWN_LANE_ERR" ] || printf '%s\n' "$SPAWN_LANE_ERR" >&2
   fi
   case "$SPAWN_LANE_RC" in
     0)
@@ -4989,6 +5023,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
         fm_review_turn_after_yield "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
         echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - a check: review-turn-retry $ID notification asks for it again once that turn ends" >&2
         spawn_ledger_capacity_wait reviewer "$FM_REVIEW_TURN_TASK"
+        spawn_queue_wait turn "review $FM_REVIEW_TURN_TASK holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS")"
         if [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] && [ -e "$FM_REVIEW_TURN_HOME/config/fleet-ledger" ]; then
           FM_HOME=$FM_REVIEW_TURN_HOME FM_STATE_OVERRIDE="$FM_REVIEW_TURN_HOME/state" FM_CONFIG_OVERRIDE="$FM_REVIEW_TURN_HOME/config" \
             "$SCRIPT_DIR/fm-fleet-ledger.sh" waiting "$FM_REVIEW_TURN_TASK" fm:capacity firstmate --origin "$ID" >/dev/null 2>&1 || true
@@ -5002,6 +5037,14 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       fi
       echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
       spawn_ledger_capacity_wait
+      # Room (the Mac's processor, memory and load) apart from an unknown
+      # reading and from the home's lanes and other independent checks.
+      SPAWN_LANE_WHY=$(printf '%s\n' "$SPAWN_LANE_ERR" | grep -m 1 '^deferred:' | cut -c1-400)
+      case "$SPAWN_LANE_ERR" in
+        *"unknown: "*) spawn_queue_wait unknown "$SPAWN_LANE_WHY" ;;
+        *"cpu-idle: "*|*"memory: "*|*"load: "*) spawn_queue_wait full "$SPAWN_LANE_WHY" ;;
+        *) spawn_queue_wait lanes "$SPAWN_LANE_WHY" ;;
+      esac
       exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
       ;;
     *)
@@ -5142,6 +5185,28 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
       exit 1
     }
+  fi
+  # A start the queue makes again launches on the worker choice the spec asks
+  # for, read from this session's fresh copy: the planning model and effort for
+  # the first session of a session-by-session build, else the builder's. A
+  # Bridge model move (the captain's later choice) and a recorded
+  # --dispatch-override reason stand. Anything else fails visibly instead of
+  # starting on another model or effort.
+  if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ "$RELAUNCH" -eq 0 ] && [ -n "$SPEC_COPY" ] && [ -z "$BUILDER_PROBE" ] &&
+    [ -z "$DISPATCH_OVERRIDE" ]; then
+    QUEUE_SPEC_KV=$(fm_session_runner_spec "$SPEC_COPY" 2>/dev/null) || QUEUE_SPEC_KV=
+    QUEUE_WANT=$(_fm_sr_kv "$QUEUE_SPEC_KV" build)
+    [ "$(_fm_sr_kv "$QUEUE_SPEC_KV" shape)" != session-by-session ] || [ -z "$(_fm_sr_kv "$QUEUE_SPEC_KV" plan)" ] \
+      || QUEUE_WANT=$(_fm_sr_kv "$QUEUE_SPEC_KV" plan)
+    if [ -n "$QUEUE_WANT" ]; then
+      QUEUE_WANT_MODEL=$(_fm_sr_model "$QUEUE_WANT")
+      QUEUE_WANT_EFFORT=$(_fm_sr_effort "$QUEUE_WANT")
+      if { [ -z "${MOVES_MODEL:-}" ] && [ "${MODEL:-}" != "$QUEUE_WANT_MODEL" ]; } ||
+        { [ -n "$QUEUE_WANT_EFFORT" ] && [ "${EFFORT:-}" != "$QUEUE_WANT_EFFORT" ]; }; then
+        echo "error: task $ID was not launched: worker choice ${MODEL:-the harness default}${EFFORT:+ $EFFORT} does not match the spec's plan $QUEUE_WANT_MODEL${QUEUE_WANT_EFFORT:+ $QUEUE_WANT_EFFORT}; dispatch it again with that choice, or record why not with --dispatch-override" >&2
+        exit 1
+      fi
+    fi
   fi
   # A spec reserved for this home starts only on its release as delivered: the
   # fresh copy (or one bounded read) still has its build label and the body
@@ -9910,5 +9975,11 @@ fi
 [ ! -e "$CONFIG/herdr-project-groups" ] || [ "$BACKEND" != herdr ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-herdr-groups.sh" sync "$ID" || true
 if [ "$BACKEND" = rex ] && [ "$HARNESS" = claude ] && rex_claude_resume_enabled; then
   record_claude_session_id "$T" "$WT" "$STATE/$ID.meta" || true
+fi
+# A task started by hand leaves the start queue (the queue's own start does
+# that itself).
+if [ -z "${FM_START_QUEUE_CLAIM:-}" ] && [ -e "$STATE/start-queue/$ID.entry" ]; then
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    "$SCRIPT_DIR/fm-start-queue.sh" started "$ID" </dev/null >/dev/null 2>&1 || true
 fi
 echo "spawned $ID harness=$HARNESS kind=$KIND$SPAWN_DELIVERY window=$META_WINDOW worktree=$WT$SPAWN_ACCOUNT"

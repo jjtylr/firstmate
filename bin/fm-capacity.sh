@@ -77,6 +77,8 @@
 #   MemAvailable/MemTotal), load (vm.loadavg or /proc/loadavg), and cores,
 #   under <root>/state/.cpu-idle-sampler.lock, so at most one sampler runs per
 #   machine. The version before reads only idle, secs and at from the line.
+#   After writing a sample it rings the watcher doorbell of every local home
+#   holding a start-queue entry (bin/fm-start-queue.sh), where the doorbell is on.
 #   Unknown is not full: a missing sample, one older than FM_CPU_IDLE_MAX_AGE
 #   (default 180 s), from the future, or unparsable, or a required reading
 #   (processor idle; memory with min-mem-free; load with max-load1) missing or
@@ -440,11 +442,28 @@ cpu_idle_sample() {
       tmp="$CPU_IDLE_FILE.tmp.$$"
       printf '%s v=2\n' "$line" > "$tmp" && mv -f "$tmp" "$CPU_IDLE_FILE"
       rm -f "$tmp" 2>/dev/null
+      ring_queued_homes
       ;;
   esac
   rm -f "$CPU_IDLE_LOCK/pid" 2>/dev/null
   rmdir "$CPU_IDLE_LOCK" 2>/dev/null
   return 0
+}
+
+# A fresh sample can open room for queued starts (bin/fm-start-queue.sh):
+# ring the watcher of every local home holding one, so it judges the sample
+# now instead of at its next poll. The doorbell does nothing where it is off.
+ring_queued_homes() {
+  local s
+  if ! declare -F fm_local_firstmate_state_dirs >/dev/null; then
+    # shellcheck source=bin/fm-secondmate-registry-lib.sh
+    . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh" 2>/dev/null || return 0
+  fi
+  fm_local_firstmate_state_dirs "$ROOM_STATE" 2>/dev/null || return 0
+  for s in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
+    compgen -G "$s/start-queue/*.entry" >/dev/null || continue
+    "$SCRIPT_DIR/fm-watch-doorbell.sh" "$s" "${s%/state}/config" >/dev/null 2>&1 || true
+  done
 }
 
 # Start a sampler in the background unless one is running.
