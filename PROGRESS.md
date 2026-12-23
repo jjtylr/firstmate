@@ -236,4 +236,4 @@ The audit's 914 direct writes and 60 unguarded command sequences are opportuniti
 
 ## Last good commit
 
-7b57acaf - item 2 (report saved against its alerts before acknowledgement) passing.
+41a0a6a1 - item 3 (interrupted reports finish once on replay; old and new compared) passing; every Done-when item passes.
