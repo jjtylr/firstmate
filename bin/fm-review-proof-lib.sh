@@ -43,8 +43,10 @@
 #               check, its verdict, with sum and prompt_sum, the sha256 of its
 #               answer and prompt, findings_sum, of the round's critical
 #               findings as they stood, ruling_sum, of the ruling that
-#               narrowed it ("" for none), and checked, the findings it
-#               judged; or error (to_fix null) when it ended without one.
+#               narrowed it ("" for none), checked, the findings it judged,
+#               and reviews, the build's reviews as they stood (a review asked
+#               for later makes the pass stop counting); or error (to_fix
+#               null) when it ended without one.
 #   "told"      the architect was told of missing evidence: about (link, or
 #               findings for a review whose findings were never handed over;
 #               a line without it is about the link), to, sent (0 or 1).
@@ -845,6 +847,10 @@ _fm_rp_pass_why() {
     [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$data" "$id")" ] \
       || { printf 'scope: the ruling that narrows the check changed after the check that passed at %s; check again\n' "$ahead"; return 0; }
   fi
+  if [ "$(jq -r '.findings | has("reviews")' <<< "$a")" = true ]; then
+    [ "$(jq -r '.findings.reviews' <<< "$a")" = "$(fm_review_proof_review_set "$data" "$id")" ] \
+      || { printf 'scope: a review of the build was asked for after the check that passed at %s (%s); its findings must be handed over and checked\n' "$ahead" "$(fm_review_proof_review_set "$data" "$id")"; return 0; }
+  fi
   sum=$(jq -r '.findings.prompt_sum // ""' <<< "$a")
   [ -z "$sum" ] || [ "$(_fm_rp_sha256 "$data/$id/fix-check/$n.prompt.md")" = "$sum" ] \
     || { printf 'the prompt data/%s/fix-check/%s.prompt.md is not the one the answer was given to\n' "$id" "$n"; return 0; }
@@ -858,6 +864,18 @@ _fm_rp_pass_why() {
 _fm_rp_findings_sum() {
   sed -n "s/^- \[ \] \(R$3\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p" "$1/$2/review-$3.md" 2>/dev/null \
     | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }'
+}
+
+# fm_review_proof_review_set <data> <id>: the build's reviews (every review
+# attempt naming it as its build, but launches that failed), one line, sorted,
+# space separated; and fm_review_proof_open_reviews: those whose findings are
+# not yet handed over.
+fm_review_proof_review_set() {
+  fm_review_links_view "$1" | jq -r --arg b "$2" '[.[] | select(.kind == "review" and .launch_failed == null and .builder == $b) | .attempt] | sort | join(" ")' 2>/dev/null
+}
+fm_review_proof_open_reviews() {
+  fm_review_links_view "$1" | jq -r --arg b "$2" '[.[] | select(.kind == "review" and .launch_failed == null
+    and (.builder == $b or ((.candidates // []) | index($b))) and .findings == null) | .attempt] | join(" ")' 2>/dev/null
 }
 
 # _fm_rp_ruling_sum <state> <data> <id>: the sha256 of the ruling that holds for

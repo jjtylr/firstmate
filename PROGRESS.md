@@ -33,12 +33,12 @@ Findings: the task's private `review-1.md` (19, numbered as there).
 - [x] R1.8. Unique, verified reviewer, build and head
 - [x] R1.9. Every review joins one delivered list
 - [x] R1.10. Restart-safe starts, rows and outcomes
-- [ ] R1.11. Widening covers newly required reviews
+- [x] R1.11. Widening covers newly required reviews
 - [x] R1.12. Escalation delivery is retried and reconciled
 - [x] R1.13. Authenticated architect route
 - [ ] R1.14. Missing test cases
 - [x] R1.15. Test: the builder receives one list
-- [ ] R1.16. Test: widening for a required review
+- [x] R1.16. Test: widening for a required review
 - [ ] R1.17. Test: the checker sees the partial critical
 - [ ] R1.18. Test: full escalation delivered once
 - [ ] R1.19. Test: stops, levels and gates kept together
@@ -53,6 +53,7 @@ How each was fixed (session 5):
 - R1.6 and R1.7 together (both are about which attempts block): no review launches without its link (a resolve or write failure refuses the spawn); a review worker whose task record names the build but has no link line (one from before links) gets a `<task>@legacy` missing line and blocks until firstmate hands it over with `--review`, which proves it from its own task record; launch-failed attempts no longer block.
 - Tests for these four: new `test_review_counts_only_for_its_build_head_and_reviewer` (another pull request, a relaunch on the build's maker, a clean round then a change, a clean round then only a base-branch merge, a failed launch, a legacy reviewer), `test_unproven_links_block_only_their_build` (a named task with two builds on the branch, a head the reviewer was never told to read), `test_fix_check_is_linked_and_recorded` (another spelling, another model of the same maker), `test_review_is_linked_to_its_build_before_it_starts` (a link that cannot be written launches nothing).
 - R1.9 and R1.15 together (one list, delivered): a handover with `--review` must name every review of the round not yet handed over, not just the latest; every proven review of the build must have its findings handed over before the merge (no longer only each round's latest); each review gets its own `review.findings` record with `list` (the list's own record alone opens or closes the round, new `--list` in `fm-fleet-ledger.sh`); a build not run session by session gets the one list as one message in its steering inbox (`fm_task_inbox_write_idempotent`, so a re-run never sends it twice), recorded as `delivered` on the handover, and a failed write wakes firstmate; the argument cap on `review` is gone. Test: `test_one_list_per_round` (three reviews, naming only the latest or leaving one out is refused, one delivered message holds every finding, a late review keeps the merge closed).
+- R1.11 and R1.16 together (widening for a required review): the fix check refuses to run (an error, no failed fix, checker not asked) while a review of the build is not yet handed over, and a pass records the build's reviews as they stood (`reviews`), so a review asked for later makes the pass stop counting (a scope change: Blocked and held for the version before, not demoted); the merge also stays closed on the review itself. Test: new `test_a_required_review_widens_the_check`.
 
 ## What exists today
 

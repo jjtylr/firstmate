@@ -109,6 +109,11 @@
 # `SCOPE: <problem>` line; a problem fails the check as one more open line,
 # `- [ ] F<round>.<k>. new scope: <problem>`, numbered after the round's last
 # finding. Findings that name no path leave the whole diff in their scope.
+# The check also widens to the build's reviews: while one of them is not yet
+# handed over the check does not run (an error, no failed fix), and a pass
+# keeps the build's reviews as they stood, so a review asked for after it
+# makes the pass stop counting at the merge check until that review is handed
+# over and the corrections checked again.
 #
 # ESCALATION. Each stop asks the spec's architect once, as question
 # fixcheck-<id>-r<round>-<fails>: `<board command> ask --from <roster id>
@@ -679,6 +684,11 @@ fm_fix_check_run() {
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
+  # Widening ("SCOPE" above): a review of the build still to hand over is part
+  # of what the corrections must answer, so the check waits for it.
+  local open_reviews
+  open_reviews=$(fm_review_proof_open_reviews "$data" "$id")
+  [ -z "$open_reviews" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "review(s) $open_reviews of the build are not yet handed over; hand their findings over (bin/fm-session-runner.sh review $id <findings-file> --review <reviewer>) before the corrections are checked"; return 1; }
   # The scope this check sees, kept with its verdict (bin/fm-review-proof-lib.sh
   # "findings"): the round's findings, and the ruling narrowing them.
   local scope_fsum scope_rsum
@@ -857,7 +867,7 @@ fm_fix_check_run() {
       || _fm_fc_findings_ledger "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
   else
     _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum" \
-      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)"
+      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)" "$(fm_review_proof_review_set "$data" "$id")"
   fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
@@ -917,14 +927,14 @@ _fm_fc_answer() {
 }
 
 # _fm_fc_findings <state> <data> <id> <attempt> <round> <head> <still-open>
-# <checked> [prompt-sum findings-sum ruling-sum checked-ids]: one check's verdict as its attempt's findings line and one
+# <checked> [prompt-sum findings-sum ruling-sum checked-ids reviews]: one check's verdict as its attempt's findings line and one
 # review.findings record of kind fix-check.
 _fm_fc_findings() {
   fm_review_link_append "$1" "$2" "$4" \
     "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" --arg psum "${9:-}" \
-      --arg fsum "${10:-}" --arg rsum "${11:-}" --arg checked "${12:-}" \
+      --arg fsum "${10:-}" --arg rsum "${11:-}" --arg checked "${12:-}" --arg reviews "${13:-}" \
       '{round: $round, to_fix: $k, head: $head, sum: $sum} + (if $psum == "" then {} else {prompt_sum: $psum} end)
-       + (if $fsum == "" then {} else {findings_sum: $fsum, ruling_sum: $rsum, checked: ($checked | split(" ") | map(select(. != "")))} end)')" findings >/dev/null \
+       + (if $fsum == "" then {} else {findings_sum: $fsum, ruling_sum: $rsum, checked: ($checked | split(" ") | map(select(. != ""))), reviews: $reviews} end)')" findings >/dev/null \
     || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
   _fm_fc_findings_ledger "$@"
 }

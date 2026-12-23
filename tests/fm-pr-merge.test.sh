@@ -3429,6 +3429,44 @@ test_new_scope_widens_the_check() {
   pass "fixes that change files the findings do not name are judged as new scope in the same check"
 }
 
+# fix_review_line <case_dir> <attempt>: a proven review of task-x1, at its
+# pull request's head, with no findings handed over yet.
+fix_review_line() {
+  jq -cn --arg a "$2" --arg head "$(git -C "$1/wt" rev-parse HEAD)" '
+    {v: 1, at: 1, attempt: $a, kind: "review", reviewer: {task: ($a | sub("@.*"; "")), harness: "pi", model: "gpt-6.2"},
+     builder: "task-x1", candidates: ["task-x1"], spec: "acme/widgets#77", pr: "https://github.com/example/repo/pull/301",
+     head: $head, round: null, link: "proven", why: null, instructed: true}' >> "$1/home/data/review-links.jsonl"
+}
+
+# A review of the build that is asked for besides the round's findings widens
+# the correction check: the check waits for it, and a pass from before it was
+# asked for stops counting; the merge stays closed until it is handed over.
+test_a_required_review_widens_the_check() {
+  local case_dir out rc
+  case_dir=$(fix_case fix-widen-open conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  fix_review_line "$case_dir" rev-7@s1
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a check ran while a review of the build was open: $out"
+  assert_contains "$out" 'review(s) rev-7@s1 of the build are not yet handed over' 'the check says what it waits for'
+  assert_absent "$case_dir/answers.n" 'the checker was not asked'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'the merge stays closed'
+  assert_grep 'review rev-7@s1 by rev-7: its findings of round ? were never handed over' "$case_dir/merge.err" 'naming the review'
+
+  case_dir=$(fix_case fix-widen-later conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the check did not pass'
+  fix_review_line "$case_dir" rev-8@s1
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'a pass from before a required review does not open the merge'
+  assert_grep 'review rev-8@s1 by rev-8: its findings of round ? were never handed over' "$case_dir/merge.err" 'the review is named'
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear with a review asked for after the pass: $out"
+  assert_contains "$out" 'a review of the build was asked for after the check that passed' 'and the pass stops counting'
+  assert_no_grep '^demoted=' "$case_dir/state/task-x1.fix-check" 'a proven pass whose scope widened is not demoted'
+  grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail 'the version before is not held'
+  pass "a review of the build asked for besides the round widens the correction check: the check waits for it, an earlier pass stops counting, and the merge stays closed"
+}
+
 # The two-failed-checks replay: the second failure stops the build and asks
 # the architect once, with the whole outstanding list and the full head; the
 # delivery is recorded with the Bridge's number for the question and named at
@@ -6935,6 +6973,7 @@ test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head
 test_new_scope_widens_the_check
+test_a_required_review_widens_the_check
 test_two_failures_escalate_once
 test_one_list_per_round
 test_merge_shows_fixed_accepted_or_blocked
