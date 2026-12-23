@@ -2922,6 +2922,12 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
     throw new Error(`an acknowledgement naming an unknown report id was not refused: ${JSON.stringify(unknown.details)}`);
   }
   if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("the refused acknowledgement cleared the alert");
+  // The exact alert the grant holds, before the report.
+  const grantedSeqs = readFileSync(`${home}/state/.branch-eligible-rows`, "utf8").trim().split("\n");
+  const grantedRows = queued().split("\n").filter((line) => grantedSeqs.includes(line.split("\t")[1])).join("\n");
+  if (grantedSeqs.length !== 1 || !grantedRows.includes("\tsignal\tbranch-driver.status\t")) {
+    throw new Error(`fixture: the grant must hold exactly the one queued alert: ${grantedSeqs} ${queued()}`);
+  }
   outcome = await report.execute("report", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
   if (outcome.isError) throw new Error(`the report failed: ${JSON.stringify(outcome)}`);
   const reportId = outcome.content[0].text.match(/--report ([0-9a-f]{32})/)?.[1];
@@ -2929,9 +2935,19 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   if (!readFileSync(`${home}/state/.wake-report-index`, "utf8").includes(`\tcover\t${reportId}\t`)) {
     throw new Error("the report did not cover its alert by its id");
   }
-  if (!readFileSync(`${home}/state/branch-outcomes.jsonl`, "utf8").includes(`[report=${reportId}]`)) {
-    throw new Error("the saved outcome does not carry its report id");
+  const saved = readFileSync(`${home}/state/branch-outcomes.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  if (saved.length !== 1 || saved[0].task !== "branch-driver" || saved[0].verdict !== "routine" ||
+      saved[0].summary !== "worker healthy" || !String(saved[0].wake).endsWith(`[report=${reportId}]`)) {
+    throw new Error(`the stored verdict is not the one submitted, carrying its report id: ${JSON.stringify(saved)}`);
   }
+  const cover = readFileSync(`${home}/state/.wake-report-index`, "utf8").split("\n")
+    .filter((line) => line.startsWith(`fm-wake-report-v1\tcover\t${reportId}\t`)).map((line) => line.split("\t"));
+  if (cover.length !== 1 || cover[0][3] !== String(saved[0].seq) || cover[0][4].split(":")[0] !== grantedSeqs[0]) {
+    throw new Error(`the report must bind the exact granted alert to its saved outcome: ${JSON.stringify(cover)}`);
+  }
+  // Until the acknowledgement, the exact granted alert stays queued, unchanged.
+  const stillGranted = queued().split("\n").filter((line) => grantedSeqs.includes(line.split("\t")[1])).join("\n");
+  if (stillGranted !== grantedRows) throw new Error(`the granted alert changed or left before the acknowledgement: ${queued()}`);
   const late = await bash.execute("ack", { command: `${ackCommand} --report ${reportId}` }, undefined, undefined, {});
   if (late.isError) throw new Error(`the acknowledgement after the report failed: ${JSON.stringify(late.details)}`);
 };
@@ -3343,6 +3359,299 @@ EOF
   out=$(cat "$TMP_ROOT/node-output")
   expect_code 0 "$status" "on Pi, a report under an ended grant must save nothing and leave its alert queued: $out"
   pass "Pi branch: a direct acknowledgement is refused, and a report under an ended grant saves nothing while every acknowledgement leaves the alert queued"
+}
+
+# On Pi's own report tool, one report that explicitly names both alerts of one
+# grant covers both by name, and the acknowledgement naming it clears both
+# once. An alert that arrives after Pi published the grant, and before Pi
+# reports and acknowledges, is never granted and survives, even though the
+# drain groups it with a reported alert and the acknowledgement's cutoff
+# reaches it.
+test_pi_branch_one_report_naming_both_alerts_clears_both_and_a_late_alert_survives() {
+  local repo home out status
+  repo="$TMP_ROOT/report-both-alerts-root"
+  home="$TMP_ROOT/report-both-alerts-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'NODE'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { bus, makeOffer, fire, home, defaultSessionCtx }; })()`);
+const { bus, makeOffer, fire, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const store = `${home}/state/branch-outcomes.jsonl`;
+const queuedSeqs = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "")
+  .split("\n").filter(Boolean).map((line) => line.split("\t")[1]).join(",");
+const stored = () => (existsSync(store) ? readFileSync(store, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+const bindings = () => (existsSync(`${home}/state/.wake-report-index`) ? readFileSync(`${home}/state/.wake-report-index`, "utf8") : "")
+  .split("\n").filter((l) => l.startsWith("fm-wake-report-v1\tcover\t")).map((l) => l.split("\t")).map((f) => `${f[4].split(":")[0]}:${f[3]}`).join(",");
+const idOf = (result) => result.content[0].text.match(/--report ([0-9a-f]{32})/)?.[1];
+let done = false;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*) --ack-through [0-9]+ (--recovery-generation [A-Za-z0-9._-]+)$/m);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  if (readFileSync(`${home}/state/.branch-eligible-rows`, "utf8").trim() !== "1\n2") throw new Error("fixture: the grant must hold rows 1 and 2");
+  // A new alert for the same task arrives after the grant was published.
+  const late = spawnSync("bash", ["-c", '. "$1"; fm_wake_append signal branch-driver.status "signal: branch-driver again"', "_",
+    `${process.env.FM_ROOT_OVERRIDE}/bin/fm-wake-lib.sh`], { encoding: "utf8", env: { ...process.env, FM_STATE_OVERRIDE: `${home}/state` } });
+  if (late.status !== 0 || queuedSeqs() !== "1,2,3") throw new Error(`fixture: the late alert was not queued: ${late.stderr} ${queuedSeqs()}`);
+  // The late append may move the recovery generation; acknowledge with the current one.
+  const marker = `${home}/state/.watcher-down`;
+  const recovery = existsSync(marker)
+    ? `--recovery-generation ${readFileSync(marker, "utf8").trim().replace(/^[^:]*:[^:]*:/, "")}` : ack[2];
+  const both = await report.execute("both", { task: "branch-driver", verdict: "routine", summary: "both handled", rows: [1, 2] }, undefined, undefined, {});
+  if (both.isError) throw new Error(`the report naming both alerts failed: ${JSON.stringify(both)}`);
+  const seq = stored()[0]?.seq;
+  if (stored().length !== 1 || bindings() !== `1:${seq},2:${seq}`) throw new Error(`the report must bind exactly rows 1 and 2 to its one outcome ${seq}, got ${stored().length} ${bindings()}`);
+  if (queuedSeqs() !== "1,2,3") throw new Error(`the report itself cleared an alert: ${queuedSeqs()}`);
+  const cleared = await bash.execute("ack", { command: `${ack[1]} --report ${idOf(both)} --ack-through 3 ${recovery}` }, undefined, undefined, {});
+  if (cleared.isError) throw new Error(`the acknowledgement naming the report failed: ${JSON.stringify(cleared.details)}`);
+  if (queuedSeqs() !== "3") throw new Error(`the acknowledgement must clear rows 1 and 2 and keep the late alert: ${queuedSeqs()}`);
+  const again = await bash.execute("ack-again", { command: `${ack[1]} --report ${idOf(both)} --ack-through 3 ${recovery}` }, undefined, undefined, {});
+  if (queuedSeqs() !== "3") throw new Error(`a repeated acknowledgement consumed the late alert: ${JSON.stringify(again.details)}`);
+  done = true;
+};
+await fire("session_start", {}, defaultSessionCtx);
+writeFileSync(`${home}/state/.wake-queue`,
+  "1\t1\tsignal\tbranch-driver.status\tsignal: branch-driver\n1\t2\tstale\tfm-branch-driver\tstale: fm-branch-driver (idle)\n");
+const offer = makeOffer("signal: two alerts, one report");
+bus.emit("fm-branch-supervision:dispatch", offer);
+if (!offer.accepted) throw new Error("the two-alert wake was not accepted");
+await offer.settlement.catch(() => {});
+if (!done) throw new Error("the branch prompt never finished");
+if (queuedSeqs() !== "3") throw new Error(`the late alert did not survive the prompt: ${queuedSeqs()}`);
+if (stored().length !== 1) throw new Error(`expected exactly one outcome, got ${stored().length}`);
+process.exit(0);
+NODE
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "Pi's report naming both alerts must clear both once and leave a late alert queued: $out"
+  pass "Pi branch: one report naming both alerts clears both once, and an alert arriving after the grant survives"
+}
+
+# Pi's report saves its verdict and binds it to the granted alert, then its
+# visible delivery fails (the store's cursor write is made to fail once), so
+# the tool returns an error. The alert stays queued; the drain shows it
+# answered, its printed acknowledgement names the report and clears it once
+# with no second outcome, and the same acknowledgement without the id
+# consumes nothing.
+test_pi_branch_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending() {
+  local repo home fakebin out status real_bash
+  repo="$TMP_ROOT/report-delivery-fails-root"
+  home="$TMP_ROOT/report-delivery-fails-home"
+  fakebin="$home/fakebin"
+  real_bash=$(command -v bash)
+  mkdir -p "$home/state" "$home/config" "$fakebin"
+  install_pi_branch_extension_fixture "$repo"
+  # Fails the store subcommand the arming file names, once.
+  cat > "$fakebin/bash" <<'SH'
+#!/bin/sh
+armed=$(cat "$FM_TEST_FAIL_ARM" 2>/dev/null || printf '')
+if [ -n "$armed" ] && [ "$1" = "$FM_TEST_OUTCOME_SCRIPT" ] && [ "$2" = "$armed" ]; then
+  : > "$FM_TEST_FAIL_ARM"
+  echo "injected store failure" >&2
+  exit 9
+fi
+exec "$FM_TEST_REAL_BASH" "$@"
+SH
+  chmod +x "$fakebin/bash"
+  PATH="$fakebin:$PATH" PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_TEST_REAL_BASH="$real_bash" FM_TEST_OUTCOME_SCRIPT="$ROOT/bin/fm-branch-outcome.sh" \
+    FM_TEST_FAIL_ARM="$home/state/store-fail-arm" DRIVER_PRELUDE="$DRIVER_PRELUDE" \
+    node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'NODE'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { fire, dispatch, settle, home, defaultSessionCtx }; })()`);
+const { fire, dispatch, settle, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const store = `${home}/state/branch-outcomes.jsonl`;
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+const stored = () => (existsSync(store) ? readFileSync(store, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+await fire("session_start", {}, defaultSessionCtx);
+let finishWakePrompt;
+globalThis.__fmOnBranchPrompt = () => new Promise((resolve) => { finishWakePrompt = resolve; });
+const offer = dispatch("signal: branch-driver delivery fails");
+if (!offer.accepted) throw new Error("branch did not accept the wake offer");
+await settle(() => (globalThis.__fmPrompts ?? []).length === 1, "branch wake prompt");
+const tools = globalThis.__fmSessions[0].options.customTools;
+const report = tools.find((tool) => tool.name === "fm_branch_report");
+const bash = tools.find((tool) => tool.name === "bash");
+const granted = queued();
+if (!granted.includes("\tsignal\tbranch-driver.status\t")) throw new Error(`fixture: no granted alert: ${granted}`);
+
+writeFileSync(process.env.FM_TEST_FAIL_ARM, "mark-read");
+const failed = await report.execute("delivery-fails", { task: "branch-driver", verdict: "routine", summary: "saved, delivery lost" }, undefined, undefined, {});
+if (!failed.isError || !failed.content[0].text.includes("visible delivery or cursor advancement failed")) {
+  throw new Error(`a failed delivery did not surface as an error: ${JSON.stringify(failed)}`);
+}
+const saved = stored();
+const index = readFileSync(`${home}/state/.wake-report-index`, "utf8").split("\n").map((line) => line.split("\t"));
+const reserve = index.filter((f) => f[0] === "fm-wake-report-v1" && f[1] === "reserve");
+const reportId = reserve[0]?.[2];
+if (reserve.length !== 1 || !reportId) throw new Error(`fixture: expected one reservation: ${JSON.stringify(reserve)}`);
+if (saved.length !== 1 || saved[0].summary !== "saved, delivery lost" || saved[0].verdict !== "routine" ||
+    !String(saved[0].wake).endsWith(`[report=${reportId}]`)) {
+  throw new Error(`the verdict must be in the store as submitted, carrying its report id: ${JSON.stringify(saved)}`);
+}
+if (!index.some((f) => f[1] === "saved" && f[2] === reportId) || !index.some((f) => f[1] === "cover" && f[2] === reportId)) {
+  throw new Error("fixture: the save and the binding were not recorded");
+}
+if (queued() !== granted) throw new Error(`a report that returned an error cleared its alert: ${queued()}`);
+
+const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+const ack = drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*)$/m);
+if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+if (!drained.details.stdout.includes("REPORTED: row") || !ack[1].includes(`--report ${reportId}`)) {
+  throw new Error(`the drain must show the saved report and name it in its acknowledgement: ${drained.details.stdout} ${ack[1]}`);
+}
+const bare = await bash.execute("ack-bare", { command: ack[1].replace(/ --report [0-9a-f]{32}/g, "") }, undefined, undefined, {});
+if (!bare.isError || queued() !== granted) throw new Error(`an acknowledgement naming no report cleared the alert: ${JSON.stringify(bare.details)}`);
+const cleared = await bash.execute("ack", { command: ack[1] }, undefined, undefined, {});
+if (cleared.isError) throw new Error(`the acknowledgement naming the saved report failed: ${JSON.stringify(cleared.details)}`);
+if (queued() !== "") throw new Error(`the saved report's alert stayed queued: ${queued()}`);
+if (stored().length !== 1) throw new Error(`finishing the report saved a second outcome: ${stored().length}`);
+finishWakePrompt();
+await offer.settlement.catch(() => {});
+process.exit(0);
+NODE
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "a Pi report failing after its verdict and binding are saved must leave its alert pending: $out"
+  pass "Pi branch: a report failing at delivery after its verdict and binding are saved leaves the alert pending until the acknowledgement names it"
+}
+
+# Entering a report on Pi (seam 1): the grant script fails at reserve, and
+# separately hangs at reserve and is killed. Either way Pi's report tool
+# returns an error, saves no outcome, records no reservation, and the alert
+# stays queued; with the grant script working again, the same report saves
+# once and its acknowledgement clears the alert.
+test_pi_branch_report_when_reserve_fails_saves_nothing() {
+  local repo home fakebin out status real_bash
+  repo="$TMP_ROOT/report-reserve-fails-root"
+  home="$TMP_ROOT/report-reserve-fails-home"
+  fakebin="$home/fakebin"
+  real_bash=$(command -v bash)
+  mkdir -p "$home/state" "$home/config" "$fakebin"
+  install_pi_branch_extension_fixture "$repo"
+  # Fails (exit 9) or hangs (records its pid, then sleeps) the grant script's
+  # reserve, once, as the arming file says.
+  cat > "$fakebin/bash" <<'SH'
+#!/bin/sh
+armed=$(cat "$FM_TEST_FAIL_ARM" 2>/dev/null || printf '')
+if [ -n "$armed" ] && [ "$1" = "$FM_TEST_GRANT_SCRIPT" ] && [ "$2" = reserve ]; then
+  : > "$FM_TEST_FAIL_ARM"
+  if [ "$armed" = hang ]; then
+    echo "$$" > "$FM_TEST_FAIL_ARM.pid"
+    exec sleep 300
+  fi
+  echo "injected reserve failure" >&2
+  exit 9
+fi
+exec "$FM_TEST_REAL_BASH" "$@"
+SH
+  chmod +x "$fakebin/bash"
+  PATH="$fakebin:$PATH" PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_TEST_REAL_BASH="$real_bash" FM_TEST_GRANT_SCRIPT="$ROOT/bin/fm-wake-grant.sh" \
+    FM_TEST_FAIL_ARM="$home/state/grant-fail-arm" DRIVER_PRELUDE="$DRIVER_PRELUDE" \
+    node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'NODE'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { fire, dispatch, settle, home, defaultSessionCtx }; })()`);
+const { fire, dispatch, settle, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const arm = process.env.FM_TEST_FAIL_ARM;
+const store = `${home}/state/branch-outcomes.jsonl`;
+const indexFile = `${home}/state/.wake-report-index`;
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+const stored = () => (existsSync(store) ? readFileSync(store, "utf8").trim().split("\n").filter(Boolean) : []);
+const reservations = () => (existsSync(indexFile) ? readFileSync(indexFile, "utf8") : "")
+  .split("\n").filter((line) => line.startsWith("fm-wake-report-v1\treserve\t"));
+await fire("session_start", {}, defaultSessionCtx);
+let finishWakePrompt;
+globalThis.__fmOnBranchPrompt = () => new Promise((resolve) => { finishWakePrompt = resolve; });
+const offer = dispatch("signal: branch-driver reserve fails");
+if (!offer.accepted) throw new Error("branch did not accept the wake offer");
+await settle(() => (globalThis.__fmPrompts ?? []).length === 1, "branch wake prompt");
+const tools = globalThis.__fmSessions[0].options.customTools;
+const report = tools.find((tool) => tool.name === "fm_branch_report");
+const bash = tools.find((tool) => tool.name === "bash");
+const granted = queued();
+if (!granted.includes("\tsignal\tbranch-driver.status\t")) throw new Error(`fixture: no granted alert: ${granted}`);
+const params = { task: "branch-driver", verdict: "routine", summary: "worker healthy" };
+
+// 1. reserve fails.
+writeFileSync(arm, "fail");
+const failed = await report.execute("reserve-fails", params, undefined, undefined, {});
+if (!failed.isError || !failed.content[0].text.includes("injected reserve failure")) {
+  throw new Error(`a failed reserve did not surface as an error: ${JSON.stringify(failed)}`);
+}
+if (stored().length !== 0 || reservations().length !== 0 || queued() !== granted) {
+  throw new Error(`a failed reserve saved, reserved or cleared something: ${stored().length} ${reservations().length} ${queued()}`);
+}
+
+// 2. reserve hangs and is killed.
+writeFileSync(arm, "hang");
+const pending = report.execute("reserve-hangs", params, undefined, undefined, {});
+await settle(() => existsSync(`${arm}.pid`) && readFileSync(`${arm}.pid`, "utf8").trim() !== "", "the hung reserve");
+process.kill(Number(readFileSync(`${arm}.pid`, "utf8").trim()), "SIGKILL");
+const killed = await pending;
+if (!killed.isError) throw new Error(`a killed reserve did not surface as an error: ${JSON.stringify(killed)}`);
+if (stored().length !== 0 || reservations().length !== 0 || queued() !== granted) {
+  throw new Error(`a killed reserve saved, reserved or cleared something: ${stored().length} ${reservations().length} ${queued()}`);
+}
+
+// Changed fact: the grant script works; the same report saves once and its
+// acknowledgement clears the alert.
+const ok = await report.execute("reserve-works", params, undefined, undefined, {});
+if (ok.isError) throw new Error(`the report failed with a working grant script: ${JSON.stringify(ok)}`);
+const reportId = ok.content[0].text.match(/--report ([0-9a-f]{32})/)?.[1];
+if (!reportId || stored().length !== 1 || reservations().length !== 1) {
+  throw new Error(`the working report must reserve and save once: ${JSON.stringify(ok)} ${stored().length} ${reservations().length}`);
+}
+const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+const ack = drained.details.stderr.match(/WAKE_ACK_REQUIRED: after handling completes run (bin\/fm-wake-drain\.sh .*)$/m);
+if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+const cleared = await bash.execute("ack", { command: `${ack[1]} --report ${reportId}` }, undefined, undefined, {});
+if (cleared.isError || queued() !== "") throw new Error(`the acknowledgement naming the report did not clear the alert: ${JSON.stringify(cleared.details)}`);
+finishWakePrompt();
+await offer.settlement.catch(() => {});
+process.exit(0);
+NODE
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "a Pi report whose reserve fails or is killed must save nothing and leave the alert queued: $out"
+  pass "Pi branch: a report whose reserve fails, or hangs and is killed, saves nothing and leaves its alert queued"
 }
 
 test_settled_branch_prompt_releases_unacknowledged_grant() {
@@ -6846,6 +7155,9 @@ test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
 test_pi_branch_acknowledgement_requires_a_saved_report
 test_pi_branch_two_alerts_and_a_failed_report
 test_pi_branch_report_under_an_ended_grant_leaves_the_alert_pending
+test_pi_branch_one_report_naming_both_alerts_clears_both_and_a_late_alert_survives
+test_pi_branch_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending
+test_pi_branch_report_when_reserve_fails_saves_nothing
 test_pi_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant
 test_pi_saved_then_superseded_by_another_mapping_stays_queued
 test_pi_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain

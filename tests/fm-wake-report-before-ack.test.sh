@@ -201,6 +201,41 @@ test_one_report_clears_only_the_alerts_it_names() {
   pass "one saved report clears only the alerts it names, and clears both, once, when it names both"
 }
 
+# Alerts the drain groups together are one presented alert: a report naming
+# that alert records each granted row of the group by its own whole content,
+# so it covers both explicitly. An alert of the same kind the drain shows on
+# its own line, and a later alert the drain groups with the reported one but
+# the grant never held, are not named and stay pending.
+test_grouped_alerts_clear_only_the_granted_rows_the_report_names() {
+  local dir out rc=0 id sum1 sum2 recovery
+  dir=$(make_case grouped-alerts)
+  append_wake "$dir/state" signal alpha.status "signal: alpha first" || fail "append failed"
+  append_wake "$dir/state" signal alpha.status "signal: alpha second" || fail "append failed"
+  append_wake "$dir/state" signal alpha-qa.status "signal: alpha qa" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha 2=alpha 3=alpha
+  branch_drain "$dir"
+  [ "$(grep -c $'\tsignal\talpha.status\t' "$dir/branch.out")" = 1 ] \
+    || fail "fixture: the drain must group rows 1 and 2 into one presented alert: $(cat "$dir/branch.out")"
+  grep -q $'\tsignal\talpha-qa.status\t' "$dir/branch.out" || fail "fixture: the drain must present row 3 on its own line"
+  sum1=$(row_sum "$dir" 1)
+  sum2=$(row_sum "$dir" 2)
+  # A later alert the drain groups with rows 1 and 2, arriving after the grant.
+  append_wake "$dir/state" signal alpha.status "signal: alpha third" || fail "append failed"
+  id=$(report_id "$dir" g1 --task alpha --verdict routine --summary "the status signals are handled" --rows 2)
+  [ "$(index_lines "$dir" reserve | cut -f9)" = "1:$sum1:alpha,2:$sum2:alpha" ] \
+    || fail "the report must reserve exactly the two grouped granted rows by their whole content: $(cat "$dir/state/.wake-report-index")"
+  [ "$(queued_seqs "$dir")" = "1 2 3 4" ] || fail "the report itself cleared an alert: $(queued_seqs "$dir")"
+  recovery=$(recovery_marker_generation "$dir/state/.watcher-down")
+  out=$(FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/branch.err")" \
+    --report "$id" --ack-through 4 --recovery-generation "$recovery" 2>&1) || rc=$?
+  expect_code 3 "$rc" "the acknowledgement must keep the same-kind alert the report did not name: $out"
+  assert_contains "$out" "row(s) 3 have no saved report" "the acknowledgement must name the unreported alert"
+  [ "$(queued_seqs "$dir")" = "3 4" ] \
+    || fail "the report must clear exactly its two grouped rows and leave the unnamed alerts: $(queued_seqs "$dir")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "one report must save one outcome"
+  pass "a report on alerts the drain groups covers each granted row of the group by name; a same-kind alert it did not name and a later grouped alert stay pending"
+}
+
 test_a_failed_report_leaves_its_alert_pending() {
   local dir out rc=0 id
   dir=$(make_case report-fails)
@@ -332,6 +367,49 @@ test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending() {
   [ -z "$(queued_seqs "$dir")" ] || fail "the finished report's alert stayed queued"
   [ "$(store_rows "$dir")" = 1 ] || fail "finishing the report saved a second outcome"
   pass "a report failing after its verdict is written leaves the alert pending until its save is recorded by id"
+}
+
+# The verdict is saved, but the report still returns an error because the
+# host receipt cannot be written. The next reader binds the saved report to
+# its alert by id; the alert stays queued until an acknowledgement names the
+# report. The drain shows it as answered and its printed acknowledgement names
+# the report, which clears the alert once with no second outcome; the same
+# acknowledgement without the report id consumes nothing.
+test_a_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending() {
+  local dir out rc=0 id sum bare
+  dir=$(make_case fails-after-binding)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  sum=$(row_sum "$dir" 1)
+  mkdir "$dir/state/.supervision-host-receipts"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "saved, receipt lost" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a report whose host receipt cannot be written must fail: $out"
+  assert_contains "$out" "host receipt could not be written" "the failure must name the receipt"
+  id=$(index_lines "$dir" reserve | cut -f3)
+  [ -n "$id" ] || fail "fixture: the report left no reservation"
+  [ "$(jq -c '[.task, .verdict, .summary, .wake]' "$dir/state/branch-outcomes.jsonl")" \
+    = "[\"alpha\",\"routine\",\"saved, receipt lost\",\"fixture wake [report=$id]\"]" ] \
+    || fail "the verdict must be in the store as reported: $(cat "$dir/state/branch-outcomes.jsonl")"
+  [ "$(index_lines "$dir" saved | cut -f3)" = "$id" ] || fail "fixture: the save was not recorded"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "a failed report cleared its alert"
+  branch_drain "$dir"
+  [ "$(index_lines "$dir" cover | cut -f3,5)" = "$id	1:$sum" ] \
+    || fail "the next reader must bind the saved report to its alert: $(cat "$dir/state/.wake-report-index")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the drain cleared the alert of a failed report"
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "the drain must show the saved, bound report"
+  assert_contains "$ACK_ARGS" "--report $id" "the drain's printed acknowledgement must name the saved report"
+  bare=$(printf '%s\n' "$ACK_ARGS" | sed 's/ --report [0-9a-f]\{32\}//g')
+  rc=0
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" $bare 2>/dev/null || rc=$?
+  expect_code 1 "$rc" "the acknowledgement without the report id must refuse"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement naming no report cleared the alert"
+  rc=0
+  out=$(branch_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "the printed acknowledgement naming the saved report must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the saved report's alert stayed queued"
+  [ "$(store_rows "$dir")" = 1 ] || fail "finishing the report saved a second outcome"
+  pass "a report failing after its verdict and binding are saved leaves the alert pending until the acknowledgement names it"
 }
 
 test_a_stale_grant_binds_nothing() {
@@ -948,10 +1026,12 @@ test_an_acknowledgement_naming_a_grant_follows_the_report_rule_even_from_main() 
 test_acknowledgement_without_a_saved_report_keeps_the_alert
 test_an_unknown_report_id_consumes_nothing
 test_one_report_clears_only_the_alerts_it_names
+test_grouped_alerts_clear_only_the_granted_rows_the_report_names
 test_a_failed_report_leaves_its_alert_pending
 test_a_stale_grant_binds_nothing
 test_a_grant_ending_during_the_save_leaves_the_alert_pending
 test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending
+test_a_report_failing_after_its_verdict_and_binding_are_saved_leaves_the_alert_pending
 test_an_alert_arriving_after_the_grant_survives
 test_a_report_binds_only_its_own_task_and_grant
 test_an_unscoped_grant_still_binds_only_the_reported_task
