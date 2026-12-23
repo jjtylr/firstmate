@@ -91,9 +91,13 @@
 # Under the task's lock it holds nothing and exits 3 when the task already has
 # any hold, so it never takes over a hold someone else placed; the one hold it
 # re-applies is its own, the same check and message, which a placement stopped
-# part way left (the record names them and the hold's reason; a failed
-# placement keeps that record). Otherwise it records the owner in data/<task-id>/hold-owner.json
-# before it places the hold, so a hold that lands always has its owner:
+# part way left (the record names them for the hold's own stamp and reason).
+# Otherwise it records the owner in data/<task-id>/hold-owner.json as `pending`
+# just before it places the hold, and without `pending` once the hold is in
+# place; a pending record grants nothing, and only the same placement's retry
+# finishes it. A placement that fails after the hold may have landed keeps the
+# stamp and pending record; any other hold that fails that way drops the
+# record rather than restoring an older one. The finished record is:
 # {set: <hold-set stamp>, reason: <the stored hold reason>, auto: <check-id>,
 # message: <message-id>}. The owner counts only while the task's open captain
 # hold still has that stamp and that reason; anything else (no file, a later
@@ -161,7 +165,7 @@
 # `--if-park <move-id>` (with `--release` only) does the same for an Unpark: the
 # hold-owner record must name that Park for the open hold's stamp and reason;
 # a hold with no record at all (a Park from before records were kept) is
-# matched by its `[move <move-id>]` tag, which only --park writes.
+# matched only when its whole reason is the one a Park writes with that tag.
 # A re-held task may record a new answer on top. On a task already closed outside this script,
 # `answer` records the missing resolution block (the old `repair` path) only
 # when the task still carries the captain-hold provenance tasks-axi preserves
@@ -448,6 +452,7 @@ CAPTAIN_CLAIM_LOCK_HELD=0
 HOLD_SAVED_DIR=
 HOLD_SAVED_ID=
 HOLD_KEEP_OWNER=0
+HOLD_DROP_OWNER=0
 restore_hold_sidecars() {
   local f dir=$DATA/${HOLD_SAVED_ID:-}
   [ -n "$HOLD_SAVED_DIR" ] && [ -n "$HOLD_SAVED_ID" ] || return 0
@@ -455,6 +460,11 @@ restore_hold_sidecars() {
     # An automatic hold's own record stays: its hold may have landed before
     # the failure, and the retry needs the record to finish it.
     [ "$f:$HOLD_KEEP_OWNER" != hold-owner.json:1 ] || continue
+    # A hold that may have landed is not this record's: the record goes.
+    if [ "$f:$HOLD_DROP_OWNER" = hold-owner.json:1 ]; then
+      rm -f -- "$dir/$f"
+      continue
+    fi
     if [ -f "$HOLD_SAVED_DIR/$f" ]; then
       mkdir -p "$dir" && cp -p "$HOLD_SAVED_DIR/$f" "$dir/$f.restore.$$" && mv -f "$dir/$f.restore.$$" "$dir/$f" || true
     else
@@ -1484,12 +1494,14 @@ shown_hold_reason() {  # <show-output>: the hold reason, decoded
   show_field_value "$(printf '%s\n' "$1" | fm_hold_reason_decode_stream)" hold_reason
 }
 
-write_hold_owner_record() {  # <task-id> <set-stamp> <reason> <check-id> <message-id>
-  local id=$1 file="$DATA/$1/hold-owner.json"
+write_hold_owner_record() {  # <task-id> <set-stamp> <reason> <check-id> <message-id> [pending]
+  local id=$1 file="$DATA/$1/hold-owner.json" pending=false
+  [ "${6:-}" != pending ] || pending=true
   [ -n "$2" ] && [ -n "$3" ] || fail "the automatic owner of task $id could not be recorded"
   if ! { mkdir -p "$DATA/$id" \
-    && jq -cn --arg set "$2" --arg reason "$3" --arg auto "$4" --arg message "$5" \
-      '{set: $set, reason: $reason, auto: $auto, message: $message}' > "$file.tmp.$$" \
+    && jq -cn --arg set "$2" --arg reason "$3" --arg auto "$4" --arg message "$5" --argjson pending "$pending" \
+      '{set: $set, reason: $reason, auto: $auto, message: $message}
+        + (if $pending then {pending: true} else {} end)' > "$file.tmp.$$" \
     && mv -f "$file.tmp.$$" "$file"; }; then
     rm -f -- "$file.tmp.$$"
     fail "the automatic owner of task $id could not be recorded"
@@ -1511,14 +1523,23 @@ write_park_owner_record() {  # <task-id> <set-stamp> <reason> <move-id>
 }
 
 # <move-id>'s Park owns <show-output>'s open captain hold. With no record at
-# all (a Park placed before records were kept) the hold's tag decides; every
-# hold placed since that is not this Park's would carry no tag, because only
-# --park writes one.
+# all (a Park placed before records were kept, which Unpark must still lift)
+# the whole reason must be the one a Park writes, `Bridge Park: the captain
+# parked <owner>/<repo>#<N> from the Bridge [move <move-id>]`, not merely
+# contain the tag: a decision whose prose names the tag is never taken for it,
+# and only --park writes the tag now.
 park_owns_hold() {  # <task-id> <show-output> <move-id>
-  local id=$1 show=$2 set
+  local id=$1 show=$2 set reason spec
   [ "$(show_field_value "$show" hold_kind)" = captain ] && [ "$(show_field "$show" state)" != "done" ] || return 1
   if [ ! -e "$DATA/$id/hold-owner.json" ]; then
-    hold_reason_has "$show" "[move $3]"
+    reason=$(shown_hold_reason "$show")
+    case "$reason" in
+      "Bridge Park: the captain parked "*" from the Bridge [move $3]") ;;
+      *) return 1 ;;
+    esac
+    spec=${reason#"Bridge Park: the captain parked "}
+    spec=${spec%" from the Bridge [move $3]"}
+    [[ $spec =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]
     return
   fi
   set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
@@ -1543,23 +1564,27 @@ hold_owner_of() {  # <task-id> <show-output>
   [ -n "$set" ] || return 1
   reason=$(shown_hold_reason "$show")
   jq -er --arg set "$set" --arg reason "$reason" \
-    'select(type == "object" and .set == $set and .reason == $reason
+    'select(type == "object" and .set == $set and .reason == $reason and (.pending // false) == false
       and (.auto | type) == "string" and (.auto | test("^[A-Za-z0-9._:-]{1,64}$"))
       and (.message | type) == "string" and (.message | test("^[0-9]{1,20}$")))
      | "\(.auto) \(.message)"' "$DATA/$id/hold-owner.json" 2>/dev/null
 }
 
 # The open captain hold on <task-id> is this check's own placement from this
-# message, stopped part way: the owner record written before the hold names
-# them and the hold's stored reason. Any other hold placed through this script
-# since would have removed that record, so it never claims someone else's hold;
-# the stamp is not compared, because a placement that failed after the hold
-# landed puts the body back without it.
+# message: its owner record names this check and message for the hold's own
+# stamp and reason, either finished, or still `pending` because the placement
+# stopped after the hold landed. A pending record is written just before the
+# hold and only this placement's retry may finish it; any other hold placed
+# through this script removes the record, and one that lands and then fails
+# never puts an older record back, so another hold is never claimed.
 own_interrupted_placement() {  # <task-id> <show-output> <check-id> <message-id>
+  local set
   [ "$(show_field_value "$2" hold_kind)" = captain ] && [ "$(show_field "$2" state)" != "done" ] || return 1
   [ -f "$DATA/$1/hold-owner.json" ] || return 1
-  jq -e --arg reason "$(shown_hold_reason "$2")" --arg auto "$3" --arg message "$4" \
-    'type == "object" and .reason == $reason and .auto == $auto and .message == $message' \
+  set=$(body_hold_set_timestamp "$(show_field_value "$2" body)")
+  [ -n "$set" ] || return 1
+  jq -e --arg set "$set" --arg reason "$(shown_hold_reason "$2")" --arg auto "$3" --arg message "$4" \
+    'type == "object" and .set == $set and .reason == $reason and .auto == $auto and .message == $message' \
     "$DATA/$1/hold-owner.json" >/dev/null 2>&1
 }
 
@@ -1801,7 +1826,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
-  local auto='' auto_message='' keep_other=0 park=
+  local auto='' auto_message='' keep_other=0 park='' placed_set='' landed
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1954,9 +1979,9 @@ command_hold() {
   # written and the reason about to be stored, so a hold that lands is never
   # without its owner, even when this command stops right after it; a hold that
   # never lands leaves a record no open hold matches.
+  placed_set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
   if [ -n "$auto" ]; then
-    write_hold_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" \
-      "$reason" "$auto" "$auto_message"
+    write_hold_owner_record "$id" "$placed_set" "$reason" "$auto" "$auto_message" pending
     HOLD_KEEP_OWNER=1
   elif [ -n "$park" ]; then
     write_park_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" "$reason" "$park"
@@ -1969,6 +1994,27 @@ command_hold() {
       || hold_status=$?
   fi
   if [ "$hold_status" -ne 0 ]; then
+    # The backlog may have stored the hold before it failed. Read it back:
+    # landed (this reason and stamp on an open captain hold), not landed, or
+    # unknown when it cannot be read.
+    landed=unknown
+    if task_show "$id"; then
+      landed=no
+      if [ "$(show_field_value "$TASK_SHOW_OUTPUT" hold_kind)" = captain ] \
+        && [ "$(shown_hold_reason "$TASK_SHOW_OUTPUT")" = "$reason" ] \
+        && [ "$(body_hold_set_timestamp "$(show_field_value "$TASK_SHOW_OUTPUT" body)")" = "$placed_set" ]; then
+        landed=yes
+      fi
+    fi
+    if [ -n "$auto" ] && [ "$landed" != no ]; then
+      # This check's hold may stand: its stamp and pending record stay, so
+      # this placement's retry finishes it and nothing else can.
+      fail "could not confirm automatic check $auto's hold on task $id; retry the same placement"
+    fi
+    HOLD_KEEP_OWNER=0
+    # A hold of another kind that may stand must not get an older automatic
+    # or Park record back.
+    [ -n "$auto" ] || [ "$landed" = no ] || HOLD_DROP_OWNER=1
     # Restore the body without resolving its old origin again. The new origin
     # is still unpublished even if this best-effort restoration fails.
     restore_hold_body "$id" "$original_body" || true
@@ -1982,7 +2028,8 @@ command_hold() {
   [ "$hold_kind" = captain ] || fail "task $id did not retain its captain hold"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id lost its hold-set stamp while being held"
-  # The backlog's stored reason is what the owner is compared with later.
+  # The backlog's stored reason is what the owner is compared with later;
+  # the record written without `pending` is what makes the owner count.
   if [ -n "$auto" ] && [ "$(hold_owner_of "$id" "$show" || true)" != "$auto $auto_message" ]; then
     write_hold_owner "$id" "$show" "$auto" "$auto_message"
   fi

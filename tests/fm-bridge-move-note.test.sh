@@ -334,6 +334,13 @@ test_unpark_lifts_only_its_own_park_occurrence() {
   rm -f "$home/data/p3/hold-owner.json"
   bridge_note "$home" 6 "unpark acme/widgets#44 move mv-w" >/dev/null || fail "unpark failed"
   run_captain "$home" open p3 && fail "the unpark left an older Park's own hold"
+  # An older decision, with no record, whose reason merely contains the tag.
+  tasks_in "$home" add p4 "Build four" --kind ship --repo widgets --body "Spec acme/widgets#45" >/dev/null || fail "add"
+  bridge_note "$home" 7 "park acme/widgets#45 move mv-x" >/dev/null || fail "park failed"
+  tasks_in "$home" hold p4 --reason "which database? see [move mv-x]" --kind captain >/dev/null || fail "older decision failed"
+  rm -f "$home/data/p4/hold-owner.json"
+  bridge_note "$home" 8 "unpark acme/widgets#45 move mv-y" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p4 || fail "the unpark lifted an older decision that only contained the park's tag"
   pass "unpark lifts only the hold its own Park placed, never one that names its tag"
 }
 

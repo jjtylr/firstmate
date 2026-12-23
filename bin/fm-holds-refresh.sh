@@ -31,7 +31,8 @@
 # An entry whose hold an automatic check owns carries `auto` (the check id) and
 # `auto_message` (the Bridge message id that placed it), read from
 # data/<id>/hold-owner.json under bin/fm-captain-hold.sh's rule: the record
-# counts only for a captain hold whose hold-set stamp and reason it matches,
+# counts only when finished (not `pending`) and only for a captain hold whose
+# hold-set stamp and reason it matches,
 # so a hold taken over since, or reason text alone, never shows an owner.
 #
 # While the Claude limits gate reads low (fm_claude_limits_gate in
@@ -189,7 +190,7 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       local $/;
       my $rec = eval { JSON::PP->new->utf8->decode(<$fh>) };
       close $fh;
-      return () unless ref($rec) eq "HASH" && ($rec->{set} // "") eq $stamp && ($rec->{reason} // "") eq $reason
+      return () unless ref($rec) eq "HASH" && !$rec->{pending} && ($rec->{set} // "") eq $stamp && ($rec->{reason} // "") eq $reason
         && ($rec->{auto} // "") =~ /^[A-Za-z0-9._:-]{1,64}\z/ && ($rec->{message} // "") =~ /^[0-9]{1,20}\z/;
       return (auto => $rec->{auto}, auto_message => $rec->{message});
     }
