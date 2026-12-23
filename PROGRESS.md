@@ -4,7 +4,7 @@ Spec: jjtylr/ripplez#1269 (signed-off body sha256 bcd76181...), read 2026-12-23T
 Branch: `fm/ripplez-1269-report-id`, cut fresh from `origin/main` at a8dae9ef.
 Delivered as one new direct pull request in jjtylr/firstmate that says `Closes jjtylr/ripplez#1269`, names https://github.com/jjtylr/firstmate/pull/128 and https://github.com/jjtylr/firstmate/pull/132 as its starting point and why each stopped.
 PR 128, PR 132 and their branches stay open and untouched; nothing is pushed there.
-Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix check and `bin/fm-pr-merge.sh` (ripplez #1249), `bin/fm-bridge-hold-note.sh` and `bin/fm-captain-hold.sh` (ripplez #1248), `bin/fm-capacity.sh` and `bin/fm-spawn.sh` (ripplez #1289; see the open question under item 1).
+Do not touch files other builds own: `bin/fm-session-runner-lib.sh`, the fix check and `bin/fm-pr-merge.sh` (ripplez #1249), `bin/fm-bridge-hold-note.sh` and `bin/fm-captain-hold.sh` (ripplez #1248), `bin/fm-capacity.sh` and `bin/fm-spawn.sh` (ripplez #1289), except the five one-line `FM_TASK_LAUNCH` exports item 1 carries (answered under item 1).
 
 ## Done when
 
@@ -63,7 +63,8 @@ Open question (raised as `needs-decision` at the end of the planning session, ke
 The launch token is minted at spawn and nothing else reaches the worker's environment, so without those lines the command cannot reject a stale launch, which spec item 1 requires.
 Recommendation: carry the five lines; PR https://github.com/jjtylr/firstmate/pull/133 (ripplez #1289) changes `bin/fm-spawn.sh` only in other hunks (329, 905, 2528, 2667, 3686-3730, 4845-5039, 5131, 9883), so the two merge without a textual conflict.
 Alternatives: wait for PR 133 to land and add the lines on top (same lines, later); or ship item 1 without launch binding (fails spec item 1).
-Build item 1 only after firstmate answers.
+Answered (firstmate, 2026-12-23, option A): carry the five one-line `FM_TASK_LAUNCH` exports in `bin/fm-spawn.sh` and nothing else in that file.
+PR 133 is still changing after its review: if it lands first, merge main and re-check those five lines before the done line.
 Test: `tests/fm-task-status.test.sh` whole: `test_writes_one_stamped_line`, `test_decision_rules`, `test_refuses_another_task_or_stale_launch`, `test_refuses_injection_and_bad_tags`, `test_notification_failure_recovers_once`, `test_watcher_recovers_failed_notification_once`, `test_old_brief_recipe_still_works`, `test_rendered_brief_command_works`, `test_checks_hold_through_the_append`, `test_new_brief_after_going_back`; plus the cases PR 132 added to `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh` and `tests/fm-spawn-compact-adviser-disable.test.sh`, and its small fixture edits in `tests/fm-backend-t3code.test.sh`, `tests/fm-polytoken-harness.test.sh` and `tests/fm-inactive-reconcile.test.sh` where they belong to item 1.
 During the session run only those files.
 Rollback: main reads a `[closes=own]` completion as `done` (it clears every decision, as before); prove it with main's `status_open_decisions` on a status file holding one.
@@ -226,7 +227,7 @@ Risk: data (a record main cannot read would stall its outcome store after `fm-ve
 
 ### Delivery (after items 1-6 pass)
 
-- Before the pull request: `git merge origin/main`; resolve keeping both sides' meaning; stop with `needs-decision [on=architect]` if a conflict touches the files other builds own.
+- Before the pull request: `git merge origin/main` (if PR 133 has landed, re-check the five `FM_TASK_LAUNCH` lines in `bin/fm-spawn.sh` after the merge); resolve keeping both sides' meaning; stop with `needs-decision [on=architect]` if a conflict touches the files other builds own.
 - Look again for any matching left that is not by report id: grep the branch for summary checksums, store tails, floors, epochs compared to choose a binding, and any `cover`, `bound` or acknowledgement path that selects rows by sequence alone; the fix check reads these paths fresh and there is no fix round.
 - At the final head, once each, on Stojack through `bin/fm-offload.sh` (one at a time, only when its one-minute load is under 24; print `BASH_VERSION` first; bash 5.3 at `/opt/homebrew/bin/bash`): the nine suites PR 132's body names (`tests/fm-task-status.test.sh`, `tests/fm-wake-report-before-ack.test.sh`, `tests/fm-wake-report-replay.test.sh`, `tests/fm-spawn-compact-adviser-disable.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-brief.test.sh`, `tests/fm-supervision-host.test.sh`, `tests/fm-supervision-host-drain.test.sh`, `tests/fm-pi-branch-extension.test.sh`), plus `tests/fm-wake-report-id.test.sh`, `tests/fm-wake-queue.test.sh` and every other test file this branch changes; then `bin/fm-lint.sh`.
   The host and Pi suites take several minutes; stop one that runs well past ten; rerun a timeout once when Stojack is quiet.
