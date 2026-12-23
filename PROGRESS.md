@@ -145,4 +145,4 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 
 ## Last good commit
 
-(none yet - plan only)
+20767d7d - item 1 (short status command) passing.
