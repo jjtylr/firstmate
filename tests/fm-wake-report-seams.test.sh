@@ -25,6 +25,16 @@
 # after its grant ended is late and clears nothing; and a grant still ends
 # when its finisher cannot read the store.
 #
+# Seam 4, the shared cover check: every reader that decides which rows a
+# report answers (bound, cover, the drain's REPORTED lines and the report ids
+# it prints, reserve's replay test and the branch acknowledgement) gives the
+# same answer, from bin/fm-wake-lib.sh fm_wake_report_answered_locked. A row
+# whose task now differs from the one its report reserved, with its bytes
+# unchanged, is not answered and stays queued as an uncertain report; nor is
+# a row whose bytes changed, or whose report's outcome is missing from the
+# store. While the store cannot be read no reader binds anything, and a row
+# already gone is a no-op.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -996,6 +1006,254 @@ test_a_grant_still_ends_when_its_finisher_cannot_read_the_store() {
   pass "a grant still ends, retiring its open reservation, when its finisher cannot read the store; with a readable store its saved report is recorded first"
 }
 
+# --- Seam 4: one shared cover check for every reader ---
+
+# Reserve, save and cover a report for <task> on <seqs> under the turn
+# record's grant (launch <generation>.1); prints the report id.
+report_rows() {  # <dir> <generation> <task> <seq>...
+  local dir=$1 generation=$2 task=$3 out id
+  shift 3
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$(turn_grant "$dir")" --task "$task" --actor branch \
+    --launch "$generation.1" "$@" 2> "$dir/reserve.err") || fail "fixture: reserve failed: $(cat "$dir/reserve.err")"
+  id=${out%% *}
+  save_as "$dir" "$id" branch "$generation.1" "$task" "handled rows $*" > /dev/null \
+    || fail "fixture: save failed: $(cat "$dir/save.err")"
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id" --actor branch --launch "$generation.1" 2>&1) \
+    || fail "fixture: cover failed: $out"
+  [ "$out" = "$*" ] || fail "fixture: report $id must cover rows $*, covered '$out'"
+  printf '%s\n' "$id"
+}
+
+# One alert whose bytes name no task (key shared.status), granted under g1
+# to alpha, whose report on it is reserved, saved and covered under g1; no
+# acknowledgement; g1 is released and g2 granted with the row mapped to
+# <task2>. REMAP_ID is alpha's report id.
+remap_case() {  # <name> <task2>
+  local dir
+  dir=$(make_case "$1")
+  append_wake "$dir/state" signal shared.status "signal: shared" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  REMAP_ID=$(report_rows "$dir" g1 alpha 1)
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  grant_turn "$dir" g2 "$2" 0 "1=$2"
+  REMAP_DIR=$dir
+}
+
+# Finding 5: the row's bytes are unchanged but its task now is beta, so
+# alpha's saved report no longer answers it. The row stays queued and shows
+# as an uncertain report naming alpha's saved report; no reader binds it.
+test_a_row_that_changed_task_with_unchanged_bytes_stays_queued() {
+  local dir id out bound seq
+  remap_case changed-task beta
+  dir=$REMAP_DIR id=$REMAP_ID
+  seq=$(index_kind_of "$dir" saved "$id" | cut -f4)
+  branch_drain "$dir"
+  out=$(cat "$dir/branch.out")
+  assert_not_contains "$out" "REPORTED: row 1" "a row that changed task must not read as answered by the old task's report"
+  assert_contains "$out" "UNCERTAIN REPORT: row 1 had a report saved as outcome $seq (report $id) for task alpha" \
+    "the row must show as an uncertain report naming alpha's saved report"
+  assert_not_contains "$ACK_ARGS" "--report" "the printed acknowledgement must name no report for a row that changed task"
+  bound=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g2) || fail "bound failed"
+  [ -z "$bound" ] || fail "bound must answer nothing for a row that changed task: '$bound'"
+  branch_ack "$dir" > /dev/null || true
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the printed acknowledgement cleared a row that changed task"
+  branch_ack "$dir" "$id" > /dev/null || true
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement naming the old task's report cleared a row that changed task"
+  [ -z "$(index_lines "$dir" consumed)" ] || fail "a consumed line was written: $(cat "$dir/state/.wake-report-index")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the store changed"
+  pass "a row whose task changed with its bytes unchanged stays queued as an uncertain report; no reader binds it to the old task's report"
+}
+
+# The same case with one fact changed: g2 maps the row to alpha again, so
+# alpha's saved report answers it under the later grant, once.
+test_a_row_with_the_same_task_is_covered_once() {
+  local dir id out rc=0 bound seq
+  remap_case same-task alpha
+  dir=$REMAP_DIR id=$REMAP_ID
+  seq=$(index_kind_of "$dir" saved "$id" | cut -f4)
+  bound=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g2) || fail "bound failed"
+  [ "$bound" = "1	$seq	$id" ] || fail "bound must answer row 1 by alpha's report: '$bound'"
+  branch_drain "$dir"
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 1 is already answered by saved outcome $seq (report $id)" \
+    "a row with the same task must read as answered by its saved report"
+  assert_contains "$ACK_ARGS" "--report $id" "the printed acknowledgement must name alpha's report"
+  out=$(branch_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "the printed acknowledgement must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the answered row stayed queued: $(queued_seqs "$dir")"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the row was not consumed exactly once"
+  branch_ack "$dir" > /dev/null || true
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "a second acknowledgement consumed again"
+  [ "$(store_rows "$dir")" = 1 ] || fail "a second outcome was saved"
+  pass "a row whose task is unchanged is answered by its saved report under the later grant and cleared once"
+}
+
+# Every reader binds nothing while the outcome store cannot be read (mode
+# 000, then a FIFO in its place), even with a cover line already in the
+# index; the alert stays queued and shows as uncertain. Changed fact: the
+# store readable again, the same acknowledgement clears it once.
+test_cover_readers_bind_nothing_when_the_store_cannot_be_read() {
+  local dir id store out rc bound covers how
+  dir=$(alpha_case store-unreadable-readers)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(report_rows "$dir" g1 alpha 1)
+  store="$dir/state/branch-outcomes.jsonl"
+  cp "$store" "$dir/store.saved"
+  covers=$(index_lines "$dir" cover | wc -l | tr -d ' ')
+  for how in mode-000 fifo; do
+    if [ "$how" = mode-000 ]; then
+      chmod 0000 "$store"
+      if [ -r "$store" ]; then
+        chmod 0600 "$store"
+        echo "# skip: an unreadable file is still readable here (running as root); the mode-000 case is not run" >&2
+        continue
+      fi
+    else
+      rm -f "$store"
+      mkfifo "$store" || fail "fixture: mkfifo failed"
+    fi
+    rc=0
+    bound=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1 2> /dev/null) || rc=$?
+    [ -z "$bound" ] || fail "$how: bound answered a row: '$bound'"
+    rc=0
+    out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id" --actor branch --launch g1.1 2> /dev/null) || rc=$?
+    [ "$rc" -ne 0 ] && [ -z "$out" ] || fail "$how: cover answered '$out' (exit $rc)"
+    branch_drain "$dir"
+    assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "$how: the presentation read the row as answered"
+    assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "$how: the row must show as an uncertain report"
+    assert_not_contains "$ACK_ARGS" "--report" "$how: the printed acknowledgement named a report"
+    branch_ack "$dir" "$id" > /dev/null || true
+    [ "$(queued_seqs "$dir")" = 1 ] || fail "$how: an acknowledgement consumed the row"
+    [ -z "$(index_lines "$dir" consumed)" ] || fail "$how: a consumed line was written"
+    [ "$(index_lines "$dir" cover | wc -l | tr -d ' ')" = "$covers" ] || fail "$how: a cover line was added"
+    rm -f "$store"
+    cp "$dir/store.saved" "$store"
+  done
+  branch_drain "$dir"
+  assert_contains "$ACK_ARGS" "--report $id" "with the store readable the acknowledgement must name the report"
+  out=$(branch_ack "$dir") || fail "with the store readable the acknowledgement failed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "with the store readable the row stayed queued"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the row was not consumed exactly once"
+  pass "while the outcome store cannot be read (unreadable, or a FIFO) no reader binds a row, even with a cover line; readable again, the row clears once"
+}
+
+# A row already gone is a no-op for every reader: consumed by its own
+# acknowledgement, or removed from the queue by something else before the
+# report covers it.
+test_cover_of_a_row_already_gone_is_a_no_op() {
+  local dir id out rc ack covers before
+  dir=$(alpha_case row-gone-consumed)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(report_rows "$dir" g1 alpha 1)
+  branch_drain "$dir"
+  ack=$ACK_ARGS
+  branch_ack "$dir" > /dev/null || fail "the acknowledgement failed"
+  [ -z "$(queued_seqs "$dir")" ] || fail "fixture: the row was not consumed"
+  before=$(index_bytes "$dir")
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id" --actor branch --launch g1.1 2>&1) || rc=$?
+  expect_code 0 "$rc" "cover of a consumed row must succeed: $out"
+  [ -z "$out" ] || fail "cover answered a consumed row: '$out'"
+  # The acknowledgement left the grant no rows, so bound may refuse; either
+  # way it answers nothing.
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1 2> /dev/null) || true
+  [ -z "$out" ] || fail "bound answered a consumed row: '$out'"
+  [ "$(index_bytes "$dir")" = "$before" ] || fail "a reader wrote to the index for a consumed row: $(cat "$dir/state/.wake-report-index")"
+  ACK_ARGS=$ack
+  branch_ack "$dir" > /dev/null || true
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "a repeated acknowledgement consumed again"
+  [ "$(store_rows "$dir")" = 1 ] || fail "a second outcome was saved"
+
+  # Removed by something else after the save, before the cover.
+  dir=$(alpha_case row-gone-removed)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  save_as "$dir" "$id" branch g1.1 alpha > /dev/null || fail "fixture: save failed: $(cat "$dir/save.err")"
+  : > "$dir/state/.wake-queue"
+  covers=$(index_lines "$dir" cover | wc -l | tr -d ' ')
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id" --actor branch --launch g1.1 2>&1) || rc=$?
+  expect_code 0 "$rc" "cover of a removed row must succeed: $out"
+  [ -z "$out" ] || fail "cover answered a removed row: '$out'"
+  [ "$(index_lines "$dir" cover | wc -l | tr -d ' ')" = "$covers" ] || fail "a cover line was added for a removed row"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the removed row came back"
+  pass "a row already consumed or removed is a no-op: cover and bound answer nothing, the index is unchanged, and nothing is consumed again"
+}
+
+# One fixture, four alerts for alpha, each with its own saved report: row 1
+# answered; row 2's bytes changed; row 3 now maps to beta; row 4's outcome is
+# missing from the store (restored from before its save). The bound and
+# cover commands, the drain's presentation and printed ids, reserve's replay
+# test and the acknowledgement all give the same answer: row 1 only.
+test_every_reader_uses_the_shared_check() {
+  local dir id1 id2 id3 id4 out rc bound ids
+  dir=$(make_case every-reader)
+  append_wake "$dir/state" signal one.status "signal: one" || fail "append failed"
+  append_wake "$dir/state" signal two.status "signal: two" || fail "append failed"
+  append_wake "$dir/state" signal three.status "signal: three" || fail "append failed"
+  append_wake "$dir/state" signal four.status "signal: four" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha 2=alpha 3=alpha 4=alpha
+  id1=$(report_rows "$dir" g1 alpha 1)
+  id2=$(report_rows "$dir" g1 alpha 2)
+  id3=$(report_rows "$dir" g1 alpha 3)
+  cp "$dir/state/branch-outcomes.jsonl" "$dir/store.before4"
+  id4=$(report_rows "$dir" g1 alpha 4)
+  # Row 4: the store as a restore leaves it, without report 4's outcome.
+  cp "$dir/store.before4" "$dir/state/branch-outcomes.jsonl"
+  # Row 3: republished to beta (a new record and token; the saved reports
+  # stay saved).
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha 2=alpha 3=beta 4=alpha || fail "fixture: republish failed"
+  write_turn "$dir" g1 alpha 0 "1 2 3 4"
+  # Row 2: its bytes rewritten under the same sequence.
+  awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 2 { $5 = "signal: two, rewritten" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: rewriting row 2 failed"
+  for id in "$id2" "$id3" "$id4"; do
+    index_lines "$dir" cover | awk -F '\t' -v id="$id" '$3 == id { f = 1 } END { exit !f }' \
+      || fail "fixture: report $id has no cover line from before its row changed"
+  done
+
+  # R6: bound.
+  bound=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1) || fail "bound failed"
+  [ "$(printf '%s\n' "$bound" | cut -f1,3)" = "1	$id1" ] || fail "bound must answer row 1 by report 1 only: '$bound'"
+  # R5: cover.
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id1" --actor branch --launch g1.1) || fail "cover of report 1 failed"
+  [ "$out" = 1 ] || fail "cover of report 1 must answer row 1: '$out'"
+  for id in "$id2" "$id3" "$id4"; do
+    rc=0
+    out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover "$id" --actor branch --launch g1.1 2> /dev/null) || rc=$?
+    [ -z "$out" ] || fail "cover of report $id answered '$out' (exit $rc)"
+  done
+  # R3 and R2: the drain's presentation and the ids it prints.
+  branch_drain "$dir"
+  out=$(cat "$dir/branch.out")
+  assert_contains "$out" "REPORTED: row 1 is already answered by saved outcome $(index_kind_of "$dir" saved "$id1" | cut -f4) (report $id1)" "the presentation must read row 1 as answered"
+  for id in 2 3 4; do
+    assert_not_contains "$out" "REPORTED: row $id " "the presentation read row $id as answered"
+  done
+  assert_contains "$out" "UNCERTAIN REPORT: row 3 had a report saved as outcome $(index_kind_of "$dir" saved "$id3" | cut -f4) (report $id3) for task alpha" "row 3 must show its saved report as uncertain"
+  assert_contains "$out" "UNCERTAIN REPORT: row 4 had a report saved as outcome $(index_kind_of "$dir" saved "$id4" | cut -f4) (report $id4) for task alpha" "row 4 must show its saved report as uncertain"
+  ids=$(printf '%s\n' "$ACK_ARGS" | grep -o -- '--report [0-9a-f]*' | tr '\n' ' ')
+  [ "$ids" = "--report $id1 " ] || fail "the printed acknowledgement must name report 1 only: '$ACK_ARGS'"
+  # R7: reserve's replay test (row 1 was answered under the token before the
+  # republish) and row 4, which no report answers, still reservable.
+  rc=0
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$(turn_grant "$dir")" --task alpha --actor branch --launch g1.1 1 \
+    2> "$dir/reserve.err") || rc=$?
+  expect_code 4 "$rc" "reserve must refuse row 1 as already reported: $out $(cat "$dir/reserve.err")"
+  assert_contains "$(cat "$dir/reserve.err")" "row 1 is already reported as outcome $(index_kind_of "$dir" saved "$id1" | cut -f4)" "reserve must name row 1's report"
+  out=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$(turn_grant "$dir")" --task alpha --actor branch --launch g1.1 4 \
+    2> "$dir/reserve.err") || fail "reserve must take row 4, which no report answers: $(cat "$dir/reserve.err")"
+  [ "${out#* }" = 4 ] || fail "reserve must name row 4: '$out'"
+  # R1: the acknowledgement naming all four reports.
+  # It says rows 2-4 stay queued (and exits non-zero for them) whatever it
+  # consumed.
+  branch_ack "$dir" "$id2" "$id3" "$id4" > /dev/null || true
+  assert_contains "$(cat "$dir/ack.err")" "row(s) 2 3 4 have no saved report" "the acknowledgement must say rows 2-4 stay queued"
+  [ "$(queued_seqs "$dir")" = "2 3 4" ] || fail "the acknowledgement must consume row 1 only: $(queued_seqs "$dir")"
+  [ "$(index_lines "$dir" consumed | cut -f3)" = "$id1" ] || fail "exactly one consumed line, for report 1: $(index_lines "$dir" consumed)"
+  pass "bound, cover, the drain's presentation and printed ids, reserve's replay test and the acknowledgement all answer row 1 only"
+}
+
+
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
 test_report_entry_refuses_a_missing_or_unreadable_turn
@@ -1012,3 +1270,8 @@ test_save_store_failure_saves_nothing
 test_a_lost_saved_mark_is_found_by_id
 test_save_after_retire_is_late_and_clears_nothing
 test_a_grant_still_ends_when_its_finisher_cannot_read_the_store
+test_a_row_that_changed_task_with_unchanged_bytes_stays_queued
+test_a_row_with_the_same_task_is_covered_once
+test_cover_readers_bind_nothing_when_the_store_cannot_be_read
+test_cover_of_a_row_already_gone_is_a_no_op
+test_every_reader_uses_the_shared_check
