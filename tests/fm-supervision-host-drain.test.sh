@@ -654,6 +654,7 @@ test_report_before_ack_keeps_main_outcomes_and_silence() {
   grant_turn "$home" t1 "alpha beta gamma" 0 "signal: alpha.status" 1=alpha 2=beta 3=gamma
   reports=
   for args in "alpha captain PR_ready_for_review false" "beta routine beta_steered_back_on_task false" "gamma routine gamma_unchanged true"; do
+    # shellcheck disable=SC2086 # Each example is four words, split into the positional parameters on purpose.
     set -- $args
     out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" \
       --task "$1" --verdict "$2" --summary "${3//_/ }" --silent "$4") || fail "the $1 report failed: $out"

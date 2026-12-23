@@ -258,6 +258,7 @@ test_watcher_recovers_failed_notification_once() {
   printf 'working [at=1700000000]: started\n' > "$state/t1.status"
   prime_status_seen "$state" "$state/t1.status"
   stub="$dir/failing-notifier"
+  # shellcheck disable=SC2016 # The stub's $1 is expanded when the stub runs, not here.
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" >> "%s"\nexit 1\n' "$dir/notify-calls" > "$stub"
   chmod +x "$stub"
   FM_TASK_STATUS_LEDGER="$stub" FM_TASK_STATUS_DOORBELL="$stub" \
