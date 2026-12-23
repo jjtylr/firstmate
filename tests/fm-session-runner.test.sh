@@ -1520,6 +1520,10 @@ test_fix_check_ruling() {
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "Out of scope here: per-process reservations, which is deferred to $issue, by the architect. Judge only the rest of this finding." \
     'a finding excused in part is judged on the rest'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write keeps per-process reservations' 'and still read'
+  # Of the round's three findings only R2.2 and R2.3 are asked, so the
+  # prompt names exactly those and tells the reviewer to answer no other.
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" $'\nAnswer exactly these ids, each once: R2.2, R2.3.\n' 'the prompt names every asked id and only those'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Give no line for any other id, even one the diff or a notes file in it names.' 'and says to answer no other id'
   assert_equals 2 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures keeps its meaning'
   assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass lets the run finish'
   assert_equals 3 "$(grep -c . "$(find "$DATA/w1/fix-check" -name '*.excused.md' | sort -V | tail -n 1)")" 'the last check records both excused findings'
