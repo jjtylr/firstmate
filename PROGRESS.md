@@ -166,6 +166,23 @@ Built item 2; it passes.
 - [x] R1.14. Quick check, item 1: Non-takeover: the tests cover a decision, a Park, a plain Bridge Hold, and another check’s hold, but not an unrelated non-captain hold.
 - [x] R1.15. Quick check, item 1: Restart comparison: the rebuilt `holds.json` is checked for `.auto` on only one of the two items. The test does not verify that both items retain their occurrence IDs before takeover or that both show the plain Hold reason and neither automatic ownership field afterward.
 
+## Session 4 (review round 1)
+
+Fixed all fifteen findings; each has its own commit.
+- R1.1: the older-note rule now keeps order per stream (the person's plain notes, and each check's notes, read from the applied record's `auto:<id>` field). A newer note of another stream, even a no-op, never hides an older one; ownership under each item's lock settles cross-stream order. Two cross-stream rules stay: an automatic Hold older than a later applied plain Resume is skipped, and a plain Resume leaves an item whose automatic owner was placed by a later message.
+  Decision: a delayed older automatic Resume after a plain Hold took over is now applied as a recorded no-op (`lifted=0 kept=1`) instead of skipped; the hold stays either way.
+  Known limit, recorded: when the person's Hold and Resume bracket a check's Hold but the Resume arrives after it, the check's Hold finds the item held and keeps it, then the Resume lifts it, so the item ends free where the true order would leave the check's hold; this can lose a check's hold, never the person's.
+- R1.2: `fm-captain-hold.sh hold --keep-other-holds` decides under the task's lock that an open captain hold is only an automatic one before taking it over (exit 3 otherwise). Plain Hold and Park use it; Park no longer reads first.
+- R1.3: the automatic owner is written before the hold lands, bound to the stamp just written and the reason about to be stored; a failed placement keeps its record, and a retry of the same check and message whose record matches the open hold's reason finishes it (stamp not compared, because a failed placement restores the body without it). Any other hold through the script removes the record, so the retry never claims another's hold.
+- R1.4: `fm-inbox.sh` hands a still-pending Bridge note to the handler on every delivery, before the already-announced short-circuit.
+- R1.5: a probe that cannot tell (exit 2 from `open`, or from `owner`, which now exits 2 when the task cannot be read) fails the note; nothing is removed or recorded.
+- R1.6: a failed append to the applied record fails the note.
+- R1.7: `hold --park <move-id>` appends the tag itself and records `{set, reason, park}` in `hold-owner.json`; every other hold stores `[move` as `(move`; Unpark uses `answer --release --if-park`, which needs the record to match the open hold, or, with no record at all (a Park from before records were kept), the tag.
+  Older-version readability: the version before never reads `hold-owner.json` and still lifts a Park by its tag, which this version keeps writing; this version reads a Park record as no automatic owner.
+- R1.8 to R1.15: tests for an external (non-captain) hold, both items' owner and message across a restart and both after takeover, missing and malformed message ids on automatic Hold and Resume, and a stale owner with the same reason and a different stamp.
+- Tests run once each: every new and changed case in `tests/fm-bridge-hold-note.test.sh` and the rest of that file, the park and unpark cases of `tests/fm-bridge-move-note.test.sh` plus the new `test_unpark_lifts_only_its_own_park_occurrence`, `tests/fm-inbox.test.sh`, `tests/fm-captain-hold-card.test.sh`, and `tests/fm-captain-hold-lifecycle.test.sh` except `test_hold_reason_round_trips_awkward_characters` (the environment failure noted in session 2). Shellcheck on the changed files: no new findings.
+- Tried and failed: the first kill-after-hold test killed the hold script's parent (bash runs the last command of a subshell with exec); it now walks up to the hold script itself.
+
 ## Last good commit
 
-The item 2 commit (see `git log`).
+The review round 1 commits (see `git log`).
