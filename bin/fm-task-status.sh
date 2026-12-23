@@ -12,7 +12,7 @@
 # in place of the long echo-and-notify recipe older briefs carry. It writes
 # exactly the line that recipe writes, so every reader, the previous version
 # included, reads it unchanged:
-#   <verb> [key=<slug>] [on=<value>] [wait=job] [at=<now>]: <note>[ until <time>]
+#   <verb> [key=<slug>] [on=<value>] [wait=job] [closes=own] [at=<now>]: <note>[ until <time>]
 # A brief written before this command keeps its recipe, which still works: the
 # status file format did not change. Going the other way, a brief written with
 # this command also gives a one-line plain append for when the command is gone
@@ -48,7 +48,11 @@
 #     decision the task raised itself is still open, naming each key. A
 #     decision a supervisor raised about the task (its reserved namespaces) is
 #     not the worker's to close, does not block completion, and stays open
-#     after it.
+#     after it: a done or failed line this command writes carries the
+#     "[closes=own]" head tag, which the fold reads as closing only the task's
+#     own decisions, while a terminal line without it (every line an older
+#     recipe or version wrote) keeps closing all of them, as it always did.
+#     The previous version ignores the tag and reads the line as done.
 #
 # The appended line is the record. After it is written the command runs the
 # same opt-in notifications the recipe runs: the fleet ledger's `appended`
@@ -233,6 +237,10 @@ HEAD=$VERB
 [ -z "$KEY" ] || HEAD="$HEAD [key=$KEY]"
 [ -z "$ON" ] || HEAD="$HEAD [on=$ON]"
 [ -z "$WAIT" ] || HEAD="$HEAD [wait=job]"
+# A completion this command writes closes only the task's own decisions
+# (bin/fm-classify-lib.sh FM_CLASSIFY_CLOSES_OWN_TAG); one without the tag keeps
+# the older meaning, so history written before it folds as it always did.
+case "$VERB" in 'done'|failed) HEAD="$HEAD $FM_CLASSIFY_CLOSES_OWN_TAG" ;; esac
 BODY=$NOTE
 [ -z "$UNTIL" ] || BODY="$BODY until $UNTIL"
 EPOCH=$(date +%s) || refuse 1 "cannot read the clock; nothing written"

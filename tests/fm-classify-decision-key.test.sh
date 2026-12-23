@@ -296,38 +296,85 @@ test_in_memory_fold_matches_the_text_set_fold() {
   pass "the in-memory whole-file fold matches the text-set fold in membership and order"
 }
 
-# A ship or scout completion closes only the decisions the task raised itself:
-# a decision a supervisor raised about the task (a reserved namespace) stays
-# open across done or failed, in both folds and in the per-key reader.
+# A ship or scout completion written by the status command (its "[closes=own]"
+# tag) closes only the decisions the task raised itself: a decision a
+# supervisor raised about the task (a reserved namespace) stays open across
+# done or failed, in both folds and in the per-key reader. A completion without
+# the tag - every line an older recipe or version wrote, the history already
+# folded before the tag existed - still closes every decision, so an upgrade
+# never reopens what an earlier completion settled.
 test_completion_keeps_supervisor_raised_decisions() {
-  local dir f kind terminal acc line
+  local dir f kind terminal acc line tag want
   dir=$(case_dir completion-keeps-supervisor)
   f="$dir/task.status"
   for kind in ship scout; do
     printf 'kind=%s\n' "$kind" > "$dir/task.meta"
     for terminal in 'done' failed; do
-      {
-        printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n'
-        printf 'blocked [key=remote-reply-continuity-m1]: mirror broke\n'
-        printf 'needs-decision [key=api]: REST or RPC\n'
-        printf 'blocked: need a login\n'
-        printf '%s: finished\n' "$terminal"
-      } > "$f"
-      [ "$(status_open_decisions "$f" "$kind" | cut -f1 | tr '\n' ' ')" = "pending-reply-r1 remote-reply-continuity-m1 " ] \
-        || fail "$kind $terminal: the whole-file fold must keep only the supervisor-raised decisions"
-      acc=''
-      while IFS= read -r line || [ -n "$line" ]; do
-        _fm_decision_fold_line "$acc" "$line" resolved captain-held "$kind" '' acc
-      done < "$f"
-      [ "$(printf '%s\n' "$acc" | cut -f1 | tr '\n' ' ')" = "pending-reply-r1 remote-reply-continuity-m1 " ] \
-        || fail "$kind $terminal: the text-set fold must keep only the supervisor-raised decisions"
-      [ "$(status_key_closing_verb "$f" pending-reply-r1)" = needs-decision ] \
-        || fail "$kind $terminal: the per-key reader must still see the supervisor decision open"
-      [ "$(status_key_closing_verb "$f" api)" = "$terminal" ] \
-        || fail "$kind $terminal: the task's own decision must read as closed by the completion"
+      for tag in ' [closes=own] [at=1790000009]' ''; do
+        {
+          printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n'
+          printf 'blocked [key=remote-reply-continuity-m1]: mirror broke\n'
+          printf 'needs-decision [key=api]: REST or RPC\n'
+          printf 'blocked: need a login\n'
+          printf '%s%s: finished\n' "$terminal" "$tag"
+        } > "$f"
+        want="pending-reply-r1 remote-reply-continuity-m1 "
+        [ -n "$tag" ] || want=""
+        [ "$(status_open_decisions "$f" "$kind" | cut -f1 | tr '\n' ' ')" = "$want" ] \
+          || fail "$kind $terminal${tag:- (untagged)}: the whole-file fold must keep exactly: ${want:-nothing}"
+        acc=''
+        while IFS= read -r line || [ -n "$line" ]; do
+          _fm_decision_fold_line "$acc" "$line" resolved captain-held "$kind" '' acc
+        done < "$f"
+        [ "$(printf '%s' "$acc" | cut -f1 | tr '\n' ' ')" = "$want" ] \
+          || fail "$kind $terminal${tag:- (untagged)}: the text-set fold must keep exactly: ${want:-nothing}"
+        if [ -n "$tag" ]; then
+          [ "$(status_key_closing_verb "$f" pending-reply-r1)" = needs-decision ] \
+            || fail "$kind $terminal: the per-key reader must still see the supervisor decision open"
+        else
+          [ "$(status_key_closing_verb "$f" pending-reply-r1)" = "$terminal" ] \
+            || fail "$kind $terminal (untagged): an older completion must still read as closing the supervisor decision"
+        fi
+        [ "$(status_key_closing_verb "$f" api)" = "$terminal" ] \
+          || fail "$kind $terminal: the task's own decision must read as closed by the completion"
+      done
     done
   done
-  pass "a ship or scout completion closes only its own decisions and keeps supervisor-raised ones open"
+  pass "a tagged completion closes only its own decisions; an untagged (older) one still closes every decision"
+}
+
+# An upgrade keeps every settlement the version before made: a retained log
+# whose completion carries no tag folds to the same open set under that
+# version and this one, and a log this version tags still reads as a completion
+# there (a home that goes back simply closes the supervisor decision on it, as
+# that version always did).
+test_upgrade_keeps_prior_settlements() {
+  local dir old_root f base kind
+  dir=$(case_dir upgrade-settlements)
+  old_root="$dir/old-root"
+  mkdir -p "$old_root"
+  base=$(git -C "$ROOT" merge-base HEAD origin/main 2>/dev/null) || fail "no previous version (origin/main) to compare with"
+  git -C "$ROOT" archive "$base" bin | tar -x -C "$old_root" || fail "could not unpack the previous version"
+  f="$dir/task.status"
+  for kind in ship scout; do
+    printf 'kind=%s\n' "$kind" > "$dir/task.meta"
+    {
+      printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n'
+      printf 'needs-decision [key=api]: REST or RPC\n'
+      printf 'done [at=1790000005]: finished\n'
+      printf 'needs-decision [key=later]: a new question\n'
+    } > "$f"
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    [ "$(bash -c '. "$1"; status_open_decisions "$2" "$3" | cut -f1 | tr "\n" " "' _ "$old_root/bin/fm-classify-lib.sh" "$f" "$kind")" = "later " ] \
+      || fail "$kind: fixture: the version before must read only the later decision open"
+    [ "$(status_open_decisions "$f" "$kind" | cut -f1 | tr '\n' ' ')" = "later " ] \
+      || fail "$kind: this version reopened a decision an earlier completion settled"
+    printf 'done [closes=own] [at=1790000009]: finished again\n' >> "$f"
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    [ "$(bash -c '. "$1"; status_line_verb "$2"' _ "$old_root/bin/fm-classify-lib.sh" "$(tail -n 1 "$f")")" = 'done' ] \
+      || fail "$kind: the version before must read a tagged completion as done"
+  done
+  pass "an upgrade keeps every settlement the version before made, and the version before reads a tagged completion"
 }
 
 test_in_memory_fold_matches_the_text_set_fold
@@ -743,3 +790,4 @@ EOF
   pass "a wait tag is read only by its own reader: the verb, note, key, time, and every fold of a tagged log read exactly as the untagged one"
 }
 test_wait_tag_changes_no_other_reading
+test_upgrade_keeps_prior_settlements
