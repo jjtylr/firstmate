@@ -795,7 +795,8 @@ test_launch_needs_the_current_release_and_every_matching_fact() {
   assert_contains "$(launch "$ROOTH")" "rc=0" "the matching reservation, delivered again, launches"
   # Another destination: the tracking home now reserves it for another home.
   other="$TMP_ROOT/$CASE/other"
-  mkdir -p "$other"/{state,config,data}
+  mkdir -p "$other"/{state,config,data,bin}
+  ln -s "$ROOT/bin/fm-moves.sh" "$other/bin/fm-moves.sh"
   printf -- '- other - Builds too. (home: %s; scope: Other; projects: widgets; added 2026-12-01)\n' "$other" >> "$ROOTH/data/secondmates.md"
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOTH" > "$other/.fm-secondmate-parent"
   mv_ "$MATE" reserve "$SPEC" --builder "$other" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve for another home failed"
