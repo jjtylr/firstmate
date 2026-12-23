@@ -432,6 +432,95 @@ test_interrupt_after_an_action_before_the_report() {
   pass "replay: an action taken before the report is shown as an uncertain report, and one that cannot be recorded is refused"
 }
 
+# A real steer through bin/fm-send.sh to a task whose endpoint is a stubbed
+# tmux pane; each steer that runs leaves one durable record in the task's
+# inbox, so the record count is the action's execution count.
+steer_stubs() {  # <dir>
+  mkdir -p "$1/fakebin"
+  cat > "$1/fakebin/tmux" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  display-message) for a in "$@"; do case "$a" in *cursor_y*) printf '1\n'; exit 0 ;; esac; done; printf 'fakepane\n' ;;
+  capture-pane) printf '\342\225\255\342\224\200\342\225\256\n\342\224\202 \342\224\202\n\342\225\260\342\224\200\342\225\257\n' ;;
+  list-windows) printf 'fm-alpha\n' ;;
+esac
+exit 0
+STUB
+  chmod +x "$1/fakebin/tmux"
+  fm_write_meta "$1/state/alpha.meta" "window=sess:fm-alpha" "kind=ship" "harness=claude"
+}
+
+steer() {  # <dir> <generation> <text>
+  PATH="$1/fakebin:$PATH" FM_ROOT_OVERRIDE="$1" FM_SEND_SETTLE=0 \
+    as_branch "$1" "$2" "$ROOT/bin/fm-send.sh" alpha "$3" >/dev/null 2> "$1/steer.err"
+}
+
+steers_run() {  # <dir>
+  find "$1/state/alpha.inbox" -maxdepth 1 -name '*.msg' 2>/dev/null | awk 'END { print NR }'
+}
+
+# The branch's replay rule from bin/fm-branch-prompt.sh: act on a row only when
+# the drain neither marks it REPORTED (answered, with its action proved by the
+# saved report) nor UNCERTAIN REPORT (check before acting again).
+replay_turn_acts() {  # <dir> <generation>
+  local out
+  out=$(cat "$1/branch.out")
+  case "$out" in
+    *"REPORTED: row 1 "*|*"UNCERTAIN REPORT: row 1 "*) return 0 ;;
+  esac
+  steer "$1" "$2" "please rebase onto main" || fail "the replay's steer failed: $(cat "$1/steer.err")"
+}
+
+# A turn that steers for real, then saves its report (the proof that the
+# steer completed: the report is saved only after the action returned, and its
+# cover supersedes the action record), and stops before its acknowledgement.
+# The replay shows the alert REPORTED, not as an unconfirmed action, so the
+# turn following the replay rule acknowledges without steering again: the
+# steer ran exactly once. With one fact changed (the turn stopped after the
+# steer, before its report) the replay shows the action as uncertain instead.
+test_replay_skips_an_action_proved_complete() {
+  local dir id rc=0
+  dir=$(alerts_case action-proved 1)
+  steer_stubs "$dir"
+  as_branch "$dir" g1 "$LEASE" claim alpha >/dev/null 2>&1 || fail "fixture: lease claim failed"
+  branch_drain "$dir" g1
+  steer "$dir" g1 "please rebase onto main" || fail "the branch's steer failed: $(cat "$dir/steer.err")"
+  [ "$(steers_run "$dir")" = 1 ] || fail "fixture: the steer did not run once"
+  [ -n "$(index_kind "$dir" acted)" ] || fail "the steer was not recorded against the alert before it ran"
+  id=$(report "$dir" g1 "steered alpha to rebase") || fail "the report after the steer failed"
+  [ -n "$(index_kind "$dir" cover)" ] || fail "fixture: the report did not cover the alert"
+
+  replay_grant "$dir"
+  branch_drain "$dir" g2
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 1 is already answered by saved outcome 1 (report $id)" \
+    "an action proved by its saved report must replay as already reported"
+  assert_not_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT" "a proved action must not replay as uncertain"
+  replay_turn_acts "$dir" g2
+  branch_ack "$dir" g2 || rc=$?
+  expect_code 0 "$rc" "the replay's printed acknowledgement must consume the proved alert: $(cat "$dir/ack.err")"
+  [ "$(steers_run "$dir")" = 1 ] || fail "the replay repeated a proved steer: it ran $(steers_run "$dir") times"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the replay saved a second outcome"
+  [ -z "$(queued "$dir")" ] || fail "the alert was not consumed"
+
+  # One fact changed: the turn stops after the steer and before its report.
+  dir=$(alerts_case action-unproved 1)
+  steer_stubs "$dir"
+  as_branch "$dir" g1 "$LEASE" claim alpha >/dev/null 2>&1 || fail "fixture: lease claim failed"
+  branch_drain "$dir" g1
+  steer "$dir" g1 "please rebase onto main" || fail "the branch's steer failed: $(cat "$dir/steer.err")"
+  replay_grant "$dir"
+  branch_drain "$dir" g2
+  assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1 had an action (steer (fm-send))" \
+    "an action with no saved report must replay as uncertain"
+  replay_turn_acts "$dir" g2
+  [ "$(steers_run "$dir")" = 1 ] || fail "the replay steered again without checking"
+  rc=0
+  branch_ack "$dir" g2 || rc=$?
+  [ "$rc" -ne 0 ] || fail "an alert acted on but never reported must not be acknowledged"
+  [ "$(queued "$dir")" = 1 ] || fail "an alert acted on but never reported left the queue"
+  pass "replay: a real steer proved by its saved report runs once across the replay; without the report it replays as uncertain"
+}
+
 # Nothing but the report's own id finishes it: an outcome with the right task
 # and summary but no tag, or carrying another id's tag, covers nothing.
 test_no_match_by_summary_floor_or_time() {
@@ -465,4 +554,5 @@ fm_test_run \
   test_same_summary_reports_are_simply_two_ids \
   test_follow_up_report_never_finishes_another_alert \
   test_interrupt_after_an_action_before_the_report \
+  test_replay_skips_an_action_proved_complete \
   test_no_match_by_summary_floor_or_time

@@ -53,6 +53,12 @@ Recommended session order: 2, 3, 4, 5, 1, 6, then the Definition of done.
 - [x] G7. Two new cases in `tests/fm-wake-report-before-ack.test.sh`, through a copy of `bin/` whose outcome store runs a hook before or after the real append: `test_a_grant_ending_during_the_save_leaves_the_alert_pending` (the grant is released after save's checks and before the append: the outcome is kept, nothing is saved or covered, the report says it answers no alert, and acknowledgements under the ended grant and under the next grant, naming the report, leave the alert queued, never shown `REPORTED`); `test_a_report_failing_after_its_verdict_is_written_leaves_the_alert_pending` (the index turns unwritable right after the append: the verdict is in the store, the saved line cannot be written, the report fails saying not to report again, the acknowledgement naming it consumes nothing and the drain shows `UNCERTAIN REPORT`; once the index is writable the next reader records the save by id and the same acknowledgement clears the alert once, with one outcome stored).
   Found by the second case and fixed: when the saved line could not be written, `save` printed no outcome seq, so the report command said "outcome store append failed (nothing recorded)" although the verdict was stored. `save` now prints the seq in that case too, and the report says "recorded seq N as report ID, but it is not bound to its alerts, so they stay queued; do not report it again" (header updated).
 - [x] G8. `tests/fm-supervision-host-drain.test.sh` `test_report_before_ack_keeps_main_outcomes_and_silence` (main's side of the report-before-ack flow, on a host home) now also drains main a second time after both acknowledgements: the captain escalation is presented again with its `mark-processed --through 1` line (the branch's and main's wake acknowledgements never process it), the visible routine outcome is not repeated, the silent routine outcome never appears, and the store holds all three; it already checked the first presentation and that the silent row stays stored. `tests/fm-wake-report-before-ack.test.sh` runs with the host off, so its main case cannot show the presented section; this case is the main case for that.
+- [x] G9. Two real-turn cases in `tests/fm-supervision-host.test.sh`, through the host and its stub engine with two new modes (`stop-after-save`, `stop-after-ack` in `tests/supervision-host-helpers.sh`): the turn claims its lease and reports (and, in the second, acknowledges), then blocks, and the test kills the host outright there; the bounded engine's watchdog stops the engine. A fresh host then recovers through its own restart path (activation releases the branch's leases, its grant replaces the dead one), nothing reconstructed or released by the test.
+  `test_turn_killed_between_save_and_acknowledgement_is_recovered_by_the_restart`: the restart's drain shows the alert `REPORTED` and its printed acknowledgement names the saved report's id; the turn acknowledges with no second report (one outcome), the lease the killed turn held is released, and the turn counts as handled.
+  `test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart`: the alert stays consumed, the restart releases the held lease, runs no second turn and saves no second outcome.
+- [x] G10. New `tests/fm-wake-report-replay.test.sh` `test_replay_skips_an_action_proved_complete`: the branch steers for real through `bin/fm-send.sh` (stubbed tmux pane; each steer that runs leaves one durable record in the task's inbox, so the record count is the execution count), the steer is recorded against the alert (`acted`), then the report saved after it is the proof it completed (its cover supersedes the action record); the turn stops before its acknowledgement. On replay the drain shows the alert `REPORTED`, not uncertain, the replay turn follows the prompt's rule (act only on a row neither `REPORTED` nor `UNCERTAIN REPORT`) and acknowledges: the steer ran exactly once, one outcome, alert consumed. With one fact changed (stopped after the steer, before the report) the replay shows `UNCERTAIN REPORT ... steer (fm-send)`, the turn does not steer again, and the alert stays queued.
+- [x] G11. The comparison script (`data/ripplez-1269-report-id/s7/compare.sh` in the firstmate home, output `s7/compare-run1.log`) now gives every example its own row with calls, instruction bytes, output bytes, elapsed time, missed updates and duplicates: worker status per example (20 honest updates, stale launch, another task, forged line in a multiline note), and supervision per example with the branch prompt bytes it reads (per turn, times the turns the example takes). Tables under "Old and new paths compared" replaced.
+- Tests for G9 and G10 (Stojack, bash 5.3.20, log `data/ripplez-1269-report-id/s7/gaps-run1.log`): the two new host cases with `test_replayed_wake_already_reported_is_handled_without_a_second_report`, and `test_replay_skips_an_action_proved_complete` with `test_interrupt_after_an_action_before_the_report`: all pass.
 - Tests for G5-G8 (Stojack, bash 5.3.20, log `data/ripplez-1269-report-id/s6/gaps-run1.log`): `tests/fm-wake-report-before-ack.test.sh` whole (17 cases), `test_report_before_ack_keeps_main_outcomes_and_silence`, and `tests/fm-pi-branch-extension.test.sh` whole: all pass. (The log's trailing reruns of four cases in the same process fail only because the runner reran them over their own leftover homes; the runner now runs a file without `fm_test_run` whole, once.)
 - Tests for G1-G4 (Stojack, bash 5.3.20, logs `data/ripplez-1269-report-id/s5/gaps-run1.log` and `gaps-run2.log`): `tests/fm-task-status.test.sh` whole (12 cases) passes; `test_relaunch_rebuilds_the_switch`, `test_relaunch_gives_the_replacement_a_fresh_launch_token` and `test_launch_exports_task_launch_token` pass.
 
@@ -329,36 +335,48 @@ Decisions with their reasons are written beside each item above; add each new on
 
 ## Old and new paths compared
 
-Old is main at a8dae9ef, new is this branch at item 3; same fabricated examples, throwaway homes, run on Stojack under load (`s5/compare.sh`, output `s5/compare-run1.log`).
-No real model ran, so tokens are not measured; output bytes stand in for what a model would read.
+Old is main at a8dae9ef, new is this branch after item 4; same fabricated examples, throwaway homes, run on Stojack under load (`s7/compare.sh`, output `s7/compare-run1.log` in the firstmate home's data folder for this build).
+No real model ran, so tokens are not measured; instruction and output bytes stand in for what a model would read.
 The audit's 914 direct writes and 60 unguarded command sequences are opportunities, not lost alerts or promised savings.
 
-Worker status, old recipe against the new command (20 runs each):
+Worker status, old recipe against the new command, per example ("missed" is an honest update not written; "wrong lines accepted" is a stale launch, another task's or a forged line written):
 
-| path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes | output bytes | ms per status | stale launch lines written | other task lines written | forged `done` lines |
+| example | path | calls | instruction bytes (rule 4) | output bytes | ms per call | lines written | updates missed | duplicates | wrong lines accepted |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| old | 11099 | 3386 | 11 | 794 | 0 | 17 | 1 | 1 | 1 |
-| new | 11214 | 3379 | 11 | 208 | 45 | 120 | 0 | 0 | 0 |
+| 20 honest updates | old | 20 | 3431 | 0 | 17 | 20 | 0 | 0 | 0 |
+| stale launch | old | 1 | 3431 | 0 | 26 | 1 | 0 | 0 | 1 |
+| another task | old | 1 | 3431 | 0 | 26 | 1 | 0 | 0 | 1 |
+| forged done line in a multiline note | old | 1 | 3431 | 0 | 26 | 2 | 0 | 0 | 1 |
+| 20 honest updates | new | 20 | 3394 | 900 | 134 | 20 | 0 | 0 | 0 |
+| stale launch | new | 1 | 3394 | 132 | 121 | 0 | 0 | 0 | 0 |
+| another task | new | 1 | 3394 | 62 | 50 | 0 | 0 | 0 | 0 |
+| forged done line in a multiline note | new | 1 | 3394 | 102 | 46 | 0 | 0 | 0 | 0 |
 
-Supervision branch, one turn each:
+| path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes |
+| --- | --- | --- | --- | --- |
+| old | 11179 | 3431 | 11 | 839 |
+| new | 11259 | 3394 | 11 | 218 |
 
-| example | path | calls | output bytes | ms | outcomes saved | alerts still queued | lost / duplicates |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| one alert | old | 3 | 241 | 2087 | 1 | 0 | 0 lost, 0 duplicates |
-| one alert | new | 3 | 420 | 2671 | 1 | 0 | 0 lost, 0 duplicates |
-| acknowledged before the report, which then fails | old | 3 | 303 | 1630 | 0 | 0 | 1 lost, 0 duplicates |
-| acknowledged before the report, which then fails | new | 3 | 612 | 2119 | 0 | 1 | 0 lost, 0 duplicates |
-| two alerts, one report | old | 3 | 291 | 1913 | 1 | 0 | 1 lost, 0 duplicates |
-| two alerts, one report | new | 3 | 771 | 2806 | 1 | 1 | 0 lost, 0 duplicates |
-| replay after a saved report | old | 5 | 478 | 3217 | 2 | 0 | 0 lost, 1 duplicate |
-| replay after a saved report | new | 5 | 960 | 4431 | 1 | 0 | 0 lost, 0 duplicates |
-| critical sequence 1 | old | 5 | 356 | 3095 | 2 | 0 | 1 lost, 0 duplicates |
-| critical sequence 1 | new | 5 | 1329 | 5982 | 2 | 1 | 0 lost, 0 duplicates |
-| critical sequence 2 | old | 3 | 261 | 2671 | 1 | 0 | 1 lost, 0 duplicates |
-| critical sequence 2 | new | 3 | 799 | 2948 | 1 | 1 | 0 lost, 0 duplicates |
+Supervision branch, per example (instruction bytes are the branch prompt read once per turn, times the turns the example takes):
 
-"Lost" is an alert cleared with no saved report of its own; in both critical sequences the alert that stays queued is the one with no saved report (sequence 1's r2, sequence 2's replacement alert).
-Branch prompt bytes: old 43699, new 44415.
+| example | path | calls | instruction bytes | output bytes | ms | outcomes saved | alerts still queued | missed (cleared with no outcome of its own) | duplicate outcomes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| one alert | old | 3 | 43699 (1 turn) | 241 | 2365 | 1 | 0 | 0 | 0 |
+| one alert | new | 3 | 44415 (1 turn) | 422 | 2818 | 1 | 0 | 0 | 0 |
+| acknowledged before the report, which then fails | old | 3 | 43699 (1 turn) | 303 | 1574 | 0 | 0 | 1 | 0 |
+| acknowledged before the report, which then fails | new | 3 | 44415 (1 turn) | 613 | 1966 | 0 | 1 | 0 | 0 |
+| two alerts, one report | old | 3 | 43699 (1 turn) | 292 | 1700 | 1 | 0 | 1 | 0 |
+| two alerts, one report | new | 3 | 44415 (1 turn) | 772 | 2682 | 1 | 1 | 0 | 0 |
+| replay after a saved report | old | 5 | 87398 (2 turns) | 480 | 2736 | 2 | 0 | 0 | 1 |
+| replay after a saved report | new | 5 | 88830 (2 turns) | 961 | 3848 | 1 | 0 | 0 | 0 |
+| critical sequence 1 | old | 5 | 87398 (2 turns) | 356 | 3067 | 2 | 0 | 1 | 0 |
+| critical sequence 1 | new | 5 | 88830 (2 turns) | 1329 | 5171 | 2 | 1 | 0 | 0 |
+| critical sequence 2 | old | 3 | 43699 (1 turn) | 261 | 2170 | 1 | 0 | 1 | 0 |
+| critical sequence 2 | new | 3 | 44415 (1 turn) | 829 | 2938 | 1 | 1 | 0 | 0 |
+
+In both critical sequences the alert that stays queued is the one with no saved report (sequence 1's r2, sequence 2's replacement alert).
+Branch prompt bytes per turn: old 43699, new 44415.
+Rerun at the final head if code changes after this.
 
 ## Sessions
 

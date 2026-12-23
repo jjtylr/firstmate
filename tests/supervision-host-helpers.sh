@@ -57,6 +57,12 @@ FAKE_CLAUDE="$FAKEBIN/claude"
 #   return-first the captain returns first, then handle, then block until the
 #               host is stopped (an owner killing its host at the turn's end)
 #   noack       the same as handle, but skip the acknowledgement
+#   stop-after-save the same as handle up to its report, then write
+#               $FM_HOME/stub-at-boundary and block until killed (a turn stopped
+#               between saving its report and acknowledging)
+#   stop-after-ack the same as handle up to its acknowledgement, then write
+#               $FM_HOME/stub-at-boundary and block until killed (a turn stopped
+#               between acknowledging and releasing its lease)
 #   held        handle, but first block reading the $FM_HOME/stub-release FIFO
 #               until the test writes to it, so the test chooses when the turn
 #               ends
@@ -112,7 +118,7 @@ verdict=routine
 [ "$mode" != go-away ] || verdict=captain
 case "$mode" in
   fail) exit 3 ;;
-  handle|captain|captain-last|captain-close-before-return|held|captain-held|hold-lease|hold-marker|return|return-silent|return-fail|return-fail-silent|return-many|return-lookup-fail|return-first|noack|emptyresult|go-away)
+  handle|captain|captain-last|captain-close-before-return|held|captain-held|hold-lease|hold-marker|return|return-silent|return-fail|return-fail-silent|return-many|return-lookup-fail|return-first|noack|stop-after-save|stop-after-ack|emptyresult|go-away)
     case "$mode" in held|captain-held) read -r _ < "$FM_HOME/stub-release" ;; esac
     [ "$mode" != return-first ] || "$FM_REPO/bin/fm-afk-contract.sh" archive >> "$FM_HOME/engine-return.log" 2>&1
     [ "$mode" != go-away ] || "$FM_REPO/bin/fm-afk-contract.sh" enter --words 'gone mid-turn' >> "$FM_HOME/engine-return.log" 2>&1
@@ -144,11 +150,21 @@ case "$mode" in
     if [ "$mode" = return-lookup-fail ]; then
       printf 'not-json\n' >> "$STATE/branch-outcomes.jsonl"
     fi
+    if [ "$mode" = stop-after-save ]; then
+      printf 'save\n' > "$FM_HOME/stub-at-boundary"
+      sleep "$FM_TEST_STUB_MAX_BLOCK_SECONDS"
+      exit 0
+    fi
     # The acknowledgement names the report ids this turn's reports printed.
     reports=$(tail -n "+$((report_mark + 1))" "$FM_HOME/engine-report.log" 2>/dev/null \
       | sed -n 's/.*add --report \([0-9a-f]*\) to the WAKE_ACK_REQUIRED.*/--report \1/p' | tr '\n' ' ')
     # shellcheck disable=SC2086 # the printed acknowledgement arguments
     [ -z "$ack" ] || [ "$mode" = noack ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack $reports >> "$FM_HOME/engine-ack.log" 2>&1
+    if [ "$mode" = stop-after-ack ]; then
+      printf 'ack\n' > "$FM_HOME/stub-at-boundary"
+      sleep "$FM_TEST_STUB_MAX_BLOCK_SECONDS"
+      exit 0
+    fi
     case "$mode" in captain-close-before-return)
       watcher=$(cat "$STATE/.watch.lock/pid" 2>/dev/null || true)
       [ -z "$watcher" ] || kill -TERM "$watcher" 2>/dev/null || true
