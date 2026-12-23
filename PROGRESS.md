@@ -149,3 +149,17 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 - [x] F1.4. the withdrawal and send prepass keeps within the scan's budget
 - [x] F1.5. a failed forge read clears the shown verdict
 - [x] F1.6. with no route the spawn gate refuses nothing, even a brief naming several requests
+
+## Ruling 41925
+
+The second fix check failed at 7dd7e61c; the architect's ruling 41925 (with its addition 41931) gives one closed list of corrections, built in this order on this branch.
+The addition is a hard limit on every change: nothing may start a reviewer for a repository or route the configuration does not name, or for a commit that is not the pull request's current head.
+
+- [ ] R0. routes: one route per repository, a refused configuration ends open requests, the saved route must equal the current one at dispatch, claim, start and result, and the spawn gate looks up claims by key, never by route
+- [ ] R1. requirement: a review is owed while the required guard has not passed on the head and no current mark is there; an unreadable guard or required-checks read leaves the need unknown and the request open
+- [ ] R4. scan: a stated budget per pass with at least half reserved for finding newly ready builds, each side with its own cursor
+- [ ] R5. show: state, head and result link from one mark record, never an older link
+
+### Seams, variants and tests
+
+Filled in as each item is built.
