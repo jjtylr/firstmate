@@ -3349,9 +3349,10 @@ fm_session_runner_task() {
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviewer=${10:-}
-  local rattempt='' rjson='' rhead='' rc_find
+  local rattempt='' rjson='' rhead='' rc_find view
+  local -a rattempts=()
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label
+  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label bare=0
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
     return 1
@@ -3423,20 +3424,53 @@ fm_session_runner_review() {
     echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
     return 1
   fi
-  # The review attempt these findings come from (bin/fm-review-proof-lib.sh):
-  # the one --review names, else the latest review of this build and round
-  # whose findings are not yet handed over. A handover with no recorded review
-  # names none.
+  # The review attempts these findings come from (bin/fm-review-proof-lib.sh).
+  # A round is one list for the builder: every review of this build and round
+  # whose findings are not yet handed over goes into this one handover. With
+  # --review (one or more), those named, which must take in the latest review
+  # of the round; without it, the one such review, and two or more are refused
+  # until each whose report the file holds is named. A review of a round
+  # already handed over is refused, naming that handover. A handover with no
+  # recorded review names none.
+  view=$(fm_review_links_view "$data") || view='[]'
+  local rview rfirst r rr rlatest="" rothers
+  rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
+  rlatest=$(jq -r --argjson r "$round" '[.[] | select(.round == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
   if [ -n "$reviewer" ]; then
-    rjson=$(fm_review_links_view "$data" | jq -c --arg r "$reviewer" --arg b "$id" \
-      '[.[] | select(.kind == "review" and .reviewer.task == $r and (.builder == $b or ((.candidates // []) | index($b))))] | last // empty') || rjson=
-    [ -n "$rjson" ] || { echo "error: no review by $reviewer of $id is recorded in data/review-links.jsonl" >&2; return 1; }
-    [ "$(jq -r '.findings == null' <<< "$rjson")" = true ] || { echo "error: the findings of review $(jq -r .attempt <<< "$rjson") were already handed over" >&2; return 1; }
-    rattempt=$(jq -r .attempt <<< "$rjson")
+    for r in $reviewer; do
+      rjson=$(jq -c --arg r "$r" '[.[] | select(.reviewer.task == $r)] | last // empty' <<< "$rview")
+      [ -n "$rjson" ] || { echo "error: no review by $r of $id is recorded in data/review-links.jsonl" >&2; return 1; }
+      rattempt=$(jq -r .attempt <<< "$rjson")
+      if [ "$(jq -r '.findings == null' <<< "$rjson")" != true ]; then
+        echo "error: the findings of review $rattempt were already handed over" >&2
+        return 1
+      fi
+      rr=$(jq -r '.round // empty' <<< "$rjson")
+      if [ -n "$rr" ] && [ "$rr" -lt "$round" ]; then
+        rfirst=$(jq -r --argjson r "$rr" '[.[] | select(.round == $r and .findings != null) | .attempt] | join(", ")' <<< "$rview")
+        echo "error: review $rattempt judged round $rr of $id, which was already handed over${rfirst:+ from $rfirst} as data/$id/review-$rr.md; a round is one list, so its findings join no second one" >&2
+        return 1
+      fi
+      rattempts+=("$rattempt")
+    done
+    if [ -n "$rlatest" ] && ! printf '%s\n' "${rattempts[@]}" | grep -qxF "$rlatest"; then
+      echo "error: the latest review of round $round of $id is $rlatest; name it with --review too, with its findings in the file" >&2
+      return 1
+    fi
+    # The latest named review's head and link stand for the list.
+    rattempt=${rattempts[${#rattempts[@]}-1]}
+    [ -z "$rlatest" ] || rattempt=$rlatest
+    rjson=$(jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty' <<< "$rview")
   else
     rattempt=$(fm_review_link_find "$data" "$id" "$round") && rc_find=0 || rc_find=$?
     [ "$rc_find" != 1 ] || rattempt=
-    [ -z "$rattempt" ] || rjson=$(fm_review_links_view "$data" | jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty')
+    [ -z "$rattempt" ] || rjson=$(jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty' <<< "$rview")
+    rothers=$(jq -r --argjson r "$round" --arg a "$rattempt" '[.[] | select(.round == $r and .findings == null and .attempt != $a) | "\(.attempt) by \(.reviewer.task)"] | join("; ")' <<< "$rview")
+    if [ -n "$rothers" ]; then
+      echo "error: round $round of $id has more than one review not yet handed over ($rothers; and $rattempt); a round is one list, so put every report's findings in one file and name each review with --review" >&2
+      return 1
+    fi
+    [ -z "$rattempt" ] || rattempts=("$rattempt")
   fi
   if [ -n "$rjson" ] && [ "$(jq -r .link <<< "$rjson")" != proven ]; then
     if out=$(_fm_rp_relink "$state" "$data" "$rjson" "$(fm_meta_get "$meta" pr)") \
@@ -3447,12 +3481,22 @@ fm_session_runner_review() {
   [ -z "$rjson" ] || rhead=$(jq -r '.head // ""' <<< "$rjson")
   # Findings: one "- " line each, "critical:" marking a critical one and, in
   # round two, "partial:" one of round one's fixes found only partly done;
-  # indented lines continue the finding above.
+  # indented lines continue the finding above. The leading labels may come in
+  # either order, as "label:" or "[label]", in any case: one marked both is
+  # critical and partial (3), so its fix is checked whatever round one had.
   findings=$(awk -v round="$round" '
     function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
     /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
-      if (tolower(t) ~ /^(\[critical\]|critical:)/) { c = 1; sub(/^(\[[Cc]ritical\]|[Cc]ritical:)[[:space:]]*/, "", t) }
-      else if (round > 1 && tolower(t) ~ /^(\[partial\]|partial:)/) { c = 2; sub(/^(\[[Pp]artial\]|[Pp]artial:)[[:space:]]*/, "", t) }
+      cr = 0; pa = 0
+      while (1) {
+        l = tolower(t)
+        if (l ~ /^(\[critical\]|critical:)/) cr = 1
+        else if (l ~ /^(\[partial\]|partial:)/) pa = 1
+        else break
+        sub(/^(\[[A-Za-z]+\]|[A-Za-z]+:)[[:space:]]*/, "", t)
+      }
+      # Round one has no partly done fixes to name, so the label only goes.
+      c = cr + (round > 1 ? 2 * pa : 0)
       next }
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
@@ -3481,12 +3525,13 @@ fm_session_runner_review() {
     label=
     if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
       k=$((k + 1))
-      if [ "$crit" = 1 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
+      if [ "$crit" = 1 ] || [ "$crit" = 3 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
         critical=$((critical + 1))
         label='critical: '
       fi
-      if [ "$crit" = 2 ]; then
+      if [ "$crit" -ge 2 ]; then
         partial=$((partial + 1))
+        [ "$crit" != 2 ] || [ "$unmet" = 1 ] || bare=$((bare + 1))
         label="${label}partial: "
       fi
       fix="$fix- [ ] R$round.$k. $label$text"$'\n'
@@ -3529,6 +3574,7 @@ PR: $pr}"
       printf '%s\t%s\n' "$text" "${url:-filed}" >> "$ledger"
     done <<< "$bugs"
   fi
+  mkdir -p "$data/$id" || { echo "error: could not make data/$id for the round's checklist" >&2; return 1; }
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
@@ -3570,17 +3616,21 @@ PR: $pr}"
       fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
     fi
   fi
-  [ "$partial" = 0 ] || [ -z "$unchecked" ] \
-    || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $partial partly done fix(es) before the pull request merges"
+  [ "$bare" = 0 ] || [ -z "$unchecked" ] \
+    || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $bare partly done fix(es) not marked critical before the pull request merges"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
   if [ -n "$rattempt" ]; then
-    fm_review_link_append "$state" "$data" "$rattempt" \
-      "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end)}')" findings >/dev/null \
-      || echo "warning: could not record that review $rattempt's findings were handed over" >&2
+    local joined=''
+    for r in "${rattempts[@]}"; do
+      [ "$r" = "$rattempt" ] || joined="${joined:+$joined,}$r"
+      fm_review_link_append "$state" "$data" "$r" \
+        "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" --arg list "$rattempt" '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end), list: $list}')" findings >/dev/null \
+        || echo "warning: could not record that review $r's findings were handed over" >&2
+    done
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
-      --kind review --attempt "$rattempt" ${rhead:+--head "$rhead"} --critical "$critical"
+      --kind review --attempt "$rattempt" ${rhead:+--head "$rhead"} --critical "$critical" ${joined:+--joined "$joined"}
   else
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" --critical "$critical"
   fi
@@ -3637,6 +3687,9 @@ fm_session_runner_tick() {
     [ -f "$meta" ] || continue
     id=$(basename "$meta" .meta)
     _fm_sr_stop_held "$state" "$meta" "$id" "$now"
+    # A stopped fix check's escalation a restart cut off (bin/fm-fix-check-lib.sh).
+    [ "$(fm_fix_check_get "$state" "$id" state)" != stopped ] \
+      || FM_SR_CONFIG=$config fm_fix_check_escalate "$config" "$state" "$data" "$meta" "$id"
     fm_session_runner_task "$config" "$state" "$data" "$meta" "$id" "$now" >/dev/null || true
   done
 }

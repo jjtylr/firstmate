@@ -36,7 +36,11 @@
 #   "relinked"  a missing or ambiguous link proven afterwards; carries builder,
 #               candidates, spec, pr, round and link as now known. The head is
 #               never replaced: only the head the reviewer was given counts.
-#   "findings"  the attempt's findings were handed over: round, to_fix, head.
+#   "findings"  the attempt's findings were handed over: round, to_fix, head,
+#               and list, the attempt whose handover was the round's one list
+#               when several reviews were handed over together; for a fix
+#               check, its verdict, or error (to_fix null) when it ended
+#               without one.
 #   "told"      the architect was told of an unproven link: to, sent (0 or 1).
 # The version before never opens this file.
 #
@@ -255,7 +259,7 @@ fm_review_links_view() {
         elif .by[$l.attempt] == null then .
         elif $l.event == "relinked" then
           .by[$l.attempt] += ($l | {builder, candidates, spec, pr, round, link, why}) | .by[$l.attempt].relinked = $l.at
-        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head})
+        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end))
         elif $l.event == "told" then .by[$l.attempt].told = ($l | {at, to, sent})
         else . end)
     | [.order[] as $a | .by[$a]]' "$file"

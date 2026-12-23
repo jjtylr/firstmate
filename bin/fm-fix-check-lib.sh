@@ -44,6 +44,8 @@
 #   head=<sha>     the head the latest check read
 #   pass_head=<sha> the head a pass holds for, and only that head
 #   reason=<text>  why the latest check could not run (state=error)
+#   escalation=<question id>, escalation_to=, escalation_sent=<epoch>,
+#   escalation_failed=<why>  the latest stop's escalation (ESCALATION)
 #
 # THE CHECK (fm_fix_check_run). It reads the pull request's head from the
 # forge, gives a fresh headless, read-only reviewer (the review profile of
@@ -78,11 +80,34 @@
 #          and for a one-conversation build firstmate sends the file to the
 #          worker. The second stops the build (state=stopped; a run stops as
 #          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
-#          and tells the architect of the spec's repository on the Bridge
-#          (`<board command> tell --to architect-<repo> <note> --id
-#          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
-#          without one, or a send that fails, gets a wake carrying the note.
+#          and escalates once (ESCALATION below).
 # Each check writes its prompt and answer under data/<id>/fix-check/.
+#
+# ONE CHECK PER HEAD. A head is judged once: a pass holds for its head, and a
+# head the check failed at needs new fixes first. A check a restart cut short
+# (its attempt linked at this head, with no verdict recorded) is taken up as
+# the same attempt: a whole answer it left is used without asking again, and
+# else the reviewer is asked once more. A check that ends without a verdict
+# records that on its attempt, so the next is a new one.
+#
+# SCOPE. The prompt names the paths the findings name (_fm_fc_named_paths).
+# When they name any and the fixes change files none of them covers, those
+# files are listed as new scope and the answer must hold one `SCOPE: clear` or
+# `SCOPE: <problem>` line; a problem fails the check as one more open line,
+# `- [ ] F<round>.<k>. new scope: <problem>`, numbered after the round's last
+# finding. Findings that name no path leave the whole diff in their scope.
+#
+# ESCALATION. Each stop asks the spec's architect once, as question
+# fixcheck-<id>-r<round>-<fails>: `<board command> ask --from <roster id>
+# --to architect-<repo> --id <question> <text>` (the roster id of
+# config/session-runner climb-board-as=; without one, `tell --to ... --id`).
+# The text, data/<id>/fix-check/escalation-<round>-<fails>.md, lists every
+# finding still not fixed and the full head; the command's output is kept
+# beside it as .out. The stop is recorded before the send, with escalation=,
+# then escalation_sent=<epoch> and escalation_to= once the command succeeds,
+# or escalation_failed=<why> and a wake carrying the text. One neither sent nor
+# failed (a restart between the stop and the send) is sent by the next fix-check
+# command or runner pass. The merge refusal names it and whether it arrived.
 #
 # A RULING. The spec's architect may rule that some findings are deferred to
 # another issue or settled; `bin/fm-session-runner.sh fix-ruling <task-id>
@@ -181,7 +206,8 @@ fm_fix_check_reviewer() {
 # critical findings.
 fm_fix_check_require() {
   [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
-  fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+  fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason= \
+    escalation= escalation_to= escalation_sent= escalation_failed=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -487,6 +513,41 @@ _fm_fc_own_diff() {
   return 1
 }
 
+# _fm_fc_named_paths <findings-tsv>: the file paths the findings name, one a
+# line: words holding a slash or ending in a file extension, without quotes,
+# backticks or a :line suffix.
+_fm_fc_named_paths() {
+  printf '%s\n' "$1" | cut -f 2- | tr -s ' \t()[]{}<>,;"'"'"'`' '\n' \
+    | sed -e 's/[.:]*$//' -e 's/:[0-9][0-9]*\(-[0-9][0-9]*\)*$//' -e 's|^\./||' -e 's|^[ab]/||' \
+    | grep -E '^[A-Za-z0-9_.@+-]+(/[A-Za-z0-9_.@+-]+)+/?$|^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*\.[A-Za-z][A-Za-z0-9]{0,7}$' \
+    | grep -Ev '^https?:|^[0-9.]+$' | LC_ALL=C sort -u
+}
+
+# _fm_fc_new_scope <named-paths> <diff-file>: the files the diff changes that
+# no named path covers (the same file, a file under a named directory, or a
+# named bare file name).
+_fm_fc_new_scope() {
+  sed -n 's|^diff --git a/.* b/\(.*\)$|\1|p' "$2" | LC_ALL=C sort -u | FM_FC_NAMED=$1 awk '
+    BEGIN { n = split(ENVIRON["FM_FC_NAMED"], p, "\n") }
+    {
+      f = $0
+      for (i = 1; i <= n; i++) {
+        q = p[i]; sub(/\/$/, "", q)
+        if (q == "") continue
+        if (f == q || index(f, q "/") == 1) next
+        if (length(f) > length(q) && substr(f, length(f) - length(q)) == "/" q) next
+      }
+      print f
+    }'
+}
+
+# _fm_fc_attempt_error <state> <data> <attempt> <round> <head> <why>: the
+# attempt ended with no verdict; record it, so the next check is a new attempt.
+_fm_fc_attempt_error() {
+  fm_review_link_append "$1" "$2" "$3" \
+    "$(jq -cn --argjson round "$4" --arg head "$5" --arg why "$6" '{round: $round, to_fix: null, head: $head, error: $why}')" findings >/dev/null 2>&1 || true
+}
+
 _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
   if [ "$(fm_fix_check_get "$1" "$2" state)" != running ] || [ "$(fm_fix_check_get "$1" "$2" attempt)" != "$3" ]; then
     echo "error: $2 fix check was superseded; its result was ignored" >&2
@@ -508,6 +569,9 @@ fm_fix_check_run() {
   }
   local attempt=$$.$now.$RANDOM round
   local -a finish=(_fm_fc_locked "$state" _fm_fc_finish "$state" "$id" "$attempt")
+  # A stop whose escalation a restart cut off is sent now, once.
+  [ "$(fm_fix_check_get "$state" "$id" state)" != stopped ] \
+    || _fm_fc_locked "$state" fm_fix_check_escalate "$config" "$state" "$data" "$meta" "$id" || true
   _fm_fc_locked "$state" _fm_fc_claim "$state" "$id" "$attempt" "$now" || return 1
   round=$(fm_fix_check_round "$state" "$id")
   url=$(fm_meta_get "$meta" pr)
@@ -565,20 +629,42 @@ fm_fix_check_run() {
   dir=$data/$id/fix-check
   mkdir -p "$dir"
   n=$(( $(find "$dir" -name '*.prompt.md' 2>/dev/null | wc -l | tr -d ' ') + 1 ))
+  # One check per head ("ONE CHECK PER HEAD" above): the latest check of this
+  # round at this head whose verdict was never recorded is taken up again as
+  # the same attempt, and its answer, when it has a whole one, is used as it is.
+  local prior adopt=0
+  prior=$(fm_review_links_view "$data" | jq -r --arg b "$id" --argjson r "$round" --arg h "$head" '
+    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .head == $h)] | last
+    | select(. != null and .findings == null) | .attempt' 2>/dev/null) || prior=
+  case "${prior##*:fix-check:}" in '' | *[!0-9]*) prior= ;; *) n=${prior##*:fix-check:} ;; esac
   prompt=$dir/$n.prompt.md
+  # The paths the findings name, and what the fixes changed outside them:
+  # that new scope is judged in the same check.
+  local named extra='' scope=0 last
+  last=$(sed -n "s/^- \[[ x]\] R$round\.\([0-9][0-9]*\)\. .*/\1/p" "$data/$id/review-$round.md" 2>/dev/null | sort -n | tail -n 1)
+  named=$(_fm_fc_named_paths "$findings")
+  if [ -n "$named" ]; then
+    extra=$(_fm_fc_new_scope "$named" "$diff")
+    [ -z "$extra" ] || scope=1
+  fi
   # Each check is an attempt linked to this build, its head and round
   # (bin/fm-review-proof-lib.sh); a reviewer not shown distinct checks nothing.
-  local fc_attempt="$id:fix-check:$n" fc_why fc_link
+  local fc_attempt="$id:fix-check:$n" fc_why fc_link fc_new
   fc_why=$(fm_review_proof_independent "$state" "$data" "$id" "$fc_attempt" "$ph" "$pm") \
     || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's reviewer is not independent of the build: $fc_why"; return 1; }
   fc_link=$(jq -cn --arg id "$id" --arg ph "$ph" --arg pm "$pm" --arg spec "$(fm_meta_get "$meta" spec)" --arg pr "$url" --arg head "$head" --argjson round "$round" '
     def n: if . == "" then null else . end;
     {kind: "fix-check", reviewer: {task: null, harness: $ph, model: ($pm | n)}, builder: $id, candidates: [$id],
-     spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null}') \
-    && fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link" >/dev/null \
-    || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"; return 1; }
-  _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
+     spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null}') || fc_link=
+  if [ -z "$fc_link" ] || ! fc_new=$(fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link"); then
+    rm -f "$diff"
+    "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"
+    return 1
+  fi
+  # A check taken up again after a restart is already started.
+  [ "$fc_new" = exists ] || _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
     --link proven --harness "$ph" ${pm:+--model "$pm"}
+  if [ -n "$prior" ] && FM_FC_LAST=$last _fm_fc_answer "$findings" "$dir/$n.answer.md" "$scope" >/dev/null 2>&1; then adopt=1; fi
   {
     printf 'You are checking, once, whether the fixes for some review findings really fix them.\n'
     printf 'A review of a pull request found the critical problems below, and the builder then pushed fixes.\n'
@@ -595,17 +681,31 @@ fm_fix_check_run() {
     fi
     cat "$diff"
     printf '\n```\n\n'
-    printf 'You may read files under this directory to see code in full; it may not be at that head, so the diff above is what you judge.\n\n'
+    printf 'The findings name these paths: %s.\n' "$(printf '%s\n' "$named" | paste -sd ',' - | sed 's/,/, /g')"
+    if [ "$scope" = 1 ]; then
+      printf 'The fixes also change these files, which no finding names: %s.\n' "$(printf '%s\n' "$extra" | paste -sd ',' - | sed 's/,/, /g')"
+      printf 'That is new scope: judge whether those changes are needed by the fixes and break nothing.\n'
+    fi
+    printf '\nYou may read files under this directory to see code in full; it may not be at that head, so the diff above is what you judge.\n\n'
     printf 'Answer with one line per finding, in this exact shape, and then a last line, with nothing after it:\n\n'
     printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": FIXED" }' | head -n 1
     printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
-    printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
+    if [ "$scope" = 1 ]; then
+      printf 'SCOPE: clear (the new scope is sound) or SCOPE: <the problem, in one line>\n'
+      printf 'VERDICT: pass (every finding FIXED and SCOPE: clear) or VERDICT: fail (any NOT FIXED, or a SCOPE problem)\n'
+    else
+      printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
+    fi
   } > "$prompt"
   rm -f "$diff"
-  _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
-    || { "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
-  answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
-  printf '%s\n' "$answer" > "$dir/$n.answer.md"
+  if [ "$adopt" = 1 ]; then
+    rc=0
+  else
+    _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
+      || { _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "$FM_SR_CHECK_WHY"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
+    answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
+    printf '%s\n' "$answer" > "$dir/$n.answer.md"
+  fi
   if [ -n "$link" ]; then
     {
       printf 'Excused by the architect'"'"'s ruling at %s, so not checked as fixed:\n\n' "$link"
@@ -613,7 +713,8 @@ fm_fix_check_run() {
     } > "$dir/$n.excused.md"
     excused=" Excused, not fixed, by the ruling at $link: $excused."
   fi
-  if [ "$rc" != 0 ] || ! parsed=$(_fm_fc_answer "$findings" "$dir/$n.answer.md"); then
+  if [ "$rc" != 0 ] || ! parsed=$(FM_FC_LAST=$last _fm_fc_answer "$findings" "$dir/$n.answer.md" "$scope"); then
+    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "the answer was not one line per finding and a VERDICT line (exit $rc)"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
   fi
@@ -630,10 +731,12 @@ fm_fix_check_run() {
   "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused"
 }
 
-# _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
-# line per known finding and a final verdict consistent with all answers.
+# _fm_fc_answer <findings-tsv> <answer-file> [scope]: accept exactly one
+# complete line per known finding, with scope 1 exactly one SCOPE line, and a
+# final verdict consistent with all answers. A SCOPE problem is one more open
+# finding, numbered after the round's last, marked `new scope:`.
 _fm_fc_answer() {
-  awk '
+  awk -v scope="${3:-0}" -v last="${FM_FC_LAST:-0}" '
     NR == FNR {
       key = $0; sub(/\t.*/, "", key)
       if (key in findings) bad = 1
@@ -643,6 +746,13 @@ _fm_fc_answer() {
     }
     verdict != "" { bad = 1; next }
     /^VERDICT: (pass|fail)$/ { verdict = substr($0, 10); next }
+    /^SCOPE:/ {
+      if (scope != 1 || scoped++) { bad = 1; next }
+      s = $0; sub(/^SCOPE:[[:space:]]*/, "", s); sub(/[[:space:]]+$/, "", s)
+      if (s == "") bad = 1
+      else if (s != "clear") { newscope = s; failed = 1 }
+      next
+    }
     {
       key = $0; sub(/:.*/, "", key)
       answer = substr($0, length(key) + 1)
@@ -656,12 +766,16 @@ _fm_fc_answer() {
     }
     END {
       if (bad || !count || verdict != (failed ? "fail" : "pass")) exit 1
+      if (scope == 1 && !scoped) exit 1
       for (i = 1; i <= count; i++) if (!seen[order[i]]) exit 1
       print verdict
       for (i = 1; i <= count; i++) {
         key = order[i]
+        k = key; sub(/^[^.]*\./, "", k); if (k + 0 > last) last = k + 0
+        pre = key; sub(/\.[^.]*$/, "", pre)
         if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
       }
+      if (newscope != "") printf "- [ ] F%s.%d. new scope: %s\n", substr(pre, 2), last + 1, newscope
     }' <(printf '%s\n' "$1") "$2"
 }
 
@@ -712,18 +826,72 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
   fi
   note="The build $id stopped: the fixes for review round $word's critical findings failed their fix check twice, the second time at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | sed 's/^- \[ \] //' | paste -sd ';' - | sed 's/;/; /g').$excused"
   if [ "$run" = 1 ]; then
-    _fm_sr_stop "$state" "$data" "$id" "review round $word's critical fixes failed their fix check twice; its architect is told"
+    _fm_sr_stop "$state" "$data" "$id" "review round $word's critical fixes failed their fix check twice; its architect is asked (fixcheck-$id-r$round-$fails)"
   else
     fm_wake_append check "session-runner:$id:fix-check-stopped" "check: session-runner $id: $note" 2>/dev/null || true
   fi
+  # One escalation per stop ("ESCALATION" above): its text is kept and the
+  # stop recorded first, so a restart before the send sends it once more.
+  local qid=fixcheck-$id-r$round-$fails
+  mkdir -p "$data/$id/fix-check"
+  {
+    printf '%s\n\n' "$note"
+    printf 'Outstanding at head %s of %s:\n\n' "$head" "$url"
+    printf '%s' "$open"
+    [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
+    printf '\nAnswer with a ruling (bin/fm-session-runner.sh fix-ruling %s) that names this question, %s, or leave the build stopped.\n' "$id" "$qid"
+  } > "$data/$id/fix-check/escalation-$round-$fails.md"
+  fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt= \
+    "escalation=$qid" escalation_to= escalation_sent= escalation_failed=
+  fm_fix_check_escalate "$config" "$state" "$data" "$meta" "$id"
+  repo=$(_fm_fc_architect "$meta" "$data" "$id")
+  if [ -n "$(fm_fix_check_get "$state" "$id" escalation_sent)" ]; then
+    printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is asked (%s), delivered.%s\n' "$head" "$repo" "$qid" "$excused"
+  else
+    printf 'fix check: failed a second time at %s; the build is stopped, and its question to architect-%s (%s) could not be sent (%s), so firstmate is woken with it.%s\n' \
+      "$head" "$repo" "$qid" "$(fm_fix_check_get "$state" "$id" escalation_failed)" "$excused"
+  fi
+  return 0
+}
+
+# fm_fix_check_escalate <config> <state> <data> <meta> <id>: send a stopped
+# check's escalation that is not yet sent or failed, once ("ESCALATION"
+# above). Run it under the session-runner lock. Never fails the caller.
+fm_fix_check_escalate() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 qid file text repo cmd as via out rc=0 why
+  [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ] || return 0
+  qid=$(fm_fix_check_get "$state" "$id" escalation)
+  [ -n "$qid" ] || return 0
+  [ -z "$(fm_fix_check_get "$state" "$id" escalation_sent)$(fm_fix_check_get "$state" "$id" escalation_failed)" ] || return 0
+  file=$data/$id/fix-check/escalation-${qid##*-r}.md
+  text=$(cat "$file" 2>/dev/null) || text=
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
   cmd=$(fm_board_command "$config")
-  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "fixcheck-$id" >/dev/null 2>&1; then
-    fm_wake_append check "board-tell:fixcheck-$id" \
-      "check: board-tell fixcheck-$id: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
+  as=$(_fm_sr_board_as "$config" 2>/dev/null) || as=
+  if [ -z "$text" ]; then
+    why="its text data/$id/fix-check/${file##*/} is missing"
+  elif [ -z "$cmd" ]; then
+    why='this home names no board command'
+  else
+    if [ -n "$as" ]; then
+      via=ask
+      out=$(fm_run_timed 60 "$cmd" ask --from "$as" --to "architect-$repo" --id "$qid" "$text" 2>&1) || rc=$?
+    else
+      via=tell
+      out=$(fm_run_timed 60 "$cmd" tell --to "architect-$repo" "$text" --id "$qid" 2>&1) || rc=$?
+    fi
+    printf '%s %s to architect-%s, exit %s, at %s:\n%s\n' "$cmd" "$via" "$repo" "$rc" "$(date +%s)" "$out" > "${file%.md}.out" 2>/dev/null || true
+    [ "$rc" = 0 ] || why="$cmd $via exited $rc"
   fi
-  fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
-  printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is told.%s\n' "$head" "$repo" "$excused"
+  if [ -z "${why:-}" ]; then
+    fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_sent=$(date +%s)"
+    return 0
+  fi
+  # The wake is queued before the failure is recorded, so a reader that sees
+  # the failure finds firstmate already told.
+  fm_wake_append check "board-tell:$qid" \
+    "check: board-tell $qid: the question to architect-$repo could not be sent ($why); send it: $(printf '%s' "$text" | tr -s '\n' ' ')" 2>/dev/null || true
+  fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_failed=$why"
   return 0
 }
 

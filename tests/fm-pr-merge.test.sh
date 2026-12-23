@@ -2950,7 +2950,12 @@ SH
     printf 'session=4\nopen=0\noutcome=finished\nphase=review\nround=1\nround_mark=0\nplanned=0\n' \
       > "$case_dir/state/task-x1.session-runner"
   fi
-  printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is still missing' > "$case_dir/findings.md"
+  if [ -n "${FIX_FINDINGS:-}" ]; then
+    printf '%s\n' "$FIX_FINDINGS" > "$case_dir/findings.md"
+  else
+    printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is still missing' > "$case_dir/findings.md"
+  fi
+  [ "${FIX_NO_REVIEWER:-0}" != 1 ] || mv "$case_dir/fakebin/pi" "$case_dir/fakebin/pi.off"
   fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" > "$case_dir/review.out" 2>&1 \
     || fail "$name: round two was not taken: $(cat "$case_dir/review.out")"
   printf '%s\n' "$case_dir"
@@ -3045,6 +3050,216 @@ test_fix_check_is_linked_and_recorded() {
   fix_merge "$case_dir" 301
   expect_code 0 "$rc" "a passed, linked fix check merges: $(cat "$case_dir/merge.err")"
   pass "each fix check is an attempt linked to its build, head and round, with one review.started and review.findings"
+}
+
+# A round-two finding marked both partial and critical, in either order and
+# either form, is written so either version's fix check sees it, and is
+# checked whatever round one had and whether or not this home has a reviewer.
+test_partial_critical_is_checked() {
+  local case_dir variant line rc v=0
+  for variant in 'partial: critical:' 'critical: partial:' '[Partial] [CRITICAL]' 'PARTIAL: [critical]'; do
+    v=$((v + 1))
+    for reviewer in 1 0; do
+      case_dir=$(FIX_FINDINGS="- $variant the retry still double-counts a piece" FIX_NO_REVIEWER=$((1 - reviewer)) \
+        fix_case "partial-crit-$reviewer-$v" conversation)
+      line=$(grep '^- \[ \] R2\.1\.' "$case_dir/home/data/task-x1/review-2.md")
+      assert_equals '- [ ] R2.1. critical: partial: the retry still double-counts a piece' "$line" "'$variant' (reviewer $reviewer) is written as a critical partial finding"
+      grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" || fail "'$variant' (reviewer $reviewer): no fix check is required"
+      assert_equals "$(printf 'R2.1\tpartial: the retry still double-counts a piece')" \
+        "$(sed -n 's/^- \[ \] \(R2\.[0-9][0-9]*\)\. critical: \(.*\)$/\1\t\2/p' "$case_dir/home/data/task-x1/review-2.md")" \
+        "'$variant': the critical line is the shape the fix check of either version reads"
+      fix_merge "$case_dir" 301
+      expect_code 1 "$rc" "'$variant' (reviewer $reviewer): the merge waits for the fix check"
+    done
+  done
+  # A plain partial line is still critical only when round one had a critical
+  # finding and the home can check it.
+  case_dir=$(FIX_FINDINGS='- partial: the retry test is still missing' fix_case partial-plain conversation)
+  assert_equals '- [ ] R2.1. partial: the retry test is still missing' "$(grep '^- \[ \] R2' "$case_dir/home/data/task-x1/review-2.md")" "a plain partial stays partial"
+  # In round one the partial label means nothing, and the finding stays critical.
+  case_dir=$(make_case partial-crit-round-one) || fail 'make round-one fixture'
+  mkdir -p "$case_dir/home/data/task-x1"
+  printf '%s\n' 'kind=ship' 'pr=https://github.com/example/repo/pull/301' >> "$case_dir/state/task-x1.meta"
+  printf 'done [at=1]: PR https://github.com/example/repo/pull/301\n' > "$case_dir/state/task-x1.status"
+  printf '%s\n' '- partial: critical: a piece is lost on restart' > "$case_dir/findings.md"
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail 'round one was not taken'
+  assert_equals '- [ ] R1.1. critical: a piece is lost on restart' "$(grep '^- \[ \] R1' "$case_dir/home/data/task-x1/review-1.md")" "round one keeps it critical"
+  pass "a partial critical finding is checked as critical in every label order, with or without a reviewer"
+}
+
+# fix_check_pid <case_dir>: wait for the held reviewer, then print the
+# check's recorded owner.
+fix_check_held_pid() {
+  local i
+  for ((i=0; i<200; i++)); do
+    [ ! -e "$1/answers/1.ready" ] || break
+    sleep 0.05
+  done
+  [ -e "$1/answers/1.ready" ] || fail 'the reviewer never started'
+  sed -n 's/^pid=//p' "$1/state/task-x1.fix-check"
+}
+
+test_fix_check_once_per_head() {
+  local case_dir pid rc out
+  for variant in rerun adopt; do
+    case_dir=$(fix_case "fix-restart-$variant" conversation "$FIX_PASS" "$FIX_PASS")
+    : > "$case_dir/home/config/fleet-ledger"
+    fix_push "$case_dir" 'count each piece once'
+    touch "$case_dir/answers/1.hold"
+    fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
+    pid=$(fix_check_held_pid "$case_dir")
+    # The machine restarts: the check's owner dies mid-check.
+    kill -9 "$pid" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -f "$case_dir/answers/1.hold"
+    grep -qx 'state=running' "$case_dir/state/task-x1.fix-check" || fail "$variant: the cut-short check is not left running"
+    [ "$variant" != adopt ] || printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the check after the restart did not pass: $out"
+    if [ "$variant" = adopt ]; then
+      assert_equals 1 "$(cat "$case_dir/answers.n")" "adopt: the answer left behind is used, the reviewer is not asked again"
+    else
+      assert_equals 2 "$(cat "$case_dir/answers.n")" "rerun: with no answer left, the reviewer is asked once more"
+    fi
+    assert_equals '["task-x1:fix-check:1"]' \
+      "$(jq -sc '[.[] | select(.event == null) | .attempt]' "$case_dir/home/data/review-links.jsonl")" "$variant: the restart is the same attempt"
+    assert_equals '[["review.started","task-x1:fix-check:1"],["review.findings","task-x1:fix-check:1"]]' \
+      "$(jq -sc '[.[] | select(.kind == "fix-check") | [.event, .attempt]]' "$case_dir/state/fleet-ledger.jsonl")" \
+      "$variant: one review.started and one review.findings through the restart"
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: asking again at the passed head failed: $out"
+    assert_contains "$out" 'already passed at' "$variant: a head is not judged twice"
+    fix_merge "$case_dir" 301
+    expect_code 0 "$rc" "$variant: the merge goes ahead at the checked head: $(cat "$case_dir/merge.err")"
+  done
+  pass "a fix check a restart cut short is taken up as the same attempt, and a head is judged once"
+}
+
+test_new_scope_widens_the_check() {
+  local case_dir out rc
+  case_dir=$(FIX_FINDINGS='- critical: resume.txt counts a resumed piece twice' \
+    fix_case fix-scope conversation "$FIX_PASS" \
+    $'R2.1: FIXED\nSCOPE: other.txt drops the guard on empty input\nVERDICT: fail' \
+    $'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass')
+  printf 'count each piece once\n' >> "$case_dir/wt/resume.txt"
+  printf 'no guard\n' > "$case_dir/wt/other.txt"
+  git -C "$case_dir/wt" add resume.txt other.txt
+  git -C "$case_dir/wt" commit -q -m fix
+  git -C "$case_dir/wt" update-ref refs/remotes/origin/main HEAD
+  add_gh_mocks "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "an answer with no SCOPE line passed: $out"
+  grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail 'a missing SCOPE line is not an error'
+  assert_contains "$(cat "$case_dir/prompt.1")" 'The findings name these paths: resume.txt.' 'the prompt names the affected paths'
+  assert_contains "$(cat "$case_dir/prompt.1")" 'which no finding names: other.txt.' 'and lists the new scope'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "a scope problem is not an error: $out"
+  assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check-1.md")" '- [ ] F2.2. new scope: other.txt drops the guard on empty input' \
+    'a scope problem goes back as one more open finding'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'a scope problem refuses the merge'
+  printf 'guard\n' > "$case_dir/wt/other.txt"
+  git -C "$case_dir/wt" commit -q -am guard
+  git -C "$case_dir/wt" update-ref refs/remotes/origin/main HEAD
+  add_gh_mocks "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the clear scope did not pass: $out"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "the merge goes ahead once the new scope is clear: $(cat "$case_dir/merge.err")"
+  pass "fixes that change files the findings do not name are judged as new scope in the same check"
+}
+
+# The two-failed-checks replay: the second failure stops the build and asks
+# the architect once, with the outstanding list and the full head, and the
+# delivery is recorded and named at the merge check.
+test_two_failures_escalate_once() {
+  local case_dir out rc head variant
+  for variant in delivered failed restart; do
+    case_dir=$(fix_case "fix-escalate-$variant" conversation "$FIX_FAIL" "$FIX_FAIL")
+    printf 'climb-board-as=fm-home\n' > "$case_dir/home/config/session-runner"
+    cat > "$case_dir/fakebin/board" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" | head -n 1 >> "$FM_TEST_CASE/board.log"
+printf 'sent %s\n' "$#"
+[ ! -e "$FM_TEST_CASE/board.fail" ] || exit 3
+SH
+    chmod +x "$case_dir/fakebin/board"
+    [ "$variant" != failed ] || touch "$case_dir/board.fail"
+    fix_push "$case_dir" 'count each piece once'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the first failed check is not an error"
+    fix_push "$case_dir" 'count a resumed piece once too'
+    head=$(git -C "$case_dir/wt" rev-parse HEAD)
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the second failed check is not an error: $out"
+    grep -qx 'state=stopped' "$case_dir/state/task-x1.fix-check" || fail "$variant: the build did not stop"
+    grep -qx 'escalation=fixcheck-task-x1-r2-2' "$case_dir/state/task-x1.fix-check" || fail "$variant: the escalation is not recorded"
+    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")" "Outstanding at head $head" "$variant: the escalation names the full head"
+    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")" '- [ ] F2.1. resume can double-count a piece' "$variant: and the outstanding list"
+    if [ "$variant" = restart ]; then
+      # A restart between the stop and the send: the record says asked, not sent.
+      sed -i.bak -e '/^escalation_sent=/d' -e '/^escalation_to=/d' "$case_dir/state/task-x1.fix-check"
+      : > "$case_dir/board.log"
+      fix_merge "$case_dir" 301
+      assert_grep 'is not yet sent: bin/fm-session-runner.sh fix-check task-x1 sends it' "$case_dir/merge.err" 'restart: the refusal says the question is not sent'
+      fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail 'restart: a stopped build took a third check'
+    fi
+    if [ "$variant" = failed ]; then
+      assert_contains "$out" 'could not be sent' 'failed: the stop says the question was not sent'
+      grep -q '^escalation_failed=.' "$case_dir/state/task-x1.fix-check" || fail 'failed: the failed send is not recorded'
+      assert_grep 'board-tell fixcheck-task-x1-r2-2: the question to architect-widgets could not be sent' "$case_dir/state/.wake-queue" 'failed: firstmate is woken'
+      assert_grep 'Outstanding at head' "$case_dir/state/.wake-queue" 'failed: with the whole text'
+      fix_merge "$case_dir" 301
+      assert_grep 'was not delivered' "$case_dir/merge.err" 'failed: the refusal says it was not delivered'
+    else
+      [ "$variant" = restart ] || assert_contains "$out" 'is asked (fixcheck-task-x1-r2-2), delivered' "$variant: the stop says it was delivered"
+      assert_equals 'ask --from fm-home --to architect-widgets --id fixcheck-task-x1-r2-2 The build task-x1 stopped: the fixes for review round two'"'"'s critical findings failed their fix check twice, the second time at '"${head:0:12}"', so its pull request (https://github.com/example/repo/pull/301) cannot merge. Still not fixed: F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice).' \
+        "$(cat "$case_dir/board.log")" "$variant: one question to the spec's architect"
+      grep -q '^escalation_sent=[0-9]' "$case_dir/state/task-x1.fix-check" || fail "$variant: the delivery is not recorded"
+      assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.out")" 'exit 0' "$variant: the command's output is kept"
+      fix_merge "$case_dir" 301
+      expect_code 1 "$rc" "$variant: a stopped build's merge is refused"
+      assert_grep 'its architect was asked (fixcheck-task-x1-r2-2, delivered to architect-widgets at' "$case_dir/merge.err" "$variant: the refusal names the delivered question"
+    fi
+    # Nothing is sent again: not by another fix-check command, not by a pass.
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail "$variant: a stopped build took a third check"
+    fix_runner "$case_dir" >/dev/null 2>&1 || true
+    if [ "$variant" = failed ]; then
+      assert_equals 1 "$(grep -c . "$case_dir/board.log")" 'failed: the failed send is not retried'
+    else
+      assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: one escalation per stop"
+    fi
+  done
+  pass "two failed fix checks stop the build and ask its architect once, with the outstanding list and head, delivery recorded"
+}
+
+# review_round_line <case_dir> <attempt> <round> [findings-round]: a proven
+# review of task-x1 for that round.
+review_round_line() {
+  jq -cn --arg a "$2" --argjson r "$3" --arg head "$(cat "$1/github-head")" '
+    {v: 1, at: 1, attempt: $a, kind: "review", reviewer: {task: ($a | sub("@.*"; "")), harness: "pi", model: "gpt-6.2"},
+     builder: "task-x1", candidates: ["task-x1"], spec: null, pr: "https://github.com/example/repo/pull/301",
+     head: $head, round: $r, link: "proven", why: null}' >> "$1/home/data/review-links.jsonl"
+}
+
+test_one_list_per_round() {
+  local case_dir out rc
+  case_dir=$(review_link_case one-list)
+  : > "$case_dir/home/config/fleet-ledger"
+  review_round_line "$case_dir" rev-1@s1 1
+  review_round_line "$case_dir" rev-2@s1 1
+  printf '%s\n' '- a log line is noisy' '- a name is unclear' > "$case_dir/findings.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" 2>&1) && fail "two reviews of one round were handed over as if one"
+  assert_contains "$out" 'more than one review not yet handed over' 'two open reviews of a round are refused without naming them'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 2>&1) && fail 'the latest review of the round was left out'
+  assert_contains "$out" 'the latest review of round 1 of task-x1 is rev-2@s1' 'naming only the earlier one is refused'
+  [ ! -e "$case_dir/home/data/task-x1/review-1.md" ] || fail 'a refused handover wrote a round'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 --review rev-2 2>&1) || fail "the one list was not taken: $out"
+  assert_equals '[["rev-1@s1",1,"rev-2@s1"],["rev-2@s1",1,"rev-2@s1"]]' \
+    "$(jq -sc '[.[] | select(.event == "findings") | [.attempt, .round, .list]]' "$case_dir/home/data/review-links.jsonl")" \
+    'both reviews are closed by the one list'
+  assert_equals '[["rev-2@s1",["rev-1@s1"],2]]' \
+    "$(jq -sc '[.[] | select(.event == "review.findings") | [.attempt, .joined, .to_fix]]' "$case_dir/state/fleet-ledger.jsonl")" \
+    'one review.findings names the list and the review it joined'
+  # A review of round one that arrives after round one was handed over.
+  review_round_line "$case_dir" rev-3@s1 1
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-3 2>&1) && fail "a late review opened a second list for its round: $out"
+  assert_contains "$out" 'judged round 1 of task-x1, which was already handed over from rev-1@s1, rev-2@s1' 'the late review is refused, naming the handover'
+  [ ! -e "$case_dir/home/data/task-x1/review-2.md" ] || fail 'the late review opened round two'
+  pass "a round's reviews go to the builder as one list, and a late review of a handed-over round is refused"
 }
 
 fix_runner() {  # <case_dir> <args...>
@@ -3345,11 +3560,11 @@ test_fix_check_gates_the_merge() {
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$kind: the first failed check is not an error"
     fix_push "$case_dir" 'count a resumed piece once too'
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: the second failed check is not an error: $out"
-    assert_contains "$out" 'the build is stopped and architect-widgets is told' "$kind: the second failure stops the build"
+    assert_contains "$out" 'the build is stopped and architect-widgets is asked (fixcheck-task-x1-r2-2), delivered' "$kind: the second failure stops the build"
     assert_contains "$(cat "$case_dir/board.log")" 'tell --to architect-widgets The build task-x1 stopped' "$kind: the spec's architect is told"
     assert_contains "$(cat "$case_dir/board.log")" 'Still not fixed: F2.1. resume can double-count a piece' "$kind: what is still not fixed"
-    assert_contains "$(cat "$case_dir/board.log")" '--id fixcheck-task-x1' "$kind: with one sender id, so a retry is one note"
-    assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$kind: once"
+    assert_contains "$(cat "$case_dir/board.log")" '--id fixcheck-task-x1-r2-2' "$kind: with one id for this stop, so a retry is one note"
+    assert_equals 1 "$(grep -c -- '--id fixcheck-' "$case_dir/board.log")" "$kind: once"
     assert_grep 'fix check twice' "$case_dir/state/.wake-queue" "$kind: firstmate is woken"
     if [ "$kind" = run ]; then
       grep -qx 'outcome=stopped' "$case_dir/state/task-x1.session-runner" || fail "$kind: the run did not stop"
@@ -6144,6 +6359,11 @@ test_climb_merge_pins_the_scored_head
 test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_fix_check_is_linked_and_recorded
+test_partial_critical_is_checked
+test_fix_check_once_per_head
+test_new_scope_widens_the_check
+test_two_failures_escalate_once
+test_one_list_per_round
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge

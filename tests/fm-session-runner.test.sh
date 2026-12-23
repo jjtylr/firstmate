@@ -1347,7 +1347,14 @@ wait_fix_state() {  # <state>
   local i current
   for ((i=0; i<100; i++)); do
     current=$(fix_state)
-    case "$current" in queued | running) sleep 0.1 ;; *) break ;; esac
+    case "$current" in queued | running) sleep 0.1; continue ;; esac
+    # A stop is recorded before its escalation is sent; wait for the send.
+    if [ "$current" = stopped ] && grep -q '^escalation=.' "$STATE/w1.fix-check" 2>/dev/null \
+      && ! grep -Eq '^escalation_(sent|failed)=.' "$STATE/w1.fix-check" 2>/dev/null; then
+      sleep 0.1
+      continue
+    fi
+    break
   done
   assert_equals "$1" "$(fix_state)" "the fix check ended $1"
 }

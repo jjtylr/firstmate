@@ -56,7 +56,7 @@
 #                      [--harness <harness>] [--model <model>]
 #   fm-fleet-ledger.sh review_findings <task> <round> <to-fix> <filed> <partial> [<at>]
 #                      [--kind <review|fix-check>] [--attempt <id>] [--head <sha>]
-#                      [--critical <n>]
+#                      [--critical <n>] [--joined <attempt>,...]
 #   fm-fleet-ledger.sh waiting <task> <fm:name|bridge:ask:<id>> <on|clear>
 #                      [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]
 #
@@ -106,8 +106,9 @@
 # every wait of the task still open.
 # The optional review pairs (bin/fm-review-proof-lib.sh is their producer) add
 # the members kind, attempt, head, link and reviewer {harness, model} to
-# review.started, and kind, attempt, head and critical to review.findings; a
-# pair not given is left out. A review_findings of kind fix-check is the
+# review.started, and kind, attempt, head, critical and joined (the other
+# reviews of the same round whose findings this one list holds) to
+# review.findings; a pair not given is left out. A review_findings of kind fix-check is the
 # verdict of one fix check: it opens and closes no review round.
 # review_findings with something to fix saves the round in
 # state/.<task>.fleet-ledger-review; the next captured done line of that task
@@ -134,7 +135,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> [--kind <k>] [--attempt <id>] [--head <sha>] [--link <l>] [--harness <h>] [--model <m>] | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] [--kind <k>] [--attempt <id>] [--head <sha>] [--critical <n>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> [--kind <k>] [--attempt <id>] [--head <sha>] [--link <l>] [--harness <h>] [--model <m>] | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] [--kind <k>] [--attempt <id>] [--head <sha>] [--critical <n>] [--joined <attempts>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -203,6 +204,8 @@ review_opts() {
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg k "$key" --arg v "$2" '$x | .reviewer = ((.reviewer // {}) + {($k): $v})') || return 1 ;;
       critical)
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg v "$2" '$x + {critical: ($v | tonumber)}') || return 1 ;;
+      joined)
+        REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg v "${2:0:1000}" '$x + {joined: ($v | split(","))}') || return 1 ;;
       *)
         REVIEW_EXTRA=$(jq -cn --argjson x "$REVIEW_EXTRA" --arg k "$key" --arg v "${2:0:200}" '$x + {($k): $v}') || return 1 ;;
     esac
@@ -270,9 +273,9 @@ case "$cmd" in
     if [ "$#" -ge 7 ] && [ "${7#--}" = "$7" ]; then
       num_ok "$7" || usage
       AT=$7
-      review_opts 'kind attempt head critical' "${@:8}" || usage
+      review_opts 'kind attempt head critical joined' "${@:8}" || usage
     else
-      review_opts 'kind attempt head critical' "${@:7}" || usage
+      review_opts 'kind attempt head critical joined' "${@:7}" || usage
     fi
     ;;
   waiting)

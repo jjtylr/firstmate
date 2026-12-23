@@ -3,7 +3,7 @@
 #
 # Usage: fm-session-runner.sh tick
 #        fm-session-runner.sh report <task-id>
-#        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]
+#        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]...
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh fix-ruling <task-id> <ruling-file>
@@ -33,7 +33,9 @@
 # holds one `- ` line per finding, `- critical: ...` for a correctness,
 # security, or data-loss one, in round two `- partial: ...` for one of round
 # one's fixes found only partly done (critical too when round one had a
-# critical finding), and indented lines continue the finding
+# critical finding), `- partial: critical: ...` in either order for a partly
+# done fix that is critical, which is checked as critical whatever round one
+# had, and indented lines continue the finding
 # above; a file that says only `No findings.` records a clean round. Round one's findings all become the checklist a fresh session fixes;
 # round two's critical and partial findings do, and the rest are filed as
 # `bug` issues with gh-axi on the spec's tracker (--spec, else the brief's
@@ -43,10 +45,13 @@
 # is refused, and so is a second at the light review level (bin/fm-moves.sh level). It prints what it did and exits 1 with the reason when the round
 # cannot be taken. Any other finished ship build, spec build or not, takes the
 # same command: its round is recorded and its checklist written, and firstmate
-# sends that checklist to the worker. --review <reviewer-task> names the review
-# the findings come from; without it, the latest review of that build and round
-# whose findings are not yet handed over (bin/fm-review-proof-lib.sh), and one
-# review's findings are handed over once.
+# sends that checklist to the worker. A round is one list: --review
+# <reviewer-task>, given once per review, names the reviews whose findings the
+# file holds, and must take in the round's latest; without it, the one review
+# of that build and round whose findings are not yet handed over
+# (bin/fm-review-proof-lib.sh), and two or more such reviews are refused until
+# each is named. One review's findings are handed over once, and a review of a
+# round already handed over is refused, naming that round's handover.
 #
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json. A pass
@@ -120,7 +125,7 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]... | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
@@ -167,7 +172,7 @@ case "$1" in
       case "$1" in
         --spec) [ "$#" -ge 2 ] || usage; spec=$2; shift 2 ;;
         --area) [ "$#" -ge 2 ] || usage; area=$2; shift 2 ;;
-        --review) [ "$#" -ge 2 ] || usage; reviewer=$2; shift 2 ;;
+        --review) [ "$#" -ge 2 ] || usage; case "$2" in '' | *[[:space:]]*) usage ;; esac; reviewer="${reviewer:+$reviewer }$2"; shift 2 ;;
         *) usage ;;
       esac
     done

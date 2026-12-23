@@ -782,7 +782,15 @@ if [ "$(fm_review_proof_fc_get "$STATE" "$ID" required)" = 1 ]; then
   fix_round=two
   ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
   if [ "$fix_state" = stopped ]; then
-    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice; refusing" >&2
+    fix_q=$(sed -n 's/^escalation=//p' "$FIX_CHECK_RECORD" | head -n 1)
+    fix_sent=$(sed -n 's/^escalation_sent=//p' "$FIX_CHECK_RECORD" | head -n 1)
+    fix_failed=$(sed -n 's/^escalation_failed=//p' "$FIX_CHECK_RECORD" | head -n 1)
+    if [ -z "$fix_q" ]; then fix_esc=''
+    elif [ -n "$fix_sent" ]; then fix_esc="; its architect was asked ($fix_q, delivered to $(sed -n 's/^escalation_to=//p' "$FIX_CHECK_RECORD" | head -n 1) at $fix_sent)"
+    elif [ -n "$fix_failed" ]; then fix_esc="; its question to the architect ($fix_q) was not delivered: $fix_failed"
+    else fix_esc="; its question to the architect ($fix_q) is not yet sent: bin/fm-session-runner.sh fix-check $ID sends it"
+    fi
+    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice$fix_esc; refusing" >&2
     exit 1
   fi
   if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then

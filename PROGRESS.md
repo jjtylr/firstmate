@@ -7,7 +7,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 ## Done when
 
 - [x] 1. Link each review and fix check
-- [ ] 2. One list, one check per head, proven escalation
+- [x] 2. One list, one check per head, proven escalation
 - [ ] 3. Fixed, Accepted or Blocked at the merge check
 
 ## What exists today
@@ -121,7 +121,17 @@ Decisions:
 - `ask` replaces `tell` for the stop note so the architect's answer has an id firstmate itself issued, which item 3 requires a ruling to answer; the id names round and failure count, so one stop sends one escalation and a later stop sends its own.
 - New scope is judged inside the one check rather than by a further review round, because the spec asks for one check on the new head and no new review requirement.
 
-Test: `tests/fm-review-proof.test.sh` - `test_partial_critical_*` (every label order is written `critical: partial:` and is checked, with and without round one's critical findings and with no reviewer installed); `test_fix_check_once_per_head` (a restart mid-check adopts the answer and spends one attempt; the same head is never judged twice); `test_new_scope_widens_the_check`; `test_two_failures_escalate_once` (the two-failed-checks replay: the second failure stops, sends one `ask` whose text holds the outstanding list and full head, records delivery, sends nothing more on later passes or a restart, and a failed send wakes firstmate with the text).
+Built (session 3), and where it differs from the approach above:
+- Labels are read in a loop, so `partial: critical:`, `critical: partial:`, `[Partial] [CRITICAL]` and mixes all come out `critical: partial:`; in round one the partial label is dropped and the finding stays critical. The "no reviewer" note now counts only plain partial findings, since an explicit critical one is always checked.
+- One list per round: a round with several reviews not yet handed over refuses a handover that does not name each (`--review` may be given more than once and must take in the round's latest); every named review gets its `findings` line with `list` (the review that stands for the list), and the one `review.findings` record carries `joined`. A review of a round already handed over is refused, naming that handover. Reason: refusing two separate lists without a way to make one would leave the later review's findings unhanded and the merge blocked for good.
+- The handover now makes `data/<id>/` itself; a small build with no data folder silently lost its checklist before.
+- One check per head: the latest fix-check attempt at this head with no verdict is taken up again with the same number (no second `review.started`); a whole answer it left is used without asking the reviewer again. A check that ends without a verdict records `error` on its attempt, so the next is a new attempt.
+- New scope is judged only when the findings name file paths; findings naming none leave the whole diff in scope, so existing checks are unchanged. The `SCOPE:` line is required only when new-scope files are listed. A problem becomes `F<round>.<last+1>. new scope: ...`.
+- Escalation uses `ask --from <climb-board-as>` when the home names a roster id, else `tell` with the same question id, because homes without a roster id had only `tell` before and would otherwise lose delivery. The stop (with `escalation=`) is recorded before the send; `escalation_sent=`/`escalation_to=` or, after the wake is queued, `escalation_failed=` follow. The fix-check command and every runner pass send one still pending; a failed send is not retried (firstmate has the wake with the text).
+- Test helper `wait_fix_state` in `tests/fm-session-runner.test.sh` now also waits for a stop's escalation to settle, since the stop is recorded before the send.
+
+Test: `tests/fm-pr-merge.test.sh` `test_partial_critical_is_checked`, `test_fix_check_once_per_head`, `test_new_scope_widens_the_check`, `test_two_failures_escalate_once`, `test_one_list_per_round`; plus the existing fix-check and review tests named below, each run once and passing.
+Planned test (kept for reference): `tests/fm-review-proof.test.sh` - `test_partial_critical_*` (every label order is written `critical: partial:` and is checked, with and without round one's critical findings and with no reviewer installed); `test_fix_check_once_per_head` (a restart mid-check adopts the answer and spends one attempt; the same head is never judged twice); `test_new_scope_widens_the_check`; `test_two_failures_escalate_once` (the two-failed-checks replay: the second failure stops, sends one `ask` whose text holds the outstanding list and full head, records delivery, sends nothing more on later passes or a restart, and a failed send wakes firstmate with the text).
 The existing `test_review_rounds`, `test_round_two_fix_check`, `test_fix_check_ruling` and `test_fix_check_gates_the_merge` are run once to show nothing they cover changed.
 Risk: concurrency (a detached check, a runner pass and firstmate's own command can meet one record; everything stays under the session-runner lock and the attempt claim).
 
@@ -163,10 +173,15 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 - Session 2 (item 1, claude-opus-5-5): built `bin/fm-review-proof-lib.sh` and wired it into `fm-spawn.sh`, `fm-session-runner.sh review`, the fix check, the merge check and the ledger; item 1 passes its tests.
   Version-before proof (base d6adc5e4 run against this item's records, kept in the task's private data folder): its merge check refuses a held build, with and without a passed check under the hold, and its ledger writer appends beside the new members.
   What tried and failed: nothing reverted; the forge read first accepted a head-only answer as a branch name, now it needs the branch and head both.
+- Session 3 (item 2, claude-opus-5-5): partial criticals, one list per round, one check per head with restart take-up, new scope, and one recorded escalation per stop; item 2 passes its tests.
+  Tests run once each and passing: `tests/fm-pr-merge.test.sh` the five new tests plus `test_fix_check_gates_the_merge`, `test_review_links_gate_the_merge`, `test_fix_check_is_linked_and_recorded`, `test_fix_check_claims_one_attempt`, `test_invalid_fix_check_answers_keep_merge_closed`; `tests/fm-session-runner.test.sh` `test_review_rounds`, `test_round_two_partial_fix_moves_up_a_model`, `test_round_two_fix_check`, `test_fix_check_ruling`, `test_fix_check_reads_the_builds_own_diff`, `test_fix_check_ruling_stays_with_its_round`, `test_ledger_records_quick_checks_and_review_rounds`, `test_gap_stays_until_recorded_fixed`, `test_light_critical_fix_is_checked_after_round_one`, `test_limits_wait_at_a_fix_check_handoff`, `test_stop_only_a_plan_can_fix_asks_the_architect`; `tests/fm-fleet-ledger.test.sh` its four review tests. Shellcheck clean on every changed `bin/` file (`bin/fm-pr-merge.sh` keeps one warning at its line 1699 that this build did not touch).
+  Version-before proof (base d6adc5e4, kept in the task's private data folder): it reads a `critical: partial:` line as a critical finding, reads a stopped record carrying the escalation keys as stopped and refuses a further check, and its merge check refuses on `state=stopped`.
+  What tried and failed: the first escalation recorded its failure before queuing the wake, so a reader could see the failure before firstmate was told; the order is now wake first. Case-only fixture names collided on the Mac's case-blind disk; fixtures are numbered instead.
 
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
+- (this commit) - item 2 (one list, one check per head, proven escalation).
 
 ## Notes for later sessions
 
