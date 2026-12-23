@@ -130,4 +130,4 @@ Open for later items: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` uncla
 
 ## Last good commit
 
-(none yet)
+d52dc289 (item 1)
