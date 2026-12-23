@@ -9476,6 +9476,41 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
     echo "error: could not record review $ID's link in $DATA/review-links.jsonl; refusing to launch it unlinked" >&2
     exit 1
   fi
+  # The builds it names are held before the worker starts, so a rollback
+  # before their merge check refuses them until the link is proven and the
+  # findings handed over; a hold that cannot be written launches nothing.
+  if [ "$SPAWN_REVIEW_LINK_NEW" = 1 ]; then
+    if [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
+      spawn_hold_why=
+    else
+      spawn_hold_why="review $ID's findings are not yet handed over"
+    fi
+    fm_review_link_hold_named "$STATE" "$REVIEW_LINK" "$spawn_hold_why" || {
+      echo "error: could not hold the build review $ID judges in its fix-check record; refusing to launch it" >&2
+      exit 1
+    }
+  fi
+fi
+# A relaunched review keeps its link: a new harness or model is recorded on
+# it before the worker starts, and a relaunch that cannot record it stops.
+SPAWN_REVIEW_ATTEMPT=
+if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ] && command -v jq >/dev/null 2>&1; then
+  spawn_review_prior=$(fm_review_links_view "$DATA" | jq -c --arg t "$ID" '[.[] | select(.kind == "review" and .reviewer.task == $t and .launch_failed == null)] | last // empty' 2>/dev/null) || spawn_review_prior=
+  if [ -n "$spawn_review_prior" ]; then
+    SPAWN_REVIEW_ATTEMPT=$(jq -r .attempt <<< "$spawn_review_prior")
+    spawn_review_was=$(jq -r '[.reviewer] + (.profiles // []) | last | "\(.harness // "")\t\(.model // "")"' <<< "$spawn_review_prior")
+    spawn_review_model=${MODEL:-}
+    [ "$spawn_review_model" != default ] || spawn_review_model=
+    if [ "$spawn_review_was" != "$HARNESS"$'\t'"$spawn_review_model" ]; then
+      fm_review_link_append "$STATE" "$DATA" "$SPAWN_REVIEW_ATTEMPT" \
+        "$(jq -cn --arg h "$HARNESS" --arg m "$spawn_review_model" '{harness: $h, model: (if $m == "" then null else $m end)}')" profile >/dev/null || {
+        echo "error: could not record review $ID's new harness or model in $DATA/review-links.jsonl; refusing to relaunch it unrecorded" >&2
+        exit 1
+      }
+    fi
+  fi
+elif [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ]; then
+  SPAWN_REVIEW_ATTEMPT="$ID@$SPAWN_GEN"
 fi
 if [ "$BACKEND" = bridge ]; then
   spawn_bridge_launch
@@ -9869,37 +9904,12 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
     || echo "warning: could not note that the first review of $SPEC has started" >&2
 fi
 
-# An unproven review link, recorded before the launch, wakes firstmate and
-# tells the spec's architect, and the review still goes ahead. Either way the
-# builds it names are held at once, so a rollback before their merge check
-# still refuses them until the link is proven and the findings handed over.
-if [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ]; then
-  if [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
-    fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
-    fm_review_link_hold_named "$STATE" "$REVIEW_LINK" || true
-    echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
-  else
-    fm_review_link_hold_named "$STATE" "$REVIEW_LINK" "review $ID's findings are not yet handed over" || true
-  fi
-fi
-# A relaunched review keeps its link: a new harness or model is added to it,
-# and a review.started record a restart cut off is written now.
-SPAWN_REVIEW_ATTEMPT=
-if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ] && command -v jq >/dev/null 2>&1; then
-  spawn_review_prior=$(fm_review_links_view "$DATA" | jq -c --arg t "$ID" '[.[] | select(.kind == "review" and .reviewer.task == $t and .launch_failed == null)] | last // empty' 2>/dev/null) || spawn_review_prior=
-  if [ -n "$spawn_review_prior" ]; then
-    SPAWN_REVIEW_ATTEMPT=$(jq -r .attempt <<< "$spawn_review_prior")
-    spawn_review_was=$(jq -r '[.reviewer] + (.profiles // []) | last | "\(.harness // "")\t\(.model // "")"' <<< "$spawn_review_prior")
-    spawn_review_model=${MODEL:-}
-    [ "$spawn_review_model" != default ] || spawn_review_model=
-    if [ "$spawn_review_was" != "$HARNESS"$'\t'"$spawn_review_model" ]; then
-      fm_review_link_append "$STATE" "$DATA" "$SPAWN_REVIEW_ATTEMPT" \
-        "$(jq -cn --arg h "$HARNESS" --arg m "$spawn_review_model" '{harness: $h, model: (if $m == "" then null else $m end)}')" profile >/dev/null \
-        || echo "warning: could not record review $ID's new harness or model in $DATA/review-links.jsonl" >&2
-    fi
-  fi
-elif [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ]; then
-  SPAWN_REVIEW_ATTEMPT="$ID@$SPAWN_GEN"
+# An unproven review link, recorded and held before the launch, wakes
+# firstmate and tells the spec's architect, and the review still goes ahead.
+# A review.started record a restart cut off is written below.
+if [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ] && [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
+  fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
+  echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
 fi
 
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.

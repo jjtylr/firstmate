@@ -523,9 +523,10 @@ _fm_rp_fc_raw() {  # <file> <key>: required and state through a hold's held_* ke
 }
 fm_review_proof_fc_get() { _fm_rp_fc_raw "$(fm_review_proof_fc_file "$1" "$2")" "$3"; }
 
-_fm_rp_kv_write() {  # <file> <key=value>...
+_fm_rp_kv_write() {  # <file> <key=value>...: fails on a record that is not a plain file
   local rec=$1 tmp kv
   shift
+  [ ! -e "$rec" ] || [ -f "$rec" ] || return 1
   tmp=$(mktemp "$rec.tmp.XXXXXX") || return 1
   {
     [ -f "$rec" ] && awk -F= -v keys="$(for kv in "$@"; do printf '%s ' "${kv%%=*}"; done)" '
@@ -625,13 +626,17 @@ fm_review_proof_report_problems() {
 # link with why it is not proven, a proven one until its findings are handed
 # over, so a rollback before their merge check still refuses them. The merge
 # check, or the handover, lifts the hold once nothing keeps the build back.
+# Fails when any hold could not be written; bin/fm-spawn.sh then launches
+# nothing.
 fm_review_link_hold_named() {
-  local state=$1 json=$2 t why=${3:-}
+  local state=$1 json=$2 t why=${3:-} names rc=0
   [ -n "$why" ] || why=$(jq -r '"review \(.reviewer.task) not linked: \(.link): \(.why // "")"' <<< "$json") || return 1
+  names=$(jq -r '[.builder // empty] + (.candidates // []) | unique | .[]' <<< "$json") || return 1
   while IFS= read -r t; do
     [ -n "$t" ] && [ -f "${state%/}/$t.meta" ] || continue
-    fm_review_proof_hold "$state" "$t" "$why" || true
-  done < <(jq -r '[.builder // empty] + (.candidates // []) | unique | .[]' <<< "$json")
+    fm_review_proof_hold "$state" "$t" "$why" || rc=1
+  done <<< "$names"
+  return "$rc"
 }
 
 # fm_review_link_started <config> <state> <data> <attempt> [<of>] [<pr>]:

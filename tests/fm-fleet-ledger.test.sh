@@ -27,6 +27,7 @@ window_file="$(dirname "$0")/.spawn-window"
 case "$*" in
   "send-keys "*" -l . "*launch*)
     [ ! -f "${FM_HOME:-}/data/review-links.jsonl" ] || cp "$FM_HOME/data/review-links.jsonl" "$(dirname "$0")/.links-at-launch"
+    cat "${FM_STATE_OVERRIDE:-${FM_HOME:-}/state}"/*.fix-check > "$(dirname "$0")/.holds-at-launch" 2>/dev/null || true
     if [ -e "$(dirname "$0")/.fail-launch" ]; then rm -f "$(dirname "$0")/.fail-launch"; exit 1; fi ;;
 esac
 case "$*" in
@@ -679,6 +680,8 @@ test_review_is_linked_to_its_build_before_it_starts() {
       "$(ledger_rows 'select(.event == "review.started") | [.of, .pr, .round, .head, .link, .kind]')" "$with: review.started names the build"
     assert_contains "$(cat "$HOME_DIR/data/$TASK/launch-brief.md")" "this review is of build task build-1, pull request $pr_url, at head $REVIEW_HEAD, review round 1" \
       "$with: the reviewer is told what it reviews"
+    assert_grep "proof_hold=review $TASK's findings are not yet handed over" "$FAKEBIN/.holds-at-launch" \
+      "$with: the build was held before the worker was launched"
     # A relaunch is the same attempt: no second link line or review.started.
     out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 2>&1) \
       || fail "$with: relaunch failed: $out"
@@ -712,6 +715,23 @@ test_review_is_linked_to_its_build_before_it_starts() {
   out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-sonnet-5-5 2>&1) || fail "restart: second relaunch failed: $out"
   assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "restart: still one review.started"
   assert_equals 1 "$(jq -sc '[.[] | select(.event == "profile")] | length' "$HOME_DIR/data/review-links.jsonl")" "restart: the same profile is not added twice"
+  # A relaunch on another model whose profile cannot be recorded stops before
+  # the worker starts, so no reviewer runs on a profile its link does not show.
+  chmod 444 "$HOME_DIR/data/review-links.jsonl"
+  rm -f "$FAKEBIN/.links-at-launch"
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-haiku-5-5 2>&1) \
+    && fail "restart: a relaunch whose new profile was not recorded went ahead: $out"
+  chmod 644 "$HOME_DIR/data/review-links.jsonl"
+  assert_contains "$out" 'refusing to relaunch it unrecorded' 'restart: the refusal says why'
+  assert_absent "$FAKEBIN/.links-at-launch" 'restart: nothing was relaunched'
+  # A review whose build cannot be held is not launched.
+  review_link_case link-unheld build-1
+  write_brief "$TASK" "Review of: $pr_url"
+  mkdir -p "$HOME_DIR/state/build-1.fix-check"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) && fail "unheld: a review whose build was not held was launched: $out"
+  assert_contains "$out" 'could not hold the build review' 'unheld: the refusal says why'
+  assert_absent "$FAKEBIN/.links-at-launch" 'unheld: nothing was launched'
+  assert_equals '[["launch-failed"]]' "$(jq -sc '[.[] | select(.event != null) | [.event]]' "$HOME_DIR/data/review-links.jsonl")" 'unheld: its link is marked launch-failed'
   # A review whose link cannot be recorded is not launched.
   review_link_case link-unrecorded build-1
   write_brief "$TASK" "Review of: $pr_url"

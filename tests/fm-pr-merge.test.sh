@@ -3949,6 +3949,23 @@ test_merge_shows_fixed_accepted_or_blocked() {
     || fail "narrow: the refusal is not held for the version before: $(cat "$case_dir/state/task-x1.fix-check")"
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "narrow: proof says clear under the hold: $out"
   assert_contains "$out" $'R2.2\tFixed' 'narrow: this version still reads the pass through the hold'
+  # The next merge check keeps the hold while it judges the verdict again: the
+  # record never shows the version before a pass at any forge read on the way
+  # (where an interruption could leave it), and is still held after.
+  mv "$case_dir/fakebin/gh" "$case_dir/fakebin/gh.real"
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+cat "$FM_TEST_CASE/state/task-x1.fix-check" >> "$FM_TEST_CASE/record.seen"
+printf -- '--\n' >> "$FM_TEST_CASE/record.seen"
+exec "$(dirname "$0")/gh.real" "$@"
+SH
+  chmod +x "$case_dir/fakebin/gh"
+  FM_TEST_CASE=$case_dir fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'narrow: the second merge check refuses too'
+  [ -s "$case_dir/record.seen" ] || fail 'narrow: the forge was not read during the merge check'
+  ! grep -qx 'state=pass' "$case_dir/record.seen" || fail 'narrow: the hold is lifted before the verdict is judged again'
+  grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail 'narrow: the hold is gone after the second refusal'
+  mv -f "$case_dir/fakebin/gh.real" "$case_dir/fakebin/gh"
 
   # The replays' reset: a failed check set to pass by hand, with a reason.
   case_dir=$(fix_case verdict-hand conversation "$FIX_FAIL" "$FIX_PASS")
