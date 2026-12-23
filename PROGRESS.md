@@ -51,6 +51,25 @@ The architect's acceptance of F1.2 carries over to the new pull request with exa
 - Fixtures use neutral names (`example/repo`, `task-x1`, `architect-widgets`) as the existing tests do; nothing private goes into code, tests, docs, commits or the pull request.
 - If an item cannot be built as the re-plan words it, stop with `needs-decision [on=architect]` and options; do not widen or narrow it.
 
+### 1. Link each review and fix check
+
+Built on https://github.com/jjtylr/firstmate/pull/125 (its sessions 2 and 4), and already in this branch from b3ab34b9; this build builds nothing new for it.
+What it does: before a review or fix check is dispatched, `bin/fm-spawn.sh` (from its `review-of` fact) and `fm_fix_check_run` resolve and append one link line in `data/review-links.jsonl` naming the builder task, spec, pull request, full head, round and reviewer; each attempt writes one `review.started` and, at its handover or verdict, one `review.findings`, through relaunches, retried spawns and restarts, with or without a `Spec:` line in the launch brief.
+A missing, ambiguous or not-independent link holds only the builds it names (`proof_hold` in the fix-check record, which the version before reads as `required=1`, `state=error`), wakes firstmate and tells the spec's architect once; recovery takes only a unique proven match whose reviewed head is the build's; the merge check (`fm_review_proof_links` in `bin/fm-pr-merge.sh`) refuses while any line for that build or pull request is unproven or a proven review has no findings handed over.
+Decision: keep it as built; items 4 to 7 touch it only where item 6 adds a `handover` subject to `fm_review_link_report` and keeps a hold, so its tests are run once again at this build's head to show nothing it covers broke.
+Test: `tests/fm-fleet-ledger.test.sh` `test_review_is_linked_to_its_build_before_it_starts` and `test_review_that_cannot_be_linked_holds_only_its_builds`; `tests/fm-pr-merge.test.sh` `test_review_links_gate_the_merge`, `test_unproven_links_block_only_their_build`, `test_fix_check_is_linked_and_recorded` and `test_fix_check_once_per_head`; each run once by name at this build's head, before the pull request, and all passing (they passed at b3ab34b9 on https://github.com/jjtylr/firstmate/pull/125).
+Version before: proved on https://github.com/jjtylr/firstmate/pull/125 (the base's `bin/` run against these records in a temporary root); unchanged here.
+Risk: concurrency (several spawns and handovers append to one file at once; the lock and the attempt key keep one line each).
+
+### 2. One list, one check per head, proven escalation
+
+Built on https://github.com/jjtylr/firstmate/pull/125 (its session 3), and already in this branch from b3ab34b9; this build builds nothing new for it.
+What it does: a handover gives the same builder one consolidated list per round (`review-<n>.md`; several reviews of a round are joined into one handover, a second handover of a round is refused); a round-two finding labelled critical in any order, including a partial one, is written `critical: partial:` and stays critical; the fix check judges the corrections and the paths the findings name once per head (a restart takes up the same attempt and reuses a whole answer), adding a `new scope:` finding when files outside those paths changed and keeping a level's round two; the second failed check stops automatic retries and sends exactly one escalation to the spec's architect with the outstanding list and full head, recording `escalation=`, `escalation_sent=` or `escalation_failed=` and keeping the text in `data/<id>/fix-check/escalation-<round>-<n>.md`; stricter stops, independent reviewers, levels and gates are kept.
+Decision: keep it as built; item 4 changes how the fix check reads its answer and ruling and item 5 what `fix-ruling` records, so its tests are run once again at this build's head to show nothing it covers broke.
+Test: `tests/fm-pr-merge.test.sh` `test_partial_critical_is_checked`, `test_fix_check_once_per_head`, `test_new_scope_widens_the_check`, `test_a_required_review_widens_the_check`, `test_new_paths_keep_stops_levels_and_gates`, `test_two_failures_escalate_once` and `test_one_list_per_round`; `tests/fm-session-runner.test.sh` `test_review_rounds` and `test_round_two_fix_check`; each run once by name at this build's head, before the pull request, and all passing (they passed at b3ab34b9 on https://github.com/jjtylr/firstmate/pull/125).
+Version before: proved on https://github.com/jjtylr/firstmate/pull/125; unchanged here.
+Risk: concurrency (a detached check, a runner pass and firstmate's own command can meet one record; everything stays under the session-runner lock and the attempt claim).
+
 ### 4. Read once
 
 What the re-plan asks: the restart path and the merge check each read the answer and the ruling into memory once; the checksum is computed over those bytes, and those same bytes are parsed and used; after the first open no path opens either file again.
@@ -173,6 +192,7 @@ Risk: none (a merge judged not clean blocks and asks for a review).
 ## Sessions
 
 - Session 1 (planning, claude-opus-5-5): read the spec, the re-plan and its ruling, the last fix check's answer and https://github.com/jjtylr/firstmate/pull/125's notes; traced the four causes in `bin/fm-review-proof-lib.sh`, `bin/fm-fix-check-lib.sh` and `bin/fm-session-runner-lib.sh`; merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, resolved as this file); wrote this plan.
+- Session 2 (planning, claude-opus-5-5): added the plan entries for items 1 and 2 (built on https://github.com/jjtylr/firstmate/pull/125), each with the tests to run once again at this build's head.
 
 ## Last good commit
 
