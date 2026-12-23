@@ -15,6 +15,8 @@
 # .wake-queue.actor-view.*) is created and removed under the queue lock, so one
 # found while taking that lock was left by a drain that died mid-write; each
 # locked drain rotates such leftovers away before doing anything else.
+# FM_WAKE_DRAIN_TEST_DELAY_IN_ACK (tests only) sleeps that many seconds while an
+# acknowledgement has dropped the queue lock to retire receipts.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
 # With config/bridge-signals, every drain first writes the home's heartbeat
@@ -79,10 +81,59 @@ case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10
 # not a cutoff comparison, is what makes a mixed main-only + task-local queue
 # safe to split: the branch's ack can never remove a row it was not granted,
 # so it can never swallow a main-owned row still waiting for main.
+# A branch ack further consumes only the granted rows a report id it names
+# answers (--report <id>, any number of times, anywhere on the line), as the
+# one shared check reads it (bin/fm-wake-lib.sh fm_wake_report_answered_locked;
+# the rule, the report index and its formats are owned by
+# bin/fm-wake-grant.sh's header): the report's outcome is confirmed in the
+# outcome store itself, and the row's whole content and its task now are what
+# the report reserved, at both of the ack's lock phases. An ack naming no
+# report id, or an id the index holds no reservation for, consumes nothing and
+# exits 1, as does one whose check cannot read the store, the index, the queue
+# or the grant's record; a granted row at or below the cutoff that no named
+# report answers stays queued and granted, and the ack names it and exits 3,
+# so no alert is cleared before its own report is saved. Before replacing the
+# queue it appends one "consumed" line per row to the report index, and a
+# failed append consumes nothing. A branch ack must also name the grant its
+# drain printed (--grant, first on the WAKE_ACK_REQUIRED line); one naming no
+# grant or another grant consumes nothing and exits 1, so it can never adopt a
+# grant published after its drain.
+# Main's acknowledgement is the one exemption from the report rule (its own
+# drain, escalation and silent routine outcomes keep their meaning), with
+# these limits: it applies only when the actor is main (an actor missing or
+# unparseable exits 2 before anything) and the line names no grant; one naming
+# a grant follows the report rule, which main cannot meet, so it consumes
+# nothing (exit 2), and --report from main is a usage error that consumes
+# nothing. It never takes a row a live branch grant holds
+# (claim_main_rows_locked excludes the live grant's rows, and publish refuses
+# rows main claimed). It consumes the unreserved rows through its cutoff as it
+# always has, except a row the report index names (a reserve or acted line, by
+# sequence and whole-row checksum) that main's drain did not present: that row
+# stays queued until main's next drain shows it, with its UNCERTAIN REPORT
+# line (drop_unshown_report_rows_locked).
+# Every presentation and branch ack first finishes interrupted reports by
+# their ids (bin/fm-wake-grant.sh "Replay"); after the presented rows, a
+# presentation prints "REPORTED: row N ..." for an alert the shared check
+# answers under the live grant (the branch's printed ack then names that
+# report; main's view has no live grant, so main never reads REPORTED) and
+# "UNCERTAIN REPORT: row N ..." for one a report or an action was started on
+# that the check does not answer - nothing saved, saved late, or saved for a
+# task or content the row no longer has - never inside the row lines
+# themselves.
 ACTOR=$(fm_lease_actor) || exit 2
 ELIGIBLE_ROWS_FILE="$STATE/.branch-eligible-rows"
 ELIGIBLE_OWNER_FILE="$STATE/.branch-eligible-owner"
 MAIN_ROWS_FILE="$STATE/.main-eligible-rows"
+# Which saved report answers which granted row (bin/fm-wake-grant.sh).
+REPORT_INDEX_FILE="$STATE/.wake-report-index"
+BRANCH_TASKS_FILE="$STATE/.branch-eligible-row-tasks"
+OUTCOME_STORE_FILE="$STATE/branch-outcomes.jsonl"
+ACK_REPORTS=
+ACK_ROWS_TMP=
+ACK_TAKE_TMP=
+ACK_COVERED=
+ACK_GRANT_NOW=
+UNREPORTED_ROWS=
 # The rows main was actually shown with their WAKE_ACK_REQUIRED line. The claim
 # above is written before presentation, so only this record proves main saw them.
 MAIN_PRESENTED_FILE="$STATE/.main-presented-rows"
@@ -104,12 +155,77 @@ rotate_scratch_locked() {
   done
 }
 
+# Finish every interrupted report by its own id (bin/fm-wake-grant.sh
+# "Replay"), under the queue lock. A store that cannot be read only leaves the
+# unfinished reports' alerts queued and shown as uncertain.
+finish_reports_locked() {
+  local live
+  live=$(fm_wake_branch_grant_token_locked "$BRANCH_TASKS_FILE" "$ELIGIBLE_OWNER_FILE" 2>/dev/null) || live=
+  fm_wake_report_finish_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" "$live" "${live:+$BRANCH_TASKS_FILE}" \
+    || echo "wake drain: the outcome store could not be read to finish an interrupted report; its alert stays queued and is shown as an uncertain report" >&2
+}
+
+# After the presented rows, one line per presented alert the report index has
+# something to say about (bin/fm-wake-grant.sh "Replay"): an alert a saved
+# report already answers is acknowledged, never reported or acted on again;
+# one a report or an action was started on without a saved report is checked
+# before acting again.
+# The live branch grant's row-task record, for the shared check
+# (bin/fm-wake-lib.sh fm_wake_report_answered_locked), or "-" when this actor
+# has no live grant: main's view answers no row, so main never reads an alert
+# as REPORTED.
+live_record_locked() {
+  [ "$ACTOR" = branch ] || { printf '%s\n' -; return 0; }
+  if fm_wake_branch_grant_token_locked "$BRANCH_TASKS_FILE" "$ELIGIBLE_OWNER_FILE" >/dev/null 2>&1; then
+    printf '%s\n' "$BRANCH_TASKS_FILE"
+  else
+    printf '%s\n' -
+  fi
+}
+
+print_report_state_locked() {
+  local states seq kind value detail extra when
+  states=$(fm_wake_report_row_states_locked "$ACTOR_ROWS_FILE" "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" "$(live_record_locked)" 2>/dev/null) || return 0
+  [ -n "$states" ] || return 0
+  while IFS=$'\t' read -r seq kind value detail extra; do
+    printf '%s\n' "$RAW_ROWS" | awk -F '\t' -v s="$seq" '$2 == s { found = 1 } END { exit !found }' || continue
+    case "$kind" in
+      reported)
+        printf 'REPORTED: row %s is already answered by saved outcome %s (report %s); acknowledge it, and do not report or act on it again\n' "$seq" "$value" "$detail"
+        ;;
+      acted)
+        when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
+        printf 'UNCERTAIN REPORT: row %s had an action (%s) started at %s and no report saved; check whether it already happened before acting again, then report it\n' "$seq" "$detail" "$when"
+        ;;
+      saved)
+        printf 'UNCERTAIN REPORT: row %s had a report saved as outcome %s (report %s) for task %s, not confirmed for this alert as it is now; check whether what it handled already happened before acting again, then report it\n' "$seq" "$value" "$detail" "$extra"
+        ;;
+      late)
+        printf 'UNCERTAIN REPORT: row %s had a report saved as outcome %s after its grant ended, so it answers no alert; check whether what it handled already happened before acting again, then report it\n' "$seq" "$value"
+        ;;
+      started)
+        when=$(date -u -r "$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d "@$value" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '%s' "$value")
+        printf 'UNCERTAIN REPORT: row %s had a report started at %s that is not confirmed saved; check whether what it handled already happened before acting again, then report it\n' "$seq" "$when"
+        ;;
+    esac
+  done <<EOF
+$states
+EOF
+}
+
 # Main reclaims stale grants. A branch drain uses the grant just published for
 # its turn, and its sandbox may not be able to inspect the host's PID via ps.
 # Reclaiming from that actor would delete its own snapshot before it can drain.
 reclaim_stale_branch_grant_locked() {
   [ -e "$ELIGIBLE_ROWS_FILE" ] || [ -L "$ELIGIBLE_ROWS_FILE" ] || return 0
   if ! fm_wake_branch_grant_live "$ELIGIBLE_ROWS_FILE" "$ELIGIBLE_OWNER_FILE"; then
+    # A dead owner's grant ends here: finish its reports first, while its
+    # token is still readable, then retire the ones still open
+    # (bin/fm-wake-grant.sh "Replay" and "Retiring").
+    finish_reports_locked
+    fm_wake_report_retire_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" \
+      "$(fm_wake_branch_grant_token_locked "$BRANCH_TASKS_FILE" "$ELIGIBLE_OWNER_FILE" 2>/dev/null)" retired reclaimed \
+      || echo "wake drain: an open report could not be retired as its dead owner's grant ended; a save under it still binds nothing" >&2
     rm -f -- "$ELIGIBLE_ROWS_FILE" "$ELIGIBLE_OWNER_FILE"
   fi
 }
@@ -196,6 +312,39 @@ claim_main_rows_locked() {
   DRAIN_TMP=
 }
 
+# Take out of main's claim every row the report index names (a reserve or
+# acted line, by sequence and whole-row checksum) that main's presented-row
+# record does not hold. Fails when the claim, the index or the queue cannot be
+# read, and main's acknowledgement then consumes nothing.
+drop_unshown_report_rows_locked() {
+  local named sums keep
+  [ -f "$REPORT_INDEX_FILE" ] || return 0
+  [ -r "$REPORT_INDEX_FILE" ] && [ ! -L "$REPORT_INDEX_FILE" ] || return 1
+  [ -s "$MAIN_ROWS_FILE" ] || return 0
+  named=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" '
+    $1 != v { next }
+    $2 == "reserve" && NF == 9 && $9 != "-" { k = split($9, r, ","); for (j = 1; j <= k; j++) { split(r[j], p, ":"); print p[1] ":" p[2] } }
+    $2 == "acted" && NF == 7 { print $5 }
+  ' "$REPORT_INDEX_FILE") || return 1
+  [ -n "$named" ] || return 0
+  sums=$(fm_wake_report_row_sums_locked "$(cat -- "$MAIN_ROWS_FILE")") || return 1
+  DRAIN_TMP=$(mktemp "$STATE/.main-eligible-rows.tmp.XXXXXX") || return 1
+  FM_REPORT_NAMED=$named FM_REPORT_SUMS=$sums awk -v shown="$MAIN_PRESENTED_FILE" '
+    BEGIN {
+      while ((getline line < shown) > 0) presented[line] = 1
+      n = split(ENVIRON["FM_REPORT_NAMED"], nl, "\n"); for (i = 1; i <= n; i++) if (nl[i] != "") named[nl[i]] = 1
+      n = split(ENVIRON["FM_REPORT_SUMS"], sl, "\n"); for (i = 1; i <= n; i++) { split(sl[i], p, "\t"); if (p[1] != "") key[p[1]] = p[1] ":" p[2] }
+    }
+    $1 ~ /^[0-9]+$/ && !(($1 in key) && (key[$1] in named) && !($1 in presented)) { print $1 }
+  ' "$MAIN_ROWS_FILE" > "$DRAIN_TMP" || return 1
+  if [ -s "$DRAIN_TMP" ]; then
+    write_rows_file_locked "$MAIN_ROWS_FILE" "$DRAIN_TMP" || return 1
+  else
+    rm -f -- "$DRAIN_TMP" "$MAIN_ROWS_FILE" || return 1
+  fi
+  DRAIN_TMP=
+}
+
 # record_main_presented_rows_locked: after main's WAKE_ACK_REQUIRED line is
 # printed, record the claimed rows as presented to the current session. Until
 # then a claim proves nothing, so the guard keeps its drain warning for rows
@@ -209,6 +358,97 @@ record_main_presented_rows_locked() {
   DRAIN_TMP=$(mktemp "$STATE/.main-presented-rows.tmp.XXXXXX") || return 1
   cat -- "$MAIN_ROWS_FILE" > "$DRAIN_TMP" || return 1
   write_rows_file_locked "$MAIN_PRESENTED_FILE" "$DRAIN_TMP" || return 1
+  DRAIN_TMP=
+}
+
+# Write the sequences of the in-memory bound-row set (ACK_COVERED, whole queue
+# rows) to a scratch file for awk.
+write_ack_rows_locked() {
+  ACK_ROWS_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
+  [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" | awk -F '\t' '{ print $2 }' > "$ACK_ROWS_TMP" || return 1
+}
+
+# The branch acknowledgement is bound to one grant: the one its drain printed
+# (--grant), and the same one on both sides of the point where it drops the
+# queue lock. Prints the refusal and fails when the grant is another.
+branch_grant_unchanged_locked() {  # <expected-token>
+  local now
+  if [ -z "$1" ]; then
+    echo "wake drain: this acknowledgement names no wake grant (--grant), so it cannot prove it belongs to the current one and nothing was acknowledged; run bin/fm-wake-drain.sh again and use the WAKE_ACK_REQUIRED command it prints" >&2
+    return 1
+  fi
+  now=$(fm_wake_branch_grant_token_locked "$BRANCH_TASKS_FILE" "$ELIGIBLE_OWNER_FILE") || now=
+  if [ -z "$now" ] || [ "$now" != "$1" ]; then
+    echo "wake drain: this acknowledgement belongs to a wake grant that is no longer current, so nothing was acknowledged; run bin/fm-wake-drain.sh again and use the WAKE_ACK_REQUIRED command it prints" >&2
+    return 1
+  fi
+  ACK_GRANT_NOW=$now
+}
+
+# A branch acknowledgement names the reports that answer its alerts
+# (--report). One naming none, or an id the report index holds no reservation
+# for, consumes nothing. Prints the refusal and fails.
+branch_reports_known_locked() {
+  local id
+  if [ -z "$ACK_REPORTS" ]; then
+    echo "wake drain: this acknowledgement names no saved report (--report <id>), so nothing was acknowledged; report each alert with the report surface your instructions name, then run the WAKE_ACK_REQUIRED command with --report <id> for every report it printed" >&2
+    return 1
+  fi
+  for id in $ACK_REPORTS; do
+    fm_wake_report_known_locked "$REPORT_INDEX_FILE" "$id" && continue
+    echo "wake drain: report $id is not a report this home holds, so nothing was acknowledged; name only the report ids the report surface printed" >&2
+    return 1
+  done
+}
+
+# The whole queue rows this branch acknowledgement may consume: granted rows
+# at or below its cutoff that a report id it names answers under the shared
+# check (bin/fm-wake-lib.sh fm_wake_report_answered_locked), which confirms
+# each report's outcome is in the store itself, never from the index alone,
+# and that each row's content and task now are what its report reserved.
+# The acknowledgement has already proved the grant it names is the live one
+# (branch_grant_unchanged_locked). Fails, printing nothing, when the check
+# cannot read the index, the store, the queue or the grant's record.
+answered_rows_locked() {
+  local answered
+  answered=$(fm_wake_report_answered_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" "$BRANCH_TASKS_FILE" \
+    "$ACK_REPORTS" "$ELIGIBLE_ROWS_FILE" "$ACK_THROUGH") || {
+    echo "wake drain: the outcome store, report index or wake grant could not be read to confirm the named reports, so nothing was acknowledged" >&2
+    return 1
+  }
+  printf '%s\n' "$answered" | fm_wake_report_whole_rows_locked
+}
+
+# Before the queue is replaced, record each row this acknowledgement consumes
+# in the report index: "consumed <id> <live token> <reservation token>
+# <seq>:<row checksum> <epoch>", so the trail shows a replay under a later
+# grant. Fails (and the caller consumes nothing) when it cannot be written.
+record_consumed_rows_locked() {
+  local answered seq sum out_seq id r_token now
+  [ -n "$ACK_COVERED" ] || return 0
+  answered=$(fm_wake_report_answered_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" "$BRANCH_TASKS_FILE" \
+    "$ACK_REPORTS" "$ELIGIBLE_ROWS_FILE" "$ACK_THROUGH") || return 1
+  now=$(date +%s)
+  while IFS=$'\t' read -r seq sum out_seq id; do
+    [ -n "$seq" ] || continue
+    printf '%s\n' "$ACK_COVERED" | awk -F '\t' -v s="$seq" '$2 == s { f = 1 } END { exit !f }' || continue
+    r_token=$(awk -F '\t' -v v="$FM_WAKE_REPORT_INDEX_VERSION" -v id="$id" '$1 == v && $2 == "reserve" && NF == 9 && $3 == id { print $4; exit }' "$REPORT_INDEX_FILE") || return 1
+    fm_wake_report_index_append_locked "$REPORT_INDEX_FILE" consumed "$id" "$ACK_GRANT_NOW" "${r_token:--}" "$seq:$sum" "$now" || return 1
+  done <<< "$answered"
+}
+
+# Remove exactly the sequences listed in <taken-file> from <rows-file>.
+consume_named_rows_locked() { # <rows-file> <taken-file>
+  local rows=$1 taken=$2
+  if [ ! -e "$rows" ] && [ ! -L "$rows" ]; then
+    return 0
+  fi
+  DRAIN_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
+  awk -v taken="$taken" '
+    BEGIN { while ((getline line < taken) > 0) gone[line] = 1 }
+    $1 ~ /^[0-9]+$/ && !($1 in gone) { print $1 }
+  ' "$rows" > "$DRAIN_TMP" || return 1
+  write_rows_file_locked "$rows" "$DRAIN_TMP" || return 1
   DRAIN_TMP=
 }
 
@@ -254,6 +494,39 @@ presented_max_row() { # <rows-file>
   fi
 }
 
+# --report <id> may appear any number of times anywhere on an acknowledgement
+# line, so a model that appends it after the printed command still works; it
+# is taken out here and every reader of the rest of the line is unchanged.
+ARGS=()
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --report ]; then
+    fm_wake_report_id_valid "${2:-}" || { echo "wake drain: invalid report id" >&2; exit 2; }
+    case " $ACK_REPORTS " in *" $2 "*) ;; *) ACK_REPORTS="${ACK_REPORTS:+$ACK_REPORTS }$2" ;; esac
+    shift 2
+  else
+    ARGS+=("$1")
+    shift
+  fi
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+if [ -n "$ACK_REPORTS" ] && [ "$ACTOR" != branch ]; then
+  echo "wake drain: --report belongs to a supervision-branch acknowledgement; nothing was acknowledged" >&2
+  exit 2
+fi
+ACK_GRANT=
+if [ "${1:-}" = --grant ]; then
+  ACK_GRANT=${2:-}
+  case "$ACK_GRANT" in ''|*[!A-Za-z0-9._-]*) echo "wake drain: invalid grant" >&2; exit 2 ;; esac
+  [ "${3:-}" = --ack-through ] || { echo "wake drain: --grant belongs to an acknowledgement" >&2; exit 2; }
+  # An acknowledgement naming a grant follows the report rule, even from
+  # main; main's own acknowledgement names none, and main cannot name the
+  # report ids the rule needs, so this consumes nothing.
+  if [ "$ACTOR" != branch ]; then
+    echo "wake drain: this acknowledgement names a wake grant, so it follows the supervision branch's report rule, which main's acknowledgement does not use; nothing was acknowledged" >&2
+    exit 2
+  fi
+  shift 2
+fi
 case "${1:-}" in
   '') ;;
   --ack-through)
@@ -265,8 +538,10 @@ case "${1:-}" in
     case "$ACK_GENERATION" in ''|*[!A-Za-z0-9._-]*) echo "wake drain: invalid recovery generation" >&2; exit 2 ;; esac
     [ "$#" -eq 4 ] || { echo "wake drain: unexpected acknowledgement arguments" >&2; exit 2; }
     ;;
-  *) echo "usage: fm-wake-drain.sh [--ack-through SEQUENCE --recovery-generation GENERATION]" >&2; exit 2 ;;
+  *) echo "usage: fm-wake-drain.sh [[--grant GRANT] [--report ID]... --ack-through SEQUENCE --recovery-generation GENERATION]" >&2; exit 2 ;;
 esac
+[ -n "$ACK_THROUGH" ] || [ -z "$ACK_REPORTS" ] \
+  || { echo "wake drain: --report belongs to an acknowledgement" >&2; exit 2; }
 
 # First thing in a handling turn, before any acknowledgement: the watcher may be
 # stopped for as long as this turn runs.
@@ -893,6 +1168,8 @@ cleanup() {
   local status=$?
   [ -z "$DRAIN_TMP" ] || rm -f -- "$DRAIN_TMP" 2>/dev/null || true
   [ -z "$DRAIN_VIEW_TMP" ] || rm -f -- "$DRAIN_VIEW_TMP" 2>/dev/null || true
+  [ -z "$ACK_ROWS_TMP" ] || rm -f -- "$ACK_ROWS_TMP" 2>/dev/null || true
+  [ -z "$ACK_TAKE_TMP" ] || rm -f -- "$ACK_TAKE_TMP" 2>/dev/null || true
   if [ "$DRAIN_LOCK_HELD" = true ]; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   fi
@@ -939,6 +1216,12 @@ if [ -n "$ACK_THROUGH" ]; then
     # would hand every later away-session wake back to main. A live branch
     # grant remains excluded by claim_main_rows_locked.
     claim_main_rows_locked "$ACK_THROUGH" || exit 1
+    # A row a report or an action was started on (the report index names it,
+    # by sequence and whole-row checksum, in a reserve or acted line) that
+    # main's drain did not present stays queued: main clears such a row only
+    # after it was shown, with its UNCERTAIN REPORT or REPORTED line, by its
+    # next drain.
+    drop_unshown_report_rows_locked || exit 1
   fi
   if [ "$ACTOR" = branch ]; then
     # An away-posture grant can name check-kind rows - the attended
@@ -948,8 +1231,20 @@ if [ -n "$ACK_THROUGH" ]; then
     # sequences it consumes. Otherwise the receipt stays pending and every
     # later reconcile scan re-queues the same fingerprint. Attended, a grant
     # names no check row and both scans find nothing.
-    ACK_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-outcome:' "$ELIGIBLE_ROWS_FILE") || exit 1
-    ACK_NOTICE_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-reconcile:' "$ELIGIBLE_ROWS_FILE") || exit 1
+    # Only the granted rows a named report covers are consumed, so only
+    # their receipts are retired. The set is kept in memory, because the lock
+    # is dropped below and a starting drain sweeps this script's scratch files.
+    branch_grant_unchanged_locked "$ACK_GRANT" || exit 1
+    branch_reports_known_locked || exit 1
+    # A report interrupted between saving and covering is finished first, so
+    # its alert is consumed once without a second report.
+    finish_reports_locked
+    ACK_COVERED=$(answered_rows_locked) || exit 1
+    write_ack_rows_locked || exit 1
+    ACK_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-outcome:' "$ACK_ROWS_TMP") || exit 1
+    ACK_NOTICE_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-reconcile:' "$ACK_ROWS_TMP") || exit 1
+    rm -f -- "$ACK_ROWS_TMP"
+    ACK_ROWS_TMP=
   else
     if { [ -e "$MAIN_ROWS_FILE" ] || [ -L "$MAIN_ROWS_FILE" ]; } \
       && ! rows_file_valid "$MAIN_ROWS_FILE"; then
@@ -961,6 +1256,10 @@ if [ -n "$ACK_THROUGH" ]; then
   fi
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
+  case "${FM_WAKE_DRAIN_TEST_DELAY_IN_ACK:-0}" in
+    0|''|*[!0-9]*) ;;
+    *) sleep "$FM_WAKE_DRAIN_TEST_DELAY_IN_ACK" ;;
+  esac
   if ! acknowledge_inactive_outcomes acknowledge "$ACK_FINGERPRINTS" \
     || ! acknowledge_inactive_outcomes acknowledge-notice "$ACK_NOTICE_FINGERPRINTS"; then
     echo "wake drain: inactive outcome receipt could not be recorded safely" >&2
@@ -972,14 +1271,40 @@ if [ -n "$ACK_THROUGH" ]; then
   chmod 0600 "$DRAIN_TMP" || exit 1
   if [ "$ACTOR" = branch ]; then
     require_branch_eligible_rows || exit 1
-    # Delete a row only when its sequence is <= cutoff AND it is named in the
-    # extension's eligible snapshot; every other row - including one whose
+    # The lock was dropped while the receipts were retired: consume only rows
+    # still under the same grant, still queued and still bound, each compared
+    # as the whole row read before, never by its sequence alone.
+    branch_grant_unchanged_locked "$ACK_GRANT_NOW" || exit 1
+    ACK_TAKE_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || exit 1
+    answered_rows_locked > "$ACK_TAKE_TMP" || exit 1
+    ACK_COVERED=$(printf '%s\n' "$ACK_COVERED" | awk -v still_rows="$ACK_TAKE_TMP" '
+      BEGIN { while ((getline line < still_rows) > 0) still[line] = 1 }
+      $0 != "" && ($0 in still)
+    ') || exit 1
+    write_ack_rows_locked || exit 1
+    # Delete a row only when its sequence is <= cutoff, it is named in the
+    # extension's eligible snapshot, AND a report id this acknowledgement
+    # names covers it whole; every other row - including one whose
     # sequence is below cutoff but not in the snapshot - is kept untouched.
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" '
-      BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in keep) { print }
+    # A granted row at or below the cutoff with no saved outcome stays queued
+    # and granted, and the acknowledgement names it. The bound set is the one
+    # read above, before the receipts were retired.
+    UNREPORTED_ROWS=$(awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" -v done_rows="$ACK_ROWS_TMP" '
+      BEGIN {
+        while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1
+        while ((getline line < done_rows) > 0) covered[line] = 1
+      }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && $2 <= cutoff && ($2 in keep) && !($2 in covered) { printf "%s%s", sep, $2; sep = " " }
+    ' "$FM_WAKE_QUEUE") || exit 1
+    : > "$ACK_TAKE_TMP" || exit 1
+    [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" > "$ACK_TAKE_TMP" || exit 1
+    awk -v take_rows="$ACK_TAKE_TMP" '
+      BEGIN { while ((getline line < take_rows) > 0) take[line] = 1 }
+      !($0 in take) { print }
     ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
-    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ELIGIBLE_ROWS_FILE" || {
+    rm -f -- "$ACK_TAKE_TMP"
+    ACK_TAKE_TMP=
+    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ACK_ROWS_TMP" || {
       echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
       exit 1
     }
@@ -1020,6 +1345,10 @@ if [ -n "$ACK_THROUGH" ]; then
       RECOVERY_ACK_MOVED=true
     fi
   fi
+  if [ "$ACTOR" = branch ] && ! record_consumed_rows_locked; then
+    echo "wake drain: the report index could not record what this acknowledgement consumes, so nothing was acknowledged" >&2
+    exit 1
+  fi
   if ! _fm_atomic_replace "$DRAIN_TMP" "$FM_WAKE_QUEUE"; then
     echo "wake drain: acknowledged wakes could not be consumed safely" >&2
     exit 1
@@ -1029,13 +1358,20 @@ if [ -n "$ACK_THROUGH" ]; then
     rm -f "$STATE/.supervision-handoff-pending" || exit 1
   fi
   if [ "$ACTOR" = branch ]; then
-    consume_actor_rows_locked "$ELIGIBLE_ROWS_FILE" "$ACK_THROUGH" || exit 1
+    consume_named_rows_locked "$ELIGIBLE_ROWS_FILE" "$ACK_ROWS_TMP" || exit 1
+    rm -f -- "$ACK_ROWS_TMP"
+    ACK_ROWS_TMP=
   else
     consume_actor_rows_locked "$MAIN_ROWS_FILE" "$ACK_THROUGH" || exit 1
     consume_actor_rows_locked "$MAIN_PRESENTED_FILE" "$ACK_THROUGH" || exit 1
   fi
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
+  if [ -n "$UNREPORTED_ROWS" ]; then
+    printf 'wake drain: row(s) %s have no saved report among the report ids this acknowledgement names, so they stay queued: report each with the report surface your instructions name (naming the row when the wake holds several), then run this acknowledgement again with --report <id> for every report it printed\n' \
+      "$UNREPORTED_ROWS" >&2
+    exit 3
+  fi
   if [ "$ACK_REMOVED" -eq 0 ] && [ "$PRESENTED_MAX" -gt "$ACK_THROUGH" ]; then
     # Nothing at or below the cutoff was this actor's to consume, while a
     # presented row above it is still waiting: the caller acknowledged an
@@ -1046,8 +1382,9 @@ if [ -n "$ACK_THROUGH" ]; then
     # be named because the next drain opens a fresh generation for it.
     case "$RECOVERY_MARKER_TOKEN" in
       pending:*|announced:*)
-        printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s after handling it\n' \
-          "$ACK_THROUGH" "$PRESENTED_MAX" "$PRESENTED_MAX" "${RECOVERY_MARKER_TOKEN##*:}" >&2
+        # A branch acknowledgement reaching here named the current grant.
+        printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: run bin/fm-wake-drain.sh %s--ack-through %s --recovery-generation %s after handling it\n' \
+          "$ACK_THROUGH" "$PRESENTED_MAX" "${ACK_GRANT:+--grant $ACK_GRANT }$(for id in $ACK_REPORTS; do printf -- '--report %s ' "$id"; done)" "$PRESENTED_MAX" "${RECOVERY_MARKER_TOKEN##*:}" >&2
         ;;
       *)
         printf 'wake drain: nothing was acknowledged through %s (none of your presented wake rows is at or below it); the current wake is row %s: re-run bin/fm-wake-drain.sh and use the WAKE_ACK_REQUIRED command it prints\n' \
@@ -1130,6 +1467,9 @@ fm_recovery_marker_begin_handling "$RECOVERY_MARKER" || {
 }
 RECOVERY_MARKER_TOKEN=$FM_RECOVERY_MARKER_TOKEN
 
+# Finish any interrupted report before presenting, so an answered alert reads
+# as answered and its report id is named on the acknowledgement below.
+finish_reports_locked
 DRAIN_VIEW_TMP=$(mktemp "$STATE/.wake-queue.actor-view.XXXXXX") || exit 1
 if [ "$ACTOR" = branch ]; then
   ACTOR_ROWS_FILE=$ELIGIBLE_ROWS_FILE
@@ -1151,6 +1491,7 @@ case "${FM_WAKE_DRAIN_TEST_DELAY_BEFORE_COMMIT:-0}" in
 esac
 if [ -n "$RAW_ROWS" ]; then
   printf '%s\n' "$RAW_ROWS" || exit "$?"
+  print_report_state_locked
 fi
 fm_recovery_marker_snapshot "$RECOVERY_MARKER" || exit 1
 RECOVERY_MARKER_TOKEN=$FM_RECOVERY_MARKER_TOKEN
@@ -1160,8 +1501,22 @@ case "$RECOVERY_MARKER_TOKEN" in
 esac
 # Record main's rows as presented only once their acknowledgement line is out;
 # a failed print or record only keeps the guard on its ordinary drain warning.
-if printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s\n' \
-  "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2 && [ "$ACTOR" = main ]; then
+# The branch's command names its grant (branch_grant_unchanged_locked), first,
+# so every reader of the line's --ack-through and --recovery-generation tail
+# reads it unchanged.
+PRESENTED_GRANT=
+if [ "$ACTOR" = branch ]; then
+  PRESENTED_GRANT=$(fm_wake_branch_grant_token_locked "$BRANCH_TASKS_FILE" "$ELIGIBLE_OWNER_FILE" 2>/dev/null) || PRESENTED_GRANT=
+  [ -z "$PRESENTED_GRANT" ] || PRESENTED_GRANT="--grant $PRESENTED_GRANT "
+  # A report already saved and covering a presented row (an earlier turn
+  # reported, then stopped before acknowledging) is named, so this turn's
+  # acknowledgement consumes it without a second report.
+  for id in $(fm_wake_report_answering_ids_locked "$REPORT_INDEX_FILE" "$OUTCOME_STORE_FILE" "$(live_record_locked)" "$ELIGIBLE_ROWS_FILE" 2>/dev/null); do
+    PRESENTED_GRANT="$PRESENTED_GRANT--report $id "
+  done
+fi
+if printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh %s--ack-through %s --recovery-generation %s\n' \
+  "$PRESENTED_GRANT" "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2 && [ "$ACTOR" = main ]; then
   record_main_presented_rows_locked || rm -f -- "$MAIN_PRESENTED_FILE" || true
 fi
 fm_lock_release "$FM_WAKE_QUEUE_LOCK"

@@ -86,6 +86,7 @@ The other owners read the file at every arm.
 ### The report surface
 
 `bin/fm-branch-report.sh` appends to the outcome store (`bin/fm-branch-outcome.sh`) plus a per-turn receipt the host requires.
+It reserves and saves the granted alerts it answers by its own report id under the grant token the host exports to the engine with the turn id (`FM_BRANCH_REPORT_GRANT`, which must equal the turn record's `grant=`; `--rows` names the alerts when the wake holds several), and the branch's acknowledgement clears only alerts a report it names answers (`docs/watcher-continuity.md` "Report before acknowledgement").
 A non-silent row an away turn records after the captain returned is also queued for main as a durable check wake.
 Silent outcomes remain in the store but are not queued or relayed as notes.
 An attended turn queues nothing: its captain rows reach main through the host's `branch-outcome` exit and the drain, and its routine rows stay in the store.
@@ -183,7 +184,7 @@ On each actionable close the engine takes, the host runs these steps:
 The host counts the wake handled only when all three hold:
 
 - The turn exited cleanly.
-- The turn recorded at least one report.
+- The turn recorded at least one report; an outcome an earlier, interrupted turn already saved for one of its granted alerts counts as this turn's report (`bin/fm-wake-grant.sh` "Replay").
 - The turn left none of its granted rows in the wake queue.
 
 ### Where a handled wake's outcome goes

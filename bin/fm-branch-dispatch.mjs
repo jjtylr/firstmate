@@ -19,12 +19,16 @@
 //       unscoped=0|1    1 when the claim names no task (a heartbeat review, or
 //                       a claimed heartbeat or check row), so a report on any
 //                       task or on fleet is in scope
+//       grant=<arg> ... the bin/fm-wake-grant.sh publish row arguments for
+//                       this claim: SEQUENCE=TASK per row, a bare sequence for
+//                       a row that names no task, after --unscoped when
+//                       unscoped=1
 //     --heartbeat marks a heartbeat wake; --afk applies the away-posture
 //     collapse (docs/pi-supervision-branch.md "Postures").
 //   fm-branch-dispatch.mjs offer [--afk]
 //     Read one actionable close's reason line from stdin and print
 //     branchOfferForWake's verdict: eligible=0|1 (whether the branch may take
-//     this close at all, trigger class included), then the same five lines
+//     this close at all, trigger class included), then the same lines
 //     `scope` prints for the scan it judged. --afk judges it under the away
 //     posture.
 //   fm-branch-dispatch.mjs wake-prompt --report <surface> [--mirror-file <path>] [--away [--readback-file <path>]]
@@ -75,7 +79,8 @@ function scopeLines(scope, heartbeat) {
     `corrupted=${scope.corrupted ? 1 : 0}\n` +
     `rows=${scope.eligibleSeqs.join(" ")}\n` +
     `tasks=${scope.eligibleTasks.join(" ")}\n` +
-    `unscoped=${unscoped ? 1 : 0}\n`
+    `unscoped=${unscoped ? 1 : 0}\n` +
+    `grant=${dispatch.grantRowArgs(scope.eligibleSeqs, scope.taskBySeq, unscoped).join(" ")}\n`
   );
 }
 

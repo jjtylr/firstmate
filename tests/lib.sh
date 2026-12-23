@@ -1182,6 +1182,37 @@ fm_test_assert_base_rules() {
   fi
 }
 
+# Save one routine outcome for <task> (default fleet) answering every row of
+# the live branch grant, through the real bin/fm-wake-grant.sh reserve, save
+# and cover, so a fixture's branch acknowledgement has the saved report it
+# requires. Prints the report id; fm_test_ack_reports names it.
+fm_test_report_branch_grant() {  # <state> <grant-generation> [task]
+  local state=$1 generation=$2 task=${3:-fleet} token reserved id rows
+  rows=$(tr '\n' ' ' < "$state/.branch-eligible-rows") || return 1
+  token=$(FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-grant.sh" token "$generation") || return 1
+  # shellcheck disable=SC2086 # rows is a space-separated list of sequences.
+  reserved=$(FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-grant.sh" reserve --grant "$token" --task "$task" \
+    --actor branch --launch fixture $rows) || return 1
+  id=${reserved%% *}
+  FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-grant.sh" save "$id" --actor branch --launch fixture -- \
+    --task "$task" --verdict routine --summary "fixture report" --silent true >/dev/null || return 1
+  FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-grant.sh" cover "$id" --actor branch --launch fixture >/dev/null || return 1
+  printf '%s\n' "$id"
+}
+
+# "--report <id>" for every report reserved in <state>'s report index, for a
+# fixture's branch acknowledgement (used unquoted).
+fm_test_ack_reports() {  # <state>
+  [ -f "$1/.wake-report-index" ] || return 0
+  awk -F '\t' '$2 == "reserve" { printf "--report %s ", $3 }' "$1/.wake-report-index"
+}
+
+# The grant a branch drain's WAKE_ACK_REQUIRED line names, read from the file
+# holding the drain's stderr; a branch acknowledgement must pass it as --grant.
+fm_test_ack_grant() {  # <stderr-file>
+  sed -n 's/^WAKE_ACK_REQUIRED:.* --grant \([A-Za-z0-9._-][A-Za-z0-9._-]*\) .*--ack-through .*/\1/p' "$1" | tail -1
+}
+
 # fm_test_argument_recorder <path>: write a stand-in harness at <path> that
 # records each argument it is given as its own file, $FM_TEST_ARGUMENTS/<n>,
 # and their number in $FM_TEST_ARGUMENTS/count, so a test can tell which

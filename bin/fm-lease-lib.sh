@@ -66,6 +66,9 @@
 #     first claim of a task no one has leased. An unmarked caller in any other
 #     home with no lease file for the task returns before taking any lock, so a
 #     home that never runs a branch is unchanged byte for byte.
+#     When the branch passes, the guard first records the action against the
+#     alerts its grant holds for the task (bin/fm-wake-grant.sh acted), and
+#     refuses when that record cannot be written.
 #   - Role partition (fm_lease_forbid_branch): actions MAIN alone owns -
 #     merging a PR, landing local-only work, spawning workers, answering a
 #     decision, retiring a secondmate - refuse the branch actor outright,
@@ -290,12 +293,23 @@ fm_lease_guard() {
   fi
   if ! fm_lease_live "$task"; then
     fm_lease_clear_stale "$task" || { fm_lease_guard_release; return 1; }
-    return 0
+  else
+    lease_actor=$FM_LEASE_ACTOR
+    if [ "$lease_actor" != "$actor" ]; then
+      fm_lease_guard_release
+      echo "error: $action refused - task '$task' is leased to the $lease_actor supervision actor (state/.lease-$task), which is handling that task right now; leave the lease alone (never remove or clear it) and retry after that actor releases it, which it does when its handling ends" >&2
+      exit "$FM_LEASE_REFUSE_EXIT"
+    fi
   fi
-  lease_actor=$FM_LEASE_ACTOR
-  if [ "$lease_actor" != "$actor" ]; then
+  # The supervision branch records the action against the alerts its grant
+  # holds for this task before taking it, so a turn interrupted after acting
+  # and before reporting is replayed as an uncertain report, not a fresh wake
+  # (bin/fm-wake-grant.sh "Actions"). An action that cannot be recorded is
+  # not taken.
+  [ "$actor" = branch ] || return 0
+  if ! FM_STATE_OVERRIDE="$STATE" "$FM_LEASE_LIB_DIR/fm-wake-grant.sh" acted "$task" "$action" >/dev/null; then
     fm_lease_guard_release
-    echo "error: $action refused - task '$task' is leased to the $lease_actor supervision actor (state/.lease-$task), which is handling that task right now; leave the lease alone (never remove or clear it) and retry after that actor releases it, which it does when its handling ends" >&2
+    echo "error: $action refused - it could not be recorded against the alert being handled for task '$task', so it was not taken; report the alert with what you observed and let the next wake retry" >&2
     exit "$FM_LEASE_REFUSE_EXIT"
   fi
 }

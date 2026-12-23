@@ -275,7 +275,7 @@ PRIMARY=${FM_SUPERVISION_HOST_PRIMARY:-}
 # The owner's predecessor arm belongs to the first cycle only.
 OWNER_PREDECESSOR=${FM_WATCH_PREDECESSOR_ARM_PID:-}
 case "$OWNER_PREDECESSOR" in *[!0-9]*) OWNER_PREDECESSOR= ;; esac
-unset FM_WATCH_PREDECESSOR_ARM_PID FM_SUPERVISION_ACTOR FM_BRANCH_REPORT_TURN
+unset FM_WATCH_PREDECESSOR_ARM_PID FM_SUPERVISION_ACTOR FM_BRANCH_REPORT_TURN FM_BRANCH_REPORT_GRANT
 # The agy rewaker's verified lock owner and its fd-8 delegate secret reach this
 # host only, never the arms, handoff owner, or engine session it starts.
 fm_session_lock_agy_delegate_adopt
@@ -1104,7 +1104,7 @@ health_record() {  # <engine-error 0|1> <reports>
 # when the turn failed on the engine itself. Runs in the host's own shell,
 # never a subshell, because it advances the host's grant and turn state.
 handle_wake() {  # <reason-lines>
-  local reason=$1 first scope status corrupted rows tasks unscoped rc turn readback
+  local reason=$1 first scope status corrupted rows tasks unscoped grant token rc turn readback
   local receipts usage result errors unacked mirror
   LAST_TURN=
   ENGINE_ERROR=0
@@ -1128,6 +1128,7 @@ handle_wake() {  # <reason-lines>
   rows=$(printf '%s\n' "$scope" | sed -n 's/^rows=//p')
   tasks=$(printf '%s\n' "$scope" | sed -n 's/^tasks=//p')
   unscoped=$(printf '%s\n' "$scope" | sed -n 's/^unscoped=//p')
+  grant=$(printf '%s\n' "$scope" | sed -n 's/^grant=//p')
   if [ "$corrupted" = 1 ]; then
     HANDLE_WHY="a queued wake could not be read or resolved to a task record, so its scope is unknown"
     return 1
@@ -1143,8 +1144,10 @@ handle_wake() {  # <reason-lines>
     fi
     GRANT_ACTIVE=1
   fi
-  # shellcheck disable=SC2086 # rows is a space-separated list of sequence numbers.
-  "$SCRIPT_DIR/fm-wake-grant.sh" publish "$GEN" $rows >/dev/null 2>&1
+  # The grant line carries each row's task, so a report is bound only to its
+  # own task's alerts (bin/fm-wake-grant.sh); it lists the same rows.
+  # shellcheck disable=SC2086 # grant is a space-separated list of row arguments.
+  "$SCRIPT_DIR/fm-wake-grant.sh" publish "$GEN" $grant >/dev/null 2>&1
   rc=$?
   case "$rc" in
     0) ;;
@@ -1165,8 +1168,13 @@ handle_wake() {  # <reason-lines>
   turn="$GEN.$TURN_SEQ"
   LAST_TURN=$turn
   : > "$RECEIPTS"
-  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\nposture=%s\n' \
-    "$turn" "$rows" "$tasks" "${unscoped:-0}" "$first" "$TURN_POSTURE" > "$TURN_FILE"
+  # The grant token this turn was granted under: every report in the turn is
+  # reserved under it (bin/fm-wake-grant.sh reserve), so a report typed after
+  # another publication binds nothing.
+  token=$("$SCRIPT_DIR/fm-wake-grant.sh" token "$GEN" 2>/dev/null) || token=
+  record_replayed_receipts "$turn"
+  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\nposture=%s\ngeneration=%s\ngrant=%s\n' \
+    "$turn" "$rows" "$tasks" "${unscoped:-0}" "$first" "$TURN_POSTURE" "$GEN" "$token" > "$TURN_FILE"
   readback=
   if [ "$TURN_POSTURE" = away ]; then
     readback=$(mktemp "$STATE/.supervision-host-readback.XXXXXX") || readback=
@@ -1228,6 +1236,9 @@ handle_wake() {  # <reason-lines>
     export FM_LEASE_HOLDER_PID
     export FM_SUPERVISION_PRIMARY_HARNESS="$PRIMARY"
     export FM_BRANCH_REPORT_TURN="$turn"
+    # The report command takes its grant from its own launch, never from a
+    # second read of the turn record (bin/fm-branch-report.sh).
+    export FM_BRANCH_REPORT_GRANT="$token"
     fm_supervision_engine_turn "$FM_SUPERVISION_ENGINE" "$FM_SUPERVISION_ENGINE_MODEL" \
       "$PROMPT_FILE" "$WAKE_FILE" "$ENGINE_SESSION" "$ENGINE_MODE" "$TURN_TIMEOUT" \
       "$result" "$errors" "$ENGINE_PID_FILE"
@@ -1280,6 +1291,21 @@ handle_wake() {  # <reason-lines>
     HANDLE_WHY="the engine turn left its granted wake rows $unacked unacknowledged"
   fi
   return 1
+}
+
+# A replayed wake can hold alerts an earlier turn already reported (its report
+# was saved, then the turn stopped before acknowledging; bin/fm-wake-grant.sh
+# "Replay"). Each such outcome, found by the report id covering the alert, is
+# this turn's receipt too, so a turn that only acknowledges them counts as
+# handled and names their captain outcomes, while the branch is refused a
+# second report on them.
+record_replayed_receipts() {  # <turn>
+  local bound seqs
+  bound=$("$SCRIPT_DIR/fm-wake-grant.sh" bound "$GEN" 2>/dev/null) || return 0
+  seqs=$(printf '%s\n' "$bound" | awk -F '\t' 'NF == 3 && !seen[$2]++ { printf "%s%s", sep, $2; sep = "," }')
+  [ -n "$seqs" ] || return 0
+  "$SCRIPT_DIR/fm-branch-outcome.sh" lookup --seqs "$seqs" 2>/dev/null \
+    | jq -r --arg turn "$1" '[$turn, (.seq | tostring), .verdict, .task] | @tsv' >> "$RECEIPTS" 2>/dev/null || true
 }
 
 # The captain outcomes one turn recorded, as store rows.

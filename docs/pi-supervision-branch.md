@@ -179,7 +179,7 @@ Every accepted path that cannot reach a working branch rejects its settlement to
 The watcher retains delivery ownership and routes the wake to main as a follow-up, which counts as delivered once Pi accepts it.
 A broken branch declines later offers, so they take that path directly.
 
-After wake rows are claimed, a branch prompt counts as handled only when `fm_branch_report` appends a durable outcome before that prompt settles.
+After wake rows are claimed, a branch prompt counts as handled only when `fm_branch_report` appends a durable outcome before that prompt settles, or when a saved report from an earlier, interrupted prompt already answers every claimed row (`bin/fm-wake-grant.sh` "Replay").
 A settled provider error, or a settled prompt with no report, releases the grant and rejects delivery ownership back to the watcher.
 
 #### Report scoping
@@ -192,6 +192,7 @@ While a signal or stale prompt is open, `fm_branch_report` accepts only the task
 A report for any other task id, `fleet` included, is refused before the store is touched.
 That way, a task remembered from an earlier wake cannot become a delivered outcome.
 A heartbeat review is not scoped by task.
+Each report also reserves and saves the granted alerts it answers by its own report id (the tool's `rows` parameter names them when the wake holds several), and the branch's acknowledgement clears only alerts a report it names answers (`docs/watcher-continuity.md` "Report before acknowledgement").
 
 The branch's guarded commands never tell it to drain queued rows mid-handling.
 For that actor, `bin/fm-guard.sh` keeps the queued-wakes warning silent.
@@ -271,7 +272,7 @@ Every other fleet-wide or unresolvable wake, and every watcher-failure alarm, st
 #### Pre-drain recheck
 
 The branch recomputes eligibility immediately before prompting the branch to drain.
-It publishes the exact eligible row set to `state/.branch-eligible-rows` through `writeEligibleRowsSnapshot`.
+It publishes the exact eligible row set, with each row's task, through `writeEligibleRowsSnapshot` (`bin/fm-wake-grant.sh publish`).
 
 After an independently eligible wake has already been offered, a newly-arrived main-owned row observed at that pre-drain recheck does not revoke the offer.
 Instead, that row is excluded from the eligible set.

@@ -1665,7 +1665,9 @@ test_branch_actor_scoped_ack_never_swallows_a_main_owned_row() {
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
   [ "$sequence" -eq 3 ] || fail "branch ack cutoff must be the max ELIGIBLE seq (3), got $sequence"
 
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
+  fm_test_report_branch_grant "$state" actor-scope >/dev/null || fail "could not report the granted rows"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$err")" $(fm_test_ack_reports "$state") --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch-scoped ack failed"
 
   # The core no-swallow property: the main-only row - seq 1, BELOW the
@@ -1722,8 +1724,11 @@ test_branch_actor_keeps_its_grant_when_ps_cannot_inspect_the_host() {
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$dir/branch.err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   [ "$sequence" = 2 ] && [ -n "$generation" ] || fail "branch drain omitted its exact acknowledgement"
+  PATH="$dir/fakebin:$PATH" FM_PROC_ROOT_OVERRIDE="$dir/no-proc" \
+    fm_test_report_branch_grant "$state" ps-denied >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   PATH="$dir/fakebin:$PATH" FM_PROC_ROOT_OVERRIDE="$dir/no-proc" FM_STATE_OVERRIDE="$state" \
-    FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
+    FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/branch.err")" $(fm_test_ack_reports "$state") --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed when ps was unavailable"
   grep -Fq "$(printf '\tcheck\tmain-only.check.sh\t')" "$state/.wake-queue" \
     || fail "branch acknowledgement swallowed the main-owned row"
@@ -1764,7 +1769,9 @@ test_main_drain_excludes_rows_already_granted_to_branch() {
   grep -Fq "$(printf '\tsignal\ttask-a.status\t')" "$out" || fail "branch lost its granted row"
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
+  fm_test_report_branch_grant "$state" main-excludes >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$err")" $(fm_test_ack_reports "$state") --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "branch acknowledgement left its handled row queued"
   [ ! -e "$state/.branch-eligible-rows" ] || fail "branch acknowledgement retained its completed grant"
@@ -1799,8 +1806,10 @@ test_branch_ack_commits_secondmate_stall_receipts() {
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$dir/branch.err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
+  fm_test_report_branch_grant "$state" branch-stall >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
-    --ack-through "$sequence" --recovery-generation "$generation" \
+    --grant "$(fm_test_ack_grant "$dir/branch.err")" $(fm_test_ack_reports "$state") --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
 
   receipt="$state/.secondmate-wake-stall-receipts/mate/$epoch-7"
@@ -2192,7 +2201,9 @@ test_actor_filter_precedes_same_key_deduplication() {
   branch_generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$main_sequence" --recovery-generation "$main_generation" \
     || fail "main same-key acknowledgement failed"
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$branch_sequence" --recovery-generation "$branch_generation" \
+  fm_test_report_branch_grant "$state" actor-dedup >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/branch.err")" $(fm_test_ack_reports "$state") --ack-through "$branch_sequence" --recovery-generation "$branch_generation" \
     || fail "branch same-key acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "same-key actor rows remained stranded"
 
@@ -2259,9 +2270,12 @@ test_branch_repeat_ack_after_consumed_grant_names_the_consumed_grant() {
     || fail "branch drain failed: $(cat "$dir/drain.err")"
   seq=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/drain.err")
   gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/drain.err")
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$seq" --recovery-generation "$gen" \
+  fm_test_report_branch_grant "$state" branch-repeat >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/drain.err")" $(fm_test_ack_reports "$state") --ack-through "$seq" --recovery-generation "$gen" \
     || fail "first branch acknowledgement failed"
-  if FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$seq" --recovery-generation "$gen" \
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  if FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/drain.err")" $(fm_test_ack_reports "$state") --ack-through "$seq" --recovery-generation "$gen" \
     >/dev/null 2>"$dir/repeat.err"; then
     fail "a repeat branch acknowledgement after its grant was consumed must still refuse"
   fi
@@ -2587,8 +2601,8 @@ test_stale_recovery_generation_cannot_touch_a_newer_episode() {
 # invites the same stale acknowledgement again (the refused-ack loop).
 stale_ack_remedy() {  # <stderr-file> -> "<seq>\t<generation>"
   local seq generation
-  seq=$(sed -n 's/^wake drain: nothing was acknowledged through [0-9][0-9]*.*run bin\/fm-wake-drain.sh --ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]* after handling it$/\1/p' "$1")
-  generation=$(sed -n 's/^wake drain: nothing was acknowledged through [0-9][0-9]*.*run bin\/fm-wake-drain.sh --ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\) after handling it$/\1/p' "$1")
+  seq=$(sed -n 's/^wake drain: nothing was acknowledged through [0-9][0-9]*.*run bin\/fm-wake-drain.sh \(--grant [A-Za-z0-9._-]* \)\{0,1\}\(--report [0-9a-f]* \)*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]* after handling it$/\3/p' "$1")
+  generation=$(sed -n 's/^wake drain: nothing was acknowledged through [0-9][0-9]*.*run bin\/fm-wake-drain.sh \(--grant [A-Za-z0-9._-]* \)\{0,1\}\(--report [0-9a-f]* \)*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\) after handling it$/\3/p' "$1")
   [ -n "$seq" ] && [ -n "$generation" ] || return 1
   printf '%s\t%s\n' "$seq" "$generation"
 }
@@ -2644,7 +2658,7 @@ test_stale_ack_that_consumes_nothing_names_the_current_wake() {
 }
 
 test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
-  local dir state first_seq first_gen second_seq second_gen remedy
+  local dir state first_seq first_gen second_seq second_gen remedy rc
   dir=$(make_case branch-stale-ack-current-wake)
   state="$dir/state"
   append_wake "$state" signal "task-a.status" "signal: task-a first" || fail "first signal append failed"
@@ -2654,7 +2668,9 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
     || fail "first branch drain failed: $(cat "$dir/first.err")"
   first_seq=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/first.err")
   first_gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/first.err")
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$first_seq" --recovery-generation "$first_gen" \
+  fm_test_report_branch_grant "$state" branch-stale >/dev/null || fail "could not report the first granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/first.err")" $(fm_test_ack_reports "$state") --ack-through "$first_seq" --recovery-generation "$first_gen" \
     || fail "first branch acknowledgement failed"
   FM_STATE_OVERRIDE="$state" "$GRANT" release branch-stale || fail "first grant release failed"
 
@@ -2667,9 +2683,26 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
   second_gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/second.err")
   [ "$second_seq" -eq 2 ] || fail "second branch drain did not present the granted stale row: $(cat "$dir/second.out")"
 
-  # The refused-ack loop's first step: the PREVIOUS wake's command.
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$first_seq" --recovery-generation "$first_gen" \
+  fm_test_report_branch_grant "$state" branch-stale >/dev/null || fail "could not report the second granted row"
+  # The refused-ack loop's first step: the PREVIOUS wake's whole command,
+  # whose grant is no longer current, consumes nothing.
+  rc=0
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/first.err")" $(fm_test_ack_reports "$state") \
+    --ack-through "$first_seq" --recovery-generation "$first_gen" > "$dir/stale.out" 2> "$dir/stale.err" || rc=$?
+  [ "$rc" -eq 1 ] || fail "the previous wake's acknowledgement must be refused (exit 1), got $rc: $(cat "$dir/stale.err")"
+  grep -F "no longer current" "$dir/stale.err" >/dev/null \
+    || fail "the previous wake's acknowledgement did not say its grant is no longer current: $(cat "$dir/stale.err")"
+  grep "$(printf '\tstale\tfm-window-b\t')" "$state/.wake-queue" >/dev/null \
+    || fail "the previous wake's acknowledgement consumed the granted wake"
+  # Under the current grant, a cutoff below the current wake consumes nothing
+  # and names the exact command for it, grant included.
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/second.err")" $(fm_test_ack_reports "$state") \
+    --ack-through "$first_seq" --recovery-generation "$first_gen" \
     > "$dir/stale.out" 2> "$dir/stale.err" || fail "a stale branch acknowledgement failed instead of degrading safely: $(cat "$dir/stale.err")"
+  grep -F -- "run bin/fm-wake-drain.sh --grant $(fm_test_ack_grant "$dir/second.err") --report" "$dir/stale.err" >/dev/null \
+    || fail "the branch's remedy does not name its grant: $(cat "$dir/stale.err")"
   grep -F "nothing was acknowledged through $first_seq" "$dir/stale.err" >/dev/null \
     || fail "the branch's no-op acknowledgement was not reported as acknowledging nothing: $(cat "$dir/stale.err")"
   remedy=$(stale_ack_remedy "$dir/stale.err") \
@@ -2678,7 +2711,9 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
     || fail "the branch remedy differs from its drain's WAKE_ACK_REQUIRED command: $remedy vs $second_seq/$second_gen"
   grep "$(printf '\tstale\tfm-window-b\t')" "$state/.wake-queue" >/dev/null \
     || fail "a stale branch acknowledgement consumed the granted wake"
-  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "${remedy%%$'\t'*}" --recovery-generation "${remedy##*$'\t'}" \
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
+  FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/second.err")" $(fm_test_ack_reports "$state") \
+    --ack-through "${remedy%%$'\t'*}" --recovery-generation "${remedy##*$'\t'}" \
     || fail "the branch's printed remedy failed"
   [ ! -s "$state/.wake-queue" ] || fail "the branch's printed remedy left its wake queued"
   FM_STATE_OVERRIDE="$state" "$GRANT" deactivate "$$" branch-stale || fail "branch owner deactivation failed"

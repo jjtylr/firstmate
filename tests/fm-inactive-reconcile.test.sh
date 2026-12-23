@@ -268,8 +268,11 @@ test_branch_ack_retires_inactive_outcome_receipt() {
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
   [ -n "$seq" ] && [ -n "$generation" ] \
     || { cat "$err"; fail "branch presentation did not require durable acknowledgement"; }
+  FM_HOME="$MAIN" fm_test_report_branch_grant "$MAIN/state" branch-ack >/dev/null \
+    || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   FM_SUPERVISION_ACTOR=branch FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" \
-    FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --ack-through "$seq" --recovery-generation "$generation" \
+    FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --grant "$(fm_test_ack_grant "$err")" $(fm_test_ack_reports "$MAIN/state") --ack-through "$seq" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
 
   [ "$(wake_count "$MAIN" 'inactive-outcome:')" = 0 ] || fail "branch acknowledgement left its check row queued"

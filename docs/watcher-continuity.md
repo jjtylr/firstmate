@@ -300,6 +300,27 @@ Every presented row is claimed to exactly one actor under the durable queue lock
   A branch drain never reclaims: it drains the grant just published for its turn, and its sandbox may be unable to inspect the host pid.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+### Report before acknowledgement
+
+A branch acknowledgement clears only the granted rows a saved report answers, so no alert leaves the queue before its report is in the outcome store.
+Which report answers which alert is decided by the report's own id, never by its summary, store position or time.
+
+- The grant records each row's task and whole-row checksum beside the row list, in `state/.branch-eligible-row-tasks`; the row list keeps its format, and every publication carries a value minted for it alone, so its token names exactly one publication.
+- Each report surface (Pi's `fm_branch_report`, `bin/fm-branch-report.sh`) first reserves the exact rows the report answers under its own launch's grant token, which mints the report id; then saves the outcome tagged with that id, under the one grant lock, so no grant can end mid-save.
+  A report that cannot reserve saves nothing, and an outcome found only after its grant ended answers no alert.
+- A report answers the rows it names, or by default its task's only unanswered row; only its own task's rows, plus, in an unscoped grant, rows that name no task; and several rows only when it names them all.
+- One shared check decides which rows a saved report answers, for every reader: its outcome is in the outcome store itself, it was saved while its reservation was live, and the row's whole content and its task now are what the report reserved.
+  A row whose content or task changed since is not answered, whatever the index says.
+- The branch's `WAKE_ACK_REQUIRED` command names its grant (`--grant`) and the branch adds `--report <id>` for each report it made; the drain already names a report saved by an earlier, interrupted turn.
+  The acknowledgement consumes nothing when it names no grant, another grant, no report, or an id the index does not hold, or when the check cannot read its records; otherwise it consumes only granted rows at or below its cutoff that a named report answers, records each in the index as consumed, and any other granted row there stays queued and granted, and it exits 3 naming it.
+- A report interrupted between its steps is finished once, by its id alone, by whichever reader or grant-ending path runs next; the drain then shows its alert `REPORTED` and names the report on the acknowledgement, and an alert a report or a recorded branch action was started on that the check does not answer shows as `UNCERTAIN REPORT` and stays queued until a report answers it.
+- The report index is append-only: a grant that ends or is replaced retires each report still open under it, and a tagged outcome found after that is kept in the store as late, answers no alert, and leaves its alert queued and `UNCERTAIN REPORT` (`bin/fm-wake-grant.sh` "Retiring").
+- Main's acknowledgement is the one exemption from the report rule, so main's drain, escalations and silent routine outcomes keep their meaning: it needs no report, refuses `--report` and `--grant` as usage errors that consume nothing, never takes a row a live branch grant holds, and leaves queued a row the index names that main's drain did not show it, until the next drain shows it (`bin/fm-wake-drain.sh` header).
+  Main never reads an alert as `REPORTED`; a row with a report in doubt is shown to main as `UNCERTAIN REPORT`.
+- A task cleanup (`bin/fm-teardown.sh`) removes the task's queued alerts except those a branch grant holds, so a branch that cleans a task up while handling its alert can still report and acknowledge it.
+
+`bin/fm-wake-grant.sh` owns the row-task record, the report index and the binding rules in its header.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.
