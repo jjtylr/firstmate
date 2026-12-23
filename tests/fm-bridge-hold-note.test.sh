@@ -942,6 +942,101 @@ test_a_delayed_plain_hold_is_hidden_only_on_items_a_later_plain_note_decided() {
   pass "a delayed plain Hold is hidden only on items a later plain note decided"
 }
 
+# The kill stand-ins for test_a_killed_owner_retry_never_leaves_a_hold_without_owner.
+# Inside an fm-captain-hold.sh process, every tasks-axi call and every mv or rm
+# naming hold-owner.json is one step. With $home/step-target holding
+# `<K> before|after`, step K kills that fm-captain-hold.sh with kill -9, before
+# doing the step or right after it; $home/step-count counts the steps seen.
+# $home/landkill-<id> instead lands that item's next hold and then kills.
+write_owner_retry_stand_ins() {  # <home>
+  local home=$1 real=$TASKS_AXI_BIN tool
+  cat > "$home/fakebin/owner-step" <<SH
+#!/usr/bin/env bash
+# owner-step <real-command> <args...>
+real=\$1; shift
+hold_script() {
+  p=\$PPID
+  while [ "\$p" -gt 1 ] && ! ps -o command= -p "\$p" | grep -q 'fm-captain-hold[.]sh'; do
+    p=\$(ps -o ppid= -p "\$p" | tr -d ' ')
+  done
+  [ "\$p" -gt 1 ] && echo "\$p"
+}
+if [ "\${real##*/}" = tasks-axi ] && [ "\$1" = hold ] && [ -f "$home/landkill-\$2" ]; then
+  rm -f "$home/landkill-\$2"
+  "\$real" "\$@" >/dev/null || exit 1
+  p=\$(hold_script) && kill -9 "\$p"
+  exit 1
+fi
+if [ -f "$home/step-target" ]; then
+  case "\${real##*/}" in
+    tasks-axi) counted=1 ;;
+    *) counted=0; case " \$* " in *hold-owner.json*) counted=1 ;; esac ;;
+  esac
+  if [ "\$counted" = 1 ] && p=\$(hold_script); then
+    n=\$(( \$(cat "$home/step-count" 2>/dev/null || echo 0) + 1 ))
+    echo "\$n" > "$home/step-count"
+    read -r k when < "$home/step-target"
+    if [ "\$n" = "\$k" ]; then
+      if [ "\$when" = before ]; then kill -9 "\$p"; exit 1; fi
+      "\$real" "\$@"; rc=\$?
+      kill -9 "\$p"
+      exit "\$rc"
+    fi
+  fi
+fi
+exec "\$real" "\$@"
+SH
+  chmod +x "$home/fakebin/owner-step"
+  printf '#!/usr/bin/env bash\nexec "%s" "%s" "$@"\n' "$home/fakebin/owner-step" "$real" > "$home/fakebin/tasks-axi"
+  for tool in mv rm; do
+    printf '#!/usr/bin/env bash\nexec "%s" "%s" "$@"\n' "$home/fakebin/owner-step" "/bin/$tool" > "$home/fakebin/$tool"
+  done
+  chmod +x "$home/fakebin/tasks-axi" "$home/fakebin/mv" "$home/fakebin/rm"
+}
+
+test_a_killed_owner_retry_never_leaves_a_hold_without_owner() {
+  local home when k n item spec hold_mid resume_mid file reached
+  home=$(make_home owner-retry-kill)
+  write_owner_retry_stand_ins "$home"
+  # A kill right after step K leaves what a kill right before step K+1 does, so
+  # one kill before the first step and one after every step cover each point.
+  n=0
+  for when in before after; do
+    k=0
+    while :; do
+      k=$((k + 1)) n=$((n + 1))
+      [ "$when:$k" != before:2 ] || break
+      [ "$k" -le 60 ] || fail "the retry never ran to its end ($when)"
+      item=k$n spec="acme/widgets#$n" hold_mid=$((n * 10 + 1)) resume_mid=$((n * 10 + 2))
+      file="$home/data/$item/hold-owner.json"
+      add_item "$home" "$item" "$spec"
+      # The check's placement lands its hold and is killed before finishing.
+      : > "$home/landkill-$item"
+      bridge_note "$home" "$hold_mid" "hold $spec auto chk" >/dev/null 2>&1 || true
+      assert_equals true "$(jq .pending "$file")" "the first placement stopped with a pending owner ($when $k)"
+      # Its retry is killed at step K.
+      echo 0 > "$home/step-count"
+      echo "$k $when" > "$home/step-target"
+      bridge_note "$home" "$hold_mid" "hold $spec auto chk" >/dev/null 2>&1 || true
+      /bin/rm -f "$home/step-target"
+      reached=$(cat "$home/step-count")
+      run_captain "$home" open "$item" || fail "the hold was lost at step $k ($when)"
+      [ -f "$file" ] || fail "a kill at step $k ($when) of the retry left the hold with no owner"
+      jq -e . "$file" >/dev/null 2>&1 || fail "a kill at step $k ($when) left an unreadable owner record"
+      assert_equals "chk $hold_mid" "$(run_captain "$home" owner "$item" --placed)" \
+        "after a kill at step $k ($when) the record still names the check for this hold"
+      if [ $((k % 2)) = 1 ]; then
+        bridge_note "$home" "$hold_mid" "hold $spec auto chk" >/dev/null || fail "the last retry failed ($when $k)"
+        assert_equals "chk $hold_mid" "$(run_captain "$home" owner "$item")" "the retry finishes the hold ($when $k)"
+      fi
+      bridge_note "$home" "$resume_mid" "resume $spec if-auto chk" >/dev/null || fail "the check's Resume failed ($when $k)"
+      run_captain "$home" open "$item" && fail "the check's Resume left its own hold after a kill at step $k ($when)"
+      [ "$reached" -ge "$k" ] || break
+    done
+  done
+  pass "a kill at any step of an owner retry leaves the old or the new owner record, and the check finishes or lifts it"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -972,3 +1067,4 @@ test_a_newer_hold_finishes_its_check_stranded_hold
 test_a_delayed_plain_hold_takes_over_a_pending_automatic_hold
 test_only_a_deciding_plain_note_hides_a_delayed_plain_hold
 test_a_delayed_plain_hold_is_hidden_only_on_items_a_later_plain_note_decided
+test_a_killed_owner_retry_never_leaves_a_hold_without_owner

@@ -94,7 +94,10 @@
 # part way left (the record names them for the hold's own stamp and reason).
 # Otherwise it records the owner in data/<task-id>/hold-owner.json as `pending`
 # just before it places the hold, and without `pending` once the hold is in
-# place; a pending record grants nothing, and only the same placement's retry
+# place. Each write is one temporary file in the same folder renamed over the
+# old record, and an automatic placement never removes the record first, so a
+# retry stopped at any point leaves the old record or the new one (a stray
+# hold-owner.json.tmp.<pid> is never read). A pending record grants nothing, and only the same placement's retry
 # finishes it, or a later Hold from the same check, which finds the task held
 # and finishes the earlier placement's record unchanged before exiting 3. A placement that fails after the hold may have landed keeps the
 # stamp and pending record; any other hold that fails that way drops the
@@ -1998,9 +2001,12 @@ command_hold() {
   for f in hold-on.json hold-pr-policy.json hold-owner.json; do
     [ ! -f "$DATA/$id/$f" ] || cp -p "$DATA/$id/$f" "$HOLD_SAVED_DIR/$f" || fail "cannot stage $f for $id"
   done
-  # Any new hold ends an automatic owner's claim; only --auto records one again,
-  # after the hold is placed.
-  rm -f -- "$DATA/$id/hold-pr-policy.json" "$DATA/$id/hold-owner.json"
+  # Any new hold ends an automatic owner's claim. --auto keeps the record here:
+  # its pending record, written just before the hold, replaces it with one
+  # rename, so a retry of a placement whose hold already landed is never left
+  # without an owner if it stops in between.
+  rm -f -- "$DATA/$id/hold-pr-policy.json"
+  [ -n "$auto" ] || rm -f -- "$DATA/$id/hold-owner.json"
   # Publish the timestamp before the captain-hold annotation. A concurrent
   # snapshot may see the harmless stamp by itself, but can never see a newly
   # held task without the timestamp that defines this hold lifecycle's age.

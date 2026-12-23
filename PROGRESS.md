@@ -10,7 +10,7 @@ Nothing is pushed to PR 124 or its branch.
 - [x] 1. Automatic Hold with a persistent owner
 - [x] 2. Conditional automatic Resume
 - [x] 3. Decided per item
-- [ ] 4. One atomic owner write
+- [x] 4. One atomic owner write
 
 Items 1 and 2 were built, reviewed and fix-checked on https://github.com/jjtylr/firstmate/pull/124; its build notes and review rounds are in that branch's `PROGRESS.md`.
 
@@ -116,6 +116,12 @@ Test: new `test_a_killed_owner_retry_never_leaves_a_hold_without_owner` in `test
   Assert the item is free after the Resume.
 - At 392433bb the kill right after the `rm` step leaves the item held with no record and the check's Resume keeps it, so the test fails there and passes at the new head.
 - Expected run time: about 15-25 kill points, each a few seconds, so about one to three minutes; stop it if it runs past ten minutes.
+- As built (session 4):
+  - `command_hold` removes `hold-pr-policy.json` for every hold and `hold-owner.json` only for a hold without `--auto`; the pending write (temporary file and rename) replaces an automatic placement's record. Header of `bin/fm-captain-hold.sh` says each write is one rename and a stray `hold-owner.json.tmp.<pid>` is never read. `docs/configuration.md` does not describe how the record is written, so it is unchanged.
+  - Decision: the test kills once before the first step and once right after every step, not both variants at every step, because a kill right after step K leaves what a kill right before step K+1 does; both variants doubled the run to about 8 minutes for no extra state.
+  - Tried: the first run at the old code died with the shell that started it, because the stand-in kills the nearest ancestor whose command line names `fm-captain-hold.sh` and the starting command named it; run the case from a script file whose command line does not.
+  - Check: fails at 392433bb (`a kill at step 7 (after) of the retry left the hold with no owner`, proof in the task's private `item4/at-392433bb.out`) and passes at the new head with the eight neighbouring owner-record cases (about 8.5 minutes for the nine; the new case alone about 4).
+  - Older version: the record's format is unchanged and the version before never reads `hold-owner.json`.
 Risk: data
 
 ## Before the pull request
@@ -142,6 +148,7 @@ Risk: data
 - Session 1 (plan): read the spec, the failed check, PR 124's notes and the code; wrote this plan. Confirmed the awkward-characters failure on current main and its cause.
 - Session 2 (plan): completed the plan entries for items 1 and 2 with their approach and Test lines.
 - Session 3 (build, claude-opus-5-5): item 3 built and passing.
+- Session 4 (build, claude-opus-5-5): item 4 built and passing.
 
 ## Last good commit
 
