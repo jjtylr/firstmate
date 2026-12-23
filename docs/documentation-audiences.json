@@ -447,6 +447,22 @@
       "audience": "maintainer-architecture"
     },
     {
+      "path": "docs/examples/claude-limits/old.json",
+      "audience": "operator-example"
+    },
+    {
+      "path": "docs/examples/claude-limits/standing.json",
+      "audience": "operator-example"
+    },
+    {
+      "path": "docs/examples/claude-limits/temporary.json",
+      "audience": "operator-example"
+    },
+    {
+      "path": "docs/examples/claude-limits/unsupported.json",
+      "audience": "operator-example"
+    },
+    {
       "path": "docs/examples/crew-dispatch.json",
       "audience": "operator-example"
     },

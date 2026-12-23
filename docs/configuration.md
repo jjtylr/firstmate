@@ -301,7 +301,7 @@ Main's dispatch acts on the moves at its next dispatch.
 For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the rest.
 That records the order's revision used and marks a Sooner made when it comes out first, and a Sooner the gates defer stays received with its reason.
 Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`, a level among them.
-When the set account is under the start floor (`FM_CLAUDE_LIMITS_LINE`, 15% of its week, by the reading in `state/claude-limits.json`), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
+When the rule in force lets a low reading hold and the set account is under its line ([Claude limits gate](#claude-limits-gate-stateclaude-limitsjson): 15% of its week unless a dated rule says otherwise, by a reading in `state/claude-limits.json` no more than 30 minutes old), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
 Each sends firstmate one `check: account-low` notification per account and reset, also while every account is low.
 Firstmate then asks the captain on a card whether to wait for the reset or pick another account; no other account is used without that pick.
 An account whose reading is missing, stale or failed is not known to be low, so the launch goes ahead.
@@ -3138,6 +3138,43 @@ The gate reads one of three states:
 
 Unknown never stops a build: starts go on as before, firstmate gets one notification per run of unknown readings, and the captain is not told.
 
+#### Dated rule (config/claude-limits-exception)
+
+The standing rule (a 15% line, and a low reading can hold a start) is fixed in code, and no environment variable moves it.
+To change it for a while, write `config/claude-limits-exception` with these four keys, each exactly once:
+
+```text
+from=2026-12-22T00:00Z
+until=2026-12-29T19:30Z
+line=1
+holds=no
+```
+
+The operator writes it from the instruction approved at the time; nothing else, such as a note or an environment variable, is read for the rule.
+`from` and `until` are UTC times, `line` is a percentage from 0 to 100 with at most one decimal, and `holds` says whether a reading under that line can hold a start.
+The file is read as data, never sourced or run; blank lines and `#` comments are allowed, and it may be at most 4096 bytes.
+It applies only while `from` is at or before now and `until` is after now, so at `until` the standing rule is back by itself, also after a restart, and a file whose `until` has passed is never applied, however late it is installed.
+The window may be at most 31 days.
+A file with a missing, repeated or unknown key, a malformed value, or an `until` that is not after `from` is not used: the standing rule applies and firstmate gets one notification per distinct file.
+While `holds=no` is in force, a low reading alone holds nothing anywhere: no fresh start, relaunch, next session or picked account waits, and no wait notice or account-low notification is sent.
+A wait already under way when such a rule takes effect ends with it, even when its readings have since aged out: the captain gets one message that builds may start again, or none at all when the wait message had not yet gone out, and the next low reading after the rule ends starts a new wait with its own message.
+Every reader (the tick, `bin/fm-spawn.sh`, `bin/fm-control.sh`, the session runner and `bin/fm-moves.sh`) applies the rule in force at its own clock, so a start just after `until` already gets the standing rule's answer before the next tick.
+`fm_claude_limits_rule` in `bin/fm-claude-limits-lib.sh` owns the exact validation and the rule object.
+
+##### Rolling back
+
+The code before dated rules ignores `config/claude-limits-exception` and reads its line from `FM_CLAUDE_LIMITS_LINE` in each process's environment instead, holding a reading strictly under it.
+To roll a home back to that code and keep the same decisions:
+
+1. While a dated rule with `holds=no` is in force, set `FM_CLAUDE_LIMITS_LINE=0` in every environment that runs the watcher, the session runner and spawns, before the code goes back.
+   A line of `1` is not the same: the older code would still hold a fresh 0.5% picked account.
+   Records this version wrote need no change: none says low while such a rule is in force.
+2. At the rule's `until`, remove that line, so the older code applies 15 again, and set `next_check_at` to `0` in `state/claude-limits.json`.
+   Without that step the older gate keeps trusting a record decided under the dated rule for up to 15 minutes; with it the older tick decides again under 15 within a minute.
+3. With no dated rule in force, rolling back needs no step.
+
+The older code also judges a picked account's reading for up to 2 hours where this version stops at 30 minutes; while the tick runs every 15 minutes the two give the same answer.
+
 While the gate reads low, these wait:
 
 - A fresh Claude ship or scout spawn: `bin/fm-spawn.sh` defers it with exit 75 before anything is created, and its work-list item stays queued; a batch reports it as a limits deferral.
@@ -3155,8 +3192,74 @@ When the gate first reads low (an episode opens) and when it next reads ok (the 
 Delivery is at least once and rarely twice; a home without `config/bridge-chat` sends nothing, records the message unsent, and still wakes firstmate.
 While the gate reads low, `state/holds.json` also lists each waiting Claude item as a display-only `limits` entry ([Holds file](#holds-file-stateholdsjson)).
 
-`bin/fm-claude-limits.sh status` shows the gate, what a start would be told now, and each account's last reading and its age, from the cached file alone: it reads no account and writes nothing.
+`bin/fm-claude-limits.sh status` shows what a start would be told now, the rule in force, the gate, the code commit the last tick ran, and each account's last reading, its age and its evidence, from cached files alone: it reads no account and writes nothing.
 `bin/fm-claude-limits.sh`'s header owns the rhythm, episodes, notices, and the gate file's fields, and `bin/fm-claude-limits-lib.sh` owns the decision rules.
+
+#### Bridge contract
+
+`state/claude-limits.json` also publishes the rule it was decided under, so the Bridge can apply the same rule as the home without guessing.
+The Bridge reads only these fields, and treats every other field as the home's own; in particular each reading's `account` and `error` may name a folder path or a credential reference, so the Bridge never reads or shows them.
+No published field is a path, a credential reference or anything to run: ids are the safe ids below, times are UTC, and the rule is plain values.
+
+- `version`: the contract version, `1`.
+  A file without `version` is an old record: show its `state` and `reset` as the home wrote them, and judge nothing, because its threshold is unknown.
+  Any other `version` is unsupported: show the record as unreadable and never guess its meaning.
+- `rule.version`: the rule object's own version, `1`, the same as `version`.
+- `rule.home`: the home's name, as its chat notices use it.
+- `rule.scope`: `account-wide`, the only quota scope the rule judges.
+- `rule.kind`: `standing` or `temporary`.
+- `rule.from` and `rule.until`: the temporary rule's UTC window, or `null` for the standing rule.
+  The temporary rule applies while `from` is at or before the time and `until` is after it.
+- `rule.next_change`: the next rule boundary still ahead when the record was written (a dated rule's `from` or `until`), or `null`.
+- `rule.next`: the rule that takes effect at `rule.next_change`, with its own `kind`, `from`, `until`, `holds`, `line` and `key`, or `null` when no change is ahead.
+- `rule.holds`: whether a low reading can hold a start under this rule.
+- `rule.line`: the threshold, a percentage; a reading strictly under it is low.
+- `rule.standing_line`: the standing threshold, `15`.
+- `rule.max_age_seconds`: the oldest reading, in seconds, that still counts as a measurement (`1800`).
+- `rule.key`: a decision key, not a revision of the record: two rules with the same key judge every reading alike (same `kind`, `line`, `holds`, `from` and `until`), and `next_change`, `next` and `error` never change it.
+  Compare keys to tell whether two records were judged by the same rule; compare `checked_at` to tell which is newer.
+- `rule.error`: why a dated rule file is not being used, or `null`; the standing rule applies while it is set.
+- `code`: the short commit of the code the home ran when it wrote the record, or `null`, so what a home runs is known apart from what has merged.
+- `checked_at`: when the home last measured, in epoch seconds.
+- `best_account`: the safe id of the fleet's best eligible account (the highest fresh reading on an account that can launch), or `null`; it is never a build's picked account.
+- `accounts[]`: one reading per declared account, with:
+  - `id`: the account's safe id, the same id account moves use ([Bridge move notes](#bridge-move-notes)), or `null` when it has none; an `op://` reference never appears.
+  - `remaining`: the account-wide percentage left, or `null` when nothing was measured.
+  - `resetsAt`: when the account's quota resets, a UTC time, or `null`.
+  - `observed_at`: when the home read it, a UTC time, or `null`.
+  - `eligible`: `true` when its sign-in check passed, `false` when it failed, `null` when it did not finish.
+  - `evidence`: what the reading was worth when the record was written.
+
+`evidence` is one of:
+
+- `fresh`: a measurement the rule counts.
+- `stale`: read more than `max_age_seconds` before the record, read before its account's last reset, or reported old by `quota-axi`.
+- `missing`: no reading, no account-wide scope or percentage, no usage reading, or no `quota-axi`.
+- `rate-limited`: the provider rate-limited the read.
+- `contradictory`: the reading contradicts itself, such as two different account-wide percentages or one outside 0 to 100.
+- `ineligible`: the account's sign-in check failed, so it cannot start a build.
+- `unchecked`: its sign-in check did not finish.
+- `error`: any other failure to read it.
+
+Only `fresh` is a measurement, and only while `observed_at` is no older than `max_age_seconds` at the time the Bridge judges it; every other class means unknown, never zero, and unknown never holds a build.
+
+The rule in force at a time `t` comes from the record alone, so the Bridge switches at a boundary at the same instant as the home, before the home writes again:
+
+1. Start with the record's `rule`.
+2. When `rule.next_change` is set and `t` is at or after it, use `rule.next` instead.
+3. When the rule chosen is `temporary` and `t` is at or after its `until`, use the standing rule: `line` is `rule.standing_line` and a low reading can hold.
+
+A record written before a dated rule's `from` therefore already carries that rule in `rule.next`, and a record written under it carries the standing rule in `rule.next`.
+The home writes no record ahead of a boundary on purpose: no quota is read for it.
+
+Example records, written by real ticks for two neutral accounts and kept beside this guide for the Bridge's builder:
+
+- [old](examples/claude-limits/old.json): written by the code before dated rules, with no `version`, so its threshold is unknown.
+- [temporary](examples/claude-limits/temporary.json): written at 19:00 UTC on 29 December 2026 under a dated rule (`line=1`, `holds=no`) that ends at 19:30 UTC.
+- [standing](examples/claude-limits/standing.json): written at 19:31 UTC the same day, after that rule ended, with both accounts under 15%.
+- [unsupported](examples/claude-limits/unsupported.json): a `version: 2` record, which the Bridge shows as unreadable.
+A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
+`fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 
 ### Several Codex accounts (config/codex-accounts)
 

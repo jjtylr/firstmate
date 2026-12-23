@@ -89,7 +89,7 @@ test_hold_release_through_the_script_rewrites_the_file() {
 limits_gate_file() {
   jq -n --arg s "$2" --argjson at "$3" --argjson r "$4" --argjson since "$5" '{state: $s,
     why: (if $s == "unknown" then "an account could not be read" else null end),
-    reset: ($r | todate), best: 9, accounts: [], low_since: $since, next_check_at: ($at + 900),
+    reset: ($r | todate), best: 9, accounts: [{account: "a", remaining: 9, resetsAt: ($r | todate), read_at: $at, error: null, eligible: true}], low_since: $since, next_check_at: ($at + 900),
     checked_at: $at, episode: 1, notice: null, notice_state: null, unknown_told: false}' > "$1/state/claude-limits.json"
 }
 

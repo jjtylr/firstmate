@@ -59,7 +59,9 @@
 #       Exits 0 and prints why when the account the spec's moves set is under
 #       the start floor (bin/fm-claude-limits-lib.sh); exits 1 when it is not.
 #       This and a launch it stops wake main once per account and reset, so the
-#       captain is asked once however many builds wait on that account.
+#       captain is asked once however many builds wait on that account. Both
+#       judge the reading, name the line and decide the wake on one clock,
+#       FM_CLAUDE_LIMITS_NOW when set, else the clock read once at start.
 #   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits]
 #       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
 #       relaunched). Prints `model=<m>` and `account=<a>`: the values the
@@ -113,6 +115,13 @@ usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' 
 die() { printf 'fm-moves: %s\n' "$*" >&2; exit 1; }
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# The one clock this command judges the Claude limits rule on: the picked
+# account's reading, the line its message names and the notification all use
+# it, so one floor or launch never splits across a rule boundary. The session
+# runner passes its own pass clock as FM_CLAUDE_LIMITS_NOW.
+LIMITS_NOW=${FM_CLAUDE_LIMITS_NOW:-}
+case "$LIMITS_NOW" in '' | *[!0-9]*) LIMITS_NOW=$(date +%s) ;; esac
 
 LOCKED=0
 lock() {
@@ -187,25 +196,12 @@ refuse_model() {  # <value> -> reason on stdout when refused
   [ -n "$harnesses" ] || printf '%s is not a model this home'"'"'s dispatch rules (config/crew-dispatch.json) allow builds' "$1"
 }
 
-# The accounts a move may name. Each entry of config/claude-accounts is offered
-# under one safe id (letters, digits, dots and dashes): a plain name is its own
-# id, and an op://<vault>/<item>/<field> reference takes its item name, so the
-# reference itself never leaves the home, and a folder path takes its last
-# component.
+# The accounts a move may name: every entry of config/claude-accounts with a
+# safe id, as fm_claude_limits_account_rows gives it (bin/fm-claude-limits-lib.sh
+# owns the id rule; an op:// reference itself never leaves the home), so the
+# Bridge sees the same ids in the published gate file.
 account_rows() {  # every entry that has an id: <id> TAB <entry>, one per line
-  local list="$CONFIG/claude-accounts" line entry id rest
-  [ -f "$list" ] && [ -r "$list" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    entry=${line#default }
-    id=''
-    case "$entry" in
-      '') continue ;;
-      op://*) rest=${entry#op://}; case "$rest" in */*) rest=${rest#*/}; id=${rest%%/*} ;; esac ;;
-      /*) rest=${entry%/}; id=${rest##*/} ;;
-      *) id=$entry ;;
-    esac
-    [[ $id =~ ^[A-Za-z0-9.-]+$ ]] && printf '%s\t%s\n' "$id" "$entry"
-  done < "$list"
+  fm_claude_limits_account_rows "$CONFIG"
 }
 
 # account_rows without any id that two entries would share: neither is offered,
@@ -587,11 +583,10 @@ cmd_heavy_open() {
 
 # Tell main once that builds wait on an account this low. The reset is read to
 # the hour, because two readings of one reset can differ by a second. Call it
-# with the lock held.
-tell_low() {  # <account id> <entry> <spec> <why>
-  local told="$STATE/.account-low-told" key reset
-  reset=$(fm_claude_limits_account_low "$STATE" "$CONFIG" "$2") || return 0
-  key="$1 $(jq -rn --arg t "${reset#* }" '$t | sub("\\.[0-9]+"; "") | (fromdateiso8601 + 1800) / 3600 | floor')" || return 0
+# with the lock held, with the reading account_reading gave.
+tell_low() {  # <account id> <reading> <spec> <why>
+  local told="$STATE/.account-low-told" key
+  key="$1 $(jq -rn --arg t "${2#* }" '$t | sub("\\.[0-9]+"; "") | (fromdateiso8601 + 1800) / 3600 | floor')" || return 0
   ! grep -qxF -- "$key" "$told" 2>/dev/null || return 0
   fm_wake_append check "account-low:${key/ /:}" \
     "check: account-low - $3 waits: $4; ask the captain on a card whether to wait for the reset or pick another account, because no other account is used without that pick" \
@@ -599,25 +594,30 @@ tell_low() {  # <account id> <entry> <spec> <why>
   { tail -n 50 "$told" 2>/dev/null; printf '%s\n' "$key"; } > "$told.tmp.$$" && mv -f "$told.tmp.$$" "$told"
 }
 
-# Why the account set on a spec is too low to start a session on, by this
-# home's last reading of it; returns 1 when it is not known to be.
-account_low() {  # <account id> <entry>
-  local low
-  low=$(fm_claude_limits_account_low "$STATE" "$CONFIG" "$2") || return 1
+# The account's `<remaining> <reset>` when it is too low to start a session on,
+# by this home's last reading of it at LIMITS_NOW; returns 1 when it is not
+# known to be.
+account_reading() {  # <entry>
+  fm_claude_limits_account_low "$STATE" "$CONFIG" "$1" "$LIMITS_NOW"
+}
+
+# Why that reading is too low, under the line of the rule in force at LIMITS_NOW.
+account_low() {  # <account id> <reading>
   printf 'account %s has %s%% of its week left, under the %s%% a start needs, until about %s' \
-    "$1" "${low%% *}" "$FM_CLAUDE_LIMITS_LINE" "$(fm_claude_limits_central "${low#* }")"
+    "$1" "${2%% *}" "$(fm_claude_limits_line "$CONFIG" "$LIMITS_NOW")" "$(fm_claude_limits_central "${2#* }")"
 }
 
 cmd_floor() {
-  local doc id entry low
+  local doc id entry low reading
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   [ -e "$FILE" ] || return 1
   lock
   doc=$(load) || exit 1
   id=$(setting_of "$doc" "$1" account)
   [ -n "$id" ] && entry=$(resolve_account "$id" legacy) || return 1
-  low=$(account_low "$id" "$entry") || return 1
-  tell_low "$id" "$entry" "$1" "$low"
+  reading=$(account_reading "$entry") || return 1
+  low=$(account_low "$id" "$reading")
+  tell_low "$id" "$reading" "$1" "$low"
   printf '%s\n' "$low"
 }
 
@@ -632,7 +632,7 @@ cmd_setting() {
 # The launch of a spec's worker, fresh or relaunched, applies the model and
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
 cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
-  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low doc set_model set_account harnesses reason out ids entry
+  local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low reading doc set_model set_account harnesses reason out ids entry
   case "$#:${5:-}" in 4:|5:--despite-limits) ;; *) usage >&2; exit 2 ;; esac
   valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
   [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
@@ -653,8 +653,9 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
   if [ -n "$set_account" ]; then
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
     entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
-    if [ -z "${5:-}" ] && low=$(account_low "$set_account" "$entry"); then
-      tell_low "$set_account" "$entry" "$spec" "$low"
+    if [ -z "${5:-}" ] && reading=$(account_reading "$entry"); then
+      low=$(account_low "$set_account" "$reading")
+      tell_low "$set_account" "$reading" "$spec" "$low"
       printf 'fm-moves: %s waits: %s. Ask the captain on a card: wait for the reset, or pick another account. No other account is used without that pick\n' "$spec" "$low" >&2
       exit 75
     fi
