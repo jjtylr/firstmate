@@ -3168,11 +3168,13 @@ While the gate reads low, `state/holds.json` also lists each waiting Claude item
 #### Bridge contract
 
 `state/claude-limits.json` also publishes the rule it was decided under, so the Bridge can apply the same rule as the home without guessing.
-The Bridge reads only these fields, and treats every other field as the home's own:
+The Bridge reads only these fields, and treats every other field as the home's own; in particular each reading's `account` and `error` may name a folder path or a credential reference, so the Bridge never reads or shows them.
+No published field is a path, a credential reference or anything to run: ids are the safe ids below, times are UTC, and the rule is plain values.
 
 - `version`: the contract version, `1`.
   A file without `version` is an old record: show its `state` and `reset` as the home wrote them, and judge nothing, because its threshold is unknown.
   Any other `version` is unsupported: show the record as unreadable and never guess its meaning.
+- `rule.version`: the rule object's own version, `1`, the same as `version`.
 - `rule.home`: the home's name, as its chat notices use it.
 - `rule.scope`: `account-wide`, the only quota scope the rule judges.
 - `rule.kind`: `standing` or `temporary`.

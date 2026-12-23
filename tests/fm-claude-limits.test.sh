@@ -1647,6 +1647,88 @@ test_each_evidence_class_is_told_apart_from_zero() {
   pass "stale, missing, rate-limited, contradictory, ineligible, unchecked and failed readings are each named, and none reads as zero"
 }
 
+# contract_fields <record-json>: only the fields docs/configuration.md "Bridge
+# contract" names, as the Bridge reads them.
+contract_fields() {
+  jq -c '{version, code, checked_at, best_account,
+    rule: (.rule | {home, scope, kind, from, until, next_change, next, holds, line, standing_line, max_age_seconds, key, error}),
+    accounts: [.accounts[] | {id, remaining, resetsAt, observed_at, eligible, evidence}]}' <<< "$1"
+}
+
+test_a_tick_publishes_every_evidence_class_and_only_safe_ids() {
+  local root record bridge id want got
+  new_home publish-classes
+  for root in fresh rate noscope wide broken old signed; do mkdir -p "$H/acct/$root"; done
+  { printf '%s\n' "$H/acct/fresh" "$H/acct/rate" "$H/acct/noscope" "$H/acct/wide" "$H/acct/broken" "$H/acct/old" "$H/acct/signed"
+    printf 'op://Private-Vault/item-one/credential\n'; } > "$H/config/claude-accounts"
+  reading "$H/acct/fresh" 40 "$LATER"
+  rate_limited "$H/acct/rate"
+  reading "$H/acct/noscope" 30 "$LATER"
+  jq '.providers[0].quotaSemantics.effectiveAvailability[0].scope = "model:opus"' "$H/acct/noscope/quota.json" > "$H/q" && mv "$H/q" "$H/acct/noscope/quota.json"
+  reading "$H/acct/wide" 30 "$LATER"
+  jq '.providers[0].quotaSemantics.effectiveAvailability += [.providers[0].quotaSemantics.effectiveAvailability[0] | .effectivePercentRemaining = 40]' \
+    "$H/acct/wide/quota.json" > "$H/q" && mv "$H/q" "$H/acct/wide/quota.json"
+  reading "$H/acct/old" 30 "$LATER"
+  observed "$H/acct/old" $((NOW - 3 * 3600))
+  reading "$H/acct/signed" 40 "$SOON"
+  touch "$H/acct/signed/signed-out"
+  tick "$NOW" || fail "the tick should run"
+  record=$(cat "$H/state/claude-limits.json")
+  want="fresh=fresh:40:true rate=rate-limited:null:true noscope=missing:null:true wide=contradictory:null:true broken=error:null:true old=stale:30:true signed=ineligible:40:false item-one=ineligible:null:false"
+  got=$(jq -r '[.accounts[] | "\(.id)=\(.evidence):\(.remaining):\(.eligible)"] | join(" ")' <<< "$record")
+  assert_equals "$want" "$got" "the tick publishes each class, its percentage only beside the evidence, and each sign-in result"
+  assert_equals "$LATER" "$(jq -r '.accounts[] | select(.id == "fresh") | .resetsAt' <<< "$record")" "a fresh reading publishes its reset"
+  assert_equals "$SOON" "$(jq -r '.accounts[] | select(.id == "signed") | .resetsAt' <<< "$record")" "every reading with a reset publishes it"
+  assert_equals "$(iso $((NOW - 3 * 3600)))" "$(jq -r '.accounts[] | select(.id == "old") | .observed_at' <<< "$record")" "a stale reading publishes when it was taken"
+  assert_equals fresh "$(jq -r .best_account <<< "$record")" "the best account is the fresh one's id"
+  assert_equals ok "$(jq -r .state <<< "$record")" "and the fleet is ok on it"
+  for id in rate noscope wide broken old signed item-one; do
+    assert_equals unknown "$(bridge_picked "$record" "$NOW" "$id")" "the Bridge reads $id as unknown, never as zero or low"
+  done
+  assert_equals room "$(bridge_picked "$record" "$NOW" fresh)" "and the fresh one as a measurement"
+  # The Bridge's fields carry safe ids only: no path, no credential reference,
+  # and the rule is plain values from a fixed set of names.
+  bridge=$(contract_fields "$record")
+  case "$bridge" in *op://* | *Private-Vault* | */* ) fail "a path or a credential reference reached the Bridge's fields: $bridge" ;; esac
+  assert_contains "$record" "op://Private-Vault/item-one/credential" "the home's own account field still names its entry"
+  assert_equals '["error","from","holds","home","key","kind","line","max_age_seconds","next","next_change","scope","standing_line","until","version"]' \
+    "$(jq -c '.rule | keys' <<< "$record")" "the published rule has exactly the documented names"
+  jq -e '.rule | [.[] | select(type == "object" or type == "array")] | length <= 1' <<< "$record" >/dev/null || fail "the rule holds no nested policy but next"
+  jq -e '.rule.key | test("^(standing:[0-9.]+|temporary:[0-9.]+:(yes|no):[0-9TZ:-]+:[0-9TZ:-]+)$")' <<< "$record" >/dev/null || fail "the key is a plain decision key"
+  pass "a tick publishes every evidence class with its reset and sign-in result, the Bridge reads each but fresh as unknown, and its fields carry only safe ids"
+}
+
+# documented <kind>: the names docs/configuration.md "Bridge contract" lists:
+# fields (top level and rule.), account (accounts[] fields) or evidence.
+documented() {
+  awk '/^#### Bridge contract/ { on = 1; next } on && /^#/ { exit } on { print }' "$ROOT/docs/configuration.md" |
+    case "$1" in
+      fields) awk '/^`evidence` is one of:/ { exit } /^- `/ { sub(/:.*/, ""); n = split($0, w, "`"); for (i = 2; i <= n; i += 2) print w[i] }' |
+        grep -v '^accounts\[\]$' | LC_ALL=C sort -u ;;
+      account) sed -n 's/^  - `\([a-z_A-Z]*\)`:.*/\1/p' | LC_ALL=C sort -u ;;
+      evidence) awk '/^`evidence` is one of:/ { e = 1; next } e && /^- `/ { sub(/^- `/, ""); sub(/`.*/, ""); print; next } e && /^$/ && n++ { exit }' | LC_ALL=C sort -u ;;
+    esac
+}
+
+test_the_documented_bridge_contract_is_the_published_record() {
+  local record want got
+  new_home documented
+  exception "$(iso $((NOW + 600)))" "$(iso $((NOW + 4200)))" 1 no
+  reading "$A" 30 "$LATER"
+  reading "$B" 8 "$SOON"
+  tick "$NOW" || fail "the tick should run"
+  record=$(cat "$H/state/claude-limits.json")
+  want=$(documented fields)
+  got=$(jq -r '(["version", "code", "checked_at", "best_account"][] as $k | select(has($k)) | $k),
+    (.rule | keys[] | "rule.\(.)")' <<< "$record" | LC_ALL=C sort -u)
+  assert_equals "$want" "$got" "every documented field is published, and every published rule field is documented"
+  assert_equals "$(documented account)" "$(jq -r '.accounts[0] | keys[] | select(IN("id", "remaining", "resetsAt", "observed_at", "eligible", "evidence"))' <<< "$record" | LC_ALL=C sort -u)" \
+    "each documented account field is on every reading"
+  assert_equals "$(documented evidence)" "$(printf '%s\n' "$FM_CLAUDE_LIMITS_EVIDENCE_JQ" | grep -o '"[a-z-]*" *$\|then "[a-z-]*"\|else "[a-z-]*"' | grep -o '"[a-z-]*"' | tr -d '"' | LC_ALL=C sort -u)" \
+    "the documented evidence classes are the ones the home can publish"
+  pass "the Bridge contract in docs/configuration.md lists exactly the fields and evidence classes the record publishes"
+}
+
 test_an_older_reader_reads_a_new_record_unchanged() {
   local old="$TMP_ROOT/old-reader.sh" scenario t new_answer old_answer stripped line
   git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$old" || fail "the older reader should be in the history"
@@ -1952,7 +2034,7 @@ replay_starts() {
 # tick, a fresh Claude spawn, a relaunch, and the picked account's floor and
 # launch, and checks that they agree with each other and across the homes.
 test_replay_both_sides_of_the_rule_end_in_two_homes() {
-  local home pct t n=0 want starts tick_state wakes old answers='' main_answers=''
+  local home pct t n=0 want starts tick_state wakes old bridge answers='' main_answers=''
   [ -s "$TMP_ROOT/old-reader.sh" ] || git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$TMP_ROOT/old-reader.sh" ||
     fail "the older reader should be in the history"
   for home in main mate; do
@@ -1981,6 +2063,10 @@ test_replay_both_sides_of_the_rule_end_in_two_homes() {
         fi
         assert_equals "$want" "$starts $(replay_moves "$t" floor) $(replay_moves "$t" launch)" \
           "$home home, $pct% at $(iso "$t"): the spawn, the relaunch and the picked account agree"
+        # The Bridge, reading only the published record by its contract, agrees.
+        case "$pct:$want" in old:*) bridge=unknown ;; *:waited*) bridge=low ;; *) bridge=room ;; esac
+        assert_equals "$bridge" "$(bridge_picked "$(cat "$H/home/state/claude-limits.json")" "$t" acct-b)" \
+          "$home home, $pct% at $(iso "$t"): the Bridge's reading of the picked account agrees"
         [ "$pct" = old ] || [ "$tick_state" = "$(case "$want" in waited*) echo low ;; *) echo ok ;; esac)" ] ||
           fail "$home home, $pct% at $(iso "$t"): the tick recorded $tick_state"
         wakes=$(cut -f5 "$H/home/state/.wake-queue" 2>/dev/null)
@@ -2004,7 +2090,7 @@ test_replay_both_sides_of_the_rule_end_in_two_homes() {
     [ "$home" = main ] && n=0 && main_answers=$answers && answers=''
   done
   assert_equals "$main_answers" "$answers" "the two homes give the same answers at the same clock"
-  pass "on both sides of the rule's end, launch, relaunch, the tick and the picked account agree in two homes, and the older reader agrees with each record"
+  pass "on both sides of the rule's end, launch, relaunch, the tick, the picked account and the Bridge's reading agree in two homes, and the older reader agrees with each record"
 }
 
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
@@ -2057,6 +2143,8 @@ test_a_faulty_rule_file_wakes_firstmate_once_per_content
 test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone
 test_the_tick_publishes_the_rule_each_account_and_the_code
 test_each_evidence_class_is_told_apart_from_zero
+test_a_tick_publishes_every_evidence_class_and_only_safe_ids
+test_the_documented_bridge_contract_is_the_published_record
 test_an_older_reader_reads_a_new_record_unchanged
 test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end
 test_the_rollout_rule_ends_on_29_december_at_19_30_utc
