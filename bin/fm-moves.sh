@@ -886,11 +886,21 @@ local_home_state() {  # <home-dir>
   return 1
 }
 
-# Another home's state/moves.json, read only, or 1 when it is missing or not a
-# moves record.
+# Another home's state/moves.json, read only. Returns 2 when there is none,
+# and 1 when it cannot be read: empty, not JSON, not version 1 with a moves
+# list, or a reservations section that is not a map of entries each carrying
+# rev and seq (when present) as numbers and builder, builder_key, task, repo
+# and state as strings. An absent (or null) reservations section is no
+# reservations, and unknown extra fields are allowed, so the version before
+# can still rewrite the file. Every caller that gates a start or a change
+# treats 1 as a refusal.
 read_other() {  # <state-dir>
   local f="$1/moves.json"
-  [ -s "$f" ] && jq -e '.v == 1 and (.moves | type == "array")' "$f" >/dev/null 2>&1 && cat "$f"
+  [ -e "$f" ] || return 2
+  [ -s "$f" ] && jq -e '.v == 1 and (.moves | type == "array")
+    and (.reservations == null or (.reservations | type == "object" and all(.[];
+      type == "object" and (.rev | type == "number") and (.seq == null or (.seq | type == "number"))
+      and all(.builder, .builder_key, .task, .repo, .state; type == "string"))))' "$f" >/dev/null 2>&1 && cat "$f"
 }
 
 # The physical state directories of the local Firstmate homes reachable from
