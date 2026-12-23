@@ -185,4 +185,4 @@ Decisions that differ from the plan, with reasons:
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
 - Session 2 (build item 1, claude-opus-5-5): item 1 passes.
 
-Last good commit: the plan commit.
+Last good commit: 239c6332 (item 1).
