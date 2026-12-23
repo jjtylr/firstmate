@@ -3158,7 +3158,7 @@ test_unproven_links_block_only_their_build() {
 # blocks until firstmate hands it over.
 test_review_counts_only_for_its_build_head_and_reviewer() {
   local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant
-  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge launch-failed legacy legacy-unwritable legacy-failed-launch; do
+  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge clean-head clean-no-head launch-failed legacy legacy-unwritable legacy-failed-launch; do
     case_dir=$(review_link_case "review-counts-$variant")
     head=$(cat "$case_dir/github-head")
     printf 'No findings.\n' > "$case_dir/findings.md"
@@ -3212,6 +3212,22 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         else
           expect_code 0 "$rc" "$variant: a merge of the base branch alone after a clean round goes ahead: $(cat "$case_dir/merge.err")"
         fi ;;
+      clean-head|clean-no-head)
+        # A clean last round at the pull request's own head merges; the same
+        # round with no head it read recorded is Blocked (one fact differs).
+        review_round_line "$case_dir" rev-1@s1 1
+        if [ "$variant" = clean-no-head ]; then
+          jq -c '.head = null' "$case_dir/home/data/review-links.jsonl" > "$case_dir/links.tmp"
+          mv "$case_dir/links.tmp" "$case_dir/home/data/review-links.jsonl"
+        fi
+        fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+        fix_merge "$case_dir" 301
+        if [ "$variant" = clean-head ]; then
+          expect_code 0 "$rc" "$variant: a clean round at the head merges: $(cat "$case_dir/merge.err")"
+        else
+          expect_code 1 "$rc" "$variant: a clean round with no reviewed head is Blocked"
+          assert_grep 'was clean, but no head it read is recorded' "$case_dir/merge.err" "$variant: the refusal says why"
+        fi ;;
       launch-failed)
         # A launch that failed, linked missing, reviewed nothing; the retried
         # review is proven and handed over.
@@ -3231,7 +3247,11 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         assert_equals 1 "$(jq -sc '[.[] | select(.legacy == true)] | length' "$case_dir/home/data/review-links.jsonl")" "$variant: it is given one link line"
         out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-old 2>&1) || fail "$variant: the handover failed: $out"
         fix_merge "$case_dir" 301
-        expect_code 0 "$rc" "$variant: handed over by firstmate, it counts: $(cat "$case_dir/merge.err")" ;;
+        # Handed over by firstmate, its link counts; but the head it read is
+        # unknown, so its clean round cannot stand for the pull request's head.
+        expect_code 1 "$rc" "$variant: a clean legacy round with no head it read does not open the merge"
+        assert_no_grep 'link missing' "$case_dir/merge.err" "$variant: its link is no longer what blocks"
+        assert_grep 'was clean, but no head it read is recorded' "$case_dir/merge.err" "$variant: its unknown head is" ;;
       legacy-unwritable)
         # The same, but its link line cannot be written: it still blocks.
         fm_write_meta "$case_dir/state/rev-old.meta" window=fm-rev-old "worktree=$case_dir/wt" kind=scout harness=pi model=gpt-6.2 \
@@ -7230,6 +7250,8 @@ test_review_counts_only_for_its_build_head_and_reviewer
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head
+test_fix_check_hashes_what_it_judged
+test_handover_lifts_a_hold_only_on_a_clear_verdict
 test_new_scope_widens_the_check
 test_a_required_review_widens_the_check
 test_new_paths_keep_stops_levels_and_gates

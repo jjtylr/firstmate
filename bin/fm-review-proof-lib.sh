@@ -413,7 +413,8 @@ _fm_rp_relink() {
 #     on) is no longer distinct from the build;
 #   - a last handed-over round that was clean (nothing to fix) at a head the
 #     pull request has since moved past with anything but clean merges of
-#     its base branch (_fm_rp_only_base_merges);
+#     its base branch (_fm_rp_only_base_merges), or with no head it read
+#     recorded at all;
 #   - a review worker of this home whose task record names the build or its
 #     pull request (review_of_task=, review_of=) but has no link line: one
 #     that started before reviews were linked. It gets a link line,
@@ -482,7 +483,9 @@ fm_review_proof_problems() {
   if [ -n "$latest" ] && [ "$(jq -r '.findings.to_fix' <<< "$latest")" = 0 ] && [ -n "$pr" ]; then
     lhead=$(jq -r '.findings.head // .head // ""' <<< "$latest")
     attempt=$(jq -r .attempt <<< "$latest")
-    if [ -n "$lhead" ]; then
+    if [ -z "$lhead" ]; then
+      out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean, but no head it read is recorded, so nothing shows it read the pull request's head; hand over a review of that head"$'\n'
+    else
       if ! forge=$(_fm_rp_forge_head "$pr"); then
         out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): the pull request's head could not be read to compare with the head ${lhead:0:12} its clean round read"$'\n'
       else
