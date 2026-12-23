@@ -746,6 +746,14 @@ fm_rr_admit() {  # <home> <job> claim|spawn ...
       echo "error: review request $key is for $(fm_rr_f "$rec" reviewer), not this home" >&2
       return 1
     }
+    # A keyed start reviews the request's own pull request: a Review of: that
+    # names another one would use this claim to start an unadmitted reviewer.
+    if [ -n "$url" ]; then
+      if ! fm_pr_url_parse "$url" || [ "$FM_PR_URL" != "$(fm_rr_f "$rec" pr_url)" ]; then
+        echo "error: the reviewer reviews $url, but review request $key is for $(fm_rr_f "$rec" pr_url); start it with the request's own pull request" >&2
+        return 1
+      fi
+    fi
     occ=$(fm_rr_f "$rec" occurrence)
     fm_rr_admit_lock "$home" || { echo "error: the review admission lock is busy; try again" >&2; return 1; }
     if ! fm_rr_recheck "$main" "$rec"; then
@@ -891,7 +899,8 @@ fm_rr_admit_request() {  # <home> <job> claim|spawn|spawn-url <key> <record> <re
 }
 
 # The check a new job's spawn runs. A brief line "Review request: <key>" must
-# be the job's own claim; a "Review of:" naming a pull request (by URL, or by a
+# be the job's own claim, and a "Review of:" beside it must name that
+# request's pull request; a "Review of:" naming a pull request (by URL, or by a
 # task id whose record names it) on a route this home reviews is admitted by
 # the same decision, which adopts an open, unclaimed request for that head as
 # this job's claim or refuses a second reviewer. Nothing is checked or written

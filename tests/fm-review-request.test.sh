@@ -408,6 +408,11 @@ Review request: $key") && fail "a reviewer started without a claim: $out"
   out=$(spawn_review "$c" rqrv-two "Review of: $PR7
 Review request: $key") && fail "a job without the claim started: $out"
   assert_contains "$out" "claimed by rqrv-one" "spawn names the holder"
+  # The claim cannot start a reviewer for another pull request.
+  out=$(spawn_review "$c" rqrv-one "Review of: https://github.com/acme/app/pull/8
+Review request: $key") && fail "a claim for one pull request started a reviewer for another: $out"
+  assert_contains "$out" "is for $PR7" "spawn names the request's own pull request"
+  [ ! -f "$c/rv/state/rqrv-one.meta" ] || fail "the reviewer for the other pull request has a record"
   out=$(spawn_review "$c" rqrv-one "Review of: $PR7
 Review request: $key") || fail "the claimed reviewer did not start: $out"
   [ -f "$c/rv/state/rqrv-one.meta" ] || fail "the claimed reviewer has no record"

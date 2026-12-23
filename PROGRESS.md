@@ -139,7 +139,7 @@ Findings 1 to 10 are tangled (one rework of the readiness check, the admission o
 ## Review round 1 fix check
 
 - [x] F1.1. readiness accepts only a guard that waits for the mark or fails on it; an absent guard or one failing with no mark is skipped and shown
-- [ ] F1.2. a keyed reviewer start must name the request's own pull request
+- [x] F1.2. a keyed reviewer start must name the request's own pull request
 - [ ] F1.3. a stop notice that fails on the pass that reopens the same head stays owed
 - [ ] F1.4. the withdrawal and send prepass keeps within the scan's budget
 - [ ] F1.5. a failed forge read clears the shown verdict
