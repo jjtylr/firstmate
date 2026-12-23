@@ -3236,27 +3236,60 @@ fix_check_held_pid() {
   sed -n 's/^pid=//p' "$1/state/task-x1.fix-check"
 }
 
+# sha256_of <file>
+sha256_of() { shasum -a 256 "$1" | awk '{ print $1 }'; }
+
+# A restart at each boundary of one check: while the checker runs (its answer
+# never recorded, or recorded before it was saved), between its link and its
+# review.started record, and after its verdict was recorded but before the
+# outcome was saved. Each is the same attempt, judged once, with one
+# review.started and one review.findings, and an answer file put there any
+# other way is never taken.
 test_fix_check_once_per_head() {
-  local case_dir pid rc out
-  for variant in rerun adopt; do
+  local case_dir pid rc out variant n
+  for variant in rerun planted answered unstarted unsaved; do
     case_dir=$(fix_case "fix-restart-$variant" conversation "$FIX_PASS" "$FIX_PASS")
     : > "$case_dir/home/config/fleet-ledger"
     fix_push "$case_dir" 'count each piece once'
-    touch "$case_dir/answers/1.hold"
-    fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
-    pid=$(fix_check_held_pid "$case_dir")
-    # The machine restarts: the check's owner dies mid-check.
-    kill -9 "$pid" 2>/dev/null || true
-    wait 2>/dev/null || true
-    rm -f "$case_dir/answers/1.hold"
-    grep -qx 'state=running' "$case_dir/state/task-x1.fix-check" || fail "$variant: the cut-short check is not left running"
-    [ "$variant" != adopt ] || printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
+    case "$variant" in
+      rerun|planted|answered)
+        touch "$case_dir/answers/1.hold"
+        fix_runner "$case_dir" fix-check task-x1 > "$case_dir/first.out" 2>&1 &
+        pid=$(fix_check_held_pid "$case_dir")
+        # The machine restarts: the check's owner dies mid-check.
+        kill -9 "$pid" 2>/dev/null || true
+        wait 2>/dev/null || true
+        rm -f "$case_dir/answers/1.hold"
+        grep -qx 'state=running' "$case_dir/state/task-x1.fix-check" || fail "$variant: the cut-short check is not left running"
+        if [ "$variant" = planted ]; then
+          # A whole, passing answer that firstmate never recorded.
+          printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
+        elif [ "$variant" = answered ]; then
+          # The answer was recorded, then saved, and the restart came before its verdict.
+          printf '%s\n' "$FIX_PASS" > "$case_dir/home/data/task-x1/fix-check/1.answer.md"
+          jq -cn --arg s "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.answer.md")" \
+            --arg p "$(sha256_of "$case_dir/home/data/task-x1/fix-check/1.prompt.md")" \
+            '{v: 1, at: 2, attempt: "task-x1:fix-check:1", event: "answered", sum: $s, prompt_sum: $p}' >> "$case_dir/home/data/review-links.jsonl"
+        fi ;;
+      unstarted)
+        # The link was written, and the restart came before review.started.
+        jq -cn --arg head "$(git -C "$case_dir/wt" rev-parse HEAD)" '
+          {v: 1, at: 1, attempt: "task-x1:fix-check:1", kind: "fix-check", reviewer: {task: null, harness: "pi", model: "openai-codex/gpt-6.2-sol"},
+           builder: "task-x1", candidates: ["task-x1"], spec: "acme/widgets#77", pr: "https://github.com/example/repo/pull/301",
+           head: $head, round: 2, link: "proven", why: null}' >> "$case_dir/home/data/review-links.jsonl"
+        printf 'state=running\npid=999999\nattempt=gone\n' >> "$case_dir/state/task-x1.fix-check" ;;
+      unsaved)
+        # The verdict was recorded, and the restart came before the outcome.
+        fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'unsaved: the first check did not pass'
+        sed -i.bak -e 's/^state=.*/state=running/' -e 's/^pass_head=.*/pass_head=/' -e 's/^head=.*/head=/' -e 's/^pid=.*/pid=999999/' \
+          "$case_dir/state/task-x1.fix-check" ;;
+    esac
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the check after the restart did not pass: $out"
-    if [ "$variant" = adopt ]; then
-      assert_equals 1 "$(cat "$case_dir/answers.n")" "adopt: the answer left behind is used, the reviewer is not asked again"
-    else
-      assert_equals 2 "$(cat "$case_dir/answers.n")" "rerun: with no answer left, the reviewer is asked once more"
-    fi
+    case "$variant" in
+      answered|unsaved) n=1 ;;
+      *) n=$([ "$variant" = unstarted ] && echo 1 || echo 2) ;;
+    esac
+    assert_equals "$n" "$(cat "$case_dir/answers.n")" "$variant: the reviewer was asked $n time(s)"
     assert_equals '["task-x1:fix-check:1"]' \
       "$(jq -sc '[.[] | select(.event == null) | .attempt]' "$case_dir/home/data/review-links.jsonl")" "$variant: the restart is the same attempt"
     assert_equals '[["review.started","task-x1:fix-check:1"],["review.findings","task-x1:fix-check:1"]]' \
@@ -3267,7 +3300,7 @@ test_fix_check_once_per_head() {
     fix_merge "$case_dir" 301
     expect_code 0 "$rc" "$variant: the merge goes ahead at the checked head: $(cat "$case_dir/merge.err")"
   done
-  pass "a fix check a restart cut short is taken up as the same attempt, and a head is judged once"
+  pass "a fix check a restart cut short is the same attempt, judged once, uses only an answer firstmate recorded, and writes each ledger record once"
 }
 
 test_new_scope_widens_the_check() {

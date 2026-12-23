@@ -92,9 +92,16 @@
 # ONE CHECK PER HEAD. A head is judged once: a pass holds for its head, and a
 # head the check failed at needs new fixes first. A check a restart cut short
 # (its attempt linked at this head, with no verdict recorded) is taken up as
-# the same attempt: a whole answer it left is used without asking again, and
-# else the reviewer is asked once more. A check that ends without a verdict
-# records that on its attempt, so the next is a new one.
+# the same attempt. Its answer is used without asking again only when the
+# attempt's "answered" line, written before the answer was saved, holds the
+# answer's sha256 and the sha256 of the prompt it answers, and both still
+# match; any other answer file, however well formed, is ignored and the
+# reviewer is asked once more. A check whose verdict was recorded but whose
+# outcome a restart cut off is finished from that verdict, its answer and
+# prompt matching the sums its findings line holds, without judging the head
+# again. The attempt's review.started record is written once, also when a
+# restart fell between its link and that record. A check that ends without a
+# verdict records that on its attempt, so the next is a new one.
 #
 # SCOPE. The prompt names the paths the findings name (_fm_fc_named_paths).
 # When they name any and the fixes change files none of them covers, those
@@ -713,11 +720,19 @@ fm_fix_check_run() {
   # One check per head ("ONE CHECK PER HEAD" above): the latest check of this
   # round at this head whose verdict was never recorded is taken up again as
   # the same attempt, and its answer, when it has a whole one, is used as it is.
-  local prior adopt=0
-  prior=$(fm_review_links_view "$data" | jq -r --arg b "$id" --argjson r "$round" --arg h "$head" '
-    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .head == $h)] | last
-    | select(. != null and .findings == null) | .attempt' 2>/dev/null) || prior=
-  case "${prior##*:fix-check:}" in '' | *[!0-9]*) prior= ;; *) n=${prior##*:fix-check:} ;; esac
+  # A check whose verdict was recorded but whose outcome a restart cut off is
+  # finished from that verdict, never judged again.
+  local prior='' prior_json adopt=0 reconcile=0
+  prior_json=$(fm_review_links_view "$data" | jq -c --arg b "$id" --argjson r "$round" --arg h "$head" '
+    [.[] | select(.kind == "fix-check" and .builder == $b and .round == $r and .head == $h)] | last // empty' 2>/dev/null) || prior_json=
+  if [ -n "$prior_json" ]; then
+    if [ "$(jq -r '.findings == null' <<< "$prior_json")" = true ]; then
+      prior=$(jq -r .attempt <<< "$prior_json")
+    elif [ "$(jq -r '.findings.error == null' <<< "$prior_json")" = true ]; then
+      prior=$(jq -r .attempt <<< "$prior_json") reconcile=1
+    fi
+  fi
+  case "${prior##*:fix-check:}" in '' | *[!0-9]*) prior= reconcile=0 ;; *) n=${prior##*:fix-check:} ;; esac
   prompt=$dir/$n.prompt.md
   # The paths the findings name, and what the fixes changed outside them:
   # that new scope is judged in the same check.
@@ -742,10 +757,13 @@ fm_fix_check_run() {
     "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"
     return 1
   fi
-  # A check taken up again after a restart is already started.
-  [ "$fc_new" = exists ] || _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
-    --link proven --harness "$ph" ${pm:+--model "$pm"}
-  if [ -n "$prior" ] && FM_FC_LAST=$last _fm_fc_answer "$findings" "$dir/$n.answer.md" "$scope" >/dev/null 2>&1; then adopt=1; fi
+  # Its review.started record, once: also for a check a restart cut off
+  # between its link and that record.
+  if [ "$(fm_review_links_view "$data" | jq -r --arg a "$fc_attempt" '[.[] | select(.attempt == $a)] | last | .started // ""')" = "" ]; then
+    _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
+      --link proven --harness "$ph" ${pm:+--model "$pm"}
+    fm_review_link_append "$state" "$data" "$fc_attempt" '{}' started >/dev/null 2>&1 || true
+  fi
   {
     printf 'You are checking, once, whether the fixes for some review findings really fix them.\n'
     printf 'A review of a pull request found the critical problems below, and the builder then pushed fixes.\n'
@@ -779,13 +797,40 @@ fm_fix_check_run() {
     fi
   } > "$prompt"
   rm -f "$diff"
-  if [ "$adopt" = 1 ]; then
-    rc=0
+  # An answer is used again only when firstmate recorded its sum, and the sum
+  # of the prompt it answers, before saving it, and both still match: an
+  # answer file put there any other way is never taken.
+  local psum asum tmp_answer recorded
+  psum=$(_fm_rp_sha256 "$prompt")
+  if [ "$reconcile" = 1 ]; then
+    recorded=$(jq -c '.findings' <<< "$prior_json")
+  elif [ -n "$prior" ]; then
+    recorded=$(jq -c '.answered // empty' <<< "$prior_json")
   else
+    recorded=
+  fi
+  if [ -n "$recorded" ] && [ -f "$dir/$n.answer.md" ] && [ "$(jq -r '.sum // ""' <<< "$recorded")" = "$(_fm_rp_sha256 "$dir/$n.answer.md")" ] \
+    && [ "$(jq -r '.prompt_sum // ""' <<< "$recorded")" = "$psum" ]; then
+    adopt=1
+    rc=0
+  elif [ "$reconcile" = 1 ]; then
+    _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "its recorded verdict's answer or prompt no longer matches what was recorded"
+    "${finish[@]}" _fm_fc_error "$state" "$id" "check $n's recorded verdict at $head was cut off before its outcome was saved, and its answer or prompt no longer matches what firstmate recorded; run the check again"
+    return 1
+  fi
+  if [ "$adopt" != 1 ]; then
     _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
       || { _fm_fc_attempt_error "$state" "$data" "$fc_attempt" "$round" "$head" "$FM_SR_CHECK_WHY"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
     answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
-    printf '%s\n' "$answer" > "$dir/$n.answer.md"
+    tmp_answer=$(mktemp "$dir/.answer.XXXXXX") || { "${finish[@]}" _fm_fc_error "$state" "$id" 'no temporary file for the answer'; return 1; }
+    printf '%s\n' "$answer" > "$tmp_answer"
+    asum=$(_fm_rp_sha256 "$tmp_answer")
+    if ! fm_review_link_append "$state" "$data" "$fc_attempt" "$(jq -cn --arg s "$asum" --arg p "$psum" '{sum: $s, prompt_sum: $p}')" answered >/dev/null \
+      || ! mv -f "$tmp_answer" "$dir/$n.answer.md"; then
+      rm -f "$tmp_answer"
+      "${finish[@]}" _fm_fc_error "$state" "$id" "check $n's answer could not be recorded"
+      return 1
+    fi
   fi
   if [ -n "$link" ]; then
     {
@@ -802,7 +847,12 @@ fm_fix_check_run() {
   verdict=${parsed%%$'\n'*}
   open=${parsed#*$'\n'}
   [ "$verdict" != pass ] || open=
-  _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
+  if [ "$reconcile" = 1 ]; then
+    [ "$(jq -r '.recorded // ""' <<< "$prior_json")" != "" ] \
+      || _fm_fc_findings_ledger "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
+  else
+    _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum"
+  fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
@@ -861,14 +911,18 @@ _fm_fc_answer() {
 }
 
 # _fm_fc_findings <state> <data> <id> <attempt> <round> <head> <still-open>
-# <checked>: one check's verdict as its attempt's findings line and one
+# <checked> [prompt-sum]: one check's verdict as its attempt's findings line and one
 # review.findings record of kind fix-check.
 _fm_fc_findings() {
   fm_review_link_append "$1" "$2" "$4" \
-    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" \
-      '{round: $round, to_fix: $k, head: $head, sum: $sum}')" findings >/dev/null \
+    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" --arg psum "${9:-}" \
+      '{round: $round, to_fix: $k, head: $head, sum: $sum} + (if $psum == "" then {} else {prompt_sum: $psum} end)')" findings >/dev/null \
     || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
+  _fm_fc_findings_ledger "$@"
+}
+_fm_fc_findings_ledger() {  # as _fm_fc_findings: its review.findings record, then "recorded"
   _fm_sr_ledger "$1" review_findings "$3" "$5" "$7" 0 0 --kind fix-check --attempt "$4" --head "$6" --critical "$8"
+  fm_review_link_append "$1" "$2" "$4" '{}' recorded >/dev/null 2>&1 || true
 }
 
 _fm_fc_pass() {  # <state> <data> <id> <head>

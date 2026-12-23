@@ -5181,15 +5181,21 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   fi
   # A fresh review is linked to the build it judges before it starts
   # (bin/fm-review-proof-lib.sh); the reviewer is told what it was linked to.
+  # No review starts without its link: one that cannot be resolved or
+  # recorded is refused before anything is launched.
   REVIEW_LINK=
   REVIEW_LINK_LINE=
-  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && command -v jq >/dev/null 2>&1; then
-    REVIEW_LINK=$(fm_review_link_resolve "$STATE" "$DATA" review "$REVIEW_OF" "$ID" "$HARNESS" "${MODEL:-}" "${SPEC:-}" 2>/dev/null) || REVIEW_LINK=
-    if [ -n "$REVIEW_LINK" ]; then
-      REVIEW_LINK_LINE=$(jq -r 'if .link == "proven" then
-          "Review link: this review is of build task \(.builder), pull request \(.pr), at head \(.head), review round \(.round // "?"). Review that head."
-        else "Review link: firstmate could not link this review to one build (\(.link): \(.why // "")); review what your instructions name, and say in your report which commit you read." end' <<< "$REVIEW_LINK") || REVIEW_LINK_LINE=
-    fi
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ]; then
+    command -v jq >/dev/null 2>&1 || { echo "error: review $ID needs jq to be linked to the build it judges (bin/fm-review-proof-lib.sh); refusing to launch it unlinked" >&2; exit 1; }
+    REVIEW_LINK=$(fm_review_link_resolve "$STATE" "$DATA" review "$REVIEW_OF" "$ID" "$HARNESS" "${MODEL:-}" "${SPEC:-}" 2>/dev/null) \
+      && REVIEW_LINK=$(jq -ce '. + {instructed: (.head != null)}' <<< "$REVIEW_LINK" 2>/dev/null) \
+      || { echo "error: review $ID could not be linked to the build it judges ($REVIEW_OF); refusing to launch it unlinked" >&2; exit 1; }
+    # The head is named whenever it is known, so the reviewer was told which
+    # commit to read even when its build could not be proven yet.
+    REVIEW_LINK_LINE=$(jq -r 'if .link == "proven" then
+        "Review link: this review is of build task \(.builder), pull request \(.pr), at head \(.head), review round \(.round // "?"). Review that head."
+      elif .head != null then "Review link: firstmate could not link this review to one build yet (\(.link): \(.why // "")); review commit \(.head), and say in your report which commit you read."
+      else "Review link: firstmate could not link this review to one build (\(.link): \(.why // "")); review what your instructions name, and say in your report which commit you read." end' <<< "$REVIEW_LINK") || REVIEW_LINK_LINE=
   fi
   {
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
@@ -9465,7 +9471,8 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
   if spawn_link_out=$(fm_review_link_append "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK"); then
     [ "$spawn_link_out" = exists ] || SPAWN_REVIEW_LINK_NEW=1
   else
-    echo "warning: could not record review $ID's link in $DATA/review-links.jsonl" >&2
+    echo "error: could not record review $ID's link in $DATA/review-links.jsonl; refusing to launch it unlinked" >&2
+    exit 1
   fi
 fi
 if [ "$BACKEND" = bridge ]; then
@@ -9861,11 +9868,36 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
 fi
 
 # An unproven review link, recorded before the launch, wakes firstmate and
-# tells the spec's architect, and the review still goes ahead.
-if [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ] && [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
-  fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
-  fm_review_link_hold_named "$STATE" "$REVIEW_LINK" || true
-  echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
+# tells the spec's architect, and the review still goes ahead. Either way the
+# builds it names are held at once, so a rollback before their merge check
+# still refuses them until the link is proven and the findings handed over.
+if [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ]; then
+  if [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
+    fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
+    fm_review_link_hold_named "$STATE" "$REVIEW_LINK" || true
+    echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
+  else
+    fm_review_link_hold_named "$STATE" "$REVIEW_LINK" "review $ID's findings are not yet handed over" || true
+  fi
+fi
+# A relaunched review keeps its link: a new harness or model is added to it,
+# and a review.started record a restart cut off is written now.
+SPAWN_REVIEW_ATTEMPT=
+if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ] && command -v jq >/dev/null 2>&1; then
+  spawn_review_prior=$(fm_review_links_view "$DATA" | jq -c --arg t "$ID" '[.[] | select(.kind == "review" and .reviewer.task == $t and .launch_failed == null)] | last // empty' 2>/dev/null) || spawn_review_prior=
+  if [ -n "$spawn_review_prior" ]; then
+    SPAWN_REVIEW_ATTEMPT=$(jq -r .attempt <<< "$spawn_review_prior")
+    spawn_review_was=$(jq -r '[.reviewer] + (.profiles // []) | last | "\(.harness // "")\t\(.model // "")"' <<< "$spawn_review_prior")
+    spawn_review_model=${MODEL:-}
+    [ "$spawn_review_model" != default ] || spawn_review_model=
+    if [ "$spawn_review_was" != "$HARNESS"$'\t'"$spawn_review_model" ]; then
+      fm_review_link_append "$STATE" "$DATA" "$SPAWN_REVIEW_ATTEMPT" \
+        "$(jq -cn --arg h "$HARNESS" --arg m "$spawn_review_model" '{harness: $h, model: (if $m == "" then null else $m end)}')" profile >/dev/null \
+        || echo "warning: could not record review $ID's new harness or model in $DATA/review-links.jsonl" >&2
+    fi
+  fi
+elif [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ]; then
+  SPAWN_REVIEW_ATTEMPT="$ID@$SPAWN_GEN"
 fi
 
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
@@ -9882,39 +9914,17 @@ if [ -e "$CONFIG/fleet-ledger" ]; then
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" relaunched "$ID" "$HARNESS" "$MODEL" "$spawn_ledger_via" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
   else
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
-    # A fresh worker whose instructions carry "Review of:" starts a review
-    # round: one more than the rounds already handed to the reviewed task
-    # (data/<task>/review-<n>.md), when this home holds that task.
-    if [ -n "${REVIEW_OF:-}" ]; then
-      spawn_review_pr=-
-      spawn_review_round=-
-      spawn_review_of=${REVIEW_OF_TASK:--}
-      spawn_review_opts=()
-      case "$REVIEW_OF" in *://*) spawn_review_pr=$REVIEW_OF ;; esac
-      if [ -n "$REVIEW_OF_TASK" ]; then
-        [ "$spawn_review_pr" != - ] || spawn_review_pr=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" pr 2>/dev/null) || spawn_review_pr=-
-        spawn_review_round=1
-        for spawn_review_file in "$DATA/$REVIEW_OF_TASK"/review-[0-9]*.md; do
-          [ ! -f "$spawn_review_file" ] || spawn_review_round=$((spawn_review_round + 1))
-        done
-      fi
-      # A proven link names the build, pull request and round even when the
-      # build had not recorded its pull request (bin/fm-review-proof-lib.sh).
-      if [ -n "$REVIEW_LINK" ]; then
-        spawn_review_opts=(--kind review --attempt "$ID@$SPAWN_GEN" --link "$(jq -r .link <<< "$REVIEW_LINK")" --harness "$HARNESS")
-        [ -z "${MODEL:-}" ] || [ "$MODEL" = default ] || spawn_review_opts+=(--model "$MODEL")
-        spawn_review_head=$(jq -r '.head // ""' <<< "$REVIEW_LINK")
-        [ -z "$spawn_review_head" ] || spawn_review_opts+=(--head "$spawn_review_head")
-        if [ "$(jq -r .link <<< "$REVIEW_LINK")" = proven ]; then
-          spawn_review_of=$(jq -r .builder <<< "$REVIEW_LINK")
-          spawn_review_pr=$(jq -r '.pr // "-"' <<< "$REVIEW_LINK")
-          spawn_review_round=$(jq -r '.round // "-"' <<< "$REVIEW_LINK")
-        fi
-      fi
-      FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" review_started "$ID" \
-        "$spawn_review_of" "${spawn_review_pr:--}" "$spawn_review_round" ${spawn_review_opts[@]+"${spawn_review_opts[@]}"} || true
-    fi
   fi
+fi
+# A review's review.started ledger record, from its link line, once: at its
+# launch, or at a relaunch when a restart cut it off (bin/fm-review-proof-lib.sh
+# "started"). A fresh worker whose instructions carry "Review of:" opens the
+# round one more than the rounds already handed to the reviewed task.
+if [ -n "$SPAWN_REVIEW_ATTEMPT" ]; then
+  spawn_review_pr=-
+  case "${REVIEW_OF:-}" in *://*) spawn_review_pr=$REVIEW_OF ;; esac
+  fm_review_link_started "$CONFIG" "$STATE" "$DATA" "$SPAWN_REVIEW_ATTEMPT" "${REVIEW_OF_TASK:--}" "$spawn_review_pr" \
+    || echo "warning: could not record that review $ID has started" >&2
 fi
 # Per-dispatch record (docs/configuration.md "Dispatch record"): every ship or
 # scout launch and relaunch, whatever the override. A failure changes nothing.

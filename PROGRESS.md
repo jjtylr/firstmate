@@ -24,7 +24,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 Findings: the task's private `review-1.md` (19, numbered as there).
 
 - [x] R1.1. Accepted authenticates the architect's decision
-- [ ] R1.2. A restarted check adopts only its own answer
+- [x] R1.2. A restarted check adopts only its own answer
 - [ ] R1.3. Fixed is bound to the scope the checker saw
 - [ ] R1.4. Every refusal reaches the version before
 - [ ] R1.5. A review counts only for its PR, head and reviewer
@@ -32,7 +32,7 @@ Findings: the task's private `review-1.md` (19, numbered as there).
 - [ ] R1.7. A failed launch cannot block a sound build
 - [ ] R1.8. Unique, verified reviewer, build and head
 - [ ] R1.9. Every review joins one delivered list
-- [ ] R1.10. Restart-safe starts, rows and outcomes
+- [x] R1.10. Restart-safe starts, rows and outcomes
 - [ ] R1.11. Widening covers newly required reviews
 - [x] R1.12. Escalation delivery is retried and reconciled
 - [x] R1.13. Authenticated architect route
@@ -46,6 +46,8 @@ Findings: the task's private `review-1.md` (19, numbered as there).
 How each was fixed (session 5):
 
 - R1.1, R1.13 and R1.12 together (one route): the escalation goes as a Bridge question with firstmate's own id, and its receipt is the Bridge's number for it (`asked=<id>@<to>#<n>`). `fix-ruling` reads the architect's answer from the Bridge itself (new read-only `bin/fm-bridge-chat.py question <n>`, GET `/api/mail/questions/<n>`, the same Bridge `fm-bridge-chat.py` already reads), needs the question put to `By:`, the reply from `By:`, and the reply naming each accepted finding (and the part's words), and stores the reply's id and sha256; the merge check reads the Bridge again and needs the same reply, so an unreadable Bridge or a changed answer is Blocked. The forge-host denylist is gone: the link's host proves nothing either way, so a write-up on the spec's issue is fine. A failed or cut-off send is retried with the same question id (the Bridge takes an id once) up to five tries; `fm-session-runner.sh escalate <task>` sends it at once; an undelivered link note is sent again at each refusal, and the refusal says which notes arrived. Reason for reading the Bridge rather than the inbox note the reply also arrives as: every file in the home is writable by the same user, the Bridge is not. Tests: `test_merge_shows_fixed_accepted_or_blocked` (waiting answer, builder's answer, answer not naming the finding, changed answer, unreadable Bridge, forge write-up accepted), `test_two_failures_escalate_once` (failed then delivered, restart after the Bridge took it, lost answer; one question asked), `test_unproven_links_block_only_their_build` (an undelivered note sent at the next refusal).
+- R1.2 and R1.10 together (both are restart boundaries of one check): an answer is first written to a private file, its sha256 and the prompt's sha256 go into an `answered` line, and only then is it saved; a restarted attempt uses a saved answer only when both sums still match, so a planted, well-formed answer is ignored and the reviewer asked again. A verdict recorded but whose outcome was cut off is finished from that verdict (its answer and prompt matching the findings line), never judged again. `started` and `recorded` lines mark that the attempt's `review.started` and `review.findings` ledger records were written, and a resumed check or a relaunched review (`fm_review_link_started`) writes a missing one once. The verdict now also checks the prompt's sum. Tests: `test_fix_check_once_per_head` (rerun, planted, answered, unstarted, unsaved) and `test_review_is_linked_to_its_build_before_it_starts` (a relaunch writes the missing `review.started` once).
+
 
 ## What exists today
 

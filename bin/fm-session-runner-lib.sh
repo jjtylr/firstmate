@@ -3634,6 +3634,12 @@ PR: $pr}"
   else
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" --critical "$critical"
   fi
+  # The hold a review put on this build at its launch is lifted once nothing
+  # keeps the build back (bin/fm-review-proof-lib.sh "THE HOLD").
+  if [ -n "$(sed -n 's/^proof_hold=//p' "$state/$id.fix-check" 2>/dev/null)" ] \
+    && fm_review_proof_problems "$state" "$data" "$id" "$(fm_meta_get "$meta" pr)" >/dev/null 2>&1; then
+    fm_review_proof_release "$state" "$id" || echo "warning: could not lift $id's review hold" >&2
+  fi
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"

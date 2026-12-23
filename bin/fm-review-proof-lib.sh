@@ -46,8 +46,19 @@
 #               a line without it is about the link), to, sent (0 or 1).
 #   "launch-failed" the spawn that wrote the first line failed before its
 #               worker was committed: status. Such an attempt reviewed
-#               nothing, so no handover is asked of it, but an unproven link
-#               still blocks.
+#               nothing, so it neither blocks nor is asked for a handover.
+#   "started"   its review.started ledger record was written (or the ledger
+#               is off); an attempt without it gets the record at its next
+#               relaunch or resumed check, so a restart between the launch and
+#               the record loses nothing and writes nothing twice.
+#   "recorded"  a fix check's review.findings ledger record was written after
+#               its findings line.
+#   "answered"  a fix check's answer, before it was saved: sum, the sha256
+#               of the answer, and prompt_sum, of the prompt it answers. A
+#               check a restart cut short uses a saved answer only when both
+#               still match.
+#   "profile"   a relaunched review now runs on another harness or model:
+#               harness, model. Each must be distinct from the build too.
 # The version before never opens this file.
 #
 # PROOF. A link is proven only from firstmate's own records and the forge: the
@@ -272,9 +283,13 @@ fm_review_links_view() {
         elif .by[$l.attempt] == null then .
         elif $l.event == "relinked" then
           .by[$l.attempt] += ($l | {builder, candidates, spec, pr, round, link, why}) | .by[$l.attempt].relinked = $l.at
-        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end) + (if has("sum") then {sum} else {} end))
+        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end) + (if has("sum") then {sum} else {} end) + (if has("prompt_sum") then {prompt_sum} else {} end))
         elif $l.event == "told" then .by[$l.attempt].told[$l.about // "link"] = ($l | {at, to, sent})
         elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
+        elif $l.event == "started" then .by[$l.attempt].started = $l.at
+        elif $l.event == "recorded" then .by[$l.attempt].recorded = $l.at
+        elif $l.event == "answered" then .by[$l.attempt].answered = ($l | {at, sum, prompt_sum})
+        elif $l.event == "profile" then .by[$l.attempt].profiles = ((.by[$l.attempt].profiles // []) + [$l | {at, harness, model}])
         else . end)
     | [.order[] as $a | .by[$a]]' "$file"
 }
@@ -480,16 +495,46 @@ fm_review_proof_report_problems() {
   done <<< "$4"
 }
 
-# fm_review_link_hold_named <state> <link-json>: an unproven link holds every
-# build it names (its builder and candidates) at once, so a rollback before
-# their merge check still refuses them.
+# fm_review_link_hold_named <state> <link-json> [<why>]: a review holds every
+# build it names (its builder and candidates) from its launch, an unproven
+# link with why it is not proven, a proven one until its findings are handed
+# over, so a rollback before their merge check still refuses them. The merge
+# check, or the handover, lifts the hold once nothing keeps the build back.
 fm_review_link_hold_named() {
-  local state=$1 json=$2 t why
-  why=$(jq -r '"review \(.reviewer.task) not linked: \(.link): \(.why // "")"' <<< "$json") || return 1
+  local state=$1 json=$2 t why=${3:-}
+  [ -n "$why" ] || why=$(jq -r '"review \(.reviewer.task) not linked: \(.link): \(.why // "")"' <<< "$json") || return 1
   while IFS= read -r t; do
     [ -n "$t" ] && [ -f "${state%/}/$t.meta" ] || continue
     fm_review_proof_hold "$state" "$t" "$why" || true
   done < <(jq -r '[.builder // empty] + (.candidates // []) | unique | .[]' <<< "$json")
+}
+
+# fm_review_link_started <config> <state> <data> <attempt> [<of>] [<pr>]:
+# write a review's review.started ledger record from its link line, when the
+# ledger is on and the attempt has none yet, then mark it "started". <of> and
+# <pr> stand in for an unproven link's build and pull request.
+fm_review_link_started() {
+  local config=$1 state=$2 data=$3 attempt=$4 a of pr round
+  local -a opts=()
+  a=$(fm_review_links_view "$data" | jq -c --arg a "$attempt" '[.[] | select(.attempt == $a)] | last // empty' 2>/dev/null) || a=
+  [ -n "$a" ] || return 1
+  [ "$(jq -r '.started // ""' <<< "$a")" = "" ] || return 0
+  if [ -e "$config/fleet-ledger" ]; then
+    if [ "$(jq -r .link <<< "$a")" = proven ]; then
+      of=$(jq -r '.builder // "-"' <<< "$a")
+    else
+      of=${5:-$(jq -r '.builder // "-"' <<< "$a")}
+    fi
+    pr=$(jq -r '.pr // ""' <<< "$a"); [ -n "$pr" ] || pr=${6:--}
+    round=$(jq -r '.round // "-"' <<< "$a")
+    opts=(--kind "$(jq -r .kind <<< "$a")" --attempt "$attempt" --link "$(jq -r .link <<< "$a")")
+    [ "$(jq -r '.reviewer.harness // ""' <<< "$a")" = "" ] || opts+=(--harness "$(jq -r .reviewer.harness <<< "$a")")
+    [ "$(jq -r '.reviewer.model // ""' <<< "$a")" = "" ] || opts+=(--model "$(jq -r .reviewer.model <<< "$a")")
+    [ "$(jq -r '.head // ""' <<< "$a")" = "" ] || opts+=(--head "$(jq -r .head <<< "$a")")
+    FM_HOME=${FM_HOME:-} FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config "$(dirname "${BASH_SOURCE[0]}")/fm-fleet-ledger.sh" review_started \
+      "$(jq -r '.reviewer.task // "-"' <<< "$a")" "$of" "$pr" "$round" "${opts[@]}" || return 1
+  fi
+  fm_review_link_append "$state" "$data" "$attempt" '{}' started >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -669,6 +714,9 @@ _fm_rp_pass_why() {
   [ -n "$sum" ] || { printf 'the pass at %s has no answer checksum recorded\n' "$ahead"; return 0; }
   [ -f "$file" ] && [ "$(_fm_rp_sha256 "$file")" = "$sum" ] \
     || { printf 'the answer data/%s/fix-check/%s.answer.md is not the one firstmate recorded\n' "$id" "$n"; return 0; }
+  sum=$(jq -r '.findings.prompt_sum // ""' <<< "$a")
+  [ -z "$sum" ] || [ "$(_fm_rp_sha256 "$data/$id/fix-check/$n.prompt.md")" = "$sum" ] \
+    || { printf 'the prompt data/%s/fix-check/%s.prompt.md is not the one the answer was given to\n' "$id" "$n"; return 0; }
   [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] \
     || { printf "the fix-check record does not hold the pass for %s\n" "$head"; return 0; }
   return 0

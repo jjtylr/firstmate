@@ -684,7 +684,9 @@ test_review_is_linked_to_its_build_before_it_starts() {
       || fail "$with: relaunch failed: $out"
     assert_equals 2 "$(review_links 'select(.event == null)' | grep -c .)" "$with: one link line for the failed launch and one for the review, through a relaunch"
     assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "$with: one review.started through a relaunch"
-    assert_absent "$HOME_DIR/state/build-1.fix-check" "$with: a proven link holds nothing"
+    grep -q "^proof_hold=review $TASK's findings are not yet handed over" "$HOME_DIR/state/build-1.fix-check" \
+      && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+      || fail "$with: a proven review does not hold its build, the way the version before reads, until its findings are handed over"
     # The review's findings are handed over: one review.findings, for the
     # attempt that started, never for the launch that failed.
     printf 'pr=%s\n' "$pr_url" >> "$HOME_DIR/state/build-1.meta"
@@ -693,7 +695,30 @@ test_review_is_linked_to_its_build_before_it_starts() {
     out=$(in_home "$ROOT/bin/fm-session-runner.sh" review build-1 "$TMP_ROOT/link-$with/findings.md" 2>&1) || fail "$with: the findings were not handed over: $out"
     assert_equals "[[\"$attempt\",1,1]]" "$(ledger_rows 'select(.event == "review.findings") | [.attempt, .round, .to_fix]' | jq -sc .)" \
       "$with: one review.findings for the attempt that started"
+    assert_no_grep '^proof_hold=.' "$HOME_DIR/state/build-1.fix-check" "$with: the handover lifts the hold"
+    assert_no_grep '^required=1' "$HOME_DIR/state/build-1.fix-check" "$with: and asks for no fix check"
   done
+  # A restart after the launch but before review.started: the next relaunch
+  # writes it, once; a relaunch on another model adds that profile to the link.
+  review_link_case link-restart build-1
+  write_brief "$TASK" "Review of: $pr_url"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "restart: review spawn failed: $out"
+  attempt=$(review_links 'select(.event == null) | .attempt' | tr -d '"')
+  jq -c --arg a "$attempt" 'select(.event != "started")' "$HOME_DIR/data/review-links.jsonl" > "$TMP_ROOT/links.tmp" && mv "$TMP_ROOT/links.tmp" "$HOME_DIR/data/review-links.jsonl"
+  jq -c 'select(.event != "review.started")' "$HOME_DIR/state/fleet-ledger.jsonl" > "$TMP_ROOT/ledger.tmp" && mv "$TMP_ROOT/ledger.tmp" "$HOME_DIR/state/fleet-ledger.jsonl"
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-sonnet-5-5 2>&1) || fail "restart: relaunch failed: $out"
+  assert_equals "[\"$attempt\",\"build-1\",\"proven\"]" "$(ledger_rows 'select(.event == "review.started") | [.attempt, .of, .link]')" "restart: the relaunch writes the missing review.started"
+  assert_equals '[["claude","claude-sonnet-5-5"]]' "$(jq -sc '[.[] | select(.event == "profile") | [.harness, .model]]' "$HOME_DIR/data/review-links.jsonl")" "restart: the new model is added to the link"
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-sonnet-5-5 2>&1) || fail "restart: second relaunch failed: $out"
+  assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "restart: still one review.started"
+  assert_equals 1 "$(jq -sc '[.[] | select(.event == "profile")] | length' "$HOME_DIR/data/review-links.jsonl")" "restart: the same profile is not added twice"
+  # A review whose link cannot be recorded is not launched.
+  review_link_case link-unrecorded build-1
+  write_brief "$TASK" "Review of: $pr_url"
+  mkdir -p "$HOME_DIR/data/review-links.jsonl"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) && fail "unrecorded: a review with no link line was launched: $out"
+  assert_contains "$out" "refusing to launch it unlinked" "unrecorded: the refusal says why"
+  assert_absent "$FAKEBIN/.links-at-launch" "unrecorded: nothing was launched"
   pass "a review is linked to its one build, pull request, full head and round before its worker is launched, with or without a Spec line; a failed launch is marked, and one review.started and one review.findings follow through a retry and a relaunch"
 }
 
