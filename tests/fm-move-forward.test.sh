@@ -5,12 +5,15 @@
 # choices delivered from the tracking home to the building home with no hand
 # copy, and launches only on choices that are received, current, released and
 # not held. Two disposable homes (a root and a local second mate) and a
-# stand-in for the issue read; no network.
+# stand-in for the issue read; no network. The start cases drive the real
+# bin/fm-spawn.sh (fake terminal and worktree pool, tests/fixtures.sh), the
+# delivery case the real bin/fm-watch.sh of each home, and Hold and Resume
+# arrive as real Bridge notes through bin/fm-inbox.sh.
 set -u
 
-# shellcheck source=tests/lib.sh
+# shellcheck source=tests/fixtures.sh
 # shellcheck disable=SC1091
-. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
 command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
 
@@ -40,20 +43,27 @@ JSON
   printf 'default ordinary\nop://vault/claude-account-2/credential\n' > "$1/config/claude-accounts"
 }
 
+brief() {  # <home> <task>
+  mkdir -p "$1/data/$2"
+  printf "# Task\n## Captain's intent\nBuild the widgets.\n\n## Firstmate spec\nSpec: %s\n" "$SPEC" > "$1/data/$2/brief.md"
+}
+
 # A root home (the building home) with a local second mate (the tracking home).
 setup() {  # <case>
   CASE=$1
   ROOTH="$TMP_ROOT/$1/root"
   MATE="$TMP_ROOT/$1/mate"
-  mkdir -p "$ROOTH"/{state,config,data/$TASK} "$MATE"/{state,config,data}
+  mkdir -p "$ROOTH"/{state,config,data/"$TASK"} "$MATE"/{state,config,data}
   rules "$ROOTH"
   rules "$MATE"
   printf -- '- mate - Tracks widgets. (home: %s; scope: Widgets; projects: widgets; added 2026-12-01)\n' "$MATE" > "$ROOTH/data/secondmates.md"
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOTH" > "$MATE/.fm-secondmate-parent"
-  printf '# Task\nSpec: %s\nBuild the widgets.\n' "$SPEC" > "$ROOTH/data/$TASK/brief.md"
+  brief "$ROOTH" "$TASK"
   printf '{"written_at":"2026-12-23T00:00:00Z","holds":[]}\n' > "$MATE/state/holds.json"
   make_gh "$TMP_ROOT/$1"
   issue '["spec"]'
+  # The fake terminal's windows belong to the case before.
+  [ -z "${FAKEBIN:-}" ] || : > "$FAKEBIN/.spawn-window"
 }
 
 mv_() {  # <home> <fm-moves args...>
@@ -309,6 +319,365 @@ test_the_version_before_reads_the_new_records() {
   pass "the version before reads, rewrites and launches from the new records without losing them"
 }
 
+# ---- The real start path, the real watchers and the real Bridge notes ----
+
+# The fake terminal answers a pane's command with FM_FAKE_PANE_COMMAND when it
+# is set, so a relaunch sees an agent-free pane.
+FAKEBIN=$(fm_test_make_spawn_fakebin "$TMP_ROOT/fake" codex gh gh-axi no-mistakes)
+mv "$FAKEBIN/tmux" "$FAKEBIN/tmux-spawn"
+cat > "$FAKEBIN/tmux" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *"#{pane_current_command}"*) [ -z "${FM_FAKE_PANE_COMMAND:-}" ] || { printf '%s\n' "$FM_FAKE_PANE_COMMAND"; exit 0; } ;; esac
+exec "$(dirname "$0")/tmux-spawn" "$@"
+SH
+chmod +x "$FAKEBIN/tmux"
+
+# spawn_in <home> <task> [--relaunch]: the real bin/fm-spawn.sh in <home>, on a
+# fresh worktree of the case's project; prints its output, then `rc=<n>`.
+spawn_in() {
+  local home=$1 task=$2 out rc=0 wt proj="$TMP_ROOT/$CASE/project"
+  if [ "${3:-}" = --relaunch ]; then
+    wt=$(sed -n 's/^worktree=//p' "$home/state/$task.meta")
+    out=$(FM_FAKE_PANE_COMMAND=zsh FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" \
+      FM_MOVES_NO_AUTO_FORWARD=1 fm_test_run_spawn "$home" "$wt" "$FAKEBIN" "$task" --relaunch) || rc=$?
+  else
+    [ -d "$proj" ] || { fm_git_init_commit "$proj" && fm_git_add_origin "$proj" "$proj.origin.git"; } >/dev/null 2>&1
+    wt="$TMP_ROOT/$CASE/wt-${home##*/}-$task-$RANDOM$RANDOM"
+    git -C "$proj" worktree add --quiet -b "b-${wt##*/}" "$wt" || fail "no worktree for $task"
+    mkdir -p "$home/data/$task"
+    printf '{"task":"%s","status":"off"}\n' "$task" > "$home/data/$task/dispatch-resolution.json"
+    out=$(FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" FM_MOVES_NO_AUTO_FORWARD=1 \
+      fm_test_run_spawn "$home" "$wt" "$FAKEBIN" "$task" "$proj" --mode no-mistakes --yolo off --harness codex \
+      --dispatch-override test) || rc=$?
+  fi
+  printf '%s\nrc=%s\n' "$out" "$rc"
+}
+
+# A backlog for <home>, so a Bridge Hold and Resume reach it the real way.
+backlog() {  # <home>
+  fm_test_tasks_toml "$1/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$1/data/backlog.md"
+}
+
+# A Bridge note with message body <text>, delivered to <home> as the Bridge does.
+bridge_note() {  # <home> <message-id> <text>
+  local json
+  json=$(jq -cn --arg b "$3" --arg id "$2" '{id: ($id|tonumber), slug: "inbox", kind: "note", sender: "bridge", body: $b}')
+  PATH="$FAKEBIN:$PATH" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" FM_DATA_OVERRIDE="$1/data" FM_CONFIG_OVERRIDE="$1/config" \
+    FM_MOVES_NO_AUTO_FORWARD=1 "$ROOT/bin/fm-inbox.sh" note --request-id "bridge-$2" "$json" >/dev/null 2>&1 \
+    || fail "the Bridge note '$3' was not handled"
+}
+
+receipt() { jq -r --arg s "$SPEC" ".receipts[\$s]$2" "$1/state/moves.json"; }
+
+test_records_survive_a_restart_and_an_interrupted_delivery() {
+  local before out
+  setup restart
+  reserve_both
+  choose mv-a account claude-account-2
+  issue '["spec","build"]'
+  # The tracking home's forward is cut off after it delivered and before it
+  # recorded the sending: its record is the one from before the forward.
+  cp "$MATE/state/moves.json" "$TMP_ROOT/$CASE/before.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  cp "$TMP_ROOT/$CASE/before.json" "$MATE/state/moves.json"
+  # A partly written delivery left by another cut-off forward.
+  printf '{"v":1,' > "$ROOTH/state/move-inbox/.cut-off--9.tmp.123"
+  # Every command below is a new process, as after a restart of both homes.
+  assert_equals pending "$(res_field "$MATE" .state)" "the reservation survives, not yet sent"
+  assert_equals "$TASK" "$(jq -r --arg s "$SPEC" '.accepts[$s].task' "$ROOTH/state/moves.json")" "the acceptance survives"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_equals 1 "$(receipt "$ROOTH" .seq)" "the delivery that got through is received"
+  mv_ "$MATE" forward || fail "forward after the restart failed"
+  before=$(res_field "$MATE" .seq)
+  assert_equals 2 "$before" "the next delivery goes past the one already received"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "and is acknowledged"
+  [ -e "$ROOTH/state/move-inbox/.cut-off--9.tmp.123" ] || fail "a partial file was taken as a delivery"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=0" "the building home launches on the delivered choice"
+  pass "a reservation, an acceptance and a delivery survive a restart, and an interrupted delivery is completed, not lost"
+}
+
+test_the_watchers_deliver_a_release_with_no_hand_step() {
+  local i
+  setup watched
+  reserve_both
+  FM_MOVES_NO_AUTO_FORWARD='' choose mv-a account claude-account-2
+  FM_MOVES_NO_AUTO_FORWARD='' choose mv-l level standard
+  for h in "$MATE" "$ROOTH"; do
+    fm_test_track_watcher_state "$h/state"
+    FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" FM_CONFIG_OVERRIDE="$h/config" FM_DATA_OVERRIDE="$h/data" FM_POLL=1 \
+      FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_MOVES_FORWARD_READ_SECS=0 \
+      FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" \
+      "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1 &
+  done
+  sleep 3
+  assert_equals 0 "$(inbox_count)" "the watchers send nothing before Release"
+  assert_equals null "$(receipt "$ROOTH" .seq)" "and the building home has no receipt"
+  # The Release: only the issue's label changes; nobody runs a command.
+  issue '["spec","build"]'
+  i=0
+  while [ "$i" -lt 300 ] && [ "$(res_field "$MATE" .state)" != delivered ]; do sleep 0.1; i=$((i + 1)); done
+  assert_equals delivered "$(res_field "$MATE" .state)" "the watchers deliver and acknowledge the release choices"
+  assert_equals '["mv-a","mv-l"]' "$(jq -c '[.moves[] | select(.via) | .id]' "$ROOTH/state/moves.json")" "both choices reached the building home"
+  # A later choice is carried the same way.
+  FM_MOVES_NO_AUTO_FORWARD='' choose mv-l2 level standard
+  i=0
+  while [ "$i" -lt 300 ] && [ "$(receipt "$ROOTH" '.moves[] | select(.kind == "level") | .id')" != mv-l2 ]; do sleep 0.1; i=$((i + 1)); done
+  assert_equals mv-l2 "$(receipt "$ROOTH" '.moves[] | select(.kind == "level") | .id')" "a later choice is delivered with no hand step"
+  for h in "$MATE" "$ROOTH"; do
+    FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  done
+  assert_contains "$(launch "$ROOTH")" "rc=0" "the building home launches on them"
+  pass "a valid Release reaches the building home through the two watchers alone"
+}
+
+test_launch_needs_the_current_release_and_every_matching_fact() {
+  local out other
+  setup facts
+  reserve_both
+  choose mv-a account claude-account-2
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  # A new release of the same facts (reserved elsewhere and back, never sent).
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task other-task --repo acme/tool >/dev/null || fail "reserve failed"
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve failed"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=75" "a receipt of an older reservation waits for the current one"
+  assert_contains "$out" "older reservation" "with the reason"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_contains "$(launch "$ROOTH")" "rc=0" "the current release launches"
+  # A delivery for another task: the tracking home reserves the spec for it.
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task other-task --repo acme/tool >/dev/null || fail "reserve failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_contains "$(receipt "$ROOTH" .refused)" "names task other-task" "a delivery for another task is refused"
+  assert_contains "$(launch "$ROOTH")" "rc=1" "and the accepted task cannot launch on it"
+  # Another repository.
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/other >/dev/null || fail "reserve failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_contains "$(receipt "$ROOTH" .refused)" "in acme/other" "a delivery for another repository is refused"
+  assert_contains "$(launch "$ROOTH")" "rc=1" "and cannot launch"
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_contains "$(launch "$ROOTH")" "rc=0" "the matching reservation, delivered again, launches"
+  # Another destination: the tracking home now reserves it for another home.
+  other="$TMP_ROOT/$CASE/other"
+  mkdir -p "$other"/{state,config,data}
+  printf -- '- other - Builds too. (home: %s; scope: Other; projects: widgets; added 2026-12-01)\n' "$other" >> "$ROOTH/data/secondmates.md"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOTH" > "$other/.fm-secondmate-parent"
+  mv_ "$MATE" reserve "$SPEC" --builder "$other" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve for another home failed"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=1" "a home the reservation no longer names cannot launch"
+  assert_contains "$out" "no live reservation" "with the reason"
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_contains "$(launch "$ROOTH")" "rc=0" "named again and delivered, it launches"
+  # The exact move ids and values in both homes.
+  cp "$MATE/state/moves.json" "$TMP_ROOT/$CASE/m.json"
+  jq '(.moves[] | select(.id == "mv-a") | .id) = "mv-z"' "$TMP_ROOT/$CASE/m.json" > "$MATE/state/moves.json"
+  assert_contains "$(launch "$ROOTH")" "rc=75" "a move id the tracking home no longer holds stops the launch"
+  jq '(.moves[] | select(.id == "mv-a") | .value) = "ordinary"' "$TMP_ROOT/$CASE/m.json" > "$MATE/state/moves.json"
+  assert_contains "$(launch "$ROOTH")" "rc=75" "so does a changed value under the same id"
+  cp "$TMP_ROOT/$CASE/m.json" "$MATE/state/moves.json"
+  cp "$ROOTH/state/moves.json" "$TMP_ROOT/$CASE/r.json"
+  jq '(.moves[] | select(.id == "mv-a") | .value) = "ordinary"' "$TMP_ROOT/$CASE/r.json" > "$ROOTH/state/moves.json"
+  out=$(launch "$ROOTH")
+  assert_contains "$out" "rc=1" "a value changed in the building home is a conflict"
+  cp "$TMP_ROOT/$CASE/r.json" "$ROOTH/state/moves.json"
+  assert_contains "$(launch "$ROOTH")" "rc=0" "with both homes matching it launches again"
+  pass "a launch needs the current reservation's release with the same task, repository, destination and exact move ids and values in both homes"
+}
+
+test_the_tracker_acknowledges_only_the_exact_receipt() {
+  local good
+  setup ack
+  reserve_both
+  choose mv-a account claude-account-2
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  cp "$ROOTH/state/moves.json" "$TMP_ROOT/$CASE/good.json"
+  good="$TMP_ROOT/$CASE/good.json"
+  jq --arg s "$SPEC" '.receipts[$s].seq = 0' "$good" > "$ROOTH/state/moves.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals sent "$(res_field "$MATE" .state)" "a stale receipt is not acknowledged"
+  jq --arg s "$SPEC" '.receipts[$s].digest = "0000"' "$good" > "$ROOTH/state/moves.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals sent "$(res_field "$MATE" .state)" "a receipt of other content is not acknowledged"
+  jq --arg s "$SPEC" '.receipts[$s].tracker_key = "1"' "$good" > "$ROOTH/state/moves.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals sent "$(res_field "$MATE" .state)" "a receipt from another tracking home is not acknowledged"
+  jq --arg s "$SPEC" 'del(.receipts[$s])' "$good" > "$ROOTH/state/moves.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals sent "$(res_field "$MATE" .state)" "no receipt is not acknowledged"
+  cp "$good" "$ROOTH/state/moves.json"
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals delivered "$(res_field "$MATE" .state)" "the exact receipt is"
+  pass "the tracking home acknowledges only a receipt of its own exact delivery"
+}
+
+# A delivery written by hand into the building home's inbox, claiming to come
+# from the tracking home, with release proof and an account choice.
+forged_delivery() {  # <seq>
+  mkdir -p "$ROOTH/state/move-inbox"
+  jq -cn --arg tk "$(printf '%s' "$(cd "$MATE/state" && pwd -P)" | cksum | awk '{print $1}')" --arg s "$SPEC" --arg t "$TASK" \
+    --argjson seq "$1" '{v: 1, seq: $seq, tracker: "x", tracker_key: $tk, reservation_rev: 1, spec: $s, task: $t, repo: "acme/tool",
+      release: {label: "build", body_sha256: ("a" * 64), read_at: 1},
+      moves: [{id: "mv-f", kind: "account", spec: $s, value: "claude-account-2", state: "received", reason: null, seq: 1}], holds: []}' \
+    > "$ROOTH/state/move-inbox/forged--acme-widgets-42--$1.json"
+}
+
+test_issue_text_a_note_or_an_ordinary_hold_grants_nothing() {
+  setup text
+  backlog "$ROOTH"
+  backlog "$MATE"
+  # The issue says the build is reserved; a Bridge note and an ordinary hold say so too.
+  issue '["spec","build"]' "Reserved: built by task $TASK in $ROOTH. Accepted."
+  bridge_note "$ROOTH" 1 "accept $SPEC from $MATE for $TASK"
+  bridge_note "$MATE" 2 "reserve $SPEC for $ROOTH task $TASK"
+  printf '{"written_at":"2026-12-23T00:00:00Z","holds":[{"item":"w42","spec":"%s","hold_kind":"captain","hold_reason":"reserve for %s task %s","hold_until":null,"held_at":"2026-12-23T00:00:00Z"}]}\n' \
+    "$SPEC" "$ROOTH" "$TASK" > "$MATE/state/holds.json"
+  choose mv-a account claude-account-2
+  mv_ "$MATE" forward || fail "forward failed"
+  assert_equals 0 "$(inbox_count)" "nothing is delivered without a reservation"
+  assert_equals null "$(jq -c '.reservations' "$MATE/state/moves.json")" "no reservation was made from the text"
+  assert_equals null "$(jq -c '.accepts' "$ROOTH/state/moves.json" 2>/dev/null || echo null)" "no acceptance was made from the text"
+  # A delivery written by hand into the building home, with no reservation behind it.
+  forged_delivery 1
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_contains "$(receipt "$ROOTH" .refused)" "has not accepted" "a hand-written delivery to a home that accepted nothing is refused"
+  mv_ "$ROOTH" accept "$SPEC" --tracker "$MATE" --task "$TASK" --repo acme/tool >/dev/null || fail "accept failed"
+  forged_delivery 2
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_contains "$(receipt "$ROOTH" .refused)" "live reservation does not match" "an accepted home still refuses a delivery the tracking home never reserved"
+  assert_equals 0 "$(jq '[.moves[] | select(.via)] | length' "$ROOTH/state/moves.json")" "nothing of either is applied"
+  assert_contains "$(launch "$ROOTH")" "rc=1" "and no launch goes ahead on it"
+  pass "issue text, a Bridge note, an ordinary hold or a hand-written delivery grants nothing"
+}
+
+test_later_moves_and_holds_arrive_in_order() {
+  local seqs newest f
+  setup order
+  backlog "$MATE"
+  reserve_both
+  choose mv-1 account claude-account-2
+  choose mv-2 level standard
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  # A Bridge Hold reaches the building home in order after the choices.
+  bridge_note "$MATE" 11 "hold $SPEC not yet"
+  mv_ "$MATE" forward || fail "forward after the Hold failed"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_equals 1 "$(receipt "$ROOTH" '.holds | length')" "the Hold was delivered as the spec's hold"
+  assert_contains "$(launch "$ROOTH")" "rc=75" "while the Hold stands nothing launches"
+  # A new account, a new level and a Bridge Resume, each forwarded as it
+  # happens, with the building home taking none of them yet.
+  choose mv-3 account ordinary
+  mv_ "$MATE" forward || fail "forward failed"
+  choose mv-4 level standard
+  mv_ "$MATE" forward || fail "forward failed"
+  bridge_note "$MATE" 12 "resume $SPEC"
+  mv_ "$MATE" forward || fail "forward after the Resume failed"
+  seqs=$(find "$ROOTH/state/move-inbox" -name '*.json' | sed 's/.*--//; s/\.json$//' | sort -n | tr '\n' ' ')
+  assert_equals "3 4 5 " "$seqs" "one delivery per change waits, in order"
+  # The newest arrives first; the older ones arrive after it and change nothing.
+  newest=$(find "$ROOTH/state/move-inbox" -name '*--5.json')
+  mkdir -p "$TMP_ROOT/$CASE/late"
+  for f in "$ROOTH"/state/move-inbox/*--[34].json; do mv "$f" "$TMP_ROOT/$CASE/late/"; done
+  mv_ "$ROOTH" receive || fail "receive failed"
+  [ ! -e "$newest" ] || fail "the newest delivery was not taken"
+  mv "$TMP_ROOT/$CASE/late"/*.json "$ROOTH/state/move-inbox/"
+  mv_ "$ROOTH" receive || fail "receive of the late ones failed"
+  assert_equals 5 "$(receipt "$ROOTH" .seq)" "an older delivery after a newer one is dropped"
+  assert_equals 0 "$(receipt "$ROOTH" '.holds | length')" "the Resume is the last word on holds"
+  assert_equals '[{"kind":"account","id":"mv-3","value":"ordinary"},{"kind":"level","id":"mv-4","value":"standard"}]' \
+    "$(receipt "$ROOTH" .moves | jq -c .)" "the latest choices are the ones received"
+  assert_equals 'mv-1:refused mv-2:refused mv-3:received mv-4:received' \
+    "$(jq -r '[.moves[] | select(.via) | "\(.id):\(.state)"] | join(" ")' "$ROOTH/state/moves.json")" \
+    "the building home keeps every choice in the tracking home's order, the superseded ones refused"
+  assert_contains "$(launch "$ROOTH")" "rc=0" "after the Resume it launches"
+  pass "later moves, a Bridge Hold and its Resume reach the building home in order, and a late older delivery changes nothing"
+}
+
+test_the_actual_start_and_relaunch_refuse_without_the_release() {
+  local out
+  setup start
+  reserve_both
+  choose mv-l level standard
+  # No receipt yet: the real spawn waits and creates nothing.
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=75" "a spawn with no receipt waits"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  # A receipt with no release proof: a delivery that carries none.
+  forged_delivery 1
+  jq -c --arg s "$SPEC" '.release = null | .reservation_rev = 1' "$ROOTH/state/move-inbox/forged--acme-widgets-42--1.json" > "$TMP_ROOT/$CASE/x.json"
+  mv "$TMP_ROOT/$CASE/x.json" "$ROOTH/state/move-inbox/forged--acme-widgets-42--1.json"
+  mv_ "$ROOTH" receive || fail "receive failed"
+  assert_equals "missing release proof" "$(receipt "$ROOTH" .refused)" "a delivery without release proof is refused"
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "the real spawn refuses it"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  # The real release.
+  released
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=0" "after the Release is delivered the real spawn starts the build: $out"
+  assert_present "$ROOTH/state/$TASK.meta" "with a task record"
+  # The body changes, then the label goes: neither a relaunch nor a fresh start goes ahead.
+  issue '["spec","build"]' "An edited body."
+  out=$(spawn_in "$ROOTH" "$TASK" --relaunch)
+  assert_contains "$out" "rc=1" "a relaunch after the body changed is refused"
+  assert_contains "$out" "body has changed" "with the reason"
+  issue '["spec"]'
+  out=$(spawn_in "$ROOTH" "$TASK" --relaunch)
+  assert_contains "$out" "build label has been removed" "a relaunch after the label was removed is refused"
+  # The worker is gone: a fresh start of the task.
+  rm -f "$ROOTH/state/$TASK.meta"
+  : > "$FAKEBIN/.spawn-window"
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "so is a fresh start"
+  assert_absent "$ROOTH/state/$TASK.meta" "which starts nothing"
+  issue '["spec","build"]'
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=0" "with the released body and label back it starts"
+  pass "the real spawn and relaunch refuse a missing receipt, a receipt without release proof, a changed body and a removed label"
+}
+
+test_a_bridge_resume_in_the_tracking_home_starts_nothing_there() {
+  local out plain
+  setup resume
+  backlog "$MATE"
+  reserve_both
+  choose mv-l level standard
+  released
+  brief "$MATE" mate-build
+  bridge_note "$MATE" 21 "hold $SPEC"
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=75" "while the tracking home holds the spec the building home waits"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  bridge_note "$MATE" 22 "resume $SPEC"
+  jq -e '.holds | length == 0' "$MATE/state/holds.json" >/dev/null || fail "the Bridge Resume did not lift the hold"
+  out=$(spawn_in "$MATE" mate-build)
+  assert_contains "$out" "rc=1" "after the Resume the tracking home's own start of the spec is refused"
+  assert_contains "$out" "does not build it" "with the reason"
+  assert_absent "$MATE/state/mate-build.meta" "and it starts nothing"
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=0" "the building home starts the one build"
+  # The ordinary same-home path: a home with its own move and no reservation.
+  plain="$TMP_ROOT/$CASE/plain"
+  mkdir -p "$plain"/{state,config,data}
+  rules "$plain"
+  touch "$plain/state/.last-watcher-beat"
+  brief "$plain" plain-build
+  assert_equals received "$(mv_ "$plain" record mv-p level "$SPEC" --value standard)" "an ordinary home takes its own move"
+  out=$(spawn_in "$plain" plain-build)
+  assert_contains "$out" "rc=0" "and its real spawn starts as before: $out"
+  assert_equals made "$(jq -r '.moves[] | select(.id == "mv-p") | .state' "$plain/state/moves.json")" "on its own move"
+  pass "a Bridge Resume in the tracking home never makes it a second builder, and the same-home start is unchanged"
+}
+
 fm_test_run \
   test_release_delivers_both_choices_once_and_is_acknowledged \
   test_the_watcher_command_receives_at_launch_without_a_separate_pass \
@@ -320,4 +689,12 @@ fm_test_run \
   test_an_undelivered_record_is_not_assumed \
   test_text_or_a_record_alone_grants_nothing \
   test_homes_without_reservations_behave_as_before \
-  test_the_version_before_reads_the_new_records
+  test_the_version_before_reads_the_new_records \
+  test_records_survive_a_restart_and_an_interrupted_delivery \
+  test_the_watchers_deliver_a_release_with_no_hand_step \
+  test_launch_needs_the_current_release_and_every_matching_fact \
+  test_the_tracker_acknowledges_only_the_exact_receipt \
+  test_issue_text_a_note_or_an_ordinary_hold_grants_nothing \
+  test_later_moves_and_holds_arrive_in_order \
+  test_the_actual_start_and_relaunch_refuse_without_the_release \
+  test_a_bridge_resume_in_the_tracking_home_starts_nothing_there

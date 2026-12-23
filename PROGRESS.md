@@ -158,6 +158,19 @@ Decisions and reasons:
 Test: new `tests/fm-start-when-room-replay.test.sh`, plus items 1-3's own tests once more only if item 4 changed their code.
 Risk: concurrency.
 
+## Quick-check gaps
+
+All in `tests/fm-move-forward.test.sh` (19 tests, all green in session 4), plus one fix in `bin/fm-moves.sh forward`.
+
+- [x] G1. `test_records_survive_a_restart_and_an_interrupted_delivery`: every step runs as a new process after a forward cut off between delivering and recording it, with a half-written file left in the inbox; the reservation and acceptance survive, the half-written file is ignored, and the delivery completes. It found a real fault: the tracker resent under the seq the builder had already taken, so the resend was dropped and never acknowledged. `forward` now numbers the next delivery past the builder's receipt (the test fails on the commit before).
+- [x] G2. `test_the_watchers_deliver_a_release_with_no_hand_step`: the real `bin/fm-watch.sh` of both homes runs with automatic forwarding on; nothing is sent before Release, adding the `build` label alone gets both choices received and acknowledged, and a later choice arrives the same way.
+- [x] G3. `test_launch_needs_the_current_release_and_every_matching_fact`: actual deliveries for another task and another repository are refused and block the launch; a newer reservation of the same facts waits for its own delivery; a reservation moved to another local home blocks the old builder; a changed move id or value in the tracker waits, and a changed value in the builder is a conflict.
+- [x] G4. `test_the_tracker_acknowledges_only_the_exact_receipt`: a stale seq, another digest, another tracker key or no receipt leave the reservation `sent`; only the exact receipt makes it `delivered`.
+- [x] G5. `test_issue_text_a_note_or_an_ordinary_hold_grants_nothing`: issue text, real Bridge notes to both homes and an ordinary hold that all claim the reservation create no reservation, acceptance or delivery; a hand-written delivery is refused before and after an acceptance and applies nothing.
+- [x] G6. `test_later_moves_and_holds_arrive_in_order`: a real Bridge Hold, a new account, a new level and a real Bridge Resume become deliveries 2-5 in order; the newest taken first makes the older ones no-ops; the builder keeps every move in the tracker's order with the superseded ones refused, and launches after the Resume.
+- [x] G7. `test_the_actual_start_and_relaunch_refuse_without_the_release`: the real `bin/fm-spawn.sh` waits with no receipt, refuses a receipt from a delivery without release proof, starts after the Release, and the real `--relaunch` and a fresh start are both refused after a body edit and a removed label, creating nothing.
+- [x] G8. `test_a_bridge_resume_in_the_tracking_home_starts_nothing_there`: a real Bridge Hold then Resume in the tracking home; the real spawn there is refused ("does not build it") while the building home's real spawn starts the one build; an ordinary home's real spawn starts on its own move as before.
+
 ## Done when
 
 - [x] 1. Reserved builds get their choices

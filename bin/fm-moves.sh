@@ -1003,6 +1003,16 @@ cmd_forward() {
         continue
       fi
       seq=$(( $(printf '%s' "$res" | jq -r '.value.seq // 0') + 1 ))
+      # A forward interrupted after it delivered but before it recorded the
+      # sending leaves the building home's receipt ahead of this record: the
+      # next delivery goes past it, so it is taken and can be acknowledged.
+      bdoc=$(read_other "$(printf '%s' "$res" | jq -r .value.builder)/state") || bdoc=
+      rcpt=
+      [ -z "$bdoc" ] || rcpt=$(entry_of "$bdoc" receipts "$spec")
+      if [ -n "$rcpt" ] && printf '%s' "$rcpt" | jq -e --argjson seq "$seq" --arg tk "$(own_key)" \
+          '.value.tracker_key == $tk and (.value.seq | type == "number") and .value.seq >= $seq' >/dev/null; then
+        seq=$(( $(printf '%s' "$rcpt" | jq -r .value.seq) + 1 ))
+      fi
       rec=$(printf '%s' "$out" | jq -cS --argjson seq "$seq" --arg sha "$(jq -j .body "$file.json" | sha_of)" \
         --argjson ra "$(jq -r .read_at "$file.json")" '. + {seq: $seq, release: {label: "build", body_sha256: $sha, read_at: $ra}}')
       dig=$(printf '%s' "$rec" | sha_of)
