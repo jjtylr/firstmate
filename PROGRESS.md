@@ -39,12 +39,23 @@ Items 1 and 2 were built, reviewed and fix-checked on https://github.com/jjtylr/
 
 ### 1. Automatic Hold with a persistent owner
 
-Built on PR 124 (see Done when). Nothing to build here; its tests must still pass in the full suite runs at the final head.
+Built on PR 124 (see Done when); nothing new to build in this build.
+Approach (as built): `hold <owner>/<repo>#N auto <id> <reason>` from the Bridge note handler runs `fm-captain-hold.sh hold --auto <id> --message <mid>`, which writes `data/<task>/hold-owner.json` (`{set, reason, auto, message[, pending]}`) under the task's control lock, pending before the hold lands and finished after.
+A plain Hold takes over even while held (`--keep-other-holds` and `owner --placed`); an automatic Hold refuses to take over a decision, Park, plain, other-check or unrelated hold.
+Authority comes only from the Bridge note's validated fields (check id and message id are checked against strict patterns); reason text that looks like a tag grants nothing.
+Decision: keep it as built; items 3 and 4 change only which items a delayed plain Hold decides and how the owner record is rewritten on a retry, not who may own a hold.
+Check at the final head: these must still pass inside the full suite runs (see "Before the pull request"), and the item 3 and 4 changes must not edit their expectations.
+Test: `tests/fm-bridge-hold-note.test.sh` cases `test_auto_hold_records_its_owner_across_a_restart` (holds.json across a restart), `test_auto_hold_never_takes_over_another_hold`, `test_reason_text_never_grants_an_owner`, `test_malformed_auto_hold_is_refused`, `test_auto_hold_only_from_the_bridge`, `test_a_delayed_plain_hold_takes_over_a_pending_automatic_hold`, `test_an_interrupted_automatic_hold_keeps_its_owner`; `tests/fm-bridge-move-note.test.sh` `test_park_takes_over_an_automatic_hold`.
 Risk: data
 
 ### 2. Conditional automatic Resume
 
-Built on PR 124 (see Done when). Nothing to build here; its tests must still pass in the full suite runs at the final head.
+Built on PR 124 (see Done when); nothing new to build in this build.
+Approach (as built): `resume <owner>/<repo>#N if-auto <id>` runs `fm-captain-hold.sh answer --release --if-auto <id>` per item, which reads the owner record and releases in one step under that task's control lock: the same automatic owner lifts; a different or missing owner leaves the item held and the note is acknowledged as a no-op.
+There is no fallback to an unconditional release; plain Resume, Park and Unpark keep their old behaviour. The applied record line notes `auto:<id> lifted=<n> kept=<n>`.
+Decision: keep it as built; item 3 changes only the plain-stream part of the older-note rule and leaves the automatic Resume's rules alone, and item 4 makes the record it reads always present after a killed retry.
+Check at the final head: as item 1. Proving the installed version in the six homes is firstmate's step after the merge, out of this build's scope.
+Test: `tests/fm-bridge-hold-note.test.sh` cases `test_auto_resume_lifts_only_its_own_hold`, `test_auto_resume_after_takeover_between_read_and_apply`, `test_malformed_conditional_resume_is_refused`, `test_duplicate_and_older_notes_change_nothing`, `test_partial_resume_retry_finishes_without_lifting_a_new_hold`, `test_plain_resume_still_lifts_every_hold`, `test_a_newer_resume_lifts_its_check_stranded_hold`; `tests/fm-captain-hold-lifecycle.test.sh` `test_answer_if_auto_lifts_only_the_named_owner`; `tests/fm-bridge-move-note.test.sh` `test_park_and_unpark_hold_only_their_own_hold` and `test_unpark_lifts_only_its_own_park_occurrence`.
 Risk: concurrency
 
 ### 3. Decided per item
@@ -123,6 +134,7 @@ Risk: data
 ## Sessions
 
 - Session 1 (plan): read the spec, the failed check, PR 124's notes and the code; wrote this plan. Confirmed the awkward-characters failure on current main and its cause.
+- Session 2 (plan): completed the plan entries for items 1 and 2 with their approach and Test lines.
 
 ## Last good commit
 
