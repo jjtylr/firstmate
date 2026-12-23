@@ -371,4 +371,4 @@ Branch prompt bytes: old 43699, new 44415.
 
 ## Last good commit
 
-ITEM4COMMIT: items 1, 2, 3 and 4 pass, quick-check gaps G1-G8 closed; items 5 and 6 unchecked.
+1edabc3d: items 1, 2, 3 and 4 pass, quick-check gaps G1-G8 closed; items 5 and 6 unchecked.
