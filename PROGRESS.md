@@ -330,4 +330,4 @@ Runs: every test ran on the second build Mac through `bin/fm-offload.sh`, from a
 - Session 5 (quick-check gaps G9-G14, then item 4, claude-opus-5-5): the gaps are closed (two real faults fixed in `fm-capacity.sh`: a beat's load and an unbounded sampler); item 4's replay passes after it found three queue faults, fixed.
 - Session 6 (review round 1, claude-opus-5-5): all 24 findings fixed and ticked.
 
-Last good commit: 4811c8b9 (item 4; gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
+Last good commit: 1b7c2bf3 (review round 1; item 4 4811c8b9, gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
