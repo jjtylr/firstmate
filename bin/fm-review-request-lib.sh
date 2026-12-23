@@ -34,7 +34,7 @@
 #   delivery_attempts last_send_at delivered_at escalated_stall withdrawn_reason
 #   withdrawn_from missing_proof claim_task claimed_at adopted ambiguous picked_up_at
 #   capacity_at reviewer_started_at launched checked_at mark_state mark_head
-#   mark_ref verdict verdict_at verdict_ref guard_state guard_told guard_seq
+#   mark_ref mark_id verdict verdict_at verdict_ref guard_state guard_told guard_seq
 #   stall stop_owed route ended, plus o<occurrence>_<notice>_attempts, _sent_at and
 #   _escalated for each notice (see bin/fm-review-request.sh). stop_owed lists
 #   the earlier occurrences whose stop notices are still to be sent. route
@@ -49,10 +49,13 @@
 # occurrence counts the times the request opened on its head: a request
 # withdrawn and found ready again on the same head is a new occurrence with its
 # own delivery, claim and notices (a missing occurrence reads as 1).
-# mark_state, mark_head, mark_ref and checked_at are the review mark as the
-# last full pass read it, and a pass whose read fails empties the first three,
-# so show presents no verdict without current proof; verdict is set only while
-# that proof is current.
+# mark_state, mark_head, mark_ref, mark_id and checked_at are one mark record
+# as the last pass read it: the newest status from the route's login with the
+# review context on the request's head, in the forge's own order. A pass whose
+# mark read fails empties the first four, so show presents no verdict without
+# current proof, and show takes the state and the result link from these
+# fields together, never from an older mark; verdict is set only while that
+# proof is current.
 # launched is the set of launch receipts (below) scan has seen start.
 # A reader ignores fields it does not know, so later fields keep this version
 # readable. state/review-requests/<key>.log takes one line per phase change:
@@ -327,13 +330,16 @@ fm_rr_held() {  # <state> <task>
 
 # The newest review mark from <login> in the forge's own order (GitHub lists a
 # commit's statuses newest first; two statuses with one timestamp keep that
-# order). Prints "<state> <target-url>", or fails on an unreadable payload.
+# order), chosen by its identity (context and creator) and never by its
+# state. Prints "<state> US <id> US <target-url>" (US the 0x1f separator, so
+# an empty field keeps its place) from that one status, with
+# empty fields for what it lacks, or fails on an unreadable payload.
 fm_rr_mark_from() {  # <statuses-json-pages> <context> <login>
   printf '%s' "$1" | jq -sr --arg c "$2" --arg l "$3" '
     [ .[] | if type == "array" then .[] else error("bad") end
       | select(.context == $c and (.creator.login // "") == $l) ]
     | first
-    | ((.state // "none") + " " + (.target_url // ""))' 2>/dev/null
+    | [ (.state // "none"), ((.id // "") | tostring), (.target_url // "") ] | join("\u001f")' 2>/dev/null
 }
 
 # The readiness check. Sets:
@@ -343,6 +349,7 @@ fm_rr_mark_from() {  # <statuses-json-pages> <context> <login>
 #   FM_RR_MARK      the newest review mark from the login on the head:
 #                   success | failure | error | pending | none (empty unread)
 #   FM_RR_MARK_URL  that mark's target URL, when it has one
+#   FM_RR_MARK_ID   that mark's forge id, when it has one
 #   FM_RR_GUARD     the guard's state on the head: green | pending | red | absent
 # elsewhere means the task is not a candidate for this route at all (another
 # repository, no pull request, not a ship) and is skipped quietly. not-required
@@ -355,7 +362,7 @@ fm_rr_ready() {  # <requester-state> <task> <repo> <review> <guard> <login>
   local state=$1 task=$2 repo=$3 review=$4 guard=$5 login=$6
   local meta kind url head branch json fields st draft live base ref statuses mark reds missing held_rc=0
   FM_RR_READY=elsewhere FM_RR_REASON='' FM_RR_PR_URL='' FM_RR_PR_NUMBER='' FM_RR_HEAD='' FM_RR_READY_AT=''
-  FM_RR_MARK='' FM_RR_MARK_URL='' FM_RR_GUARD=''
+  FM_RR_MARK='' FM_RR_MARK_URL='' FM_RR_MARK_ID='' FM_RR_GUARD=''
   meta="$state/$task.meta"
   fm_pr_task_id_valid "$task" && [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
   kind=$(fm_rr_meta "$meta" kind)
@@ -435,8 +442,9 @@ EOF_FIELDS
     FM_RR_READY=missing FM_RR_REASON="the commit statuses on the head could not be read"
     return 1
   fi
-  FM_RR_MARK_URL=${mark#* }
-  mark=${mark%% *}
+  IFS=$'\037' read -r mark FM_RR_MARK_ID FM_RR_MARK_URL <<EOF_MARK
+$mark
+EOF_MARK
   case "$mark" in success|failure|error|pending) ;; *) mark=none ;; esac
   FM_RR_MARK=$mark
   if [ "$mark" = success ]; then

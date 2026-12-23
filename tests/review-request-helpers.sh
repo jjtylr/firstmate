@@ -36,6 +36,7 @@ case "$last" in
     [ ! -e "$FAKE_FORGE/slow-branch" ] || perl -e 'select(undef, undef, undef, 60)'
     [ ! -e "$FAKE_FORGE/fail-branch" ] || exit 1; cat "$FAKE_FORGE/branch.json" ;;
   repos/*/commits/*/statuses)
+    [ ! -e "$FAKE_FORGE/slow-statuses" ] || perl -e 'select(undef, undef, undef, 60)'
     [ ! -e "$FAKE_FORGE/fail-statuses" ] || exit 1
     sha=${last#repos/*/commits/}; sha=${sha%/statuses}
     cat "$FAKE_FORGE/statuses-$sha.json" 2>/dev/null || echo '[]' ;;

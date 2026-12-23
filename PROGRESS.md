@@ -158,7 +158,7 @@ The addition is a hard limit on every change: nothing may start a reviewer for a
 - [x] R0. routes: one route per repository, a refused configuration ends open requests, the saved route must equal the current one at dispatch, claim, start and result, and the spawn gate looks up claims by key, never by route
 - [x] R1. requirement: a review is owed while the required guard has not passed on the head and no current mark is there; an unreadable guard or required-checks read leaves the need unknown and the request open
 - [x] R4. scan: a stated budget per pass with at least half reserved for finding newly ready builds, each side with its own cursor
-- [ ] R5. show: state, head and result link from one mark record, never an older link
+- [x] R5. show: state, head and result link from one mark record, never an older link
 
 ### Seams, variants and tests
 
@@ -190,3 +190,11 @@ R4, scan (all in `test_discovery_keeps_its_share`, with the earlier `test_scan_b
 - A stale cursor naming a task that is gone: the pass resumes at the next task that exists in stable order, and no task is lost.
 - A failed read (the earlier slow-forge and damaged-record cases) moves on and is reported once.
 - Tried and failed: the first run at 7dd7e61c stopped while making its four open requests in one default pass on a loaded host, so the setup now gets up to three larger passes and the run at 7dd7e61c fails where the open requests starve discovery.
+
+R5, show (all in `test_show_takes_one_mark_record`, with the earlier `test_forged_evidence_never_clears`):
+
+- A newer mark with the same state: `show` links that mark's own result, never the older link.
+- A newer mark with no link: `show` shows its state with the result link missing, never an older link.
+- A newer mark from another login with the same context: not the mark; `show` keeps the route's own.
+- The mark read blocked to its timeout, raised (a payload that is not a list), and no mark on the head: no verdict shown; a mark on another head and a hand-edited verdict show none either (earlier tests).
+- The mark's state, head, id and link are kept together from the one status record, read with a separator that keeps an empty field in its place.

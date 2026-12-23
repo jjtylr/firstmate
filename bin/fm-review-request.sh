@@ -571,13 +571,18 @@ rr_derive() {  # <record> <reviewer-home>
   [ -z "$job" ] || [ -n "$(rr_num "$rec" picked_up_at)" ] || sets+=("picked_up_at=$now")
   [ "$phase" != waiting-capacity ] || [ -n "$(rr_num "$rec" capacity_at)" ] || sets+=("capacity_at=$now")
   [ "$phase" != reviewer-started ] || [ -n "$(rr_num "$rec" reviewer_started_at)" ] || sets+=("reviewer_started_at=$now")
-  sets+=("checked_at=$now" "mark_state=${FM_RR_MARK:-none}" "mark_head=$(rr_f "$rec" head)" "mark_ref=$FM_RR_MARK_URL")
+  # State, head, id and link all come from the one mark record just read.
+  sets+=("checked_at=$now" "mark_state=${FM_RR_MARK:-none}" "mark_head=$(rr_f "$rec" head)" "mark_ref=$FM_RR_MARK_URL" \
+    "mark_id=$FM_RR_MARK_ID")
   case "$phase" in
     marked|changes-needed)
+      ref=$FM_RR_MARK_URL
+      [ -n "$ref" ] || ref="missing (the $(rr_f "$rec" review) mark from $(rr_f "$rec" login) on $(rr_f "$rec" head) has no result link)"
       if [ "$(rr_f "$rec" verdict)" != "$phase" ]; then
-        ref=$FM_RR_MARK_URL
-        [ -n "$ref" ] || ref="the $(rr_f "$rec" review) mark from $(rr_f "$rec" login) on $(rr_f "$rec" head)"
         sets+=("verdict=$phase" "verdict_at=$now" "verdict_ref=$ref" "verdict_guard=${FM_RR_GUARD:-unread}" "guard_told=${FM_RR_GUARD:-unread}")
+      else
+        # A newer mark with the same state replaces the result it points at.
+        sets+=("verdict_ref=$ref")
       fi
       ;;
     *) sets+=(verdict= verdict_at= verdict_ref= verdict_guard=) ;;
@@ -802,10 +807,10 @@ EOF_RECS
         # show presents no verdict on it.
         if rr_open "$rec"; then
           if [ -n "$FM_RR_MARK" ] && [ "$FM_RR_HEAD" = "$(rr_f "$rec" head)" ]; then
-            fm_rr_set "$rec" "mark_state=$FM_RR_MARK" "mark_head=$FM_RR_HEAD" "mark_ref=$FM_RR_MARK_URL" "checked_at=$(rr_now)" \
+            fm_rr_set "$rec" "mark_state=$FM_RR_MARK" "mark_head=$FM_RR_HEAD" "mark_ref=$FM_RR_MARK_URL" "mark_id=$FM_RR_MARK_ID" "checked_at=$(rr_now)" \
               "missing_proof=$FM_RR_REASON" || true
           else
-            fm_rr_set "$rec" mark_state= mark_head= mark_ref= "missing_proof=$FM_RR_REASON" || true
+            fm_rr_set "$rec" mark_state= mark_head= mark_ref= mark_id= "missing_proof=$FM_RR_REASON" || true
           fi
         fi
         [ "$RR_DELIVER" != on ] || rr_stalls "$rec"
@@ -1121,7 +1126,17 @@ rr_show_one() {  # <record>
   else
     printf '  proof: no %s mark read for this head\n' "$(rr_f "$rec" review)"
   fi
-  case "$phase" in marked|changes-needed) printf '  result: %s\n' "$(rr_f "$rec" verdict_ref)" ;; esac
+  # The result link comes from the same mark record as the state shown,
+  # never from an older one.
+  case "$phase" in
+    marked|changes-needed)
+      if [ -n "$(rr_f "$rec" mark_ref)" ]; then
+        printf '  result: %s\n' "$(rr_f "$rec" mark_ref)"
+      else
+        printf '  result: link missing (the %s mark on this head has no result link)\n' "$(rr_f "$rec" review)"
+      fi
+      ;;
+  esac
   for f in ready_at found_at persisted_at delivery_attempts delivered_at claim_task claimed_at adopted ambiguous \
     extra_starts picked_up_at capacity_at reviewer_started_at guard_state stall escalated_stall \
     withdrawn_reason missing_proof; do

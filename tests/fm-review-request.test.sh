@@ -1072,6 +1072,59 @@ test_discovery_keeps_its_share() {
   pass "discovery keeps at least half of every pass with its own cursor, and each cursor moves on past a failed, blocked or raised check"
 }
 
+# Ruling 41925 R5: show takes the state, head and result link from one mark
+# record, the newest mark on the current head in the forge's order, chosen by
+# its identity and never by its state. A newer mark with the same state shows
+# its own link; a mark with no link shows the link missing, never an older
+# one; a mark read that blocks or raises, or no mark on the head, shows no
+# verdict.
+test_show_takes_one_mark_record() {
+  local c key out variant
+  c=$(make_case one-mark)
+  scan "$c" || fail "scan failed"
+  key=$(key_of "$c")
+  mark "$c" "$HEAD_A" success
+  scan "$c" || fail "scan failed"
+  assert_contains "$(show "$c" "$key")" "result: https://example.invalid/review/run-1" "show links the mark's own result"
+  # A newer success with its own link.
+  printf '[{"id":2,"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-03T00:00:00Z","target_url":"https://example.invalid/review/run-2"},{"id":1,"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-02T00:00:00Z","target_url":"https://example.invalid/review/run-1"}]\n' \
+    > "$c/forge/statuses-$HEAD_A.json"
+  scan "$c" || fail "scan failed"
+  out=$(show "$c" "$key")
+  assert_contains "$out" "result: https://example.invalid/review/run-2" "show links the newest mark with the same state"
+  ! printf '%s\n' "$out" | grep -qF "run-1" || fail "show kept an older mark's link: $out"
+  # A newer success with no link: the link is missing, never the older one.
+  printf '[{"id":3,"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-04T00:00:00Z"},{"id":2,"context":"acme/review","state":"success","creator":{"login":"review-bot"},"created_at":"2026-01-03T00:00:00Z","target_url":"https://example.invalid/review/run-2"}]\n' \
+    > "$c/forge/statuses-$HEAD_A.json"
+  scan "$c" || fail "scan failed"
+  out=$(show "$c" "$key")
+  assert_contains "$out" "phase: marked" "a mark with no link still shows its state"
+  assert_contains "$out" "result: link missing" "show says the newest mark has no link"
+  ! printf '%s\n' "$out" | grep -qF "run-2" || fail "show fell back to an older mark's link: $out"
+  # A newer mark from another login with the same context is not the mark.
+  printf '[{"id":4,"context":"acme/review","state":"success","creator":{"login":"someone-else"},"target_url":"https://example.invalid/review/forged"},{"id":2,"context":"acme/review","state":"success","creator":{"login":"review-bot"},"target_url":"https://example.invalid/review/run-2"}]\n' \
+    > "$c/forge/statuses-$HEAD_A.json"
+  scan "$c" || fail "scan failed"
+  out=$(show "$c" "$key")
+  assert_contains "$out" "result: https://example.invalid/review/run-2" "show takes the route's own mark"
+  ! printf '%s\n' "$out" | grep -qF "forged" || fail "show took another login's mark: $out"
+  # Reads that block or raise, and a mark missing from the head: no verdict.
+  for variant in blocked raised missing; do
+    case "$variant" in
+      blocked) : > "$c/forge/slow-statuses" ;;
+      raised) printf '{"message":"not a list"}\n' > "$c/forge/statuses-$HEAD_A.json" ;;
+      missing) printf '[]\n' > "$c/forge/statuses-$HEAD_A.json" ;;
+    esac
+    scan "$c" FM_REVIEW_REQUEST_TASK_BUDGET=2 || fail "$variant: scan failed"
+    out=$(show "$c" "$key")
+    ! printf '%s\n' "$out" | grep -qE 'phase: (marked|changes-needed)|result: ' || fail "$variant: show presented a verdict: $out"
+    rm -f "$c/forge/slow-statuses"
+    mark "$c" "$HEAD_A" success
+    scan "$c" || fail "$variant: scan failed"
+  done
+  pass "show takes state and result link from one current mark record, and shows no verdict without one"
+}
+
 fm_test_run \
   test_watcher_sweep_runs_the_scan \
   test_ready_sweep_creates_one_request \
@@ -1096,4 +1149,5 @@ fm_test_run \
   test_route_change_ends_request \
   test_url_start_checks_every_claim \
   test_review_owed_until_guard_passes \
-  test_discovery_keeps_its_share
+  test_discovery_keeps_its_share \
+  test_show_takes_one_mark_record
