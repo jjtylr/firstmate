@@ -23,7 +23,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
 - [x] 10. No prune: reservation records are append-only (seam 7, finding 6)
 - [x] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
-- [ ] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
+- [x] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
 
 Tangles: items 2, 5, 6, 7 and 8 share one index, one grant record and one shared check.
 PR 138's core is brought over piece by piece in the seam that owns it, each piece already in its final shape (see "The rule, in code"): the grant record, index and `reserve` in item 5, `save` and grant ending in item 6, the shared check and the acknowledgement in items 7 and 8, and the report surfaces, main's limits and the carried tests in item 2. A later item may adjust an earlier item's code, rerunning that item's tests.
@@ -412,6 +412,12 @@ Test: `tests/fm-wake-report-id.test.sh` `test_late_save_of_the_first_report_leav
 - The file's fixture must also write `FM_BRANCH_REPORT_GRANT` (item 4) and still run unchanged at 875718f9 (which ignores it).
 Risk: data.
 
+Item 12, as built (session 14, claude-opus-5-5; firstmate's note numbered it session 13; passes; commit e803b488):
+- The four cases are carried from PR 138's `tests/fm-wake-report-id.test.sh` (b8ba208c) into this branch's file, beside the rollback cases, with their own copy of `bin/` (`SEQ_BIN`) so the rollback cases still run against the real tree. The fixture reuses this file's `write_turn` and `as_branch`, so every report also carries `FM_BRANCH_REPORT_GRANT` from the turn record (item 4); 875718f9 ignores it.
+- Hold point changed, with its reason: PR 138 held a report inside `fm-branch-outcome.sh append`. Here the append runs inside `fm-wake-grant.sh save`, under the grant lock (item 6), so holding there would hold the lock and block every later report. The shim now holds at the start of `fm-wake-grant.sh save`, before the lock, then runs the real save with the hold cleared; it still holds at `fm-branch-outcome.sh append` on a tree with no save command (875718f9), so the file runs unchanged on both.
+- Decision: in `test_delayed_report_binds_nothing_to_the_replacement_alert`, PR 138 also checked that report A's late outcome was kept in the store. The architect's answer of 12:37 PM Central (save: a reservation already retired or superseded is refused; one that lands anyway is late) means this branch saves nothing there, and the report says the grant is no longer current. The case now accepts either a refused save with that reason (this branch) or one stored outcome (875718f9), and on both the replacement alert stays queued however the acknowledgement is run, the store gains nothing, and the acknowledgement naming report A (its id read from its reservation in the index when the refused report printed none) clears nothing. The late outcome that lands by another route is `test_save_after_retire_is_late_and_clears_nothing` (item 6). Reason: the case's point is that a delayed report binds nothing to the replacement; keeping the outcome contradicts the ruled save.
+- Tests on the test host (bash 5.3.20), logs in the build's notes folder: `logs/item12-run1.log` (first run: at 875718f9 the file stops at its first failure, so only one case was seen; at this head sequence 2 failed only on the dropped store check above), `logs/item12-run2.log` (each case alone at 875718f9 from `git archive 875718f9 bin tests .pi` with only this test file copied in: `test_late_save_of_the_first_report_leaves_the_third_reports_alert_queued` fails, `not ok - r2, whose report was never saved, must stay an uncertain report` (the replay reads `REPORTED: row 2 is already answered by saved outcome 2`); `test_delayed_report_binds_nothing_to_the_replacement_alert` fails, `not ok - report A must not read as answering the replacement alert (unexpected: 'REPORTED: row 1')`; both changed-fact cases pass there; at this head all four pass) and `logs/item12-run3.log` (the whole file at this head with the previous tree in `FM_TEST_PREVIOUS_BIN`: all six cases pass, so the rollback cases still pass beside the new helpers).
+
 ### Delivery (after items 1-12 pass)
 
 - Merge `origin/main` into the branch; if PR 133 (ripplez #1289) landed, re-check the five `FM_TASK_LAUNCH` lines in `bin/fm-spawn.sh`.
@@ -501,8 +507,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 11 (claude-opus-5-5; firstmate's note numbered it session 10): built item 9 (the keep check, routed through task cleanup, unusable-row repair and mail rollback, with its tests): item 9 passes.
 - Session 12 (claude-opus-5-5; firstmate's note numbered it session 11): built item 10 (tests only; no prune was ever carried): item 10 passes.
 - Session 13 (claude-opus-5-5; firstmate's note numbered it session 12): built item 11 (tests only; the rollback cases rebuilt in `tests/fm-wake-report-id.test.sh`): item 11 passes (commit ae6394a8).
+- Session 14 (claude-opus-5-5; firstmate's note numbered it session 13): built item 12 (tests only; the two critical sequences carried into `tests/fm-wake-report-id.test.sh`): item 12 passes (commit e803b488).
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-ae6394a8 (item 11 passes); notes after it.
+e803b488 (item 12 passes); notes after it.
