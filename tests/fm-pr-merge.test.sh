@@ -236,6 +236,11 @@ case "${1:-} ${2:-}" in
         fi
         exit 0
         ;;
+      *headRefName,headRefOid*)
+        [ -f "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch" ] || exit 1
+        printf '%s\t%s\n' "$(cat "$(dirname "$FM_TEST_GH_HEAD")/github-head-branch")" "$(cat "$FM_TEST_GH_HEAD")"
+        exit 0
+        ;;
       *headRefOid*)
         cat "$FM_TEST_GH_HEAD"
         exit 0
@@ -2949,6 +2954,97 @@ SH
   fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" > "$case_dir/review.out" 2>&1 \
     || fail "$name: round two was not taken: $(cat "$case_dir/review.out")"
   printf '%s\n' "$case_dir"
+}
+
+# review_link_case <name>: a case whose task-x1 is the ship task on the pull
+# request's branch fm/task-x1 of example/repo, built on claude, with its pull
+# request recorded and done.
+review_link_case() {
+  local case_dir
+  case_dir=$(make_case "$1") || fail "make review-link fixture $1"
+  add_gh_mocks "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  printf 'fm/task-x1\n' > "$case_dir/github-head-branch"
+  git init -q "$case_dir/project"
+  git -C "$case_dir/project" remote add origin https://github.com/example/repo.git
+  printf '%s\n' branch=fm/task-x1 harness=claude model=claude-opus-5-5 pr=https://github.com/example/repo/pull/301 \
+    >> "$case_dir/state/task-x1.meta"
+  printf 'done [at=1]: PR https://github.com/example/repo/pull/301\n' > "$case_dir/state/task-x1.status"
+  printf '%s\n' "$case_dir"
+}
+
+# review_link_line <case_dir> <attempt> <link> <head|-> <pr> [<candidate>]:
+# one review's link line as bin/fm-spawn.sh writes it.
+review_link_line() {
+  jq -cn --arg a "$2" --arg link "$3" --arg head "$4" --arg pr "$5" --arg c "${6:-}" '
+    {v: 1, at: 1, attempt: $a, kind: "review", reviewer: {task: ($a | sub("@.*"; "")), harness: "pi", model: "gpt-6.2"},
+     builder: (if $c == "" then null else $c end), candidates: (if $c == "" then [] else [$c] end), spec: null, pr: $pr,
+     head: (if $head == "-" then null else $head end), round: null, link: $link, why: "the forge could not be read"}' \
+    >> "$1/home/data/review-links.jsonl"
+}
+
+test_review_links_gate_the_merge() {
+  local case_dir head rc out pr=https://github.com/example/repo/pull/301
+  # The missing-linkage replay: a review of this pull request that was never
+  # linked, its head unknown, and an unproven review of another build.
+  case_dir=$(review_link_case review-link-missing)
+  review_link_line "$case_dir" rev-1@s1 missing - "$pr"
+  review_link_line "$case_dir" rev-9@s1 ambiguous - https://github.com/example/repo/pull/999 task-z9
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a review never linked refuses the merge"
+  assert_grep 'review rev-1@s1 by rev-1: link missing' "$case_dir/merge.err" "the refusal names the review"
+  assert_no_grep 'rev-9' "$case_dir/merge.err" "another build's review is not this build's problem"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "gh pr merge ran for an unlinked review"
+  grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    || fail "the hold is not written the way the version before reads it"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "it stays refused: its head can never be recovered"
+
+  # A review whose head is known is re-proved once its build is found, and
+  # then waits for its findings; another build's unproven review stays apart.
+  case_dir=$(review_link_case review-link-recover)
+  head=$(cat "$case_dir/github-head")
+  review_link_line "$case_dir" rev-1@s1 missing "$head" "$pr"
+  review_link_line "$case_dir" rev-9@s1 ambiguous - https://github.com/example/repo/pull/999 task-z9
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a proven review with no findings handed over refuses the merge"
+  assert_grep 'its findings of round 1 were never handed over' "$case_dir/merge.err" "the refusal says what is missing"
+  assert_equals '["relinked","task-x1","proven"]' \
+    "$(jq -c 'select(.event == "relinked") | [.event, .builder, .link]' "$case_dir/home/data/review-links.jsonl")" "the unique match is recorded"
+  printf 'No findings.\n' > "$case_dir/findings.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" 2>&1) || fail "the clean round was not handed over: $out"
+  assert_equals "[\"findings\",1,0,\"$head\"]" \
+    "$(jq -c 'select(.event == "findings") | [.event, .round, .to_fix, .head]' "$case_dir/home/data/review-links.jsonl")" \
+    "the findings are recorded against the review"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 2>&1) && fail "the same review was handed over twice"
+  assert_contains "$out" 'were already handed over' "a second handover of one review is refused"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "the merge goes ahead once the review is linked and handed over: $(cat "$case_dir/merge.err")"
+  assert_no_grep '^proof_hold=.' "$case_dir/state/task-x1.fix-check" "the hold is lifted"
+  assert_no_grep '^required=1' "$case_dir/state/task-x1.fix-check" "and the record asks for no fix check again"
+  pass "a review not proven linked, or whose findings were never handed over, blocks only its own build's merge"
+}
+
+test_fix_check_is_linked_and_recorded() {
+  local case_dir head rc
+  case_dir=$(fix_case fix-linked conversation "$FIX_FAIL" "$FIX_PASS")
+  : > "$case_dir/home/config/fleet-ledger"
+  fix_push "$case_dir" 'count each piece once'
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the first check did not run"
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the second check did not run"
+  assert_equals "$(printf '%s\n' \
+    "[\"task-x1:fix-check:1\",\"fix-check\",\"task-x1\",2,\"proven\",\"pi\",\"$head\"]" \
+    "[\"task-x1:fix-check:2\",\"fix-check\",\"task-x1\",2,\"proven\",\"pi\",\"$(git -C "$case_dir/wt" rev-parse HEAD)\"]")" \
+    "$(jq -c 'select(.event == null) | [.attempt, .kind, .builder, .round, .link, .reviewer.harness, .head]' "$case_dir/home/data/review-links.jsonl")" \
+    "each check is one linked attempt at the head it read"
+  assert_equals "$(printf '%s\n' '["review.started","task-x1:fix-check:1","fix-check","task-x1"]' '["review.findings","task-x1:fix-check:1",1,1]' \
+    '["review.started","task-x1:fix-check:2","fix-check","task-x1"]' '["review.findings","task-x1:fix-check:2",0,1]')" \
+    "$(jq -c 'select(.kind == "fix-check") | if .event == "review.started" then [.event, .attempt, .kind, .of] else [.event, .attempt, .to_fix, .critical] end' "$case_dir/state/fleet-ledger.jsonl")" \
+    "one review.started and one review.findings per check"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "a passed, linked fix check merges: $(cat "$case_dir/merge.err")"
+  pass "each fix check is an attempt linked to its build, head and round, with one review.started and review.findings"
 }
 
 fix_runner() {  # <case_dir> <args...>
@@ -6046,6 +6142,8 @@ test_expected_head_matching_reaches_each_forge
 test_expected_head_mismatch_refuses_before_merge
 test_climb_merge_pins_the_scored_head
 test_fix_check_gates_the_merge
+test_review_links_gate_the_merge
+test_fix_check_is_linked_and_recorded
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
 test_expected_head_push_after_verify_is_refused_by_the_forge

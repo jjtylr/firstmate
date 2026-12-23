@@ -67,7 +67,10 @@
 # A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
 # scorer last accepted, and is refused until its run has finished. A task whose
 # review had critical findings to check (bin/fm-fix-check-lib.sh) expects the
-# head its fix check passed on, and is refused until that check passes.
+# head its fix check passed on, and is refused until that check passes. A task
+# with a review or fix check not proven linked to it, or whose latest review of
+# a round never had its findings handed over, is refused and held
+# (bin/fm-review-proof-lib.sh).
 # The pull request that closes a spec at the heavy review level is refused until
 # the spec's rehearsal and the captain's yes are recorded; bin/fm-review-level.sh
 # owns which pull request that is, both proofs, and the refusal. It is asked
@@ -744,10 +747,37 @@ fi
 # The last review round's critical fixes (bin/fm-fix-check-lib.sh) land only at the
 # head their fix check passed on: that commit becomes the expected head, so a
 # push after the pass makes the forge's head match refuse.
-FIX_CHECK_RECORD="$STATE/$ID.fix-check"
-[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx 'required=1' "$FIX_CHECK_RECORD" 2>/dev/null || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
-if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
-  fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
+# Every review and fix check that names this pull request or this task must be
+# linked to it, and each round's latest review must have had its findings
+# handed over (bin/fm-review-proof-lib.sh). A refusal also holds the task's fix
+# check record, so the version before refuses this merge too.
+# shellcheck source=bin/fm-review-proof-lib.sh
+. "$SCRIPT_DIR/fm-review-proof-lib.sh"
+MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+if [ -f "$MERGE_DATA/review-links.jsonl" ]; then
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "error: task $ID's reviews are recorded in $MERGE_DATA/review-links.jsonl, which needs jq to read; refusing" >&2
+    exit 1
+  fi
+  if ! review_problems=$(fm_review_proof_problems "$STATE" "$MERGE_DATA" "$ID" "$URL"); then
+    fm_review_proof_hold "$STATE" "$ID" "$(printf '%s' "$review_problems" | head -n 1)" \
+      || echo "warning: could not hold task $ID's fix check record for its unproven review" >&2
+    {
+      echo "error: task $ID has review evidence that is not proven, so it cannot merge:"
+      printf '%s\n' "$review_problems" | sed 's/^/  /'
+      echo "Its architect is told when a review cannot be linked; the evidence is in $MERGE_DATA/review-links.jsonl. Refusing."
+    } >&2
+    exit 1
+  fi
+  fm_review_proof_release "$STATE" "$ID" || { echo "error: could not lift task $ID's review hold; refusing" >&2; exit 1; }
+fi
+FIX_CHECK_RECORD=$(fm_review_proof_fc_file "$STATE" "$ID")
+if [ -n "$(sed -n 's/^proof_hold=//p' "$STATE/$ID.fix-check" 2>/dev/null)" ]; then
+  echo "error: task $ID is held for an unproven review ($(sed -n 's/^proof_hold=//p' "$STATE/$ID.fix-check" | head -n 1)); refusing" >&2
+  exit 1
+fi
+if [ "$(fm_review_proof_fc_get "$STATE" "$ID" required)" = 1 ]; then
+  fix_state=$(fm_review_proof_fc_get "$STATE" "$ID" state)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_round=two
   ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one

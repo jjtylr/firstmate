@@ -1958,12 +1958,13 @@ EOF
 )" "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .round, .to_fix, .filed]')" 'its rounds are in the ledger'
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 1 "$rc" 'a third round is refused'
-  # A build that is not a spec build keeps the refusal.
+  # A build that is not a spec build takes its review round too, so its
+  # findings are recorded against it.
   printf '# Task\nNo spec build here.\n' > "$DATA/w1/launch-brief.md"
   rm -f "$DATA/w1"/review-*.md
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 1 "$rc" 'an ordinary task takes no review round'
-  assert_contains "$out" 'is not a session-by-session build' 'and says why'
+  assert_equals 0 "$rc" "an ordinary finished build takes a review round: $out"
+  assert_contains "$(cat "$DATA/w1/review-1.md")" 'R1.1. critical: a piece is lost' 'its checklist is written'
   ledger_off
   unset FM_SESSION_RUNNER_GH
   pass 'ledger on: a one-conversation spec build has its items passing and its review rounds recorded'

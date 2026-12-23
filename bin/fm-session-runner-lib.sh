@@ -3348,7 +3348,8 @@ fm_session_runner_task() {
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviewer=${10:-}
+  local rattempt='' rjson='' rhead='' rc_find
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
   local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label
   path=$(fm_session_runner_notes_path "$data" "$id") || {
@@ -3359,8 +3360,10 @@ fm_session_runner_review() {
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
   if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
     run=0
-    if [ -z "$brief" ] || ! grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; then
-      echo "error: $id is not a session-by-session build" >&2
+    # Any finished ship build takes its review rounds, spec build or not, so
+    # every review's findings are recorded against the build they judge.
+    if [ "$(fm_meta_get "$meta" kind)" != ship ]; then
+      echo "error: $id is not a ship task, so it takes no review round" >&2
       return 1
     fi
   fi
@@ -3420,6 +3423,28 @@ fm_session_runner_review() {
     echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
     return 1
   fi
+  # The review attempt these findings come from (bin/fm-review-proof-lib.sh):
+  # the one --review names, else the latest review of this build and round
+  # whose findings are not yet handed over. A handover with no recorded review
+  # names none.
+  if [ -n "$reviewer" ]; then
+    rjson=$(fm_review_links_view "$data" | jq -c --arg r "$reviewer" --arg b "$id" \
+      '[.[] | select(.kind == "review" and .reviewer.task == $r and (.builder == $b or ((.candidates // []) | index($b))))] | last // empty') || rjson=
+    [ -n "$rjson" ] || { echo "error: no review by $reviewer of $id is recorded in data/review-links.jsonl" >&2; return 1; }
+    [ "$(jq -r '.findings == null' <<< "$rjson")" = true ] || { echo "error: the findings of review $(jq -r .attempt <<< "$rjson") were already handed over" >&2; return 1; }
+    rattempt=$(jq -r .attempt <<< "$rjson")
+  else
+    rattempt=$(fm_review_link_find "$data" "$id" "$round") && rc_find=0 || rc_find=$?
+    [ "$rc_find" != 1 ] || rattempt=
+    [ -z "$rattempt" ] || rjson=$(fm_review_links_view "$data" | jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty')
+  fi
+  if [ -n "$rjson" ] && [ "$(jq -r .link <<< "$rjson")" != proven ]; then
+    if out=$(_fm_rp_relink "$state" "$data" "$rjson" "$(fm_meta_get "$meta" pr)") \
+      && fm_review_link_append "$state" "$data" "$rattempt" "$out" relinked >/dev/null; then
+      rjson=$(fm_review_links_view "$data" | jq -c --arg a "$rattempt" '[.[] | select(.attempt == $a)] | last // empty')
+    fi
+  fi
+  [ -z "$rjson" ] || rhead=$(jq -r '.head // ""' <<< "$rjson")
   # Findings: one "- " line each, "critical:" marking a critical one and, in
   # round two, "partial:" one of round one's fixes found only partly done;
   # indented lines continue the finding above.
@@ -3527,8 +3552,14 @@ PR: $pr}"
   if [ "$critical" -gt 0 ] && [ "$round" != "$last" ] && ! out=$(fm_fix_check_reviewer "$config" "$meta"); then
     fixcheck="; this home has no reviewer for a fix check ($out), so nothing but a second round looks at its $critical critical fix(es) before the pull request merges"
   elif [ "$critical" -gt 0 ]; then
-    fm_fix_check_require "$state" "$id" \
-      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$([ "$round" = "$last" ] || printf 1)"
+    # The fixes are judged from the head the review read, when it is proven
+    # and in the build's copy, else from the branch tip as before.
+    f=
+    if [ -n "$rhead" ] && [ "$(jq -r .link <<< "$rjson")" = proven ] && git -C "$wt" cat-file -e "$rhead^{commit}" 2>/dev/null; then
+      f=$rhead
+    fi
+    [ -n "$f" ] || f=$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)
+    fm_fix_check_require "$state" "$id" "$f" "$round" "$([ "$round" = "$last" ] || printf 1)"
     if [ "$round" != "$last" ]; then
       fixcheck="; its $critical critical fix(es) need a second round, or a fix check (bin/fm-session-runner.sh fix-check $id), before the pull request merges"
     elif [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
@@ -3544,7 +3575,15 @@ PR: $pr}"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
-  _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
+  if [ -n "$rattempt" ]; then
+    fm_review_link_append "$state" "$data" "$rattempt" \
+      "$(jq -cn --argjson round "$round" --argjson k "$k" --arg head "$rhead" '{round: $round, to_fix: $k, head: (if $head == "" then null else $head end)}')" findings >/dev/null \
+      || echo "warning: could not record that review $rattempt's findings were handed over" >&2
+    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
+      --kind review --attempt "$rattempt" ${rhead:+--head "$rhead"} --critical "$critical"
+  else
+    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" --critical "$critical"
+  fi
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"

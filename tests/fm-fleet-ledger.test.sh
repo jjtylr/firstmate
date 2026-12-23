@@ -613,6 +613,91 @@ SH
   pass "flag on: a review of a pull request takes the spec its body closes, and none when it closes nothing"
 }
 
+# A builder task of the case's home on branch fm/<task> of acme/sample, with
+# no pull request recorded, built on codex; the fake forge says the pull
+# request's head branch is fm/<branch-task> at <sha>.
+review_link_case() {  # <name> <builder>... (each gets a task record)
+  local name=$1 b proj
+  shift
+  make_case "$name" on
+  proj="$TMP_ROOT/$name/builder-project"
+  git init -q "$proj"
+  git -C "$proj" remote add origin https://github.com/acme/sample.git
+  for b in "$@"; do
+    fm_write_meta "$HOME_DIR/state/$b.meta" kind=ship "project=$proj" branch=fm/build-1 harness=codex model=gpt-6.2 spec=acme/sample#7
+  done
+  REVIEW_HEAD=1111111111111111111111111111111111111111
+  cat > "$FAKEBIN/gh" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  "pr view https://github.com/acme/sample/pull/31 --json headRefName,headRefOid "*) printf 'fm/build-1\t%s\n' "$REVIEW_HEAD" ;;
+  *"--json body"*) printf 'Closes #7\n' ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$FAKEBIN/gh"
+}
+
+review_links() {  # <jq filter>: one compact row per link line
+  jq -c "$1" "$HOME_DIR/data/review-links.jsonl"
+}
+
+test_review_is_linked_to_its_build_before_it_starts() {
+  local out pr_url=https://github.com/acme/sample/pull/31 with
+  for with in no-spec-line spec-line; do
+    review_link_case "link-$with" build-1
+    if [ "$with" = spec-line ]; then
+      write_brief "$TASK" "Review of: $pr_url" 'Spec: https://github.com/acme/sample/issues/7'
+    else
+      write_brief "$TASK" "Review of: $pr_url"
+    fi
+    # The build has not recorded its pull request: the replay of a review whose
+    # records named nothing.
+    out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "$with: review spawn failed: $out"
+    assert_equals "[\"review\",\"build-1\",[\"build-1\"],\"acme/sample#7\",\"$pr_url\",\"$REVIEW_HEAD\",1,\"proven\",\"$TASK\",\"claude\"]" \
+      "$(review_links '[.kind, .builder, .candidates, .spec, .pr, .head, .round, .link, .reviewer.task, .reviewer.harness]')" "$with: the link line"
+    assert_equals "[\"build-1\",\"$pr_url\",1,\"$REVIEW_HEAD\",\"proven\",\"review\"]" \
+      "$(ledger_rows 'select(.event == "review.started") | [.of, .pr, .round, .head, .link, .kind]')" "$with: review.started names the build"
+    assert_equals "$(review_links .attempt)" "$(ledger_rows 'select(.event == "review.started") | .attempt')" "$with: one attempt in both records"
+    assert_contains "$(cat "$HOME_DIR/data/$TASK/launch-brief.md")" "this review is of build task build-1, pull request $pr_url, at head $REVIEW_HEAD, review round 1" \
+      "$with: the reviewer is told what it reviews"
+    # A relaunch is the same attempt: no second link line or review.started.
+    out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 2>&1) \
+      || fail "$with: relaunch failed: $out"
+    assert_equals 1 "$(review_links . | grep -c .)" "$with: one link line through a relaunch"
+    assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "$with: one review.started through a relaunch"
+    assert_absent "$HOME_DIR/state/build-1.fix-check" "$with: a proven link holds nothing"
+  done
+  pass "a review is linked to its one build, pull request, full head and round before it starts, with or without a Spec line, once through a relaunch"
+}
+
+test_review_that_cannot_be_linked_holds_only_its_builds() {
+  local out pr_url=https://github.com/acme/sample/pull/31
+  # Two ship tasks on the pull request's branch: ambiguous.
+  review_link_case link-ambiguous build-1 build-2
+  fm_write_meta "$HOME_DIR/state/other.meta" kind=ship "project=$TMP_ROOT/link-ambiguous/builder-project" branch=fm/other harness=codex
+  write_brief "$TASK" "Review of: $pr_url"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "the review still starts: $out"
+  assert_contains "$out" 'is not linked to one build (ambiguous' "the spawn says so"
+  assert_equals '["ambiguous",["build-1","build-2"],null]' "$(review_links 'select(.event == null) | [.link, .candidates, .builder]')" "the link line"
+  assert_equals '["ambiguous",null,null]' "$(ledger_rows 'select(.event == "review.started") | [.link, .of, .round]')" "review.started"
+  assert_grep "review-link $TASK@" "$HOME_DIR/state/.wake-queue" "firstmate is woken"
+  assert_grep 'board-tell reviewlink-' "$HOME_DIR/state/.wake-queue" "a home with no board gets the architect's note as a wake"
+  assert_equals '["told","architect-sample",0]' "$(review_links 'select(.event == "told") | [.event, .to, .sent]')" "the note is recorded"
+  grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+    || fail "build-1 is not held the way the version before reads"
+  grep -q '^proof_hold=review .* not linked: ambiguous' "$HOME_DIR/state/build-2.fix-check" || fail "build-2 is not held"
+  assert_absent "$HOME_DIR/state/other.fix-check" "an unrelated build is not held"
+  # A reviewer on the build's own model is not independent.
+  review_link_case link-same-model build-1
+  write_brief "$TASK" "Review of: build-1"
+  printf 'pr=%s\n' "$pr_url" >> "$HOME_DIR/state/build-1.meta"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --harness codex --model gpt-6.2 2>&1) || fail "the review still starts: $out"
+  assert_equals '["not-independent","build-1"]' "$(review_links 'select(.event == null) | [.link, .builder]')" "a same-model reviewer"
+  grep -q '^proof_hold=' "$HOME_DIR/state/build-1.fix-check" || fail "the reviewed build is not held"
+  pass "a review that cannot be proven still starts, wakes firstmate, tells the architect once, and holds only the builds it names"
+}
+
 test_spawn_reads_and_requires_a_spec() {
   local out rc
   make_case on-spec-line on
@@ -675,6 +760,8 @@ test_script_wait_takes_its_time
 test_bridge_ask_wait_key
 test_review_worker_takes_the_spec_of_what_it_reviews
 test_review_worker_reads_the_spec_a_pull_request_closes
+test_review_is_linked_to_its_build_before_it_starts
+test_review_that_cannot_be_linked_holds_only_its_builds
 test_spawn_reads_and_requires_a_spec
 test_flag_off_spawn_still_records_the_spec
 test_launch_records_the_spec_model_and_why

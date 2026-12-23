@@ -112,23 +112,27 @@
 # is reported as fixed. The version before ignores the ruling and checks
 # everything.
 
-_fm_fc_rec() {
-  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
-    printf '%s/%s.fix-check-one' "$1" "$2"
-  else
-    printf '%s/%s.fix-check' "$1" "$2"
-  fi
-}
+# While the merge check holds a build for an unproven review link
+# (bin/fm-review-proof-lib.sh "THE HOLD"), required and state are read and
+# written through the record's held_required and held_state.
+_fm_fc_rec() { fm_review_proof_fc_file "$1" "$2" | tr -d '\n'; }
 
 fm_fix_check_get() {  # <state> <id> <key>
-  sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
+  fm_review_proof_fc_get "$1" "$2" "$3"
 }
 
 fm_fix_check_set() {  # <state> <id> <key=value>...
-  local file
+  local file kv
+  local -a kvs=()
   file=$(_fm_fc_rec "$1" "$2")
   shift 2
-  _fm_sr_kv_write "$file" "$@"
+  for kv in "$@"; do
+    case "$kv" in
+      required=*|state=*) [ -z "$(sed -n 's/^proof_hold=//p' "$file" 2>/dev/null | head -n 1)" ] || kv="held_$kv" ;;
+    esac
+    kvs+=("$kv")
+  done
+  _fm_sr_kv_write "$file" "${kvs[@]}"
 }
 
 # fm_fix_check_due <state> <id>: succeed when a fix check is required and has
@@ -562,6 +566,19 @@ fm_fix_check_run() {
   mkdir -p "$dir"
   n=$(( $(find "$dir" -name '*.prompt.md' 2>/dev/null | wc -l | tr -d ' ') + 1 ))
   prompt=$dir/$n.prompt.md
+  # Each check is an attempt linked to this build, its head and round
+  # (bin/fm-review-proof-lib.sh); a reviewer not shown distinct checks nothing.
+  local fc_attempt="$id:fix-check:$n" fc_why fc_link
+  fc_why=$(fm_review_proof_independent "$state" "$data" "$id" "$fc_attempt" "$ph" "$pm") \
+    || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's reviewer is not independent of the build: $fc_why"; return 1; }
+  fc_link=$(jq -cn --arg id "$id" --arg ph "$ph" --arg pm "$pm" --arg spec "$(fm_meta_get "$meta" spec)" --arg pr "$url" --arg head "$head" --argjson round "$round" '
+    def n: if . == "" then null else . end;
+    {kind: "fix-check", reviewer: {task: null, harness: $ph, model: ($pm | n)}, builder: $id, candidates: [$id],
+     spec: ($spec | n), pr: $pr, head: $head, round: $round, link: "proven", why: null}') \
+    && fm_review_link_append "$state" "$data" "$fc_attempt" "$fc_link" >/dev/null \
+    || { rm -f "$diff"; "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check's link could not be recorded in data/review-links.jsonl"; return 1; }
+  _fm_sr_ledger "$state" review_started "$id" "$id" "$url" "$round" --kind fix-check --attempt "$fc_attempt" --head "$head" \
+    --link proven --harness "$ph" ${pm:+--model "$pm"}
   {
     printf 'You are checking, once, whether the fixes for some review findings really fix them.\n'
     printf 'A review of a pull request found the critical problems below, and the builder then pushed fixes.\n'
@@ -601,6 +618,9 @@ fm_fix_check_run() {
     return 1
   fi
   verdict=${parsed%%$'\n'*}
+  open=${parsed#*$'\n'}
+  [ "$verdict" != pass ] || open=
+  _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
@@ -643,6 +663,16 @@ _fm_fc_answer() {
         if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
       }
     }' <(printf '%s\n' "$1") "$2"
+}
+
+# _fm_fc_findings <state> <data> <id> <attempt> <round> <head> <still-open>
+# <checked>: one check's verdict as its attempt's findings line and one
+# review.findings record of kind fix-check.
+_fm_fc_findings() {
+  fm_review_link_append "$1" "$2" "$4" \
+    "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" '{round: $round, to_fix: $k, head: $head}')" findings >/dev/null \
+    || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
+  _fm_sr_ledger "$1" review_findings "$3" "$5" "$7" 0 0 --kind fix-check --attempt "$4" --head "$6" --critical "$8"
 }
 
 _fm_fc_pass() {  # <state> <data> <id> <head>
@@ -697,6 +727,10 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
   return 0
 }
 
+if ! declare -F fm_review_proof_fc_get >/dev/null; then
+  # shellcheck source=bin/fm-review-proof-lib.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/fm-review-proof-lib.sh"
+fi
 if ! declare -F fm_board_command >/dev/null; then
   # shellcheck source=bin/fm-board-lib.sh
   . "$(dirname "${BASH_SOURCE[0]}")/fm-board-lib.sh"

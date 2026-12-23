@@ -6,7 +6,7 @@ Delivery: one direct pull request in jjtylr/firstmate whose description says `Cl
 
 ## Done when
 
-- [ ] 1. Link each review and fix check
+- [x] 1. Link each review and fix check
 - [ ] 2. One list, one check per head, proven escalation
 - [ ] 3. Fixed, Accepted or Blocked at the merge check
 
@@ -88,7 +88,17 @@ Decisions:
 - Link at dispatch, never refuse the dispatch: the spec asks that missing evidence block the merge and reach the architect while unrelated work keeps moving; refusing the review would also stall the very build it reviews.
 - No new review requirement: a task with no review attempt and no fix-check record merges as today; only reviews that happened must be linked and handed over.
 
-Test: new `tests/fm-review-proof.test.sh` - `test_review_link_*` cases in a temporary home with fake `gh`: a review spawned with and without a `Spec:` line links to the one builder by branch, records the full head and round, and writes exactly one `review.started` through a relaunch and a retried spawn; a builder without `pr=` still links (the missing-linkage replay); two builders on one branch name is `ambiguous`; a same-model reviewer is `not-independent`; each unproven case wakes firstmate, tells the architect once, and the actual `bin/fm-pr-merge.sh` refuses only that task's PR while a second, unrelated task still merges; a proven review with no findings handed over refuses until `review --review` hands them over, which writes one `review.findings` with the attempt.
+Built (session 2), and where it differs from the approach above:
+- The link line is written after the launch, as planned; the launch brief gets one `Review link:` line naming the build, pull request, head and round (or why it could not be linked).
+- An unproven link at spawn holds every build it names at once (`fm_review_link_hold_named`), not only at the merge check, so a rollback before that merge check still refuses them.
+- The hold keeps the record's own `required` and `state` as `held_required` and `held_state`; `fm_fix_check_get`/`fm_fix_check_set` and `_fm_fc_rec` read and write through them while `proof_hold` is set, so a real check under a hold keeps working and the file still says `required=1`, `state=error` to the version before.
+- `review` without `--review` uses the latest review of that build and round with no findings yet, rather than refusing when there are several: a retried review replaces the earlier attempt of its round, and the merge check asks only that each round's latest proven review has its findings handed over. With no recorded review at all the handover goes ahead unlinked (a review not launched through `fm-spawn.sh` cannot be linked).
+- The merge check re-proves a missing or ambiguous attempt only when the head the reviewer was given is known; a review whose head was never read stays blocked (the missing-linkage replay).
+- The fix check's base is the head the linked review read when it is proven and in the build's copy, else the branch tip as before.
+- Tests went into the existing files instead of a new one, because their fixtures already build homes, fake forges and launches: `tests/fm-fleet-ledger.test.sh` (spawn), `tests/fm-pr-merge.test.sh` (merge, handover, fix check), and the one changed case in `tests/fm-session-runner.test.sh`.
+
+Test: `tests/fm-fleet-ledger.test.sh` `test_review_is_linked_to_its_build_before_it_starts` and `test_review_that_cannot_be_linked_holds_only_its_builds`; `tests/fm-pr-merge.test.sh` `test_review_links_gate_the_merge` and `test_fix_check_is_linked_and_recorded`.
+Planned test (kept for reference): new `tests/fm-review-proof.test.sh` - `test_review_link_*` cases in a temporary home with fake `gh`: a review spawned with and without a `Spec:` line links to the one builder by branch, records the full head and round, and writes exactly one `review.started` through a relaunch and a retried spawn; a builder without `pr=` still links (the missing-linkage replay); two builders on one branch name is `ambiguous`; a same-model reviewer is `not-independent`; each unproven case wakes firstmate, tells the architect once, and the actual `bin/fm-pr-merge.sh` refuses only that task's PR while a second, unrelated task still merges; a proven review with no findings handed over refuses until `review --review` hands them over, which writes one `review.findings` with the attempt.
 Readable by the version before: once, outside the committed tests, the base commit's `bin/` (d6adc5e4) is run in a temporary root against the records this item writes (the merge still refuses on the `proof_hold` record, `review` and the ledger reader still work), and the result goes in the PR evidence.
 Risk: concurrency (several spawns and handovers append to one file at once; the lock and the attempt key keep one line each).
 
@@ -150,7 +160,10 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 ## Sessions
 
 - Session 1 (planning): read the spec, traced the review, fix-check, ruling, spawn and merge code and the two replay cases, wrote this plan.
+- Session 2 (item 1, claude-opus-5-5): built `bin/fm-review-proof-lib.sh` and wired it into `fm-spawn.sh`, `fm-session-runner.sh review`, the fix check, the merge check and the ledger; item 1 passes its tests.
+  Version-before proof (base d6adc5e4 run against this item's records, kept in the task's private data folder): its merge check refuses a held build, with and without a passed check under the hold, and its ledger writer appends beside the new members.
+  What tried and failed: nothing reverted; the forge read first accepted a head-only answer as a branch name, now it needs the branch and head both.
 
 ## Last good commit
 
-- None yet (plan only).
+- Item 1 commit on this branch (see `git log`).
