@@ -24,6 +24,7 @@ TASK=build-42
 # A stand-in for `gh api repos/<o>/<r>/issues/<n>`: prints <home>/issue.json;
 # for the Release read (`gh api graphql`), the same issue in GraphQL's shape,
 # its build label added at labeled_at and its body last edited at edited_at.
+# With FM_TEST_GH_BODIES set, each issue read appends the sha256 of the body it served.
 make_gh() {  # <dir>
   cat > "$1/gh" <<'SH'
 #!/usr/bin/env bash
@@ -32,6 +33,7 @@ if [ "${2:-}" = graphql ]; then
   labels: {nodes: .labels}, timelineItems: {nodes: (if (.labels | map(.name) | index("build")) then
   [{createdAt: (.labeled_at // "2026-12-23T00:00:00Z"), label: {name: "build"}}] else [] end)}}}}}' "$FM_TEST_ISSUE"
 else
+  [ -z "${FM_TEST_GH_BODIES:-}" ] || jq -j .body "$FM_TEST_ISSUE" | shasum -a 256 | awk '{print $1}' >> "$FM_TEST_GH_BODIES"
   cat "$FM_TEST_ISSUE"
 fi
 SH
@@ -1009,7 +1011,7 @@ test_a_bridge_resume_in_the_tracking_home_starts_nothing_there() {
 # signed and delivered one, not its edit history. An edit left in place
 # refuses; the same edit put back is the signed body and launches.
 test_an_edit_put_back_is_the_signed_body() {
-  local out signed copy
+  local out signed reads
   setup putback
   reserve_both
   choose mv-l level standard
@@ -1027,13 +1029,13 @@ test_an_edit_put_back_is_the_signed_body() {
   assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
   # The same edit put back, byte for byte (the issue now shows a later edit).
   issue '["spec","build"]' "The signed body." open 2026-12-23T01:00:00Z 2026-12-23T03:00:00Z
-  out=$(spawn_in "$ROOTH" "$TASK")
+  reads="$TMP_ROOT/$CASE/bodies"
+  : > "$reads"
+  out=$(FM_TEST_GH_BODIES="$reads" spawn_in "$ROOTH" "$TASK")
   assert_contains "$out" "rc=0" "the edit put back launches: $out"
   assert_present "$ROOTH/state/$TASK.meta" "with a task record"
-  copy=$(find "$ROOTH/data/$TASK/spec" -maxdepth 1 -name '[0-9]*.json' | sort -V | tail -1)
-  [ -n "$copy" ] || fail "the launch kept no copy of the body it launched"
-  assert_equals "The signed body." "$(jq -j .body "$copy")" "the launched body is the signed body"
-  assert_equals "$signed" "$(jq -j .body "$copy" | shasum -a 256 | awk '{print $1}')" "the launched body's sha256 is the signed one"
+  assert_equals 1 "$(wc -l < "$reads" | tr -d ' ')" "the launch read the body once, for its release check"
+  assert_equals "$signed" "$(tail -1 "$reads")" "the body the launch read and checked is the signed body, byte for byte"
   assert_equals "$signed" "$(receipt "$ROOTH" .release.body_sha256)" "so is the delivered receipt's"
   assert_equals "$signed" "$(res_field "$MATE" .release.body_sha256)" "and the tracking home's bound Release"
   pass "the launch judges the body by its checksum: an edit left in place refuses, the same edit put back launches on the signed body"
