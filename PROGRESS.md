@@ -173,10 +173,10 @@ R0, routes:
 - Claim: refused on a changed route, a removed file and a refused file: `test_route_change_ends_request`, `test_route_config_refused`.
 - Start: a keyed start under a refused file is refused, and a start by pull request alone is refused by another job's claim on the head whatever route made it: `test_url_start_checks_every_claim`.
 - Result: no verdict goes to the old reviewer after the route changes: `test_route_change_ends_request` (last case).
+- Decision: with the route file removed altogether the start check still refuses nothing and writes nothing (round one's F1.6, which the second fix check passed), and `show` lists each open request as route changed; a claim refuses a start by pull request alone while the file exists, valid or refused.
+
 R1, requirement (all in `test_review_owed_until_guard_passes`):
 
 - Guard on the head: absent (never run), failed, cancelled, errored and pending each make the request; a guard pass ends it; a mark on an older head is ignored.
 - Guard read raised (a check list that is not a list), required-checks read missing (refused), required-checks read blocked to its timeout, and the pull request read blocked to its timeout: the open request stays open with the gap recorded and reported once, and the next poll reads again.
 - Decision: when the need is unknown, a mark read in the same pass is kept as read instead of cleared, because the ruling says nothing is cleared then; a mark that could not be read is still not shown as a verdict (R5).
-
-- Decision: with the route file removed altogether the start check still refuses nothing and writes nothing (round one's F1.6, which the second fix check passed), and `show` lists each open request as route changed; a claim refuses a start by pull request alone while the file exists, valid or refused.
