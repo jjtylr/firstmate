@@ -264,4 +264,4 @@ Out of scope here: the live check of the next ordinary handoff after install, do
 - Session 4 (quick-check gaps G1-G8, then item 3, claude-opus-5-5): the gaps are closed (one real fault fixed in `forward`), and item 3 passes.
 - Session 5 (quick-check gaps G9-G14, then item 4, claude-opus-5-5): the gaps are closed (two real faults fixed in `fm-capacity.sh`: a beat's load and an unbounded sampler); item 4's replay passes after it found three queue faults, fixed.
 
-Last good commit: 385942fa (item 3; gaps 650b84f9, item 2 c9fcc8a5, item 1 239c6332).
+Last good commit: 4811c8b9 (item 4; gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
