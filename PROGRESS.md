@@ -341,6 +341,18 @@ The three fixes went into one commit, because each changes `bin/fm-moves.sh`, it
   - Test: `tests/fm-version.test.sh` `t_reserved_build_rollback` (back refused with an acceptance, `--anyway` refused, back refused while main's home reserves for the mate, a lost record refused, back given once the reservation is retired).
 - Runs this session, one at a time under `nice` on this Mac (load 15 to 20; each run was under 4 minutes): `tests/fm-move-forward.test.sh` 25/25, `tests/fm-start-when-room-replay.test.sh` 2/2, `tests/fm-version.test.sh` 20/20 (proof in the task folder `runs/fc1/`). `bin/fm-lint.sh --fast` is clean on every changed script and test.
 
+## Review round 2
+
+The second fix check (at bfa0c3d7) found F1.1, F1.2 and F1.5 not fixed; the spec's architect ruled on all three (task folder `ruling-40318.md`), and these entries follow that ruling. F1.3, F1.4, the round-1 delivery rule and the rollback gate are unchanged.
+
+- [x] R2.1. F1.1, an edit put back. Ruled as no change to the rule: the launch compares the body's sha256 with the signed and delivered one, as the Bridge's own release check does, so a body edited and put back byte for byte is the signed body; the edit-time check stays at delivery (`forward`). Added a test proving both directions, and corrected the header, `docs/configuration.md` and the pull request text to say only that.
+  - Test: `tests/fm-move-forward.test.sh` `test_an_edit_put_back_is_the_signed_body` (real spawns: an edit left in place after delivery refuses with "body has changed since the release"; the same edit put back launches, and the body the launch read, the receipt's sha256 and the tracking home's bound Release all equal the signed body's sha256). It passed before any code change (run `02`), as the ruling expects.
+- [x] R2.2. F1.2, a lost record with no spec named. `fm-moves.sh guard` in a home with no `state/moves.json` and no brief spec now looks up every other local home's reservations by this home and task (`lost_record_guard`), and refuses the launch when one matches, naming the home and spec; a record there that exists but cannot be read counts as a match. An unreserved task in the same state launches as before.
+  - Test: `test_a_lost_record_and_no_spec_still_finds_the_reservation` (real spawns with `--spec none` and a brief naming no spec: the reserved task is refused with the missing fact, an unreserved task launches, and an unreadable tracking-home record refuses). It failed before the fix (run `01`).
+- [x] R2.3. F1.5, reserving for a building home on an older version. `reserve` (in the tracking home) and `accept` (in the building home) refuse when the building home's installed version, its checkout's `bin/fm-moves.sh`, lacks the reserved-builds marker; a version that cannot be read counts as too old (`reader_why`).
+  - Test: `test_reserve_and_accept_need_a_building_home_that_checks_reservations` (the version before at the merge base: reserve and accept refuse with the reason and record nothing; an unreadable or missing version refuses; the current version reserves and accepts). It failed before the fix (run `01`). The test homes in this file and the replay now carry their installed version as a link to this `bin/fm-moves.sh`.
+- Runs, one at a time on the second build Mac through `bin/fm-offload.sh`, each started under a load of 24 (logs with the commit each ran in the task folder `r40318/`): `01` the three new tests before the fix (F1.2 and F1.5 fail), `02` the F1.1 test before the fix (passes), `03` `tests/fm-move-forward.test.sh` after the fix (27/28; the third home of `test_launch_needs_the_current_release_and_every_matching_fact` had no installed version, given one), `04` that test again (passes), `05` `tests/fm-start-when-room-replay.test.sh` (2/2), `06` `bin/fm-lint.sh --fast` on the changed files (clean). `bin/fm-doc-audience-check.sh` reports only this notes file as unclassified, as it has since session 1.
+
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
@@ -350,5 +362,6 @@ The three fixes went into one commit, because each changes `bin/fm-moves.sh`, it
 - Session 5 (quick-check gaps G9-G14, then item 4, claude-opus-5-5): the gaps are closed (two real faults fixed in `fm-capacity.sh`: a beat's load and an unbounded sampler); item 4's replay passes after it found three queue faults, fixed.
 - Session 6 (review round 1, claude-opus-5-5): all 24 findings fixed and ticked.
 - Session 7 (review round 1 fix check, claude-opus-5-5): F1.1, F1.2 and F1.5 fixed and ticked.
+- Session 8 (review round 2, answer 40318, claude-opus-5-5): F1.1's test and corrected text, F1.2 and F1.5 fixed and ticked.
 
-Last good commit: bf0f412c (fix check; review round 1 1b7c2bf3; item 4 4811c8b9, gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
+Last good commit: 590331f5 (review round 2; fix check bf0f412c; review round 1 1b7c2bf3; item 4 4811c8b9, gaps G9-G14 d9bf7c81, item 3 385942fa, item 2 c9fcc8a5, item 1 239c6332).
