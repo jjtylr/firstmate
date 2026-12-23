@@ -4884,6 +4884,8 @@ spawn_ledger_capacity_wait() {  # [<on> <origin task>]
 # owns the record; docs/configuration.md "Start queue").
 spawn_queue_wait() {  # <full|unknown|lanes|project|lock|turn> <reason>
   [ -z "$BUILDER_PROBE" ] && [ "$RELAUNCH" -eq 0 ] || return 0
+  # A task that already has its record was started; nothing waits for it.
+  [ ! -e "$STATE/$ID.meta" ] || return 0
   { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } || return 0
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
     "$SCRIPT_DIR/fm-start-queue.sh" note "$ID" "$1" "$2" -- "${SPAWN_ARGV[@]}" </dev/null >/dev/null 2>&1 || true

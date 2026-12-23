@@ -54,13 +54,18 @@
 #       another reason (an account under its floor, a tracking home's release
 #       choices) after ten times that; a held or blocked backlog item is skipped and says so;
 #       a room wait yields to an older one queued in another local home whose
-#       watcher beat in the last 45 seconds. The try claims the entry
+#       watcher beat in the last 45 seconds. An entry whose task holds the live
+#       review turn (bin/fm-review-turn-lib.sh) is due at once and yields to
+#       none, so the review starts inside its turn. An entry whose task already
+#       has its record (started by a launch outside the queue) moves to done/. The try claims the entry
 #       (state=starting, claim_pid) and runs bin/fm-spawn.sh with the recorded
 #       arguments, bounded by FM_START_QUEUE_SPAWN_SECS (900); the spawn
 #       rechecks room, authorization, holds, priority and review turns under
 #       its own locks. Exit 0 moves the entry to done/ and queues one
 #       `check: queued-start <task> started` wake so firstmate confirms the
-#       worker; exit 75 queues it again with the new reason; any other exit
+#       worker; exit 75 queues it again with the new reason; a refusal only
+#       because another spawn holds this home's task set or the project's
+#       worktree-pool lock queues it again to wait out that lock; any other exit
 #       marks it failed with the spawn's last error line and queues one
 #       `check: queued-start <task> failed: <fact>` wake. While room waits are
 #       queued and the root sample is older than its window plus 10 seconds,
@@ -420,8 +425,9 @@ try_start() {  # <entry-file> <sample-at>
         return 0
       fi
       case "$err" in
-        *"task set is locked by another spawn"*)
-          # Another task's spawn in this home: not this task's failure.
+        *"task set is locked by another spawn"*|*"slot allocation or return is in progress"*|*"holds the shared project lock"*)
+          # Another spawn or cleanup in this home or on this project holds a
+          # lock the spawn will not race: not this task's failure.
           with "$f" state queued claim_pid '' last_try_at "$now" reason "$err" || true
           rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
           rm -f "$why_file" "$err_file"
@@ -439,7 +445,7 @@ try_start() {  # <entry-file> <sample-at>
 }
 
 cmd_tick() {
-  local f now sat lock row kind room_waits=0 holder why any_due
+  local f now sat lock row kind room_waits=0 holder why any_due turn_task turn
   [ -d "$Q" ] && compgen -G "$Q/*.entry" >/dev/null || return 0
   lock="$Q/.tick.lock"
   if ! mkdir "$lock" 2>/dev/null; then
@@ -457,20 +463,28 @@ cmd_tick() {
     reconcile "$f" "$now"
   done
   sat=$(sample_at)
+  turn_task=$(live_turn_task)
   # Only an entry whose wait may have cleared is worth the backlog read and the
   # ordering below; a full Mac between samples costs these file reads alone.
   any_due=0
   for f in "$Q"/*.entry; do
     [ -f "$f" ] && [ "$(get "$f" state)" = queued ] || continue
+    # A task with its record was started by a launch outside the queue.
+    if [ -f "$STATE/$(get "$f" task).meta" ]; then
+      finish_started "$(get "$f" task)" "$now"
+      continue
+    fi
     kind=$(get "$f" reason_kind)
     case "$kind" in full|unknown) room_waits=1 ;; esac
-    is_due "$f" "$kind" "$sat" "$now" && any_due=1
+    { [ -n "$turn_task" ] && [ "$(get "$f" task)" = "$turn_task" ]; } || is_due "$f" "$kind" "$sat" "$now" && any_due=1
   done
   [ "$any_due" = 1 ] || { sampler_if_needed "$room_waits" "$sat"; return 0; }
   while IFS= read -r f; do
     [ -n "$f" ] && [ -f "$f" ] || continue
     kind=$(get "$f" reason_kind)
-    is_due "$f" "$kind" "$sat" "$now" || continue
+    turn=0
+    [ -z "$turn_task" ] || [ "$(get "$f" task)" != "$turn_task" ] || turn=1
+    [ "$turn" = 1 ] || is_due "$f" "$kind" "$sat" "$now" || continue
     row=$(row_of "$(get "$f" task)")
     case "$row" in
       error*|*" yes "*|*" yes")
@@ -481,8 +495,8 @@ cmd_tick() {
         [ "$(get "$f" reason)" = "$why" ] || with "$f" reason "$why"
         continue ;;
     esac
-    case "$kind" in
-      full|unknown)
+    case "$turn:$kind" in
+      0:full|0:unknown)
         if yields_to_older "$(get "$f" task)" "$(get "$f" first_refused_at)"; then
           with "$f" last_sample_at "$sat"
           continue
@@ -492,6 +506,20 @@ cmd_tick() {
     break
   done < <(ordered)
   sampler_if_needed "$room_waits" "$sat"
+}
+
+# The task of this home that holds the live review turn (bin/fm-review-turn-lib.sh
+# owns the turn record), or nothing.
+live_turn_task() {
+  local root file home task ends
+  root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || return 0
+  file="$root/state/review-turns/turn"
+  [ -f "$file" ] || return 0
+  home=$(sed -n 's/^home=//p' "$file" | head -n 1)
+  task=$(sed -n 's/^task=//p' "$file" | head -n 1)
+  ends=$(sed -n 's/^ends_at=//p' "$file" | head -n 1)
+  [ "$home" = "$(phys "$FM_HOME")" ] && is_uint "$ends" && [ "$ends" -gt "$(date +%s)" ] || return 0
+  [ -f "$Q/$task.entry" ] && printf '%s\n' "$task"
 }
 
 # Whether an entry's wait may have cleared (the rule in the header).

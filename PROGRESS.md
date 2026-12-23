@@ -234,11 +234,28 @@ Decisions that differ from the plan, with reasons:
 - The test home opts into `config/quiet-empty-recovery`: the watcher stops on any notification by design, and a fresh disposable home raises one for its startup.
 - Not tested here, left for item 4: a positive replay on the spec's planning model (the test harness is codex, which cannot run a Claude model), review turns through the queue, and mixed versions.
 
+## Item 4 as built (session 5, not yet passing)
+
+New `tests/fm-start-when-room-replay.test.sh` (two tests, about five minutes):
+- `test_the_whole_path_starts_each_valid_build_once`: a root home (building home, and the local build's home) and a local second mate (tracking home of two reserved specs, and home of a waiting review) run their real watchers, re-armed after every notification as supervision does. Release (three build labels at once) is delivered and acknowledged with no hand step; the three builds and the review are dispatched on a full Mac and each keeps one queue entry; a real Bridge Hold reaches the tracking home for one reserved build; both watchers restart; a stand-in local retry script races the queue; the retry script is retired; one opening goes to the waiting review; recovery starts the other two builds with the retry script racing again. It asserts one start each for the local build, the unheld reserved build and the review, none for the held build or in the tracking home, the review first, no busy loop (tries per sample while full, and the held build's tries against the retry script's spawns), and prints release to receipt, time blocked on a full Mac apart from unknown and other waits, and fresh room to start (`FM_REPLAY_PROOF` also writes them to a file).
+- `test_the_version_before_reads_the_records_and_versions_mix`: the merge base's `bin/` (or `FM_REPLAY_OLD_BIN`) reads and rewrites the replay's moves records, judges the new sample line the same way, runs its watcher beside queue entries without starting anything, and this version launches again from what it rewrote; a new tracking home with an old building home marks the delivery `not-received`, and a new building home with an old tracking home refuses with "no receipt".
+
+Real faults the replay found, fixed (each with its own test in `tests/fm-start-queue.test.sh`):
+- A queued try that met another spawn's hold on the project's worktree-pool lock ("refusing to race it") was marked failed; it now waits again like a busy task-set lock (`test_a_busy_project_lock_is_waited_out_not_failed`).
+- A dispatch of an already started task that met a capacity refusal queued a new entry, later reported as a false failure; the spawn now queues nothing for a task with a record, and the tick settles such an entry as started (`test_a_started_task_is_not_queued_again`).
+- A waiting review given the review turn was not tried until the next sample (a room wait that yields marks the sample used), so with real 60 s samples its 20 s turn expired; the turn's holder is now due at once and yields to none (`test_the_review_turn_holder_is_tried_at_once`).
+- A retry script left running can make a review's try inside its turn meet the project lock, which ends the turn (existing review-turn rule); docs/configuration.md "Start queue" now says so, which is the reason to retire such scripts.
+
+Proof runs: tests may no longer run on X (steer of 09:39Z); runs go to stojack through `bin/fm-offload.sh`, in a copy made a Git repository of its own first (the copy has no history, and without one the self-repository publication gate cannot tell the test project from firstmate and refuses).
+The replay reached the opening there before these last fixes; it has not yet passed end to end. Still to run, one at a time once stojack's load is under 24: the replay, `tests/fm-start-queue.test.sh` (the queue and spawn changed), and lint on the changed files.
+Out of scope here: the live check of the next ordinary handoff after install, done by firstmate after the merge.
+
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
 - Session 2 (build item 1, claude-opus-5-5): item 1 passes.
 - Session 3 (build item 2, claude-opus-5-5): item 2 passes.
 - Session 4 (quick-check gaps G1-G8, then item 3, claude-opus-5-5): the gaps are closed (one real fault fixed in `forward`), and item 3 passes.
+- Session 5 (quick-check gaps G9-G14, then item 4, claude-opus-5-5): the gaps are closed (two real faults fixed in `fm-capacity.sh`: a beat's load and an unbounded sampler); item 4's replay is written and found three queue faults, fixed; its full run waits for a quiet stojack.
 
 Last good commit: 385942fa (item 3; gaps 650b84f9, item 2 c9fcc8a5, item 1 239c6332).

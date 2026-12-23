@@ -591,6 +591,75 @@ test_home_and_project_limits_are_apart_from_room() {
   pass "a home's lane cap and a project's capacity hold starts apart from the Mac's room"
 }
 
+# Another spawn holding the project's worktree-pool lock (a hand dispatch or a
+# local retry script) is not this entry's failure: it waits and starts later.
+test_a_busy_project_lock_is_waited_out_not_failed() {
+  local lock ready holder i
+  make_case project-lock w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  lock=$(in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_treehouse_project_lock_path "$2"' _ "$ROOT" "$CASE_DIR/project") \
+    || fail "no project lock path"
+  ready="$CASE_DIR/lock.ready"
+  in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; exec sleep 600' \
+    _ "$ROOT" "$lock" "$ready" >/dev/null 2>&1 &
+  holder=$!
+  i=0
+  while [ "$i" -lt 50 ] && [ ! -e "$ready" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$ready" ] || fail "could not hold the project lock"
+  sample "$H" 40
+  tick "$H" w1
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  assert_equals queued "$(field "$H" w1 state)" "a held project lock leaves the entry queued"
+  assert_contains "$(field "$H" w1 reason)" "refusing to race it" "naming the lock it met"
+  assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start w1 failed" "and reports no failure"
+  sleep 1
+  sample "$H" 40
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "it starts once the lock is free"
+  pass "a project lock held by another spawn is waited out, never reported as a failure"
+}
+
+# A queued review holding the live review turn is tried at once, even on the
+# sample it was already tried on, so it starts inside its turn.
+test_the_review_turn_holder_is_tried_at_once() {
+  local at
+  make_case turn-holder w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sample "$H" 40
+  at=$(sed -n 's/.* at=\([0-9]*\) .*/\1/p' "$H/state/.cpu-idle")
+  sed -i.bak "s/^last_sample_at=.*/last_sample_at=$at/" "$H/state/start-queue/w1.entry" && rm -f "$H/state/start-queue/w1.entry.bak"
+  tick "$H" w1
+  assert_equals 0 "$(starts)" "an entry already tried on this sample waits for the next"
+  mkdir -p "$H/state/review-turns"
+  printf 'turn_id=t1\nhome=%s\ntask=w1\nwait=x\ngranted_at=%s\nends_at=%s\n' \
+    "$(cd "$H" && pwd -P)" "$at" "$(( $(date +%s) + 20 ))" > "$H/state/review-turns/turn"
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "the turn's holder is tried at once and starts"
+  pass "a queued review that holds the live review turn starts inside it"
+}
+
+# A task already started outside the queue is never queued again, and an
+# entry left for it is settled as started, with no false failure.
+test_a_started_task_is_not_queued_again() {
+  local out
+  make_case started-elsewhere w1
+  sample "$H" 40
+  spawn_task "$H" w1 >/dev/null
+  assert_present "$H/state/w1.meta" "the task started"
+  sample "$H" 10
+  out=$(spawn_task "$H" w1)
+  assert_equals 0 "$(entries "$H")" "a later dispatch of the started task queues nothing: $out"
+  printf 'v=1\ntask=w1\nstate=queued\nreason_kind=full\nfirst_refused_at=1\nlast_sample_at=0\nlast_try_at=1\nsince_at=1\ntries=1\nargv=["w1"]\n' \
+    > "$H/state/start-queue/w1.entry"
+  tick "$H"
+  assert_equals 0 "$(entries "$H")" "an entry left for it is settled"
+  assert_equals 1 "$(starts)" "with no second start"
+  assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start w1 failed" "and no false failure"
+  pass "a started task is not queued again, and a stale entry for it is settled as started"
+}
+
 fm_test_run \
   test_a_full_mac_leaves_one_entry_and_tries_once_per_sample \
   test_fresh_room_starts_it_once_within_30_seconds \
@@ -606,4 +675,7 @@ fm_test_run \
   test_a_room_wait_yields_to_an_older_one_in_another_home \
   test_the_watchers_keep_the_sample_and_admission_reads_it_under_the_lock \
   test_an_unusable_reading_after_the_bounded_refresh_stays_queued \
-  test_home_and_project_limits_are_apart_from_room
+  test_home_and_project_limits_are_apart_from_room \
+  test_a_busy_project_lock_is_waited_out_not_failed \
+  test_the_review_turn_holder_is_tried_at_once \
+  test_a_started_task_is_not_queued_again

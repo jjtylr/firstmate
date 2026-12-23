@@ -1950,17 +1950,19 @@ Only work that already passed its brief and dispatch record checks is queued, un
 The watcher tries at most one entry per pass, and only when its wait may have cleared: a room or unknown wait on a root room sample newer than the one it was last tried on, so a full Mac costs one try per sample and never loops; a lanes, project, lock, or turn wait after 30 seconds.
 The machine's room sampler rings the watcher of every home holding an entry, so a fresh sample with room starts the next entry within seconds.
 Open Sooner moves go first, then the oldest refusal, and a room wait yields to an older one queued in another local home whose watcher is alive.
+A queued review that holds the live [review turn](#review-turns-configreview-turns) is tried at once and yields to none, so it starts inside its turn.
 A held or blocked backlog item is skipped and its entry says so; it starts once that clears.
 
 The start is the same `bin/fm-spawn.sh`, which checks room, the task's authorization and release, holds, priority, and review turns again under its own locks, and records the worker choice as any launch does.
 For a spec build it also checks that choice against the spec's `Models:` line read fresh at that start: the planning model and effort for the first session of a session-by-session build, otherwise the builder's.
 A Bridge model move and a recorded `--dispatch-override` reason stand; any other difference fails the entry instead of starting on another model or effort.
 
-Exactly one start comes of an entry: the queue claims it before the spawn runs, a hand-run spawn of the same task meanwhile defers, and a hand-run spawn that starts the task clears its entry.
+Exactly one start comes of an entry: the queue claims it before the spawn runs, a hand-run spawn of the same task meanwhile defers, a hand-run spawn that starts the task clears its entry, and a task that already has its record is never queued again.
 After a crash or restart, an entry left mid-start is settled before any retry: a task record made after the claim means it started; no record and a still-queued backlog item means nothing started, so it waits again; anything else fails as "start uncertain" and is never retried blind.
 A start sends firstmate one `check: queued-start <task> started` notification to confirm the worker; a failure sends one `check: queued-start <task> failed: <fact>` notification and stays in the queue until firstmate drops it or starts the task by hand.
 `bin/fm-start-queue.sh list` shows each entry's reason, its tries, and the seconds it waited on a full Mac, on an unknown reading, and on everything else; a started entry is kept in `state/start-queue/done/` for seven days.
-The queue replaces local retry scripts that dispatched a refused task again: remove such a script once the home runs this version, since its spawn would only defer behind the queue's own.
+The queue replaces local retry scripts that dispatched a refused task again: remove such a script once the home runs this version.
+One left running starts nothing twice, but its spawns hold the project's worktree-pool lock, and a waiting review whose start meets that lock inside its review turn loses the turn.
 `bin/fm-start-queue.sh --help` owns the record and the commands.
 
 ## Review turns (config/review-turns)
