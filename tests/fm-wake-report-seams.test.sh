@@ -15,6 +15,16 @@
 # report index cannot be written, or when the id it minted is already in the
 # index; and a reserve killed while it waits for the grant lock writes nothing.
 #
+# Seam 3, save: bin/fm-wake-grant.sh save holds the grant lock (the wake
+# queue lock) across its live check, the store append and its saved line. It
+# saves nothing for an unknown reservation, one whose grant ended or was
+# superseded, or another actor, launch or task; nothing when the lock stays
+# busy past its bounded wait or the store append fails or is killed. A grant
+# that ends waits for a save in progress. A save whose saved line was lost is
+# found by its id by the next reader under the live grant; one that lands
+# after its grant ended is late and clears nothing; and a grant still ends
+# when its finisher cannot read the store.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -539,6 +549,7 @@ test_reserve_killed_while_waiting_for_the_lock_writes_nothing() {
   grant_turn "$dir" g1 alpha 0 1=alpha
   token=$(turn_grant "$dir")
   (
+    # shellcheck disable=SC2030,SC2031 # This holder's own STATE only.
     export STATE="$dir/state"
     # shellcheck source=/dev/null
     . "$ROOT/bin/fm-wake-lib.sh"
@@ -573,6 +584,418 @@ test_reserve_killed_while_waiting_for_the_lock_writes_nothing() {
   pass "a reserve killed while it waits for the grant lock writes nothing; the next reserve records its alert"
 }
 
+# --- Seam 3: save ---
+
+# A copy of bin/ whose outcome store runs FM_TEST_BEFORE_APPEND before, and
+# FM_TEST_AFTER_APPEND after, the real append (each evaluated in the store
+# command's own shell, so $$ there is the store command). FM_TEST_APPEND_FAIL=1
+# makes the append fail without writing. The grant script in the copy calls
+# this store, since it runs the store beside itself.
+store_bin() {
+  local bin="$TMP_ROOT/store-bin"
+  if [ ! -d "$bin" ]; then
+    cp -R "$ROOT/bin" "$bin" || fail "fixture: could not copy bin/"
+    mv "$bin/fm-branch-outcome.sh" "$bin/fm-branch-outcome.real.sh"
+    cat > "$bin/fm-branch-outcome.sh" <<'SH'
+#!/usr/bin/env bash
+hook=
+[ "${1:-}" != append ] || hook=1
+[ -z "$hook" ] || [ -z "${FM_TEST_BEFORE_APPEND:-}" ] || eval "$FM_TEST_BEFORE_APPEND" >&2
+[ -z "$hook" ] || [ "${FM_TEST_APPEND_FAIL:-}" != 1 ] || { echo "store stand-in: append failed" >&2; exit 1; }
+"${BASH_SOURCE[0]%/*}/fm-branch-outcome.real.sh" "$@"
+rc=$?
+[ -z "$hook" ] || [ -z "${FM_TEST_AFTER_APPEND:-}" ] || eval "$FM_TEST_AFTER_APPEND" >&2
+exit "$rc"
+SH
+    chmod +x "$bin/fm-branch-outcome.sh"
+  fi
+  printf '%s\n' "$bin"
+}
+
+# A hook body that records the store command's pid in <dir>/held and waits
+# for <dir>/go (bounded, so a failed assertion cannot strand it).
+hold_hook() {  # <dir>
+  # shellcheck disable=SC2016 # Hook source, expanded when the store runs it.
+  printf 'echo $$ > %q/held.tmp && mv %q/held.tmp %q/held; n=0; while [ ! -e %q/go ]; do sleep 0.1; n=$((n + 1)); [ "$n" -lt 1200 ] || exit 1; done' \
+    "$1" "$1" "$1" "$1"
+}
+
+wait_held() {  # <dir> <pid-to-watch> <what>
+  local n=0
+  while [ ! -s "$1/held" ]; do
+    kill -0 "$2" 2>/dev/null || fail "fixture: $3 ended before it was held"
+    sleep 0.1
+    n=$((n + 1))
+    [ "$n" -lt 600 ] || fail "fixture: $3 was never held"
+  done
+}
+
+# Start the copy's grant script save for alpha's <id> in the background with
+# the store hook <var>=<body>; SAVE_PID is the grant script process itself.
+save_bg() {  # <dir> <bin> <hook-var> <hook-body> <id>
+  env FM_STATE_OVERRIDE="$1/state" "$3=$4" "$2/fm-wake-grant.sh" save "$5" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "saved under its reservation" > "$1/save.out" 2> "$1/save.err" &
+  SAVE_PID=$!
+}
+
+# Reserve alpha's alert 1 under the turn record's grant; prints the id.
+reserve_alpha() {  # <dir>
+  local out
+  out=$(reserve_as "$1" "$(turn_grant "$1")" 1) || fail "fixture: reserve failed: $(cat "$1/reserve.err")"
+  printf '%s\n' "${out%% *}"
+}
+
+# Run the grant script's save for <id>; stdout is what it printed, stderr goes
+# to save.err. GRANT_SCRIPT may name another copy of the grant script.
+save_as() {  # <dir> <id> <actor> <launch> <task> [<summary>]
+  FM_STATE_OVERRIDE="$1/state" "${GRANT_SCRIPT:-$GRANT}" save "$2" --actor "$3" --launch "$4" -- \
+    --task "$5" --verdict routine --summary "${6:-saved under its reservation}" 2> "$1/save.err"
+}
+
+# A save that must refuse: exit 1, nothing new in the store, no saved line
+# added, alpha's alert still queued.
+expect_save_refused() {  # <dir> <what> <id> <actor> <launch> <task>
+  local dir=$1 what=$2 before_store before_saved out rc=0
+  shift 2
+  before_store=$(store_rows "$dir")
+  before_saved=$(index_lines "$dir" saved | wc -l | tr -d ' ')
+  out=$(save_as "$dir" "$@") || rc=$?
+  expect_code 1 "$rc" "$what: $out $(cat "$dir/save.err")"
+  [ "$(store_rows "$dir")" = "$before_store" ] || fail "$what: an outcome was saved: $(cat "$dir/state/branch-outcomes.jsonl")"
+  [ "$(index_lines "$dir" saved | wc -l | tr -d ' ')" = "$before_saved" ] || fail "$what: a saved line was added: $(cat "$dir/state/.wake-report-index")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "$what: the queue changed: $(queued_seqs "$dir")"
+}
+
+index_kind_of() {  # <dir> <kind> <id>
+  index_lines "$1" "$2" | awk -F '\t' -v id="$3" '$3 == id'
+}
+
+# The line number in the index of the first <kind> line for <id> (0: none).
+index_pos() {  # <dir> <kind> <id>
+  awk -F '\t' -v k="$2" -v id="$3" '$1 == "fm-wake-report-v1" && $2 == k && $3 == id { print NR; f = 1; exit } END { if (!f) print 0 }' \
+    "$1/state/.wake-report-index"
+}
+
+test_save_refuses_an_unknown_or_not_live_reservation() {
+  local dir id out rc=0
+  dir=$(alpha_case save-not-live)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  # An id the index never recorded.
+  expect_save_refused "$dir" "a save of an unknown id" "$(id_of_source 4c)" branch g1.1 alpha
+  assert_contains "$(cat "$dir/save.err")" "has no reservation" "the refusal must say the id has no reservation"
+  id=$(reserve_alpha "$dir")
+  # Another actor, launch or task than the reservation names.
+  expect_save_refused "$dir" "a save under another actor" "$id" main g1.1 alpha
+  expect_save_refused "$dir" "a save under another launch" "$id" branch g1.2 alpha
+  expect_save_refused "$dir" "a save for another task" "$id" branch g1.1 beta
+  assert_contains "$(cat "$dir/save.err")" "reserved for alpha" "the refusal must name the reserved task"
+  # Changed fact: the reservation's own actor, launch and task save once.
+  rc=0
+  out=$(save_as "$dir" "$id" branch g1.1 alpha) || rc=$?
+  expect_code 0 "$rc" "the reservation's own save must succeed: $(cat "$dir/save.err")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the save did not store exactly one outcome"
+  [ "$(index_kind_of "$dir" saved "$id" | cut -f4)" = "$out" ] || fail "the saved line must name outcome $out: $(cat "$dir/state/.wake-report-index")"
+  # A second save of the same id is refused: it is already saved.
+  rc=0
+  out=$(save_as "$dir" "$id" branch g1.1 alpha "again") || rc=$?
+  expect_code 1 "$rc" "a second save of one report must refuse: $out"
+  [ "$(store_rows "$dir")" = 1 ] || fail "a second save stored another outcome"
+
+  # The grant was released after the reservation.
+  dir=$(alpha_case save-after-release)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  expect_save_refused "$dir" "a save after its grant was released" "$id" branch g1.1 alpha
+  assert_contains "$(cat "$dir/save.err")" "no longer current" "the refusal must say the grant is no longer current"
+  [ -n "$(index_kind_of "$dir" retired "$id")" ] || fail "the release did not retire the reservation"
+
+  # The grant was superseded by a republish mapping the row to beta.
+  dir=$(alpha_case save-after-supersede)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || fail "fixture: republish failed"
+  [ -n "$(index_kind_of "$dir" superseded "$id")" ] || fail "the republish did not supersede the reservation: $(cat "$dir/state/.wake-report-index")"
+  expect_save_refused "$dir" "a save after its grant was superseded" "$id" branch g1.1 alpha
+  assert_contains "$(cat "$dir/save.err")" "no longer current" "the refusal must say the grant is no longer current"
+
+  # The grant was replaced by a later generation's (activated and published).
+  dir=$(alpha_case save-after-activate)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  expect_save_refused "$dir" "a save after a later generation's grant was activated" "$id" branch g1.1 alpha
+  pass "save refuses an unknown id, another actor, launch or task, an ended or superseded grant, and a second save; the reservation's own save stores once"
+}
+
+test_save_refuses_when_the_grant_lock_is_held_past_its_wait() {
+  local dir id holder out rc=0 started took
+  dir=$(alpha_case save-lock-busy)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  (
+    # shellcheck disable=SC2030,SC2031 # This holder's own STATE only.
+    export STATE="$dir/state"
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_acquire_wait "$dir/state/.wake-queue.lock" || exit 1
+    : > "$dir/queue-held"
+    for _ in $(seq 600); do [ ! -e "$dir/queue-release" ] || break; sleep 0.1; done
+    fm_lock_release "$dir/state/.wake-queue.lock"
+  ) &
+  holder=$!
+  until [ -e "$dir/queue-held" ]; do
+    kill -0 "$holder" 2>/dev/null || fail "could not hold the wake-queue lock"
+    sleep 0.1
+  done
+  started=$(date +%s)
+  FM_WAKE_REPORT_SAVE_LOCK_TIMEOUT=2 expect_save_refused "$dir" "a save while the grant lock stays busy" "$id" branch g1.1 alpha
+  took=$(( $(date +%s) - started ))
+  assert_contains "$(cat "$dir/save.err")" "stayed busy for 2s" "the refusal must say the grant stayed busy"
+  [ "$took" -lt 20 ] || fail "the save waited ${took}s, well past its 2s wait"
+  : > "$dir/queue-release"
+  wait "$holder" || fail "could not release the wake-queue lock"
+  [ -z "$(index_kind_of "$dir" retired "$id")$(index_kind_of "$dir" late "$id")" ] || fail "a refused save closed its reservation"
+
+  # Changed fact: the lock is free, and the same save stores once.
+  out=$(FM_WAKE_REPORT_SAVE_LOCK_TIMEOUT=2 save_as "$dir" "$id" branch g1.1 alpha) || rc=$?
+  expect_code 0 "$rc" "a save with the grant lock free must succeed: $(cat "$dir/save.err")"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the save did not store exactly one outcome"
+  pass "a save whose grant lock stays busy past its wait saves nothing; with the lock free it saves once"
+}
+
+test_a_grant_ending_waits_for_a_save_in_progress() {
+  local dir id bin save_pid release_pid seq rc=0 out
+  bin=$(store_bin)
+  dir=$(alpha_case grant-end-waits-for-save)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  mkdir -p "$dir/hold"
+  # The save holds inside its store append, under the grant lock.
+  save_bg "$dir" "$bin" FM_TEST_BEFORE_APPEND "$(hold_hook "$dir/hold")" "$id"
+  save_pid=$SAVE_PID
+  wait_held "$dir/hold" "$save_pid" "the save"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 2> "$dir/release.err" &
+  release_pid=$!
+  sleep 1
+  kill -0 "$release_pid" 2>/dev/null || fail "the release did not wait for the save in progress: $(cat "$dir/release.err")"
+  [ -e "$dir/state/.branch-eligible-rows" ] || fail "the grant ended while a save was in progress"
+  [ -z "$(index_kind_of "$dir" retired "$id")" ] || fail "the reservation was retired while its save was in progress"
+  : > "$dir/hold/go"
+  wait "$save_pid" || fail "the save failed: $(cat "$dir/save.err")"
+  wait "$release_pid" || fail "the release failed: $(cat "$dir/release.err")"
+  seq=$(cat "$dir/save.out")
+  [ ! -e "$dir/state/.branch-eligible-rows" ] || fail "the release did not end the grant after the save"
+  [ "$(index_kind_of "$dir" saved "$id" | cut -f4)" = "$seq" ] || fail "the save was not recorded as saved: $(cat "$dir/state/.wake-report-index")"
+  [ -z "$(index_kind_of "$dir" late "$id")" ] || fail "a save made while its grant was live was recorded late"
+  for kind in retired superseded; do
+    [ "$(index_pos "$dir" "$kind" "$id")" = 0 ] || [ "$(index_pos "$dir" "$kind" "$id")" -gt "$(index_pos "$dir" saved "$id")" ] \
+      || fail "the $kind line stands before the saved line: $(cat "$dir/state/.wake-report-index")"
+  done
+  # Replay under the next grant: the alert clears once, by its saved report.
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  branch_drain "$dir"
+  assert_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "the saved report must answer the alert under the next grant"
+  assert_contains "$ACK_ARGS" "--report $id" "the printed acknowledgement must name the saved report"
+  out=$(branch_ack "$dir") || fail "the replayed acknowledgement failed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the replayed acknowledgement left the alert: $(queued_seqs "$dir")"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the alert was not consumed exactly once"
+  [ "$(store_rows "$dir")" = 1 ] || fail "the replay stored a second outcome"
+
+  # Changed fact: the release takes the lock first, so the save is refused.
+  dir=$(alpha_case grant-end-before-save)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  out=$(GRANT_SCRIPT="$bin/fm-wake-grant.sh" save_as "$dir" "$id" branch g1.1 alpha) || rc=$?
+  expect_code 1 "$rc" "a save after the release took the lock must refuse: $out"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a save after its grant ended stored an outcome"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert left the queue"
+  pass "a grant ending waits for a save in progress, whose saved line stands first and clears its alert once on replay; ended first, the save stores nothing"
+}
+
+test_save_store_failure_saves_nothing() {
+  local dir id bin save_pid rc out store_pid
+  bin=$(store_bin)
+  # The store append fails.
+  dir=$(alpha_case save-store-fails)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_TEST_APPEND_FAIL=1 GRANT_SCRIPT="$bin/fm-wake-grant.sh" expect_save_refused "$dir" "a save whose store append fails" "$id" branch g1.1 alpha
+  branch_drain "$dir"
+  assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "a failed save must not read as answering the alert"
+  branch_ack "$dir" "$id" > /dev/null || true
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement after a failed save cleared the alert"
+
+  # The store append is held and killed.
+  dir=$(alpha_case save-store-killed)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  mkdir -p "$dir/hold"
+  save_bg "$dir" "$bin" FM_TEST_BEFORE_APPEND "$(hold_hook "$dir/hold")" "$id"
+  save_pid=$SAVE_PID
+  wait_held "$dir/hold" "$save_pid" "the save"
+  store_pid=$(cat "$dir/hold/held")
+  kill -KILL "$store_pid" 2>/dev/null || fail "fixture: could not kill the store append"
+  rc=0
+  wait "$save_pid" || rc=$?
+  [ "$rc" -ne 0 ] || fail "a save whose store append was killed succeeded: $(cat "$dir/save.out")"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a killed store append stored an outcome"
+  [ -z "$(index_kind_of "$dir" saved "$id")" ] || fail "a killed store append was recorded as saved"
+  branch_drain "$dir"
+  branch_ack "$dir" "$id" > /dev/null || true
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement after a killed save cleared the alert"
+
+  # Changed fact: the store append works, the save stores once and clears it.
+  dir=$(alpha_case save-store-works)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  rc=0
+  out=$(GRANT_SCRIPT="$bin/fm-wake-grant.sh" save_as "$dir" "$id" branch g1.1 alpha) || rc=$?
+  expect_code 0 "$rc" "a save whose store works must succeed: $(cat "$dir/save.err")"
+  branch_drain "$dir"
+  branch_ack "$dir" "$id" > /dev/null || fail "the acknowledgement of a saved report failed: $(cat "$dir/ack.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the acknowledgement of a saved report left the alert"
+  [ "$(store_rows "$dir")" = 1 ] || fail "expected exactly one outcome"
+  pass "a store append that fails or is killed saves nothing and its alert stays queued; a working store saves once"
+}
+
+test_a_lost_saved_mark_is_found_by_id() {
+  local dir id bin save_pid store_pid seq bound out
+  bin=$(store_bin)
+  dir=$(alpha_case lost-saved-mark)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  mkdir -p "$dir/hold"
+  # The save is killed after its store append and before its saved line.
+  save_bg "$dir" "$bin" FM_TEST_AFTER_APPEND "$(hold_hook "$dir/hold")" "$id"
+  save_pid=$SAVE_PID
+  wait_held "$dir/hold" "$save_pid" "the save"
+  store_pid=$(cat "$dir/hold/held")
+  kill -KILL "$save_pid" "$store_pid" 2>/dev/null
+  wait "$save_pid" 2>/dev/null || true
+  [ "$(store_rows "$dir")" = 1 ] || fail "fixture: the store append did not land before the kill"
+  [ -z "$(index_kind_of "$dir" saved "$id")" ] || fail "fixture: the saved line was written before the kill"
+  seq=$(awk 'NR == 1' "$dir/state/branch-outcomes.jsonl" | jq -r .seq)
+  # The next reader under the live grant records it by its id.
+  bound=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" bound g1) || fail "bound failed after the kill"
+  [ "$bound" = "1	$seq	$id" ] || fail "bound must answer row 1 by report $id as outcome $seq: '$bound'"
+  [ "$(index_kind_of "$dir" saved "$id" | cut -f4)" = "$seq" ] || fail "the next reader did not record the saved line by id: $(cat "$dir/state/.wake-report-index")"
+  branch_drain "$dir"
+  assert_contains "$ACK_ARGS" "--report $id" "the printed acknowledgement must name the report found by its id"
+  out=$(branch_ack "$dir") || fail "the acknowledgement failed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the alert of a report found by its id was not cleared"
+  [ "$(index_lines "$dir" consumed | wc -l | tr -d ' ')" = 1 ] || fail "the alert was not consumed exactly once"
+  [ "$(index_lines "$dir" saved | wc -l | tr -d ' ')" = 1 ] || fail "expected exactly one saved line"
+  [ "$(store_rows "$dir")" = 1 ] || fail "expected exactly one outcome"
+
+  # Changed fact: the grant ended before the save was found (its finisher
+  # could not read the store as it ended), so the outcome is late and the
+  # alert stays queued as an uncertain report.
+  dir=$(alpha_case lost-saved-mark-grant-ended)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  mkdir -p "$dir/hold"
+  save_bg "$dir" "$bin" FM_TEST_AFTER_APPEND "$(hold_hook "$dir/hold")" "$id"
+  save_pid=$SAVE_PID
+  wait_held "$dir/hold" "$save_pid" "the save"
+  store_pid=$(cat "$dir/hold/held")
+  kill -KILL "$save_pid" "$store_pid" 2>/dev/null
+  wait "$save_pid" 2>/dev/null || true
+  chmod 0000 "$dir/state/branch-outcomes.jsonl"
+  if [ -r "$dir/state/branch-outcomes.jsonl" ]; then
+    chmod 0600 "$dir/state/branch-outcomes.jsonl"
+    echo "# skip: an unreadable file is still readable here (running as root); the late case is not run" >&2
+  else
+    FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 2> /dev/null || fail "the grant did not end while its store was unreadable"
+    chmod 0600 "$dir/state/branch-outcomes.jsonl"
+    [ -n "$(index_kind_of "$dir" retired "$id")" ] || fail "the ended grant did not retire the reservation"
+    grant_turn "$dir" g2 alpha 0 1=alpha
+    branch_drain "$dir"
+    seq=$(awk 'NR == 1' "$dir/state/branch-outcomes.jsonl" | jq -r .seq)
+    [ "$(index_kind_of "$dir" late "$id" | cut -f4)" = "$seq" ] || fail "an outcome found after its grant ended was not recorded late: $(cat "$dir/state/.wake-report-index")"
+    [ -z "$(index_kind_of "$dir" saved "$id")" ] || fail "an outcome found after its grant ended was recorded saved"
+    assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "the alert of a late outcome must show as uncertain"
+    assert_not_contains "$ACK_ARGS" "--report $id" "the printed acknowledgement must not name a late report"
+    branch_ack "$dir" "$id" > /dev/null || true
+    [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement naming a late report cleared the alert"
+    [ "$(store_rows "$dir")" = 1 ] || fail "the late outcome must stay in the store"
+  fi
+  pass "a save killed before its saved line is found by its id under the live grant and clears its alert once; found only after its grant ended, it is late and clears nothing"
+}
+
+# Carried from PR 138's test_save_after_retirement_is_kept_and_covers_nothing,
+# plus the superseded case: an outcome tagged with a report id that lands
+# after the report's grant ended (only possible outside the grant script's
+# save) is kept, recorded late, and answers nothing.
+test_save_after_retire_is_late_and_clears_nothing() {
+  local dir id seq end
+  for end in retired superseded; do
+    dir=$(alpha_case "late-after-$end")
+    grant_turn "$dir" g1 alpha 0 1=alpha
+    id=$(reserve_alpha "$dir")
+    if [ "$end" = retired ]; then
+      FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+    else
+      FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=beta || fail "fixture: republish failed"
+    fi
+    [ -n "$(index_kind_of "$dir" "$end" "$id")" ] || fail "$end: the reservation was not closed: $(cat "$dir/state/.wake-report-index")"
+    seq=$(FM_STATE_OVERRIDE="$dir/state" "$ROOT/bin/fm-branch-outcome.sh" append --task alpha --verdict routine \
+      --summary "late" --report "$id") || fail "fixture: the racing append failed"
+    if [ "$end" = retired ]; then grant_turn "$dir" g2 alpha 0 1=alpha; else FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha || fail "fixture: republish failed"; write_turn "$dir" g1 alpha 0 1; fi
+    branch_drain "$dir"
+    [ "$(index_kind_of "$dir" late "$id" | cut -f4)" = "$seq" ] || fail "$end: the late save was not recorded late: $(cat "$dir/state/.wake-report-index")"
+    [ -z "$(index_kind_of "$dir" saved "$id")$(index_kind_of "$dir" cover "$id")" ] || fail "$end: a late save was recorded as saved or covering"
+    assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "$end: the alert of a late save must stay an uncertain report"
+    assert_contains "$(cat "$dir/branch.out")" "saved as outcome $seq after its grant ended" "$end: the uncertain report must name the late outcome"
+    assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "$end: a late save must not read as answering the alert"
+    branch_ack "$dir" "$id" > /dev/null || true
+    [ "$(queued_seqs "$dir")" = 1 ] || fail "$end: an acknowledgement naming a late save cleared the alert"
+    [ "$(store_rows "$dir")" = 1 ] || fail "$end: the late outcome must stay in the store"
+  done
+  pass "a save landing after its reservation was retired or superseded is kept, recorded late, and clears nothing"
+}
+
+test_a_grant_still_ends_when_its_finisher_cannot_read_the_store() {
+  local dir id rc=0 err
+  dir=$(alpha_case finisher-store-unreadable)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$ROOT/bin/fm-branch-outcome.sh" append --task beta --verdict routine \
+    --summary "an unrelated outcome" > /dev/null || fail "fixture: could not create the store"
+  chmod 0000 "$dir/state/branch-outcomes.jsonl"
+  if [ -r "$dir/state/branch-outcomes.jsonl" ]; then
+    chmod 0600 "$dir/state/branch-outcomes.jsonl"
+    echo "# skip: an unreadable file is still readable here (running as root); the finisher case is not run" >&2
+    pass "a grant still ends when its finisher cannot read the store (skipped as root)"
+    return 0
+  fi
+  err=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 2>&1) || rc=$?
+  chmod 0600 "$dir/state/branch-outcomes.jsonl"
+  expect_code 0 "$rc" "the grant must end even when its finisher cannot read the store: $err"
+  assert_contains "$err" "could not be finished before its grant ended" "the release must say an interrupted report could not be finished"
+  [ ! -e "$dir/state/.branch-eligible-rows" ] && [ ! -e "$dir/state/.branch-eligible-row-tasks" ] \
+    || fail "the grant files remain after the release"
+  [ -n "$(index_kind_of "$dir" retired "$id")" ] || fail "the reservation got no closing line: $(cat "$dir/state/.wake-report-index")"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the alert left the queue as its grant ended"
+  rc=0
+  save_as "$dir" "$id" branch g1.1 alpha > /dev/null || rc=$?
+  expect_code 1 "$rc" "a save after the grant ended must refuse"
+
+  # Changed fact: the store is readable and holds the report's outcome (its
+  # saved line was lost): the grant ends with the report saved, not retired.
+  dir=$(alpha_case finisher-store-readable)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  FM_STATE_OVERRIDE="$dir/state" "$ROOT/bin/fm-branch-outcome.sh" append --task alpha --verdict routine \
+    --summary "saved, mark lost" --report "$id" > /dev/null || fail "fixture: the tagged append failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "the release failed with a readable store"
+  [ -n "$(index_kind_of "$dir" saved "$id")" ] || fail "the finisher did not record the saved report before the grant ended"
+  [ -z "$(index_kind_of "$dir" retired "$id")" ] || fail "a saved report was retired"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "the release removed the alert"
+  pass "a grant still ends, retiring its open reservation, when its finisher cannot read the store; with a readable store its saved report is recorded first"
+}
+
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
 test_report_entry_refuses_a_missing_or_unreadable_turn
@@ -582,3 +1005,10 @@ test_reserve_refuses_a_row_whose_content_or_task_differs
 test_reserve_index_write_failure_gives_no_id
 test_reserve_refuses_an_id_already_in_the_index
 test_reserve_killed_while_waiting_for_the_lock_writes_nothing
+test_save_refuses_an_unknown_or_not_live_reservation
+test_save_refuses_when_the_grant_lock_is_held_past_its_wait
+test_a_grant_ending_waits_for_a_save_in_progress
+test_save_store_failure_saves_nothing
+test_a_lost_saved_mark_is_found_by_id
+test_save_after_retire_is_late_and_clears_nothing
+test_a_grant_still_ends_when_its_finisher_cannot_read_the_store
