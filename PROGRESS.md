@@ -190,12 +190,29 @@ Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pas
 - [x] R1.13. Quick check, item 2: The test does not verify that the single documented Bridge contract matches the published record and its semantics.
 - [x] R1.14. Quick check, item 2: The test does not prove that old, new, and unsupported-version example records were supplied to the Ripplez builder.
 
+### Review round 1 as fixed (session 5)
+
+- R1.1: the gate decides a recorded low again at every read (stored readings, same clock), so a low holds only while its readings are within 30 minutes, the same second as the picked account. Test `test_a_low_gate_ages_with_its_readings_when_the_tick_stops`. Planted low gate files in other tests now carry a fresh account, as every real file does.
+- R1.2: `fm_claude_limits_account_low` uses the published evidence rule (one shared jq definition, `FM_CLAUDE_LIMITS_EVIDENCE_JQ`): only `fresh` evidence can hold, so an unfinished or failed sign-in check never makes a low wait. Test `test_a_picked_account_with_an_unfinished_sign_in_check_never_holds` (plants the timed-out check, because only an op:// check can time out). Picked-account fixtures gained `eligible: true`.
+- R1.3: the quota report prints `observedAt` (a token entry's capture time, else the snapshot's refreshedAt) before `resetsAt`, and measures every age on `FM_ACCOUNT_QUOTA_NOW`, which the tick sets to its clock; readings use it as `read_at`, never later than the clock. Test `test_a_reading_is_timed_by_its_provider_snapshot`; `tests/fm-claude-account-quota.test.sh`, `tests/fm-codex-account-quota.test.sh`, `tests/fm-dispatch-resolve.test.sh` pass unchanged.
+- R1.4: file I/O faults are a separate fixed value, and an unknown key is named only as "a key is not from, until, line or holds". Test extended: a file starting with `!` holding a path and a reference reaches neither the record nor the wake.
+- R1.5: a rule with `holds=no` closes an open episode whatever the readings say; an open notice never handed over becomes `superseded` and no close notice is made. Tests `test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice` (pending notice, restart, new episode after the end) and `..._after_its_notice_went_out_is_closed_once`.
+- R1.6: `fm-moves.sh` reads its clock once (`LIMITS_NOW`) and judges, names the line and decides the wake from one reading; the session runner passes its pass clock. Test `test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock` runs with no injected clock while the wall clock is past `until`.
+- R1.7: the rule carries `next` (the rule at `next_change`); the contract gives three steps to pick the rule at any time from one record, and defines the key as a decision key. Test `test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone` with a reference reader written from the contract (`bridge_rule`, `bridge_picked`).
+- R1.8 and R1.10 (done together): "Rolling back" in `docs/configuration.md`: line 0, not 1, while `holds=no` is in force; at `until` remove it and set `next_check_at` to 0. Test `test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end` runs the older tick and reader (ddcb2bdd, from `git archive`) on their own records (the old baseline) and on this version's, for 0.5, 8, 14.9 and 15, and shows why the step is needed. The older-reader test no longer skips the picked account under the dated rule.
+- R1.9, R1.11, R1.12 (done together): `test_a_tick_publishes_every_evidence_class_and_only_safe_ids` runs a real tick over eight accounts (fresh, rate-limited, missing, contradictory, error, stale by snapshot age, signed out, op:// entry), checks resets, sign-in results, observation time, best account, the Bridge reading each non-fresh one as unknown, and that the contract fields hold no path or reference and the rule only its documented names.
+- R1.13: `test_the_documented_bridge_contract_is_the_published_record` parses the contract's field and evidence lists from `docs/configuration.md` and compares them with a written record and the evidence code; the replay now also checks the Bridge's reading at every point.
+- R1.14: `docs/examples/claude-limits/{old,temporary,standing,unsupported}.json`, written by real ticks (old by the older code) with neutral accounts, linked from the contract and classified in `docs/documentation-audiences.json`; `test_the_example_records_for_the_bridge_match_what_each_version_writes`.
+
+Check run (each once): `tests/fm-claude-limits.test.sh` whole (59 cases, all pass, 5 min 26 s); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-holds-refresh.test.sh`, `tests/fm-bridge-signals.test.sh`, `tests/fm-review-level.test.sh`, `tests/fm-worker-account.test.sh`; `bin/fm-lint.sh` on the changed shell files (clean).
+
 ## Sessions
 
 - Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
 - Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
 - Session 3 (claude-opus-5-5, medium): built item 2; it passes its check.
 - Session 4 (claude-opus-5-5, medium): fixed quick-check gaps G1-G4 on item 1, built item 3; it passes its check.
+- Session 5 (claude-opus-5-5, medium): fixed review round 1, R1.1-R1.14.
 
 ## Last good commit
 

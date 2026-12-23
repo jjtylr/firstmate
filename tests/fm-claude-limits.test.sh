@@ -1700,6 +1700,7 @@ test_a_tick_publishes_every_evidence_class_and_only_safe_ids() {
 
 # documented <kind>: the names docs/configuration.md "Bridge contract" lists:
 # fields (top level and rule.), account (accounts[] fields) or evidence.
+# shellcheck disable=SC2016 # backquotes in the patterns are Markdown, not shell.
 documented() {
   awk '/^#### Bridge contract/ { on = 1; next } on && /^#/ { exit } on { print }' "$ROOT/docs/configuration.md" |
     case "$1" in
@@ -1756,8 +1757,8 @@ test_the_example_records_for_the_bridge_match_what_each_version_writes() {
   # What the Bridge makes of each, by its contract, a minute after the last write.
   assert_equals old "$(bridge_picked "$(cat "$ex/old.json")" $((t + 60)) claude-one)" "an old record is judged by nothing"
   assert_equals unsupported "$(bridge_picked "$(cat "$ex/unsupported.json")" $((t + 60)) claude-one)" "a version 2 record is unreadable"
-  assert_equals room "$(bridge_picked "$(cat "$ex/temporary.json")" $(jq -rn '"2026-12-29T19:29:00Z" | fromdateiso8601') claude-one)" "under the dated rule 8% holds nothing"
-  assert_equals low "$(bridge_picked "$(cat "$ex/temporary.json")" $(jq -rn '"2026-12-29T19:30:00Z" | fromdateiso8601') claude-one)" "at its end the same record holds 8%"
+  assert_equals room "$(bridge_picked "$(cat "$ex/temporary.json")" "$(jq -rn '"2026-12-29T19:29:00Z" | fromdateiso8601')" claude-one)" "under the dated rule 8% holds nothing"
+  assert_equals low "$(bridge_picked "$(cat "$ex/temporary.json")" "$(jq -rn '"2026-12-29T19:30:00Z" | fromdateiso8601')" claude-one)" "at its end the same record holds 8%"
   assert_equals low "$(bridge_picked "$(cat "$ex/standing.json")" $((t + 60)) claude-one)" "and the standing record holds it"
   assert_equals unknown "$(bridge_picked "$(cat "$ex/standing.json")" $((t + 1801)) claude-one)" "until its reading is over 30 minutes old"
   mkdir -p "$TMP_ROOT/old-example/state" "$TMP_ROOT/old-example/config"
