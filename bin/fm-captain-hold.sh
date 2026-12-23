@@ -132,6 +132,10 @@
 # `pending` (a placement stopped after its hold landed) counts too; a plain
 # Bridge Hold or Resume uses it, as `--keep-other-holds` does, so a hold that
 # is only a check's is never mistaken for someone else's.
+# A hold placed on a task with no open captain hold removes
+# data/<task-id>/bridge-release, a Bridge Resume's release mark
+# (bin/fm-bridge-hold-note.sh), before the hold lands, so that Resume's retry
+# never takes the new hold for its own stopped release.
 # `merge-yes` proves the captain's yes to the last merge of a spec at the heavy
 # review level (bin/fm-review-level.sh). The question is a card whose key is
 # `merge-<N>`, held here for that spec with `--on josh --card`, and whose
@@ -2083,6 +2087,11 @@ command_hold() {
     # hold lands (below), so that check keeps its owner until then.
     write_park_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" "$reason" "$park"
   fi
+  # A hold placed on a task with no open captain hold is a new one, so a
+  # Bridge Resume's release mark (bin/fm-bridge-hold-note.sh) never names it:
+  # the mark is gone before this hold can land.
+  [ "$preserve_hold_set" = 1 ] || rm -f -- "$DATA/$id/bridge-release" \
+    || fail "could not clear the Bridge release mark on $id"
   if [ -n "$until" ]; then
     tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
       || hold_status=$?

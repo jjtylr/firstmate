@@ -179,6 +179,20 @@ Round 1 notes (session 6, claude-opus-5-5):
 - R1.8: on Stojack (`bin/fm-offload.sh`, TMPDIR in the job's scratch outside the copy), one file at a time, each started once the one-minute load was under 24. A first run at 339da5ee caught a real fault: the plain Resume read the hold identity inside a command substitution, so a backlog read error exited only that subshell and the item read as free (`test_a_read_error_is_never_taken_as_free`). Fixed at 6e9b0b45 by checking `held_or_fail` in the main shell first. At 6e9b0b45: fm-bridge-hold-note 35 of 35, fm-bridge-move-note 23 of 23, fm-captain-hold-lifecycle 44 of 44 (7 of them skipped because Stojack's tasks-axi has no beads backend), all exit 0. Output is in the task's private `r1/suites/`.
 - R1.9: the pull request's remaining-risk text now says that each record from the version before keeps counting, for its spec, against every delayed plain Hold older than it, and that this ends once no note from before the upgrade is still waiting.
 
+## Review round 1 fix check
+
+- [x] F1.3. bin/fm-bridge-hold-note.sh:498-526,559-587 - per-item decisions live only in shell variables until the whole note is recorded. If a newer plain Resume releases A and then B fails, the retry skips the already-free A and records only B, so an older delayed plain Hold can re-hold A against the person's later decision. Plain Hold loses A the same way after a partial takeover. Persist each item's actual result for the note across retries. A retry must not apply the same plain release to a replacement decision or Park on an item it already released. (not fixed: If Resume stops after releasing an item but before recording it as decided, a replacement hold placed in the same second can look like an unfinished release and be lifted on retry.)
+
+Fix check notes (session 7, claude-opus-5-5):
+
+- F1.3: just before a plain Resume releases an item it writes a release mark, `data/<item>/bridge-release` (`<mid> <hold identity>`, one temporary file renamed into place), and `fm-captain-hold.sh hold` removes that mark before any hold lands on an item with no open captain hold.
+  On a retry, a hold with the stamp the Resume found and one answer record more is taken as its own stopped release only while its mark is still there; otherwise it is a hold placed after the release, even in the same second, and is left held and the item counted as decided.
+  The Resume removes its own mark (never another note's) once the item is decided.
+  Decision: a mark rather than waiting for the clock to pass the found stamp's second, because a clock-based guard cannot be tested without faking the clock and still trusts the clock; the mark is plain state the next hold always clears.
+  Decision: a hold placed on top of a hold that is still open keeps the mark, as before the fix that case is a hold the stopped Resume never freed.
+  Older version: the version before neither writes nor reads the mark, and its hold leaves a stray mark in place; a stray mark matters only to a retry of that same unrecorded Resume, and makes it treat a same-second hold as its own release, which is the old behaviour.
+  Test: `test_a_stopped_resume_never_lifts_a_hold_placed_in_the_same_second` (all holds pinned to one second): a Resume stopped after its release, then a decision in that same second, and the retry leaves the decision held; a Resume stopped after writing its record but before the hold lifts, and the retry finishes it. Fails at 718948ec (`the retry released the hold placed in the same second`) and passes at the fix, with six neighbouring Resume-retry cases.
+
 ## Sessions
 
 - Session 1 (plan): read the spec, the failed check, PR 124's notes and the code; wrote this plan. Confirmed the awkward-characters failure on current main and its cause.
@@ -186,6 +200,7 @@ Round 1 notes (session 6, claude-opus-5-5):
 - Session 3 (build, claude-opus-5-5): item 3 built and passing.
 - Session 4 (build, claude-opus-5-5): item 4 built and passing.
 - Session 6 (review round 1, claude-opus-5-5): fixed R1.1 to R1.7 and R1.10 to R1.13; ran the three files whole on Stojack (R1.8) and corrected the pull request text (R1.9).
+- Session 7 (review round 1 fix check, claude-opus-5-5): fixed F1.3 (a release mark tells a stopped Resume's own release from a hold placed in the same second).
 - Session 5 (delivery, claude-opus-5-5): merged origin/main (ceedf8be; only `PROGRESS.md` conflicted, kept this build's notes); fixed the awkward-characters test; wrote the pull request text to the task's private `pr-body.md`. Then, as firstmate steered (no full suites on the shared machine), ran once at this head: the item 3 and item 4 tests with the two record cases (hold-note), the seven Park/Unpark cases (move-note), and lint on the changed shell files, all passing; outputs in the task's private `final/`. The three files are not run whole here; the fresh check runs them.
 
 ## Last good commit

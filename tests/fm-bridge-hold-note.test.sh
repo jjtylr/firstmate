@@ -1203,6 +1203,50 @@ test_a_retried_plain_note_keeps_each_item_it_decided() {
   pass "a retried plain note keeps every item it decided and never releases a hold placed since"
 }
 
+test_a_stopped_resume_never_lifts_a_hold_placed_in_the_same_second() {
+  local home t before after
+  home=$(make_home plain-retry-same-second)
+  add_item "$home" e1 acme/widgets#5
+  add_item "$home" e2 acme/widgets#6
+  write_once_stand_in "$home"
+  # Every hold below is stamped in one second, as if all of it happened at once.
+  t=2030-01-01T00:00:00Z
+  # The Resume stops right after its release has freed the item, before it
+  # notes the item as decided.
+  FM_CAPTAIN_HOLD_NOW=$t bridge_note "$home" 101 "hold acme/widgets#5" >/dev/null || fail "plain Hold failed"
+  before=$(run_captain "$home" open e1 --identity) || fail "could not read the hold"
+  echo kill > "$home/mode-e1"
+  bridge_note "$home" 110 "resume acme/widgets#5" >/dev/null 2>&1 || true
+  run_captain "$home" open e1 && fail "the stopped Resume did not free the item"
+  [ -z "$(applied_line "$home" 110)" ] || fail "the stopped Resume was recorded as applied"
+  # A decision holds the freed item in that same second: its stamp is the
+  # stamp the Resume found and it carries one record more.
+  FM_CAPTAIN_HOLD_NOW=$t run_captain "$home" hold e1 --reason "a later decision" >/dev/null \
+    || fail "decision hold failed"
+  after=$(run_captain "$home" open e1 --identity) || fail "could not read the new hold"
+  assert_equals "${before%%#*}#$(( ${before##*#} + 1 ))" "$after" "the new hold looks like a stopped release"
+  [ ! -e "$home/data/e1/bridge-release" ] || fail "the new hold kept the Resume's release mark"
+  bridge_note "$home" 110 "resume acme/widgets#5" >/dev/null || fail "the Resume's retry failed"
+  run_captain "$home" open e1 || fail "the retry released the hold placed in the same second"
+  assert_contains "$(hold_entry "$home" e1 .hold_reason)" "a later decision" "the decision stands"
+  assert_equals "110 acme/widgets#5 resume decided=e1" "$(applied_line "$home" 110)" "the retry counts the item it freed"
+  # The Resume stops after writing its release record but before the hold is
+  # lifted: the same stamp and one record more, with its mark, so the retry
+  # lifts it.
+  FM_CAPTAIN_HOLD_NOW=$t bridge_note "$home" 121 "hold acme/widgets#6" >/dev/null || fail "plain Hold failed"
+  before=$(run_captain "$home" open e2 --identity) || fail "could not read the hold"
+  echo refuse > "$home/mode-e2"
+  bridge_note "$home" 130 "resume acme/widgets#6" >/dev/null 2>&1 || true
+  after=$(run_captain "$home" open e2 --identity) || fail "the stopped release freed the item"
+  assert_equals "${before%%#*}#$(( ${before##*#} + 1 ))" "$after" "the stopped release wrote its record"
+  bridge_note "$home" 130 "resume acme/widgets#6" >/dev/null || fail "the Resume's retry failed"
+  run_captain "$home" open e2 && fail "the retry did not finish its own release"
+  assert_equals "130 acme/widgets#6 resume decided=e2" "$(applied_line "$home" 130)" "the retry counts the item it freed"
+  [ ! -e "$home/data/e1/bridge-release" ] && [ ! -e "$home/data/e2/bridge-release" ] \
+    || fail "a recorded Resume left its release mark"
+  pass "a stopped Resume never lifts a hold placed in the same second, and still finishes its own release"
+}
+
 test_a_takeover_stopped_before_its_hold_lands_keeps_the_owner() {
   local home rc
   home=$(make_home takeover-stop)
@@ -1313,5 +1357,6 @@ test_a_delayed_plain_hold_is_hidden_only_on_items_a_later_plain_note_decided
 test_a_killed_owner_retry_never_leaves_a_hold_without_owner
 test_an_older_resume_never_lifts_a_newer_hold_of_its_check
 test_a_retried_plain_note_keeps_each_item_it_decided
+test_a_stopped_resume_never_lifts_a_hold_placed_in_the_same_second
 test_a_takeover_stopped_before_its_hold_lands_keeps_the_owner
 test_a_plain_hold_asks_each_taken_over_worker_to_stop

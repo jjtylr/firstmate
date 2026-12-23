@@ -84,8 +84,9 @@
 # lifts only holds the check still owns, never one placed meanwhile. Until
 # then its steps are kept in state/bridge-hold-applied/partial (see PARTIAL
 # below): the retry counts every item it already decided and never releases
-# a hold placed on it since, and a delayed older note reads those steps as it
-# reads applied records. A hold on a spec whose task has a running worker
+# a hold placed on it since (a plain Resume's release mark, see mark_release,
+# tells its own stopped release from a hold placed in the same second), and a
+# delayed older note reads those steps as it reads applied records. A hold on a spec whose task has a running worker
 # (each item a plain Hold holds or takes over, and each an automatic Hold
 # holds) also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
 # turns into `bin/fm-control.sh <id> exit` once the worker's turn has ended; a
@@ -507,6 +508,29 @@ is_hidden() {  # <item>
 drop_hold_stop() {  # <id>
   rm -f -- "${STATE:?}/${1:?}.hold-stop"
 }
+# A plain Resume's release mark, data/<item>/bridge-release: `<mid> <hold
+# identity>`, written just before it releases the hold with that identity.
+# Every hold placed on a free item removes it (bin/fm-captain-hold.sh hold),
+# so on a retry the mark tells this note's own stopped release from a hold
+# placed after it in the same second. The version before neither writes nor
+# reads it.
+mark_release() {  # <item> <identity>
+  [ -n "$mid" ] || return 0
+  local f="$DATA/$1/bridge-release"
+  if ! { mkdir -p "$DATA/$1" && printf '%s %s\n' "$mid" "$2" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null; then
+    rm -f -- "$f.tmp.$$"
+    echo "fm-bridge-hold-note: could not mark the release of $1; nothing changed for it" >&2
+    exit 1
+  fi
+}
+release_marked() {  # <item> <identity>: this note's mark for that hold is still on <item>
+  [ -n "$mid" ] && [ "$(cat "$DATA/$1/bridge-release" 2>/dev/null)" = "$mid $2" ]
+}
+drop_release_mark() {  # <item>: remove this note's mark, never another note's
+  local f="$DATA/$1/bridge-release"
+  [ -n "$mid" ] && [ -f "$f" ] || return 0
+  case "$(cat "$f" 2>/dev/null)" in "$mid "*) rm -f -- "$f" ;; esac
+}
 
 if [ -n "$auto" ]; then
   reason="Bridge Hold: automatic check $auto held $spec from the Bridge${extra:+ - $extra}"
@@ -655,13 +679,14 @@ case "$verb" in
       # stays decided, and a hold placed on it since is left alone.
       if step_done "decided=$id"; then
         released=${released:+$released,}$id
+        drop_release_mark "$id"
         held_or_fail "$id" || drop_hold_stop "$id"
         continue
       fi
       if ! held_or_fail "$id"; then
         # Free now: a try that stopped part way had released it.
         if step_tried "$id" >/dev/null; then
-          step_add "decided=$id"; released=${released:+$released,}$id; drop_hold_stop "$id"
+          step_add "decided=$id"; released=${released:+$released,}$id; drop_release_mark "$id"; drop_hold_stop "$id"
         fi
         continue
       fi
@@ -671,12 +696,15 @@ case "$verb" in
         || { echo "fm-bridge-hold-note: cannot read the hold on $id; nothing changed for it" >&2; exit 1; }
       # A try that stopped part way: the hold it found is still there (same
       # stamp and records), or its release stopped after writing its record
-      # (same stamp, one record more), and the release is applied again;
-      # anything else is a hold placed after this note released the item.
+      # (same stamp, one record more, and this note's release mark still on
+      # the item), and the release is applied again; anything else is a hold
+      # placed after this note released the item, even one placed in the same
+      # second (every hold placed on a free item clears the mark first).
       if tried=$(step_tried "$id"); then
-        if [ "$cur" != "$tried" ] && { [ "${cur%%#*}" != "${tried%%#*}" ] \
-          || [ "${cur##*#}" != "$(( ${tried##*#} + 1 ))" ]; }; then
+        if [ "$cur" != "$tried" ] && ! { [ "${cur%%#*}" = "${tried%%#*}" ] \
+          && [ "${cur##*#}" = "$(( ${tried##*#} + 1 ))" ] && release_marked "$id" "$tried"; }; then
           step_add "decided=$id"; released=${released:+$released,}$id
+          drop_release_mark "$id"
           continue
         fi
       fi
@@ -690,9 +718,11 @@ case "$verb" in
         esac
       fi
       step_add "try=$id $cur"
+      mark_release "$id" "$cur"
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
       step_add "decided=$id"
+      drop_release_mark "$id"
       drop_hold_stop "$id"
       released=${released:+$released,}$id
     done <<< "$ids"
