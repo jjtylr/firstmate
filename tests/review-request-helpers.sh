@@ -244,6 +244,7 @@ spawn_world() {  # <case>
   # The spawn's terminal stub knows only its own window; the admission's
   # endpoint reads also see the windows this case made live.
   mkdir -p "$c/spawnwrap"
+  # shellcheck disable=SC2016 # the wrapper's own arguments, expanded when it runs
   printf '#!/usr/bin/env bash\ncase "$*" in\n  list-windows*"#{window_id}|"*) cat "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;\n  list-windows*"#{window_name}"*) cut -d"|" -f3 "${FAKE_FORGE:-/nonexistent}/windows" 2>/dev/null ;;\nesac\nexec "%s" "$@"\n' \
     "$c/spawnfake/fakebin/tmux" > "$c/spawnwrap/tmux"
   chmod +x "$c/spawnwrap/tmux"
@@ -289,7 +290,7 @@ EOF
 }
 
 # Reviewer starts the launch receipts record for <head> in the reviewing home.
-receipts_for() { find "$1/rv/state/review-launches" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | xargs grep -l "^head=$2\$" 2>/dev/null | wc -l | tr -d ' '; }
+receipts_for() { find "$1/rv/state/review-launches" -maxdepth 1 -type f ! -name '.*' -exec grep -l "^head=$2\$" {} + 2>/dev/null | wc -l | tr -d ' '; }
 # bin/fm-spawn.sh makes /tmp/fm-<id> for each job; the suite removes them.
 spawn_cleanup() {  # <job>...
   local id

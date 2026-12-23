@@ -594,7 +594,9 @@ EOF_RECEIPTS
     fm_rr_receipt_other_head "$home" "$job" "$url" "$head" && continue
     fm_backend_of_meta_to backend "$meta"
     fm_backend_target_of_meta_to target "$meta" || target=
-    [ -n "$target" ] && fm_backend_target_exists "$backend" "$target" "fm-$job" >/dev/null 2>&1 || continue
+    if [ -z "$target" ] || ! fm_backend_target_exists "$backend" "$target" "fm-$job" >/dev/null 2>&1; then
+      continue
+    fi
     best=$(_fm_rr_word_add "$best" "$job")
   done
   [ -z "$best" ] || FM_RR_AMBIGUOUS=$best
@@ -678,8 +680,11 @@ fm_rr_receipt_write() {  # <home> <job> <url> <head> <key>
   mkdir -p "$dir" || return 1
   now=$(fm_rr_now)
   tmp=$(mktemp "$dir/.new.XXXXXX") || return 1
-  printf 'job=%s\npr_url=%s\nhead=%s\nkey=%s\nadmitted_at=%s\npid=%s\n' "$2" "$3" "$4" "$5" "$now" "$$" > "$tmp" \
-    && mv -f -- "$tmp" "$dir/$2.$now.$$" || { rm -f -- "$tmp"; return 1; }
+  if ! printf 'job=%s\npr_url=%s\nhead=%s\nkey=%s\nadmitted_at=%s\npid=%s\n' "$2" "$3" "$4" "$5" "$now" "$$" > "$tmp" \
+    || ! mv -f -- "$tmp" "$dir/$2.$now.$$"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 fm_rr_admit_lock() {  # <home>
