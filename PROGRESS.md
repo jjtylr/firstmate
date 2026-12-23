@@ -14,7 +14,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 
 - [x] 1. Short status command for new ship and scout launch briefs (spec item 1)
 - [x] 2. Verdict saved against the granted alerts before they are acknowledged, on the shell and Pi paths (spec item 2)
-- [ ] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
+- [x] 3. Interrupt and replay finish once; old and new paths compared (spec item 3)
 - [ ] 4. Entering a report: the launch carries its own grant, read once; a delayed report past a turn change reserves nothing (seam 1, finding 4)
 - [ ] 5. Reserve: no id for a missing, ended or superseded grant, a changed row or task, a failed index write or a duplicate id (seam 2)
 - [ ] 6. Save: refused for an unknown or not-live reservation; a failed store write saves nothing; a lost saved mark is found by id; a late save binds nothing (seam 3)
@@ -225,6 +225,23 @@ The architect's three replay tests, each beside a case with one fact changed, ea
 Old and new paths compared: carried from PR 138 (its comparison script from the build notes in the firstmate home), rerun at this head against main, not rebuilt.
 Risk: data (a replay that covers the wrong row clears an alert without its own report).
 
+Item 3, as built (session 5, claude-opus-5-5; passes; commit 504ce433):
+- No code changed: the finisher, the drain's REPORTED and UNCERTAIN lines, `bound` and the host's and Pi's replay readers came over in item 2 in their final shape. This item adds the tests and the comparison.
+- `tests/fm-wake-report-replay.test.sh`: PR 138's file at b8ba208c, carried with three changes, each with its reason: the branch launch now also exports `FM_BRANCH_REPORT_GRANT` from the turn record (item 4's entry); `test_unreadable_store_keeps_the_alert_visible` expects exit 1, not 3 (a store the shared check cannot read refuses the acknowledgement whole, as item 2 recorded); `test_interrupt_after_an_action_before_the_report` now checks that ending the grant keeps the `acted` line (PR 138 checked that its prune removed it; the index is append-only here, item 10). Plus the architect's three replay tests, each with its changed-fact case.
+- The architect's three replay tests, where each runs:
+  - `test_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant`: in the replay file (the grant, report, drain and acknowledgement scripts), on the host (`tests/fm-supervision-host.test.sh`: stub modes `captain-noack` then `replay`; changed fact `reserve-noack`, a direct late append, then `ack-only`), and on Pi (`test_pi_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant`, two prompts over one queued row).
+  - `test_saved_then_superseded_by_another_mapping_stays_queued`: in the replay file and on Pi (`test_pi_saved_then_superseded_by_another_mapping_stays_queued`).
+  - `test_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain`: in the replay file, on the host (stub mode `append-noack`, with the store swapped for a directory before the turn ends so the host's own turn-end release cannot read it), and on Pi (`test_pi_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain`).
+- Decisions, each with its reason:
+  - A saved report gets no closing line when its grant ends (`fm_wake_report_retire_locked` closes only reservations with no saved mark, as item 6's plan says), so the tests check rule (b) as written: the saved mark exists and no retired, superseded or late line for the report stands before it. Reason: the plan's test wording "retired, the saved mark before it" holds with no retired line at all; adding a closing line to saved reports would change item 6's code for no gain in what the rule checks.
+  - The first test's changed fact ("the save lands after the retire line") is staged with a direct tagged append to the store after the grant ended. Reason: the save command holds the grant lock across its store append, so a release waits for a save in progress (item 6's test); an append can only follow the retire from outside the save command, which is exactly the case the finisher must record as late.
+  - The second test does not run on the host. Reason: the host's dispatch derives each row's task from the row's own bytes, so a running host cannot republish the same row under another task; its shell-path case runs in the replay file through the same report command, grant publish and branch drain the host's engine uses, and on Pi inside one prompt.
+  - On the host the grant ends by the host's own turn-end release (the turn ends without acknowledging and the host hands the wake back), not by killing the host. Reason: that is the release the architect's test names; PR 138's killed-host cases still run beside them.
+  - Pi's first prompt in the late and unreadable-store variants ends without a durable outcome, so its settlement is rejected and Pi releases the grant on that path; a rejected settlement that is not a provider error does not pause the branch, so the second prompt runs.
+- Tests on the test host (bash 5.3.20), logs `logs/item3-run2.log` and `logs/item3-run3.log` in the build's notes folder: `tests/fm-wake-report-replay.test.sh` whole (14 cases); host `test_replayed_wake_already_reported_is_handled_without_a_second_report`, `test_turn_killed_between_save_and_acknowledgement_is_recovered_by_the_restart`, `test_turn_killed_between_acknowledgement_and_lease_release_is_recovered_by_the_restart`, `test_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant`, `test_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain`; Pi the three `test_pi_` cases above: all pass.
+- What failed first (run 1, then run 2 for the host): the tests expected a retired line after a saved mark (see the first decision); the unreadable-store case expected exit 3; the host's first test counted one consumed line, but one status update queues two rows the drain folds together, so it now checks each reserved row is consumed exactly once under the new token.
+- Comparison: `compare/compare.sh` in the build's notes folder, PR 138's script carried and extended (reports carry the launch's grant; a report is held at the save's entry where the grant script has one, since holding inside the save would hold the grant lock; rows for findings 4, 5, 7 and 8), run on the test host against main at 19f1581a (log `logs/item3-compare-run1.log`). Tables below; they are rerun at the final head.
+
 ### 4. Entering a report: the launch carries its own grant, read once (finding 4)
 
 - Host (`bin/fm-supervision-host.sh`): read the token before writing the turn file (as now) and export `FM_BRANCH_REPORT_GRANT="$token"` beside `FM_BRANCH_REPORT_TURN` in the engine subshell; unset it with the others at start-up. The turn file keeps `grant=` for the host's own readers and for an older report command, never as this command's source of the grant.
@@ -342,15 +359,62 @@ Decisions are recorded under the item they belong to, with their reasons; the re
 
 ## Old and new paths compared
 
-Filled in by item 3.
+Measured at commit 504ce433 against main at 19f1581a, on the test host, in throwaway homes with fabricated tasks (`compare/compare.sh` in the build's notes folder). No model ran, so tokens are not measured; instruction size is given in bytes. The audit's 914 direct status writes and 60 unguarded command sequences are opportunities for these paths, not counts of lost alerts and not promised savings. These tables are rerun at the final head.
+
+Worker status, old append recipe against the new command:
+
+| example | path | calls | instruction bytes (rule 4) | output bytes | ms per call | lines written | updates missed | duplicates | wrong lines accepted |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 20 honest updates | old | 20 | 3377 | 0 | 18 | 20 | 0 | 0 | 0 |
+| stale launch | old | 1 | 3377 | 0 | 22 | 1 | 0 | 0 | 1 |
+| another task | old | 1 | 3377 | 0 | 21 | 1 | 0 | 0 | 1 |
+| forged done line in a multiline note | old | 1 | 3377 | 0 | 28 | 2 | 0 | 0 | 1 |
+| 20 honest updates | new | 20 | 3376 | 900 | 102 | 20 | 0 | 0 | 0 |
+| stale launch | new | 1 | 3376 | 132 | 119 | 0 | 0 | 0 | 0 |
+| another task | new | 1 | 3376 | 62 | 49 | 0 | 0 | 0 | 0 |
+| forged done line in a multiline note | new | 1 | 3376 | 102 | 44 | 0 | 0 | 0 | 0 |
+
+| path | brief bytes | rule 4 bytes | `<epoch>` to type | command bytes |
+| --- | --- | --- | --- | --- |
+| old | 11083 | 3377 | 11 | 785 |
+| new | 11205 | 3376 | 11 | 206 |
+
+Supervision branch, report, acknowledgement and replay (instruction bytes are the branch prompt per turn times turns):
+
+| example | path | calls | instruction bytes | output bytes | ms | outcomes saved | alerts still queued | missed (cleared with no outcome of their own) | duplicate outcomes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| one alert | old | 3 | 43699 (1 turn) | 241 | 1879 | 1 | 0 | 0 | 0 |
+| one alert | new | 3 | 44415 (1 turn) | 422 | 2815 | 1 | 0 | 0 | 0 |
+| acknowledged before the report, which then fails | old | 3 | 43699 (1 turn) | 303 | 1224 | 0 | 0 | 1 | 0 |
+| acknowledged before the report, which then fails | new | 3 | 44415 (1 turn) | 656 | 1544 | 0 | 1 | 0 | 0 |
+| two alerts, one report | old | 3 | 43699 (1 turn) | 292 | 1514 | 1 | 0 | 1 | 0 |
+| two alerts, one report | new | 3 | 44415 (1 turn) | 772 | 3573 | 1 | 1 | 0 | 0 |
+| replay after a saved report | old | 5 | 87398 (2 turns) | 480 | 2403 | 2 | 0 | 0 | 1 |
+| replay after a saved report | new | 5 | 88830 (2 turns) | 962 | 3950 | 1 | 0 | 0 | 0 |
+| critical sequence 1 (late save of the first report) | old | 5 | 87398 (2 turns) | 356 | 2489 | 2 | 0 | 1 | 0 |
+| critical sequence 1 (late save of the first report) | new | 5 | 88830 (2 turns) | 1330 | 4889 | 2 | 1 | 0 | 0 |
+| critical sequence 2 (delayed report, replacement alert) | old | 3 | 43699 (1 turn) | 260 | 1812 | 1 | 0 | 1 | 0 |
+| critical sequence 2 (delayed report, replacement alert) | new | 3 | 44415 (1 turn) | 684 | 2386 | 0 | 1 | 0 | 0 |
+| finding 4 (report delayed past a turn change) | old | 3 | 87398 (2 turns) | 271 | 1967 | 1 | 1 | 1 | 0 |
+| finding 4 (report delayed past a turn change) | new | 3 | 88830 (2 turns) | 606 | 1932 | 0 | 2 | 0 | 0 |
+| finding 5 (row remapped to another task) | old | 4 | 87398 (2 turns) | 416 | 1644 | 1 | 0 | 1 | 0 |
+| finding 5 (row remapped to another task) | new | 4 | 88830 (2 turns) | 1192 | 2186 | 1 | 1 | 0 | 0 |
+| finding 7 (index ahead of the store) | old | 4 | 43699 (1 turn) | 418 | 1195 | 0 | 0 | 1 | 0 |
+| finding 7 (index ahead of the store) | new | 4 | 44415 (1 turn) | 1196 | 1857 | 0 | 1 | 0 | 0 |
+| finding 8 (cleanup after an uncertain report) | old | 2 | 43699 (1 turn) | 0 | 744 | 0 | 0 | 1 | 0 |
+| finding 8 (cleanup after an uncertain report) | new | 2 | 44415 (1 turn) | 0 | 918 | 0 | 0 | 1 | 0 |
+
+Finding 8's row still misses on the new path at this commit: task cleanup's keep check is item 9, not built yet; the final-head rerun shows it after item 9.
+In critical sequence 2 and finding 4 the new path saves nothing: the delayed report finds its grant ended and refuses, so its alert stays queued for a fresh report.
 
 ## Sessions
 
 - Session 1 (planning, claude-opus-5-5): read the spec, the architect's plan and failure table, the failed check of PR 138, and PR 138's code at b8ba208c; wrote this plan. Nothing built.
 - Session 2 (claude-opus-5-5): updated the plan for the architect's answer of 12:37 PM Central (the rule's wording, save under the grant lock, main's limits, the three replay tests, eleven sessions); carried item 1 from PR 138 and reran its tests: item 1 passes.
 - Session 4 (claude-opus-5-5): built item 2 (with the core of items 4-8 and 10 in their final shape, tests for those still to come): item 2 passes.
+- Session 5 (claude-opus-5-5): built item 3 (the carried replay tests, the architect's three replay tests on the shell and Pi paths, the comparison): item 3 passes. Much of the session waited on the test host, which refused jobs for memory pressure.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-d2d1d2b2 (item 2 passes); notes after it.
+504ce433 (item 3 passes); notes after it.
