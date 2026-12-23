@@ -783,7 +783,7 @@ plant_gate() {
   jq -n --arg s "$2" --argjson c "$((now - ${3:-0}))" --argjson r "$LIMITS_RESET" '{
     state: $s, why: (if $s == "unknown" then "b: quota-axi could not read this account" else "" end),
     reset: (if $s == "low" then ($r | todate) else null end), best: 9,
-    accounts: [], low_since: (if $s == "low" then $c else null end),
+    accounts: [{account: "a", remaining: 9, resetsAt: ($r | todate), read_at: $c, error: null, eligible: true}], low_since: (if $s == "low" then $c else null end),
     next_check_at: ($c + 900), checked_at: $c, episode: 1, notice: null, unknown_told: false}' \
     > "$1/state/claude-limits.json"
 }

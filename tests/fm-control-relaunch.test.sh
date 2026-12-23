@@ -1662,7 +1662,7 @@ test_bridge_moves_hold_for_a_relaunch() {
   FM_STATE_OVERRIDE="$dir/home/state" FM_CONFIG_OVERRIDE="$dir/home/config" \
     "$ROOT/bin/fm-moves.sh" record mv-m model acme/widgets#42 --value claude-opus-5-5 >/dev/null || fail "model move not recorded"
   jq -n --arg a "$dir/first" --arg b "$dir/second" --argjson now "$(date +%s)" '{state: "ok", best: 80, checked_at: $now, accounts: [
-    {account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), error: null}, {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), error: null}]}' \
+    {account: $a, remaining: 80, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true}, {account: $b, remaining: 6, resetsAt: ($now + 90000 | todate), read_at: $now, error: null, eligible: true}]}' \
     > "$dir/home/state/claude-limits.json"
   out=$(run_control "$dir" "$id" relaunch --note "moves"); rc=$?
   [ "$rc" -ne 0 ] || fail "a relaunch onto a picked account under the start floor should refuse"
@@ -4453,7 +4453,7 @@ plant_limits_gate() {  # <case-dir> <low|ok|unknown>
   now=$(date +%s)
   jq -n --arg s "$2" --argjson c "$now" --argjson r "$LIMITS_RESET" '{
     state: $s, why: (if $s == "unknown" then "first: could not read" else "" end),
-    reset: (if $s == "low" then ($r | todate) else null end), best: 9, accounts: [],
+    reset: (if $s == "low" then ($r | todate) else null end), best: 9, accounts: [{account: "a", remaining: 9, resetsAt: ($r | todate), read_at: $c, error: null, eligible: true}],
     low_since: (if $s == "low" then $c else null end), next_check_at: ($c + 900),
     checked_at: $c, episode: 1, notice: null, unknown_told: false}' > "$1/home/state/claude-limits.json"
 }

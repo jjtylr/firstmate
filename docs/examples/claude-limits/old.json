@@ -1,0 +1,36 @@
+{
+  "state": "low",
+  "why": "",
+  "reset": "2027-01-02T08:00:00Z",
+  "best": 12,
+  "accounts": [
+    {
+      "account": "/home/builder/claude-one",
+      "remaining": 8,
+      "resetsAt": "2027-01-02T08:00:00Z",
+      "read_at": 1798572660,
+      "error": null,
+      "eligible": true
+    },
+    {
+      "account": "/home/builder/claude-two",
+      "remaining": 12,
+      "resetsAt": "2027-01-03T12:00:00Z",
+      "read_at": 1798572660,
+      "error": null,
+      "eligible": true
+    }
+  ],
+  "low_since": 1798572660,
+  "next_check_at": 1798573560,
+  "checked_at": 1798572660,
+  "episode": 1,
+  "notice": {
+    "key": "limits:main:1:open",
+    "kind": "open",
+    "text": "main's builds are waiting: every Claude account it can start a build on has under 15% of the week left. New builds and new sessions wait until the limit resets, about Sat 2 Jan, 2:00 AM Central; builds already running keep going.",
+    "at": 1798572660
+  },
+  "notice_state": "unsent this home names no Bridge chat in config/bridge-chat",
+  "unknown_told": false
+}
