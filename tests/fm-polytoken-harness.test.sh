@@ -903,7 +903,7 @@ run_polytoken_spawn() {
 }
 
 test_polytoken_launch_carries_the_hybrid_contract() {
-  local id rec out rc launch raw meta cfg envlog
+  local id rec out rc launch raw meta cfg envlog gen
   id="pt-launch-z1-$$"
   rec=$(make_polytoken_spawn_case launch "$id")
   read_polytoken_spawn_record "$rec"
@@ -927,6 +927,10 @@ test_polytoken_launch_carries_the_hybrid_contract() {
   grep -Fqx -- "FM_HOME=$HOME_DIR" "$envlog" || fail "the launch must keep the launch-owned FM_HOME instead of clearing or inheriting a foreign home"
   grep -Fqx -- "FM_TASK_ID=$id" "$envlog" || fail "the launch must keep the launch-owned FM_TASK_ID"
   grep -qx "FM_TASK_INBOX=.*/$id\.inbox" "$envlog" || fail "the launch must keep its own FM_TASK_INBOX export"
+  gen=$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")
+  [ -n "$gen" ] || fail "the task record must carry this launch's spawn_gen"
+  grep -Fqx -- "FM_TASK_LAUNCH=$gen" "$envlog" \
+    || fail "the launch must carry its own spawn_gen as FM_TASK_LAUNCH (fm-task-status.sh binds to it)"
   assert_not_contains "$raw" "--accept-license-terms" \
     "the launch must never auto-accept the license terms"
   assert_not_contains "$raw" "__POLYTOKENBIN__" "the launch left its binary placeholder unsubstituted"

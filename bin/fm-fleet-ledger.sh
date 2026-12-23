@@ -9,8 +9,11 @@
 # never run. It repeats that test so a direct invocation writes nothing.
 #
 # Producers:
-#   bin/fm-brief.sh              appended (in every worker's status command,
-#                                right after its unchanged plain append)
+#   bin/fm-task-status.sh        appended (a ship or scout worker's status
+#                                command, right after its append)
+#   bin/fm-brief.sh              appended (in a secondmate charter's and an
+#                                older brief's status recipe, right after its
+#                                unchanged plain append)
 #   bin/fm-spawn.sh              dispatched (fresh spawns), relaunched,
 #                                review_started (a fresh worker whose
 #                                instructions carry "Review of:"), waiting

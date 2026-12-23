@@ -28,7 +28,9 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 Tangles: items 2, 5, 6, 7 and 8 share one index, one grant record and one shared check.
 Item 2 carries PR 138's core onto this branch with the shared check and the keep check already in their final shape (see "The rule, in code"); items 5-8 then add each seam's refusals and their tests, and may adjust item 2's code, rerunning item 2's tests.
 Item 1 is independent; item 3 needs items 2 and 6-8; items 11 and 12 run last because they read the final record formats.
-Recommended session order: 1, 2, 5, 6, 7, 8, 4, 10, 9, 3, 12, 11, then the Definition of done.
+Session order, as firstmate steered on 2026-12-23: the reading of the rule's part (b) and main's acknowledgement as the one exemption are with the architect, so items that do not depend on that answer go first, and the shared cover check, the acknowledgement, the keep check and replay are not finished on that reading until the answer comes.
+Order: 1, 5, 4, 10, 6, then (after the answer) 7, 8, 2, 9, 3, 12, 11, then the Definition of done.
+Item 5 brings over the parts of item 2 it needs and that do not depend on the answer (the grant record with row checksums, the token, the report index and its one writer, `reserve`); item 4 adds the report command's entry on top of it; item 10 checks that nothing prunes; item 6 adds `save` and the outcome tag. Item 2 then finishes the acknowledgement, the report surfaces and the carried tests once the reading is settled.
 
 ## Why the earlier builds stopped
 
@@ -223,7 +225,8 @@ Risk: data.
 ### 10. No prune: reservation records are append-only (finding 6)
 
 - Do not carry `fm_wake_report_prune_locked` or any of its callers (release, activate, deactivate, republish, main's reclaim, and PR 138's earlier acknowledgement call). Nothing on this branch rewrites, truncates or deletes `state/.wake-report-index`; the header says so and names compaction as its own later spec.
-Test: `test_a_reservation_with_no_queued_row_is_still_in_the_index` (a report reserved and retired whose row then left through main's acknowledgement; after release, activate, deactivate, republish and reclaim the index still holds its `reserve` line and every earlier line byte for byte, as a prefix of the file); carried `test_retired_record_is_still_in_the_index`; and a source check in the same file that no code under `bin/` or `.pi/` writes the index other than by `>>` through `fm_wake_report_index_append_locked`.
+Test: `test_a_reservation_with_no_queued_row_is_still_in_the_index` (a report reserved and retired whose row then left through main's acknowledgement; after release, activate, deactivate, republish and reclaim the index still holds its `reserve` line and every earlier line byte for byte, as a prefix of the file); carried `test_retired_record_is_still_in_the_index`; and `test_every_grant_path_only_appends_to_the_index` (each public command that touches the index - publish, activate, release, deactivate, reserve, save, cover, bound, acted, both actors' drains and the branch acknowledgement - run in turn on one home, the index copied before each: every run leaves the earlier file as an exact prefix).
+Decision: the append-only proof is a behavior test, not a scan of the source. Reason: the repo's test rules forbid asserting implementation source bytes.
 Risk: none (the index only grows; its size is a later spec).
 
 ### 11. Republish and rollback as PR 138 built them, rerun here (seam 8)
