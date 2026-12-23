@@ -29,7 +29,8 @@
 # 31 days. A missing file gives the standing rule with error null; a file that
 # breaks any rule above (a missing, repeated or unknown key, a malformed value,
 # until not after from, a longer window, a larger file) gives the standing rule
-# with error naming the first fault, never its text. kind is temporary only
+# with error naming the first fault from a fixed set of sentences, never any
+# of the file's text. kind is temporary only
 # while the file is in force; from, until (UTC) and line, holds then come from
 # the file, and are null, null, 15, true otherwise. next_change is the next
 # boundary still ahead (a valid file's from or until), else null. key is a
@@ -188,32 +189,34 @@ FM_CLAUDE_LIMITS_EVIDENCE_JQ='
       else "fresh" end;'
 
 fm_claude_limits_rule() {
-  local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size
+  local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size fault=''
   [ -n "$now" ] || now=$(date +%s)
   file="$config/claude-limits-exception"
+  # fault is one of a fixed set of diagnostics, kept apart from the file's text,
+  # so nothing the file holds can ever become the published error.
   if [ -e "$file" ] || [ -L "$file" ]; then
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-      text='"!the exception file is not a readable file"'
+      fault='the exception file is not a readable file'
     else
       size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
       case "$size" in
-        '' | *[!0-9]*) text='"!the exception file could not be read"' ;;
+        '' | *[!0-9]*) fault='the exception file could not be read' ;;
         *) if [ "$size" -gt 4096 ]; then
-             text='"!the exception file is over 4096 bytes"'
+             fault='the exception file is over 4096 bytes'
            else
-             text=$(jq -Rs . "$file" 2>/dev/null) || text='"!the exception file could not be read"'
+             text=$(jq -Rs . "$file" 2>/dev/null) || { text=null; fault='the exception file could not be read'; }
            fi ;;
       esac
     fi
   fi
-  jq -cn --argjson text "$text" --argjson now "$now" --argjson standing "$FM_CLAUDE_LIMITS_STANDING_RULE" '
+  jq -cn --argjson text "$text" --arg fault "$fault" --argjson now "$now" --argjson standing "$FM_CLAUDE_LIMITS_STANDING_RULE" '
     def when: if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$") | not then null
       else (if length == 17 then sub("Z$"; ":00Z") else . end) as $n
         | ($n | try fromdateiso8601 catch null) as $e
         | if $e != null and ($e | todate) == $n then $e else null end end;
     def fault($why): $standing + {error: $why};
-    if $text == null then $standing
-    elif ($text | startswith("!")) then fault($text[1:])
+    if $fault != "" then fault($fault)
+    elif $text == null then $standing
     else
       [$text | split("\n")[] | sub("\r$"; "") | sub("^[ \t]+"; "") | sub("[ \t]+$"; "")
         | select(length > 0 and (startswith("#") | not))] as $lines |
@@ -222,8 +225,8 @@ fm_claude_limits_rule() {
       ([$kv[] | select(.k != null) | {(.k): .v}] | add // {}) as $f |
       ($f.from // "" | when) as $from | ($f.until // "" | when) as $until |
       if any($kv[]; .bad) then fault("a line is not key=value")
-      elif ([$keys[] | select(IN("from", "until", "line", "holds") | not)] | first) as $u | $u != null
-        then fault("unknown key \([$keys[] | select(IN("from", "until", "line", "holds") | not)] | first)")
+      elif any($keys[]; IN("from", "until", "line", "holds") | not)
+        then fault("a key is not from, until, line or holds")
       elif ($keys | length) != ($keys | unique | length) then fault("a key is repeated")
       elif (["from", "until", "line", "holds"] - $keys | length) > 0
         then fault("missing key \((["from", "until", "line", "holds"] - $keys) | first)")

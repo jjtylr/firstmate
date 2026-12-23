@@ -1190,7 +1190,9 @@ test_the_dated_rule_file_is_validated_as_data() {
   assert_equals "$until" "$(field until "$(rule_of "$H" "$NOW")")" "a time without seconds reads the same"
   for bad in \
     "missing key until|from=$from\nline=1\nholds=no" \
-    "unknown key note|from=$from\nuntil=$until\nline=1\nholds=no\nnote=x" \
+    "a key is not from, until, line or holds|from=$from\nuntil=$until\nline=1\nholds=no\nprivate_ref=x" \
+    "a line is not key=value|!/home/someone/private op://vault/item/field" \
+    "a line is not key=value|!the exception file is over 4096 bytes" \
     "a key is repeated|from=$from\nuntil=$until\nline=1\nline=2\nholds=no" \
     "until is not a UTC time|from=$from\nuntil=/etc/passwd\nline=1\nholds=no" \
     "until is not a UTC time|from=$from\nuntil=2030-02-30T00:00Z\nline=1\nholds=no" \
@@ -1211,6 +1213,17 @@ test_the_dated_rule_file_is_validated_as_data() {
   assert_equals standing:15 "$(field key "$out")" "no file is the standing rule"
   assert_equals null "$(field error "$out")" "no file is not a fault"
   assert_absent "$H/ran" "the file is never run"
+  # Whatever a faulty file holds, only a fixed sentence leaves the home: in the
+  # rule's error, the published gate file, and the wake to firstmate.
+  printf '%s\n' '!/home/someone/private op://vault/item/field' 'from=x' > "$H/config/claude-limits-exception"
+  reading "$A" 40 "$LATER"
+  reading "$B" 40 "$LATER"
+  tick "$NOW" || fail "the tick should run"
+  assert_equals "a line is not key=value" "$(jq -r .rule.error "$H/state/claude-limits.json")" "the published error is the fixed sentence"
+  assert_not_contains "$(cat "$H/state/claude-limits.json")" "someone" "no text of the file reaches the gate file"
+  assert_not_contains "$(cat "$H/state/claude-limits.json")" "op://" "nor a reference in it"
+  assert_not_contains "$(cat "$H/state/.wake-queue")" "someone" "nor the wake"
+  assert_not_contains "$(cat "$H/state/.wake-queue")" "op://" "nor a reference in the wake"
   pass "the dated rule file is read as data, and a faulty one leaves the standing rule"
 }
 
