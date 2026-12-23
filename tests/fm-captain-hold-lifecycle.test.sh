@@ -2712,9 +2712,23 @@ EOF
 # tasks-axi refuses parentheses and line breaks in a hold reason and stores the
 # rest on one markdown line. The reason is encoded where it is written and
 # decoded wherever it is shown, so prose with every awkward character survives.
+# <output> shows the hold reason <quoted> whole, or a prefix of it at least
+# as long as <min-prefix> followed by `..."`, the shortened form.
+assert_reason_whole_or_shortened() {  # <output> <quoted> <min-prefix> <message>
+  local row rest full_rest cut
+  row=$(printf '%s\n' "$1" | grep -F -- "$3" | head -1)
+  [ -n "$row" ] || fail "$4: no row carries the reason's awkward characters"
+  rest=${row#*"$3"}
+  full_rest=${2#"$3"}
+  case "$rest" in "$full_rest"*) return 0 ;; esac
+  case "$rest" in *'..."'*) ;; *) fail "$4: the reason is neither whole nor shortened" ;; esac
+  cut=${rest%%'..."'*}
+  case "$full_rest" in "$cut"*) ;; *) fail "$4: the shortened reason is not a prefix of the reason" ;; esac
+}
+
 test_hold_reason_round_trips_awkward_characters() {
   local home id reason stored json shown start verb fields out raw rc raw_rc mode
-  local title legacy body quoted_reason quoted_title quoted_legacy expected_reason until_args=()
+  local title legacy body quoted_reason quoted_title quoted_legacy expected_reason until_args=() min_reason_prefix
   local malformed index=0 malformed_reasons=(
     'fm-hold-v1:/w==' 'fm-hold-v1:bm9ydGg=$' 'fm-hold-v1:bm9ydGg' 'fm-hold-v1:Zh=='
   )
@@ -2822,6 +2836,8 @@ test_hold_reason_round_trips_awkward_characters() {
 
   expected_reason=$'  Pick route (north); say "yes" or \'no\' - 100% sure %28x%29, café\t\\slash\r\nSecond line\n\n'
   quoted_reason=$(jq -cn --arg value "$expected_reason" '$value')
+  min_reason_prefix=$(jq -cn --arg value $'  Pick route (north); say "yes" or \'no\' - 100% sure %28x%29, café\t\\slash\r\n' '$value')
+  min_reason_prefix=${min_reason_prefix%\"}
   for mode in tool manual fallback; do
     case "$mode" in
       manual) printf 'manual\n' > "$home/config/backlog-backend" ;;
@@ -2841,7 +2857,16 @@ SH
     start=$(PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" FM_HOME="$home" \
       FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
       FM_BOOTSTRAP_NETWORK=skip "$ROOT/bin/fm-session-start.sh" 2>&1 || true)
-    assert_contains "$start" "$quoted_reason" "startup $mode changed the encoded reason"
+    if [ "$mode" = tool ]; then
+      # The compact held listing shortens a long reason by design (the
+      # backlog tool cuts it and bin/fm-session-start.sh shows the cut as
+      # `...`), so the row holds the whole quoted reason or a prefix of it
+      # ending `..."`; the prefix still carries every awkward character.
+      assert_reason_whole_or_shortened "$start" "$quoted_reason" "$min_reason_prefix" \
+        "startup $mode changed the encoded reason"
+    else
+      assert_contains "$start" "$quoted_reason" "startup $mode changed the encoded reason"
+    fi
     assert_contains "$start" 'Investigate literal %28' "startup $mode changed the title"
     assert_contains "$start" "$legacy" "startup $mode changed the legacy reason"
     assert_contains "$start" '"fm-hold-v1:bm9ydGg="' "startup $mode decoded a reason twice"
