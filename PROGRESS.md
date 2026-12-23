@@ -353,4 +353,4 @@ Branch prompt bytes: old 43699, new 44415.
 
 ## Last good commit
 
-3f16c4ab: items 1 and 2 pass; items 3-6 unchecked.
+98a26440: items 1, 2 and 3 pass, quick-check gaps G1-G4 closed; items 4-6 unchecked.
