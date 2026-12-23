@@ -160,13 +160,29 @@ Risk: concurrency.
 
 ## Done when
 
-- [ ] 1. Reserved builds get their choices
+- [x] 1. Reserved builds get their choices
 - [ ] 2. One sample of each Mac's room
 - [ ] 3. Start from the queue when room opens
 - [ ] 4. Replay the whole path
 
+## Item 1 as built (session 2)
+
+Passes: `tests/fm-move-forward.test.sh` (11 tests), plus `tests/fm-bridge-move-note.test.sh` and `tests/fm-worker-account.test.sh` once each, all green; `bin/fm-lint.sh --fast` on the changed scripts is clean.
+Changed: `bin/fm-moves.sh` (reserve, unreserve, accept, unaccept, forward, receive, release-check, the launch check, `--task` on launch), `bin/fm-spawn.sh` (passes `--task`, tells a reservation wait from a limits wait, runs release-check after the spec copy), `bin/fm-control.sh` (passes `--task`), `bin/fm-watch.sh` (one detached relay pass when a home has a live reservation or a waiting delivery), docs/configuration.md "Reserved builds".
+
+Decisions that differ from the plan, with reasons:
+- No `hold-stop` marker in the building home: the session-runner pass (`bin/fm-session-runner-lib.sh`, which this build must not edit) drops a marker unless the task is held in its own home, and a reserved spec is held in the tracking home.
+  Instead every later launch, including the runner's next session (it relaunches through `bin/fm-control.sh`, which runs `fm-moves.sh launch`), refuses while the tracking home holds the spec, so no new build or session starts after a Hold; a session already running finishes its turn.
+  Item 4 should prove this as "no session after it", not as stopping a running worker.
+- `launch` takes `--task <id>` (spawn and control pass it) so the check can tie the launch to the accepted task; the version before ignores the reservation records and launches on the delivered moves, which is the safe rollback.
+- `accept` checks that the task's brief names the spec; the repository is matched between the two homes' records rather than against a project clone's origin.
+- A changed body after delivery refuses the launch (exit 1) and says to reserve again after a new Release, rather than re-delivering on its own, because forwarding reads the issue only when the choices or holds change.
+- `FM_MOVES_NO_AUTO_FORWARD` stops `record` from starting a background forward, so tests drive forwarding by hand.
+- `bin/fm-doc-audience-check.sh` flags only `PROGRESS.md` as unclassified; it is these build notes, to drop or classify before the PR.
+
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5 high): traced the code and wrote this plan; nothing built.
+- Session 2 (build item 1, claude-opus-5-5): item 1 passes.
 
 Last good commit: the plan commit.

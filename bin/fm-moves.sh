@@ -62,9 +62,12 @@
 #       captain is asked once however many builds wait on that account. Both
 #       judge the reading, name the line and decide the wake on one clock,
 #       FM_CLAUDE_LIMITS_NOW when set, else the clock read once at start.
-#   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits]
+#   fm-moves.sh launch <owner/repo#N> <harness> <model> <account> [--despite-limits] [--task <id>]
 #       Called by every launch of the spec's worker (bin/fm-spawn.sh, fresh and
-#       relaunched). Prints `model=<m>` and `account=<a>`: the values the
+#       relaunched, and bin/fm-control.sh, both naming the task). For a
+#       reserved spec it first takes any waiting delivery (receive) and then
+#       runs the reservation check below; otherwise it prints `model=<m>` and
+#       `account=<a>`: the values the
 #       spec's moves set, else the ones given (either may be empty). Refuses
 #       (exit 1, reason on stderr) a set model the dispatch rules do not run on
 #       <harness>, a set account on a harness other than claude, and a setting
@@ -72,6 +75,50 @@
 #       a level move with them. Exits 75, changing nothing, when the set
 #       account is under the start floor: the build waits for the captain's
 #       choice and never moves to another account. --despite-limits skips that check.
+#   fm-moves.sh reserve <owner/repo#N> --builder <home-dir> --task <id> --repo <owner/repo>
+#   fm-moves.sh unreserve <owner/repo#N>
+#       In the tracking home: the spec is built by task <id> in <home-dir>, a
+#       local Firstmate home reachable from this one (never a remote home or
+#       another Mac), changing <repo>. A new reserve for the spec raises its
+#       `rev` and supersedes the old; the same one again changes nothing.
+#       unreserve retires it.
+#   fm-moves.sh accept <owner/repo#N> --tracker <home-dir> --task <id> --repo <owner/repo>
+#   fm-moves.sh unaccept <owner/repo#N>
+#       In the building home: take that spec's choices from <home-dir> for task
+#       <id>, whose brief here must name the spec. A changed acceptance drops
+#       the old receipt; unaccept drops both.
+#   fm-moves.sh forward
+#       In the tracking home (the watcher runs it, and recording a setting move
+#       for a reserved spec starts it): for each live reservation whose choices
+#       or holds changed since they were last sent, read the issue (at most once
+#       per FM_MOVES_FORWARD_READ_SECS, 20) and, once it is open with its
+#       `build` label, write one delivery into the building home's
+#       state/move-inbox/. A delivery is acknowledged (`delivered`) only when
+#       the building home's receipt carries its seq and digest; a refused one,
+#       or one not taken within FM_MOVES_FORWARD_ACK_SECS (120), wakes this
+#       home's firstmate once (`check: move-forward`).
+#   fm-moves.sh receive
+#       In the building home (the watcher and every launch run it): take the
+#       deliveries in seq order. One that matches this home's acceptance and the
+#       tracking home's live reservation, carries its release proof and names
+#       choices this home can run is recorded as the receipt and its moves are
+#       recorded here under their own ids (`via`); any other is recorded as a
+#       refused receipt with the reason and applies nothing. A repeated or
+#       older delivery changes nothing.
+#   fm-moves.sh release-check <owner/repo#N> --task <id> [--copy <spec-copy.json>]
+#       bin/fm-spawn.sh's check after its fresh spec copy: for an accepted spec
+#       the copy (or one bounded read) must be open, carry `build`, and have the
+#       body the delivery was released with. Exits 0 at once for a spec not
+#       accepted here.
+#   The launch check of a reserved spec: in the tracking home a launch of a
+#   spec reserved for another home is refused (exit 1), Resume or not. In the
+#   building home a launch of an accepted spec must name the accepted task and
+#   is refused (exit 1) for a refused delivery, a reservation the tracking home
+#   no longer holds for this home and task, or this home's own choices
+#   differing from the tracking home's; it waits (exit 75, `reserved` written
+#   to FM_MOVES_WAIT_FILE) with no receipt yet, a receipt for an older
+#   reservation, a newer choice not yet received, unreadable tracking records,
+#   or a hold on the spec in the tracking home's state/holds.json.
 #   fm-moves.sh list [--state received|made|refused] [--kind <kind>]
 #       The moves, one JSON object per line.
 #   fm-moves.sh order <owner/repo>
@@ -85,7 +132,16 @@
 # and "accounts":[{"id","name","models":[...]}] beside it when the home's lists
 # give something to choose (docs/configuration.md "Bridge move notes"); every
 # write refreshes it. "reviews":{"<owner/repo#N>":<UTC>} holds when each spec's
-# first review started. A file
+# first review started. A reserved build adds "reservations" (tracking home:
+# {"<spec>":{rev, builder, builder_key, task, repo, at, state (pending, sent,
+# delivered, refused, not-received or retired), seq, digest, content_digest,
+# read_at, sent_at, receipt_at, reason}}), "accepts" (building home:
+# {"<spec>":{tracker, tracker_key, task, repo, at}}) and "receipts" (building
+# home: {"<spec>":{seq, tracker_key, reservation_rev, task, repo, release:
+# {label, body_sha256, read_at}, moves: [{kind, id, value}], holds,
+# received_at, digest, refused}}); a home key is the cksum of the home's
+# physical state directory, and the version before keeps all three untouched.
+# A file
 # that exists but is empty is a lost record, not an empty one: it is left alone. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
@@ -110,6 +166,9 @@ command -v jq >/dev/null 2>&1 || { echo "fm-moves: jq is required" >&2; exit 1; 
 # shellcheck source=bin/fm-claude-limits-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-claude-limits-lib.sh"
+# shellcheck source=bin/fm-spec-snapshot-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-spec-snapshot-lib.sh"
 
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 die() { printf 'fm-moves: %s\n' "$*" >&2; exit 1; }
@@ -421,6 +480,13 @@ cmd_record() {
         | .order[$project] = {rev: ($rev | tonumber), specs: ($list | map(sub("^.*#"; "") | tonumber)), move: $id, used_rev: null}
       else . end') || die "could not record the move"
   store "$out"
+  # A setting move for a spec reserved for another home goes on to it at once.
+  case "$kind" in
+    model|account|level)
+      if [ -z "$reason" ] && [ -z "${FM_MOVES_NO_AUTO_FORWARD:-}" ] && [ -n "$(entry_of "$out" reservations "$spec")" ]; then
+        ("$0" forward </dev/null >/dev/null 2>&1 &)
+      fi ;;
+  esac
   if [ -n "$reason" ]; then printf 'refused %s\n' "$reason"; else printf 'received\n'; fi
 }
 
@@ -631,13 +697,35 @@ cmd_setting() {
 
 # The launch of a spec's worker, fresh or relaunched, applies the model and
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
-cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
+cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task <id>]
   local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low reading doc set_model set_account harnesses reason out ids entry
-  case "$#:${5:-}" in 4:|5:--despite-limits) ;; *) usage >&2; exit 2 ;; esac
+  local despite='' task='' got rc
+  [ "$#" -ge 4 ] || { usage >&2; exit 2; }
+  shift 4
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --despite-limits) despite=1 ;;
+      --task) shift; task=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
   valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
   [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
   lock
   doc=$(load) || exit 1
+  # A reserved spec launches only on choices received from its tracking home
+  # and still current there, and never in the tracking home itself.
+  got=$(receive_doc "$doc") || exit 1
+  if [ "$got" != "$doc" ]; then store "$got"; doc=$got; fi
+  rc=0
+  reserved_check "$doc" "$spec" "$task" || rc=$?
+  if [ "$rc" -eq 75 ]; then
+    [ -z "${FM_MOVES_WAIT_FILE:-}" ] || printf 'reserved\n' > "$FM_MOVES_WAIT_FILE" 2>/dev/null || true
+    printf 'fm-moves: %s waits: %s\n' "$spec" "$WHY" >&2
+    exit 75
+  fi
+  [ "$rc" -eq 0 ] || die "$WHY; launch refused"
   set_model=$(setting_of "$doc" "$spec" model)
   set_account=$(setting_of "$doc" "$spec" account)
   if [ -n "$set_model" ]; then
@@ -653,10 +741,11 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
   if [ -n "$set_account" ]; then
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
     entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
-    if [ -z "${5:-}" ] && reading=$(account_reading "$entry"); then
+    if [ -z "$despite" ] && reading=$(account_reading "$entry"); then
       low=$(account_low "$set_account" "$reading")
       tell_low "$set_account" "$reading" "$spec" "$low"
       printf 'fm-moves: %s waits: %s. Ask the captain on a card: wait for the reset, or pick another account. No other account is used without that pick\n' "$spec" "$low" >&2
+      [ -z "${FM_MOVES_WAIT_FILE:-}" ] || printf 'limits\n' > "$FM_MOVES_WAIT_FILE" 2>/dev/null || true
       exit 75
     fi
     account=$entry
@@ -673,6 +762,511 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
     store "$out"
   fi
   printf 'model=%s\naccount=%s\n' "$model" "$account"
+}
+
+# ---- Reserved builds: a spec tracked in one home and built in another ----
+# (docs/configuration.md "Reserved builds"; the records are described in the
+# header above.)
+
+state_phys() { (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P); }
+home_key() { printf '%s' "$1" | cksum | awk '{print $1}'; }  # <physical state dir>
+own_key() { local p; p=$(state_phys "$STATE") || return 1; home_key "$p"; }
+lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+valid_task() { [[ $1 =~ ^[A-Za-z0-9._-]{1,80}$ ]]; }
+epoch() { date +%s; }
+sha_of() { shasum -a 256 | awk '{print $1}'; }
+
+# The physical state directory of <home> when it is a local Firstmate home on
+# this Mac reachable from this one (the same walk machine-wide records use);
+# otherwise the reason, and 1. A remote home or another Mac never qualifies.
+local_home_state() {  # <home-dir>
+  local st s
+  st=$(state_phys "$1/state") || { printf '%s has no state directory' "$1"; return 1; }
+  if ! declare -F secondmate_registry_parse_line >/dev/null; then
+    # shellcheck source=bin/fm-secondmate-registry-lib.sh
+    # shellcheck disable=SC1091
+    . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+  fi
+  fm_local_firstmate_state_dirs "$STATE" || { printf '%s' "${FM_LOCAL_FIRSTMATE_ERROR:-the local homes could not be listed}"; return 1; }
+  for s in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
+    if [ "$s" -ef "$st" ]; then printf '%s' "$st"; return 0; fi
+  done
+  printf '%s is not a local Firstmate home reachable from this one' "$1"
+  return 1
+}
+
+# Another home's state/moves.json, read only, or 1 when it is missing or not a
+# moves record.
+read_other() {  # <state-dir>
+  local f="$1/moves.json"
+  [ -s "$f" ] && jq -e '.v == 1 and (.moves | type == "array")' "$f" >/dev/null 2>&1 && cat "$f"
+}
+
+# The entry of a spec-keyed map, matched in any case: prints {key, value} or nothing.
+entry_of() {  # <document> <map> <spec>
+  printf '%s' "$1" | jq -c --arg m "$2" --arg s "$(lc "$3")" \
+    'first((.[$m] // {}) | to_entries[] | select(.key | ascii_downcase == $s)) // empty'
+}
+
+# The jq definition both homes judge choices by: for one spec, the latest move
+# of each setting kind that is not refused, as {kind, id, value}.
+# shellcheck disable=SC2016 # jq's own variables
+JQ_LATEST='def latest($s): [.[] | select((.kind == "model" or .kind == "account" or .kind == "level")
+    and ((.spec // "") | ascii_downcase) == $s and .state != "refused")]
+  | group_by(.kind) | map(sort_by(.seq) | last | {kind, id, value}) | sort_by(.kind);'
+
+cmd_reserve() {
+  local spec=${1:-} builder='' task='' repo='' st key doc out res
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --builder) shift; builder=${1:-} ;;
+      --task) shift; task=${1:-} ;;
+      --repo) shift; repo=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  valid_spec "$spec" || die "reserve names a spec owner/repo#N, got: $spec"
+  valid_task "$task" || die "reserve needs --task <task-id>"
+  valid_project "$repo" || die "reserve needs --repo <owner/repo>, the repository the build changes"
+  [ -n "$builder" ] || die "reserve needs --builder <home-dir>"
+  st=$(local_home_state "$builder") || die "cannot reserve $spec for $builder: $st"
+  [ ! "$st" -ef "$STATE" ] || die "the building home is this home; a spec built where it is tracked needs no reservation"
+  key=$(home_key "$st")
+  lock
+  doc=$(load) || exit 1
+  res=$(entry_of "$doc" reservations "$spec")
+  if [ -n "$res" ] && printf '%s' "$res" | jq -e --arg k "$key" --arg t "$task" --arg r "$repo" \
+      '.value.state != "retired" and .value.builder_key == $k and .value.task == $t and .value.repo == $r' >/dev/null; then
+    printf 'unchanged rev %s\n' "$(printf '%s' "$res" | jq -r .value.rev)"
+    : > "$STATE/.move-forward"
+    return 0
+  fi
+  out=$(printf '%s' "$doc" | jq -c --arg s "$spec" --argjson old "${res:-null}" --arg b "${st%/state}" --arg k "$key" \
+    --arg t "$task" --arg r "$repo" --arg at "$(now)" '
+    .reservations = ((.reservations // {}) | if $old then del(.[$old.key]) else . end)
+    | .reservations[$s] = {rev: (($old.value.rev // 0) + 1), builder: $b, builder_key: $k, task: $t, repo: $r,
+                           at: $at, state: "pending", seq: ($old.value.seq // 0), reason: null}') \
+    || die "could not record the reservation"
+  store "$out"
+  : > "$STATE/.move-forward"
+  printf 'reserved rev %s\n' "$(printf '%s' "$out" | jq -r --arg s "$spec" '.reservations[$s].rev')"
+}
+
+cmd_unreserve() {
+  local doc res out
+  { [ "$#" -eq 1 ] && valid_spec "$1"; } || { usage >&2; exit 2; }
+  lock
+  doc=$(load) || exit 1
+  res=$(entry_of "$doc" reservations "$1")
+  [ -n "$res" ] || { printf 'none\n'; return 0; }
+  out=$(printf '%s' "$doc" | jq -c --argjson e "$res" --arg at "$(now)" \
+    '.reservations[$e.key] |= (.state = "retired" | .at = $at)') || die "could not retire the reservation"
+  store "$out"
+  printf 'retired\n'
+}
+
+cmd_accept() {
+  local spec=${1:-} tracker='' task='' repo='' st key doc out acc brief_spec
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --tracker) shift; tracker=${1:-} ;;
+      --task) shift; task=${1:-} ;;
+      --repo) shift; repo=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  valid_spec "$spec" || die "accept names a spec owner/repo#N, got: $spec"
+  valid_task "$task" || die "accept needs --task <task-id>"
+  valid_project "$repo" || die "accept needs --repo <owner/repo>, the repository the build changes"
+  [ -n "$tracker" ] || die "accept needs --tracker <home-dir>"
+  st=$(local_home_state "$tracker") || die "cannot accept $spec from $tracker: $st"
+  [ ! "$st" -ef "$STATE" ] || die "the tracking home is this home; a spec built where it is tracked needs no acceptance"
+  # Only work already prepared here is accepted: its brief names this spec.
+  if ! declare -F fm_facts_brief_spec >/dev/null; then
+    # shellcheck source=bin/fm-dispatch-facts-lib.sh
+    # shellcheck disable=SC1091
+    . "$SCRIPT_DIR/fm-dispatch-facts-lib.sh"
+  fi
+  [ -f "$DATA/$task/brief.md" ] || die "task $task is not prepared in this home (no data/$task/brief.md)"
+  brief_spec=$(fm_facts_brief_spec "$DATA/$task/brief.md") || brief_spec=
+  [ "$(lc "$brief_spec")" = "$(lc "$spec")" ] \
+    || die "task $task's brief names ${brief_spec:-no spec}, not $spec"
+  key=$(home_key "$st")
+  lock
+  doc=$(load) || exit 1
+  acc=$(entry_of "$doc" accepts "$spec")
+  out=$(printf '%s' "$doc" | jq -c --arg s "$brief_spec" --argjson old "${acc:-null}" --arg h "${st%/state}" --arg k "$key" \
+    --arg t "$task" --arg r "$repo" --arg at "$(now)" '
+    ($old != null and $old.value.tracker_key == $k and $old.value.task == $t and $old.value.repo == $r) as $same
+    | .accepts = ((.accepts // {}) | if $old then del(.[$old.key]) else . end)
+    | .accepts[$s] = (if $same then $old.value else {tracker: $h, tracker_key: $k, task: $t, repo: $r, at: $at} end)
+    # A receipt made under another acceptance grants nothing under this one.
+    | if $same then . else .receipts = ((.receipts // {}) | with_entries(select(.key | ascii_downcase != ($s | ascii_downcase)))) end') \
+    || die "could not record the acceptance"
+  store "$out"
+  mkdir -p "$STATE/move-inbox" || die "cannot create $STATE/move-inbox"
+  printf 'accepted\n'
+}
+
+cmd_unaccept() {
+  local doc out
+  { [ "$#" -eq 1 ] && valid_spec "$1"; } || { usage >&2; exit 2; }
+  lock
+  doc=$(load) || exit 1
+  out=$(printf '%s' "$doc" | jq -c --arg s "$(lc "$1")" '
+    .accepts = ((.accepts // {}) | with_entries(select(.key | ascii_downcase != $s)))
+    | .receipts = ((.receipts // {}) | with_entries(select(.key | ascii_downcase != $s)))') || die "could not drop the acceptance"
+  store "$out"
+  printf 'dropped\n'
+}
+
+# What the tracking home sends for one reservation, before the release proof:
+# every setting move of the spec in record order (superseded ones included, so
+# the order is kept) and the spec's current holds here.
+delivery_content() {  # <document> <reservation entry> <holds document>
+  printf '%s' "$1" | jq -cS --argjson e "$2" --argjson holds "$3" --arg tk "$(own_key)" --arg th "${STATE%/state}" '
+    ($e.key | ascii_downcase) as $s
+    | {v: 1, tracker: $th, tracker_key: $tk, reservation_rev: $e.value.rev, spec: $e.key,
+       task: $e.value.task, repo: $e.value.repo,
+       moves: ([.moves[] | select((.kind == "model" or .kind == "account" or .kind == "level")
+                 and ((.spec // "") | ascii_downcase) == $s)
+               | {id, kind, spec, value: (.value // null), state, reason: (.reason // null), seq}] | sort_by(.seq)),
+       holds: [($holds.holds // [])[] | select(((.spec // "") | ascii_downcase) == $s and .hold_kind != "limits")
+               | {item, hold_kind, move: (.move // null), held_at: (.held_at // null)}]}'
+}
+
+# Wake the tracking home's firstmate once for one delivery's outcome.
+tell_forward() {  # <spec> <seq> <what>
+  fm_wake_append check "move-forward:$1:$2" "check: move-forward - $1: $3" 2>/dev/null || true
+}
+
+# The tracking home's delivery pass (the watcher runs it, and a recorded setting
+# move for a reserved spec starts it). The issue is read outside the lock.
+cmd_forward() {
+  local doc pending tmpd spec res e read_at changed=0 holds out cdig rec dig file bdoc rcpt now_s seq
+  [ -f "$FILE" ] || return 0
+  doc=$(load) || exit 1
+  if ! printf '%s' "$doc" | jq -e '(.reservations // {}) | any(.state != "retired")' >/dev/null; then
+    rm -f "$STATE/.move-forward"
+    return 0
+  fi
+  if [ -f "$STATE/holds.json" ]; then
+    holds=$(jq -c 'select(.holds | type == "array")' "$STATE/holds.json" 2>/dev/null) || holds=
+  else
+    holds='{"holds":[]}'
+  fi
+  [ -n "$holds" ] || { echo "fm-moves: state/holds.json is unreadable, so nothing is forwarded" >&2; return 1; }
+  now_s=$(epoch)
+  # The reservations whose choices changed since they were last sent need the
+  # release read first, at most once per FM_MOVES_FORWARD_READ_SECS (20) each.
+  pending=$(printf '%s' "$doc" | jq -c '(.reservations // {}) | to_entries[] | select(.value.state != "retired")')
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/fm-moves-forward.XXXXXX") || die "no temporary directory"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpd'" EXIT
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    cdig=$(delivery_content "$doc" "$e" "$holds" | sha_of)
+    [ "$cdig" != "$(printf '%s' "$e" | jq -r '.value.content_digest // ""')" ] || continue
+    read_at=$(printf '%s' "$e" | jq -r '.value.read_at // 0')
+    [ $((now_s - read_at)) -ge "${FM_MOVES_FORWARD_READ_SECS:-20}" ] || continue
+    spec=$(printf '%s' "$e" | jq -r .key)
+    fm_spec_snapshot_read "$spec" "$tmpd/$(lc "$spec" | tr '/#' '--').json" || : > "$tmpd/$(lc "$spec" | tr '/#' '--').failed"
+  done <<< "$pending"
+  lock
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpd'; unlock" EXIT
+  doc=$(load) || exit 1
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    spec=$(printf '%s' "$e" | jq -r .key)
+    res=$(entry_of "$doc" reservations "$spec")
+    [ -n "$res" ] && [ "$(printf '%s' "$res" | jq -r .value.state)" != retired ] || continue
+    out=$(delivery_content "$doc" "$res" "$holds")
+    cdig=$(printf '%s' "$out" | sha_of)
+    file="$tmpd/$(lc "$spec" | tr '/#' '--')"
+    if [ "$cdig" != "$(printf '%s' "$res" | jq -r '.value.content_digest // ""')" ]; then
+      if [ -f "$file.failed" ]; then
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" \
+          '.reservations[$k] |= (.read_at = $t | .reason = "waiting: the spec could not be read")'); changed=1
+        continue
+      fi
+      [ -f "$file.json" ] || continue
+      if ! jq -e '.state == "open" and (.labels | index("build"))' "$file.json" >/dev/null 2>&1; then
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" \
+          '.reservations[$k] |= (.read_at = $t | .reason = "waiting: the spec is not released (open, with its build label)")'); changed=1
+        continue
+      fi
+      seq=$(( $(printf '%s' "$res" | jq -r '.value.seq // 0') + 1 ))
+      rec=$(printf '%s' "$out" | jq -cS --argjson seq "$seq" --arg sha "$(jq -j .body "$file.json" | sha_of)" \
+        --argjson ra "$(jq -r .read_at "$file.json")" '. + {seq: $seq, release: {label: "build", body_sha256: $sha, read_at: $ra}}')
+      dig=$(printf '%s' "$rec" | sha_of)
+      local inbox key target
+      inbox="$(printf '%s' "$res" | jq -r .value.builder)/state/move-inbox"
+      key=$(printf '%s' "$res" | jq -r .value.builder_key)
+      # The builder named at reserve time must still be the same local home.
+      if ! target=$(local_home_state "$(printf '%s' "$res" | jq -r .value.builder)") || [ "$(home_key "$target")" != "$key" ]; then
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" \
+          '.reservations[$k] |= (.read_at = $t | .reason = "the building home is no longer a local home reachable from this one")'); changed=1
+        continue
+      fi
+      if ! { mkdir -p "$inbox" && printf '%s\n' "$rec" > "$inbox/.$(own_key)--$seq.tmp.$$" \
+          && mv -f "$inbox/.$(own_key)--$seq.tmp.$$" "$inbox/$(own_key)--$(lc "$spec" | tr '/#' '--')--$seq.json"; }; then
+        rm -f "$inbox/.$(own_key)--$seq.tmp.$$"
+        echo "fm-moves: could not deliver $spec to $inbox" >&2
+        continue
+      fi
+      doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --argjson t "$now_s" --argjson seq "$seq" \
+        --arg dig "$dig" --arg cdig "$cdig" --arg at "$(now)" \
+        '.reservations[$k] |= (.read_at = $t | .seq = $seq | .digest = $dig | .content_digest = $cdig
+                               | .sent_at = $t | .state = "sent" | .reason = null | .at = $at)')
+      changed=1
+      res=$(entry_of "$doc" reservations "$spec")
+    fi
+    # The acknowledgement: only the builder's own receipt of this exact delivery.
+    [ "$(printf '%s' "$res" | jq -r .value.state)" = sent ] || continue
+    seq=$(printf '%s' "$res" | jq -r .value.seq)
+    bdoc=$(read_other "$(printf '%s' "$res" | jq -r .value.builder)/state") || bdoc=
+    rcpt=
+    [ -z "$bdoc" ] || rcpt=$(entry_of "$bdoc" receipts "$spec")
+    if [ -n "$rcpt" ] && printf '%s' "$rcpt" | jq -e --argjson seq "$seq" --arg d "$(printf '%s' "$res" | jq -r .value.digest)" \
+        --arg tk "$(own_key)" '.value.seq == $seq and .value.digest == $d and .value.tracker_key == $tk' >/dev/null; then
+      if printf '%s' "$rcpt" | jq -e '.value.refused' >/dev/null; then
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --arg why "$(printf '%s' "$rcpt" | jq -r .value.refused)" \
+          --arg at "$(now)" '.reservations[$k] |= (.state = "refused" | .reason = $why | .at = $at)')
+        tell_forward "$spec" "$seq" "the building home refused delivery $seq of its choices: $(printf '%s' "$rcpt" | jq -r .value.refused); nothing launches until it is fixed"
+      else
+        doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --arg r "$(printf '%s' "$rcpt" | jq -r .value.received_at)" \
+          --arg at "$(now)" '.reservations[$k] |= (.state = "delivered" | .receipt_at = $r | .reason = null | .at = $at)')
+      fi
+      changed=1
+    elif [ $((now_s - $(printf '%s' "$res" | jq -r '.value.sent_at // 0'))) -ge "${FM_MOVES_FORWARD_ACK_SECS:-120}" ]; then
+      doc=$(printf '%s' "$doc" | jq -c --arg k "$(printf '%s' "$res" | jq -r .key)" --arg at "$(now)" \
+        '.reservations[$k] |= (.state = "not-received" | .reason = "the building home has not taken the delivery; its watcher is stopped or its version cannot receive one" | .at = $at)')
+      tell_forward "$spec" "$seq" "delivery $seq of its choices has not been received by the building home; check that home's watcher and version"
+      changed=1
+    fi
+  done <<< "$pending"
+  [ "$changed" -eq 0 ] || store "$doc"
+}
+
+# The building home's receipt of the inbox, applied to <document>; prints the
+# new document. Each record is judged against this home's own acceptance and
+# the tracking home's live reservation, and never grants more than they do.
+receive_doc() {  # <document>
+  local doc=$1 f rec spec acc rcpt why tdoc tres seq dig latest name
+  local -a files=()
+  [ -d "$STATE/move-inbox" ] || { printf '%s' "$doc"; return 0; }
+  while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(
+    for f in "$STATE"/move-inbox/*.json; do
+      [ -f "$f" ] || continue
+      name=${f##*--}; printf '%s\t%s\n' "${name%.json}" "$f"
+    done | sort -n | cut -f2-)
+  for f in "${files[@]+"${files[@]}"}"; do
+    if ! rec=$(jq -cS 'select(.v == 1 and (.seq | type == "number") and (.moves | type == "array") and (.holds | type == "array")
+        and (.spec | type == "string") and (.tracker_key | type == "string"))' "$f" 2>/dev/null) || [ -z "$rec" ]; then
+      mv -f "$f" "$f.invalid" 2>/dev/null || rm -f "$f"
+      continue
+    fi
+    spec=$(printf '%s' "$rec" | jq -r .spec)
+    seq=$(printf '%s' "$rec" | jq -r .seq)
+    dig=$(printf '%s' "$rec" | sha_of)
+    rcpt=$(entry_of "$doc" receipts "$spec")
+    # A repeated or older delivery changes nothing.
+    if [ -n "$rcpt" ] && printf '%s' "$rcpt" | jq -e --argjson seq "$seq" --arg tk "$(printf '%s' "$rec" | jq -r .tracker_key)" \
+        '.value.tracker_key == $tk and .value.seq >= $seq' >/dev/null; then
+      rm -f "$f"; continue
+    fi
+    why=
+    acc=$(entry_of "$doc" accepts "$spec")
+    if [ -z "$acc" ]; then
+      why="this home has not accepted $spec"
+    elif ! printf '%s' "$acc" | jq -e --argjson r "$rec" '.value.tracker_key == $r.tracker_key' >/dev/null; then
+      why="sent by a home this home did not accept $spec from"
+    elif ! printf '%s' "$acc" | jq -e --argjson r "$rec" '.value.task == $r.task and .value.repo == $r.repo' >/dev/null; then
+      why="conflict: the delivery names task $(printf '%s' "$rec" | jq -r .task) in $(printf '%s' "$rec" | jq -r .repo), and this home accepted task $(printf '%s' "$acc" | jq -r .value.task) in $(printf '%s' "$acc" | jq -r .value.repo)"
+    elif ! printf '%s' "$rec" | jq -e '.release.label == "build" and ((.release.body_sha256 // "") | length) == 64' >/dev/null; then
+      why="missing release proof"
+    else
+      tdoc=$(read_other "$(printf '%s' "$acc" | jq -r .value.tracker)/state") || tdoc=
+      tres=
+      [ -z "$tdoc" ] || tres=$(entry_of "$tdoc" reservations "$spec")
+      if [ -z "$tres" ] || ! printf '%s' "$tres" | jq -e --argjson r "$rec" --arg ok "$(own_key)" '
+          .value.state != "retired" and .value.rev == $r.reservation_rev and .value.builder_key == $ok
+          and .value.task == $r.task and .value.repo == $r.repo' >/dev/null; then
+        why="the tracking home's live reservation does not match this delivery"
+      else
+        why=$(supported "$rec" "$(printf '%s' "$acc" | jq -r .key)")
+      fi
+    fi
+    latest=$(printf '%s' "$rec" | jq -c --arg s "$(lc "$spec")" "$JQ_LATEST"' .moves | latest($s)')
+    doc=$(printf '%s' "$doc" | jq -c --argjson r "$rec" --arg dig "$dig" --arg why "$why" --argjson latest "$latest" \
+      --arg at "$(now)" --arg key "$( [ -n "$acc" ] && printf '%s' "$acc" | jq -r .key || printf '%s' "$spec")" '
+      .receipts = ((.receipts // {}) | with_entries(select(.key | ascii_downcase != ($key | ascii_downcase))))
+      | .receipts[$key] = {seq: $r.seq, tracker_key: $r.tracker_key, reservation_rev: $r.reservation_rev,
+                           task: $r.task, repo: $r.repo, release: $r.release, moves: $latest, holds: $r.holds,
+                           received_at: $at, digest: $dig, refused: (if $why == "" then null else $why end)}') \
+      || { echo "fm-moves: could not record the receipt of $f" >&2; continue; }
+    [ -n "$why" ] || doc=$(apply_delivered "$doc" "$rec" "$(printf '%s' "$acc" | jq -r .key)") \
+      || { echo "fm-moves: could not apply the delivered moves of $f" >&2; continue; }
+    rm -f "$f"
+  done
+  printf '%s' "$doc"
+}
+
+# Why this home cannot run the delivery's choices, or nothing: each kind's
+# latest choice is judged by the same rules a move recorded here is.
+supported() {  # <record> <spec>
+  local latest model='' account='' level='' why
+  latest=$(printf '%s' "$1" | jq -c --arg s "$(lc "$2")" "$JQ_LATEST"' .moves | latest($s)')
+  model=$(printf '%s' "$latest" | jq -r '.[] | select(.kind == "model") | .value // empty')
+  account=$(printf '%s' "$latest" | jq -r '.[] | select(.kind == "account") | .value // empty')
+  level=$(printf '%s' "$latest" | jq -r '.[] | select(.kind == "level") | .value // empty')
+  if [ -n "$model" ]; then why=$(refuse_model "$model"); [ -z "$why" ] || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
+  if [ -n "$account" ]; then why=$(resolve_account "$account") || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
+  if [ -n "$level" ]; then why=$(refuse_level "$level"); [ -z "$why" ] || { printf 'unsupported receiver: %s' "$why"; return 0; }; fi
+  why=$(refuse_pair "$model" "$account"); [ -z "$why" ] || printf 'unsupported receiver: %s' "$why"
+}
+
+# Record the delivered moves here under their own ids, in their order, so the
+# ordinary launch applies them. A move refused in the tracking home (superseded
+# there) is refused here too; a move already recorded keeps its state.
+apply_delivered() {  # <document> <record> <spec as accepted here>
+  printf '%s' "$1" | jq -c --argjson r "$2" --arg s "$3" --arg at "$(now)" '
+    reduce $r.moves[] as $m (.;
+      if any(.moves[]; .id == $m.id) then
+        if $m.state == "refused" then
+          .moves |= map(if .id == $m.id and .state == "received"
+                        then .state = "refused" | .applied_at = $at | .reason = ($m.reason // "refused in the tracking home") else . end)
+        else . end
+      else
+        ((.moves | map(.seq) | max // 0) + 1) as $seq
+        | (if $m.state != "refused" then
+             .moves |= map(if .state == "received" and .kind == $m.kind and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase)
+                           then .state = "refused" | .applied_at = $at | .reason = "superseded by " + $m.id else . end)
+           else . end)
+        | .moves += [{id: $m.id, kind: $m.kind, spec: $s, project: ($s | sub("#.*$"; "")),
+                      state: (if $m.state == "refused" then "refused" else "received" end),
+                      received_at: $at, applied_at: (if $m.state == "refused" then $at else null end),
+                      reason: (if $m.state == "refused" then ($m.reason // "refused in the tracking home") else null end),
+                      seq: $seq, via: $r.tracker_key}
+                     + (if $m.value != null then {value: $m.value} else {} end)]
+      end)'
+}
+
+cmd_receive() {
+  local doc out
+  [ -d "$STATE/move-inbox" ] || return 0
+  lock
+  doc=$(load) || exit 1
+  out=$(receive_doc "$doc") || exit 1
+  [ "$out" = "$doc" ] || store "$out"
+}
+
+# The launch check of a reserved spec, with the lock held. Sets WHY and
+# returns 0 when the launch may go ahead, 75 for a wait that clears itself and
+# 1 for a refusal firstmate must settle. A spec with no acceptance or
+# reservation here returns 0 at once: the ordinary same-home path.
+reserved_check() {  # <document> <spec> <task>
+  local doc=$1 spec=$2 task=$3 acc res rcpt tdoc tres tholds mine theirs got
+  WHY=
+  res=$(entry_of "$doc" reservations "$spec")
+  if [ -n "$res" ] && printf '%s' "$res" | jq -e '.value.state != "retired"' >/dev/null; then
+    WHY="$spec is reserved for task $(printf '%s' "$res" | jq -r .value.task) in $(printf '%s' "$res" | jq -r .value.builder); this home tracks it and does not build it"
+    return 1
+  fi
+  acc=$(entry_of "$doc" accepts "$spec")
+  [ -n "$acc" ] || return 0
+  if [ "$task" != "$(printf '%s' "$acc" | jq -r .value.task)" ]; then
+    WHY="$spec is accepted here for task $(printf '%s' "$acc" | jq -r .value.task), not ${task:-an unnamed launch}"
+    return 1
+  fi
+  rcpt=$(entry_of "$doc" receipts "$spec")
+  if [ -z "$rcpt" ]; then WHY="no receipt yet of $spec's release choices from its tracking home"; return 75; fi
+  got=$(printf '%s' "$rcpt" | jq -r '.value.refused // empty')
+  if [ -n "$got" ]; then WHY="the delivery of $spec's choices was refused: $got"; return 1; fi
+  tdoc=$(read_other "$(printf '%s' "$acc" | jq -r .value.tracker)/state") || tdoc=
+  if [ -z "$tdoc" ]; then WHY="the tracking home's moves record cannot be read, so $spec's choices cannot be checked"; return 75; fi
+  tres=$(entry_of "$tdoc" reservations "$spec")
+  if [ -z "$tres" ] || ! printf '%s' "$tres" | jq -e --argjson a "$acc" --arg ok "$(own_key)" '
+      .value.state != "retired" and .value.builder_key == $ok and .value.task == $a.value.task and .value.repo == $a.value.repo' >/dev/null; then
+    WHY="the tracking home holds no live reservation of $spec for this home's task $task"
+    return 1
+  fi
+  if ! printf '%s' "$tres" | jq -e --argjson r "$rcpt" '.value.rev == $r.value.reservation_rev' >/dev/null; then
+    WHY="the receipt is for an older reservation of $spec; waiting for the current one"
+    return 75
+  fi
+  theirs=$(printf '%s' "$tdoc" | jq -c --arg s "$(lc "$spec")" "$JQ_LATEST"' .moves | latest($s)')
+  if [ "$theirs" != "$(printf '%s' "$rcpt" | jq -c '.value.moves')" ]; then
+    WHY="a newer choice for $spec in the tracking home has not been received here yet"
+    return 75
+  fi
+  mine=$(printf '%s' "$doc" | jq -c --arg s "$(lc "$spec")" "$JQ_LATEST"' .moves | latest($s)')
+  if [ "$mine" != "$theirs" ]; then
+    WHY="conflict: this home's own choices for $spec ($mine) differ from the tracking home's ($theirs)"
+    return 1
+  fi
+  tholds=$(jq -c --arg s "$(lc "$spec")" '[(.holds // [])[] | select(((.spec // "") | ascii_downcase) == $s and .hold_kind != "limits")]' \
+    "$(printf '%s' "$acc" | jq -r .value.tracker)/state/holds.json" 2>/dev/null) || tholds=
+  if [ -z "$tholds" ]; then WHY="the tracking home's holds cannot be read, so whether $spec is held is unknown"; return 75; fi
+  if [ "$tholds" != '[]' ]; then
+    WHY="$spec is held in its tracking home ($(printf '%s' "$tholds" | jq -r '.[0].hold_kind'))"
+    return 75
+  fi
+  return 0
+}
+
+# The release proof at start: the fresh read of the spec (a spec build's copy,
+# else one bounded read) still carries the build label, and its body is the one
+# the delivery was released with.
+cmd_release_check() {
+  local spec=${1:-} task='' copy='' doc acc rcpt tmp='' want
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --task) shift; task=${1:-} ;;
+      --copy) shift; copy=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  valid_spec "$spec" || die "release-check names a spec owner/repo#N, got: $spec"
+  [ -f "$FILE" ] || return 0
+  doc=$(load) || exit 1
+  acc=$(entry_of "$doc" accepts "$spec")
+  [ -n "$acc" ] || return 0
+  [ "$task" = "$(printf '%s' "$acc" | jq -r .value.task)" ] || die "$spec is accepted here for task $(printf '%s' "$acc" | jq -r .value.task), not ${task:-an unnamed launch}"
+  rcpt=$(entry_of "$doc" receipts "$spec")
+  if [ -z "$rcpt" ]; then echo "fm-moves: no receipt yet of $spec's release choices" >&2; exit 75; fi
+  ! printf '%s' "$rcpt" | jq -e '.value.refused' >/dev/null || die "the delivery of $spec's choices was refused: $(printf '%s' "$rcpt" | jq -r .value.refused)"
+  want=$(printf '%s' "$rcpt" | jq -r '.value.release.body_sha256 // empty')
+  [ -n "$want" ] || die "the receipt of $spec carries no release proof"
+  if [ -z "$copy" ]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/fm-moves-release.XXXXXX") || die "no temporary file"
+    if ! fm_spec_snapshot_read "$spec" "$tmp"; then
+      rm -f "$tmp"
+      echo "fm-moves: $spec could not be read to check its release" >&2
+      exit 75
+    fi
+    copy=$tmp
+  fi
+  local verdict
+  verdict=$(jq -r --arg w "$want" '
+    if (.labels | index("build")) == null then "its build label has been removed since the release"
+    elif .state != "open" then "its issue is \(.state)"
+    else "ok" end' "$copy" 2>/dev/null) || verdict="its copy cannot be read"
+  if [ "$verdict" = ok ] && [ "$(jq -j .body "$copy" | sha_of)" != "$want" ]; then
+    verdict="its body has changed since the release; reserve it again from the tracking home after a new Release"
+  fi
+  [ -z "$tmp" ] || rm -f "$tmp"
+  [ "$verdict" = ok ] || die "$spec cannot start: $verdict"
 }
 
 cmd_list() {
@@ -711,6 +1305,13 @@ case "${1:-}" in
   heavy-open) shift; cmd_heavy_open ;;
   floor) shift; cmd_floor "$@" ;;
   launch) shift; cmd_launch "$@" ;;
+  reserve) shift; cmd_reserve "$@" ;;
+  unreserve) shift; cmd_unreserve "$@" ;;
+  accept) shift; cmd_accept "$@" ;;
+  unaccept) shift; cmd_unaccept "$@" ;;
+  forward) shift; cmd_forward ;;
+  receive) shift; cmd_receive ;;
+  release-check) shift; cmd_release_check "$@" ;;
   list) shift; cmd_list "$@" ;;
   order) shift; cmd_order "$@" ;;
   -h|--help) usage ;;

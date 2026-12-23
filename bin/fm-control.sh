@@ -1383,7 +1383,7 @@ resolve_relaunch_profile() {
   ! grep -Eq '^review_of(_task)?=.' "$META" || moves_spec=
   if [ -n "$moves_spec" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -f "$STATE/moves.json" ]; then
     moves_launch=$(FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
-      "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT" ${despite:+"$despite"}) \
+      "$SCRIPT_DIR/fm-moves.sh" launch "$moves_spec" "$TARGET_HARNESS" "${TARGET_MODEL#default}" "$NEW_ACCOUNT" ${despite:+"$despite"} --task "$ID") \
       || die "task $ID stays as it is: the Bridge's moves for $moves_spec cannot apply to this relaunch (reason above)"
     moves_model=$(printf '%s\n' "$moves_launch" | sed -n 's/^model=//p')
     moves_account=$(printf '%s\n' "$moves_launch" | sed -n 's/^account=//p')

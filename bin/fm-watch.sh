@@ -4854,6 +4854,29 @@ lane_capacity_publish_detached() {
   LANE_CAPACITY_PID=$!
 }
 
+# Reserved builds (docs/configuration.md "Reserved builds"): the tracking home
+# forwards a reserved spec's release choices and the building home receives
+# them, detached for the same beacon-freshness reason, since a forward may read
+# the spec's issue. bin/fm-moves.sh owns both; neither wakes firstmate except
+# for a refused or unreceived delivery.
+MOVES_RELAY_PID=
+moves_relay_detached() {
+  if [ -n "$MOVES_RELAY_PID" ]; then
+    if kill -0 "$MOVES_RELAY_PID" 2>/dev/null; then
+      return 0
+    fi
+    wait "$MOVES_RELAY_PID" 2>/dev/null || true
+    MOVES_RELAY_PID=
+  fi
+  {
+    [ ! -e "$STATE/.move-forward" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-moves.sh" forward
+    ! compgen -G "$STATE/move-inbox/*.json" >/dev/null || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      "$SCRIPT_DIR/fm-moves.sh" receive
+  } </dev/null >/dev/null 2>&1 &
+  MOVES_RELAY_PID=$!
+}
+
 # Idle worker compaction pass (bin/fm-idle-worker-compact.sh): detached for the
 # same beacon-freshness reason, with its tick marker stamped first so a
 # restarted watcher keeps the cadence.
@@ -5116,6 +5139,10 @@ while :; do
   # Opt-in lane capacity facts: off costs one file test.
   if [ -e "$CONFIG/lane-capacity" ] && [ "$(age_of "$STATE/lane-capacity.json")" -ge 30 ]; then
     lane_capacity_publish_detached
+  fi
+  # Reserved builds: with none here this costs one file test and a glob.
+  if [ -e "$STATE/.move-forward" ] || compgen -G "$STATE/move-inbox/*.json" >/dev/null; then
+    moves_relay_detached
   fi
   # Idle worker compaction (bin/fm-warm-compact-lib.sh owns the guards): one
   # detached pass per IDLE_COMPACT_TICK that never wakes firstmate.

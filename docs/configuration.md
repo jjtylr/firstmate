@@ -278,6 +278,32 @@ An account whose reading is missing, stale or failed is not known to be low, so 
 Main marks any other move `refused` with a reason with `fm-moves.sh refused <id> <reason>`.
 A Sooner is a priority, not a capacity rule: whether it runs beside a big build is the existing capacity and lane rules.
 
+### Reserved builds
+
+A spec can be tracked in one home, the one the Bridge sends its moves, Hold and Resume to, and built in another local home on the same Mac, for example a second mate tracking a spec that main builds.
+The Bridge sends the spec's release choices (its model, account and level moves) only to the tracking home, so without a reservation the building home never sees them.
+A reservation carries them across with no model turn and no hand copy:
+
+- In the tracking home, `bin/fm-moves.sh reserve <owner>/<repo>#N --builder <home> --task <id> --repo <owner>/<repo>` names the building home, its task and the repository the build changes.
+- In the building home, `bin/fm-moves.sh accept <owner>/<repo>#N --tracker <home> --task <id> --repo <owner>/<repo>` takes that spec's choices for that task, whose brief there must name the spec.
+- Both homes must be local Firstmate homes reachable from each other through the second-mate registry; a remote home or another Mac is refused.
+  Text in an issue, a note or an ordinary hold creates neither record and grants nothing.
+
+Each watcher then relays the choices.
+Once the spec's issue is open with its `build` label, the tracking home writes one delivery into the building home's `state/move-inbox/`: every setting move of the spec in order, its current holds, and the release proof, the label and the sha256 of the issue body read then.
+A new choice, hold or Resume sends the next delivery in order, and a newer reservation supersedes an older one.
+The building home records the delivery as its receipt only when it matches its own acceptance and the tracking home's live reservation, carries the release proof and names choices this home can run; it then records the moves under their own ids, so the ordinary launch applies them.
+Otherwise the receipt is refused with the reason and nothing applies.
+The tracking home marks the reservation delivered only once that receipt carries the delivery's number and digest; a refused delivery, or one not taken within two minutes (a stopped watcher, or a building home whose version cannot receive), wakes its firstmate once with `check: move-forward`.
+
+Every launch rechecks at start.
+In the building home a launch of the spec must name the accepted task, the delivered choices must still equal the tracking home's current ones and this home's own, and the tracking home's `state/holds.json` must hold nothing on the spec; a missing receipt, a newer choice not yet received or a hold defers a fresh spawn with exit 75, and a refused delivery, a conflict or a retired reservation refuses it.
+`bin/fm-spawn.sh` then checks the fresh spec copy, or one bounded read, against the release proof: a removed label, a closed issue or a changed body refuses the launch, and a new Release needs a new reservation.
+In the tracking home a launch of a spec reserved for another home is refused, so a Resume there cannot make it a second builder.
+A Hold applied in the tracking home stops every later launch and session of the build; a session already running finishes its turn.
+A spec with neither record behaves exactly as before.
+`bin/fm-moves.sh`'s header owns the records and each command's exact checks.
+
 ### Review levels
 
 A spec's review level says how much reviewing its pull requests get before they merge.

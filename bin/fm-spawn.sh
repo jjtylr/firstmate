@@ -2528,6 +2528,9 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
     if [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ] && [ -n "$pair_reason" ] && grep -qx limits "$pair_reason" 2>/dev/null; then
       echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - Claude limits are low, so it stays queued" >&2
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
+    elif [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ] && [ -n "$pair_reason" ] && grep -qx reserved "$pair_reason" 2>/dev/null; then
+      echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - it waits on its tracking home's release choices, so it stays queued" >&2
+      [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
     elif [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
       echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - its project or this machine's lanes are at capacity, so it stays queued" >&2
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
@@ -3686,9 +3689,17 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && 
   fi
   [ -z "$MOVES_SPEC" ] || MOVES_SPEC=$(fm_facts_spec_norm "$MOVES_SPEC") || MOVES_SPEC=
   if [ -n "$MOVES_SPEC" ]; then
-    MOVES_LAUNCH=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-      "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}" ${MOVES_DESPITE:+"$MOVES_DESPITE"}) || {
+    MOVES_WAIT=$(mktemp "${TMPDIR:-/tmp}/fm-spawn-moves.XXXXXX" 2>/dev/null) || MOVES_WAIT=
+    MOVES_LAUNCH=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA FM_MOVES_WAIT_FILE=$MOVES_WAIT \
+      "$SCRIPT_DIR/fm-moves.sh" launch "$MOVES_SPEC" "$HARNESS" "${MODEL:-}" "${ACCOUNT_ARG:-}" ${MOVES_DESPITE:+"$MOVES_DESPITE"} --task "$ID") || {
       MOVES_STATUS=$?
+      MOVES_WAIT_KIND=$(cat "$MOVES_WAIT" 2>/dev/null) || MOVES_WAIT_KIND=
+      [ -z "$MOVES_WAIT" ] || rm -f "$MOVES_WAIT"
+      if [ "$MOVES_STATUS" -eq 75 ] && [ "$MOVES_WAIT_KIND" = reserved ]; then
+        [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'reserved\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
+        echo "deferred: $MOVES_SPEC waits on its tracking home (reason above); task $ID was not launched and its backlog item stays queued" >&2
+        exit 75
+      fi
       if [ "$MOVES_STATUS" -eq 75 ]; then
         [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'limits\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
         echo "deferred: the account picked for $MOVES_SPEC is too low to start on (reason above); task $ID was not launched and its backlog item stays queued" >&2
@@ -3697,6 +3708,7 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] && 
       echo "error: task $ID was not launched: the Bridge's moves for $MOVES_SPEC cannot apply to this launch (reason above)" >&2
       exit 1
     }
+    [ -z "$MOVES_WAIT" ] || rm -f "$MOVES_WAIT"
     MOVES_MODEL=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^model=//p')
     MOVES_ACCOUNT=$(printf '%s\n' "$MOVES_LAUNCH" | sed -n 's/^account=//p')
     if [ -n "$MOVES_MODEL" ] && [ "$MOVES_MODEL" != "${MODEL:-}" ]; then
@@ -5130,6 +5142,22 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       echo "error: could not record the spec copy $SPEC_COPY as the one $ID's session carries" >&2
       exit 1
     }
+  fi
+  # A spec reserved for this home starts only on its release as delivered: the
+  # fresh copy (or one bounded read) still has its build label and the body
+  # released (bin/fm-moves.sh release-check; the ordinary path returns at once).
+  if [ -z "$BUILDER_PROBE" ] && [ -n "${MOVES_SPEC:-}" ]; then
+    RELEASE_STATUS=0
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+      "$SCRIPT_DIR/fm-moves.sh" release-check "$MOVES_SPEC" --task "$ID" ${SPEC_COPY:+--copy "${SPEC_COPY%.md}.json"} || RELEASE_STATUS=$?
+    if [ "$RELEASE_STATUS" -eq 75 ]; then
+      [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'reserved\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
+      echo "deferred: $MOVES_SPEC's release cannot be checked yet (reason above); task $ID was not launched and its backlog item stays queued" >&2
+      exit 75
+    elif [ "$RELEASE_STATUS" -ne 0 ]; then
+      echo "error: task $ID was not launched: $MOVES_SPEC's release proof does not hold (reason above)" >&2
+      exit 1
+    fi
   fi
   # A builder's skills come from the inventory (bin/fm-builder-skills-lib.sh),
   # read before anything is provisioned so a home with no copy refuses cleanly.
