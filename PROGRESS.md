@@ -20,7 +20,7 @@ Items 1-3 are the spec's own; 4-11 are the rows of the failure table, in its ord
 - [x] 6. Save: refused for an unknown or not-live reservation; a failed store write saves nothing; a lost saved mark is found by id; a late save binds nothing (seam 3)
 - [x] 7. One shared cover check for every reader, comparing the row's task now; a row that changed task is not covered (seam 4, finding 5)
 - [x] 8. Acknowledge confirms the outcome is in the store; an index ahead of the store consumes nothing (seam 5, finding 7)
-- [ ] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
+- [x] 9. One keep check for every other path that removes a queued row; cleanup keeps a released alert whose report is uncertain (seam 6, finding 8)
 - [ ] 10. No prune: reservation records are append-only (seam 7, finding 6)
 - [ ] 11. Republish and rollback as PR 138 built them, rerun here; this version's records stay readable by the version before it (seam 8)
 - [ ] 12. The two critical sequences carried from PR 138 still fail at 875718f9 and pass here, with their changed-fact cases (plan, Tests)
@@ -360,6 +360,21 @@ Test: `tests/fm-wake-report-seams.test.sh` (finding 8's case written first, must
 - Blocks/fails: `test_cleanup_removes_nothing_when_the_keep_check_fails` (index unreadable; store unreadable: queue byte-identical); `test_cleanup_keeps_an_alert_with_an_action_and_no_report`; `test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check` (each path's own case still works, and a fixture row named by an unsaved reservation is kept); `test_grant_ending_paths_remove_no_row_and_no_index_line` (release, activate, deactivate, a republish with a new record, and main's reclaim of a dead owner's grant, each on a home holding an unsaved reservation: queue rows and every index line kept, a `retired`/`superseded` line appended).
 Risk: data.
 
+Item 9, as built (session 11, claude-opus-5-5; firstmate's note numbered it session 10; passes):
+- `fm_wake_report_keep_rows_locked <index> <store> [<queue>]` in `bin/fm-wake-lib.sh`: prints each queued line a `reserve` line (any of its rows) or an `acted` line names by sequence and whole-row checksum, unless a reservation naming it has its first `saved` line before any `retired`, `superseded` or `late` line for it and the store holds its tagged outcome at that sequence for its reserved task (the same store reader, `fm_wake_report_outcome`, and the same `saved` parsing as the shared check). Prints nothing with no queue or no index; non-zero, printing nothing, when the queue, index or store is not a readable regular file (a FIFO, a directory, mode 000) or a store lookup fails.
+- D3 task cleanup (`fm_wake_queue_prune_task`): keeps the live grant's rows and every row the keep check prints; when the check fails it removes nothing, says so on stderr and returns non-zero (both `bin/fm-teardown.sh` callers already tolerate a non-zero prune).
+- D4 main's repair of unusable rows: kept rows go to the kept file; when the check fails nothing is retired and the drain goes on (the repair was never fatal).
+- D5 mail's rollback: the keep check runs first, before the journal is touched; a failure, or a kept row with the mail's key, fails the rollback, so the poll's existing fallback records the wake or leaves it queued (exit 2, "could not be rolled back or durably recorded"). It reads the index and store beside `$FM_WAKE_QUEUE`.
+- D6: no code change. Release, activate, deactivate, a republish and main's reclaim remove grant files only; the test proves the queue is byte for byte and the old index is an exact prefix after each.
+- Sweep (writes to `.wake-queue`): the drain's acknowledgement (D1/D2), `retire_unconsumable_rows_locked` (D4), the drain's truncate of an already-empty queue, `fm_wake_restore_queue` (puts rows back), `fm_wake_queue_prune_task` (D3), `mail_rollback_wake_locked` (D5); `fm-watch.sh`, `fm-mail-check.sh`, `fm-supervision-lib.sh`, `fm-session-start.sh` and Pi's `fm-branch-dispatch.ts` only read it. No path outside the list.
+- Docs: `docs/watcher-continuity.md` (a bullet for the keep check and grant endings), `bin/fm-wake-grant.sh` header ("Other removers").
+- Tests, `tests/fm-wake-report-seams.test.sh` (seam 6): `test_cleanup_keeps_a_released_alert_whose_report_is_uncertain` (finding 8) beside `test_cleanup_removes_a_released_alert_whose_report_is_saved`; `test_cleanup_removes_nothing_when_the_keep_check_fails` (index a FIFO; store a directory; store mode 000 where not root; then the control removes both of alpha's rows); `test_cleanup_keeps_an_alert_with_an_action_and_no_report` (and, changed fact, removed once a report on it is saved); `test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check` (an unusable row a fabricated reservation names is kept while another is retired, and both are retired without it; the mail poll's own just-queued row, predicted with a stand-in `date` and named by a fabricated reservation, is kept and the rollback fails; without it the rollback works as before); `test_grant_ending_paths_remove_no_row_and_no_index_line`.
+- Decision: the mail and unusable-row cases use fabricated reservation lines. Reason: no real reserve can name an unusable row or the row a poll queues inside its own hold of the queue lock; the keep check there is defence so that no remover is outside it.
+- What failed first: the mail case first queued an earlier poll's row for the same mail, but the poll then heals that uid instead of waking it again, so the rollback never runs; the fake mailbox also printed two lines per mail. The case now predicts the poll's own row.
+- Finding 8's case at b8ba208c (`git archive`, only this test file copied in): `not ok - task cleanup removed a released alert whose report is uncertain`; passes at this head. Its changed-fact case passes at both (removing a saved report's alert is the old behaviour too), so only the finding case is evidence. Log `logs/item9-finding8-b8ba208c.log`.
+- Tests on the test host (bash 5.3.20), logs `logs/item9-run1.log` and `logs/item9-run3.log`: the six seam-6 cases pass; neighbours rerun and pass: `test_cleanup_keeps_a_granted_alert_until_it_is_reported`, fm-mail's two rollback cases, fm-wake-queue's three prune cases and its unusable-row case.
+- For the Definition of done: shellcheck on the changed files reports three findings from earlier items, not this one: SC2034 `r_rows` unused at `bin/fm-wake-grant.sh` `cover`, and SC2015 at two fixture rewrites in the seams test (seams 2 and 4). Fix them before the final lint.
+
 ### 10. No prune: reservation records are append-only (finding 6)
 
 - Do not carry `fm_wake_report_prune_locked` or any of its callers (release, activate, deactivate, republish, main's reclaim, and PR 138's earlier acknowledgement call). Nothing on this branch rewrites, truncates or deletes `state/.wake-report-index`; the header says so and names compaction as its own later spec.
@@ -471,8 +486,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 8 (claude-opus-5-5; firstmate's note numbered it session 7): built item 6 (tests only; its code came with item 2): item 6 passes.
 - Session 9 (claude-opus-5-5; firstmate's note numbered it session 8): built item 7 (tests only; its code came with item 2): item 7 passes.
 - Session 10 (claude-opus-5-5; firstmate's note numbered it session 9): built item 8 (tests only; its code came with item 2): item 8 passes.
+- Session 11 (claude-opus-5-5; firstmate's note numbered it session 10): built item 9 (the keep check, routed through task cleanup, unusable-row repair and mail rollback, with its tests): item 9 passes.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-323b8bbb (item 8 passes); notes after it.
+698b5ae4 (item 9 passes); notes after it.
