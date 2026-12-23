@@ -118,6 +118,7 @@ Risk: data
 
 ### Test runs
 
+- Fix check of round 1, at the final head of session 4: `tests/fm-review-request.test.sh` 19 of 19 and `tests/fm-review-request-replay.test.sh` 11 of 11 pass with bash 5.3, the rollback case against the pinned previous version; `bin/fm-lint.sh` on every changed script and test, in four parts, is clean.
 - `tests/fm-review-request.test.sh`: 19 of 19 pass at the final head, with bash 5.3, including the real watcher sweep, the real send into a mate's inbox and the real spawn.
 - `tests/fm-review-request-replay.test.sh`: 11 of 11 pass at the final head in about 4 minutes, with the rollback case run against the pinned previous version; every row shows at most one recorded reviewer start.
 - `bin/fm-lint.sh` on every changed script and test, in four parts: clean.
