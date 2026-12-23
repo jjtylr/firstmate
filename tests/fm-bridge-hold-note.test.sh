@@ -414,8 +414,11 @@ SH
   [ -z "$(applied_line "$home" 2)" ] || fail "an interrupted note was recorded as applied"
   # Meanwhile a decision holds the item already lifted.
   run_captain "$home" hold x1 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
-  rm -rf "$home/state/inbox/.requests"
+  # The Bridge delivers the same request again: the saved note is handed over
+  # again although its failure already woke firstmate.
   bridge_note "$home" 2 "resume acme/widgets#42 if-auto chk" >/dev/null || fail "the retry failed"
+  assert_equals 0 "$(pending_notes "$home")" "the redelivered note is acknowledged once it finishes"
+  assert_equals 2 "$(handled_notes "$home")" "the saved note itself was finished, not a fresh copy"
   run_captain "$home" open x1 || fail "the retry lifted the hold placed meanwhile"
   run_captain "$home" open x2 && fail "the retry did not finish the interrupted lift"
   run_captain "$home" open x3 && fail "the retry did not lift the last item"
@@ -540,7 +543,6 @@ SH
   run_captain "$home" open y2 || fail "the failed placement did not land its hold"
   assert_equals 2 "$(pending_notes "$home")" "both interrupted notes are left for a retry"
   [ ! -s "$home/state/bridge-hold-applied/ids" ] || fail "an interrupted note was recorded as applied"
-  rm -rf "$home/state/inbox/.requests"
   bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "the first retry failed"
   bridge_note "$home" 2 "hold acme/widgets#2 auto chk" >/dev/null || fail "the second retry failed"
   assert_equals "chk 2" "$(run_captain "$home" owner y2)" "the retry finishes the placement it recognizes as its own"
@@ -555,7 +557,6 @@ SH
   sed -i.bak 's/= y2 ]/= y3 ]/' "$home/fakebin/tasks-axi"
   bridge_note "$home" 5 "hold acme/widgets#5 auto chk" >/dev/null 2>&1 || true
   run_captain "$home" hold y3 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
-  rm -rf "$home/state/inbox/.requests"
   bridge_note "$home" 5 "hold acme/widgets#5 auto chk" >/dev/null || fail "the retry failed"
   run_captain "$home" owner y3 >/dev/null 2>&1 && fail "the retry claimed the decision's hold"
   assert_contains "$(hold_entry "$home" y3 .hold_reason)" "a decision arrived" "the decision stands"

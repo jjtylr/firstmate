@@ -231,7 +231,7 @@ Leaving every hold in place is an expected outcome: the note is acknowledged wit
 While the away posture is set the note is left for firstmate, which lifts only with that same `--if-auto` answer.
 A note interrupted part way is not recorded as applied, and its redelivery lifts only holds the check still owns, so a hold placed in between stays.
 A version before this one reads `if-auto` as a plain resume: before going back a version, turn the Bridge's automatic sender off and drain or set aside every waiting `resume ... if-auto` note.
-A release is refused while the away posture is set, and any failed action leaves the note to wake firstmate as an ordinary note.
+A release is refused while the away posture is set, and any failed action leaves the note to wake firstmate as an ordinary note; while it is still pending, every redelivery of the same note hands it to the handler again, so the Bridge's own retry can finish it.
 Both change `state/holds.json` through `bin/fm-captain-hold.sh`.
 A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not merged (`bin/fm-pr-merge.sh`).
 `bin/fm-session-runner.sh` starts no new session for a held item.

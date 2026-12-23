@@ -456,13 +456,12 @@ PY
 # already acknowledged it, so a wake would only spend a turn on an empty inbox.
 announce_note() {  # <id> <summary>
   local id=$1 summary=$2 lib="$FM_ROOT/bin/fm-wake-lib.sh" status=0
-  if note_announced "$id"; then
-    return 0
-  fi
-  [ -f "$INBOX/$id.note" ] || return 2
   # A Bridge hold or resume note is acted on here, with no model turn, and then
   # acknowledged; any other note, or a failed action, wakes firstmate as usual.
-  if [ -x "$FM_ROOT/bin/fm-bridge-hold-note.sh" ]; then
+  # A still-pending Bridge note is handed over again on every delivery, even
+  # one already announced after a failed action, so a redelivered note finishes
+  # an action that stopped part way (the handler applies each message once).
+  if [ -f "$INBOX/$id.note" ] && [ -x "$FM_ROOT/bin/fm-bridge-hold-note.sh" ]; then
     case "$(note_request_id "$INBOX/$id.note")" in
       bridge-?*)
         if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
@@ -473,6 +472,10 @@ announce_note() {  # <id> <summary>
         ;;
     esac
   fi
+  if note_announced "$id"; then
+    return 0
+  fi
+  [ -f "$INBOX/$id.note" ] || return 2
   if [ ! -r "$lib" ]; then
     printf 'fm-inbox: note saved but NOT announced (missing %s)\n' "$lib" >&2
     return 1
