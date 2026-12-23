@@ -3463,6 +3463,68 @@ test_fix_check_once_per_head() {
   pass "a fix check a restart cut short is the same attempt, judged once, uses only an answer firstmate recorded, and writes each ledger record once"
 }
 
+# The findings and the ruling are read once: the prompt and the checksums
+# kept with the verdict come from the same bytes. A writer that changes the
+# findings after they were read, while the checker runs, leaves the pass
+# judged against what the checker saw, so the merge check finds the findings
+# changed and refuses; with the one fact undone (the findings as the checker
+# saw them) the same pass merges.
+test_fix_check_hashes_what_it_judged() {
+  local case_dir out rc review
+  case_dir=$(fix_case fix-read-once conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  review=$case_dir/home/data/task-x1/review-2.md
+  cp "$review" "$case_dir/review.kept"
+  out=$(FM_TEST_SEAM=1 FM_FC_SEAM_AFTER_READ="sed -i.bak 's/^\\(- \\[ \\] R2\\.1\\. critical: .*\\)\$/\\1 and a socket/' '$review'" \
+    fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check did not pass: $out"
+  assert_grep 'and a socket' "$review" 'the seam changed the findings mid-check'
+  assert_not_contains "$(cat "$case_dir/prompt.1")" 'and a socket' 'the checker judged the findings as they were read'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'findings changed after they were read: the pass does not count for them'
+  assert_contains "$(verdict_line "$case_dir" R2.1)" "the round's findings changed after the check that passed at" 'the refusal says why'
+  cp "$case_dir/review.kept" "$review"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "the findings as the checker saw them: the same pass merges: $(cat "$case_dir/merge.err")"
+  assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tFixed\t' 'and R2.1 is Fixed'
+  pass "a fix check reads its findings and ruling once, and the checksums it keeps are of the bytes the checker judged"
+}
+
+# A handover lifts a build's hold only once nothing keeps the build back:
+# with its fix check required, only when the full verdict at the pull
+# request's head is clear. The pair differs in one fact, whether the pull
+# request moved past the head the check passed at. The handover's own call
+# (fm_review_proof_lift, as bin/fm-session-runner-lib.sh makes it after a
+# review is handed over) is made on a held record whose links are all proven.
+test_handover_lifts_a_hold_only_on_a_clear_verdict() {
+  local case_dir out rc variant
+  for variant in moved unmoved; do
+    case_dir=$(fix_case "lift-$variant" conversation "$FIX_PASS")
+    fix_push "$case_dir" 'count each piece once'
+    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the check did not pass"
+    # A review's hold, as its launch writes it, over the passed record.
+    sed -i.bak -e 's/^state=pass$/state=error/' "$case_dir/state/task-x1.fix-check"
+    printf '%s\n' held_required=1 held_state=pass "proof_hold=review rev-9's findings are not yet handed over" >> "$case_dir/state/task-x1.fix-check"
+    [ "$variant" = unmoved ] || fix_push "$case_dir" 'a change no check read'
+    out=$(FM_HOME="$case_dir/home" PATH="$case_dir/fakebin:$PATH" FM_TEST_GH_LOG="$case_dir/gh.log" FM_TEST_GH_HEAD="$case_dir/github-head" \
+      FM_TEST_GH_VIEW_JSON="$case_dir/github-view.json" FM_TEST_CASE="$case_dir" bash -c '
+      . "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-review-proof-lib.sh"
+      fm_review_proof_lift "$2/home/config" "$2/state" "$2/home/data" task-x1 "$2/state/task-x1.meta" https://github.com/example/repo/pull/301 && echo lifted || echo kept' \
+      _ "$ROOT" "$case_dir" 2>&1)
+    fix_merge "$case_dir" 301
+    if [ "$variant" = moved ]; then
+      # Expected: kept, because the verdict at the new head is Blocked.
+      assert_contains "$out" kept "$variant: the hold is kept while the verdict is not clear"
+      grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail "$variant: the version before would read a pass"
+      expect_code 1 "$rc" "$variant: the merge is refused"
+    else
+      # Expected: lifted, because every finding is Fixed at the head.
+      assert_contains "$out" lifted "$variant: the hold is lifted on a clear verdict"
+      expect_code 0 "$rc" "$variant: the merge goes ahead: $(cat "$case_dir/merge.err")"
+    fi
+  done
+  pass "a handover lifts a hold only once the full verdict at the pull request's head is clear"
+}
+
 test_new_scope_widens_the_check() {
   local case_dir out rc
   case_dir=$(FIX_FINDINGS='- critical: resume.txt counts a resumed piece twice' \

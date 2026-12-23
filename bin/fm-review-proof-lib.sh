@@ -597,6 +597,31 @@ fm_review_proof_release() {
     proof_hold= held_required= held_state=
 }
 
+# fm_review_proof_lift <config> <state> <data> <id> <meta> <pr-url>: lift the
+# build's hold, for a caller other than the merge check (the handover), only
+# when nothing keeps the build back: every review attempt naming it is
+# proven and handed over (fm_review_proof_problems), and, when its fix check
+# is required, the full verdict at the pull request's current head finds
+# every finding Fixed or Accepted with a proven pass recorded for that head.
+# Anything else, a head that cannot be read included, keeps the hold.
+fm_review_proof_lift() {
+  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 head
+  [ -n "$(_fm_rp_meta "$state/$id.fix-check" proof_hold)" ] || return 0
+  fm_review_proof_problems "$state" "$data" "$id" "$pr" >/dev/null 2>&1 || return 1
+  if [ "$(fm_review_proof_fc_get "$state" "$id" required)" = 1 ]; then
+    [ -n "$pr" ] || return 1
+    if declare -F fm_run_timed >/dev/null; then
+      head=$(fm_run_timed "${FM_REVIEW_PROOF_GH_SECS:-30}" gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null) || return 1
+    else
+      head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null) || return 1
+    fi
+    [[ "$head" != *$'\n'* ]] && printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' || return 1
+    fm_review_proof_verdict "$config" "$state" "$data" "$id" "$meta" "$pr" "$head" >/dev/null 2>&1 || return 1
+    [ "$(fm_review_proof_fc_get "$state" "$id" state)" = pass ] && [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] || return 1
+  fi
+  fm_review_proof_release "$state" "$id"
+}
+
 # fm_review_link_report <config> <state> <data> <attempt> <link-json>
 # [link|findings]: missing evidence for an attempt ("THE ARCHITECT" above)
 # wakes firstmate and tells the spec's architect once per attempt and subject

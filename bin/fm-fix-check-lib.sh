@@ -651,9 +651,29 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 
 # fm_fix_check_run <config> <state> <data> <meta> <id> <now>: run one fix
 # check and act on it. Prints what it decided; returns 1 when the check could
-# not run or the build is already stopped.
+# not run or the build is already stopped. The round's findings and the
+# ruling are read once, into a private copy, and the prompt, the findings
+# and ruling checksums kept with its verdict, the paths it names and its last
+# finding number all come from those same bytes, so a file changed while the
+# check runs cannot make the recorded scope differ from the one judged.
 fm_fix_check_run() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
+  local snap rc=0
+  snap=$(mktemp -d "${TMPDIR:-/tmp}/fm-fix-check-read.XXXXXX") || { echo "error: no temporary folder to read $5's findings into" >&2; return 1; }
+  mkdir -p "$snap/$5"
+  FM_FC_SNAP=$snap _fm_fix_check_run "$@" || rc=$?
+  rm -rf "$snap"
+  return "$rc"
+}
+
+_fm_fc_snapshot() {  # <data> <id> <round>: copy the findings and the ruling into $FM_FC_SNAP once
+  local f
+  for f in "review-$3.md" fix-ruling; do
+    [ ! -f "$1/$2/$f" ] || cp -p "$1/$2/$f" "$FM_FC_SNAP/$2/$f" || return 1
+  done
+}
+
+_fm_fix_check_run() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6 read
   local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
@@ -683,7 +703,9 @@ fm_fix_check_run() {
     printf 'error: the fix check already failed at %s; push the next fixes before checking again\n' "$head" >&2
     return 1
   fi
-  findings=$(fm_fix_check_findings "$data" "$id" "$round")
+  _fm_fc_snapshot "$data" "$id" "$round" || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md and its ruling could not be read"; return 1; }
+  read=$FM_FC_SNAP
+  findings=$(fm_fix_check_findings "$read" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
   # Widening ("SCOPE" above): a review of the build still to hand over is part
   # of what the corrections must answer, so the check waits for it.
@@ -693,11 +715,11 @@ fm_fix_check_run() {
   # The scope this check sees, kept with its verdict (bin/fm-review-proof-lib.sh
   # "findings"): the round's findings, and the ruling narrowing them.
   local scope_fsum scope_rsum
-  scope_fsum=$(_fm_rp_findings_sum "$data" "$id" "$round")
-  scope_rsum=$(_fm_rp_ruling_sum "$state" "$data" "$id")
+  scope_fsum=$(_fm_rp_findings_sum "$read" "$id" "$round")
+  scope_rsum=$(_fm_rp_ruling_sum "$state" "$read" "$id")
   # A ruling ("A RULING" above) takes out what it excuses whole, and notes the
   # part it excuses of the rest.
-  ruling=$(_fm_fc_ruling "$state" "$data" "$id")
+  ruling=$(_fm_fc_ruling "$state" "$read" "$id")
   link='' entries='' excused='' notes=''
   if [ -n "$ruling" ]; then
     link=${ruling%%$'\n'*}
@@ -760,7 +782,7 @@ fm_fix_check_run() {
   # The paths the findings name, and what the fixes changed outside them:
   # that new scope is judged in the same check.
   local named extra='' scope=0 last
-  last=$(sed -n "s/^- \[[ x]\] R$round\.\([0-9][0-9]*\)\. .*/\1/p" "$data/$id/review-$round.md" 2>/dev/null | sort -n | tail -n 1)
+  last=$(sed -n "s/^- \[[ x]\] R$round\.\([0-9][0-9]*\)\. .*/\1/p" "$read/$id/review-$round.md" 2>/dev/null | sort -n | tail -n 1)
   named=$(_fm_fc_named_paths "$findings")
   if [ -n "$named" ]; then
     extra=$(_fm_fc_new_scope "$named" "$diff")
@@ -820,6 +842,9 @@ fm_fix_check_run() {
     fi
   } > "$prompt"
   rm -f "$diff"
+  # Test seam, read only under FM_TEST_SEAM=1: a command run once the round's
+  # findings and ruling were read, as a writer changing them mid-check would.
+  if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_FC_SEAM_AFTER_READ:-}" ]; then bash -c "$FM_FC_SEAM_AFTER_READ"; fi
   # An answer is used again only when firstmate recorded its sum, and the sum
   # of the prompt it answers, before saving it, and both still match: an
   # answer file put there any other way is never taken.
