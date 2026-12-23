@@ -76,6 +76,26 @@ How each was fixed (session 6):
 - F1.5: a clean last round holds past its head only when every first-parent commit since is a merge whose other parents are all on the base branch (the task's `base_branch`, else origin's default, else main or master, as the build's local copy knows it) and the merge changes nothing of its own (`git diff-tree --cc` empty); a merge of any other branch, an edited merge, or an unreadable base blocks (`_fm_rp_only_base_merges`). A relaunched review now records a new harness or model before its worker starts, and a relaunch that cannot record it stops (committed with F1.4, in `bin/fm-spawn.sh`). Tests: `test_review_counts_only_for_its_build_head_and_reviewer` (new `clean-other-merge` and `clean-edited-merge` refused; `clean-merged` merges only with the base branch holding the merged commit), `test_review_is_linked_to_its_build_before_it_starts` (a relaunch whose profile cannot be recorded relaunches nothing).
 - F1.6: a legacy reviewer (its task record names the build) whose `<task>@legacy` link line cannot be written now adds its own refusal line instead of being dropped, so the merge is refused and held; and a reviewer counts as linked only by a line of its own that names this build and whose launch did not fail. Test: `test_review_counts_only_for_its_build_head_and_reviewer` (new `legacy-unwritable` and `legacy-failed-launch`, both refused).
 
+## Review round 1 fix check: the architect's answer
+
+The second fix check failed at 1076be2577b4; the spec's architect answered (Bridge question 38425, answer 38437): five more fixes and one Accepted record, then one last fix check.
+
+- [x] F1.1. The ruling's question is read back from the Bridge and must be firstmate's own escalation
+- [ ] F1.2. Accepted by the architect, not fixed (never Fixed): the pull request carries its Accepted heading
+- [x] F1.3. Findings and ruling are read once, and the same bytes are hashed and build the prompt
+- [x] F1.4. The handover lifts a verdict hold only after the full verdict clears
+- [x] F1.5. A clean round with no reviewed head is Blocked
+- [x] F1.6. A relaunch that cannot be linked does not start; it holds the build and reaches the architect
+
+How each was handled (session 7):
+
+- F1.1: when a ruling is recorded and at every merge check, the question the ruling answers is read back from the Bridge by its number and must be firstmate's own escalation (`_fm_rp_question_is_escalation`): asked by this home's roster id (`climb-board-as=`), naming the escalation's question id, holding the escalation file's full head and every outstanding finding line; it must be put to the `By:` architect, and its reply must answer that question (`reply.answers` is its number). Anything else, or a Bridge that cannot be read, leaves every finding Blocked. Decision: the Bridge's question record (`QuestionView`) does not return the question's client id today, so the id is proven by the question's text, which names it; a record that does carry `mail_sender_id` or `client_id` must match it. Test pair in `test_merge_shows_fixed_accepted_or_blocked`: firstmate's record pointed at question #9, answered by the same architect with the same ACCEPT lines but holding another build's head and list, is refused storing nothing (its text does not hold this escalation's head); the one fact changed, the record pointing at the real escalation #7, it is recorded and R2.1 shows Accepted. Also refused: the same question asked by the builder, and a reply that answers another question. `test_two_failures_escalate_once` now also checks that every try of a failed send used the same question id and the delivery is recorded once.
+- F1.2: Accepted by architect-ripplez (Bridge question 38425, answer 38437), not fixed; never shown Fixed. The pull request carries its Accepted heading with authority, scope, reason, remaining risk, owner (firstmate) and follow-up https://github.com/jjtylr/ripplez/issues/1276. Session 6's profile binding stays as hardening; it is not claimed as the fix.
+- F1.3: `fm_fix_check_run` copies the round's findings and the ruling once into a private folder, and the findings, the ruling, the prompt, `findings_sum`, `ruling_sum`, the named paths and the last finding number all come from that copy. A test seam (`FM_TEST_SEAM=1`, `FM_FC_SEAM_AFTER_READ`) runs a command after the read. Test pair `test_fix_check_hashes_what_it_judged`: the findings edited after they were read, the checker judged the old text and the merge is refused (findings changed); with the findings as the checker saw them, the same pass merges as Fixed.
+- F1.4: the handover now calls `fm_review_proof_lift`, which lifts a hold only when the review evidence is clean and, with the fix check required, the full verdict at the pull request's head is clear and the record holds a pass for that head. Test pair `test_handover_lifts_a_hold_only_on_a_clear_verdict` (the handover's own call, then the real merge check): with the pull request moved past the passed head the hold is kept and the merge refused; unmoved, it is lifted and the merge goes ahead.
+- F1.5: a clean last round with no head it read recorded is Blocked. Test pair in `test_review_counts_only_for_its_build_head_and_reviewer`: `clean-head` merges, `clean-no-head` is refused; the `legacy` case, handed over with its head unknown, is now refused for that head rather than merged.
+- F1.6: a review relaunch with jq missing, a link record that cannot be read, or no linked attempt to continue is not started: it holds the build it names (by `review_of_task`, else the task whose `pr=` is `review_of`), wakes firstmate and tells the architect (or wakes firstmate with the note when no board can send it). Test `test_review_is_linked_to_its_build_before_it_starts` (`relaunch-no-attempt`, `relaunch-unreadable`, both refused with the build held as both versions' merge checks read it, and the real `bin/fm-pr-merge.sh` of that build refusing it, naming the review; the pair is the relaunches with their link in place, which go ahead). jq missing is not tested: the test homes cannot take jq off the path without breaking the spawn itself.
+
 ## What exists today
 
 - A review worker is a fresh ship or scout whose brief carries `Review of: <task id or PR URL>` (`bin/fm-dispatch-facts-lib.sh` `fm_facts_read`).
@@ -271,6 +291,12 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
   Version-before proof: the only record this session changes is the `answered` line of `data/review-links.jsonl` (a new `profile` key), a file the version before never opens (no script of base d6adc5e4 names it); the fix-check record and the ruling keep their keys.
   What tried and failed: the first F1.4 spawn test asserted with a fixed-string grep anchored by `^`, which never matched; the escalation's new wording first broke `test_two_failures_escalate_once`'s old phrase, now updated.
 
+- Session 7 (the architect's answer to the second failed fix check, claude-opus-5-5): F1.1, F1.3, F1.4, F1.5 and F1.6 fixed (F1.3 and F1.4 committed together: their tests share one inserted block); F1.2 recorded as Accepted in the pull request, not fixed.
+  Tests, started after 9:30 PM Central with no more than two side by side: the whole `tests/fm-pr-merge.test.sh` (170 passing, exit 0), `tests/fm-fleet-ledger.test.sh` (exit 0) and `tests/fm-review-turns.test.sh` (exit 0); `tests/fm-session-runner.test.sh` whole: every test passes but `test_a_picked_account_under_the_floor_holds_the_next_session`, which fails on the base commit too; the file stops there, so the 46 tests after it were run by name and pass. That run found one test (`test_ledger_follows_a_one_conversation_spec_build`'s handover message) still expecting round one's old "send them to its worker" wording, now the delivered-list wording; it is updated. Then the changed F1.4 and F1.6 tests once more. ShellCheck on the changed `bin/` files: clean.
+  Version-before proof: no record format changes this session (the fix check's private copy lives in a temporary folder; the hold keys are the same).
+  What tried and failed: the first F1.4 test read the head with branch and commit, which the stand-in forge does not answer; the lift now reads only the head commit, as the merge check does. A `${repo:-...}` default with an apostrophe broke `bin/fm-spawn.sh`'s syntax; caught by `bash -n` before any run.
+
+## Last good commit
 ## Last good commit
 
 - 160ebe1b - item 1 (link each review and fix check).
@@ -279,6 +305,7 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 - e447d3fc - item 3 (Fixed, Accepted or Blocked at the merge check).
 - fc43ac5c - review round 1, R1.1 to R1.19 (plus the lint fixes after it).
 - ac3511d8 - review round 1 fix check, F1.1 to F1.6 (plus the test-wording fix after it).
+- the architect's answer: F1.1 45b1b431, F1.3 and F1.4 b0cde923, F1.5 8b477879, F1.6 and the notes in the commit after.
 
 ## Notes for later sessions
 

@@ -1938,7 +1938,8 @@ test_ledger_follows_a_one_conversation_spec_build() {
     "$(ledger_rows '[.event, .at, .spec, .passing, .total]')" \
     "its items passing are recorded as its committed checklist changes, timed by the checklist's commit, once each"
   [ ! -e "$STATE/w1.session-runner" ] || fail 'following its checklist started a session-by-session run'
-  # Its review rounds are recorded by the same command; firstmate sends the checklist.
+  # Its review rounds are recorded by the same command, which delivers the
+  # checklist to the worker as one message in its steering inbox.
   printf '%s\n' '- the retry never stops' > "$findings"
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 1 "$rc" 'a round cannot start before the build is done'
@@ -1946,8 +1947,8 @@ test_ledger_follows_a_one_conversation_spec_build() {
   printf 'done [at=%s]: PR https://example.test/pr/5\n' $((T0 + HOUR)) >> "$STATE/w1.status"
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 0 "$rc" "round 1 is recorded: $out"
-  assert_contains "$out" 'round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session, so send them to its worker' \
-    'firstmate is told to send the findings'
+  assert_contains "$out" "round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session; the one list is delivered to w1's steering inbox" \
+    'the findings are delivered to the worker'
   assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. the retry never stops' 'the checklist is written'
   [ ! -e "$STATE/w1.session-runner" ] || fail 'recording a round started a session-by-session run'
   printf 'done [at=%s]: PR https://example.test/pr/5 (round 1 fixed)\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"

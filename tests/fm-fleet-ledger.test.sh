@@ -724,6 +724,40 @@ test_review_is_linked_to_its_build_before_it_starts() {
   chmod 644 "$HOME_DIR/data/review-links.jsonl"
   assert_contains "$out" 'refusing to relaunch it unrecorded' 'restart: the refusal says why'
   assert_absent "$FAKEBIN/.links-at-launch" 'restart: nothing was relaunched'
+  # A relaunch with no linked attempt to continue, or whose link record cannot
+  # be read, starts no unlinked review: it holds the build it names, wakes
+  # firstmate and tells the architect, and stops. Its pair is the relaunches
+  # above, the same reviewer with its link line in place, which go ahead.
+  for variant in no-attempt unreadable; do
+    review_link_case "relaunch-$variant" build-1
+    write_brief "$TASK" "Review of: build-1"
+    out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "relaunch-$variant: review spawn failed: $out"
+    rm -f "$HOME_DIR/state/build-1.fix-check"
+    if [ "$variant" = no-attempt ]; then
+      : > "$HOME_DIR/data/review-links.jsonl"
+      why='it has no linked attempt to continue'
+    else
+      chmod 000 "$HOME_DIR/data/review-links.jsonl"
+      why='could not be read'
+    fi
+    rm -f "$FAKEBIN/.links-at-launch" "$FAKEBIN/.holds-at-launch"
+    out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 2>&1) \
+      && fail "relaunch-$variant: an unlinked review was relaunched: $out"
+    chmod 644 "$HOME_DIR/data/review-links.jsonl"
+    assert_contains "$out" "cannot be relaunched linked: " "relaunch-$variant: the refusal"
+    assert_contains "$out" "$why" "relaunch-$variant: says why"
+    assert_absent "$FAKEBIN/.holds-at-launch" "relaunch-$variant: nothing was started"
+    grep -qx 'required=1' "$HOME_DIR/state/build-1.fix-check" && grep -qx 'state=error' "$HOME_DIR/state/build-1.fix-check" \
+      && grep -q "^proof_hold=review $TASK relaunch not linked: " "$HOME_DIR/state/build-1.fix-check" \
+      || fail "relaunch-$variant: the build is not held the way both versions' merge checks read: $(cat "$HOME_DIR/state/build-1.fix-check" 2>/dev/null)"
+    assert_grep "check: review-relaunch $TASK" "$HOME_DIR/state/.wake-queue" "relaunch-$variant: firstmate is woken"
+    assert_grep "board-tell reviewrelaunch-$TASK-build-1: tell architect-sample" "$HOME_DIR/state/.wake-queue" "relaunch-$variant: a home with no board gets the architect's note as a wake"
+    # The real merge check of that build refuses it.
+    printf 'pr=%s\n' "$pr_url" >> "$HOME_DIR/state/build-1.meta"
+    out=$(in_home "$ROOT/bin/fm-pr-merge.sh" build-1 "$pr_url" 2>&1) && fail "relaunch-$variant: the held build merged: $out"
+    assert_contains "$out" "cannot merge" "relaunch-$variant: the merge check refuses it"
+    assert_contains "$out" "by $TASK" "relaunch-$variant: naming the review that is not linked"
+  done
   # A review whose build cannot be held is not launched.
   review_link_case link-unheld build-1
   write_brief "$TASK" "Review of: $pr_url"

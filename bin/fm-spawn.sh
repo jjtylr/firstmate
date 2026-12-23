@@ -9492,10 +9492,42 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
   fi
 fi
 # A relaunched review keeps its link: a new harness or model is recorded on
-# it before the worker starts, and a relaunch that cannot record it stops.
+# it before the worker starts, and a relaunch that cannot record it stops. A
+# relaunch whose link cannot be read (no jq, an unreadable link record) or
+# that has none starts no unlinked review: it holds the build it names and
+# reaches the architect, and stops.
 SPAWN_REVIEW_ATTEMPT=
-if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ] && command -v jq >/dev/null 2>&1; then
-  spawn_review_prior=$(fm_review_links_view "$DATA" | jq -c --arg t "$ID" '[.[] | select(.kind == "review" and .reviewer.task == $t and .launch_failed == null)] | last // empty' 2>/dev/null) || spawn_review_prior=
+spawn_review_unlinked_refuse() {  # <why>
+  local why=$1 of of_task t repo cmd note
+  of=$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null) || of=
+  of_task=$(fm_meta_get "$STATE/$ID.meta" review_of_task 2>/dev/null) || of_task=
+  {
+    [ -z "$of_task" ] || printf '%s\n' "$of_task"
+    case "$of" in
+      *://*) grep -lxF "pr=$of" "$STATE"/*.meta 2>/dev/null | sed 's#.*/##; s#\.meta$##' ;;
+      ?*) printf '%s\n' "$of" ;;
+    esac
+  } | sort -u | while IFS= read -r t; do
+    [ -n "$t" ] && [ "$t" != "$ID" ] && [ -f "$STATE/$t.meta" ] || continue
+    fm_review_proof_hold "$STATE" "$t" "review $ID relaunch not linked: $why" \
+      || echo "warning: could not hold $t for review $ID's unlinked relaunch" >&2
+    repo=$(fm_meta_get "$STATE/$t.meta" spec 2>/dev/null | sed -n 's|^[^/#]*/\([^/#]*\)#[0-9][0-9]*$|\1|p')
+    note="The review $ID of $t was relaunched but could not be linked to the build it judges ($why), so it was not started and $t cannot merge until a linked review is handed over. Evidence: data/review-links.jsonl and $ID's task record."
+    fm_wake_append check "review-relaunch:$ID:$t" "check: review-relaunch $ID: $note" 2>/dev/null || true
+    cmd=$(fm_board_command "$CONFIG" 2>/dev/null) || cmd=
+    if [ -z "$repo" ] || [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "reviewrelaunch-$(printf '%s' "$ID-$t" | tr -c 'A-Za-z0-9._-' '-')" >/dev/null 2>&1; then
+      fm_wake_append check "board-tell:reviewrelaunch-$ID-$t" "check: board-tell reviewrelaunch-$ID-$t: tell architect-${repo:-SPEC-REPO}: $note" 2>/dev/null || true
+    fi
+  done
+  echo "error: review $ID cannot be relaunched linked: $why; it was not started, its build is held and its architect is told" >&2
+  exit 1
+}
+if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ]; then
+  command -v jq >/dev/null 2>&1 || spawn_review_unlinked_refuse 'jq is missing, so its link cannot be read'
+  spawn_review_view=$(fm_review_links_view "$DATA") || spawn_review_unlinked_refuse "its link record $DATA/review-links.jsonl could not be read"
+  spawn_review_prior=$(jq -c --arg t "$ID" '[.[] | select(.kind == "review" and .reviewer.task == $t and .launch_failed == null)] | last // empty' <<< "$spawn_review_view" 2>/dev/null) \
+    || spawn_review_unlinked_refuse "its link record $DATA/review-links.jsonl could not be read"
+  [ -n "$spawn_review_prior" ] || spawn_review_unlinked_refuse 'it has no linked attempt to continue'
   if [ -n "$spawn_review_prior" ]; then
     SPAWN_REVIEW_ATTEMPT=$(jq -r .attempt <<< "$spawn_review_prior")
     spawn_review_was=$(jq -r '[.reviewer] + (.profiles // []) | last | "\(.harness // "")\t\(.model // "")"' <<< "$spawn_review_prior")
