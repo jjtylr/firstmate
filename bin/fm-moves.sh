@@ -228,7 +228,28 @@ store() {
         .written_at = $at
         | .moves |= map(.repo = .project | .at = (.applied_at // .received_at)
                         | if .kind == "account" and (.value | type) == "string" and $ids[.value] != null then .value = $ids[.value] else . end)
-        | if $choices == "" then del(.choices) else .choices = ($choices | fromjson) end' > "$tmp" \
+        | if $choices == "" then del(.choices) else .choices = ($choices | fromjson) end
+        # The mixed-version interlock: every spec with a live reservation or
+        # an acceptance carries one model and one account move that the
+        # version before cannot apply, newest of their kind, so its launch of
+        # that spec refuses and it refuses to record a new model or account
+        # move for it; this version ignores them (`interlock`). They are
+        # rewritten on every store and go with the reservation or acceptance.
+        | ([(.reservations // {}) | to_entries[] | select(.value.state != "retired") | .key]
+           + [(.accepts // {}) | keys[]] | unique) as $locked
+        | .moves |= map(select((.interlock // false) | not))
+        | reduce $locked[] as $s (.;
+            (.moves | map(.seq // 0) | max // 0) as $m
+            | ($s | sub("#.*$"; "")) as $p
+            | .moves += [
+                {id: ("interlock-model:" + ($s | ascii_downcase)), kind: "model", spec: $s, project: $p, repo: $p,
+                 state: "made", value: "reserved-build", seq: ($m + 1), interlock: true,
+                 received_at: $at, applied_at: $at, at: $at,
+                 reason: "a reserved build launches only on a version that checks its reservation"},
+                {id: ("interlock-account:" + ($s | ascii_downcase)), kind: "account", spec: $s, project: $p, repo: $p,
+                 state: "made", value: "reserved-build", seq: ($m + 2), interlock: true,
+                 received_at: $at, applied_at: $at, at: $at,
+                 reason: "a reserved build launches only on a version that checks its reservation"}])' > "$tmp" \
       && mv -f "$tmp" "$FILE"; }; then
     rm -f "$tmp"
     die "cannot write $FILE"
@@ -611,7 +632,8 @@ cmd_retire_park() {  # <park-move-id>: its hold is lifted, so no later unpark li
 # spelling of it, as the reservation checks match it.
 setting_of() {  # <document> <spec> <model|account|level>: the value in force, or nothing
   printf '%s' "$1" | jq -r --arg s "$2" --arg k "$3" \
-    '[.moves[] | select(.kind == $k and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase) and .state != "refused")]
+    '[.moves[] | select(.kind == $k and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase) and .state != "refused"
+                         and ((.interlock // false) | not))]
      | sort_by(.seq) | last | .value // empty'
 }
 
@@ -714,21 +736,30 @@ cmd_setting() {
 # account its moves set (bin/fm-spawn.sh and bin/fm-control.sh call this).
 cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task <id>]
   local spec=${1:-} harness=${2:-} model=${3:-} account=${4:-} low reading doc set_model set_account harnesses reason out ids entry
-  local despite='' task='' got rc
+  local despite='' task='' got rc bspec='' pdir=''
   [ "$#" -ge 4 ] || { usage >&2; exit 2; }
   shift 4
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --despite-limits) despite=1 ;;
       --task) shift; task=${1:-} ;;
+      --brief-spec) shift; bspec=${1:-} ;;
+      --project-dir) shift; pdir=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   valid_spec "$spec" || die "launch names a spec owner/repo#N, got: $spec"
-  [ -f "$FILE" ] || { printf 'model=%s\naccount=%s\n' "$model" "$account"; return 0; }
+  if [ ! -f "$FILE" ]; then
+    # No record here: nothing is accepted, but another home's reservation of
+    # the spec still stops a launch that is not its build.
+    task_guard '{"v":1,"moves":[],"order":{}}' "$spec" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
+    printf 'model=%s\naccount=%s\n' "$model" "$account"
+    return 0
+  fi
   lock
   doc=$(load) || exit 1
+  task_guard "$doc" "$spec" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
   # A reserved spec launches only on choices received from its tracking home
   # and still current there, and never in the tracking home itself.
   got=$(receive_doc "$doc") || exit 1
@@ -769,7 +800,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits] [--task 
   # The setting is in force from this launch on, so its open move is made.
   ids=$(printf '%s' "$doc" | jq -c --arg s "$spec" '
     [["model", "account", "level"][] as $k | [.moves[] | select(.kind == $k and .state != "refused"
-        and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase))]
+        and ((.spec // "") | ascii_downcase) == ($s | ascii_downcase) and ((.interlock // false) | not))]
      | sort_by(.seq) | last // empty | select(.state == "received") | .id]')
   if [ "$ids" != '[]' ]; then
     out=$(printf '%s' "$doc" | jq -c --argjson ids "$ids" --arg at "$(now)" '
@@ -818,6 +849,93 @@ read_other() {  # <state-dir>
   [ -s "$f" ] && jq -e '.v == 1 and (.moves | type == "array")' "$f" >/dev/null 2>&1 && cat "$f"
 }
 
+# The physical state directories of the local Firstmate homes reachable from
+# this one, other than this one, one per line; nothing when they cannot be listed.
+other_local_states() {
+  local s
+  if ! declare -F secondmate_registry_parse_line >/dev/null; then
+    # shellcheck source=bin/fm-secondmate-registry-lib.sh
+    # shellcheck disable=SC1091
+    . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+  fi
+  fm_local_firstmate_state_dirs "$STATE" 2>/dev/null || return 0
+  for s in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
+    [ "$s" -ef "$STATE" ] || printf '%s\n' "$s"
+  done
+}
+
+# The owner/repo of a project clone's origin, as a forge names it.
+origin_repo() {  # <project-dir>
+  local u
+  u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
+  u=${u%/}; u=${u%.git}; u=${u//:/\/}
+  u=$(printf '%s' "$u" | awk -F/ 'NF >= 2 { print $(NF-1) "/" $NF }')
+  valid_project "$u" || return 1
+  printf '%s' "$u"
+}
+
+# The reservation guard of a builder launch, keyed on the task as well as the
+# spec, with the lock held when this home has a record. Sets WHY and returns 1
+# when the launch is not the reserved build it would have to be:
+# - a task this home accepted builds that spec and no other (an absent or
+#   different launch spec, `--spec none` included, is refused);
+# - a spec the launch or its brief names that this home reserves for another
+#   home, or accepted for another task, is refused;
+# - a spec any other local home reserves is refused unless the reservation
+#   names this home and task and this home still holds its acceptance (a lost
+#   record grants nothing);
+# - the accepted repository must be the origin of the project being launched.
+# Returns 0 otherwise, and at once for a launch that names no task.
+task_guard() {  # <document> <spec or ''> <task> <brief spec or ''> <project dir or ''>
+  local doc=$1 spec=$2 task=$3 bspec=$4 pdir=$5 acc k s a2 row rk rt rb ok origin seen='' doc_o
+  WHY=
+  [ -n "$task" ] || return 0
+  acc=$(printf '%s' "$doc" | jq -c --arg t "$task" 'first((.accepts // {}) | to_entries[] | select(.value.task == $t)) // empty')
+  if [ -n "$acc" ]; then
+    k=$(printf '%s' "$acc" | jq -r .key)
+    if [ "$(lc "$spec")" != "$(lc "$k")" ]; then
+      WHY="task $task is accepted here to build $k, and this launch names ${spec:-no spec}; launch it with --spec $k"
+      return 1
+    fi
+  fi
+  ok=$(own_key) || ok=
+  for s in "$spec" "$bspec"; do
+    [ -n "$s" ] || continue
+    case " $seen " in *" $(lc "$s") "*) continue ;; esac
+    seen="$seen $(lc "$s")"
+    if entry_of "$doc" reservations "$s" | jq -e '.value.state != "retired"' >/dev/null 2>&1; then
+      WHY="$s is reserved for task $(entry_of "$doc" reservations "$s" | jq -r .value.task) in another home; this home tracks it and does not build it"
+      return 1
+    fi
+    a2=$(entry_of "$doc" accepts "$s")
+    if [ -n "$a2" ] && [ "$(printf '%s' "$a2" | jq -r .value.task)" != "$task" ]; then
+      WHY="$s is accepted here for task $(printf '%s' "$a2" | jq -r .value.task), not $task"
+      return 1
+    fi
+    while IFS=$'\t' read -r rk rt rb; do
+      [ -n "$rk" ] || continue
+      if [ "$rk" = "$ok" ] && [ "$rt" = "$task" ]; then
+        [ -n "$a2" ] && continue
+        WHY="$s is reserved for this home's task $task, and this home holds no acceptance of it; accept it again before launching"
+      else
+        WHY="$s is reserved for task $rt in $rb; this launch is not that build"
+      fi
+      return 1
+    done < <(while IFS= read -r row; do
+               doc_o=$(read_other "$row") || continue
+               entry_of "$doc_o" reservations "$s" | jq -r 'select(.value.state != "retired") | [.value.builder_key, .value.task, .value.builder] | @tsv'
+             done < <(other_local_states))
+  done
+  if [ -n "$acc" ] && [ -n "$pdir" ]; then
+    origin=$(origin_repo "$pdir") || { WHY="the project being launched has no origin repository to check against $k's reservation"; return 1; }
+    if [ "$(lc "$origin")" != "$(lc "$(printf '%s' "$acc" | jq -r .value.repo)")" ]; then
+      WHY="task $task's reservation changes $(printf '%s' "$acc" | jq -r .value.repo), and this launch is in $origin"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # The entry of a spec-keyed map, matched in any case: prints {key, value} or nothing.
 entry_of() {  # <document> <map> <spec>
   printf '%s' "$1" | jq -c --arg m "$2" --arg s "$(lc "$3")" \
@@ -828,7 +946,7 @@ entry_of() {  # <document> <map> <spec>
 # of each setting kind that is not refused, as {kind, id, value}.
 # shellcheck disable=SC2016 # jq's own variables
 JQ_LATEST='def latest($s): [.[] | select((.kind == "model" or .kind == "account" or .kind == "level")
-    and ((.spec // "") | ascii_downcase) == $s and .state != "refused")]
+    and ((.spec // "") | ascii_downcase) == $s and .state != "refused" and ((.interlock // false) | not))]
   | group_by(.kind) | map(sort_by(.seq) | last | {kind, id, value}) | sort_by(.kind);'
 
 cmd_reserve() {
@@ -951,7 +1069,7 @@ delivery_content() {  # <document> <reservation entry> <holds document>
     | {v: 1, tracker: $th, tracker_key: $tk, reservation_rev: $e.value.rev, spec: $e.key,
        task: $e.value.task, repo: $e.value.repo,
        moves: ([.moves[] | select((.kind == "model" or .kind == "account" or .kind == "level")
-                 and ((.spec // "") | ascii_downcase) == $s)
+                 and ((.spec // "") | ascii_downcase) == $s and ((.interlock // false) | not))
                | {id, kind, spec, value: (.value // null), state, reason: (.reason // null), seq}] | sort_by(.seq)),
        holds: [($holds.holds // [])[] | select(((.spec // "") | ascii_downcase) == $s and .hold_kind != "limits")
                | {item, hold_kind, move: (.move // null), held_at: (.held_at // null)}]}'
@@ -1352,30 +1470,82 @@ reserved_check() {  # <document> <spec> <task>
   return 0
 }
 
-# The release proof at start: the fresh read of the spec (a spec build's copy,
-# else one bounded read) still carries the build label, and its body is the one
-# the delivery was released with.
+# A builder launch that names no spec (`--spec none`): only the reservation
+# guard applies.
+cmd_guard() {  # --task <id> [--brief-spec <spec>] [--project-dir <dir>]
+  local task='' bspec='' pdir='' doc
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --task) shift; task=${1:-} ;;
+      --brief-spec) shift; bspec=${1:-} ;;
+      --project-dir) shift; pdir=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  valid_task "$task" || die "guard needs --task <task-id>"
+  if [ -f "$FILE" ]; then doc=$(load) || exit 1; else doc='{"v":1,"moves":[],"order":{}}'; fi
+  task_guard "$doc" "" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
+}
+
+# The recheck at start, run by bin/fm-spawn.sh after its fresh spec copy and,
+# for a fresh ship or scout, under the machine's lane admission lock: every
+# fact the launch was let through on is read again, since a Hold, a new
+# reservation or a superseding choice may have arrived while it waited.
 cmd_release_check() {
-  local spec=${1:-} task='' copy='' doc acc rcpt tmp='' want
+  local spec=${1:-} task='' copy='' doc acc rcpt tmp='' want bspec='' pdir='' model='' account='' compare=0
+  local rc set_model set_account entry got
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --task) shift; task=${1:-} ;;
       --copy) shift; copy=${1:-} ;;
+      --brief-spec) shift; bspec=${1:-} ;;
+      --project-dir) shift; pdir=${1:-} ;;
+      --model) shift; model=${1:-}; compare=1 ;;
+      --account) shift; account=${1:-}; compare=1 ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   valid_spec "$spec" || die "release-check names a spec owner/repo#N, got: $spec"
-  [ -f "$FILE" ] || return 0
+  if [ ! -f "$FILE" ]; then
+    task_guard '{"v":1,"moves":[],"order":{}}' "$spec" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
+    return 0
+  fi
+  lock
   doc=$(load) || exit 1
+  got=$(receive_doc "$doc") || exit 1
+  if [ "$got" != "$doc" ]; then store "$got"; doc=$got; fi
+  receive_settle "$doc"
+  task_guard "$doc" "$spec" "$task" "$bspec" "$pdir" || die "$WHY; launch refused"
+  rc=0
+  reserved_check "$doc" "$spec" "$task" || rc=$?
+  if [ "$rc" -eq 75 ]; then printf 'fm-moves: %s waits: %s\n' "$spec" "$WHY" >&2; exit 75; fi
+  [ "$rc" -eq 0 ] || die "$WHY; launch refused"
+  # The choice this launch resolved must still be the one in force.
+  if [ "$compare" = 1 ]; then
+    set_model=$(setting_of "$doc" "$spec" model)
+    if [ -n "$set_model" ] && [ "$set_model" != "$model" ]; then
+      printf 'fm-moves: %s waits: its model changed to %s while this start waited; it starts again on it\n' "$spec" "$set_model" >&2
+      [ -z "${FM_MOVES_WAIT_FILE:-}" ] || printf 'choice\n' > "$FM_MOVES_WAIT_FILE" 2>/dev/null || true
+      exit 75
+    fi
+    set_account=$(setting_of "$doc" "$spec" account)
+    if [ -n "$set_account" ]; then
+      entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
+      if [ "$entry" != "$account" ]; then
+        printf 'fm-moves: %s waits: its account changed to %s while this start waited; it starts again on it\n' "$spec" "$set_account" >&2
+        [ -z "${FM_MOVES_WAIT_FILE:-}" ] || printf 'choice\n' > "$FM_MOVES_WAIT_FILE" 2>/dev/null || true
+        exit 75
+      fi
+    fi
+  fi
   acc=$(entry_of "$doc" accepts "$spec")
   [ -n "$acc" ] || return 0
-  [ "$task" = "$(printf '%s' "$acc" | jq -r .value.task)" ] || die "$spec is accepted here for task $(printf '%s' "$acc" | jq -r .value.task), not ${task:-an unnamed launch}"
+  unlock
   rcpt=$(entry_of "$doc" receipts "$spec")
-  if [ -z "$rcpt" ]; then echo "fm-moves: no receipt yet of $spec's release choices" >&2; exit 75; fi
-  ! printf '%s' "$rcpt" | jq -e '.value.refused' >/dev/null || die "the delivery of $spec's choices was refused: $(printf '%s' "$rcpt" | jq -r .value.refused)"
   want=$(printf '%s' "$rcpt" | jq -r '.value.release.body_sha256 // empty')
   [ -n "$want" ] || die "the receipt of $spec carries no release proof"
   if [ -z "$copy" ]; then
@@ -1393,7 +1563,7 @@ cmd_release_check() {
     elif .state != "open" then "its issue is \(.state)"
     else "ok" end' "$copy" 2>/dev/null) || verdict="its copy cannot be read"
   if [ "$verdict" = ok ] && [ "$(jq -j .body "$copy" | sha_of)" != "$want" ]; then
-    verdict="its body has changed since the release; reserve it again from the tracking home after a new Release"
+    verdict="its body has changed since the release; it needs a fresh Release (the build label removed and added again after sign-off) before it starts"
   fi
   [ -z "$tmp" ] || rm -f "$tmp"
   [ "$verdict" = ok ] || die "$spec cannot start: $verdict"
@@ -1442,6 +1612,7 @@ case "${1:-}" in
   forward) shift; cmd_forward ;;
   receive) shift; cmd_receive ;;
   release-check) shift; cmd_release_check "$@" ;;
+  guard) shift; cmd_guard "$@" ;;
   list) shift; cmd_list "$@" ;;
   order) shift; cmd_order "$@" ;;
   -h|--help) usage ;;

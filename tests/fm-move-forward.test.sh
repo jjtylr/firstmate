@@ -268,7 +268,9 @@ test_text_or_a_record_alone_grants_nothing() {
   released
   mv_ "$ROOTH" receive || fail "receive failed"
   assert_contains "$(jq -r --arg s "$SPEC" '.receipts[$s].refused' "$ROOTH/state/moves.json")" "has not accepted" "a home that has not accepted refuses the delivery"
-  assert_contains "$(launch "$ROOTH")" "rc=0" "and its ordinary launch is untouched"
+  # A reservation naming this home and task that this home has not accepted
+  # stops that launch rather than letting it run without the choices.
+  assert_contains "$(launch "$ROOTH")" "holds no acceptance" "and its launch of the reserved task waits for an acceptance"
   assert_equals "" "$(mv_ "$ROOTH" setting "$SPEC" account)" "with no delivered choice applied"
   out=$(mv_ "$ROOTH" accept "$SPEC" --tracker "$MATE" --task unprepared --repo acme/tool 2>&1) && fail "an unprepared task was accepted"
   assert_contains "$out" "not prepared" "a task with no brief here cannot be accepted"
@@ -313,10 +315,24 @@ test_the_version_before_reads_the_new_records() {
   done
   jq -e --arg s "$SPEC" '.reservations[$s] and .accepts == null' "$MATE/state/moves.json" >/dev/null || fail "the reservation was lost"
   jq -e --arg s "$SPEC" '.accepts[$s] and .receipts[$s]' "$ROOTH/state/moves.json" >/dev/null || fail "the acceptance or receipt was lost"
+  # The interlock: while the reservation is live, the version before refuses
+  # the reserved spec's launch in both homes and new model or account moves.
+  for h in "$ROOTH" "$MATE"; do
+    assert_contains "$(FM_HOME="$h" FM_STATE_OVERRIDE="$h/state" FM_CONFIG_OVERRIDE="$h/config" \
+      "$old/fm-moves.sh" launch "$SPEC" claude claude-sonnet-5-5 '' 2>&1; echo "rc=$?")" "rc=1" \
+      "the version before refuses to launch the reserved spec in $h"
+  done
+  assert_contains "$(FM_HOME="$MATE" FM_STATE_OVERRIDE="$MATE/state" FM_CONFIG_OVERRIDE="$MATE/config" \
+    "$old/fm-moves.sh" record mv-old account "$SPEC" --value claude-account-2 2>&1)" "refused" \
+    "and refuses a new account move for it"
+  assert_contains "$(launch "$ROOTH")" "account=op://vault/claude-account-2/credential" \
+    "this version still launches on the delivered choice after the version before rewrote the records"
+  mv_ "$ROOTH" unaccept "$SPEC" >/dev/null || fail "unaccept failed"
+  mv_ "$MATE" unreserve "$SPEC" >/dev/null || fail "unreserve failed"
   assert_contains "$(FM_HOME="$ROOTH" FM_STATE_OVERRIDE="$ROOTH/state" FM_CONFIG_OVERRIDE="$ROOTH/config" \
-    "$old/fm-moves.sh" launch "$SPEC" claude claude-sonnet-5-5 '')" "account=op://vault/claude-account-2/credential" \
-    "the version before launches on the delivered choice"
-  pass "the version before reads, rewrites and launches from the new records without losing them"
+    "$old/fm-moves.sh" launch "$SPEC" claude claude-sonnet-5-5 '' 2>&1; echo "rc=$?")" "rc=0" \
+    "once the reservation is retired the version before launches as before"
+  pass "the version before reads and rewrites the new records, and refuses a reserved build until its reservation is retired"
 }
 
 # ---- The real start path, the real watchers and the real Bridge notes ----
@@ -341,14 +357,15 @@ spawn_in() {
     out=$(FM_FAKE_PANE_COMMAND=zsh FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" \
       FM_MOVES_NO_AUTO_FORWARD=1 fm_test_run_spawn "$home" "$wt" "$FAKEBIN" "$task" --relaunch) || rc=$?
   else
-    [ -d "$proj" ] || { fm_git_init_commit "$proj" && fm_git_add_origin "$proj" "$proj.origin.git"; } >/dev/null 2>&1
+    # The project's origin is the repository the reservation names.
+    [ -d "$proj" ] || { fm_git_init_commit "$proj" && fm_git_add_origin "$proj" "${SPAWN_ORIGIN:-$TMP_ROOT/$CASE/acme/tool.git}"; } >/dev/null 2>&1
     wt="$TMP_ROOT/$CASE/wt-${home##*/}-$task-$RANDOM$RANDOM"
     git -C "$proj" worktree add --quiet -b "b-${wt##*/}" "$wt" || fail "no worktree for $task"
     mkdir -p "$home/data/$task"
     printf '{"task":"%s","status":"off"}\n' "$task" > "$home/data/$task/dispatch-resolution.json"
     out=$(FM_SPEC_SNAPSHOT_GH="$TMP_ROOT/$CASE/gh" FM_TEST_ISSUE="$TMP_ROOT/$CASE/issue.json" FM_MOVES_NO_AUTO_FORWARD=1 \
       fm_test_run_spawn "$home" "$wt" "$FAKEBIN" "$task" "$proj" --mode no-mistakes --yolo off --harness codex \
-      --dispatch-override test) || rc=$?
+      --dispatch-override test ${SPAWN_SPEC_NONE:+--spec none}) || rc=$?
   fi
   printf '%s\nrc=%s\n' "$out" "$rc"
 }
@@ -508,6 +525,120 @@ test_a_failed_receive_keeps_the_delivery_and_a_late_receipt_counts() {
   pass "a delivery is removed only after its receipt is stored, and a receipt after the not-received notice is acknowledged"
 }
 
+# Review round 1, finding 2: the guard keys on the task and the project's
+# repository, not only on the launch's spec: `--spec none`, a lost record or a
+# clone of another repository cannot start a reserved build.
+test_the_guard_keys_on_the_task_and_the_repository() {
+  local out
+  setup guard
+  reserve_both
+  choose mv-l level standard
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "the accepted task with --spec none is refused"
+  assert_contains "$out" "accepted here to build" "with the reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  brief "$ROOTH" other-task
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$ROOTH" other-task)
+  assert_contains "$out" "rc=1" "another task whose brief names the reserved spec is refused, also with --spec none"
+  assert_absent "$ROOTH/state/other-task.meta" "and starts nothing"
+  brief "$MATE" mate-task
+  out=$(SPAWN_SPEC_NONE=1 spawn_in "$MATE" mate-task)
+  assert_contains "$out" "rc=1" "the tracking home's own launch with --spec none is refused"
+  # The building home's record is lost: the tracking home's reservation still stops it.
+  mv "$ROOTH/state/moves.json" "$TMP_ROOT/$CASE/moves.saved"
+  out=$(spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "with this home's record lost, the reserved task is refused"
+  assert_contains "$out" "holds no acceptance" "with the reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  mv "$TMP_ROOT/$CASE/moves.saved" "$ROOTH/state/moves.json"
+  # A clone of another repository.
+  setup guardrepo
+  reserve_both
+  choose mv-l level standard
+  released
+  out=$(SPAWN_ORIGIN="$TMP_ROOT/$CASE/acme/other.git" spawn_in "$ROOTH" "$TASK")
+  assert_contains "$out" "rc=1" "the accepted task in a clone of another repository is refused"
+  assert_contains "$out" "this launch is in acme/other" "with the reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  pass "a reserved build is guarded by its task and its repository, with --spec none, a lost record or another clone"
+}
+
+# Hold <lock> in the background, as another spawn would; prints its pid.
+hold_lock() {  # <lock> <release-file>
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$1" || exit 1; : > "$1.held"
+    while [ ! -e "$2" ]; do sleep 0.2; done; fm_lock_release "$1" ) >/dev/null 2>&1 &
+  printf '%s\n' "$!"
+}
+
+# Review round 1, finding 3: what a spawn was let through on is read again
+# after it waited for the machine's lane admission lock.
+test_facts_that_change_while_a_start_waits_for_the_lock_stop_it() {
+  local out pid
+  setup waited
+  # Room is judged from a sample this test writes, not the host's own load.
+  printf '40\nmin-cpu-idle 1\nadmit-spawns\n' > "$ROOTH/config/lane-capacity"
+  reserve_both
+  choose mv-l level standard
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  mv_ "$MATE" forward || fail "forward failed"
+  # A Hold reaches the tracking home while the start waits for the lock.
+  pid=$(hold_lock "$ROOTH/state/.lane-admission.lock" "$TMP_ROOT/$CASE/release1")
+  wait_file "$ROOTH/state/.lane-admission.lock.held"
+  room_sample
+  ( spawn_in "$ROOTH" "$TASK" > "$TMP_ROOT/$CASE/spawn1.out" ) &
+  sleep 3
+  printf '{"written_at":"2026-12-23T00:00:00Z","holds":[{"item":"w42","spec":"%s","hold_kind":"captain","hold_reason":"Bridge Hold","hold_until":null,"held_at":"2026-12-23T00:00:00Z"}]}\n' "$SPEC" > "$MATE/state/holds.json"
+  : > "$TMP_ROOT/$CASE/release1"
+  wait
+  out=$(cat "$TMP_ROOT/$CASE/spawn1.out")
+  assert_contains "$out" "rc=75" "a Hold that arrives while the start waits stops it"
+  assert_contains "$out" "held in its tracking home" "with the reason"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  printf '{"written_at":"2026-12-23T00:01:00Z","holds":[]}\n' > "$MATE/state/holds.json"
+  mv_ "$MATE" forward >/dev/null 2>&1 || true
+  mv_ "$ROOTH" receive >/dev/null 2>&1 || true
+  mv_ "$MATE" forward >/dev/null 2>&1 || true
+  # The reservation moves to another task while the start waits.
+  rm -f "$ROOTH/state/.lane-admission.lock.held"
+  pid=$(hold_lock "$ROOTH/state/.lane-admission.lock" "$TMP_ROOT/$CASE/release2")
+  wait_file "$ROOTH/state/.lane-admission.lock.held"
+  room_sample
+  ( spawn_in "$ROOTH" "$TASK" > "$TMP_ROOT/$CASE/spawn2.out" ) &
+  sleep 3
+  mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task another-task --repo acme/tool >/dev/null || fail "re-reserve failed"
+  : > "$TMP_ROOT/$CASE/release2"
+  wait
+  out=$(cat "$TMP_ROOT/$CASE/spawn2.out")
+  assert_contains "$out" "rc=1" "a reservation moved to another task while the start waits stops it"
+  assert_absent "$ROOTH/state/$TASK.meta" "and starts nothing"
+  : "$pid"
+  # A superseding account received after the launch resolved its choice.
+  setup waitchoice
+  reserve_both
+  choose mv-a account claude-account-2
+  released
+  mv_ "$ROOTH" receive || fail "receive failed"
+  choose mv-a2 account ordinary
+  mv_ "$MATE" forward || fail "forward failed"
+  out=$(mv_ "$ROOTH" release-check "$SPEC" --task "$TASK" --model claude-sonnet-5-5 --account op://vault/claude-account-2/credential 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=75" "a start resolved on the old account waits"
+  assert_contains "$out" "account changed to ordinary" "and says it starts again on the new one"
+  out=$(mv_ "$ROOTH" release-check "$SPEC" --task "$TASK" --model claude-sonnet-5-5 --account ordinary 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=0" "a start resolved on the new account goes ahead"
+  pass "a Hold, a moved reservation or a superseding choice that arrives while a start waits for the lock stops that start"
+}
+
+room_sample() { printf 'idle=90 secs=60 at=%s mem_free=60 mem_measure=memorystatus load1=1 cores=8 v=2\n' "$(date +%s)" > "$ROOTH/state/.cpu-idle"; }
+
+wait_file() {  # <file>: up to 20 s
+  local i=0
+  while [ ! -e "$1" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$1" ] || fail "timed out waiting for $1"
+}
+
 test_the_watchers_deliver_a_release_with_no_hand_step() {
   local i
   local -a sups=()
@@ -592,7 +723,7 @@ test_launch_needs_the_current_release_and_every_matching_fact() {
   mv_ "$MATE" reserve "$SPEC" --builder "$other" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve for another home failed"
   out=$(launch "$ROOTH")
   assert_contains "$out" "rc=1" "a home the reservation no longer names cannot launch"
-  assert_contains "$out" "no live reservation" "with the reason"
+  assert_contains "$out" "reserved for task $TASK in $other" "with the reason"
   mv_ "$MATE" reserve "$SPEC" --builder "$ROOTH" --task "$TASK" --repo acme/tool >/dev/null || fail "reserve failed"
   mv_ "$MATE" forward || fail "forward failed"
   assert_contains "$(launch "$ROOTH")" "rc=0" "named again and delivered, it launches"
@@ -814,6 +945,8 @@ fm_test_run \
   test_a_release_is_bound_and_only_committed_deliveries_count \
   test_any_spelling_and_only_the_same_account \
   test_a_failed_receive_keeps_the_delivery_and_a_late_receipt_counts \
+  test_the_guard_keys_on_the_task_and_the_repository \
+  test_facts_that_change_while_a_start_waits_for_the_lock_stop_it \
   test_the_watchers_deliver_a_release_with_no_hand_step \
   test_launch_needs_the_current_release_and_every_matching_fact \
   test_the_tracker_acknowledges_only_the_exact_receipt \

@@ -67,6 +67,11 @@ case "${1:-}" in
   display-message) printf 'firstmate\n' ;;
   list-windows) [ ! -s "$window_file" ] || cat "$window_file" ;;
   new-window)
+    # A test can hold the endpoint's creation here, as a crash point.
+    if [ -e "$FM_FAKE_CALL_LOG.hang" ]; then
+      printf '%s\n' "$$" > "$FM_FAKE_CALL_LOG.hang-pid"
+      while [ -e "$FM_FAKE_CALL_LOG.hang" ]; do sleep 0.2; done
+    fi
     name=; previous=
     for arg in "$@"; do [ "$previous" = -n ] && name=$arg; previous=$arg; done
     printf '%s\n' "$name" >> "$window_file"
@@ -92,7 +97,7 @@ SH
   printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKEBIN/getconf"
   printf '#!/usr/bin/env bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/fake 999999999 1 99999999 1%% /"\n' > "$FAKEBIN/df"
   # A sampler started by the queue reads this processor idle share.
-  printf '#!/usr/bin/env bash\necho run >> "%s/top.runs"\nprintf "CPU usage: 10.0%%%% user, 5.0%%%% sys, 80.0%%%% idle\\n"\n' "$CASE_DIR" > "$FAKEBIN/top"
+  printf '#!/usr/bin/env bash\necho run >> "%s/top.runs"\nprintf "CPU usage: 1.0%%%% user, 1.0%%%% sys, 98.0%%%% idle\\nCPU usage: 10.0%%%% user, 5.0%%%% sys, 80.0%%%% idle\\n"\n' "$CASE_DIR" > "$FAKEBIN/top"
   chmod +x "$FAKEBIN"/*
   fm_fake_exit0 "$FAKEBIN" gh gh-axi no-mistakes codex
   fm_git_init_commit "$CASE_DIR/project" >/dev/null
@@ -127,9 +132,15 @@ spawn_task() {  # <home> <id>: prints the output, then rc=<n>
   printf '%s\nrc=%s\n' "$out" "$rc"
 }
 
-tick() {  # <home> [<id> the next start lands in]
+tick() {  # <home> [<id> the next start lands in]: one pass, and the run it starts
   [ -z "${2:-}" ] || pane_for "$2"
-  in_case "$1" "$QUEUE" tick
+  in_case "$1" "$QUEUE" tick --wait
+}
+
+# Wait until no start of <home> is under way (no claim left).
+settled() {  # <home>
+  local i=0
+  while [ "$i" -lt 600 ] && compgen -G "$1/state/start-queue/*.claim" >/dev/null; do sleep 0.1; i=$((i + 1)); done
 }
 
 # A room sample taken <age> seconds ago with processor idle <idle>.
@@ -226,7 +237,8 @@ test_racing_starters_start_it_once() {
   in_case "$H" "$QUEUE" tick &
   out=$(in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off 2>&1) || true
   wait
-  # A tick that lost the race may still be settling its outcome.
+  # A run a tick started may still be settling its outcome.
+  settled "$H"
   tick "$H"
   assert_equals 1 "$(starts)" "one start, whoever won: $out"
   assert_present "$H/state/w1.meta" "the work started"
@@ -385,7 +397,7 @@ test_a_worker_choice_off_the_plan_fails_visibly() {
   sample "$H" 40
   FM_SPEC_SNAPSHOT_GH="$gh" tick "$H" w1
   assert_equals failed "$(field "$H" w1 state)" "a replay on another model fails instead of starting"
-  assert_contains "$(field "$H" w1 error)" "does not match the spec's plan claude-opus-5-5 high" "naming the plan it must follow"
+  assert_contains "$(field "$H" w1 error)" "does not match the spec's plan claude-opus-5-5" "naming the plan it must follow"
   assert_equals 0 "$(starts)" "nothing starts"
   assert_contains "$(cat "$H/state/.wake-queue")" "queued-start w1 failed: error: task w1 was not launched: worker choice" \
     "the owning firstmate is told the missing fact"
@@ -434,6 +446,7 @@ idle_top() {  # <idle>
   cat > "$FAKEBIN/top" <<SH
 #!/usr/bin/env bash
 echo run >> "$CASE_DIR/top.runs"
+printf 'CPU usage: 1.0%% user, 1.0%% sys, 98.0%% idle\n'
 printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$(cat "$CASE_DIR/idle")"
 SH
   chmod +x "$FAKEBIN/top"
@@ -665,6 +678,374 @@ test_a_started_task_is_not_queued_again() {
   pass "a started task is not queued again, and a stale entry for it is settled as started"
 }
 
+# Kill a queued start where it stands (its run, its spawn and a held stand-in),
+# as a crash or a power cut would.
+crash_start() {  # <home> <task>
+  local c="$1/state/start-queue/$2.claim" p
+  for p in "$(cat "$c/pid" 2>/dev/null)" "$(cat "$c/spawn-pid" 2>/dev/null)" "$(field "$1" "$2" claim_pid)" \
+    "$(cat "$CASE_DIR/calls.log.hang-pid" 2>/dev/null)"; do
+    [ -z "$p" ] || kill -9 "$p" 2>/dev/null || true
+  done
+  sleep 0.5
+}
+
+wait_for_file() {  # <file>: up to 60 s
+  local i=0
+  while [ ! -e "$1" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$1" ] || fail "timed out waiting for $1"
+}
+
+# Review round 1, findings 8 and 22: a real queued launch interrupted after
+# its endpoint was being made, or after its provisional record, is never
+# retried blind, and an interrupted run whose spawn goes on is not doubled.
+test_a_start_cut_off_at_each_boundary_is_never_doubled() {
+  local real
+  # 1. Cut off while its endpoint is being created, before any record.
+  make_case cut-endpoint w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sample "$H" 40
+  pane_for w1
+  : > "$CASE_DIR/calls.log.hang"
+  in_case "$H" "$QUEUE" tick
+  wait_for_file "$CASE_DIR/calls.log.hang-pid"
+  crash_start "$H" w1
+  rm -f "$CASE_DIR/calls.log.hang"
+  assert_absent "$H/state/w1.meta" "the cut-off start left no task record"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals failed "$(field "$H" w1 state)" "a start cut off after it began creating its endpoint is not retried"
+  assert_contains "$(field "$H" w1 error)" "began creating its endpoint" "and says what may be left"
+  assert_contains "$(cat "$H/state/.wake-queue")" "queued-start w1 failed: start uncertain" "firstmate is told"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "nothing is started again"
+  # 2. Cut off after its provisional record, before it committed the backlog move.
+  make_case cut-record w1
+  real=$(command -v tasks-axi)
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = start ] && [ -e "%s/hang-start" ]; then printf "%%s\\n" "$$" > "%s/calls.log.hang-pid"; while [ -e "%s/hang-start" ]; do sleep 0.2; done; fi\nexec "%s" "$@"\n' \
+    "$CASE_DIR" "$CASE_DIR" "$CASE_DIR" "$real" > "$FAKEBIN/tasks-axi"
+  chmod +x "$FAKEBIN/tasks-axi"
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sample "$H" 40
+  pane_for w1
+  : > "$CASE_DIR/hang-start"
+  in_case "$H" "$QUEUE" tick
+  wait_for_file "$CASE_DIR/calls.log.hang-pid"
+  crash_start "$H" w1
+  rm -f "$CASE_DIR/hang-start"
+  assert_present "$H/state/w1.meta" "the cut-off start left its provisional record"
+  assert_equals queued "$(row_state "$H" w1)" "with its backlog item still Queued"
+  tick "$H" w1
+  assert_equals failed "$(field "$H" w1 state)" "a provisional record is not taken as a start"
+  assert_contains "$(field "$H" w1 error)" "cut off before it committed" "and says so"
+  assert_equals 1 "$(starts)" "nothing is started again"
+  # 3. The run dies while its spawn goes on: no second start, and the spawn's
+  # own finish is found.
+  make_case cut-run w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sample "$H" 40
+  pane_for w1
+  : > "$CASE_DIR/calls.log.hang"
+  in_case "$H" "$QUEUE" tick
+  wait_for_file "$CASE_DIR/calls.log.hang-pid"
+  kill -9 "$(cat "$H/state/start-queue/w1.claim/pid")" 2>/dev/null || true
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "a run that died while its spawn goes on is not started again"
+  assert_present "$H/state/start-queue/w1.claim" "its claim stays while the spawn runs"
+  rm -f "$CASE_DIR/calls.log.hang"
+  wait_for_file "$H/state/w1.meta"
+  local i=0
+  while [ "$i" -lt 300 ] && [ "$(row_state "$H" w1)" != in_flight ]; do sleep 0.1; i=$((i + 1)); done
+  sleep 1
+  tick "$H" w1
+  assert_equals started "$(done_field "$H" w1 state)" "the spawn's own finish is settled as the one start"
+  assert_equals 1 "$(starts)" "once"
+  pass "a queued start cut off at its endpoint, at its provisional record, or with its run gone is never started twice"
+}
+
+# Review round 1, finding 9: a claim left by a tick that died before it
+# recorded it does not strand the entry, and a just-made tick lock is live.
+test_a_stranded_claim_is_settled_and_a_new_tick_lock_is_kept() {
+  make_case stranded w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  mkdir "$H/state/start-queue/w1.claim"
+  touch -t "$(date -v-1M +%Y%m%d%H%M.%S 2>/dev/null || date -d '-1 min' +%Y%m%d%H%M.%S)" "$H/state/start-queue/w1.claim"
+  assert_equals queued "$(field "$H" w1 state)" "the entry is queued with a claim nobody holds"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "the stranded claim is settled and the entry starts once"
+  assert_equals started "$(done_field "$H" w1 state)" "and is kept as started"
+  make_case ticklock w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  mkdir "$H/state/start-queue/.tick.lock"
+  sample "$H" 40
+  tick "$H" w1
+  assert_equals 0 "$(starts)" "a tick lock made a moment ago, before its pid, is not taken as stale"
+  assert_present "$H/state/start-queue/.tick.lock" "and is left in place"
+  pass "a stranded claim is settled before any retry, and a just-made tick lock is respected"
+}
+
+# Review round 1, finding 10: a held entry in an older home does not hold a
+# younger home's start; the review turn's holder goes first; a stuck start does
+# not hold the tick; and a queued spawn rechecks its priority.
+test_order_skips_held_waits_puts_the_turn_first_and_is_rechecked() {
+  local mate t0 out
+  make_case fair w1
+  mate="$CASE_DIR/mate"
+  make_mate "$H" "$mate" m1
+  sample "$H" 10
+  spawn_task "$mate" m1 >/dev/null
+  sleep 1
+  spawn_task "$H" w1 >/dev/null
+  in_case "$mate" "$ROOT/bin/fm-captain-hold.sh" hold m1 --reason "not today" >/dev/null 2>&1 || fail "the hold failed"
+  sample "$H" 40
+  touch "$mate/state/.last-watcher-beat"
+  tick "$mate" m1
+  assert_equals held "$(field "$mate" m1 skip)" "the older home marks its held entry skipped"
+  tick "$H" w1
+  assert_present "$H/state/w1.meta" "the younger home does not wait behind an older held entry"
+  # The turn's holder goes first in its home.
+  make_case turnfirst w1 w2
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null; sleep 1
+  spawn_task "$H" w2 >/dev/null
+  mkdir -p "$H/state/review-turns"
+  printf 'home=%s\ntask=w2\nends_at=%s\n' "$(cd "$H" && pwd -P)" "$(( $(date +%s) + 120 ))" > "$H/state/review-turns/turn"
+  sample "$H" 40
+  tick "$H" w2
+  assert_present "$H/state/w2.meta" "the review turn's holder starts first"
+  assert_absent "$H/state/w1.meta" "ahead of an older entry"
+  rm -f "$H/state/review-turns/turn"
+  # A queued spawn rechecks its priority: an older due entry goes first.
+  make_case recheck w1 w2
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null; sleep 1
+  spawn_task "$H" w2 >/dev/null
+  sample "$H" 40
+  assert_equals w1 "$(in_case "$H" "$QUEUE" ahead w2)" "the queue names the entry ahead of w2"
+  in_case "$H" "$QUEUE" ahead w1 >/dev/null && fail "nothing is ahead of the oldest entry"
+  pane_for w2
+  out=$(in_case "$H" env FM_START_QUEUE_CLAIM="w2:1" FM_START_QUEUE_REASON_FILE="$CASE_DIR/why" \
+    "$ROOT/bin/fm-spawn.sh" w2 "$CASE_DIR/project" --mode no-mistakes --yolo off 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=75" "a queued spawn whose turn was taken defers"
+  assert_contains "$out" "w1 goes before task w2" "and names what goes first"
+  assert_contains "$(cat "$CASE_DIR/why")" "priority" "as a priority wait"
+  assert_absent "$H/state/w2.meta" "starting nothing"
+  # A stuck start does not hold the tick.
+  make_case stuck w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sample "$H" 40
+  pane_for w1
+  : > "$CASE_DIR/calls.log.hang"
+  t0=$(date +%s)
+  in_case "$H" "$QUEUE" tick
+  [ $(( $(date +%s) - t0 )) -lt 10 ] || fail "the tick waited for its start"
+  rm -f "$CASE_DIR/calls.log.hang"
+  settled "$H"
+  pass "held waits are skipped across homes, the review turn's holder goes first, priority is rechecked in the spawn, and a stuck start leaves the tick free"
+}
+
+# Review round 1, finding 11: a sample time from the future is never the
+# queue's watermark, so a corrected sample is judged and starts the work.
+test_a_future_sample_time_never_holds_the_queue() {
+  make_case future w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  printf 'idle=40 secs=60 at=%s mem_free=60 mem_measure=memorystatus load1=1 cores=8 v=2\n' "$(( $(date +%s) + 86400 ))" > "$H/state/.cpu-idle"
+  tick "$H" w1
+  assert_equals 0 "$(starts)" "a far-future sample starts nothing"
+  [ "$(field "$H" w1 last_sample_at)" -le "$(date +%s)" ] || fail "the future time became the watermark"
+  sample "$H" 40
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "a corrected sample with room starts the work"
+  pass "a future sample time is never recorded as the watermark, so a corrected sample starts the work"
+}
+
+# Review round 1, findings 12 and 16: only approved, prepared work is queued, a
+# failed queue write is said plainly, and an interrupted write leaves a usable entry.
+test_only_approved_work_is_queued_and_a_failed_write_is_said() {
+  local out
+  make_case approve w1 w2
+  sample "$H" 10
+  write_brief "$H" w9
+  pane_for w9
+  out=$(in_case "$H" "$ROOT/bin/fm-spawn.sh" w9 "$CASE_DIR/project" --mode no-mistakes --yolo off 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=75" "work with no backlog item is deferred"
+  assert_contains "$out" "not in the start queue" "and is not queued"
+  assert_absent "$H/state/start-queue/w9.entry" "no entry for it"
+  in_case "$H" "$ROOT/bin/fm-captain-hold.sh" hold w2 --reason "not today" >/dev/null 2>&1 || fail "the hold failed"
+  out=$(spawn_task "$H" w2)
+  assert_contains "$out" "not in the start queue" "a held item is not queued"
+  assert_absent "$H/state/start-queue/w2.entry" "no entry for it"
+  # An interrupted write: a partial file and no entry, then the next refusal.
+  mkdir -p "$H/state/start-queue"
+  printf 'v=1\ntask=w1\nsta' > "$H/state/start-queue/w1.entry.tmp.4242"
+  spawn_task "$H" w1 >/dev/null
+  assert_equals queued "$(field "$H" w1 state)" "a refusal after an interrupted write leaves a usable entry"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "which starts once"
+  # A queue that cannot be written.
+  make_case unwritable w1
+  sample "$H" 10
+  mkdir -p "$H/state/start-queue"
+  chmod 555 "$H/state/start-queue"
+  out=$(spawn_task "$H" w1)
+  chmod 755 "$H/state/start-queue"
+  assert_contains "$out" "could not record task w1" "a failed queue write is said"
+  assert_contains "$out" "dispatch it again" "with what to do"
+  pass "only approved work is queued, a failed write is reported, and an interrupted write leaves a usable entry"
+}
+
+# A spec build for w1 whose plan is claude-opus-5-5 high, with a home whose
+# dispatch rules run that model on claude.
+plan_case() {  # <name>
+  make_case "$1" w1
+  {
+    printf "# Task\n## Captain's intent\nBuild it.\n\n## Firstmate spec\nSpec: acme/widgets#9\n\n"
+    printf '# Spec build\nThis is a spec build: keep its notes and sessions as this section says.\n\n'
+    printf '# Definition of done\nDelivery contract: mode=no-mistakes\n'
+  } > "$H/data/w1/brief.md"
+  jq -cn '{state: "open", title: "Widgets", labels: [{name: "spec"}, {name: "build"}],
+    body: "Build shape: session by session - routine: plain\nModels: plan claude-opus-5-5 high; build claude-sonnet-5-5 medium\n\n### Done when\n\n1. It works.\n"}' \
+    > "$CASE_DIR/issue.json"
+  printf '#!/usr/bin/env bash\ncat "%s/issue.json"\n' "$CASE_DIR" > "$CASE_DIR/gh"
+  chmod +x "$CASE_DIR/gh"
+  printf '{"rules":[],"default":{"harness":"codex","model":"claude-opus-5-5"}}\n' > "$H/config/crew-dispatch.json"
+  printf '{"task":"w1","status":"off"}\n' > "$H/data/w1/dispatch-resolution.json"
+}
+
+# Review round 1, findings 13, 19 and 20: a queued spec build resolves its
+# worker choice from the fresh spec at launch and records it; an unreadable
+# Models line or a model this home cannot run there fails visibly.
+test_a_queued_spec_build_launches_on_its_plan() {
+  local meta
+  plan_case plan-ok
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model claude-sonnet-5-5 --effort medium >/dev/null 2>&1
+  assert_equals queued "$(field "$H" w1 state)" "the deferred spec build is queued"
+  sleep 1; sample "$H" 40
+  FM_SPEC_SNAPSHOT_GH="$CASE_DIR/gh" tick "$H" w1
+  assert_present "$H/state/w1.meta" "it starts"
+  meta="$H/state/w1.meta"
+  assert_equals claude-opus-5-5 "$(sed -n 's/^model=//p' "$meta" | head -n 1)" "on the spec's planning model, recorded"
+  assert_equals high "$(sed -n 's/^effort=//p' "$meta" | head -n 1)" "and the planning effort, recorded"
+  grep -q 'claude-opus-5-5' "$CASE_DIR/calls.log" || fail "the worker was not launched on the planning model: $(tail -5 "$CASE_DIR/calls.log")"
+  # Only the effort differs: resolved to the plan's, never another.
+  plan_case plan-effort
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model claude-opus-5-5 --effort low >/dev/null 2>&1
+  sleep 1; sample "$H" 40
+  FM_SPEC_SNAPSHOT_GH="$CASE_DIR/gh" tick "$H" w1
+  assert_equals high "$(sed -n 's/^effort=//p' "$H/state/w1.meta" | head -n 1)" "an effort off the plan alone is resolved to the plan's"
+  # Only the model differs, and this home cannot run the plan's model there.
+  plan_case plan-model
+  printf '{"rules":[],"default":{"harness":"codex","model":"gpt-5.5"}}\n' > "$H/config/crew-dispatch.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-5.5 --effort high >/dev/null 2>&1
+  sleep 1; sample "$H" 40
+  FM_SPEC_SNAPSHOT_GH="$CASE_DIR/gh" tick "$H" w1
+  assert_equals failed "$(field "$H" w1 state)" "a model off the plan alone that cannot be resolved fails"
+  assert_contains "$(field "$H" w1 error)" "do not run claude-opus-5-5 on codex" "naming the missing fact"
+  assert_contains "$(cat "$H/state/.wake-queue")" "queued-start w1 failed: error: task w1 was not launched: worker choice gpt-5.5" \
+    "and the owning firstmate is told it"
+  assert_contains "$(cat "$H/state/.wake-queue")" "do not run claude-opus-5-5 on codex" "with the specific missing fact"
+  assert_equals 0 "$(starts)" "nothing starts"
+  # A Models line that cannot be read.
+  plan_case plan-unreadable
+  jq -cn '{state: "open", title: "Widgets", labels: [{name: "spec"}, {name: "build"}], body: "Build shape: session by session\n\n### Done when\n\n1. It works.\n"}' > "$CASE_DIR/issue.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model claude-opus-5-5 --effort high >/dev/null 2>&1
+  sleep 1; sample "$H" 40
+  FM_SPEC_SNAPSHOT_GH="$CASE_DIR/gh" tick "$H" w1
+  assert_equals failed "$(field "$H" w1 state)" "an unreadable Models line fails rather than starting on a guess"
+  assert_equals 0 "$(starts)" "nothing starts"
+  pass "a queued spec build resolves its worker choice from the fresh spec and records it; what cannot be resolved fails visibly"
+}
+
+# Quick-check gaps, item 3 (review round 1, findings 17, 18 and 21): the
+# watcher passes over an ineligible entry to the next eligible one within 30 s
+# and wakes no model while it waits; room and holds that change while a start
+# waits for the lane admission lock are judged again under it.
+hold_lane_lock() {  # <root-home> <release-file>
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$1/state/.lane-admission.lock" || exit 1
+    : > "$1/state/.lane-admission.lock.held"
+    while [ ! -e "$2" ]; do sleep 0.2; done; fm_lock_release "$1/state/.lane-admission.lock" ) >/dev/null 2>&1 &
+}
+
+test_the_watcher_skips_to_the_next_eligible_entry_and_rechecks_under_the_lock() {
+  local i t0 t1
+  make_case skipnext w1 w2
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null; sleep 1
+  spawn_task "$H" w2 >/dev/null
+  in_case "$H" "$ROOT/bin/fm-captain-hold.sh" hold w1 --reason "not today" >/dev/null 2>&1 || fail "the hold failed"
+  : > "$H/state/.wake-queue"
+  pane_for w2
+  touch "$H/config/quiet-empty-recovery"
+  fm_test_track_watcher_state "$H/state"
+  in_case "$H" env FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_LANE_CAPACITY_PUBLISH_INTERVAL=999999 "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1 &
+  sleep 3
+  for i in 1 2 3; do sample "$H" 10; sleep 2; done
+  assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start" "waiting on a full Mac wakes no model"
+  sample "$H" 40
+  t0=$(date +%s)
+  i=0
+  while [ "$i" -lt 400 ] && [ ! -f "$H/state/w2.meta" ]; do sleep 0.1; i=$((i + 1)); done
+  t1=$(date +%s)
+  settled "$H"
+  in_case "$H" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  assert_present "$H/state/w2.meta" "the watcher passes over the held entry to the next eligible one"
+  [ $((t1 - t0)) -le 30 ] || fail "the next eligible entry started $((t1 - t0)) s after the fresh sample"
+  assert_absent "$H/state/w1.meta" "the held entry does not start"
+  assert_equals held "$(field "$H" w1 skip)" "and is marked skipped"
+  # The Mac fills while a start waits for the lock: it is judged again under it.
+  make_case lockroom w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sleep 1; sample "$H" 40
+  pane_for w1
+  hold_lane_lock "$H" "$CASE_DIR/release"
+  wait_for_file "$H/state/.lane-admission.lock.held"
+  in_case "$H" "$QUEUE" tick
+  sleep 2
+  sample "$H" 10
+  : > "$CASE_DIR/release"
+  settled "$H"
+  assert_equals 0 "$(starts)" "a Mac that filled while the start waited starts nothing"
+  assert_equals full "$(field "$H" w1 reason_kind)" "and the entry waits on room again"
+  # A hold placed while a start waits for the lock is judged under it too.
+  make_case lockhold w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sleep 1; sample "$H" 40
+  pane_for w1
+  hold_lane_lock "$H" "$CASE_DIR/release"
+  wait_for_file "$H/state/.lane-admission.lock.held"
+  in_case "$H" "$QUEUE" tick
+  sleep 2
+  in_case "$H" "$ROOT/bin/fm-captain-hold.sh" hold w1 --reason "not today" >/dev/null 2>&1 || fail "the hold failed"
+  : > "$CASE_DIR/release"
+  settled "$H"
+  assert_equals 0 "$(starts)" "a hold placed while the start waited starts nothing"
+  assert_equals queued "$(field "$H" w1 state)" "the entry waits again"
+  assert_equals held "$(field "$H" w1 skip)" "skipped as held, not failed"
+  pass "the watcher passes over an ineligible entry within 30 s and wakes no model while waiting; room and holds are judged again under the lock"
+}
+
 fm_test_run \
   test_a_full_mac_leaves_one_entry_and_tries_once_per_sample \
   test_fresh_room_starts_it_once_within_30_seconds \
@@ -683,4 +1064,11 @@ fm_test_run \
   test_home_and_project_limits_are_apart_from_room \
   test_a_busy_project_lock_is_waited_out_not_failed \
   test_the_review_turn_holder_is_tried_at_once \
-  test_a_started_task_is_not_queued_again
+  test_a_started_task_is_not_queued_again \
+  test_a_start_cut_off_at_each_boundary_is_never_doubled \
+  test_a_stranded_claim_is_settled_and_a_new_tick_lock_is_kept \
+  test_order_skips_held_waits_puts_the_turn_first_and_is_rechecked \
+  test_a_future_sample_time_never_holds_the_queue \
+  test_only_approved_work_is_queued_and_a_failed_write_is_said \
+  test_a_queued_spec_build_launches_on_its_plan \
+  test_the_watcher_skips_to_the_next_eligible_entry_and_rechecks_under_the_lock

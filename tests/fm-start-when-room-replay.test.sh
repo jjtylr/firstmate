@@ -155,6 +155,7 @@ SH
   cat > "$FAKEBIN/top" <<'SH'
 #!/usr/bin/env bash
 echo "run $(date +%s)" >> "$FM_FAKE_CASE/top.runs"
+printf 'CPU usage: 1.0%% user, 1.0%% sys, 98.0%% idle\n'
 printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "$(cat "$FM_FAKE_CASE/idle")"
 SH
   chmod +x "$FAKEBIN"/* "$C/gh"
@@ -281,7 +282,8 @@ setup() {
   mkdir -p "$C"
   make_fakes
   fm_git_init_commit "$C/project" >/dev/null
-  fm_git_add_origin "$C/project" "$C/project.origin.git" >/dev/null
+  # The project's origin is the repository the reservations name.
+  fm_git_add_origin "$C/project" "$C/acme/tool.git" >/dev/null
   make_home "$R"
   make_home "$T"
   printf 'on\n' > "$R/config/review-turns"
@@ -382,17 +384,20 @@ test_the_whole_path_starts_each_valid_build_once() {
   for task in lb b1 b2; do
     assert_equals 0 "$(starts_of "$task")" "$task does not start in the review's opening"
   done
-  # Recovery: room comes back for good, with a retry script racing the queue
-  # again for the two builds.
-  start_retry
+  # Recovery: room comes back for good. The retry script stays retired, so
+  # only the queue can start the two builds.
   rm -f "$C/close-on-start"
   printf '80.0\n' > "$C/idle"
   wait_for 1200 test -f "$R/state/lb.meta" -a -f "$R/state/b1.meta" \
     || fail "the builds did not start on recovery: $(dump)"
-  at_room=$(done_entry "$R" lb room_seen_at)
-  [ -n "$at_room" ] || at_room=$(done_entry "$R" b1 room_seen_at)
-  sleep 12
-  stop_retry
+  # A repeated receipt (b1's delivery again, as a crash or a second forward
+  # would leave it) neither queues nor starts the build again.
+  jq -cS --arg s "$SPEC_1" '.reservations[$s].record' "$T/state/moves.json" \
+    > "$R/state/move-inbox/$(jq -r --arg s "$SPEC_1" '.reservations[$s].record.tracker_key' "$T/state/moves.json")--acme-widgets-11--$(jq -r --arg s "$SPEC_1" '.reservations[$s].seq' "$T/state/moves.json").json"
+  wait_for 300 sh -c "! ls '$R/state/move-inbox/'*.json >/dev/null 2>&1" || fail "the repeated delivery was not taken"
+  sleep 5
+  assert_equals 1 "$(starts_of b1)" "a repeated receipt does not start b1 again"
+  assert_absent "$R/state/start-queue/b1.entry" "nor queue it again"
   unsupervise "$R" root
   unsupervise "$T" mate
   wait_for 600 sh -c "! grep -qx 'state=starting' '$R/state/start-queue/'*.entry" \
@@ -422,16 +427,21 @@ test_the_whole_path_starts_each_valid_build_once() {
   for task in lb b1; do
     proof "# $task: blocked on a full Mac $(done_entry "$R" "$task" blocked_full_s) s, on an unknown reading $(done_entry "$R" "$task" blocked_unknown_s) s, on anything else $(done_entry "$R" "$task" blocked_other_s) s"
   done
-  if [ -n "$at_room" ]; then
-    for task in lb b1; do
-      n=$(sed -n "s/^fm-$task //p" "$C/starts.log")
-      proof "# fresh room to start, $task: $((n - at_room)) s"
-      [ $((n - at_room)) -le 30 ] || [ -z "$(done_entry "$R" "$task" room_seen_at)" ] \
-        || fail "$task started $((n - at_room)) s after the fresh sample, more than 30 s"
-    done
-  else
-    proof "# fresh room to start: both builds were started by the retry script, not the queue"
-  fi
+  # Each build was started by the queue (its entry kept as started), within
+  # 30 s of the fresh sample its own start judged under the lock, and its
+  # time truly blocked runs from its first full verdict to that sample.
+  for task in lb b1; do
+    assert_equals started "$(done_entry "$R" "$task" state)" "$task was started by the queue"
+    at_room=$(done_entry "$R" "$task" room_seen_at)
+    first_full=$(done_entry "$R" "$task" first_full_at)
+    n=$(sed -n "s/^fm-$task //p" "$C/starts.log")
+    [ -n "$at_room" ] && [ -n "$n" ] || fail "$task has no sample or start time to measure: $(dump)"
+    [ -n "$first_full" ] || fail "$task has no first full verdict recorded"
+    proof "# $task: truly blocked for room $((at_room - first_full)) s (first full verdict to the fresh sample its start judged); fresh room to start $((n - at_room)) s"
+    [ $((n - at_room)) -le 30 ] || fail "$task started $((n - at_room)) s after the fresh sample, more than 30 s"
+  done
+  [ "$(done_entry "$R" lb room_seen_at)" != "" ] && [ "$(done_entry "$R" b1 room_seen_at)" != "" ] \
+    || fail "a build has no sample of its own"
   assert_not_contains "$(cat "$C/wakes-root.log" "$C/wakes-mate.log" 2>/dev/null)" "queued-start lb failed" "no false failure"
   assert_not_contains "$(cat "$C/wakes-root.log" "$C/wakes-mate.log" 2>/dev/null)" "queued-start b1 failed" "no false failure"
   pass "one local and two reserved builds start once each through release, refusal, restart, a review's opening and recovery"
@@ -461,6 +471,26 @@ test_the_version_before_reads_the_records_and_versions_mix() {
   jq -e '.reservations | length == 2' "$T/state/moves.json" >/dev/null || fail "the rewrite lost the reservations"
   jq -e '(.accepts | length == 2) and (.receipts | length == 2)' "$R/state/moves.json" >/dev/null \
     || fail "the rewrite lost the acceptances or receipts"
+  # Review round 1, finding 5: the version before cannot start a reserved
+  # build in either home, nor take a new model or account move for it, while
+  # the reservation is live; this version ignores the interlock it reads.
+  out=$(in_case "$T" "$old/bin/fm-moves.sh" launch "$SPEC_1" claude claude-sonnet-5-5 '' 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "the version before refuses to build a reserved spec in its tracking home, Resume or not"
+  out=$(in_case "$R" "$old/bin/fm-moves.sh" launch "$SPEC_1" claude claude-sonnet-5-5 '' 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "the version before refuses to hand-start a reserved spec in its building home"
+  out=$(in_case "$R" "$old/bin/fm-moves.sh" launch "$SPEC_1" codex gpt-5.5 '' 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=1" "on any harness"
+  assert_contains "$(in_case "$T" "$old/bin/fm-moves.sh" record mv-old-a account "$SPEC_1" --value claude-account-2 2>&1)" "refused" \
+    "the version before refuses a new account move for a reserved spec"
+  assert_contains "$(in_case "$T" "$old/bin/fm-moves.sh" record mv-old-m model "$SPEC_1" --value claude-opus-5-5 2>&1)" "refused" \
+    "and a new model move"
+  write_brief "$R" b9 "$SPEC_1"
+  tasks-axi add b9 "item for b9" --kind ship --file "$R/data/backlog.md" >/dev/null
+  out=$(in_case "$R" "$old/bin/fm-spawn.sh" b9 "$C/project" --mode no-mistakes --yolo off --harness claude \
+    --dispatch-override replay 2>&1; echo "rc=$?")
+  assert_contains "$out" "moves for $SPEC_1 cannot apply" "the version before's spawn is stopped by the interlock, not by anything else"
+  assert_contains "$out" "rc=1" "the version before's own spawn of a reserved spec refuses"
+  assert_absent "$R/state/b9.meta" "and starts nothing"
   printf 'idle=30.5 secs=60 at=%s mem_free=60 mem_measure=memorystatus load1=1 cores=8 v=2\n' "$(date +%s)" > "$R/state/.cpu-idle"
   in_case "$R" "$old/bin/fm-capacity.sh" --spawn-gate >/dev/null 2>&1 || fail "the version before refuses room on the new sample line"
   in_case "$R" "$ROOT/bin/fm-capacity.sh" --spawn-gate >/dev/null 2>&1 || fail "this version refuses the same sample"
@@ -498,7 +528,13 @@ test_the_version_before_reads_the_records_and_versions_mix() {
   out=$(moves "$R" launch acme/widgets#14 claude claude-sonnet-5-5 '' --task b4 2>&1; echo "rc=$?")
   assert_contains "$out" "rc=75" "a tracking home of the version before sends nothing, so the build waits"
   assert_contains "$out" "no receipt" "and says what it waits for"
-  pass "the version before reads, rewrites and runs beside every new record, and mixed versions never start a build unproven"
+  # Retiring the reservation (on this version) releases the interlock, so a
+  # rollback after it builds the spec in the ordinary way.
+  moves "$R" unaccept "$SPEC_1" >/dev/null || fail "unaccept failed"
+  moves "$T" unreserve "$SPEC_1" >/dev/null || fail "unreserve failed"
+  out=$(in_case "$R" "$old/bin/fm-moves.sh" launch "$SPEC_1" claude claude-sonnet-5-5 '' 2>&1; echo "rc=$?")
+  assert_contains "$out" "rc=0" "once the reservation is retired the version before launches the spec as before: $out"
+  pass "the version before reads, rewrites and runs beside every new record, refuses every reserved build while its reservation is live, and mixed versions never start a build unproven"
 }
 
 fm_test_run \

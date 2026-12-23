@@ -588,11 +588,11 @@ CFG
     "the sample must carry the same minute's memory, load and cores"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 0 "$rc" "an idle host admits although load is over the core count: $out"
-  write_sample "$home" 'idle=12.5 secs=60' 'mem_free=60 load1=30'
+  write_sample "$home" 'idle=12.5 secs=60' 'mem_free=60 mem_measure=memorystatus load1=30'
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "a busy reading"
   assert_contains "$out" 'cpu-idle: 12.5% of processors idle over 60s, under min-cpu-idle 25' "the deferral must give the reading"
-  printf 'idle=90 secs=60 at=%s mem_free=60 load1=30 v=2\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
+  printf 'idle=90 secs=60 at=%s mem_free=60 mem_measure=memorystatus load1=30 v=2\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "an old reading"
   assert_contains "$out" 'unknown: room sample stale 600s (limit 180s)' "an old reading must not count"
@@ -627,6 +627,8 @@ make_top() {
 echo run >> "$1/top.runs"
 [ ! -f "$1/top.sleep" ] || sleep "\$(cat "$1/top.sleep")"
 v=\$(cat "$1/idle")
+# top -l 2 prints the share since boot first, then the window's.
+printf 'CPU usage: 1.0%% user, 1.0%% sys, 98.0%% idle\n'
 printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$v"
 SH
   chmod +x "$1/top"
@@ -730,6 +732,50 @@ test_room_limits_either_side() {
 
 # Unknown is not full: a missing, stale, future, malformed, or out-of-range
 # reading defers as unknown with its reason and starts one sampler.
+# Review round 1, finding 4: only a processor window that finished gives a
+# sample. top's first reading is the share since boot, so a run cut off, failed
+# or short of its second reading leaves no sample, and the start stays unknown.
+test_room_sample_needs_a_finished_window() {
+  local home fakebin rc out
+  home=$(make_home room-window 1 0)
+  room_config "$home"
+  fakebin=$(make_probes "$TMP_ROOT/p-room-window" 1.00 50 8 20971520)
+  window() {  # <body of the stand-in top after its first reading>
+    printf '#!/usr/bin/env bash\nprintf "CPU usage: 1.0%%%% user, 1.0%%%% sys, 98.0%%%% idle\\n"\n%s\n' "$1" > "$fakebin/top"
+    chmod +x "$fakebin/top"
+    rm -f "$home/state/.cpu-idle"
+    PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 FM_CPU_IDLE_SAMPLE_GRACE=1 "$CAPACITY" --sample-cpu
+  }
+  window 'sleep 30; printf "CPU usage: 10.0%% user, 5.0%% sys, 60.0%% idle\\n"'
+  assert_absent "$home/state/.cpu-idle" "a window cut off after its first reading leaves no sample"
+  rc=0; out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+  expect_code 75 "$rc" "and the start stays unknown"
+  assert_contains "$out" 'unknown: room sample missing' "with the reason"
+  window 'exit 0'
+  assert_absent "$home/state/.cpu-idle" "a run that ends after one reading leaves no sample"
+  window 'printf "CPU usage: 10.0%% user, 5.0%% sys, 60.0%% idle\\n"; exit 1'
+  assert_absent "$home/state/.cpu-idle" "a run that fails leaves no sample"
+  window 'printf "CPU usage: 10.0%% user, 5.0%% sys, 60.0%% idle\\n"'
+  assert_contains "$(cat "$home/state/.cpu-idle" 2>/dev/null)" 'idle=60.0 secs=1 ' "a finished window keeps its second reading, not the first"
+  pkill -f "$fakebin/top" 2>/dev/null
+  pass "a processor window that is cut off, fails or lacks its second reading gives no sample"
+}
+
+# Review round 1, finding 14: a fixed cap without min-cpu-idle publishes no
+# room member, so its document is what the version before printed.
+test_fixed_cap_document_has_no_room() {
+  local home fakebin
+  home=$(make_home fixed-no-room 1 0)
+  printf '14\nmin-avail-gb 4\nmax-load1 24\n' > "$home/config/lane-capacity"
+  fakebin=$(make_probes "$TMP_ROOT/p-fixed-no-room" 1.00 50 8 20971520)
+  assert_equals false "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq 'has("room")')" \
+    "a fixed cap without min-cpu-idle has no room member"
+  room_config "$home"
+  assert_equals true "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq 'has("room")')" \
+    "with min-cpu-idle it has one"
+  pass "the room member appears only with min-cpu-idle"
+}
+
 test_room_unknown_readings() {
   local home fakebin rc out now
   home=$(make_home room-unknown 1 0)
@@ -754,6 +800,14 @@ test_room_unknown_readings() {
   unknown "idle=50 secs=60 at=$now mem_free=x load1=1 v=2" 'unknown: memory free invalid'
   unknown "idle=50 secs=60 at=$now mem_free=50 v=2" 'unknown: load missing'
   unknown "idle=50 secs=60 at=$now mem_free=50 load1=-3 v=2" 'unknown: load invalid'
+  # Review round 1, finding 11: any future time, a missing or garbled window,
+  # and memory without its measure are invalid, however good the numbers look.
+  unknown "idle=50 secs=60 at=$((now + 3)) mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: room sample invalid'
+  unknown "idle=50 at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
+  unknown "idle=50 secs=x at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
+  unknown "idle=50 secs=0 at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
+  unknown "idle=50 secs=60 at=$now mem_free=50 load1=1 v=2" 'unknown: memory free invalid'
+  unknown "idle=50 secs=60 at=$now mem_free=50 mem_measure=guess load1=1 v=2" 'unknown: memory free invalid'
   # An old sample line (before this version) has no memory or load.
   unknown "idle=50 secs=60 at=$now" 'unknown: memory free missing'
   assert_not_contains "$out" 'full' "an unknown reading must not be called full"
@@ -912,6 +966,8 @@ test_limits_and_admit
 test_cpu_idle_start_limit
 test_room_sample_is_shared_by_local_homes
 test_room_limits_either_side
+test_room_sample_needs_a_finished_window
+test_fixed_cap_document_has_no_room
 test_room_unknown_readings
 test_room_keeps_every_other_check
 test_room_reads_no_monitor

@@ -188,6 +188,13 @@ finish_started() {  # <task> <now> [room_seen_at]
   find "$Q/done" -name '*.entry' -mtime +"$DONE_KEEP_DAYS" -delete 2>/dev/null || true
 }
 
+# The first time the entry was refused because the Mac was full: kept once set.
+first_full() {  # <entry-file> <reason-kind> <now>
+  local cur
+  cur=$(get "$1" first_full_at)
+  if is_uint "$cur"; then printf '%s' "$cur"; elif [ "$2" = full ]; then printf '%s' "$3"; fi
+}
+
 # ---- note and started ------------------------------------------------------
 
 cmd_note() {
@@ -195,7 +202,7 @@ cmd_note() {
   [ "$#" -ge 4 ] && [ "$4" = -- ] || { usage >&2; exit 2; }
   shift 4
   valid_task "$task" || die "note needs a task id, got: $task"
-  case "$kind" in full|unknown|lanes|project|lock|turn) ;; *) die "not a capacity reason: $kind" ;; esac
+  case "$kind" in full|unknown|lanes|project|lock|turn|choice|priority) ;; *) die "not a capacity reason: $kind" ;; esac
   if [ -n "${FM_START_QUEUE_CLAIM:-}" ]; then
     [ -z "${FM_START_QUEUE_REASON_FILE:-}" ] || printf '%s\t%s\n' "$kind" "${reason//$'\n'/ }" > "$FM_START_QUEUE_REASON_FILE"
     return 0
@@ -214,11 +221,13 @@ cmd_note() {
     acc=$(account "$f" "$now")
     tries=$(get "$f" tries); is_uint "$tries" || tries=0
     with "$f" "${acc% *}" "${acc#* }" since_at "$now" reason_kind "$kind" reason "$reason" argv "$argv" \
-      last_try_at "$now" tries "$((tries + 1))" state queued spec "$spec" || die "could not update $f"
+      last_try_at "$now" tries "$((tries + 1))" state queued spec "$spec" \
+      first_full_at "$(first_full "$f" "$kind" "$now")" || die "could not update $f"
     first=$(get "$f" first_refused_at)
   else
-    printf 'v=1\ntask=%s\nhome=%s\nspec=%s\nargv=%s\nstate=queued\nreason_kind=%s\nreason=%s\nfirst_refused_at=%s\nlast_try_at=%s\nlast_sample_at=%s\nsince_at=%s\ntries=1\nblocked_full_s=0\nblocked_unknown_s=0\nblocked_other_s=0\n' \
-      "$task" "$(phys "$FM_HOME")" "$spec" "$argv" "$kind" "${reason//$'\n'/ }" "$now" "$now" "$(sample_at)" "$now" | put "$f" \
+    printf 'v=1\ntask=%s\nhome=%s\nspec=%s\nargv=%s\nstate=queued\nreason_kind=%s\nreason=%s\nfirst_refused_at=%s\nlast_try_at=%s\nlast_sample_at=%s\nsince_at=%s\ntries=1\nblocked_full_s=0\nblocked_unknown_s=0\nblocked_other_s=0\nfirst_full_at=%s\n' \
+      "$task" "$(phys "$FM_HOME")" "$spec" "$argv" "$kind" "${reason//$'\n'/ }" "$now" "$now" "$(sample_at)" "$now" \
+      "$([ "$kind" = full ] && printf '%s' "$now")" | put "$f" \
       || die "could not write $f"
     first=$now
   fi
@@ -257,10 +266,20 @@ sample_line() {
   { IFS= read -r line < "$root/state/.cpu-idle"; } 2>/dev/null || true
   printf '%s\n' "$line"
 }
+# The sample's time, only when it can be a watermark: a line with its window
+# and a time not in the future. Anything else is 0, so a far-future or garbled
+# stamp is never recorded as last_sample_at and never stops the sampler from
+# being started (bin/fm-capacity.sh judges the same line unknown).
 sample_at() {
-  local at
-  at=$(sample_line | tr ' ' '\n' | sed -n 's/^at=//p' | head -n 1)
-  is_uint "$at" && printf '%s\n' "$at" || printf '0\n'
+  local line at secs
+  line=$(sample_line)
+  at=$(printf '%s\n' "$line" | tr ' ' '\n' | sed -n 's/^at=//p' | head -n 1)
+  secs=$(printf '%s\n' "$line" | tr ' ' '\n' | sed -n 's/^secs=//p' | head -n 1)
+  if is_uint "$at" && is_uint "$secs" && [ "$secs" -gt 0 ] && [ "$at" -le "$(date +%s)" ]; then
+    printf '%s\n' "$at"
+  else
+    printf '0\n'
+  fi
 }
 
 # The backlog row of <task> as "state held blocked", "none" when this home has
@@ -290,36 +309,73 @@ row_of() {  # <task>
   fi
 }
 
-# An entry left `starting` by a claim whose process is gone.
+# Whether a claim's tick or spawn is still running: either process alive, or
+# a claim made under 10 seconds ago whose tick has not yet written its pid.
+claim_live() {  # <task>
+  local c="$Q/$1.claim" p m
+  [ -d "$c" ] || return 1
+  for p in "$(cat "$c/pid" 2>/dev/null)" "$(cat "$c/spawn-pid" 2>/dev/null)"; do
+    is_uint "$p" && kill -0 "$p" 2>/dev/null && return 0
+  done
+  if [ ! -e "$c/pid" ] && [ ! -e "$c/spawn-pid" ]; then
+    m=$(mtime "$c"); [ $(( $(date +%s) - m )) -lt 10 ] && return 0
+  fi
+  return 1
+}
+
+# An entry whose start was cut off: left `starting`, or left `queued` with a
+# claim (a tick that died between claiming and recording it). Settled before
+# any retry, from the facts the spawn leaves at each step:
+# - a task record no older than the claim with its backlog item In flight (or
+#   no backlog) is the start, committed: started;
+# - no newer record, no `stage` in the claim (the spawn writes it before it
+#   creates any endpoint, local copy or record) and a Queued or absent backlog
+#   item: nothing was made, so it is queued again;
+# - anything else (a record whose item is not In flight, which the spawn
+#   publishes before it commits; or a stage with no committed record, so an
+#   endpoint or local copy may exist) fails as "start uncertain" with what was
+#   found, and is never retried blind.
 reconcile() {  # <entry-file> <now>
-  local f=$1 now=$2 task pid at row meta_m
+  local f=$1 now=$2 task pid at row meta_new=0 stage c why
   task=$(get "$f" task)
+  c="$Q/$task.claim"
   pid=$(get "$f" claim_pid)
   if is_uint "$pid" && kill -0 "$pid" 2>/dev/null; then return 0; fi
-  at=$(get "$f" claim_at); is_uint "$at" || at=0
-  if [ -f "$STATE/$task.meta" ]; then
-    meta_m=$(mtime "$STATE/$task.meta")
-    if [ "$meta_m" -ge "$at" ]; then
-      finish_started "$task" "$now" "$(get "$f" room_seen_at)"
-      tell "$task" "started:$at" "started (its start was confirmed after the queue's own process ended); confirm the worker is processing its instructions"
-      return 0
-    fi
+  if [ -d "$c" ]; then
+    ! claim_live "$task" || return 0
+  elif [ "$(get "$f" state)" != starting ]; then
+    return 0
   fi
+  at=$(get "$f" claim_at)
+  if [ "$(get "$f" state)" != starting ] || ! is_uint "$at"; then at=$(mtime "$c"); fi
+  is_uint "$at" || at=0
+  stage=$(cat "$c/stage" 2>/dev/null) || stage=
+  [ ! -f "$STATE/$task.meta" ] || [ "$(mtime "$STATE/$task.meta")" -lt "$at" ] || meta_new=1
   row=$(row_of "$task")
-  case "$row" in
-    none|"queued "*)
-      if [ ! -f "$STATE/$task.meta" ]; then
-        with "$f" state queued claim_pid '' reason "its start was interrupted before it launched anything; it is tried again" \
+  if [ "$meta_new" = 1 ]; then
+    case "$row" in
+      none|"in_flight "*)
+        finish_started "$task" "$now" "$(get "$f" room_seen_at)"
+        tell "$task" "started:$at" "started (its start was confirmed after the queue's own process ended); confirm the worker is processing its instructions"
+        return 0 ;;
+    esac
+    why="start uncertain: a task record was published but its backlog item reads '$row', so the start was cut off before it committed"
+  elif [ -z "$stage" ]; then
+    case "$row" in
+      none|"queued "*)
+        with "$f" state queued claim_pid '' reason "its start was interrupted before it created anything; it is tried again" \
           || return 1
-        rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
-        return 0
-      fi
-      ;;
-  esac
-  with "$f" state failed claim_pid '' error "start uncertain: backlog item reads '$row'$([ -f "$STATE/$task.meta" ] && printf ', and an older task record exists' || printf ' with no task record')" \
-    || return 1
-  rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
-  tell "$task" "uncertain:$at" "failed: $(get "$f" error); check its endpoint and local copy before dispatching it again"
+        rm -rf "$c"
+        return 0 ;;
+    esac
+    why="start uncertain: backlog item reads '$row'$([ -f "$STATE/$task.meta" ] && printf ', and an older task record exists' || printf ' with no task record')"
+  else
+    why="start uncertain: the start was cut off after it began creating its endpoint and local copy (${stage%% *}), with $([ -f "$STATE/$task.meta" ] && printf 'only an older task record' || printf 'no task record') and backlog item '$row'"
+  fi
+  with "$f" state failed claim_pid '' error "$why" || return 1
+  rm -rf "$c"
+  index_drop "$task"
+  tell "$task" "uncertain:$at" "failed: $why; check its endpoint and local copy before dispatching it again"
 }
 
 # The queued entries in the order they are tried: open Sooners first (per
@@ -358,8 +414,8 @@ ordered() {
 }
 
 # Whether an older room wait is queued in another local home that is alive.
-yields_to_older() {  # <task> <first_refused_at>
-  local dir me f first home task beat now
+yields_to_older() {  # <task> <first_refused_at> <sample-at>
+  local dir me f first home task beat now e last
   dir=$(index_dir) || return 1
   [ -d "$dir" ] || return 1
   me=$(home_key "$(phys "$FM_HOME")")
@@ -371,8 +427,14 @@ yields_to_older() {  # <task> <first_refused_at>
     is_uint "$first" && [ "$first" -lt "$2" ] || continue
     task=${f##*--}
     [ -f "$home/state/start-queue/$task.entry" ] || { rm -f "$f"; continue; }
-    [ "$(get "$home/state/start-queue/$task.entry" state)" = queued ] || continue
-    case "$(get "$home/state/start-queue/$task.entry" reason_kind)" in full|unknown) ;; *) continue ;; esac
+    e="$home/state/start-queue/$task.entry"
+    [ "$(get "$e" state)" = queued ] || continue
+    case "$(get "$e" reason_kind)" in full|unknown) ;; *) continue ;; esac
+    # One its home skipped (held, blocked or unreadable) is not ahead, and one
+    # already tried on this sample has had its turn.
+    [ -z "$(get "$e" skip)" ] || continue
+    last=$(get "$e" last_sample_at); is_uint "$last" && [ "$last" -le "$now" ] || last=0
+    [ "${3:-0}" -gt "$last" ] || continue
     [ -e "$home/state/.last-watcher-beat" ] || continue
     beat=$(mtime "$home/state/.last-watcher-beat")
     [ $((now - beat)) -le 45 ] && return 0
@@ -380,30 +442,66 @@ yields_to_older() {  # <task> <first_refused_at>
   return 1
 }
 
-# Run one claimed entry's spawn; record the outcome.
+# Claim one entry and start its run detached, so a slow or stuck spawn never
+# holds the tick (and the home's other entries) for its whole bound. The claim
+# carries the tick's pid from its first moment and the run's once it exists; a
+# claim already there is live (another starter) or cut off, which reconcile
+# settles.
+RUN_PID=
 try_start() {  # <entry-file> <sample-at>
-  local f=$1 sat=$2 task argv_json rc=0 why_file err_file pid now kind reason acc err
+  local f=$1 sat=$2 task now
+  task=$(get "$f" task)
+  [ "$(get "$f" argv)" != '[]' ] && [ -n "$(get "$f" argv)" ] || {
+    with "$f" state failed error "the recorded spawn arguments are empty"; index_drop "$task"
+    tell "$task" "argv" "failed: its recorded spawn arguments are empty"; return 0; }
+  if ! mkdir "$Q/$task.claim" 2>/dev/null; then
+    reconcile "$f" "$(date +%s)"
+    return 0
+  fi
+  printf '%s\n' "$$" > "$Q/$task.claim/pid" || { rm -rf "$Q/$task.claim"; return 1; }
+  now=$(date +%s)
+  with "$f" state starting claim_at "$now" last_try_at "$now" last_sample_at "$sat" room_seen_at "$sat" skip '' \
+    || { rm -rf "$Q/$task.claim"; return 1; }
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    nohup "$SCRIPT_DIR/fm-start-queue.sh" run "$task" "$sat" </dev/null >/dev/null 2>&1 &
+  RUN_PID=$!
+  printf '%s\n' "$RUN_PID" > "$Q/$task.claim/pid"
+}
+
+# The run of one claimed entry: its spawn, then the outcome.
+cmd_run() {  # <task> <sample-at>
+  local task=${1:-} sat=${2:-0} f
+  valid_task "$task" || { usage >&2; exit 2; }
+  f="$Q/$task.entry"
+  [ -f "$f" ] && [ -d "$Q/$task.claim" ] && [ "$(get "$f" state)" = starting ] || exit 0
+  printf '%s\n' "$$" > "$Q/$task.claim/pid"
+  run_start "$f" "$sat"
+}
+
+run_start() {  # <entry-file> <sample-at>
+  local f=$1 sat=$2 task argv_json rc=0 why_file err_file pid now kind reason acc err room
   local -a argv=()
   task=$(get "$f" task)
   argv_json=$(get "$f" argv)
   while IFS= read -r a; do argv+=("$a"); done < <(printf '%s' "$argv_json" | jq -r '.[]')
-  [ "${#argv[@]}" -gt 0 ] || { with "$f" state failed error "the recorded spawn arguments are empty"; tell "$task" "argv" "failed: its recorded spawn arguments are empty"; return 0; }
-  mkdir "$Q/$task.claim" 2>/dev/null || return 0
-  now=$(date +%s)
-  why_file=$(mktemp "${TMPDIR:-/tmp}/fm-start-queue-why.XXXXXX") || { rmdir "$Q/$task.claim"; return 1; }
-  err_file=$(mktemp "${TMPDIR:-/tmp}/fm-start-queue-err.XXXXXX") || { rm -f "$why_file"; rmdir "$Q/$task.claim"; return 1; }
-  with "$f" state starting claim_at "$now" last_try_at "$now" last_sample_at "$sat" room_seen_at "$sat" || return 1
+  now=$(get "$f" claim_at)
+  why_file=$(mktemp "${TMPDIR:-/tmp}/fm-start-queue-why.XXXXXX") || return 1
+  err_file=$(mktemp "${TMPDIR:-/tmp}/fm-start-queue-err.XXXXXX") || { rm -f "$why_file"; return 1; }
   FM_START_QUEUE_CLAIM="$task:$now" FM_START_QUEUE_REASON_FILE=$why_file FM_HOME=$FM_HOME \
     FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
     fm_run_timed "$SPAWN_SECS" "$SCRIPT_DIR/fm-spawn.sh" "${argv[@]}" </dev/null >/dev/null 2>"$err_file" &
   pid=$!
-  printf '%s\n' "$pid" > "$Q/$task.claim/pid"
+  printf '%s\n' "$pid" > "$Q/$task.claim/spawn-pid"
   with "$f" claim_pid "$pid" || true
   wait "$pid" || rc=$?
   now=$(date +%s)
   case "$rc" in
     0)
-      finish_started "$task" "$now" "$sat"
+      # The sample the spawn itself judged under the lane admission lock, when
+      # it noted one; else the one this try was made on.
+      room=$(cat "$Q/$task.claim/room-at" 2>/dev/null) || room=
+      is_uint "$room" || room=$sat
+      finish_started "$task" "$now" "$room"
       tell "$task" "started:$now" "started from the start queue; confirm the worker is processing its instructions"
       ;;
     75)
@@ -411,7 +509,7 @@ try_start() {  # <entry-file> <sample-at>
       [ -n "$kind" ] || { kind=other; reason=$(grep -m 1 '^deferred:' "$err_file" | cut -c1-400); }
       acc=$(account "$f" "$now")
       with "$f" "${acc% *}" "${acc#* }" since_at "$now" state queued claim_pid '' reason_kind "$kind" reason "$reason" \
-        tries "$(( $(get "$f" tries) + 1 ))" || true
+        tries "$(( $(get "$f" tries) + 1 ))" first_full_at "$(first_full "$f" "$kind" "$now")" || true
       rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
       ;;
     *)
@@ -433,6 +531,16 @@ try_start() {  # <entry-file> <sample-at>
           rm -f "$why_file" "$err_file"
           return 0 ;;
       esac
+      # A hold or block that landed while the start waited for its locks is
+      # not a failure: the entry waits again, skipped until it clears.
+      case "$(row_of "$task")" in
+        *" yes "*|*" yes")
+          with "$f" state queued claim_pid '' last_try_at "$now" skip held \
+            reason "held or blocked in the backlog ($(row_of "$task")); it starts after that clears" || true
+          rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
+          rm -f "$why_file" "$err_file"
+          return 0 ;;
+      esac
       acc=$(account "$f" "$now")
       with "$f" "${acc% *}" "${acc#* }" since_at "$now" state failed claim_pid '' error "$err" \
         tries "$(( $(get "$f" tries) + 1 ))" || true
@@ -445,12 +553,16 @@ try_start() {  # <entry-file> <sample-at>
 }
 
 cmd_tick() {
-  local f now sat lock row kind room_waits=0 holder why any_due turn_task turn
+  local f now sat lock row kind room_waits=0 holder why any_due turn_task turn wait=0
+  [ "${1:-}" != --wait ] || wait=1
   [ -d "$Q" ] && compgen -G "$Q/*.entry" >/dev/null || return 0
   lock="$Q/.tick.lock"
   if ! mkdir "$lock" 2>/dev/null; then
     holder=$(cat "$lock/pid" 2>/dev/null) || holder=
     if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then return 0; fi
+    # A lock made under 10 seconds ago whose owner has not written its pid yet
+    # is live, not stale.
+    if ! is_uint "$holder" && [ $(( $(date +%s) - $(mtime "$lock") )) -lt 10 ]; then return 0; fi
     rm -rf "$lock"
     mkdir "$lock" 2>/dev/null || return 0
   fi
@@ -459,7 +571,8 @@ cmd_tick() {
   trap "rm -rf '$lock'" EXIT
   now=$(date +%s)
   for f in "$Q"/*.entry; do
-    [ -f "$f" ] && [ "$(get "$f" state)" = starting ] || continue
+    [ -f "$f" ] || continue
+    { [ "$(get "$f" state)" = starting ] || [ -d "$Q/$(get "$f" task).claim" ]; } || continue
     reconcile "$f" "$now"
   done
   sat=$(sample_at)
@@ -480,7 +593,7 @@ cmd_tick() {
   done
   [ "$any_due" = 1 ] || { sampler_if_needed "$room_waits" "$sat"; return 0; }
   while IFS= read -r f; do
-    [ -n "$f" ] && [ -f "$f" ] || continue
+    [ -n "$f" ] && [ -f "$f" ] && [ "$(get "$f" state)" = queued ] || continue
     kind=$(get "$f" reason_kind)
     turn=0
     [ -z "$turn_task" ] || [ "$(get "$f" task)" != "$turn_task" ] || turn=1
@@ -492,20 +605,59 @@ cmd_tick() {
           error*) why="its backlog item cannot be read (${row#error }); it is not started until it can" ;;
           *) why="held or blocked in the backlog ($row); it starts after that clears" ;;
         esac
-        [ "$(get "$f" reason)" = "$why" ] || with "$f" reason "$why"
+        [ "$(get "$f" reason)" = "$why" ] && [ -n "$(get "$f" skip)" ] || with "$f" reason "$why" skip held
         continue ;;
     esac
+    [ -z "$(get "$f" skip)" ] || with "$f" skip ''
     case "$turn:$kind" in
       0:full|0:unknown)
-        if yields_to_older "$(get "$f" task)" "$(get "$f" first_refused_at)"; then
+        if yields_to_older "$(get "$f" task)" "$(get "$f" first_refused_at)" "$sat"; then
           with "$f" last_sample_at "$sat"
           continue
         fi ;;
     esac
     try_start "$f" "$sat"
     break
-  done < <(ordered)
+  done < <(
+    # The live review turn's holder goes first: its turn is short.
+    [ -z "$turn_task" ] || printf '%s\n' "$Q/$turn_task.entry"
+    ordered | { [ -z "$turn_task" ] && cat || grep -vxF "$Q/$turn_task.entry"; })
   sampler_if_needed "$room_waits" "$sat"
+  # --wait: stay until the run this pass started has recorded its outcome.
+  if [ "$wait" = 1 ] && [ -n "$RUN_PID" ]; then
+    while kill -0 "$RUN_PID" 2>/dev/null; do sleep 0.2; done
+  fi
+}
+
+# Whether another queued entry should start before <task> (bin/fm-spawn.sh
+# asks under the lane admission lock for a start the queue makes): prints it
+# and exits 0, or exits 1. The turn holder, then the tick's order; an entry
+# skipped as held, already tried on this sample, or claimed is not ahead.
+cmd_ahead() {  # <task>
+  local task=${1:-} f sat now turn_task t
+  valid_task "$task" || { usage >&2; exit 2; }
+  [ -f "$Q/$task.entry" ] || exit 1
+  sat=$(sample_at); now=$(date +%s); turn_task=$(live_turn_task)
+  if [ -n "$turn_task" ] && [ "$turn_task" != "$task" ] && [ "$(get "$Q/$turn_task.entry" state)" = queued ] \
+    && [ ! -d "$Q/$turn_task.claim" ]; then
+    printf '%s\n' "$turn_task"; exit 0
+  fi
+  [ -z "$turn_task" ] || [ "$turn_task" != "$task" ] || exit 1
+  while IFS= read -r f; do
+    [ -n "$f" ] && [ -f "$f" ] || continue
+    t=$(get "$f" task)
+    [ "$t" != "$task" ] || break
+    [ -z "$(get "$f" skip)" ] && [ ! -d "$Q/$t.claim" ] || continue
+    is_due "$f" "$(get "$f" reason_kind)" "$sat" "$now" || continue
+    printf '%s\n' "$t"; exit 0
+  done < <(ordered)
+  case "$(get "$Q/$task.entry" reason_kind)" in
+    full|unknown)
+      if yields_to_older "$task" "$(get "$Q/$task.entry" first_refused_at)" "$sat"; then
+        printf 'an older wait in another home\n'; exit 0
+      fi ;;
+  esac
+  exit 1
 }
 
 # The task of this home that holds the live review turn (bin/fm-review-turn-lib.sh
@@ -526,7 +678,10 @@ live_turn_task() {
 is_due() {  # <entry-file> <reason-kind> <sample-at> <now>
   local last
   case "$2" in
-    full|unknown) last=$(get "$1" last_sample_at); is_uint "$last" || last=0; [ "$3" -gt "$last" ] ;;
+    full|unknown)
+      # A watermark from the future (an older version took an invalid stamp)
+      # would hold the entry forever: it counts as never tried.
+      last=$(get "$1" last_sample_at); is_uint "$last" && [ "$last" -le "$4" ] || last=0; [ "$3" -gt "$last" ] ;;
     other) last=$(get "$1" last_try_at); is_uint "$last" || last=0; [ $(($4 - last)) -ge $((BACKOFF * 10)) ] ;;
     *) last=$(get "$1" last_try_at); is_uint "$last" || last=0; [ $(($4 - last)) -ge "$BACKOFF" ] ;;
   esac
@@ -547,7 +702,9 @@ sampler_if_needed() {  # <room-waits 0|1> <sample-at>
 case "${1:-}" in
   note) shift; cmd_note "$@" ;;
   started) shift; cmd_started "$@" ;;
-  tick) shift; cmd_tick ;;
+  tick) shift; cmd_tick "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  ahead) shift; cmd_ahead "$@" ;;
   list) shift; cmd_list ;;
   drop) shift; cmd_drop "$@" ;;
   -h|--help) usage ;;

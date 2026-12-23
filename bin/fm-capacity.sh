@@ -148,7 +148,7 @@
 #     min-cpu-idle also min_cpu_idle and the cpu_idle reading, null without
 #     one, and with min-mem-free also min_mem_free),
 #   verdict {admit, free_lanes, reasons[]},
-#   room (null without min-cpu-idle) {sample_at, window_s, age_s, cpu_idle_pct,
+#   room (only with min-cpu-idle; absent otherwise) {sample_at, window_s, age_s, cpu_idle_pct,
 #     mem_free_pct, mem_measure, load1, cores (null when not in the sample),
 #     thresholds {min_cpu_idle, min_mem_free, max_load1}, lanes {home, cap,
 #     machine (every local home's lanes, null when unreadable)}, decision
@@ -409,9 +409,13 @@ cpu_idle_measure() {  # <seconds>
   if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
     # Bounded: a processor window that does not finish within its length plus
     # FM_CPU_IDLE_SAMPLE_GRACE seconds gives no reading (bin/fm-timeout-lib.sh).
-    fm_run_timed "$(( $1 + CPU_IDLE_SAMPLE_GRACE ))" top -l 2 -s "$1" -n 0 2>/dev/null </dev/null | awk '
-      /^CPU usage/ { for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
-      END { sub(/%/, "", v); if (v != "") print v }'
+    # Only a window that finished counts: top's first sample is the share
+    # since boot, so a run cut off or failed before its second sample gives
+    # no reading rather than its first.
+    a=$(fm_run_timed "$(( $1 + CPU_IDLE_SAMPLE_GRACE ))" top -l 2 -s "$1" -n 0 2>/dev/null </dev/null) || return 1
+    printf '%s\n' "$a" | awk '
+      /^CPU usage/ { n++; v = ""; for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
+      END { sub(/%/, "", v); if (n >= 2 && v ~ /^[0-9]+(\.[0-9]+)?$/ && v + 0 <= 100) print v }'
     return
   fi
   a=$(awk '$1 == "cpu" { print; exit }' "$PROC_ROOT/stat" 2>/dev/null) || return 1
@@ -527,14 +531,20 @@ room_read() {
     esac
   done
   is_uint "$at" || { room_status=invalid; return 1; }
-  if [ "$at" -gt $((now + ROOM_FUTURE_SKEW)) ]; then room_status=invalid; return 1; fi
+  # A sample from the future is invalid, by any margin, as before rooms.
+  if [ "$at" -gt "$now" ]; then room_status=invalid; return 1; fi
   room_at=$at
   room_age=$((now - at)); [ "$room_age" -ge 0 ] || room_age=0
   if [ "$room_age" -gt "$CPU_IDLE_MAX_AGE" ]; then room_status=stale; return 1; fi
   room_status=ok
-  is_uint "$cpu_idle_secs" || cpu_idle_secs=
+  # The window and the memory measure are part of the reading: a line missing
+  # or garbling either cannot be judged.
+  if ! is_uint "$cpu_idle_secs" || [ "$cpu_idle_secs" -eq 0 ]; then cpu_idle_secs=; room_bad="$room_bad window"; fi
   is_uint "$room_cores" || room_cores=
-  case "$room_mem_measure" in memorystatus|meminfo) ;; *) room_mem_measure= ;; esac
+  case "$room_mem_measure" in
+    memorystatus|meminfo) ;;
+    *) room_mem_measure=; [ -z "$mem" ] || { room_bad="$room_bad mem"; mem=; } ;;
+  esac
   if [ -n "$idle" ]; then
     if is_num "$idle" && ! num_lt 100 "$idle"; then cpu_idle=$idle; else room_bad="$room_bad idle"; fi
   fi
@@ -1453,6 +1463,9 @@ if [ "$room_mode" -eq 1 ]; then
     esac
   else
     case " $room_bad " in
+      *" window "*) room_unknown "sample window" "invalid" ;;
+    esac
+    case " $room_bad " in
       *" idle "*) room_unknown "processor idle" "invalid" ;;
       *) [ -n "$cpu_idle" ] || room_unknown "processor idle" "missing" ;;
     esac
@@ -1767,8 +1780,11 @@ doc=$(jq -n \
      + (if $min_mem_free == "" then {} else {min_mem_free: ($min_mem_free | num)} end)),
    verdict: {admit: ($admit == "true"), free_lanes: ($free_lanes | if . == "unknown" then null else tonumber end),
      reasons: ($reasons | lines)},
-   room: (if $room_mode != "1" then null else
-     {sample_at: ($room_at | num), window_s: ($room_secs | num), age_s: ($room_age | num),
+   }
+  # A home without min-cpu-idle gets no room member at all, so its document is
+  # byte for byte what the version before printed.
+  + (if $room_mode != "1" then {} else
+     {room: {sample_at: ($room_at | num), window_s: ($room_secs | num), age_s: ($room_age | num),
       cpu_idle_pct: ($cpu_idle | num), mem_free_pct: ($room_mem | num),
       mem_measure: (if $room_measure == "" then null else $room_measure end),
       load1: ($room_load1 | num), cores: ($room_cores | num),
@@ -1790,7 +1806,7 @@ doc=$(jq -n \
           {reading: "load",
            start: {source: (if $os == "Darwin" then "vm.loadavg" else "/proc/loadavg" end), unit: "1-minute load average",
              window: "one reading at sample_at"},
-           monitor: null}]}} end)}
+           monitor: null}]}}} end)
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0
