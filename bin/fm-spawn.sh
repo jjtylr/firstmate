@@ -2021,6 +2021,12 @@ spawn_abort_cleanup() {
     rm -rf -- "$BUILDER_PROBE"
     return "$status"
   fi
+  # A review linked before a launch that then failed reviewed nothing
+  # (bin/fm-review-proof-lib.sh "launch-failed").
+  if [ "$status" != 0 ] && [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ] && [ "${SPAWN_REVIEW_LAUNCHED:-0}" != 1 ]; then
+    fm_review_link_append "$STATE" "$DATA" "$ID@$SPAWN_GEN" "{\"status\":$status}" launch-failed >/dev/null 2>&1 \
+      || echo "warning: could not mark review $ID's link launch-failed in $DATA/review-links.jsonl" >&2
+  fi
   if [ -n "$SPAWN_BRIEF_CHECKPOINT" ]; then
     if [ "$status" = 0 ] || fm_spec_launch_restore "$DATA/$ID" "$SPAWN_BRIEF_CHECKPOINT"; then
       rm -rf -- "$SPAWN_BRIEF_CHECKPOINT"
@@ -9452,6 +9458,16 @@ if [ -n "$BUILDER_PROBE" ]; then
     '{brief: $brief, expected: $expected, skills: $skills, tools: $tools}'
   exit 0
 fi
+# The review's link line is recorded before its worker is given anything
+# (bin/fm-review-proof-lib.sh); a spawn that then fails marks it launch-failed.
+SPAWN_REVIEW_LINK_NEW=0
+if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
+  if spawn_link_out=$(fm_review_link_append "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK"); then
+    [ "$spawn_link_out" = exists ] || SPAWN_REVIEW_LINK_NEW=1
+  else
+    echo "warning: could not record review $ID's link in $DATA/review-links.jsonl" >&2
+  fi
+fi
 if [ "$BACKEND" = bridge ]; then
   spawn_bridge_launch
 elif [ "$BACKEND" = t3code ]; then
@@ -9761,6 +9777,7 @@ fi
 # The spawn is committed: a Bridge runner and its lease now belong to the task.
 BRIDGE_RUNNER_STARTED=0
 BRIDGE_LEASED=0
+SPAWN_REVIEW_LAUNCHED=1
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
   case "$SPAWN_DEFERRED_SIGNAL" in
   HUP) SPAWN_DEFERRED_SIGNAL_STATUS=129 ;;
@@ -9843,18 +9860,12 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
     || echo "warning: could not note that the first review of $SPEC has started" >&2
 fi
 
-# The review's link line (bin/fm-review-proof-lib.sh); an unproven one wakes
-# firstmate and tells the spec's architect, and the review still goes ahead.
-if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
-  if spawn_link_out=$(fm_review_link_append "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK"); then
-    if [ "$spawn_link_out" != exists ] && [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
-      fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
-      fm_review_link_hold_named "$STATE" "$REVIEW_LINK" || true
-      echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
-    fi
-  else
-    echo "warning: could not record review $ID's link in $DATA/review-links.jsonl" >&2
-  fi
+# An unproven review link, recorded before the launch, wakes firstmate and
+# tells the spec's architect, and the review still goes ahead.
+if [ "${SPAWN_REVIEW_LINK_NEW:-0}" = 1 ] && [ "$(jq -r .link <<< "$REVIEW_LINK")" != proven ]; then
+  fm_review_link_report "$CONFIG" "$STATE" "$DATA" "$ID@$SPAWN_GEN" "$REVIEW_LINK" || true
+  fm_review_link_hold_named "$STATE" "$REVIEW_LINK" || true
+  echo "warning: review $ID is not linked to one build ($(jq -r '"\(.link): \(.why // "")"' <<< "$REVIEW_LINK")); its build cannot merge until the link is proven" >&2
 fi
 
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.

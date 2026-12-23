@@ -22,6 +22,13 @@ make_fakebin() {  # <dir>
   cat > "$fakebin/tmux" <<'SH'
 #!/usr/bin/env bash
 window_file="$(dirname "$0")/.spawn-window"
+# The worker's launch: keep the review links as they stand at that moment, and
+# fail it once when asked.
+case "$*" in
+  "send-keys "*" -l . "*launch*)
+    [ ! -f "${FM_HOME:-}/data/review-links.jsonl" ] || cp "$FM_HOME/data/review-links.jsonl" "$(dirname "$0")/.links-at-launch"
+    if [ -e "$(dirname "$0")/.fail-launch" ]; then rm -f "$(dirname "$0")/.fail-launch"; exit 1; fi ;;
+esac
 case "$*" in
   *"#{pane_current_path}"*) printf '%s\n' "${FM_FAKE_PANE_PATH:-}"; exit 0 ;;
   *"#{pane_current_command}"*) [ -z "${FM_FAKE_PANE_COMMAND:-}" ] || { printf '%s\n' "$FM_FAKE_PANE_COMMAND"; exit 0; } ;;
@@ -643,7 +650,7 @@ review_links() {  # <jq filter>: one compact row per link line
 }
 
 test_review_is_linked_to_its_build_before_it_starts() {
-  local out pr_url=https://github.com/acme/sample/pull/31 with
+  local out pr_url=https://github.com/acme/sample/pull/31 with attempt
   for with in no-spec-line spec-line; do
     review_link_case "link-$with" build-1
     if [ "$with" = spec-line ]; then
@@ -651,24 +658,43 @@ test_review_is_linked_to_its_build_before_it_starts() {
     else
       write_brief "$TASK" "Review of: $pr_url"
     fi
+    # The first launch fails, and firstmate retries the spawn: the failed
+    # attempt is marked, and only the retry is a review that started.
+    touch "$FAKEBIN/.fail-launch"
+    out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) && fail "$with: the failing launch succeeded: $out"
+    assert_equals '[["launch-failed"]]' "$(jq -sc '[.[] | select(.event != null) | [.event]]' "$HOME_DIR/data/review-links.jsonl")" "$with: the failed launch is marked"
+    assert_equals 0 "$(ledger_rows 'select(.event == "review.started")' 2>/dev/null | grep -c .)" "$with: a launch that failed started no review"
     # The build has not recorded its pull request: the replay of a review whose
     # records named nothing.
+    rm -f "$FAKEBIN/.links-at-launch"
+    : > "$FAKEBIN/.spawn-window"  # the failed launch's window is closed before the retry
     out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "$with: review spawn failed: $out"
+    attempt=$(ledger_rows 'select(.event == "review.started") | .attempt' | tr -d '"')
+    [ -n "$attempt" ] || fail "$with: no review.started"
+    # At the moment the worker was launched, its link was already recorded.
     assert_equals "[\"review\",\"build-1\",[\"build-1\"],\"acme/sample#7\",\"$pr_url\",\"$REVIEW_HEAD\",1,\"proven\",\"$TASK\",\"claude\"]" \
-      "$(review_links '[.kind, .builder, .candidates, .spec, .pr, .head, .round, .link, .reviewer.task, .reviewer.harness]')" "$with: the link line"
+      "$(jq -c --arg a "$attempt" 'select(.attempt == $a and .event == null) | [.kind, .builder, .candidates, .spec, .pr, .head, .round, .link, .reviewer.task, .reviewer.harness]' "$FAKEBIN/.links-at-launch")" \
+      "$with: the link line as it stood at the launch"
     assert_equals "[\"build-1\",\"$pr_url\",1,\"$REVIEW_HEAD\",\"proven\",\"review\"]" \
       "$(ledger_rows 'select(.event == "review.started") | [.of, .pr, .round, .head, .link, .kind]')" "$with: review.started names the build"
-    assert_equals "$(review_links .attempt)" "$(ledger_rows 'select(.event == "review.started") | .attempt')" "$with: one attempt in both records"
     assert_contains "$(cat "$HOME_DIR/data/$TASK/launch-brief.md")" "this review is of build task build-1, pull request $pr_url, at head $REVIEW_HEAD, review round 1" \
       "$with: the reviewer is told what it reviews"
     # A relaunch is the same attempt: no second link line or review.started.
     out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 2>&1) \
       || fail "$with: relaunch failed: $out"
-    assert_equals 1 "$(review_links . | grep -c .)" "$with: one link line through a relaunch"
+    assert_equals 2 "$(review_links 'select(.event == null)' | grep -c .)" "$with: one link line for the failed launch and one for the review, through a relaunch"
     assert_equals 1 "$(ledger_rows 'select(.event == "review.started")' | grep -c .)" "$with: one review.started through a relaunch"
     assert_absent "$HOME_DIR/state/build-1.fix-check" "$with: a proven link holds nothing"
+    # The review's findings are handed over: one review.findings, for the
+    # attempt that started, never for the launch that failed.
+    printf 'pr=%s\n' "$pr_url" >> "$HOME_DIR/state/build-1.meta"
+    printf 'done [at=1]: PR %s\n' "$pr_url" > "$HOME_DIR/state/build-1.status"
+    printf '%s\n' '- a log line is noisy' > "$TMP_ROOT/link-$with/findings.md"
+    out=$(in_home "$ROOT/bin/fm-session-runner.sh" review build-1 "$TMP_ROOT/link-$with/findings.md" 2>&1) || fail "$with: the findings were not handed over: $out"
+    assert_equals "[[\"$attempt\",1,1]]" "$(ledger_rows 'select(.event == "review.findings") | [.attempt, .round, .to_fix]' | jq -sc .)" \
+      "$with: one review.findings for the attempt that started"
   done
-  pass "a review is linked to its one build, pull request, full head and round before it starts, with or without a Spec line, once through a relaunch"
+  pass "a review is linked to its one build, pull request, full head and round before its worker is launched, with or without a Spec line; a failed launch is marked, and one review.started and one review.findings follow through a retry and a relaunch"
 }
 
 test_review_that_cannot_be_linked_holds_only_its_builds() {
@@ -688,6 +714,25 @@ test_review_that_cannot_be_linked_holds_only_its_builds() {
     || fail "build-1 is not held the way the version before reads"
   grep -q '^proof_hold=review .* not linked: ambiguous' "$HOME_DIR/state/build-2.fix-check" || fail "build-2 is not held"
   assert_absent "$HOME_DIR/state/other.fix-check" "an unrelated build is not held"
+  # A review of a build that has recorded no pull request yet is missing, and
+  # its architect is told through the home's board command, once.
+  review_link_case link-missing build-1
+  printf 'board=%s\n' "$FAKEBIN/board" > "$HOME_DIR/config/builder-skills"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/board.log"\n' "$TMP_ROOT/link-missing" > "$FAKEBIN/board"
+  chmod +x "$FAKEBIN/board"
+  write_brief "$TASK" "Review of: build-1"
+  out=$(in_home "$ROOT/bin/fm-spawn.sh" "$TASK" "$PROJ_DIR" --scout --model claude-opus-5-5 2>&1) || fail "the review still starts: $out"
+  assert_equals '["missing","build-1 has recorded no pull request yet"]' "$(review_links 'select(.event == null) | [.link, .why]')" "a build with no pull request"
+  assert_equals 1 "$(grep -c . "$TMP_ROOT/link-missing/board.log")" "one note to the architect"
+  assert_contains "$(cat "$TMP_ROOT/link-missing/board.log")" "tell --to architect-sample The review $TASK@s" "the note goes to the spec's architect"
+  assert_contains "$(cat "$TMP_ROOT/link-missing/board.log")" "could not be linked to the build it judges (missing: build-1 has recorded no pull request yet)" "naming why"
+  assert_contains "$(cat "$TMP_ROOT/link-missing/board.log")" " --id reviewlink-$TASK-s" "under the review's own note id"
+  assert_equals '["told","link","architect-sample",1]' "$(review_links 'select(.event == "told") | [.event, .about, .to, .sent]')" "the delivery is recorded"
+  assert_no_grep 'board-tell reviewlink-' "$HOME_DIR/state/.wake-queue" "a delivered note needs no wake to send it"
+  assert_grep "review-link $TASK@" "$HOME_DIR/state/.wake-queue" "firstmate is woken too"
+  out=$(in_home env FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-spawn.sh" "$TASK" --relaunch --harness claude --model claude-opus-5-5 2>&1) \
+    || fail "relaunch failed: $out"
+  assert_equals 1 "$(grep -c . "$TMP_ROOT/link-missing/board.log")" "a relaunch tells the architect nothing again"
   # A reviewer on the build's own model is not independent.
   review_link_case link-same-model build-1
   write_brief "$TASK" "Review of: build-1"

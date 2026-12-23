@@ -41,7 +41,13 @@
 #               when several reviews were handed over together; for a fix
 #               check, its verdict, or error (to_fix null) when it ended
 #               without one.
-#   "told"      the architect was told of an unproven link: to, sent (0 or 1).
+#   "told"      the architect was told of missing evidence: about (link, or
+#               findings for a review whose findings were never handed over;
+#               a line without it is about the link), to, sent (0 or 1).
+#   "launch-failed" the spawn that wrote the first line failed before its
+#               worker was committed: status. Such an attempt reviewed
+#               nothing, so no handover is asked of it, but an unproven link
+#               still blocks.
 # The version before never opens this file.
 #
 # PROOF. A link is proven only from firstmate's own records and the forge: the
@@ -61,7 +67,14 @@
 #
 # RECOVERY. fm_review_proof_problems re-proves, once per call, each missing or
 # ambiguous attempt it is about to block on, and appends "relinked" only for a
-# unique proven match whose head the reviewer was given is known.
+# unique proven match whose head the reviewer was given is known and is that
+# build's: the commit is in the build's own copy and the pull request's head
+# now holds it. Anything else stays blocked.
+#
+# THE ARCHITECT. Every attempt that keeps a build from merging, an unproven
+# link or findings never handed over, wakes firstmate and is told to the
+# spec's architect once (fm_review_link_report), at the spawn that found it or
+# at the merge check that refused on it.
 #
 # THE HOLD. The merge check of a build with an unproven attempt writes a hold
 # into state/<id>.fix-check, which the version before reads first: required=1,
@@ -260,7 +273,8 @@ fm_review_links_view() {
         elif $l.event == "relinked" then
           .by[$l.attempt] += ($l | {builder, candidates, spec, pr, round, link, why}) | .by[$l.attempt].relinked = $l.at
         elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end))
-        elif $l.event == "told" then .by[$l.attempt].told = ($l | {at, to, sent})
+        elif $l.event == "told" then .by[$l.attempt].told[$l.about // "link"] = ($l | {at, to, sent})
+        elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
         else . end)
     | [.order[] as $a | .by[$a]]' "$file"
 }
@@ -272,7 +286,7 @@ fm_review_link_find() {
   local view row link attempt
   view=$(fm_review_links_view "$1") || return 1
   row=$(jq -nr --argjson v "$view" --arg b "$2" --argjson r "$3" '
-    [$v[] | select(.kind == "review" and (.builder == $b or ((.candidates // []) | index($b))) and (.round == $r or .round == null) and (.findings == null))]
+    [$v[] | select(.kind == "review" and .launch_failed == null and (.builder == $b or ((.candidates // []) | index($b))) and (.round == $r or .round == null) and (.findings == null))]
     | if length == 0 then empty else last | "\(.link)\t\(.attempt)" end') || return 1
   [ -n "$row" ] || return 1
   IFS=$'\t' read -r link attempt <<< "$row"
@@ -299,13 +313,23 @@ _fm_rp_relink() {
   now=$(fm_review_link_resolve "$state" "$data" "$kind" "$of" "$rtask" "$rh" "$rm") || return 1
   [ "$(jq -r .link <<< "$now")" = proven ] || return 1
   if [ -n "$hint" ] && [ "$(jq -r .builder <<< "$now")" != "$hint" ]; then return 1; fi
+  # The head the reviewer was given must be the build's: in its own copy, and
+  # held by the pull request's head now.
+  local b wt now_head
+  b=$(jq -r .builder <<< "$now")
+  wt=$(_fm_rp_meta "$state/$b.meta" worktree)
+  now_head=$(jq -r '.head // ""' <<< "$now")
+  [ -n "$wt" ] && [ -n "$now_head" ] || return 1
+  git -C "$wt" cat-file -e "$head^{commit}" 2>/dev/null || return 1
+  git -C "$wt" merge-base --is-ancestor "$head" "$now_head" 2>/dev/null || return 1
   # The round it opened stays the round it was given.
   jq -c --argjson a "$a" '. + {round: ($a.round // .round)} | {builder, candidates, spec, pr, round, link, why}' <<< "$now"
 }
 
 # fm_review_proof_problems <state> <data> <task> <pr-url>: print one line per
 # attempt that keeps this build from merging, re-proving what it can first
-# ("RECOVERY" above); exit 0 when there is none, 1 when there is.
+# ("RECOVERY" above); exit 0 when there is none, 1 when there is. Each line is
+# `<kind> <attempt> by <reviewer>: <why>`.
 fm_review_proof_problems() {
   local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line
   view=$(fm_review_links_view "$data") || return 1
@@ -316,7 +340,7 @@ fm_review_proof_problems() {
       && fm_review_link_append "$state" "$data" "$attempt" "$relinked" relinked >/dev/null; then
       continue
     fi
-    line=$(jq -r '"\(.kind) \(.attempt) by \(.reviewer.task // "?"): link \(.link): \(.why // "not proven")"' <<< "$a")
+    line=$(jq -r '"\(.kind) \(.attempt) by \(.reviewer.task // "\(.reviewer.harness // "?")/\(.reviewer.model // "?")"): link \(.link): \(.why // "not proven")"' <<< "$a")
     out="$out$line"$'\n'
   done < <(jq -c --arg t "$task" --arg pr "$pr" '.[]
     | select(.link != "proven")
@@ -325,7 +349,7 @@ fm_review_proof_problems() {
   # The latest proven review of each round must have had its findings handed over;
   # an earlier one of the same round was replaced by it.
   out="$out$(jq -r --arg t "$task" '
-    [.[] | select(.kind == "review" and .link == "proven" and .builder == $t)]
+    [.[] | select(.kind == "review" and .link == "proven" and .builder == $t and .launch_failed == null)]
     | group_by(.round) | .[] | last | select(.findings == null)
     | "review \(.attempt) by \(.reviewer.task): its findings of round \(.round) were never handed over (bin/fm-session-runner.sh review \($t) <findings-file> --review \(.reviewer.task))"' <<< "$view")"
   out=$(printf '%s' "$out" | grep . || true)
@@ -391,17 +415,30 @@ fm_review_proof_release() {
     proof_hold= held_required= held_state=
 }
 
-# fm_review_link_report <config> <state> <data> <attempt> <link-json>: an
-# unproven link wakes firstmate and tells the spec's architect once (sender id
-# reviewlink-<attempt>); the send is recorded as a "told" line.
+# fm_review_link_report <config> <state> <data> <attempt> <link-json>
+# [link|findings]: missing evidence for an attempt ("THE ARCHITECT" above)
+# wakes firstmate and tells the spec's architect once per attempt and subject
+# (sender id reviewlink-<attempt> or reviewfindings-<attempt>); the send is
+# recorded as a "told" line, and an attempt already told of that subject is
+# left alone. Without a board command, or when the send fails, the note goes
+# to firstmate as a board-tell wake to send by hand.
 fm_review_link_report() {
-  local config=$1 state=$2 data=$3 attempt=$4 json=$5 why repo note cmd sent=0 id to
-  why=$(jq -r '"\(.link): \(.why // "")"' <<< "$json")
+  local config=$1 state=$2 data=$3 attempt=$4 json=$5 about=${6:-link} why repo note cmd sent=0 id to
+  if jq -e --arg a "$attempt" --arg about "$about" 'any(.[]; .attempt == $a and ((.told // {})[$about] != null))'     <<< "$(fm_review_links_view "$data")" >/dev/null 2>&1; then
+    return 0
+  fi
   repo=$(jq -r '[.spec // "" | capture("^[^/]+/(?<r>[^#]+)#") | .r][0] // ""' <<< "$json" 2>/dev/null) || repo=
   [ -n "$repo" ] || repo=$(jq -r '[.pr // "" | capture("^https?://[^/]+/[^/]+/(?<r>[^/]+)/") | .r][0] // ""' <<< "$json" 2>/dev/null) || repo=
-  note="The review $attempt could not be linked to the build it judges ($why), so that build cannot merge until the link is proven or the review is redone. Evidence: data/review-links.jsonl."
-  id="reviewlink-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
-  fm_wake_append check "review-link:$attempt" "check: review-link $attempt: $why" 2>/dev/null || true
+  if [ "$about" = findings ]; then
+    why=$(jq -r '"the findings of review round \(.round // "?") were never handed over"' <<< "$json")
+    note="The review $attempt of $(jq -r '.builder // "?"' <<< "$json") was never handed over to its builder, so that build cannot merge until its findings are handed over (bin/fm-session-runner.sh review). Evidence: data/review-links.jsonl."
+    id="reviewfindings-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
+  else
+    why=$(jq -r '"\(.link): \(.why // "")"' <<< "$json")
+    note="The review $attempt could not be linked to the build it judges ($why), so that build cannot merge until the link is proven or the review is redone. Evidence: data/review-links.jsonl."
+    id="reviewlink-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
+  fi
+  fm_wake_append check "review-$about:$attempt" "check: review-$about $attempt: $why" 2>/dev/null || true
   if [ -n "$repo" ]; then
     # shellcheck source=bin/fm-board-lib.sh
     declare -F fm_board_command >/dev/null || . "$(dirname "${BASH_SOURCE[0]}")/fm-board-lib.sh"
@@ -411,10 +448,26 @@ fm_review_link_report() {
     fi
   fi
   fm_review_link_append "$state" "$data" "$attempt" \
-    "$(jq -cn --arg to "${repo:+architect-$repo}" --argjson sent "$sent" '{to: (if $to == "" then null else $to end), sent: $sent}')" told >/dev/null || true
+    "$(jq -cn --arg to "${repo:+architect-$repo}" --arg about "$about" --argjson sent "$sent" '{about: $about, to: (if $to == "" then null else $to end), sent: $sent}')" told >/dev/null || true
   to=the-spec-architect
   [ -z "$repo" ] || to=architect-$repo
   [ "$sent" = 1 ] || fm_wake_append check "board-tell:$id" "check: board-tell $id: tell $to: $note" 2>/dev/null || true
+}
+
+# fm_review_proof_report_problems <config> <state> <data> <problems>: tell the
+# architect of each attempt fm_review_proof_problems printed, once each.
+fm_review_proof_report_problems() {
+  local config=$1 state=$2 data=$3 line attempt about json view
+  view=$(fm_review_links_view "$data") || return 0
+  while IFS= read -r line; do
+    attempt=$(printf '%s\n' "$line" | awk '{ print $2 }')
+    [ -n "$attempt" ] || continue
+    about='link'
+    case "$line" in *' were never handed over '*) about=findings ;; esac
+    json=$(jq -c --arg a "$attempt" '[.[] | select(.attempt == $a)] | last // empty' <<< "$view")
+    [ -n "$json" ] || continue
+    fm_review_link_report "$config" "$state" "$data" "$attempt" "$json" "$about" || true
+  done <<< "$4"
 }
 
 # fm_review_link_hold_named <state> <link-json>: an unproven link holds every

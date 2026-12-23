@@ -762,10 +762,11 @@ if [ -f "$MERGE_DATA/review-links.jsonl" ]; then
   if ! review_problems=$(fm_review_proof_problems "$STATE" "$MERGE_DATA" "$ID" "$URL"); then
     fm_review_proof_hold "$STATE" "$ID" "$(printf '%s' "$review_problems" | head -n 1)" \
       || echo "warning: could not hold task $ID's fix check record for its unproven review" >&2
+    fm_review_proof_report_problems "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$STATE" "$MERGE_DATA" "$review_problems" || true
     {
       echo "error: task $ID has review evidence that is not proven, so it cannot merge:"
       printf '%s\n' "$review_problems" | sed 's/^/  /'
-      echo "Its architect is told when a review cannot be linked; the evidence is in $MERGE_DATA/review-links.jsonl. Refusing."
+      echo "Its architect is told of each, once; the evidence is in $MERGE_DATA/review-links.jsonl. Refusing."
     } >&2
     exit 1
   fi

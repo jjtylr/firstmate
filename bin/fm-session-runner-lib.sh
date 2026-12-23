@@ -3434,7 +3434,7 @@ fm_session_runner_review() {
   # recorded review names none.
   view=$(fm_review_links_view "$data") || view='[]'
   local rview rfirst r rr rlatest="" rothers
-  rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
+  rview=$(jq -c --arg b "$id" '[.[] | select(.kind == "review" and .launch_failed == null and (.builder == $b or ((.candidates // []) | index($b))))]' <<< "$view")
   rlatest=$(jq -r --argjson r "$round" '[.[] | select(.round == $r and .findings == null)] | last | .attempt // empty' <<< "$rview")
   if [ -n "$reviewer" ]; then
     for r in $reviewer; do
