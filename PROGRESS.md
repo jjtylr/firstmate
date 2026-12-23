@@ -196,6 +196,15 @@ The fix check named two points as not fixed (R1.3 and the Unpark fallback); both
   Tests run once each, all pass: that test, `test_a_newer_resume_lifts_its_check_stranded_hold`, `test_an_interrupted_automatic_hold_keeps_its_owner`, `test_auto_hold_never_takes_over_another_hold`, `test_auto_hold_records_its_owner_across_a_restart`, `test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason`, `test_duplicate_hold_after_resume_changes_nothing`. Shellcheck on the changed files: no findings.
   Older-version readability: the record format is unchanged; the version before never reads `hold-owner.json`.
 
+## Second fix check of round 1
+
+- [x] R1.1. A delayed plain Hold must take over a pending automatic hold even when a newer note for the spec changed nothing, so the owning check's next Resume cannot lift it.
+  Ruling (architect-ripplez, question 37978): a plain Hold is skipped as older only when a later applied plain note decided that hold; a note that changed nothing never hides it; a delayed plain Hold always takes over a pending or finished automatic hold.
+  Fix: `owner --placed` and `--keep-other-holds` count a `pending` owner record that matches the open hold's stamp and reason as the check's; the handler's plain Hold and plain Resume use it. Plain notes record `decided=<0|1>`, and the older-note rule ignores a `decided=0` plain note (a record without the field, from the version before, still counts as deciding). `owner` now exits 1 rather than jq's 4 when a record does not match.
+  Tests, each failed before its change: `test_a_delayed_plain_hold_takes_over_a_pending_automatic_hold` (another check's no-op in between, pending owner), `test_only_a_deciding_plain_note_hides_a_delayed_plain_hold` (the ruling's exact sequence with the person's own no-op Resume: still held, hold shows the person; then the person's Resume that took effect: delayed Hold skipped, item free).
+  Older-version readability: the version before reads only the first two fields of an applied line, and never reads `hold-owner.json`.
+- R1.3's last case (a direct backlog edit with the same reason after a crash) is accepted by the ruling, not changed; the PR body's "Accepted" section records it.
+
 ## Last good commit
 
 The review round 1 commits (see `git log`).
