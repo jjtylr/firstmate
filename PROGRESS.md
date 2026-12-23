@@ -240,6 +240,8 @@ Before the pull request, once each at the final head, on the offload host, one j
 - Lint only the changed files with `bin/fm-lint.sh`; `bin/fm-pr-merge.sh` keeps one SC2034 warning (`MERGE_TRUST_SETTING`) that comes from main.
 - Before reporting done, attack item 10 with every kind of separator and interrupt item 8 at every write once more, as the independent check will.
 
+Done (session 5, at ebd699fd, outputs in this task's data folder under `final/`): every test listed above passes, one file at a time on the offload host: item 8's test at every write (804 s, `interrupt.out`), 23 tests of `tests/fm-pr-merge.test.sh` including items 9 and 10 (865 s, `merge.out`), and the session-runner, fleet-ledger and review-level tests (`other.out`). That run is also the last attack: item 8 cut off after every write, and item 10 with 13 characters in each of its four terms. Lint of every shell file changed since cf4ae189 reports only `MERGE_TRUST_SETTING` from main (`lint.out`). main is still a8dae9ef and the branch merges with it cleanly, so main was not merged in.
+
 ## Delivery
 
 - The pull request is direct, to main, ready for review (not a draft), from `fm/ripplez-1249-write-hold-first`, and says `Closes jjtylr/ripplez#1249`.
@@ -257,7 +259,7 @@ Before the pull request, once each at the final head, on the offload host, one j
 - Session 2 (planning, claude-opus-5-5): split the shared entry for items 4 to 7 into one plan entry each, with its own Test and Risk line and what items 8 to 10 must keep it passing. Built nothing.
 - Session 3 (build, claude-opus-5-5): built item 8; its test fails at cf4ae189 and passes at the head.
 - Session 4 (build, claude-opus-5-5): built item 9; its test fails at cf4ae189 and passes at the head.
-- Session 5 (build, claude-opus-5-5): built item 10; its test fails at cf4ae189 case by case and passes at the head.
+- Session 5 (build, claude-opus-5-5): built item 10; its test fails at cf4ae189 case by case and passes at the head; ran the final run and opened the pull request.
 
 ## Last good commit
 
