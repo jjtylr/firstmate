@@ -232,7 +232,7 @@ Before the pull request, once each at the final head, on the offload host, one j
 
 ## Last good commit
 
-- cf4ae189 (the start point; the plan commit follows it).
+- cfacd1b0: item 8 built and passing (cf4ae189 is the start point).
 
 ## Notes for later sessions
 
