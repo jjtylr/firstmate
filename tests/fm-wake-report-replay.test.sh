@@ -270,6 +270,44 @@ test_same_summary_on_another_alert_binds_only_its_own() {
   pass "replay: a report with the same summary on another alert binds only the alert it named"
 }
 
+# A further report on an alert its own outcome already answers binds nothing,
+# but still saves an outcome. An interrupted report on another alert of the
+# same task with the same summary must not be finished by it on replay,
+# whether the interrupted report reserved before the further report or while
+# the further report was between its check and its save.
+test_follow_up_report_never_finishes_another_alert() {
+  local dir out rc=0 order
+  for order in interrupted-first follow-up-first; do
+    dir=$(make_case "follow-up-$order")
+    append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+    append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+    printf '%s\n' "$$" > "$dir/state/.lock"
+    grant_turn "$dir" g1 alpha 1=alpha 2=alpha
+    out=$(as_branch "$dir" g1 "$REPORT" --task alpha --verdict routine --summary "nothing to do" --rows 2 2>&1) \
+      || fail "the report on the second alert failed: $out"
+    if [ "$order" = interrupted-first ]; then
+      as_branch "$dir" g1 "$GRANT" cover-check g1 alpha --reserve "nothing to do" 1 >/dev/null || fail "reservation failed"
+      out=$(as_branch "$dir" g1 "$REPORT" --task alpha --verdict routine --summary "nothing to do" --rows 2 2>&1) \
+        || fail "the further report on the answered alert failed: $out"
+    else
+      out=$(as_branch "$dir" g1 "$GRANT" cover-check g1 alpha --reserve "nothing to do" 2) || fail "the further report's check failed"
+      [ -z "$out" ] || fail "a further report on an answered alert must bind nothing, chose: $out"
+      as_branch "$dir" g1 "$GRANT" cover-check g1 alpha --reserve "nothing to do" 1 >/dev/null || fail "reservation failed"
+      as_branch "$dir" g1 "$OUTCOMES" append --task alpha --verdict routine --summary "nothing to do" >/dev/null \
+        || fail "the further report's save failed"
+    fi
+    [ "$(store_rows "$dir")" = 2 ] || fail "$order: expected two saved outcomes, got $(store_rows "$dir")"
+    branch_drain "$dir" g1
+    assert_contains "$(cat "$dir/branch.out")" "UNCERTAIN REPORT: row 1" "$order: the interrupted alert must stay an uncertain report"
+    assert_not_contains "$(cat "$dir/branch.out")" "REPORTED: row 1" "$order: the further report must not answer the interrupted alert"
+    rc=0
+    branch_ack "$dir" g1 || rc=$?
+    expect_code 3 "$rc" "$order: the alert whose report was never confirmed must stay queued"
+    [ "$(queued "$dir")" = 1 ] || fail "$order: the further report cleared the interrupted alert: queue holds $(queued "$dir")"
+  done
+  pass "replay: a further report that binds nothing never finishes another alert's interrupted report"
+}
+
 # Interrupted after an action (a steer) and before its report started: the
 # replay shows the alert as an uncertain report naming that action, never as
 # an untouched wake, so the branch checks before steering again.
@@ -310,6 +348,7 @@ test_interrupt_after_an_action_before_the_report() {
 fm_test_run \
   test_interrupt_after_an_action_before_the_report \
   test_same_summary_on_another_alert_binds_only_its_own \
+  test_follow_up_report_never_finishes_another_alert \
   test_interrupt_before_the_save_reports_once_on_replay \
   test_interrupt_after_the_save_finishes_without_a_second_report \
   test_acknowledgement_alone_finishes_an_interrupted_report \

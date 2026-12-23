@@ -60,7 +60,11 @@
 # summary is still unconfirmed on other rows, a saved outcome could belong to
 # either, so both reservations record "-" as their checksum: neither is
 # finished by matching the store, each binds only through its own cover, and
-# an interrupted one stays an uncertain report rather than a guess.
+# an interrupted one stays an uncertain report rather than a guess. A further
+# report whose alerts an outcome under this grant already answers binds
+# nothing but still saves an outcome, so cover-check --reserve writes its
+# reservation on those answered rows (they read as answered whatever else the
+# index holds), and the same-summary rule applies to it in either order.
 # So a report interrupted after its save is finished once on replay and its
 # alert reads as already reported, never reported twice; a reservation with
 # no saved outcome stays and the drain shows the alert as an uncertain report
@@ -146,6 +150,9 @@ store_last_seq() {
 
 # select_rows_locked <task> [<seq>...]: the cover-check rule in the header.
 # Prints the chosen rows; exits 4 with the reason on stderr when refused.
+# When SELECT_ANSWERED names a file, the rows this report targets that an
+# outcome saved under this grant already answers are written there.
+SELECT_ANSWERED=
 select_rows_locked() {
   local task=$1
   shift
@@ -154,7 +161,8 @@ select_rows_locked() {
     || { echo "this wake grant has no row-task record, so no report can be bound to its rows" >&2; return 1; }
   awk -F '\t' -v rows="$BRANCH_ROWS" -v tasks="$BRANCH_TASKS" -v cover="$ROW_OUTCOMES" \
     -v version="$TASKS_VERSION" -v cover_version="$FM_WAKE_ROW_OUTCOMES_VERSION" \
-    -v task="$task" -v named="$*" '
+    -v task="$task" -v named="$*" -v answered_file="$SELECT_ANSWERED" '
+    function none() { if (answered_file != "") print nowrows > answered_file; print ""; exit 0 }
     function fold(i) {
       if (kind[i] == "heartbeat") return "heartbeat"
       if (kind[i] == "check") return kind[i] SUBSEP key[i] SUBSEP payload[i]
@@ -201,18 +209,18 @@ select_rows_locked() {
           b = r SUBSEP epoch[r] SUBSEP kind[r] SUBSEP key[r] SUBSEP payload[r]
           if (t == task) {
             if (!(b in bound)) { mine++; minegroup = g }
-            else if (bound[b] + 0 > floor + 0) { answerednow = 1 }
+            else if (bound[b] + 0 > floor + 0) { answerednow = 1; nowrows = nowrows (nowrows == "" ? "" : " ") r }
             else { answered = r; answeredby = bound[b] }
           } else if (t == "-" && !(b in bound)) { free++; freegroup = g }
         }
         if (mine == 1) pick[minegroup] = 1
         else if (mine > 1) refuse("report refused: this wake holds " mine " unreported alerts for " task " (" listing "); name the alert(s) this report answers with their row number(s)")
         else if (answered != "") refuse("report refused: row " answered " is already reported as outcome " answeredby "; acknowledge it instead of reporting again")
-        else if (answerednow) { print ""; exit 0 }
+        else if (answerednow) none()
         else if (scoped == 1) refuse("report refused: this wake holds no alert for " task " (" listing ")")
         else if (free == 1) pick[freegroup] = 1
         else if (free > 1) refuse("report refused: this wake holds " free " alerts that name no task (" listing "); name the alert(s) this report answers with their row number(s)")
-        else { print ""; exit 0 }
+        else none()
       } else {
         for (j = 1; j <= m; j++) {
           if (want[j] !~ /^[0-9]+$/ || !(want[j] in queued)) refuse("report refused: row " want[j] " is not a queued alert this wake was granted")
@@ -226,13 +234,13 @@ select_rows_locked() {
         if (owner[s] != task && (scoped == 1 || owner[s] != "-")) refuse("report refused: row " s " belongs to " (owner[s] == "-" ? "no task" : owner[s]) ", not " task "; a report answers only its own task\047s alerts")
         b = s SUBSEP epoch[s] SUBSEP kind[s] SUBSEP key[s] SUBSEP payload[s]
         if (b in bound) {
-          if (bound[b] + 0 > floor + 0) answerednow = 1
+          if (bound[b] + 0 > floor + 0) { answerednow = 1; nowrows = nowrows (nowrows == "" ? "" : " ") s }
           else { answered = s; answeredby = bound[b] }
           continue
         }
         out = out (out == "" ? "" : " ") s
       }
-      if (out == "" && answered == "" && answerednow) { print ""; exit 0 }
+      if (out == "" && answered == "" && answerednow) none()
       if (out == "") refuse("report refused: row " answered " is already reported as outcome " answeredby "; acknowledge it instead of reporting again")
       print out
     }
@@ -338,13 +346,28 @@ case "${1:-}" in
     owner_generation_is "$generation" || { echo "report refused: the wake grant this report belongs to is no longer current" >&2; exit 1; }
     fm_wake_coverage_resolve_locked "$ROW_OUTCOMES" \
       || { echo "report refused: the outcome store could not be read to tell whether an earlier report on these alerts was saved" >&2; exit 1; }
+    if [ -n "$reserve" ]; then
+      TMP_TASKS=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+      SELECT_ANSWERED=$TMP_TASKS
+    fi
     chosen=$(select_rows_locked "$task" "$@") || exit "$?"
-    if [ -n "$reserve" ] && [ -n "$chosen" ]; then
+    if [ -n "$reserve" ]; then
+      # The rows this report's reservation stands on: the rows it will bind,
+      # or, for a further report whose alerts an outcome under this grant
+      # already answers, those answered rows. The second kind binds nothing,
+      # but it still saves an outcome a replay could mistake for another
+      # report's, so it reserves too (bound rows read as answered whatever
+      # else the index holds, and the line goes when its outcome is saved).
+      anchor=$chosen
+      [ -n "$anchor" ] || anchor=$(cat -- "$TMP_TASKS") || exit 1
+      rm -f -- "$TMP_TASKS"
+      TMP_TASKS=
       # Another report on this task with the same summary, started on other
       # rows and still unconfirmed, could not be told apart from this one by
       # its saved outcome; neither is then finished by matching the store, so
       # each binds only through its own cover or stays an uncertain report.
-      if [ -f "$ROW_OUTCOMES" ] && awk -F '\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v sum="$reserve" '
+      # This holds whichever of the two reserved first.
+      if [ -f "$ROW_OUTCOMES" ] && awk -F '\t' -v chosen="$anchor" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v sum="$reserve" '
           BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
           $1 == resv && NF == 10 && !($2 in want) && $8 == task && $9 == sum { found = 1 }
           END { exit !found }
@@ -354,21 +377,23 @@ case "${1:-}" in
       else
         alike=
       fi
-      TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
-      { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v OFS='\t' -v chosen="$chosen" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v alike="$alike" '
+      if [ -n "$anchor" ] || [ -n "$alike" ]; then
+        TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+        { [ ! -f "$ROW_OUTCOMES" ] || awk -F '\t' -v OFS='\t' -v chosen="$anchor" -v resv="$FM_WAKE_ROW_RESERVE_VERSION" -v task="$task" -v alike="$alike" '
+            BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+            $1 == resv && ($2 in want) { next }
+            alike != "" && $1 == resv && NF == 10 && $8 == task && $9 == alike { $9 = "-" }
+            { print }
+          ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
+        [ -z "$anchor" ] || awk -F '\t' -v chosen="$anchor" -v floor="$(store_last_seq)" -v task="$task" -v sum="$reserve" \
+          -v now="$(date +%s)" -v version="$FM_WAKE_ROW_RESERVE_VERSION" '
           BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
-          $1 == resv && ($2 in want) { next }
-          alike != "" && $1 == resv && NF == 10 && $8 == task && $9 == alike { $9 = "-" }
-          { print }
-        ' "$ROW_OUTCOMES"; } > "$TMP" || exit 1
-      awk -F '\t' -v chosen="$chosen" -v floor="$(store_last_seq)" -v task="$task" -v sum="$reserve" \
-        -v now="$(date +%s)" -v version="$FM_WAKE_ROW_RESERVE_VERSION" '
-        BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
-        NF >= 5 && ($2 in want) { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", version, $2, $1, $3, $4, $5, floor, task, sum, now }
-      ' "$FM_WAKE_QUEUE" >> "$TMP" || exit 1
-      chmod 0600 "$TMP" || exit 1
-      _fm_atomic_replace "$TMP" "$ROW_OUTCOMES" || exit 1
-      TMP=
+          NF >= 5 && ($2 in want) { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", version, $2, $1, $3, $4, $5, floor, task, sum, now }
+        ' "$FM_WAKE_QUEUE" >> "$TMP" || exit 1
+        chmod 0600 "$TMP" || exit 1
+        _fm_atomic_replace "$TMP" "$ROW_OUTCOMES" || exit 1
+        TMP=
+      fi
     fi
     printf '%s\n' "$chosen"
     ;;
