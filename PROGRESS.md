@@ -22,7 +22,7 @@ The spec's item 3 is complete when items 8 to 10 are.
 - [x] 7. A clean merge judged by its tree (built before, on https://github.com/jjtylr/firstmate/pull/129)
 - [x] 8. Going back a version: the hold written first and lifted last (cause F1.3). Check: interrupt the handover after every write it makes; at each point the merge command from firstmate main and the new one both refuse, and a resumed handover finishes as the same round.
 - [x] 9. The link's head is the only head (cause F1.4). Check: a findings record whose head differs from the link's is Blocked, and one with no head is Blocked.
-- [ ] 10. Approval details field by field (cause F1.5). Check: a tab, a line break, a carriage return and other control characters in each term in turn are refused; a hand-written entry with an extra or missing field is Blocked; nothing in the reason can ever show as the risk, owner or follow-up.
+- [x] 10. Approval details field by field (cause F1.5). Check: a tab, a line break, a carriage return and other control characters in each term in turn are refused; a hand-written entry with an extra or missing field is Blocked; nothing in the reason can ever show as the risk, owner or follow-up.
 
 ## Why this build exists
 
@@ -214,6 +214,22 @@ Existing tests to run once after: `test_merge_shows_fixed_accepted_or_blocked`, 
 Version before: the `entry=` line keeps its ten tab fields; fields 5 to 8 now hold the answer's own bytes, which can hold no tab or line break. origin/main's fix check reads fields 1 to 5 only; prove it by running origin/main's `test_fix_check_ruling` from an extracted origin/main tree against a ruling written by this version, as item 5 did.
 Risk: data (a term misread could show an approval the architect did not give; every change here only refuses or blocks more).
 
+Built (session 5):
+- `_fm_rp_reply_term_fields` replaces `_fm_rp_reply_terms` in `bin/fm-review-proof-lib.sh`, as planned, plus `_fm_rp_char_name` for the refusal's wording. Besides the plan: a line accepting another finding right after the terms also ends the block (it is not read as a term running on), so one answer can carry several findings without blank lines between them.
+- `fm_review_proof_ruling_authority` takes an optional eighth argument `stored`, which the merge check (`fm_review_proof_verdict`) passes: it checks each entry has exactly 10 fields and compares fields 5 to 8 with the answer byte for byte. Without it (`fix-ruling` recording a ruling file) the comparison stays normalised. Decision: an explicit argument, not a guess from the text's `reply=` line, so the strict path is never chosen by what a file holds.
+- The answer's follow-up must itself be one https link (a check added beside the term comparison), because the stored field 8 is now the answer's bytes and the merge check needs an https link there.
+- `fm_fix_check_rule` rebuilds each entry with the answer's four terms from `FM_RP_TERMS` as fields 5 to 8.
+- The body read into a shell variable for the ACCEPT check drops a NUL in jq (`gsub("\u0000"; "")`), the same bytes bash kept before, without bash's warning; a NUL in a term is refused from the JSON itself.
+- Docs: `docs/configuration.md` (the fix-ruling paragraph) and the headers of `bin/fm-fix-check-lib.sh` ("A RULING") and `bin/fm-review-proof-lib.sh` ("RULING AUTHORITY").
+
+Results (outputs in this task's data folder, `item10/`):
+- At the head: `test_approval_terms_are_fields` passes, all six cases (`head-3.out`, 255 s on the offload host).
+- At cf4ae189 (bin/ put back, `base-1.out`, `base-2.out`): every case fails on its own check. reason-as-risk: the ruling taking the reason's pieces as risk, owner and follow-up is recorded. pair: the stored reason is the ruling file's `Moved to its own spec.`, not the answer's. extra-field, missing-field and byte-for-byte: R2.1 is not Blocked (it shows Accepted). separators, run one character at a time with the reason holding it: a tab, a line break, ESC, U+001F, DEL and U+0085 are refused for another reason (the reason as cut differs) with no word of the character; a carriage return (inside and at the end), a vertical tab, a form feed, U+2028 and U+2029 are recorded; NUL is refused for another reason.
+- Existing tests at the head pass: `test_merge_shows_fixed_accepted_or_blocked`, `test_approval_is_tied_to_its_finding`, `test_answer_and_ruling_are_read_once`, `test_two_failures_escalate_once` (`head-existing-1.out`); `test_fix_check_ruling`, `test_fix_check_ruling_stays_with_its_round` (`head-existing-2.out`).
+- Version before: origin/main's `test_fix_check_ruling`, run from an extracted origin/main tree with its stored ruling's entry rewritten as this version writes it (ten fields, the risk holding a bar and non-ASCII letters; `version-before.patch`, `sr-vb.sh`), passes (`version-before.out`), as does the unedited test there (`version-before-plain.out`): origin/main uses fields 1 to 5 only and reads the entry as before.
+- Lint of the changed files is clean (`lint-2.out`).
+- Tried and failed: the first version-before runs built the test from this branch's test file, because the job passed `run-one.sh` a relative path, which resolves from the job's directory (this branch's copy); with origin/main's file given by absolute path it ran as intended. The extra-field, missing-field and byte-for-byte cases first failed at cf4ae189 only on the pair's stored-bytes assertion; their ruling files now word the terms exactly as the answer does, so each fails there on its own check.
+
 ## Final run
 
 Before the pull request, once each at the final head, on the offload host, one job at a time:
@@ -241,15 +257,18 @@ Before the pull request, once each at the final head, on the offload host, one j
 - Session 2 (planning, claude-opus-5-5): split the shared entry for items 4 to 7 into one plan entry each, with its own Test and Risk line and what items 8 to 10 must keep it passing. Built nothing.
 - Session 3 (build, claude-opus-5-5): built item 8; its test fails at cf4ae189 and passes at the head.
 - Session 4 (build, claude-opus-5-5): built item 9; its test fails at cf4ae189 and passes at the head.
+- Session 5 (build, claude-opus-5-5): built item 10; its test fails at cf4ae189 case by case and passes at the head.
 
 ## Last good commit
 
+- aaae75a2: item 10 built and passing.
 - 75167e94: item 9 built and passing.
 - cfacd1b0: item 8 built and passing (cf4ae189 is the start point).
 
 ## Notes for later sessions
 
-- Session 3 built item 8 and session 4 item 9; session 5 builds item 10, then delivery; each item needs its own test failing at cf4ae189 first.
+- Sessions 3 to 5 built items 8 to 10; what is left is the final run and delivery ("Final run", "Delivery").
+- Item 10's job scripts are kept in `item10/` of the task's data folder: `base-loop.sh` (each case at cf4ae189; `BASE_VARIANTS` and `BASE_SEPS` pick cases) and `vb-job.sh` (the version-before proof; it needs `main.tar`, `git archive` of a8dae9ef, beside it). `run-one.sh` builds the test from the file path it is given, resolved from the job's directory: give another tree's test file by absolute path.
 - The whole `tests/fm-pr-merge.test.sh` takes more than 20 minutes; always run tests by name.
 - The offload host has bash 3.2 as `bash`; run jobs under `/opt/homebrew/bin/bash` and print `BASH_VERSION` first. Offloaded jobs get no git metadata, so anything that needs another commit (cf4ae189's `bin/`, origin/main's `bin/`) goes with the job as a temporary untracked patch or tarball, removed after.
 - `FM_LOCK_STALE_AFTER` (default 2 seconds) is how long a lock whose holder was killed before it published its pid is waited on; item 8's interrupted runs may leave such a lock, which the next run reclaims.
