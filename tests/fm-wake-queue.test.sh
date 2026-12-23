@@ -2701,6 +2701,7 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
     || fail "the branch remedy differs from its drain's WAKE_ACK_REQUIRED command: $remedy vs $second_seq/$second_gen"
   grep "$(printf '\tstale\tfm-window-b\t')" "$state/.wake-queue" >/dev/null \
     || fail "a stale branch acknowledgement consumed the granted wake"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --grant "$(fm_test_ack_grant "$dir/second.err")" $(fm_test_ack_reports "$state") \
     --ack-through "${remedy%%$'\t'*}" --recovery-generation "${remedy##*$'\t'}" \
     || fail "the branch's printed remedy failed"

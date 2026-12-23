@@ -136,6 +136,7 @@ test_branch_annotation_cannot_consume_the_main_resurfacing_backstop() {
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
   # The branch saves a fleet-wide note, never an outcome for lost-task itself.
   fm_test_report_branch_grant "$state" mode5-backstop >/dev/null || fail "could not report the granted row"
+  # shellcheck disable=SC2046 # One --report <id> pair per saved report, split on purpose.
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
     --grant "$(fm_test_ack_grant "$branch_err")" $(fm_test_ack_reports "$state") --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"

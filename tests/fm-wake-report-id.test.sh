@@ -262,8 +262,10 @@ test_delayed_report_binds_nothing_to_the_replacement_alert() {
   report_held "$dir" a 1 "alpha is healthy"
   FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release of grant A failed"
   epoch=$(awk -F '\t' '$2 == 1 { print $1 + 1 }' "$dir/state/.wake-queue")
-  awk -F '\t' -v OFS='\t' -v e="$epoch" '$2 == 1 { $1 = e; $5 = "signal: alpha again" } { print }' "$dir/state/.wake-queue" \
-    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: could not replace row 1"
+  if ! awk -F '\t' -v OFS='\t' -v e="$epoch" '$2 == 1 { $1 = e; $5 = "signal: alpha again" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" || ! mv "$dir/queue.new" "$dir/state/.wake-queue"; then
+    fail "fixture: could not replace row 1"
+  fi
   grant_one "$dir" g1
   release "$dir" a
   [ "$(store_rows "$dir")" = 1 ] || fail "report A's outcome must be kept in the store, got $(store_rows "$dir") rows"
@@ -425,7 +427,7 @@ test_previous_version_reads_this_versions_records() {
   token2=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" token g2) || fail "fixture: no token after the republish"
   task_status "$dir" working "setup done" >/dev/null || fail "fixture: working status refused"
   printf 'needs-decision [key=pending-reply-r1] [at=1790000001]: pending-reply-missed: reply overdue\n' >> "$dir/state/alpha.status"
-  task_status "$dir" done "PR https://example.invalid/pr/1" >/dev/null || fail "fixture: done status refused"
+  task_status "$dir" 'done' "PR https://example.invalid/pr/1" >/dev/null || fail "fixture: done status refused"
 
   # The home holds every new record.
   [ "$(index_kind "$dir" reserve | wc -l | tr -d ' ')" = 3 ] || fail "expected three reservations: $(cat "$dir/state/.wake-report-index")"
