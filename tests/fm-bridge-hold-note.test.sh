@@ -505,6 +505,63 @@ test_a_decision_placed_meanwhile_is_never_taken_over() {
   pass "a plain Hold or a Park never replaces a decision placed after it read the item"
 }
 
+test_an_interrupted_automatic_hold_keeps_its_owner() {
+  local home real
+  home=$(make_home auto-hold-interrupted)
+  add_item "$home" y1 acme/widgets#1
+  add_item "$home" y2 acme/widgets#2
+  real=$TASKS_AXI_BIN
+  # The hold lands, then the hold script is killed outright (y1), or the
+  # backlog reports a failure after writing it (y2); each happens once.
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = hold ] && [ "\$2" = y1 ] && [ ! -e "$home/killed-once" ]; then
+  : > "$home/killed-once"
+  "$real" "\$@" >/dev/null || exit 1
+  p=\$PPID
+  while [ "\$p" -gt 1 ] && ! ps -o command= -p "\$p" | grep -q 'fm-captain-hold[.]sh'; do
+    p=\$(ps -o ppid= -p "\$p" | tr -d ' ')
+  done
+  [ "\$p" -le 1 ] || kill -9 "\$p"
+  exit 1
+fi
+if [ "\$1" = hold ] && [ "\$2" = y2 ] && [ ! -e "$home/failed-once" ]; then
+  : > "$home/failed-once"
+  "$real" "\$@" >/dev/null
+  echo "lost the reply" >&2; exit 1
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null 2>&1 || true
+  run_captain "$home" open y1 || fail "the killed placement did not land its hold"
+  assert_equals "chk 1" "$(run_captain "$home" owner y1)" "a hold that landed before the kill already has its owner"
+  bridge_note "$home" 2 "hold acme/widgets#2 auto chk" >/dev/null 2>&1 || true
+  run_captain "$home" open y2 || fail "the failed placement did not land its hold"
+  assert_equals 2 "$(pending_notes "$home")" "both interrupted notes are left for a retry"
+  [ ! -s "$home/state/bridge-hold-applied/ids" ] || fail "an interrupted note was recorded as applied"
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "the first retry failed"
+  bridge_note "$home" 2 "hold acme/widgets#2 auto chk" >/dev/null || fail "the second retry failed"
+  assert_equals "chk 2" "$(run_captain "$home" owner y2)" "the retry finishes the placement it recognizes as its own"
+  assert_equals "2 acme/widgets#2 hold auto:chk held=1 kept=0" "$(applied_line "$home" 2)" "the retry counts its own hold"
+  bridge_note "$home" 3 "resume acme/widgets#1 if-auto chk" >/dev/null || fail "resume failed"
+  bridge_note "$home" 4 "resume acme/widgets#2 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open y1 && fail "the check could not lift its own interrupted hold"
+  run_captain "$home" open y2 && fail "the check could not lift its own retried hold"
+  # The retry never claims a hold someone placed after the interruption.
+  add_item "$home" y3 acme/widgets#5
+  rm -f "$home/failed-once"
+  sed -i.bak 's/= y2 ]/= y3 ]/' "$home/fakebin/tasks-axi"
+  bridge_note "$home" 5 "hold acme/widgets#5 auto chk" >/dev/null 2>&1 || true
+  run_captain "$home" hold y3 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  rm -rf "$home/state/inbox/.requests"
+  bridge_note "$home" 5 "hold acme/widgets#5 auto chk" >/dev/null || fail "the retry failed"
+  run_captain "$home" owner y3 >/dev/null 2>&1 && fail "the retry claimed the decision's hold"
+  assert_contains "$(hold_entry "$home" y3 .hold_reason)" "a decision arrived" "the decision stands"
+  pass "an automatic Hold stopped part way keeps or regains its owner, never another's"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -525,3 +582,4 @@ test_partial_resume_retry_finishes_without_lifting_a_new_hold
 test_plain_resume_still_lifts_every_hold
 test_a_newer_note_of_another_stream_never_hides_an_older_one
 test_a_decision_placed_meanwhile_is_never_taken_over
+test_an_interrupted_automatic_hold_keeps_its_owner

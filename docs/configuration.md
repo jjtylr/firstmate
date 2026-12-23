@@ -219,6 +219,7 @@ A Bridge note whose word after the spec is `auto` but whose check id is missing 
 It holds every open item for the spec that has no hold at all, as that check's own, and leaves every held item as it is, so it never takes over a person's, a decision's, a Park's, or another check's hold; the item's lock decides a hold placed at the same moment.
 The owner is recorded in `data/<task-id>/hold-owner.json`, bound to that hold's `Captain hold set:` stamp and its reason, and counts only while the open hold still matches both; `bin/fm-captain-hold.sh` owns the record and `state/holds.json` shows it as `auto`.
 Reason text never grants an owner.
+The owner is recorded before the hold is placed, so a hold that lands always has it, even when the hold command stops right after; a placement that failed keeps its record, and the redelivered note finishes only that placement, recognized by the record naming the same check, message and reason, never a hold placed by anyone since.
 Any other hold on the item ends the automatic ownership: a plain Bridge Hold takes over every automatically held item for the spec (and still holds the first item when it is free), and a decision hold or a Park placed on it takes it over too.
 A plain Hold and a Park decide that a hold is only an automatic one again under the item's lock (`bin/fm-captain-hold.sh hold --keep-other-holds`), so a decision placed after they read the item is never replaced.
 The applied record of an automatic Hold adds `auto:<check-id> held=<n> kept=<n>`.
