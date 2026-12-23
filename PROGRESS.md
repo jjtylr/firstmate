@@ -208,6 +208,7 @@ Risk: data (the merge check rewrites a hand-set pass in firstmate's record; a wr
 - 160ebe1b - item 1 (link each review and fix check).
 - a3963412 - item 2 (one list, one check per head, proven escalation).
 - 1045b3f8 - item 1 quick-check gaps G1-G6.
+- e447d3fc - item 3 (Fixed, Accepted or Blocked at the merge check).
 
 ## Notes for later sessions
 
