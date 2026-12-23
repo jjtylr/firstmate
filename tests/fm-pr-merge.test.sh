@@ -3119,7 +3119,27 @@ test_unproven_links_block_only_their_build() {
     assert_logged_gh_merge "$case_dir" 302 example/repo --squash
     assert_absent "$case_dir/state/task-x3.fix-check" "$variant: the unrelated build is not held"
   done
-  pass "missing, ambiguous or untied review and fix-check links block only their build, reach the architect once, and leave unrelated merges moving"
+  # A note to the architect that could not be delivered is sent again at the
+  # next refusal, and the refusal says which notes have not arrived.
+  case_dir=$(review_link_case unproven-told-later)
+  printf 'board=%s\n' "$case_dir/fakebin/board" > "$case_dir/home/config/builder-skills"
+  printf '#!/usr/bin/env bash\n[ ! -e "%s/board.fail" ] || exit 3\nprintf "%%s\\n" "$*" >> "%s/board.log"\n' "$case_dir" "$case_dir" > "$case_dir/fakebin/board"
+  chmod +x "$case_dir/fakebin/board"
+  touch "$case_dir/board.fail"
+  review_link_json "$case_dir" review rev-1@s1 missing 2222222222222222222222222222222222222222 "$pr" task-x1 task-x1
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'told-later: the build is refused'
+  assert_grep 'the note to its architect is not yet delivered; the next merge check sends it again' "$case_dir/merge.err" 'told-later: the refusal says the note has not arrived'
+  assert_absent "$case_dir/board.log" 'told-later: nothing was delivered'
+  rm -f "$case_dir/board.fail"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'told-later: it stays refused'
+  assert_equals 1 "$(grep -c 'could not be linked to the build it judges' "$case_dir/board.log")" 'told-later: the note is delivered on the next refusal'
+  assert_grep '(its architect is told)' "$case_dir/merge.err" 'told-later: and the refusal says so'
+  assert_equals 1 "$(grep -c 'check: review-link rev-1@s1' "$case_dir/state/.wake-queue")" 'told-later: firstmate was woken once'
+  fix_merge "$case_dir" 301
+  assert_equals 1 "$(grep -c 'could not be linked to the build it judges' "$case_dir/board.log")" 'told-later: a delivered note is not sent again'
+  pass "missing, ambiguous or untied review and fix-check links block only their build, reach the architect once, retrying an undelivered note, and leave unrelated merges moving"
 }
 
 test_fix_check_is_linked_and_recorded() {
@@ -3282,21 +3302,19 @@ test_new_scope_widens_the_check() {
 }
 
 # The two-failed-checks replay: the second failure stops the build and asks
-# the architect once, with the outstanding list and the full head, and the
-# delivery is recorded and named at the merge check.
+# the architect once, with the whole outstanding list and the full head; the
+# delivery is recorded with the Bridge's number for the question and named at
+# the merge check. A failed send is tried again until it is delivered, and a
+# send the Bridge took before a restart cut off its receipt asks nothing twice.
+FIX2_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nR2.2: NOT FIXED - the lock is never released\nVERDICT: fail'
 test_two_failures_escalate_once() {
-  local case_dir out rc head variant
-  for variant in delivered failed restart; do
-    case_dir=$(fix_case "fix-escalate-$variant" conversation "$FIX_FAIL" "$FIX_FAIL")
-    printf 'climb-board-as=fm-home\n' > "$case_dir/home/config/session-runner"
-    cat > "$case_dir/fakebin/board" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" | head -n 1 >> "$FM_TEST_CASE/board.log"
-printf 'sent %s\n' "$#"
-[ ! -e "$FM_TEST_CASE/board.fail" ] || exit 3
-SH
-    chmod +x "$case_dir/fakebin/board"
+  local case_dir out rc head variant full
+  for variant in delivered failed restart lost; do
+    case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a crashed worker keeps the lock' \
+      fix_case "fix-escalate-$variant" conversation "$FIX2_FAIL" "$FIX2_FAIL")
+    board_ask_stub "$case_dir"
     [ "$variant" != failed ] || touch "$case_dir/board.fail"
+    [ "$variant" != lost ] || touch "$case_dir/board.lose"
     fix_push "$case_dir" 'count each piece once'
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$variant: the first failed check is not an error"
     fix_push "$case_dir" 'count a resumed piece once too'
@@ -3304,43 +3322,61 @@ SH
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$variant: the second failed check is not an error: $out"
     grep -qx 'state=stopped' "$case_dir/state/task-x1.fix-check" || fail "$variant: the build did not stop"
     grep -qx 'escalation=fixcheck-task-x1-r2-2' "$case_dir/state/task-x1.fix-check" || fail "$variant: the escalation is not recorded"
-    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")" "Outstanding at head $head" "$variant: the escalation names the full head"
-    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.md")" '- [ ] F2.1. resume can double-count a piece' "$variant: and the outstanding list"
-    if [ "$variant" = restart ]; then
-      # A restart between the stop and the send: the record says asked, not sent.
-      sed -i.bak -e '/^escalation_sent=/d' -e '/^escalation_to=/d' "$case_dir/state/task-x1.fix-check"
-      : > "$case_dir/board.log"
-      fix_merge "$case_dir" 301
-      assert_grep 'is not yet sent: bin/fm-session-runner.sh fix-check task-x1 sends it' "$case_dir/merge.err" 'restart: the refusal says the question is not sent'
-      fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail 'restart: a stopped build took a third check'
-    fi
-    if [ "$variant" = failed ]; then
-      assert_contains "$out" 'could not be sent' 'failed: the stop says the question was not sent'
-      grep -q '^escalation_failed=.' "$case_dir/state/task-x1.fix-check" || fail 'failed: the failed send is not recorded'
-      assert_grep 'board-tell fixcheck-task-x1-r2-2: the question to architect-widgets could not be sent' "$case_dir/state/.wake-queue" 'failed: firstmate is woken'
-      assert_grep 'Outstanding at head' "$case_dir/state/.wake-queue" 'failed: with the whole text'
-      fix_merge "$case_dir" 301
-      assert_grep 'was not delivered' "$case_dir/merge.err" 'failed: the refusal says it was not delivered'
-    else
-      [ "$variant" = restart ] || assert_contains "$out" 'is asked (fixcheck-task-x1-r2-2), delivered' "$variant: the stop says it was delivered"
-      assert_equals 'ask --from fm-home --to architect-widgets --id fixcheck-task-x1-r2-2 The build task-x1 stopped: the fixes for review round two'"'"'s critical findings failed their fix check twice, the second time at '"${head:0:12}"', so its pull request (https://github.com/example/repo/pull/301) cannot merge. Still not fixed: F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice).' \
-        "$(cat "$case_dir/board.log")" "$variant: one question to the spec's architect"
-      grep -q '^escalation_sent=[0-9]' "$case_dir/state/task-x1.fix-check" || fail "$variant: the delivery is not recorded"
-      assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.out")" 'exit 0' "$variant: the command's output is kept"
-      fix_merge "$case_dir" 301
-      expect_code 1 "$rc" "$variant: a stopped build's merge is refused"
-      assert_grep 'its architect was asked (fixcheck-task-x1-r2-2, delivered to architect-widgets at' "$case_dir/merge.err" "$variant: the refusal names the delivered question"
-    fi
-    # Nothing is sent again: not by another fix-check command, not by a pass.
+    # What reaches the architect: the whole question, every outstanding finding
+    # and the full head, not only its first line.
+    full=$(cat "$case_dir/board.full")
+    assert_contains "$full" "ask --from fm-home --to architect-widgets --id fixcheck-task-x1-r2-2 The build task-x1 stopped" "$variant: one question to the spec's architect"
+    assert_contains "$full" "Outstanding at head $head of https://github.com/example/repo/pull/301:" "$variant: the question carries the full head"
+    assert_contains "$full" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice)' "$variant: and the first outstanding finding"
+    assert_contains "$full" '- [ ] F2.2. a crashed worker keeps the lock (not fixed: the lock is never released)' "$variant: and the second"
+    assert_contains "$full" 'naming each finding you accept by its id' "$variant: and how to accept one"
+    case "$variant" in
+      failed)
+        assert_contains "$out" 'could not be sent' 'failed: the stop says the question was not sent'
+        grep -q '^escalation_failed=.' "$case_dir/state/task-x1.fix-check" || fail 'failed: the failed send is not recorded'
+        assert_grep 'board-tell fixcheck-task-x1-r2-2: the question to architect-widgets could not be sent' "$case_dir/state/.wake-queue" 'failed: firstmate is woken'
+        assert_grep 'run bin/fm-session-runner.sh escalate task-x1' "$case_dir/state/.wake-queue" 'failed: with the command that sends it'
+        fix_merge "$case_dir" 301
+        assert_grep 'was not delivered' "$case_dir/merge.err" 'failed: the refusal says it was not delivered'
+        # A later pass, once its wait is over, tries again; the Bridge is
+        # still down, so it is still not delivered.
+        sed -i.bak 's/^escalation_retry_at=.*/escalation_retry_at=0/' "$case_dir/state/task-x1.fix-check"
+        fix_runner "$case_dir" tick >/dev/null 2>&1 || true
+        grep -qx 'escalation_tries=2' "$case_dir/state/task-x1.fix-check" || fail 'failed: a later pass did not try again'
+        # The cause clears: the next try delivers it, with the same id.
+        rm -f "$case_dir/board.fail"
+        out=$(fix_runner "$case_dir" escalate task-x1 2>&1) || fail "failed: escalate did not deliver it: $out"
+        assert_contains "$out" 'fixcheck-task-x1-r2-2 is delivered to architect-widgets' 'failed: escalate says it is delivered'
+        ;;
+      restart)
+        # The Bridge took the question, then a restart lost the local record
+        # of it: the next pass sends the same id, and the Bridge asks nothing twice.
+        sed -i.bak -e 's/^escalation_sent=.*/escalation_sent=/' -e 's/^asked=.*/asked=/' "$case_dir/state/task-x1.fix-check"
+        fix_merge "$case_dir" 301
+        assert_grep 'is not yet sent' "$case_dir/merge.err" 'restart: the refusal says the question is not sent'
+        fix_runner "$case_dir" tick >/dev/null 2>&1 || true
+        ;;
+      lost)
+        # The Bridge took it but its answer was lost: not delivered as far as
+        # this home knows, so it is sent again, under the same id.
+        grep -q '^escalation_failed=.' "$case_dir/state/task-x1.fix-check" || fail 'lost: a lost answer counted as delivered'
+        sed -i.bak 's/^escalation_retry_at=.*/escalation_retry_at=0/' "$case_dir/state/task-x1.fix-check"
+        fix_runner "$case_dir" tick >/dev/null 2>&1 || true
+        ;;
+    esac
+    grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail "$variant: the delivery and the Bridge's number are not recorded: $(cat "$case_dir/state/task-x1.fix-check")"
+    assert_equals 1 "$(grep -c . "$case_dir/board.asked")" "$variant: the Bridge was asked one question"
+    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check/escalation-2-2.out")" 'exit 0' "$variant: the command's output is kept"
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "$variant: a stopped build's merge is refused"
+    assert_grep 'its architect was asked (fixcheck-task-x1-r2-2, delivered to architect-widgets at' "$case_dir/merge.err" "$variant: the refusal names the delivered question"
+    # Nothing is sent again once delivered: not by another fix-check command, not by a pass.
+    out=$(grep -c . "$case_dir/board.log")
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 && fail "$variant: a stopped build took a third check"
-    fix_runner "$case_dir" >/dev/null 2>&1 || true
-    if [ "$variant" = failed ]; then
-      assert_equals 1 "$(grep -c . "$case_dir/board.log")" 'failed: the failed send is not retried'
-    else
-      assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$variant: one escalation per stop"
-    fi
+    fix_runner "$case_dir" tick >/dev/null 2>&1 || true
+    assert_equals "$out" "$(grep -c . "$case_dir/board.log")" "$variant: a delivered question is not sent again"
   done
-  pass "two failed fix checks stop the build and ask its architect once, with the outstanding list and head, delivery recorded"
+  pass "two failed fix checks stop the build and ask its architect once, with every outstanding finding and the full head; a failed or cut-off send is tried again until delivered, and the Bridge is never asked twice"
 }
 
 # review_round_line <case_dir> <attempt> <round> [findings-round]: a proven
@@ -3390,19 +3426,102 @@ verdict_line() {
   cat "$1/merge.err" "$1/merge.out" 2>/dev/null | sed -n "s/^  \($2\)	/\1	/p" | tail -n 1
 }
 
+# fake_bridge <case_dir>: a stand-in Bridge on 127.0.0.1 that serves the
+# question records in <case_dir>/bridge/<n>.json at /api/mail/questions/<n>,
+# named as the home's Bridge in config/bridge-chat. It stops with
+# fake_bridge_stop, or by itself after ten minutes or once its folder is gone.
+fake_bridge() {
+  local i
+  mkdir -p "$1/bridge"
+  rm -f "$1/bridge.port"
+  python3 -I - "$1/bridge" > "$1/bridge.port" 2>/dev/null <<'PY' &
+import http.server, os, sys, time
+root = sys.argv[1]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        n = self.path.rsplit("/", 1)[-1]
+        path = os.path.join(root, n + ".json")
+        if not self.path.startswith("/api/mail/questions/") or not n.isdigit() or not os.path.isfile(path):
+            self.send_response(404)
+            self.end_headers()
+            return
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.timeout = 1
+end = time.time() + 600
+while time.time() < end and os.path.isdir(root):
+    server.handle_request()
+PY
+  printf '%s\n' "$!" > "$1/bridge.pid"
+  for ((i=0; i<200; i++)); do [ ! -s "$1/bridge.port" ] || break; sleep 0.05; done
+  [ -s "$1/bridge.port" ] || fail 'the stand-in Bridge did not start'
+  printf 'url=http://127.0.0.1:%s\n' "$(cat "$1/bridge.port")" > "$1/home/config/bridge-chat"
+}
+fake_bridge_stop() { kill "$(cat "$1/bridge.pid" 2>/dev/null)" 2>/dev/null || true; }
+
+# bridge_reply <case_dir> <number> <to> <sender> <body>: the Bridge's record of
+# question <number>, put to <to> and answered by <sender>.
+bridge_reply() {
+  jq -cn --argjson id "$2" --arg to "$3" --arg s "$4" --arg b "$5" \
+    '{id: $id, state: "answered", to: $to, reply: {id: ($id * 10 + 1), sender: $s, body: $b}}' > "$1/bridge/$2.json"
+}
+
+# board_ask_stub <case_dir>: a board command whose `ask` takes each question
+# id once, as the Bridge does, and prints the Bridge's number for it (7, 8, ...),
+# also when asked again with the same id. Every call's whole text goes to
+# board.full, its first line to board.log, and each question the Bridge took to
+# board.asked. With board.fail present every call fails; with board.lose the
+# Bridge takes the question but the answer is lost on the way back, once.
+board_ask_stub() {
+  printf 'climb-board-as=fm-home\n' > "$1/home/config/session-runner"
+  cat > "$1/fakebin/board" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n--\n' "$*" >> "$FM_TEST_CASE/board.full"
+printf '%s\n' "$*" | head -n 1 >> "$FM_TEST_CASE/board.log"
+[ ! -e "$FM_TEST_CASE/board.fail" ] || exit 3
+if [ "$1" = ask ]; then
+  id='' to=''
+  args=("$@")
+  for ((i=0; i<${#args[@]}; i++)); do
+    case "${args[$i]}" in --id) id=${args[$((i+1))]} ;; --to) to=${args[$((i+1))]} ;; esac
+  done
+  n=$(awk -v id="$id" '$1 == id { print $2 }' "$FM_TEST_CASE/board.asked" 2>/dev/null)
+  if [ -z "$n" ]; then
+    n=$(( $(wc -l < "$FM_TEST_CASE/board.asked" 2>/dev/null || echo 0) + 7 ))
+    printf '%s %s\n' "$id" "$n" >> "$FM_TEST_CASE/board.asked"
+  fi
+  if [ -e "$FM_TEST_CASE/board.lose" ]; then rm -f "$FM_TEST_CASE/board.lose"; exit 4; fi
+  printf 'question sender id: %s (pass --id %s on a retry)\n' "$id" "$id"
+  printf 'question #%s asked of %s; it expires at 2026-12-31T00:00:00Z\n' "$n" "$to"
+fi
+SH
+  chmod +x "$1/fakebin/board"
+}
+
 test_merge_shows_fixed_accepted_or_blocked() {
-  local case_dir out rc head ruling sum base
-  local good bad_link=https://github.com/example/repo/pull/301#issuecomment-9
+  local case_dir out rc head ruling sum base answer
+  local good forge_link=https://github.com/acme/widgets/issues/77#issuecomment-9
   case_dir=$(FIX_FINDINGS=$'- critical: resume can double-count a piece\n- critical: a timed-out write keeps per-process reservations\n- critical: the sweep leaks a handle' \
     fix_case verdict-mixed conversation "$FIX3_FAIL" "$FIX3_FAIL" "$FIX3_PASS" "$FIX3_PASS")
+  board_ask_stub "$case_dir"
+  fake_bridge "$case_dir"
   ruling=$case_dir/ruling.md
-  # A repeated failure stops the build, and its question to the architect is delivered.
+  # A repeated failure stops the build, and its question to the architect is
+  # delivered, the Bridge's number for it kept as the receipt.
   fix_push "$case_dir" 'count each piece once'
   fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the first failed check is not an error'
   fix_push "$case_dir" 'count a resumed piece once too'
   fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the second failed check is not an error'
   grep -qx 'state=stopped' "$case_dir/state/task-x1.fix-check" || fail 'two failures did not stop the build'
-  grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets' "$case_dir/state/task-x1.fix-check" || fail 'the delivered question is not recorded'
+  grep -qx 'asked=fixcheck-task-x1-r2-2@architect-widgets#7' "$case_dir/state/task-x1.fix-check" || fail 'the delivered question is not recorded with its number'
   fix_merge "$case_dir" 301
   expect_code 1 "$rc" 'a stopped build is refused'
   assert_contains "$(verdict_line "$case_dir" R2.1)" $'R2.1\tBlocked\tthe check stopped after its second failure' 'a repeated failure is Blocked'
@@ -3410,7 +3529,7 @@ test_merge_shows_fixed_accepted_or_blocked() {
   # A planted ruling, written into the build's data without the command, with
   # every field a real one has: still Blocked.
   printf '%s\n' round=2 "base=$(sed -n 's/^base=//p' "$case_dir/state/task-x1.fix-check")" 'ruling=https://board.example/cards/42' \
-    by=architect-widgets answer_to=fixcheck-task-x1-r2-2 \
+    by=architect-widgets answer_to=fixcheck-task-x1-r2-2 reply=71 reply_sum=0 \
     "entry=R2.1	deferred	https://issues.example/acme/widgets/90		moved to its own spec	a resume can still count twice	widgets team	https://issues.example/acme/widgets/90" \
     > "$case_dir/home/data/task-x1/fix-ruling"
   fix_merge "$case_dir" 301
@@ -3418,21 +3537,29 @@ test_merge_shows_fixed_accepted_or_blocked() {
   assert_contains "$(verdict_line "$case_dir" R2.1)" 'excused whole, but the ruling on file was not recorded by firstmate' 'a planted ruling stays Blocked'
   rm -f "$case_dir/home/data/task-x1/fix-ruling"
 
-  # What the command refuses, storing nothing: a link on the forge, a mailbox
-  # name alone, another mailbox, a question firstmate never asked, an entry
-  # with no residual risk.
-  good=$'Ruling: https://board.example/cards/42\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
-  local -a bad=(
-    "${good/https:\/\/board.example\/cards\/42/$bad_link}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
-    $'Ruling: https://board.example/cards/42\nBy: architect-widgets\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
-    "${good/By: architect-widgets/By: architect-other}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
-    "${good/fixcheck-task-x1-r2-2/fixcheck-task-x1-r2-1}"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
-    "$good"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | owner: o'
-  )
-  local -a why=('is on a forge, where a builder can write' 'a mailbox name alone proves nothing' 'but fixcheck-task-x1-r2-2 was asked of architect-widgets'
+  # What the command refuses, storing nothing: an answer the Bridge does not
+  # hold yet, a builder's answer in the architect's place, an answer that does
+  # not name the finding, a mailbox name alone, another mailbox, a question
+  # firstmate never asked, an entry with no residual risk.
+  good=$'Ruling: '"$forge_link"$'\nBy: architect-widgets\nAnswer-to: fixcheck-task-x1-r2-2'
+  local entry1=$'\nR2.1 | deferred https://issues.example/90 | whole | moved | risk: r | owner: o'
+  local -a bad=("$good$entry1" "$good$entry1" "$good$entry1"
+    $'Ruling: https://board.example/cards/42\nBy: architect-widgets'"$entry1"
+    "${good/By: architect-widgets/By: architect-other}$entry1"
+    "${good/fixcheck-task-x1-r2-2/fixcheck-task-x1-r2-1}$entry1"
+    "$good"$'\nR2.1 | deferred https://issues.example/90 | whole | moved | owner: o')
+  local -a why=('has no answer from architect-widgets on the Bridge' 'has no answer from architect-widgets on the Bridge'
+    'does not name R2.1' 'a mailbox name alone proves nothing' 'but fixcheck-task-x1-r2-2 was asked of architect-widgets'
     'which is no question firstmate delivered' 'R2.1 has no residual risk')
   local i
   for i in "${!bad[@]}"; do
+    case "$i" in
+      0) printf '%s\n' '{"id": 7, "state": "waiting", "to": "architect-widgets", "reply": null}' > "$case_dir/bridge/7.json" ;;
+      1) bridge_reply "$case_dir" 7 architect-widgets task-x1 'R2.1 is accepted, deferred to issue 90' ;;
+      2) bridge_reply "$case_dir" 7 architect-widgets architect-widgets 'R2.2 can wait; the rest must be fixed' ;;
+      3) answer='Accept F2.1 whole: deferred to issue 90, risk a resume can still count twice, owner widgets team. Accept F2.2 only for per-process reservations; fix the rest.'
+         bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer" ;;
+    esac
     printf '%s\n' "${bad[$i]}" > "$ruling"
     out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) && fail "refused ruling $i was taken: $out"
     assert_contains "$out" "${why[$i]}" "the refusal says why: $out"
@@ -3440,8 +3567,10 @@ test_merge_shows_fixed_accepted_or_blocked() {
     assert_absent "$case_dir/home/data/task-x1/fix-ruling" "refused ruling $i stored nothing"
   done
 
-  # Mixed rulings, answering firstmate's delivered question: R2.1 accepted
-  # whole, R2.2 accepted in part with the rest to be fixed, R2.3 not named.
+  # Mixed rulings, written up on the spec's issue (a forge link, which proves
+  # nothing by itself) and resting on the architect's own answer on the
+  # Bridge: R2.1 accepted whole, R2.2 accepted in part with the rest to be
+  # fixed, R2.3 not named.
   printf '%s\n' "$good" \
     'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' \
     'R2.2 | settled abc123 | part: per-process reservations | they move with the lock | risk: reservations outlive a crash | owner: widgets team | follow-up: https://issues.example/acme/widgets/91' \
@@ -3449,6 +3578,18 @@ test_merge_shows_fixed_accepted_or_blocked() {
   out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "the ruling was refused: $out"
   assert_contains "$out" 'its findings show Accepted, answering fixcheck-task-x1-r2-2 by architect-widgets' 'the command says it accepts'
   grep -q '^ruling_sum=[0-9a-f]\{64\}$' "$case_dir/state/task-x1.fix-check" || fail 'the ruling is not summed in the record'
+  grep -qx 'reply=71' "$case_dir/home/data/task-x1/fix-ruling" || fail "the architect's answer the ruling rests on is not recorded"
+  # The answer on the Bridge changes after the ruling was recorded: Blocked
+  # until the ruling is recorded again from what the architect now says.
+  bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer Also R2.3."
+  fix_merge "$case_dir" 301
+  assert_contains "$(verdict_line "$case_dir" R2.1)" "the architect's answer on the Bridge is not the one the ruling was recorded from" 'a changed answer stays Blocked'
+  bridge_reply "$case_dir" 7 architect-widgets architect-widgets "$answer"
+  # The Bridge cannot be read at the merge check: Blocked, never assumed.
+  fake_bridge_stop "$case_dir"
+  fix_merge "$case_dir" 301
+  assert_contains "$(verdict_line "$case_dir" R2.1)" 'could not be read from the Bridge' 'an unreadable Bridge leaves the finding Blocked'
+  fake_bridge "$case_dir"
   # Edited after it was recorded: Blocked.
   cp "$case_dir/home/data/task-x1/fix-ruling" "$case_dir/ruling.kept"
   sed -i.bak 's/widgets team/someone else/' "$case_dir/home/data/task-x1/fix-ruling"
@@ -3484,6 +3625,7 @@ test_merge_shows_fixed_accepted_or_blocked() {
   assert_contains "$(verdict_line "$case_dir" R2.3)" $'R2.3\tFixed\t' 'R2.3 is Fixed'
   assert_grep "match-head-commit $head" "$case_dir/gh.log" 'at the head the check passed on'
   [ "$sum" = "$(sed -n 's/^ruling_sum=//p' "$case_dir/state/task-x1.fix-check")" ] || fail 'the ruling sum moved'
+  fake_bridge_stop "$case_dir"
 
   # A ruling with no authority still narrows the check, as before, but its
   # findings stay Blocked.

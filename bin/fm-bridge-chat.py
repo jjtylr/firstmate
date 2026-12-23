@@ -90,11 +90,22 @@ Usage:
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
   fm-bridge-chat.py start-page
+  fm-bridge-chat.py question <number>
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
 on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
 (KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
 post that may clear; status prints the sink's configuration, queue and last error; start-page
 exits 0 with the page on stdout, 1 with the reason on stderr, or 3 when no Bridge chat is named.
+question exits 0 with the Bridge's record of one question as one JSON line (QUESTIONS), 1 with
+the reason on stderr, or 3 when this home names no Bridge address.
+
+QUESTIONS. `question <number>` reads, and never changes, the Bridge's own record of one
+question a `board.py ask` put to an architect, GET <url>/api/mail/questions/<number>: its id,
+state, who it was put to and, once answered, its reply with the reply's id, sender and body. The
+number is the one the Bridge printed when the question was asked (`question #<number> asked
+of ...`). bin/fm-review-proof-lib.sh "RULING AUTHORITY" reads the architect's answer to a fix
+check's escalation this way, so the answer comes from the Bridge, not from any file in this home.
+Only `url=` is needed for it.
 
 Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
 FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`);
@@ -528,6 +539,27 @@ def cmd_start_page() -> int:
     return 0
 
 
+def cmd_question(number: str) -> int:
+    """Print the Bridge's record of one question (QUESTIONS in the docstring)."""
+    settings, problem = read_config()
+    if not settings:
+        print(problem or "this home names no Bridge address (config/bridge-chat url=)", file=sys.stderr)
+        return 3
+    if not MID_RE.match(number):
+        print(f"not a question number: {number!r}", file=sys.stderr)
+        return 2
+    try:
+        view = request(settings["url"], "GET", f"/api/mail/questions/{number}")
+    except (Transient, Refused) as exc:
+        print(f"the Bridge did not give question #{number}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(view, dict) or str(view.get("id")) != number:
+        print(f"the Bridge's answer for question #{number} is not that question", file=sys.stderr)
+        return 1
+    print(json.dumps(view, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
 def messages(base: str, slug: str) -> list[dict] | None:
     """A board's messages, or None when it cannot be read (a missing chat has none yet)."""
     try:
@@ -761,6 +793,8 @@ def main(argv: list[str]) -> int:
         cmd_status()
     elif command == "start-page" and not args:
         return cmd_start_page()
+    elif command == "question" and len(args) == 1:
+        return cmd_question(args[0])
     elif command in ("-h", "--help"):
         print(__doc__)
     else:

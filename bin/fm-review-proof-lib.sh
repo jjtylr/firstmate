@@ -420,13 +420,14 @@ fm_review_proof_release() {
 # wakes firstmate and tells the spec's architect once per attempt and subject
 # (sender id reviewlink-<attempt> or reviewfindings-<attempt>); the send is
 # recorded as a "told" line, and an attempt already told of that subject is
-# left alone. Without a board command, or when the send fails, the note goes
-# to firstmate as a board-tell wake to send by hand.
+# left alone. Without a board command, or when the send fails, firstmate is
+# woken with the note once, and each later report of the attempt sends it
+# again under the same id until one is delivered.
 fm_review_link_report() {
-  local config=$1 state=$2 data=$3 attempt=$4 json=$5 about=${6:-link} why repo note cmd sent=0 id to
-  if jq -e --arg a "$attempt" --arg about "$about" 'any(.[]; .attempt == $a and ((.told // {})[$about] != null))'     <<< "$(fm_review_links_view "$data")" >/dev/null 2>&1; then
-    return 0
-  fi
+  local config=$1 state=$2 data=$3 attempt=$4 json=$5 about=${6:-link} why repo note cmd sent=0 id to told
+  told=$(jq -r --arg a "$attempt" --arg about "$about" '[.[] | select(.attempt == $a) | (.told // {})[$about] | select(. != null) | .sent] | last // ""' \
+    <<< "$(fm_review_links_view "$data")" 2>/dev/null) || told=
+  [ "$told" != 1 ] || return 0
   repo=$(jq -r '[.spec // "" | capture("^[^/]+/(?<r>[^#]+)#") | .r][0] // ""' <<< "$json" 2>/dev/null) || repo=
   [ -n "$repo" ] || repo=$(jq -r '[.pr // "" | capture("^https?://[^/]+/[^/]+/(?<r>[^/]+)/") | .r][0] // ""' <<< "$json" 2>/dev/null) || repo=
   if [ "$about" = findings ]; then
@@ -438,7 +439,9 @@ fm_review_link_report() {
     note="The review $attempt could not be linked to the build it judges ($why), so that build cannot merge until the link is proven or the review is redone. Evidence: data/review-links.jsonl."
     id="reviewlink-$(printf '%s' "$attempt" | tr -c 'A-Za-z0-9._-' '-')"
   fi
-  fm_wake_append check "review-$about:$attempt" "check: review-$about $attempt: $why" 2>/dev/null || true
+  # Firstmate is woken the first time; a note not yet delivered is sent again,
+  # under the same id, each time the attempt is reported.
+  [ -n "$told" ] || fm_wake_append check "review-$about:$attempt" "check: review-$about $attempt: $why" 2>/dev/null || true
   if [ -n "$repo" ]; then
     # shellcheck source=bin/fm-board-lib.sh
     declare -F fm_board_command >/dev/null || . "$(dirname "${BASH_SOURCE[0]}")/fm-board-lib.sh"
@@ -451,7 +454,14 @@ fm_review_link_report() {
     "$(jq -cn --arg to "${repo:+architect-$repo}" --arg about "$about" --argjson sent "$sent" '{about: $about, to: (if $to == "" then null else $to end), sent: $sent}')" told >/dev/null || true
   to=the-spec-architect
   [ -z "$repo" ] || to=architect-$repo
-  [ "$sent" = 1 ] || fm_wake_append check "board-tell:$id" "check: board-tell $id: tell $to: $note" 2>/dev/null || true
+  [ "$sent" = 1 ] || [ -n "$told" ] || fm_wake_append check "board-tell:$id" "check: board-tell $id: tell $to: $note (the next merge check of the build sends it again)" 2>/dev/null || true
+}
+
+# fm_review_proof_told <data> <attempt> <link|findings>: print 1 when the
+# architect's note about that attempt was delivered, 0 when not yet.
+fm_review_proof_told() {
+  fm_review_links_view "$1" | jq -r --arg a "$2" --arg about "$3" \
+    '[.[] | select(.attempt == $a) | (.told // {})[$about] | select(. != null) | .sent] | last // 0' 2>/dev/null || printf '0\n'
 }
 
 # fm_review_proof_report_problems <config> <state> <data> <problems>: tell the
@@ -515,16 +525,25 @@ fm_review_link_hold_named() {
 #     fix-ruling command writes, so a file planted or edited afterwards fails;
 #   - its round and base are the fix-check record's, so a stale one fails;
 #   - answer_to= is a question firstmate itself delivered for this check: one
-#     of the record's asked= entries, `<question id>@<to>`, written when a
-#     stop's escalation is sent; by= is that question's <to>, the spec's
-#     architect; and that question's outstanding list
-#     (data/<id>/fix-check/escalation-<round>-<n>.md) names the finding;
-#   - its ruling= link is https and not on a forge (github.com, gitlab.com,
-#     bitbucket.org, codeberg.org, any host in config/github-hosts, the
-#     pull request's host, the project's origin host), so no pull request,
-#     comment, commit or file a builder can write stands for the decision;
+#     of the record's asked= entries, `<question id>@<to>#<n>`, written when a
+#     stop's escalation is sent as a Bridge question numbered <n>; by= is that
+#     question's <to>, the spec's architect; and that question's outstanding
+#     list (data/<id>/fix-check/escalation-<round>-<n>.md) names the finding;
+#   - the architect's answer is read from the Bridge itself, question <n>
+#     (bin/fm-bridge-chat.py "QUESTIONS"), never from a file in this home: the
+#     question was put to by=, its reply is from by=, and the reply names each
+#     finding the ruling accepts (R<round>.<k> or F<round>.<k>) and, for one
+#     accepted in part, that part's words. fix-ruling stores the reply's id
+#     and sha256 as reply= and reply_sum=, and the merge check reads the
+#     Bridge again and needs the same reply; a Bridge that cannot be read
+#     leaves the findings Blocked;
+#   - its ruling= link is https (where the decision is written up; the
+#     authority is the Bridge's reply, so the link's host proves nothing
+#     either way);
 #   - each entry has its reason, a residual risk, an owner and a follow-up
 #     https link (the deferred issue, or follow-up: for a settled one).
+# An escalation sent as a one-way note (no roster id to ask from) has no
+# answer on the Bridge to read, so nothing it led to shows Accepted.
 # A mailbox name alone, a builder's status line, or text in a pull request,
 # comment, commit, local copy or state file proves nothing.
 
@@ -548,31 +567,27 @@ fm_review_proof_fc_set() {
   _fm_rp_kv_write "$file" "${kvs[@]}"
 }
 
-# _fm_rp_forge_host <host> <config> <meta> <pr-url>: succeed when the host is
-# a forge's (RULING AUTHORITY above).
-_fm_rp_forge_host() {
-  local host=$1 h project origin
-  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
-  case "$host" in github.com|*.github.com|gitlab.com|bitbucket.org|codeberg.org) return 0 ;; esac
-  if [ -f "$2/github-hosts" ]; then
-    while IFS= read -r h; do
-      h=$(printf '%s' "$h" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-      [ -z "$h" ] || [ "$h" != "$host" ] || return 0
-    done < "$2/github-hosts"
+# _fm_rp_bridge_question <number>: the Bridge's own record of that question,
+# as one JSON line (bin/fm-bridge-chat.py "QUESTIONS"); fails with the reason.
+_fm_rp_bridge_question() {
+  local out
+  if declare -F fm_run_timed >/dev/null; then
+    out=$(fm_run_timed "${FM_REVIEW_PROOF_BRIDGE_SECS:-30}" python3 "$(dirname "${BASH_SOURCE[0]}")/fm-bridge-chat.py" question "$1" 2>&1) || { printf '%s\n' "${out:-the Bridge could not be read}" | tail -n 1; return 1; }
+  else
+    out=$(python3 "$(dirname "${BASH_SOURCE[0]}")/fm-bridge-chat.py" question "$1" 2>&1) || { printf '%s\n' "${out:-the Bridge could not be read}" | tail -n 1; return 1; }
   fi
-  [ "$(_fm_rp_repo "$4" | cut -d/ -f1)" != "$host" ] || return 0
-  project=$(_fm_rp_meta "$3" project)
-  origin=$(git -C "$project" remote get-url origin 2>/dev/null) || origin=
-  [ -z "$origin" ] || [ "$(_fm_rp_repo "$origin" | cut -d/ -f1)" != "$host" ] || return 0
-  return 1
+  printf '%s\n' "$out"
 }
 
 # fm_review_proof_ruling_authority <config> <state> <data> <id> <meta>
-# <pr-url> <ruling-text>: check the ruling's authority fields (RULING
-# AUTHORITY above, all but its sum, round and base). Prints nothing and
-# succeeds when they hold; else prints why and fails.
+# <pr-url> <ruling-text>: check the ruling's authority (RULING AUTHORITY
+# above, all but its sum, round and base), reading the architect's answer from
+# the Bridge. Prints nothing and succeeds when it holds, setting
+# FM_RP_REPLY_ID and FM_RP_REPLY_SUM to the answer it read; else prints why
+# and fails.
 fm_review_proof_ruling_authority() {
-  local config=$1 state=$2 data=$3 id=$4 meta=$5 pr=$6 text=$7 by q link host asked entry eid round f esc
+  local config=$1 state=$2 data=$3 id=$4 text=$7 by q link asked to number entry eid part round f esc view body
+  FM_RP_REPLY_ID='' FM_RP_REPLY_SUM=''
   by=$(printf '%s\n' "$text" | sed -n 's/^by=//p' | head -n 1)
   q=$(printf '%s\n' "$text" | sed -n 's/^answer_to=//p' | head -n 1)
   link=$(printf '%s\n' "$text" | sed -n 's/^ruling=//p' | head -n 1)
@@ -581,19 +596,28 @@ fm_review_proof_ruling_authority() {
   fi
   [ -n "$by" ] || { printf 'it answers %s but names no architect (By:)\n' "$q"; return 1; }
   [ -n "$q" ] || { printf 'it names %s but answers no question firstmate asked (Answer-to:); a mailbox name alone proves nothing\n' "$by"; return 1; }
-  asked=$(fm_review_proof_fc_get "$state" "$id" asked | tr ',' '\n' | sed -n "s/^$(printf '%s' "$q" | sed 's/[.[\*^$/]/\\&/g')@//p" | head -n 1)
-  [ -n "$asked" ] || { printf 'it answers %s, which is no question firstmate delivered for this fix check\n' "$q"; return 1; }
-  [ "$asked" = "$by" ] || { printf 'it is by %s, but %s was asked of %s\n' "$by" "$q" "$asked"; return 1; }
   case "$link" in https://*) ;; *) printf 'its Ruling: link is not https\n'; return 1 ;; esac
-  host=${link#https://}; host=${host%%[/:?#]*}
-  if _fm_rp_forge_host "$host" "$config" "$meta" "$pr"; then
-    printf 'its Ruling: link %s is on a forge, where a builder can write; the decision must be where the architect wrote it\n' "$link"; return 1
-  fi
+  asked=$(fm_review_proof_fc_get "$state" "$id" asked | tr ',' '\n' | sed -n "s/^$(printf '%s' "$q" | sed 's/[.[\*^$/]/\\&/g')@//p" | tail -n 1)
+  [ -n "$asked" ] || { printf 'it answers %s, which is no question firstmate delivered for this fix check\n' "$q"; return 1; }
+  to=${asked%%#*}
+  number=
+  [ "$to" = "$asked" ] || number=${asked#*#}
+  [ "$to" = "$by" ] || { printf 'it is by %s, but %s was asked of %s\n' "$by" "$q" "$to"; return 1; }
+  [ -n "$number" ] || { printf '%s went to %s as a one-way note, so the Bridge holds no answer to it; Accepted needs the question asked (config/session-runner climb-board-as=)\n' "$q" "$to"; return 1; }
   round=$(fm_review_proof_fc_get "$state" "$id" round)
   round=${round:-2}
   esc="$data/$id/fix-check/escalation-${q##*-r}.md"
   [ "${q#fixcheck-"$id"-r"$round"-}" != "$q" ] && [ -f "$esc" ] \
     || { printf 'the outstanding list of %s is not in data/%s/fix-check\n' "$q" "$id"; return 1; }
+  # The architect's answer, as the Bridge holds it: its question is the one
+  # firstmate asked, put to that architect, and the reply is that architect's.
+  view=$(_fm_rp_bridge_question "$number") || { printf "the architect's answer to %s (question #%s) could not be read from the Bridge: %s\n" "$q" "$number" "$view"; return 1; }
+  [ "$(jq -r '.to // ""' <<< "$view" 2>/dev/null)" = "$to" ] \
+    || { printf 'question #%s on the Bridge was not put to %s\n' "$number" "$to"; return 1; }
+  [ "$(jq -r '.reply.sender // ""' <<< "$view" 2>/dev/null)" = "$by" ] \
+    || { printf 'question #%s (%s) has no answer from %s on the Bridge (%s)\n' "$number" "$q" "$by" "$(jq -r '.state // "unknown"' <<< "$view" 2>/dev/null)"; return 1; }
+  body=$(jq -r '.reply.body // ""' <<< "$view")
+  [ -n "$body" ] || { printf "the architect's answer to question #%s is empty\n" "$number"; return 1; }
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
     f=$(printf '%s\n' "$entry" | awk -F '\t' '
@@ -605,7 +629,16 @@ fm_review_proof_ruling_authority() {
     [ -z "$f" ] || { printf '%s\n' "$f"; return 1; }
     eid=${entry%%$'\t'*}
     grep -Fq -- "- [ ] F${eid#R}. " "$esc" || { printf '%s is not in the outstanding list of %s\n' "$eid" "$q"; return 1; }
+    # The answer itself names the finding, and the part, when only a part is
+    # accepted: the scope is the architect's, not the ruling file's.
+    printf '%s\n' "$body" | grep -Eq "(^|[^A-Za-z0-9.])[RF]${eid#R}([^0-9]|\$)" \
+      || { printf "the architect's answer to question #%s (reply #%s) does not name %s\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$eid"; return 1; }
+    part=$(printf '%s\n' "$entry" | cut -f 4)
+    [ -z "$part" ] || printf '%s\n' "$body" | tr '[:upper:]' '[:lower:]' | grep -Fq -- "$(printf '%s' "$part" | tr '[:upper:]' '[:lower:]')" \
+      || { printf "the architect's answer to question #%s does not name the part of %s it accepts (%s)\n" "$number" "$eid" "$part"; return 1; }
   done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
+  FM_RP_REPLY_ID=$(jq -r '.reply.id // ""' <<< "$view")
+  FM_RP_REPLY_SUM=$(printf '%s' "$body" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }')
   return 0
 }
 
@@ -683,6 +716,8 @@ fm_review_proof_verdict() {
     *) [ -n "$pass_why" ] || pass_why="the check is ${st:-due}" ;;
   esac
   # The ruling.
+  local why_file
+  why_file=$(mktemp "${TMPDIR:-/tmp}/fm-ruling-why.XXXXXX") || why_file=/dev/null
   rfile="$data/$id/fix-ruling"
   if [ -f "$rfile" ]; then
     rtext=$(cat "$rfile")
@@ -697,13 +732,17 @@ fm_review_proof_verdict() {
       fi
     elif [ "$(_fm_rp_sha256 "$rfile")" != "$(fm_review_proof_fc_get "$state" "$id" ruling_sum)" ]; then
       rwhy='the ruling on file is not the one firstmate recorded (planted or edited after)'
-    elif ! rwhy=$(fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext"); then
-      rwhy="the ruling does not verify: $rwhy"
+    elif ! fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$pr" "$rtext" > "$why_file" 2>&1; then
+      rwhy="the ruling does not verify: $(cat "$why_file")"
+    elif [ "$FM_RP_REPLY_ID" != "$(printf '%s\n' "$rtext" | sed -n 's/^reply=//p' | head -n 1)" ] \
+      || [ "$FM_RP_REPLY_SUM" != "$(printf '%s\n' "$rtext" | sed -n 's/^reply_sum=//p' | head -n 1)" ]; then
+      rwhy="the architect's answer on the Bridge is not the one the ruling was recorded from"
     else
       rwhy=
       accepted=$(printf '%s\n' "$rtext" | sed -n 's/^entry=//p')
     fi
   fi
+  [ "$why_file" = /dev/null ] || rm -f "$why_file"
   out=$(FM_RP_FINDINGS=$findings FM_RP_ACCEPTED=$accepted FM_RP_ALL=$(sed -n 's/^entry=//p' "$rfile" 2>/dev/null) \
     FM_RP_PASS_WHY=$pass_why FM_RP_RULING_WHY=$rwhy FM_RP_ANSWER=$answer awk -F '\t' '
     BEGIN {

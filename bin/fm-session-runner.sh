@@ -7,6 +7,7 @@
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh fix-ruling <task-id> <ruling-file>
+#        fm-session-runner.sh escalate <task-id>
 #        fm-session-runner.sh proof <task-id>
 #        fm-session-runner.sh spec-accept <task-id>
 #        fm-session-runner.sh climb <task-id>
@@ -74,6 +75,11 @@
 # new ruling grants). It exits 1 with the reason, storing nothing, when the
 # ruling is refused.
 #
+# escalate sends, once more and at once, a stopped fix check's question to its
+# architect that is not yet delivered (bin/fm-fix-check-lib.sh "ESCALATION"),
+# with the same question id, and records its delivery; it prints the record's
+# delivery state and exits 1 while it is still not delivered.
+#
 # proof prints, without changing anything, one Fixed, Accepted or Blocked line
 # per critical finding of the build's checked review round at its pull
 # request's current head, as the merge check judges them
@@ -133,18 +139,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]... | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | proof <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] [--review <reviewer-task>]... | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | escalate <task-id> | proof <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:4 | go-on:6 | review:[3-9] | check:[6-8] | fix-check:2 | fix-ruling:3 | proof:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
+  report:2 | go-on:4 | go-on:6 | review:[3-9] | review:[1-9][0-9] | check:[6-8] | fix-check:2 | fix-ruling:3 | escalate:2 | proof:2 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
 if ! command -v jq >/dev/null 2>&1 || [ ! -d "$STATE" ]; then
-  case "$1" in review | looked | spec-accept | fix-check | fix-ruling | proof | go-on) ;; *) exit 0 ;; esac
+  case "$1" in review | looked | spec-accept | fix-check | fix-ruling | escalate | proof | go-on) ;; *) exit 0 ;; esac
   echo "error: $1 needs jq and this home's state directory ($STATE)" >&2
   exit 1
 fi
@@ -256,6 +262,18 @@ case "$1" in
     [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
     _fm_fc_locked "$STATE" fm_fix_check_rule "$CONFIG" "$STATE" "$DATA" "$2" "$3"
     exit $?
+    ;;
+  escalate)
+    [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
+    [ "$(fm_fix_check_get "$STATE" "$2" state)" = stopped ] && [ -n "$(fm_fix_check_get "$STATE" "$2" escalation)" ] \
+      || { echo "error: $2 has no stopped fix check with a question to send" >&2; exit 1; }
+    _fm_fc_locked "$STATE" fm_fix_check_escalate "$CONFIG" "$STATE" "$DATA" "$STATE/$2.meta" "$2" force || exit 1
+    if [ -n "$(fm_fix_check_get "$STATE" "$2" escalation_sent)" ]; then
+      echo "$(fm_fix_check_get "$STATE" "$2" escalation) is delivered to $(fm_fix_check_get "$STATE" "$2" escalation_to)"
+      exit 0
+    fi
+    echo "error: $(fm_fix_check_get "$STATE" "$2" escalation) is still not delivered: $(fm_fix_check_get "$STATE" "$2" escalation_failed)" >&2
+    exit 1
     ;;
   proof)
     [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }

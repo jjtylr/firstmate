@@ -45,8 +45,11 @@
 #   pass_head=<sha> the head a pass holds for, and only that head
 #   reason=<text>  why the latest check could not run (state=error)
 #   escalation=<question id>, escalation_to=, escalation_sent=<epoch>,
-#   escalation_failed=<why>  the latest stop's escalation (ESCALATION)
-#   asked=<question id>@<to>,...  every escalation of this check delivered
+#   escalation_failed=<why>, escalation_tries=<n>, escalation_retry_at=<epoch>
+#                  the latest stop's escalation (ESCALATION)
+#   asked=<question id>@<to>[#<n>],...  every escalation of this check
+#                  delivered, with the Bridge's number for it when it went as a
+#                  question
 #   ruling_sum=<sha256>  the ruling fix-ruling recorded with its authority
 #   demoted=<why>  a pass the merge check found no proof for (state=error)
 #
@@ -105,12 +108,19 @@
 # --to architect-<repo> --id <question> <text>` (the roster id of
 # config/session-runner climb-board-as=; without one, `tell --to ... --id`).
 # The text, data/<id>/fix-check/escalation-<round>-<fails>.md, lists every
-# finding still not fixed and the full head; the command's output is kept
-# beside it as .out. The stop is recorded before the send, with escalation=,
-# then escalation_sent=<epoch> and escalation_to= once the command succeeds,
-# or escalation_failed=<why> and a wake carrying the text. One neither sent nor
-# failed (a restart between the stop and the send) is sent by the next fix-check
-# command or runner pass. The merge refusal names it and whether it arrived.
+# finding still not fixed and the full head; each try's output is added
+# beside it to .out. The stop is recorded before the send, with escalation=,
+# then escalation_sent=<epoch> and escalation_to= once the command succeeds
+# (for `ask`, once it also printed the Bridge's `question #<n>`, kept in
+# asked= as the receipt the architect's answer is read by), or
+# escalation_failed=<why>. A failed or cut-off send (a restart between the
+# stop and the send, or after the Bridge took it but before it was recorded)
+# is sent again, with the same question id, by the next fix-check command or
+# runner pass, up to five tries with a growing wait; firstmate is woken with
+# the text at the first failure and the last, and `bin/fm-session-runner.sh
+# escalate <task-id>` tries once more at once. The Bridge takes a question id
+# once, so a repeat never asks twice. The merge refusal names the question
+# and whether it arrived.
 #
 # A RULING. The spec's architect may rule that some findings are deferred to
 # another issue or settled; `bin/fm-session-runner.sh fix-ruling <task-id>
@@ -120,7 +130,9 @@
 #   <id> | deferred <https issue link> | whole | <reason>
 #   <id> | settled <reference> | part: <the part ruled on> | <reason>
 # For its findings to show Accepted at the merge check it also has
-# `By: architect-<repo>` and `Answer-to: <question id>` lines, and each entry
+# `By: architect-<repo>` and `Answer-to: <question id>` lines, the
+# architect's answer to that question on the Bridge names each finding it
+# accepts (and the part, for one accepted in part), and each entry
 # ends `| risk: <residual risk> | owner: <owner>`, plus `| follow-up: <https
 # issue link>` when settled; bin/fm-review-proof-lib.sh "RULING AUTHORITY"
 # owns what they must prove, and a ruling naming either line is refused,
@@ -133,6 +145,7 @@
 # lacks an entry's reference or reason, would excuse every finding whole (that
 # needs a decision), or the task has no fix check required. It is stored as
 # data/<id>/fix-ruling (round=, base=, ruling=, by= and answer_to= when given,
+# reply= and reply_sum= for the architect's answer the Bridge gave,
 # then one tab-separated entry= line each: id, kind, reference, part, reason,
 # risk, owner, follow-up), its sha256 as the record's ruling_sum= when its
 # authority was proven, and holds only for the round and base of the record it was given
@@ -218,7 +231,7 @@ fm_fix_check_reviewer() {
 fm_fix_check_require() {
   [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
   fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason= \
-    escalation= escalation_to= escalation_sent= escalation_failed= asked= ruling_sum= demoted=
+    escalation= escalation_to= escalation_sent= escalation_failed= escalation_tries= escalation_retry_at= asked= ruling_sum= demoted=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -337,8 +350,15 @@ fm_fix_check_rule() {
   # that names neither only narrows the check, and its findings stay Blocked.
   local authority=1 awhy
   if printf '%s\n' "$parsed" | grep -q '^by=\|^answer_to='; then
-    awhy=$(fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" "$parsed") \
-      || { echo "error: the ruling was refused and nothing was stored: $awhy" >&2; return 1; }
+    # Not in a command substitution: the reply it read is kept in FM_RP_REPLY_*.
+    awhy=$(mktemp "${TMPDIR:-/tmp}/fm-ruling-why.XXXXXX") || { echo "error: no temporary file; nothing was stored" >&2; return 1; }
+    if ! fm_review_proof_ruling_authority "$config" "$state" "$data" "$id" "$meta" "$(fm_meta_get "$meta" pr)" "$parsed" > "$awhy" 2>&1; then
+      echo "error: the ruling was refused and nothing was stored: $(cat "$awhy")" >&2
+      rm -f "$awhy"
+      return 1
+    fi
+    rm -f "$awhy"
+    parsed=$(printf '%s\n' "$parsed" | grep -v '^entry='; printf 'reply=%s\nreply_sum=%s\n' "$FM_RP_REPLY_ID" "$FM_RP_REPLY_SUM"; printf '%s\n' "$parsed" | grep '^entry=')
   else
     authority=0
   fi
@@ -901,35 +921,52 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     printf 'Outstanding at head %s of %s:\n\n' "$head" "$url"
     printf '%s' "$open"
     [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
-    printf '\nAnswer with a ruling for firstmate to record (bin/fm-session-runner.sh fix-ruling %s) carrying `By: architect-%s` and `Answer-to: %s`, with each finding'"'"'s reason, residual risk, owner and follow-up issue, or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
+    printf '\nTo accept a finding rather than have it fixed, answer this question naming each finding you accept by its id (and the part, when you accept only part), with its reason, residual risk, owner and follow-up issue; firstmate records your answer as the ruling (bin/fm-session-runner.sh fix-ruling %s, with `By: architect-%s` and `Answer-to: %s`), reading it from the Bridge. Or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
   } > "$data/$id/fix-check/escalation-$round-$fails.md"
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt= \
-    "escalation=$qid" escalation_to= escalation_sent= escalation_failed=
+    "escalation=$qid" escalation_to= escalation_sent= escalation_failed= escalation_tries= escalation_retry_at=
   fm_fix_check_escalate "$config" "$state" "$data" "$meta" "$id"
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
   if [ -n "$(fm_fix_check_get "$state" "$id" escalation_sent)" ]; then
     printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is asked (%s), delivered.%s\n' "$head" "$repo" "$qid" "$excused"
   else
-    printf 'fix check: failed a second time at %s; the build is stopped, and its question to architect-%s (%s) could not be sent (%s), so firstmate is woken with it.%s\n' \
+    printf 'fix check: failed a second time at %s; the build is stopped, and its question to architect-%s (%s) could not be sent (%s), so firstmate is woken with it and later passes send it again.%s\n' \
       "$head" "$repo" "$qid" "$(fm_fix_check_get "$state" "$id" escalation_failed)" "$excused"
   fi
   return 0
 }
 
-# fm_fix_check_escalate <config> <state> <data> <meta> <id>: send a stopped
-# check's escalation that is not yet sent or failed, once ("ESCALATION"
-# above). Run it under the session-runner lock. Never fails the caller.
+# fm_fix_check_escalate <config> <state> <data> <meta> <id> [now]: send a
+# stopped check's escalation that is not yet delivered ("ESCALATION" above).
+# A failed send is tried again by later calls, at most FM_FC_ESCALATE_TRIES
+# (5) times in all, each no sooner than the one before allows; the same
+# question id goes every time, so a question the Bridge took before a crash is
+# not asked twice. `now` set to `force` tries once more whatever the count (the
+# escalate command). Run it under the session-runner lock. Never fails the
+# caller.
+FM_FC_ESCALATE_TRIES=5
 fm_fix_check_escalate() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 qid file text repo cmd as via out rc=0 why asked
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 force=${6:-} qid file text repo cmd as via out rc=0 why asked tries next now number
   [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ] || return 0
   qid=$(fm_fix_check_get "$state" "$id" escalation)
   [ -n "$qid" ] || return 0
-  [ -z "$(fm_fix_check_get "$state" "$id" escalation_sent)$(fm_fix_check_get "$state" "$id" escalation_failed)" ] || return 0
+  [ -z "$(fm_fix_check_get "$state" "$id" escalation_sent)" ] || return 0
+  tries=$(fm_fix_check_get "$state" "$id" escalation_tries)
+  case "$tries" in '' | *[!0-9]*) tries=0 ;; esac
+  now=$(date +%s)
+  if [ "$force" != force ] && [ -n "$(fm_fix_check_get "$state" "$id" escalation_failed)" ]; then
+    [ "$tries" -lt "$FM_FC_ESCALATE_TRIES" ] || return 0
+    next=$(fm_fix_check_get "$state" "$id" escalation_retry_at)
+    case "$next" in '' | *[!0-9]*) next=0 ;; esac
+    [ "$now" -ge "$next" ] || return 0
+  fi
+  tries=$((tries + 1))
   file=$data/$id/fix-check/escalation-${qid##*-r}.md
   text=$(cat "$file" 2>/dev/null) || text=
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
   cmd=$(fm_board_command "$config")
   as=$(_fm_sr_board_as "$config" 2>/dev/null) || as=
+  number=
   if [ -z "$text" ]; then
     why="its text data/$id/fix-check/${file##*/} is missing"
   elif [ -z "$cmd" ]; then
@@ -938,24 +975,31 @@ fm_fix_check_escalate() {
     if [ -n "$as" ]; then
       via=ask
       out=$(fm_run_timed 60 "$cmd" ask --from "$as" --to "architect-$repo" --id "$qid" "$text" 2>&1) || rc=$?
+      # The Bridge's own number for the question, the receipt its answer is read by.
+      number=$(printf '%s\n' "$out" | sed -n 's/^question #\([0-9][0-9]*\) asked of .*/\1/p' | head -n 1)
     else
       via=tell
       out=$(fm_run_timed 60 "$cmd" tell --to "architect-$repo" "$text" --id "$qid" 2>&1) || rc=$?
     fi
-    printf '%s %s to architect-%s, exit %s, at %s:\n%s\n' "$cmd" "$via" "$repo" "$rc" "$(date +%s)" "$out" > "${file%.md}.out" 2>/dev/null || true
+    printf '%s %s to architect-%s, try %s, exit %s, at %s:\n%s\n' "$cmd" "$via" "$repo" "$tries" "$rc" "$now" "$out" >> "${file%.md}.out" 2>/dev/null || true
     [ "$rc" = 0 ] || why="$cmd $via exited $rc"
+    [ -n "${why:-}" ] || [ "$via" != ask ] || [ -n "$number" ] || why="$cmd ask printed no question number, so its delivery is not proven"
   fi
   if [ -z "${why:-}" ]; then
     asked=$(fm_fix_check_get "$state" "$id" asked)
-    fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_sent=$(date +%s)" \
-      "asked=${asked:+$asked,}$qid@architect-$repo"
+    fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_sent=$now" escalation_failed= escalation_retry_at= \
+      "escalation_tries=$tries" "asked=${asked:+$asked,}$qid@architect-$repo${number:+#$number}"
     return 0
   fi
-  # The wake is queued before the failure is recorded, so a reader that sees
-  # the failure finds firstmate already told.
-  fm_wake_append check "board-tell:$qid" \
-    "check: board-tell $qid: the question to architect-$repo could not be sent ($why); send it: $(printf '%s' "$text" | tr -s '\n' ' ')" 2>/dev/null || true
-  fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_failed=$why"
+  # Firstmate hears of the first failure and of the last try; the wake is
+  # queued before the failure is recorded, so a reader that sees the failure
+  # finds firstmate already told.
+  if [ "$tries" = 1 ] || [ "$tries" -ge "$FM_FC_ESCALATE_TRIES" ] || [ "$force" = force ]; then
+    fm_wake_append check "board-tell:$qid:$tries" \
+      "check: board-tell $qid: the question to architect-$repo could not be sent ($why, try $tries of $FM_FC_ESCALATE_TRIES$([ "$tries" -lt "$FM_FC_ESCALATE_TRIES" ] && printf '; later passes try again' || printf '; no more automatic tries')); once the cause is cleared, run bin/fm-session-runner.sh escalate $id, which sends the same question and records its delivery; its text: $(printf '%s' "$text" | tr -s '\n' ' ')" 2>/dev/null || true
+  fi
+  fm_fix_check_set "$state" "$id" "escalation_to=architect-$repo" "escalation_failed=$why" "escalation_tries=$tries" \
+    "escalation_retry_at=$((now + 60 * tries * tries))"
   return 0
 }
 

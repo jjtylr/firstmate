@@ -767,8 +767,17 @@ if [ -f "$MERGE_DATA/review-links.jsonl" ]; then
     fm_review_proof_report_problems "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$STATE" "$MERGE_DATA" "$review_problems" || true
     {
       echo "error: task $ID has review evidence that is not proven, so it cannot merge:"
-      printf '%s\n' "$review_problems" | sed 's/^/  /'
-      echo "Its architect is told of each, once; the evidence is in $MERGE_DATA/review-links.jsonl. Refusing."
+      while IFS= read -r review_line; do
+        [ -n "$review_line" ] || continue
+        review_about=link
+        case "$review_line" in *' were never handed over '*) review_about=findings ;; esac
+        if [ "$(fm_review_proof_told "$MERGE_DATA" "$(printf '%s\n' "$review_line" | awk '{ print $2 }')" "$review_about")" = 1 ]; then
+          printf '  %s (its architect is told)\n' "$review_line"
+        else
+          printf '  %s (the note to its architect is not yet delivered; the next merge check sends it again)\n' "$review_line"
+        fi
+      done <<< "$review_problems"
+      echo "The evidence is in $MERGE_DATA/review-links.jsonl. Refusing."
     } >&2
     exit 1
   fi
