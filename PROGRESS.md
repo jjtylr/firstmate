@@ -187,6 +187,15 @@ The fix check named two points as not fixed (R1.3 and the Unpark fallback); both
   Test `test_a_newer_resume_lifts_its_check_stranded_hold`: failed before the change ("the check's newer Resume left its own stranded hold"), passes after; it also shows a decision placed between the stranded Hold and the Resume stays.
   Tests that cover it, run once each, all pass: that test, `test_an_interrupted_automatic_hold_keeps_its_owner`, `test_auto_resume_lifts_only_its_own_hold`, `test_auto_resume_after_takeover_between_read_and_apply`, `test_partial_resume_retry_finishes_without_lifting_a_new_hold`, `test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason`, `test_answer_if_auto_lifts_only_the_named_owner`. Shellcheck: nothing new.
 
+## Review round 1 fix check
+
+- [x] F1.3. A newer Hold from the same check could record a no-op against the pending hold, so the original Hold's retry was skipped as older and its owner stayed unfinished.
+  Fix: an automatic Hold that finds the task held now checks, under the task's lock, whether the open hold is its own check's placement from an earlier message left pending (same check, earlier message, the hold's own stamp and reason); if so it finishes that record unchanged (only `pending` goes, the earlier message stays) and still holds nothing more (exit 3, recorded as a no-op).
+  A hold anyone placed since removes or mismatches the record, so it is never claimed; another check's Hold never finishes it.
+  Test `test_a_newer_hold_finishes_its_check_stranded_hold`: failed before the change ("expected 'chk 1', got ''"), passes after; it also shows another check's Hold leaves the record pending and a decision placed in between is never claimed or lifted.
+  Tests run once each, all pass: that test, `test_a_newer_resume_lifts_its_check_stranded_hold`, `test_an_interrupted_automatic_hold_keeps_its_owner`, `test_auto_hold_never_takes_over_another_hold`, `test_auto_hold_records_its_owner_across_a_restart`, `test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason`, `test_duplicate_hold_after_resume_changes_nothing`. Shellcheck on the changed files: no findings.
+  Older-version readability: the record format is unchanged; the version before never reads `hold-owner.json`.
+
 ## Last good commit
 
 The review round 1 commits (see `git log`).

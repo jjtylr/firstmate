@@ -767,6 +767,54 @@ SH
   pass "a check's newer Resume lifts its own stranded Hold, and never a hold placed in between"
 }
 
+test_a_newer_hold_finishes_its_check_stranded_hold() {
+  local home real
+  home=$(make_home auto-stranded-hold)
+  add_item "$home" w1 acme/widgets#1
+  add_item "$home" w2 acme/widgets#2
+  real=$TASKS_AXI_BIN
+  # $home/kill-<id>: that item's next hold lands, then the hold script is killed.
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = hold ] && [ -f "$home/kill-\$2" ]; then
+  rm -f "$home/kill-\$2"
+  "$real" "\$@" >/dev/null || exit 1
+  p=\$PPID
+  while [ "\$p" -gt 1 ] && ! ps -o command= -p "\$p" | grep -q 'fm-captain-hold[.]sh'; do
+    p=\$(ps -o ppid= -p "\$p" | tr -d ' ')
+  done
+  [ "\$p" -le 1 ] || kill -9 "\$p"
+  exit 1
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  # The Hold lands but stops before its owner is finished; the same check's
+  # newer Hold arrives before the first Hold's retry.
+  : > "$home/kill-w1"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null 2>&1 || true
+  assert_equals true "$(jq .pending "$home/data/w1/hold-owner.json")" "the Hold stopped with a pending owner"
+  bridge_note "$home" 2 "hold acme/widgets#1 auto chk" >/dev/null || fail "the newer Hold failed"
+  assert_equals "chk 1" "$(run_captain "$home" owner w1)" "the newer Hold finished the earlier placement's owner"
+  assert_contains "$(hold_entry "$home" w1 .auto)" "chk" "holds.json shows the check's owner"
+  bridge_note "$home" 1 "hold acme/widgets#1 auto chk" >/dev/null || fail "the first Hold's retry failed"
+  assert_equals "chk 1" "$(run_captain "$home" owner w1)" "the skipped retry left the owner finished"
+  bridge_note "$home" 3 "resume acme/widgets#1 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open w1 && fail "the check's Resume left its own hold"
+  # Another check's newer Hold never finishes it, and a decision placed in
+  # between is never claimed.
+  : > "$home/kill-w2"
+  bridge_note "$home" 11 "hold acme/widgets#2 auto chk" >/dev/null 2>&1 || true
+  bridge_note "$home" 12 "hold acme/widgets#2 auto other" >/dev/null || fail "the other check's Hold failed"
+  assert_equals true "$(jq .pending "$home/data/w2/hold-owner.json")" "another check's Hold left the record pending"
+  run_captain "$home" hold w2 --reason "a decision arrived" >/dev/null || fail "decision hold failed"
+  bridge_note "$home" 13 "hold acme/widgets#2 auto chk" >/dev/null || fail "the later Hold failed"
+  run_captain "$home" owner w2 >/dev/null && fail "a later Hold claimed the decision"
+  bridge_note "$home" 14 "resume acme/widgets#2 if-auto chk" >/dev/null || fail "resume failed"
+  run_captain "$home" open w2 || fail "the check's Resume lifted a decision"
+  pass "a check's newer Hold finishes its own stranded Hold, and never another hold"
+}
+
 test_hold_note_holds_the_item_and_creating_one_when_missing
 test_resume_note_lifts_the_hold
 test_resume_for_an_unknown_spec_changes_nothing
@@ -793,3 +841,4 @@ test_an_unrecorded_note_is_not_acknowledged
 test_an_automatic_note_needs_a_valid_message_id
 test_a_stale_owner_never_owns_a_later_hold_with_the_same_reason
 test_a_newer_resume_lifts_its_check_stranded_hold
+test_a_newer_hold_finishes_its_check_stranded_hold

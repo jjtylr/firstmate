@@ -95,7 +95,8 @@
 # Otherwise it records the owner in data/<task-id>/hold-owner.json as `pending`
 # just before it places the hold, and without `pending` once the hold is in
 # place; a pending record grants nothing, and only the same placement's retry
-# finishes it. A placement that fails after the hold may have landed keeps the
+# finishes it, or a later Hold from the same check, which finds the task held
+# and finishes the earlier placement's record unchanged before exiting 3. A placement that fails after the hold may have landed keeps the
 # stamp and pending record; any other hold that fails that way drops the
 # record rather than restoring an older one. The finished record is:
 # {set: <hold-set stamp>, reason: <the stored hold reason>, auto: <check-id>,
@@ -1607,6 +1608,16 @@ stranded_own_placement() {  # <task-id> <show-output> <check-id> <message-id>
     "$DATA/$1/hold-owner.json" >/dev/null 2>&1
 }
 
+# Finish the pending record stranded_own_placement just matched, keeping its
+# own stamp, reason, check and message; only the `pending` mark goes.
+finish_stranded_placement() {  # <task-id>
+  local file="$DATA/$1/hold-owner.json"
+  if ! { jq -c 'del(.pending)' "$file" > "$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"; }; then
+    rm -f -- "$file.tmp.$$"
+    fail "the automatic owner of task $1 could not be recorded"
+  fi
+}
+
 command_owner() {  # <task-id>
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug task-id "$1"
@@ -1922,6 +1933,12 @@ command_hold() {
     if [ -n "$auto" ] && [ -n "$existing_hold_kind" ] \
       && { [ "$existing_held" = yes ] || [ "$existing_hold_kind" = captain ]; } \
       && ! own_interrupted_placement "$id" "$show" "$auto" "$auto_message"; then
+      # This check's own earlier placement that stopped after its hold landed
+      # is finished here, under its earlier message, so a newer Hold's no-op
+      # never leaves it pending once the older retry is skipped.
+      if stranded_own_placement "$id" "$show" "$auto" "$auto_message"; then
+        finish_stranded_placement "$id"
+      fi
       printf 'fm-captain-hold: task %s is already held; automatic check %s holds nothing\n' "$id" "$auto" >&2
       exit 3
     fi
