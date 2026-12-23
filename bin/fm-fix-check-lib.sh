@@ -679,6 +679,11 @@ fm_fix_check_run() {
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
+  # The scope this check sees, kept with its verdict (bin/fm-review-proof-lib.sh
+  # "findings"): the round's findings, and the ruling narrowing them.
+  local scope_fsum scope_rsum
+  scope_fsum=$(_fm_rp_findings_sum "$data" "$id" "$round")
+  scope_rsum=$(_fm_rp_ruling_sum "$state" "$data" "$id")
   # A ruling ("A RULING" above) takes out what it excuses whole, and notes the
   # part it excuses of the rest.
   ruling=$(_fm_fc_ruling "$state" "$data" "$id")
@@ -851,7 +856,8 @@ fm_fix_check_run() {
     [ "$(jq -r '.recorded // ""' <<< "$prior_json")" != "" ] \
       || _fm_fc_findings_ledger "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)"
   else
-    _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum"
+    _fm_fc_findings "$state" "$data" "$id" "$fc_attempt" "$round" "$head" "$(printf '%s' "$open" | grep -c .)" "$(printf '%s\n' "$findings" | grep -c .)" "$psum" \
+      "$scope_fsum" "$scope_rsum" "$(printf '%s\n' "$findings" | cut -f 1 | paste -sd ' ' -)"
   fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
@@ -911,12 +917,14 @@ _fm_fc_answer() {
 }
 
 # _fm_fc_findings <state> <data> <id> <attempt> <round> <head> <still-open>
-# <checked> [prompt-sum]: one check's verdict as its attempt's findings line and one
+# <checked> [prompt-sum findings-sum ruling-sum checked-ids]: one check's verdict as its attempt's findings line and one
 # review.findings record of kind fix-check.
 _fm_fc_findings() {
   fm_review_link_append "$1" "$2" "$4" \
     "$(jq -cn --argjson round "$5" --argjson k "$7" --arg head "$6" --arg sum "$(_fm_rp_sha256 "$2/$3/fix-check/${4##*:fix-check:}.answer.md")" --arg psum "${9:-}" \
-      '{round: $round, to_fix: $k, head: $head, sum: $sum} + (if $psum == "" then {} else {prompt_sum: $psum} end)')" findings >/dev/null \
+      --arg fsum "${10:-}" --arg rsum "${11:-}" --arg checked "${12:-}" \
+      '{round: $round, to_fix: $k, head: $head, sum: $sum} + (if $psum == "" then {} else {prompt_sum: $psum} end)
+       + (if $fsum == "" then {} else {findings_sum: $fsum, ruling_sum: $rsum, checked: ($checked | split(" ") | map(select(. != "")))} end)')" findings >/dev/null \
     || echo "warning: could not record fix check $4's verdict in data/review-links.jsonl" >&2
   _fm_fc_findings_ledger "$@"
 }

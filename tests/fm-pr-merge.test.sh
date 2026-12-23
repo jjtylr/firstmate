@@ -3646,7 +3646,9 @@ test_merge_shows_fixed_accepted_or_blocked() {
   fix_merge "$case_dir" 301
   expect_code 1 "$rc" 'a push after the pass refuses the merge'
   assert_contains "$(verdict_line "$case_dir" R2.3)" "it passed at $head, but the pull request is at $(git -C "$case_dir/wt" rev-parse HEAD)" 'a pass at an old head is Blocked'
-  assert_equals 'state=pass' "$(grep '^state=' "$case_dir/state/task-x1.fix-check")" 'a pass proven for its own head is not demoted'
+  assert_no_grep '^demoted=' "$case_dir/state/task-x1.fix-check" 'a pass proven for its own head is not demoted'
+  grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    || fail 'the refused pass is not held, so the version before would merge the new head'
   out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check at the new head did not pass: $out"
   head=$(git -C "$case_dir/wt" rev-parse HEAD)
   out=$(fix_runner "$case_dir" proof task-x1 2>&1) || fail "proof says blocked: $out"
@@ -3658,6 +3660,21 @@ test_merge_shows_fixed_accepted_or_blocked() {
   assert_contains "$(verdict_line "$case_dir" R2.3)" $'R2.3\tFixed\t' 'R2.3 is Fixed'
   assert_grep "match-head-commit $head" "$case_dir/gh.log" 'at the head the check passed on'
   [ "$sum" = "$(sed -n 's/^ruling_sum=//p' "$case_dir/state/task-x1.fix-check")" ] || fail 'the ruling sum moved'
+  # The pass holds only for the scope its checker saw. A new ruling that no
+  # longer narrows R2.2 does not turn R2.2's partial pass into a whole one.
+  printf '%s\n' "$good" \
+    'R2.1 | deferred https://issues.example/acme/widgets/90 | whole | moved to its own spec | risk: a resume can still count twice | owner: widgets team' \
+    > "$ruling"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 "$ruling" 2>&1) || fail "the narrower ruling was refused: $out"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear after the ruling changed: $out"
+  assert_contains "$out" $'R2.2\tBlocked\tthe ruling that narrows the check changed after the check that passed at' 'a pass under another ruling is Blocked'
+  assert_contains "$out" $'R2.3\tBlocked\tthe ruling that narrows the check changed' 'every finding of that pass is'
+  # Nor does a pass survive an edit to the findings it judged.
+  cp "$case_dir/ruling.kept" "$case_dir/home/data/task-x1/fix-ruling"
+  sed -i.bak "s/^ruling_sum=.*/ruling_sum=$sum/" "$case_dir/state/task-x1.fix-check"
+  sed -i.bak 's/the sweep leaks a handle/the sweep leaks a handle and a socket/' "$case_dir/home/data/task-x1/review-2.md"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "proof says clear after the findings changed: $out"
+  assert_contains "$out" $'R2.3\tBlocked\tthe round'"'"'s findings changed after the check that passed at' 'a pass of other findings is Blocked'
   fake_bridge_stop "$case_dir"
 
   # A ruling with no authority still narrows the check, as before, but its
@@ -3675,6 +3692,14 @@ test_merge_shows_fixed_accepted_or_blocked() {
   expect_code 1 "$rc" 'narrow: a finding excused with no authority keeps the merge closed'
   assert_contains "$(verdict_line "$case_dir" R2.1)" 'excused whole, but the ruling answers no question firstmate asked the architect' 'narrow: R2.1 is Blocked'
   assert_contains "$(verdict_line "$case_dir" R2.2)" $'R2.2\tFixed' 'narrow: R2.2 is Fixed'
+  # The version before reads only required= and state=, and would merge a
+  # pass: the refusal holds the record so it refuses too, and lifts the hold
+  # itself once every finding is Fixed or Accepted.
+  grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" && grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" \
+    && grep -q '^proof_hold=verdict: R2.1 Blocked' "$case_dir/state/task-x1.fix-check" && grep -qx 'held_state=pass' "$case_dir/state/task-x1.fix-check" \
+    || fail "narrow: the refusal is not held for the version before: $(cat "$case_dir/state/task-x1.fix-check")"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "narrow: proof says clear under the hold: $out"
+  assert_contains "$out" $'R2.2\tFixed' 'narrow: this version still reads the pass through the hold'
 
   # The replays' reset: a failed check set to pass by hand, with a reason.
   case_dir=$(fix_case verdict-hand conversation "$FIX_FAIL" "$FIX_PASS")

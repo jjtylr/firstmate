@@ -783,6 +783,10 @@ if [ -f "$MERGE_DATA/review-links.jsonl" ]; then
   fi
   fm_review_proof_release "$STATE" "$ID" || { echo "error: could not lift task $ID's review hold; refusing" >&2; exit 1; }
 fi
+# A hold the verdict below placed is judged again here, from the evidence.
+case "$(sed -n 's/^proof_hold=//p' "$STATE/$ID.fix-check" 2>/dev/null | head -n 1)" in
+  verdict:*) fm_review_proof_release "$STATE" "$ID" || { echo "error: could not lift task $ID's fix-check hold; refusing" >&2; exit 1; } ;;
+esac
 FIX_CHECK_RECORD=$(fm_review_proof_fc_file "$STATE" "$ID")
 if [ -n "$(sed -n 's/^proof_hold=//p' "$STATE/$ID.fix-check" 2>/dev/null)" ]; then
   echo "error: task $ID is held for an unproven review ($(sed -n 's/^proof_hold=//p' "$STATE/$ID.fix-check" | head -n 1)); refusing" >&2
@@ -807,6 +811,15 @@ if [ "$(fm_review_proof_fc_get "$STATE" "$ID" required)" = 1 ]; then
     if [ -n "$fix_unproven" ]; then
       fm_review_proof_demote "$STATE" "$ID" "$fix_unproven" \
         || echo "warning: could not mark task $ID's unproven fix-check pass in its record" >&2
+    fi
+    # Every refusal holds for the version before too: a record it would still
+    # read as a pass (a proven pass whose findings are not all Fixed or
+    # Accepted, or whose scope changed since) is held until a merge check finds
+    # every finding Fixed or Accepted (bin/fm-review-proof-lib.sh "THE HOLD").
+    if [ "$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)" = pass ] \
+      || [ "$(sed -n 's/^state=//p' "$STATE/$ID.fix-check" 2>/dev/null | head -n 1)" = pass ]; then
+      fm_review_proof_hold "$STATE" "$ID" "verdict: $(printf '%s\n' "$fix_verdict" | grep -m 1 $'\tBlocked\t' | tr '\t' ' ')" \
+        || echo "warning: could not hold task $ID's fix check record for the version before" >&2
     fi
     if [ "$fix_state" = stopped ]; then
       fix_q=$(sed -n 's/^escalation=//p' "$FIX_CHECK_RECORD" | head -n 1)

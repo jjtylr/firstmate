@@ -39,8 +39,11 @@
 #   "findings"  the attempt's findings were handed over: round, to_fix, head,
 #               and list, the attempt whose handover was the round's one list
 #               when several reviews were handed over together; for a fix
-#               check, its verdict, with sum, the sha256 of its answer file,
-#               or error (to_fix null) when it ended without one.
+#               check, its verdict, with sum and prompt_sum, the sha256 of its
+#               answer and prompt, findings_sum, of the round's critical
+#               findings as they stood, ruling_sum, of the ruling that
+#               narrowed it ("" for none), and checked, the findings it
+#               judged; or error (to_fix null) when it ended without one.
 #   "told"      the architect was told of missing evidence: about (link, or
 #               findings for a review whose findings were never handed over;
 #               a line without it is about the link), to, sent (0 or 1).
@@ -93,7 +96,11 @@
 # as held_required and held_state. The version before so refuses the merge;
 # this version reads and writes required and state through held_* while a hold
 # stands (bin/fm-fix-check-lib.sh), and a later merge check that finds every
-# attempt proven lifts the hold and puts them back.
+# attempt proven lifts the hold and puts them back. The same hold is written
+# when a review starts (bin/fm-spawn.sh), until its findings are handed over,
+# and by a merge check that refuses a record the version before would read as
+# a pass (proof_hold=verdict: ..., judged again at each merge check), so every
+# refusal of this version is a refusal of the version before too.
 
 _fm_rp_links() { printf '%s/review-links.jsonl' "${1%/}"; }
 
@@ -283,7 +290,7 @@ fm_review_links_view() {
         elif .by[$l.attempt] == null then .
         elif $l.event == "relinked" then
           .by[$l.attempt] += ($l | {builder, candidates, spec, pr, round, link, why}) | .by[$l.attempt].relinked = $l.at
-        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | {at, round, to_fix, head} + (if has("error") then {error} else {} end) + (if has("list") then {list} else {} end) + (if has("sum") then {sum} else {} end) + (if has("prompt_sum") then {prompt_sum} else {} end))
+        elif $l.event == "findings" then .by[$l.attempt].findings = ($l | del(.v, .attempt, .event))
         elif $l.event == "told" then .by[$l.attempt].told[$l.about // "link"] = ($l | {at, to, sent})
         elif $l.event == "launch-failed" then .by[$l.attempt].launch_failed = $l.at
         elif $l.event == "started" then .by[$l.attempt].started = $l.at
@@ -696,7 +703,9 @@ fm_review_proof_pass_attempt() {
 }
 
 # _fm_rp_pass_why <config> <state> <data> <id> <attempt-json> <head>: print why
-# that verdict is not a verified pass at <head>, nothing when it is one.
+# that verdict is not a verified pass at <head>, nothing when it is one. A
+# reason that starts `scope: ` is a proven pass whose scope has changed since:
+# it no longer counts, but it is not a pass without proof.
 _fm_rp_pass_why() {
   local state=$2 data=$3 id=$4 a=$5 head=$6 n file sum rh rm ahead why
   [ -n "$a" ] || { printf 'no fix check of this round has a verdict\n'; return 0; }
@@ -714,12 +723,38 @@ _fm_rp_pass_why() {
   [ -n "$sum" ] || { printf 'the pass at %s has no answer checksum recorded\n' "$ahead"; return 0; }
   [ -f "$file" ] && [ "$(_fm_rp_sha256 "$file")" = "$sum" ] \
     || { printf 'the answer data/%s/fix-check/%s.answer.md is not the one firstmate recorded\n' "$id" "$n"; return 0; }
+  # The pass holds only for the scope its checker saw: the same findings, and
+  # the same ruling narrowing them (or none), as now.
+  if [ "$(jq -r '.findings | has("findings_sum")' <<< "$a")" = true ]; then
+    [ "$(jq -r '.findings.findings_sum' <<< "$a")" = "$(_fm_rp_findings_sum "$data" "$id" "$(jq -r .round <<< "$a")")" ] \
+      || { printf "scope: the round's findings changed after the check that passed at %s\n" "$ahead"; return 0; }
+    [ "$(jq -r '.findings.ruling_sum // ""' <<< "$a")" = "$(_fm_rp_ruling_sum "$state" "$data" "$id")" ] \
+      || { printf 'scope: the ruling that narrows the check changed after the check that passed at %s; check again\n' "$ahead"; return 0; }
+  fi
   sum=$(jq -r '.findings.prompt_sum // ""' <<< "$a")
   [ -z "$sum" ] || [ "$(_fm_rp_sha256 "$data/$id/fix-check/$n.prompt.md")" = "$sum" ] \
     || { printf 'the prompt data/%s/fix-check/%s.prompt.md is not the one the answer was given to\n' "$id" "$n"; return 0; }
   [ "$(fm_review_proof_fc_get "$state" "$id" pass_head)" = "$head" ] \
     || { printf "the fix-check record does not hold the pass for %s\n" "$head"; return 0; }
   return 0
+}
+
+# _fm_rp_findings_sum <data> <id> <round>: the sha256 of that round's critical
+# findings as the fix check reads them.
+_fm_rp_findings_sum() {
+  sed -n "s/^- \[ \] \(R$3\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p" "$1/$2/review-$3.md" 2>/dev/null \
+    | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }'
+}
+
+# _fm_rp_ruling_sum <state> <data> <id>: the sha256 of the ruling that holds for
+# the current check (its round and base), or nothing when none does.
+_fm_rp_ruling_sum() {
+  local f="$2/$3/fix-ruling" round
+  [ -f "$f" ] || return 0
+  round=$(fm_review_proof_fc_get "$1" "$3" round)
+  [ "$(sed -n 's/^round=//p' "$f" | head -n 1)" = "${round:-2}" ] || return 0
+  [ "$(sed -n 's/^base=//p' "$f" | head -n 1)" = "$(fm_review_proof_fc_get "$1" "$3" base)" ] || return 0
+  _fm_rp_sha256 "$f"
 }
 
 # fm_review_proof_pass_at <config> <state> <data> <id> <head>: succeed when the
@@ -753,6 +788,7 @@ fm_review_proof_verdict() {
   else
     a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
     pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$head")
+    pass_why=${pass_why#scope: }
     if [ -z "$pass_why" ]; then
       n=$(jq -r .attempt <<< "$a"); n=${n##*:fix-check:}
       answer="$data/$id/fix-check/$n.answer.md"
@@ -823,7 +859,7 @@ fm_review_proof_verdict() {
   if [ "$st" = pass ]; then
     a=$(fm_review_proof_pass_attempt "$state" "$data" "$id" "$round")
     pass_why=$(_fm_rp_pass_why "$config" "$state" "$data" "$id" "$a" "$(fm_review_proof_fc_get "$state" "$id" pass_head)")
-    [ -z "$pass_why" ] || printf 'UNPROVEN-PASS: %s\n' "$pass_why"
+    [ -z "$pass_why" ] || [ "${pass_why#scope: }" != "$pass_why" ] || printf 'UNPROVEN-PASS: %s\n' "$pass_why"
   fi
   [ "${out##*$'\n'}" = 'VERDICT: clear' ]
 }
