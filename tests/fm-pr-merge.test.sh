@@ -3157,10 +3157,11 @@ test_unproven_links_block_only_their_build() {
 # read; a launch that failed blocks nothing; a review from before links
 # blocks until firstmate hands it over.
 test_review_counts_only_for_its_build_head_and_reviewer() {
-  local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant
-  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge clean-head clean-no-head launch-failed legacy legacy-unwritable legacy-failed-launch; do
+  local case_dir head rc out pr=https://github.com/example/repo/pull/301 variant base0
+  for variant in other-pr profile clean-moved clean-merged clean-other-merge clean-edited-merge clean-merge-drops-reviewed clean-head clean-no-head launch-failed legacy legacy-unwritable legacy-failed-launch; do
     case_dir=$(review_link_case "review-counts-$variant")
     head=$(cat "$case_dir/github-head")
+    base0=
     printf 'No findings.\n' > "$case_dir/findings.md"
     case "$variant" in
       other-pr)
@@ -3179,7 +3180,16 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         fix_merge "$case_dir" 301
         expect_code 1 "$rc" "$variant: a reviewer relaunched on the build's maker does not count"
         assert_grep 'its reviewer is not distinct from the build: the reviewer runs claude-sonnet-5-5, from anthropic' "$case_dir/merge.err" "$variant: the refusal says why" ;;
-      clean-moved|clean-merged|clean-other-merge|clean-edited-merge)
+      clean-moved|clean-merged|clean-other-merge|clean-edited-merge|clean-merge-drops-reviewed)
+        if [ "$variant" = clean-merge-drops-reviewed ]; then
+          # The build's reviewed change, on top of the base the merge will meet.
+          base0=$head
+          printf 'the reviewed change\n' > "$case_dir/wt/reviewed.txt"
+          git -C "$case_dir/wt" add reviewed.txt
+          git -C "$case_dir/wt" commit -q -m 'the reviewed change'
+          head=$(git -C "$case_dir/wt" rev-parse HEAD)
+          add_gh_mocks "$case_dir" "$head"
+        fi
         review_round_line "$case_dir" rev-1@s1 1
         fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
         if [ "$variant" = clean-moved ]; then
@@ -3189,13 +3199,21 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
         else
           # Only the base branch merged in after the clean round; or another
           # branch, never on the base; or the base, with an edit of the merge's own.
-          git -C "$case_dir/wt" checkout -q -b side "$head~0"
+          git -C "$case_dir/wt" checkout -q -b side "${base0:-$head}"
           printf 'from the base\n' > "$case_dir/wt/base.txt"
           git -C "$case_dir/wt" add base.txt
           git -C "$case_dir/wt" commit -q -m 'on the base branch'
           [ "$variant" = clean-other-merge ] || git -C "$case_dir/wt" update-ref refs/remotes/origin/main HEAD
           git -C "$case_dir/wt" checkout -q -
-          if [ "$variant" = clean-edited-merge ]; then
+          if [ "$variant" = clean-merge-drops-reviewed ]; then
+            # The merge keeps the merge base's version of the reviewed file (it
+            # never had it), so every file of the result matches one parent and
+            # `git diff-tree --cc` is empty, yet the reviewed change is gone.
+            git -C "$case_dir/wt" merge -q --no-ff --no-commit side >/dev/null 2>&1
+            git -C "$case_dir/wt" rm -q reviewed.txt
+            git -C "$case_dir/wt" commit -q --no-edit
+            [ -z "$(git -C "$case_dir/wt" diff-tree --cc --no-commit-id -p HEAD)" ] || fail "$variant: the fixture's merge shows a combined diff"
+          elif [ "$variant" = clean-edited-merge ]; then
             git -C "$case_dir/wt" merge -q --no-ff --no-commit side >/dev/null 2>&1
             printf 'slipped in\n' > "$case_dir/wt/more.txt"
             git -C "$case_dir/wt" add more.txt

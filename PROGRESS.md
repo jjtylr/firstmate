@@ -223,6 +223,12 @@ Risk: none (a merge judged not clean blocks and asks for a review).
   Version before: origin/main never opens `data/review-links.jsonl`, so the new `told` subject is unseen by it, and the hold keeps `required=1` and `state=error`, which its merge check refuses (`fix_state != pass`).
   `docs/configuration.md` "Review rounds" and the headers of `fm_review_proof_lift` and `fm_review_link_report` say what ships.
 
+- Session 6 (build, claude-opus-5-5): wrote item 7, a clean merge judged by its tree, not yet checked.
+  `_fm_rp_only_base_merges` now takes a base merge as clean only when it has exactly two parents, its second parent is on the base branch, and `git merge-tree --write-tree` on the two parents exits 0 and writes exactly the merge commit's tree; the empty `git diff-tree --cc` test is gone.
+  The new case `clean-merge-drops-reviewed` in `test_review_counts_only_for_its_build_head_and_reviewer` commits a reviewed change, hands over a clean round at that head, then merges a base branch cut from before it while keeping the merge base's version (the file removed), and checks the fixture's `diff-tree --cc` is empty before expecting the refusal.
+  `docs/configuration.md` "Review rounds" and the function's header say what ships.
+  Not run: firstmate asked for no test or lint runs on this machine for about 30 minutes while it was full, so the test (at the head and at b3ab34b9), the pair cases and ShellCheck on `bin/fm-review-proof-lib.sh` are left for the next session; item 7 stays unchecked until they pass.
+
 ## Last good commit
 
 - Item 4: the commit that ticks it in this file (session 3).

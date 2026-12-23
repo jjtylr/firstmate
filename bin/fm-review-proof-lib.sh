@@ -414,7 +414,8 @@ _fm_rp_relink() {
 #     on) is no longer distinct from the build;
 #   - a last handed-over round that was clean (nothing to fix) at a head the
 #     pull request has since moved past with anything but clean merges of
-#     its base branch (_fm_rp_only_base_merges), or with no head it read
+#     its base branch, each judged by its tree (_fm_rp_only_base_merges), or
+#     with no head it read
 #     recorded at all;
 #   - a review worker of this home whose task record names the build or its
 #     pull request (review_of_task=, review_of=) but has no link line: one
@@ -510,11 +511,15 @@ fm_review_proof_problems() {
 # ancestor of <to>, every commit on the first-parent line from <to> back to
 # <from> is a merge, each of its other parents is on the base branch (the
 # task's base_branch, else origin's default, else main or master, as the
-# local copy knows it), and the merge itself changes nothing beyond its
-# parents (no conflict resolution or other edit of its own). A merge of any
-# other branch, or a base that cannot be read, fails.
+# local copy knows it), and the merge is judged by its tree: it has exactly
+# two parents, `git merge-tree --write-tree` on them reports no conflict, and
+# the tree it writes is exactly the merge commit's tree. A conflict, a third
+# parent, a different tree (an edit of its own, or a reviewed change thrown
+# away even where every file matches one parent), a git without
+# --write-tree (before 2.38), a merge of any other branch, or a base that
+# cannot be read, fails, so the round needs a review of the new head.
 _fm_rp_only_base_merges() {
-  local wt=$1 from=$2 to=$3 branch=${4:-} c tip='' line parent
+  local wt=$1 from=$2 to=$3 branch=${4:-} c tip='' line mtree
   local -a refs=() row=()
   git -C "$wt" merge-base --is-ancestor "$from" "$to" 2>/dev/null || return 1
   if [ -z "$branch" ]; then
@@ -534,11 +539,11 @@ _fm_rp_only_base_merges() {
   while read -r line; do
     [ -n "$line" ] || continue
     read -ra row <<< "$line"
-    [ "${#row[@]}" -ge 3 ] || return 1
-    for parent in "${row[@]:2}"; do
-      git -C "$wt" merge-base --is-ancestor "$parent" "$tip" 2>/dev/null || return 1
-    done
-    [ -z "$(git -C "$wt" diff-tree --cc --no-commit-id -p "${row[0]}" 2>/dev/null)" ] || return 1
+    [ "${#row[@]}" -eq 3 ] || return 1
+    git -C "$wt" merge-base --is-ancestor "${row[2]}" "$tip" 2>/dev/null || return 1
+    mtree=$(git -C "$wt" merge-tree --write-tree "${row[1]}" "${row[2]}" 2>/dev/null) || return 1
+    mtree=${mtree%%$'\n'*}
+    [ -n "$mtree" ] && [ "$mtree" = "$(git -C "$wt" rev-parse --verify --quiet "${row[0]}^{tree}" 2>/dev/null)" ] || return 1
   done < <(git -C "$wt" rev-list --first-parent --parents "$from..$to" 2>/dev/null || printf 'x\n')
   return 0
 }
