@@ -53,6 +53,12 @@
 # when the check cannot read its records nothing is removed; and ending or
 # replacing a grant removes no queued row and no index line.
 #
+# Seam 7, the report index is append-only: no command rewrites, truncates or
+# removes it. A retired reservation keeps its reserve line byte for byte,
+# even after its alert left the queue, through every way a grant ends or is
+# replaced; and every public command that touches the index leaves the
+# earlier file as an exact prefix.
+#
 # Each case runs the real grant and report index, report surface, outcome
 # store and drain in a throwaway home with fabricated alerts for task alpha.
 # The grant owner is this test's own shell, as the supervision host would be.
@@ -1695,6 +1701,213 @@ test_grant_ending_paths_remove_no_row_and_no_index_line() {
   pass "release, activate, deactivate, a republish and main's reclaim remove no queued row and no index line; each closes the open reservation by appending"
 }
 
+# --- Seam 7: the report index is append-only ---
+
+# The index as it stands, to compare a later index with (empty when absent).
+index_snapshot() {  # <dir> <file>
+  if [ -f "$1/state/.wake-report-index" ]; then cp "$1/state/.wake-report-index" "$2"; else : > "$2"; fi
+}
+
+# The index now begins with <file> byte for byte (it only grew, or is unchanged).
+index_extends() {  # <dir> <file>
+  local size
+  size=$(wc -c < "$2" | tr -d ' ')
+  [ -f "$1/state/.wake-report-index" ] || [ "$size" = 0 ] || return 1
+  [ "$size" = 0 ] || head -c "$size" "$1/state/.wake-report-index" | cmp -s - "$2"
+}
+
+# Run one step (its stdout to step.out, stderr to step.err) and check it left
+# the earlier index as an exact prefix; STEP_RC is the step's exit status.
+appends_only() {  # <dir> <what> <command> [args...]
+  local dir=$1 what=$2
+  shift 2
+  index_snapshot "$dir" "$dir/index.step"
+  STEP_RC=0
+  "$@" > "$dir/step.out" 2> "$dir/step.err" || STEP_RC=$?
+  index_extends "$dir" "$dir/index.step" \
+    || fail "$what rewrote the report index instead of appending to it: before $(cksum < "$dir/index.step"), after $(cat "$dir/state/.wake-report-index" 2>/dev/null)"
+}
+
+as_state() {  # <dir> <command> [args...]: run with the home's state
+  local dir=$1
+  shift
+  FM_STATE_OVERRIDE="$dir/state" "$@"
+}
+
+as_branch_state() {  # <dir> <command> [args...]: run as the branch actor
+  local dir=$1
+  shift
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$@"
+}
+
+# The acknowledgement a drain printed on its stderr, without the command name.
+printed_ack() {  # <stderr-file>
+  sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' "$1" | tail -n 1
+}
+
+# Carried from PR 138: ending the grant leaves the reserve line byte for byte
+# and appends a retired line after it; the report's own save is then refused,
+# and the next grant leaves the reservation as it was.
+test_retired_record_is_still_in_the_index() {
+  local dir id before rc=0 out
+  dir=$(alpha_case retired-record)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  before=$(index_kind_of "$dir" reserve "$id")
+  [ -n "$before" ] || fail "fixture: no reserve line"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  [ "$(index_kind_of "$dir" reserve "$id")" = "$before" ] || fail "the reserve line changed when its grant ended"
+  [ "$(awk -F '\t' 'END { print $2 "\t" $3 "\t" $4 }' "$dir/state/.wake-report-index")" = "retired	$id	released" ] \
+    || fail "the retired line must follow the reservation: $(cat "$dir/state/.wake-report-index")"
+  [ "$(index_pos "$dir" reserve "$id")" -lt "$(index_pos "$dir" retired "$id")" ] || fail "the retired line must come after the reserve line"
+  out=$(save_as "$dir" "$id" branch g1.1 alpha "after retirement") || rc=$?
+  expect_code 1 "$rc" "a save under a retired reservation must be refused: $out $(cat "$dir/save.err")"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a save under a retired reservation stored an outcome"
+  grant_turn "$dir" g2 alpha 0 1=alpha
+  [ "$(index_kind_of "$dir" reserve "$id")" = "$before" ] || fail "the next grant changed the retired reservation"
+  [ "$(index_kind_of "$dir" retired "$id" | wc -l | tr -d ' ')" = 1 ] || fail "the reservation must be retired exactly once"
+  pass "a retired reservation keeps its reserve line byte for byte, gains one retired line after it, and saves nothing"
+}
+
+# Finding 6: a report reserved and retired whose alert then left the queue
+# through main's acknowledgement is still in the index after every way a
+# grant ends or is replaced: its reserve line and every earlier line stay as
+# a prefix of the file, byte for byte.
+test_a_reservation_with_no_queued_row_is_still_in_the_index() {
+  local dir id line ack owner how seq
+  dir=$(alpha_case reservation-no-row)
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  id=$(reserve_alpha "$dir")
+  line=$(index_kind_of "$dir" reserve "$id")
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  [ -n "$(index_kind_of "$dir" retired "$id")" ] || fail "fixture: the reservation was not retired"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=main "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" \
+    || fail "main drain failed: $(cat "$dir/main.err")"
+  ack=$(printed_ack "$dir/main.err")
+  [ -n "$ack" ] || fail "main printed no acknowledgement: $(cat "$dir/main.err")"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=main "$DRAIN" $ack 2> "$dir/ack.err" \
+    || fail "main's acknowledgement failed: $(cat "$dir/ack.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "fixture: main's acknowledgement left the alert queued"
+
+  # Each way a grant ends or is replaced, on a fresh alert, with no prune.
+  for how in activate republish deactivate reclaim release; do
+    append_wake "$dir/state" stale fm-alpha "stale: fm-alpha ($how)" || fail "append failed"
+    seq=$(awk -F '\t' 'END { print $2 }' "$dir/state/.wake-queue")
+    owner=$$
+    if [ "$how" = reclaim ]; then
+      sleep 300 &
+      owner=$!
+    fi
+    appends_only "$dir" "$how: activate" as_state "$dir" "$GRANT" activate "$owner" "g-$how"
+    [ "$STEP_RC" = 0 ] || fail "$how: activate failed: $(cat "$dir/step.err")"
+    appends_only "$dir" "$how: publish" as_state "$dir" "$GRANT" publish "g-$how" "$seq=alpha"
+    [ "$STEP_RC" = 0 ] || fail "$how: publish failed: $(cat "$dir/step.err")"
+    case "$how" in
+      activate) appends_only "$dir" "an activation over a live grant" as_state "$dir" "$GRANT" activate "$$" "g-$how-next" ;;
+      republish) appends_only "$dir" "a republish with another mapping" as_state "$dir" "$GRANT" publish "g-$how" "$seq=beta" ;;
+      deactivate) appends_only "$dir" "a deactivation" as_state "$dir" "$GRANT" deactivate "$$" "g-$how" ;;
+      reclaim)
+        kill "$owner" 2>/dev/null; wait "$owner" 2>/dev/null || true
+        appends_only "$dir" "main's reclaim of a dead owner's grant" as_state "$dir" env FM_SUPERVISION_ACTOR=main "$DRAIN"
+        ;;
+      release) appends_only "$dir" "a release" as_state "$dir" "$GRANT" release "g-$how" ;;
+    esac
+    [ "$STEP_RC" = 0 ] || fail "$how: the grant-ending step failed: $(cat "$dir/step.err")"
+    [ "$(index_kind_of "$dir" reserve "$id")" = "$line" ] || fail "$how: the retired reservation's reserve line is gone or changed"
+    if [ "$how" != reclaim ]; then
+      FM_STATE_OVERRIDE="$dir/state" "$GRANT" release "g-$how-next" > /dev/null 2>&1 || true
+      FM_STATE_OVERRIDE="$dir/state" "$GRANT" release "g-$how" > /dev/null 2>&1 || true
+    fi
+  done
+  [ "$(index_kind_of "$dir" reserve "$id")" = "$line" ] || fail "the retired reservation's reserve line is gone or changed"
+  [ "$(index_kind_of "$dir" retired "$id" | wc -l | tr -d ' ')" = 1 ] || fail "the reservation must keep exactly one retired line"
+  pass "a retired reservation whose alert left the queue stays in the index, byte for byte, after every way a grant ends or is replaced"
+}
+
+# Every public command that touches the index, run in turn on one home: each
+# leaves the earlier index as an exact prefix. The run also records every kind
+# of line, so each command was really exercised.
+test_every_grant_path_only_appends_to_the_index() {
+  local dir token id id1 id2 id3 id4 owner kind ack
+  dir=$(alpha_case every-path-appends)
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+
+  appends_only "$dir" "activate" as_state "$dir" "$GRANT" activate "$$" g1
+  appends_only "$dir" "publish" as_state "$dir" "$GRANT" publish g1 1=alpha 2=alpha
+  [ "$STEP_RC" = 0 ] || fail "publish failed: $(cat "$dir/step.err")"
+  write_turn "$dir" g1 alpha 0 "1 2"
+  token=$(turn_grant "$dir")
+  appends_only "$dir" "reserve" as_state "$dir" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1 1
+  [ "$STEP_RC" = 0 ] || fail "reserve failed: $(cat "$dir/step.err")"
+  id1=$(awk '{ print $1; exit }' "$dir/step.out")
+  appends_only "$dir" "save" as_state "$dir" "$GRANT" save "$id1" --actor branch --launch g1.1 -- \
+    --task alpha --verdict routine --summary "saved under its reservation"
+  [ "$STEP_RC" = 0 ] || fail "save failed: $(cat "$dir/step.err")"
+  appends_only "$dir" "cover" as_state "$dir" "$GRANT" cover "$id1" --actor branch --launch g1.1
+  [ "$STEP_RC" = 0 ] || fail "cover failed: $(cat "$dir/step.err")"
+  appends_only "$dir" "bound" as_state "$dir" "$GRANT" bound g1
+  appends_only "$dir" "acted" as_state "$dir" "$GRANT" acted alpha "steer alpha"
+  [ "$STEP_RC" = 0 ] || fail "acted failed: $(cat "$dir/step.err")"
+  appends_only "$dir" "reserve" as_state "$dir" "$GRANT" reserve --grant "$token" --task alpha --actor branch --launch g1.1 2
+  [ "$STEP_RC" = 0 ] || fail "the second reserve failed: $(cat "$dir/step.err")"
+  id2=$(awk '{ print $1; exit }' "$dir/step.out")
+  appends_only "$dir" "a republish with another mapping" as_state "$dir" "$GRANT" publish g1 1=alpha 2=beta
+  [ "$STEP_RC" = 0 ] || fail "the republish failed: $(cat "$dir/step.err")"
+  [ -n "$(index_kind_of "$dir" superseded "$id2")" ] || fail "the republish did not supersede the open reservation"
+  write_turn "$dir" g1 alpha 0 "1 2"
+  appends_only "$dir" "the branch drain" as_branch_state "$dir" "$DRAIN"
+  [ "$STEP_RC" = 0 ] || fail "the branch drain failed: $(cat "$dir/step.err")"
+  ack=$(printed_ack "$dir/step.err")
+  [ -n "$ack" ] || fail "the branch drain printed no acknowledgement: $(cat "$dir/step.err")"
+  case " $ack " in *" --report $id1 "*) ;; *) ack="$ack --report $id1" ;; esac
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  appends_only "$dir" "the branch acknowledgement" as_branch_state "$dir" "$DRAIN" $ack
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "the branch acknowledgement must consume alpha's reported alert only: $(queued_seqs "$dir")"
+
+  appends_only "$dir" "activate a new generation" as_state "$dir" "$GRANT" activate "$$" g2
+  appends_only "$dir" "publish" as_state "$dir" "$GRANT" publish g2 2=alpha
+  [ "$STEP_RC" = 0 ] || fail "g2 publish failed: $(cat "$dir/step.err")"
+  write_turn "$dir" g2 alpha 0 2
+  id3=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$(turn_grant "$dir")" --task alpha --actor branch --launch g2.1 2) \
+    || fail "g2 reserve failed"
+  id3=${id3%% *}
+  appends_only "$dir" "release" as_state "$dir" "$GRANT" release g2
+  [ -n "$(index_kind_of "$dir" retired "$id3")" ] || fail "the release did not retire the open reservation"
+
+  appends_only "$dir" "activate" as_state "$dir" "$GRANT" activate "$$" g3
+  appends_only "$dir" "publish" as_state "$dir" "$GRANT" publish g3 2=alpha
+  write_turn "$dir" g3 alpha 0 2
+  appends_only "$dir" "deactivate" as_state "$dir" "$GRANT" deactivate "$$" g3
+
+  sleep 300 &
+  owner=$!
+  appends_only "$dir" "activate for an owner about to die" as_state "$dir" "$GRANT" activate "$owner" g4
+  appends_only "$dir" "publish" as_state "$dir" "$GRANT" publish g4 2=alpha
+  write_turn "$dir" g4 alpha 0 2
+  id4=$(FM_STATE_OVERRIDE="$dir/state" "$GRANT" reserve --grant "$(turn_grant "$dir")" --task alpha --actor branch --launch g4.1 2) \
+    || fail "g4 reserve failed"
+  id4=${id4%% *}
+  kill "$owner" 2>/dev/null; wait "$owner" 2>/dev/null || true
+  appends_only "$dir" "main's drain, reclaiming the dead owner's grant" as_state "$dir" env FM_SUPERVISION_ACTOR=main "$DRAIN"
+  [ "$STEP_RC" = 0 ] || fail "main's drain failed: $(cat "$dir/step.err")"
+  [ -n "$(index_kind_of "$dir" retired "$id4")" ] || fail "main's reclaim did not retire the open reservation"
+  ack=$(printed_ack "$dir/step.err")
+  [ -n "$ack" ] || fail "main's drain printed no acknowledgement: $(cat "$dir/step.err")"
+  # shellcheck disable=SC2086 # The printed acknowledgement arguments.
+  appends_only "$dir" "main's acknowledgement" as_state "$dir" env FM_SUPERVISION_ACTOR=main "$DRAIN" $ack
+  [ "$STEP_RC" = 0 ] || fail "main's acknowledgement failed: $(cat "$dir/step.err")"
+  [ -z "$(queued_seqs "$dir")" ] || fail "main's acknowledgement left the alert queued: $(queued_seqs "$dir")"
+
+  for kind in reserve saved cover acted superseded consumed retired; do
+    [ -n "$(index_lines "$dir" "$kind")" ] || fail "the run recorded no $kind line, so that path was not exercised: $(cat "$dir/state/.wake-report-index")"
+  done
+  for id in "$id1" "$id2" "$id3" "$id4"; do
+    [ "$(index_kind_of "$dir" reserve "$id" | wc -l | tr -d ' ')" = 1 ] || fail "reservation $id is not in the index exactly once"
+  done
+  pass "publish, activate, release, deactivate, reserve, save, cover, bound, acted, both actors' drains and the branch acknowledgement each only append to the report index"
+}
+
 
 test_a_report_delayed_past_a_turn_change_reserves_nothing
 test_a_report_without_a_turn_change_reserves_its_own_alert
@@ -1728,3 +1941,6 @@ test_cleanup_removes_nothing_when_the_keep_check_fails
 test_cleanup_keeps_an_alert_with_an_action_and_no_report
 test_mail_rollback_and_unusable_row_repair_go_through_the_keep_check
 test_grant_ending_paths_remove_no_row_and_no_index_line
+test_retired_record_is_still_in_the_index
+test_a_reservation_with_no_queued_row_is_still_in_the_index
+test_every_grant_path_only_appends_to_the_index
