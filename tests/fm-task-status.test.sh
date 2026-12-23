@@ -346,7 +346,47 @@ test_rendered_brief_command_works() {
   pass "fm-task-status.sh: the command ship and scout briefs render works as written and refuses a stale launch"
 }
 
+# A worker launched with this version's brief keeps reporting after its home
+# goes back to the version before (bin/fm-version.sh back): the rendered
+# command is gone, and the brief's one-line fallback writes a line that
+# version reads.
+test_new_brief_after_going_back() {
+  local root home id brief cmd fallback rc base f
+  root="$TMP_ROOT/rollback-root"
+  mkdir -p "$root"
+  cp -R "$ROOT/bin" "$root/bin" || fail "could not copy this version"
+  home=$(make_home rollback placeholder)
+  id='new-ship'
+  env -u FM_ROOT_OVERRIDE FM_HOME="$home" "$root/bin/fm-brief.sh" "$id" demo --mode direct-PR >/dev/null 2>&1 \
+    || fail "this version's ship scaffold failed"
+  brief="$home/data/$id/brief.md"
+  # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
+  cmd=$(sed -n 's/^   `\(.*fm-task-status\.sh.*\)`$/\1/p' "$brief")
+  # shellcheck disable=SC2016 # Match literal backticks in the generated interface.
+  fallback=$(sed -n 's/^   Only if the command itself is missing.*: `\(echo .*\)`, tags before.*$/\1/p' "$brief")
+  [ -n "$cmd" ] && [ -n "$fallback" ] || fail "the brief must carry the command and its fallback"
+  # Go back: the code root now holds the version before.
+  base=$(git -C "$ROOT" merge-base HEAD origin/main 2>/dev/null) || fail "no previous version (origin/main) to compare with"
+  rm -rf "$root/bin" && mkdir -p "$root" || fail "could not remove this version"
+  git -C "$ROOT" archive "$base" bin | tar -x -C "$root" || fail "could not unpack the previous version"
+  fm_write_meta "$home/state/$id.meta" kind=ship "spawn_gen=$GEN"
+  f="$home/state/$id.status"
+  cmd=${cmd//\{state\}/needs-decision --key api}
+  cmd=${cmd//\{one short line\}/REST or RPC}
+  rc=0
+  env FM_TASK_ID="$id" FM_TASK_LAUNCH="$GEN" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
+  expect_code 127 "$rc" "after going back the brief's command must be missing"
+  fallback=${fallback//\{state\}/needs-decision [key=api]}
+  fallback=${fallback//\{one short line\}/REST or RPC}
+  bash -c "$fallback" || fail "the brief's fallback failed to run"
+  grep -Eq '^needs-decision \[key=api\] \[at=[0-9]+\]: REST or RPC$' "$f" || fail "the fallback wrote the wrong line: $(cat "$f")"
+  [ "$(bash -c '. "$1"; status_open_decisions "$2" ship | cut -f1' _ "$root/bin/fm-classify-lib.sh" "$f")" = api ] \
+    || fail "the version before must read the fallback's decision as open"
+  pass "fm-task-status.sh: a worker on this version's brief still reports after its home goes back, read by the version before"
+}
+
 fm_test_run \
+  test_new_brief_after_going_back \
   test_writes_one_stamped_line \
   test_refuses_another_task_or_stale_launch \
   test_refuses_injection_and_bad_tags \

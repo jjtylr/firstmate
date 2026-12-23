@@ -568,7 +568,9 @@ STATUS_APPEND="echo \"{state} [at=<epoch>]: {one short line}\" >> $STATUS_FILE &
 # current launch, and the command runs the same opt-in ledger and doorbell
 # notifications STATUS_APPEND runs. A secondmate charter keeps STATUS_APPEND.
 # A non-default pause or resolve verb is carried on the command, because the
-# worker's own environment does not hold firstmate's.
+# worker's own environment does not hold firstmate's. The rule also gives a
+# one-line plain append for a worker whose home went back to a version without
+# the command (bin/fm-version.sh back), which every version reads.
 TASK_STATUS_CMD="$(shell_quote "$FM_ROOT/bin/fm-task-status.sh") $STATUS_FILE $(shell_quote "$CONFIG")"
 if [ -n "${FM_CLASSIFY_RESOLVE_VERB:-}" ] && [ "$FM_CLASSIFY_RESOLVE_VERB" != "$FM_CLASSIFY_RESOLVE_VERB_DEFAULT" ]; then
   TASK_STATUS_CMD="FM_CLASSIFY_RESOLVE_VERB=$(shell_quote "$FM_CLASSIFY_RESOLVE_VERB") $TASK_STATUS_CMD"
@@ -583,6 +585,7 @@ IFS= read -r -d '' TASK_STATUS_RULE <<EOF || true
    States: working, needs-decision, blocked, $PAUSED_VERB, done, failed, $RESOLVE_VERB.
    Wherever this brief says to append a line such as \`blocked [key=<slug>] [on=<value>] [at=<epoch>]: {why}\`, run the command with that state, each tag as an option (\`--key <slug>\`, \`--on <value>\`, \`--wait job\`, \`--until <YYYY-MM-DDTHH:MMZ>\`) and the text after the colon as the note; never type the time.
    It refuses \`done\` or \`failed\` while a decision you opened is still open, and a refused command wrote nothing.
+   Only if the command itself is missing (firstmate went back to an earlier version), append the same line yourself: \`echo "{state} [at=\$(date +%s)]: {one short line}" >> $STATUS_FILE\`, tags before \`[at=\`.
 EOF
 TASK_STATUS_RULE=${TASK_STATUS_RULE%$'\n'}
 INBOX_DIR=$(shell_quote "$STATE/$ID.inbox")

@@ -14,7 +14,10 @@
 # included, reads it unchanged:
 #   <verb> [key=<slug>] [on=<value>] [wait=job] [at=<now>]: <note>[ until <time>]
 # A brief written before this command keeps its recipe, which still works: the
-# status file format did not change.
+# status file format did not change. Going the other way, a brief written with
+# this command also gives a one-line plain append for when the command is gone
+# because the home went back to a version without it (bin/fm-version.sh back);
+# that version reads the line as it reads any recipe line.
 #
 # What it adds over the recipe:
 #   - Firstmate stamps the time; the worker never types an epoch.
