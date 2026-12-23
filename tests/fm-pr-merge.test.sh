@@ -3297,6 +3297,41 @@ test_review_counts_only_for_its_build_head_and_reviewer() {
   pass "a review counts only for its own pull request, by a reviewer distinct on every profile, a clean round only for the head it read, a failed launch blocks nothing, and a review from before links blocks until handed over"
 }
 
+# A clean last round is proven only for the head its judgment read on the
+# forge: a push between that judgment and the forge's mergeability read leaves
+# the merge refused, never bound to the newer, unreviewed head.
+test_clean_review_binds_its_head() {
+  local case_dir head head2 rc variant
+  for variant in pushed same; do
+    case_dir=$(review_link_case "clean-binds-$variant")
+    head=$(cat "$case_dir/github-head")
+    printf 'No findings.\n' > "$case_dir/findings.md"
+    review_round_line "$case_dir" rev-1@s1 1
+    fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" >/dev/null 2>&1 || fail "$variant: the handover failed"
+    if [ "$variant" = pushed ]; then
+      # The review evidence is judged at $head; the mergeability read then sees
+      # a newer push.
+      printf 'unreviewed\n' > "$case_dir/wt/late.txt"
+      git -C "$case_dir/wt" add late.txt
+      git -C "$case_dir/wt" commit -q -m 'a push after the review was judged'
+      head2=$(git -C "$case_dir/wt" rev-parse HEAD)
+      jq -c --arg h "$head2" '.headRefOid = $h' "$case_dir/github-view.json" > "$case_dir/view.tmp"
+      mv "$case_dir/view.tmp" "$case_dir/github-view.json"
+    fi
+    : > "$case_dir/gh.log"
+    fix_merge "$case_dir" 301
+    if [ "$variant" = pushed ]; then
+      expect_code 1 "$rc" "$variant: a push after the clean review was judged is not merged"
+      assert_no_grep 'pr merge' "$case_dir/gh.log" "$variant: the forge is never asked to merge"
+      assert_grep "the clean review round was judged only at $head" "$case_dir/merge.err" "$variant: the refusal names the judged head"
+    else
+      expect_code 0 "$rc" "$variant: the judged head merges: $(cat "$case_dir/merge.err")"
+      assert_grep "--match-head-commit $head" "$case_dir/gh.log" "$variant: the merge is bound to the judged head"
+    fi
+  done
+  pass "a clean review round binds the merge to the head it was judged at"
+}
+
 test_fix_check_is_linked_and_recorded() {
   local case_dir head head2 rc out pr=https://github.com/example/repo/pull/301
   case_dir=$(fix_case fix-linked conversation "$FIX_FAIL" "$FIX_PASS")
@@ -7505,6 +7540,7 @@ test_fix_check_gates_the_merge
 test_review_links_gate_the_merge
 test_unproven_links_block_only_their_build
 test_review_counts_only_for_its_build_head_and_reviewer
+test_clean_review_binds_its_head
 test_fix_check_is_linked_and_recorded
 test_partial_critical_is_checked
 test_fix_check_once_per_head

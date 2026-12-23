@@ -785,6 +785,19 @@ if [ -f "$MERGE_DATA/review-links.jsonl" ] || grep -lqx "review_of_task=$ID" "$S
     exit 1
   fi
   REVIEW_PROVEN=1
+  # A clean last round is proven only for the head that judgment read on the
+  # forge: the merge is bound to exactly that head, so a push after it, or a
+  # branch update by this command, is refused until a new merge check judges
+  # the new head (by its tree, when only the base was merged in).
+  review_head=$(printf '%s\n' "$review_problems" | sed -n 's/^reviewed-head //p' | head -n 1)
+  if [ -n "$review_head" ]; then
+    if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$review_head" ]; then
+      echo "error: task $ID's clean review round was judged at $review_head, not the expected head $EXPECTED_HEAD; refusing" >&2
+      exit 1
+    fi
+    EXPECTED_HEAD=$review_head
+    EXPECTED_HEAD_WHY="the clean review round was judged only at $review_head; run the merge again so the new head is judged"
+  fi
 fi
 # A hold stays in place until every check below has passed, so the version
 # before never sees a pass this check has not judged again: a hold over the

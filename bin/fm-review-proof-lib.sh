@@ -425,8 +425,15 @@ _fm_rp_relink() {
 #     <file> --review <its task>` proves it from its own task record (the
 #     head it read stays unknown), or the worker is cleaned up once its
 #     findings were handed over before.
+# When nothing keeps the build back and its last handed-over round was clean,
+# the one line printed is `reviewed-head <sha>`: the full pull request head
+# that clean round was judged against on the forge read above (the head it
+# read, or that head with only clean base merges on top). The merge check
+# binds the merge to exactly that head, so a push after this judgment, or a
+# branch update by the merge itself, makes the forge refuse until the new
+# head is judged again.
 fm_review_proof_problems() {
-  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt
+  local state=$1 data=$2 task=$3 pr=$4 view a attempt relinked out='' line rtask rh rm why meta latest lhead forge phead wt reviewed=''
   view=$(fm_review_links_view "$data") || return 1
   # Review workers of this home that name the build and were never linked get
   # a link line now, legacy and missing, so they block, are told to the
@@ -496,12 +503,17 @@ fm_review_proof_problems() {
         if [ "$phead" != "$lhead" ] && ! { [ -n "$wt" ] && git -C "$wt" cat-file -e "$phead^{commit}" 2>/dev/null \
           && _fm_rp_only_base_merges "$wt" "$lhead" "$phead" "$(_fm_rp_meta "$state/$task.meta" base_branch)"; }; then
           out="${out}review $attempt by $(jq -r .reviewer.task <<< "$latest"): its round $(jq -r .findings.round <<< "$latest") was clean at $lhead, but the pull request is at $phead with changes no review read; hand over a review of that head"$'\n'
+        else
+          reviewed=$phead
         fi
       fi
     fi
   fi
   out=$(printf '%s' "$out" | grep . || true)
-  [ -n "$out" ] || return 0
+  if [ -z "$out" ]; then
+    [ -z "$reviewed" ] || printf 'reviewed-head %s\n' "$reviewed"
+    return 0
+  fi
   printf '%s\n' "$out"
   return 1
 }
