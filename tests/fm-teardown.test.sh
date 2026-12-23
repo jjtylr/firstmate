@@ -2420,12 +2420,26 @@ test_successful_teardown_trims_generated_output() {
   add_treehouse_clean_fd "$case_dir"
   # Per-worktree ignore rules committed in the fixture, with a tracked file
   # inside a generated-looking ignored directory to exercise the Git guard.
-  printf '%s\n' 'target*' '.pytest_cache/' 'node_modules/' '.venv/' '.uv-cache/' > "$wt/.gitignore"
+  printf '%s\n' 'target*' '.pytest_cache/' 'node_modules/' '.venv/' '.uv-cache/' \
+    'DerivedData/' 'dist/' 'dist-*/' > "$wt/.gitignore"
   mkdir -p "$wt/.uv-cache" "$wt/target-debug" "$wt/target-source" "$wt/.pytest_cache" \
-    "$wt/node_modules" "$wt/.venv" "$wt/manual.xcresult"
+    "$wt/node_modules/pkg/dist" "$wt/.venv" "$wt/manual.xcresult" \
+    "$wt/target-ios/aarch64-apple-ios/debug" "$wt/target-ios/release" "$wt/target-link" \
+    "$wt/target-bad" "$wt/target-tracked" "$wt/DerivedData/Build" "$wt/dist" "$wt/dist-web"
   printf 'tracked\n' > "$wt/.uv-cache/keep"
+  # Cargo's own record proves an untagged target folder; a symlinked,
+  # malformed or otherwise-tracked one does not.
+  printf '%s\n' '{"rustc_fingerprint":123,"outputs":{}}' > "$case_dir/rustc_info.json"
+  for item in target-ios target-tracked; do
+    cp "$case_dir/rustc_info.json" "$wt/$item/.rustc_info.json"
+  done
+  ln -s "$case_dir/rustc_info.json" "$wt/target-link/.rustc_info.json"
+  printf '%s\n' '{"rustc_fingerprint":' > "$wt/target-bad/.rustc_info.json"
+  printf 'object\n' > "$wt/target-ios/aarch64-apple-ios/debug/app.o"
+  printf 'tracked\n' > "$wt/target-tracked/keep"
+  printf 'module\n' > "$wt/node_modules/pkg/dist/index.js"
   git -C "$wt" add .gitignore
-  git -C "$wt" add -f .uv-cache/keep
+  git -C "$wt" add -f .uv-cache/keep target-tracked/keep
   git -C "$wt" commit -qm 'Fixture ignore rules'
   printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$wt/target-debug/CACHEDIR.TAG"
   printf 'source\n' > "$wt/target-source/notes.txt"
@@ -2434,7 +2448,13 @@ test_successful_teardown_trims_generated_output() {
   git -C "$wt" add manual.xcresult/keep
   git -C "$wt" commit -qm 'Fixture tracked result'
   mkdir -p "$task/build" "$task/node_modules" "$task/.venv" "$task/run.xcresult" \
-    "$task/fixtures" "$task/review/build" "$case_dir/outside/build"
+    "$task/fixtures" "$task/review/build" "$case_dir/outside/build" \
+    "$task/target/aarch64-apple-ios" "$task/target-bad" "$task/dist-web" \
+    "$task/app/DerivedData/Build/Intermediates.noindex" "$task/notes/DerivedData" \
+    "$task/backup/DerivedData/Build/Intermediates.noindex"
+  cp "$case_dir/rustc_info.json" "$task/target/.rustc_info.json"
+  printf 'not json\n' > "$task/target-bad/.rustc_info.json"
+  printf 'hand-made\n' > "$task/notes/DerivedData/readme.txt"
   git init -q "$task/review"
   ln -s "$case_dir/outside/build" "$task/dist"
   for item in brief.md launch-brief.md notes.txt build/output; do
@@ -2446,15 +2466,22 @@ test_successful_teardown_trims_generated_output() {
 
   FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
   expect_code 0 "$rc" "bulk trim failed: $(cat "$case_dir/stderr")"
-  for item in "$wt/target-debug" "$wt/.pytest_cache" "$task/build" "$task/node_modules" \
-      "$task/.venv" "$task/run.xcresult" "$task/map.pmtiles" "$task/fixtures/data.sqlite"; do
+  for item in "$wt/target-debug" "$wt/target-ios" "$wt/.pytest_cache" "$wt/DerivedData" \
+      "$wt/dist" "$wt/dist-web" "$task/build" "$task/node_modules" "$task/target" "$task/dist-web" \
+      "$task/app/DerivedData" "$task/.venv" "$task/run.xcresult" "$task/map.pmtiles" \
+      "$task/fixtures/data.sqlite"; do
     assert_absent "$item" "generated output survived: $item $(cat "$case_dir/stderr")"
   done
   for item in "$wt/.uv-cache/keep" "$wt/manual.xcresult/keep" "$wt/target-source/notes.txt" \
-      "$wt/node_modules" "$wt/.venv" "$task/brief.md" "$task/launch-brief.md" "$task/notes.txt" \
-      "$task/report.md" "$task/review/build" "$task/dist" "$case_dir/outside/build/keep"; do
+      "$wt/target-link/.rustc_info.json" "$wt/target-bad/.rustc_info.json" "$wt/target-tracked/keep" \
+      "$wt/node_modules/pkg/dist/index.js" "$wt/.venv" "$task/brief.md" "$task/launch-brief.md" \
+      "$task/notes.txt" "$task/report.md" "$task/review/build" "$task/dist" \
+      "$task/target-bad/.rustc_info.json" "$task/notes/DerivedData/readme.txt" \
+      "$task/backup/DerivedData/Build/Intermediates.noindex" "$case_dir/outside/build/keep"; do
     assert_present "$item" "non-artifact removed: $item"
   done
+  assert_grep "of generated output from $wt" "$case_dir/stdout" 'no freed-space line for the copy'
+  assert_grep "of generated output from $task" "$case_dir/stdout" 'no freed-space line for the task folder'
   pass 'a returned copy and its task folder lose generated output but keep records, tracked files and dependencies in the copy'
 }
 
