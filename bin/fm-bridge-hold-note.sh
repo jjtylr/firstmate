@@ -504,17 +504,6 @@ step_tried() {  # <item>: print the hold identity this note's last try on <item>
 is_hidden() {  # <item>
   printf '%s\n' "$hidden" | grep -qxF -- "$1"
 }
-# The open captain hold's identity, `<hold-set stamp>#<resolution records>`;
-# returns 1 when the item is not held, and fails the note when it cannot tell.
-hold_identity() {  # <id>
-  local out rc=0
-  out=$("$SCRIPT_DIR/fm-captain-hold.sh" open "$1" --identity 2>/dev/null) || rc=$?
-  case "$rc" in
-    0) printf '%s\n' "$out" ;;
-    1) return 1 ;;
-    *) echo "fm-bridge-hold-note: cannot tell whether $1 is held (exit $rc); nothing changed for it" >&2; exit 1 ;;
-  esac
-}
 drop_hold_stop() {  # <id>
   rm -f -- "${STATE:?}/${1:?}.hold-stop"
 }
@@ -669,13 +658,17 @@ case "$verb" in
         held_or_fail "$id" || drop_hold_stop "$id"
         continue
       fi
-      if ! cur=$(hold_identity "$id"); then
+      if ! held_or_fail "$id"; then
         # Free now: a try that stopped part way had released it.
         if step_tried "$id" >/dev/null; then
           step_add "decided=$id"; released=${released:+$released,}$id; drop_hold_stop "$id"
         fi
         continue
       fi
+      # The open hold's identity, `<hold-set stamp>#<resolution records>`; a
+      # read that cannot tell fails the note, never reads the item as free.
+      cur=$("$SCRIPT_DIR/fm-captain-hold.sh" open "$id" --identity 2>/dev/null) && [ -n "$cur" ] \
+        || { echo "fm-bridge-hold-note: cannot read the hold on $id; nothing changed for it" >&2; exit 1; }
       # A try that stopped part way: the hold it found is still there (same
       # stamp and records), or its release stopped after writing its record
       # (same stamp, one record more), and the release is applied again;
