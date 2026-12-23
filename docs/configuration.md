@@ -212,7 +212,7 @@ Nothing writes it when neither a turn nor the watcher runs, so a `next_by` that 
 Every released spec has a Hold button in the Bridge Inbox, and the Bridge sends this home a mailbox note from sender `bridge` whose message is `hold <owner>/<repo>#<N>` (optionally followed by reason text) or `resume <owner>/<repo>#<N>`.
 `bin/fm-inbox.sh` hands such a note to `bin/fm-bridge-hold-note.sh` when it announces it, so the hold takes effect with no model turn and the note is acknowledged without a wake.
 `hold` finds the work-list item for the spec the way the holds file does, adds a queued item for the spec first when none exists, and holds it for the captain with a reason that names the Bridge Hold.
-A `[move` in the reason text is stored as `(move`, so typed text never reads as a Park's tag.
+A `[move` in any hold reason is stored as `(move`, so typed text never reads as a Park's tag.
 
 An automatic check's Hold is `hold <owner>/<repo>#<N> auto <check-id>` (optionally followed by reason text), taken only from a note signed `bridge` that carries a numeric message id; the check id is 1 to 64 letters, digits, `.`, `_`, `:` or `-`.
 A Bridge note whose word after the spec is `auto` but whose check id is missing or malformed changes nothing and is left for firstmate.
@@ -252,7 +252,8 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
   An order whose revision is not newer than the standing one is refused as old, so a late note never replaces a newer order.
 - `sooner <owner>/<repo>#N` asks that the spec start first among the eligible specs of its project.
 - `park <owner>/<repo>#N` and `unpark <owner>/<repo>#N` act at once.
-  Park holds the spec's work item with `--on parked` and a reason tagged `[move <id>]`; unpark lifts only the hold that tag names, checking the tag and lifting under the task's one lock, and finishes any park on the spec still in progress first.
+  Park holds the spec's work item with `--on parked` and a reason tagged `[move <id>]`, and records that hold occurrence in `data/<task-id>/hold-owner.json` (`bin/fm-captain-hold.sh hold --park`); only a Park writes the tag, because any other hold stores `[move` as `(move`.
+  Unpark lifts only the hold that Park still owns (the record matches the open hold's stamp and reason, or, for a Park from before records were kept, the hold carries its tag), checking and lifting under the task's one lock (`answer --release --if-park`), and finishes any park on the spec still in progress first.
   A park or unpark interrupted before its hold was placed or lifted stays `received`, and the redelivered note finishes it.
   A spec already held for a decision is already stopped, so its park is made without a second hold and its unpark lifts nothing; a spec an automatic check holds is not, so the park takes that hold over, deciding which it is under the item's lock so a decision placed meanwhile stays; a spec with no open item (merged, or never released) or whose build has started refuses the park with that reason.
 - `model <owner>/<repo>#N <model>` and `account <owner>/<repo>#N <account>` set the model or account for every later launch of that spec, its first included.

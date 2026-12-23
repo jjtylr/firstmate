@@ -309,6 +309,34 @@ test_unpark_lifts_only_a_hold_still_tagged() {
   pass "unpark lifts a hold only while it still carries the park's tag"
 }
 
+test_unpark_lifts_only_its_own_park_occurrence() {
+  local home
+  home=$(make_home park-occurrence)
+  tasks_in "$home" add p1 "Build one" --kind ship --repo widgets --body "Spec acme/widgets#42" >/dev/null || fail "add"
+  tasks_in "$home" add p2 "Build two" --kind ship --repo widgets --body "Spec acme/widgets#43" >/dev/null || fail "add"
+  tasks_in "$home" add p3 "Build three" --kind ship --repo widgets --body "Spec acme/widgets#44" >/dev/null || fail "add"
+  bridge_note "$home" 1 "park acme/widgets#42 move mv-p" >/dev/null || fail "park failed"
+  assert_equals mv-p "$(jq -r .park "$home/data/p1/hold-owner.json")" "the park records its own hold"
+  # A decision replaces the Park, its prose naming the Park's tag.
+  run_captain "$home" hold p1 --reason "which database? see [move mv-p]" >/dev/null || fail "decision hold failed"
+  assert_equals null "$(jq '.holds[] | select(.item == "p1") | .move' "$home/state/holds.json")" \
+    "prose never reads as a Park's tag"
+  bridge_note "$home" 2 "unpark acme/widgets#42 move mv-u" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p1 || fail "the unpark lifted a decision whose prose named the park"
+  # A hold written straight into the backlog, carrying the tag word for word,
+  # is not the Park's occurrence either.
+  bridge_note "$home" 3 "park acme/widgets#43 move mv-q" >/dev/null || fail "park failed"
+  tasks_in "$home" hold p2 --reason "Bridge Park: copied [move mv-q]" --kind captain >/dev/null || fail "raw hold failed"
+  bridge_note "$home" 4 "unpark acme/widgets#43 move mv-v" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p2 || fail "the unpark lifted a hold that only copied the park's tag"
+  # A Park from before records were kept is still lifted by its tag.
+  bridge_note "$home" 5 "park acme/widgets#44 move mv-r" >/dev/null || fail "park failed"
+  rm -f "$home/data/p3/hold-owner.json"
+  bridge_note "$home" 6 "unpark acme/widgets#44 move mv-w" >/dev/null || fail "unpark failed"
+  run_captain "$home" open p3 && fail "the unpark left an older Park's own hold"
+  pass "unpark lifts only the hold its own Park placed, never one that names its tag"
+}
+
 test_a_note_without_its_move_tail_is_not_taken() {
   local home
   home=$(make_home tail)
@@ -480,6 +508,7 @@ test_a_refresh_creates_the_moves_record
 test_a_move_that_cannot_be_saved_is_not_acknowledged
 test_an_interrupted_park_or_unpark_is_finished_on_redelivery
 test_unpark_lifts_only_a_hold_still_tagged
+test_unpark_lifts_only_its_own_park_occurrence
 test_a_note_without_its_move_tail_is_not_taken
 test_choices_name_what_a_move_may_choose
 test_an_account_id_reaches_the_launch_as_the_lists_own_entry

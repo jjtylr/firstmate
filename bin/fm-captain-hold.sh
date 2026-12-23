@@ -26,10 +26,10 @@
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
 #     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]] \
-#     [--auto <check-id> --auto-message <message-id> | --keep-other-holds]
+#     [--auto <check-id> --auto-message <message-id> | --keep-other-holds] [--park <move-id>]
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
-#     [--if-auto <check-id>]
+#     [--if-auto <check-id> | --if-park <move-id>]
 #   fm-captain-hold.sh tagged <task-id> <text>
 #   fm-captain-hold.sh owner <task-id>
 #   fm-captain-hold.sh card-answer <board>/<card-key> --decision-file <path> [--release]
@@ -104,7 +104,12 @@
 # back. `--keep-other-holds` limits a hold to a task with no open captain hold
 # or one an automatic check owns: under the task's lock it holds nothing and
 # exits 3 when any other captain hold is open, so a Park or a plain Bridge Hold
-# never replaces a decision that took the hold over a moment before. An answer that lifts or closes the hold removes it too. `owner
+# never replaces a decision that took the hold over a moment before.
+# `--park <move-id>` is a Bridge Park's hold (bin/fm-bridge-hold-note.sh): its
+# reason gets the tag ` [move <move-id>]`, and data/<task-id>/hold-owner.json
+# records {set, reason, park: <move-id>} for it, written before the hold as for
+# `--auto`. Any `[move` in a reason is stored as `(move`, so only --park makes
+# a tag; a Park's record never names an automatic owner. An answer that lifts or closes the hold removes it too. `owner
 # <task-id>` prints `<check-id> <message-id>` for a task whose open hold has a
 # matching owner record, exits 1 when it has none, and exits 2 when the task
 # cannot be read; it writes nothing.
@@ -153,6 +158,10 @@
 # automatic owner: under the task's lock it lifts the hold only while `owner`
 # would name that check for it, and otherwise lifts nothing and exits 3, so an
 # automatic check's Resume never lifts a hold someone placed or took over since.
+# `--if-park <move-id>` (with `--release` only) does the same for an Unpark: the
+# hold-owner record must name that Park for the open hold's stamp and reason;
+# a hold with no record at all (a Park from before records were kept) is
+# matched by its `[move <move-id>]` tag, which only --park writes.
 # A re-held task may record a new answer on top. On a task already closed outside this script,
 # `answer` records the missing resolution block (the old `repair` path) only
 # when the task still carries the captain-hold provenance tasks-axi preserves
@@ -1487,6 +1496,38 @@ write_hold_owner_record() {  # <task-id> <set-stamp> <reason> <check-id> <messag
   fi
 }
 
+# A Park's hold is recorded the same way, as {set, reason, park: <move-id>},
+# so Unpark lifts only that occurrence. It never names an automatic owner.
+write_park_owner_record() {  # <task-id> <set-stamp> <reason> <move-id>
+  local id=$1 file="$DATA/$1/hold-owner.json"
+  [ -n "$2" ] && [ -n "$3" ] || fail "the Park owning task $id could not be recorded"
+  if ! { mkdir -p "$DATA/$id" \
+    && jq -cn --arg set "$2" --arg reason "$3" --arg park "$4" \
+      '{set: $set, reason: $reason, park: $park}' > "$file.tmp.$$" \
+    && mv -f "$file.tmp.$$" "$file"; }; then
+    rm -f -- "$file.tmp.$$"
+    fail "the Park owning task $id could not be recorded"
+  fi
+}
+
+# <move-id>'s Park owns <show-output>'s open captain hold. With no record at
+# all (a Park placed before records were kept) the hold's tag decides; every
+# hold placed since that is not this Park's would carry no tag, because only
+# --park writes one.
+park_owns_hold() {  # <task-id> <show-output> <move-id>
+  local id=$1 show=$2 set
+  [ "$(show_field_value "$show" hold_kind)" = captain ] && [ "$(show_field "$show" state)" != "done" ] || return 1
+  if [ ! -e "$DATA/$id/hold-owner.json" ]; then
+    hold_reason_has "$show" "[move $3]"
+    return
+  fi
+  set=$(body_hold_set_timestamp "$(show_field_value "$show" body)")
+  [ -n "$set" ] || return 1
+  jq -e --arg set "$set" --arg reason "$(shown_hold_reason "$show")" --arg park "$3" \
+    'type == "object" and .set == $set and .reason == $reason and .park == $park' \
+    "$DATA/$id/hold-owner.json" >/dev/null 2>&1
+}
+
 write_hold_owner() {  # <task-id> <show-output> <check-id> <message-id>
   write_hold_owner_record "$1" "$(body_hold_set_timestamp "$(show_field_value "$2" body)")" \
     "$(shown_hold_reason "$2")" "$3" "$4"
@@ -1760,7 +1801,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
-  local auto='' auto_message='' keep_other=0
+  local auto='' auto_message='' keep_other=0 park=
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1777,6 +1818,7 @@ command_hold() {
       --auto) shift; auto=${1:-} ;;
       --auto-message) shift; auto_message=${1:-} ;;
       --keep-other-holds) keep_other=1 ;;
+      --park) shift; park=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1788,11 +1830,19 @@ command_hold() {
     [ -z "$card" ] && [ -z "$until" ] || fail "--auto takes no --card or --until"
     [ "$keep_other" = 0 ] || fail "--auto already keeps every other hold; it takes no --keep-other-holds"
   fi
+  if [ -n "$park" ]; then
+    [[ $park =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--park must be a move id of letters, digits, '.', '_', ':' or '-': $park"
+    [ -z "$auto" ] && [ -z "$card" ] && [ -z "$until" ] || fail "--park takes no --auto, --card or --until"
+  fi
   if [ -n "$card" ] && [ -e "$CONFIG/bridge-signals" ]; then
     mkdir -p "$STATE" && acquire_card_claim_lock
   fi
   check_hold_card "$id" "$on" "$until" "$card" "$steps"
   [ -n "$reason" ] || fail "reason must not be empty"
+  # Only a Park's own hold carries a `[move <id>]` tag: any other reason text
+  # that looks like one is stored as `(move`, and --park appends the tag.
+  reason=${reason//\[move/(move}
+  [ -z "$park" ] || reason="$reason [move $park]"
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
   stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
   if [ -n "$origin" ]; then
@@ -1908,6 +1958,8 @@ command_hold() {
     write_hold_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" \
       "$reason" "$auto" "$auto_message"
     HOLD_KEEP_OWNER=1
+  elif [ -n "$park" ]; then
+    write_park_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" "$reason" "$park"
   fi
   if [ -n "$until" ]; then
     tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
@@ -1933,6 +1985,10 @@ command_hold() {
   # The backlog's stored reason is what the owner is compared with later.
   if [ -n "$auto" ] && [ "$(hold_owner_of "$id" "$show" || true)" != "$auto $auto_message" ]; then
     write_hold_owner "$id" "$show" "$auto" "$auto_message"
+  fi
+  if [ -n "$park" ] && ! park_owns_hold "$id" "$show" "$park"; then
+    write_park_owner_record "$id" "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" \
+      "$(shown_hold_reason "$show")" "$park"
   fi
   occurrence=$(( $(resolution_record_count "$(show_field "$show" body)") + 1 ))
   HOLD_LEDGER_ORIGIN=$origin
@@ -2070,7 +2126,7 @@ command_tagged() {  # <task-id> <text>
 }
 
 command_answer() {
-  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged='' if_auto='' owner
+  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence if_tagged='' if_auto='' owner if_park=
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -2079,6 +2135,7 @@ command_answer() {
       --release) release=1 ;;
       --if-tagged) shift; if_tagged=${1:-}; [ -n "$if_tagged" ] || { usage >&2; exit 2; } ;;
       --if-auto) shift; if_auto=${1:-}; [ -n "$if_auto" ] || { usage >&2; exit 2; } ;;
+      --if-park) shift; if_park=${1:-}; [ -n "$if_park" ] || { usage >&2; exit 2; } ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -2087,6 +2144,10 @@ command_answer() {
   if [ -n "$if_auto" ]; then
     [[ $if_auto =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--if-auto must be a check id of letters, digits, '.', '_', ':' or '-': $if_auto"
     [ "$release" = 1 ] && [ -z "$if_tagged" ] || fail "--if-auto takes --release and no --if-tagged"
+  fi
+  if [ -n "$if_park" ]; then
+    [[ $if_park =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail "--if-park must be a move id of letters, digits, '.', '_', ':' or '-': $if_park"
+    [ "$release" = 1 ] && [ -z "$if_tagged" ] && [ -z "$if_auto" ] || fail "--if-park takes --release and no --if-tagged or --if-auto"
   fi
   if [ "$release" = 1 ] && ! release_attended; then
     fail "task $id stays held: $RELEASE_AWAY_REASON"
@@ -2113,6 +2174,11 @@ command_answer() {
   # tag, checked under the same lock as the answer.
   if [ -n "$if_tagged" ] && ! hold_reason_has "$show" "$if_tagged"; then
     printf 'fm-captain-hold: task %s has no open hold tagged %s; nothing lifted\n' "$id" "$if_tagged" >&2
+    exit 3
+  fi
+  # An Unpark lifts only the hold its own Park placed, this occurrence.
+  if [ -n "$if_park" ] && ! park_owns_hold "$id" "$show" "$if_park"; then
+    printf 'fm-captain-hold: task %s has no open hold placed by park %s; nothing lifted\n' "$id" "$if_park" >&2
     exit 3
   fi
   # An automatic check's Resume lifts only the hold that check still owns:

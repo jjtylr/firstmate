@@ -55,8 +55,9 @@
 # Each is recorded `received` in state/moves.json (bin/fm-moves.sh owns the
 # file) and main is woken with one `check: bridge-move` line; nothing is
 # started. Main's dispatch marks it made or refused. Park and unpark are made
-# here at once: park holds the spec's released item with `--on parked`, the
-# reason tagged `[move <id>]`, and unpark lifts only the hold that tag names.
+# here at once: park holds the spec's released item with `--on parked` and
+# `--park <id>` (the reason tagged `[move <id>]`, the occurrence recorded), and
+# unpark lifts only the hold that park still owns.
 # A move id already recorded changes nothing, except a park or unpark still
 # `received`, which was interrupted and is finished by the redelivered note.
 #
@@ -312,7 +313,7 @@ move_park() {  # <move-id> <spec>
     # lock (--keep-other-holds), so a decision placed meanwhile stays.
     test_pause
     rc=0
-    err=$("$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked \
+    err=$("$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge" --park "$id" --on parked \
       --keep-other-holds 2>&1 >/dev/null) || rc=$?
     case "$rc" in
       0) ;;
@@ -327,9 +328,10 @@ move_park() {  # <move-id> <spec>
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
 }
 
-# Unpark: lift the hold the spec's latest live park placed, and only if its
-# reason still carries that park's tag; the tag check and the release are one
-# step under the task's lock (fm-captain-hold.sh answer --if-tagged). A park on
+# Unpark: lift the hold the spec's latest live park placed, and only while that
+# park still owns it (its hold-owner record matches the open hold); the check
+# and the release are one step under the task's lock (fm-captain-hold.sh
+# answer --if-park). A park on
 # the spec still in progress is finished first, so park and unpark apply in the
 # order they were made.
 move_unpark() {  # <move-id> <spec>
@@ -346,7 +348,7 @@ move_unpark() {  # <move-id> <spec>
     item=${park#* } park=${park%% *}
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-unpark.XXXXXX") || return 1
     printf 'unpark %s (from the Bridge, move %s)\n' "$spec" "$id" > "$decision"
-    err=$("$CAPTAIN" answer "$item" --decision-file "$decision" --release --if-tagged "[move $park]" 2>&1 >/dev/null) || rc=$?
+    err=$("$CAPTAIN" answer "$item" --decision-file "$decision" --release --if-park "$park" 2>&1 >/dev/null) || rc=$?
     rm -f "$decision"
     case "$rc" in
       0) rm -f "$STATE/$item.hold-stop" ;;
