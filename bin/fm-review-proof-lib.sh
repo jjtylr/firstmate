@@ -699,9 +699,12 @@ fm_review_link_started() {
 #     list (data/<id>/fix-check/escalation-<round>-<n>.md) names the finding;
 #   - the architect's answer is read from the Bridge itself, question <n>
 #     (bin/fm-bridge-chat.py "QUESTIONS"), never from a file in this home: the
-#     question was put to by=, its reply is from by=, and the reply names each
-#     finding the ruling accepts (R<round>.<k> or F<round>.<k>) and, for one
-#     accepted in part, that part's words. fix-ruling stores the reply's id
+#     question was put to by=, its reply is from by=, and the reply accepts
+#     each finding the ruling accepts with exactly the ruling's scope: a line
+#     `ACCEPT R<round>.<k>` (whole) or `ACCEPT R<round>.<k> PART: <the part>`,
+#     and no line naming the finding that does anything else
+#     (_fm_rp_reply_accepts), so a mention, a rejection or a narrower answer
+#     accepts nothing. fix-ruling stores the reply's id
 #     and sha256 as reply= and reply_sum=, and the merge check reads the
 #     Bridge again and needs the same reply; a Bridge that cannot be read
 #     leaves the findings Blocked;
@@ -797,17 +800,49 @@ fm_review_proof_ruling_authority() {
     [ -z "$f" ] || { printf '%s\n' "$f"; return 1; }
     eid=${entry%%$'\t'*}
     grep -Fq -- "- [ ] F${eid#R}. " "$esc" || { printf '%s is not in the outstanding list of %s\n' "$eid" "$q"; return 1; }
-    # The answer itself names the finding, and the part, when only a part is
-    # accepted: the scope is the architect's, not the ruling file's.
-    printf '%s\n' "$body" | grep -Eq "(^|[^A-Za-z0-9.])[RF]${eid#R}([^0-9]|\$)" \
-      || { printf "the architect's answer to question #%s (reply #%s) does not name %s\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$eid"; return 1; }
+    # The answer itself accepts the finding, in so many words, and the scope:
+    # the scope is the architect's, not the ruling file's.
     part=$(printf '%s\n' "$entry" | cut -f 4)
-    [ -z "$part" ] || printf '%s\n' "$body" | tr '[:upper:]' '[:lower:]' | grep -Fq -- "$(printf '%s' "$part" | tr '[:upper:]' '[:lower:]')" \
-      || { printf "the architect's answer to question #%s does not name the part of %s it accepts (%s)\n" "$number" "$eid" "$part"; return 1; }
+    f=$(_fm_rp_reply_accepts "$body" "$eid" "$part")
+    [ -z "$f" ] || { printf "the architect's answer to question #%s (reply #%s) %s\n" "$number" "$(jq -r '.reply.id // "?"' <<< "$view")" "$f"; return 1; }
   done < <(printf '%s\n' "$text" | sed -n 's/^entry=//p')
   FM_RP_REPLY_ID=$(jq -r '.reply.id // ""' <<< "$view")
   FM_RP_REPLY_SUM=$(printf '%s' "$body" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{ print $1 }')
   return 0
+}
+
+# _fm_rp_reply_accepts <reply-body> <R<round>.<k>> [<part>]: print why the
+# architect's reply does not accept that finding with exactly that scope,
+# nothing when it does. The reply must hold a line `ACCEPT <id>` for a finding
+# accepted whole, or `ACCEPT <id> PART: <the part>` for one accepted in part
+# (any case; the id as R<round>.<k> or F<round>.<k>), and every other line
+# that names the finding must be another such line with the same scope. So a
+# reply that only mentions the finding, rejects it, accepts it on one line and
+# takes it back on another, or accepts another part, accepts nothing.
+_fm_rp_reply_accepts() {
+  printf '%s\n' "$1" | awk -v k="${2#R}" -v want="$3" '
+    function norm(s) { s = tolower(s); gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); sub(/[.]$/, "", s); return s }
+    BEGIN { kk = k; gsub(/[.]/, "[.]", kk); re = "(^|[^A-Za-z0-9.])[RrFf]" kk "([^0-9]|$)"; want = norm(want) }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (line !~ re) next
+      named = 1
+      l = line; sub(/^[[:space:]>*-]*/, "", l); sub(/[[:space:]]*[.;,]?[[:space:]]*$/, "", l)
+      if (tolower(l) !~ "^accept[[:space:]]+[rf]" kk "([^0-9]|$)") { why = "names " id() " on a line that does not accept it (\"" line "\")"; exit }
+      rest = l; sub(/^[A-Za-z]+[[:space:]]+[A-Za-z][0-9]+\.[0-9]+/, "", rest)
+      got = ""
+      if (rest ~ /^[[:space:]]*$/) got = ""
+      else if (tolower(rest) ~ /^[[:space:]]+part:[[:space:]]*[^[:space:]]/) { got = rest; sub(/^[[:space:]]+[A-Za-z]+:/, "", got); got = norm(got) }
+      else { why = "accepts " id() " with words that are not its scope (\"" line "\"); write ACCEPT " id() " or ACCEPT " id() " PART: <the part>"; exit }
+      if (got != want) { why = (want == "" ? "accepts only part of " id() " (" got "), not the whole" : (got == "" ? "accepts the whole of " id() ", not the part " want : "accepts the part \"" got "\" of " id() ", not \"" want "\"")); exit }
+      ok = 1
+    }
+    function id() { return "R" k }
+    END {
+      if (why != "") { print why; exit }
+      if (!named) { print "does not name R" k; exit }
+      if (!ok) print "does not accept R" k
+    }'
 }
 
 # fm_review_proof_pass_attempt <state> <data> <id> <round>: print the latest

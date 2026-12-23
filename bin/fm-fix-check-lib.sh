@@ -143,8 +143,9 @@
 #   <id> | settled <reference> | part: <the part ruled on> | <reason>
 # For its findings to show Accepted at the merge check it also has
 # `By: architect-<repo>` and `Answer-to: <question id>` lines, the
-# architect's answer to that question on the Bridge names each finding it
-# accepts (and the part, for one accepted in part), and each entry
+# architect's answer to that question on the Bridge accepts each finding in
+# so many words, `ACCEPT <id>` or `ACCEPT <id> PART: <the part>` with the
+# ruling's own scope, and names it no other way, and each entry
 # ends `| risk: <residual risk> | owner: <owner>`, plus `| follow-up: <https
 # issue link>` when settled; bin/fm-review-proof-lib.sh "RULING AUTHORITY"
 # owns what they must prove, and a ruling naming either line is refused,
@@ -994,7 +995,7 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     printf '%s' "$open"
     [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
     # shellcheck disable=SC2016 # the backticks are literal Markdown
-    printf '\nTo accept a finding rather than have it fixed, answer this question naming each finding you accept by its id (and the part, when you accept only part), with its reason, residual risk, owner and follow-up issue; firstmate records your answer as the ruling (bin/fm-session-runner.sh fix-ruling %s, with `By: architect-%s` and `Answer-to: %s`), reading it from the Bridge. Or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
+    printf '\nTo accept a finding rather than have it fixed, answer this question with one line per finding you accept, `ACCEPT <id>` for the whole finding or `ACCEPT <id> PART: <the part>` for only part of it, and its reason, residual risk, owner and follow-up issue; a finding your answer names in any other way is not accepted. Firstmate records your answer as the ruling (bin/fm-session-runner.sh fix-ruling %s, with `By: architect-%s` and `Answer-to: %s`), reading it from the Bridge. Or leave the build stopped.\n' "$id" "$(_fm_fc_architect "$meta" "$data" "$id")" "$qid"
   } > "$data/$id/fix-check/escalation-$round-$fails.md"
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt= \
     "escalation=$qid" escalation_to= escalation_sent= escalation_failed= escalation_tries= escalation_retry_at=

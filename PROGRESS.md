@@ -56,6 +56,21 @@ How each was fixed (session 5):
 - R1.11 and R1.16 together (widening for a required review): the fix check refuses to run (an error, no failed fix, checker not asked) while a review of the build is not yet handed over, and a pass records the build's reviews as they stood (`reviews`), so a review asked for later makes the pass stop counting (a scope change: Blocked and held for the version before, not demoted); the merge also stays closed on the review itself. Test: new `test_a_required_review_widens_the_check`.
 - R1.14, R1.17, R1.18 and R1.19 (the test gaps, by name): the list delivered to the builder is `test_one_list_per_round`; the checker's prompt for a partial critical is `test_partial_critical_is_checked` (it captures the installed checker's prompt and asserts the finding and its answer line); the whole delivered escalation (full head, both outstanding findings, how to accept) and a restart after the Bridge took it but before the receipt (`restart`, `lost`) are `test_two_failures_escalate_once`; the new paths together are new `test_new_paths_keep_stops_levels_and_gates` (one list refuses a reviewer that is not independent, which the handover now refuses; a stop outlasts a widening review and is asked once; the light level refuses a second round given as one list). Unchanged happy paths were not rerun for these.
 
+## Review round 1 fix check
+
+Findings: the task's private `fix-check-1.md` (6, numbered as there; each is the part of a round-one fix the check found not done).
+
+- [x] F1.1. An approval must explicitly accept the finding and its scope
+- [ ] F1.2. A restarted check binds its reviewer profile
+- [ ] F1.3. A pass with no recorded scope does not count
+- [ ] F1.4. The merge keeps the hold until the verdict clears; spawn holds before launch
+- [ ] F1.5. Only base-branch merges keep a clean round; relaunch records its profile or stops
+- [ ] F1.6. A legacy reviewer whose link cannot be written still blocks
+
+How each was fixed (session 6):
+
+- F1.1: the architect's reply on the Bridge must hold `ACCEPT <id>` (whole) or `ACCEPT <id> PART: <the part>` for each accepted finding, with the ruling entry's own scope, and every other line naming the finding must be such a line (`_fm_rp_reply_accepts`); a mention, a rejection, a take-back or another scope accepts nothing. The escalation tells the architect the form. Reason: a free-text mention could not tell approval from rejection. Test: `test_merge_shows_fixed_accepted_or_blocked` (a rejection, a part where the ruling says whole, an accept taken back, all refused storing nothing).
+
 ## What exists today
 
 - A review worker is a fresh ship or scout whose brief carries `Review of: <task id or PR URL>` (`bin/fm-dispatch-facts-lib.sh` `fm_facts_read`).
