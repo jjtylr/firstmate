@@ -1182,6 +1182,20 @@ fm_test_assert_base_rules() {
   fi
 }
 
+# Save one routine outcome for <task> (default fleet) and bind it to every
+# row of the live branch grant, through the real bin/fm-branch-outcome.sh and
+# bin/fm-wake-grant.sh, so a fixture's branch acknowledgement has the saved
+# report it requires. Prints the outcome sequence.
+fm_test_report_branch_grant() {  # <state> <grant-generation> [task]
+  local state=$1 generation=$2 task=${3:-fleet} seq rows
+  rows=$(tr '\n' ' ' < "$state/.branch-eligible-rows") || return 1
+  seq=$(FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-branch-outcome.sh" append --task "$task" \
+    --verdict routine --summary "fixture report" --silent true) || return 1
+  # shellcheck disable=SC2086 # rows is a space-separated list of sequences.
+  FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-grant.sh" cover "$generation" "$seq" "$task" $rows >/dev/null || return 1
+  printf '%s\n' "$seq"
+}
+
 # fm_test_argument_recorder <path>: write a stand-in harness at <path> that
 # records each argument it is given as its own file, $FM_TEST_ARGUMENTS/<n>,
 # and their number in $FM_TEST_ARGUMENTS/count, so a test can tell which

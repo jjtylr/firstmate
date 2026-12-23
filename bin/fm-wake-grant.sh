@@ -1,4 +1,53 @@
 #!/usr/bin/env bash
+# fm-wake-grant.sh - the supervision branch's wake-row grant and the record
+# that binds each granted row to the saved outcome answering it
+# (docs/watcher-continuity.md "Per-actor acknowledgement" owns the contract).
+#
+# Usage:
+#   fm-wake-grant.sh activate PID GENERATION
+#   fm-wake-grant.sh publish GENERATION [--unscoped] SEQUENCE[=TASK]...
+#   fm-wake-grant.sh cover-check GENERATION TASK [SEQUENCE...]
+#   fm-wake-grant.sh cover GENERATION OUTCOME-SEQ TASK SEQUENCE...
+#   fm-wake-grant.sh release GENERATION
+#   fm-wake-grant.sh deactivate PID GENERATION
+#
+# publish writes the granted sequences to $STATE/.branch-eligible-rows (one per
+# line, the format every version reads) and, beside it, the row-task record
+# $STATE/.branch-eligible-row-tasks: a header line
+# "fm-branch-grant-tasks-v1<TAB><scoped 0|1><TAB><outcome-store last seq>" and
+# one "<seq><TAB><task or ->" line per row. TASK is the task the dispatch owner
+# (.pi/extensions/lib/fm-branch-dispatch.ts) resolved the row to; a row with
+# none (heartbeat, check) is "-". A grant is scoped unless --unscoped is given
+# or a row names no task.
+#
+# cover-check prints the granted rows one report on TASK answers, space
+# separated, and changes nothing. With SEQUENCEs it is those rows. Without, it
+# is TASK's only presented row with no outcome yet; failing that, in an
+# unscoped grant, the only presented row that names no task and has no outcome
+# yet, else an empty line: the report answers no alert (a heartbeat review
+# reporting a further task).
+# Each named row widens to the granted rows the drain's presentation folds into
+# it (same kind and key; a check row also needs the same payload), because one
+# acknowledgement consumes them together; rows already bound to an outcome are
+# left out, so each row is bound once. When every chosen row is already bound
+# by an outcome saved under this grant, the line is empty: a further report in
+# the same wake (a later escalation) is saved but binds nothing. It refuses
+# (exit 4, reason on stderr) a row not granted and queued, a row of another
+# task in a scoped grant, rows bound by an outcome saved before this grant (a
+# replayed wake: acknowledge instead), or no single row to choose.
+# cover re-runs that check for the exact SEQUENCEs and binds each to
+# OUTCOME-SEQ in $STATE/.wake-row-outcomes, one line per row:
+# "fm-wake-row-outcome-v1<TAB><seq><TAB><epoch><TAB><kind><TAB><key><TAB>
+# <payload><TAB><outcome seq><TAB><task>", the row fields copied from the
+# queue. OUTCOME-SEQ must be a stored outcome for TASK appended after the grant
+# was published. Lines whose row is no longer queued are dropped.
+# A branch acknowledgement (bin/fm-wake-drain.sh) consumes only bound rows.
+#
+# Every mutation runs under the wake queue lock and requires the recorded
+# owner's GENERATION, so a stale grant changes nothing; cover-check and cover
+# compare only the generation, since they run in the branch's shell.
+# Exit codes: 0 done, 1 stale grant or I/O failure, 2 usage, 3 rows already
+# claimed by main (publish), 4 refused report binding.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -6,15 +55,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 
 BRANCH_ROWS="$STATE/.branch-eligible-rows"
+BRANCH_TASKS="$STATE/.branch-eligible-row-tasks"
 BRANCH_OWNER="$STATE/.branch-eligible-owner"
+ROW_OUTCOMES="$STATE/.wake-row-outcomes"
 MAIN_ROWS="$STATE/.main-eligible-rows"
+TASKS_VERSION=fm-branch-grant-tasks-v1
 TMP=
+TMP_TASKS=
 LOCK_HELD=false
 
 # shellcheck disable=SC2329 # Registered by the EXIT trap below.
 cleanup() {
   local status=$?
   [ -z "$TMP" ] || rm -f -- "$TMP" 2>/dev/null || true
+  [ -z "$TMP_TASKS" ] || rm -f -- "$TMP_TASKS" 2>/dev/null || true
   [ "$LOCK_HELD" = false ] || fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   exit "$status"
 }
@@ -27,6 +81,124 @@ rows_valid() { fm_wake_grant_rows_valid "$1"; }
 
 owner_matches() { # [<pid>] [<generation>]
   fm_wake_branch_owner_matches "$BRANCH_OWNER" "${1:-}" "${2:-}"
+}
+
+# The report path runs in the branch's own shell, whose sandbox may not be
+# able to inspect the owner's process (the drain skips that check for the
+# branch for the same reason), so binding checks only that the recorded owner
+# is still this generation's. A replaced owner records another generation, and
+# a dead owner's grant is reclaimed by main's drain, leaving no rows to bind.
+owner_generation_is() { # <generation>
+  local version generation
+  [ -f "$BRANCH_OWNER" ] && [ ! -L "$BRANCH_OWNER" ] || return 1
+  version=$(sed -n '1p' "$BRANCH_OWNER" 2>/dev/null) || return 1
+  generation=$(sed -n '4p' "$BRANCH_OWNER" 2>/dev/null) || return 1
+  [ "$version" = fm-branch-eligible-owner-v1 ] && [ "$generation" = "$1" ]
+}
+
+task_ok() { case "$1" in ''|-|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
+
+# The newest outcome-store sequence, read without the store lock: it is only a
+# lower bound a covering outcome must exceed, so a torn read errs low.
+store_last_seq() {
+  local last
+  last=$(tail -n 1 "$STATE/branch-outcomes.jsonl" 2>/dev/null | sed -n 's/^{"seq":\([0-9][0-9]*\),.*/\1/p')
+  printf '%s\n' "${last:-0}"
+}
+
+# select_rows_locked <task> [<seq>...]: the cover-check rule in the header.
+# Prints the chosen rows; exits 4 with the reason on stderr when refused.
+select_rows_locked() {
+  local task=$1
+  shift
+  rows_valid "$BRANCH_ROWS" || { echo "no live wake grant to report against" >&2; return 1; }
+  [ -f "$BRANCH_TASKS" ] && [ ! -L "$BRANCH_TASKS" ] \
+    || { echo "this wake grant has no row-task record, so no report can be bound to its rows" >&2; return 1; }
+  awk -F '\t' -v rows="$BRANCH_ROWS" -v tasks="$BRANCH_TASKS" -v cover="$ROW_OUTCOMES" \
+    -v version="$TASKS_VERSION" -v cover_version="$FM_WAKE_ROW_OUTCOMES_VERSION" \
+    -v task="$task" -v named="$*" '
+    function fold(i) {
+      if (kind[i] == "heartbeat") return "heartbeat"
+      if (kind[i] == "check") return kind[i] SUBSEP key[i] SUBSEP payload[i]
+      return kind[i] SUBSEP key[i]
+    }
+    function refuse(msg) { print msg > "/dev/stderr"; failed = 1; exit 4 }
+    BEGIN {
+      while ((getline line < rows) > 0) granted[line] = 1
+      if ((getline line < tasks) <= 0) { bad = 1 } else {
+        n = split(line, h, "\t")
+        if (n != 3 || h[1] != version || h[2] !~ /^[01]$/) bad = 1
+        scoped = h[2]; floor = h[3]
+      }
+      while ((getline line < tasks) > 0) {
+        n = split(line, f, "\t")
+        if (n != 2 || f[1] !~ /^[0-9]+$/) bad = 1
+        owner[f[1]] = f[2]
+      }
+      while ((getline line < cover) > 0) {
+        n = split(line, f, "\t")
+        if (n == 8 && f[1] == cover_version) bound[f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]] = f[7]
+      }
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) {
+      s = $2; queued[s] = 1; order[++count] = s
+      epoch[s] = $1; kind[s] = $3; key[s] = $4; payload[s] = $5
+      g = fold(s); group[s] = g
+      if (!(g in rep) || s + 0 > rep[g] + 0) rep[g] = s
+    }
+    END {
+      if (failed) exit 4
+      if (bad) { print "the wake grant row-task record is malformed, so no report can be bound to its rows" > "/dev/stderr"; exit 1 }
+      for (i = 1; i <= count; i++) if (!(order[i] in owner)) { print "the wake grant row-task record does not name row " order[i] > "/dev/stderr"; exit 1 }
+      m = split(named, want, " ")
+      if (m == 0) {
+        # The presented rows (one per folded group), split into the reported task rows
+        # and those that name no task, each listed for a refusal.
+        mine = 0; free = 0; listing = ""
+        for (i = 1; i <= count; i++) {
+          r = order[i]; g = group[r]
+          if (rep[g] != r) continue
+          t = owner[r]
+          listing = listing (listing == "" ? "" : ", ") "row " r " (" (t == "-" ? "no task" : t) ")"
+          b = r SUBSEP epoch[r] SUBSEP kind[r] SUBSEP key[r] SUBSEP payload[r]
+          if (t == task) {
+            if (!(b in bound)) { mine++; minegroup = g }
+            else if (bound[b] + 0 > floor + 0) { answerednow = 1 }
+            else { answered = r; answeredby = bound[b] }
+          } else if (t == "-" && !(b in bound)) { free++; freegroup = g }
+        }
+        if (mine == 1) pick[minegroup] = 1
+        else if (mine > 1) refuse("report refused: this wake holds " mine " unreported alerts for " task " (" listing "); name the alert(s) this report answers with their row number(s)")
+        else if (answered != "") refuse("report refused: row " answered " is already reported as outcome " answeredby "; acknowledge it instead of reporting again")
+        else if (answerednow) { print ""; exit 0 }
+        else if (scoped == 1) refuse("report refused: this wake holds no alert for " task " (" listing ")")
+        else if (free == 1) pick[freegroup] = 1
+        else if (free > 1) refuse("report refused: this wake holds " free " alerts that name no task (" listing "); name the alert(s) this report answers with their row number(s)")
+        else { print ""; exit 0 }
+      } else {
+        for (j = 1; j <= m; j++) {
+          if (want[j] !~ /^[0-9]+$/ || !(want[j] in queued)) refuse("report refused: row " want[j] " is not a queued alert this wake was granted")
+          pick[group[want[j]]] = 1
+        }
+      }
+      out = ""
+      for (i = 1; i <= count; i++) {
+        s = order[i]
+        if (!(group[s] in pick)) continue
+        if (scoped == 1 && owner[s] != task) refuse("report refused: row " s " belongs to " (owner[s] == "-" ? "no task" : owner[s]) ", not " task "; a report answers only its own task\047s alerts")
+        b = s SUBSEP epoch[s] SUBSEP kind[s] SUBSEP key[s] SUBSEP payload[s]
+        if (b in bound) {
+          if (bound[b] + 0 > floor + 0) answerednow = 1
+          else { answered = s; answeredby = bound[b] }
+          continue
+        }
+        out = out (out == "" ? "" : " ") s
+      }
+      if (out == "" && answered == "" && answerednow) { print ""; exit 0 }
+      if (out == "") refuse("report refused: row " answered " is already reported as outcome " answeredby "; acknowledge it instead of reporting again")
+      print out
+    }
+  ' "$FM_WAKE_QUEUE"
 }
 
 case "${1:-}" in
@@ -44,7 +216,7 @@ case "${1:-}" in
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
     [ "$(fm_pid_identity "$pid" 2>/dev/null || true)" = "$identity" ] || exit 1
-    rm -f -- "$BRANCH_ROWS" || exit 1
+    rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" || exit 1
     _fm_atomic_replace "$TMP" "$BRANCH_OWNER" || exit 1
     TMP=
     ;;
@@ -53,10 +225,29 @@ case "${1:-}" in
     [ "$#" -gt 2 ] || exit 2
     case "$generation" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
     shift 2
+    scoped=1
+    if [ "${1:-}" = --unscoped ]; then
+      scoped=0
+      shift
+      [ "$#" -gt 0 ] || exit 2
+    fi
     TMP=$(mktemp "$STATE/.branch-eligible-rows.tmp.XXXXXX") || exit 1
-    printf '%s\n' "$@" > "$TMP" || exit 1
+    TMP_TASKS=$(mktemp "$STATE/.branch-eligible-row-tasks.tmp.XXXXXX") || exit 1
+    pairs=
+    for row in "$@"; do
+      seq=${row%%=*}
+      row_task=-
+      [ "$seq" = "$row" ] || row_task=${row#*=}
+      [ "$row_task" = - ] || task_ok "$row_task" || exit 2
+      [ "$row_task" != - ] || scoped=0
+      printf '%s\n' "$seq" >> "$TMP" || exit 1
+      pairs="$pairs$seq	$row_task
+"
+    done
     chmod 0600 "$TMP" || exit 1
     rows_valid "$TMP" || exit 2
+    { printf '%s\t%s\t%s\n' "$TASKS_VERSION" "$scoped" "$(store_last_seq)"; printf '%s' "$pairs"; } > "$TMP_TASKS" || exit 1
+    chmod 0600 "$TMP_TASKS" || exit 1
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
     owner_matches '' "$generation" || exit 1
@@ -78,10 +269,62 @@ case "${1:-}" in
     ' "$FM_WAKE_QUEUE"
     rc=$?
     [ "$rc" -eq 0 ] || exit "$rc"
+    # A republished identical grant keeps its row-task record, so an outcome
+    # saved under it still binds; a new grant, or a record naming other rows
+    # (left by a version that did not write it), gets a fresh one.
+    if [ "$replace" -eq 1 ] || [ ! -f "$BRANCH_TASKS" ] \
+      || [ "$(awk -F '\t' 'NR > 1 { print $1 }' "$BRANCH_TASKS" 2>/dev/null)" != "$(cat -- "$TMP")" ]; then
+      _fm_atomic_replace "$TMP_TASKS" "$BRANCH_TASKS" || exit 1
+      TMP_TASKS=
+    fi
     if [ "$replace" -eq 1 ]; then
       _fm_atomic_replace "$TMP" "$BRANCH_ROWS" || exit 1
       TMP=
     fi
+    ;;
+  cover-check)
+    generation=${2:-}
+    task=${3:-}
+    [ "$#" -ge 3 ] || exit 2
+    case "$generation" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+    task_ok "$task" || exit 2
+    shift 3
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    LOCK_HELD=true
+    owner_generation_is "$generation" || { echo "report refused: the wake grant this report belongs to is no longer current" >&2; exit 1; }
+    select_rows_locked "$task" "$@" || exit "$?"
+    ;;
+  cover)
+    generation=${2:-}
+    outcome=${3:-}
+    task=${4:-}
+    [ "$#" -ge 5 ] || exit 2
+    case "$generation" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+    case "$outcome" in ''|0|*[!0-9]*) exit 2 ;; esac
+    task_ok "$task" || exit 2
+    shift 4
+    # The outcome store has its own lock, so it is read before the queue lock.
+    stored_task=$("$SCRIPT_DIR/fm-branch-outcome.sh" lookup --seqs "$outcome" 2>/dev/null | jq -r '.task' 2>/dev/null) || stored_task=
+    [ "$stored_task" = "$task" ] \
+      || { echo "report refused: outcome $outcome is not a saved outcome for $task" >&2; exit 4; }
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    LOCK_HELD=true
+    owner_generation_is "$generation" || { echo "report refused: the wake grant this report belongs to is no longer current" >&2; exit 1; }
+    floor=$(awk -F '\t' -v version="$TASKS_VERSION" 'NR == 1 && $1 == version && $3 ~ /^[0-9]+$/ { print $3 }' "$BRANCH_TASKS" 2>/dev/null)
+    [ -n "$floor" ] && [ "$outcome" -gt "$floor" ] \
+      || { echo "report refused: outcome $outcome was saved before this wake was granted" >&2; exit 4; }
+    chosen=$(select_rows_locked "$task" "$@") || exit "$?"
+    TMP=$(mktemp "$ROW_OUTCOMES.tmp.XXXXXX") || exit 1
+    { [ ! -f "$ROW_OUTCOMES" ] || cat -- "$ROW_OUTCOMES"; } > "$TMP" || exit 1
+    awk -F '\t' -v chosen="$chosen" -v outcome="$outcome" -v task="$task" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
+      BEGIN { n = split(chosen, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+      NF >= 5 && ($2 in want) { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", version, $2, $1, $3, $4, $5, outcome, task }
+    ' "$FM_WAKE_QUEUE" >> "$TMP" || exit 1
+    chmod 0600 "$TMP" || exit 1
+    _fm_atomic_replace "$TMP" "$ROW_OUTCOMES" || exit 1
+    TMP=
+    fm_wake_coverage_prune_locked "$ROW_OUTCOMES" || exit 1
+    printf '%s\n' "$chosen"
     ;;
   release)
     generation=${2:-}
@@ -89,7 +332,7 @@ case "${1:-}" in
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
     owner_matches '' "$generation" || exit 1
-    rm -f -- "$BRANCH_ROWS" || exit 1
+    rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" || exit 1
     ;;
   deactivate)
     pid=${2:-}
@@ -98,10 +341,10 @@ case "${1:-}" in
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
     LOCK_HELD=true
     owner_matches "$pid" "$generation" || exit 1
-    rm -f -- "$BRANCH_ROWS" "$BRANCH_OWNER" || exit 1
+    rm -f -- "$BRANCH_ROWS" "$BRANCH_TASKS" "$BRANCH_OWNER" || exit 1
     ;;
   *)
-    echo "usage: fm-wake-grant.sh activate PID GENERATION | publish GENERATION SEQUENCE... | release GENERATION | deactivate PID GENERATION" >&2
+    sed -n '/^# Usage:/,/^# *$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

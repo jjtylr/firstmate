@@ -113,7 +113,7 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
 ## Done when
 
 - [x] 1. Short status command for new launch briefs
-- [ ] 2. Verdict saved against granted alerts before acknowledgement
+- [x] 2. Verdict saved against granted alerts before acknowledgement
 - [ ] 3. Interrupt and replay finish once; old and new compared
 
 ## Decisions
@@ -135,6 +135,23 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   - A non-default pause or resolve verb is carried on the rendered command as an environment assignment, because the worker's environment does not hold firstmate's.
   - Secondmate charters keep the old recipe (the spec names only ship and scout launch briefs).
 
+- Item 2, as built (session 3):
+  - The grant's row tasks ride as `SEQUENCE=TASK` publish arguments (`--unscoped` first when the wake is not task-scoped), from `scopeForUnreadWake`'s new `taskBySeq`; `bin/fm-branch-dispatch.mjs` prints them as a `grant=` line the host passes straight to publish.
+    Reason: one owner (the dispatch module) resolves rows to tasks for both hosts; the rows file keeps its exact format.
+  - The task record header carries the outcome-store tail at publish time, and binding needs an outcome for the same task saved after it.
+    Reason: an older outcome (or a model calling `cover` by hand with one) cannot clear a new alert.
+  - The binding fingerprint is the whole queue row (epoch, kind, key, payload), not the sequence alone.
+    Reason: a binding never matches a different alert, even where a fixture or a lost counter reuses a sequence.
+  - `cover-check` and `cover` compare only the owner record's generation, not the owner process's liveness.
+    Reason: they run in the branch's shell, whose sandbox may not see the host's process (the drain skips that check for the branch for the same reason); a dead owner's grant is reclaimed by main, leaving nothing to bind.
+  - Rows folded into a presented row are bound with it; rows already bound are skipped, so each row is bound once.
+  - A further report in the same wake after its alerts were answered is saved and binds nothing; a report on an alert answered by an outcome saved before the current grant (a replayed wake) is refused, naming that outcome.
+    Reason: refusing every second report would block a later escalation (routine, then captain) in the same wake, and a heartbeat review reports several tasks over one heartbeat alert.
+  - The acknowledgement's bound-row set is kept in memory across the point where it drops the queue lock, and the drain only sweeps `.wake-row-outcomes.tmp.*` scratch, never the grant's task-record scratch (made before the lock, like the rows file's).
+  - Existing tests that acknowledged as the branch with no report now save one first through `fm_test_report_branch_grant` (tests/lib.sh), which uses the real outcome store and grant scripts.
+  - The Pi `fm_branch_report` tool gained an optional `rows` parameter; the test's typebox stub gained `Integer` and `Array`.
+  - Not done here (item 3): the host's and Pi's "handled" checks still count receipts / report revisions, and replay after an interrupted save is item 3's reservation work.
+
 ## Sessions
 
 - Session 1 (plan only): traced the code above and wrote this plan. No item built.
@@ -143,6 +160,14 @@ Items 2 and 3 share the coverage file; item 3 builds on item 2's subcommands and
   Checks run once each: `tests/fm-task-status.test.sh` (new, 7/7), `tests/fm-brief.test.sh` (54/54), `tests/fm-spawn-compact-adviser-disable.test.sh` (new launch-token case included), `tests/fm-backend-t3code.test.sh`, `tests/fm-polytoken-harness.test.sh`; shellcheck on every changed script and test.
   Rollback: the parent commit's `bin/fm-classify-lib.sh` reads each line the command writes (verb, key, wait tag) and folds the same open decisions; the status format, task record and ledger records are unchanged, and the T3 env block only gains a key its `FM_T3CODE_ENV_KEYS` list names, which the previous version already removes on respawn.
 
+- Session 3 (claude-opus-5-5): built item 2.
+  Tried first: refusing any second report on an answered alert; it broke a heartbeat review reporting several tasks and a later escalation in the same wake, so the refusal now applies only to an alert answered under an earlier grant.
+  Tried first: checking the owner process's liveness in `cover`; it failed where the branch's shell cannot inspect the host, so binding checks the generation only.
+  Checks run once each on the final code: `tests/fm-wake-report-before-ack.test.sh` (new, 7/7), `tests/fm-pi-branch-extension.test.sh` (new case for the Pi path), `tests/fm-supervision-host-drain.test.sh`, `tests/fm-wake-queue.test.sh`, `tests/fm-inactive-reconcile.test.sh`, `tests/fm-wake-drain-outcome-backstop.test.sh`, `tests/fm-supervision-host.test.sh`, `tests/fm-supervision-host-park.test.sh`, `tests/fm-branch-supervision.test.sh`; `bin/fm-lint.sh` on every changed script and test.
+  Rollback (proof script and output kept in the task data folder): the previous version drains, acknowledges, reports with the new turn record, lists the store, and releases and republishes a grant with `.branch-eligible-row-tasks` and `.wake-row-outcomes` present; back on this version a stale index line is pruned by the next acknowledgement and a stale task record is replaced on publish.
+  `tests/fm-supervision-host-park.test.sh` once timed out waiting 60s for a host to stop while four suites and other agents' runs shared the machine; run alone it passed 20/20.
+  `bin/fm-doc-audience-check.sh` flags only `PROGRESS.md` (these notes), which is unclassified by design until the build ends.
+
 ## Last good commit
 
-20767d7d - item 1 (short status command) passing.
+See the item 2 commit at the branch tip (the commit that ticks item 2).

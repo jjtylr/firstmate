@@ -300,6 +300,22 @@ Every presented row is claimed to exactly one actor under the durable queue lock
   A branch drain never reclaims: it drains the grant just published for its turn, and its sandbox may be unable to inspect the host pid.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+### Report before acknowledgement
+
+A branch acknowledgement clears only the granted rows a saved outcome answers, so no alert leaves the queue before its report is in the outcome store.
+
+- The grant records each row's task beside the row list, in `state/.branch-eligible-row-tasks`, from the dispatch owner's resolution; the row list itself keeps its format.
+- Each report surface (Pi's `fm_branch_report`, `bin/fm-branch-report.sh`) first checks which granted rows the report answers, then saves the outcome, then binds it to those rows in `state/.wake-row-outcomes`.
+  A report that cannot be bound saves nothing.
+- A report answers the rows it names, or by default its task's only unanswered row; it answers only its own task's rows in a task-scoped grant, and several rows only when it names them all.
+  A row the drain folds into a presented row is answered with it.
+- A further report in the same wake, after its rows were answered, is saved and binds nothing; a report on a row answered by an outcome saved before the current grant is a replayed wake and is refused, naming that outcome.
+- The branch acknowledgement consumes only bound rows at or below its cutoff; any other granted row there stays queued and granted, and the acknowledgement names it and exits 3.
+- Binding needs the grant's current generation and an outcome for the same task saved after the grant was published, so a stale grant or an older outcome binds nothing.
+- Main's drain and acknowledgement are unchanged and need no report; every acknowledgement drops index lines whose row is gone.
+
+`bin/fm-wake-grant.sh` owns both files' formats and the binding rule in its header.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.

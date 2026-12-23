@@ -16,18 +16,24 @@
 #
 # Usage:
 #   fm-branch-report.sh --task <id|fleet> --verdict routine|captain \
-#       --summary <text> [--silent true|false] [--wake <text>]
+#       --summary <text> [--silent true|false] [--wake <text>] [--rows <seq,...>]
 #
 # The verdict criteria are owned by bin/fm-branch-prompt.sh ("Verdict: routine
 # or captain"); --silent true is legal only for a routine outcome.
 # --wake defaults to the wake reason the host recorded for the turn.
+# --rows names the queued alerts (drain row numbers) this report answers;
+# without it the report answers the wake's only alert, else the only alert of
+# --task. The binding is checked before the store is touched and recorded
+# after the append (bin/fm-wake-grant.sh cover-check and cover own the rule),
+# and the drain's branch acknowledgement consumes only alerts bound this way.
 #
 # Only the branch actor of a live host turn may report: FM_SUPERVISION_ACTOR
 # must be "branch" and FM_BRANCH_REPORT_TURN must name the host's current turn
 # record ($STATE/.supervision-host-turn), so a report typed after its turn
 # ended, or from any other shell, is refused. Exit codes: 0 recorded, 1 the
-# store refused or failed (nothing recorded), 2 usage, 3 refused (actor, turn,
-# or scope).
+# store refused or failed (nothing recorded), or the outcome was recorded but
+# could not be bound to its alerts (they stay queued; the message says which),
+# 2 usage, 3 refused (actor, turn, scope, or alert binding; nothing recorded).
 #
 # A non-silent row an away turn recorded after the captain returned (the turn
 # record says posture=away, or predates the posture field, and no away record
@@ -63,7 +69,7 @@ refuse() {
   exit 3
 }
 
-TASK='' VERDICT='' SUMMARY='' SILENT=false WAKE='' WAKE_SET=0
+TASK='' VERDICT='' SUMMARY='' SILENT=false WAKE='' WAKE_SET=0 ROWS=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --task) TASK=${2:-}; shift 2 || usage ;;
@@ -71,6 +77,7 @@ while [ "$#" -gt 0 ]; do
     --summary) SUMMARY=${2:-}; shift 2 || usage ;;
     --silent) SILENT=${2:-}; shift 2 || usage ;;
     --wake) WAKE=${2:-}; WAKE_SET=1; shift 2 || usage ;;
+    --rows) ROWS=${2:-}; shift 2 || usage ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -84,6 +91,10 @@ if [ -z "$TASK" ] || [ -z "$SUMMARY" ] || [ -z "$VERDICT" ]; then
   echo "invalid report: --task, --verdict (routine|captain), and --summary are required" >&2
   exit 2
 fi
+case "$ROWS" in
+  '') ;;
+  ,*|*,|*,,*|*[!0-9,]*) echo "invalid report: --rows takes comma-separated row numbers" >&2; exit 2 ;;
+esac
 if [ "$SILENT" = true ] && [ "$VERDICT" != routine ]; then
   echo "invalid report: --silent true requires the routine verdict" >&2
   exit 2
@@ -117,6 +128,15 @@ fi
 
 [ "$WAKE_SET" -eq 1 ] || WAKE=$(turn_field wake)
 
+GENERATION=$(turn_field generation)
+case "$GENERATION" in
+  ''|*[!A-Za-z0-9._-]*) refuse "the wake being handled names no grant, so this report cannot be bound to its alerts" ;;
+esac
+# shellcheck disable=SC2086 # ROWS is a comma list of digits, split on purpose.
+if ! COVER_ROWS=$("$SCRIPT_DIR/fm-wake-grant.sh" cover-check "$GENERATION" "$TASK" ${ROWS//,/ } 2>&1); then
+  refuse "${COVER_ROWS:-the alerts this report answers could not be checked}"
+fi
+
 set -- append --task "$TASK" --verdict "$VERDICT" --summary "$SUMMARY" --silent "$SILENT"
 [ -z "$WAKE" ] || set -- "$@" --wake "$WAKE"
 if ! SEQ=$("$SCRIPT_DIR/fm-branch-outcome.sh" "$@"); then
@@ -127,6 +147,13 @@ printf '%s\t%s\t%s\t%s\n' "$TURN" "$SEQ" "$VERDICT" "$TASK" >> "$RECEIPTS" || {
   echo "recorded seq $SEQ, but the host receipt could not be written; the host will hand this wake to MAIN" >&2
   exit 1
 }
+# shellcheck disable=SC2086 # COVER_ROWS is a space-separated list of row numbers.
+if [ -n "$COVER_ROWS" ] \
+  && ! COVER_ERR=$("$SCRIPT_DIR/fm-wake-grant.sh" cover "$GENERATION" "$SEQ" "$TASK" $COVER_ROWS 2>&1 >/dev/null); then
+  printf 'recorded seq %s, but it could not be bound to row(s) %s, so they stay queued: %s\n' \
+    "$SEQ" "$COVER_ROWS" "${COVER_ERR:-the binding failed}" >&2
+  exit 1
+fi
 if [ "$SILENT" = true ]; then
   printf 'recorded seq %s [routine]; silent outcome remains in the outcome store\n' "$SEQ"
   exit 0

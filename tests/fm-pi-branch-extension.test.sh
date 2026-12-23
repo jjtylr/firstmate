@@ -404,6 +404,12 @@ export const Type = {
   Boolean(options) {
     return { type: "boolean", ...(options ?? {}) };
   },
+  Integer(options) {
+    return { type: "integer", ...(options ?? {}) };
+  },
+  Array(items, options) {
+    return { type: "array", items, ...(options ?? {}) };
+  },
   Optional(schema) {
     return { ...schema, optional: true };
   },
@@ -2244,7 +2250,13 @@ if (awayPrompt.includes("does not execute them")) throw new Error(`the away tail
 if (!awayPrompt.endsWith(`The record, verbatim:\n${readback}`)) throw new Error(`the tail does not end with the record's read-back verbatim, trailing whitespace included: ${JSON.stringify(awayPrompt)}`);
 const snapshot = readFileSync(`${home}/state/.branch-eligible-rows`, "utf8").trim().split("\n").join(",");
 if (snapshot !== "1,2,3") throw new Error(`the away wake claimed rows ${snapshot}, not every row`);
-const fleet = await report.execute("c2", { task: "fleet", verdict: "captain", summary: "per your away instructions: merged task-d's PR once green" }, undefined, undefined, {});
+// The wake holds two alerts that name no task, so the report names the one it
+// answers (the merge check row); an unnamed fleet report is refused unsaved.
+const unnamed = await report.execute("c2-unnamed", { task: "fleet", verdict: "captain", summary: "which alert?" }, undefined, undefined, {});
+if (!unnamed.isError || !unnamed.content.some((item) => item.text.includes("name the alert(s) this report answers"))) {
+  throw new Error(`a fleet report over two task-less alerts was not refused for its rows: ${JSON.stringify(unnamed)}`);
+}
+const fleet = await report.execute("c2", { task: "fleet", verdict: "captain", summary: "per your away instructions: merged task-d's PR once green", rows: [2] }, undefined, undefined, {});
 if (fleet.isError) throw new Error(`a fleet report under a claimed check row was refused: ${JSON.stringify(fleet)}`);
 finishPrompt();
 await awayOffer.settlement;
@@ -2847,6 +2859,70 @@ EOF
   out=$(cat "$TMP_ROOT/node-output")
   expect_code 0 "$status" "a mixed needs-decision recheck must keep routine branch delivery live: $out"
   pass "a co-present needs-decision row neither vetoes nor falsely settles routine branch delivery"
+}
+
+# Report before acknowledgement on the Pi path (docs/watcher-continuity.md
+# "Per-actor acknowledgement"): the branch's own drain acknowledgement, run
+# through its bash tool as the branch actor, keeps an alert with no saved
+# report queued and names it; fm_branch_report binds the outcome to the alert
+# before the next acknowledgement consumes it.
+test_pi_branch_acknowledgement_requires_a_saved_report() {
+  local repo home out status
+  repo="$TMP_ROOT/report-before-ack-root"
+  home="$TMP_ROOT/report-before-ack-home"
+  mkdir -p "$home/state" "$home/config"
+  install_pi_branch_extension_fixture "$repo"
+  PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { dispatch, fire, home, defaultSessionCtx }; })()`);
+const { dispatch, fire, home, defaultSessionCtx } = globalThis.__t;
+const { spawnSync } = await import("node:child_process");
+const { readFileSync, existsSync } = await import("node:fs");
+
+globalThis.__fmExecuteBranchBash = async (context) => {
+  const result = spawnSync("bash", ["-c", context.command], { encoding: "utf8", cwd: context.cwd, env: context.env });
+  return {
+    content: [{ type: "text", text: `${result.stdout}${result.stderr}` }],
+    details: { stdout: result.stdout, stderr: result.stderr, exitCode: result.status },
+    isError: result.status !== 0,
+  };
+};
+const queued = () => (existsSync(`${home}/state/.wake-queue`) ? readFileSync(`${home}/state/.wake-queue`, "utf8") : "");
+let outcome = null;
+globalThis.__fmOnBranchPrompt = async ({ session }) => {
+  const bash = session.options.customTools.find((tool) => tool.name === "bash");
+  const report = session.options.customTools.find((tool) => tool.name === "fm_branch_report");
+  const drained = await bash.execute("drain", { command: "bin/fm-wake-drain.sh" }, undefined, undefined, {});
+  const ack = drained.details.stderr.match(/--ack-through ([0-9]+) --recovery-generation ([A-Za-z0-9._-]+)/);
+  if (!ack) throw new Error(`drain did not print its acknowledgement: ${drained.details.stderr}`);
+  const ackCommand = `bin/fm-wake-drain.sh --ack-through ${ack[1]} --recovery-generation ${ack[2]}`;
+  const early = await bash.execute("ack-early", { command: ackCommand }, undefined, undefined, {});
+  if (!early.isError || !early.details.stderr.includes("have no saved report")) {
+    throw new Error(`an acknowledgement with no saved report was not refused: ${JSON.stringify(early.details)}`);
+  }
+  if (!queued().includes("\tsignal\tbranch-driver.status\t")) throw new Error("the refused acknowledgement cleared the alert");
+  outcome = await report.execute("report", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
+  if (outcome.isError) throw new Error(`the report failed: ${JSON.stringify(outcome)}`);
+  if (!readFileSync(`${home}/state/.wake-row-outcomes`, "utf8").includes("\tbranch-driver.status\t")) {
+    throw new Error("the report did not bind its outcome to the alert");
+  }
+  const late = await bash.execute("ack", { command: ackCommand }, undefined, undefined, {});
+  if (late.isError) throw new Error(`the acknowledgement after the report failed: ${JSON.stringify(late.details)}`);
+};
+await fire("session_start", {}, defaultSessionCtx);
+const offer = dispatch("signal: report before ack");
+if (!offer.accepted) throw new Error("eligible wake was not accepted");
+await offer.settlement;
+if (!outcome) throw new Error("the branch prompt never ran");
+if (queued() !== "") throw new Error(`the reported alert was not consumed: ${queued()}`);
+
+process.exit(0);
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "the Pi branch must save a report before its acknowledgement clears an alert: $out"
+  pass "Pi branch: an acknowledgement with no saved report keeps the alert, and the report binds it before the acknowledgement clears it"
 }
 
 test_settled_branch_prompt_releases_unacknowledged_grant() {
@@ -6347,6 +6423,7 @@ test_branch_predrain_recheck_keeps_a_heartbeat_a_co_present_check_arrives_under
 test_branch_report_refuses_a_task_the_wake_did_not_name
 test_branch_predrain_recheck_excludes_new_main_owned_row_without_deferring_eligible_work
 test_branch_predrain_needs_decision_keeps_routine_row_branch_eligible
+test_pi_branch_acknowledgement_requires_a_saved_report
 test_settled_branch_prompt_releases_unacknowledged_grant
 test_post_construction_provider_error_falls_back_latches_and_recovers_on_cooldown
 test_selection_change_does_not_corrupt_inflight_provider_state

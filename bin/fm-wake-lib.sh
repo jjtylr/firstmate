@@ -3292,6 +3292,58 @@ fm_wake_grant_rows_valid() {  # <rows-file>
   [ -s "$1" ] && awk 'BEGIN { ok=1 } !/^[0-9]+$/ || seen[$0]++ { ok=0 } END { exit !ok }' "$1"
 }
 
+# Report-before-acknowledgement (docs/watcher-continuity.md "Per-actor
+# acknowledgement"). bin/fm-wake-grant.sh is the one writer of both files and
+# owns their format in its header: the grant's row-task record
+# ($STATE/.branch-eligible-row-tasks) and the coverage index
+# ($STATE/.wake-row-outcomes), whose line binds one queued row, by sequence and
+# by its whole content (epoch, kind, key and payload), to the saved outcome
+# that answers it.
+FM_WAKE_ROW_OUTCOMES_VERSION=fm-wake-row-outcome-v1
+
+# Print, one per line, the sequences named in <rows-file> that are queued, at
+# or below <cutoff> (empty: any), and bound in <coverage-file> to a saved
+# outcome. Callers hold the queue lock. A missing coverage file covers nothing.
+fm_wake_covered_rows_locked() {  # <rows-file> <coverage-file> [<cutoff>]
+  awk -F '\t' -v rows="$1" -v cover="$2" -v cutoff="${3:-}" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
+    BEGIN {
+      while ((getline line < rows) > 0) if (line ~ /^[0-9]+$/) granted[line] = 1
+      while ((getline line < cover) > 0) {
+        n = split(line, f, "\t")
+        if (n == 8 && f[1] == version && f[2] ~ /^[0-9]+$/ && f[7] ~ /^[0-9]+$/) bound[f[2] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5] SUBSEP f[6]] = 1
+      }
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in granted) && (cutoff == "" || $2 + 0 <= cutoff + 0) \
+      && (($2 SUBSEP $1 SUBSEP $3 SUBSEP $4 SUBSEP $5) in bound) { print $2 }
+  ' "$FM_WAKE_QUEUE"
+}
+
+# Drop coverage lines whose row is no longer queued, so the index never
+# outgrows the queue. Callers hold the queue lock. Returns non-zero only when
+# the file exists and could not be rewritten.
+fm_wake_coverage_prune_locked() {  # <coverage-file>
+  local file=$1 tmp
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+  awk -F '\t' -v queue="$FM_WAKE_QUEUE" -v version="$FM_WAKE_ROW_OUTCOMES_VERSION" '
+    BEGIN {
+      while ((getline line < queue) > 0) {
+        n = split(line, f, "\t")
+        if (n >= 5) queued[f[2] SUBSEP f[1] SUBSEP f[3] SUBSEP f[4] SUBSEP f[5]] = 1
+      }
+    }
+    $1 == version && NF == 8 && (($2 SUBSEP $3 SUBSEP $4 SUBSEP $5 SUBSEP $6) in queued) { print }
+  ' "$file" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if [ -s "$tmp" ]; then
+    if ! chmod 0600 "$tmp" || ! _fm_atomic_replace "$tmp" "$file"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  else
+    rm -f -- "$tmp" "$file"
+  fi
+}
+
 # 0 when <owner-file> holds the supported record, names a live process whose
 # identity still matches what was recorded, and matches any expected pid and
 # generation the caller pins. An unreadable, malformed, or superseded record is

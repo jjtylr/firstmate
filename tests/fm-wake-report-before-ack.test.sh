@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# tests/fm-wake-report-before-ack.test.sh - a supervision-branch acknowledgement
+# clears only the granted alerts a saved report answers
+# (docs/watcher-continuity.md "Per-actor acknowledgement").
+#
+# Each case runs the real grant (bin/fm-wake-grant.sh), report surface
+# (bin/fm-branch-report.sh), outcome store (bin/fm-branch-outcome.sh) and drain
+# (bin/fm-wake-drain.sh) in a fixture home with fabricated alerts. The grant
+# owner is this test's own shell, as the supervision host would be.
+set -u
+
+# shellcheck source=tests/wake-helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wake-helpers.sh"
+
+DRAIN="$ROOT/bin/fm-wake-drain.sh"
+GRANT="$ROOT/bin/fm-wake-grant.sh"
+REPORT="$ROOT/bin/fm-branch-report.sh"
+OUTCOMES="$ROOT/bin/fm-branch-outcome.sh"
+TMP_ROOT=$(fm_test_tmproot fm-wake-report-before-ack)
+mkdir -p "$TMP_ROOT/config"
+: > "$TMP_ROOT/config/supervision-host-off"
+export FM_CONFIG_OVERRIDE="$TMP_ROOT/config"
+
+# Publish a grant owned by this shell and write the host's turn record for it.
+grant_turn() {  # <dir> <generation> <tasks> <unscoped> <publish-row-args...>
+  local dir=$1 generation=$2 tasks=$3 unscoped=$4 rows
+  shift 4
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" "$generation" || fail "fixture: grant activation failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish "$generation" "$@" || fail "fixture: grant publication failed"
+  rows=$(printf '%s\n' "$@" | sed -n 's/=.*//; /^[0-9]/p' | tr '\n' ' ' | sed 's/ $//')
+  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=fixture wake\nposture=attended\ngeneration=%s\n' \
+    "$generation.1" "$rows" "$tasks" "$unscoped" "$generation" > "$dir/state/.supervision-host-turn"
+}
+
+report() {  # <dir> <generation> <report-args...>
+  local dir=$1 generation=$2
+  shift 2
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN="$generation.1" \
+    "$REPORT" "$@"
+}
+
+# Run the branch drain, then its printed acknowledgement; prints the ack's
+# stderr and returns its exit status.
+branch_drain_and_ack() {  # <dir>
+  local dir=$1 sequence generation rc=0
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed: $(cat "$dir/branch.err")"
+  sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/branch.err")
+  generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
+  [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain printed no acknowledgement: $(cat "$dir/branch.err")"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
+    --ack-through "$sequence" --recovery-generation "$generation" 2> "$dir/ack.err" || rc=$?
+  cat "$dir/ack.err"
+  return "$rc"
+}
+
+queued_seqs() {  # <dir>
+  awk -F '\t' '{ printf "%s%s", sep, $2; sep = " " } END { print "" }' "$1/state/.wake-queue"
+}
+
+store_rows() {  # <dir>
+  if [ -f "$1/state/branch-outcomes.jsonl" ]; then awk 'END { print NR }' "$1/state/branch-outcomes.jsonl"; else echo 0; fi
+}
+
+test_acknowledgement_without_a_saved_report_keeps_the_alert() {
+  local dir out rc=0
+  dir=$(make_case no-report)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 3 "$rc" "a direct acknowledgement with no saved report must refuse"
+  assert_contains "$out" "row(s) 1 have no saved report" "the refusal must name the unreported alert"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "an acknowledgement with no saved report cleared the alert"
+  [ "$(cat "$dir/state/.branch-eligible-rows")" = 1 ] || fail "the unreported alert left the branch's grant"
+
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha is healthy" 2>&1) \
+    || fail "the report failed: $out"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "the acknowledgement after a saved report must succeed: $out"
+  [ -z "$(queued_seqs "$dir")" ] || fail "the reported alert stayed queued"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "the report-to-alert index kept a line for a consumed alert"
+  pass "a branch acknowledgement with no saved report keeps its alert queued and granted, and clears it once reported"
+}
+
+test_one_report_clears_only_the_alerts_it_names() {
+  local dir out rc=0
+  dir=$(make_case two-alerts)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" stale fm-alpha "stale: fm-alpha (idle)" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha 2=alpha
+
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "which one" 2>&1) || rc=$?
+  expect_code 3 "$rc" "a report over two alerts that names neither must be refused"
+  assert_contains "$out" "name the alert(s) this report answers" "the refusal must ask for the rows"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a refused report was saved"
+
+  report "$dir" g1 --task alpha --verdict routine --summary "the signal is handled" --rows 1 >/dev/null \
+    || fail "a report naming one alert failed"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 3 "$rc" "an acknowledgement must keep the alert the report did not name"
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "one report cleared another alert: queue holds $(queued_seqs "$dir")"
+
+  append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
+  append_wake "$dir/state" stale fm-beta "stale: fm-beta (idle)" || fail "append failed"
+  grant_turn "$dir" g2 beta 0 3=beta 4=beta
+  report "$dir" g2 --task beta --verdict routine --summary "both beta alerts handled" --rows 3,4 >/dev/null \
+    || fail "a report naming both alerts failed"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 0 "$rc" "a report that names both alerts must let both clear: $out"
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "the two named alerts were not both cleared: $(queued_seqs "$dir")"
+  pass "one saved report clears only the alerts it names, and clears both when it names both"
+}
+
+test_a_failed_report_leaves_its_alert_pending() {
+  local dir out rc=0
+  dir=$(make_case report-fails)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  mkdir "$dir/state/branch-outcomes.jsonl"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "cannot be stored" 2>&1) || rc=$?
+  expect_code 1 "$rc" "a report the store cannot save must fail"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "a failed report bound an alert"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 3 "$rc" "the acknowledgement after a failed report must refuse"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "a failed report let its alert clear"
+  pass "a report the store cannot save leaves its alert pending"
+}
+
+test_a_stale_grant_binds_nothing() {
+  local dir out rc=0 seq
+  dir=$(make_case stale-grant)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  # A new owner takes supervision; the old turn's record still names g1.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" activate "$$" g2 || fail "fixture: re-activation failed"
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g2 1=alpha || fail "fixture: re-publication failed"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "from the old turn" 2>&1) || rc=$?
+  expect_code 3 "$rc" "a report under a stale grant must be refused"
+  assert_contains "$out" "no longer current" "the stale-grant refusal must say why"
+  [ "$(store_rows "$dir")" = 0 ] || fail "a report under a stale grant was saved"
+  seq=$(FM_STATE_OVERRIDE="$dir/state" "$OUTCOMES" append --task alpha --verdict routine --summary "saved elsewhere") \
+    || fail "fixture: outcome append failed"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover g1 "$seq" alpha 1 2>/dev/null || rc=$?
+  expect_code 1 "$rc" "binding under a stale grant must be refused"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "a stale grant bound an alert"
+  [ "$(queued_seqs "$dir")" = 1 ] || fail "a stale grant let its alert clear"
+  pass "a stale grant refuses the report and the binding, and its alert stays pending"
+}
+
+test_an_alert_arriving_after_the_grant_survives() {
+  local dir out rc=0
+  dir=$(make_case late-alert)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+    || fail "branch drain failed"
+  append_wake "$dir/state" signal alpha.status "signal: alpha again" || fail "append failed"
+  report "$dir" g1 --task alpha --verdict routine --summary "handled the first" >/dev/null || fail "the report failed"
+  FM_STATE_OVERRIDE="$dir/state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through 2 \
+    --recovery-generation "$(recovery_marker_generation "$dir/state/.watcher-down")" 2>/dev/null || rc=$?
+  expect_code 0 "$rc" "the acknowledgement of the reported alert must succeed"
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "an alert that arrived after the grant was cleared: $(queued_seqs "$dir")"
+  pass "an alert arriving after the grant survives the branch acknowledgement"
+}
+
+test_a_report_binds_only_its_own_task_and_grant() {
+  local dir out rc=0 early
+  dir=$(make_case own-task)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" signal beta.status "signal: beta" || fail "append failed"
+  early=$(FM_STATE_OVERRIDE="$dir/state" "$OUTCOMES" append --task alpha --verdict routine --summary "before the wake") \
+    || fail "fixture: outcome append failed"
+  grant_turn "$dir" g1 "alpha beta" 0 1=alpha 2=beta
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "beta's alert" --rows 2 2>&1) || rc=$?
+  expect_code 3 "$rc" "a report naming another task's alert must be refused"
+  assert_contains "$out" "row 2 belongs to beta, not alpha" "the refusal must name the alert's task"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover g1 "$early" alpha 1 2>/dev/null || rc=$?
+  expect_code 4 "$rc" "an outcome saved before the grant must not bind its alerts"
+  out=$(report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" 2>&1) || fail "alpha's report failed: $out"
+  rc=0
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" cover g1 2 beta 2 2>/dev/null || rc=$?
+  expect_code 4 "$rc" "alpha's outcome must not bind beta's alert"
+  rc=0
+  out=$(branch_drain_and_ack "$dir") || rc=$?
+  expect_code 3 "$rc" "beta's unreported alert must keep the acknowledgement from finishing"
+  [ "$(queued_seqs "$dir")" = 2 ] || fail "the acknowledgement cleared another task's alert"
+  pass "a report binds only alerts of its own task, saved after its grant was published"
+}
+
+test_main_drain_and_acknowledgement_keep_their_meaning() {
+  local dir rc=0
+  dir=$(make_case main-unchanged)
+  append_wake "$dir/state" signal alpha.status "signal: alpha" || fail "append failed"
+  append_wake "$dir/state" check merge.check.sh "check: merged" || fail "append failed"
+  grant_turn "$dir" g1 alpha 0 1=alpha
+  report "$dir" g1 --task alpha --verdict routine --summary "alpha handled" >/dev/null || fail "the report failed"
+  # The branch stops before acknowledging; its grant is released, and main
+  # takes every row with no report of its own, exactly as before.
+  FM_STATE_OVERRIDE="$dir/state" "$GRANT" release g1 || fail "fixture: release failed"
+  FM_STATE_OVERRIDE="$dir/state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" || fail "main drain failed"
+  grep -q $'\tsignal\talpha.status\t' "$dir/main.out" || fail "main did not present the released alert"
+  grep -q $'\tcheck\tmerge.check.sh\t' "$dir/main.out" || fail "main did not present its own alert"
+  ack_drain_err "$dir/state" "$dir/main.err" 2>/dev/null || rc=$?
+  expect_code 0 "$rc" "main's acknowledgement must not need a saved report"
+  [ -z "$(queued_seqs "$dir")" ] || fail "main's acknowledgement left alerts queued"
+  [ ! -e "$dir/state/.wake-row-outcomes" ] || fail "main's acknowledgement kept an index line for a consumed alert"
+  pass "main's drain and acknowledgement keep their meaning and prune the index"
+}
+
+test_acknowledgement_without_a_saved_report_keeps_the_alert
+test_one_report_clears_only_the_alerts_it_names
+test_a_failed_report_leaves_its_alert_pending
+test_a_stale_grant_binds_nothing
+test_an_alert_arriving_after_the_grant_survives
+test_a_report_binds_only_its_own_task_and_grant
+test_main_drain_and_acknowledgement_keep_their_meaning

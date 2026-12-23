@@ -19,12 +19,27 @@ set -u
 
 # --- report surface -----------------------------------------------------------
 
+# Publish a real branch grant (bin/fm-wake-grant.sh, owned by this test's shell)
+# for already-queued rows and write the host's turn record naming it, as the
+# host does before an engine turn.
+grant_turn() {  # <home> <turn> <tasks> <unscoped> <wake> <publish-row-args...>
+  local home=$1 turn=$2 tasks=$3 unscoped=$4 wake=$5 rows
+  shift 5
+  FM_HOME="$home" bash "$ROOT/bin/fm-wake-grant.sh" activate "$$" "gen-$turn" || fail "fixture: grant activation failed"
+  FM_HOME="$home" bash "$ROOT/bin/fm-wake-grant.sh" publish "gen-$turn" "$@" || fail "fixture: grant publication failed"
+  rows=$(printf '%s\n' "$@" | sed -n 's/=.*//; /^[0-9]/p' | tr '\n' ' ' | sed 's/ $//')
+  printf 'turn=%s\nrows=%s\ntasks=%s\nunscoped=%s\nwake=%s\ngeneration=gen-%s\n' \
+    "$turn" "$rows" "$tasks" "$unscoped" "$wake" "$turn" > "$home/state/.supervision-host-turn"
+}
+
 test_report_surface_enforces_actor_turn_and_scope() {
   local home state out rc
   home="$TMP_ROOT/report"
   state="$home/state"
   mkdir -p "$state"
-  printf 'turn=t1\nrows=4\ntasks=alpha\nunscoped=0\nwake=signal: alpha.status\n' > "$state/.supervision-host-turn"
+  append_wake "$state" signal alpha.status "signal: alpha.status"
+  append_wake "$state" stale fm-alpha "stale: fm-alpha (idle)"
+  grant_turn "$home" t1 alpha 0 "signal: alpha.status" 1=alpha 2=alpha
 
   out=$(FM_HOME="$home" "$REPORT" --task alpha --verdict routine --summary ok 2>&1); rc=$?
   expect_code 3 "$rc" "a report outside the branch actor must be refused"
@@ -45,6 +60,11 @@ test_report_surface_enforces_actor_turn_and_scope() {
   [ ! -e "$state/branch-outcomes.jsonl" ] || fail "a refused silent captain outcome changed the durable store"
 
   out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict captain --summary 'PR ready' 2>&1); rc=$?
+  expect_code 3 "$rc" "a report on a wake with two alerts for its task must name the one it answers"
+  assert_contains "$out" "name the alert(s) this report answers" "the two-alert refusal must ask for the row"
+  [ ! -e "$state/branch-outcomes.jsonl" ] || fail "a report refused for its alerts touched the outcome store"
+
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict captain --summary 'PR ready' --rows 1 2>&1); rc=$?
   expect_code 0 "$rc" "an in-scope report must be recorded"
   assert_contains "$out" "recorded seq 1 [captain]" "the report must name its store sequence"
   assert_grep '"task":"alpha"' "$state/branch-outcomes.jsonl" "the outcome store did not receive the report"
@@ -62,9 +82,25 @@ test_report_surface_enforces_actor_turn_and_scope() {
   [ "$(cat "$state/.wake-queue" 2>/dev/null || true)" = "$wake_queue_before" ] \
     || fail "a silent task outcome queued a captain notification"
 
-  printf 'turn=t2\nrows=5\ntasks=\nunscoped=1\nwake=heartbeat\n' > "$state/.supervision-host-turn"
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" \
+    --task alpha --verdict captain --summary 'later escalation in the same wake' 2>&1); rc=$?
+  expect_code 0 "$rc" "a further report in the same wake, after both alerts were answered, must be saved"
+  [ "$(grep -c 'fm-wake-row-outcome-v1' "$state/.wake-row-outcomes")" = 2 ] \
+    || fail "a further report re-bound alerts that already had their report: $(cat "$state/.wake-row-outcomes")"
+  # The same alerts granted again (the wake replayed after a lost
+  # acknowledgement): another report would be a duplicate, so it is refused.
+  grant_turn "$home" t1b alpha 0 "signal: alpha.status" 1=alpha 2=alpha
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1b "$REPORT" \
+    --task alpha --verdict routine --summary 'replayed report' 2>&1); rc=$?
+  expect_code 3 "$rc" "a report on a replayed alert that already has a saved report must be refused"
+  assert_contains "$out" "already reported as outcome" "the replay refusal must name the saved outcome"
+
+  append_wake "$state" heartbeat heartbeat "heartbeat"
+  grant_turn "$home" t2 '' 1 heartbeat --unscoped 3
   out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t2 "$REPORT" --task fleet --verdict routine --summary quiet --silent true 2>&1); rc=$?
   expect_code 0 "$rc" "an unscoped heartbeat turn must accept a silent fleet report"
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t2 "$REPORT" --task beta --verdict routine --summary 'beta steered' 2>&1); rc=$?
+  expect_code 0 "$rc" "a heartbeat review may report a further task, which answers no further alert"
   pass "report surface: only the branch actor's current turn may report, and only on the tasks its wake names"
 }
 
@@ -78,15 +114,18 @@ test_report_after_the_return_is_queued_for_main() {
   state="$home/state"
   mkdir -p "$state"
   FM_HOME="$home" "$CONTRACT" enter --words 'watch the fleet' >/dev/null 2>&1 || fail "fixture: could not record the away posture"
-  printf 'turn=t1\nrows=4\ntasks=alpha\nunscoped=0\nwake=signal: alpha.status\n' > "$state/.supervision-host-turn"
+  append_wake "$state" signal alpha.status "signal: alpha.status"
+  append_wake "$state" stale fm-alpha "stale: fm-alpha (idle)"
+  append_wake "$state" stale fm-alpha-2 "stale: fm-alpha-2 (idle)"
+  grant_turn "$home" t1 alpha 0 "signal: alpha.status" 1=alpha 2=alpha 3=alpha
 
-  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict routine --summary 'steered while away' 2>&1); rc=$?
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict routine --summary 'steered while away' --rows 1 2>&1); rc=$?
   expect_code 0 "$rc" "a report during the away window must be recorded"
   assert_contains "$out" "it waits in the outcome store for MAIN" "a report during the away window waits for the return brief"
   ! grep -qs 'supervision-host-return' "$state/.wake-queue" || fail "a report during the away window must not be queued for main"
 
   FM_HOME="$home" "$CONTRACT" archive >/dev/null 2>&1 || fail "fixture: could not archive the away posture"
-  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict captain --summary 'PR ready for review' 2>&1); rc=$?
+  out=$(FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_BRANCH_REPORT_TURN=t1 "$REPORT" --task alpha --verdict captain --summary 'PR ready for review' --rows 2 2>&1); rc=$?
   expect_code 0 "$rc" "a report after the return must be recorded"
   assert_contains "$out" "recorded seq 2 [captain]; the captain has returned, so it is queued for MAIN to relay" \
     "a report after the return must say it is queued for main"
@@ -124,10 +163,12 @@ test_dispatch_entry_scopes_rows_and_renders_the_away_tail() {
   assert_contains "$out" "rows=1" "an attended scan must leave the check row to main"
   assert_contains "$out" "tasks=demo" "the signal row must resolve to its task"
   assert_contains "$out" "unscoped=0" "a task-local claim must be scoped"
+  assert_contains "$out" "grant=1=demo" "the grant line must carry the row's task"
 
   out=$(FM_HOME="$home" node "$DISPATCH" scope --afk)
   assert_contains "$out" "rows=1 2" "an away scan must claim the check row too"
   assert_contains "$out" "unscoped=1" "a claimed check row names no task, so the claim is unscoped"
+  assert_contains "$out" "grant=--unscoped 1=demo 2" "an unscoped grant line must say so and leave the check row taskless"
 
   out=$(printf 'check: merge landed: fixture\n' | FM_HOME="$home" node "$DISPATCH" offer)
   assert_contains "$out" "eligible=0" "an attended check trigger must stay main's"

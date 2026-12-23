@@ -12,7 +12,8 @@
 # Every scratch file this script mints (.main-eligible-rows.tmp.*,
 # .main-presented-rows.tmp.*, .main-presented-session.tmp.*,
 # .wake-rows.consume.*, .wake-queue.retire.*, .wake-queue.ack.*,
-# .wake-queue.actor-view.*) is created and removed under the queue lock, so one
+# .wake-queue.actor-view.*), and the .wake-row-outcomes.tmp.* scratch of
+# bin/fm-wake-grant.sh cover, is created and removed under the queue lock, so one
 # found while taking that lock was left by a drain that died mid-write; each
 # locked drain rotates such leftovers away before doing anything else.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
@@ -79,10 +80,19 @@ case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10
 # not a cutoff comparison, is what makes a mixed main-only + task-local queue
 # safe to split: the branch's ack can never remove a row it was not granted,
 # so it can never swallow a main-owned row still waiting for main.
+# A branch ack further consumes only the granted rows bin/fm-wake-grant.sh
+# cover has bound to a saved outcome; a granted row at or below the cutoff with
+# none stays queued and granted, and the ack names it and exits 3, so no alert
+# is cleared before its report is saved. Main's ack is unchanged by that rule.
 ACTOR=$(fm_lease_actor) || exit 2
 ELIGIBLE_ROWS_FILE="$STATE/.branch-eligible-rows"
 ELIGIBLE_OWNER_FILE="$STATE/.branch-eligible-owner"
 MAIN_ROWS_FILE="$STATE/.main-eligible-rows"
+# Which granted rows a saved outcome answers (bin/fm-wake-grant.sh cover).
+ROW_OUTCOMES_FILE="$STATE/.wake-row-outcomes"
+ACK_ROWS_TMP=
+ACK_COVERED=
+UNREPORTED_ROWS=
 # The rows main was actually shown with their WAKE_ACK_REQUIRED line. The claim
 # above is written before presentation, so only this record proves main saw them.
 MAIN_PRESENTED_FILE="$STATE/.main-presented-rows"
@@ -97,7 +107,7 @@ rotate_scratch_locked() {
   local scratch
   for scratch in "$STATE"/.main-eligible-rows.tmp.* "$STATE"/.main-presented-rows.tmp.* \
     "$STATE"/.main-presented-session.tmp.* \
-    "$STATE"/.wake-rows.consume.* \
+    "$STATE"/.wake-rows.consume.* "$STATE"/.wake-row-outcomes.tmp.* \
     "$STATE"/.wake-queue.retire.* "$STATE"/.wake-queue.ack.* "$STATE"/.wake-queue.actor-view.*; do
     [ -e "$scratch" ] || [ -L "$scratch" ] || continue
     rm -f -- "$scratch"
@@ -209,6 +219,27 @@ record_main_presented_rows_locked() {
   DRAIN_TMP=$(mktemp "$STATE/.main-presented-rows.tmp.XXXXXX") || return 1
   cat -- "$MAIN_ROWS_FILE" > "$DRAIN_TMP" || return 1
   write_rows_file_locked "$MAIN_PRESENTED_FILE" "$DRAIN_TMP" || return 1
+  DRAIN_TMP=
+}
+
+# Write the in-memory bound-row set (ACK_COVERED) to a scratch file for awk.
+write_ack_rows_locked() {
+  ACK_ROWS_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
+  [ -z "$ACK_COVERED" ] || printf '%s\n' "$ACK_COVERED" > "$ACK_ROWS_TMP" || return 1
+}
+
+# Remove exactly the sequences listed in <taken-file> from <rows-file>.
+consume_named_rows_locked() { # <rows-file> <taken-file>
+  local rows=$1 taken=$2
+  if [ ! -e "$rows" ] && [ ! -L "$rows" ]; then
+    return 0
+  fi
+  DRAIN_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
+  awk -v taken="$taken" '
+    BEGIN { while ((getline line < taken) > 0) gone[line] = 1 }
+    $1 ~ /^[0-9]+$/ && !($1 in gone) { print $1 }
+  ' "$rows" > "$DRAIN_TMP" || return 1
+  write_rows_file_locked "$rows" "$DRAIN_TMP" || return 1
   DRAIN_TMP=
 }
 
@@ -893,6 +924,7 @@ cleanup() {
   local status=$?
   [ -z "$DRAIN_TMP" ] || rm -f -- "$DRAIN_TMP" 2>/dev/null || true
   [ -z "$DRAIN_VIEW_TMP" ] || rm -f -- "$DRAIN_VIEW_TMP" 2>/dev/null || true
+  [ -z "$ACK_ROWS_TMP" ] || rm -f -- "$ACK_ROWS_TMP" 2>/dev/null || true
   if [ "$DRAIN_LOCK_HELD" = true ]; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   fi
@@ -948,8 +980,16 @@ if [ -n "$ACK_THROUGH" ]; then
     # sequences it consumes. Otherwise the receipt stays pending and every
     # later reconcile scan re-queues the same fingerprint. Attended, a grant
     # names no check row and both scans find nothing.
-    ACK_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-outcome:' "$ELIGIBLE_ROWS_FILE") || exit 1
-    ACK_NOTICE_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-reconcile:' "$ELIGIBLE_ROWS_FILE") || exit 1
+    # Only the granted rows a saved outcome answers are consumed
+    # (bin/fm-wake-grant.sh cover), so only their receipts are retired.
+    # The set is kept in memory, because the lock is dropped below and a
+    # starting drain sweeps this script's scratch files.
+    ACK_COVERED=$(fm_wake_covered_rows_locked "$ELIGIBLE_ROWS_FILE" "$ROW_OUTCOMES_FILE" "$ACK_THROUGH") || exit 1
+    write_ack_rows_locked || exit 1
+    ACK_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-outcome:' "$ACK_ROWS_TMP") || exit 1
+    ACK_NOTICE_FINGERPRINTS=$(inactive_outcome_fingerprints "$ACK_THROUGH" 'inactive-reconcile:' "$ACK_ROWS_TMP") || exit 1
+    rm -f -- "$ACK_ROWS_TMP"
+    ACK_ROWS_TMP=
   else
     if { [ -e "$MAIN_ROWS_FILE" ] || [ -L "$MAIN_ROWS_FILE" ]; } \
       && ! rows_file_valid "$MAIN_ROWS_FILE"; then
@@ -972,14 +1012,26 @@ if [ -n "$ACK_THROUGH" ]; then
   chmod 0600 "$DRAIN_TMP" || exit 1
   if [ "$ACTOR" = branch ]; then
     require_branch_eligible_rows || exit 1
-    # Delete a row only when its sequence is <= cutoff AND it is named in the
-    # extension's eligible snapshot; every other row - including one whose
+    write_ack_rows_locked || exit 1
+    # Delete a row only when its sequence is <= cutoff, it is named in the
+    # extension's eligible snapshot, AND a saved outcome is bound to it
+    # (bin/fm-wake-grant.sh cover); every other row - including one whose
     # sequence is below cutoff but not in the snapshot - is kept untouched.
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" '
-      BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in keep) { print }
+    # A granted row at or below the cutoff with no saved outcome stays queued
+    # and granted, and the acknowledgement names it. The bound set is the one
+    # read above, before the receipts were retired.
+    UNREPORTED_ROWS=$(awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" -v done_rows="$ACK_ROWS_TMP" '
+      BEGIN {
+        while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1
+        while ((getline line < done_rows) > 0) covered[line] = 1
+      }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && $2 <= cutoff && ($2 in keep) && !($2 in covered) { printf "%s%s", sep, $2; sep = " " }
+    ' "$FM_WAKE_QUEUE") || exit 1
+    awk -F '\t' -v seqs="$ACK_ROWS_TMP" '
+      BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) take[line] = 1 }
+      NF < 5 || $2 !~ /^[0-9]+$/ || !($2 in take) { print }
     ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
-    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ELIGIBLE_ROWS_FILE" || {
+    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ACK_ROWS_TMP" || {
       echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
       exit 1
     }
@@ -1029,13 +1081,22 @@ if [ -n "$ACK_THROUGH" ]; then
     rm -f "$STATE/.supervision-handoff-pending" || exit 1
   fi
   if [ "$ACTOR" = branch ]; then
-    consume_actor_rows_locked "$ELIGIBLE_ROWS_FILE" "$ACK_THROUGH" || exit 1
+    consume_named_rows_locked "$ELIGIBLE_ROWS_FILE" "$ACK_ROWS_TMP" || exit 1
+    rm -f -- "$ACK_ROWS_TMP"
+    ACK_ROWS_TMP=
   else
     consume_actor_rows_locked "$MAIN_ROWS_FILE" "$ACK_THROUGH" || exit 1
     consume_actor_rows_locked "$MAIN_PRESENTED_FILE" "$ACK_THROUGH" || exit 1
   fi
+  fm_wake_coverage_prune_locked "$ROW_OUTCOMES_FILE" \
+    || echo "wake drain: the report-to-alert index could not be pruned; its stale lines are dropped on the next acknowledgement" >&2
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
+  if [ -n "$UNREPORTED_ROWS" ]; then
+    printf 'wake drain: row(s) %s have no saved report, so they stay queued: report each with the report surface your instructions name (naming the row when the wake holds several), then run this acknowledgement again\n' \
+      "$UNREPORTED_ROWS" >&2
+    exit 3
+  fi
   if [ "$ACK_REMOVED" -eq 0 ] && [ "$PRESENTED_MAX" -gt "$ACK_THROUGH" ]; then
     # Nothing at or below the cutoff was this actor's to consume, while a
     # presented row above it is still waiting: the caller acknowledged an

@@ -625,6 +625,11 @@ export default function (pi: ExtensionAPI) {
   // never named is never stored or delivered. Null outside a wake prompt and
   // during a heartbeat review, which is not scoped by task.
   let wakeTaskScope: { rows: string[]; tasks: Set<string> } | null = null;
+  // The grant generation of the wake prompt open right now, so a report made
+  // inside it is bound to the granted alerts it answers before the branch may
+  // acknowledge them (bin/fm-wake-grant.sh cover-check and cover). Null
+  // outside a wake prompt, where no alert is granted and a report binds none.
+  let wakeGrantGeneration: string | null = null;
   let mainStreaming = false;
   let shuttingDown = false;
   // Bumps at every session replacement so a stale chain continuation from the
@@ -1253,6 +1258,16 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  async function runGrantCommand(args: string[]): Promise<{ ok: boolean; stdout: string; detail: string }> {
+    const result = await runCommandAsync("bash", [wakeGrantScript, ...args], {
+      cwd: fmRoot,
+      env: { ...scriptEnv, FM_WAKE_QUEUE: `${state}/.wake-queue`, FM_WAKE_QUEUE_LOCK: `${state}/.wake-queue.lock` },
+    });
+    const detail = (result.stderr || "").trim();
+    if (result.status === 0) return { ok: true, stdout: (result.stdout || "").trim(), detail };
+    return { ok: false, stdout: "", detail: detail || `fm-wake-grant.sh exited ${result.status ?? "none"}` };
+  }
+
   function wakeScopeRefusal(task: string): string {
     if (!wakeTaskScope || wakeTaskScope.tasks.has(task)) return "";
     const named = [...wakeTaskScope.tasks].sort().join(", ");
@@ -1280,6 +1295,10 @@ export default function (pi: ExtensionAPI) {
         silent: Type.Optional(Type.Boolean({
           description: "True only for an eligible routine no-change outcome; captain outcomes are never silent, and actions, state changes, or new results stay rendered",
         })),
+        rows: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), {
+          description:
+            "The drain row numbers of the alerts this outcome answers; needed only when the wake holds several alerts. Without it the outcome answers the wake's only alert, or the only alert of this task.",
+        })),
       }),
       execute: async (_toolCallId, params) => {
         const task = String((params as { task: unknown }).task || "").trim();
@@ -1287,6 +1306,15 @@ export default function (pi: ExtensionAPI) {
         const summary = String((params as { summary: unknown }).summary || "").trim();
         const wake = String((params as { wake?: unknown }).wake ?? "").trim();
         const silent = (params as { silent?: unknown }).silent === true;
+        const rowsRaw = (params as { rows?: unknown }).rows;
+        const rows = Array.isArray(rowsRaw) ? rowsRaw.map((row) => String(row)) : [];
+        if (rows.some((row) => !/^[1-9][0-9]*$/.test(row))) {
+          return {
+            content: [{ type: "text", text: "invalid report: rows takes drain row numbers" }],
+            details: undefined,
+            isError: true,
+          };
+        }
         if (!task || !summary || (verdictRaw !== "routine" && verdictRaw !== "captain")) {
           return {
             content: [{ type: "text", text: "invalid report: task, verdict (routine|captain), and summary are required" }],
@@ -1306,6 +1334,7 @@ export default function (pi: ExtensionAPI) {
         if (scopeRefusal) {
           return { content: [{ type: "text", text: scopeRefusal }], details: undefined, isError: true };
         }
+        const grantGeneration = wakeGrantGeneration;
         const appendArgs = ["append", "--task", task, "--verdict", verdict, "--summary", summary, "--silent", String(silent)];
         if (wake) appendArgs.push("--wake", wake);
         // Ownership, the durable append, and the delivery it authorizes are
@@ -1320,6 +1349,16 @@ export default function (pi: ExtensionAPI) {
               isError: true,
             };
           }
+          // Which granted alerts this outcome answers is settled before the
+          // store is touched, so a report that cannot be bound saves nothing.
+          let coverRows: string[] = [];
+          if (grantGeneration !== null) {
+            const checked = await runGrantCommand(["cover-check", grantGeneration, task, ...rows]);
+            if (!checked.ok) {
+              return { content: [{ type: "text", text: checked.detail }], details: undefined, isError: true };
+            }
+            coverRows = checked.stdout.split(/\s+/).filter(Boolean);
+          }
           const appended = await runOutcomeScript(appendArgs);
           if (!appended.ok) {
             return {
@@ -1330,6 +1369,20 @@ export default function (pi: ExtensionAPI) {
           }
           durableReportRevision += 1;
           const seq = Number(appended.stdout);
+          if (grantGeneration !== null && coverRows.length > 0) {
+            const covered = await runGrantCommand(["cover", grantGeneration, appended.stdout, task, ...coverRows]);
+            if (!covered.ok) {
+              await reconcileUnreadOutcomes(toolGeneration);
+              return {
+                content: [{
+                  type: "text",
+                  text: `recorded seq ${appended.stdout}, but it could not be bound to row(s) ${coverRows.join(" ")}, so they stay queued: ${covered.detail}`,
+                }],
+                details: undefined,
+                isError: true,
+              };
+            }
+          }
           if (!Number.isSafeInteger(seq) || seq < 1 || !(await reconcileUnreadOutcomes(toolGeneration))) {
             return {
               content: [{ type: "text", text: `recorded seq ${appended.stdout}, but visible delivery or cursor advancement failed` }],
@@ -1603,11 +1656,16 @@ ${context.command}
         if (scope.corrupted) {
           throw new Error("the unread wake queue could not be read safely");
         }
+        // A claimed check row names no task, so a prompt carrying one is not
+        // scoped by task (only possible in the away posture).
+        const unscopedWake = heartbeat || scope.checkSeqs.length > 0 || scope.heartbeatSeqs.length > 0;
         const grant = await writeEligibleRowsSnapshot(
           state,
           scope.eligibleSeqs,
           wakeGrantScript,
           String(acceptedGeneration),
+          scope.taskBySeq,
+          unscopedWake,
         );
         if (grant === "main-owned") throw new Error("the wake rows are already claimed by main");
         if (grant !== "published") throw new Error("could not record the branch's eligible row snapshot");
@@ -1615,11 +1673,10 @@ ${context.command}
         // the drain; that residual is accepted by the confused-agent-grade boundary.
         const reportRevisionBeforePrompt = durableReportRevision;
         const entryOffset = sessionManager.getEntries().length;
-        // A claimed check row names no task, so a prompt carrying one is not
-        // scoped by task (only possible in the away posture).
-        wakeTaskScope = heartbeat || scope.checkSeqs.length > 0 || scope.heartbeatSeqs.length > 0
+        wakeTaskScope = unscopedWake
           ? null
           : { rows: [...scope.eligibleSeqs], tasks: new Set(scope.eligibleTasks) };
+        wakeGrantGeneration = String(acceptedGeneration);
         // Same residual: archive during snapshot publish or read-back still
         // lets this prompt proceed; the guarded scripts revalidate, and the
         // durable queue keeps every row (bin/fm-lease-lib.sh role-partition).
@@ -1628,6 +1685,7 @@ ${context.command}
           await session.prompt(branchWakePrompt(message, "fm_branch_report", postureTail));
         } finally {
           wakeTaskScope = null;
+          wakeGrantGeneration = null;
         }
         const providerError = settledPromptProviderError(sessionManager, entryOffset);
         if (providerError) {
