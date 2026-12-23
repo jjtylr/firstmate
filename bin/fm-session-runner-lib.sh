@@ -3475,6 +3475,15 @@ fm_session_runner_review() {
     fi
     [ -z "$rattempt" ] || rattempts=("$rattempt")
   fi
+  # A reviewer that is not independent of the build reviews nothing for it,
+  # alone or in one list with others.
+  for r in "${rattempts[@]}"; do
+    out=$(jq -r --arg a "$r" '[.[] | select(.attempt == $a)] | last | select(.link == "not-independent") | .why // "not independent"' <<< "$rview")
+    if [ -n "$out" ]; then
+      echo "error: review $r is not independent of $id ($out), so its findings cannot be handed over as a review; launch a review on a distinct reviewer" >&2
+      return 1
+    fi
+  done
   if [ -n "$rjson" ] && [ "$(jq -r .link <<< "$rjson")" != proven ]; then
     if out=$(_fm_rp_relink "$state" "$data" "$rjson" "$(fm_meta_get "$meta" pr)") \
       && fm_review_link_append "$state" "$data" "$rattempt" "$out" relinked >/dev/null; then

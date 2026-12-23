@@ -3304,6 +3304,14 @@ test_partial_critical_is_checked() {
       expect_code 1 "$rc" "'$variant' (reviewer $reviewer): the merge waits for the fix check"
     done
   done
+  # The installed checker is given the partial critical finding itself, in its prompt.
+  case_dir=$(FIX_FINDINGS='- partial: critical: the retry still double-counts a piece' fix_case partial-crit-prompt conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'the check of the partial critical finding did not run'
+  assert_contains "$(cat "$case_dir/prompt.1")" '- R2.1: partial: the retry still double-counts a piece' 'the checker is asked about the partial critical finding'
+  assert_contains "$(cat "$case_dir/prompt.1")" 'R2.1: FIXED' 'and must answer for it by its id'
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "its pass opens the merge: $(cat "$case_dir/merge.err")"
   # A plain partial line is still critical only when round one had a critical
   # finding and the home can check it.
   case_dir=$(FIX_FINDINGS='- partial: the retry test is still missing' fix_case partial-plain conversation)
@@ -3465,6 +3473,57 @@ test_a_required_review_widens_the_check() {
   assert_no_grep '^demoted=' "$case_dir/state/task-x1.fix-check" 'a proven pass whose scope widened is not demoted'
   grep -qx 'state=error' "$case_dir/state/task-x1.fix-check" || fail 'the version before is not held'
   pass "a review of the build asked for besides the round widens the correction check: the check waits for it, an earlier pass stops counting, and the merge stays closed"
+}
+
+# The new paths together keep what was stricter before: one list refuses a
+# reviewer that is not independent; a stopped build stays stopped when a
+# widening review is open, and its escalation is not sent again; the light
+# level still refuses a second round handed over as one list.
+test_new_paths_keep_stops_levels_and_gates() {
+  local case_dir out rc
+  # One list holding a review by the build's own maker.
+  case_dir=$(review_link_case gates-not-independent)
+  review_round_line "$case_dir" rev-1@s1 1
+  jq -cn --arg head "$(cat "$case_dir/github-head")" '
+    {v: 1, at: 1, attempt: "rev-2@s1", kind: "review", reviewer: {task: "rev-2", harness: "claude", model: "claude-sonnet-5-5"},
+     builder: "task-x1", candidates: ["task-x1"], spec: null, pr: "https://github.com/example/repo/pull/301",
+     head: $head, round: 1, link: "not-independent", why: "the reviewer runs claude-sonnet-5-5, from anthropic", instructed: true}' \
+    >> "$case_dir/home/data/review-links.jsonl"
+  printf '%s\n' '- a log line is noisy' > "$case_dir/findings.md"
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 --review rev-2 2>&1) && fail "one list took a review that is not independent: $out"
+  assert_contains "$out" 'review rev-2@s1 is not independent of task-x1' 'the list refuses it, naming it'
+  [ ! -e "$case_dir/home/data/task-x1/review-1.md" ] || fail 'the refused list wrote a round'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'and the merge stays closed'
+
+  # A stopped build with a widening review open: still stopped, asked once.
+  case_dir=$(fix_case gates-stopped conversation "$FIX_FAIL" "$FIX_FAIL")
+  board_ask_stub "$case_dir"
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'stopped: the first failed check is not an error'
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail 'stopped: the second failed check is not an error'
+  fix_review_line "$case_dir" rev-9@s1
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "stopped: a stopped build took a check: $out"
+  assert_contains "$out" 'stopped after its second failed fix check' 'stopped: the stop wins over the widening'
+  assert_equals 1 "$(grep -c . "$case_dir/board.asked")" 'stopped: the escalation is not sent again'
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-9 2>&1) && fail "stopped: a stopped build took another round: $out"
+  assert_absent "$case_dir/home/data/task-x1/review-3.md" 'stopped: no round is handed over past the stop'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" 'stopped: the merge stays closed'
+
+  # The light level: a second round is refused even as one list.
+  case_dir=$(review_link_case gates-light)
+  printf 'spec=acme/widgets#42\n' >> "$case_dir/state/task-x1.meta"
+  jq -n '{v: 1, order: {}, moves: [{id: "l", kind: "level", spec: "acme/widgets#42", project: "acme/widgets", state: "received", seq: 1, value: "light"}]}' > "$case_dir/state/moves.json"
+  review_round_line "$case_dir" rev-1@s1 1
+  printf '%s\n' '- a log line is noisy' > "$case_dir/findings.md"
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-1 >/dev/null 2>&1 || fail 'light: round one was not taken'
+  review_round_line "$case_dir" rev-2@s1 2
+  review_round_line "$case_dir" rev-3@s1 2
+  out=$(fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --review rev-2 --review rev-3 2>&1) && fail "light: a second round was taken as one list: $out"
+  assert_contains "$out" 'light' 'light: the level refuses it'
+  pass "one list refuses a reviewer that is not independent, a stop outlasts a widening review and is asked once, and the light level refuses a second round given as one list"
 }
 
 # The two-failed-checks replay: the second failure stops the build and asks
@@ -6974,6 +7033,7 @@ test_partial_critical_is_checked
 test_fix_check_once_per_head
 test_new_scope_widens_the_check
 test_a_required_review_widens_the_check
+test_new_paths_keep_stops_levels_and_gates
 test_two_failures_escalate_once
 test_one_list_per_round
 test_merge_shows_fixed_accepted_or_blocked
