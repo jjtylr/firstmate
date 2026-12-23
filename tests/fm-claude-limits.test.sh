@@ -1729,6 +1729,45 @@ test_the_documented_bridge_contract_is_the_published_record() {
   pass "the Bridge contract in docs/configuration.md lists exactly the fields and evidence classes the record publishes"
 }
 
+# shape <record-json>: every path in the record, with array positions folded.
+shape() { jq -r '[paths | map(if type == "number" then "[]" else . end) | join(".")] | unique[]' <<< "$1"; }
+
+test_the_example_records_for_the_bridge_match_what_each_version_writes() {
+  local ex="$ROOT/docs/examples/claude-limits" record t
+  for f in old temporary standing unsupported; do
+    [ -s "$ex/$f.json" ] || fail "the $f example record is supplied"
+    assert_contains "$(cat "$ROOT/docs/configuration.md")" "(examples/claude-limits/$f.json)" "the Bridge contract links the $f example"
+    case "$(cat "$ex/$f.json")" in *op://* | */Users/* | */var/* | */tmp/*) fail "the $f example names only neutral accounts" ;; esac
+  done
+  # Each new example has exactly the shape a tick of this version writes.
+  new_home example-shape
+  exception "$(iso $((NOW - 3600)))" "$(iso $((NOW + 3600)))" 1 no
+  reading "$A" 8 "$LATER"
+  reading "$B" 30 "$SOON"
+  tick "$NOW" || fail "the tick should run"
+  record=$(cat "$H/state/claude-limits.json")
+  assert_equals "$(shape "$record")" "$(shape "$(cat "$ex/temporary.json")")" "the temporary example has the shape this version writes"
+  t=$(jq -rn '"2026-12-29T19:31:00Z" | fromdateiso8601')
+  assert_equals "$(jq -c '.rule | {kind, holds, line, key}' "$ex/standing.json")" '{"kind":"standing","holds":true,"line":15,"key":"standing:15"}' "the standing example is under the standing rule"
+  # The old example is the older code's own record, read by the older reader.
+  old_root
+  assert_equals false "$(jq 'has("version") or has("rule")' "$ex/old.json")" "the old example has no published fields"
+  assert_equals "$(jq -r '.accounts[0] | keys | sort | join(",")' "$ex/old.json")" "account,eligible,error,read_at,remaining,resetsAt" "and the older reading fields only"
+  # What the Bridge makes of each, by its contract, a minute after the last write.
+  assert_equals old "$(bridge_picked "$(cat "$ex/old.json")" $((t + 60)) claude-one)" "an old record is judged by nothing"
+  assert_equals unsupported "$(bridge_picked "$(cat "$ex/unsupported.json")" $((t + 60)) claude-one)" "a version 2 record is unreadable"
+  assert_equals room "$(bridge_picked "$(cat "$ex/temporary.json")" $(jq -rn '"2026-12-29T19:29:00Z" | fromdateiso8601') claude-one)" "under the dated rule 8% holds nothing"
+  assert_equals low "$(bridge_picked "$(cat "$ex/temporary.json")" $(jq -rn '"2026-12-29T19:30:00Z" | fromdateiso8601') claude-one)" "at its end the same record holds 8%"
+  assert_equals low "$(bridge_picked "$(cat "$ex/standing.json")" $((t + 60)) claude-one)" "and the standing record holds it"
+  assert_equals unknown "$(bridge_picked "$(cat "$ex/standing.json")" $((t + 1801)) claude-one)" "until its reading is over 30 minutes old"
+  mkdir -p "$TMP_ROOT/old-example/state" "$TMP_ROOT/old-example/config"
+  cp "$ex/old.json" "$TMP_ROOT/old-example/state/claude-limits.json"
+  printf '/home/builder/claude-one\n/home/builder/claude-two\n' > "$TMP_ROOT/old-example/config/claude-accounts"
+  assert_equals "$(printf 'low 2027-01-02T08:00:00Z\n8 2027-01-02T08:00:00Z')" "$(old_read "$TMP_ROOT/old-example" $((t + 60)) unset /home/builder/claude-one)" \
+    "the older reader reads the old example as it wrote it"
+  pass "the old, new and unsupported example records are supplied beside the contract and match what each version writes"
+}
+
 test_an_older_reader_reads_a_new_record_unchanged() {
   local old="$TMP_ROOT/old-reader.sh" scenario t new_answer old_answer stripped line
   git -C "$ROOT" show ddcb2bdd:bin/fm-claude-limits-lib.sh > "$old" || fail "the older reader should be in the history"
@@ -2146,6 +2185,7 @@ test_each_evidence_class_is_told_apart_from_zero
 test_a_tick_publishes_every_evidence_class_and_only_safe_ids
 test_the_documented_bridge_contract_is_the_published_record
 test_an_older_reader_reads_a_new_record_unchanged
+test_the_example_records_for_the_bridge_match_what_each_version_writes
 test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end
 test_the_rollout_rule_ends_on_29_december_at_19_30_utc
 test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry

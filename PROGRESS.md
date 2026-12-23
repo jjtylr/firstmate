@@ -188,7 +188,7 @@ Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pas
 - [x] R1.11. Quick check, item 2: The evidence fixtures prove helper classification, but not that the tick publishes each non-fresh class correctly or that the Bridge treats each as unknown rather than zero.
 - [x] R1.12. Quick check, item 2: The `op://` check uses a fixture without such a reference in its readings. It does not prove that the Bridge fields exclude arbitrary paths, credential references, or executable policy.
 - [x] R1.13. Quick check, item 2: The test does not verify that the single documented Bridge contract matches the published record and its semantics.
-- [ ] R1.14. Quick check, item 2: The test does not prove that old, new, and unsupported-version example records were supplied to the Ripplez builder.
+- [x] R1.14. Quick check, item 2: The test does not prove that old, new, and unsupported-version example records were supplied to the Ripplez builder.
 
 ## Sessions
 

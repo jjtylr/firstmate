@@ -3221,6 +3221,13 @@ The rule in force at a time `t` comes from the record alone, so the Bridge switc
 
 A record written before a dated rule's `from` therefore already carries that rule in `rule.next`, and a record written under it carries the standing rule in `rule.next`.
 The home writes no record ahead of a boundary on purpose: no quota is read for it.
+
+Example records, written by real ticks for two neutral accounts and kept beside this guide for the Bridge's builder:
+
+- [old](examples/claude-limits/old.json): written by the code before dated rules, with no `version`, so its threshold is unknown.
+- [temporary](examples/claude-limits/temporary.json): written at 19:00 UTC on 29 December 2026 under a dated rule (`line=1`, `holds=no`) that ends at 19:30 UTC.
+- [standing](examples/claude-limits/standing.json): written at 19:31 UTC the same day, after that rule ended, with both accounts under 15%.
+- [unsupported](examples/claude-limits/unsupported.json): a `version: 2` record, which the Bridge shows as unreadable.
 A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
 `fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 
