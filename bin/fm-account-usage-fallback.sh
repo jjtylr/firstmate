@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # fm-account-usage-fallback.sh - refresh a 1Password token account's usage
-# reading with one tiny request, only when no session has reported it lately.
+# reading with one tiny request at dispatch, unless one was read live lately.
 #
 # Usage: fm-account-usage-fallback.sh <op://ref>
 #
 # Run by the dispatch quota read (bin/fm-account-quota-lib.sh) for each op://
 # entry of config/claude-accounts just before it reads that account's snapshot;
 # nothing runs it on a timer. It reads only when all of these hold:
-#   - the account's newest reading, merged from the latest record and any newer
-#     captures (fm-account-usage-lib.sh), is older than 30 minutes or absent;
+#   - no live vendor read that carried the weekly window was recorded for this
+#     account in the last 10 minutes. Captures from sessions never skip the
+#     read, because a session's first line can be a cached one and only a live
+#     read settles the number (fm-account-usage-lib.sh's merge rule);
 #   - no read for this account was attempted in the last 10 minutes, counting
 #     failed attempts, so dispatches never spend more than one request per
 #     account per 10 minutes;
@@ -19,16 +21,25 @@
 # The read is bin/fm-claude-token-launch.sh's `limits` mode, which owns the
 # token fetch and the request, bounded by FM_ACCOUNT_USAGE_FALLBACK_SECONDS
 # (default 25). Its windows are recorded through bin/fm-account-usage-capture.sh
-# as session `fm-fallback-<account slug>` under the op:// label, then the
-# collector runs once so the account's snapshot carries the reading at once.
+# as session `fm-fallback-<account slug>` under the op:// label, marked as a
+# live vendor response so each window counts as newly changed even when it
+# repeats an earlier read, then the collector runs once so the account's
+# snapshot carries the reading at once. A reply without the weekly window is
+# still recorded for what it carried, then reported as failed. A read counts
+# (`read`, and `fresh` after it) only once latest.json and the snapshot carry it
+# for this exact account (is_fresh below); until then a retry inside the 10
+# minutes is `limited`.
 #
 # Files, in <capture folder>/fallback/: <slug>.lock (the lock directory) and
 # <slug>.last (the epoch of the last attempt).
 #
-# Prints one word: `fresh` (a recent reading exists), `limited` (an attempt ran
+# Prints one word: `fresh` (a live read with the weekly window was recorded
+# within 10 minutes and the snapshot carries it), `limited` (an attempt ran
 # within 10 minutes), `busy` (the lock stayed held), or `read` (a new reading
-# was recorded), and exits 0; a failed read prints `failed: <reason>` and exits
-# 1. The reason never carries the token. Exits 2 on a bad argument.
+# reached the snapshot), and exits 0. A failed read prints `failed: <reason>`,
+# and a reading recorded that the snapshot does not carry yet, for example
+# because another collector run held its lock, prints `unconfirmed: <reason>`;
+# both exit 1. The reason never carries the token. Exits 2 on a bad argument.
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
@@ -37,7 +48,6 @@ SCRIPT_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 
-FRESH_SECONDS=1800
 MIN_INTERVAL_SECONDS=600
 LOCK_STALE_SECONDS=120
 
@@ -64,13 +74,20 @@ file_mtime() {
   stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null
 }
 
-is_fresh() { # -> 0 when the account's newest reading is under FRESH_SECONDS old
-  local now newest
-  now=$(date +%s)
-  newest=$(fm_account_usage_merge "$dir" "$now" 2>/dev/null |
-    jq -r --arg a "$ref" '[(.accounts[$a] // {})[] | .captured_at] | max // 0' 2>/dev/null)
-  case "$newest" in '' | *[!0-9]*) return 1 ;; esac
-  [ $((now - newest)) -lt "$FRESH_SECONDS" ]
+# is_fresh -> 0 when this exact account's live read with the weekly window was
+# recorded within MIN_INTERVAL_SECONDS and the snapshot dispatch reads carries
+# it: latest.json keeps that reading or a newer change for this account, and the
+# snapshot names this account and shows latest.json's weekly number. Two
+# references can shorten to one file name, so each file's own account is checked.
+is_fresh() {
+  jq -e -n --arg a "$ref" --argjson now "$(date +%s)" --argjson within "$MIN_INTERVAL_SECONDS" \
+    --slurpfile c "$dir/captures/fm-fallback-$slug.json" --slurpfile l "$dir/latest.json" \
+    --slurpfile s "$dir/snapshots/$slug.json" '
+    ($c[0] | select(.account == $a) | .rate_limits.seven_day.changed_at | numbers) as $t
+    | ($l[0].accounts[$a].seven_day // {}) as $k
+    | $now - $t < $within and (($k.changed_at | numbers) >= $t) and $s[0].account == $a
+      and ([$s[0].providers[]?.windows[]? | select(.id == "seven_day") | .percentUsed] == [$k.used])' \
+    >/dev/null 2>&1
 }
 
 take_lock() {
@@ -123,9 +140,14 @@ rm -f "$err"
 
 session="fm-fallback-$slug"
 jq -cn --arg s "$session" --argjson w "$limits" '{session_id: $s, rate_limits: $w}' |
-  FM_CLAUDE_ACCOUNT=$ref "$SCRIPT_DIR/fm-account-usage-capture.sh"
+  FM_CLAUDE_ACCOUNT=$ref FM_ACCOUNT_USAGE_VENDOR_READ=1 "$SCRIPT_DIR/fm-account-usage-capture.sh"
 jq -e --argjson now "$now" '.captured_at >= $now' "$dir/captures/$session.json" >/dev/null 2>&1 ||
   { printf 'failed: the reading could not be recorded\n'; exit 1; }
 "$SCRIPT_DIR/fm-account-usage-collect.sh" run >/dev/null 2>&1 ||
   { printf 'failed: the collector did not run\n'; exit 1; }
+jq -e '.seven_day' >/dev/null 2>&1 <<<"$limits" ||
+  { printf 'failed: the response carried no weekly usage limit\n'; exit 1; }
+# The collector exits quietly when another run holds its lock, and that run may
+# have merged before this reading was written.
+is_fresh || { printf 'unconfirmed: the usage snapshot does not carry the live reading yet\n'; exit 1; }
 echo read

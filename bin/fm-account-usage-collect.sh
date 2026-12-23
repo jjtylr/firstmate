@@ -11,8 +11,8 @@
 #
 # `run` reads <folder>/captures/*.json (written by fm-account-usage-capture.sh)
 # and the previous <folder>/latest.json, merges them under
-# fm-account-usage-lib.sh's merge rule (newest reading per account and window,
-# expired windows dropped), then:
+# fm-account-usage-lib.sh's merge rule (the most recently changed reading per
+# account and window, expired windows dropped), then:
 #   - appends one line to <folder>/history.jsonl for each account window whose
 #     used percent or reset time changed:
 #     {"at":<epoch>,"account":"...","window":"five_hour","used":N,

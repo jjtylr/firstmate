@@ -148,6 +148,7 @@
 #     reason: <why the status is not clear, or the fact that settled a clear one>
 #     preferred_provider: <family and preference or fallback decision, when applied>
 #     candidate: <harness>:<model> provider=.. [account=<entry>] scope=.. remaining=..% spendPriority=.. runway=.. -> eligible | eligible, unranked: <reason> | not eligible: <reason>
+#        (a declared account whose number was not checked live adds "; uncertainty: <why>" without changing its verdict)
 #        (with the shared-quota opt-out: <harness>:<model> provider=.. -> eligible (quota ranking off: home declares a single shared quota))
 #     profile: --harness <h> [--model <m>] [--effort <e>] [--account <entry>]     (status clear only)
 #        (--account only when the chosen runner declares an account list; pass it to fm-spawn.sh)
@@ -640,7 +641,10 @@ RESOLVE_DEFS_JQ='
   def expand($c):
     if ($accts[0][$c.harness] // null) != null then ($accts[0][$c.harness].entries[] | $c + {account: .account})
     else $c end;
-  def evaluate_all($use): [$use[] | expand(.) | evaluate(.)];
+  # A declared account read without a live check keeps its verdict and carries
+  # the reason, so the uncertainty is shown but never refuses a dispatch.
+  def evaluate_all($use): [$use[] | expand(.) | evaluate(.)
+    | (entry_of(.profile).uncertain // null) as $u | if $u then . + {uncertain: $u} else . end];
   # A rule floor on a provider whose runner declares accounts holds when any
   # declared account clears it, is below when every one is, and is unverifiable
   # otherwise; any other provider is judged on the one snapshot.
@@ -710,7 +714,8 @@ render_text() {
       + (if .profile.account then "  account=\(.profile.account | flat)" else "" end)
       + (if .scope then "  scope=\(.scope | flat)  remaining=\(show(.pct))%  spendPriority=\(show(.spendPriority))  runway=\(show(.runway))" else "" end)
       + (if (.bounds // [] | length) > 1 then "  bounds=" + ([.bounds[] | "\(.scope | flat):\(show(.pct))%/\((.runway // .status) | flat)"] | join(",")) else "" end)
-      + "  -> " + (if .unranked then "eligible, unranked: \(.reason | flat): disclosed uncertainty" elif .sq then "eligible (quota ranking off: home declares a single shared quota)" elif .eligible then "eligible" else "not eligible: \(.reason | flat)" end)),
+      + "  -> " + (if .unranked then "eligible, unranked: \(.reason | flat): disclosed uncertainty" elif .sq then "eligible (quota ranking off: home declares a single shared quota)" elif .eligible then "eligible" else "not eligible: \(.reason | flat)" end)
+      + (if .uncertain then "; uncertainty: \(.uncertain | flat)" else "" end)),
   (if .chosen then "  profile: --harness \(.chosen.profile.harness | shell_arg)"
       + (if .chosen.profile.model then " --model \(.chosen.profile.model | shell_arg)" else "" end)
       + (if .chosen.profile.effort then " --effort \(.chosen.profile.effort | shell_arg)" else "" end)
