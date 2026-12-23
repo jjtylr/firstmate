@@ -54,7 +54,8 @@ fm_teardown_bulk_candidates() {
         -o -name dist -o -name 'dist-*' \
         -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o -name .uv-cache \) -print0 -prune
   else
-    # A task folder has no Git proof, so anything named as a backup stays.
+    # A task folder has no Git proof, so anything named as a backup stays;
+    # fm_teardown_bulk_generated also keeps a candidate holding one.
     find -P . -xdev \( -iname .git -o -iname '*backup*' \) -prune -o \
       \( -type d \( -name target -o -name 'target-*' -o -name '*.xcresult' -o -name DerivedData \
         -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o -name .uv-cache \
@@ -117,7 +118,13 @@ fm_teardown_bulk_generated() {
       ;;
   esac
   if [ -d "$path" ]; then
-    nested=$(find -P "$path" -xdev -iname .git -print -prune) || return 2
+    if [ "$kind" = task ]; then
+      # A task folder has no Git proof, so a backup anywhere inside keeps the
+      # whole candidate, even when the walk pruned the candidate from above.
+      nested=$(find -P "$path" -xdev \( -iname .git -o -iname '*backup*' \) -print -prune) || return 2
+    else
+      nested=$(find -P "$path" -xdev -iname .git -print -prune) || return 2
+    fi
     [ -z "$nested" ] || return 1
   fi
 }
