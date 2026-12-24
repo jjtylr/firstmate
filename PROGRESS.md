@@ -21,7 +21,7 @@ Nothing is pushed to those branches.
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
 The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
-Last good commit: the session 5 commit "Show each finding Fixed, Accepted or Blocked at the merge check" (item 3 and gaps G1-G6); item 2 at 6e28d08d; item 1 at 3c178d22.
+Last good commit: 78241e00 (item 3 and gaps G1-G6); item 2 at 6e28d08d; item 1 at 3c178d22.
 
 ## Quick-check gaps
 
