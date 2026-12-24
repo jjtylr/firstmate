@@ -16,6 +16,10 @@ H1=$(rr_sha head-one)
 H2=$(rr_sha head-two)
 RR_URL7=https://github.com/acme/widgets/pull/7
 
+# The seam "the PR 139 test at lines 769-781" and the hard limits for an
+# unrouted repository and a head that is not current start the reviewer
+# through the real bin/fm-spawn.sh, in tests/fm-review-request-replay.test.sh.
+
 # Failure case: lost wake or request buried in a working update.
 test_row1_lost_wake_buried_update() {
   local key
@@ -785,21 +789,6 @@ test_seam_show_live_head() {
   pass "show: a verdict only for the mark on the live head, from one whole record read"
 }
 
-# Seam "the PR 139 test at lines 769-781": a request-naming start after the
-# route file is removed is refused (that test asserted it succeeds).
-test_route_removed_keyed_start_refused() {
-  local key
-  key=$(rr_test_key 7 "$H1")
-  rr_world route-removed
-  rr_task t1 7 "$H1"
-  rr_scan
-  rr_rev claim "$key" j1 >/dev/null || fail "route removed: setup claim refused"
-  rm -f "$MAIN/config/review-route"
-  rr_admit j1 "$(rr_dead_pid)" --key "$key" >/dev/null 2>&1 && fail "route removed: the start naming the request must be refused"
-  assert_equals 0 "$(rr_receipts "$key")" "route removed: nothing started"
-  pass "route removed: a start naming a claimed request is refused"
-}
-
 # Hard limit: one reviewer per change.
 test_limit_one_reviewer_per_change() {
   local key p1 p2 n
@@ -842,40 +831,6 @@ test_limit_only_mark_clears() {
   rr_scan
   assert_equals 0 "$(rr_inbox_count req ": marked since")" "only mark: a passed guard without the mark sends no verdict"
   pass "only the review mark from the route's login on the head gives a verdict"
-}
-
-# Hard limit: no start for a repository or route the configuration does not name.
-test_limit_unrouted_repo_refused() {
-  local key
-  key=$(rr_test_key 7 "$H1")
-  rr_world unrouted
-  rr_task t1 7 "$H1"
-  rr_scan
-  rr_rev claim "$key" j1 >/dev/null || fail "unrouted: setup claim refused"
-  printf 'deliver on\nroute requester=req reviewer=rev repo=github.com/acme/other review=%s guard=%s login=%s\n' \
-    "$RR_KIND" "$RR_GUARD" "$RR_LOGIN" > "$MAIN/config/review-route"
-  rr_admit j1 "$(rr_dead_pid)" --key "$key" >/dev/null 2>&1 && fail "unrouted: a start for an unrouted repository must be refused"
-  rr_world unrouted-home
-  rr_task t1 7 "$H1"
-  rr_scan
-  rr_env FM_HOME="$REQ" bash "$RR_CODE/bin/fm-review-request.sh" claim "$key" j1 >/dev/null 2>&1 \
-    && fail "unrouted: a home that is not the route's reviewer must not claim"
-  assert_equals 0 "$(rr_receipts "$key")" "unrouted: nothing started"
-  pass "a start for a repository or a home the route does not name is refused"
-}
-
-# Hard limit: no start for a commit that is not the pull request's current head.
-test_limit_not_current_head_refused() {
-  local key
-  key=$(rr_test_key 7 "$H1")
-  rr_world not-current
-  rr_task t1 7 "$H1"
-  rr_scan
-  rr_rev claim "$key" j1 >/dev/null || fail "not current: setup claim refused"
-  rr_pr 7 "$H3" fm/t1
-  rr_admit j1 "$(rr_dead_pid)" --key "$key" >/dev/null 2>&1 && fail "not current: a start for a head that is not current must be refused"
-  assert_equals 0 "$(rr_receipts "$key")" "not current: nothing started"
-  pass "a start for a commit that is not the current head is refused"
 }
 
 # The shared view: both mates see the same head, owner, timestamps and next action.
@@ -928,10 +883,7 @@ else
     test_seam_route_refuses_keyed_start \
     test_seam_head_reread_at_launch \
     test_seam_show_live_head \
-    test_route_removed_keyed_start_refused \
     test_limit_one_reviewer_per_change \
     test_limit_only_mark_clears \
-    test_limit_unrouted_repo_refused \
-    test_limit_not_current_head_refused \
     test_shared_view_same_for_both
 fi

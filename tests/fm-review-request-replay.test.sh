@@ -1,17 +1,10 @@
 #!/usr/bin/env bash
 # tests/fm-review-request-replay.test.sh - the failure table of
-# jjtylr/ripplez#1329 replayed end to end through the real delivery
-# (bin/fm-send.sh into the reviewing mate's inbox), the real claim and the
-# real reviewer start (bin/fm-spawn.sh in the reviewing mate's home, with a
-# fake terminal and a fake forge), then the report figures, the delivery off
-# switch and a rollback to the version before.
-#
-# Each replayed row prints its elapsed seconds, its reviewer starts (launch
-# receipts that recorded an endpoint, one per job) and its final phase.
-# FM_REVIEW_REQUEST_CODE_ROOT runs the cases against another version's copy.
-# FM_REVIEW_REQUEST_PREV_ROOT names an extracted copy of the version before
-# (default: the merge base with origin/main, extracted with git archive); the
-# rollback case fails when neither is available.
+# jjtylr/ripplez#1329 replayed through the real bin/fm-send.sh delivery, the
+# real claim and the real bin/fm-spawn.sh start (fake terminal, fake forge);
+# each row prints its elapsed seconds, reviewer starts and final phase. Then
+# the report, the delivery switch and a rollback to the version before
+# (FM_REVIEW_REQUEST_PREV_ROOT, default: the merge base with origin/main).
 set -u
 
 # shellcheck source=tests/review-request-fixtures.sh
@@ -309,6 +302,59 @@ test_replay_row_8() {
   pass "replay row 8: a forged mark, builder text and a forged record start and clear nothing"
 }
 
+# rr_start_refused <job> <key> <label> <reason>: the start naming <key> is
+# refused for <reason> and nothing started (a version without admission
+# starts it, which fails here for that reason).
+rr_start_refused() {
+  local out
+  out=$(rr_refused "$1" "$2" "" "$3")
+  assert_contains "$out" "$4" "$3: the refusal names its reason"
+  assert_equals 0 "$(rr_starts "$2")" "$3: no reviewer started"
+}
+
+# Seam "the PR 139 test at lines 769-781": with the route file removed, a
+# start naming a claimed request is refused (that test asserted it succeeds).
+test_route_removed_keyed_start_refused() {
+  local key
+  rr_replay_world route-removed
+  rr_task t1 7 "$H1"
+  key=$(rr_test_key 7 "$H1")
+  rr_scan
+  rr_rev claim "$key" j1 >/dev/null 2>&1 || true  # a version without claims still reaches the start
+  rm -f "$MAIN/config/review-route"
+  rr_start_refused j1 "$key" "route removed" "the route file read missing"
+  pass "route removed: a start naming a claimed request is refused"
+}
+
+# Hard limit: no start for a repository the route file does not name.
+test_limit_unrouted_repo_refused() {
+  local key
+  rr_replay_world unrouted
+  rr_task t1 7 "$H1"
+  key=$(rr_test_key 7 "$H1")
+  rr_scan
+  rr_rev claim "$key" j1 >/dev/null 2>&1 || true
+  printf 'deliver on\nroute requester=req reviewer=rev repo=github.com/acme/other review=%s guard=%s login=%s\n' \
+    "$RR_KIND" "$RR_GUARD" "$RR_LOGIN" > "$MAIN/config/review-route"
+  rr_start_refused j1 "$key" "unrouted" "no route names $RR_REPO"
+  rr_env FM_HOME="$REQ" bash "$RR_CODE/bin/fm-review-request.sh" claim "$key" j2 >/dev/null 2>&1 \
+    && fail "unrouted: a home that is not the route's reviewer must not claim"
+  pass "a start for a repository the route does not name is refused, and only the route's reviewer claims"
+}
+
+# Hard limit: no start for a commit that is not the pull request's current head.
+test_limit_not_current_head_refused() {
+  local key
+  rr_replay_world not-current
+  rr_task t1 7 "$H1"
+  key=$(rr_test_key 7 "$H1")
+  rr_scan
+  rr_rev claim "$key" j1 >/dev/null 2>&1 || true
+  rr_pr 7 "$H2" fm/t1
+  rr_start_refused j1 "$key" "not current" "refused"
+  pass "a start for a commit that is not the current head is refused"
+}
+
 # The report: the newest ten delivered requests, their time from found to the
 # first reviewer start, the unclaimed ones and the duplicate starts.
 test_report_figures() {
@@ -449,5 +495,6 @@ else
   fm_test_run \
     test_replay_row_1 test_replay_row_2 test_replay_row_3 test_replay_row_4 \
     test_replay_row_5 test_replay_row_6 test_replay_row_7 test_replay_row_8 \
+    test_route_removed_keyed_start_refused test_limit_unrouted_repo_refused test_limit_not_current_head_refused \
     test_report_figures test_disable_keeps_requests test_rollback_reads_records
 fi
