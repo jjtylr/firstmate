@@ -195,6 +195,16 @@ Test: `tests/fm-review-request-replay.test.sh`: `test_replay_row_1` to `test_rep
 
 Risk: data
 
+### Limits confirmed by the spec's architect (ruling 42615)
+
+- Kept from PR 139 is only the outside shape: the command name, the route-line format, the request key and the `Review request:` brief line.
+  No code, file, hunk or test of PR 139 is used; every test is written fresh from the body's failure cases and its "Restart from main" table.
+- The body wins where the shape and the body differ: the key is repository, pull request, full commit and review kind only; the route is saved in the request as a field, never in the key, and the spawn gate looks a claim up by that key, never by route.
+  Where PR 139's key or route format holds anything else, or accepts two routes for one repository, this build follows the body and the test shows the difference.
+- For each row the PR records where it fails (main or `dd57eba8`) and which assertion fails there.
+  On main a failure that is only a missing command or a setup error proves nothing about the row, so each test's setup must run on main (it builds the home with plain files) and its row assertion is what fails; where the behaviour exists at `dd57eba8`, the row must fail there for its own reason.
+  The case at that PR's test lines 769-781 is a row with the opposite result.
+
 ### How each test shows it fails before this build
 
 Each test file takes `FM_REVIEW_REQUEST_CODE_ROOT` (default: this checkout) as the code under test.
