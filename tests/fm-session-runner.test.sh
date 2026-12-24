@@ -1227,7 +1227,7 @@ EOF
   assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'Area: uploads' "with the spec's Area"
   assert_contains "$(cat "$FM_TEST_GH_CALLS")" "Spec: $SPEC_URL" 'and its link'
   assert_contains "$(cat "$DATA/w1/review-1.md")" '- Filed: https://github.com/acme/widgets/issues/101 the progress bar flickers' 'the review records what it filed'
-  [ ! -e "$STATE/w1.fix-check-one" ] || fail 'a review not handed over as one for what cannot be undone asked for a fix check'
+  ! fm_fix_check_due "$STATE" w1 || fail 'a review not handed over as one for what cannot be undone asked for a fix check'
   FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
   assert_equals relaunched "$(run_task $((T0 + 3 * HOUR)))" 'a fresh session starts for the fixes'
   assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'its note points at the findings'
@@ -1323,6 +1323,16 @@ test_fix_check_of_what_cannot_be_undone() {
   assert_equals stopped "$(rec outcome)" 'a failed fix check stops the run'
   assert_contains "$(wakes)" 'F1.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run; a resumed piece still counts twice)' 'and says what is not fixed'
   assert_equals stopped "$(run_task $((T0 + 6 * HOUR + 120)))" 'no pass finishes it or starts another session'
+  # A record from when a failure went back once, with nothing pushed since,
+  # stops too, without another reviewer.
+  reviewed
+  printf -- '- [ ] F1.1. an old open finding (not fixed: still open)\n' > "$DATA/w1/fix-check-1.md"
+  fm_fix_check_set "$STATE" w1 state=fail fails=1 "fail_head=$(git -C "$WORKTREE" rev-parse fm/w1)"
+  : > "$FM_TEST_PI_CALLS"
+  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 6 * HOUR + 60)) >/dev/null
+  wait_fix_state stopped
+  assert_equals '' "$(cat "$FM_TEST_PI_CALLS")" 'an unchanged failed head starts no reviewer'
+  assert_contains "$(wakes)" 'F1.1. an old open finding' 'and its open finding is told'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass 'the critical fixes of what cannot be undone get one fix check before the run finishes, and a failure stops it'
 }
@@ -1637,6 +1647,54 @@ test_fix_check_ruling_stays_with_its_round() {
   assert_not_contains "$(wakes)" 'Excused' 'nothing is reported excused'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass 'a ruling does not carry over to another round or base'
+}
+
+# One task can open several pull requests, and each has its own review.
+test_each_pull_request_has_its_own_review() {
+  local out rc findings=$TMP_ROOT/findings.md first=https://github.com/acme/widgets/pull/1 second=https://github.com/acme/widgets/pull/2
+  export FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
+  # opens <hour> <pull request>: the build reports it done and firstmate records it.
+  opens() {
+    sed -i.bak '/^pr=/d' "$STATE/w1.meta"
+    printf 'pr=%s\n' "$2" >> "$STATE/w1.meta"
+    printf 'done [at=%s]: PR %s\n' $((T0 + $1 * HOUR)) "$2" >> "$STATE/w1.status"
+    idle_at $((T0 + $1 * HOUR))
+  }
+  build_done
+  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+  opens 3 "$first"
+  out=$(review "$findings" --cannot-undo 2>&1) || fail "the first pull request's review was refused: $out"
+  fm_fix_check_set "$STATE" w1 state=stopped fails=1
+  opens 4 "$second"
+  printf '%s\n' '- critical: the sweep loses a file' > "$findings"
+  out=$(review "$findings" --cannot-undo 2>&1); rc=$?
+  assert_equals 0 "$rc" "the second pull request's only review is taken: $out"
+  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'its serious finding goes to a fresh session'
+  assert_contains "$(last_call)" "found the problems listed in $DATA/w1/review-2.md" 'which is pointed at it'
+  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.1. critical: the sweep loses a file' 'on its own checklist'
+  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 2' '- [x] R2.1. critical: lost file'
+  opens 6 "$second"
+  assert_equals fix-check "$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$'R2.1: FIXED\nVERDICT: pass' run_task $((T0 + 6 * HOUR + 60)))" 'it gets a fix check'
+  wait_fix_state pass
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: the sweep loses a file' 'of its own finding'
+  assert_equals stopped "$(sed -n 's/^state=//p' "$(fm_fix_check_record "$STATE" w1 "$first")")" "and the first one's fix check is left as it was"
+  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 120)))" 'the run finishes on its own check'
+  out=$(review "$findings" 2>&1) && fail 'a second review of the same pull request was taken'
+  assert_contains "$out" "$second has had its one review" 'and the refusal names it'
+  # A review recorded before it named its pull request.
+  build_done
+  sed -i.bak '/^pr=/d' "$STATE/w1.meta"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  printf '# Review round 1 of w1\n' > "$DATA/w1/review-1.md"
+  fm_session_runner_set "$STATE" w1 round=1
+  review "$findings" >/dev/null 2>&1 && fail "an old review was not taken as of the task's only pull request"
+  opens 3 "$second"
+  out=$(review "$findings" 2>&1) || fail "an old review that names none refused another pull request's: $out"
+  unset FM_TEST_WORKTREE
+  pass 'each pull request of a task has its own review, whose serious finding reaches the builder, and its own fix check'
 }
 
 test_follow_ups_without_a_spec_link() {
@@ -4423,6 +4481,7 @@ test_spec_stop_cases
 test_changed_words_recheck
 test_changed_words_at_early_boundaries
 test_one_review
+test_each_pull_request_has_its_own_review
 test_follow_ups_without_a_spec_link
 test_fix_check_of_what_cannot_be_undone
 NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_fix_check_of_what_cannot_be_undone

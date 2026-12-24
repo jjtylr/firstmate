@@ -292,6 +292,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-afk-contract.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-fix-check-lib.sh
+. "$SCRIPT_DIR/fm-fix-check-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -744,13 +746,12 @@ fi
 # Critical fixes that need a fix check (bin/fm-fix-check-lib.sh) land only at the
 # head their fix check passed on: that commit becomes the expected head, so a
 # push after the pass makes the forge's head match refuse.
-FIX_CHECK_RECORD="$STATE/$ID.fix-check"
-[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx 'required=1' "$FIX_CHECK_RECORD" 2>/dev/null || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
+FIX_CHECK_RECORD=$(fm_fix_check_record "$STATE" "$ID" "$URL")
 if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
-  fix_round=two
-  ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
+  fix_round=$(sed -n 's/^round=//p' "$FIX_CHECK_RECORD" | head -n 1)
+  case "$fix_round" in 1) fix_round=one ;; '' | 2) fix_round=two ;; esac
   if [ "$fix_state" = stopped ]; then
     echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check; refusing" >&2
     exit 1

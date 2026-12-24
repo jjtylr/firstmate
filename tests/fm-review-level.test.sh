@@ -165,6 +165,17 @@ test_the_fixes_of_what_cannot_be_undone_are_checked_before_the_merge() {
   out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "the fix check did not pass: $out"
   assert_contains "$(cat "$home/prompt")" 'R1.1: a piece is counted twice' "a fresh reviewer reads the critical finding"
   out=$(merge "$home") || fail "the checked fix was refused: $out"
+  # The task's next pull request has a review and a gate of its own.
+  sed -i.bak "s|^pr=.*|pr=${PR%/*}/302|" "$home/state/w1.meta"
+  fix "$home"
+  printf 'done [at=2]: PR %s\n' "${PR%/*}/302" >> "$home/state/w1.status"
+  in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" --cannot-undo >/dev/null 2>&1 || fail "the next pull request's review was refused"
+  fix "$home"
+  out=$(merge "$home" "${PR%/*}/302") && fail "the next pull request merged on the last one's check"
+  assert_contains "$out" 'review round two had critical findings whose fixes have not passed their fix check' "it waits for its own"
+  printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
+  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "its fix check did not pass: $out"
+  out=$(merge "$home" "${PR%/*}/302") || fail "it was pinned to the last one's head: $out"
   pass "the critical fixes of what a revert cannot undo are checked once before the merge"
 }
 

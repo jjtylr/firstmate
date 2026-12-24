@@ -39,8 +39,8 @@
 # else the task's record), or in the pull request's own repository without a
 # spec link, with the spec's Area (--area, else the brief's `Area:` line).
 # --cannot-undo says the pull request changes something a revert cannot undo,
-# so its critical fixes need one fix check before it merges. A second review is
-# refused. It prints what it did and exits 1 with the reason when the review
+# so its critical fixes need one fix check before it merges. Each pull request
+# of a task has its own review; a second one of the same is refused. It prints what it did and exits 1 with the reason when the review
 # cannot be taken. A spec build that is not run session by session takes the
 # same command: its review is recorded and its checklist written, and firstmate
 # sends that checklist to the worker.

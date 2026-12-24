@@ -119,7 +119,9 @@
 # request's one review to the run (ripplez's docs/merging.md owns the rule). A
 # fresh session fixes the critical ones as a checklist; the rest go into one
 # follow-up issue for the pull request, on the spec's tracker or, without a
-# spec link, in the pull request's own repository. A second review is refused.
+# spec link, in the pull request's own repository. A task may open several pull
+# requests: each has its own review, counted on from the last, and a second one of
+# the same pull request is refused.
 # The critical fixes of a review handed over with --cannot-undo get one fix
 # check before the run finishes (bin/fm-fix-check-lib.sh owns it).
 #
@@ -3309,6 +3311,27 @@ fm_session_runner_task() {
 
 # --- the review ----------------------------------------------------------------
 
+# _fm_sr_prs_named <state> <id>: each pull request the task's status log names,
+# once, the latest last.
+_fm_sr_prs_named() {
+  grep -oE 'https://[^[:space:]]+/(pull|pulls|pr|merge_requests)/[0-9]+' "$1/$2.status" 2>/dev/null \
+    | awk '{ n[$0] = NR } END { for (u in n) print n[u] "\t" u }' | sort -n | cut -f2-
+}
+
+# _fm_sr_reviewed <state> <data> <id> <pr>: that pull request has had its
+# review. A review file from before they named one is of the task's only pull
+# request; when the task had more, nothing says which, and it counts for none.
+_fm_sr_reviewed() {
+  local f
+  [ -n "$4" ] || return 1
+  for f in "$2/$3"/review-[0-9]*.md; do
+    [ -f "$f" ] || continue
+    ! grep -qxF "Pull request: $4" "$f" || return 0
+    grep -q '^Pull request: ' "$f" || _fm_sr_prs_named "$1" "$3" | grep -qvxF "$4" || return 0
+  done
+  return 1
+}
+
 # fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [cannot-undo]
 # hands the review's findings to a run. Prints what it did; returns 1
 # with the reason when the review cannot be taken, having changed nothing but
@@ -3365,8 +3388,10 @@ fm_session_runner_review() {
       [ ! -f "$f" ] || round=$((round + 1))
     done
   fi
-  if [ "$round" -gt 1 ]; then
-    echo "error: $id has had its one review ($FM_SR_MERGE_RULE); put what remains in its follow-up issue" >&2
+  pr=$(fm_meta_get "$meta" pr)
+  [ -n "$pr" ] || pr=$(_fm_sr_prs_named "$state" "$id" | tail -n 1)
+  if _fm_sr_reviewed "$state" "$data" "$id" "$pr"; then
+    echo "error: ${pr:-$id} has had its one review ($FM_SR_MERGE_RULE); put what remains in its follow-up issue. If this review is of another pull request of $id, record that one first with bin/fm-pr-check.sh" >&2
     return 1
   fi
   # Reading the spec's level notes that its review has started, after which it
@@ -3418,7 +3443,6 @@ fm_session_runner_review() {
     # Else the spec the task record names (bin/fm-spawn.sh --spec).
     [ -n "$spec" ] || spec=$(fm_meta_get "$meta" spec | sed -n 's|^\([^/#]*/[^/#]*\)#\([0-9][0-9]*\)$|https://github.com/\1/issues/\2|p')
     [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
-    pr=$(fm_meta_get "$meta" pr)
     where=$(printf '%s\n' "$pr" | sed -n 's|^https://github\.com/\([^/]*/[^/]*\)/pull/\([0-9][0-9]*\).*$|\1 pull request \2|p')
     repo=$(printf '%s\n' "${spec:-https://github.com/${where%% *}/issues/0}" | sed -n 's#^https://github\.com/\([^/][^/]*/[^/][^/]*\)/issues/[0-9].*$#\1#p')
     [ -n "$where" ] || where=$id
@@ -3442,6 +3466,7 @@ PR: $pr}"
   fi
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
+    [ -z "$pr" ] || printf 'Pull request: %s\n\n' "$pr"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
       printf 'Fix these%s, as %s lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$path" "$round" "$fix"
@@ -3455,9 +3480,10 @@ PR: $pr}"
   } > "$data/$id/review-$round.md"
   # The critical fixes of what a revert cannot undo are checked once before the
   # pull request merges (bin/fm-fix-check-lib.sh).
-  if [ "$k" -gt 0 ] && [ -n "$cannot_undo" ]; then
-    fm_fix_check_require "$state" "$id" \
-      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round"
+  [ "$k" -gt 0 ] || cannot_undo=
+  fm_fix_check_require "$state" "$id" \
+    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$pr" "${cannot_undo:+1}"
+  if [ -n "$cannot_undo" ]; then
     fixcheck="; its $k critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
     if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
       fixcheck="; its $k critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"

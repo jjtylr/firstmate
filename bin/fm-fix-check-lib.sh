@@ -18,10 +18,15 @@
 # build firstmate runs the command once the worker has pushed its fixes and
 # reported done; the merge gate refuses until it passes.
 #
-# RECORD. state/<id>.fix-check-one for review round one, key=value;
-# state/<id>.fix-check, which is read first when it asks for a check, holds a
-# round two's, from builds that began when there were two.
-#   required=1     a fix check must pass before the pull request merges
+# RECORD. One file per review, key=value: state/<id>.fix-check-one for a task's
+# first review and state/<id>.fix-check-<round> for a later one, which is of
+# another of its pull requests. Every command here reads the one that names the
+# task's current pull request, and the merge gate the one that names the pull
+# request it lands. One written before pr= was kept (state/<id>.fix-check among
+# them) is read only when none does.
+#   pr=<url>       the pull request the review was of
+#   required=1     a fix check must pass before the pull request merges; empty when
+#                  the review asked for none
 #   round=<n>      the review round it checks; 2 in a record without it
 #   by_hand=1      no pass starts the first check, so firstmate runs it; only in
 #                  records from when a round two could follow
@@ -91,7 +96,7 @@
 #          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
 #          and tells the architect of the spec's repository on the Bridge
 #          (`<board command> tell --to architect-<repo> <note> --id
-#          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
+#          fixcheck-<id>[-<round>]`, the board command of bin/fm-board-lib.sh); a home
 #          without one, or a send that fails, gets a wake carrying the note.
 #          There is no second check unless a ruling, below, grants one.
 # Each check writes its prompt and answer under data/<id>/fix-check/.
@@ -123,13 +128,21 @@
 # is reported as fixed. The version before ignores the ruling and checks
 # everything.
 
-_fm_fc_rec() {
-  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
-    printf '%s/%s.fix-check-one' "$1" "$2"
-  else
-    printf '%s/%s.fix-check' "$1" "$2"
+# fm_fix_check_record <state> <id> <pr>: the record for that pull request
+# ("RECORD" above); a path with no file when there is none.
+fm_fix_check_record() {
+  local f
+  if [ -n "$3" ]; then
+    for f in "$1/$2.fix-check-"*; do
+      if grep -qxF "pr=$3" "$f" 2>/dev/null; then printf '%s' "$f"; return 0; fi
+    done
   fi
+  for f in "$1/$2.fix-check" "$1/$2.fix-check-"*; do
+    if grep -qx 'required=1' "$f" 2>/dev/null && ! grep -q '^pr=.' "$f"; then printf '%s' "$f"; return 0; fi
+  done
+  printf '%s/%s.fix-check' "$1" "$2"
 }
+_fm_fc_rec() { fm_fix_check_record "$1" "$2" "$(sed -n 's/^pr=//p' "$1/$2.meta" 2>/dev/null | tail -n 1)"; }
 
 fm_fix_check_get() {  # <state> <id> <key>
   sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
@@ -156,7 +169,7 @@ fm_fix_check_round() {
   printf '%s\n' "${round:-2}"
 }
 fm_fix_check_round_word() {
-  if [ "$(fm_fix_check_round "$1" "$2")" = 1 ]; then printf 'one\n'; else printf 'two\n'; fi
+  case "$(fm_fix_check_round "$1" "$2")" in 1) printf 'one\n' ;; 2) printf 'two\n' ;; *) fm_fix_check_round "$1" "$2" ;; esac
 }
 
 # fm_fix_check_auto <state> <id>: a pass may start the check that is due.
@@ -164,11 +177,12 @@ fm_fix_check_auto() {
   [ "$(fm_fix_check_get "$1" "$2" by_hand)" != 1 ] || [ "$(fm_fix_check_get "$1" "$2" state)" != due ]
 }
 
-# fm_fix_check_require <state> <id> <base> <round>: that round has
-# critical findings.
+# fm_fix_check_require <state> <id> <base> <round> <pr> <1 when a check is
+# asked for>: write that review's record.
 fm_fix_check_require() {
-  [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
-  fm_fix_check_set "$1" "$2" required=1 "round=$4" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+  local rec=$1/$2.fix-check-$4
+  [ "$4" != 1 ] || rec=$1/$2.fix-check-one
+  _fm_sr_kv_write "$rec" "pr=$5" "required=$6" "round=$4" by_hand= "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -504,10 +518,11 @@ fm_fix_check_run() {
     printf 'fix check: already passed at %s\n' "$head"
     return 0
   fi
+  # A record from when a failed check went back once, with nothing pushed since.
   if [ "$(fm_fix_check_get "$state" "$id" fail_head)" = "$head" ]; then
-    "${finish[@]}" fm_fix_check_set "$state" "$id" state=fail started= pid= attempt= || return 1
-    printf 'error: the fix check already failed at %s; push the next fixes before checking again\n' "$head" >&2
-    return 1
+    open=$(sed -n 's/^- \[ \] F/F/p' "$data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md" 2>/dev/null)
+    "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url"
+    return
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
@@ -682,7 +697,7 @@ _fm_fc_pass() {  # <state> <data> <id> <head>
 }
 
 _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url> [excused]
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 excused=${9:-} fails run=0 note cmd repo word
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 excused=${9:-} fails run=0 note cmd repo word key
   word=$(fm_fix_check_round_word "$state" "$id")
   fails=$(( $(fm_fix_check_get "$state" "$id" fails) + 1 ))
   [ ! -f "$(_fm_sr_rec "$state" "$id")" ] || run=1
@@ -693,10 +708,13 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
     fm_wake_append check "session-runner:$id:fix-check-stopped" "check: session-runner $id: $note" 2>/dev/null || true
   fi
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
+  # One note per review: a repeated id is the same note to the Bridge.
+  key=fixcheck-$id
+  [ "$word" = one ] || key=$key-$word
   cmd=$(fm_board_command "$config")
-  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "fixcheck-$id" >/dev/null 2>&1; then
-    fm_wake_append check "board-tell:fixcheck-$id" \
-      "check: board-tell fixcheck-$id: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
+  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "$key" >/dev/null 2>&1; then
+    fm_wake_append check "board-tell:$key" \
+      "check: board-tell $key: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
   fi
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
   printf 'fix check: failed at %s; the build is stopped and architect-%s is told.%s\n' "$head" "$repo" "$excused"
