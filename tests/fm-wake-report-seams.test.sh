@@ -442,8 +442,8 @@ test_reserve_refuses_a_row_whose_content_or_task_differs() {
   dir=$(alpha_case reserve-content-changed)
   grant_turn "$dir" g1 alpha 0 1=alpha
   token=$(turn_grant "$dir")
-  awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 1 { $5 = "signal: alpha, rewritten" } { print }' "$dir/state/.wake-queue" \
-    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: rewriting the row failed"
+  if ! { awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 1 { $5 = "signal: alpha, rewritten" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue"; }; then fail "fixture: rewriting the row failed"; fi
   expect_reserve_refused "$dir" 4 "a reserve naming a rewritten row" "$token" 1
   assert_contains "$(cat "$dir/reserve.err")" "content changed" "the refusal must say the row changed"
   expect_reserve_refused "$dir" 4 "a reserve choosing a rewritten row" "$token"
@@ -1228,8 +1228,8 @@ test_every_reader_uses_the_shared_check() {
   FM_STATE_OVERRIDE="$dir/state" "$GRANT" publish g1 1=alpha 2=alpha 3=beta 4=alpha || fail "fixture: republish failed"
   write_turn "$dir" g1 alpha 0 "1 2 3 4"
   # Row 2: its bytes rewritten under the same sequence.
-  awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 2 { $5 = "signal: two, rewritten" } { print }' "$dir/state/.wake-queue" \
-    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue" || fail "fixture: rewriting row 2 failed"
+  if ! { awk -F '\t' 'BEGIN { OFS = "\t" } $2 == 2 { $5 = "signal: two, rewritten" } { print }' "$dir/state/.wake-queue" \
+    > "$dir/queue.new" && mv "$dir/queue.new" "$dir/state/.wake-queue"; }; then fail "fixture: rewriting row 2 failed"; fi
   for id in "$id2" "$id3" "$id4"; do
     index_lines "$dir" cover | awk -F '\t' -v id="$id" '$3 == id { f = 1 } END { exit !f }' \
       || fail "fixture: report $id has no cover line from before its row changed"

@@ -1060,8 +1060,8 @@ test_crash_between_save_and_acknowledgement_clears_once_under_the_next_grant() {
   [ "$(demo_outcomes "$home")" -eq 1 ] || fail "fixture: the first turn did not save one report"
   id=$(host_index "$home" reserve | cut -f3)
   reserved=$(host_index "$home" reserve | cut -f4)
-  [ -n "$id" ] && host_saved_before_any_closing "$home" "$id" \
-    || fail "the saved mark must stand before any closing line: $(cat "$home/state/.wake-report-index")"
+  if ! { [ -n "$id" ] && host_saved_before_any_closing "$home" "$id"; }; then
+    fail "the saved mark must stand before any closing line: $(cat "$home/state/.wake-report-index")"; fi
   host_restart_turn "$home" replay
   wait_until 250 sh -c '! grep -qs "demo.status" "$1"' _ "$home/state/.wake-queue" \
     || fail "the restart never acknowledged the reported alert: $(cat "$home"/engine-drain.* "$home/engine-ack.log" 2>/dev/null)"
@@ -1115,8 +1115,8 @@ test_finisher_unable_to_read_the_store_at_grant_end_leaves_the_row_uncertain() {
     || fail "the grant must still end with a closing line: $(cat "$home/state/.wake-report-index" 2>/dev/null)"
   [ -z "$(host_index_line "$home" saved "$id")" ] || fail "a release that cannot read the store must not mark saved"
   rm -f "$home/stub-hide-store"
-  rmdir "$home/state/branch-outcomes.jsonl" && mv "$home/state/branch-outcomes.real" "$home/state/branch-outcomes.jsonl" \
-    || fail "fixture: could not put the store back"
+  if ! { rmdir "$home/state/branch-outcomes.jsonl" && mv "$home/state/branch-outcomes.real" "$home/state/branch-outcomes.jsonl"; }; then
+    fail "fixture: could not put the store back"; fi
   host_restart_turn "$home" ack-only
   wait_until_deadline 60 host_exited "$home" || fail "blind: the restart counted an unreported alert handled"
   assert_grep "after its grant ended" "$home/engine-drain.2" "the outcome found after the grant ended must be shown uncertain"
