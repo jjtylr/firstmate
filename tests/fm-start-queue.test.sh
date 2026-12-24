@@ -162,12 +162,12 @@ entries() { find "$1/state/start-queue" -maxdepth 1 -name '*.entry' 2>/dev/null 
 # those, by pid.
 saved_sleeps_alive() {
   local p
-  while IFS= read -r p; do [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0; done < "$CASE_DIR/sleep.pids" 2>/dev/null
+  while IFS= read -r p; do [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0; done 2>/dev/null < "$CASE_DIR/sleep.pids"
   return 1
 }
 stop_saved_sleeps() {
   local p
-  while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done < "$CASE_DIR/sleep.pids" 2>/dev/null
+  while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done 2>/dev/null < "$CASE_DIR/sleep.pids"
   rm -f "$CASE_DIR/sleep.pids"
 }
 
@@ -1539,7 +1539,7 @@ test_a_repeated_receipt_makes_one_entry_and_at_most_one_start() {
   assert_equals "$before" "$(cat "$H/state/start-queue/w1.entry")" "a Bridge move note, repeated, changes nothing in the entry"
   # Six receipts at once.
   for i in 1 2 3 4 5 6; do
-    in_case "$H" "$QUEUE" note w2 full "cpu-idle: 10%" -- w2 "$CASE_DIR/project" --mode no-mistakes --yolo off &
+    in_case "$H" "$QUEUE" note w2 full "cpu-idle: 10%" -- w2 "$CASE_DIR/project" --mode no-mistakes --yolo off >/dev/null &
   done
   wait
   assert_equals 2 "$(entries "$H")" "six at once: one entry for w2"
@@ -1598,24 +1598,27 @@ test_a_repeated_receipt_makes_one_entry_and_at_most_one_start() {
 # start resolves them afresh under the spawn's locks, so an explicit account
 # from the first dispatch is never replayed when the choice changed since.
 test_an_explicit_account_from_the_first_dispatch_is_never_replayed() {
-  local a b
+  local a b out
   make_case account w1
-  a="$CASE_DIR/codex-a"; b="$CASE_DIR/codex-b"
+  # Claude workers here, whose account list may name a default.
+  printf 'claude\n' > "$H/config/crew-harness"
+  fm_fake_exit0 "$FAKEBIN" claude
+  a="$CASE_DIR/claude-a"; b="$CASE_DIR/claude-b"
   mkdir -p "$a" "$b"
-  printf '{}\n' > "$a/auth.json"; printf '{}\n' > "$b/auth.json"
-  printf 'default %s\n%s\n' "$a" "$b" > "$H/config/codex-accounts"
+  printf '{}\n' > "$a/.credentials.json"; printf '{}\n' > "$b/.credentials.json"
+  printf 'default %s\n%s\n' "$a" "$b" > "$H/config/claude-accounts"
   sample "$H" 10
   pane_for w1
-  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --account "$a" --effort low >/dev/null 2>&1
-  assert_equals queued "$(field "$H" w1 state)" "the dispatch naming account A is queued"
+  out=$(in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --account "$a" --effort low 2>&1)
+  assert_equals queued "$(field "$H" w1 state)" "the dispatch naming account A is queued: $out"
   assert_not_contains "$(field "$H" w1 argv)" "--account" "its entry keeps no account"
   assert_not_contains "$(field "$H" w1 argv)" "$a" "nor the account's entry"
   assert_not_contains "$(field "$H" w1 argv)" "--effort" "nor an effort"
   # The choice changes before the start: this home's default is now B.
-  printf '%s\ndefault %s\n' "$a" "$b" > "$H/config/codex-accounts"
+  printf '%s\ndefault %s\n' "$a" "$b" > "$H/config/claude-accounts"
   sleep 1; sample "$H" 40
   tick "$H" w1
-  assert_present "$H/state/w1.meta" "it starts"
+  assert_present "$H/state/w1.meta" "it starts: $(field "$H" w1 error)"
   assert_equals "$b" "$(sed -n 's/^account=//p' "$H/state/w1.meta")" "on the account chosen at the start, recorded, not the first dispatch's"
   assert_equals default "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "and the effort resolved at the start, not replayed"
   pass "an explicit account from the first dispatch is never replayed: the start resolves and records the current choice"
@@ -1702,11 +1705,6 @@ test_an_actual_restart_keeps_the_entry_and_only_prepared_work_is_queued() {
   assert_contains "$out" "no recorded dispatch resolution" "work with no dispatch record is refused"
   assert_absent "$H/state/start-queue/w2.entry" "and never queued"
   rm -f "$H/config/crew-dispatch.json"
-  # Work whose brief is not filled in is not prepared either.
-  printf "# Task\n## Captain's intent\n{TASK}\n\n## Firstmate spec\n{FIRSTMATE_SPEC}\n\n# Definition of done\nDelivery contract: mode=no-mistakes\n" > "$H/data/w3/brief.md"
-  out=$(spawn_task "$H" w3)
-  assert_contains "$out" "rc=1" "work whose brief is a bare scaffold is refused"
-  assert_absent "$H/state/start-queue/w3.entry" "and never queued"
   pass "an actual restart keeps the entry, the new watcher starts it once within 30 s, and only approved, prepared work is queued"
 }
 

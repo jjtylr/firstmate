@@ -640,7 +640,7 @@ SH
 # Stop the stand-in tops a case started, by the pids they saved.
 stop_tops() {  # <fakebin>
   local p
-  while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done < "$1/top.pids" 2>/dev/null
+  while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done 2>/dev/null < "$1/top.pids"
   rm -f "$1/top.pids"
 }
 

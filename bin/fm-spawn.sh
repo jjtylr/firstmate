@@ -3794,6 +3794,10 @@ if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER
     if [ -n "$QUEUE_WANT_EFFORT" ]; then EFFORT=$QUEUE_WANT_EFFORT; EFFORT_SET=1; fi
     QUEUE_CHOICE="the spec's Models line ($MODEL${EFFORT:+, effort $EFFORT})"
   elif [ -f "$CONFIG/crew-dispatch.json" ]; then
+    if [ ! -e "$DISPATCH_RECORD" ]; then
+      echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
+      exit 1
+    fi
     queue_fields=$(jq -r --arg id "$ID" 'select(.task == $id) | .status, (.profile.model // ""), (.profile.effort // "")' \
       "$DISPATCH_RECORD" 2>/dev/null) || queue_fields=
     { read -r queue_status; read -r queue_model; read -r queue_effort; } <<<"$queue_fields" || true

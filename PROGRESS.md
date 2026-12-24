@@ -210,20 +210,35 @@ Last good commit: 0dceb677 (final code); this notes commit follows it.
 
 ## Review round 1
 
-Findings from `review-1` (fix check 1 on https://github.com/jjtylr/firstmate/pull/142 at 2b1cd4cb), with the architect's ruling of 24 Dec 2026 as the rule for findings 1-4.
+Findings from `review-1` (fix check 1 on https://github.com/jjtylr/firstmate/pull/142 at 2b1cd4cb), with the architect's ruling of 24 Dec 2026 as the rule for findings 1-4. Proof logs: task folder `proof-review-1/`.
 
-- [ ] R1.1. Finding 1, the signed body
-- [ ] R1.2. Finding 2, damaged records
-- [ ] R1.3. Finding 3, repeated receipts and the worker choice
-- [ ] R1.4. Finding 4, the network reads and the locks
-- [ ] R1.5. Finding 5, a corrected claim
-- [ ] R1.6. Finding 6, process matching
-- [ ] R1.7. Proof and pull request text
-- [ ] R1.8. Quick check, item 2: an actual restart, and only approved prepared work queued
-- [ ] R1.9. Quick check, item 2: a healthy watcher tries the next entry within 30 s of fresh room
-- [ ] R1.10. Quick check, item 2: the launch rechecks room, authorization, holds, priority and turns under the lock
-- [ ] R1.11. Quick check, item 2: the worker choice resolved and recorded, efforts followed, no silent fallback
-- [ ] R1.12. Quick check, item 2: no model polling
-- [ ] R1.13. Quick check, item 2: competing launches, a concurrent hand try, a crash after spawn
-- [ ] R1.14. Quick check, item 2: an interrupted start reconciled before retry
-- [ ] R1.15. Quick check, item 2: real launch failures visible to the owning mate with the missing fact
+- [x] R1.1. Finding 1, the signed body
+- [x] R1.2. Finding 2, damaged records
+- [x] R1.3. Finding 3, repeated receipts and the worker choice
+- [x] R1.4. Finding 4, the network reads and the locks
+- [x] R1.5. Finding 5, a corrected claim
+- [x] R1.6. Finding 6, process matching
+- [x] R1.7. Proof and pull request text
+- [x] R1.8. Quick check, item 2: an actual restart, and only approved prepared work queued
+- [x] R1.9. Quick check, item 2: a healthy watcher tries the next entry within 30 s of fresh room
+- [x] R1.10. Quick check, item 2: the launch rechecks room, authorization, holds, priority and turns under the lock
+- [x] R1.11. Quick check, item 2: the worker choice resolved and recorded, efforts followed, no silent fallback
+- [x] R1.12. Quick check, item 2: no model polling
+- [x] R1.13. Quick check, item 2: competing launches, a concurrent hand try, a crash after spawn
+- [x] R1.14. Quick check, item 2: an interrupted start reconciled before retry
+- [x] R1.15. Quick check, item 2: real launch failures visible to the owning mate with the missing fact
+
+What changed, and why:
+- R1.1 and R1.4 together (one change): the refused spawn records its entry from its EXIT path once every lock is released, and for a spec build first reads the issue once (20 s bound) and keeps `body_sha` (CRLF made LF, UTF-8, as the Bridge hashes). A queued start's run reads label and body and, when `config/bridge-chat` names a Bridge, `GET /api/signoffs`, all before the spawn takes any lock, each bounded at 20 s, with its own reason per failure (timed out, failed with exit code and first error line, empty reply, label missing, sign-offs unreadable). A changed body, or one not in a non-empty sign-off set, fails the entry once with both hashes. One read per entry per 300 s, the review turn's holder included; a read that passed counts for those 300 s (so a start on fresh room inside that window reuses the checked copy instead of reading again). The spawn takes the checked copy (`FM_START_QUEUE_SPEC_COPY`), reads nothing under its locks, checks the claim token, and records `spec_body_sha256=` in the task record. Decision: a home that names no Bridge has no sign-off record, so only the kept-hash check applies there; the PR says so.
+- R1.2: `fm-start-queue.sh state` lets every dispatch see a damaged entry first and refuse (rc 1), with room or without. A task record must read (regular file with `window=` and `harness=`) to count as a start; otherwise the entry fails as uncertain, reported once, at the queue's pass, at reconcile and in the run's outcome.
+- R1.3: a receipt for a queued, starting or claimed entry changes nothing and answers `existing <task> <state>` (a dispatch answers "already in the start queue (entry, state)" with exit 75); only a failed, reported entry is replaced. The entry's argv drops `--account`, `--model`, `--effort`; the start resolves model and effort under the task-set lock from the spec's Models line, or the clear dispatch record for `Models: firstmate` and non-spec tasks (harness default with no dispatch rules), then Bridge moves and the usual account choice apply.
+- R1.5: `blocked_full_s` now ends its last full interval at the sample the start judged; the replay prints it as the room figure with the other waits apart. Not re-measured (replays cancelled by the steer of 24 Dec).
+- R1.6: tests stop only stand-ins by the pids they saved.
+- R1.13 found a real gap: a second `run` or spawn under the same claim was possible; the claim now holds one `run` and one `spawn` marker.
+- Probe runs found two more: a wake written after the claim was removed (a watcher could see the start settled before the notice), now written first; and a missing dispatch record at a queued start now gets the same words as a hand start.
+Probes: the nine corrected-row probes all fail at 2b1cd4cb (`01-probes-at-2b1cd4cb.log`) and pass at the fix (`02`, `03`, `04`). The quick-check cases and the edited older cases ran once (`05`).
+Steers of 24 Dec: test runs limited to the cases this round touches, once; a merge bar (a spec edited after its release cannot start; nothing starts one build twice) with everything else on the PR's follow-up list.
+Found and left as a follow-up: a brief that is still a bare scaffold is refused only after the capacity check, so it can be queued and then fails at its start (main's order of checks; not changed here). The probe for it was dropped from the restart case.
+`tests/fm-capacity.test.sh` ran whole by accident (its run list is one line, so the job's case selection did not apply) and passed; a second call of one case appended by the job failed on that case's leftover state, which is the job's artefact.
+Not run, by the steer of 24 Dec: the five replays, the full lint list, whole test files, and `tests/fm-start-when-room-replay.test.sh` (edited: the room figure and one record-compatibility check).
+

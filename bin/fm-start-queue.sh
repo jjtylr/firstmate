@@ -747,10 +747,10 @@ fail_uncertain() {  # <entry-file> <why> <claim-at>
   local f=$1 task
   task=$(get "$f" task)
   with "$f" state failed claim_pid '' error "$2" || return 1
+  tell_once "$task" "uncertain:$2" "uncertain:$3" "failed: $2; check its endpoint and local copy before dispatching it again"
   rm -rf "$Q/$task.claim"
   spec_copy_clear "$task"
   index_drop "$task"
-  tell_once "$task" "uncertain:$2" "uncertain:$3" "failed: $2; check its endpoint and local copy before dispatching it again"
 }
 
 # The queued entries in the order they are tried: open Sooners first (per
@@ -868,8 +868,9 @@ spec_wait() {  # <entry-file> <now> <reason>
   tries=$(get "$f" tries); is_uint "$tries" || tries=0
   with "$f" "${acc% *}" "${acc#* }" since_at "$now" state queued claim_pid '' reason_kind spec reason "$3" \
     last_try_at "$now" tries "$((tries + 1))" || true
-  rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
+  # Told before the claim goes, so whoever sees the start settled sees the notice.
   tell_once "$task" "spec:$3" "spec:$now" "waits: $3; it is read again at its next pass and starts only on a read that holds"
+  rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
 }
 
 # The spec no longer allows this start: the entry ends failed, reported once.
@@ -879,10 +880,10 @@ spec_fail() {  # <entry-file> <now> <why>
   acc=$(account "$f" "$2")
   tries=$(get "$f" tries); is_uint "$tries" || tries=0
   with "$f" "${acc% *}" "${acc#* }" since_at "$2" state failed claim_pid '' error "$3" tries "$((tries + 1))" || true
+  tell_once "$task" "failed:$3" "failed:$2" "failed: $3; it is not started - the way back is a fresh release and dispatch"
   rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
   spec_copy_clear "$task"
   index_drop "$task"
-  tell_once "$task" "failed:$3" "failed:$2" "failed: $3; it is not started - the way back is a fresh release and dispatch"
 }
 
 # Whether an entry's last spec read, made under 300 s ago, did not pass: the
@@ -1034,9 +1035,9 @@ run_start() {  # <entry-file> <sample-at>
       acc=$(account "$f" "$now")
       with "$f" "${acc% *}" "${acc#* }" since_at "$now" state failed claim_pid '' error "$err" \
         tries "$(( $(get "$f" tries) + 1 ))" || true
+      tell "$task" "failed:$now" "failed: $err"
       rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
       index_drop "$task"
-      tell "$task" "failed:$now" "failed: $err"
       ;;
   esac
   rm -f "$why_file" "$err_file"
