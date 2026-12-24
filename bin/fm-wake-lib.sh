@@ -3225,31 +3225,33 @@ fm_wake_restore_queue() {
 }
 
 # fm_wake_queue_prune_task <state> <task-id> [target]
-# Prune pending durable wakes for <task-id> and its recorded <target> from
-# the wake queue. Removes stale wakes for <target>, signal wakes for the task's
-# status or turn-ended files, and task-specific check wakes.
+# Task cleanup's removal of pending durable wakes for <task-id> and its
+# recorded <target>: stale wakes for <target>, signal wakes for the task's
+# status or turn-ended files, and task-specific check wakes. It names those
+# rows by sequence to the one remover (fm_wake_remove_rows), so only a row main
+# was shown, or whose own report is saved, and whose task is still <task-id>'s
+# as it was then, leaves the queue; every other row stays queued for main and
+# the remover says why. Returns 1 only when a step failed (the lock wait ran
+# out, a record could not be read or written), never for a row the rule kept.
 fm_wake_queue_prune_task() {  # <state> <task-id> [target]
-  local state=$1 task=$2 target=${3:-}
-  local queue="$state/.wake-queue" lock="$state/.wake-queue.lock" tmp
-  [ -f "$queue" ] || return 0
-  [ -s "$queue" ] || return 0
-  fm_lock_acquire_wait "$lock" || return 1
-  tmp=$(mktemp "$state/.wake-queue.prune.XXXXXX") || { fm_lock_release "$lock"; return 1; }
-  chmod 0600 "$tmp" 2>/dev/null || true
-  awk -F '\t' -v task="$task" -v target="$target" -v state="$state" '
-    NF >= 5 {
-      if ($3 == "stale" && target != "" && $4 == target) next
-      if ($3 == "signal" && ($4 == task || $4 == task ".status" || $4 == task ".turn-ended" || $4 == state "/" task ".status" || $4 == state "/" task ".turn-ended")) next
-      if ($3 == "check" && ($4 == state "/" task ".check.sh" || (index($4, "parked-gate-" task "-") == 1 && index($5, "task=" task " run=") > 0))) next
+  local STATE=$1 task=$2 target=${3:-} seq rc=0
+  local FM_WAKE_QUEUE="$1/.wake-queue" FM_WAKE_QUEUE_LOCK="$1/.wake-queue.lock"
+  local -a ids=()
+  [ -f "$FM_WAKE_QUEUE" ] || return 0
+  [ -s "$FM_WAKE_QUEUE" ] || return 0
+  while IFS= read -r seq; do
+    ids+=("$seq")
+  done < <(awk -F '\t' -v task="$task" -v target="$target" -v state="$STATE" '
+    NF >= 5 && $2 ~ /^[0-9]+$/ {
+      if ($3 == "stale" && target != "" && $4 == target) { print $2; next }
+      if ($3 == "signal" && ($4 == task || $4 == task ".status" || $4 == task ".turn-ended" || $4 == state "/" task ".status" || $4 == state "/" task ".turn-ended")) { print $2; next }
+      if ($3 == "check" && ($4 == state "/" task ".check.sh" || (index($4, "parked-gate-" task "-") == 1 && index($5, "task=" task " run=") > 0))) { print $2; next }
     }
-    { print }
-  ' "$queue" > "$tmp" || { rm -f "$tmp"; fm_lock_release "$lock"; return 1; }
-  if ! _fm_atomic_replace "$tmp" "$queue"; then
-    rm -f "$tmp"
-    fm_lock_release "$lock"
-    return 1
-  fi
-  fm_lock_release "$lock"
+  ' "$FM_WAKE_QUEUE")
+  [ "${#ids[@]}" -gt 0 ] || return 0
+  fm_wake_remove_rows "cleanup:$task" "${ids[@]}" || rc=$?
+  [ "$rc" -ne 3 ] || rc=0
+  return "$rc"
 }
 
 fm_wake_print_deduped() {
@@ -3421,6 +3423,463 @@ fm_wake_rows_queued() {  # <seq>...
     BEGIN { n = split(seqs, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
     NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in want) { print $2 }
   ' "$FM_WAKE_QUEUE"
+}
+
+# --- the one remover ----------------------------------------------------------
+#
+# docs/watcher-continuity.md "One remover" owns the contract. Every path that
+# removes a queued row - main's and the branch's acknowledgement, task cleanup,
+# malformed-row repair, and mail enqueue rollback - calls
+# fm_wake_remove_rows_locked (or fm_wake_remove_rows) with exact row ids, and
+# nothing else rewrites the queue to drop a row. This block also owns the two
+# records the remover reads:
+#
+#   $STATE/.main-presented-evidence - rewritten by main's drain after it prints
+#     WAKE_ACK_REQUIRED: line 1 "fm-main-presented-evidence-v1", lines 2-3 the
+#     session stamp (fm_wake_main_session_stamp), then "R<TAB><task><TAB><row>"
+#     per presented row (the row's task then, and the whole queue row) and
+#     "U<TAB><raw row>" per unusable row the drain printed for repair.
+#   $STATE/.wake-reservations - append-only, written only under the queue lock
+#     by bin/fm-wake-grant.sh report, one record per line:
+#       reserve<TAB><id><TAB><generation><TAB><task><TAB><count>
+#       row<TAB><id><TAB><row task><TAB><whole queue row>   (count of these)
+#       saved<TAB><id><TAB><outcome seq><TAB><outcome digest>
+#     <id> is 32 lowercase hex characters; <generation> is the branch grant
+#     owner's generation then, or "-" with no grant. <outcome digest> is
+#     "<cksum>.<length>" of the saved outcome row as `jq -c` prints it
+#     (_fm_wake_store_rows_locked), so the outcome store itself is unchanged.
+#
+# A row's task is resolved the way .pi/extensions/lib/fm-branch-dispatch.ts
+# resolves it: a signal row by its status-log key, a stale row through the one
+# task record whose window= or terminal= (or task name) is its key, a check row
+# by its task check script or parked-gate key; any other row has task "-". Two
+# task records claiming one endpoint give "!", which never matches.
+
+FM_WAKE_PRESENTED_VERSION=fm-main-presented-evidence-v1
+
+# shellcheck disable=SC2016 # awk program text.
+_FM_WAKE_ROW_TASK_AWK='
+function row_task(kind, key, payload,    k, t) {
+  if (kind == "signal") {
+    k = key
+    if (index(k, state "/") == 1) k = substr(k, length(state) + 2)
+    sub(/\.(status|turn-ended)$/, "", k)
+    return k
+  }
+  if (kind == "stale") {
+    if (key in alias) return alias[key]
+    k = key
+    if (sub(/^fm-/, "", k) && (k in alias)) return alias[k]
+    return "-"
+  }
+  if (kind == "check") {
+    k = key
+    if (index(k, state "/") == 1 && k ~ /\.check\.sh$/) {
+      k = substr(k, length(state) + 2)
+      sub(/\.check\.sh$/, "", k)
+      return k
+    }
+    if (index(k, "parked-gate-") == 1 && match(payload, /task=[A-Za-z0-9._-]+ run=/)) {
+      t = substr(payload, RSTART + 5, RLENGTH - 10)
+      if (index(k, "parked-gate-" t "-") == 1) return t
+    }
+    return "-"
+  }
+  return "-"
+}
+function load_aliases(file,    line, p) {
+  while ((getline line < file) > 0) {
+    p = index(line, "\t")
+    if (p > 1) alias[substr(line, 1, p - 1)] = substr(line, p + 1)
+  }
+  close(file)
+}
+'
+
+# Print "<alias><TAB><task>" for every endpoint alias the task records claim,
+# with task "!" when two records claim one alias. Fails when a record cannot
+# be read, so a caller never resolves a task from a partial view.
+_fm_wake_task_aliases_locked() {
+  local meta
+  local -a metas=()
+  for meta in "$STATE"/*.meta; do
+    [ -e "$meta" ] || [ -L "$meta" ] || continue
+    [ -f "$meta" ] && [ -r "$meta" ] || return 1
+    metas+=("$meta")
+  done
+  [ "${#metas[@]}" -gt 0 ] || return 0
+  awk '
+    function claim(a, t) {
+      if (a == "") return
+      if ((a in owner) && owner[a] != t) owner[a] = "!"
+      else owner[a] = t
+    }
+    FNR == 1 {
+      task = FILENAME
+      sub(/^.*\//, "", task)
+      sub(/\.meta$/, "", task)
+      claim(task, task); claim(task ".status", task); claim(task ".turn-ended", task)
+    }
+    /^window=/ { claim(substr($0, 8), task) }
+    /^terminal=/ { claim(substr($0, 10), task) }
+    END { for (a in owner) printf "%s\t%s\n", a, owner[a] }
+  ' "${metas[@]}"
+}
+
+# The branch grant owner's generation, read without a liveness test (the
+# branch's sandbox may not see the host's pid). Fails on any other record.
+_fm_wake_grant_generation() {  # <owner-file>
+  local version pid identity generation extra
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+  {
+    IFS= read -r version && IFS= read -r pid && IFS= read -r identity \
+      && IFS= read -r generation && ! IFS= read -r extra
+  } < "$1" || return 1
+  [ "$version" = fm-branch-eligible-owner-v1 ] || return 1
+  case "$generation" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  printf '%s\n' "$generation"
+}
+
+# 0 when the presentation record is well formed and belongs to the current
+# session; otherwise FM_WAKE_WHY says why it does not count.
+_fm_wake_presented_current() {  # <evidence-file>
+  local file=$1 version
+  FM_WAKE_WHY=
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    FM_WAKE_WHY="main's presentation record is missing"; return 1
+  fi
+  if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -r "$file" ]; then
+    FM_WAKE_WHY="main's presentation record cannot be read"; return 1
+  fi
+  IFS= read -r version < "$file" 2>/dev/null || version=
+  if [ "$version" != "$FM_WAKE_PRESENTED_VERSION" ] \
+    || ! awk -F '\t' 'NR > 3 && !(($1 == "R" && NF >= 7) || ($1 == "U" && NF >= 2)) { bad = 1 } END { exit bad }' "$file"; then
+    FM_WAKE_WHY="main's presentation record is malformed"; return 1
+  fi
+  if [ "$(sed -n '2,3p' "$file" 2>/dev/null)" != "$(fm_wake_main_session_stamp)" ]; then
+    FM_WAKE_WHY="main's presentation record belongs to another session"; return 1
+  fi
+}
+
+# fm_wake_presented_write_locked <rows-file>: record the queued rows named in
+# <rows-file> (one sequence per line) as presented to main now, with each
+# row's task now. Replaces the record. An unreadable task view writes no
+# record, so main's acknowledgement removes nothing and the rows return.
+fm_wake_presented_write_locked() {
+  local rows=$1 file="$STATE/.main-presented-evidence" aliases tmp rc=0
+  aliases=$(mktemp "${TMPDIR:-/tmp}/fm-wake-aliases.XXXXXX") || return 1
+  if ! _fm_wake_task_aliases_locked > "$aliases"; then
+    rm -f -- "$aliases" "$file"
+    return 1
+  fi
+  tmp=$(mktemp "$STATE/.main-presented-evidence.tmp.XXXXXX") || { rm -f -- "$aliases"; return 1; }
+  {
+    printf '%s\n' "$FM_WAKE_PRESENTED_VERSION"
+    fm_wake_main_session_stamp
+    awk -F '\t' -v rows="$rows" -v aliases="$aliases" -v state="$STATE" "$_FM_WAKE_ROW_TASK_AWK"'
+      BEGIN { load_aliases(aliases); while ((getline l < rows) > 0) want[l] = 1 }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in want) { printf "R\t%s\t%s\n", row_task($3, $4, $5), $0 }
+    ' "$FM_WAKE_QUEUE"
+  } > "$tmp" || rc=1
+  rm -f -- "$aliases"
+  if [ "$rc" -eq 0 ] && chmod 0600 "$tmp" && _fm_atomic_replace "$tmp" "$file"; then
+    return 0
+  fi
+  rm -f -- "$tmp" "$file"
+  return 1
+}
+
+# fm_wake_presented_add_unusable_locked <raw-rows-file>: add the unusable rows
+# main's drain just printed to the presentation record, keeping its presented
+# rows when the record is current.
+fm_wake_presented_add_unusable_locked() {
+  local raw=$1 file="$STATE/.main-presented-evidence" tmp
+  tmp=$(mktemp "$STATE/.main-presented-evidence.tmp.XXXXXX") || return 1
+  {
+    if _fm_wake_presented_current "$file"; then
+      cat -- "$file"
+    else
+      printf '%s\n' "$FM_WAKE_PRESENTED_VERSION"
+      fm_wake_main_session_stamp
+    fi
+    awk '{ printf "U\t%s\n", $0 }' "$raw"
+  } > "$tmp" && chmod 0600 "$tmp" && _fm_atomic_replace "$tmp" "$file" && return 0
+  rm -f -- "$tmp"
+  return 1
+}
+
+# 0 when the reservation record exists, is readable and is well formed;
+# otherwise FM_WAKE_WHY says why it does not count.
+_fm_wake_reservations_readable() {  # <log>
+  local log=$1
+  FM_WAKE_WHY=
+  if [ ! -e "$log" ] && [ ! -L "$log" ]; then
+    FM_WAKE_WHY="no report reservation record exists"; return 1
+  fi
+  if [ ! -f "$log" ] || [ -L "$log" ] || [ ! -r "$log" ]; then
+    FM_WAKE_WHY="the report reservation record cannot be read"; return 1
+  fi
+  awk -F '\t' '
+    function hex(v) { return length(v) == 32 && v !~ /[^0-9a-f]/ }
+    $1 == "reserve" && NF == 5 && hex($2) && $3 ~ /^[A-Za-z0-9._-]+$/ && $4 != "" && $5 ~ /^[0-9]+$/ { next }
+    $1 == "row" && NF >= 8 && hex($2) && $3 != "" { next }
+    $1 == "saved" && NF == 4 && hex($2) && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+\.[0-9]+$/ { next }
+    { bad = 1; exit }
+    END { exit bad }
+  ' "$log" 2>/dev/null && return 0
+  FM_WAKE_WHY="the report reservation record is malformed or cannot be read"
+  return 1
+}
+
+# _fm_wake_store_rows_locked <store> <seq,...>: print "<seq><TAB><digest><TAB>
+# <task>" for each outcome row with one of those sequences, the digest being
+# "<cksum>.<length>" of the row as `jq -c` prints it. The caller holds the
+# store lock. Fails when the store cannot be read or parsed.
+_fm_wake_store_rows_locked() {
+  local store=$1 seqs=$2 line seq task sum
+  local -a outcome_rows=()
+  command -v jq >/dev/null 2>&1 || return 1
+  line=$(jq -c --argjson want "[$seqs]" 'select(.seq as $s | any($want[]; . == $s))' "$store") || return 1
+  [ -n "$line" ] || return 0
+  while IFS= read -r line; do outcome_rows+=("$line"); done <<< "$line"
+  for line in "${outcome_rows[@]}"; do
+    seq=$(jq -r '.seq | tostring' <<< "$line") || return 1
+    task=$(jq -r '.task // ""' <<< "$line") || return 1
+    sum=$(printf '%s' "$line" | cksum | awk '{ print $1 "." $2 }') || return 1
+    printf '%s\t%s\t%s\n' "$seq" "$sum" "$task"
+  done
+}
+
+# fm_wake_remove_rows_locked <who> <id>...
+# The one remover. With the queue lock held, remove each named row only when
+# main's drain presented it (fm_wake_presented_write_locked) or its own report
+# is saved under a reservation (bin/fm-wake-grant.sh report), with the row's
+# content and task unchanged in either case and, for a reservation, the grant
+# and the stored outcome still matching. An id is a sequence number, or
+# "raw:<whole row>" for an unusable row with no sequence. Each row kept is
+# named on stderr with the reason. Returns 0 when every named row still queued
+# was removed, 3 when the rule kept one, and 1 when a step failed, in which
+# case nothing was removed. FM_WAKE_REMOVED counts the rows removed.
+fm_wake_remove_rows_locked() {
+  local who=$1 work alias_ok=1 p_ok=0 p_why='' r_ok=0 r_why='' gen='' store_why=''
+  local store="$STATE/branch-outcomes.jsonl" slock="$STATE/.branch-outcomes.lock"
+  local log="$STATE/.wake-reservations" evidence="$STATE/.main-presented-evidence"
+  local stimeout=${FM_WAKE_REMOVE_STORE_TIMEOUT:-10} seqs before after kept rc=0
+  shift
+  FM_WAKE_REMOVED=0
+  [ "$#" -gt 0 ] || return 0
+  [ -e "$FM_WAKE_QUEUE" ] || return 0
+  case "$stimeout" in ''|*[!0-9]*|0) stimeout=10 ;; esac
+  if ! work=$(mktemp -d "${TMPDIR:-/tmp}/fm-wake-remove.XXXXXX"); then
+    printf 'wake remover (%s): kept row(s) %s: its working files could not be created; nothing was removed\n' "$who" "$*" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$@" > "$work/ids" || [ ! -f "$FM_WAKE_QUEUE" ] || [ ! -r "$FM_WAKE_QUEUE" ]; then
+    printf 'wake remover (%s): kept row(s) %s: the wake queue cannot be read; nothing was removed\n' "$who" "$*" >&2
+    rm -rf -- "$work"
+    return 1
+  fi
+  _fm_wake_task_aliases_locked > "$work/aliases" 2>/dev/null || alias_ok=0
+  if _fm_wake_presented_current "$evidence"; then p_ok=1; else p_why=$FM_WAKE_WHY; fi
+  if _fm_wake_reservations_readable "$log"; then r_ok=1; else r_why=$FM_WAKE_WHY; fi
+  : > "$work/grant"
+  if gen=$(_fm_wake_grant_generation "$STATE/.branch-eligible-owner" 2>/dev/null) \
+    && fm_wake_grant_rows_valid "$STATE/.branch-eligible-rows" 2>/dev/null; then
+    cat -- "$STATE/.branch-eligible-rows" > "$work/grant" 2>/dev/null || gen=
+  else
+    gen=
+  fi
+
+  # Pass 1: approve by presentation, or name the reservations whose stored
+  # outcome would approve the row (C), with the reason to keep it otherwise.
+  if ! awk -F '\t' -v state="$STATE" -v aliases="$work/aliases" -v alias_ok="$alias_ok" \
+    -v pfile="$evidence" -v p_ok="$p_ok" -v p_why="$p_why" \
+    -v rfile="$log" -v r_ok="$r_ok" -v r_why="$r_why" \
+    -v gen="$gen" -v gfile="$work/grant" -v idfile="$work/ids" "$_FM_WAKE_ROW_TASK_AWK"'
+    BEGIN {
+      if (alias_ok) load_aliases(aliases)
+      if (p_ok) {
+        n = 0
+        while ((getline l < pfile) > 0) {
+          if (++n <= 3) continue
+          rest = substr(l, 3)
+          if (substr(l, 1, 2) == "R\t") {
+            p = index(rest, "\t")
+            pl = substr(rest, p + 1)
+            ptask[pl] = substr(rest, 1, p - 1)
+            split(pl, pf, "\t")
+            pseq[pf[2]] = 1
+          } else if (substr(l, 1, 2) == "U\t") {
+            praw[rest] = 1
+          }
+        }
+        close(pfile)
+      }
+      if (gen != "") while ((getline l < gfile) > 0) granted[l] = 1
+      if (r_ok) {
+        while ((getline l < rfile) > 0) {
+          split(l, f, "\t")
+          if (f[1] == "reserve") { rgen[f[2]] = f[3]; rtask[f[2]] = f[4]; rcount[f[2]] = f[5] }
+          else if (f[1] == "row") {
+            id = f[2]
+            rl = substr(l, length(f[1]) + length(f[2]) + length(f[3]) + 4)
+            rrows[id]++
+            byline[rl] = byline[rl] " " id
+            rowtask[id SUBSEP rl] = f[3]
+          } else if (f[1] == "saved" && !((f[2]) in saved)) { saved[f[2]] = f[3]; sdigest[f[2]] = f[4] }
+        }
+        close(rfile)
+      }
+      while ((getline l < idfile) > 0) {
+        ids[++nid] = l
+        if (substr(l, 1, 4) == "raw:") wantraw[substr(l, 5)] = 1
+        else wantseq[l] = 1
+      }
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ { if ($2 in wantseq) rowline[$2, ++rows[$2]] = $0; next }
+    ($0 in wantraw) { seenraw[$0] = 1 }
+    END {
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (substr(id, 1, 4) == "raw:") {
+          raw = substr(id, 5)
+          if (!(raw in seenraw)) continue
+          if (p_ok && (raw in praw)) print "A\t" raw
+          else print "K\t" raw "\t" (p_ok ? "main drain never presented it" : p_why)
+          continue
+        }
+        for (k = 1; k <= rows[id]; k++) {
+          L = rowline[id, k]
+          split(L, f, "\t")
+          tn = alias_ok ? row_task(f[3], f[4], f[5]) : "!"
+          if (tn == "!") {
+            print "K\t" id "\tits task cannot be told now: task records are unreadable or two records claim its endpoint"
+            continue
+          }
+          if (p_ok && (L in ptask)) {
+            if (ptask[L] == tn) { print "A\t" L; continue }
+            pwhy = "its task changed since main was shown it (" ptask[L] " then, " tn " now)"
+          } else if (p_ok && (id in pseq)) pwhy = "its content changed since main was shown it"
+          else pwhy = p_ok ? "main drain never presented it" : p_why
+          found = 0
+          if (!r_ok) rwhy = r_why
+          else if (!(L in byline)) rwhy = "no saved report reserved this row as it is now"
+          else {
+            rwhy = ""
+            nr = split(byline[L], rid, " ")
+            for (j = 1; j <= nr; j++) {
+              r = rid[j]
+              if (!(r in saved)) { rwhy = "its reservation " r " has no saved report"; continue }
+              if (rcount[r] != rrows[r]) { rwhy = "its reservation " r " is incomplete"; continue }
+              if (rowtask[r SUBSEP L] != tn) { rwhy = "its task changed since report " r " reserved it (" rowtask[r SUBSEP L] " then, " tn " now)"; continue }
+              if (gen == "" || rgen[r] != gen) { rwhy = "the branch grant changed since report " r " reserved it"; continue }
+              if (!(id in granted)) { rwhy = "it is no longer granted to the branch that reserved it"; continue }
+              print "C\t" r "\t" saved[r] "\t" rtask[r] "\t" sdigest[r] "\t" L
+              found = 1
+            }
+          }
+          if (found) print "F\t" id "\t" pwhy
+          else print "K\t" id "\t" pwhy "; " rwhy
+        }
+      }
+    }
+  ' "$FM_WAKE_QUEUE" > "$work/pass1" 2> "$work/pass1.err"; then
+    printf 'wake remover (%s): kept row(s) %s: the rows could not be checked; nothing was removed\n' "$who" "$*" >&2
+    rm -rf -- "$work"
+    return 1
+  fi
+
+  # Pass 2: confirm each candidate report in the outcome store itself.
+  : > "$work/store"
+  seqs=$(awk -F '\t' '$1 == "C" && !seen[$3]++ { printf "%s%s", sep, $3; sep = "," }' "$work/pass1")
+  if [ -n "$seqs" ]; then
+    if [ ! -e "$store" ] && [ ! -L "$store" ]; then
+      store_why="the outcome store is missing"
+    elif [ ! -f "$store" ] || [ -L "$store" ] || [ ! -r "$store" ]; then
+      store_why="the outcome store cannot be read"
+    elif ! fm_lock_acquire_wait_bounded "$slock" "$stimeout"; then
+      store_why="the outcome store lock stayed held past ${stimeout}s"
+    else
+      _fm_wake_store_rows_locked "$store" "$seqs" > "$work/store" 2>/dev/null \
+        || store_why="the outcome store could not be read"
+      fm_lock_release "$slock"
+    fi
+  fi
+
+  # Pass 3: decide, and say why each kept row stayed.
+  : > "$work/approved"
+  awk -F '\t' -v sfile="$work/store" -v store_why="$store_why" -v who="$who" -v approved="$work/approved" '
+    BEGIN {
+      if (store_why == "") while ((getline l < sfile) > 0) {
+        split(l, s, "\t")
+        sdig[s[1]] = s[2]
+        stask[s[1]] = s[3]
+      }
+    }
+    function line_of(n,    i, out) { out = $(n); for (i = n + 1; i <= NF; i++) out = out "\t" $(i); return out }
+    $1 == "A" { print line_of(2) > approved; next }
+    $1 == "C" {
+      L = line_of(6)
+      split(L, f, "\t")
+      if (store_why == "" && ($3 in stask) && stask[$3] == $4 && sdig[$3] == $5) {
+        print L > approved
+        ok[f[2]] = 1
+      } else if (store_why == "") miss[f[2]] = "its saved report " $2 " is not in the outcome store as it was reserved"
+      next
+    }
+    $1 == "F" {
+      if (!($2 in ok)) printf "wake remover (%s): kept row %s: %s; and %s\n", who, $2, $3, (store_why != "" ? store_why : miss[$2]) > "/dev/stderr"
+      next
+    }
+    $1 == "K" { printf "wake remover (%s): kept row %s: %s\n", who, $2, line_of(3) > "/dev/stderr" }
+  ' "$work/pass1"
+  kept=$(awk -F '\t' -v approved="$work/approved" '
+    BEGIN { while ((getline l < approved) > 0) { split(l, f, "\t"); done[f[2]] = 1 } }
+    $1 == "K" || ($1 == "F" && !($2 in done)) { n++ }
+    END { print n + 0 }' "$work/pass1")
+
+  if [ -s "$work/approved" ]; then
+    local tmp
+    if ! tmp=$(mktemp "$STATE/.wake-queue.remove.XXXXXX") \
+      || ! awk 'NR == FNR { gone[$0] = 1; next } !($0 in gone)' "$work/approved" "$FM_WAKE_QUEUE" > "$tmp" \
+      || ! chmod 0600 "$tmp"; then
+      [ -z "${tmp:-}" ] || rm -f -- "$tmp"
+      printf 'wake remover (%s): kept row(s) %s: the queue could not be rewritten; nothing was removed\n' "$who" "$*" >&2
+      rm -rf -- "$work"
+      return 1
+    fi
+    before=$(awk 'END { print NR }' "$FM_WAKE_QUEUE")
+    after=$(awk 'END { print NR }' "$tmp")
+    if ! _fm_atomic_replace "$tmp" "$FM_WAKE_QUEUE"; then
+      rm -f -- "$tmp"
+      printf 'wake remover (%s): kept row(s) %s: the queue could not be replaced; nothing was removed\n' "$who" "$*" >&2
+      rm -rf -- "$work"
+      return 1
+    fi
+    # shellcheck disable=SC2034 # Read by callers (fm-wake-drain.sh).
+    FM_WAKE_REMOVED=$((before - after))
+  fi
+  [ "$kept" -eq 0 ] || rc=3
+  rm -rf -- "$work"
+  return "$rc"
+}
+
+# fm_wake_remove_rows <who> <id>...: fm_wake_remove_rows_locked under the
+# queue lock, taken with a bounded wait (FM_WAKE_REMOVE_LOCK_TIMEOUT seconds,
+# default 30). A wait that runs out removes nothing, says so, and returns 1.
+fm_wake_remove_rows() {
+  local who=$1 timeout=${FM_WAKE_REMOVE_LOCK_TIMEOUT:-30} rc=0
+  case "$timeout" in ''|*[!0-9]*|0) timeout=30 ;; esac
+  [ "$#" -gt 1 ] || return 0
+  if ! fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "$timeout"; then
+    shift
+    printf 'wake remover (%s): kept row(s) %s: the queue lock stayed held past %ss; nothing was removed\n' \
+      "$who" "$*" "$timeout" >&2
+    return 1
+  fi
+  fm_wake_remove_rows_locked "$@" || rc=$?
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  return "$rc"
 }
 
 # --- signal announcement signatures -----------------------------------------

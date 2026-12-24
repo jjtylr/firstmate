@@ -515,8 +515,10 @@ SH
 
   # Make both durable evidence writes fail. The wake append still succeeds (the
   # queue is a different, writable file), but the journal and cursor cannot be
-  # recorded. The rollback must remove the queued wake so nothing ackable
-  # survives without a durable record.
+  # recorded. The rollback asks the one remover for the row, which keeps it:
+  # main was never shown it and no report of its own is saved. So the row stays
+  # queued for the drain to deliver - never suppressed - and the poll fails
+  # closed with an honest report.
   mkdir -p "$roll_home/state"
   printf 'uidvalidity=90009\n' > "$roll_home/state/.mail-seen"
   : > "$roll_home/state/.mail-woken"
@@ -528,23 +530,25 @@ SH
     FM_HOME="$roll_home" PATH="$fakebin:$PATH" \
     "$MAIL" poll 2>&1) || rc=$?
   expect_code 1 "$rc" "poll must fail when no durable record can be written"
-  assert_contains "$out" "rolled back" "poll reports the wake was rolled back"
+  assert_not_contains "$out" "rolled back (journal and cursor writes failed)" "poll must not report a rollback the remover refused"
+  assert_contains "$out" "kept row" "the remover names the row it kept"
+  assert_contains "$out" "could not be rolled back or durably recorded" "poll reports the row stays queued"
   local wakeq
   wakeq=$(grep -c "check: mail 66" "$roll_home/state/.wake-queue" 2>/dev/null || true)
-  expect_code 0 "$wakeq" "rolled-back wake must not stay queued without a durable record"
+  expect_code 1 "$wakeq" "the unshown wake stays queued for the drain"
 
-  # Restore write access: the next poll must surface the mail fresh, exactly
-  # once, as if the interrupted attempt never happened.
+  # Restore write access: the next poll heals the retained row without waking
+  # again, so the mail surfaces exactly once.
   chmod 0600 "$roll_home/state/.mail-seen" "$roll_home/state/.mail-woken"
   rc=0
   out=$(FM_MAIL_USER=test FM_MAIL_PASS=pass FM_IMAP_HOST=imap.test FM_SMTP_HOST=smtp.test \
     FM_HOME="$roll_home" PATH="$fakebin:$PATH" \
     "$MAIL" poll 2>&1) || rc=$?
   expect_code 0 "$rc" "retry poll must succeed"
-  assert_contains "$out" "woke for 66" "retry poll surfaces the mail exactly once"
+  assert_not_contains "$out" "woke for 66" "retry poll must not surface the mail a second time"
   wakeq=$(grep -c "check: mail 66" "$roll_home/state/.wake-queue" 2>/dev/null || true)
-  expect_code 1 "$wakeq" "retry poll appends exactly one wake for uid 66"
-  pass "fm-mail: a wake with no durable record is rolled back, not left ackable"
+  expect_code 1 "$wakeq" "exactly one wake for uid 66 stays queued"
+  pass "fm-mail: a wake with no durable record stays queued for the drain instead of being removed unseen"
 }
 
 test_poll_rollback_failure_never_leaves_unrecorded_ackable_wake() {

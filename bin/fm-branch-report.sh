@@ -4,7 +4,8 @@
 # branch session run by the supervision host (docs/supervision-host.md).
 #
 # It records exactly one handled fleet event in the durable outcome store
-# (bin/fm-branch-outcome.sh owns the store) and gives the host the receipt it
+# (bin/fm-branch-outcome.sh owns the store), through the report reservation
+# bin/fm-wake-grant.sh report writes first, and gives the host the receipt it
 # requires before it counts a wake handled. It enforces the same scoping the
 # Pi tool does (docs/pi-supervision-branch.md "Components and their owners"):
 # while the host's current turn claims signal or stale rows, only the tasks
@@ -117,9 +118,12 @@ fi
 
 [ "$WAKE_SET" -eq 1 ] || WAKE=$(turn_field wake)
 
-set -- append --task "$TASK" --verdict "$VERDICT" --summary "$SUMMARY" --silent "$SILENT"
+# The report is saved through the grant's reservation (bin/fm-wake-grant.sh
+# report), so the branch acknowledgement may remove exactly the alerts it
+# answers (docs/watcher-continuity.md "One remover").
+set -- report --task "$TASK" -- --verdict "$VERDICT" --summary "$SUMMARY" --silent "$SILENT"
 [ -z "$WAKE" ] || set -- "$@" --wake "$WAKE"
-if ! SEQ=$("$SCRIPT_DIR/fm-branch-outcome.sh" "$@"); then
+if ! SEQ=$("$SCRIPT_DIR/fm-wake-grant.sh" "$@"); then
   echo "outcome store append failed (nothing recorded)" >&2
   exit 1
 fi
