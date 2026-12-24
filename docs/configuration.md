@@ -1879,8 +1879,15 @@ An unknown key, a repeated single key, or a malformed value makes the whole file
 
 A pressure file is any producer of the `lookout.beat` 1.x shape, read by its own file age on this machine; a missing, stale, or unreadable one is skipped with its reason and the host's own probes stand in, so a broken beat never blocks anything.
 `captain-idle` reads input idle time locally and publishes only `present`, `idle`, or `away` (an away record), never the idle time itself.
-With `min-cpu-idle`, the rule that compares the 1-minute load with the core count no longer holds a start back; the processors' idle share does, read from a reading kept in `state/.cpu-idle` that a background sampler refreshes while the watcher publishes.
-A verdict never waits for that reading: with none from the last three minutes it defers and says so while a sampler takes one.
+With `min-cpu-idle`, the rule that compares the 1-minute load with the core count no longer holds a start back; the processors' idle share does.
+Every local home on a machine then judges `min-cpu-idle`, `min-mem-free`, and `max-load1` from one room sample kept in the local root home's `state/.cpu-idle`, taken by at most one background sampler for the whole machine while any home's watcher publishes, so homes judging the same minute agree.
+A verdict never waits for that sample, and unknown is not full: a missing, stale, or malformed sample (one dated in the future by any margin, or lacking its window or its memory measure), or a needed reading it lacks, defers the start with `unknown:` and the reading it could not judge while a sampler takes a fresh one, and never admits.
+A processor window that is cut off or fails before its second reading gives no sample at all.
+The published facts and the report show the sample's time, window, age, readings, the limits, the lane counts, the decision (room, full, or unknown), its reasons, and when to look again (the `room` member, present only with `min-cpu-idle`, so a fixed cap without it publishes exactly what it did before); `fm-capacity.sh --help` owns the record's fields.
+When the sample shows room, the other limits and checks still hold a start on their own: the live memory and disk floors, a captain reserve, the home's lane cap, a project's capacity, and a fresh pressure beat's level, battery, memory, disk, and load.
+The sample is the idle share of one 60-second window, the kernel's free-memory percentage, and the 1-minute load.
+None of these is the same measure as a machine monitor's minute record (cores in use averaged over 1 and 5 minutes, free gigabytes, pressure, and swapping, with no load average), so no monitor reading is reused, this sampler stays the only one taking these three measures, and the published `room.monitor` member states each difference.
+A start reads no monitor, so a monitor's own "no" holds nothing; feed one in through `pressure-file` when its verdict should hold starts.
 A home's version before these keys refuses them as unknown, so update the home's firstmate first and add the keys after.
 `quota-provider` is the only key that makes the script reach the network, through `quota-axi`, bounded to five seconds.
 

@@ -63,7 +63,7 @@ Decisions and reasons:
 - A home on this version whose root home still runs the version before reads a line with no memory or load reading: that is `unknown` (missing), so it never admits on half a sample; the new sampler, started by the bounded refresh, writes a full line into the same file. Item 3 proves this case.
 
 Table rows under this item:
-- Room sample missing, stale, from the future, malformed, out of range, or a window that never finished: unknown, never admits, one bounded refresh. Tests: `tests/fm-capacity.test.sh` `test_room_unknown_readings` and `test_room_sample_needs_a_finished_window`. The queue half (the entry stays queued with the reason) is item 2's `test_an_unusable_reading_after_the_bounded_refresh_stays_queued`.
+- Room sample missing, stale, from the future, malformed, out of range, or a window that never finished: unknown, never admits, one bounded refresh (passing, session 2). Tests: `tests/fm-capacity.test.sh` `test_room_unknown_readings` and `test_room_sample_needs_a_finished_window`. The queue half (the entry stays queued with the reason) is item 2's `test_an_unusable_reading_after_the_bounded_refresh_stays_queued`.
 
 Test: `tests/fm-capacity.test.sh`, all of it, with these named cases: `test_room_sample_is_shared_by_local_homes` (four homes under one root with old readings 31.12, 44.70, 24.82 and a stale 43.33 all report the same processor idle and the same decision once one root sample exists), `test_room_limits_either_side` (24.9 refuses and 25.0 admits; 19.9 refuses and 20 admits; 47.9 admits and 48 refuses), `test_room_unknown_readings`, `test_room_sample_needs_a_finished_window`, `test_room_keeps_every_other_check`, `test_room_reads_no_monitor` (one sample runs one processor window and calls no network tool or other sampler), `test_room_document_and_report` (every listed field, sample time and next check against the expected clock), `test_fixed_cap_document_has_no_room`, `test_cpu_idle_start_limit` (rewritten), plus one new case, `test_the_watchers_share_one_sample_and_admission_reads_it_under_the_lock` (the real watchers of a root home and a second mate take the one sample with no hand step; the mate's spawn-gate verdict reads the root's reading, not its own old 44.70%, while the lane admission lock is held; adapted from PR 133's queue test G9 without the queue). Run once each beside it: `tests/fm-review-turns.test.sh`, `tests/fm-lane-capacity-integration.test.sh` (load-sensitive: run when quiet).
 Records: `<root>/state/.cpu-idle` (extended line), `state/lane-capacity.json` (`room` member with `min-cpu-idle` only); a second mate's own old `state/.cpu-idle` is left in place and no longer read.
@@ -152,7 +152,7 @@ Merge main into the branch; at the final head run once each the test files this 
 
 ## Done when
 
-- [ ] 1. One room sample per Mac
+- [x] 1. One room sample per Mac
 - [ ] 2. Start each queued build once when room opens
 - [ ] 3. Replay the local path, the flake, mixed versions
 
@@ -160,4 +160,12 @@ Merge main into the branch; at the final head run once each the test files this 
 
 - Session 1 (plan, claude-opus-5-5 high): read the spec, PR 133's notes, code and failed check, and main's code; wrote this plan; nothing built. The spec body matched its signed checksum.
 
-Last good commit: none yet (plan only).
+- Session 2 (build item 1, claude-opus-5-5): confirmed the spec body still matches its signed checksum.
+  Copied `bin/fm-capacity.sh` and `tests/fm-capacity.test.sh` whole from d84b869b (no reservation code in either; main had not moved in either file), and the "Lane capacity" paragraph of docs/configuration.md (only the min-cpu-idle paragraph; the start-queue cross-references wait for item 2).
+  Wrote the new case `test_the_watchers_share_one_sample_and_admission_reads_it_under_the_lock` in `tests/fm-capacity.test.sh`: the real watchers of a root home and a local mate keep one sample in the root, and a real `bin/fm-spawn.sh` in the mate defers on the root's 10.0% reading (not the mate's own 44.70%), with the gate's live memory probe run only while the lane admission lock is held, and nothing launched.
+  Tests first, on the test Mac with main's `bin/fm-capacity.sh` swapped in: every room case failed for its named reason (no shared sample, four samplers taking four readings, the old load-against-cores words, no `room` member, a three-field line, no sample in the root home).
+  Then on the new code: `tests/fm-capacity.test.sh` passed whole (28 cases, 89 s); `tests/fm-review-turns.test.sh` passed (507 s; its version-before case skips in the offload copy); `tests/fm-lane-capacity-integration.test.sh` passed (63 s; its fixed-cap baseline case skips because the offload copy has no history, and `test_fixed_cap_scenarios` pins fixed-cap output instead).
+  What went wrong on the way: the first integration and review-turn runs refused because the offload copy has no Git history, which the spawn's publishing check needs; the job now makes its copy a Git repository first. One integration run failed its burst case on the test Mac's own memory-pressure warning (unfaked host reading, code unchanged from main); rerun when quiet, it passed.
+  Note for the PR: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` as unclassified; decide before the PR whether the notes file leaves the branch or is classified.
+
+Last good commit: the item 1 commit (see `git log`).

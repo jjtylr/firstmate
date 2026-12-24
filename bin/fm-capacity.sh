@@ -11,8 +11,8 @@
 #                             declares admit-spawns (bin/fm-spawn.sh's check)
 #   fm-capacity.sh --spawn-gate-enabled  exit 0 when --spawn-gate would judge
 #                             a spawn, 1 when it would admit unconditionally
-#   fm-capacity.sh --sample-cpu  take one processor-idle reading for
-#                             min-cpu-idle (below) and keep it in state
+#   fm-capacity.sh --sample-cpu  take this machine's one room sample for
+#                             min-cpu-idle (below) and keep it in the root home
 #
 # It reads this home's state/*.meta, the optional config/lane-capacity, the
 # pressure files and reserve flags that file names, and the host's own probes.
@@ -51,28 +51,54 @@
 #   disk      probe basis: free space on the filesystem holding FM_HOME
 #             < 5120 MB; or a disk row under min-disk-gb
 #   pressure  beat basis: the pressure level is warn or critical
-#   load      load1 is at or over max-load1
-#   cpu-idle  with min-cpu-idle: the recent processor-idle reading is under
-#             it, or there is no reading from the last FM_CPU_IDLE_MAX_AGE
-#             seconds (default 180) to judge by
-#   memory    with min-mem-free: free memory is under that percentage
+#   load      load1 is at or over max-load1 (with min-cpu-idle, the sample's)
+#   cpu-idle  with min-cpu-idle: the room sample's processor idle is under it
+#   memory    with min-mem-free: free memory is under that percentage (with
+#             min-cpu-idle, the sample's)
+#   unknown   with min-cpu-idle: a reading the room limits need cannot be
+#             judged (below)
 #   reserve   a reserve-flag file exists
 #   battery   a fresh beat reports the machine on battery
 # Otherwise reason is ok when free_lanes > 0 and full when it is 0.
 #
 # Idle-processor start limit (fixed cap only). min-cpu-idle P holds a start
 # back while under P percent of the processors were idle on average over the
-# last reading, and min-mem-free P while under P percent of memory is free;
-# both pair with max-load1. With min-cpu-idle set, the cpu constraint (load
-# against cores) no longer holds anything back. The reading is never taken
-# inside a verdict: --sample-cpu measures FM_CPU_IDLE_SAMPLE_SECS (default 60)
-# seconds - top -l 2 on Darwin, two /proc/stat reads elsewhere - and writes
-# `idle=<percent> secs=<seconds> at=<epoch>` to state/.cpu-idle, one sampler at
-# a time (state/.cpu-idle-sampler.lock). Any verdict that finds the reading
-# missing or older than FM_CPU_IDLE_MAX_AGE starts a sampler in the background
-# and defers with that reason, and --publish starts the next one once the
-# reading is a sample length old, so a home whose watcher publishes keeps a
-# rolling reading and the spawn gate never waits for one.
+# last sample, min-mem-free P while under P percent of memory is free, and
+# max-load1 while the 1-minute load is at or over it. With min-cpu-idle set,
+# the cpu constraint (load against cores) no longer holds anything back, and
+# all three are judged from one room sample per machine rather than live
+# probes, so every local home judging the same minute agrees.
+#   The sample lives in the local root home (fm_firstmate_root_home):
+#   <root>/state/.cpu-idle, one line `idle=<percent> secs=<window> at=<epoch>
+#   mem_free=<percent> mem_measure=memorystatus|meminfo load1=<x> cores=<n>
+#   v=2`, a reading that cannot be taken left out. --sample-cpu measures
+#   FM_CPU_IDLE_SAMPLE_SECS (default 60) seconds - top -l 2 on Darwin, bounded
+#   to that window plus FM_CPU_IDLE_SAMPLE_GRACE (default 30) seconds, two
+#   /proc/stat reads elsewhere - then reads memory (kern.memorystatus_level, or
+#   MemAvailable/MemTotal), load (vm.loadavg or /proc/loadavg), and cores,
+#   under <root>/state/.cpu-idle-sampler.lock, so at most one sampler runs per
+#   machine. The version before reads only idle, secs and at from the line.
+#   After writing a sample it rings the watcher doorbell of every local home
+#   holding a start-queue entry (bin/fm-start-queue.sh), where the doorbell is on.
+#   Unknown is not full: a missing sample, one older than FM_CPU_IDLE_MAX_AGE
+#   (default 180 s), from the future, or unparsable, or a required reading
+#   (processor idle; memory with min-mem-free; load with max-load1) missing or
+#   out of range, defers with `unknown: <reading> <missing|stale Ns (limit
+#   Ns)|invalid|unreadable (why)>` and starts one sampler in the background;
+#   it never admits. --publish starts the next sample once the current one is
+#   a sample length old, so a home whose watcher publishes keeps a rolling
+#   sample and the spawn gate never waits for one. Per-home lane caps and
+#   per-project limits stay separate from room and keep their own reasons.
+#   No machine monitor's minute record is reused, because none of its
+#   readings is the same measure: processor idle here is the idle share of
+#   one sample window ending at the sample time, where the monitor gives cores
+#   in use averaged over 1 and 5 minutes and a 60-minute peak; memory here is
+#   the kernel's free-memory percentage, where the monitor gives free GB,
+#   pressure and swapping; and the monitor has no load average. This sampler
+#   is the only one taking these three measures; the room object's monitor
+#   member states each difference. The start reads no monitor and no network
+#   service, so a monitor's own "no" does not hold a start; a pressure-file
+#   beat still can.
 # The human "Constrained" hold line is printed only when config/lane-capacity
 # exists; without it the report is counts and host figures only, with no
 # dispatch advice.
@@ -121,7 +147,19 @@
 #   limits {min_avail_gb, min_disk_gb, max_load1} (null when unset; with
 #     min-cpu-idle also min_cpu_idle and the cpu_idle reading, null without
 #     one, and with min-mem-free also min_mem_free),
-#   verdict {admit, free_lanes, reasons[]}.
+#   verdict {admit, free_lanes, reasons[]},
+#   room (only with min-cpu-idle; absent otherwise) {sample_at, window_s, age_s, cpu_idle_pct,
+#     mem_free_pct, mem_measure, load1, cores (null when not in the sample),
+#     thresholds {min_cpu_idle, min_mem_free, max_load1}, lanes {home, cap,
+#     machine (every local home's lanes, null when unreadable)}, decision
+#     room|full|unknown, reasons[], next_check_at (the latest time a newer
+#     sample should exist: sample_at + 2 windows + 35 s with a usable sample,
+#     now + 1 window + 5 s while unknown, never in the past),
+#     source "root-sample", monitor {read false, reused [] (no monitor reading
+#     is reused: none is the same measure), differences [{reading
+#     processor|memory|load, start {source, unit, window}, monitor {unit,
+#     window} or null when the monitor has no such reading}]}}; the report
+#     adds a matching Room line.
 # verdict.admit is true only with a valid cap, lanes under it, and no
 # constraint, or in auto mode as below; its reasons are the constraints in
 # words. The document carries labels and derived states only, never paths,
@@ -304,22 +342,80 @@ file_mtime() {
 
 now=$(date +%s)
 
-# --- processor-idle reading (min-cpu-idle) -----------------------------------
-CPU_IDLE_FILE="$STATE/.cpu-idle"
-CPU_IDLE_LOCK="$STATE/.cpu-idle-sampler.lock"
+# --- room sample (min-cpu-idle) ---------------------------------------------
+# One sample per machine, kept in the local root home's state (ROOM_STATE), so
+# every local home judges the same minute. room_state_resolve owns where it is.
 CPU_IDLE_SAMPLE_SECS=${FM_CPU_IDLE_SAMPLE_SECS:-60}
 is_uint "$CPU_IDLE_SAMPLE_SECS" && [ "$CPU_IDLE_SAMPLE_SECS" -gt 0 ] || CPU_IDLE_SAMPLE_SECS=60
+CPU_IDLE_SAMPLE_GRACE=${FM_CPU_IDLE_SAMPLE_GRACE:-30}
+is_uint "$CPU_IDLE_SAMPLE_GRACE" || CPU_IDLE_SAMPLE_GRACE=30
 CPU_IDLE_MAX_AGE=${FM_CPU_IDLE_MAX_AGE:-180}
 is_uint "$CPU_IDLE_MAX_AGE" && [ "$CPU_IDLE_MAX_AGE" -gt 0 ] || CPU_IDLE_MAX_AGE=180
+ROOM_FUTURE_SKEW=5
+ROOM_STATE=
+ROOM_ERROR=
+CPU_IDLE_FILE=
+CPU_IDLE_LOCK=
+
+# Resolve the root home's state directory, which holds the one sample and its
+# sampler lock; this home's own state when it is the root.
+room_state_resolve() {
+  local root here
+  [ -z "$ROOM_STATE" ] || return 0
+  if ! command -v fm_firstmate_root_home >/dev/null 2>&1; then
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$SCRIPT_DIR/fm-wake-lib.sh" 2>/dev/null || { ROOM_ERROR="cannot load the home library"; return 1; }
+  fi
+  root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || { ROOM_ERROR="cannot resolve the root home"; return 1; }
+  here=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || here=
+  if [ "$root" = "$here" ]; then ROOM_STATE=$STATE; else ROOM_STATE=$root/state; fi
+  [ -d "$ROOM_STATE" ] || { ROOM_STATE=; ROOM_ERROR="the root home has no state directory"; return 1; }
+  CPU_IDLE_FILE="$ROOM_STATE/.cpu-idle"
+  CPU_IDLE_LOCK="$ROOM_STATE/.cpu-idle-sampler.lock"
+}
+
+# Host probes shared by the sample and the verdict. Each prints nothing when
+# its reading cannot be taken.
+probe_load1() {  # <os>
+  local v
+  if [ "$1" = Darwin ]; then
+    v=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')
+  else
+    v=$(awk '{print $1}' "$PROC_ROOT/loadavg" 2>/dev/null)
+  fi
+  case "$v" in [0-9]*) printf '%s\n' "$v" ;; esac
+}
+probe_cores() {
+  local v
+  v=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || v=
+  is_uint "$v" || v=$(sysctl -n hw.logicalcpu 2>/dev/null) || v=
+  is_uint "$v" && [ "$v" -gt 0 ] && printf '%s\n' "$v"
+}
+probe_mem_free_pct() {  # <os>: "<percent> <measure>"
+  local v
+  if [ "$1" = Darwin ]; then
+    v=$(sysctl -n kern.memorystatus_level 2>/dev/null)
+    is_uint "$v" && printf '%s memorystatus\n' "$v"
+  else
+    v=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t > 0 && a != "") printf "%d", a * 100 / t}' "$PROC_ROOT/meminfo" 2>/dev/null)
+    is_uint "$v" && printf '%s meminfo\n' "$v"
+  fi
+}
 
 # Percent of processor time idle across one sample, from cumulative /proc/stat
 # counters on Linux or the second of two top samples on Darwin.
 cpu_idle_measure() {  # <seconds>
   local a b
   if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
-    top -l 2 -s "$1" -n 0 2>/dev/null | awk '
-      /^CPU usage/ { for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
-      END { sub(/%/, "", v); if (v != "") print v }'
+    # Bounded: a processor window that does not finish within its length plus
+    # FM_CPU_IDLE_SAMPLE_GRACE seconds gives no reading (bin/fm-timeout-lib.sh).
+    # Only a window that finished counts: top's first sample is the share
+    # since boot, so a run cut off or failed before its second sample gives
+    # no reading rather than its first.
+    a=$(fm_run_timed "$(( $1 + CPU_IDLE_SAMPLE_GRACE ))" top -l 2 -s "$1" -n 0 2>/dev/null </dev/null) || return 1
+    printf '%s\n' "$a" | awk '
+      /^CPU usage/ { n++; v = ""; for (i = 1; i <= NF; i++) if ($i ~ /^idle/) v = $(i - 1) }
+      END { sub(/%/, "", v); if (n >= 2 && v ~ /^[0-9]+(\.[0-9]+)?$/ && v + 0 <= 100) print v }'
     return
   fi
   a=$(awk '$1 == "cpu" { print; exit }' "$PROC_ROOT/stat" 2>/dev/null) || return 1
@@ -331,13 +427,19 @@ cpu_idle_measure() {  # <seconds>
     if (total > 0) printf "%.1f\n", idle * 100 / total }'
 }
 
-# Take one reading under the sampler lock; a live sampler already running is
-# enough, and a lock whose holder died is cleared once.
+# Take one sample under the root home's sampler lock; a live sampler already
+# running is enough, a lock just made whose holder has not written its pid yet
+# counts as live, and a lock whose holder died is cleared once. Memory, load
+# and cores are read at the end of the processor window, so the line is one
+# minute's reading; a reading that cannot be taken is left out of the line.
 cpu_idle_sample() {
-  local holder pct tmp
+  local holder pct tmp line os_now v m
   if ! mkdir "$CPU_IDLE_LOCK" 2>/dev/null; then
     holder=$(cat "$CPU_IDLE_LOCK/pid" 2>/dev/null) || holder=
     if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then
+      return 0
+    fi
+    if ! is_uint "$holder" && m=$(file_mtime "$CPU_IDLE_LOCK") && [ $(( $(date +%s) - m )) -lt 10 ]; then
       return 0
     fi
     rm -f "$CPU_IDLE_LOCK/pid" 2>/dev/null
@@ -348,10 +450,18 @@ cpu_idle_sample() {
   pct=$(cpu_idle_measure "$CPU_IDLE_SAMPLE_SECS")
   case "$pct" in
     [0-9]*)
+      os_now=$(uname -s 2>/dev/null) || os_now=unknown
+      line="idle=$pct secs=$CPU_IDLE_SAMPLE_SECS at=$(date +%s)"
+      v=$(probe_mem_free_pct "$os_now")
+      [ -z "$v" ] || line="$line mem_free=${v%% *} mem_measure=${v#* }"
+      v=$(probe_load1 "$os_now")
+      [ -z "$v" ] || line="$line load1=$v"
+      v=$(probe_cores)
+      [ -z "$v" ] || line="$line cores=$v"
       tmp="$CPU_IDLE_FILE.tmp.$$"
-      printf 'idle=%s secs=%s at=%s\n' "$pct" "$CPU_IDLE_SAMPLE_SECS" "$(date +%s)" > "$tmp" \
-        && mv -f "$tmp" "$CPU_IDLE_FILE"
+      printf '%s v=2\n' "$line" > "$tmp" && mv -f "$tmp" "$CPU_IDLE_FILE"
       rm -f "$tmp" 2>/dev/null
+      ring_queued_homes
       ;;
   esac
   rm -f "$CPU_IDLE_LOCK/pid" 2>/dev/null
@@ -359,9 +469,26 @@ cpu_idle_sample() {
   return 0
 }
 
+# A fresh sample can open room for queued starts (bin/fm-start-queue.sh):
+# ring the watcher of every local home holding one, so it judges the sample
+# now instead of at its next poll. The doorbell does nothing where it is off.
+ring_queued_homes() {
+  local s
+  if ! declare -F fm_local_firstmate_state_dirs >/dev/null; then
+    # shellcheck source=bin/fm-secondmate-registry-lib.sh
+    . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh" 2>/dev/null || return 0
+  fi
+  fm_local_firstmate_state_dirs "$ROOM_STATE" 2>/dev/null || return 0
+  for s in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
+    compgen -G "$s/start-queue/*.entry" >/dev/null || continue
+    "$SCRIPT_DIR/fm-watch-doorbell.sh" "$s" "${s%/state}/config" >/dev/null 2>&1 || true
+  done
+}
+
 # Start a sampler in the background unless one is running.
 cpu_idle_sample_detached() {
   local holder
+  [ -n "$CPU_IDLE_LOCK" ] || return 0
   holder=$(cat "$CPU_IDLE_LOCK/pid" 2>/dev/null) || holder=
   if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then
     return 0
@@ -370,29 +497,71 @@ cpu_idle_sample_detached() {
     nohup "$0" --sample-cpu </dev/null >/dev/null 2>&1 &
 }
 
-# Sets cpu_idle, cpu_idle_secs, and cpu_idle_age from a reading no older than
-# CPU_IDLE_MAX_AGE; fails when there is none.
+# Read the sample. Sets room_status (ok, missing, stale, invalid, or
+# unreadable), room_at, room_age, cpu_idle_secs, room_cores, and each
+# reading that is present and in range: cpu_idle (0-100), room_mem (0-100)
+# with room_mem_measure, and room_load1. A reading out of range is
+# recorded in room_bad, a space-separated list.
 cpu_idle=
 cpu_idle_secs=
-cpu_idle_age=
-cpu_idle_read() {
-  local line='' field at=''
-  cpu_idle='' cpu_idle_secs='' cpu_idle_age=''
-  { IFS= read -r line < "$CPU_IDLE_FILE"; } 2>/dev/null || [ -n "$line" ] || return 1
+room_status=
+room_at=
+room_age=
+room_mem=
+room_mem_measure=
+room_load1=
+room_cores=
+room_bad=
+room_read() {
+  local line='' field idle='' mem='' load='' at=''
+  cpu_idle='' cpu_idle_secs='' room_at='' room_age=''
+  room_mem='' room_mem_measure='' room_load1='' room_cores='' room_bad=''
+  if [ -z "$CPU_IDLE_FILE" ]; then room_status=unreadable; return 1; fi
+  if [ ! -e "$CPU_IDLE_FILE" ]; then room_status=missing; return 1; fi
+  { IFS= read -r line < "$CPU_IDLE_FILE"; } 2>/dev/null || [ -n "$line" ] || { room_status=invalid; return 1; }
   for field in $line; do
     case "$field" in
-      idle=*) cpu_idle=${field#idle=} ;;
+      idle=*) idle=${field#idle=} ;;
       secs=*) cpu_idle_secs=${field#secs=} ;;
       at=*) at=${field#at=} ;;
+      mem_free=*) mem=${field#mem_free=} ;;
+      mem_measure=*) room_mem_measure=${field#mem_measure=} ;;
+      load1=*) load=${field#load1=} ;;
+      cores=*) room_cores=${field#cores=} ;;
     esac
   done
-  if ! is_num "$cpu_idle" || ! is_uint "$at"; then cpu_idle=''; return 1; fi
-  [ "$at" -le "$now" ] && [ $((now - at)) -le "$CPU_IDLE_MAX_AGE" ] || { cpu_idle=''; return 1; }
-  cpu_idle_age=$((now - at))
+  is_uint "$at" || { room_status=invalid; return 1; }
+  # A sample from the future is invalid, by any margin, as before rooms.
+  if [ "$at" -gt "$now" ]; then room_status=invalid; return 1; fi
+  room_at=$at
+  room_age=$((now - at)); [ "$room_age" -ge 0 ] || room_age=0
+  if [ "$room_age" -gt "$CPU_IDLE_MAX_AGE" ]; then room_status=stale; return 1; fi
+  room_status=ok
+  # The window and the memory measure are part of the reading: a line missing
+  # or garbling either cannot be judged.
+  if ! is_uint "$cpu_idle_secs" || [ "$cpu_idle_secs" -eq 0 ]; then cpu_idle_secs=; room_bad="$room_bad window"; fi
+  is_uint "$room_cores" || room_cores=
+  case "$room_mem_measure" in
+    memorystatus|meminfo) ;;
+    *) room_mem_measure=; [ -z "$mem" ] || { room_bad="$room_bad mem"; mem=; } ;;
+  esac
+  if [ -n "$idle" ]; then
+    if is_num "$idle" && ! num_lt 100 "$idle"; then cpu_idle=$idle; else room_bad="$room_bad idle"; fi
+  fi
+  if [ -n "$mem" ]; then
+    if is_num "$mem" && ! num_lt 100 "$mem"; then room_mem=$mem; else room_bad="$room_bad mem"; fi
+  fi
+  if [ -n "$load" ]; then
+    if is_num "$load"; then room_load1=$load; else room_bad="$room_bad load"; fi
+  fi
+  return 0
 }
 
 if [ "$mode" = sample_cpu ]; then
   [ -d "$STATE" ] || exit 0
+  room_state_resolve || { echo "fm-capacity: no room sample taken: $ROOM_ERROR" >&2; exit 0; }
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$SCRIPT_DIR/fm-timeout-lib.sh" || exit 0
   cpu_idle_sample
   exit 0
 fi
@@ -592,24 +761,18 @@ os=$(uname -s 2>/dev/null) || os=unknown
 windows=0
 case "$os" in MINGW*|MSYS*) windows=1 ;; esac
 
-load1=unknown
-if [ "$os" = Darwin ]; then
-  v=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')
-else
-  v=$(awk '{print $1}' "$PROC_ROOT/loadavg" 2>/dev/null)
-fi
-case "$v" in [0-9]*) load1=$v ;; esac
+load1=$(probe_load1 "$os")
+[ -n "$load1" ] || load1=unknown
 
-cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cores=
-is_uint "$cores" || cores=$(sysctl -n hw.logicalcpu 2>/dev/null) || cores=
-is_uint "$cores" && [ "$cores" -gt 0 ] || cores=unknown
+cores=$(probe_cores)
+[ -n "$cores" ] || cores=unknown
 
 mem_free_pct=unknown
 probe_avail_gb=
 probe_total_gb=
 if [ "$os" = Darwin ]; then
-  v=$(sysctl -n kern.memorystatus_level 2>/dev/null)
-  is_uint "$v" && mem_free_pct=$v
+  v=$(probe_mem_free_pct "$os")
+  [ -z "$v" ] || mem_free_pct=${v%% *}
   v=$(sysctl -n hw.memsize 2>/dev/null)
   if is_uint "$v" && [ "$mem_free_pct" != unknown ]; then
     probe_total_gb=$(awk -v b="$v" 'BEGIN{printf "%.2f", b / 1073741824}')
@@ -1262,22 +1425,85 @@ case "$level" in
     [ "$basis" != beat ] || add_constraint pressure "pressure $level${pressure_why:+: $pressure_why}" "pressure $level"
     ;;
 esac
-if [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1"; then
-  add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
-fi
-if [ "$cap_mode" != auto ] && [ -n "$min_cpu_idle" ]; then
-  if cpu_idle_read; then
-    num_lt "$cpu_idle" "$min_cpu_idle" \
-      && add_constraint cpu-idle "cpu-idle: $cpu_idle% of processors idle over ${cpu_idle_secs:-?}s, under min-cpu-idle $min_cpu_idle"
-    # Keep the reading rolling: a publish starts the next sample once this one
-    # is a sample length old.
-    [ "$mode" != publish ] || [ "$cpu_idle_age" -lt "$CPU_IDLE_SAMPLE_SECS" ] || cpu_idle_sample_detached
+# Room mode (fixed cap with min-cpu-idle): processor idle, and with their keys
+# free memory and load, are judged from the one room sample instead.
+room_mode=0
+[ "$cap_mode" = auto ] || [ -z "$min_cpu_idle" ] || room_mode=1
+# A fresh beat's load stays an independent check in room mode; the live load
+# probe gives way to the sample's.
+if [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1" \
+  && { [ "$room_mode" -eq 0 ] || { [ "$basis" = beat ] && [ -n "$p_load1" ]; }; }; then
+  if [ "$room_mode" -eq 1 ]; then
+    add_constraint load "load: $lim_load1 from the pressure beat, over its max-load1 $max_load1"
   else
-    cpu_idle_sample_detached
-    add_constraint cpu-idle "cpu-idle: no processor-idle reading from the last ${CPU_IDLE_MAX_AGE}s yet, so this start waits while one is taken"
+    add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
   fi
 fi
-if [ "$cap_mode" != auto ] && [ -n "$min_mem_free" ] && [ "$mem_free_pct" != unknown ] \
+room_decision=
+room_reasons=
+room_unknown() {  # <reading> <why>
+  room_reasons="${room_reasons}unknown: $1 $2
+"
+}
+room_full() {  # <constraint> <reason>
+  room_decision=full
+  room_reasons="$room_reasons$2
+"
+  add_constraint "$1" "$2"
+}
+if [ "$room_mode" -eq 1 ]; then
+  room_decision=room
+  if ! room_state_resolve; then
+    room_unknown "room sample" "unreadable ($ROOM_ERROR)"
+  elif ! room_read; then
+    case "$room_status" in
+      missing) room_unknown "room sample" "missing" ;;
+      stale) room_unknown "room sample" "stale ${room_age}s (limit ${CPU_IDLE_MAX_AGE}s)" ;;
+      *) room_unknown "room sample" "invalid" ;;
+    esac
+  else
+    case " $room_bad " in
+      *" window "*) room_unknown "sample window" "invalid" ;;
+    esac
+    case " $room_bad " in
+      *" idle "*) room_unknown "processor idle" "invalid" ;;
+      *) [ -n "$cpu_idle" ] || room_unknown "processor idle" "missing" ;;
+    esac
+    if [ -n "$min_mem_free" ]; then
+      case " $room_bad " in
+        *" mem "*) room_unknown "memory free" "invalid" ;;
+        *) [ -n "$room_mem" ] || room_unknown "memory free" "missing" ;;
+      esac
+    fi
+    if [ -n "$max_load1" ]; then
+      case " $room_bad " in
+        *" load "*) room_unknown "load" "invalid" ;;
+        *) [ -n "$room_load1" ] || room_unknown "load" "missing" ;;
+      esac
+    fi
+  fi
+  if [ -n "$room_reasons" ]; then
+    # Unknown is not full: the start waits for a fresh sample, which one
+    # detached sampler takes, and never admits on a reading it cannot judge.
+    room_decision=unknown
+    cpu_idle_sample_detached
+    while IFS= read -r v; do
+      [ -z "$v" ] || add_constraint unknown "$v, so this start waits while a fresh sample is taken" "$v"
+    done <<EOF
+$room_reasons
+EOF
+  else
+    num_lt "$cpu_idle" "$min_cpu_idle" \
+      && room_full cpu-idle "cpu-idle: $cpu_idle% of processors idle over ${cpu_idle_secs:-?}s, under min-cpu-idle $min_cpu_idle"
+    [ -z "$min_mem_free" ] || ! num_lt "$room_mem" "$min_mem_free" \
+      || room_full memory "memory: $room_mem% free, under min-mem-free $min_mem_free"
+    [ -z "$max_load1" ] || num_lt "$room_load1" "$max_load1" \
+      || room_full load "load: $room_load1 over its max-load1 $max_load1"
+    # Keep the sample rolling: a publish starts the next one once this one is
+    # a sample length old.
+    [ "$mode" != publish ] || [ "$room_age" -lt "$CPU_IDLE_SAMPLE_SECS" ] || cpu_idle_sample_detached
+  fi
+elif [ "$cap_mode" != auto ] && [ -n "$min_mem_free" ] && [ "$mem_free_pct" != unknown ] \
   && num_lt "$mem_free_pct" "$min_mem_free"; then
   add_constraint memory "memory: $mem_free_pct% free, under min-mem-free $min_mem_free"
 fi
@@ -1311,6 +1537,47 @@ case "$target" in
     ;;
 esac
 fi
+
+# --- room facts (room mode) ---------------------------------------------------
+# The room object and the report's Room line: the one sample, the limits it was
+# judged against, the lane counts kept apart from room, and when to look again.
+room_next_check=
+room_machine_lanes=
+# The next check is the latest time a newer sample should exist. With a usable
+# sample (room or full) the watcher's publish, at most ROOM_PUBLISH_GAP seconds
+# after the sample turns a window old, starts the next sampler, which takes a
+# window. With an unknown reading a sampler starts now. A time already past
+# (a watcher not publishing) gives way to one window from now.
+ROOM_PUBLISH_GAP=30
+if [ "$room_mode" -eq 1 ]; then
+  if [ "$room_decision" != unknown ] && [ -n "$room_at" ]; then
+    room_next_check=$((room_at + 2 * CPU_IDLE_SAMPLE_SECS + ROOM_PUBLISH_GAP + ROOM_FUTURE_SKEW))
+  else
+    room_next_check=$((now + CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW))
+  fi
+  [ "$room_next_check" -gt "$now" ] || room_next_check=$((now + CPU_IDLE_SAMPLE_SECS + ROOM_FUTURE_SKEW))
+fi
+# Lanes on every local home of this machine, or empty when the homes cannot
+# all be read.
+room_count_machine_lanes() {
+  local n=0 i lstate meta
+  [ -d "$STATE" ] || return 1
+  # shellcheck source=bin/fm-secondmate-registry-lib.sh
+  . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh" 2>/dev/null || return 1
+  # shellcheck source=bin/fm-wake-lib.sh
+  command -v fm_local_firstmate_state_dirs >/dev/null 2>&1 || . "$SCRIPT_DIR/fm-wake-lib.sh" 2>/dev/null || return 1
+  fm_local_firstmate_state_dirs "$STATE" 2>/dev/null || return 1
+  i=0
+  while [ "$i" -lt "${#FM_LOCAL_FIRSTMATE_STATES[@]}" ]; do
+    lstate=${FM_LOCAL_FIRSTMATE_STATES[$i]}
+    for meta in "$lstate"/*.meta; do
+      [ -f "$meta" ] || continue
+      grep -qx 'kind=secondmate' "$meta" 2>/dev/null || n=$((n + 1))
+    done
+    i=$((i + 1))
+  done
+  printf '%s\n' "$n"
+}
 
 # --- admit ------------------------------------------------------------------
 if [ "$mode" = admit ]; then
@@ -1357,6 +1624,17 @@ if [ "$mode" = report ]; then
   mem_text="${mem_free_pct}%"; [ "$mem_free_pct" != unknown ] || mem_text=unknown
   disk_text="$disk_free_mb MB"; [ "$disk_free_mb" != unknown ] || disk_text=unknown
   echo "Host: load $load1 on $cores cores, memory free $mem_text, disk free $disk_text."
+  if [ "$room_mode" -eq 1 ]; then
+    room_machine_lanes=$(room_count_machine_lanes) || room_machine_lanes=
+    utc() { date -u -r "$1" +%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%H:%M:%SZ 2>/dev/null || printf '%s' "$1"; }
+    if [ -n "$room_at" ]; then
+      room_when="sample taken $(utc "$room_at"), ${cpu_idle_secs:-?}s window, ${room_age}s old"
+    else
+      room_when="no usable sample"
+    fi
+    room_why=$(printf '%s' "$room_reasons" | paste -sd ';' - | sed 's/;/; /g')
+    echo "Room: $room_when; ${cpu_idle:-unknown}% processors idle (min-cpu-idle $min_cpu_idle), ${room_mem:-unknown}% memory free${room_mem_measure:+ by $room_mem_measure}${min_mem_free:+ (min-mem-free $min_mem_free)}, load ${room_load1:-unknown}${max_load1:+ (max-load1 $max_load1)}; lanes $lanes here of $target${room_machine_lanes:+, $room_machine_lanes on this machine}; $room_decision${room_why:+: $room_why}; next check $(utc "$room_next_check")."
+  fi
   if [ -n "$pressure_files" ]; then
     why_text=$(printf '%s' "$why" | paste -sd ';' - | sed 's/;/; /g')
     echo "Pressure: $level from $basis${why_text:+ ($why_text)}."
@@ -1460,6 +1738,7 @@ verdict_reasons=$pub_reasons
 [ "$target" != invalid ] || verdict_reasons="$target_reason
 "
 
+[ "$room_mode" -ne 1 ] || room_machine_lanes=$(room_count_machine_lanes) || room_machine_lanes=
 doc=$(jq -n \
   --argjson now "$now" --arg home "$home" --arg machine "$machine" \
   --arg lanes "$lanes" --arg pr_ready "$pr_ready" --arg lane_ids "$lane_ids" \
@@ -1475,7 +1754,11 @@ doc=$(jq -n \
   --arg min_avail "$min_avail_gb" --arg min_disk "$min_disk_gb" --arg max_load1 "$max_load1" \
   --arg min_cpu_idle "$min_cpu_idle" --arg min_mem_free "$min_mem_free" --arg cpu_idle "$cpu_idle" \
   --arg admit "$admit" --arg free_lanes "$free_lanes" --arg reasons "$verdict_reasons" \
-  --argjson auto "${auto_doc:-null}" --arg cap_mode "$cap_mode" '
+  --argjson auto "${auto_doc:-null}" --arg cap_mode "$cap_mode" \
+  --arg room_mode "$room_mode" --arg room_at "$room_at" --arg room_secs "$cpu_idle_secs" --arg room_age "$room_age" \
+  --arg room_mem "$room_mem" --arg room_measure "$room_mem_measure" --arg room_load1 "$room_load1" \
+  --arg room_cores "$room_cores" --arg room_decision "$room_decision" --arg room_reasons "$room_reasons" \
+  --arg room_next "$room_next_check" --arg room_machine "$room_machine_lanes" --arg os "$os" '
   def num: if . == "" then null else tonumber + 0 end;
   def lines: split("\n") | map(select(. != ""));
   {schema: "fm-lane-capacity.v1", generated_epoch: $now, home: $home, machine: $machine,
@@ -1496,7 +1779,34 @@ doc=$(jq -n \
      + (if $min_cpu_idle == "" then {} else {min_cpu_idle: ($min_cpu_idle | num), cpu_idle: ($cpu_idle | num)} end)
      + (if $min_mem_free == "" then {} else {min_mem_free: ($min_mem_free | num)} end)),
    verdict: {admit: ($admit == "true"), free_lanes: ($free_lanes | if . == "unknown" then null else tonumber end),
-     reasons: ($reasons | lines)}}
+     reasons: ($reasons | lines)},
+   }
+  # A home without min-cpu-idle gets no room member at all, so its document is
+  # byte for byte what the version before printed.
+  + (if $room_mode != "1" then {} else
+     {room: {sample_at: ($room_at | num), window_s: ($room_secs | num), age_s: ($room_age | num),
+      cpu_idle_pct: ($cpu_idle | num), mem_free_pct: ($room_mem | num),
+      mem_measure: (if $room_measure == "" then null else $room_measure end),
+      load1: ($room_load1 | num), cores: ($room_cores | num),
+      thresholds: {min_cpu_idle: ($min_cpu_idle | num), min_mem_free: ($min_mem_free | num), max_load1: ($max_load1 | num)},
+      lanes: {home: ($lanes | tonumber), cap: (if $cap_status == "ok" then ($target | tonumber) else null end),
+        machine: ($room_machine | num)},
+      decision: $room_decision, reasons: ($room_reasons | lines), next_check_at: ($room_next | num),
+      source: "root-sample",
+      monitor: {read: false, reused: [],
+        differences: [
+          {reading: "processor",
+           start: {source: (if $os == "Darwin" then "top -l 2" else "/proc/stat" end), unit: "percent of processor time idle",
+             window: "one \($room_secs | if . == "" then "?" else . end) s window ending at sample_at"},
+           monitor: {unit: "cores in use", window: "1 and 5 minute averages and a 60 minute peak"}},
+          {reading: "memory",
+           start: {source: (if $os == "Darwin" then "kern.memorystatus_level" else "MemAvailable / MemTotal" end), unit: "percent free",
+             window: "one reading at sample_at"},
+           monitor: {unit: "free GB, pressure and swapping", window: "the minute record"}},
+          {reading: "load",
+           start: {source: (if $os == "Darwin" then "vm.loadavg" else "/proc/loadavg" end), unit: "1-minute load average",
+             window: "one reading at sample_at"},
+           monitor: null}]}}} end)
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0
