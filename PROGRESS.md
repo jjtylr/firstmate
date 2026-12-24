@@ -54,8 +54,14 @@ Test: `tests/fm-wake-one-remover.test.sh` - (a) `test_main_ack_never_removes_a_r
 
 ## Done when
 
-- [ ] 1. One remover for every queued alert
+- [x] 1. One remover for every queued alert
 
 ## Log
 
-- Last good commit: none yet.
+- Tests committed first (`49ce4f58`) and run on main's code: all 22 fail (the reservation and store tests because main has no report reservation).
+- Fix in `930a41b7`, `51eac469` and the lint commit after it; `tests/fm-wake-one-remover.test.sh` passes 22 of 22 at the final code, and lint is clean on every changed script.
+- Tried and dropped: tagging the stored outcome's wake text with the report id (it changed what main sees and broke existing checks); replaced by the stored row's checksum in the reservation's saved line.
+- Existing tests that depended on the old removal were updated (listed in the pull request).
+- Rollback proved both ways in a disposable home with main's scripts.
+- Three failures in untouched code (remote liveness timing, watcher owner staging, teardown build-output trim) were not compared with main: that run was stopped on instruction. They are on the pull request's follow-up list with the files not run.
+- Last good commit: the tip of this branch.

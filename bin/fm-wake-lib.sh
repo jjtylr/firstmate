@@ -3637,12 +3637,12 @@ _fm_wake_reservations_readable() {  # <log>
 # store lock. Fails when the store cannot be read or parsed.
 _fm_wake_store_rows_locked() {
   local store=$1 seqs=$2 line seq task sum
-  local -a rows=()
+  local -a outcome_rows=()
   command -v jq >/dev/null 2>&1 || return 1
   line=$(jq -c --argjson want "[$seqs]" 'select(.seq as $s | any($want[]; . == $s))' "$store") || return 1
   [ -n "$line" ] || return 0
-  while IFS= read -r line; do rows+=("$line"); done <<< "$line"
-  for line in "${rows[@]}"; do
+  while IFS= read -r line; do outcome_rows+=("$line"); done <<< "$line"
+  for line in "${outcome_rows[@]}"; do
     seq=$(jq -r '.seq | tostring' <<< "$line") || return 1
     task=$(jq -r '.task // ""' <<< "$line") || return 1
     sum=$(printf '%s' "$line" | cksum | awk '{ print $1 "." $2 }') || return 1
@@ -3856,6 +3856,7 @@ fm_wake_remove_rows_locked() {
       rm -rf -- "$work"
       return 1
     fi
+    # shellcheck disable=SC2034 # Read by callers (fm-wake-drain.sh).
     FM_WAKE_REMOVED=$((before - after))
   fi
   [ "$kept" -eq 0 ] || rc=3

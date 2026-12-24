@@ -147,11 +147,11 @@ retire_unconsumable_rows_locked() {
       DRAIN_TMP=
       return 0
     fi
-    awk 'NR <= 20' "$DRAIN_TMP" > "$DRAIN_TMP.shown" && mv -f -- "$DRAIN_TMP.shown" "$DRAIN_TMP" || {
+    if ! awk 'NR <= 20' "$DRAIN_TMP" > "$DRAIN_TMP.shown" || ! mv -f -- "$DRAIN_TMP.shown" "$DRAIN_TMP"; then
       rm -f -- "$DRAIN_TMP" "$DRAIN_TMP.shown"
       DRAIN_TMP=
       total=0
-    }
+    fi
     shown=$(awk 'END { print NR }' "${DRAIN_TMP:-/dev/null}")
     if [ -n "$DRAIN_TMP" ] && printf 'wake drain: retiring %s unusable queue row(s) that carry no sequence to present or acknowledge:\n%s\n' \
         "$shown" "$(awk '{ printf "wake drain:   %s\n", $0 }' "$DRAIN_TMP")" >&2 \

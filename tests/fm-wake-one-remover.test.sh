@@ -254,7 +254,9 @@ test_queue_lock_past_its_wait_removes_nothing() {
   release_held_lock "$state/.wake-queue.lock"
   [ "$rc" -ne 124 ] || fail "cleanup blocked on a held queue lock instead of giving up"
   grep -Fq 'lock' "$dir/prune.err" || fail "cleanup did not say the lock wait ran out: $(cat "$dir/prune.err")"
-  queued "$state" 1 && queued "$state" 2 || fail "a step that could not take the queue lock removed a row"
+  if ! queued "$state" 1 || ! queued "$state" 2; then
+    fail "a step that could not take the queue lock removed a row"
+  fi
   pass "seam lock: a held queue lock past its wait removes nothing and says so"
 }
 
