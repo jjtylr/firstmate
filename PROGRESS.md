@@ -47,6 +47,14 @@ Last good commit: b8897d3c (gaps G7-G12); item 3 at 78241e00; item 2 at 6e28d08d
 - [x] G19. The stale answer and the rewritten finding now go through the real command too (refused: "answer-4217 no longer matches its sha256", and the round record naming the rewritten checklist's sum), and three more hand resets go through it: `required=0`, the record removed, and a hold whose kept values say pass; each leaves every finding Blocked.
   G13-G19 log: `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s7-gaps3.log` (both cases pass with every code change in place; `s7-gaps1.log` and `s7-gaps2.log` failed on two wrong test strings, fixed). Commit 90bdd486.
 
+## Merge bar for work in flight (firstmate, 24 Dec, 07:09 UTC)
+
+It replaces the review and restart steps in these instructions and rulings.
+A finding blocks the merge only if, in ordinary use, the change would lose or wrongly rewrite stored data, leak a secret, act as Josh or spend unasked, do the wrong thing as root, take a live app down or hang it, show a check green that did not run or failed, or plainly not do its main job.
+Everything else (rare races, malformed input nothing sends, wording, missing proof runs, stricter tests) goes on a "Follow-up" list in the pull request description, not into code.
+So: finish the main job, run the tests for what was touched once, open the pull request with its follow-up list, and append the done line; one review by this bar follows, then the merge.
+Josh's order of the same night also stands: no whole test files, timing, baseline or old-version comparison runs, or repeat runs; only the tests for what a change touches, once; the pull request lists plainly what was not run.
+
 ## What exists today (main at 4a798185, traced in session 1)
 
 - A review worker is a fresh ship or scout whose brief carries `Review of: <task id or PR URL>`.
