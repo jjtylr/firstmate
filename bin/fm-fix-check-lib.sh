@@ -74,11 +74,13 @@
 #   R<round>.<k>: FIXED
 #   R<round>.<k>: FOLLOW-UP - <reason>
 #   R<round>.<k>: NOT FIXED - case <1-7> - steps: <ordinary steps that reach it>
-# A NOT FIXED line with words but without that case and steps counts as a
-# FOLLOW-UP, its words kept. The verdict comes from the finding lines: any
-# proper NOT FIXED fails, else the check passes; a last line of fail is no
-# error when only such a demoted NOT FIXED made it disagree. A missing,
-# repeated, unknown or empty finding line, a missing or misplaced verdict line,
+# A NOT FIXED fails when it names a case 1 to 7 and gives words after it, in any
+# capitals and whatever stands between them (`Case 1: resume a run`). One that
+# names no such case counts as a FOLLOW-UP, its words kept. The verdict comes
+# from the finding lines: any NOT FIXED with a case fails, else the check
+# passes; a last line of fail is no error when only such a demoted NOT FIXED
+# made it disagree. A missing, repeated, unknown or empty finding line, a case
+# with no words after it, a missing or misplaced verdict line,
 # or one that disagrees otherwise is an error: it does not count as a failed
 # fix, it tells firstmate once, and the check is run again by hand. Every
 # FOLLOW-UP, with its finding id and reason, is listed in
@@ -625,7 +627,7 @@ fm_fix_check_run() {
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
 # line per known finding and a final verdict line ("THE ANSWER" above). Prints
 # the verdict the finding lines give, then one `open<TAB><id, finding and why>` per
-# proper NOT FIXED and one `follow<TAB><list line>` per FOLLOW-UP.
+# NOT FIXED with a case and one `follow<TAB><list line>` per FOLLOW-UP.
 _fm_fc_answer() {
   awk '
     NR == FNR {
@@ -647,11 +649,16 @@ _fm_fc_answer() {
         follow[key] = answer
       } else if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
         sub(/^: NOT FIXED - [[:space:]]*/, "", answer)
-        if (answer ~ /^case [1-7] - steps: [[:space:]]*[^[:space:]]/) {
+        words = tolower(answer)
+        if (match(words, /(^|[^a-z])cases?[^a-z0-9]*[1-7]([^0-9]|$)/)) {
+          words = substr(words, RSTART + RLENGTH - 1)
+          sub(/^[1-7]/, "", words)
+          sub(/^[^a-z0-9]*steps?[^a-z0-9]*/, "", words)
+          if (words !~ /[a-z0-9]/) bad = 1
           open[key] = answer
           failed = 1
         } else {
-          follow[key] = "given as NOT FIXED without one of the seven cases and its steps: " answer
+          follow[key] = "given as NOT FIXED without one of the seven cases: " answer
           demoted = 1
         }
       } else bad = 1

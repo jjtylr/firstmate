@@ -1529,7 +1529,7 @@ test_fix_check_reads_the_builds_own_diff() {
 }
 
 # The fix check holds the merge bar: FOLLOW-UP never fails it, NOT FIXED fails
-# it only with one of the seven cases and its steps, and every FOLLOW-UP is
+# it only with one of the seven cases, and every FOLLOW-UP is
 # listed beside the answer (bin/fm-fix-check-lib.sh "THE ANSWER").
 test_fix_check_follow_up() {
   local findings=$TMP_ROOT/findings.md out rc list
@@ -1569,15 +1569,24 @@ test_fix_check_follow_up() {
   assert_contains "$(wakes)" 'F1.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run, and a resumed piece is counted twice)' 'the stop names the open finding'
   assert_not_contains "$out" 'follow-up' 'with no follow-up, none is named'
 
-  # A NOT FIXED without a case, and one without steps, are FOLLOW-UPs.
+  # A NOT FIXED without a case is a FOLLOW-UP.
   setup
-  out=$(check $'R1.1: NOT FIXED - a resumed piece may count twice on a rare restart\nR1.2: NOT FIXED - case 5 - a write may hang\nVERDICT: fail' 2>&1); rc=$?
-  assert_equals 0 "$rc" "they pass: $out"
-  assert_equals pass "$(fix_state)" 'neither fails the check, though the last line said fail'
-  assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'and neither counts as a failed fix'
-  list=$(follow_list)
-  assert_contains "$list" '- R1.1: resume can double-count a piece (follow-up: given as NOT FIXED without one of the seven cases and its steps: a resumed piece may count twice on a rare restart)' 'one without a case is listed, its words kept'
-  assert_contains "$list" '(follow-up: given as NOT FIXED without one of the seven cases and its steps: case 5 - a write may hang)' 'and one without steps'
+  out=$(check $'R1.1: NOT FIXED - a rare restart may count twice\nR1.2: FIXED\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 0 "$rc" "it passes: $out"
+  assert_equals pass "$(fix_state)" 'it does not fail the check, though the last line said fail'
+  assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'nor count as a failed fix'
+  assert_contains "$(follow_list)" '- R1.1: resume can double-count a piece (follow-up: given as NOT FIXED without one of the seven cases: a rare restart may count twice)' 'it is listed, its words kept'
+
+  # One that names its case in other words than the asked shape still fails;
+  # a case with no words after it cannot be read.
+  setup
+  out=$(check $'R1.1: NOT FIXED - case 5 - steps:\nR1.2: FIXED\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals error "$(fix_state)" "a case with no words after it is an error: $out"
+  out=$(check $'R1.1: NOT FIXED - Case 1: resume a run, counted twice\nR1.2: NOT FIXED - case 5 - a write may hang\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 0 "$rc" "a failed fix is not an error: $out"
+  assert_equals stopped "$(fix_state)" 'a named case fails the check'
+  assert_contains "$(wakes)" '(not fixed: Case 1: resume a run, counted twice); F1.2.' 'the stop names the first'
+  assert_contains "$(wakes)" '(not fixed: case 5 - a write may hang)' 'and the second'
 
   # One real NOT FIXED beside a FOLLOW-UP fails; the FOLLOW-UP is still listed.
   setup
@@ -1599,7 +1608,7 @@ test_fix_check_follow_up() {
   assert_equals 1 "$rc" "a last line that disagrees is no pass: $out"
   assert_equals error "$(fix_state)" 'it is an error too'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
-  pass 'the fix check fails only on a NOT FIXED with its case and steps, and lists every FOLLOW-UP'
+  pass 'the fix check fails only on a NOT FIXED that names its case, and lists every FOLLOW-UP'
 }
 
 # A ruling holds only for the round and base it was given for.
