@@ -57,7 +57,7 @@ Apply the three gates below to each account's rows, taking a projected runway's 
 A genuine tie or no rankable account is the same terminal case as below: decide in the open from the rows or ask the captain, never by file order.
 Account for every declared account in the rationale, including unmeasured ones.
 The account is chosen once, at intake: a relaunch keeps the recorded one, and only an explicit `--account` relaunch moves a task ([`docs/configuration.md`](../../../docs/configuration.md#several-claude-accounts-configclaude-accounts) owns the contract and its [Codex specifics](../../../docs/configuration.md#several-codex-accounts-configcodex-accounts)).
-When every Claude account the home can start a build on is under 15% for the week, the wait is the script's: the [Claude limits gate](../../../docs/configuration.md#claude-limits-gate-stateclaude-limitsjson) defers the spawn itself, so place no hold and set no `--until` for it, and treat a `deferred: Claude limits are low` spawn as the item staying queued.
+When every Claude account the home can start a build on is under its floor for the week (set on the Bridge, 15% as the fallback), the wait is the script's: the [Claude limits gate](../../../docs/configuration.md#claude-limits-gate-stateclaude-limitsjson) defers the spawn itself, so place no hold and set no `--until` for it, and treat a `deferred: Claude limits are low` spawn as the item staying queued.
 
 ## Read the default TOON
 

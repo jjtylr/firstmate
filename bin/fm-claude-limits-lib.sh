@@ -4,19 +4,34 @@
 # quota-axi; bin/fm-claude-limits.sh owns measuring, the gate file, and when
 # it is read. Usage: . bin/fm-claude-limits-lib.sh
 #
-# The rule: the standing line is a fixed 15 percent of the week left, and a
-# low reading can hold a start. Under the line means strictly less than it, so
-# exactly 15 is not low. Only the account-wide scope counts: all_models, else
-# all_products; model and product scopes are ignored. The one way to change the
-# rule is the dated exception file config/claude-limits-exception, read by
-# fm_claude_limits_rule; no environment variable moves the line, so every
-# process that reads the gate applies the same rule at the same clock.
+# The rule: under the standing rule each account's line is its own floor, the
+# percentage of the week left the captain sets on the Bridge, and a low reading
+# can hold a start; an account with no floor read (fm_claude_limits_floors)
+# gets 15. Under the line means strictly less than it, so exactly the floor is
+# not low. Only the account-wide scope counts: all_models, else all_products;
+# model and product scopes are ignored. The dated exception file
+# config/claude-limits-exception, read by fm_claude_limits_rule, sets one line
+# for every account while it is in force and wins over the floors; no
+# environment variable moves a line, so every process that reads the gate
+# applies the same rule at the same clock.
 #
-# fm_claude_limits_rule <config-dir> [<now-epoch>]
+# fm_claude_limits_floors <state-dir> <config-dir>
+# Prints the last good read of the Bridge's floors that bin/fm-claude-limits.sh
+# tick keeps in <state-dir>/claude-limits-floors.json, as {<account entry>:
+# <percentage>} for the entries of <config-dir>/claude-accounts, or {} when the
+# file is missing or not whole. An entry takes the floor of its account id
+# (fm_claude_limits_account_rows) from the file's ids, so another form of the
+# same reference still matches; an id two entries share matches neither, and
+# an entry with no id match takes the floor of its exact key, else none.
+#
+# fm_claude_limits_rule <config-dir> [<now-epoch>] [<state-dir>]
 # Prints the rule in force at <now-epoch> (default FM_CLAUDE_LIMITS_NOW, else
 # the clock) as one JSON object:
-#   {version: 1, kind: standing|temporary, from, until, holds, line,
+#   {version: 1, kind: standing|temporary, from, until, holds, line, floors,
 #    standing_line: 15, max_age_seconds: 1800, next_change, next, key, error}
+# floors is fm_claude_limits_floors of <state-dir> under the standing rule and
+# {} under a temporary one (or with no <state-dir>); an account's line is its
+# floor there, else line.
 # config/claude-limits-exception is data, read with jq and never sourced or
 # run: at most 4096 bytes of `key=value` lines, blank lines and `#` comments,
 # with exactly these four keys, each once:
@@ -37,7 +52,8 @@
 # the rule that takes effect there, as {kind, from, until, holds, line, key}
 # (the temporary rule before from, the standing rule before until), else null.
 # key is a decision key, not a revision of the record: the canonical string of
-# the fields that decide (`standing:15`, or
+# the fields that decide (`standing:15`, `standing:15:floors-<checksum of the
+# floors>` when any floor is not 15, or
 # `temporary:<line>:<yes|no>:<from>:<until>`), the same for any two rules that
 # judge every reading alike, so a reader can tell whether a gate file was
 # decided under the rule in force now; next_change, next and error never
@@ -61,8 +77,8 @@
 # fm_claude_limits_decide <readings-json> <previous-accounts-json> <now-epoch> [<rule-json>]
 # Prints one JSON object {state, why, reset, best}. <rule-json> is
 # fm_claude_limits_rule's object (default: the standing rule); the line below
-# is its line, and while its holds is false nothing is low: the state is ok
-# when any reading is measured, otherwise unknown as below. Each reading may carry
+# is each account's line, and while its holds is false nothing is low: the
+# state is ok when any reading is measured, otherwise unknown as below. Each reading may carry
 # eligible: true when its sign-in check (fm_worker_account_check) passed, false
 # when it failed, and null or absent when the check did not finish. A reading
 # with eligible false is left out: an account that cannot launch cannot be the
@@ -74,12 +90,12 @@
 #     numeric remaining, was taken within the rule's max_age_seconds (1800) of
 #     now, and was not taken before its account's last known reset that has
 #     already passed.
-#   - ok when any measured reading is at or above the line, or any reading is
+#   - ok when any measured reading is at or above its line, or any reading is
 #     measured while the rule's holds is false; best is the highest measured
 #     remaining.
 #   - Otherwise unknown when any counted reading is not measured; why names the
 #     first such account and its reason.
-#   - Otherwise every counted account is measured under the line: low when each
+#   - Otherwise every counted account is measured under its line: low when each
 #     carries a reset time and the earliest of them is still in the future,
 #     with reset that earliest time (UTC) and best the highest remaining;
 #     unknown when a reset is missing, malformed, or already past.
@@ -100,8 +116,8 @@
 # last known resets) under the rule in force, at the same clock, in two cases:
 # when the file's rule key (rule.key, else rule_key; a file with neither,
 # written before dated rules, counts as `standing:15`) is not the key of the
-# rule in force now, so a start one second after a rule boundary already gets
-# the new rule's answer; and whenever the file records low, so a low reading
+# rule in force now (a floor changed on the Bridge included), so a start one
+# second after a rule boundary already gets the new rule's answer; and whenever the file records low, so a low reading
 # holds only while it is still within max_age_seconds of now, exactly as long
 # as the decision and fm_claude_limits_account_low count it, however long ago
 # the tick last ran. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the
@@ -118,17 +134,18 @@
 # named as config/claude-accounts names it, has fresh evidence at <now-epoch>
 # (fm_claude_limits_evidence: its sign-in check passed, it is clean and
 # numeric, taken within the rule's max_age_seconds of now and not before its
-# last passed reset), is under the rule's line, and its reset is still ahead.
-# It fails while the rule's holds is false, for an account at or above the
-# line, and, like the gate, for a home with no list, a stale file, or any
+# last passed reset), is under that account's line, and its reset is still
+# ahead. It fails while the rule's holds is false, for an account at or above
+# its line, and, like the gate, for a home with no list, a stale file, or any
 # evidence but fresh (an unfinished or failed sign-in check included: a failed
 # one is the sign-in check's own refusal at launch, never a low wait), so an
 # unknown reading never stops a start. It judges only that one account, never
 # the fleet's best.
 #
-# fm_claude_limits_line <config-dir> [<now-epoch>]
-# Prints the line of the rule in force (as fm_claude_limits_rule gives it), for
-# a message that names it.
+# fm_claude_limits_line <config-dir> [<now-epoch>] [<state-dir> <account>]
+# Prints the line of the rule in force (as fm_claude_limits_rule gives it), or
+# with <state-dir> and <account> (named as config/claude-accounts names it) that
+# account's own line, for a message that names it.
 #
 # fm_claude_limits_account_rows <config-dir>
 # Prints `<id> TAB <entry>` for each entry of config/claude-accounts that has a
@@ -193,9 +210,28 @@ FM_CLAUDE_LIMITS_EVIDENCE_JQ='
       elif (last_reset(.account) as $l | $l != null and $l <= $now and .read_at < $l) then "stale"
       else "fresh" end;'
 
+fm_claude_limits_floors() {
+  local out rows
+  rows=$(fm_claude_limits_account_rows "$2" | jq -Rsc '[split("\n")[] | select(length > 0) | split("\t") | {id: .[0], entry: .[1]}]') || rows='[]'
+  out=$(jq -c --argjson rows "$rows" '
+    def good: type == "object" and all(.[]; type == "number" and . >= 0 and . <= 100);
+    if (.floors | good) and ((.ids // {}) | good) then
+      (.ids // {}) as $ids | .floors as $keys |
+      [$rows[] | .id as $id | .entry as $e
+        | (if ([$rows[] | select(.id == $id)] | length) == 1 then $ids[$id] else null end) // $keys[$e]
+        | select(. != null) | {($e): .}] | add // {}
+    else {} end' "$1/claude-limits-floors.json" 2>/dev/null) || out=
+  [ -n "$out" ] || out='{}'
+  printf '%s\n' "$out"
+}
+
 fm_claude_limits_rule() {
-  local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size fault=''
+  local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size fault='' floors='{}' sum=''
   [ -n "$now" ] || now=$(date +%s)
+  if [ -n "${3:-}" ]; then
+    floors=$(fm_claude_limits_floors "$3" "$config")
+    sum=$(printf '%s' "$floors" | jq -cS . | cksum | awk '{print $1}')
+  fi
   file="$config/claude-limits-exception"
   # fault is one of a fixed set of diagnostics, kept apart from the file's text,
   # so nothing the file holds can ever become the published error.
@@ -214,7 +250,10 @@ fm_claude_limits_rule() {
       esac
     fi
   fi
-  jq -cn --argjson text "$text" --arg fault "$fault" --argjson now "$now" --argjson standing "$FM_CLAUDE_LIMITS_STANDING_RULE" '
+  jq -cn --argjson text "$text" --arg fault "$fault" --argjson now "$now" --argjson floors "$floors" --arg sum "$sum" \
+    --argjson standing "$FM_CLAUDE_LIMITS_STANDING_RULE" '
+    ($standing + {floors: $floors}
+      + (if all($floors[]; . == 15) then {} else {key: "standing:15:floors-\($sum)"} end)) as $standing |
     def when: if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$") | not then null
       else (if length == 17 then sub("Z$"; ":00Z") else . end) as $n
         | ($n | try fromdateiso8601 catch null) as $e
@@ -244,10 +283,10 @@ fm_claude_limits_rule() {
       else
         ($f.line | tonumber) as $line |
         {kind: "temporary", from: ($from | todate), until: ($until | todate),
-          holds: ($f.holds == "yes"), line: $line,
+          holds: ($f.holds == "yes"), line: $line, floors: {},
           key: "temporary:\($line):\($f.holds):\($from | todate):\($until | todate)"} as $temporary |
         ($standing | {kind, from, until, holds, line, key}) as $back |
-        if $now < $from then $standing + {next_change: ($from | todate), next: $temporary}
+        if $now < $from then $standing + {next_change: ($from | todate), next: ($temporary | del(.floors))}
         elif $now >= $until then $standing
         else $standing + $temporary + {next_change: ($until | todate), next: $back} end
       end
@@ -256,7 +295,7 @@ fm_claude_limits_rule() {
 
 fm_claude_limits_line() {
   local out
-  out=$(fm_claude_limits_rule "$@" | jq -r '.line') || out=
+  out=$(fm_claude_limits_rule "$1" "${2:-}" "${3:-}" | jq -r --arg a "${4:-}" '(.floors // {})[$a] // .line') || out=
   printf '%s\n' "${out:-$FM_CLAUDE_LIMITS_STANDING_LINE}"
 }
 
@@ -311,6 +350,7 @@ fm_claude_limits_decide() {
   local readings=$1 previous=$2 now=$3 rule=${4:-$FM_CLAUDE_LIMITS_STANDING_RULE}
   jq -cn --argjson r "$readings" --argjson p "$previous" --argjson now "$now" --argjson rule "$rule" '
     ($rule.line | numbers) as $line | ($rule.max_age_seconds | numbers) as $fresh |
+    def line_of($a): (($rule.floors // {})[$a] | numbers) // $line;
     def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
       elif type == "number" then . else null end;
     def last_reset($a): ([$p[]? | select(.account == $a) | .resetsAt | epoch | numbers] | first) // null;
@@ -326,7 +366,7 @@ fm_claude_limits_decide() {
     ([$measured[] | .remaining] | max) as $best |
     if ($counted | length) == 0 then
       {state: "unknown", why: "no launch-eligible Claude account", reset: null, best: null}
-    elif any($measured[]; .remaining >= $line) or ($rule.holds == false and ($measured | length) > 0) then
+    elif any($measured[]; .remaining >= line_of(.account)) or ($rule.holds == false and ($measured | length) > 0) then
       {state: "ok", why: "", reset: null, best: $best}
     elif any($counted[]; .problem != null) then
       ([$counted[] | select(.problem != null)] | first) as $u |
@@ -356,7 +396,7 @@ fm_claude_limits_gate() {
     return 0
   fi
   local out rule key accounts
-  rule=$(fm_claude_limits_rule "$config" "$now") || rule=$FM_CLAUDE_LIMITS_STANDING_RULE
+  rule=$(fm_claude_limits_rule "$config" "$now" "$state") || rule=$FM_CLAUDE_LIMITS_STANDING_RULE
   key=$(jq -r '.key' <<< "$rule")
   out=$(jq -s -r --argjson now "$now" --argjson stale "$stale" --arg key "$key" '
     def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch null)
@@ -389,14 +429,14 @@ fm_claude_limits_account_low() {
   [ -n "$now" ] || now=$(date +%s)
   case "$stale" in '' | *[!0-9]*) stale=7200 ;; esac
   [ -e "$2/claude-accounts" ] && [ -s "$1/claude-limits.json" ] || return 1
-  rule=$(fm_claude_limits_rule "$2" "$now") || return 1
+  rule=$(fm_claude_limits_rule "$2" "$now" "$1") || return 1
   jq -er --arg a "$3" --argjson now "$now" --argjson stale "$stale" --argjson rule "$rule" '
     select($rule.holds == true)
     | select((.checked_at | type) == "number" and ($now - .checked_at) <= $stale)
     | (.accounts | if type == "array" then [.[] | objects] else [] end) as $p
     | '"$FM_CLAUDE_LIMITS_EVIDENCE_JQ"'
     [$p[] | select(.account == $a)] | first // empty
-    | select(evidence == "fresh" and .remaining < $rule.line)
+    | select(evidence == "fresh" and .remaining < ((($rule.floors // {})[$a] | numbers) // $rule.line))
     | select((.resetsAt | epoch) as $r | $r != null and $r > $now)
     | "\(.remaining * 10 | round / 10) \(.resetsAt)"' "$1/claude-limits.json" 2>/dev/null
 }

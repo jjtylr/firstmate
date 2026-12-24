@@ -286,7 +286,7 @@ For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<re
 That records the order's revision used, and a Sooner the gates defer stays received with its reason.
 A Sooner stays received until its build has really started: `bin/fm-spawn.sh` runs `bin/fm-moves.sh started <spec>` after a fresh launch, which marks it made, so a launch refused for room keeps it.
 Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`, a level among them.
-When the rule in force lets a low reading hold and the set account is under its line ([Claude limits gate](#claude-limits-gate-stateclaude-limitsjson): 15% of its week unless a dated rule says otherwise, by a reading in `state/claude-limits.json` no more than 30 minutes old), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
+When the rule in force lets a low reading hold and the set account is under its line ([Claude limits gate](#claude-limits-gate-stateclaude-limitsjson): its own floor from the Bridge, 15% as the fallback, unless a dated rule says otherwise, by a reading in `state/claude-limits.json` no more than 30 minutes old), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
 Each sends firstmate one `check: account-low` notification per account and reset, also while every account is low.
 Firstmate then asks the captain on a card whether to wait for the reset or pick another account; no other account is used without that pick.
 An account whose reading is missing, stale or failed is not known to be low, so the launch goes ahead.
@@ -3107,21 +3107,34 @@ Replace the Claude token in the 1Password field to renew it for future launches;
 
 ### Claude limits gate (state/claude-limits.json)
 
-A home that declares `config/claude-accounts` makes new Claude starts wait while every Claude account it can start a build on has under 15% of its week left.
-The number is the account-wide weekly scope's remaining percentage, as `bin/fm-claude-account-quota.sh` reports it; model and product scopes do not count, and exactly 15% is not low.
+A home that declares `config/claude-accounts` makes new Claude starts wait while every Claude account it can start a build on has less of its week left than its own floor.
+The number is the account-wide weekly scope's remaining percentage, as `bin/fm-claude-account-quota.sh` reports it; model and product scopes do not count, and exactly the floor is not low.
 A script decides and does the waiting: no model turn places or lifts a hold for it, and the work list is never changed.
 
 The gate reads one of three states:
 
-- **low:** every declared account whose launch sign-in check passes was measured under the line within the last 30 minutes and after its last reset, and the earliest reset is still to come.
-- **ok:** at least one such account was measured at the line or above.
+- **low:** every declared account whose launch sign-in check passes was measured under its floor within the last 30 minutes and after its last reset, and the earliest reset is still to come.
+- **ok:** at least one such account was measured at its floor or above.
 - **unknown:** anything else, such as an account that cannot be read, a malformed or old reading, a reset that has passed with no fresh reading, no account that can launch, or `quota-axi` missing.
 
 Unknown never stops a build: starts go on as before, firstmate gets one notification per run of unknown readings, and the captain is not told.
 
+#### Account floors
+
+Each account's floor is the standing line, and it comes from the Bridge per account: the captain sets it on the Bridge's Usage page, from 0 (no floor: the account runs until empty) to 100.
+The tick reads the floors once a minute from the Bridge's contract `GET <url>/api/usage/floors`, revision `v1`, at the `url=` of [`config/bridge-chat`](#bridge-chat-configbridge-chat).
+Each row finds its account by its `id`, firstmate's account id for an entry of `config/claude-accounts` (`ordinary`, or the item name of an `op://` reference), so a reference the Bridge writes in another vault still matches; an id two entries share matches neither, and only then does a row's exact `key` match an entry.
+A read waits at most 3 seconds and the whole call at most 5, so a slow or absent Bridge never stops a tick or a start.
+The tick keeps the last good read, with when it was read, in `state/claude-limits-floors.json`.
+When the Bridge cannot be read, or answers a revision this home does not know, the last good floors stay in use; with no good read ever, and for an account the Bridge does not list, the floor is 15, the fallback.
+A floor that changed is used from the next tick, also for the readings already stored.
+`bin/fm-claude-limits.sh status` shows each account's floor in use and where it came from: the Bridge, the last good read after a failed one, or the fallback.
+`bin/fm-claude-limits.sh`'s header owns the floors file's fields, and `bin/fm-bridge-chat.py`'s FLOORS owns what counts as a good read.
+
 #### Dated rule (config/claude-limits-exception)
 
-The standing rule (a 15% line, and a low reading can hold a start) is fixed in code, and no environment variable moves it.
+The standing rule (each account's floor from the Bridge, 15 as the fallback, and a low reading can hold a start) moves only with the floors, and no environment variable moves it.
+A dated rule in force sets one line for every account and wins over the floors.
 To change it for a while, write `config/claude-limits-exception` with these four keys, each exactly once:
 
 ```text
@@ -3155,6 +3168,7 @@ To roll a home back to that code and keep the same decisions:
 3. With no dated rule in force, rolling back needs no step.
 
 The older code also judges a picked account's reading for up to 2 hours where this version stops at 30 minutes; while the tick runs every 15 minutes the two give the same answer.
+The code before [account floors](#account-floors) ignores `state/claude-limits-floors.json` and judges every account by 15 again, deciding afresh at its next read because the record's `rule.key` names the floors.
 
 While the gate reads low, these wait:
 
@@ -3194,10 +3208,11 @@ No published field is a path, a credential reference or anything to run: ids are
 - `rule.next_change`: the next rule boundary still ahead when the record was written (a dated rule's `from` or `until`), or `null`.
 - `rule.next`: the rule that takes effect at `rule.next_change`, with its own `kind`, `from`, `until`, `holds`, `line` and `key`, or `null` when no change is ahead.
 - `rule.holds`: whether a low reading can hold a start under this rule.
-- `rule.line`: the threshold, a percentage; a reading strictly under it is low.
+- `rule.line`: the threshold, a percentage; a reading strictly under it is low; under the standing rule, the line of an account with no floor in `rule.floors`.
+- `rule.floors`: under the standing rule, each account's floor the record was judged by, keyed by the account's safe id, an account with no safe id left out; `{}` under a temporary rule and when no floor was read.
 - `rule.standing_line`: the standing threshold, `15`.
 - `rule.max_age_seconds`: the oldest reading, in seconds, that still counts as a measurement (`1800`).
-- `rule.key`: a decision key, not a revision of the record: two rules with the same key judge every reading alike (same `kind`, `line`, `holds`, `from` and `until`), and `next_change`, `next` and `error` never change it.
+- `rule.key`: a decision key, not a revision of the record: two rules with the same key judge every reading alike (same `kind`, `line`, `holds`, `from`, `until` and floors), and `next_change`, `next` and `error` never change it.
   Compare keys to tell whether two records were judged by the same rule; compare `checked_at` to tell which is newer.
 - `rule.error`: why a dated rule file is not being used, or `null`; the standing rule applies while it is set.
 - `code`: the short commit of the code the home ran when it wrote the record, or `null`, so what a home runs is known apart from what has merged.
@@ -3230,6 +3245,8 @@ The rule in force at a time `t` comes from the record alone, so the Bridge switc
 2. When `rule.next_change` is set and `t` is at or after it, use `rule.next` instead.
 3. When the rule chosen is `temporary` and `t` is at or after its `until`, use the standing rule: `line` is `rule.standing_line` and a low reading can hold.
 
+`rule.next` carries no floors, so after a dated rule ends the record alone does not give each account's floor: the Bridge uses its own floors for them, the ones the home reads.
+
 A record written before a dated rule's `from` therefore already carries that rule in `rule.next`, and a record written under it carries the standing rule in `rule.next`.
 The home writes no record ahead of a boundary on purpose: no quota is read for it.
 
@@ -3239,7 +3256,7 @@ Example records, written by real ticks for two neutral accounts and kept beside 
 - [temporary](examples/claude-limits/temporary.json): written at 19:00 UTC on 29 December 2026 under a dated rule (`line=1`, `holds=no`) that ends at 19:30 UTC.
 - [standing](examples/claude-limits/standing.json): written at 19:31 UTC the same day, after that rule ended, with both accounts under 15%.
 - [unsupported](examples/claude-limits/unsupported.json): a `version: 2` record, which the Bridge shows as unreadable.
-A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
+A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under its own line with its `resetsAt` still ahead: its floor in `rule.floors` under the standing rule, else that rule's `line`.
 `fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 
 ### Several Codex accounts (config/codex-accounts)
@@ -3343,6 +3360,7 @@ An absent file keeps the mirror exactly as before, and an inbox reply to a note 
 A line the file does not take, or a malformed value, turns the sink off and is reported by `status` rather than guessed around.
 The file is home-local and is not inherited by secondmate homes, because each home's chat is its own.
 With `lead=`, every session start also reads that mate's start page from the Bridge as the digest's first section ([Start page](sessionstart-nudge.md#start-page)).
+With `url=`, the Claude limits tick also reads each account's floor from the Bridge ([Account floors](#account-floors)).
 Other scripts post to the chat through `bin/fm-bridge-chat.py notice --key`, which the [Claude limits gate](#claude-limits-gate-stateclaude-limitsjson) uses for its open and close messages, once per key.
 `bin/fm-bridge-chat.py` owns what is posted where, the queue, and the reply states.
 

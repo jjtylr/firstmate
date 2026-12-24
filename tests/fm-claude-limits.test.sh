@@ -781,7 +781,7 @@ test_status_is_cached_only_and_shows_the_gate_and_each_account() {
   assert_contains "$out" "account $A: 9% left, resets $LATER, read 10 min ago, can launch" "status shows a measured account's reading and its age"
   assert_contains "$out" "account $B: not measured, read 10 min ago, can launch, error:" "status shows an unmeasured account and its error"
   assert_contains "$out" "account $H/acct/c: 50% left, resets $LATER, read 10 min ago, cannot launch; evidence ineligible" "status shows a signed-out account and its evidence"
-  assert_contains "$out" "rule: standing, line 15%, a low reading holds a start" "status shows the rule in force"
+  assert_contains "$out" "rule: standing, each account's floor, 15% as the fallback, a low reading holds a start" "status shows the rule in force"
   assert_contains "$out" "code: $(git -C "$ROOT" rev-parse --short=12 HEAD)" "status shows the code the last tick ran"
   # A low gate, with an account declared since the last tick.
   new_home status-low
@@ -1691,10 +1691,10 @@ test_a_tick_publishes_every_evidence_class_and_only_safe_ids() {
   bridge=$(contract_fields "$record")
   case "$bridge" in *op://* | *Private-Vault* | */* ) fail "a path or a credential reference reached the Bridge's fields: $bridge" ;; esac
   assert_contains "$record" "op://Private-Vault/item-one/credential" "the home's own account field still names its entry"
-  assert_equals '["error","from","holds","home","key","kind","line","max_age_seconds","next","next_change","scope","standing_line","until","version"]' \
+  assert_equals '["error","floors","from","holds","home","key","kind","line","max_age_seconds","next","next_change","scope","standing_line","until","version"]' \
     "$(jq -c '.rule | keys' <<< "$record")" "the published rule has exactly the documented names"
-  jq -e '.rule | [.[] | select(type == "object" or type == "array")] | length <= 1' <<< "$record" >/dev/null || fail "the rule holds no nested policy but next"
-  jq -e '.rule.key | test("^(standing:[0-9.]+|temporary:[0-9.]+:(yes|no):[0-9TZ:-]+:[0-9TZ:-]+)$")' <<< "$record" >/dev/null || fail "the key is a plain decision key"
+  jq -e '.rule | [to_entries[] | select(.value | type == "object" or type == "array") | .key] - ["next", "floors"] | length == 0' <<< "$record" >/dev/null || fail "the rule holds no nested policy but next and floors"
+  jq -e '.rule.key | test("^(standing:[0-9.]+(:floors-[0-9]+)?|temporary:[0-9.]+:(yes|no):[0-9TZ:-]+:[0-9TZ:-]+)$")' <<< "$record" >/dev/null || fail "the key is a plain decision key"
   pass "a tick publishes every evidence class with its reset and sign-in result, the Bridge reads each but fresh as unknown, and its fields carry only safe ids"
 }
 
@@ -2133,6 +2133,200 @@ test_replay_both_sides_of_the_rule_end_in_two_homes() {
   pass "on both sides of the rule's end, launch, relaunch, the tick, the picked account and the Bridge's reading agree in two homes, and the older reader agrees with each record"
 }
 
+# --- account floors from the Bridge ------------------------------------------
+# The tick reads each account's floor from a stand-in Bridge on 127.0.0.1 and
+# keeps the last good read; a picked account is low under its own floor.
+
+# floors_bridge <name> <floors-json>: a stand-in Bridge serving <floors-json>
+# (null for none) as the floors contract; sets FB (its state file) and FB_PID.
+floors_bridge() {
+  local dir="$TMP_ROOT/floors-$1" i=0
+  mkdir -p "$dir"
+  jq -n --argjson f "$2" '{boards: {}, leads: ["main"], next_id: 1} + (if $f == null then {} else {floors: $f} end)' > "$dir/state.json"
+  python3 "$STANDIN" "$dir/state.json" "$dir/port" >/dev/null 2>&1 &
+  FB_PID=$!
+  while [ ! -s "$dir/port" ]; do
+    i=$((i + 1)); [ "$i" -lt 100 ] || fail "the stand-in Bridge did not start"; sleep 0.05
+  done
+  FB="$dir/state.json"
+}
+
+# floors <revision> <floor of A> <floor of B>: the contract's data for the two
+# accounts, as the Bridge serves it: firstmate's account id, and the key in the
+# Bridge's own form of the entry, which need not be the home's.
+floors() {
+  jq -cn --arg r "$1" --argjson a "$2" --argjson b "$3" '{revision: $r, accounts: [
+    {id: "a", name: "Main", key: "/on-the-bridge/a", floor: $a, changed_at: null},
+    {id: "b", name: "Second", key: "/on-the-bridge/b", floor: $b, changed_at: "2030-01-01T00:00:00.000000Z"}]}'
+}
+
+set_floors() { jq --argjson f "$1" '.floors = $f' "$FB" > "$FB.new" && mv -f "$FB.new" "$FB"; }
+floors_tick() { FM_BRIDGE_CHAT_NO_SPAWN=1 tick "$@"; }
+held() { fm_claude_limits_account_low "$H/state" "$H/config" "$1" "$2" >/dev/null; }
+
+# floors_of <config-dir> <floors-file-json>: fm_claude_limits_floors of a home.
+floors_of() {
+  local d
+  d=$(mktemp -d "$TMP_ROOT/floors-of.XXXXXX")
+  printf '%s\n' "$2" > "$d/claude-limits-floors.json"
+  fm_claude_limits_floors "$d" "$1"
+}
+
+test_a_floor_finds_its_account_by_id_and_never_by_an_ambiguous_one() {
+  local c="$TMP_ROOT/floors-match"
+  mkdir -p "$c"
+  printf 'ordinary\ndefault op://Private/claude-account-2/credential\n' > "$c/claude-accounts"
+  # The Bridge's own answer: its key names another vault for the same account.
+  assert_equals '{"ordinary":15,"op://Private/claude-account-2/credential":3}' \
+    "$(floors_of "$c" '{"version":1,"ids":{"ordinary":15,"claude-account-2":3},"floors":{"ordinary":15,"op://firstmate/claude-account-2/credential":3}}' | jq -c .)" \
+    "each entry takes its account id's floor, whatever vault the Bridge's key names"
+  printf 'op://Private/claude-account-2/credential\nop://Other/claude-account-2/credential\n' > "$c/claude-accounts"
+  assert_equals '{"op://Other/claude-account-2/credential":20}' \
+    "$(floors_of "$c" '{"version":1,"ids":{"claude-account-2":3},"floors":{"op://Other/claude-account-2/credential":20}}' | jq -c .)" \
+    "an id two entries share matches neither; only an exact key still does"
+  assert_equals '{}' "$(floors_of "$c" '{"version":1,"ids":{"claude-account-2":"3"},"floors":{}}' | jq -c .)" "a file that is not whole gives no floors"
+  pass "a floor finds its account by firstmate's id, never by an id two entries share, else by its exact key"
+}
+
+test_a_picked_account_follows_its_floor_from_the_bridge_and_keeps_the_last_good_read() {
+  local out
+  new_home floors-proof
+  floors_bridge proof "$(floors v1 15 3)"
+  join_chat "$H" "$FB" main
+  reading "$A" 40 "$LATER"
+  reading "$B" 10 "$LATER"
+  floors_tick "$NOW" || fail "the tick should run"
+  assert_equals go "$(gate "$NOW")" "the fleet reads ok with Main at 40"
+  held "$B" "$NOW" && fail "Second at 10% with its floor 3 should start"
+  held "$A" "$NOW" && fail "Main at 40% should start"
+  assert_equals '{"a":15,"b":3}' "$(jq -cS '.rule.floors' "$H/state/claude-limits.json")" "the floors are published by safe id"
+  ! grep -qF "$H/acct" <<< "$(jq -c '.rule' "$H/state/claude-limits.json")" || fail "no account entry is published in the rule"
+  set_floors "$(floors v1 15 12)"
+  floors_tick "$((NOW + 60))" || fail "the next tick should run"
+  held "$B" "$((NOW + 60))" || fail "Second at 10% with its floor raised to 12 should hold at the next tick"
+  held "$A" "$((NOW + 60))" && fail "Main at 40% should still start"
+  assert_equals go "$(gate "$((NOW + 60))")" "the fleet still reads ok"
+  kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
+  floors_tick "$((NOW + 120))" || fail "a tick with the Bridge stopped should run"
+  held "$B" "$((NOW + 120))" || fail "with the Bridge stopped Second still holds on its last good floor of 12"
+  out=$(status "$((NOW + 120))")
+  assert_contains "$out" "floors: the last good read, 1 min ago; the latest read failed: the Bridge could not be reached" "status says the floors are the last good read"
+  assert_contains "$out" "account $B: 10% left" "status shows Second"
+  assert_contains "$out" "floor 12% (last good read)" "Second's floor in use is the last good read, not 15"
+  assert_contains "$out" "floor 15% (last good read)" "Main's floor in use is the last good read"
+  pass "a picked account starts under its old floor, holds at the next tick under a raised one while the other starts, and keeps the last good floor with the Bridge stopped"
+}
+
+test_a_revision_it_does_not_know_keeps_the_last_good_floors_or_15() {
+  local out
+  new_home floors-revision
+  floors_bridge revision "$(floors v2 15 3)"
+  join_chat "$H" "$FB" main
+  reading "$A" 40 "$LATER"
+  reading "$B" 10 "$LATER"
+  floors_tick "$NOW" || fail "the tick should run"
+  held "$B" "$NOW" || fail "with no good read ever Second at 10% is under the fallback 15"
+  out=$(status "$NOW")
+  assert_contains "$out" "floors: none read from the Bridge yet (the answer carried no revision this home knows), so 15% is the fallback floor" "status says nothing was read"
+  assert_contains "$out" "floor 15% (fallback)" "each account's floor is the fallback"
+  set_floors "$(floors v1 15 3)"
+  floors_tick "$((NOW + 60))" || fail "the tick should run"
+  held "$B" "$((NOW + 60))" && fail "a good read of floor 3 lets Second start"
+  set_floors "$(floors v2 15 50)"
+  floors_tick "$((NOW + 120))" || fail "the tick should run"
+  held "$B" "$((NOW + 120))" && fail "an unknown revision is not read: Second keeps its last good floor of 3"
+  assert_contains "$(status "$((NOW + 120))")" "the latest read failed: the answer carried no revision this home knows" "status names the unknown revision"
+  kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
+  pass "an answer with a revision this home does not know is not read: the last good floors stay, or 15 with none"
+}
+
+test_a_home_with_no_bridge_uses_15_for_every_account() {
+  local out
+  new_home floors-none
+  reading "$A" 40 "$LATER"
+  reading "$B" 14.9 "$LATER"
+  floors_tick "$NOW" || fail "the tick should run"
+  assert_absent "$H/state/claude-limits-floors.json" "a home that names no Bridge keeps no floors file"
+  held "$B" "$NOW" || fail "14.9% is under the fallback 15"
+  reading "$B" 15 "$LATER"
+  floors_tick "$((NOW + 900))" || fail "the tick should run"
+  held "$B" "$((NOW + 900))" && fail "exactly 15% is not under the fallback 15"
+  out=$(status "$((NOW + 900))")
+  assert_contains "$out" "floors: none read from the Bridge yet (none tried), so 15% is the fallback floor" "status says no floors were read"
+  assert_contains "$out" "floor 15% (fallback)" "each account's floor is the fallback"
+  pass "with no good read ever every account's floor is 15"
+}
+
+test_exactly_the_floor_is_not_low() {
+  local readings
+  readings="[{\"account\":\"a\",\"remaining\":10,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true},
+    {\"account\":\"b\",\"remaining\":3,\"resetsAt\":\"$SOON\",\"read_at\":$NOW,\"error\":null,\"eligible\":true}]"
+  rule() { jq -c --argjson f "$1" '. + {floors: $f}' <<< "$FM_CLAUDE_LIMITS_STANDING_RULE"; }
+  assert_equals ok "$(field state "$(fm_claude_limits_decide "$readings" '[]' "$NOW" "$(rule '{"a":12,"b":3}')")")" "b exactly at its floor 3 is not low"
+  assert_equals low "$(field state "$(fm_claude_limits_decide "$readings" '[]' "$NOW" "$(rule '{"a":12,"b":3.1}')")")" "both under their own floors read low"
+  assert_equals ok "$(field state "$(fm_claude_limits_decide "$readings" '[]' "$NOW" "$(rule '{"a":10,"b":50}')")")" "a exactly at its floor 10 is not low"
+  assert_equals ok "$(field state "$(fm_claude_limits_decide "$readings" '[]' "$NOW" "$(rule '{"a":0,"b":0}')")")" "a floor of 0 is no floor"
+  new_home floors-exact
+  floors_bridge exact "$(floors v1 15 10)"
+  join_chat "$H" "$FB" main
+  reading "$A" 40 "$LATER"
+  reading "$B" 10 "$LATER"
+  floors_tick "$NOW" || fail "the tick should run"
+  held "$B" "$NOW" && fail "Second exactly at its floor 10 should start"
+  set_floors "$(floors v1 15 10.1)"
+  floors_tick "$((NOW + 60))" || fail "the tick should run"
+  held "$B" "$((NOW + 60))" || fail "Second under its floor 10.1 should hold"
+  set_floors "$(floors v1 15 3)"
+  floors_tick "$((NOW + 30))" || fail "an overlapping older tick should run"
+  held "$B" "$((NOW + 60))" || fail "an older tick never replaces a newer read of the floors"
+  kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
+  pass "exactly an account's own floor is not low, a tenth under it is"
+}
+
+test_the_dated_rule_wins_over_the_floors() {
+  local from until
+  new_home floors-dated
+  floors_bridge dated "$(floors v1 15 12)"
+  join_chat "$H" "$FB" main
+  from=$(iso "$((NOW - 3600))"); until=$(iso "$((NOW + 86400))")
+  exception "${from%:00Z}Z" "${until%:00Z}Z" 1 no
+  reading "$A" 40 "$LATER"
+  reading "$B" 10 "$LATER"
+  floors_tick "$NOW" || fail "the tick should run"
+  held "$B" "$NOW" && fail "a dated rule with holds=no lets Second start whatever its floor"
+  assert_contains "$(status "$NOW")" "account $B: 10% left" "status shows Second"
+  assert_contains "$(status "$NOW")" "line 1% (dated rule)" "status says the dated rule's line is in use"
+  exception "${from%:00Z}Z" "${until%:00Z}Z" 5 yes
+  held "$B" "$NOW" && fail "a dated line of 5 lets Second at 10% start though its floor is 12"
+  reading "$B" 4 "$LATER"
+  floors_tick "$((NOW + 900))" || fail "the tick should run"
+  held "$B" "$((NOW + 900))" || fail "Second at 4% is under the dated line of 5"
+  rm -f "$H/config/claude-limits-exception"
+  reading "$B" 10 "$LATER"
+  floors_tick "$((NOW + 1800))" || fail "the tick should run"
+  held "$B" "$((NOW + 1800))" || fail "with the dated rule gone Second at 10% holds under its floor 12"
+  kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
+  pass "a dated rule in force sets every account's line and wins over the floors"
+}
+
+test_a_bridge_that_hangs_delays_a_tick_by_at_most_5_seconds() {
+  local started took
+  new_home floors-hang
+  floors_bridge hang "$(floors v1 15 3)"
+  join_chat "$H" "$FB" main
+  printf 'hang\n' > "$FB.floors-mode"
+  reading "$A" 40 "$LATER"
+  reading "$B" 10 "$LATER"
+  started=$(date +%s)
+  floors_tick "$NOW" || fail "the tick should run"
+  took=$(( $(date +%s) - started ))
+  [ "$took" -le 8 ] || fail "a hung Bridge held the tick for $took seconds"
+  assert_equals go "$(gate "$NOW")" "the tick still decided"
+  assert_contains "$(status "$NOW")" "the Bridge could not be reached: timed out" "status says why the floors were not read"
+  kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
+  pass "a Bridge that does not answer delays a tick by its bound only, and the tick still decides"
+}
+
 test_both_accounts_under_the_line_is_low_with_the_earliest_reset
 test_one_account_over_the_line_is_ok
 test_exactly_the_line_is_ok_and_one_under_is_low
@@ -2192,5 +2386,12 @@ test_the_rollout_rule_ends_on_29_december_at_19_30_utc
 test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry
 test_recovery_after_the_rule_end_tells_once_per_episode
 test_replay_both_sides_of_the_rule_end_in_two_homes
+test_a_picked_account_follows_its_floor_from_the_bridge_and_keeps_the_last_good_read
+test_a_revision_it_does_not_know_keeps_the_last_good_floors_or_15
+test_a_home_with_no_bridge_uses_15_for_every_account
+test_exactly_the_floor_is_not_low
+test_the_dated_rule_wins_over_the_floors
+test_a_bridge_that_hangs_delays_a_tick_by_at_most_5_seconds
+test_a_floor_finds_its_account_by_id_and_never_by_an_ambiguous_one
 
 echo "# all fm-claude-limits tests passed"

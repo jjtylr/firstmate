@@ -23,9 +23,26 @@
 #   unknown with fm_claude_limits_decide under the rule in force (each reading
 #   timed by its provider snapshot's observation, on the tick's one clock,
 #   which it hands the report as FM_ACCOUNT_QUOTA_NOW)
-#   (fm_claude_limits_rule: the standing 15% rule, or a dated
-#   config/claude-limits-exception while it is in force), and rewrites the gate
-#   file whole.
+#   (fm_claude_limits_rule: the standing rule, each account's floor from the
+#   Bridge, or a dated config/claude-limits-exception while it is in force),
+#   and rewrites the gate file whole.
+#
+#   Floors: every tick of a home with config/claude-accounts, before anything
+#   else and before next_check_at too, reads the Bridge's floors with
+#   `bin/fm-bridge-chat.py floors` (its FLOORS), bounded to 5 seconds, and
+#   rewrites state/claude-limits-floors.json:
+#     {version: 1, revision, ids, floors, read_at, tried_at, error}
+#   ids ({<account id>: <percentage>}, matched first), floors (by the Bridge's
+#   key, {<account entry>: <percentage>}), revision and read_at are the last
+#   good read and are kept as they were when a read fails, the Bridge names no
+#   address, or it answers a revision this home does not know; tried_at is the
+#   latest attempt and error why it failed (null when it did not). With no good
+#   read ever, floors is null and every account's line is 15; a home that names
+#   no Bridge and never read one writes no floors file. A floor that
+#   changed changes the rule's key, so the next tick judges the stored
+#   readings again under it (Rule boundaries, below). A tick whose clock is
+#   behind the file's tried_at (an overlapping, older tick) leaves it as it is.
+#   fm_claude_limits_floors owns how a floor finds its account.
 #
 #   Rule boundaries: when the gate file was decided under a rule other than the
 #   one in force (its rule_key differs, as just after an exception is installed
@@ -54,7 +71,7 @@
 #   `notice --key <key>` for this home's lead chat. <home> is config/bridge-chat's
 #   lead= when set, else the home folder's name. Texts, in Central time:
 #     open:  <home>'s builds are waiting: every Claude account it can start a
-#            build on has under <line>% of the week left. New builds and new
+#            build on has under <line> of the week left. New builds and new
 #            sessions wait until the limit resets, about <Central time>; builds
 #            already running keep going.
 #     close: <home>'s Claude limits are back (<best>% left). <k> builds that
@@ -64,7 +81,8 @@
 #            lets them start whatever the accounts have left, until about
 #            <Central time of until>. <k> builds that were waiting may start
 #            again.
-#   <line> is the line of the rule in force.
+#   <line> is the line of the rule in force (`15%`), or `its floor` when the
+#   accounts' lines differ.
 #   <k> counts state/claude-limits-blocked/ (one empty file per task the session
 #   runner held at a session boundary); the tick empties that folder when an
 #   episode opens and again after the close notice is recorded. Each also
@@ -91,10 +109,12 @@
 #   Prints, from the gate file, config/claude-accounts, the dated rule file and
 #   the clock only, what fm_claude_limits_gate answers a start now, the rule in
 #   force (kind, until, line, whether a low reading holds, any fault in the
-#   rule file), the gate's state, the code commit the last tick ran, when it was
+#   rule file), where the floors come from (the latest read, the last good
+#   read after a failed one, or 15 with no good read ever), the gate's state, the code commit the last tick ran, when it was
 #   last checked and is next due, the episode and its last notice, and each
 #   declared account's last reading (remaining percentage, reset, the reading's
-#   age, whether it can launch, any error, and its evidence). It is cached-only: it calls no
+#   age, whether it can launch, any error, its evidence, and its line with
+#   where it came from). It is cached-only: it calls no
 #   quota-axi, reads no 1Password entry or Keychain, makes no request, takes
 #   no lock and writes nothing. A home with no config/claude-accounts says the
 #   gate is off. Exits 0.
@@ -110,7 +130,8 @@
 # evidence are the published contract the Bridge reads; docs/configuration.md
 # "Bridge contract" owns their meaning, and every other field keeps the meaning
 # it had before them, so an older reader reads a new file unchanged. rule is
-# fm_claude_limits_rule's object plus home (the notices' <home>) and scope;
+# fm_claude_limits_rule's object plus home (the notices' <home>) and scope,
+# with floors keyed by each read account's safe id instead of its entry;
 # code is the short commit of this code root, or null when git cannot say.
 # fm_claude_limits_evidence fills each account's id, observed_at and evidence.
 # Times are epoch seconds except reset and resetsAt (UTC ISO 8601). why names
@@ -124,6 +145,9 @@
 # rather than trusting state.
 #
 # Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE choose the home;
+# state/claude-limits-floors.json is written atomically, only by the tick, and
+# read through fm_claude_limits_floors; the version before floors ignores it.
+#
 # FM_CLAUDE_LIMITS_RECHECK_SECONDS (900) and FM_CLAUDE_LIMITS_NOW tune the
 # tick; no environment variable moves the line. The sign-in check runs `claude` from PATH.
 set -u
@@ -152,7 +176,7 @@ esac
 
 # status_report: the cached-only status view (see the header).
 status_report() {
-  local now declared verdict
+  local now declared verdict rule floors source_of line_jq
   if [ ! -e "$CONFIG/claude-accounts" ]; then
     printf 'claude-limits: off (this home has no config/claude-accounts, so no Claude start waits)\n'
     return 0
@@ -166,17 +190,35 @@ status_report() {
   verdict=$(fm_claude_limits_gate "$STATE" "$CONFIG" "$now")
   declared=$(fm_worker_account_list claude "$CONFIG" 2>/dev/null) || declared=
   printf 'gate: %s\n' "$verdict"
-  fm_claude_limits_rule "$CONFIG" "$now" | jq -r '
-    "rule: " + (if .kind == "temporary" then "temporary until \(.until)" else "standing" end)
-      + ", line \(.line)%, " + (if .holds then "a low reading holds a start" else "a low reading holds nothing" end)
+  rule=$(fm_claude_limits_rule "$CONFIG" "$now" "$STATE")
+  jq -r '
+    "rule: " + (if .kind == "temporary" then "temporary until \(.until), line \(.line)%"
+      else "standing, each account'"'"'s floor, \(.line)% as the fallback" end)
+      + ", " + (if .holds then "a low reading holds a start" else "a low reading holds nothing" end)
       + (if .next_change and .kind == "standing" then ", a dated rule starts \(.next_change)" else "" end)
-      + (if .error then "; config/claude-limits-exception is not used: \(.error)" else "" end)'
+      + (if .error then "; config/claude-limits-exception is not used: \(.error)" else "" end)' <<< "$rule"
+  floors=$(jq -c 'objects' "$STATE/claude-limits-floors.json" 2>/dev/null) || floors=
+  jq -rn --argjson now "$now" --argjson f "${floors:-null}" '
+    def ago($t): if ($t | type) != "number" then "never" else "\(($now - $t) / 60 | floor) min ago" end;
+    "floors: " + if ($f.floors | type) != "object" then
+        "none read from the Bridge yet" + (if $f.error then " (\($f.error))" elif $f == null then " (none tried)" else "" end)
+        + ", so 15% is the fallback floor"
+      elif $f.error then "the last good read, \(ago($f.read_at)); the latest read failed: \($f.error)"
+      else "from the Bridge, read \(ago($f.read_at))" end'
+  # line_jq: an account's line in force and where it came from, over $rule and $src.
+  # shellcheck disable=SC2016 # jq variables, not shell ones.
+  line_jq='def line($a): if $rule.kind == "temporary" then "line \($rule.line)% (dated rule)"
+    elif ($rule.floors | has($a)) then "floor \($rule.floors[$a])% (\($src))"
+    else "floor \($rule.line)% (fallback)" end;'
+  source_of=$(jq -rn --argjson f "${floors:-null}" 'if ($f.floors | type) != "object" then "fallback"
+    elif $f.error then "last good read" else "Bridge" end')
   if [ ! -s "$GATE_FILE" ]; then
     printf 'claude-limits: no gate file yet (the watcher'"'"'s tick has not written one)\n'
-    [ -z "$declared" ] || printf '%s\n' "$declared" | sed 's/^/account /; s/$/: never read/'
+    jq -rn --arg declared "$declared" --argjson rule "$rule" --arg src "$source_of" "$line_jq"'
+      $declared | split("\n")[] | select(length > 0) | "account \(.): never read; \(line(.))"'
     return 0
   fi
-  jq -rs --argjson now "$now" --arg declared "$declared" '
+  jq -rs --argjson now "$now" --arg declared "$declared" --argjson rule "$rule" --arg src "$source_of" "$line_jq"'
     def ago($t): if ($t | type) != "number" then "never"
       else ($now - $t) as $d |
         if $d < 0 then "in \(-$d / 60 | floor) min"
@@ -203,9 +245,9 @@ status_report() {
         + ", read \(ago(.read_at))"
         + (if .eligible == true then ", can launch" elif .eligible == false then ", cannot launch" else ", launch check unfinished" end)
         + (if .error then ", error: \(.error)" else "" end)
-        + (if .evidence then "; evidence \(.evidence)" else "" end)),
+        + (if .evidence then "; evidence \(.evidence)" else "" end) + "; \(line(.account))"),
       ($declared | split("\n")[] | select(length > 0) as $d |
-        select([$accounts[] | .account] | index($d) | not) | "account \($d): declared, never read")
+        select([$accounts[] | .account] | index($d) | not) | "account \($d): declared, never read; \(line($d))")
     end' "$GATE_FILE" 2>/dev/null || printf 'claude-limits: the gate file is not valid JSON\n'
 }
 
@@ -229,9 +271,52 @@ command -v jq >/dev/null 2>&1 || exit 0
 . "$SCRIPT_DIR/fm-claude-limits-lib.sh"
 
 NOW=${FM_CLAUDE_LIMITS_NOW:-$(date +%s)}
-RULE=$(fm_claude_limits_rule "$CONFIG" "$NOW") || RULE=$FM_CLAUDE_LIMITS_STANDING_RULE
+FLOORS_FILE="$STATE/claude-limits-floors.json"
+
+# read_floors: read the Bridge's floors and rewrite the floors file, keeping
+# the last good read when this one fails (Floors, in the header).
+read_floors() {
+  local out err rc prev tmp
+  err=$(mktemp "$STATE/.claude-limits-floors.err.XXXXXX") || return 0
+  if [ ! -e "$CONFIG/bridge-chat" ]; then
+    out=; rc=3
+  elif command -v python3 >/dev/null 2>&1; then
+    out=$(fm_run_timed 5 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      python3 "$SCRIPT_DIR/fm-bridge-chat.py" floors 2>"$err"); rc=$?
+  else
+    out=; rc=1; printf 'python3 is not installed\n' > "$err"
+  fi
+  case "$rc" in
+    0) ;;
+    3) printf 'this home names no Bridge address (config/bridge-chat)\n' > "$err" ;;
+    124 | 137 | 143) printf 'the Bridge did not answer within 5 seconds\n' > "$err" ;;
+  esac
+  prev=$(jq -c 'objects' "$FLOORS_FILE" 2>/dev/null) || prev=
+  # A home that names no Bridge and never read one keeps no floors file.
+  [ "$rc" -ne 3 ] || [ -n "$prev" ] || { rm -f -- "$err"; return 0; }
+  tmp=$(umask 077; mktemp "$STATE/.claude-limits-floors.json.XXXXXX") || { rm -f -- "$err"; return 0; }
+  if jq -cn --argjson prev "${prev:-null}" --argjson now "$NOW" --argjson rc "$rc" --arg out "$out" \
+      --arg err "$(head -n 1 "$err" | cut -c1-200)" '
+      ($out | try fromjson catch null) as $read |
+      if (($prev.tried_at | numbers) // 0) > $now then $prev
+      elif $rc == 0 and ($read.floors | type) == "object" and ($read.ids | type) == "object" then
+        {version: 1, revision: $read.revision, ids: $read.ids, floors: $read.floors, read_at: $now, tried_at: $now, error: null}
+      else
+        {version: 1, revision: ($prev.revision // null), ids: ($prev.ids // null), floors: ($prev.floors // null),
+         read_at: ($prev.read_at // null), tried_at: $now,
+         error: (if $err != "" then $err else "the floors could not be read" end)}
+      end' > "$tmp" 2>/dev/null; then
+    mv -f -- "$tmp" "$FLOORS_FILE" || rm -f -- "$tmp"
+  else
+    rm -f -- "$tmp"
+  fi
+  rm -f -- "$err"
+}
+read_floors
+
+RULE=$(fm_claude_limits_rule "$CONFIG" "$NOW" "$STATE") || RULE=$FM_CLAUDE_LIMITS_STANDING_RULE
 RULE_KEY=$(jq -r '.key' <<< "$RULE")
-LINE=$(jq -r '.line' <<< "$RULE")
+LINE=$(jq -r 'if ([.floors[]?] | all(. == 15)) then "\(.line)%" else "its floor" end' <<< "$RULE")
 
 # previous_gate: the last gate file as one JSON object, else {}.
 previous_gate() {
@@ -373,7 +458,11 @@ decision=$(fm_claude_limits_decide "$readings" "$previous_accounts" "$NOW" "$RUL
 # The published fields: each reading's id, evidence and observation time, the
 # rule with this home's name, and the commit this code root runs.
 readings=$(fm_claude_limits_evidence "$readings" "$previous_accounts" "$NOW" "$RULE" "$CONFIG") || exit 1
-published_rule=$(jq -c --arg home "$(home_name)" '{home: $home, scope: "account-wide"} + .' <<< "$RULE")
+# The floors go out by safe id, so no account entry is published.
+published_rule=$(jq -c --arg home "$(home_name)" --argjson r "$readings" '
+  ([$r[] | select((.id | type) == "string") | {(.account): .id}] | add // {}) as $ids
+  | {home: $home, scope: "account-wide"} + .
+  | .floors = ([.floors // {} | to_entries[] | select($ids[.key]) | {($ids[.key]): .value}] | add // {})' <<< "$RULE")
 code=$(git -C "$FM_ROOT" rev-parse --short=12 HEAD 2>/dev/null) || code=
 
 gate=$(jq -c -n --argjson prev "$PREV" --argjson d "$decision" --argjson r "$readings" \
@@ -442,7 +531,7 @@ elif [ -n "$transition" ]; then
   episode=$(jq -r '.episode' <<< "$gate")
   if [ "$transition" = open ]; then
     clear_blocked
-    text="$home's builds are waiting: every Claude account it can start a build on has under $LINE% of the week left. New builds and new sessions wait until the limit resets, about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); builds already running keep going."
+    text="$home's builds are waiting: every Claude account it can start a build on has under $LINE of the week left. New builds and new sessions wait until the limit resets, about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); builds already running keep going."
   else
     waited=$(find "$BLOCKED" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
     best=$(jq -r '.best | if type == "number" then (. * 10 | round / 10 | tostring) else "?" end' <<< "$gate")
@@ -458,7 +547,7 @@ elif [ -n "$transition" ]; then
   wake_key="claude-limits:$transition:$episode"
   if ! fm_wake_queued_keys check 2>/dev/null | grep -Fxq -- "$wake_key"; then
     if [ "$transition" = open ]; then
-      wake_text="check: claude-limits low: every Claude account this home can start a build on is under $LINE%, so new Claude starts wait until about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); the captain is told by chat notice"
+      wake_text="check: claude-limits low: every Claude account this home can start a build on is under $LINE, so new Claude starts wait until about $(fm_claude_limits_central "$(jq -r '.reset' <<< "$gate")"); the captain is told by chat notice"
     else
       wake_text="check: claude-limits back: Claude starts may go again ($best% left on the roomier); the captain is told by chat notice"
     fi
@@ -479,7 +568,7 @@ if [ -n "$rule_error" ]; then
   sum=${sum:-unreadable}
   if ! jq -e --arg s "$sum" '.rule_error_told == $s' <<< "$gate" >/dev/null; then
     fm_wake_append check "claude-limits:rule:$sum" \
-      "check: claude-limits config/claude-limits-exception is not used ($rule_error), so the standing $FM_CLAUDE_LIMITS_STANDING_LINE% rule applies; fix or remove the file" \
+      "check: claude-limits config/claude-limits-exception is not used ($rule_error), so the standing rule (each account's floor) applies; fix or remove the file" \
       2>/dev/null || true
     gate=$(jq -c --arg s "$sum" '.rule_error_told = $s' <<< "$gate")
   fi
