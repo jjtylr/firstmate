@@ -161,7 +161,10 @@ retire_unconsumable_rows_locked() {
       rm -f -- "$DRAIN_TMP"
       DRAIN_TMP=
       [ "$total" -le 20 ] || printf 'wake drain:   %s further distinct unusable row(s) are retired by the next drains\n' "$((total - 20))" >&2
-      [ "$rc" -ne 0 ] || return 0
+      if [ "$rc" -eq 0 ]; then
+        printf 'wake drain: retired %s unusable queue row(s) shown above\n' "${FM_WAKE_REMOVED:-0}" >&2
+        return 0
+      fi
     else
       rm -f -- "$DRAIN_TMP"
       DRAIN_TMP=
