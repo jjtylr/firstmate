@@ -1200,6 +1200,7 @@ cut_run() {
     # shellcheck source=tests/fixtures/fm-cut-trap.sh
     . "$ROOT/tests/fixtures/fm-cut-trap.sh"; trap - DEBUG; _fm_cut_sig > "$dir/sig" )
   printf '0\n' > "$dir/count"
+  # shellcheck disable=SC2016 # the perl program is meant to stay unexpanded
   env ROOT="$ROOT" FM_CUT_DIR="$dir" FM_CUT_WATCH="$case_dir/state $case_dir/home" FM_CUT_AT="$at" BASH_ENV="$ROOT/tests/fixtures/fm-cut-trap.sh" \
     perl -e 'setpgrp(0, 0); $ENV{FM_CUT_PGID} = $$; exec @ARGV or die "exec: $!"' \
     bash -c "$(declare -f cut_handover); cut_handover \"\$1\"" cut "$case_dir" > "$dir/out" 2>&1 && cut_rc=0 || cut_rc=$?
