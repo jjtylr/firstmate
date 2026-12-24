@@ -1655,7 +1655,7 @@ test_fix_check_follow_up() {
   out=$(check $'R2.1: FIXED\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
   assert_equals 0 "$rc" "a FOLLOW-UP passes: $out"
   assert_equals pass "$(fix_state)" 'the check passes'
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '6. show a check green that did not run or that failed;' 'the reviewer is given the seven cases'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '6. show a check as passed when it failed or never ran' 'the reviewer is given the seven cases'
   list=$(follow_list)
   assert_contains "$list" '- R2.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed with its id and reason'
   assert_not_contains "$list" 'R2.1' 'a FIXED finding is not'

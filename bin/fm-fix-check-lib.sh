@@ -69,11 +69,15 @@
 #   diff. The prompt's heading over the diff says which of the two it is.
 # THE ANSWER. One line per finding and a last line `VERDICT: pass` or
 # `VERDICT: fail`. The prompt gives the reviewer the merge bar: a finding is
-# NOT FIXED only when what is left of it would, in ordinary use, lose or
-# wrongly rewrite stored data, leak a secret, act as the user or spend money
-# unasked, do the wrong thing as root, take a live program down or hang it,
-# show a check green that did not run or failed, or plainly not do the
-# change's main job (cases 1 to 7, in that order). Each finding line is one of:
+# NOT FIXED only when what is left of it would, in ordinary use:
+#   1. lose or wrongly rewrite stored data
+#   2. leak a secret
+#   3. act or spend as the user without asking
+#   4. do the wrong thing with admin rights on a Mac
+#   5. take a live app down, or hang it
+#   6. show a check as passed when it failed or never ran
+#   7. not do its main job
+# Each finding line is one of:
 #   R<round>.<k>: FIXED
 #   R<round>.<k>: FOLLOW-UP - <reason>
 #   R<round>.<k>: NOT FIXED - case <1-7> - steps: <ordinary steps that reach it>
@@ -606,13 +610,13 @@ fm_fix_check_run() {
     printf 'VERDICT: pass (no finding NOT FIXED) or VERDICT: fail (any NOT FIXED)\n\n'
     printf 'FIXED: the change fixes the finding.\n'
     printf 'NOT FIXED: what is left of the finding would, in ordinary use, do one of these seven:\n'
-    printf '1. lose or wrongly rewrite stored data;\n'
-    printf '2. leak a secret;\n'
-    printf '3. act as the user, or spend money, unasked;\n'
-    printf '4. do the wrong thing as root;\n'
-    printf '5. take a live program down or hang it;\n'
-    printf '6. show a check green that did not run or that failed;\n'
-    printf '7. plainly not do the change'"'"'s main job.\n'
+    printf '1. lose or wrongly rewrite stored data\n'
+    printf '2. leak a secret\n'
+    printf '3. act or spend as the user without asking\n'
+    printf '4. do the wrong thing with admin rights on a Mac\n'
+    printf '5. take a live app down, or hang it\n'
+    printf '6. show a check as passed when it failed or never ran\n'
+    printf '7. not do its main job\n'
     printf 'Name the case by its number and the ordinary steps that reach it. A rare case, an unusual setup, or steps no ordinary use takes is not NOT FIXED.\n'
     printf 'FOLLOW-UP: anything left that is none of the seven, however real; it goes into a follow-up issue and does not fail the check.\n'
   } > "$prompt"
