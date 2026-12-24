@@ -258,6 +258,7 @@ RR_TMP=$(cd "$RR_TMP" && pwd -P)
 # a second after it writes .last-check; fails when no sweep finished in 60s.
 rr_watch_poll() {
   rm -f "$MAIN/state/.last-check"
+  # shellcheck disable=SC2016 # Perl code, not shell
   rr_env FM_CHECK_INTERVAL=0 FM_POLL=0.05 FM_HEARTBEAT=999999 FM_SIGNAL_GRACE=0 \
     perl -MPOSIX=WNOHANG -MTime::HiRes=time,sleep -e '
       my ($stop, $left) = (shift, shift); my $pid = fork; die unless defined $pid;
