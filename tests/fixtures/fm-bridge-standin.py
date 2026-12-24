@@ -12,6 +12,7 @@ holds {"boards": {slug: {"kind", "speaker", "messages": [...]}}, "leads": [id, .
   refuse   every note is answered 403;
   hang     every request waits 30 seconds first.
 Every request is appended to <state.json>.log as "METHOD PATH".
+GET /api/mail/questions/<n> answers the bytes of question-<n>.json beside <state.json>, or 404.
 Like the real Bridge, a note's reply_to must name a message on that board (422 otherwise), a
 board that does not exist is 404, and opening a lead's chat creates lead-<id> for a known lead.
 """
@@ -19,6 +20,7 @@ board that does not exist is 404, and opening a lead's chat creates lead-<id> fo
 from __future__ import annotations
 
 import json
+import socketserver
 import sys
 import time
 from datetime import datetime, timezone
@@ -87,6 +89,20 @@ class Handler(BaseHTTPRequestHandler):
             }
             self.answer(200, {"data": detail, "meta": {}})
             return
+        if len(parts) == 4 and parts[:3] == ["api", "mail", "questions"] and parts[3].isdigit():
+            # A question's record is served byte for byte from question-<n>.json beside
+            # the state file, so a test controls every byte of the answer.
+            path = STATE.with_name(f"question-{parts[3]}.json")
+            if not path.exists():
+                self.answer(404, {"detail": f"no question {parts[3]}"})
+                return
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.answer(404, {"detail": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -144,8 +160,16 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(404, {"detail": "not found"})
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind looks up the host's full name, which can wait on a slow
+        # resolver; a loopback stand-in needs no name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
 def main() -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     tmp = PORT_FILE.with_name(PORT_FILE.name + ".tmp")
     tmp.write_text(str(server.server_address[1]))
     tmp.replace(PORT_FILE)

@@ -300,7 +300,7 @@ _fm_fc_ruling_parse() {
 # fm_fix_check_rule <state> <data> <id> <ruling-file>: record a ruling for the
 # current check ("A RULING" above). Run it under the session-runner lock.
 fm_fix_check_rule() {
-  local state=$1 data=$2 id=$3 input=$4 round base findings parsed new file tmp grant=''
+  local state=$1 data=$2 id=$3 input=$4 round base findings parsed
   if [ "$(fm_fix_check_get "$state" "$id" required)" != 1 ]; then
     echo "error: $id has no fix check required, so it takes no ruling; nothing was stored" >&2
     return 1
@@ -312,6 +312,44 @@ fm_fix_check_rule() {
   [ -n "$findings" ] || { echo "error: data/$id/review-$round.md lists no critical finding; nothing was stored" >&2; return 1; }
   parsed=$(_fm_fc_ruling_parse "$input" "$findings") \
     || { echo "error: the ruling was refused and nothing was stored: $parsed" >&2; return 1; }
+  _fm_fc_rule_store "$state" "$data" "$id" "$round" "$base" "$parsed"
+}
+
+# fm_fix_check_rule_bridge <config> <state> <data> <id>: `fix-ruling <task-id>`
+# with no file. Records the spec's architect's answer to the build's latest
+# delivered escalation, read from the Bridge (bin/fm-review-proof-lib.sh "A
+# RULING FROM THE BRIDGE": data/<id>/answer-<n> and ruling-<n>), then stores
+# the findings it accepts for the check as data/<id>/fix-ruling in the version
+# before's format (one `entry=<id>\tdeferred\t<follow-up>\t<part>\t<reason>`
+# line each, the terms as the answer states them; this version never reads
+# the terms back from it) and grants one more check as any new ruling does.
+# Run it under the session-runner lock.
+fm_fix_check_rule_bridge() {
+  local config=$1 state=$2 data=$3 id=$4 round base out q acc link url parsed
+  if [ "$(fm_fix_check_get "$state" "$id" required)" != 1 ]; then
+    echo "error: $id has no fix check required, so it takes no ruling; nothing was stored" >&2
+    return 1
+  fi
+  round=$(fm_fix_check_round "$state" "$id")
+  base=$(fm_fix_check_get "$state" "$id" base)
+  out=$(fm_review_ruling_save "$state" "$data" "$id") || { echo "error: no ruling was recorded: $out" >&2; return 1; }
+  q=${out%%$'\n'*}
+  acc=${out#*$'\n'}
+  url=$(sed -n 's/^[[:space:]]*url[[:space:]]*=[[:space:]]*//p' "$config/bridge-chat" 2>/dev/null | head -n 1 | sed 's#[[:space:]]*$##; s#/*$##')
+  link="bridge question $q"
+  case "$url" in https://*) link="$url/api/mail/questions/$q" ;; esac
+  parsed=$(printf 'ruling=%s\n' "$link"
+    jq -r '.[] | "entry=\(.id)\tdeferred\t\(.terms.follow_up)\t\(.part // "")\t\(.terms.reason)"' <<< "$acc" | LC_ALL=C sort)
+  _fm_fc_rule_store "$state" "$data" "$id" "$round" "$base" "$parsed" || return 1
+  printf '%s: the architect'"'"'s answer to question #%s is saved as data/%s/answer-%s and its ruling as data/%s/ruling-%s; the merge check shows %s Accepted while that ruling verifies\n' \
+    "$id" "$q" "$id" "$q" "$id" "$q" "$(jq -r '[.[] | .id + (if .part == null then "" else " (in part)" end)] | join(", ")' <<< "$acc")"
+}
+
+# _fm_fc_rule_store <state> <data> <id> <round> <base> <parsed>: store a
+# ruling (`ruling=<link>` and `entry=` lines) as data/<id>/fix-ruling, in the
+# version before's format, and grant one more check when it is new.
+_fm_fc_rule_store() {
+  local state=$1 data=$2 id=$3 round=$4 base=$5 parsed=$6 new file tmp grant=''
   new=$(printf 'round=%s\nbase=%s\n%s' "$round" "$base" "$parsed")
   file=$data/$id/fix-ruling
   if [ -f "$file" ] && [ "$(cat "$file")" = "$new" ]; then
@@ -345,15 +383,21 @@ fm_fix_check_rule() {
 }
 
 # _fm_fc_ruling <state> <data> <id>: the stored ruling for the current check,
-# its link on the first line and its entries after; nothing when none is
-# stored or it was given for another round or base.
+# read once: the sha256 of the file's bytes on the first line, its link on the
+# second and its entries after; nothing when none is stored or it was given for
+# another round or base. The check records that sum with its verdict, so the
+# merge check can tell a pass judged under other rulings
+# (bin/fm-review-proof-lib.sh "THE FINDINGS VERDICT").
 _fm_fc_ruling() {
-  local file=$2/$3/fix-ruling
+  local file=$2/$3/fix-ruling raw
   [ -f "$file" ] || return 0
-  [ "$(sed -n 's/^round=//p' "$file" | head -n 1)" = "$(fm_fix_check_round "$1" "$3")" ] || return 0
-  [ "$(sed -n 's/^base=//p' "$file" | head -n 1)" = "$(fm_fix_check_get "$1" "$3" base)" ] || return 0
-  sed -n 's/^ruling=//p' "$file" | head -n 1
-  sed -n 's/^entry=//p' "$file"
+  raw=$(cat "$file" 2>/dev/null && printf x) || return 0
+  raw=${raw%x}
+  [ "$(printf '%s' "$raw" | sed -n 's/^round=//p' | head -n 1)" = "$(fm_fix_check_round "$1" "$3")" ] || return 0
+  [ "$(printf '%s' "$raw" | sed -n 's/^base=//p' | head -n 1)" = "$(fm_fix_check_get "$1" "$3" base)" ] || return 0
+  printf '%s' "$raw" | _fm_rp_sha256
+  printf '%s' "$raw" | sed -n 's/^ruling=//p' | head -n 1
+  printf '%s' "$raw" | sed -n 's/^entry=//p'
 }
 
 # _fm_fc_excused <entries>: one line naming what a ruling excuses.
@@ -591,11 +635,14 @@ fm_fix_check_run() {
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
+  local findings_all=$findings ruling_sum=''
   # A ruling ("A RULING" above) takes out what it excuses whole, and notes the
   # part it excuses of the rest.
   ruling=$(_fm_fc_ruling "$state" "$data" "$id")
   link='' entries='' excused='' notes=''
   if [ -n "$ruling" ]; then
+    ruling_sum=${ruling%%$'\n'*}
+    ruling=${ruling#*$'\n'}
     link=${ruling%%$'\n'*}
     entries=${ruling#*$'\n'}
     excused=$(_fm_fc_excused "$entries")
@@ -693,7 +740,7 @@ fm_fix_check_run() {
   # reviewer before the reviewer runs (bin/fm-review-proof-lib.sh), and every
   # outcome from here on is its findings record.
   local fc_attempt="$id-fc$n" fc_link fc_why
-  local -a fc_done=(_fm_fc_proof_findings "$config" "$state" "$data" "$id" "$fc_attempt")
+  local -a fc_done=(_fm_fc_proof_findings "$config" "$state" "$data" "$id" "$fc_attempt" --findings "$findings_all" --entries "$entries" --ruling-sum "$ruling_sum")
   if [ -z "$adopt" ]; then
   if ! fc_why=$(_fm_rp_independent "$data" "$state" "$id" "$id-fix-check" "$ph" "$pm"); then
     "${finish[@]}" _fm_fc_error "$state" "$id" "its reviewer is not independent of the builder: $fc_why"
@@ -734,7 +781,7 @@ fm_fix_check_run() {
   fi
   verdict=${parsed%%$'\n'*}
   [ -e "$data/$id/findings-$fc_attempt" ] \
-    || "${fc_done[@]}" "$verdict" "$(printf '%s' "${parsed#"$verdict"}" | grep -c '^- \[ \]')"
+    || "${fc_done[@]}" --open "${parsed#"$verdict"}" "$verdict" "$(printf '%s' "${parsed#"$verdict"}" | grep -c '^- \[ \]')"
   [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_FC_SEAM_AFTER_FINDINGS:-}" ] || eval "$FM_FC_SEAM_AFTER_FINDINGS"
   [ -z "$adopt" ] || printf 'fix check: took up check %s, already answered at %s; no reviewer was asked again\n' "$n" "$head"
   if [ "$verdict" = pass ]; then
@@ -777,18 +824,51 @@ _fm_fc_adoptable() {
   printf '%s' "$best"
 }
 
-# _fm_fc_proof_findings <config> <state> <data> <id> <attempt> <pass|fail|error>
-# <open>: the check's findings record (bin/fm-review-proof-lib.sh), its head
-# from its own link, and its ledger record once. A record that cannot be
-# written leaves the attempt Blocked at the merge, and says so.
+# _fm_fc_proof_findings <config> <state> <data> <id> <attempt> [--findings
+# <tsv>] [--entries <ruling entries>] [--ruling-sum <sha>] [--open <lines>]
+# <pass|fail|error> <count>: the check's findings record
+# (bin/fm-review-proof-lib.sh), its head from its own link, and its ledger
+# record once. A pass or fail also records what it judged: `results`, one
+# {id, sha256 of the finding's text, result FIXED | not fixed | excused, part
+# (the part a ruling took out, or null)} per critical finding of the round,
+# and `ruling_sha256`, the sum of the ruling it ran under (null for none). A
+# record that cannot be written leaves the attempt Blocked at the merge, and
+# says so.
 _fm_fc_proof_findings() {
-  local config=$1 state=$2 data=$3 id=$4 attempt=$5 verdict=$6 open=$7 out head round
+  local config=$1 state=$2 data=$3 id=$4 attempt=$5 out head round all='' ents='' rsum='' open_lines='' verdict count results=null
+  shift 5
+  while [ "$#" -gt 2 ]; do
+    case "$1" in
+      --findings) all=$2 ;;
+      --entries) ents=$2 ;;
+      --ruling-sum) rsum=$2 ;;
+      --open) open_lines=$2 ;;
+      *) break ;;
+    esac
+    shift 2
+  done
+  verdict=$1 count=$2
+  if [ "$verdict" != error ] && [ -n "$all" ]; then
+    results=$(printf '%s\n' "$all" | while IFS=$'\t' read -r fid ftext; do
+        [ -n "$fid" ] || continue
+        jq -cn --arg id "$fid" --arg t "$ftext" --arg sum "$(printf '%s' "$ftext" | _fm_rp_sha256)" \
+          --arg ents "$ents" --arg open "$open_lines" '
+          ($ents | split("\n") | map(split("\t")) | map(select(.[0] == $id)) | first) as $e
+          | ("F" + ($id | ltrimstr("R"))) as $f
+          | {id: $id, sha256: $sum,
+             result: (if $e != null and ($e[3] // "") == "" then "excused"
+                      elif ($open | split("\n") | any(startswith("- [ ] " + $f + ". "))) then "not fixed"
+                      else "FIXED" end),
+             part: (if $e != null and ($e[3] // "") != "" then $e[3] else null end)}'
+      done | jq -sc .) || results=null
+  fi
   out=$(fm_review_findings_publish "$data" "$data/$id/link-$attempt" \
-    "$(jq -cn --arg v "$verdict" --arg o "$open" '{verdict: $v, to_fix: ($o | tonumber), filed: 0, partial: 0}')") \
+    "$(jq -cn --arg v "$verdict" --arg o "$count" --argjson r "$results" --arg rs "$rsum" \
+      '{verdict: $v, to_fix: ($o | tonumber), filed: 0, partial: 0} + (if $r == null then {} else {results: $r, ruling_sha256: (if $rs == "" then null else $rs end)} end)')") \
     || { echo "warning: the fix check's findings record could not be written ($FM_PROOF_WHY); its merge stays Blocked" >&2; return 0; }
   head=${out#*$'\t'}
   round=$(fm_fix_check_round "$state" "$id")
-  FM_SR_CONFIG=$config _fm_sr_ledger "$state" review_findings "$id" "$round" "$open" 0 0 \
+  FM_SR_CONFIG=$config _fm_sr_ledger "$state" review_findings "$id" "$round" "$count" 0 0 \
     --attempt "$attempt" --kind fix-check --head "$head" --link proven
   return 0
 }
@@ -889,8 +969,10 @@ _fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-u
   else
     fm_wake_append check "session-runner:$id:fix-check-stopped" "check: session-runner $id: $note" 2>/dev/null || true
   fi
-  fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
+  # The escalation is sent before the state is written, so whoever reads the
+  # stop finds its delivery, or the wake saying it is not delivered, done.
   fm_fix_check_deliver "$config" "$state" "$data" "$id" >/dev/null
+  fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
   printf 'fix check: failed a second time at %s; the build is stopped and no further check runs; %s.%s\n' "$head" "$FM_FC_ESCALATION" "$excused"
   return 0
 }

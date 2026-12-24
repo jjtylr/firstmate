@@ -976,7 +976,18 @@ A review that cannot be linked to exactly one build still runs, but the build it
 The handover recovers an unlinked review only when it now proves to be of that build and no other.
 While a link is unproven the build is also held in `state/<task-id>.fix-check` (`required=1`, `state=error`), so the version before refuses the merge too.
 A build with no linked review merges as before.
+The handover settles a review a cut handover left behind: its `review.findings` is written once and its hold lifted on the next handover, and a recovered review keeps the head it was given at dispatch.
 `bin/fm-review-proof-lib.sh` owns the proof files, the link, the holds, and the merge check of the links.
+
+#### Fixed, Accepted or Blocked
+
+At the merge, `bin/fm-pr-merge.sh` shows each critical finding of the last review round as Fixed, Accepted or Blocked at the pull request's head, and refuses while any is Blocked; `bin/fm-session-runner.sh proof <task-id>` shows the same lines without changing anything.
+Fixed needs a passing fix check's own proof at that head, by an independent reviewer linked to this build, that judged the finding's text as it is now under the rulings now in force; the fix-check record saying `state=pass` is not enough.
+Accepted needs a ruling firstmate made from the spec's architect's own answer on the Bridge to the build's delivered escalation: run `bin/fm-session-runner.sh fix-ruling <task-id>` with no file once the architect has answered, and it saves the answer byte for byte as `data/<task-id>/answer-<question>` and records `data/<task-id>/ruling-<question>`.
+The architect accepts a finding with a line `ACCEPT R<round>.<k>` (or `ACCEPT R<round>.<k> PART: <the part>`) followed by `Reason: `, `Risk: `, `Owner: ` and `Follow-up: <https link>` lines; any other line naming the finding accepts nothing, and a term with a tab, a line break or another control character is refused.
+The terms are shown from the saved answer each time, never copied; a finding accepted in part is Accepted only once a passing check judged the rest.
+A ruling file given to `fix-ruling` only narrows the check, a ruling whose answer, escalation or finding text changed no longer counts, and everything else is Blocked with the reason.
+`bin/fm-review-proof-lib.sh` "THE FINDINGS VERDICT" and "A RULING FROM THE BRIDGE" own the rules.
 
 ### Pi sessions
 

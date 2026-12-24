@@ -2926,6 +2926,8 @@ n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
 printf '%s\n' "$*" > "$FM_TEST_CASE/reviewer-args.$n"
+# The fix check's links as they stand when its reviewer runs.
+for f in "$FM_TEST_CASE"/home/data/task-x1/link-task-x1-fc*; do [ ! -f "$f" ] || cp "$f" "$FM_TEST_CASE/at-review.$n.${f##*/}"; done
 if [ -e "$FM_TEST_CASE/answers/$n.hold" ]; then
   touch "$FM_TEST_CASE/answers/$n.ready"
   for ((i=0; i<500; i++)); do

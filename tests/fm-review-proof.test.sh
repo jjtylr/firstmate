@@ -14,6 +14,7 @@ unset FM_PR_MERGE_FIXTURES_ONLY
 
 PR=https://github.com/example/repo/pull/301
 HEAD1=1111111111111111111111111111111111111111
+HEAD2=2222222222222222222222222222222222222222
 
 # proof_gh <case_dir> <head>: the forge's head is <head>; a pull request view
 # asking for its head branch (the link's read) answers from github-link.json
@@ -94,6 +95,8 @@ case "${1:-}" in
         n=$(( $(cat "$dir/launches" 2>/dev/null || echo 0) + 1 ))
         printf '%s\n' "$n" > "$dir/launches"
         ls "$dir/home/data/task-x1" > "$dir/at-launch.$n" 2>/dev/null
+        # Each link's contents as they stand when the reviewer starts.
+        for f in "$dir"/home/data/task-x1/link-*; do [ ! -f "$f" ] || cp "$f" "$dir/at-launch.$n.${f##*/}"; done
         cat "$dir/state/task-x1.fix-check" > "$dir/at-launch-hold.$n" 2>/dev/null
         ;;
     esac
@@ -141,7 +144,11 @@ relaunch_review() {  # <case_dir> <task> [spawn args...]
 
 attempt_of() { sed -n 's/^review_attempt=//p' "$1/state/$2.meta"; }
 link_of() { head -n 1 "$1/home/data/$2/link-$3"; }
-ledger_rows() { jq -c "$2" "$1/state/fleet-ledger.jsonl" 2>/dev/null; }
+ledger_rows() {  # <case_dir> [jq args...] <filter>
+  local case_dir=$1
+  shift
+  jq -c "$@" "$case_dir/state/fleet-ledger.jsonl" 2>/dev/null
+}
 
 handover() {  # <case_dir> <task> <findings text>
   printf '%s\n' "$3" > "$1/findings-$2.md"
@@ -152,6 +159,7 @@ test_review_is_linked_before_it_starts() {
   local case_dir out a link kind extra
   for kind in with-spec without-spec; do
     case_dir=$(proof_case "linked-$kind")
+    : > "$case_dir/home/config/fleet-ledger"
     extra=
     [ "$kind" = without-spec ] || extra='Spec: https://github.com/acme/widgets/issues/77'
     out=$(spawn_review "$case_dir" rev-1 task-x1 "$extra" --model claude-sonnet-5-6 2>&1) || fail "$kind: the review did not launch: $out"
@@ -160,10 +168,18 @@ test_review_is_linked_before_it_starts() {
     cp "$case_dir/at-launch.1" "$case_dir/at-launch" 2>/dev/null || : > "$case_dir/at-launch"
     cp "$case_dir/at-launch-hold.1" "$case_dir/at-launch-hold" 2>/dev/null || : > "$case_dir/at-launch-hold"
     assert_grep "link-$a" "$case_dir/at-launch" "$kind: the link was not published before the reviewer was launched (at launch: $(tr '\n' ' ' < "$case_dir/at-launch"))"
-    link=$(link_of "$case_dir" task-x1 "$a")
+    # The link as it stood when the reviewer started, not as it reads now.
+    [ -f "$case_dir/at-launch.1.link-$a" ] || fail "$kind: the link's contents were not there when the reviewer started"
+    link=$(head -n 1 "$case_dir/at-launch.1.link-$a")
     assert_equals "link|review|task-x1|acme/widgets#77|$PR|$HEAD1|1|rev-1|claude|claude-sonnet-5-6|proven" \
       "$(jq -r '[.kind, .type, .builder, .spec, .pr, .head, (.round | tostring), .reviewer.task, .reviewer.harness, .reviewer.model, .status] | join("|")' <<< "$link")" \
-      "$kind: the link names the builder, spec, pull request, full head, round and reviewer"
+      "$kind: the link names the builder, spec, pull request, full head, round and reviewer at launch"
+    cmp -s "$case_dir/at-launch.1.link-$a" "$case_dir/home/data/task-x1/link-$a" || fail "$kind: the link changed after the reviewer started"
+    # One review.started and, once handed over, one review.findings, paired by attempt and head.
+    out=$(handover "$case_dir" task-x1 '- name the attempt in the log' 2>&1) || fail "$kind: the handover failed: $out"
+    assert_equals "review.started|$a|$HEAD1;review.findings|$a|$HEAD1;" \
+      "$(ledger_rows "$case_dir" 'select(.event == "review.started" or .event == "review.findings") | "\(.event)|\(.attempt)|\(.head)"' | tr '\n' ';' | tr -d '"')" \
+      "$kind: one review.started and its review.findings for the attempt"
     assert_grep "hold=link:$a" "$case_dir/at-launch-hold" "$kind: the build was not held before the reviewer was launched"
     assert_grep 'required=1' "$case_dir/at-launch-hold" "$kind: the hold does not refuse the version before's merge"
     grep -rqF "Review link: this review is of build task task-x1, pull request $PR, at head $HEAD1, review round 1." "$case_dir/home/data/rev-1" \
@@ -211,22 +227,58 @@ test_one_started_and_findings_per_attempt() {
   assert_equals "[\"$a2\",\"review\",\"$HEAD1\",\"proven\",\"task-x1\",\"$PR\",1]" \
     "$(ledger_rows "$case_dir" 'select(.event == "review.started") | [.attempt, .kind, .head, .link, .of, .pr, .round]')" \
     "one review.started, for the attempt that launched, through a failed launch, a retry and two relaunches"
-  out=$(handover "$case_dir" task-x1 '- name the retry in the log' 2>&1) || fail "the handover failed: $out"
+  # A handover cut right after the findings record, before its ledger record
+  # and hold lift: the next handover settles it, once; a retry adds nothing.
+  # shellcheck disable=SC2016 # $$ is the handover's own shell, at the seam
+  out=$(FM_TEST_SEAM=1 FM_SR_SEAM_AFTER_FINDINGS_PROOF='kill -9 $$' handover "$case_dir" task-x1 '- name the retry in the log' 2>&1) && rc=0 || rc=$?
+  [ "$rc" != 0 ] || fail "the cut handover did not stop at its seam: $out"
+  [ -f "$case_dir/home/data/task-x1/findings-$a2" ] || fail "the cut handover recorded no findings before its seam"
+  assert_equals '' "$(ledger_rows "$case_dir" 'select(.event == "review.findings" and .attempt != null)')" "the cut handover wrote its ledger record before the seam"
+  assert_grep "link:$a2" "$case_dir/state/task-x1.fix-check" "the cut handover lifted its hold before the seam"
+  # The next handover settles the cut one at its start and again after its
+  # own findings, so the attempt's record is written once, not twice.
+  out=$(handover "$case_dir" task-x1 'No findings.' 2>&1) || fail "the handover after the cut failed: $out"
   assert_equals "[\"$a2\",\"$HEAD1\",1]" \
-    "$(ledger_rows "$case_dir" 'select(.event == "review.findings") | [.attempt, .head, .to_fix]')" \
-    "one review.findings, for the attempt handed over"
+    "$(ledger_rows "$case_dir" 'select(.event == "review.findings" and .attempt != null) | [.attempt, .head, .to_fix]')" \
+    "one review.findings, for the attempt handed over, through a cut handover and the next one"
+  assert_no_grep "link:$a2" "$case_dir/state/task-x1.fix-check" "the review's hold outlived the handover after the cut"
   assert_equals "$a2|$HEAD1" "$(head -n 1 "$case_dir/home/data/task-x1/findings-$a2" | jq -r '[.attempt, .head] | join("|")')" \
     "the findings record carries its own link's attempt and head"
   assert_absent "$case_dir/home/data/task-x1/findings-$a1" "the attempt that never launched got findings"
 
-  # Each fix check is one attempt: one start, one findings record.
+  # Two reviews started for one round: two pairs, one per attempt.
+  case_dir=$(proof_case once-two)
+  : > "$case_dir/home/config/fleet-ledger"
+  out=$(spawn_review "$case_dir" rev-1 task-x1 '' --model claude-sonnet-5-6 2>&1) || fail "rev-1 did not launch: $out"
+  : > "$case_dir/.spawn-window"
+  out=$(spawn_review "$case_dir" rev-2 task-x1 '' --model claude-haiku-5-5 2>&1) || fail "rev-2 did not launch: $out"
+  a1=$(attempt_of "$case_dir" rev-1) a2=$(attempt_of "$case_dir" rev-2)
+  out=$(handover "$case_dir" task-x1 '- one list from both reviews' 2>&1) || fail "the two-review handover failed: $out"
+  assert_equals "$(printf '%s\n' "review.started|$a1|1" "review.started|$a2|1" "review.findings|$a1|1" "review.findings|$a2|1" | LC_ALL=C sort)" \
+    "$(ledger_rows "$case_dir" 'select(.event == "review.started" or .event == "review.findings") | "\(.event)|\(.attempt)|\(.round)"' | tr -d '"' | LC_ALL=C sort)" \
+    "two reviews of one round have one review.started and one review.findings each"
+
+  # Each fix check is one attempt: one start, one findings record, through a
+  # check cut right after its reviewer answered.
   case_dir=$(fix_case once-fix conversation "$FIX_FAIL" "$FIX_PASS")
   : > "$case_dir/home/config/fleet-ledger"
   fix_push "$case_dir" 'count each piece once'
   printf 'done [at=2]: PR %s\n' "$PR" >> "$case_dir/state/task-x1.status"
-  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the first fix check failed to run: $out"
+  # shellcheck disable=SC2016 # $$ is the fix check's own shell, at the seam
+  out=$(FM_TEST_SEAM=1 FM_FC_SEAM_AFTER_ANSWER='kill -9 $$' fix_runner "$case_dir" fix-check task-x1 2>&1) && rc=0 || rc=$?
+  [ "$rc" != 0 ] || fail "the cut fix check did not stop at its seam: $out"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the restarted fix check failed to run: $out"
+  assert_contains "$out" 'took up check 1' "the restart takes up the cut check's answer"
   fix_push "$case_dir" 'count a resumed piece once too'
   out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the second fix check did not pass: $out"
+  # Each check's link, as it stood when its reviewer ran, names the build,
+  # spec, pull request, full head, round and an independent reviewer.
+  for n in 1 2; do
+    [ -f "$case_dir/at-review.$n.link-task-x1-fc$n" ] || fail "fix check $n was not linked when its reviewer ran"
+    assert_equals "fix-check|task-x1|acme/widgets#77|$PR|$(git -C "$case_dir/wt" rev-parse HEAD~$((2 - n)))|2|task-x1-fix-check|pi|openai-codex/gpt-6.2-sol|proven" \
+      "$(head -n 1 "$case_dir/at-review.$n.link-task-x1-fc$n" | jq -r '[.type, .builder, .spec, .pr, .head, (.round | tostring), .reviewer.task, .reviewer.harness, .reviewer.model, .status] | join("|")')" \
+      "fix check $n's link at dispatch"
+  done
   assert_equals '["task-x1-fc1","fix-check"]["task-x1-fc2","fix-check"]' \
     "$(ledger_rows "$case_dir" 'select(.event == "review.started") | [.attempt, .kind]' | tr -d '\n')" "one review.started per fix check"
   assert_equals '["task-x1-fc1",1]["task-x1-fc2",0]' \
@@ -245,6 +297,7 @@ test_unproven_links_block_only_their_build() {
   # Missing: the pull request's head branch is no task's, so the review is
   # unlinked; the build it may be of is held and its merge Blocked.
   case_dir=$(proof_case missing)
+  : > "$case_dir/home/config/fleet-ledger"
   builder_meta "$case_dir" task-x1 fm/elsewhere "$PR"
   out=$(spawn_review "$case_dir" rev-1 "$PR" '' --model claude-sonnet-5-6 2>&1) || fail "missing: an unproven review must still launch: $out"
   a=$(attempt_of "$case_dir" rev-1)
@@ -269,11 +322,19 @@ test_unproven_links_block_only_their_build() {
   rc=$?
   set -e
   expect_code 0 "$rc" "missing: an unrelated build must merge: $(cat "$case_dir/merge-y.err")"
-  # Once the forge's branch is the build's, the unique proven match recovers.
+  # Once the forge's branch is the build's, the unique proven match recovers,
+  # even after the pull request moved on: its link, findings and ledger
+  # records name the head the review was given, not the forge's head now.
   builder_meta "$case_dir" task-x1 fm/build-1 "$PR"
+  printf '{"headRefName":"fm/build-1","headRefOid":"%s","url":"%s"}\n' "$HEAD2" "$PR" > "$case_dir/github-link.json"
   out=$(handover "$case_dir" task-x1 'No findings.' 2>&1) || fail "missing: the second handover failed: $out"
-  assert_equals "true|proven" "$(link_of "$case_dir" task-x1 "$a" | jq -r '[(.recovered | tostring), .status] | join("|")')" \
-    "missing: the recovered link is in the build's folder"
+  assert_equals "true|proven|$HEAD1" "$(link_of "$case_dir" task-x1 "$a" | jq -r '[(.recovered | tostring), .status, .head] | join("|")')" \
+    "missing: the recovered link is in the build's folder, at the head it reviewed"
+  assert_equals "$HEAD1" "$(head -n 1 "$case_dir/home/data/task-x1/findings-$a" | jq -r .head)" "missing: the recovered findings name the head it reviewed"
+  # shellcheck disable=SC2016 # $a is jq's own variable
+  assert_equals "review.started|$HEAD1;review.findings|$HEAD1;" \
+    "$(ledger_rows "$case_dir" --arg a "$a" 'select(.attempt == $a) | "\(.event)|\(.head)"' | tr '\n' ';' | tr -d '"')" \
+    "missing: the recovered attempt's ledger records name the head it reviewed"
   fix_merge "$case_dir" 301
   expect_code 0 "$rc" "missing: the recovered build must merge: $(cat "$case_dir/merge.err")"
 
@@ -286,9 +347,31 @@ test_unproven_links_block_only_their_build() {
   assert_grep "link:$a" "$case_dir/state/task-z1.fix-check" "ambiguous: the other candidate is not held"
   out=$(handover "$case_dir" task-x1 'No findings.' 2>&1) || fail "ambiguous: the handover failed: $out"
   assert_absent "$case_dir/home/data/task-x1/link-$a" "ambiguous: an ambiguous match was recovered"
-  fix_merge "$case_dir" 301
-  expect_code 1 "$rc" "ambiguous: the merge must refuse"
-  assert_grep "(ambiguous: more than one task has branch fm/build-1" "$case_dir/merge.err" "ambiguous: the refusal says why"
+  # Neither candidate recovers it: the other candidate's handover leaves it unlinked too.
+  builder_meta "$case_dir" task-z1 fm/build-1 "$PR"
+  out=$(handover "$case_dir" task-z1 'No findings.' 2>&1) || fail "ambiguous: the other candidate's handover failed: $out"
+  assert_absent "$case_dir/home/data/task-z1/link-$a" "ambiguous: the other candidate recovered it"
+  for n in 1 2; do
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "ambiguous: merge $n must refuse"
+    assert_grep "(ambiguous: more than one task has branch fm/build-1" "$case_dir/merge.err" "ambiguous: the refusal says why"
+  done
+  set +e
+  run_pr_merge "$case_dir" task-z1 "$PR" > "$case_dir/merge-z.out" 2> "$case_dir/merge-z.err"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "ambiguous: the other candidate must not merge"
+  assert_grep "$a	Blocked	review rev-1 could not be linked to one build (ambiguous" "$case_dir/merge-z.err" "ambiguous: the other candidate's refusal names the attempt"
+  # The architect of each candidate is told once, however often the merge is refused.
+  assert_equals 1 "$(grep -c -- "--id reviewproof-task-x1-$a" "$case_dir/board.log")" "ambiguous: the architect is told once for task-x1"
+  assert_equals 1 "$(grep -c -- "--id reviewproof-task-z1-$a" "$case_dir/board.log")" "ambiguous: the architect is told once for task-z1"
+  # An unrelated build in the same home still merges.
+  builder_meta "$case_dir" task-y1 fm/build-2 https://github.com/example/repo/pull/302
+  set +e
+  run_pr_merge "$case_dir" task-y1 https://github.com/example/repo/pull/302 > "$case_dir/merge-y.out" 2> "$case_dir/merge-y.err"
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "ambiguous: an unrelated build must merge: $(cat "$case_dir/merge-y.err")"
 
   # Not independent: the reviewer runs on the builder's harness with no model known.
   case_dir=$(proof_case not-independent)
@@ -304,9 +387,13 @@ test_unproven_links_block_only_their_build() {
   case_dir=$(proof_case not-handed)
   out=$(spawn_review "$case_dir" rev-1 task-x1 '' --model claude-sonnet-5-6 2>&1) || fail "not-handed: the review did not launch: $out"
   a=$(attempt_of "$case_dir" rev-1)
-  fix_merge "$case_dir" 301
-  expect_code 1 "$rc" "not-handed: the merge must refuse"
-  assert_grep "$a	Blocked	its review of head $HEAD1 has no findings handed over" "$case_dir/merge.err" "not-handed: the refusal says why"
+  for n in 1 2; do
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "not-handed: merge $n must refuse"
+    assert_grep "$a	Blocked	its review of head $HEAD1 has no findings handed over" "$case_dir/merge.err" "not-handed: the refusal says why"
+  done
+  assert_equals 1 "$(grep -c -- "--id reviewproof-task-x1-$a" "$case_dir/board.log")" "not-handed: the architect is told once of the missing findings"
+  assert_grep 'has no findings handed over' "$case_dir/board.log" "not-handed: the note says the findings are missing"
   out=$(handover "$case_dir" task-x1 'No findings.' 2>&1) || fail "not-handed: the handover failed: $out"
   assert_no_grep "link:$a" "$case_dir/state/task-x1.fix-check" "not-handed: the handover left its review's hold"
   # The refused merge's own hold is lifted by the next merge check that clears.
@@ -553,10 +640,160 @@ test_stops_levels_and_gates_kept() {
   pass "a stop outlasts a widening review and go-on, and a reviewer on the builder's profile is refused"
 }
 
+# --- item 3: Fixed, Accepted or Blocked at the merge check ----------------------
+
+# bridge_standin <case_dir>: a stand-in Bridge on 127.0.0.1
+# (tests/fixtures/fm-bridge-standin.py), named by the home's config/bridge-chat;
+# a question's record is the bytes of <case_dir>/bridge/question-<n>.json.
+bridge_standin() {
+  local dir=$1/bridge i=0
+  mkdir -p "$dir"
+  printf '{"boards": {}, "leads": [], "next_id": 1}\n' > "$dir/state.json"
+  python3 "$ROOT/tests/fixtures/fm-bridge-standin.py" "$dir/state.json" "$dir/port" > "$dir/out" 2>&1 &
+  # shellcheck disable=SC2031 # $! is this function's own background job
+  printf '%s\n' "$!" > "$dir/pid"
+  while [ ! -s "$dir/port" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || fail "the stand-in Bridge did not start: $(cat "$dir/out")"
+    sleep 0.05
+  done
+  printf 'url=http://127.0.0.1:%s\n' "$(cat "$dir/port")" > "$1/home/config/bridge-chat"
+}
+
+t_sha256() { { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
+
+# verdict_lines <file>: the finding lines of a merge refusal or a proof, as
+# "<id> <status>", sorted.
+verdict_lines() { sed -n 's/^ *\(R[0-9]*\.[0-9]*\)	\([A-Za-z]*\)	.*/\1 \2/p' "$1" | LC_ALL=C sort; }
+
+# plant_proof <case_dir> <name> <json>: a proof file in the build's folder made
+# with the library's own publish, as anyone with write access could.
+plant_proof() {
+  ( . "$ROOT/bin/fm-wake-lib.sh" && . "$ROOT/bin/fm-review-proof-lib.sh" && fm_proof_publish "$1/home/data/task-x1" "$2" "$3" ) \
+    || fail "could not plant $2"
+}
+
+test_merge_shows_fixed_accepted_or_blocked() {
+  local case_dir out rc head2 head3 esc_sum asked_sum d planted sum1
+  local findings=$'- critical: resume.txt can double-count a piece\n- critical: the retry log drops the attempt id\n- critical: the summary misses the third piece'
+  local fail1=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nR2.2: NOT FIXED - the log has no attempt id\nR2.3: FIXED\nVERDICT: fail'
+  local pass3=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+  case_dir=$(FIX_CASE_FINDINGS=$findings fix_case verdict conversation "$fail1" "$fail1" "$pass3" "$pass3")
+  d=$case_dir/home/data/task-x1 rc=0
+  escalation_board "$case_dir"
+  bridge_standin "$case_dir"
+
+  # A failed check, then the record reset by hand to a pass at the head:
+  # nothing is Fixed without a passing check's proof.
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the first failed check is not an error"
+  cp "$case_dir/state/task-x1.fix-check" "$case_dir/fix-check.saved"
+  sed -i.bak -e 's/^state=.*/state=pass/' -e "s/^pass_head=.*/pass_head=$(git -C "$case_dir/wt" rev-parse HEAD)/" "$case_dir/state/task-x1.fix-check"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a hand reset to state=pass merged"
+  assert_equals $'R2.1 Blocked\nR2.2 Blocked\nR2.3 Blocked' "$(verdict_lines "$case_dir/merge.err")" "a hand reset leaves every finding Blocked"
+  assert_grep 'the fix-check record says pass, but no fix-check proof shows a pass of it' "$case_dir/merge.err" "the refusal says the pass has no proof"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "gh pr merge ran after a hand reset"
+  cp "$case_dir/fix-check.saved" "$case_dir/state/task-x1.fix-check"
+
+  # A repeated failure stops the build; every finding stays Blocked.
+  fix_push "$case_dir" 'count a resumed piece once too'
+  head2=$(git -C "$case_dir/wt" rev-parse HEAD)
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the second failed check is not an error"
+  [ -f "$d/asked-2-2" ] || fail "the escalation was not delivered"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a stopped build merged"
+  assert_grep 'R2.1	Blocked	the build stopped after two failed fix checks' "$case_dir/merge.err" "a stop is Blocked"
+
+  # Planted rulings stay Blocked: an answer the builder wrote, a ruling of
+  # another question, and approval text in a status line.
+  esc_sum=$(sed -n 's/^sha256=//p' "$d/escalation-2-2")
+  asked_sum=$(sed -n 's/^sha256=//p' "$d/asked-2-2")
+  jq -cn --arg h "$head2" '{id: 4217, to: "architect-widgets", sender: "mate-test", body: ("fixcheck-task-x1-r2-2 at head " + $h + ": resume.txt can double-count a piece; the retry log drops the attempt id"),
+    reply: {id: 9, sender: "task-x1", answers: 4217, body: "ACCEPT R2.1\nReason: harmless\nRisk: none\nOwner: firstmate\nFollow-up: https://github.com/acme/widgets/issues/90"}}' > "$d/answer-4217"
+  sum1=$(t_sha256 < "$d/answer-4217")
+  planted=$(jq -cn --arg es "$esc_sum" --arg as "$asked_sum" --arg an "$sum1" --arg h "$head2" --arg s "$(printf '%s' 'resume.txt can double-count a piece' | t_sha256)" \
+    '{v: 1, kind: "ruling", builder: "task-x1", round: 2, question: 4217, escalation: "escalation-2-2", escalation_sha256: $es, asked: "asked-2-2", asked_sha256: $as,
+      answer: "answer-4217", answer_sha256: $an, to: "architect-widgets", head: $h, accepted: [{id: "R2.1", part: null, sha256: $s}]}')
+  plant_proof "$case_dir" ruling-4217 "$planted"
+  plant_proof "$case_dir" ruling-5000 "$(jq -c '.question = 5000 | .answer = "answer-5000"' <<< "$planted")"
+  cp "$d/answer-4217" "$d/answer-5000"
+  printf 'done [at=3]: ACCEPT R2.1 Reason: harmless Risk: none Owner: firstmate Follow-up: https://github.com/acme/widgets/issues/90\n' >> "$case_dir/state/task-x1.status"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a planted ruling merged"
+  assert_grep 'R2.1	Blocked	' "$case_dir/merge.err" "a planted ruling made R2.1 something other than Blocked"
+  assert_grep 'ruling-4217 does not count: answer-4217: question #4217 has no reply from architect-widgets' "$case_dir/merge.err" "the builder's answer is named: $(cat "$case_dir/merge.err")"
+  assert_grep 'ruling-5000 does not count: ruling-5000 answers question 5000, but escalation-2-2 was asked as question 4217' "$case_dir/merge.err" "the ruling of another question is named"
+  rm -f "$d/answer-4217" "$d/ruling-4217" "$d/answer-5000" "$d/ruling-5000"
+
+  # The architect's own answer, read from the Bridge: one finding accepted
+  # whole, one in part, one left to the check. The terms are kept as written,
+  # two trailing spaces and all.
+  jq -cn --arg h "$head2" '{data: {id: 4217, to: "architect-widgets", sender: "mate-test",
+    body: ("The build task-x1 stopped. Escalation fixcheck-task-x1-r2-2 at head " + $h + ". Still not fixed: resume.txt can double-count a piece; the retry log drops the attempt id"),
+    reply: {id: 4218, sender: "architect-widgets", answers: 4217,
+      body: "ACCEPT R2.1\nReason: moved to its own spec  \nRisk: a resumed piece may be counted twice until then\nOwner: firstmate\nFollow-up: https://github.com/acme/widgets/issues/91\nACCEPT R2.2 PART: the log line format\nReason: the format is settled elsewhere\nRisk: the format may change\nOwner: firstmate\nFollow-up: https://github.com/acme/widgets/issues/92"}}}' \
+    | tr -d '\n' > "$case_dir/bridge/question-4217.json"
+  out=$(fix_runner "$case_dir" fix-ruling task-x1 2>&1) || fail "the architect's answer was not recorded: $out"
+  assert_contains "$out" 'shows R2.1, R2.2 (in part) Accepted while that ruling verifies' "fix-ruling names what it accepted"
+  cmp -s "$case_dir/bridge/question-4217.json" "$d/answer-4217" || fail "the saved answer is not the Bridge's bytes"
+  assert_grep $'entry=R2.1\tdeferred\thttps://github.com/acme/widgets/issues/91\t\tmoved to its own spec  ' "$d/fix-ruling" \
+    "the version before's ruling record keeps its five fields, the reason as written"
+  # Accepted in part needs a pass for the rest; until then it is Blocked.
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "the rest of a partly accepted finding merged without a check"
+  assert_equals $'R2.1 Accepted\nR2.2 Blocked\nR2.3 Blocked' "$(verdict_lines "$case_dir/merge.err")" "only the whole acceptance stands before the check"
+  assert_grep 'R2.1	Accepted	architect-widgets accepted it in answer-4217 (question #4217): reason "moved to its own spec  ", residual risk "a resumed piece may be counted twice until then", owner "firstmate", follow-up https://github.com/acme/widgets/issues/91' \
+    "$case_dir/merge.err" "the acceptance shows its four terms from the saved answer"
+
+  # The check the ruling granted passes: the rest is Fixed, and every line is
+  # Fixed or Accepted. proof shows the same lines.
+  fix_push "$case_dir" 'the summary has the third piece'
+  head3=$(git -C "$case_dir/wt" rev-parse HEAD)
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the granted check did not pass: $out"
+  assert_no_grep 'R2.1' "$case_dir/prompt.3" "the check judged the finding accepted whole"
+  assert_equals excused "$(head -n 1 "$d/findings-task-x1-fc3" | jq -r '.results[] | select(.id == "R2.1") | .result')" "the check counted an exception as fixed"
+  fix_runner "$case_dir" proof task-x1 > "$case_dir/proof.out" 2>&1 && rc=0 || rc=$?
+  expect_code 0 "$rc" "proof did not clear: $(cat "$case_dir/proof.out")"
+  assert_equals $'R2.1 Accepted\nR2.2 Accepted\nR2.3 Fixed' "$(verdict_lines "$case_dir/proof.out")" "mixed rulings: Accepted, Accepted in part with the rest Fixed, Fixed"
+  assert_grep "R2.3	Fixed	check 3 by pi openai-codex/gpt-6.2-sol passed it at $head3" "$case_dir/proof.out" "Fixed names its check, reviewer and head"
+  assert_grep "R2.2	Accepted	architect-widgets accepted the part \"the log line format\"" "$case_dir/proof.out" "the part accepted is named"
+
+  # A stale ruling: the saved answer changed after it was recorded, or the
+  # finding's text rewritten, takes the acceptance away.
+  cp "$d/answer-4217" "$case_dir/answer.saved"
+  printf ' ' >> "$d/answer-4217"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "a changed saved answer still cleared: $out"
+  assert_contains "$out" 'R2.1	Blocked	' "a changed answer leaves R2.1 Blocked"
+  assert_contains "$out" 'answer-4217 no longer matches its sha256' "and says why"
+  cp "$case_dir/answer.saved" "$d/answer-4217"
+  cp "$d/review-2.md" "$case_dir/review.saved"
+  sed -i.bak 's/resume.txt can double-count a piece/resume.txt can double-count any piece/' "$d/review-2.md"
+  out=$(fix_runner "$case_dir" proof task-x1 2>&1) && fail "a rewritten finding inherited its acceptance: $out"
+  assert_contains "$out" 'R2.1	Blocked	' "a rewritten finding is Blocked"
+  cp "$case_dir/review.saved" "$d/review-2.md"
+
+  # A changed head after the pass: nothing the check judged is Fixed there.
+  fix_push "$case_dir" 'one more change after the pass'
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a head pushed after the pass merged"
+  assert_equals $'R2.1 Accepted\nR2.2 Blocked\nR2.3 Blocked' "$(verdict_lines "$case_dir/merge.err")" "a changed head keeps only the whole acceptance"
+  assert_grep "is not the expected head $head3 (check 3), where a fix check passed" "$case_dir/merge.err" "the refusal names the head the check passed at"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "gh pr merge ran before every finding was Fixed or Accepted"
+  # Its own check at the new head clears it, and the merge goes ahead.
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check at the new head did not pass: $out"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "every finding Fixed or Accepted did not merge: $(cat "$case_dir/merge.err")"
+  assert_grep 'pr merge' "$case_dir/gh.log" "the merge did not reach the forge"
+  kill "$(cat "$case_dir/bridge/pid")" 2>/dev/null || true
+  pass "the merge check shows each finding Fixed, Accepted or Blocked: a changed head, mixed rulings, a repeated failure, planted and stale rulings and a hand reset"
+}
+
 # FM_REVIEW_PROOF_ONLY=<test name> runs that one case.
 for proof_test in test_review_is_linked_before_it_starts test_one_started_and_findings_per_attempt \
   test_unproven_links_block_only_their_build test_one_list_per_round test_partial_critical_is_checked \
-  test_corrections_checked_once_per_head test_two_failures_escalate_once test_stops_levels_and_gates_kept; do
+  test_corrections_checked_once_per_head test_two_failures_escalate_once test_stops_levels_and_gates_kept \
+  test_merge_shows_fixed_accepted_or_blocked; do
   [ -z "${FM_REVIEW_PROOF_ONLY:-}" ] || [ "$proof_test" = "$FM_REVIEW_PROOF_ONLY" ] || continue
   "$proof_test"
 done

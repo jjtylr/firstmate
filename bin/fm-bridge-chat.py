@@ -90,11 +90,23 @@ Usage:
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
   fm-bridge-chat.py start-page
+  fm-bridge-chat.py question <number>
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
 on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
 (KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
 post that may clear; status prints the sink's configuration, queue and last error; start-page
 exits 0 with the page on stdout, 1 with the reason on stderr, or 3 when no Bridge chat is named.
+question exits 0 with the Bridge's answer for one question on stdout, byte for byte (QUESTIONS),
+1 with the reason on stderr, 2 for a number that is not one, or 3 when no Bridge address is named.
+
+QUESTIONS. `question <number>` reads, and never changes, the Bridge's own record of one question
+a `board.py ask` put (GET <url>/api/mail/questions/<number>): its id, sender, who it was put to,
+its text and, once answered, its reply with the reply's id, sender, the question it answers and
+its body. The number is the one the Bridge printed when the question was asked. The response
+body is written to stdout exactly as the Bridge sent it, never parsed and printed again, so a
+caller can keep it and its sha256; it is refused (exit 1, nothing printed) unless it is a JSON
+object whose `id`, or whose `data.id` when the Bridge wraps it in `data`, is that number. Only
+`url=` is needed. bin/fm-fix-check-lib.sh "A RULING FROM THE BRIDGE" saves it this way.
 
 Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
 FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`);
@@ -494,6 +506,7 @@ def request(base: str, method: str, path: str, body: dict | None = None) -> obje
 
 START_PAGE_VERSION = "<!-- ripplez-start-page v1 -->"
 START_PAGE_MAX_BYTES = 64 * 1024
+QUESTION_MAX_BYTES = 1024 * 1024
 
 
 def cmd_start_page() -> int:
@@ -525,6 +538,44 @@ def cmd_start_page() -> int:
         print("the page carried no version this home knows", file=sys.stderr)
         return 1
     sys.stdout.write(page if page.endswith("\n") else page + "\n")
+    return 0
+
+
+def cmd_question(number: str) -> int:
+    """Print the Bridge's record of one question byte for byte (QUESTIONS in the docstring)."""
+    settings, problem = read_config()
+    if not settings:
+        print(problem or "this home names no Bridge address (config/bridge-chat url=)", file=sys.stderr)
+        return 3
+    if not MID_RE.match(number):
+        print(f"not a question number: {number!r}", file=sys.stderr)
+        return 2
+    url = f"{settings['url']}/api/mail/questions/{number}"
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:  # noqa: S310
+            raw = response.read(QUESTION_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        print(f"the Bridge answered {exc.code} for question #{number}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"the Bridge could not be reached: {getattr(exc, 'reason', exc)}", file=sys.stderr)
+        return 1
+    if len(raw) > QUESTION_MAX_BYTES:
+        print(f"the Bridge's answer for question #{number} is longer than 1 MiB", file=sys.stderr)
+        return 1
+    try:
+        view = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        print(f"the Bridge's answer for question #{number} is not JSON", file=sys.stderr)
+        return 1
+    if isinstance(view, dict) and isinstance(view.get("data"), dict):
+        view = view["data"]
+    if not isinstance(view, dict) or str(view.get("id")) != number:
+        print(f"the Bridge's answer for question #{number} is not that question", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -761,6 +812,8 @@ def main(argv: list[str]) -> int:
         cmd_status()
     elif command == "start-page" and not args:
         return cmd_start_page()
+    elif command == "question" and len(args) == 1:
+        return cmd_question(args[0])
     elif command in ("-h", "--help"):
         print(__doc__)
     else:

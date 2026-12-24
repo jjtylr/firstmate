@@ -746,35 +746,45 @@ fi
 # Every review and fix check of this pull request is linked to this build and
 # handed over (bin/fm-review-proof-lib.sh "THE MERGE CHECK"): anything missing
 # or ambiguous is Blocked here, held for the version before, and reaches the
-# architect once. A build with no review proof and no hold merges as before.
+# architect once. Each critical finding of the last review round is then
+# Fixed, Accepted or Blocked at the forge's head ("THE FINDINGS VERDICT"); one
+# Blocked refuses. A build with no review round, review proof or hold merges
+# as before.
 MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 MERGE_CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
-merge_review_proof=0
-for merge_proof_file in "$MERGE_DATA/$ID"/link-* "$MERGE_DATA/$ID"/findings-* "$MERGE_DATA"/review-proof/unlinked-*; do
+merge_review_proof=0 merge_review_blocked=0
+for merge_proof_file in "$MERGE_DATA/$ID"/link-* "$MERGE_DATA/$ID"/findings-* "$MERGE_DATA"/review-proof/unlinked-* \
+  "$MERGE_DATA/$ID"/review-[0-9]*.md "$STATE/$ID.fix-check" "$STATE/$ID.fix-check-one"; do
   [ ! -e "$merge_proof_file" ] || { merge_review_proof=1; break; }
 done
 [ -z "$(fm_review_holds "$STATE" "$ID")" ] || merge_review_proof=1
 if [ "$merge_review_proof" = 1 ]; then
   command -v jq >/dev/null 2>&1 || { echo "error: task $ID has review proof to check and jq is missing; refusing" >&2; exit 1; }
   if ! merge_links=$(fm_review_merge_gate "$MERGE_CONFIG" "$STATE" "$MERGE_DATA" "$ID" "$URL"); then
-    echo "error: task $ID's reviews are not all linked to this build and handed over; refusing:" >&2
+    echo "error: task $ID's reviews are not all linked to this build and handed over, or a finding is not Fixed or Accepted; refusing:" >&2
     printf '%s\n' "$merge_links" | sed 's/^/  /' >&2
-    exit 1
+    # The fix-check record's own explanation follows, when it has one; the
+    # refusal stands either way.
+    merge_review_blocked=1
   fi
 fi
 
 # The last review round's critical fixes (bin/fm-fix-check-lib.sh) land only at the
 # head their fix check passed on: that commit becomes the expected head, so a
 # push after the pass makes the forge's head match refuse.
+# While a hold stands (bin/fm-review-proof-lib.sh "HOLDS") the record's own
+# required and state are its held_ values; the hold itself has refused above.
 FIX_CHECK_RECORD="$STATE/$ID.fix-check"
-[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx 'required=1' "$FIX_CHECK_RECORD" 2>/dev/null || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
-if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
-  fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
+fix_req_key=required fix_state_key=state
+if [ -n "$(fm_review_holds "$STATE" "$ID")" ]; then fix_req_key=held_required fix_state_key=held_state; fi
+[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx "$fix_req_key=1" "$FIX_CHECK_RECORD" 2>/dev/null || { FIX_CHECK_RECORD="$STATE/$ID.fix-check-one" fix_req_key=required fix_state_key=state; }
+if [ -f "$FIX_CHECK_RECORD" ] && grep -qx "$fix_req_key=1" "$FIX_CHECK_RECORD"; then
+  fix_state=$(sed -n "s/^$fix_state_key=//p" "$FIX_CHECK_RECORD" | head -n 1)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_round=two
   ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
   # A stop under a hold keeps its own state as held_state.
-  if [ "$fix_state" = stopped ] || { [ -n "$(fm_review_holds "$STATE" "$ID")" ] && grep -qx 'held_state=stopped' "$FIX_CHECK_RECORD"; }; then
+  if [ "$fix_state" = stopped ]; then
     # The refusal names the escalation and whether it was delivered; only
     # bin/fm-session-runner.sh fix-check sends it.
     fix_escalation='no escalation of it is recorded'
@@ -801,6 +811,7 @@ if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   EXPECTED_HEAD=$fix_head
   EXPECTED_HEAD_WHY="the fix check of review round $fix_round passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
 fi
+[ "$merge_review_blocked" = 0 ] || exit 1
 
 # Reading the merge request state needs both tools. Report them together and
 # before anything is recorded, so a missing tool is a named prerequisite rather

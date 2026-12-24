@@ -46,8 +46,17 @@
 #   data/<builder>/findings-<attempt>  kind=findings. The attempt's findings
 #       handed to the builder: {attempt, type, builder, pr, head (copied from
 #       that attempt's own link, never a shared value), round, to_fix, filed,
-#       partial} for a review, {..., verdict: pass|fail|error, check} for a
-#       fix check.
+#       partial} for a review, {..., verdict: pass|fail|error, results,
+#       ruling_sha256} for a fix check (bin/fm-fix-check-lib.sh
+#       _fm_fc_proof_findings owns `results`).
+#   data/<builder>/escalation-<round>-<k>, asked-<round>-<k>  a stopped
+#       build's escalation and the proof it was delivered
+#       (bin/fm-fix-check-lib.sh "TWO FAILURES").
+#   data/<builder>/answer-<n>  the Bridge's record of question <n> with the
+#       architect's answer, byte for byte as the Bridge sent it (the one proof
+#       that is not a JSON line; its sum is held in ruling-<n>).
+#   data/<builder>/ruling-<n>  kind=ruling. The findings that answer accepts
+#       (A RULING FROM THE BRIDGE below).
 #   data/review-proof/told-<id>  kind=told. The architect was told once.
 #   An attempt is the reviewer task id and its launch, `<task>.<spawn gen>`;
 #   a fix check's is `<builder>-fc<n>`, n its prompt number.
@@ -85,7 +94,9 @@
 #   attempt with no recovered link; a link of this pull request whose
 #   findings are missing, unreadable or name another attempt or head; a
 #   findings record with no link. Links of another pull request of the same
-#   build are left out. Each Blocked attempt reaches the architect once.
+#   build are left out. Each Blocked attempt reaches the architect once. Then
+#   THE FINDINGS VERDICT (below) shows each critical finding of the last
+#   review round Fixed, Accepted or Blocked; one Blocked refuses too.
 
 # _fm_rp_sha256: the hex sha256 of standard input.
 _fm_rp_sha256() {
@@ -693,10 +704,11 @@ fm_review_links_unhanded() {
 
 # fm_review_recover <state> <data> <builder>: re-prove every unlinked attempt
 # that names the build or its pull request; only a unique proven match is
-# recovered, as link-<attempt> in that builder's folder (recovered: true).
-# Prints each recovered attempt.
+# recovered, as link-<attempt> in that builder's folder (recovered: true),
+# keeping the head the review was given at dispatch (an unlinked record with
+# no head is never recovered). Prints each recovered attempt.
 fm_review_recover() {
-  local state=$1 data=$2 b=$3 f u url of rt rh rm link attempt
+  local state=$1 data=$2 b=$3 f u url of rt rh rm link attempt reviewed
   url=$(_fm_rp_kv "$state/$b.meta" pr)
   for f in "$data/review-proof"/unlinked-*; do
     [ -f "$f" ] || continue
@@ -709,9 +721,13 @@ fm_review_recover() {
     rt=$(_fm_rp_get "$u" .reviewer.task)
     rh=$(_fm_rp_get "$u" .reviewer.harness)
     rm=$(_fm_rp_get "$u" .reviewer.model)
+    # The head is the one the review was given at dispatch: a review whose
+    # head was never read cannot show what it judged, so it stays unlinked.
+    reviewed=$(_fm_rp_get "$u" .head)
+    [ -n "$reviewed" ] || continue
     link=$(fm_review_link_resolve "$state" "$data" "$(_fm_rp_get "$u" .type)" "$of" "$rt" "$rh" "$rm") || continue
     [ "$(_fm_rp_get "$link" .status)" = proven ] && [ "$(_fm_rp_get "$link" .builder)" = "$b" ] || continue
-    link=$(jq -c '. + {recovered: true}' <<< "$link") || continue
+    link=$(jq -c --arg h "$reviewed" '. + {head: $h, recovered: true}' <<< "$link") || continue
     fm_review_link_publish "$data" "$attempt" "$link" >/dev/null || continue
     printf '%s\n' "$attempt"
   done
@@ -797,16 +813,20 @@ fm_review_links_verdict() {
   printf 'LINKS: clear\n'
 }
 
-# fm_review_merge_gate <config> <state> <data> <builder> <pr-url>: the merge
-# check's link part. Prints the verdict lines; on blocked, holds the build
-# with `verdict`, tells the architect once per blocked attempt, and fails. On
-# clear, lifts the link holds whose findings are in and `verdict`.
+# fm_review_merge_gate <config> <state> <data> <builder> <pr-url> [head]: the
+# merge check. Prints the links verdict, then THE FINDINGS VERDICT at <head>
+# (read from the forge when it is not given and a fix check is needed); on
+# blocked, holds the build with `verdict`, tells the architect once per
+# blocked review attempt, and fails. On clear, lifts the link holds whose
+# findings are in and `verdict`.
 fm_review_merge_gate() {
-  local config=$1 state=$2 data=$3 b=$4 url=$5 out rc t attempt status why
+  local config=$1 state=$2 data=$3 b=$4 url=$5 head=${6:-} out rc frc fout t attempt status why
   out=$(fm_review_links_verdict "$state" "$data" "$b" "$url") && rc=0 || rc=$?
   printf '%s\n' "$out"
-  if [ "$rc" != 0 ]; then
-    fm_review_hold "$state" "$b" verdict "the review links of $b are not all proven and handed over" \
+  fout=$(fm_review_findings_verdict "$state" "$data" "$b" "$url" "${head:--}") && frc=0 || frc=$?
+  printf '%s\n' "$fout"
+  if [ "$rc" != 0 ] || [ "$frc" != 0 ]; then
+    fm_review_hold "$state" "$b" verdict "the reviews and fixes of $b are not all proven (fm-session-runner.sh proof $b)" \
       || echo "warning: could not hold $b's fix-check record for the version before" >&2
     while IFS=$'\t' read -r attempt status why; do
       [ "$status" = Blocked ] || continue
@@ -824,6 +844,451 @@ fm_review_merge_gate() {
     esac
   done
   return 0
+}
+
+# --- rulings from the Bridge and the findings verdict (items 3 and 6) ------------
+
+# fm_proof_publish_raw <dir> <name> <file>: publish <file>'s bytes as they are
+# under <dir>/<name>, by one `ln` that never replaces a file (the one proof
+# that is not a JSON line: the Bridge's answer, kept byte for byte). <file>
+# must be in <dir>. Same bytes already there is "exists"; other bytes refuse.
+fm_proof_publish_raw() {
+  local dir=$1 name=$2 src=$3 final=$1/$2
+  FM_PROOF_STATUS='' FM_PROOF_WHY=''
+  if ln -- "$src" "$final" 2>/dev/null; then FM_PROOF_STATUS=published; return 0; fi
+  if [ -f "$final" ] && cmp -s -- "$src" "$final"; then FM_PROOF_STATUS=exists; return 0; fi
+  if [ -e "$final" ]; then
+    FM_PROOF_WHY="$final is already saved with other content ($(_fm_rp_sha256 < "$final"), not $(_fm_rp_sha256 < "$src"))"
+  else
+    FM_PROOF_WHY="$final could not be published"
+  fi
+  return 1
+}
+
+# fm_proof_read_raw <file>: read a raw proof once. Sets FM_PROOF_RAW to its
+# bytes and FM_PROOF_RAW_SUM to their sha256; fails with FM_PROOF_WHY. The
+# same test seam as fm_proof_read runs right after the read.
+fm_proof_read_raw() {
+  local file=$1 raw
+  FM_PROOF_RAW='' FM_PROOF_RAW_SUM='' FM_PROOF_WHY=''
+  [ -e "$file" ] || { FM_PROOF_WHY="$file is missing"; return 1; }
+  raw=$(cat -- "$file" 2>/dev/null && printf x) || raw=''
+  [[ "$raw" == *x ]] || { FM_PROOF_WHY="$file could not be read"; return 1; }
+  raw=${raw%x}
+  if [ "${FM_TEST_SEAM:-}" = 1 ] && [ -n "${FM_PROOF_SEAM_AFTER_READ:-}" ]; then
+    eval "$FM_PROOF_SEAM_AFTER_READ" || true
+  fi
+  FM_PROOF_RAW=$raw
+  FM_PROOF_RAW_SUM=$(printf '%s' "$raw" | _fm_rp_sha256)
+}
+
+# fm_review_finding_sum <text>: the sha256 of a finding's text, as the round's
+# checklist holds it after `R<round>.<k>. critical: `.
+fm_review_finding_sum() { printf '%s' "$1" | _fm_rp_sha256; }
+
+# _fm_rp_fc_file <state> <id>: the fix-check record that is in force (round
+# two's, else round one's), and _fm_rp_fc_val <state> <id> <key>: one key of
+# it, read through held_* while a hold stands (HOLDS).
+_fm_rp_fc_file() {
+  local rec=$1/$2.fix-check key=required
+  [ -z "$(_fm_rp_kv "$rec" hold)" ] || key=held_required
+  if [ -f "$1/$2.fix-check-one" ] && [ "$(_fm_rp_kv "$rec" "$key")" != 1 ]; then
+    printf '%s\n' "$1/$2.fix-check-one"
+  else
+    printf '%s\n' "$rec"
+  fi
+}
+_fm_rp_fc_val() {
+  local file key=$3
+  file=$(_fm_rp_fc_file "$1" "$2")
+  case "$key" in required | state | reason) [ -z "$(_fm_rp_kv "$file" hold)" ] || key=held_$key ;; esac
+  _fm_rp_kv "$file" "$key"
+}
+
+# A RULING FROM THE BRIDGE. `bin/fm-session-runner.sh fix-ruling <task-id>`
+# (no file) records the spec's architect's answer to firstmate's own delivered
+# escalation (data/<id>/escalation-<round>-<k> and its asked-<round>-<k>, from
+# bin/fm-fix-check-lib.sh "TWO FAILURES"). It reads question <n> (the asked
+# record's) once from the Bridge (bin/fm-bridge-chat.py question, within
+# FM_REVIEW_PROOF_BRIDGE_SECS, 30) and saves the bytes as they came as
+# data/<id>/answer-<n> (fm_proof_publish_raw). From those bytes, read once, it
+# checks the answer (_fm_rp_answer_judge) and publishes data/<id>/ruling-<n>:
+#   {v, kind: "ruling", builder, round, question, escalation, escalation_sha256,
+#    asked, asked_sha256, answer, answer_sha256, to, head (the escalation's full
+#    head), accepted: [{id, part (null for the whole finding), sha256 (the
+#    finding's text when it was escalated)}]}
+# The four terms are never copied into it: each time they are shown they are
+# read again from the saved answer. A Bridge that cannot be read in time, or a
+# missing or refused answer, records no ruling.
+#
+# THE ANSWER (_fm_rp_answer_judge). The saved bytes are one JSON object (or one
+# wrapped in `data`), and they are Firstmate's own question, answered by the
+# spec's architect: its id is <n>; it was put to the escalation's `to`, which
+# is architect-<repo> of the build's spec in firstmate's own task record; its
+# sender is the roster id the escalation was asked from; its text names the
+# escalation's id, its full head and every outstanding finding's text; and its
+# reply is from that architect and answers question <n>. A finding is accepted
+# only by a reply line `ACCEPT <id>` (the whole finding) or
+# `ACCEPT <id> PART: <the part>` (any case for ACCEPT and PART; R<round>.<k> or
+# F<round>.<k>), followed by its four terms on their own lines, `Reason: `,
+# `Risk: `, `Owner: ` and `Follow-up: `, each term every byte after its label
+# (the one space after the colon included) up to the line feed, nothing
+# trimmed. Any other line naming the finding (a mention, a rejection, a
+# withdrawal), a second ACCEPT line for it, a term stated twice or not at all,
+# a follow-up that is not an https link, a finding that is not outstanding in
+# the escalation, or a term holding a tab, line feed, carriage return,
+# U+0000-U+001F, U+007F-U+009F, U+2028 or U+2029 accepts nothing for that
+# finding, naming the term and the character. A mailbox name alone, or text in
+# a pull request, comment, commit, local copy or state file, proves nothing.
+
+# _fm_rp_answer_judge <state> <builder> <escalation-json> <asked-json> <answer
+# bytes>: print {accepted: [{id, part, sha256, terms: {reason, risk, owner,
+# follow_up}}], refused: {<id>: why}} for the answer (THE ANSWER above), or
+# print why it is no answer to that escalation and fail.
+_fm_rp_answer_judge() {
+  local state=$1 b=$2 esc=$3 asked=$4 raw=$5 view q to from qid head architect t
+  if ! view=$(printf '%s' "$raw" | jq -c 'if type == "object" and (.data | type) == "object" then .data else . end' 2>/dev/null) \
+    || ! jq -e 'type == "object"' <<< "$view" >/dev/null 2>&1; then
+    printf 'the saved answer is not one JSON object\n'
+    return 1
+  fi
+  q=$(_fm_rp_get "$asked" .question)
+  to=$(_fm_rp_get "$esc" .to)
+  from=$(_fm_rp_get "$asked" .from)
+  qid=$(_fm_rp_get "$esc" .qid)
+  head=$(_fm_rp_get "$esc" .head)
+  architect="architect-$(_fm_rp_architect "$state" "$b")"
+  [ "$to" = "$architect" ] || { printf 'the escalation went to %s, not the spec'"'"'s architect %s\n' "${to:-nobody}" "$architect"; return 1; }
+  [ "$(jq -r '.id | tostring' <<< "$view")" = "$q" ] || { printf 'the saved answer is not question #%s\n' "$q"; return 1; }
+  [ "$(jq -r '.to // ""' <<< "$view")" = "$to" ] || { printf 'question #%s was not put to %s\n' "$q" "$to"; return 1; }
+  [ -n "$from" ] && [ "$(jq -r '.sender // ""' <<< "$view")" = "$from" ] \
+    || { printf 'question #%s was asked by %s, not by firstmate (%s)\n' "$q" "$(jq -r '.sender // "nobody"' <<< "$view")" "${from:-no roster id}"; return 1; }
+  jq -e --arg s "$qid" '(.body // "") | contains($s)' <<< "$view" >/dev/null 2>&1 || { printf 'question #%s does not name the escalation %s\n' "$q" "$qid"; return 1; }
+  jq -e --arg s "$head" '($s != "") and ((.body // "") | contains($s))' <<< "$view" >/dev/null 2>&1 || { printf 'question #%s does not hold the escalation'"'"'s head %s\n' "$q" "$head"; return 1; }
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    jq -e --arg s "$t" '(.body // "") | contains($s)' <<< "$view" >/dev/null 2>&1 || { printf 'question #%s does not hold the outstanding finding "%s"\n' "$q" "$t"; return 1; }
+  done < <(jq -r '.findings[] | .text // empty' <<< "$esc")
+  [ "$(jq -r '.reply.sender // ""' <<< "$view")" = "$to" ] || { printf 'question #%s has no reply from %s\n' "$q" "$to"; return 1; }
+  [ "$(jq -r '.reply.answers // "" | tostring' <<< "$view")" = "$q" ] || { printf "question #%s's reply does not answer it\n" "$q"; return 1; }
+  jq -c --argjson esc "$esc" '
+    def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+      | map("0123456789ABCDEF"[.:.+1]) | join("");
+    def charname: if . == 9 then "a tab (U+0009)" elif . == 10 then "a line feed (U+000A)"
+      elif . == 13 then "a carriage return (U+000D)" else "the character U+" + hex4 end;
+    def badchar: explode | map(select(. < 32 or (. >= 127 and . <= 159) or . == 8232 or . == 8233)) | first;
+    def idnorm: ascii_upcase | if startswith("F") then "R" + .[1:] else . end;
+    def labels: [["Reason: ", "reason"], ["Risk: ", "risk"], ["Owner: ", "owner"], ["Follow-up: ", "follow_up"]];
+    def names: {reason: "reason", risk: "residual risk", owner: "owner", follow_up: "follow-up"};
+    def refuse($id; $why): if .bad[$id] == null then .bad[$id] = $why else . end;
+    ($esc.findings | map({key: .id, value: .}) | from_entries) as $out
+    | ((.reply.body // "") | split("\n")) as $lines
+    | reduce $lines[] as $l ({cur: null, acc: {}, bad: {}};
+        ([labels[] | select(. as $p | $l | startswith($p[0]))] | first) as $lab
+        | if ($l | test("^accept +[rf][0-9]+\\.[0-9]+"; "i")) then
+            ($l | capture("^accept +(?<id>[rf][0-9]+\\.[0-9]+)(?<rest>.*)$"; "i")) as $m
+            | ($m.id | idnorm) as $id
+            | if .acc[$id] != null or .bad[$id] != null then .cur = null | refuse($id; "more than one ACCEPT line names it")
+              elif $m.rest == "" then .cur = $id | .acc[$id] = {part: null, terms: {}}
+              elif ($m.rest | test("^ part: ."; "i")) then .cur = $id | .acc[$id] = {part: $m.rest[7:], terms: {}}
+              else .cur = null | refuse($id; "its ACCEPT line is neither `ACCEPT \($id)` nor `ACCEPT \($id) PART: <the part>`")
+              end
+          elif .cur != null and $lab != null then
+            if .acc[.cur].terms[$lab[1]] != null then refuse(.cur; "its \(names[$lab[1]]) is stated twice")
+            else .acc[.cur].terms[$lab[1]] = $l[($lab[0] | length):] end
+          else
+            .cur = null
+            | reduce ([$l | scan("[RrFf][0-9]+\\.[0-9]+")] | map(idnorm) | unique)[] as $id (.;
+                refuse($id; "a line other than its ACCEPT line names it"))
+          end)
+    | reduce (.acc | keys[]) as $id (.;
+        if .bad[$id] != null then .
+        elif $out[$id] == null or $out[$id].text == null then refuse($id; "it is not an outstanding finding of the escalation")
+        else reduce ("reason", "risk", "owner", "follow_up") as $k (.;
+            (.acc[$id].terms[$k] // "") as $v
+            | if $v == "" then refuse($id; "its answer states no \(names[$k]) (a line `\(labels[] | select(.[1] == $k) | .[0])<\(names[$k])>` under its ACCEPT line)")
+              elif ($v | badchar) != null then refuse($id; "its \(names[$k]) holds \($v | badchar | charname)")
+              elif $k == "follow_up" and ($v | startswith("https://") | not) then refuse($id; "its follow-up is not an https link")
+              else . end)
+        end)
+    | . as $r
+    | {accepted: [$r.acc | to_entries[] | select($r.bad[.key] == null)
+                  | {id: .key, part: .value.part, sha256: $out[.key].sha256, terms: .value.terms}],
+       refused: $r.bad}' <<< "$view" 2>/dev/null \
+    || { printf 'the answer could not be read as ACCEPT lines and terms\n'; return 1; }
+}
+
+# _fm_rp_ruling_chain <state> <data> <builder> <round> <escalation-name>: read
+# the escalation-<name> and asked-<name> proofs once each and check they are
+# one delivered question of this round. Sets FM_RP_ESC, FM_RP_ESC_SUM,
+# FM_RP_ASKED and FM_RP_ASKED_SUM; fails with FM_PROOF_WHY.
+_fm_rp_ruling_chain() {
+  local data=$2 b=$3 round=$4 name=$5
+  FM_RP_ESC='' FM_RP_ESC_SUM='' FM_RP_ASKED='' FM_RP_ASKED_SUM=''
+  fm_proof_read "$data/$b/escalation-$name" || return 1
+  FM_RP_ESC=$FM_PROOF_BODY
+  FM_RP_ESC_SUM=$(printf '%s\n' "$FM_RP_ESC" | _fm_rp_sha256)
+  [ "$(_fm_rp_get "$FM_RP_ESC" .kind)" = escalation ] && [ "$(_fm_rp_get "$FM_RP_ESC" .builder)" = "$b" ] \
+    && [ "$(_fm_rp_get "$FM_RP_ESC" .round)" = "$round" ] \
+    || { FM_PROOF_WHY="escalation-$name is not an escalation of $b's review round $round"; return 1; }
+  fm_proof_read "$data/$b/asked-$name" || { FM_PROOF_WHY="escalation-$name is not proven delivered: $FM_PROOF_WHY"; return 1; }
+  FM_RP_ASKED=$FM_PROOF_BODY
+  FM_RP_ASKED_SUM=$(printf '%s\n' "$FM_RP_ASKED" | _fm_rp_sha256)
+  [ "$(_fm_rp_get "$FM_RP_ASKED" .escalation)" = "escalation-$name" ] && [ "$(_fm_rp_get "$FM_RP_ASKED" .escalation_sha256)" = "$FM_RP_ESC_SUM" ] \
+    || { FM_PROOF_WHY="asked-$name does not deliver escalation-$name as it now reads"; return 1; }
+  _fm_rp_get "$FM_RP_ASKED" .question | grep -Eqx '[0-9]+' \
+    || { FM_PROOF_WHY="escalation-$name went with no question number, so the Bridge holds no answer to read"; return 1; }
+}
+
+# fm_review_ruling_save <state> <data> <builder>: A RULING FROM THE BRIDGE for
+# the latest delivered escalation of the round in force. Prints the accepted
+# findings as one JSON array ({id, part, sha256, terms}) and the question's
+# number on the line before it; fails printing why, having stored no ruling.
+fm_review_ruling_save() {
+  local state=$1 data=$2 b=$3 round f k best='' name q tmp rc judged acc refused review cur id sum body
+  round=$(_fm_rp_fc_val "$state" "$b" round)
+  round=${round:-2}
+  for f in "$data/$b/asked-$round"-*; do
+    [ -f "$f" ] || continue
+    k=${f##*-}
+    case "$k" in '' | *[!0-9]*) continue ;; esac
+    [ -n "$best" ] && [ "$best" -ge "$k" ] || best=$k
+  done
+  [ -n "$best" ] || { printf 'no escalation of review round %s of %s is proven delivered, so there is no answer to read\n' "$round" "$b"; return 1; }
+  name=$round-$best
+  _fm_rp_ruling_chain "$state" "$data" "$b" "$round" "$name" || { printf '%s\n' "$FM_PROOF_WHY"; return 1; }
+  q=$(_fm_rp_get "$FM_RP_ASKED" .question)
+  if [ ! -e "$data/$b/answer-$q" ]; then
+    tmp=$data/$b/.answer-$q.tmp.${BASHPID:-$$}
+    FM_HOME=${FM_HOME:-} fm_run_timed "${FM_REVIEW_PROOF_BRIDGE_SECS:-30}" \
+      python3 "${FM_REVIEW_PROOF_BIN:-$(dirname "${BASH_SOURCE[0]}")}/fm-bridge-chat.py" question "$q" > "$tmp" 2>/dev/null && rc=0 || rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$tmp" ]; then
+      rm -f -- "$tmp"
+      printf 'the answer to question #%s could not be read from the Bridge (exit %s); no ruling was recorded\n' "$q" "$rc"
+      return 1
+    fi
+    if ! fm_proof_publish_raw "$data/$b" "answer-$q" "$tmp"; then
+      rm -f -- "$tmp"
+      printf '%s\n' "$FM_PROOF_WHY"
+      return 1
+    fi
+    rm -f -- "$tmp"
+  fi
+  fm_proof_read_raw "$data/$b/answer-$q" || { printf '%s\n' "$FM_PROOF_WHY"; return 1; }
+  judged=$(_fm_rp_answer_judge "$state" "$b" "$FM_RP_ESC" "$FM_RP_ASKED" "$FM_PROOF_RAW") || { printf 'question #%s: %s\n' "$q" "$judged"; return 1; }
+  acc=$(jq -c .accepted <<< "$judged")
+  refused=$(jq -r '.refused | to_entries[] | "\(.key): \(.value)"' <<< "$judged" | paste -sd ';' - | sed 's/;/; /g')
+  [ "$(jq 'length' <<< "$acc")" -gt 0 ] || { printf 'the architect'"'"'s answer to question #%s accepts no finding%s\n' "$q" "${refused:+ ($refused)}"; return 1; }
+  # Each accepted finding's text is still the text the architect was shown,
+  # and a check is left to run: every finding accepted whole needs a
+  # decision on the pull request, not a ruling.
+  review=$(cat "$data/$b/review-$round.md" 2>/dev/null) || review=''
+  if [ "$(jq '[.[] | select(.part == null)] | length' <<< "$acc")" -ge "$(printf '%s\n' "$review" | grep -c "^- \[ \] R$round\.[0-9][0-9]*\. critical: ")" ]; then
+    printf 'the architect'"'"'s answer to question #%s accepts every finding whole, so no check would remain; that needs a decision, not a ruling\n' "$q"
+    return 1
+  fi
+  while IFS=$'\t' read -r id sum; do
+    [ -n "$id" ] || continue
+    cur=$(printf '%s\n' "$review" | sed -n "s/^- \[ \] $id\. critical: //p" | head -n 1)
+    [ "$(fm_review_finding_sum "$cur")" = "$sum" ] || { printf '%s'"'"'s text changed since escalation-%s showed it to the architect\n' "$id" "$name"; return 1; }
+  done < <(jq -r '.[] | "\(.id)\t\(.sha256)"' <<< "$acc")
+  body=$(jq -cn --arg b "$b" --arg r "$round" --arg q "$q" --arg e "escalation-$name" --arg es "$FM_RP_ESC_SUM" \
+    --arg a "asked-$name" --arg as "$FM_RP_ASKED_SUM" --arg an "answer-$q" --arg ans "$FM_PROOF_RAW_SUM" \
+    --arg to "$(_fm_rp_get "$FM_RP_ESC" .to)" --arg h "$(_fm_rp_get "$FM_RP_ESC" .head)" --argjson acc "$acc" \
+    '{v: 1, kind: "ruling", builder: $b, round: ($r | tonumber), question: ($q | tonumber), escalation: $e, escalation_sha256: $es,
+      asked: $a, asked_sha256: $as, answer: $an, answer_sha256: $ans, to: $to, head: $h,
+      accepted: [$acc[] | {id, part, sha256}]}') || { printf 'jq failed\n'; return 1; }
+  fm_proof_publish "$data/$b" "ruling-$q" "$body" || { printf '%s\n' "$FM_PROOF_WHY"; return 1; }
+  printf '%s\n%s\n' "$q" "$acc"
+}
+
+# _fm_rp_ruling_verify <state> <data> <builder> <round> <ruling-path>: check
+# one ruling-<n> proof at the merge: it reads clean, is of this build and
+# round, its escalation and delivery read clean and match its sums, and the
+# saved answer, read once, matches its sum and still accepts each finding it
+# names with the same scope (THE ANSWER). Prints the accepted findings as one
+# JSON array ({id, part, sha256, terms, question, answer, to}); fails with
+# FM_PROOF_WHY.
+_fm_rp_ruling_verify() {
+  local state=$1 data=$2 b=$3 round=$4 path=$5 r name q judged
+  fm_proof_read "$path" || return 1
+  r=$FM_PROOF_BODY
+  [ "$(_fm_rp_get "$r" .kind)" = ruling ] && [ "$(_fm_rp_get "$r" .builder)" = "$b" ] \
+    || { FM_PROOF_WHY="${path##*/} is not a ruling of $b"; return 1; }
+  [ "$(_fm_rp_get "$r" .round)" = "$round" ] || { FM_PROOF_WHY="${path##*/} is for review round $(_fm_rp_get "$r" .round), not $round"; return 1; }
+  q=$(_fm_rp_get "$r" .question)
+  [ "${path##*/}" = "ruling-$q" ] || { FM_PROOF_WHY="${path##*/} names question $q"; return 1; }
+  name=$(_fm_rp_get "$r" .escalation)
+  name=${name#escalation-}
+  _fm_rp_ruling_chain "$state" "$data" "$b" "$round" "$name" || return 1
+  [ "$FM_RP_ESC_SUM" = "$(_fm_rp_get "$r" .escalation_sha256)" ] && [ "$FM_RP_ASKED_SUM" = "$(_fm_rp_get "$r" .asked_sha256)" ] \
+    || { FM_PROOF_WHY="${path##*/} does not match escalation-$name and its delivery as they now read"; return 1; }
+  [ "$(_fm_rp_get "$FM_RP_ASKED" .question)" = "$q" ] || { FM_PROOF_WHY="${path##*/} answers question $q, but escalation-$name was asked as question $(_fm_rp_get "$FM_RP_ASKED" .question)"; return 1; }
+  [ "$(_fm_rp_get "$r" .head)" = "$(_fm_rp_get "$FM_RP_ESC" .head)" ] || { FM_PROOF_WHY="${path##*/} names head $(_fm_rp_get "$r" .head), its escalation $(_fm_rp_get "$FM_RP_ESC" .head)"; return 1; }
+  fm_proof_read_raw "$data/$b/answer-$q" || return 1
+  [ "$FM_PROOF_RAW_SUM" = "$(_fm_rp_get "$r" .answer_sha256)" ] \
+    || { FM_PROOF_WHY="answer-$q no longer matches its sha256 in ${path##*/} ($FM_PROOF_RAW_SUM, not $(_fm_rp_get "$r" .answer_sha256))"; return 1; }
+  judged=$(_fm_rp_answer_judge "$state" "$b" "$FM_RP_ESC" "$FM_RP_ASKED" "$FM_PROOF_RAW") || { FM_PROOF_WHY="answer-$q: $judged"; return 1; }
+  jq -c --argjson r "$r" --arg q "$q" --arg to "$(_fm_rp_get "$FM_RP_ESC" .to)" '
+    [.accepted[] as $a | $r.accepted[] | select(.id == $a.id and .part == $a.part and .sha256 == $a.sha256)
+     | . + {terms: $a.terms, question: ($q | tonumber), answer: ("answer-" + $q), to: $to}]' <<< "$judged"
+}
+
+# THE FINDINGS VERDICT (fm_review_findings_verdict). The round whose critical
+# findings need a fix check is the fix-check record's when it says required=1,
+# else the latest round a fix check was already linked for (a record reset by
+# hand after a check started does not take the check away). For that round,
+# read from data/<id>/review-<round>.md once, it prints one line per critical
+# finding,
+# `<id>\tFixed|Accepted|Blocked\t<why and the proof>`, then `FINDINGS: clear`
+# or `FINDINGS: blocked`:
+#   Fixed     a fix check's findings-<id>-fc<n> proof, read once, with verdict
+#             pass, at the pull request's current head, for this round, whose
+#             own link is a proven, independent fix check of this build and
+#             pull request at that head, and which judged this finding's text
+#             as it is now (its sha256) FIXED, under the rulings now in force
+#             (the sum of data/<id>/fix-ruling it recorded is today's).
+#   Accepted  a ruling-<n> proof firstmate made from the architect's own answer
+#             (A RULING FROM THE BRIDGE) that still verifies
+#             (_fm_rp_ruling_verify), accepting this finding's text as it is
+#             now, with the four terms shown from the saved answer. One
+#             accepted in part is Accepted only when a pass as above judged the
+#             rest FIXED with that same part taken out; otherwise Blocked.
+#   Blocked   everything else, with the reason: no check, a failed or errored
+#             check, a pass at another head or under other rulings or of other
+#             text, the record saying pass with no proof, a part taken out by a
+#             ruling that is not the architect's verified answer, a ruling that
+#             does not verify (named), a stop after two failed checks.
+# An Accepted finding is never counted FIXED, and the check never judges what a
+# ruling excused whole.
+
+# fm_review_findings_verdict <state> <data> <builder> <pr-url> <head|->: THE
+# FINDINGS VERDICT at <head>, or at the forge's head when it is `-` and a fix
+# check is needed. Exit 0 when clear, 1 when blocked.
+fm_review_findings_verdict() {
+  local state=$1 data=$2 b=$3 url=$4 head=$5 round='' n f last=0 review crit raw rsum='' fstate
+  local -a ids=() texts=()
+  local fixed_json='[]' acc_json='[]' notes='' passes_elsewhere='' p l pn id t sum line status why blocked=0 fx ax
+  # The round in force: the fix-check record's when it says required=1, else
+  # the latest round a fix check was already linked for, so resetting the
+  # record by hand after a check started does not take the check away. A home
+  # that never asked for a check (no reviewer to run one) has neither.
+  if [ "$(_fm_rp_fc_val "$state" "$b" required)" = 1 ]; then
+    round=$(_fm_rp_fc_val "$state" "$b" round)
+    round=${round:-2}
+  else
+    for f in "$data/$b/link-$b-fc"*; do
+      [ -f "$f" ] || continue
+      fm_proof_read "$f" || continue
+      n=$(_fm_rp_get "$FM_PROOF_BODY" .round)
+      case "$n" in '' | *[!0-9]*) continue ;; esac
+      [ "$n" -le "$last" ] || last=$n
+    done
+    [ "$last" = 0 ] || round=$last
+  fi
+  if [ -n "$round" ]; then
+    review=$(cat "$data/$b/review-$round.md" 2>/dev/null) || review=''
+    crit=$(printf '%s\n' "$review" | sed -n "s/^- \[ \] \(R$round\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1	\2/p")
+    [ -n "$crit" ] || { printf 'R%s\tBlocked\ta fix check is required for review round %s, but data/%s/review-%s.md lists no critical finding\nFINDINGS: blocked\n' "$round" "$round" "$b" "$round"; return 1; }
+  fi
+  if [ -z "$round" ]; then printf 'FINDINGS: clear\n'; return 0; fi
+  if [ "$head" = - ]; then
+    head=$(fm_run_timed "${FM_REVIEW_PROOF_FORGE_SECS:-30}" gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
+  fi
+  if ! printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?'; then
+    printf 'R%s\tBlocked\tthe head of %s could not be read from the forge, so no fix can be shown Fixed\nFINDINGS: blocked\n' "$round" "$url"
+    return 1
+  fi
+  while IFS=$'\t' read -r id t; do
+    [ -n "$id" ] || continue
+    ids+=("$id")
+    texts+=("$t")
+  done <<< "$crit"
+  # The rulings in force: the bytes of data/<id>/fix-ruling, read once, when it
+  # is for this round and the record's base (as the check reads it).
+  if [ -f "$data/$b/fix-ruling" ]; then
+    raw=$(cat "$data/$b/fix-ruling" 2>/dev/null && printf x) || raw=x
+    raw=${raw%x}
+    if [ "$(printf '%s' "$raw" | sed -n 's/^round=//p' | head -n 1)" = "$round" ] \
+      && [ "$(printf '%s' "$raw" | sed -n 's/^base=//p' | head -n 1)" = "$(_fm_rp_fc_val "$state" "$b" base)" ]; then
+      rsum=$(printf '%s' "$raw" | _fm_rp_sha256)
+    fi
+  fi
+  # Passing checks at this head, each read once with its own link.
+  for p in "$data/$b/findings-$b-fc"*; do
+    [ -f "$p" ] || continue
+    pn=${p##*-fc}
+    case "$pn" in '' | *[!0-9]*) continue ;; esac
+    fm_proof_read "$p" || { notes="$notes; findings-$b-fc$pn cannot be trusted: $FM_PROOF_WHY"; continue; }
+    fx=$FM_PROOF_BODY
+    [ "$(_fm_rp_get "$fx" .verdict)" = pass ] && [ "$(_fm_rp_get "$fx" .round)" = "$round" ] || continue
+    if [ "$(_fm_rp_get "$fx" .head)" != "$head" ]; then
+      passes_elsewhere="$passes_elsewhere${passes_elsewhere:+, }$(_fm_rp_get "$fx" .head) (check $pn)"
+      continue
+    fi
+    fm_proof_read "$data/$b/link-$b-fc$pn" || { notes="$notes; check $pn's link cannot be trusted: $FM_PROOF_WHY"; continue; }
+    l=$FM_PROOF_BODY
+    if [ "$(_fm_rp_get "$l" .type)" != fix-check ] || [ "$(_fm_rp_get "$l" .builder)" != "$b" ] || [ "$(_fm_rp_get "$l" .pr)" != "$url" ] \
+      || [ "$(_fm_rp_get "$l" .status)" != proven ] || [ "$(_fm_rp_get "$l" .head)" != "$head" ] || [ "$(_fm_rp_get "$l" .attempt)" != "$b-fc$pn" ]; then
+      notes="$notes; check $pn's link is not a proven, independent fix check of this pull request at $head"
+      continue
+    fi
+    if [ "$(_fm_rp_get "$fx" .ruling_sha256)" != "$rsum" ]; then
+      notes="$notes; check $pn passed under other rulings than the ones now in force"
+      continue
+    fi
+    fixed_json=$(jq -c --argjson fx "$fx" --arg n "$pn" --arg who "$(_fm_rp_get "$l" .reviewer.harness) $(_fm_rp_get "$l" .reviewer.model)" \
+      '. + [($fx.results // [])[] | . + {check: ($n | tonumber), who: $who}]' <<< "$fixed_json") || true
+  done
+  # Rulings made by fix-ruling from the architect's own answer.
+  for p in "$data/$b"/ruling-*; do
+    [ -f "$p" ] || continue
+    # The check runs in a subshell, so its reason comes back as its output.
+    if ax=$(_fm_rp_ruling_verify "$state" "$data" "$b" "$round" "$p" || { printf '%s' "$FM_PROOF_WHY"; exit 1; }); then
+      acc_json=$(jq -c --argjson ax "$ax" '. + $ax' <<< "$acc_json")
+    else
+      notes="$notes; ${p##*/} does not count: $ax"
+    fi
+  done
+  fstate=$(_fm_rp_fc_val "$state" "$b" state)
+  for n in "${!ids[@]}"; do
+    id=${ids[$n]}
+    t=${texts[$n]}
+    sum=$(fm_review_finding_sum "$t")
+    ax=$(jq -c --arg id "$id" --arg s "$sum" 'map(select(.id == $id and .sha256 == $s)) | first // empty' <<< "$acc_json")
+    fx=$(jq -c --arg id "$id" --arg s "$sum" 'map(select(.id == $id and .sha256 == $s and .result == "FIXED")) | first // empty' <<< "$fixed_json")
+    status=Blocked why=''
+    if [ -n "$ax" ]; then
+      line=$(jq -r '"\(.to) accepted \(if .part == null then "it" else "the part \"\(.part)\"" end) in \(.answer) (question #\(.question)): reason \"\(.terms.reason)\", residual risk \"\(.terms.risk)\", owner \"\(.terms.owner)\", follow-up \(.terms.follow_up)"' <<< "$ax")
+      if [ "$(jq -r '.part // ""' <<< "$ax")" = '' ]; then
+        status=Accepted why=$line
+      elif [ -n "$fx" ] && [ "$(jq -r '.part // ""' <<< "$fx")" = "$(jq -r '.part // ""' <<< "$ax")" ]; then
+        status=Accepted why="$line; the rest Fixed: $(jq -r '"check \(.check) by \(.who) passed it at "' <<< "$fx")$head"
+      else
+        why="$line, but the rest has no passing fix check at head $head with that part taken out"
+      fi
+    elif [ -n "$fx" ] && [ "$(jq -r '.part // ""' <<< "$fx")" = '' ]; then
+      status=Fixed why="$(jq -r '"check \(.check) by \(.who) passed it at "' <<< "$fx")$head (data/$b/findings-$b-fc$(jq -r .check <<< "$fx"))"
+    elif [ -n "$fx" ]; then
+      why="check $(jq -r .check <<< "$fx") passed it with the part \"$(jq -r .part <<< "$fx")\" taken out by a ruling that is not the architect's verified answer"
+    elif jq -e --arg id "$id" 'any(.[]; .id == $id and .result == "FIXED")' <<< "$fixed_json" >/dev/null 2>&1; then
+      why="its text changed since the fix check judged it"
+    elif jq -e --arg id "$id" 'any(.[]; .id == $id and .result == "excused")' <<< "$fixed_json" >/dev/null 2>&1; then
+      why="the check at head $head did not judge it, excused by a ruling that is not the architect's verified answer"
+    elif [ "$fstate" = stopped ]; then
+      why="the build stopped after two failed fix checks; only a verified ruling or a check it grants can clear it"
+    elif [ -n "$passes_elsewhere" ]; then
+      why="the pull request's head $head is not the expected head $passes_elsewhere, where a fix check passed; run bin/fm-session-runner.sh fix-check $b again for the new head"
+    elif [ "$fstate" = pass ]; then
+      why="the fix-check record says pass, but no fix-check proof shows a pass of it at head $head"
+    else
+      why="no passing fix check covers it at head $head (the check is ${fstate:-due})"
+    fi
+    [ "$status" != Blocked ] || { blocked=1; why="$why${notes}"; }
+    printf '%s\t%s\t%s\n' "$id" "$status" "$why"
+  done
+  if [ "$blocked" = 1 ]; then printf 'FINDINGS: blocked\n'; return 1; fi
+  printf 'FINDINGS: clear\n'
 }
 
 if ! declare -F fm_board_command >/dev/null; then

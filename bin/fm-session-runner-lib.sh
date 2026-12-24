@@ -3341,6 +3341,32 @@ fm_session_runner_task() {
 
 # --- review rounds -------------------------------------------------------------
 
+# _fm_sr_review_settle <state> <data> <id> <now>: every review of the build
+# whose findings proof is recorded gets its ledger review.findings (written
+# once per attempt; bin/fm-fleet-ledger.sh skips one it holds) and loses its
+# link:<attempt> hold. The handover calls it after it records findings and
+# again at its start, so a handover cut between the two is settled by the
+# next one. Fails naming a hold it could not lift.
+_fm_sr_review_settle() {
+  local state=$1 data=$2 id=$3 now=$4 f body attempt
+  for f in "$data/$id"/findings-*; do
+    [ -f "$f" ] || continue
+    fm_proof_read "$f" || continue
+    body=$FM_PROOF_BODY
+    [ "$(_fm_rp_get "$body" .type)" = review ] || continue
+    attempt=$(_fm_rp_get "$body" .attempt)
+    [ "$attempt" = "${f##*/findings-}" ] || continue
+    _fm_sr_ledger "$state" review_findings "$id" "$(_fm_rp_get "$body" .round)" "$(_fm_rp_get "$body" .to_fix)" \
+      "$(_fm_rp_get "$body" .filed)" "$(_fm_rp_get "$body" .partial)" "$now" \
+      --attempt "$attempt" --kind review --head "$(_fm_rp_get "$body" .head)" --link proven
+    fm_review_hold_lift "$state" "$id" "link:$attempt" || {
+      echo "error: review $attempt's findings are recorded, but its hold on $id could not be lifted; run this handover again" >&2
+      return 1
+    }
+  done
+  return 0
+}
+
 # fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [reviews]
 # hands one review round's findings to a run. [reviews] is the review attempts
 # named with --review, one per line: when given, they must be every review of
@@ -3432,8 +3458,11 @@ fm_session_runner_review() {
     return 1
   fi
   # An unlinked review that now proves to be of this build, and of no other,
-  # is recovered into it before its findings are handed over.
+  # is recovered into it before its findings are handed over, and a review a
+  # cut handover left with its findings recorded but not settled gets its
+  # ledger record and loses its hold now.
   fm_review_recover "$state" "$data" "$id" >/dev/null || true
+  _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
   # One consolidated list: the reviews named must be every open review of the
   # round (bin/fm-review-proof-lib.sh fm_review_round_named).
   if [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$reviews"); then
@@ -3593,16 +3622,8 @@ PR: $pr}"
   if [ -z "$handed" ]; then
     _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
   fi
-  local rhead
-  while IFS=$'\t' read -r attempt rhead; do
-    [ -n "$attempt" ] || continue
-    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
-      --attempt "$attempt" --kind review --head "$rhead" --link proven
-    fm_review_hold_lift "$state" "$id" "link:$attempt" || {
-      echo "error: review $attempt's findings are recorded, but its hold on $id could not be lifted; run this handover again" >&2
-      return 1
-    }
-  done <<< "$handed"
+  [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_SR_SEAM_AFTER_FINDINGS_PROOF:-}" ] || eval "$FM_SR_SEAM_AFTER_FINDINGS_PROOF"
+  _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"
