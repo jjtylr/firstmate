@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# tests/fm-review-request-replay.test.sh - the failure table of
-# jjtylr/ripplez#1329 replayed through the real bin/fm-send.sh delivery, the
+# tests/fm-review-request-replay.test.sh - the spec's failure table
+# replayed through the real bin/fm-send.sh delivery, the
 # real claim and the real bin/fm-spawn.sh start (fake terminal, fake forge);
 # each row prints its elapsed seconds, reviewer starts and final phase. Then
 # the report, the delivery switch and a rollback to the version before
@@ -69,6 +69,8 @@ SH
 # through the real bin/fm-spawn.sh. Prints its output; its status is spawn's.
 rr_spawn() {
   local job=$1 key=${2:-} of=${3:-} wt="$W/wt-$1"
+  # A keyed brief names its request's pull request too, as the request asks.
+  [ -z "$key" ] || [ -n "$of" ] || [ ! -f "$(rr_record "$key")" ] || of=$(rr_field_of "$key" pr_url)
   mkdir -p "$REV/data/$job"
   {
     printf '# Task\n\n## Captain%ss intent\n\nReview a pull request.\n\n## Firstmate spec\n\n' "'"
@@ -108,12 +110,13 @@ rr_request_count() {
   printf '%s\n' "$n"
 }
 
-# Reviewer starts of <key>: receipts that recorded an endpoint, one per job.
+# Reviewer starts of <key>: receipts that recorded an endpoint, whatever the job.
 rr_starts() {
-  local f
+  local f n=0
   for f in "$REV/state/review-launches"/*; do
-    [ -f "$f" ] && grep -qx "key=$1" "$f" && grep -q '^endpoint=.' "$f" && sed -n 's/^job=//p' "$f"
-  done | sort -u | wc -l | tr -d ' '
+    [ -f "$f" ] && grep -qx "key=$1" "$f" && grep -q '^endpoint=.' "$f" && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
 }
 
 # rr_row <n> <start epoch> <key>: print the row's figures.
@@ -180,7 +183,7 @@ test_replay_row_3() {
   rr_spawned m1 "" "$URL7" "replay 3"
   assert_equals 1 "$(sed -n 's/^adopted=//p' "$REV/state/review-claims/$key/claim")" "replay 3: the manual start was adopted"
   out=$(rr_refused m2 "" "$URL7" "replay 3")
-  assert_contains "$out" "already holds" "replay 3: the second manual start names the reviewer that holds the head"
+  assert_contains "$out" "a reviewer for $URL7 is running (m1)" "replay 3: the second manual start names the reviewer that holds the head"
   rr_scan
   assert_equals reviewer-started "$(rr_field_of "$key" phase)" "replay 3: the adopted reviewer is the request's"
   assert_equals 1 "$(rr_starts "$key")" "replay 3: one reviewer start"
@@ -206,12 +209,16 @@ test_replay_row_4() {
   [ -f "$REV/state/review-claims/$key/claim" ] || fail "replay 4: nothing is released on a timeout"
   out=$(rr_refused m1 "" "$URL7" "replay 4")
   assert_contains "$out" "unknown" "replay 4: another start is refused while the first is unknown"
-  rr_spawned j1 "$key" "" "replay 4: the same reviewer started again"
+  out=$(rr_refused j1 "$key" "" "replay 4")
+  assert_contains "$out" "unknown" "replay 4: not even the claiming job starts on a timeout alone"
+  rr_rev repair "$key" --release --endpoint-gone >/dev/null || fail "replay 4: the reviewing mate settles it"
+  rr_rev claim "$key" j1 >/dev/null || fail "replay 4: the claim after the settle was refused"
+  rr_spawned j1 "$key" "" "replay 4: the same reviewer started again once settled"
   rr_scan
   assert_equals reviewer-started "$(rr_field_of "$key" phase)" "replay 4: the actual reviewer is reconciled"
   assert_equals 1 "$(rr_starts "$key")" "replay 4: one reviewer start"
   rr_row 4 "$t0" "$key"
-  pass "replay row 4: a start lost before its receipt holds the claim, refuses others and restarts the same reviewer"
+  pass "replay row 4: a start lost after its receipt holds every job until the reviewing mate settles it"
 }
 
 # Row 5: no pickup or stale progress - one escalation per stall, capacity apart.
@@ -225,14 +232,17 @@ test_replay_row_5() {
   sleep 2
   rr_task t2 8 "$H2"
   k2=$(rr_test_key 8 "$H2")
-  rr_scan FM_REVIEW_REQUEST_PICKUP_STALL_LIMIT=1
-  rr_scan FM_REVIEW_REQUEST_PICKUP_STALL_LIMIT=1
-  assert_equals 1 "$(rr_inbox_count rev "$k1 (occurrence 1) for $URL7 at head $H1 has stalled: requested")" "replay 5: no pickup escalates once"
+  rr_scan FM_REVIEW_REQUEST_TEST_PICKUP=2
+  [ -n "$(rr_field_of "$k1" rewake_at)" ] || fail "replay 5: one window with no pickup re-wakes the request"
+  sleep 2
+  rr_scan FM_REVIEW_REQUEST_TEST_PICKUP=2
+  rr_scan FM_REVIEW_REQUEST_TEST_PICKUP=2
+  assert_equals 1 "$(rr_inbox_count rev "$k1 (occurrence 1) for $URL7 at head $H1 has stalled: requested")" "replay 5: no pickup escalates once after the re-wake"
   assert_equals 1 "$(rr_inbox_count rev "Review request: $k2")" "replay 5: an unrelated request is delivered in the same pass"
   rr_rev claim "$k2" j2 >/dev/null || fail "replay 5: the claim was refused"
   mkdir -p "$MAIN/state/review-turns/waits"
-  printf 'home=%s\ntask=j2\nreview_of=https://github.com/acme/widgets/pull/8\n' "$REV" > "$MAIN/state/review-turns/waits/rev--j2"
-  rr_scan FM_REVIEW_REQUEST_PICKUP_STALL_LIMIT=1
+  printf 'home=%s\ntask=j2\nreview_of=https://github.com/acme/widgets/pull/8\ndeferred_at=%s\n' "$REV" "$(date +%s)" > "$MAIN/state/review-turns/waits/rev--j2"
+  rr_scan FM_REVIEW_REQUEST_TEST_PICKUP=2
   assert_equals waiting-capacity "$(rr_field_of "$k2" phase)" "replay 5: a capacity wait is its own phase"
   assert_equals 1 "$(rr_inbox_count req "$k2 (occurrence 1) for https://github.com/acme/widgets/pull/8 at head $H2: waiting-capacity")" "replay 5: the capacity wait is reported once"
   rr_row 5 "$t0" "$k1"
@@ -322,8 +332,9 @@ rr_start_refused() {
   assert_equals 0 "$(rr_starts "$2")" "$3: no reviewer started"
 }
 
-# Seam "the PR 139 test at lines 769-781": with the route file removed, a
-# start naming a claimed request is refused (that test asserted it succeeds).
+# Seam "the earlier build's test that required the opposite": with the route
+# file removed, a start naming a claimed request is refused (that test
+# asserted it succeeds).
 test_route_removed_keyed_start_refused() {
   local key
   rr_replay_world route-removed
@@ -385,28 +396,31 @@ test_report_figures() {
     rr_rev claim "$key" "j$n" >/dev/null || fail "report: the claim of $key was refused"
     f=$(rr_admit "j$n" "$(rr_dead_pid)" --key "$key") || fail "report: the start of j$n was refused"
     rr_rev launched "$f" "tmux:fm-j$n" >/dev/null
-    # Started 90 seconds after it was found (request 11: 600 seconds).
-    sed -i.bak "s/^admitted_at=.*/admitted_at=2026-12-01T00:$(printf '%02d' "$n"):$( [ "$n" = 11 ] && echo 00 || echo 30)Z/" "$f"
-    rm -f "$f.bak"
-    [ "$n" != 11 ] || sed -i.bak 's/^admitted_at=2026-12-01T00:11:00Z/admitted_at=2026-12-01T00:21:00Z/' "$f"
+    # Started 30 seconds after it was found (request 11: 600 seconds).
+    sed -i.bak -e "s/^launched_at=.*/launched_at=2026-12-01T00:$(printf '%02d' "$n"):30Z/" \
+      -e 's/^launched_at=2026-12-01T00:11:30Z/launched_at=2026-12-01T00:21:00Z/' "$f"
     rm -f "$f.bak"
   done
-  # A second reviewer start recorded for request 9's head (a duplicate).
+  # The duplicates a second reviewer can make: another job on request 9's
+  # head, and the same job started again on request 8 by a later opening.
   key=$(rr_test_key 49 "$(rr_sha r9)")
   printf 'schema=fm-review-request.v1\nkey=%s\noccurrence=1\njob=x9\nhead=%s\npid=1\npid_start=\nadmitted_at=2026-12-01T00:09:45Z\nendpoint=tmux:fm-x9\n' \
     "$key" "$(rr_sha r9)" > "$REV/state/review-launches/x9.1.1"
+  key=$(rr_test_key 48 "$(rr_sha r8)")
+  printf 'schema=fm-review-request.v1\nkey=%s\noccurrence=2\njob=j8\nhead=%s\npid=1\npid_start=\nadmitted_at=2026-12-01T00:08:50Z\nendpoint=tmux:fm-j8\n' \
+    "$key" "$(rr_sha r8)" > "$REV/state/review-launches/j8.2.1"
   out=$(rr_env bash "$RR_CODE/bin/fm-review-request.sh" report 2>&1) || fail "report: the report failed: $out"
   printf '%s\n' "$out" | sed 's/^/# /'
-  assert_contains "$out" "requests: 10, unclaimed: 1, duplicate starts: 1, longest ready to start: 600s" "report: the totals over the newest ten"
+  assert_contains "$out" "requests: 10, unclaimed: 1, duplicate starts: 2, unknown starts: 0, longest ready to start: 600s" "report: the totals over the newest ten"
   assert_not_contains "$out" "$(rr_test_key 41 "$(rr_sha r1)")" "report: the oldest request is outside the newest ten"
-  assert_contains "$out" "$(rr_test_key 45 "$(rr_sha r5)") 1 https://github.com/acme/widgets/pull/45 $(rr_sha r5) requested: claimed no, reviewer starts 0, ready to start not started" "report: the unclaimed request"
-  assert_contains "$out" "claimed yes, reviewer starts 1, ready to start 30s" "report: a start's time from found"
+  assert_contains "$out" "$(rr_test_key 45 "$(rr_sha r5)") https://github.com/acme/widgets/pull/45 $(rr_sha r5): claimed no, reviewer starts 0, unknown starts 0, ready to start not started" "report: the unclaimed request"
+  assert_contains "$out" "claimed yes, reviewer starts 1, unknown starts 0, ready to start 30s" "report: a start's time from found"
+  assert_contains "$out" "$(rr_test_key 48 "$(rr_sha r8)") https://github.com/acme/widgets/pull/48 $(rr_sha r8): claimed yes, reviewer starts 2" "report: the same job started twice counts twice"
   # It only reads, and fails when a mate's record cannot be read.
   f=$(find "$MAIN/state/review-requests" "$REV/state" -type f | sort | xargs shasum | shasum)
-  key=$(rr_test_key 50 "$(rr_sha r10)")
-  chmod 000 "$REV/state/review-claims/$key/claim"
+  chmod 000 "$REV/state/review-launches/x9.1.1"
   rr_env bash "$RR_CODE/bin/fm-review-request.sh" report >/dev/null 2>&1 && fail "report: an unreadable mate record must fail the report"
-  chmod 644 "$REV/state/review-claims/$key/claim"
+  chmod 644 "$REV/state/review-launches/x9.1.1"
   assert_equals "$f" "$(find "$MAIN/state/review-requests" "$REV/state" -type f | sort | xargs shasum | shasum)" "report: the report changes no record"
   pass "report: ready-to-start time, unclaimed requests and duplicate starts over the newest ten"
 }
@@ -458,19 +472,17 @@ test_rollback_reads_records() {
   fi
   [ -x "$prev/bin/fm-wake-drain.sh" ] || fail "rollback: $prev is not a firstmate copy"
   [ ! -e "$prev/bin/fm-review-request.sh" ] || fail "rollback: $prev already has this version's command"
-  rr_world rollback
+  rr_replay_world rollback
   rr_task t1 7 "$H1"
   key=$(rr_test_key 7 "$H1")
   rr_scan
   rr_rev claim "$key" j1 >/dev/null || fail "rollback: claim refused"
-  f=$(rr_admit j1 "$(rr_dead_pid)" --key "$key") || fail "rollback: start refused"
-  rr_rev launched "$f" tmux:fm-j1 >/dev/null
-  rr_job_running j1
+  rr_spawned j1 "$key" "" "rollback"
   rr_scan
   printf '1\n' > "$W/forge/repos_acme_widgets_branches_main.rc"
   rr_scan
   rm -f "$W/forge/repos_acme_widgets_branches_main.rc"
-  for f in review-requests/"$key" review-requests/"$key".log review-requests/gaps .wake-queue; do
+  for f in review-requests/"$key" review-requests/"$key".log review-requests/"$key".notices review-requests/.visits review-requests/gaps .wake-queue; do
     [ -e "$MAIN/state/$f" ] || fail "rollback: the fixture lacks $f"
   done
   before=$(find "$MAIN/state/review-requests" "$REV/state/review-claims" "$REV/state/review-launches" -type f | sort | xargs shasum | shasum)
@@ -499,6 +511,117 @@ test_rollback_reads_records() {
   pass "rollback: the version before reads every record this version writes and loses none"
 }
 
+# Seam "Pull request head", through the real spawn: the head read last, after
+# the claim and the receipt, refuses a start when it moved, and an admitted
+# start carries that head into its brief.
+test_replay_seam_head() {
+  local key variant out
+  key=$(rr_test_key 7 "$H1")
+  for variant in moved missing raises blocks; do
+    rr_replay_world "replay-head-$variant"
+    rr_task t1 7 "$H1"
+    rr_scan
+    rr_rev claim "$key" j1 >/dev/null || fail "replay head ($variant): setup claim refused"
+    rr_head_after_readiness "$variant"
+    out=$(FM_REVIEW_REQUEST_FINAL_HEAD_LIMIT=1 rr_refused j1 "$key" "" "replay head ($variant)")
+    assert_contains "$out" "read just before launch" "replay head ($variant): the last read refused it"
+    assert_equals 0 "$(rr_starts "$key")" "replay head ($variant): no reviewer started"
+  done
+  rr_replay_world replay-head-ok
+  rr_task t1 7 "$H1"
+  rr_scan
+  rr_rev claim "$key" j1 >/dev/null || fail "replay head: setup claim refused"
+  rr_spawned j1 "$key" "" "replay head"
+  grep -q "^Review head: $H1, read at .* just before launch. Review that commit only.$" "$REV/data/j1/launch-brief.md" \
+    || fail "replay head: the launch brief names the head read last"
+  pass "replay head: the head read last refuses a moved head and pins an admitted reviewer to its commit"
+}
+
+# Seam "Guard and required checks", through the real spawn.
+test_replay_seam_guard() {
+  local key
+  key=$(rr_test_key 7 "$H1")
+  rr_replay_world replay-guard
+  rr_task t1 7 "$H1"
+  rr_scan
+  rr_rev claim "$key" j1 >/dev/null || fail "replay guard: setup claim refused"
+  printf '1\n' > "$W/forge/repos_acme_widgets_branches_main.rc"
+  rr_statuses "$H1" success "$RR_LOGIN"
+  rr_refused j1 "$key" "" "replay guard" >/dev/null
+  rr_scan
+  rr_is_open "$key" || fail "replay guard: an unknown need keeps the request open even with a mark"
+  assert_equals 1 "$(rr_wake_count "req/t1: required-checks read failed")" "replay guard: the gap is written once"
+  assert_equals 0 "$(rr_inbox_count req ": marked since")" "replay guard: no verdict while the need is unknown"
+  assert_equals 0 "$(rr_starts "$key")" "replay guard: nothing started"
+  pass "replay guard: an unreadable need starts and clears nothing, and is recorded once"
+}
+
+# An unclaimed keyed start is refused by the real spawn.
+test_replay_unclaimed_keyed_refused() {
+  local key out
+  key=$(rr_test_key 7 "$H1")
+  rr_replay_world replay-unclaimed
+  rr_task t1 7 "$H1"
+  rr_scan
+  out=$(rr_refused j1 "$key" "" "unclaimed")
+  assert_contains "$out" "is not claimed" "unclaimed: the refusal says to claim first"
+  assert_equals 0 "$(rr_starts "$key")" "unclaimed: nothing started"
+  pass "an unclaimed keyed start is refused before any endpoint"
+}
+
+# The view one mate's inbox record gives, read with the existing reader.
+rr_mate_view() {  # <mate> <text>
+  local f body last=''
+  for f in "$MAIN/state/$1.inbox"/*.msg "$MAIN/state/$1.inbox/handled"/*.msg; do
+    [ -f "$f" ] || continue
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    body=$(bash -c '. "$1/bin/fm-task-inbox-lib.sh"; fm_task_inbox_body "$2"' _ "$RR_CODE" "$f") || continue
+    case "$body" in *"$2"*) last=$body ;; esac
+  done
+  [ -n "$last" ] || return 1
+  printf '%s\n' "$last" | sed 's/^.*\[rr [0-9a-f]*\] //'
+}
+
+# The shared view, through the real spawn: for each of the six phases both
+# mates' inboxes carry the same head, owner, both timestamps and next action,
+# taken from the record at that phase.
+test_replay_shared_view() {
+  local key phase a b want
+  key=$(rr_test_key 7 "$H1")
+  rr_replay_world replay-shared
+  rr_task t1 7 "$H1"
+  check_phase() {  # <phase>
+    want="$key (occurrence 1) for $URL7 at head $H1: $1 since $(rr_field_of "$key" phase_at), found $(rr_field_of "$key" created_at); next action owed by $(rr_field_of "$key" owner): $(rr_field_of "$key" next)."
+    assert_equals "$1" "$(rr_field_of "$key" phase)" "shared: the record is at $1"
+    a=$(rr_mate_view rev ": $1 since") || fail "shared: the reviewing mate has no $1 view"
+    b=$(rr_mate_view req ": $1 since") || fail "shared: the requesting mate has no $1 view"
+    assert_contains "$a" "$want" "shared: the reviewing mate's $1 view"
+    assert_contains "$b" "$want" "shared: the requesting mate's $1 view"
+  }
+  rr_scan
+  check_phase requested
+  rr_rev claim "$key" j1 >/dev/null || fail "shared: claim refused"
+  rr_scan
+  check_phase picked-up
+  mkdir -p "$MAIN/state/review-turns/waits"
+  printf 'home=%s\ntask=j1\nreview_of=%s\ndeferred_at=%s\n' "$REV" "$URL7" "$(date +%s)" > "$MAIN/state/review-turns/waits/rev--j1"
+  rr_scan
+  check_phase waiting-capacity
+  rr_spawned j1 "$key" "" "shared"
+  rr_scan
+  check_phase reviewer-started
+  rr_statuses "$H1" failure "$RR_LOGIN"
+  rr_scan
+  check_phase changes-needed
+  assert_contains "$b" "Result: https://example.invalid/result/$RR_LOGIN" "shared: changes needed reaches the requesting mate with the result link"
+  rr_statuses "$H1" success "$RR_LOGIN" failure "$RR_LOGIN"
+  rr_scan
+  check_phase marked
+  assert_contains "$b" "Result: https://example.invalid/result/$RR_LOGIN" "shared: the verdict reaches the requesting mate with the result link"
+  assert_contains "$b" "next action owed by req:" "shared: after the verdict the requesting mate owes the next action and merges"
+  pass "shared view: all six phases reach both mates with the same head, owner, timestamps and next action"
+}
+
 if [ "$#" -gt 0 ]; then
   fm_test_run "$@"
 else
@@ -506,5 +629,6 @@ else
     test_replay_row_1 test_replay_row_2 test_replay_row_3 test_replay_row_4 \
     test_replay_row_5 test_replay_row_6 test_replay_row_7 test_replay_row_8 \
     test_route_removed_keyed_start_refused test_limit_unrouted_repo_refused test_limit_not_current_head_refused \
-    test_report_figures test_disable_keeps_requests test_rollback_reads_records
+    test_report_figures test_disable_keeps_requests test_rollback_reads_records \
+    test_replay_seam_head test_replay_seam_guard test_replay_unclaimed_keyed_refused test_replay_shared_view
 fi

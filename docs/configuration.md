@@ -1689,22 +1689,24 @@ Each route is one line naming both mates by their `data/secondmates.md` ids, the
 route requester=<mate> reviewer=<mate> repo=<host>/<owner>/<name> review=<mark context> guard=<check name> login=<forge login>
 ```
 
-A repository has at most one route, and a file that names two for one repository, or holds any line it does not recognise, is refused whole: every open request then ends as "route changed", both mates are told, and nothing new is found until the file is fixed.
+A repository has at most one route, compared with host, owner and name case-folded, and a file that names two for one repository, or holds any line it does not recognise, is refused whole: every open request then ends as "route changed", both mates are told, and nothing new is found until the file is fixed.
 Removing the file does the same, so an open request never outlives its route.
 Only local mates are routed; a mate on another host keeps its existing workflow.
+An optional `pickup <minutes>` line (default 15) sets the pickup window: a request nobody picks up for one window gets one re-wake on the same inbox record, and after a second window one escalation to the reviewing mate, shown to both mates.
 
 Automatic delivery is off unless the file has the line `deliver on`.
 Turn it on by adding that line, and off by removing it or writing `deliver off`.
-Off still finds, records and ends every request and sends nothing, so turning delivery back on sends each request still waiting, once.
-Each request goes into the reviewing mate's steering inbox in this home, and a resend after a lost receipt lands on the same inbox record.
+Off still finds, records and ends every request and sends nothing; a notice already saved as owed is kept, not dropped.
+Turning delivery back on sends each request still waiting and each owed notice, once.
+Each notice is saved as owed before it is sent and marked told only when the send returns its receipt, so a resend after a lost receipt or a crash lands on the same inbox record.
 
-The reviewing mate claims a request with `bin/fm-review-request.sh claim <key> <job>` in its own home and puts `Review request: <key>` in that job's brief.
-`bin/fm-spawn.sh` then admits the start only for the job that holds the claim, after reading the pull request's head again, and writes a launch receipt that cleanup keeps.
-A reviewer brief with only `Review of: <pull request>` is adopted as the request's reviewer when one open request matches the live head, and is refused while the match is unclear or another reviewer holds that head; otherwise it is an ordinary manual start.
-Both mates get the same view of each request in their inboxes as it moves through requested, picked up, waiting for capacity, reviewer started, changes needed and marked, and `show <key>` prints that view.
-A claim is never released on time alone: `repair <key> --release` frees it only once its reviewer has ended, or with `--endpoint-gone` after an operator has checked that a reviewer whose start left no record is gone.
+The reviewing mate claims a request with `bin/fm-review-request.sh claim <key> <job>` in its own home and puts both `Review request: <key>` and `Review of: <pull request>` in that job's brief.
+`bin/fm-spawn.sh`, as its last step before the endpoint, admits the start only for the job that holds the claim, writes a launch receipt that cleanup keeps, reads the pull request's head once more, and refuses the start unless it is still the request's commit; that head goes into the launch brief as `Review head:`.
+A reviewer brief with only `Review of: <pull request>` in a routed repository leaves a launch receipt with the head it read, is adopted as the request's reviewer when the open request on the live head can be claimed, and is refused while another reviewer holds that head or the match is unclear; with no route for the repository it is an ordinary start that writes nothing.
+Both mates get the same view of each request in their inboxes as it moves through requested, picked up, waiting for capacity, reviewer started, changes needed and marked, and `show <key>` prints it, with a verdict and its link only from the review mark read on the live head at that moment.
+A reviewer whose start left no record holds every start for that request until the reviewing mate checks its terminal and runs `repair <key> --release --endpoint-gone`; nothing is released on time alone.
 
-`bin/fm-review-request.sh report [count]` in the main home prints the newest ten (or `count`) delivered requests, each with the time from being found to its first reviewer start, whether it was claimed and how many reviewers started on it, then the totals of unclaimed requests and duplicate starts and the longest wait.
+`bin/fm-review-request.sh report [count]` in the main home prints the newest ten (or `count`) delivered requests, each with its reviewer starts counted from launch receipts that recorded an endpoint, its unknown starts, whether it was claimed and the time from being found to its first start, then the totals of unclaimed requests and duplicate starts and the longest wait.
 It only reads, fails when either mate's records cannot be read, and is on no merge path.
 Every record the review requests add is new to the home, so the version before ignores them and still reads every inbox message and wake they leave.
 

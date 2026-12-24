@@ -11,7 +11,11 @@
 # `gh pr view`, and the api path for `gh api` (for example
 # repos_acme_widgets_branches_main.json). A sibling .sleep file delays the
 # answer and a .rc file replaces it with that exit status (404 prints the
-# forge's not-found error). Every call is appended to $W/forge/calls.
+# forge's not-found error). The last head read before a reviewer starts
+# (the FINAL_HEAD read) answers from .final.json, .final.rc and .final.sleep
+# when they exist, so the head can change after readiness was read. Every
+# call is appended to $W/forge/calls, and with the read that made it to
+# $W/forge/seams.
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -77,6 +81,7 @@ rr_fakebin() {
 #!/usr/bin/env bash
 F=$FM_FAKE_FORGE
 jqx=
+printf '%s\n' "$*" >> "$F/argv"
 case "${1:-} ${2:-}" in
   "pr view")
     key="pr_${3##*/}" r=${3%/pull/*} r=${r#https://*/}
@@ -95,15 +100,19 @@ case "${1:-} ${2:-}" in
   *) exit 2 ;;
 esac
 printf '%s\n' "$key" >> "$F/calls"
-[ ! -f "$F/$key.sleep" ] || sleep "$(cat "$F/$key.sleep")"
-if [ -f "$F/$key.rc" ]; then
-  rc=$(cat "$F/$key.rc")
+printf '%s %s\n' "$key" "${FM_RR_SEAM:-}" >> "$F/seams"
+v=
+[ "${FM_RR_SEAM:-}" != FINAL_HEAD ] || v=.final
+[ ! -f "$F/$key$v.sleep" ] || sleep "$(cat "$F/$key$v.sleep")"
+if [ -f "$F/$key$v.rc" ]; then
+  rc=$(cat "$F/$key$v.rc")
   if [ "$rc" = 404 ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
   echo "gh: fake failure" >&2
   exit "$rc"
 fi
-[ -f "$F/$key.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-if [ -n "$jqx" ]; then jq -r "$jqx" < "$F/$key.json"; else cat "$F/$key.json"; fi
+[ -n "$v" ] && [ ! -f "$F/$key$v.json" ] && v=
+[ -f "$F/$key$v.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+if [ -n "$jqx" ]; then jq -r "$jqx" < "$F/$key$v.json"; else cat "$F/$key$v.json"; fi
 SH
   cat > "$fb/tmux" <<'SH'
 #!/usr/bin/env bash
@@ -212,18 +221,30 @@ rr_is_open() {  # <key>
   [ "$(rr_field_of "$1" open)" = 1 ]
 }
 
-rr_reset_forge_calls() { : > "$W/forge/calls"; }
+rr_reset_forge_calls() { : > "$W/forge/calls"; : > "$W/forge/seams"; }
 
 # The reviewing mate's side: rr_rev <command> [args...] in the reviewing home.
 rr_rev() {
   rr_env FM_HOME="$REV" bash "$RR_CODE/bin/fm-review-request.sh" "$@"
 }
 
-# rr_admit <job> <pid> [--key <key> | --review-of <url>]: what bin/fm-spawn.sh
-# runs before any endpoint; prints the receipt path, fails on a refusal.
+# rr_admit <job> <pid> [--key <key>] [--review-of <url>]: what bin/fm-spawn.sh
+# runs just before the endpoint; prints the receipt path, fails on a refusal.
+# A keyed start names its request's pull request as its brief's Review of:,
+# as the request text asks, unless the caller gives one.
 rr_admit() {
-  local job=$1 pid=$2
+  local out
+  out=$(rr_admit_line "$@") || return 1
+  printf '%s\n' "${out%%$'\t'*}"
+}
+
+rr_admit_line() {  # the same, printing admit's whole line: receipt, head, read at
+  local job=$1 pid=$2 a has_of=0 key=''
   shift 2
+  for a in "$@"; do [ "$a" != --review-of ] || has_of=1; [ "${prev:-}" != --key ] || key=$a; local prev=$a; done
+  if [ -n "$key" ] && [ "$has_of" = 0 ] && [ -f "$(rr_record "$key")" ]; then
+    set -- "$@" --review-of "$(rr_field_of "$key" pr_url)"
+  fi
   rr_rev admit "$job" --pid "$pid" "$@"
 }
 
@@ -281,4 +302,27 @@ rr_records_for() {  # <repo> <pr-number> <head> <kind>
     grep -qx "repo=$1" "$f" && grep -qx "pr=$2" "$f" && grep -qx "head=$3" "$f" && grep -qx "kind=$4" "$f" && n=$((n + 1))
   done
   printf '%s\n' "$n"
+}
+
+# The attempts counted on <key>'s owed notice tagged <tag>.
+rr_owed_attempts() {  # <key> <tag>
+  local f
+  for f in "$MAIN/state/review-requests/$1.notices"/*; do
+    [ -f "$f" ] && grep -qx "tag=$2" "$f" && sed -n 's/^attempts=//p' "$f"
+  done | head -n 1
+}
+
+# rr_head_after_readiness <moved|missing|raises|blocks>: pull request 7's
+# readiness reads answer as they do now, and only the last head read before
+# a start sees the change.
+rr_head_after_readiness() {
+  local f="$W/forge/pr_7"
+  rm -f "$f.final.json" "$f.final.rc" "$f.final.sleep"
+  case "$1" in
+    moved) cp "$f.json" "$f.keep"; rr_pr 7 "$H2" fm/t1; mv "$f.json" "$f.final.json"; mv "$f.keep" "$f.json" ;;
+    missing) printf '404\n' > "$f.final.rc" ;;
+    raises) printf '1\n' > "$f.final.rc" ;;
+    blocks) printf '5\n' > "$f.final.sleep" ;;
+  esac
+  rr_reset_forge_calls
 }

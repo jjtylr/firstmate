@@ -5724,19 +5724,6 @@ herdr_projection_existing_meta_allows_flat() { # <meta>
   esac
 }
 
-# Review-request admission (bin/fm-review-request.sh owns the rules): a fresh
-# reviewer whose brief names "Review request: <key>" or a pull request in
-# "Review of:" is admitted, and its launch receipt written, before any endpoint.
-SPAWN_RR_RECEIPT=
-if [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
-  SPAWN_RR_KEY=$(sed -n 's/^Review request: \([0-9a-f]\{16\}\)[[:space:]]*$/\1/p' "${SOURCE_BRIEF:-$BRIEF}" | head -n 1)
-  if [ -n "$SPAWN_RR_KEY" ] || [ -n "${REVIEW_OF:-}" ]; then
-    SPAWN_RR_RECEIPT=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
-      "$SCRIPT_DIR/fm-review-request.sh" admit "$ID" --pid "$$" ${SPAWN_RR_KEY:+--key "$SPAWN_RR_KEY"} \
-      ${REVIEW_OF:+--review-of "$REVIEW_OF"}) || { echo "error: task $ID was not launched: the review-request admission refused it (above)" >&2; exit 1; }
-  fi
-fi
-
 # Backlog preflight (bin/fm-backlog-transition-lib.sh). This spawn is about to
 # become the sole owner of the row's In-flight transition, so prove the row is
 # transitionable BEFORE any endpoint, worktree, or record exists: a refusal here
@@ -6045,6 +6032,22 @@ spawn_bridge_launch() {
   esac
 }
 
+# Review-request admission (bin/fm-review-request.sh owns the rules), the last
+# step before the endpoint: a fresh reviewer whose brief names "Review
+# request:" or a pull request in "Review of:" is admitted and its launch
+# receipt written, and the head read last goes into the launch brief.
+SPAWN_RR=
+if [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+  SPAWN_RR_KEY=$(sed -n 's/^Review request:[[:space:]]*//p' "${SOURCE_BRIEF:-$BRIEF}" | tr -s ' \t\r\n' ' ' | sed 's/ $//')
+  if [ -n "$SPAWN_RR_KEY" ] || [ -n "${REVIEW_OF:-}" ]; then
+    SPAWN_RR=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+      "$SCRIPT_DIR/fm-review-request.sh" admit "$ID" --pid "$$" ${SPAWN_RR_KEY:+--key "$SPAWN_RR_KEY"} \
+      ${REVIEW_OF:+--review-of "$REVIEW_OF"}) || { echo "error: task $ID was not launched: the review-request admission refused it (above)" >&2; exit 1; }
+    IFS=$'\t' read -r SPAWN_RR SPAWN_RR_HEAD SPAWN_RR_AT <<< "$SPAWN_RR"
+    [ -z "${SPAWN_RR_HEAD:-}" ] || printf '\nReview head: %s, read at %s just before launch. Review that commit only.\n' \
+      "$SPAWN_RR_HEAD" "$SPAWN_RR_AT" >> "$BRIEF" || { echo "error: task $ID was not launched: its review head could not be written into $BRIEF" >&2; exit 1; }
+  fi
+fi
 W="fm-$ID"
 if [ -n "$BUILDER_PROBE" ]; then
   T=
@@ -9759,8 +9762,8 @@ fi
 # The spawn is committed: a Bridge runner and its lease now belong to the task.
 # The review launch receipt names the endpoint only once the task record is
 # published, so a receipt with an endpoint and no record means cleaned up.
-[ -z "$SPAWN_RR_RECEIPT" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-request.sh" \
-  launched "$SPAWN_RR_RECEIPT" "$BACKEND:$META_WINDOW" || echo "warning: the review launch receipt $SPAWN_RR_RECEIPT did not record its endpoint" >&2
+[ -z "$SPAWN_RR" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-request.sh" \
+  launched "$SPAWN_RR" "$BACKEND:$META_WINDOW" || echo "warning: the review launch receipt $SPAWN_RR did not record its endpoint" >&2
 BRIDGE_RUNNER_STARTED=0
 BRIDGE_LEASED=0
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then

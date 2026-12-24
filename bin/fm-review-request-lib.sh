@@ -10,13 +10,16 @@
 # Route file (main home, config/review-route), one item per line:
 #   route requester=<mate> reviewer=<mate> repo=<host>/<owner>/<name> review=<mark context> guard=<check name> login=<forge login>
 #   deliver on|off           optional; anything but "deliver on" keeps delivery off
+#   pickup <minutes>         optional pickup window (default 15, 1 to 1440)
 #   # comment, or a blank line
 # Every route field is required, appears once and holds no spaces. A line of
-# any other shape, a second deliver line, or two routes for one repository
-# refuses the whole file: no route is used from it.
+# any other shape, a second deliver or pickup line, or two routes for one
+# repository refuses the whole file: no route is used from it. A repository
+# is compared and kept in one canonical form, host, owner and name case-folded,
+# so two spellings of one repository are two routes for it.
 #
 # Request key: the first 16 hex characters of
-#   sha256(repository NUL pull-request-number NUL full-head-sha NUL review-kind)
+#   sha256(canonical repository NUL pull-request-number NUL full-head-sha NUL review-kind)
 # where the review kind is the route's mark context. The route itself is saved
 # in the record as a field and is never part of the key.
 #
@@ -24,13 +27,19 @@
 # written whole through a temporary file and a rename):
 #   state/review-requests/<key>        one request (fields: rr_record_write)
 #   state/review-requests/<key>.log    one appended line per phase change
+#   state/review-requests/<key>.notices/<epoch>.<delivery id>.owed|.told
+#                                      one notice each, saved as owed before
+#                                      it is sent and renamed told only on a
+#                                      receipt; nothing ever deletes one
+#   state/review-requests/.visits      when each request was last visited
 #   state/review-requests/gaps/<hash>  one unreported-until-new read gap
 #   state/review-requests/.cursor      the discovery cursor (<mate>/<task>)
 # and, in the reviewing mate's home:
 #   state/review-claims/<key>/claim    the one job that reviews an occurrence
 #                                      (a released claim is moved aside)
 #   state/review-launches/<job>.<epoch>.<pid>  one launch receipt per admitted
-#                                      reviewer start, kept after cleanup
+#                                      reviewer start, and per manual start
+#                                      of a routed repository, kept after cleanup
 #
 # Bounded reads: rr_read <seam> <limit> <out-var> <reader> [args...] runs one
 # reader of bin/fm-review-request.sh under fm_run_timed and sets RR_ANSWER to
@@ -52,6 +61,7 @@ RR_ANSWER=
 RR_LAST_GAP=
 RR_ROUTE_ERROR=
 RR_DELIVER=off
+RR_PICKUP=900
 RR_ROUTE_COUNT=0
 
 rr_now() { date +%s; }
@@ -64,9 +74,12 @@ rr_sha256() {  # stdin -> full hex digest
 
 rr_sha256_text() { printf '%s' "$1" | rr_sha256; }  # <text>: the exact bytes
 
+# The one canonical form of a repository or pull request URL: case-folded.
+rr_canon() { printf '%s\n' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
+
 rr_key() {  # <repo> <pr-number> <full-head-sha> <review-kind>
   local digest
-  digest=$(printf '%s\0%s\0%s\0%s' "$1" "$2" "$3" "$4" | rr_sha256)
+  digest=$(printf '%s\0%s\0%s\0%s' "$(rr_canon "$1")" "$2" "$3" "$4" | rr_sha256)
   [ -n "$digest" ] || return 1
   printf '%s\n' "${digest:0:16}"
 }
@@ -153,9 +166,10 @@ rr_field() {
 # n in 1..RR_ROUTE_COUNT; returns 1 with RR_ROUTE_ERROR when the file is
 # refused whole.
 rr_route_parse() {  # <text>
-  local line n=0 word name value delivers=0 f i seen
+  local line n=0 word name value delivers=0 pickups=0 f i seen
   local requester reviewer repo review guard login
   RR_DELIVER=off
+  RR_PICKUP=900
   RR_ROUTE_ERROR=
   RR_ROUTE_COUNT=0
   while IFS= read -r line || [ -n "$line" ]; do
@@ -166,6 +180,14 @@ rr_route_parse() {  # <text>
         delivers=$((delivers + 1))
         [ "$delivers" -eq 1 ] || { RR_ROUTE_ERROR="more than one deliver line"; return 1; }
         RR_DELIVER=${line#deliver }
+        continue
+        ;;
+      'pickup '*)
+        pickups=$((pickups + 1)) value=${line#pickup }
+        [ "$pickups" -eq 1 ] || { RR_ROUTE_ERROR="more than one pickup line"; return 1; }
+        case "$value" in ''|*[!0-9]*|0*) RR_ROUTE_ERROR="malformed pickup line"; return 1 ;; esac
+        [ "$value" -le 1440 ] || { RR_ROUTE_ERROR="malformed pickup line"; return 1; }
+        RR_PICKUP=$((value * 60))
         continue
         ;;
       'route '*) ;;
@@ -186,6 +208,7 @@ rr_route_parse() {  # <text>
         review|guard|login) ;;
         *) RR_ROUTE_ERROR="unknown route field $name"; return 1 ;;
       esac
+      [ "$name" != repo ] || value=$(rr_canon "$value")
       printf -v "$name" '%s' "$value"
     done
     for f in requester reviewer repo review guard login; do
@@ -205,6 +228,8 @@ rr_route_parse() {  # <text>
       "$requester" "$reviewer" "$repo" "$review" "$guard" "$login"
   done <<< "$1"
   RR_ROUTE_COUNT=$n
+  # Tests give the pickup window in seconds.
+  [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_REVIEW_REQUEST_TEST_PICKUP:-}" ] || RR_PICKUP=$FM_REVIEW_REQUEST_TEST_PICKUP
 }
 
 rr_route_get() {  # <field> <n>
@@ -212,18 +237,19 @@ rr_route_get() {  # <field> <n>
   printf '%s\n' "${!v}"
 }
 
-# The route index for a repository, or nothing.
+# The route index for a repository, in any spelling, or nothing.
 rr_route_for_repo() {  # <repo>
-  local i=1
+  local i=1 want
+  want=$(rr_canon "$1")
   while [ "$i" -le "$RR_ROUTE_COUNT" ]; do
-    [ "$(rr_route_get repo "$i")" != "$1" ] || { printf '%s\n' "$i"; return 0; }
+    [ "$(rr_route_get repo "$i")" != "$want" ] || { printf '%s\n' "$i"; return 0; }
     i=$((i + 1))
   done
   return 1
 }
 
 # Write a request record whole from the RQ_* variables.
-RR_RECORD_FIELDS="key occurrence phase open owner next repo pr pr_url head kind route requester reviewer requester_home reviewer_home task created_at phase_at sent_at attempts delivery_id end_reason ended_at end_told_requester end_told_reviewer end_attempts phase_epoch job guard_state result_url notices"
+RR_RECORD_FIELDS="key occurrence phase open owner next repo pr pr_url head kind route requester reviewer requester_home reviewer_home task created_at phase_at sent_at sent_epoch rewake_at delivery_id end_reason ended_at phase_epoch job guard_state result_url"
 
 rr_record_load() {  # <text>: sets RQ_<field> for every field
   local f
@@ -249,14 +275,16 @@ rr_record_log() {  # <key> <text>
   printf '%s %s\n' "$(rr_utc)" "$2" >> "$RR_DIR/$1.log" 2>/dev/null || true
 }
 
-# Open request keys, in stable order.
+# Open request keys, in stable order. 1 when a record could not be read:
+# grep's 1 means not open, any other status is unknown, never "none".
 rr_open_keys() {
-  local f
+  local f rc
   [ -d "$RR_DIR" ] || return 0
   for f in "$RR_DIR"/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     case "${f##*/}" in *.*|*[!0-9a-f]*) continue ;; esac
-    grep -qx 'open=1' "$f" 2>/dev/null || continue
-    printf '%s\n' "${f##*/}"
+    rc=0
+    grep -qx 'open=1' "$f" 2>/dev/null || rc=$?
+    case "$rc" in 0) printf '%s\n' "${f##*/}" ;; 1) ;; *) return 1 ;; esac
   done
 }

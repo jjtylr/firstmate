@@ -1,8 +1,8 @@
 # Progress: track a review request through to its verdict (restart from main)
 
-Spec: jjtylr/ripplez#1329, built only from its signed body (sha256 without a final newline `7edeb265fface5b2126f3952314d2b07bea028f6850e6a3a5074316249fdc5ec`, checked in session 1).
-Branch: `fm/ripplez-1329-fresh-reads`, cut fresh from main at `4a798185`.
-Delivery: direct-PR to jjtylr/firstmate; the PR says `Closes jjtylr/ripplez#1329`.
+Spec: the tracker issue the pull request closes, built only from its signed body (sha256 without a final newline `7edeb265fface5b2126f3952314d2b07bea028f6850e6a3a5074316249fdc5ec`, checked in session 1).
+Branch: this one, cut fresh from main at `4a798185`.
+Delivery: a pull request to jjtylr/firstmate that closes that issue.
 Build shape: session by session.
 Session 1 planned; sessions 2 to 4 each build one item, in order 1, 2, 3.
 Proof and scratch output go to the task's private data folder, never into the worktree.
@@ -283,4 +283,29 @@ No existing record's format changes.
   Final checks at the head on the test host: all 24 and all 14 cases pass. Lint then found notes in three test files (subshell assignments, single-quoted code, `ls | grep`). They were fixed and the cases they touch were run again and pass.
   Lint covers the 9 files the lint-list script selected (base `4a798185`, 9 of 731), one file at a time, and all pass; the workflow lint passes with actionlint 1.7.12.
   `tests/fm-progress-sweep.test.sh` is affected by the branch but not checked: ShellCheck on it has a known memory fault on the test host, so that check was stopped, twice, by its own process id. Findings in `bin/fm-pr-merge.sh` and `tests/fm-control-relaunch.test.sh` are in files identical to main and are listed in the pull request, not fixed.
-- Last good commit: item 3 (this commit).
+- Last good commit before review round 1: `d31b7422`.
+
+## Review round 1
+
+Each finding is fixed under the architect's ruling on the first failed fix check, which states one rule for every seam and wins where the check report differs.
+Findings 1 to 10 touch the same few functions (admission, the receipts, the notices and the scan loop), so they were fixed together and are ticked together; the notes below say what each one changed.
+
+- [ ] R1.1. The head at launch
+- [ ] R1.2. A second reviewer
+- [ ] R1.3. One repository identity
+- [ ] R1.4. Owed notices
+- [ ] R1.5. Guard, checks and show
+- [ ] R1.6. Failed writes
+- [ ] R1.7. Failed reads taken as absence
+- [ ] R1.8. Scan time and pickup
+- [ ] R1.9. No route
+- [ ] R1.10. The figures
+- [ ] R1.11. Public text
+- [ ] R1.12. Proof for every finding
+- [ ] R1.13. Shared view through each mate's own inbox, all six phases
+- [ ] R1.14. Unclaimed keyed start through the real spawn
+- [ ] R1.15. Verdict and changes needed reach the requesting mate with the link
+- [ ] R1.16. Another status context from the route's login
+- [ ] R1.17. A passed guard rerun shown separately
+- [ ] R1.18. The requesting mate still merges
+
