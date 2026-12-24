@@ -134,10 +134,13 @@ test_branch_annotation_cannot_consume_the_main_resurfacing_backstop() {
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$branch_err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$branch_err")
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
+  # The branch never saved a report for its row, so its acknowledgement keeps
+  # the row queued for main (docs/watcher-continuity.md "One remover").
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
-    --ack-through "$sequence" --recovery-generation "$generation" \
+    --ack-through "$sequence" --recovery-generation "$generation" 2> "$dir/branch-ack.err" \
     || fail "branch acknowledgement failed"
-  [ ! -s "$state/.wake-queue" ] || fail "branch acknowledgement did not consume its queue row"
+  grep -Fq 'kept row 1' "$dir/branch-ack.err" || fail "the reportless branch acknowledgement did not say it kept its row"
+  [ -s "$state/.wake-queue" ] || fail "a branch acknowledgement with no saved report consumed its queue row"
 
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$main_out" \
     || fail "main drain failed after the branch lost its wake"
