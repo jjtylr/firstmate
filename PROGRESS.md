@@ -434,6 +434,13 @@ Item 12, as built (session 14, claude-opus-5-5; firstmate's note numbered it ses
 - Lint at bf773422, as the pull-request gate runs it (`bin/fm-lint.sh --changed --partition kof4`, which widens to the full set because a sourced helper changed; ShellCheck 0.11.0 pinned; without `FM_LINT_REQUIRE_BOUNDS`, whose memory cap macOS cannot enforce): partition 1 clean (`logs/final-lint1.log`); partition 2 fails (`logs/final-lint2.log`) on `bin/fm-wake-grant.sh` line 624, SC2034 (warning): `r_rows appears unused` in `cover`'s read of the reservation, added by this branch in item 2 (d2d1d2b2). Partition 2 also shows two SC2031 notes in `tests/fm-control-relaunch.test.sh` (lines 2876 and 3178), a file this branch leaves identical to main, so they are main's. Partitions 3 and 4 and the comparison rerun were not run.
 - Stopped there, as answer 41857 rules: a lint failure in this branch's code is not fixed in the delivery step and no pull request is opened.
 
+### Delivery step, lint before the one-word edit (answer 42153, limit 1)
+
+- Lint parts 3 and 4 at bf773422 (`logs/final-lint3.log`, `logs/final-lint4.log`; part 4 stopped on firstmate's instruction when ShellCheck on `tests/fm-progress-sweep.test.sh`, a file identical to main, held about 34 GB on the 24 GB test host, and finished file by file with a 300-second cap, `logs/final-lint4-rest.log`).
+- Findings in this build's own code, beyond the `r_rows` warning: SC2015 (info) at `tests/fm-supervision-host.test.sh` lines 1063 and 1118 (item 3, 504ce433) and at `tests/fm-wake-report-seams.test.sh` lines 446 and 1232 (seams 2 and 4). Findings in files identical to main: `tests/fm-control-relaunch.test.sh`, `bin/fm-fleet-snapshot.sh`, `tests/fm-daemon.test.sh`, `bin/fm-pr-merge.sh` (an SC2034 warning) and `tests/fm-timeout-lib.test.sh`. Not checked: `tests/fm-progress-sweep.test.sh`. The full list with lines and codes is `lint-findings-bf773422.md` in the build's notes folder.
+- Search for `r_rows` as a whole word: in code only `bin/fm-wake-grant.sh:624`, never read (no `$r_rows` anywhere); the other mentions are prose in this file. Output kept in `logs/r_rows-search.txt`.
+- Stopped there, as limit 1 rules: findings in this build's own code beyond the one edit, and main's files turning the gate red, go back to the architect. The one-word edit was not made.
+
 ## Quick-check gaps
 
 Found by the quick check of item 2 (session 3's check) and fixed in session 6, commit cad03fb4; each passes on the test host (logs `logs/item4-run1.log`, `logs/item4-run2.log`).
