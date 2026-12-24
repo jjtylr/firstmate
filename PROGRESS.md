@@ -137,7 +137,7 @@ Approach:
 - A task no longer ready ends its open request as `withdrawn` with the typed reason (closed, draft, held, a stop verb, task gone), or `superseded` for a new head, and stops redelivery; both mates are told once.
 - A route-file read that is not `ok` runs the final pass: each open request ends as `route-changed`, written and sent to both mates; nothing else runs.
 
-Test (`tests/fm-review-request.test.sh`), one named case per row this item owns:
+Test: `tests/fm-review-request.test.sh`, one named case per row this item owns:
 - Failure case "Lost wake or request buried in a working update": `test_row1_lost_wake_buried_update` - no wake exists and a `working:` line follows the ready report; one pass creates and sends one request.
 - Failure case "Lost receipt, concurrent sends or restart after enqueue": `test_row2_lost_receipt_concurrent_restart` - a send that fails after enqueue, two concurrent scans, and a kill between write and send each end with one inbox record and at most three attempts.
 - Failure case "Owner withdraws, replaces the commit, closes, holds or returns to draft", dispatch part: `test_row6_withdraw_before_dispatch` - each of the five changes before delivery ends the request with its reason, sends nothing more, and a replaced head opens a new key.
@@ -166,7 +166,7 @@ Approach:
 - Before claim, start and verdict, `rr_ready` runs again; a stale or ended request starts and clears nothing, and a verdict for an older head never clears a newly ready head.
 - `repair <key> [--release]` shows a claim and its launch; `--release` frees it only when the reviewer is proven not running.
 
-Test (`tests/fm-review-request.test.sh`), one named case per row this item owns:
+Test: `tests/fm-review-request.test.sh`, one named case per row this item owns:
 - Failure case "A manual review already reached the reviewing mate through another inbox": `test_row3_manual_review_adopted` - a matching manual start is adopted as the request's one reviewer; two candidate heads refuse the start and tell the reviewing mate before any start.
 - Failure case "Restart between claim, launch and receipt": `test_row4_restart_claim_launch_receipt` - a kill after the claim, after the receipt and after the launch each end with the actual reviewer reconciled and no second start, including an endpoint that opened before its task meta was written; nothing is released on a timeout.
 - Failure case "No pickup or stale progress": `test_row5_stall_escalates_once` - one reminder and one escalation per stall to the responsible mate, a capacity wait reported separately, and an unrelated request still delivered in the same pass.
@@ -191,7 +191,7 @@ Approach:
 - Rollback: the test extracts the pinned previous version (the commit this branch last merged from main) with `git archive` into a temporary folder (no git worktree), runs that version's watcher wake drain, inbox reader and `bin/fm-crew-state.sh` against a home holding every record this build writes, and checks each still reads and nothing is lost.
 - The live part (the first real handoff after installation, and the figures over ten eligible builds) is firstmate's after the merge; the PR says so.
 
-Test (`tests/fm-review-request-replay.test.sh`): `test_replay_row_1` to `test_replay_row_8`, `test_report_figures`, `test_disable_keeps_requests`, `test_rollback_reads_records`.
+Test: `tests/fm-review-request-replay.test.sh`: `test_replay_row_1` to `test_replay_row_8`, `test_report_figures`, `test_disable_keeps_requests`, `test_rollback_reads_records`.
 
 Risk: data
 
@@ -217,4 +217,5 @@ No existing record's format changes.
 - Session 1 (plan only): spec body hash checked; plan written; nothing built.
 - Overlap with builds running beside this one: `bin/fm-spawn.sh` gets two calls and one sourced library (named in the PR); no change to `bin/fm-pr-merge.sh`, the session runner, the fix check, the alert drain, the outcome store, `bin/fm-bridge-hold-note.sh` or `bin/fm-capacity.sh`; the admission lock is this build's own, not the lane-admission lock.
 - Tests and lint run only on the test host through `bin/fm-offload.sh`, one at a time, when its one-minute load is under 24, with each job printing `BASH_VERSION` first.
+- Session 2 (plan only): the runner did not find the three `Test:` lines because each began `Test (`; rewrote them as `Test:` lines with the same cases, and checked that the runner's own plan reader now finds a test and a risk for items 1, 2 and 3. Nothing built.
 - Last good commit: this plan.
