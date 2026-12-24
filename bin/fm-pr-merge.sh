@@ -754,7 +754,7 @@ MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 MERGE_CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 merge_review_proof=0 merge_review_blocked=0
 for merge_proof_file in "$MERGE_DATA/$ID"/link-* "$MERGE_DATA/$ID"/findings-* "$MERGE_DATA"/review-proof/unlinked-* \
-  "$MERGE_DATA/$ID"/review-[0-9]*.md "$STATE/$ID.fix-check" "$STATE/$ID.fix-check-one"; do
+  "$MERGE_DATA/$ID"/review-[0-9]*.md "$MERGE_DATA/$ID"/round-* "$STATE/$ID.fix-check" "$STATE/$ID.fix-check-one"; do
   [ ! -e "$merge_proof_file" ] || { merge_review_proof=1; break; }
 done
 [ -z "$(fm_review_holds "$STATE" "$ID")" ] || merge_review_proof=1

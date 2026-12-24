@@ -1200,6 +1200,12 @@ fm_session_runner_close() {
   wt=$(fm_meta_get "$meta" worktree)
   branch=$(fm_meta_get "$meta" branch)
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
+  local had
+  had=$(jq -c --argjson n "${n:-0}" 'select(.session == $n) | {ended_by, tip}' "$data/$id/sessions.jsonl" 2>/dev/null | sort -u)
+  if [ -n "$had" ] && [ "${FM_SR_CLOSE_ONCE:-}" = 1 ] && [ "$had" != "$(jq -cn --arg h "$how" --arg t "$tip" '{ended_by: $h, tip: $t}')" ]; then
+    FM_SR_CLOSE_WHY="session $n of $id already has a different close recorded ($(printf '%s' "$had" | paste -sd ' ' -)), not ended_by $how at ${tip:-no tip}"
+    return 1
+  fi
   hist=
   [ -z "$tip" ] || hist=$(fm_session_runner_history "$wt" "${base:--}" "$tip" "$path") || hist=
   usage=$("${FM_SESSION_RUNNER_CONTEXT_SIZE:-$FM_SR_BIN/fm-context-size.sh}" --usage "$meta" "$started" "$ended" "$data/$id/pi-conversations" 2>/dev/null \
@@ -1215,7 +1221,8 @@ fm_session_runner_close() {
   # and a climb's review round keeps the old rule.
   if [ "$phase" != plan ] && [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
     empties=$(fm_session_runner_get "$state" "$id" empty_sessions)
-    if [ -z "$passed" ] && [ "$how" != all-passing ]; then
+    # A set of session ids: the same close again adds nothing.
+    if [ -z "$passed" ] && [ "$how" != all-passing ] && ! printf '%s\n' "$empties" | tr ',' '\n' | grep -qxF -- "$n"; then
       empties=${empties:+$empties,}$n
       fm_session_runner_set "$state" "$id" "empty_sessions=$empties"
     fi
@@ -1224,6 +1231,12 @@ fm_session_runner_close() {
   fi
   [ "$(fm_session_runner_get "$state" "$id" resumed_session)" != "$n" ] || goon=true
   mkdir -p "$data/$id"
+  # One close per session id: a row already recorded for this session (a cut
+  # between the row and the record's open=0) is not added again; with
+  # FM_SR_CLOSE_ONCE=1 (the review handover) a recorded close that ended
+  # another way, or at another tip, is a different close and is refused,
+  # naming both, in FM_SR_CLOSE_WHY.
+  if [ -n "$had" ]; then :; else
   jq -nc --argjson session "$n" --argjson started "$started" --argjson ended "$ended" \
     --argjson tokens "$usage" --arg tip "$tip" --arg how "$how" \
     --arg phase "$(fm_session_runner_get "$state" "$id" phase)" \
@@ -1242,6 +1255,7 @@ fm_session_runner_close() {
       reopened: $reopened, passing: $passing, failing: $failing, gap_fixes: $gaps, tip: $tip, ended_by: $how, empty: $empty}
       + (if $goon then {go_on: true} else {} end)' \
     >> "$data/$id/sessions.jsonl"
+  fi
   total=$(( $(fm_session_runner_get "$state" "$id" tokens) + fresh ))
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   if [ -n "$passed" ]; then streak=0; else streak=$((streak + 1)); fi
@@ -3591,6 +3605,34 @@ _fm_sr_review_widen() {
     "$([ "$critical" = 0 ] || printf '; the fix check is due again and judges them with the round'"'"'s own (bin/fm-session-runner.sh fix-check %s)' "$id")"
 }
 
+# ONE ROUND RECORD PER HANDOVER. Every check and refusal comes before the
+# first write, so a refused handover changes nothing; a build with no pull
+# request address (its record's pr=, else the address on its done line) is
+# refused there too. The writes, in order:
+#   H1  the hold round:<n> in state/<id>.fix-check (bin/fm-review-proof-lib.sh
+#       "HOLDS"), which the version before refuses;
+#   H2  the open session's close, once per session id (fm_session_runner_close:
+#       a recorded close is not added again, a different one is refused), and
+#       the run's outcome=finished; the review noted for the spec's level;
+#   H3  recovered review links and settled reviews; the quick-check gaps
+#       recorded into the standing record (none is resolved here);
+#   H4  round two's other findings filed as bug issues, each receipt in
+#       review-<n>-filed.tsv, which a rerun skips;
+#   H5  the checklist data/<id>/review-<n>.md, main's format, written once
+#       (same bytes again goes on, other bytes refuse);
+#   H6  one findings-<attempt> per review of the round, each head from its
+#       own link; H7 their ledger records, once each;
+#   H8  the one list in a non-run builder's instruction inbox, once;
+#   H9  the run record's round, phase and outcome, and its report;
+#   H10 the round record data/<id>/round-<n> (bin/fm-review-proof-lib.sh
+#       "ONE ROUND RECORD PER HANDOVER"), published once;
+#   H11 the last write (_fm_sr_review_last), from round-<n> only, once it
+#       reads clean: its gaps mirrored as resolved, round one's check dropped
+#       in round two, the fix check it asks for written under the hold, and
+#       the hold lifted.
+# A write that fails or blocks leaves the hold, publishes no round and fails
+# naming it. A rerun finds the hold and resumes round <n>; when round-<n> is
+# already published it only checks it and makes the last write.
 # fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [reviews]
 # hands one review round's findings to a run. [reviews] is the review attempts
 # named with --review, one per line: when given, they must be every review of
@@ -3632,7 +3674,17 @@ fm_session_runner_review() {
     echo "error: $id is a climb whose latest version has not been scored and delivered, so a review round cannot start" >&2
     return 1
   fi
-  if [ "$run" = 0 ]; then
+  # ONE ROUND RECORD PER HANDOVER (see the header of fm_session_runner_review):
+  # a handover a cut left behind holds round:<n>, and the next one resumes
+  # that round instead of opening another.
+  local resume finishing=0
+  resume=$(_fm_sr_round_held "$state" "$id")
+  if [ -n "$resume" ]; then
+    round=$resume
+    # A cut before the close leaves the session open: the resumed handover
+    # closes it (once per session id) and repeats the run's later sets.
+    [ "$run" = 0 ] || [ "$(fm_session_runner_get "$state" "$id" outcome)" = finished ] || finishing=1
+  elif [ "$run" = 0 ]; then
     if ! _fm_sr_done "$state" "$meta" "$id"; then
       echo "error: $id has not finished its build (no done line or recorded PR yet), so a review round cannot start" >&2
       return 1
@@ -3643,13 +3695,14 @@ fm_session_runner_review() {
       echo "error: $id has not finished its build or its last review round (no done line yet), so a review round cannot start" >&2
       return 1
     fi
-    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
-      || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
-    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
+    finishing=1
   fi
-  if [ "$run" = 1 ]; then
+  # No pull request address, no handover: nothing is written without one.
+  pr=$(_fm_sr_pr_address "$state" "$meta" "$id")
+  [ -n "$pr" ] || { echo "error: $id has no recorded pull request address (no pr= in its record and none on its done line), so no review round is handed over; nothing changed" >&2; return 1; }
+  if [ -z "$resume" ] && [ "$run" = 1 ]; then
     round=$(( $(fm_session_runner_get "$state" "$id" round) + 1 ))
-  else
+  elif [ -z "$resume" ]; then
     round=1
     for f in "$data/$id"/review-[0-9]*.md; do
       [ ! -f "$f" ] || round=$((round + 1))
@@ -3661,7 +3714,7 @@ fm_session_runner_review() {
   [ -n "$levelspec" ] || [ -z "$brief" ] || levelspec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
   levelspec=$(printf '%s\n' "$levelspec" | sed 's|^https://github\.com/\([^/]*/[^/]*\)/issues/\([0-9][0-9]*\).*$|\1#\2|')
   if [[ $levelspec =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]; then
-    level=$(FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --review) || {
+    level=$(FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec") || {
       echo "error: the review level of $levelspec could not be read (reason above), so a review round cannot start" >&2
       return 1
     }
@@ -3671,7 +3724,7 @@ fm_session_runner_review() {
   [ "$level" != light ] || last=1
   # WIDENING: a review of the pull request that ran after its last round was
   # handed over joins that round instead of opening another.
-  if [ "$round" -gt "$last" ] && [ -n "$reviews" ]; then
+  if [ -z "$resume" ] && [ "$round" -gt "$last" ] && [ -n "$reviews" ]; then
     if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
       echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
       return 1
@@ -3691,18 +3744,53 @@ fm_session_runner_review() {
     echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
     return 1
   fi
+  # A round already published is never rebuilt: the rerun verifies it and does
+  # only the last write.
+  if [ -e "$data/$id/round-$round" ]; then
+    _fm_sr_review_last "$config" "$state" "$data" "$meta" "$id" "$round" "$last" "$run"
+    return $?
+  fi
+  # One consolidated list: the reviews named must be every open review of the
+  # round (bin/fm-review-proof-lib.sh fm_review_round_named). Checked before
+  # the hold, so a refusal changes nothing; an unlinked review this build
+  # could recover is not open yet, so naming it is refused until a handover
+  # without --review recovers it.
+  # A resumed round was named by the handover the cut stopped, whose reviews
+  # may already be handed over; its checklist, written once, refuses other
+  # findings.
+  if [ -z "$resume" ] && [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$(printf '%s' "$reviews" | sed 's/=.*//')"); then
+    printf 'error: %s; no findings were handed over\n' "$out" >&2
+    return 1
+  fi
+  # H1, the first write: the hold the version before refuses (required=1,
+  # state=error), kept until the round record is published and checked.
+  fm_review_hold "$state" "$id" "round:$round" "handover of review round $round under way; rerun bin/fm-session-runner.sh review $id to finish it" || {
+    echo "error: the hold on $id for review round $round could not be written; nothing was handed over" >&2
+    return 1
+  }
+  # H2, the session close, once per session id, and the run finished.
+  if [ "$finishing" = 1 ]; then
+    if [ "$(fm_session_runner_get "$state" "$id" open)" = 1 ]; then
+      FM_SR_CLOSE_ONCE=1 fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null || {
+        echo "error: $FM_SR_CLOSE_WHY; the handover of review round $round is held, and nothing was published" >&2
+        return 1
+      }
+    fi
+    fm_session_runner_set "$state" "$id" outcome=finished reason= review_pending=0
+  fi
+  # The review is noted as started for the spec's level (bin/fm-moves.sh).
+  if [ -n "$levelspec" ]; then
+    FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --review >/dev/null || {
+      echo "error: the review of $levelspec could not be noted for its level (reason above); the handover of review round $round is held, rerun it" >&2
+      return 1
+    }
+  fi
   # An unlinked review that now proves to be of this build, and of no other,
   # is recovered into it before its findings are handed over, and a review a
   # cut handover left with its findings recorded but not settled gets its
   # ledger record and loses its hold now.
   fm_review_recover "$state" "$data" "$id" >/dev/null || true
   _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
-  # One consolidated list: the reviews named must be every open review of the
-  # round (bin/fm-review-proof-lib.sh fm_review_round_named).
-  if [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$(printf '%s' "$reviews" | sed 's/=.*//')"); then
-    printf 'error: %s; no findings were handed over\n' "$out" >&2
-    return 1
-  fi
   # Findings: one "- " line each (_fm_sr_findings_parse), the named reviews'
   # own files after the handover's file.
   local listed
@@ -3711,7 +3799,10 @@ fm_session_runner_review() {
   FM_SR_LISTED_ROWS=$(cat "$listed" 2>/dev/null)
   rm -f "$listed"
   # Every gap still open joins the round as a finding.
-  _fm_sr_gaps_record "$data" "$id" "$now"
+  _fm_sr_gaps_record "$data" "$id" "$now" || {
+    echo "error: the quick-check gaps of $id could not be recorded; the handover of review round $round is held, rerun it" >&2
+    return 1
+  }
   wt=$(fm_meta_get "$meta" worktree)
   _fm_sr_gaps_ticked "$data" "$id" "$wt" \
     "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$now" "$path"
@@ -3750,6 +3841,9 @@ fm_session_runner_review() {
   if [ -n "$bugs" ]; then
     _fm_sr_file_bugs "$data" "$meta" "$id" "$round" "$bugs" "$spec" "$area" "$brief" || return 1
   fi
+  # H5, the checklist, main's format, written once: a rerun that builds the
+  # same bytes goes on, other bytes stop the handover naming both sums.
+  local list_tmp=$data/$id/.review-$round.md.tmp.$$
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
@@ -3763,18 +3857,25 @@ fm_session_runner_review() {
       printf '\nFiled as bug issues instead of fixed (round 2 fixes only critical findings and partly done round-one fixes):\n\n'
       awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
     fi
-  } > "$data/$id/review-$round.md"
+  } > "$list_tmp" 2>/dev/null || { rm -f "$list_tmp"; echo "error: data/$id/review-$round.md could not be written; the handover of review round $round is held, rerun it" >&2; return 1; }
+  if ! fm_proof_publish_raw "$data/$id" "review-$round.md" "$list_tmp"; then
+    rm -f "$list_tmp"
+    echo "error: $FM_PROOF_WHY; the handover of review round $round is held, and nothing more was written" >&2
+    return 1
+  fi
+  rm -f "$list_tmp"
   # Critical fixes are checked before the pull request merges
   # (bin/fm-fix-check-lib.sh). Round two has itself looked again at round one's
   # fixes, so it replaces their check. Where a round two may still come, round
   # one's check is asked for only in a home that can run it; elsewhere nothing
-  # but a second round could clear the merge.
-  [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
+  # but a second round could clear the merge. What is asked for is decided
+  # here and written by the last write, from the round record.
+  local require=null tip
+  tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null) || tip=
   if [ "$critical" -gt 0 ] && [ "$round" != "$last" ] && ! out=$(fm_fix_check_reviewer "$config" "$meta"); then
     fixcheck="; this home has no reviewer for a fix check ($out), so nothing but a second round looks at its $critical critical fix(es) before the pull request merges"
   elif [ "$critical" -gt 0 ]; then
-    fm_fix_check_require "$state" "$id" \
-      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$([ "$round" = "$last" ] || printf 1)"
+    require=$(jq -cn --arg b "$tip" --arg r "$round" --arg h "$([ "$round" = "$last" ] || printf 1)" '{base: $b, round: ($r | tonumber), by_hand: $h}')
     if [ "$round" != "$last" ]; then
       fixcheck="; its $critical critical fix(es) need a second round, or a fix check (bin/fm-session-runner.sh fix-check $id), before the pull request merges"
     elif [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
@@ -3787,41 +3888,42 @@ fm_session_runner_review() {
   fi
   [ "$partial" = 0 ] || [ -z "$unchecked" ] \
     || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $partial partly done fix(es) before the pull request merges"
-  while IFS=$'\t' read -r _ _ entry; do
-    [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
-  done <<< "$gap_rows"
-  # One findings proof per linked review of this round, each head copied from
-  # that review's own link (bin/fm-review-proof-lib.sh), then its ledger record
-  # once and its hold lifted. A round with no linked review keeps one record.
-  local proofs lp attempt counts handed=''
+  # H6 and H7: one findings proof per linked review of this round, each head
+  # copied from that review's own link (bin/fm-review-proof-lib.sh), then its
+  # ledger record once and its hold lifted. A round with no linked review keeps
+  # one ledger record, also written once.
+  local proofs lp attempt counts handed='' nbugs
+  nbugs=$(printf '%s' "$bugs" | grep -c .)
   proofs=$(fm_review_links_open "$data" "$id" "$round")
-  counts=$(jq -cn --arg k "$k" --arg f "$(printf '%s' "$bugs" | grep -c .)" --arg p "$partial" \
+  counts=$(jq -cn --arg k "$k" --arg f "$nbugs" --arg p "$partial" \
     '{to_fix: ($k | tonumber), filed: ($f | tonumber), partial: ($p | tonumber)}')
   while IFS= read -r lp; do
     [ -n "$lp" ] || continue
     attempt=$(fm_review_findings_publish "$data" "$lp" "$(_fm_sr_listed_counts "$counts" "${lp##*/link-}")") || {
-      echo "error: the findings of review ${lp##*/link-} could not be recorded: $FM_PROOF_WHY; run this handover again" >&2
+      echo "error: the findings of review ${lp##*/link-} could not be recorded: $FM_PROOF_WHY; the handover of review round $round is held, rerun it" >&2
       return 1
     }
-    handed="$handed$attempt"$'\n'
+    handed="$handed${attempt%%$'\t'*}"$'\n'
   done <<< "$proofs"
+  # Reviews of this round handed over by a cut handover before this one.
+  for lp in "$data/$id"/findings-*; do
+    [ -f "$lp" ] || continue
+    fm_proof_read "$lp" || continue
+    [ "$(_fm_rp_get "$FM_PROOF_BODY" .type)" = review ] && [ "$(_fm_rp_get "$FM_PROOF_BODY" .round)" = "$round" ] || continue
+    printf '%s' "$handed" | grep -qxF -- "${lp##*/findings-}" || handed="$handed${lp##*/findings-}"$'\n'
+  done
   if [ -z "$handed" ]; then
-    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
+    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$nbugs" "$partial" "$now" --attempt "$id-round-$round" --kind review
   fi
   [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_SR_SEAM_AFTER_FINDINGS_PROOF:-}" ] || eval "$FM_SR_SEAM_AFTER_FINDINGS_PROOF"
   _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
+  # H8: the builder of a build not run session by session gets the round's one
+  # list once, in its own instruction inbox; the same list again is the record
+  # already there.
+  local msg sent
   if [ -z "$fix" ]; then
-    if [ "$run" = 1 ]; then
-      fm_session_runner_set "$state" "$id" "round=$round"
-      _fm_sr_write_report "$data" "$state" "$id"
-    fi
-    printf 'round %s: nothing to fix; %s finding(s) filed as bug issues\n' "$round" "$(printf '%s' "$bugs" | grep -c .)"
-    return 0
-  fi
-  if [ "$run" = 0 ]; then
-    # The builder gets the round's one list once, in its own instruction
-    # inbox; the same list again is the record already there.
-    local sent
+    msg=$(printf 'round %s: nothing to fix; %s finding(s) filed as bug issues' "$round" "$nbugs")
+  elif [ "$run" = 0 ]; then
     if sent=$(fm_task_inbox_write_idempotent "$state" "$id" "$(cat "$data/$id/review-$round.md")" 2>/dev/null) && [ -n "$sent" ]; then
       sent="so its one list was sent to its worker's instruction inbox ($sent)"
     else
@@ -3829,18 +3931,116 @@ fm_session_runner_review() {
         "check: session-runner $id: review round $round's list could not be put in its worker's instruction inbox; send $data/$id/review-$round.md to it with bin/fm-send.sh" 2>/dev/null || true
       sent="and its list could not be put in its worker's instruction inbox, so send it (bin/fm-send.sh)"
     fi
-    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, %s; %s filed as bug issues; see %s%s\n' \
-      "$round" "$k" "$id" "$sent" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
-    return 0
+    msg=$(printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, %s; %s filed as bug issues; see %s%s' \
+      "$round" "$k" "$id" "$sent" "$nbugs" "$data/$id/review-$round.md" "$fixcheck")
+  else
+    msg=$(printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s%s' "$round" "$k" \
+      "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
+      "$nbugs" "$data/$id/review-$round.md" "$fixcheck")
   fi
-  mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
-  fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
-    "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
-    outcome=running reason= idle_streak=0 fix_check=0
-  _fm_sr_ledger_resumed "$state" "$id"
-  printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s%s\n' "$round" "$k" \
-    "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
-    "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
+  # H9: the run record's round, phase and outcome, and its report; each a set
+  # a rerun repeats to the same values.
+  if [ "$run" = 1 ] && [ -z "$fix" ]; then
+    fm_session_runner_set "$state" "$id" "round=$round"
+    _fm_sr_write_report "$data" "$state" "$id"
+  elif [ "$run" = 1 ]; then
+    mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
+    fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
+      "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
+      outcome=running reason= idle_streak=0 fix_check=0
+    _fm_sr_ledger_resumed "$state" "$id"
+  fi
+  # H10: the round record, published once (bin/fm-review-proof-lib.sh "ONE
+  # ROUND RECORD PER HANDOVER").
+  local body sessions
+  # The session this handover closed, once per session id.
+  sessions=$(jq -sc --arg n "$(fm_session_runner_get "$state" "$id" session)" \
+    '[.[] | select((.session | tostring) == $n and .ended_by == "pr") | {id: .session, ended_by, tip}] | unique_by(.id)' \
+    "$data/$id/sessions.jsonl" 2>/dev/null) || sessions='[]'
+  [ -n "$sessions" ] || sessions='[]'
+  body=$(jq -cn --arg t "$id" --arg r "$round" --arg pr "$pr" --arg h "$tip" --arg fix "$fix" --arg bugs "$bugs" \
+    --arg gaps "$gap_rows" --arg links "$handed" --arg sum "$(_fm_rp_sha256 < "$data/$id/review-$round.md")" \
+    --argjson req "$require" --argjson sessions "$sessions" --arg msg "$msg" '
+    def lines: split("\n") | map(select(. != ""));
+    {v: 1, kind: "round", task: $t, round: ($r | tonumber), pr: $pr, head: $h, links: ($links | lines),
+     findings: [$fix | lines[] | capture("^- \\[ \\] (?<id>R[0-9]+\\.[0-9]+)\\. (?<label>(critical: )?(partial: )?)(?<text>.*)$")
+       | {id, text, critical: (.label | test("critical")), partial: (.label | test("partial")), state: "open"}],
+     filed: ($bugs | lines),
+     gaps: [$gaps | lines[] | split("\t") | {item: .[0], text: .[1], entry: .[2], state: "resolved: became a finding of this round"}],
+     sessions: $sessions, checklist: ("review-" + $r + ".md"), checklist_sha256: $sum, require: $req, message: $msg}') \
+    || { echo "error: review round $round's record could not be built; the handover is held, rerun it" >&2; return 1; }
+  body=$(jq -c '.findings |= map(. + {sha256: null})' <<< "$body") || return 1
+  local i ftext
+  for i in $(jq -r '.findings | keys[]' <<< "$body"); do
+    ftext=$(jq -r --argjson i "$i" '.findings[$i].text' <<< "$body")
+    body=$(jq -c --argjson i "$i" --arg s "$(fm_review_finding_sum "$ftext")" '.findings[$i].sha256 = $s' <<< "$body") || return 1
+  done
+  # Test seams: with FM_TEST_SEAM=1, a cut right before the round record and
+  # right before the last write.
+  [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_SR_SEAM_BEFORE_ROUND:-}" ] || eval "$FM_SR_SEAM_BEFORE_ROUND"
+  fm_proof_publish "$data/$id" "round-$round" "$body" || {
+    echo "error: review round $round's record could not be published: $FM_PROOF_WHY; the handover is held, rerun it" >&2
+    return 1
+  }
+  # H11: the last write.
+  [ "${FM_TEST_SEAM:-}" != 1 ] || [ -z "${FM_SR_SEAM_BEFORE_LAST:-}" ] || eval "$FM_SR_SEAM_BEFORE_LAST"
+  _fm_sr_review_last "$config" "$state" "$data" "$meta" "$id" "$round" "$last" "$run"
+}
+
+# _fm_sr_review_last <config> <state> <data> <meta> <id> <round> <last> <run>:
+# the handover's last write, from its published round record only: the record
+# is read once and must check (its sum, kind, task, round, pull request, and
+# its checklist's bytes); then each quick-check gap it names is resolved in
+# the standing record (a view the round record owns), round one's check is
+# dropped when this is round two, the fix check it asks for is written (under
+# the hold, so the version before still refuses), and the hold round:<round>
+# is lifted, as the very last write. Prints the round's message; fails, with
+# the hold kept, naming why.
+_fm_sr_review_last() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 round=$6 body why entry req open
+  if ! fm_review_round_read "$data" "$id" "$round" "$(_fm_sr_pr_address "$state" "$meta" "$id")"; then
+    echo "error: $FM_PROOF_WHY; the hold on $id stays and the merge is blocked" >&2
+    return 1
+  fi
+  body=$FM_PROOF_BODY
+  open=$(fm_standing_open "$data" "$id" gap | jq -r '.id' 2>/dev/null)
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    printf '%s\n' "$open" | grep -qxF -- "$entry" || continue
+    fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$(date +%s)" || {
+      echo "error: quick-check gap $entry could not be marked a finding of review round $round; the hold on $id stays, rerun the handover" >&2
+      return 1
+    }
+  done < <(jq -r '.gaps[].entry // empty' <<< "$body")
+  [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
+  req=$(jq -c '.require' <<< "$body")
+  if [ "$req" != null ]; then
+    fm_fix_check_require "$state" "$id" "$(jq -r .base <<< "$req")" "$round" "$(jq -r .by_hand <<< "$req")" || {
+      echo "error: the fix check of review round $round could not be asked for; the hold on $id stays, rerun the handover" >&2
+      return 1
+    }
+  fi
+  fm_review_hold_lift "$state" "$id" "round:$round" || {
+    echo "error: review round $round is recorded, but the hold on $id could not be lifted; rerun the handover" >&2
+    return 1
+  }
+  why=$(jq -r .message <<< "$body")
+  printf '%s\n' "$why"
+}
+
+# _fm_sr_round_held <state> <id>: the round of a handover a cut left holding
+# (a round:<n> hold), else nothing.
+_fm_sr_round_held() {
+  fm_review_holds "$1" "$2" | tr ' ' '\n' | sed -n 's/^round:\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1
+}
+
+# _fm_sr_pr_address <state> <meta> <id>: the build's pull request address: its
+# record's pr=, else the https address on its latest done line that has one.
+_fm_sr_pr_address() {
+  local pr
+  pr=$(fm_meta_get "$2" pr)
+  [ -n "$pr" ] || pr=$(grep '^done' "$1/$3.status" 2>/dev/null | grep -o 'https://[^ ]*' | tail -n 1)
+  printf '%s\n' "$pr"
 }
 
 # _fm_sr_stop_held <state> <meta> <id> <now>: a Bridge hold applied to a task

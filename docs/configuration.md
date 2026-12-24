@@ -979,7 +979,10 @@ The handover recovers an unlinked review only when it now proves to be of that b
 While a link is unproven the build is also held in `state/<task-id>.fix-check` (`required=1`, `state=error`), so the version before refuses the merge too.
 A build with no linked review merges as before.
 The handover settles a review a cut handover left behind: its `review.findings` is written once and its hold lifted on the next handover, and a recovered review keeps the head it was given at dispatch.
-`bin/fm-review-proof-lib.sh` owns the proof files, the link, the holds, and the merge check of the links.
+Each handover publishes one round record, `data/<task-id>/round-<n>`, written once and never edited: the round's reviews, the branch head, every finding with its text's sha256, the quick-check gaps that became findings, the session it closed (once per session id), and the fix check it asks for.
+The handover refuses before any write when the build has no pull request address; its first write is a hold in `state/<task-id>.fix-check` that the version before refuses, its checklist `review-<n>.md` is written once, and its last write lifts the hold only once the round record reads clean.
+A handover that is cut or fails keeps the hold, and `bin/fm-pr-merge.sh` refuses naming the round; running the same `review` command again resumes that round, and when its record is already published only checks it and makes the last write (`bin/fm-session-runner-lib.sh` "ONE ROUND RECORD PER HANDOVER").
+`bin/fm-review-proof-lib.sh` owns the proof files, the link, the holds, the round record's format, and the merge check of the links and rounds.
 
 #### Fixed, Accepted or Blocked
 

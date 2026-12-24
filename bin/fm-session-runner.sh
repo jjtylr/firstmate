@@ -276,6 +276,7 @@ case "$1" in
     [ -f "$STATE/$2.meta" ] || { echo "error: no task $2 in this home" >&2; exit 1; }
     url=$(fm_meta_get "$STATE/$2.meta" pr)
     rc=0
+    fm_review_rounds_verdict "$STATE" "$DATA" "$2" "$url" || rc=1
     fm_review_links_verdict "$STATE" "$DATA" "$2" "$url" || rc=1
     fm_review_findings_verdict "$STATE" "$DATA" "$2" "$url" - || rc=1
     exit "$rc"

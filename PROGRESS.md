@@ -339,10 +339,33 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
   Item 1's three tests, `tests/fm-pr-merge.test.sh`'s three fix-check cases, `tests/fm-review-level.test.sh` whole, and `tests/fm-session-runner.test.sh`'s review and fix-check cases pass with the change.
   Shellcheck is clean on every changed bin file but for two SC2034 warnings in `bin/fm-pr-merge.sh` (`MERGE_TRUST_SETTING`), which main has too.
 
+- Session 6 (gaps G7-G12 and item 4, claude-opus-5-5): closed item 2's six gaps (b8897d3c; two were real code gaps: each review's own findings in the one list, and a late review that could never be handed over now widens its round) and built item 4 (see "Item 4 as built so far").
+  Lint is to leave `tests/fm-progress-sweep.test.sh` out on every Mac, take its file list from `data/tools/lint-list.py`, run with `FM_LINT_JOBS=1`, and every Stojack job goes through `data/tools/stojack-turn.sh` (firstmate's steers, session 6).
+
 - Session 5 (gaps G1-G6 and item 3, claude-opus-5-5): closed item 1's six quick-check gaps (two were real code gaps: a cut handover's findings left unsettled, and recovery taking the wrong head) and built item 3.
   `tests/fm-review-proof.test.sh` passes whole (9 cases) at the session's head (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s5-final.log`); `test_merge_shows_fixed_accepted_or_blocked` and item 1's three tests fail at main 4a798185 (`s5-main.log`: item 3's first failure there is "a hand reset to state=pass merged").
   Also passing with the change: `tests/fm-pr-merge.test.sh` fix-check cases and the behind-update head pin, `tests/fm-review-level.test.sh` whole, `tests/fm-bridge-chat.test.sh` whole, and `tests/fm-session-runner.test.sh` review, fix-check, limits-wait and ledger cases in file order (`s5-regress3.log`, `s5-regress4.log`, `s5-sr.log`).
   Shellcheck is clean on every changed file but for main's own SC2034 in `bin/fm-pr-merge.sh`.
+
+## Item 4 as built so far (session 6, not yet ticked)
+
+What it does (`bin/fm-session-runner-lib.sh` "ONE ROUND RECORD PER HANDOVER", `bin/fm-review-proof-lib.sh` same heading):
+- Every check and refusal comes before the first write; a build with no pull request address (record `pr=`, else the latest done line's address) is refused there.
+- H1 is the hold `round:<n>`; H2 the open session's close, once per session id (a row already recorded for the id is not added again; a different close for the id is refused, naming both), and `empty_sessions` as a set; the level noted for review (`fm-moves.sh level --review`, moved after the hold); H3 recovery, settling, gaps recorded (a failure now fails the handover); H4 bugs filed; H5 the checklist written once (`fm_proof_publish_raw`); H6-H7 findings records and ledger, once each (the no-link ledger record now carries `--attempt <id>-round-<n>`); H8 the inbox list once; H9 the run record's sets; H10 the round record `round-<n>`; H11 `_fm_sr_review_last`: reads the round once and checks it (sum, kind, task, round, pull request, checklist bytes, each listed review's findings round), mirrors its gaps into the standing record, drops round one's check in round two, writes the fix check it asks for under the hold, and lifts the hold as the very last write.
+- A rerun resumes a held round (`_fm_sr_round_held`), skipping the done-line checks and the naming check, closing a session a cut left open; when `round-<n>` is published it only does H11.
+- The merge check (`fm_review_rounds_verdict`, run first in `fm_review_merge_gate` and by `proof`) blocks while `round:<n>` stands, naming whether the round is published, and blocks any round record that does not read clean; the architect is told once.
+- A fix-check record that only a hold created is removed when the last hold lifts, so the version before never reads a round-one check as round two's (`tests/fm-review-level.test.sh` test_a_round_one_check_is_not_seen_by_the_version_before).
+
+Tests (all in `tests/fm-review-proof.test.sh`): `test_handover_cut_after_every_write` (three builds: clean with a linked review, a critical finding with an open gap, a run with its session open), and the nine row tests `test_hold_before_launch_and_no_pass_before_judging`, `test_last_write_needs_the_checked_round`, `test_no_pr_address_no_handover`, `test_failed_write_keeps_the_hold`, `test_hold_is_the_first_write`, `test_rerun_keeps_every_open_finding`, `test_session_close_counts_once`, `test_fix_check_wait_outlasts_a_slow_check`, `test_cut_sweep_reports_every_cut`.
+The cut sweep (`tests/fixtures/fm-cut-trap.sh`, loaded through `BASH_ENV` into every bash process of the handover) counts a write whenever any file under the case's state or home changes (temp files and lock folders aside) and at the stop number kills the handover's own process group (started by `perl setpgrp`), never the test's; at each cut main's `bin/fm-pr-merge.sh` (a checkout named by `FM_PROOF_MAIN_ROOT`) and this version's both refuse, and the resumed handover publishes the uncut run's round record byte for byte (but its message).
+
+Passing so far on Stojack (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s6-i4a.log`, `s6-i4b.log`, `s6-i4c.log`): `test_no_pr_address_no_handover`, `test_hold_is_the_first_write`, `test_failed_write_keeps_the_hold`, `test_last_write_needs_the_checked_round`, `test_hold_before_launch_and_no_pass_before_judging`, `test_fix_check_wait_outlasts_a_slow_check`, `test_cut_sweep_reports_every_cut`.
+Not yet run to the end: the three-build sweep and the two row sweeps, and the regressions after the last fixes (the batch `s6-i4d.sh` found three: item 1's cut-handover case gave other findings on its rerun, now the same findings; the spec-link case's last done line carried no address, now the latest done line with one is read; the review-level rollback case found a fix-check file the hold had created, now removed when empty). Stojack refused the rerun twice for memory pressure.
+
+Known limit: a cut between a bug issue's creation and its receipt line files that issue twice on the rerun (the plan's forge search by marker is not built).
+Rows unknown-1 and unknown-2 were faults in the tests' own waiting and cutting, not in `bin/`; their tests show the old wait reading "running" and the sweep's every cut reported, but they cannot fail at main on a `bin/` fault, which the Definition of done must put to the architect.
+
+Records and the version before: `round-<n>` is a file main never opens; `review-<n>.md`, `sessions.jsonl`, `standing.jsonl` and `empty_sessions` keep main's formats; the hold is main's `required=1 state=error` with the `hold=` and `held_*` keys main ignores.
 
 ## Item 3 as built (session 5)
 

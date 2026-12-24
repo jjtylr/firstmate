@@ -235,9 +235,9 @@ test_one_started_and_findings_per_attempt() {
   [ -f "$case_dir/home/data/task-x1/findings-$a2" ] || fail "the cut handover recorded no findings before its seam"
   assert_equals '' "$(ledger_rows "$case_dir" 'select(.event == "review.findings" and .attempt != null)')" "the cut handover wrote its ledger record before the seam"
   assert_grep "link:$a2" "$case_dir/state/task-x1.fix-check" "the cut handover lifted its hold before the seam"
-  # The next handover settles the cut one at its start and again after its
-  # own findings, so the attempt's record is written once, not twice.
-  out=$(handover "$case_dir" task-x1 'No findings.' 2>&1) || fail "the handover after the cut failed: $out"
+  # The next handover resumes the cut round (item 4: the same findings) and
+  # settles the review, so the attempt's record is written once, not twice.
+  out=$(handover "$case_dir" task-x1 '- name the retry in the log' 2>&1) || fail "the handover after the cut failed: $out"
   assert_equals "[\"$a2\",\"$HEAD1\",1]" \
     "$(ledger_rows "$case_dir" 'select(.event == "review.findings" and .attempt != null) | [.attempt, .head, .to_fix]')" \
     "one review.findings, for the attempt handed over, through a cut handover and the next one"
@@ -925,11 +925,362 @@ test_merge_shows_fixed_accepted_or_blocked() {
   pass "the merge check shows each finding Fixed, Accepted or Blocked: a changed head, mixed rulings, a repeated failure, planted and stale rulings and a hand reset"
 }
 
+
+# --- item 4: one round record per handover ---------------------------------------
+
+# The merge command of firstmate main (4a798185), from a checkout named by
+# FM_PROOF_MAIN_ROOT: at every cut both it and this version's must refuse.
+main_merge() {  # <case_dir>; sets mrc
+  [ -n "${FM_PROOF_MAIN_ROOT:-}" ] && [ -x "$FM_PROOF_MAIN_ROOT/bin/fm-pr-merge.sh" ] \
+    || fail "FM_PROOF_MAIN_ROOT names no checkout of firstmate main for its merge command"
+  ( ROOT=$FM_PROOF_MAIN_ROOT PR_MERGE=$FM_PROOF_MAIN_ROOT/bin/fm-pr-merge.sh
+    run_pr_merge "$1" task-x1 "$PR" ) > "$1/main-merge.out" 2> "$1/main-merge.err" && mrc=0 || mrc=$?
+}
+ours_merge() {  # <case_dir>; sets orc
+  run_pr_merge "$1" task-x1 "$PR" > "$1/merge.out" 2> "$1/merge.err" && orc=0 || orc=$?
+}
+
+# fail_hold_writes <case_dir>: the build's fix-check record cannot be written
+# (its writer's temp file cannot be made); every other temp file can.
+fail_hold_writes() {
+  cat > "$1/fakebin/mktemp" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *task-x1.fix-check.tmp.*) exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+SH
+  chmod +x "$1/fakebin/mktemp"
+}
+
+# cut_build <name> <clean|gap|run>: a build ready for its first review round's
+# handover, whose command is in <case_dir>/handover.sh:
+#   clean  one linked review, handed over clean ("No findings.");
+#   gap    a critical finding and an open quick-check gap;
+#   run    a build run session by session, its third session still open.
+cut_build() {
+  local name=$1 kind=$2 case_dir a
+  case_dir=$(proof_case "cut-$name")
+  case "$kind" in
+    clean)
+      spawn_review "$case_dir" rev-1 task-x1 '' --model claude-sonnet-5-6 >/dev/null 2>&1 || fail "cut-$name: the review did not launch"
+      a=$(attempt_of "$case_dir" rev-1)
+      printf 'No findings.\n' > "$case_dir/findings.md"
+      printf '%s\n' "--review" "$a" > "$case_dir/handover.args"
+      ;;
+    gap)
+      mkdir -p "$case_dir/home/data/task-x1/quick-checks"
+      printf '%s\n' '{"item":"1","session":1,"status":"gaps","gaps":"the test skips the resume path","recorded":false}' \
+        > "$case_dir/home/data/task-x1/quick-checks/s1-1.json"
+      printf '%s\n' '- critical: a resumed piece counts twice' > "$case_dir/findings.md"
+      : > "$case_dir/handover.args"
+      ;;
+    run)
+      printf 'session=3\nopen=1\noutcome=running\nphase=build\nround=0\nround_mark=0\nplanned=3\nstarted=100\ntokens=0\nidle_streak=0\n' \
+        > "$case_dir/state/task-x1.session-runner"
+      printf '%s\n' '- the summary misses a piece' > "$case_dir/findings.md"
+      : > "$case_dir/handover.args"
+      ;;
+  esac
+  printf '%s\n' "$case_dir"
+}
+
+# handover_cmd <case_dir>: the handover, as a command line for env.
+cut_handover() {  # <case_dir> [env...]: run the handover uncut
+  local case_dir=$1 a
+  local -a args=()
+  shift
+  while IFS= read -r a; do [ -z "$a" ] || args+=("$a"); done < "$case_dir/handover.args"
+  env "$@" FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
+    FM_DATA_OVERRIDE="$case_dir/home/data" FM_TEST_CASE="$case_dir" FM_TEST_GH_LOG="$case_dir/gh.log" \
+    FM_TEST_GH_HEAD="$case_dir/github-head" FM_TEST_GH_VIEW_JSON="$case_dir/github-view.json" \
+    FM_SESSION_RUNNER_CONTEXT_SIZE=false PATH="$case_dir/fakebin:$PATH" \
+    "$ROOT/bin/fm-session-runner.sh" review task-x1 "$case_dir/findings.md" ${args[@]+"${args[@]}"}
+}
+
+# cut_run <case_dir> <n>: the handover in its own process group, cut after its
+# nth write (0: never). Sets cut_rc and cut_count (the writes it made).
+cut_run() {
+  local case_dir=$1 at=$2 dir=$1.cut
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  touch "$dir/marker"
+  ( FM_CUT_DIR=$dir FM_CUT_WATCH="$case_dir/state $case_dir/home" FM_CUT_PGID=0
+    # shellcheck source=tests/fixtures/fm-cut-trap.sh
+    . "$ROOT/tests/fixtures/fm-cut-trap.sh"; trap - DEBUG; _fm_cut_sig > "$dir/sig" )
+  printf '0\n' > "$dir/count"
+  ROOT=$ROOT FM_CUT_DIR=$dir FM_CUT_WATCH="$case_dir/state $case_dir/home" FM_CUT_AT=$at BASH_ENV="$ROOT/tests/fixtures/fm-cut-trap.sh" \
+    perl -e 'setpgrp(0, 0); $ENV{FM_CUT_PGID} = $$; exec @ARGV or die "exec: $!"' \
+    bash -c "$(declare -f cut_handover); cut_handover \"\$1\"" cut "$case_dir" > "$dir/out" 2>&1 && cut_rc=0 || cut_rc=$?
+  cut_count=$(cat "$dir/count")
+}
+
+# round_json <case_dir> <n>: the round record's body, keys sorted, without
+# its message (which names the builder's inbox file).
+round_json() { head -n 1 "$1/home/data/task-x1/round-$2" 2>/dev/null | jq -cS 'del(.message)'; }
+
+# cut_sweep <case_dir> <check-function>: run the handover once uncut to count
+# its writes (N), then from the same start cut it after write 1, 2, ..., N-1
+# in turn; at each cut both merge commands must refuse, and the resumed
+# handover must publish the same one round the uncut run did, which
+# <check-function> <case_dir> also checks. Prints "cuts: <k> of <N>" after
+# each cut and "sweep complete: <N> cuts" at the end.
+cut_sweep() {
+  local case_dir=$1 check=$2 n k want msgs out
+  [ ! -e "$case_dir.tpl" ] || { chmod -R u+w "$case_dir.tpl"; rm -rf "$case_dir.tpl"; }
+  cp -Rp "$case_dir" "$case_dir.tpl"
+  cut_run "$case_dir" 0
+  [ "$cut_rc" = 0 ] || fail "${case_dir##*/}: the uncut handover failed: $(cat "$case_dir.cut/out")"
+  n=$cut_count
+  [ "$n" -ge 3 ] || fail "${case_dir##*/}: the handover made only $n writes"
+  want=$(round_json "$case_dir" 1)
+  [ -n "$want" ] || fail "${case_dir##*/}: the uncut handover published no round record"
+  msgs=$(inbox_count "$case_dir")
+  "$check" "$case_dir"
+  for ((k = 1; k < n; k++)); do
+    chmod -R u+w "$case_dir"
+    rm -rf "$case_dir"
+    [ ! -e "$case_dir" ] || fail "${case_dir##*/}: the case could not be reset before cut $k"
+    cp -Rp "$case_dir.tpl" "$case_dir"
+    cut_run "$case_dir" "$k"
+    [ "$cut_rc" != 0 ] || fail "${case_dir##*/}: the handover was not cut after write $k of $n: $(cat "$case_dir.cut/out")"
+    [ "$cut_count" = "$k" ] || fail "${case_dir##*/}: the cut after write $k stopped at write $cut_count"
+    grep -q 'hold=.*round:1' "$case_dir/state/task-x1.fix-check" 2>/dev/null \
+      || fail "${case_dir##*/}: no round hold stood after write $k of $n: $(cat "$case_dir/state/task-x1.fix-check" 2>/dev/null)"
+    main_merge "$case_dir"
+    [ "$mrc" != 0 ] || fail "${case_dir##*/}: main's merge command merged after write $k of $n"
+    ours_merge "$case_dir"
+    [ "$orc" != 0 ] || fail "${case_dir##*/}: this version's merge command merged after write $k of $n"
+    out=$(cut_handover "$case_dir" 2>&1) || fail "${case_dir##*/}: the handover resumed after write $k of $n failed: $out"
+    assert_equals "$want" "$(round_json "$case_dir" 1)" "${case_dir##*/}: the resumed handover after write $k of $n published the uncut run's one round"
+    assert_absent "$case_dir/home/data/task-x1/round-2" "${case_dir##*/}: the resumed handover after write $k opened a second round"
+    assert_no_grep 'round:' "$case_dir/state/task-x1.fix-check" "${case_dir##*/}: a round hold outlived the resumed handover after write $k"
+    assert_equals "$msgs" "$(inbox_count "$case_dir")" "${case_dir##*/}: the builder was told once after write $k"
+    "$check" "$case_dir"
+    printf 'cuts: %s of %s\n' "$k" "$n"
+  done
+  printf 'sweep complete: %s cuts\n' "$n"
+}
+
+check_clean() {
+  assert_equals '[]' "$(round_json "$1" 1 | jq -c .findings)" "a clean round records no finding"
+  assert_equals 1 "$(round_json "$1" 1 | jq '.links | length')" "the clean round names its one review"
+}
+check_gap() {
+  local r
+  r=$(round_json "$1" 1)
+  assert_equals 'R1.1 open|R1.2 open' "$(jq -r '[.findings[] | "\(.id) \(.state)"] | join("|")' <<< "$r")" "every finding stays open"
+  assert_equals 'Quick check, item 1: the test skips the resume path' "$(jq -r '.findings[1].text' <<< "$r")" "the open gap is a finding of the round"
+  grep -qxF -- '- [ ] R1.2. Quick check, item 1: the test skips the resume path' "$1/home/data/task-x1/review-1.md" \
+    || fail "the checklist lost the gap's finding: $(cat "$1/home/data/task-x1/review-1.md")"
+  assert_equals 1 "$(grep -c . "$1/home/data/task-x1/standing.jsonl")" "the gap is recorded once"
+  assert_equals 'became a finding of review round 1' "$(jq -r .how "$1/home/data/task-x1/standing.jsonl")" "and resolved as the round's finding, from its record"
+}
+check_run() {
+  assert_equals 1 "$(jq -s '[.[] | select(.session == 3)] | length' "$1/home/data/task-x1/sessions.jsonl")" "session 3 has one close row"
+  assert_equals 0 "$(sed -n 's/^empty_sessions=//p' "$1/state/task-x1.session-runner" | tr ',' '\n' | grep -cx 3 | grep -v '^1$' | grep -c .)" "session 3 is counted once"
+  assert_equals '0|1' "$(printf '%s|%s' "$(sed -n 's/^open=//p' "$1/state/task-x1.session-runner")" "$(sed -n 's/^round=//p' "$1/state/task-x1.session-runner")")" \
+    "the session is closed and the run is in round one"
+  assert_equals '[3]' "$(round_json "$1" 1 | jq -c '[.sessions[].id]')" "the round record names the session it closed, once"
+}
+
+test_handover_cut_after_every_write() {
+  local case_dir kind
+  for kind in clean gap run; do
+    case_dir=$(cut_build "every-$kind" "$kind")
+    cut_sweep "$case_dir" "check_$kind" > "$case_dir.sweep" || fail "the $kind sweep failed"
+    tail -n 1 "$case_dir.sweep" | grep -q '^sweep complete: [0-9]* cuts$' || fail "the $kind sweep stopped partway: $(tail -n 3 "$case_dir.sweep")"
+    printf '%s: %s\n' "$kind" "$(tail -n 1 "$case_dir.sweep")"
+  done
+  pass "a handover cut after every write is refused by both merge commands at every cut, and resumes to one round with every finding open and each session counted once"
+}
+
+# Row 1-F1.4 (PR 125, 40759471).
+test_hold_before_launch_and_no_pass_before_judging() {
+  local case_dir out
+  case_dir=$(proof_case hold-launch)
+  fail_hold_writes "$case_dir"
+  out=$(spawn_review "$case_dir" rev-1 task-x1 '' --model claude-sonnet-5-6 2>&1) && fail "a review whose hold could not be written launched: $out"
+  assert_absent "$case_dir/launches" "the reviewer was launched without its hold"
+  rm -f "$case_dir/fakebin/mktemp"
+  : > "$case_dir/.spawn-window"
+  out=$(spawn_review "$case_dir" rev-2 task-x1 '' --model claude-sonnet-5-6 2>&1) || fail "the review did not launch: $out"
+  assert_grep 'hold=link:' "$case_dir/at-launch-hold.1" "the hold was in place when the reviewer started"
+  # A hand reset to state=pass before anything was judged: main reads a pass
+  # only once this version's merge check has cleared, which it does not.
+  printf 'required=1\nstate=pass\npass_head=%s\n' "$HEAD1" > "$case_dir/state/task-x1.fix-check"
+  ours_merge "$case_dir"
+  [ "$orc" != 0 ] || fail "a hand reset to state=pass merged before the review was judged"
+  main_merge "$case_dir"
+  [ "$mrc" != 0 ] || fail "main's merge took a pass the full verdict never cleared: $(sed -n 1,5p "$case_dir/state/task-x1.fix-check")"
+  pass "the hold is written before the reviewer launches, and main never sees a pass before the full verdict clears"
+}
+
+# Row 2-F1.4 (PR 125, 1076be25).
+test_last_write_needs_the_checked_round() {
+  local case_dir out
+  case_dir=$(cut_build last-missing clean)
+  # shellcheck disable=SC2016 # $$ is the handover's own shell, at the seam
+  out=$(cut_handover "$case_dir" FM_TEST_SEAM=1 FM_SR_SEAM_BEFORE_ROUND='kill -9 $$' 2>&1) && fail "the cut handover did not stop: $out"
+  ls "$case_dir/home/data/task-x1/findings-"* >/dev/null 2>&1 || fail "the cut came before every link was handed over"
+  assert_absent "$case_dir/home/data/task-x1/round-1" "the cut published a round"
+  assert_grep 'round:1' "$case_dir/state/task-x1.fix-check" "the hold stays with the round missing"
+  main_merge "$case_dir"; [ "$mrc" != 0 ] || fail "main merged with the round record missing"
+  ours_merge "$case_dir"; [ "$orc" != 0 ] || fail "this version merged with the round record missing"
+  assert_grep 'data/task-x1/round-1 is missing' "$case_dir/merge.err" "the refusal names the missing round"
+  case_dir=$(cut_build last-bad-sum clean)
+  # shellcheck disable=SC2016
+  out=$(cut_handover "$case_dir" FM_TEST_SEAM=1 FM_SR_SEAM_BEFORE_LAST='kill -9 $$' 2>&1) && fail "the second cut handover did not stop: $out"
+  sed -i.bak '1s/"round":1/"round":1 /' "$case_dir/home/data/task-x1/round-1" && rm -f "$case_dir/home/data/task-x1/round-1.bak"
+  out=$(cut_handover "$case_dir" 2>&1) && fail "a round record with a bad sum lifted the hold: $out"
+  assert_contains "$out" 'does not match' "the refusal says the sum is bad"
+  assert_grep 'round:1' "$case_dir/state/task-x1.fix-check" "the hold stays with a bad round record"
+  main_merge "$case_dir"; [ "$mrc" != 0 ] || fail "main merged with a bad round record"
+  ours_merge "$case_dir"; [ "$orc" != 0 ] || fail "this version merged with a bad round record"
+  pass "the last write lifts the hold only from a round record that is there and checks; otherwise both merge commands refuse"
+}
+
+# Row 3-F1.4 (PR 125, b3ab34b9).
+test_no_pr_address_no_handover() {
+  local case_dir out before
+  case_dir=$(proof_case no-pr)
+  builder_meta "$case_dir" task-x1 fm/build-1
+  printf 'done [at=1]: the build is finished\n' > "$case_dir/state/task-x1.status"
+  ( . "$ROOT/bin/fm-wake-lib.sh" && . "$ROOT/bin/fm-review-proof-lib.sh" && fm_review_hold "$case_dir/state" task-x1 link:rev-0.r1.1 'a review is out' ) \
+    || fail "could not place the earlier hold"
+  before=$(cd "$case_dir" && find state home -type f -print0 | LC_ALL=C sort -z | xargs -0 cksum)
+  out=$(handover "$case_dir" task-x1 '- critical: a resumed piece counts twice' 2>&1) && fail "a build with no pull request address was handed a round: $out"
+  assert_contains "$out" 'recorded pull request' "the refusal says why"
+  assert_equals "$before" "$(cd "$case_dir" && find state home -type f -print0 | LC_ALL=C sort -z | xargs -0 cksum)" "the refused handover wrote nothing"
+  assert_grep 'hold=link:rev-0.r1.1' "$case_dir/state/task-x1.fix-check" "the earlier hold stands"
+  pass "no pull request address, no handover: refused before any write, and any hold stands"
+}
+
+# Row 4-F1.3 (PR 129, ede40de4).
+test_failed_write_keeps_the_hold() {
+  local case_dir out
+  # The build's folder cannot be written: the hold stays and no round is published.
+  case_dir=$(cut_build fail-data gap)
+  chmod 555 "$case_dir/home/data/task-x1"
+  out=$(cut_handover "$case_dir" 2>&1) && fail "a handover whose writes fail succeeded: $out"
+  chmod 755 "$case_dir/home/data/task-x1"
+  assert_absent "$case_dir/home/data/task-x1/round-1" "a failing handover published a round"
+  assert_grep 'round:1' "$case_dir/state/task-x1.fix-check" "the hold stays after a failed write"
+  main_merge "$case_dir"; [ "$mrc" != 0 ] || fail "main merged after a failed handover write"
+  ours_merge "$case_dir"; [ "$orc" != 0 ] || fail "this version merged after a failed handover write"
+  # jq fails: the hold stays and no round is published.
+  case_dir=$(cut_build fail-jq gap)
+  # jq fails once the hold is written, so the failure falls after the first write.
+  printf '#!/usr/bin/env bash\n! grep -q "round:1" "%s/state/task-x1.fix-check" 2>/dev/null || exit 3\nexec %s "$@"\n' \
+    "$case_dir" "$(command -v jq)" > "$case_dir/fakebin/jq"
+  chmod +x "$case_dir/fakebin/jq"
+  out=$(cut_handover "$case_dir" 2>&1) && fail "a handover whose jq fails succeeded: $out"
+  rm -f "$case_dir/fakebin/jq"
+  assert_absent "$case_dir/home/data/task-x1/round-1" "a handover with a failing jq published a round"
+  assert_grep 'round:1' "$case_dir/state/task-x1.fix-check" "the hold stays when jq fails"
+  main_merge "$case_dir"; [ "$mrc" != 0 ] || fail "main merged after jq failed in the handover"
+  # The hold itself cannot be written: nothing else is.
+  case_dir=$(cut_build fail-hold gap)
+  fail_hold_writes "$case_dir"
+  out=$(cut_handover "$case_dir" 2>&1) && fail "a handover whose hold could not be written succeeded: $out"
+  assert_contains "$out" 'could not be written; nothing was handed over' "the refusal says the hold failed"
+  assert_absent "$case_dir/home/data/task-x1/review-1.md" "a handover with no hold wrote a checklist"
+  assert_absent "$case_dir/home/data/task-x1/standing.jsonl" "a handover with no hold recorded gaps"
+  pass "a write that fails leaves the hold, publishes no round, and fails the command"
+}
+
+# Row 5-F1.3 (PR 129, cf4ae189).
+test_hold_is_the_first_write() {
+  local case_dir before
+  case_dir=$(cut_build first-write gap)
+  before=$(cd "$case_dir" && find home -type f -print0 | LC_ALL=C sort -z | xargs -0 cksum)
+  cut_run "$case_dir" 1
+  [ "$cut_rc" != 0 ] && [ "$cut_count" = 1 ] || fail "the handover was not cut after its first write ($cut_rc, $cut_count)"
+  assert_grep 'hold=round:1' "$case_dir/state/task-x1.fix-check" "the first write is the hold"
+  assert_equals "$before" "$(cd "$case_dir" && find home -type f -print0 | LC_ALL=C sort -z | xargs -0 cksum)" "nothing but the hold was written first"
+  main_merge "$case_dir"; [ "$mrc" != 0 ] || fail "main merged after the handover's first write"
+  pass "the hold is the handover's first write: cut there, main's merge refuses and no findings record exists"
+}
+
+# Row 6-1a (PR 135, 90914767).
+test_rerun_keeps_every_open_finding() {
+  local case_dir
+  case_dir=$(cut_build rerun-gap gap)
+  cut_sweep "$case_dir" check_gap > "$case_dir.sweep" || fail "the sweep failed"
+  tail -n 1 "$case_dir.sweep" | grep -q '^sweep complete:' || fail "the sweep stopped partway"
+  pass "a rerun after any cut, the gaps step included, publishes the round with the gap's finding still open and tells the builder once"
+}
+
+# Row 6-1b (PR 135, 90914767).
+test_session_close_counts_once() {
+  local case_dir out
+  case_dir=$(cut_build close-once run)
+  cut_sweep "$case_dir" check_run > "$case_dir.sweep" || fail "the sweep failed"
+  tail -n 1 "$case_dir.sweep" | grep -q '^sweep complete:' || fail "the sweep stopped partway"
+  # Two different closes for one session id are Blocked.
+  case_dir=$(cut_build close-two run)
+  printf '%s\n' '{"session":3,"phase":"build","started":100,"ended":200,"ended_by":"idle","tip":"","passed":[]}' > "$case_dir/home/data/task-x1/sessions.jsonl"
+  out=$(cut_handover "$case_dir" 2>&1) && fail "a second, different close of session 3 was taken: $out"
+  assert_contains "$out" 'session 3 of task-x1 already has a different close recorded' "the refusal names both closes"
+  assert_equals 1 "$(grep -c . "$case_dir/home/data/task-x1/sessions.jsonl")" "no second row was written"
+  assert_grep 'round:1' "$case_dir/state/task-x1.fix-check" "the round stays held"
+  ours_merge "$case_dir"; [ "$orc" != 0 ] || fail "this version merged with two closes for one session"
+  pass "each session is closed once in sessions.jsonl and counted once through every cut; two different closes for one id are Blocked"
+}
+
+# Row unknown-1 (test_round_two_fix_check read "running" for "pass").
+test_fix_check_wait_outlasts_a_slow_check() {
+  local case_dir i old='' state pid
+  case_dir=$(fix_case slow-check conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  touch "$case_dir/answers/1.hold"
+  fix_runner "$case_dir" fix-check task-x1 > "$case_dir/check.out" 2>&1 &
+  pid=$!
+  for ((i = 0; i < 200; i++)); do [ -e "$case_dir/answers/1.ready" ] && break; sleep 0.05; done
+  # The old wait: 100 looks 0.1 seconds apart, then whatever the record says.
+  for ((i = 0; i < 100; i++)); do
+    old=$(sed -n 's/^state=//p' "$case_dir/state/task-x1.fix-check" | head -n 1)
+    case "$old" in queued | running) sleep 0.1 ;; *) break ;; esac
+  done
+  ( sleep 5; rm -f "$case_dir/answers/1.hold" ) &
+  # The wait now: the check's own process, within the check's own time limit.
+  fm_wait_check_end "$case_dir" "$pid" 900
+  state=$(sed -n 's/^state=//p' "$case_dir/state/task-x1.fix-check" | head -n 1)
+  assert_equals running "$old" "a check slower than ten seconds is still running when the old wait gives up"
+  assert_equals pass "$state" "the wait reads the check's final state"
+  pass "a fix check slower than the old ten-second wait is waited for to its end"
+}
+
+# fm_wait_check_end <case_dir> <pid> <limit>: wait for a fix check's own
+# process to end, at most <limit> seconds (the check's time limit), then
+# for its record to leave queued and running.
+fm_wait_check_end() {
+  local i
+  for ((i = 0; i < $3 * 10; i++)); do kill -0 "$2" 2>/dev/null || break; sleep 0.1; done
+  wait "$2" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do
+    case "$(sed -n 's/^state=//p' "$1/state/task-x1.fix-check" | head -n 1)" in queued | running) sleep 0.1 ;; *) return 0 ;; esac
+  done
+}
+
+# Row unknown-2 (the interruption test's log stopped with no RESULT line).
+test_cut_sweep_reports_every_cut() {
+  local case_dir n k
+  case_dir=$(cut_build report clean)
+  cut_sweep "$case_dir" check_clean > "$case_dir.sweep" || fail "the sweep failed"
+  n=$(sed -n 's/^sweep complete: \([0-9]*\) cuts$/\1/p' "$case_dir.sweep")
+  [ -n "$n" ] || fail "the sweep's last line is missing: $(tail -n 3 "$case_dir.sweep")"
+  for ((k = 1; k < n; k++)); do grep -qx "cuts: $k of $n" "$case_dir.sweep" || fail "the sweep did not report cut $k of $n"; done
+  kill -0 $$ || fail "a cut reached the test's own process"
+  pass "the cut sweep reports every cut and its last line, and no cut reaches the test"
+}
+
 # FM_REVIEW_PROOF_ONLY=<test name> runs that one case.
 for proof_test in test_review_is_linked_before_it_starts test_one_started_and_findings_per_attempt \
   test_unproven_links_block_only_their_build test_one_list_per_round test_partial_critical_is_checked \
   test_corrections_checked_once_per_head test_two_failures_escalate_once test_stops_levels_and_gates_kept \
-  test_merge_shows_fixed_accepted_or_blocked; do
+  test_merge_shows_fixed_accepted_or_blocked test_hold_before_launch_and_no_pass_before_judging \
+  test_last_write_needs_the_checked_round test_no_pr_address_no_handover test_failed_write_keeps_the_hold \
+  test_hold_is_the_first_write test_rerun_keeps_every_open_finding test_session_close_counts_once \
+  test_fix_check_wait_outlasts_a_slow_check test_cut_sweep_reports_every_cut test_handover_cut_after_every_write; do
   [ -z "${FM_REVIEW_PROOF_ONLY:-}" ] || [ "$proof_test" = "$FM_REVIEW_PROOF_ONLY" ] || continue
   "$proof_test"
 done

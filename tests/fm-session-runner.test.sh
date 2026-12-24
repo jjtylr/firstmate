@@ -1343,9 +1343,12 @@ EOF
 chmod +x "$FIX_GH_BIN/gh"
 
 fix_state() { fm_fix_check_get "$STATE" w1 state; }
+# wait_fix_state <state>: wait for the detached check to end, within the
+# check's own time limit (900 seconds), not a fixed ten seconds: a slow host
+# once read "running" for a check that then passed.
 wait_fix_state() {  # <state>
   local i current
-  for ((i=0; i<100; i++)); do
+  for ((i=0; i<9000; i++)); do
     current=$(fix_state)
     case "$current" in queued | running) sleep 0.1 ;; *) break ;; esac
   done

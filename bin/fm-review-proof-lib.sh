@@ -63,6 +63,27 @@
 #   An attempt is the reviewer task id and its launch, `<task>.<spawn gen>`;
 #   a fix check's is `<builder>-fc<n>`, n its prompt number.
 #
+# ONE ROUND RECORD PER HANDOVER (item 4 of ripplez #1249).
+#   data/<builder>/round-<n>  kind=round. Everything one review round's
+#       handover handed over, published once by its handover
+#       (bin/fm-session-runner-lib.sh fm_session_runner_review) after every
+#       other write but the last: {v, kind, task, round, pr, head (the branch
+#       tip the corrections start from), links (the review attempts handed
+#       over in it), findings: [{id, text, sha256 of the text, critical,
+#       partial, state: open}], filed (the findings filed as bug issues),
+#       gaps: [{item, text, entry, state}] (each quick-check gap that became a
+#       finding, its resolution kept here and only mirrored into the standing
+#       record by the last write), sessions: [{id, ended_by, tip}] (the
+#       session the handover closed, once per id), checklist
+#       (review-<n>.md, itself written once), checklist_sha256, require (the
+#       fix check it asks for, or null), message}.
+#   The handover's first write is the hold round:<n> (HOLDS) and its last
+#   lifts it, only once round-<n> reads clean (fm_review_round_read); a
+#   rerun resumes a held round and never rebuilds a published one. The merge
+#   check (fm_review_rounds_verdict) blocks while round:<n> stands, naming
+#   whether round-<n> is published, and blocks every round record that does
+#   not read clean.
+#
 # PROVEN (fm_review_link_resolve). The builder is the one ship task in this
 #   home whose record's branch= is the pull request's head branch and whose
 #   project's origin is the pull request's repository, read from the forge
@@ -83,7 +104,8 @@
 #   pass. A hold writes required=1, state=error and reason=<why> there, keeps
 #   the record's own values as held_required=, held_state= and held_reason=,
 #   and adds a token to hold= (`link:<attempt>` while a review has not been
-#   handed over, `verdict` while the merge check finds the links unproven).
+#   handed over, `round:<n>` while a review round's handover is under way,
+#   `verdict` while the merge check finds the links unproven).
 #   Lifting removes one token; the last one restores the held values. While
 #   hold= stands, bin/fm-fix-check-lib.sh reads and writes those three keys
 #   through held_*, so a real check keeps working. This version never takes
@@ -241,7 +263,10 @@ _fm_rp_hold_drop() {  # <file> <token>
     _fm_rp_kv_write "$file" "hold=$left"
   else
     _fm_rp_kv_write "$file" "required=$(_fm_rp_kv "$file" held_required)" "state=$(_fm_rp_kv "$file" held_state)" \
-      "reason=$(_fm_rp_kv "$file" held_reason)" '!hold' '!held_required' '!held_state' '!held_reason'
+      "reason=$(_fm_rp_kv "$file" held_reason)" '!hold' '!held_required' '!held_state' '!held_reason' || return 1
+    # A record the hold created, with nothing of its own, goes again: the
+    # version before reads that file as round two's check.
+    grep -qv '=$' "$file" 2>/dev/null || rm -f "$file"
   fi
 }
 
@@ -735,6 +760,65 @@ fm_review_recover() {
   done
 }
 
+# fm_review_round_read <data> <builder> <round> <pr-url>: read round-<round>
+# once and check it: its sum, kind, task, round and pull request, its
+# checklist's bytes against checklist_sha256, and each review it lists handed
+# over in that round. Sets FM_PROOF_BODY; fails with FM_PROOF_WHY naming what
+# differs.
+fm_review_round_read() {
+  local data=$1 b=$2 round=$3 url=$4 f=$1/$2/round-$3 body v a fb
+  fm_proof_read "$f" || { FM_PROOF_WHY="review round $round of $b is not recorded cleanly: $FM_PROOF_WHY"; return 1; }
+  body=$FM_PROOF_BODY
+  for v in "kind round" "task $b" "round $round"; do
+    [ "$(_fm_rp_get "$body" ".${v%% *}")" = "${v#* }" ] \
+      || { FM_PROOF_WHY="$f names ${v%% *} $(_fm_rp_get "$body" ".${v%% *}" | grep . || printf '(none)'), not ${v#* }"; return 1; }
+  done
+  if [ -n "$url" ] && [ "$(_fm_rp_get "$body" .pr)" != "$url" ]; then
+    FM_PROOF_WHY="$f names the pull request $(_fm_rp_get "$body" .pr | grep . || printf '(none)'), not $url"
+    return 1
+  fi
+  v=$(_fm_rp_sha256 < "$data/$b/$(_fm_rp_get "$body" .checklist)" 2>/dev/null) || v=
+  if [ "$v" != "$(_fm_rp_get "$body" .checklist_sha256)" ]; then
+    FM_PROOF_WHY="$f says its checklist's sum is $(_fm_rp_get "$body" .checklist_sha256), but data/$b/$(_fm_rp_get "$body" .checklist) sums to ${v:-(unreadable)}"
+    return 1
+  fi
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    fm_proof_read "$data/$b/findings-$a" || { FM_PROOF_WHY="$f lists review $a, whose findings record does not read: $FM_PROOF_WHY"; return 1; }
+    fb=$FM_PROOF_BODY
+    [ "$(_fm_rp_get "$fb" .round)" = "$round" ] \
+      || { FM_PROOF_WHY="$f lists review $a, whose findings record is of round $(_fm_rp_get "$fb" .round), not $round"; return 1; }
+  done < <(jq -r '.links[]? // empty' <<< "$body")
+  FM_PROOF_BODY=$body
+}
+
+# fm_review_rounds_verdict <state> <data> <builder> <pr-url>: one line per
+# review round that is not proven handed over, `round-<n>\tBlocked\t<why>`,
+# then `ROUNDS: clear` or `ROUNDS: blocked`.
+fm_review_rounds_verdict() {
+  local state=$1 data=$2 b=$3 url=$4 t n f blocked=0
+  for t in $(fm_review_holds "$state" "$b"); do
+    case "$t" in round:*) ;; *) continue ;; esac
+    n=${t#round:}
+    blocked=1
+    if [ -e "$data/$b/round-$n" ]; then
+      printf 'round-%s\tBlocked\tthe handover of review round %s published its record but did not make its last write; run bin/fm-session-runner.sh review %s again to finish it\n' "$n" "$n" "$b"
+    else
+      printf 'round-%s\tBlocked\tthe handover of review round %s did not finish: data/%s/round-%s is missing; run bin/fm-session-runner.sh review %s again (with the same findings) to finish it\n' "$n" "$n" "$b" "$n" "$b"
+    fi
+  done
+  for f in "$data/$b"/round-*; do
+    [ -f "$f" ] || continue
+    n=${f##*/round-}
+    case "$n" in '' | *[!0-9]*) continue ;; esac
+    fm_review_round_read "$data" "$b" "$n" "$url" && continue
+    blocked=1
+    printf 'round-%s\tBlocked\t%s\n' "$n" "$FM_PROOF_WHY"
+  done
+  if [ "$blocked" = 1 ]; then printf 'ROUNDS: blocked\n'; return 1; fi
+  printf 'ROUNDS: clear\n'
+}
+
 # fm_review_links_verdict <state> <data> <builder> <pr-url>: the merge check of
 # the links (see THE MERGE CHECK). Exit 0 when clear, 1 when blocked.
 fm_review_links_verdict() {
@@ -822,7 +906,19 @@ fm_review_links_verdict() {
 # blocked review attempt, and fails. On clear, lifts the link holds whose
 # findings are in and `verdict`.
 fm_review_merge_gate() {
-  local config=$1 state=$2 data=$3 b=$4 url=$5 head=${6:-} out rc frc fout t attempt status why
+  local config=$1 state=$2 data=$3 b=$4 url=$5 head=${6:-} out rc frc fout t attempt status why rout rrc
+  # A review round whose handover did not finish, or whose record does not
+  # read clean, blocks first (ONE ROUND RECORD PER HANDOVER).
+  rout=$(fm_review_rounds_verdict "$state" "$data" "$b" "$url") && rrc=0 || rrc=$?
+  if [ "$rrc" != 0 ]; then
+    printf '%s\n' "$rout"
+    while IFS=$'\t' read -r attempt status why; do
+      [ "$status" = Blocked ] || continue
+      fm_review_tell_once "$config" "$state" "$data" "$b" "reviewproof-$b-$attempt" \
+        "The pull request $url of $b cannot merge: $attempt is Blocked ($why). Evidence: data/$b/ in firstmate's home."
+    done <<< "$rout"
+    return 1
+  fi
   out=$(fm_review_links_verdict "$state" "$data" "$b" "$url") && rc=0 || rc=$?
   printf '%s\n' "$out"
   fout=$(fm_review_findings_verdict "$state" "$data" "$b" "$url" "${head:--}") && frc=0 || frc=$?
