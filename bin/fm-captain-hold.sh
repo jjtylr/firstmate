@@ -1679,7 +1679,7 @@ row_has_hold() {  # <show-output>
 # Who holds the shown row, as one word (the header lists the words).
 holder_of() {  # <show-output>
   local kind record reason
-  if [ "$(show_field "$1" state)" = done ]; then printf 'closed'; return 0; fi
+  if [ "$(show_field "$1" state)" = "done" ]; then printf 'closed'; return 0; fi
   if ! row_has_hold "$1"; then printf 'free'; return 0; fi
   record=$(check_record_of "$1")
   if [ -n "$record" ]; then
@@ -1727,9 +1727,9 @@ command_check_hold() {  # <task-id> <occurrence> --reason <text>
   acquire_task_control_lock "$id"
   require_tasks_axi
   task_show_or_fail "$id" "task $id is absent from this home's configured backlog (data directory $DATA)"
-  if [ "$(show_field "$show" state)" = done ] || row_has_hold "$show"; then
+  if [ "$(show_field "$show" state)" = "done" ] || row_has_hold "$show"; then
     record=$(check_record_of "$show")
-    if [ "$(show_field "$show" state)" != done ] && [ -n "$record" ] \
+    if [ "$(show_field "$show" state)" != "done" ] && [ -n "$record" ] \
       && [ "$(printf '%s' "$record" | jq -r '.holds[0].occurrence')" = "$occurrence" ]; then
       printf 'duplicate %s\n' "$id"
       return 0
@@ -1757,12 +1757,12 @@ command_check_release() {  # <task-id> <occurrence>
   acquire_task_control_lock "$id"
   require_tasks_axi
   task_show_or_fail "$id" "task $id is absent from this home's configured backlog (data directory $DATA)"
-  if [ "$(show_field "$show" state)" != done ] && ! row_has_hold "$show"; then
+  if [ "$(show_field "$show" state)" != "done" ] && ! row_has_hold "$show"; then
     printf 'free %s\n' "$id"
     exit 3
   fi
   record=$(check_record_of "$show")
-  if [ "$(show_field "$show" state)" = done ] || [ -z "$record" ] \
+  if [ "$(show_field "$show" state)" = "done" ] || [ -z "$record" ] \
     || [ -n "$(show_field_value "$show" hold_until)" ] \
     || ! printf '%s' "$record" | jq -e --arg o "$occurrence" \
       '(.holds | length) == 1 and .holds[0].occurrence == $o' >/dev/null; then

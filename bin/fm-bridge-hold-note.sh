@@ -141,8 +141,9 @@ else
       [[ $first =~ ^hold\ ${SPEC_RE}\ auto\ ([A-Za-z0-9._:-]{1,64})\ ([^[:space:]].*)$ ]] \
         || refuse "an automatic Hold is: hold <owner>/<repo>#<N> auto <occurrence> <reason>"
       occ=${BASH_REMATCH[3]} check_reason=${BASH_REMATCH[4]}
-      [ "${#check_reason}" -le 200 ] && ! [[ $check_reason =~ [[:cntrl:]] ]] \
-        || refuse "an automatic Hold's reason is 1-200 characters with no control character"
+      if [ "${#check_reason}" -gt 200 ] || [[ $check_reason =~ [[:cntrl:]] ]]; then
+        refuse "an automatic Hold's reason is 1-200 characters with no control character"
+      fi
     else
       [[ $first =~ ^resume\ ${SPEC_RE}\ if-only\ ([A-Za-z0-9._:-]{1,64})$ ]] \
         || refuse "the lead's Resume is: resume <owner>/<repo>#<N> if-only <occurrence>"
@@ -379,8 +380,10 @@ if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
 fi
 record_applied() {  # [<verb and outcome>]
   if [ -n "$mid" ]; then
-    mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$mid" "$spec" "${1:-$verb}" >> "$APPLIED" \
-      || { echo "fm-bridge-hold-note: could not record message $mid as applied" >&2; return 1; }
+    if ! { mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$mid" "$spec" "${1:-$verb}" >> "$APPLIED"; }; then
+      echo "fm-bridge-hold-note: could not record message $mid as applied" >&2
+      return 1
+    fi
   fi
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
 }
@@ -390,8 +393,10 @@ occurrence_recorded() {  # <held|lifted|any>
 }
 record_occurrence() {  # <held|lifted>
   ! occurrence_recorded "$1" || return 0
-  mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$occ" "$spec" "$1" >> "$OCCURRENCES" \
-    || { echo "fm-bridge-hold-note: could not record occurrence $occ" >&2; return 1; }
+  if ! { mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$occ" "$spec" "$1" >> "$OCCURRENCES"; }; then
+    echo "fm-bridge-hold-note: could not record occurrence $occ" >&2
+    return 1
+  fi
 }
 stop_marker() {  # <id>: a running build worker stops at its turn end (the session-runner pass)
   [ ! -f "$STATE/$1.meta" ] || [ "$(sed -n 's/^kind=//p' "$STATE/$1.meta" | head -n 1)" != ship ] \

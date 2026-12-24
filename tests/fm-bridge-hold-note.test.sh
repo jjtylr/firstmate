@@ -312,7 +312,7 @@ test_a_vendor_hold_survives_holds_retries_and_resumes() {
   add_spec_item "$home" p1 "$SPEC1"
   add_spec_item "$home" p2 "$SPEC1"
   bridge_note "$home" 30 "hold $SPEC1 auto chk-30 check failed" >/dev/null || fail "automatic Hold failed"
-  is_held "$home" p1 && is_held "$home" p2 || fail "the automatic Hold did not hold both items"
+  { is_held "$home" p1 && is_held "$home" p2; } || fail "the automatic Hold did not hold both items"
   bridge_note "$home" 60 "resume $SPEC1 if-only chk-30" >/dev/null || fail "the lead's Resume failed"
   is_held "$home" p2 && fail "the lead's Resume left p2 held"
   tasks_in "$home" hold p2 --reason "waiting on the vendor" --kind external >/dev/null || fail "vendor hold failed"
