@@ -311,6 +311,9 @@
 #   it) and keeps holding it through metadata publication; a verdict that does
 #   not admit prints `deferred:` and exits 75 with the task exactly as queued,
 #   and an unreadable declaration refuses with exit 1.
+#   A fresh ship or scout the lane gate turns away is saved in this home's start
+#   queue, and the watcher runs the same command once there is room
+#   (bin/fm-start-queue.sh owns the queue; FM_START_QUEUE_RUN marks its runs).
 #   Review turns: with config/review-turns on in the local root home, a fresh
 #   review the lane gate turns away is recorded as waiting, and a later fresh
 #   ship or scout the gate admits yields the opening to the oldest eligible
@@ -905,6 +908,10 @@ esac
 
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
+# This command as given, which a refusal for room saves (bin/fm-start-queue.sh).
+SPAWN_ARGV=("$@") SPAWN_CWD=$PWD SPAWN_QUEUED_AT=
+SPAWN_QUEUE_RUN=${FM_START_QUEUE_RUN:-}
+unset FM_START_QUEUE_RUN
 
 BUILDER_PROBE=
 if [ "${1:-}" = --builder-probe ]; then
@@ -2694,6 +2701,14 @@ if [ "$RELAUNCH" -eq 0 ]; then
   if [ -z "$BUILDER_PROBE" ]; then
     spawn_refuse_if_away_spend_cap
     spawn_require_relocated_queued_work
+    # A dispatch by hand of a build that waits for room goes on in its place.
+    if [ -z "$SPAWN_QUEUE_RUN" ] && compgen -G "$STATE/start-queue/*@$ID.*" >/dev/null; then
+      SPAWN_QUEUED_AT=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-start-queue.sh" take "$ID") || {
+        echo "deferred: the start queue is starting task $ID right now, so this dispatch starts nothing" >&2
+        exit 75
+      }
+      [ -z "$SPAWN_QUEUED_AT" ] || echo "note: task $ID was already waiting for room and would have started by itself; this dispatch takes its place" >&2
+    fi
   fi
 fi
 if [ "$KIND" = secondmate ]; then
@@ -4977,6 +4992,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
         fm_review_turn_after_yield "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID"
         echo "deferred: review $FM_REVIEW_TURN_TASK waited for machine capacity and holds the next opening until $(fm_review_turn_iso "$FM_REVIEW_TURN_ENDS"); task $ID was not launched and its backlog item stays queued - a check: review-turn-retry $ID notification asks for it again once that turn ends" >&2
         spawn_ledger_capacity_wait reviewer "$FM_REVIEW_TURN_TASK"
+        [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'room\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
         if [ "${FM_REVIEW_TURN_GRANTED:-0}" = 1 ] && [ -e "$FM_REVIEW_TURN_HOME/config/fleet-ledger" ]; then
           FM_HOME=$FM_REVIEW_TURN_HOME FM_STATE_OVERRIDE="$FM_REVIEW_TURN_HOME/state" FM_CONFIG_OVERRIDE="$FM_REVIEW_TURN_HOME/config" \
             "$SCRIPT_DIR/fm-fleet-ledger.sh" waiting "$FM_REVIEW_TURN_TASK" fm:capacity firstmate --origin "$ID" >/dev/null 2>&1 || true
@@ -4988,7 +5004,14 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       if [ "$SPAWN_RT_ON" = 1 ] && [ -n "$SPAWN_RT_REVIEW_OF" ] && fm_review_turn_pressure "$SPAWN_LANE_ERR"; then
         fm_review_turn_note_wait "$SPAWN_LANE_ROOT" "$SPAWN_RT_HOME" "$ID" "$SPAWN_RT_REVIEW_OF" "$SPAWN_RT_NOW" || true
       fi
-      echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
+      [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'room\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
+      if [ -z "$SPAWN_QUEUE_RUN" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } &&
+        FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+          "$SCRIPT_DIR/fm-start-queue.sh" add "$ID" "$SPAWN_QUEUED_AT" "$SPAWN_CWD" "${SPAWN_ARGV[@]}"; then
+        echo "deferred: task $ID was not launched and its backlog item stays queued - it now waits for room and starts by itself, so do not dispatch it again (bin/fm-start-queue.sh cancel $ID takes it out)" >&2
+      else
+        echo "deferred: task $ID was not launched and its backlog item stays queued - dispatch it again once this machine's lane capacity admits another lane" >&2
+      fi
       spawn_ledger_capacity_wait
       exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
       ;;
