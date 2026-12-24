@@ -11,7 +11,7 @@ Each binds "the rule at every step".
 | Step | Path on main | Writes on main | Under option A |
 | --- | --- | --- | --- |
 | automatic Hold | none (new) | - | `fm-captain-hold.sh check-hold`: one locked read, one `tasks-axi hold` write |
-| plain Hold | handler `hold`: `captain_open` read outside the lock, then `fm-captain-hold.sh hold` | stamp body, `hold-on.json`, `tasks-axi hold` | `fm-captain-hold.sh hold --beside-check`: the free/held decision moves inside the lock; free keeps main's writes; a check-only hold gets Josh's mark in one `tasks-axi hold` write; any other hold is left as it is |
+| plain Hold | handler `hold`: `captain_open` read outside the lock, then `fm-captain-hold.sh hold` | stamp body, `hold-on.json`, `tasks-axi hold` | `fm-captain-hold.sh hold --beside-check`: the free/held decision moves inside the lock; free keeps main's writes; a check-only hold gets the captain's mark in one `tasks-axi hold` write; any other hold is left as it is |
 | plain Resume | handler `resume`: `captain_open` read, then `answer --release` | resolution body, `tasks-axi unhold` | unchanged (main); `answer` already re-reads under the lock and writes nothing when the item is no longer a captain hold |
 | Park | `move_park`: `tagged`, `captain_open` reads outside the lock, then `hold` | as plain Hold | `hold --if-free`: the decision moves inside the lock; any hold found is left as it is and the park is made without a hold, as main does for a captain hold |
 | Unpark | `move_unpark`: `answer --release --if-tagged` | as plain Resume | unchanged, except a release check's record never carries a Park tag (`hold_reason_has` ignores it) |
@@ -44,14 +44,14 @@ The body stamp and `hold-on.json` that main's plain Hold writes are display side
 
 Test: `test_auto_hold_holds_a_free_spec_and_shows_across_a_restart`, `test_auto_hold_leaves_every_other_hold_exactly_as_it_was`, `test_delayed_duplicate_auto_hold_after_the_leads_resume_changes_nothing`, `test_malformed_or_multiline_auto_notes_are_refused` (tests/fm-bridge-hold-note.test.sh).
 
-### 2. Josh's own presses stay as today, and his Hold is his own mark
+### 2. The captain's own presses stay as today, and the captain's Hold is the captain's own mark
 
-- Plain Hold goes through `fm-captain-hold.sh hold --beside-check`: inside the task lock, a free item is held exactly as main holds it; an item whose only holds are a release check's gets Josh's mark added to the same record, beside the check's, in one `tasks-axi hold`; any other hold (captain, decision, Park, external, vendor) is left as it is.
+- Plain Hold goes through `fm-captain-hold.sh hold --beside-check`: inside the task lock, a free item is held exactly as main holds it; an item whose only holds are a release check's gets the captain's mark added to the same record, beside the check's, in one `tasks-axi hold`; any other hold (captain, decision, Park, external, vendor) is left as it is.
   Reason: main read `captain_open` outside the lock and then held unconditionally, which could replace a hold placed in between; and main replaced a non-captain hold, which the rule forbids.
 - Plain Resume, Park and Unpark keep main's paths; Park's hold uses `hold --if-free` so it too decides inside the lock.
 - No `resume ... if-auto` path; a Resume with any word after the spec other than a valid `if-only <id>`, or with more than one line, is refused.
 
-Test: `test_josh_hold_after_the_check_is_his_own_mark`, `test_plain_presses_behave_as_on_main` (tests/fm-bridge-hold-note.test.sh), the existing Park and Unpark cases (tests/fm-bridge-move-note.test.sh).
+Test: `test_auto_hold_holds_a_free_spec_and_shows_across_a_restart` (second half), `test_plain_presses_behave_as_on_main`, `test_captain_hold_leaves_a_hold_it_did_not_place` (tests/fm-bridge-hold-note.test.sh), the existing Park and Unpark cases (tests/fm-bridge-move-note.test.sh).
 
 ### 3. The lead's Resume lifts only the check's own hold
 
@@ -64,16 +64,16 @@ Test: `test_leads_resume_lifts_only_the_checks_own_hold`, `test_a_same_reason_ho
 ## Done when
 
 - [x] 1. An automatic Hold holds and never takes over
-- [x] 2. Josh's own presses stay as today
+- [x] 2. The captain's own presses stay as today
 - [x] 3. The lead's Resume lifts only the check's own hold
 
 ## Notes
 
-- Items 1-3 pass together (they share the hold record and the handler): all ten new cases pass at 53d25203 on Stojack, bash 5.3.20, and ShellCheck 0.11.0 is clean on the five changed scripts. Last good commit: 53d25203.
+- Items 1-3 pass together (they share the hold record and the handler): all ten new cases pass at 53d25203 on the test host, bash 5.3.20, and ShellCheck 0.11.0 is clean on the five changed scripts. Last good commit: 53d25203.
 
-- Tests run only on Stojack (bash 5.3), never on this Mac.
+- Tests run only on a separate test host (bash 5.3), never on the building machine.
 - Commits: plan b66c5728; proof tests 88b3cbff (fail first on main); implementation 6897e031; kill-proof tidy af6c5662.
-- Tried and dropped: the first baseline run copied the working tree after `bin/` edits had begun, so it mixed old and new code; it is discarded. The baseline now runs from a separate untracked copy of main's tree (`zz-baseline-main`, removed before the pull request), in the same Stojack job as the branch run.
+- Tried and dropped: the first baseline run copied the working tree after `bin/` edits had begun, so it mixed old and new code; it is discarded. A second attempt from a separate untracked copy of main's tree was stopped by the order below after its first case.
 - Decision: the release check's hold uses kind `captain`, so the version before reads it as a captain hold its plain Resume lifts.
 - Decision: the lead's Resume writes no captain answer and is not held back by the away posture: it can only lift a hold no person placed.
 - Decision: automatic notes are recorded in `ids` with main's first two fields, and the plain order fence skips them, so they never suppress a plain note.
