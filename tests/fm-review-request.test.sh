@@ -426,8 +426,11 @@ test_item1_one_readiness_on_every_path() {
 # its repository has no route, or the review is not required - whatever a
 # message says.
 test_item1_refused_outside_route_or_need() {
-  local k_mate k_repo k_need err
+  local k_mate k_repo k_need k_ok k err
   rr_world outside
+  { printf 'deliver on\n'; rr_route_line
+    printf 'route requester=req reviewer=rev repo=github.com/acme/gadgets review=%s guard=%s login=%s\n' "$RR_KIND" "$RR_GUARD" "$RR_LOGIN"
+  } > "$MAIN/config/review-route"
   # Another mate's task.
   mkdir -p "$W/other/state"
   printf -- '- other - builds tools (home: %s; scope: tools; projects: widgets; added 2026-01-01)\n' "$W/other" >> "$MAIN/data/secondmates.md"
@@ -438,23 +441,29 @@ test_item1_refused_outside_route_or_need() {
   # A requesting-mate task in a repository the file does not name.
   ( RR_REPO=github.com/acme/gizmos; rr_protect; rr_task z1 32 "$H1" )
   k_repo=$(rr_test_key 32 "$H1" github.com/acme/gizmos)
-  # A requesting-mate task whose base branch does not require the guard.
-  rr_task n1 33 "$H2" "working [at=1700000100]: this needs the required review, please review"
-  k_need=$(rr_test_key 33 "$H2")
-  rr_protect build
-  # A message claiming each needs the review.
+  # A requesting-mate task in a routed repository whose base branch does not
+  # require the guard.
+  ( RR_REPO=github.com/acme/gadgets; rr_protect build; rr_task n1 33 "$H2" "working [at=1700000100]: this needs the required review, please review" )
+  k_need=$(rr_test_key 33 "$H2" github.com/acme/gadgets)
+  # The control: a ready task inside the route that needs the review.
+  rr_task c1 34 "$H2"
+  k_ok=$(rr_test_key 34 "$H2")
+  # A message claiming each refused one needs the review.
   for k in "$k_mate" "$k_repo" "$k_need"; do
     rr_env bash "$RR_CODE/bin/fm-send.sh" rev --fire-and-forget "$(rr_sha "msg$k" | cut -c1-16)" "Review request: $k needs the required review" >/dev/null 2>&1
   done
   rr_scan
   rr_scan
+  rr_is_open "$k_ok" || fail "item 1: the control task inside the route should have a request"
+  rr_rev claim "$k_ok" c1 >/dev/null || fail "item 1: the control request should be claimable"
   for k in "$k_mate" "$k_repo" "$k_need"; do
     [ ! -e "$(rr_record "$k")" ] || fail "item 1: $k is outside the route or its need and must make no request"
     err=$(rr_rev claim "$k" j1 2>&1) && fail "item 1: a message alone must not make $k claimable"
+    assert_contains "$err" "refused" "item 1: the claim of $k is refused, not missing"
     err=$(rr_admit j1 "$(rr_dead_pid)" --key "$k" 2>&1) && fail "item 1: a message alone must not start a reviewer for $k"
+    assert_contains "$err" "refused" "item 1: the start for $k is refused, not missing"
   done
-  assert_equals 0 "$(rr_receipts "$k_need")" "item 1: no reviewer start is recorded"
-  pass "item 1: another mate's task, an unrouted repository and a review that is not required make no request"
+  pass "item 1: another mate's task, an unrouted repository and a review that is not required make no request, beside a routed one that does"
 }
 
 # --- item 2: claim, start, verdict and the shared view ------------------------
