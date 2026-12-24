@@ -143,6 +143,13 @@
 # cannot be read exits 1, since nothing proves it does not), and is otherwise
 # --admit; bin/fm-spawn.sh owns where it runs.
 #
+# A review's start. bin/fm-spawn.sh and bin/fm-start-queue.sh run --spawn-gate
+# with FM_CAPACITY_REVIEW=1 for a scout whose brief names what it reviews.
+# Then, in a fixed-cap home, the processor checks hold nothing back: cpu,
+# load (max-load1) and cpu-idle (min-cpu-idle, a missing reading included,
+# which then starts no sampler). Memory, disk, the lane count, pressure,
+# reserve and battery still hold it. Auto mode is unchanged.
+#
 # Auto mode. A first line of `auto` replaces the fixed cap with a lane budget
 # measured on every call; an integer first line keeps everything above exactly.
 # Auto-only keys: max-lanes N (the one optional ceiling, published as
@@ -584,7 +591,7 @@ if [ "$mode" = spawn_gate ] || [ "$mode" = spawn_gate_enabled ]; then
     exit 1
   fi
   [ "$gate_enabled" -eq 1 ] || exit 0
-  mode=admit
+  mode=admit review_gate=${FM_CAPACITY_REVIEW:-}
 fi
 
 # --- host probes ------------------------------------------------------------
@@ -1222,6 +1229,9 @@ auto_budget() {
 }
 
 # --- verdict ----------------------------------------------------------------
+# A review's start skips the processor checks (see "A review's start" above).
+cpu_checks=1
+[ "${review_gate:-}" != 1 ] || [ "$cap_mode" = auto ] || cpu_checks=0
 constraints=
 reasons=
 pub_reasons=
@@ -1235,7 +1245,7 @@ add_constraint() {  # <name> <reason> [published reason, default the reason]
 if [ "$basis" = probe ]; then
   # In auto mode the gates own cpu, with hysteresis, and the budget owns memory and disk.
   # min-cpu-idle replaces the load-against-cores rule with the idle reading.
-  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || [ -n "$min_cpu_idle" ] \
+  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || [ -n "$min_cpu_idle" ] || [ "$cpu_checks" = 0 ] \
     || add_constraint cpu "cpu: load $load1 on $cores cores"
   [ "$probe_mem" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint memory "memory: $mem_free_pct% free"
   [ "$probe_disk" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint disk "disk: $disk_free_mb MB free"
@@ -1262,10 +1272,10 @@ case "$level" in
     [ "$basis" != beat ] || add_constraint pressure "pressure $level${pressure_why:+: $pressure_why}" "pressure $level"
     ;;
 esac
-if [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1"; then
+if [ "$cpu_checks" = 1 ] && [ "$cap_mode" != auto ] && [ -n "$max_load1" ] && [ -n "$lim_load1" ] && ! num_lt "$lim_load1" "$max_load1"; then
   add_constraint load "load: $lim_load1 over its max-load1 $max_load1"
 fi
-if [ "$cap_mode" != auto ] && [ -n "$min_cpu_idle" ]; then
+if [ "$cpu_checks" = 1 ] && [ "$cap_mode" != auto ] && [ -n "$min_cpu_idle" ]; then
   if cpu_idle_read; then
     num_lt "$cpu_idle" "$min_cpu_idle" \
       && add_constraint cpu-idle "cpu-idle: $cpu_idle% of processors idle over ${cpu_idle_secs:-?}s, under min-cpu-idle $min_cpu_idle"

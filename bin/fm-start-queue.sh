@@ -20,23 +20,28 @@
 # names sort oldest first and a rename keeps the place. A pass claims an entry
 # by renaming it to <since>@<task>.starting.<its own pid>. Beside it,
 # state/start-queue/.line.<task> holds `key=value` lines: spec (FM_START_QUEUE_SPEC
-# at `add`, maybe empty), home, config, data and script (this file), so a pass
-# in another home can rank it and start it with this home's own code. A
+# at `add`, maybe empty), home, config, data, script (this file) and review
+# (FM_START_QUEUE_REVIEW at `add`: 1 for a review, a scout whose brief names
+# what it reviews; empty for a build; an entry saved before this key is judged
+# from its saved --scout and its brief, is_review), so a pass in another home can
+# rank it and start it with this home's own code. A
 # version without it never sees it (its names have no `@`), and its entries,
 # having none, take no part in the shared line.
 #
 # THE SHARED LINE is the waiting entries of every home on this Mac: this home,
 # the local root home and the local second mates below it
 # (fm_local_firstmate_state_dirs), each other home's entries counted only with
-# their .line file. They are ranked by one order (bin/fm-moves.sh rank): Josh's
-# Sooners, earliest first, across homes; then the Lead Advisor's list
+# their .line file. They are ranked by one order (bin/fm-moves.sh rank):
+# reviews, oldest first; then Josh's Sooners, earliest first, across homes; then the Lead Advisor's list
 # (bin/fm-advisor-order.sh read) decides between projects while each project's
 # standing order decides inside it; then the rest, longest wait first.
 #
 # A PASS holds the line lock (state/.start-line.lock in the local root home;
 # when another pass holds it, it does nothing), starts at most one build, and
 # tries at most once per published reading of room (state/lane-capacity.json,
-# against state/.start-line.tried in the root home). Just before it starts it
+# against state/.start-line.tried in the root home); a reading that admits no
+# build still lets the reviews try, since a review's gate leaves the processor
+# checks out (bin/fm-capacity.sh "A review's start"). Just before it starts it
 # reads the moves, the switch and the list again; the build's own home reads
 # its holds (`start`). A held build, or one whose hold cannot be read, is
 # passed over and goes on waiting; a hold that cannot be read is reported once.
@@ -56,7 +61,9 @@
 # when one that can start now ranks ahead of the new one, and bin/fm-spawn.sh
 # then queues the new one as refused for room. A build can start now when its
 # own home asked (`can-start`) finds it waiting, not held, and its lane gate
-# (bin/fm-capacity.sh --spawn-gate) admitting. When none ranks ahead, `ahead`
+# (bin/fm-capacity.sh --spawn-gate, as a review's start for a review)
+# admitting; FM_START_QUEUE_REVIEW=1 marks the fresh start as a review. When
+# none ranks ahead, `ahead`
 # exits 1 and prints `pick=<json>`, what the list gave this start, which
 # bin/fm-spawn.sh passes on as FM_ADVISOR_PICK.
 #
@@ -111,8 +118,8 @@ cmd_add() {
   queue_on || return 1
   mkdir -p "$Q" || return 1
   f=$Q/${since:-$(date +%s)}@$id.waiting
-  printf 'spec=%s\nhome=%s\nconfig=%s\ndata=%s\nscript=%s\n' "${FM_START_QUEUE_SPEC:-}" "$FM_HOME" "$CONFIG" "$DATA" \
-    "$SCRIPT_DIR/fm-start-queue.sh" > "$Q/.line.$id" &&
+  printf 'spec=%s\nhome=%s\nconfig=%s\ndata=%s\nscript=%s\nreview=%s\n' "${FM_START_QUEUE_SPEC:-}" "$FM_HOME" "$CONFIG" "$DATA" \
+    "$SCRIPT_DIR/fm-start-queue.sh" "${FM_START_QUEUE_REVIEW:-}" > "$Q/.line.$id" &&
     printf '%s\0' "$@" > "$Q/.$id.$$" && mv -f "$Q/.$id.$$" "$f"
 }
 
@@ -154,6 +161,17 @@ cmd_list() {
 # line_value <file> <key>
 line_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
 
+# is_review <entry> <side file> <data dir> <task>: print 1 for a review. The
+# side file's review= line decides; an entry saved before it had one is a
+# review when its saved arguments say --scout and its brief has `Review of:`.
+is_review() {
+  if grep -q '^review=' "$2" 2>/dev/null; then line_value "$2" review; return; fi
+  tr '\0' '\n' < "$1" 2>/dev/null | grep -qx -- --scout || return 0
+  # shellcheck source=bin/fm-dispatch-facts-lib.sh
+  . "$SCRIPT_DIR/fm-dispatch-facts-lib.sh"
+  ! fm_facts_read < "$3/$4/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')." || printf '1\n'
+}
+
 # The local root home's state, where the line's lock and marker live; this
 # home's own when it cannot be resolved.
 line_state() {
@@ -162,9 +180,9 @@ line_state() {
 }
 
 # candidates [<task to leave out>]: the line, one JSON object per line: key,
-# spec, since, moves, and how to start it (script, home, state, config, data).
+# spec, since, moves, review, and how to start it (script, home, state, config, data).
 candidates() {
-  local st f n id side spec script home config data
+  local st f n id side spec script home config data review
   # shellcheck source=bin/fm-secondmate-registry-lib.sh
   . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
   fm_local_firstmate_state_dirs "$STATE" 2>/dev/null || FM_LOCAL_FIRSTMATE_STATES=("$STATE")
@@ -181,9 +199,10 @@ candidates() {
         config=$(line_value "$side" config) data=$(line_value "$side" data)
         [ "${script##*/}" = fm-start-queue.sh ] && [ -x "$script" ] && [ -n "$home" ] || continue
       fi
+      review=$(is_review "$f" "$side" "$data" "$id")
       jq -cn --arg k "$st|$id" --arg s "$spec" --arg n "${n%%@*}" --arg st "$st" --arg sc "$script" \
-        --arg h "$home" --arg c "$config" --arg d "$data" \
-        '{key: $k, spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json"),
+        --arg h "$home" --arg c "$config" --arg d "$data" --arg r "$review" \
+        '{key: $k, spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json"), review: ($r == "1"),
           script: $sc, home: $h, state: $st, config: $c, data: $d}'
     done
   done
@@ -237,7 +256,7 @@ held() {
 }
 
 cmd_tick() {
-  local f rs room=$STATE/lane-capacity.json cands advisor ranked key c used
+  local f rs room=$STATE/lane-capacity.json cands advisor ranked key c used builds=1
   for f in "$Q"/*@*.starting.*; do
     [ -e "$f" ] || continue
     ! pass_lives "$f" || return 0
@@ -249,11 +268,15 @@ cmd_tick() {
   LINE_LOCK=$rs/.start-line.lock
   fm_lock_try_acquire "$LINE_LOCK" || return 0
   trap 'fm_lock_release "$LINE_LOCK" || true' EXIT
-  if [ -e "$CONFIG/lane-capacity" ]; then
-    [ "$room" -nt "$rs/.start-line.tried" ] && jq -e '.verdict.admit == true' "$room" >/dev/null 2>&1 || return 0
-  fi
   cands=$(candidates)
   [ -n "$cands" ] || return 0
+  # A reading that admits nothing still lets a review try: its own gate leaves
+  # the processor checks out (bin/fm-capacity.sh "A review's start").
+  if [ -e "$CONFIG/lane-capacity" ]; then
+    [ "$room" -nt "$rs/.start-line.tried" ] || return 0
+    jq -e '.verdict.admit == true' "$room" >/dev/null 2>&1 || builds=0
+    [ "$builds" = 1 ] || jq -e 'select(.review)' <<<"$cands" >/dev/null 2>&1 || return 0
+  fi
   touch "$rs/.start-line.tried"
   advisor=$(advisor "$cands")
   used=$(jq -c 'if .use == "list" then {used_revision: .revision, reason: null} else {used_revision: null, reason: .reason} end' <<<"$advisor")
@@ -263,6 +286,7 @@ cmd_tick() {
     [ -n "$key" ] || continue
     c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
     [ -n "$c" ] || continue
+    [ "$builds" = 1 ] || jq -e .review <<<"$c" >/dev/null || continue
     # 0: it was tried, whatever came of it. Anything else (3: held, off or no
     # longer waiting; 4: refused for room in its own home, and waiting again;
     # a home whose code has no `start`) passes the opening to the next.
@@ -314,7 +338,8 @@ cmd_ahead() {
   local cands self advisor key c
   queue_on || return 1
   cands=$(candidates "$1")
-  self=$(jq -cn --arg s "$2" --arg n "$3" --arg st "$STATE" '{key: "", spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json")}')
+  self=$(jq -cn --arg s "$2" --arg n "$3" --arg st "$STATE" --arg r "${FM_START_QUEUE_REVIEW:-}" \
+    '{key: "", spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json"), review: ($r == "1")}')
   advisor=$(advisor "${cands:+$cands$'\n'}$self")
   if [ -n "$cands" ]; then
     while IFS= read -r key; do
@@ -333,8 +358,9 @@ cmd_ahead() {
 # lane gate admits a spawn now; 1 otherwise. It changes nothing but the once-only
 # note of a hold that cannot be read.
 cmd_can_start() {
-  queue_on && find_entry "$1" waiting >/dev/null && ! held "$1" || return 1
-  "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null >/dev/null 2>&1
+  local f
+  queue_on && f=$(find_entry "$1" waiting) && ! held "$1" || return 1
+  FM_CAPACITY_REVIEW=$(is_review "$f" "$Q/.line.$1" "$DATA" "$1") "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null >/dev/null 2>&1
 }
 
 case "${1:-}:$#" in

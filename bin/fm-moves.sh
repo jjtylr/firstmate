@@ -39,8 +39,9 @@
 #       A Sooner stays received until `started`.
 #   fm-moves.sh rank <advisor-json>
 #       The shared line's order (bin/fm-start-queue.sh): one JSON object per
-#       line on stdin, {key, spec, since, moves}, each read against its own
-#       home's moves record; prints the keys first to last. Only reads.
+#       line on stdin, {key, spec, since, moves, review}, each read against its
+#       own home's moves record; prints the keys first to last, every review
+#       (review true) first, oldest first. Only reads.
 #   fm-moves.sh started <owner/repo#N>
 #       The spec's build has really started (bin/fm-spawn.sh, fresh launches):
 #       marks its open Sooners made, and reports to the Bridge once, in the
@@ -488,7 +489,9 @@ cmd_refused() {
 RANK_JQ='
   def rank($list):
     ($list | to_entries | map({key: .value, value: .key}) | from_entries) as $lpos
-    | map(. + {lpos: $lpos[.spec // ""]}) as $c
+    | map(. + {lpos: $lpos[.spec // ""]}) as $all
+    | ($all | map(select(.review == true)) | sort_by(.since, .key)) as $g0
+    | ($all | map(select(.review != true))) as $c
     | ($c | map(select(.sooner != null)) | sort_by(.sooner, .since, .key)) as $g1
     | ($c | map(select(.sooner == null and (.jpos != null or .lpos != null)))) as $g2
     | ($c | map(select(.sooner == null and .jpos == null and .lpos == null)) | sort_by(.since, .key)) as $g3
@@ -496,7 +499,7 @@ RANK_JQ='
        | map({key: .[0].project, value: sort_by(.jpos // 1e9, .lpos // 1e9, .since, .key)}) | from_entries) as $pools
     | (reduce ($g2 | sort_by(.lpos // 1e9, .since, .key) | .[].project) as $p
         ({out: [], n: {}}; .out += [$pools[$p][.n[$p] // 0]] | .n[$p] = ((.n[$p] // 0) + 1))).out as $mid
-    | ($g1 + $mid + $g3) | map(.key);
+    | ($g0 + $g1 + $mid + $g3) | map(.key);
   def sooner_of($s): [.moves[] | select(.kind == "sooner" and .state == "received" and .spec == $s)]
     | sort_by(.received_at, .seq) | first | if . == null then null else [.received_at, .seq] end;
   def jpos_of($p; $s): (.order[$p].specs // []) | index($s | sub("^.*#"; "") | tonumber);'
@@ -559,8 +562,8 @@ cmd_pick() {
 
 # rank <advisor-json>: the builds waiting for room across this Mac's homes
 # (bin/fm-start-queue.sh), one JSON object per line on stdin: {key, spec, since,
-# moves}, spec "" when the build names none and moves the path of its own
-# home's state/moves.json. Prints the keys first to last. It only reads.
+# moves, review}, spec "" when the build names none and moves the path of its own
+# home's state/moves.json. Prints the keys first to last, reviews first. It only reads.
 cmd_rank() {
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   local line spec moves list='[]' c cands='[]'
