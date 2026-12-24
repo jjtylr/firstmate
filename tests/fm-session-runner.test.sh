@@ -1190,7 +1190,7 @@ test_quick_check_gap_goes_to_the_next_session() {
   pass 'a quick-check gap goes to the next session'
 }
 
-test_review_rounds() {
+test_one_review() {
   local out rc findings=$TMP_ROOT/findings.md gh=$TMP_ROOT/gh-axi
   reset
   cat > "$gh" <<'EOF'
@@ -1212,55 +1212,49 @@ EOF
   printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
   idle_at $((T0 + 2 * HOUR))
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
-  printf '%s\n' '- critical: an interrupted upload can leave a half piece marked whole' '  when the kill lands mid-write' '- the sweep log line names the wrong bucket' > "$findings"
+  printf '%s\n' '- critical: an interrupted upload can leave a half piece marked whole' '  when the kill lands mid-write' \
+    '- the sweep log line names the wrong bucket' '- critical: resume can double-count a piece' '- the progress bar flickers' > "$findings"
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" "round 1 is taken once the build's PR is done"$'\n'"$out"
-  assert_contains "$out" 'round 1: 2 finding(s) to fix in a fresh session; 0 filed as bug issues' 'every round-one finding is fixed'
+  assert_equals 0 "$rc" "the review is taken once the build's PR is done"$'\n'"$out"
+  assert_contains "$out" 'round 1: 2 finding(s) to fix in a fresh session; 2 filed as follow-ups' 'only the critical findings go back to the builder'
   assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. critical: an interrupted upload can leave a half piece marked whole when the kill lands mid-write' \
     'as a checklist, continuation lines joined'
-  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.2. the sweep log line names the wrong bucket' 'every finding'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.2. critical: resume can double-count a piece' 'every critical one'
+  assert_not_contains "$(grep '^- \[ \]' "$DATA/w1/review-1.md")" 'flickers' 'and no other'
+  assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'the rest is one issue'
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title Follow-ups: the review of w1' "on the spec's tracker"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" $'- the sweep log line names the wrong bucket\n- the progress bar flickers\n' 'holding every one of them'
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'Area: uploads' "with the spec's Area"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" "Spec: $SPEC_URL" 'and its link'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- Filed: https://github.com/acme/widgets/issues/101 the progress bar flickers' 'the review records what it filed'
+  [ ! -e "$STATE/w1.fix-check-one" ] || fail 'a review not handed over as one for what cannot be undone asked for a fix check'
   FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR)))" 'a fresh session starts for the round'
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR)))" 'a fresh session starts for the fixes'
   assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'its note points at the findings'
   assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "on the spec's builder"
   assert_equals review "$(rec phase)" 'the run is in its review phase'
-  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [ ] R1.2. sweep log'
+  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [ ] R1.2. critical: double count'
   next_session 4 ''
   assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 300)))" 'a fix session that stops early is split like the build'
   assert_contains "$(last_call)" "Go on fixing review round 1's findings from R1.2" 'from the next open finding'
   assert_equals '["R1.1"]' "$(session_json 3 | jq -c .passed)" 'findings are counted as items'
-  progress 'R1.2' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [x] R1.2. sweep log'
-  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 5 * HOUR)) >> "$STATE/w1.status"
-  assert_equals finished "$(run_task $((T0 + 5 * HOUR + 60)))" "a fresh done line after the round's start finishes it"
-  # Round 2: critical findings are fixed, the rest filed as bugs.
-  printf '%s\n' '- critical: resume can double-count a piece' '- the progress bar flickers' > "$findings"
+  progress 'R1.2' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: half piece' '- [x] R1.2. critical: double count'
+  printf 'done [at=%s]: PR https://example.test/pr/3 (review fixed)\n' $((T0 + 5 * HOUR)) >> "$STATE/w1.status"
+  assert_equals finished "$(run_task $((T0 + 5 * HOUR + 60)))" "a fresh done line after the review's start finishes it"
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
-  assert_contains "$out" 'round 2: 1 finding(s) to fix in a fresh session; 1 filed as bug issues' 'only the critical finding is fixed'
-  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title the progress bar flickers' "the rest is filed on the spec's tracker"
-  assert_contains "$(cat "$FM_TEST_GH_CALLS")" '--label bug' 'as a bug'
-  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'Area: uploads' "with the spec's Area"
-  assert_contains "$(cat "$FM_TEST_GH_CALLS")" "Spec: $SPEC_URL" 'and its link'
-  assert_contains "$(cat "$DATA/w1/review-2.md")" '- Filed: https://github.com/acme/widgets/issues/101 the progress bar flickers' 'the round records what it filed'
-  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.1. critical: resume can double-count a piece' 'and what it fixes'
-  # The round cannot start a third.
-  printf 'done [at=%s]: PR https://example.test/pr/3 (round 2 fixed)\n' $((T0 + 7 * HOUR)) >> "$STATE/w1.status"
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 1 "$rc" 'a third round is refused'
-  assert_contains "$out" 'has had its two review rounds' 'and says why'
+  assert_equals 1 "$rc" 'a second review is refused'
+  assert_contains "$out" 'has had its one review' 'and says why'
   assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'filing nothing more'
   unset FM_SESSION_RUNNER_GH
-  pass 'review rounds: a fresh-session checklist, two rounds, the rest filed as bugs'
+  pass 'one review: its critical findings go to a fresh session, the rest into one follow-up issue'
 }
 
-# round_one_done [models-line]: a planned build whose PR is done and whose
-# review round one (one finding, R1.1) a fresh session fixed.
-round_one_done() {
-  local findings=$TMP_ROOT/findings.md
+# build_done: a planned build whose PR is done and not yet reviewed.
+build_done() {
   reset
   : > "$FM_TEST_GH_CALLS"
   : > "$FM_TEST_GH_CALLS.n"
-  planned_brief "${1:-}"
+  planned_brief
   if [ -n "${NOTES_FILE:-}" ]; then
     mkdir -p "$WORKTREE/.firstmate-progress"
     scoped_notes_fixture "$NOTES_FILE"
@@ -1272,65 +1266,6 @@ round_one_done() {
   printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
   printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
   idle_at $((T0 + 2 * HOUR))
-  printf '%s\n' '- resume retries forever on a lost piece' > "$findings"
-  review "$findings" >/dev/null 2>&1
-  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
-  run_task $((T0 + 3 * HOUR)) >/dev/null
-  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry'
-  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 4 * HOUR)) >> "$STATE/w1.status"
-  idle_at $((T0 + 4 * HOUR))
-  run_task $((T0 + 4 * HOUR + 60)) >/dev/null
-}
-
-test_round_two_partial_fix_moves_up_a_model() {
-  local out rc report findings=$TMP_ROOT/findings.md
-  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
-  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
-  round_one_done
-  assert_equals finished "$(rec outcome)" 'round one is fixed and done'
-  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' "round one stays on the spec's builder"
-  printf '%s\n' '- partial: R1.1 the retry stops for uploads but resume still retries forever' '- [Partial] R1.1 no test covers the lost piece' '- the progress bar flickers' > "$findings"
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
-  assert_contains "$out" "round 2: 2 finding(s) to fix in a fresh session, 2 of them round one's fixes only partly done; 1 filed as bug issues" \
-    'partial findings are fixed, not filed'
-  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.1. partial: R1.1 the retry stops for uploads but resume still retries forever' 'on the checklist, marked'
-  assert_contains "$(cat "$DATA/w1/review-2.md")" '- [ ] R2.2. partial: R1.1 no test covers the lost piece' 'either marker form'
-  assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'only the unmarked finding is filed'
-  assert_not_contains "$(cat "$FM_TEST_GH_CALLS")" 'retries forever' 'a partial finding is never filed as a bug'
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session starts for round two'
-  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort medium' "one model up from the builder, with the builder's effort"
-  assert_contains "$(last_call)" "This round runs on claude-fable-5-2 (one model up, for round one's partly done fixes)." 'the note says why'
-  progress 'R2.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. partial: retry' '- [ ] R2.2. partial: test'
-  next_session 6 ''
-  assert_equals relaunched "$(run_task $((T0 + 6 * HOUR + 300)))" 'a fix session that stops early is followed by another'
-  assert_contains "$(last_call)" '--model claude-fable-5-2 --effort medium' 'on the same stepped-up model'
-  assert_equals 'one model up, for round one'"'"'s partly done fixes' "$(session_json 4 | jq -r .model_why)" 'the session record gives the reason'
-  assert_equals claude-fable-5-2 "$(session_json 4 | jq -r .model)" 'and the model'
-  assert_equals null "$(session_json 3 | jq -r .model_why)" 'round one records no reason'
-  report=$(fm_session_runner_report "$DATA" "$STATE" w1)
-  assert_contains "$report" "round 2: 2 to fix (2 partly done fixes from round one), 1 filed as bugs" 'the report counts the partly done fixes'
-  assert_contains "$report" "- Model reasons: session 2 on claude-opus-5-5: the spec's builder" 'and gives each planned build session its reason'
-  assert_contains "$report" "; session 4 on claude-fable-5-2: one model up, for round one's partly done fixes" 'and the model and why for the round'
-  # With nothing named above the builder, round two stays on it and says so.
-  round_one_done 'Models: plan claude-opus-5-5 high; build claude-opus-5-5 medium'
-  printf '%s\n' '- partial: R1.1 resume still retries forever' > "$findings"
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" 'round 2 is taken'$'\n'"$out"
-  assert_equals 0 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'nothing is filed'
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session starts for round two'
-  assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'on the same model'
-  assert_contains "$(last_call)" "because the spec's models name none above claude-opus-5-5" 'and the note says why'
-  progress 'R2.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. partial: retry'
-  printf 'done [at=%s]: PR https://example.test/pr/3 (round 2 fixed)\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
-  idle_at $((T0 + 6 * HOUR))
-  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 60)))" 'the round finishes'
-  assert_contains "$(session_json 4 | jq -r .model_why)" "the same model, for round one's partly done fixes, because the spec's models name none above claude-opus-5-5" \
-    'the session record says it stayed'
-  unset FM_SESSION_RUNNER_GH
-  pass "a round two with round one's fixes partly done moves one model up, or says why not"
 }
 
 # A stand-in forge for the fix check's read of the pull request's head.
@@ -1352,148 +1287,111 @@ wait_fix_state() {  # <state>
   assert_equals "$1" "$(fix_state)" "the fix check ended $1"
 }
 
-test_round_two_fix_check() {
+test_fix_check_of_what_cannot_be_undone() {
   local out rc findings=$TMP_ROOT/findings.md
-  local pass=$'R2.1: FIXED\nVERDICT: pass' fail=$'R2.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece still counts twice\nVERDICT: fail'
+  local pass=$'R1.1: FIXED\nVERDICT: pass' fail=$'R1.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece still counts twice\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
-  # fixed <hour> <checklist-lines...>: the fix session commits, pushes, reports done, and stops.
-  fixed() {
-    local h=$1
-    shift
-    progress "fixes at $h" '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' "$@"
-    printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + h * HOUR)) >> "$STATE/w1.status"
-    idle_at $((T0 + h * HOUR))
+  # reviewed: a review of what cannot be undone, its fix pushed and reported done.
+  reviewed() {
+    build_done
+    printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+    printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
+    out=$(review "$findings" --cannot-undo 2>&1); rc=$?
+    assert_equals 0 "$rc" "the review is taken: $out"
+    assert_contains "$out" 'its 1 critical fix(es) get a fix check when the session reports done, before the run finishes' 'it says a fix check follows'
+    assert_contains "$(cat "$DATA/w1/review-1.md")" "as ${NOTES_FILE:-PROGRESS.md} lines" 'the checklist targets the assigned file'
+    assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(fm_fix_check_get "$STATE" w1 base)" 'from the branch tip the review was handed at'
+    FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
+    assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session fixes it'
+    progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: double count'
+    printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
+    idle_at $((T0 + 6 * HOUR))
   }
-  round_one_done
-  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is missing' > "$findings"
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" "round 2 is taken: $out"
-  assert_contains "$out" 'its 1 critical fix(es) get a fix check when the session reports done, before the run finishes' 'round two says a fix check follows'
-  assert_equals 1 "$(sed -n 's/^required=//p' "$STATE/w1.fix-check")" 'the fix check is recorded as required'
-  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(sed -n 's/^base=//p' "$STATE/w1.fix-check")" 'from the branch tip round two was handed at'
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session fixes round two'
-  fixed 6 '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test'
-  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)))
-  assert_equals fix-check "$out" "round two's done line starts the fix check instead of finishing the run"
+  reviewed
+  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 6 * HOUR + 60)))
+  assert_equals fix-check "$out" 'the done line starts the fix check instead of finishing the run'
   assert_equals running "$(rec outcome)" 'the run is not finished'
-  wait_fix_state fail
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: resume can double-count a piece' 'the reviewer reads the critical finding'
-  assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'retry test is missing' 'and not the others'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run; a resumed piece still counts twice)' 'the failed fix goes back'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" "Fix them as ${NOTES_FILE:-PROGRESS.md} lines" 'the review repair targets the assigned file'
-  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 7 * HOUR)))" 'one more fix session starts'
-  assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." 'its note points at what the check found'
-  # shellcheck disable=SC2016 # the backticks are literal Markdown
-  assert_contains "$(last_call)" '`## Review round 2 fix check`' 'and the heading its checklist goes under'
-  assert_contains "$(last_call)" 'A second failed fix check stops the build.' 'and says what a second failure does'
-  # A fix session that stops early goes on from the next open fix-check line.
-  progress 'F2.1 half' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
-    '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test' '## Review round 2 fix check' '- [ ] F2.1. double count'
-  next_session 8 ''
-  assert_equals relaunched "$(run_task $((T0 + 8 * HOUR + 300)))" 'an unfinished fix session is followed by another'
-  assert_contains "$(last_call)" "Go on fixing what review round 2's fix check found from F2.1, as $DATA/w1/fix-check-1.md lists it." 'from the open fix-check line'
-  fixed 9 '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. partial: retry test' '## Review round 2 fix check' '- [x] F2.1. double count'
-  out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 9 * HOUR + 60)))
-  assert_equals fix-check "$out" 'the next done line starts the fix check again'
   wait_fix_state pass
-  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(sed -n 's/^pass_head=//p' "$STATE/w1.fix-check")" 'the pass holds for the head it read'
-  assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass after the fix check passes finishes the run'
-  # Two failures stop the run.
-  round_one_done
-  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
-  review "$findings" >/dev/null 2>&1
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  run_task $((T0 + 5 * HOUR)) >/dev/null
-  fixed 6 '## Review round 2' '- [x] R2.1. critical: double count'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R1.1: resume can double-count a piece' 'the reviewer reads the critical finding'
+  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(fm_fix_check_get "$STATE" w1 pass_head)" 'the pass holds for the head it read'
+  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 120)))" 'the pass after the fix check passes finishes the run'
+  # One failure stops the run.
+  reviewed
   PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)) >/dev/null
-  wait_fix_state fail
-  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
-  run_task $((T0 + 7 * HOUR)) >/dev/null
-  fixed 8 '## Review round 2' '- [x] R2.1. critical: double count' '## Review round 2 fix check' '- [x] F2.1. double count'
-  PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 8 * HOUR + 60)) >/dev/null
   wait_fix_state stopped
-  assert_equals stopped "$(rec outcome)" 'the second failure stops the run'
-  assert_contains "$(wakes)" "review round two's critical fixes failed their fix check twice" 'and tells firstmate'
-  assert_equals stopped "$(run_task $((T0 + 8 * HOUR + 120)))" 'no pass finishes it'
+  assert_equals stopped "$(rec outcome)" 'a failed fix check stops the run'
+  assert_contains "$(wakes)" 'F1.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run; a resumed piece still counts twice)' 'and says what is not fixed'
+  assert_equals stopped "$(run_task $((T0 + 6 * HOUR + 120)))" 'no pass finishes it or starts another session'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
-  pass "round two's critical fixes get a fix check before the run finishes: one more fix session on a failure, a stop on the second"
+  pass 'the critical fixes of what cannot be undone get one fix check before the run finishes, and a failure stops it'
 }
 
-# A ruling of the spec's architect on some of round two's critical findings
+# A ruling of the spec's architect on some of a review's critical findings
 # (bin/fm-fix-check-lib.sh "A RULING").
 test_fix_check_ruling() {
   local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept
   local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
-  local fail_all=$'R2.1: NOT FIXED - case 1 - steps: resume a run; still counts twice\nR2.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nR2.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
-  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
-  local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
+  local fail_all=$'R1.1: NOT FIXED - case 1 - steps: resume a run; still counts twice\nR1.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nR1.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
+  local fail_one=$'R1.2: FIXED\nR1.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
+  local pass_rest=$'R1.2: FIXED\nR1.3: FIXED\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   rule() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" 2>&1; }
   ruling_is() { printf '%s\n' "$@" > "$ruling"; }
   fixed_at() {
     local h=$1
-    progress "fixes at $h" '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
-      '## Review round 2' '- [x] R2.1. critical: double count' '- [x] R2.2. critical: reservations' "- [x] R2.3. critical: leak, fixed at $h"
+    progress "fixes at $h" '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' \
+      '## Review round 1' '- [x] R1.1. critical: double count' '- [x] R1.2. critical: reservations' "- [x] R1.3. critical: leak, fixed at $h"
     printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + h * HOUR)) >> "$STATE/w1.status"
     idle_at $((T0 + h * HOUR))
   }
-  round_one_done
+  build_done
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec"
+  ruling_is "Ruling: $link" "F1.1 | deferred $issue | whole | moved to its own spec"
   out=$(rule); rc=$?
   assert_equals 1 "$rc" "a task with no fix check takes no ruling: $out"
   assert_contains "$out" 'has no fix check required' 'and says why'
   assert_equals '' "$(ls "$DATA/w1/fix-ruling" 2>/dev/null)" 'and nothing is stored'
   printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write keeps per-process reservations' '- critical: the sweep leaks a handle' > "$findings"
-  review "$findings" >/dev/null 2>&1
+  review "$findings" --cannot-undo >/dev/null 2>&1
   FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
   run_task $((T0 + 5 * HOUR)) >/dev/null
   fixed_at 6
   PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail_all run_task $((T0 + 6 * HOUR + 60)) >/dev/null
-  wait_fix_state fail
-  # A ruling at the head the check failed at grants one more check there.
+  wait_fix_state stopped
+  # A ruling on the stopped check grants one more.
   out=$(rule); rc=$?
   assert_equals 0 "$rc" "the ruling is recorded: $out"
-  assert_contains "$out" "the ruling at $link is recorded for review round 2's fix check (R2.1 whole, deferred to $issue)" 'it says what it excuses'
-  assert_contains "$out" 'the head the check failed at may be checked once more' 'and grants one more check at that head'
+  assert_contains "$out" "the ruling at $link is recorded for review round 1's fix check (R1.1 whole, deferred to $issue)" 'it says what it excuses'
+  assert_equals due "$(fix_state)" 'and grants one more check'
   assert_equals '' "$(fm_fix_check_get "$STATE" w1 fail_head)" 'so that head is no longer refused'
   assert_equals 1 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures goes on'
-  fm_fix_check_set "$STATE" w1 "fail_head=$(git -C "$WORKTREE" rev-parse fm/w1)"
   out=$(rule)
   assert_contains "$out" 'nothing changed, and no further check is granted' 'the same ruling again grants nothing'
-  assert_equals "$(git -C "$WORKTREE" rev-parse fm/w1)" "$(fm_fix_check_get "$STATE" w1 fail_head)" 'and leaves the failed head refused'
-  # The fix session's next check leaves out the finding excused whole; one the
+  # That check leaves out the finding excused whole; one the
   # ruling does not name and still not fixed stops the build.
-  FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
-  run_task $((T0 + 7 * HOUR)) >/dev/null
-  fixed_at 8
   PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail_one run_task $((T0 + 8 * HOUR + 60)) >/dev/null
   wait_fix_state stopped
-  assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1:' 'a finding excused whole is not judged'
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.3: the sweep leaks a handle' 'one the ruling does not name is'
+  assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R1.1:' 'a finding excused whole is not judged'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R1.3: the sweep leaks a handle' 'one the ruling does not name is'
   assert_equals stopped "$(rec outcome)" 'its failure stops the build'
-  assert_contains "$(wakes)" "Excused, not fixed, by the ruling at $link: R2.1 whole, deferred to $issue." 'the stop says what was excused'
-  assert_contains "$(cat "$DATA"/w1/fix-check/*.excused.md)" "- R2.1 whole, deferred to $issue: moved to its own spec" 'and so does a line beside the answer'
+  assert_contains "$(wakes)" "Excused, not fixed, by the ruling at $link: R1.1 whole, deferred to $issue." 'the stop says what was excused'
+  assert_contains "$(cat "$DATA"/w1/fix-check/*.excused.md)" "- R1.1 whole, deferred to $issue: moved to its own spec" 'and so does a line beside the answer'
   # Refusals store nothing and leave the stopped check stopped.
   kept=$(cat "$DATA/w1/fix-ruling")
   local -a bad=(
-    "F2.1 | deferred $issue | whole | moved"
-    "Ruling: $link"$'\n'"F2.9 | deferred $issue | whole | moved"
-    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | moved"$'\n'"R2.1 | settled abc123 | whole | done"
-    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | "
-    "Ruling: $link"$'\n'"F2.1 | deferred | whole | moved"
-    "Ruling: $link"$'\n'"F2.1 | settled | whole | moved"
-    "Ruling: $link"$'\n'"F2.1 | deferred $issue | part: | moved"
-    "Ruling: $link"$'\n'"F2.1 | deferred $issue | whole | a"$'\n'"F2.2 | settled abc | whole | b"$'\n'"F2.3 | settled abc | whole | c"
+    "F1.1 | deferred $issue | whole | moved"
+    "Ruling: $link"$'\n'"F1.9 | deferred $issue | whole | moved"
+    "Ruling: $link"$'\n'"F1.1 | deferred $issue | whole | moved"$'\n'"R1.1 | settled abc123 | whole | done"
+    "Ruling: $link"$'\n'"F1.1 | deferred $issue | whole | "
+    "Ruling: $link"$'\n'"F1.1 | deferred | whole | moved"
+    "Ruling: $link"$'\n'"F1.1 | settled | whole | moved"
+    "Ruling: $link"$'\n'"F1.1 | deferred $issue | part: | moved"
+    "Ruling: $link"$'\n'"F1.1 | deferred $issue | whole | a"$'\n'"F1.2 | settled abc | whole | b"$'\n'"F1.3 | settled abc | whole | c"
   )
-  local -a why=('has no Ruling: line' 'F2.9 is not one of this round' 'R2.1 is named twice' 'F2.1 has no reason'
-    'F2.1 is deferred without one https:// link' 'F2.1 is settled without a reference' 'without naming the part' 'that needs a decision')
+  local -a why=('has no Ruling: line' 'F1.9 is not one of this round' 'R1.1 is named twice' 'F1.1 has no reason'
+    'F1.1 is deferred without one https:// link' 'F1.1 is settled without a reference' 'without naming the part' 'that needs a decision')
   local i
   for i in "${!bad[@]}"; do
     printf '%s\n' "${bad[$i]}" > "$ruling"
@@ -1505,11 +1403,11 @@ test_fix_check_ruling() {
   assert_equals "$kept" "$(cat "$DATA/w1/fix-ruling")" 'no refused ruling changed the stored one'
   assert_equals stopped "$(fix_state)" 'nor the stopped check'
   # A new ruling on the stopped check grants one more, which the run starts.
-  ruling_is "Ruling: $link" "F2.1 | deferred $issue | whole | moved to its own spec" \
-    "F2.2 | deferred $issue | part: per-process reservations | they move with the lock"
+  ruling_is "Ruling: $link" "F1.1 | deferred $issue | whole | moved to its own spec" \
+    "F1.2 | deferred $issue | part: per-process reservations | they move with the lock"
   out=$(rule); rc=$?
   assert_equals 0 "$rc" "the new ruling is recorded: $out"
-  assert_contains "$out" "R2.2 in part: per-process reservations, deferred to $issue" 'with the part it excuses'
+  assert_contains "$out" "R1.2 in part: per-process reservations, deferred to $issue" 'with the part it excuses'
   assert_contains "$out" "and the run's next pass starts it" 'and one more check'
   assert_equals due "$(fix_state)" 'the stopped check is due again'
   out=$(rule)
@@ -1519,16 +1417,16 @@ test_fix_check_ruling() {
   wait_fix_state pass
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" "Out of scope here: per-process reservations, which is deferred to $issue, by the architect. Judge only the rest of this finding." \
     'a finding excused in part is judged on the rest'
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write keeps per-process reservations' 'and still read'
-  # Of the round's three findings only R2.2 and R2.3 are asked, so the
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R1.2: a timed-out write keeps per-process reservations' 'and still read'
+  # Of the round's three findings only R1.2 and R1.3 are asked, so the
   # prompt names exactly those and tells the reviewer to answer no other.
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" $'\nAnswer exactly these ids, each once: R2.2, R2.3.\n' 'the prompt names every asked id and only those'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" $'\nAnswer exactly these ids, each once: R1.2, R1.3.\n' 'the prompt names every asked id and only those'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'Give no line for any other id, even one the diff or a notes file in it names.' 'and says to answer no other id'
   assert_equals 2 "$(fm_fix_check_get "$STATE" w1 fails)" 'the count of failures keeps its meaning'
   assert_equals finished "$(run_task $((T0 + 9 * HOUR + 120)))" 'the pass lets the run finish'
   assert_equals 3 "$(grep -c . "$(find "$DATA/w1/fix-check" -name '*.excused.md' | sort -V | tail -n 1)")" 'the last check records both excused findings'
   # The version before reads the same record and ignores the ruling.
-  assert_equals 2 "$(sed -n 's/^round=//p' "$DATA/w1/fix-ruling")" 'the ruling holds for its round'
+  assert_equals 1 "$(sed -n 's/^round=//p' "$DATA/w1/fix-ruling")" 'the ruling holds for its round'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass "an architect's ruling excuses findings whole or in part for one more check, and refuses what it cannot take"
 }
@@ -1537,24 +1435,24 @@ test_fix_check_ruling() {
 # merging main brought in (bin/fm-fix-check-lib.sh "THE CHECK").
 test_fix_check_reads_the_builds_own_diff() {
   local findings=$TMP_ROOT/findings.md out rc prompt objects
-  local pass=$'R2.1: FIXED\nVERDICT: pass'
+  local pass=$'R1.1: FIXED\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
   commit() { git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m "$1"; }
   # big <who> <file> [lines]: a large change of about 57 bytes a line, 5000 lines unless given.
   big() { awk -v n="${3:-5000}" 'BEGIN { for (i = 0; i < n; i++) printf "%s line %06d of a large change, padded out to fill.\n", "'"$1"'", i }' > "$WORKTREE/$2"; }
-  # setup: a round two with one critical finding, handed over where main is.
+  # setup: a review with one critical finding, handed over where main is.
   setup() {
-    round_one_done
+    build_done
     printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
     printf '%s\n' one two three four five six seven eight nine ten > "$WORKTREE/shared.txt"
     printf 'first\nsecond\n' > "$WORKTREE/conflict.txt"
     commit 'shared files'
     git -C "$WORKTREE" branch -f main fm/w1
     printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
-    review "$findings" >/dev/null 2>&1
-    assert_equals 2 "$(fm_fix_check_round "$STATE" w1)" 'the check is for round two'
+    review "$findings" --cannot-undo >/dev/null 2>&1
+    assert_equals 1 "$(fm_fix_check_round "$STATE" w1)" 'the check is for the review'
     assert_equals "$(git -C "$WORKTREE" rev-parse main)" "$(fm_fix_check_get "$STATE" w1 base)" 'handed over where main is'
   }
   # main_moves: main gets a large change, an edit to a file the build also
@@ -1635,16 +1533,16 @@ test_fix_check_reads_the_builds_own_diff() {
 # listed beside the answer (bin/fm-fix-check-lib.sh "THE ANSWER").
 test_fix_check_follow_up() {
   local findings=$TMP_ROOT/findings.md out rc list
-  local real='R2.1: NOT FIXED - case 1 - steps: resume a run, and a resumed piece is counted twice'
+  local real='R1.1: NOT FIXED - case 1 - steps: resume a run, and a resumed piece is counted twice'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$1 FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
-  # setup: a round two with two critical findings, and a pushed fix.
+  # setup: a review with two critical findings, and a pushed fix.
   setup() {
-    round_one_done
+    build_done
     printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
     printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write keeps its reservation' > "$findings"
-    review "$findings" >/dev/null 2>&1
+    review "$findings" --cannot-undo >/dev/null 2>&1
     printf 'the fix\n' > "$WORKTREE/fix.txt"
     git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m 'the fix'
   }
@@ -1653,51 +1551,51 @@ test_fix_check_follow_up() {
 
   # A FOLLOW-UP passes, and is listed for the follow-up issue.
   setup
-  out=$(check $'R2.1: FIXED\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
+  out=$(check $'R1.1: FIXED\nR1.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
   assert_equals 0 "$rc" "a FOLLOW-UP passes: $out"
   assert_equals pass "$(fix_state)" 'the check passes'
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '6. show a check as passed when it failed or never ran' 'the reviewer is given the seven cases'
   list=$(follow_list)
-  assert_contains "$list" '- R2.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed with its id and reason'
-  assert_not_contains "$list" 'R2.1' 'a FIXED finding is not'
+  assert_contains "$list" '- R1.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed with its id and reason'
+  assert_not_contains "$list" 'R1.1' 'a FIXED finding is not'
   assert_contains "$out" "follow-up(s) for the follow-up issue are listed in $DATA/w1/fix-check/1.follow-up.md" 'the pass names the list'
 
   # A NOT FIXED with its case and steps fails, as before.
   setup
-  out=$(check "$real"$'\nR2.2: FIXED\nVERDICT: fail' 2>&1); rc=$?
+  out=$(check "$real"$'\nR1.2: FIXED\nVERDICT: fail' 2>&1); rc=$?
   assert_equals 0 "$rc" "a failed fix is not an error: $out"
-  assert_equals fail "$(fix_state)" 'a proper NOT FIXED fails the check'
+  assert_equals stopped "$(fix_state)" 'a proper NOT FIXED fails the check'
   assert_equals 1 "$(fm_fix_check_get "$STATE" w1 fails)" 'and counts as a failed fix'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run, and a resumed piece is counted twice)' 'the open finding goes back'
+  assert_contains "$(wakes)" 'F1.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run, and a resumed piece is counted twice)' 'the stop names the open finding'
   assert_not_contains "$out" 'follow-up' 'with no follow-up, none is named'
 
   # A NOT FIXED without a case, and one without steps, are FOLLOW-UPs.
   setup
-  out=$(check $'R2.1: NOT FIXED - a resumed piece may count twice on a rare restart\nR2.2: NOT FIXED - case 5 - a write may hang\nVERDICT: fail' 2>&1); rc=$?
+  out=$(check $'R1.1: NOT FIXED - a resumed piece may count twice on a rare restart\nR1.2: NOT FIXED - case 5 - a write may hang\nVERDICT: fail' 2>&1); rc=$?
   assert_equals 0 "$rc" "they pass: $out"
   assert_equals pass "$(fix_state)" 'neither fails the check, though the last line said fail'
   assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'and neither counts as a failed fix'
   list=$(follow_list)
-  assert_contains "$list" '- R2.1: resume can double-count a piece (follow-up: given as NOT FIXED without one of the seven cases and its steps: a resumed piece may count twice on a rare restart)' 'one without a case is listed, its words kept'
+  assert_contains "$list" '- R1.1: resume can double-count a piece (follow-up: given as NOT FIXED without one of the seven cases and its steps: a resumed piece may count twice on a rare restart)' 'one without a case is listed, its words kept'
   assert_contains "$list" '(follow-up: given as NOT FIXED without one of the seven cases and its steps: case 5 - a write may hang)' 'and one without steps'
 
   # One real NOT FIXED beside a FOLLOW-UP fails; the FOLLOW-UP is still listed.
   setup
-  out=$(check "$real"$'\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
+  out=$(check "$real"$'\nR1.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
   assert_equals 0 "$rc" "a failed fix is not an error: $out"
-  assert_equals fail "$(fix_state)" 'the real NOT FIXED fails the check'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece' 'it goes back'
-  assert_not_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2' 'the FOLLOW-UP does not'
-  assert_contains "$(follow_list)" '- R2.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed'
+  assert_equals stopped "$(fix_state)" 'the real NOT FIXED fails the check'
+  assert_contains "$(wakes)" 'F1.1. resume can double-count a piece' 'the stop names it'
+  assert_not_contains "$(wakes)" 'F1.2' 'the FOLLOW-UP does not'
+  assert_contains "$(follow_list)" '- R1.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed'
   assert_contains "$out" "follow-up(s) for the follow-up issue are listed in $DATA/w1/fix-check/1.follow-up.md" 'the failure names the list'
 
   # A missing finding line, or a last line that disagrees for no demoted NOT FIXED, is an error.
   setup
-  out=$(check $'R2.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
+  out=$(check $'R1.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
   assert_equals 1 "$rc" "a missing line is no pass: $out"
   assert_equals error "$(fix_state)" 'it is an error'
   assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'and no failed fix'
-  out=$(check $'R2.1: FIXED\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
+  out=$(check $'R1.1: FIXED\nR1.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
   assert_equals 1 "$rc" "a last line that disagrees is no pass: $out"
   assert_equals error "$(fix_state)" 'it is an error too'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
@@ -1707,32 +1605,32 @@ test_fix_check_follow_up() {
 # A ruling holds only for the round and base it was given for.
 test_fix_check_ruling_stays_with_its_round() {
   local findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md out
-  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nVERDICT: fail'
+  local both=$'R1.1: FIXED\nR1.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
-  round_one_done
+  build_done
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
   printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write' > "$findings"
-  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1
-  printf '%s\n' 'Ruling: https://example.test/c/1' 'R2.2 | settled abc123 | whole | fixed elsewhere' > "$ruling"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" --cannot-undo >/dev/null 2>&1
+  printf '%s\n' 'Ruling: https://example.test/c/1' 'R1.2 | settled abc123 | whole | fixed elsewhere' > "$ruling"
   FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-ruling w1 "$ruling" >/dev/null 2>&1
   # A later round's record (another base) ignores it and checks everything.
   fm_fix_check_set "$STATE" w1 base="$(git -C "$WORKTREE" rev-parse fm/w1~1)"
   FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
   run_task $((T0 + 5 * HOUR)) >/dev/null
-  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' '## Review round 2' '- [x] R2.1. critical: a' '- [x] R2.2. critical: b'
+  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: a' '- [x] R1.2. critical: b'
   printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
   idle_at $((T0 + 6 * HOUR))
   out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$both run_task $((T0 + 6 * HOUR + 60)))
   assert_equals fix-check "$out" 'the check starts'
-  wait_fix_state fail
-  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write' 'the finding the old ruling named is judged'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2. a timed-out write (not fixed: case 5 - steps: a write times out; no timeout)' 'and reported open'
-  assert_not_contains "$(cat "$DATA/w1/fix-check-1.md")" 'Excused' 'nothing is reported excused'
+  wait_fix_state stopped
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R1.2: a timed-out write' 'the finding the old ruling named is judged'
+  assert_contains "$(wakes)" 'F1.2. a timed-out write (not fixed: case 5 - steps: a write times out; no timeout)' 'and reported open'
+  assert_not_contains "$(wakes)" 'Excused' 'nothing is reported excused'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass 'a ruling does not carry over to another round or base'
 }
 
-test_round_two_needs_the_spec_link() {
+test_follow_ups_without_a_spec_link() {
   local out rc findings=$TMP_ROOT/findings.md
   reset
   : > "$FM_TEST_GH_CALLS"
@@ -1742,22 +1640,20 @@ test_round_two_needs_the_spec_link() {
   printf 'done [at=%s]: PR https://example.test/pr/4\n' $((T0 + HOUR)) >> "$STATE/w1.status"
   run_task $((T0 + HOUR + 300)) >/dev/null
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
-  out=$(review "$TMP_ROOT/none.md" 2>&1); rc=$?
-  assert_equals 1 "$rc" 'a missing findings file is refused'
+  printf '%s\n' '- a nit' '- a stricter test' > "$findings"
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" 'a build without spec lines takes round 1 too'$'\n'"$out"
-  printf 'done [at=%s]: fixed\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
-  printf '%s\n' '- a nit' > "$findings"
+  assert_equals 1 "$rc" 'follow-ups with nowhere to go are refused'
+  assert_contains "$out" 'neither a spec link nor a GitHub pull request says where' 'and says why'
+  [ ! -e "$DATA/w1/review-1.md" ] || fail 'a refused review was recorded'
+  printf 'pr=https://github.com/acme/tools/pull/4\n' >> "$STATE/w1.meta"
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 1 "$rc" 'round 2 with nothing to file it on is refused'
-  assert_contains "$out" 'no spec link was found' 'naming the missing link'
-  assert_equals 1 "$(rec round)" 'nothing changed'
-  out=$(review "$findings" --spec "$SPEC_URL" 2>&1); rc=$?
-  assert_equals 0 "$rc" 'a given spec link is used'$'\n'"$out"
-  assert_contains "$out" 'round 2: nothing to fix; 1 finding(s) filed as bug issues' 'and a round with nothing critical starts no session'
+  assert_equals 0 "$rc" "the pull request's own repository takes them"$'\n'"$out"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/tools --title Follow-ups: the review of tools pull request 4' 'as its follow-up issue'
+  assert_equals 1 "$(wc -l < "$FM_TEST_GH_CALLS.n" | tr -d ' ')" 'one issue for both'
+  assert_contains "$out" 'round 1: nothing to fix; 2 finding(s) filed as follow-ups' 'and a review with nothing critical starts no session'
   assert_equals finished "$(rec outcome)" 'the run stays finished'
   unset FM_SESSION_RUNNER_GH
-  pass 'round 2 files bugs only with a spec link'
+  pass "without a spec link, a review's follow-ups go to the pull request's own repository"
 }
 
 test_spec_build_opt_in() {
@@ -1903,7 +1799,7 @@ EOF
   pass 'ledger on: the plan and build phases, items passing, a step-up, and a stop with its wait are recorded'
 }
 
-test_ledger_records_quick_checks_and_review_rounds() {
+test_ledger_records_quick_checks_and_the_review() {
   local out rc i findings=$TMP_ROOT/findings.md
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   reset
@@ -1924,7 +1820,7 @@ test_ledger_records_quick_checks_and_review_rounds() {
     "$(ledger_rows 'select(.event | startswith("check.")) | [.event, .spec, .session, .item] + (if .status then [.status] else [] end)')" \
     'a quick check is recorded when it starts and when it ends, with its result'
   assert_equals true "$(ledger_rows 'select(.event | startswith("check.")) | .at' | jq -s '.[0] <= .[1]')" 'each at its own time'
-  # Round one: every finding is fixed; a fresh done line ends the round.
+  # The critical finding is fixed, the other filed; a fresh done line ends the review.
   progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
   printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 3 * HOUR)) >> "$STATE/w1.status"
   printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
@@ -1934,60 +1830,30 @@ test_ledger_records_quick_checks_and_review_rounds() {
   assert_equals 0 "$rc" "round 1 is taken: $out"
   FM_TEST_NEXT_START=$((T0 + 4 * HOUR))
   run_task $((T0 + 4 * HOUR)) >/dev/null
-  progress 'R1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. half piece' '- [x] R1.2. sweep log'
+  progress 'R1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. half piece'
   printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 5 * HOUR)) >> "$STATE/w1.status"
   ledger_capture
   idle_at $((T0 + 5 * HOUR))
   run_task $((T0 + 5 * HOUR + 60)) >/dev/null
-  # Round two: the critical finding is fixed and the other filed.
-  printf '%s\n' '- critical: resume can double-count a piece' '- the progress bar flickers' > "$findings"
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" "round 2 is taken: $out"
   assert_equals "$(cat <<EOF
-["review.findings","acme/widgets#77",1,2,0,0]
+["review.findings","acme/widgets#77",1,1,1,0]
 ["review.done","acme/widgets#77",1,$((T0 + 5 * HOUR))]
-["review.findings","acme/widgets#77",2,1,1,0]
 EOF
 )" "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .spec, .round] + (if .event == "review.done" then [.at] else [.to_fix, .filed, .partial] end)')" \
-    "each round's findings are recorded, and round one is done at its done line's own time"
+    "its findings are recorded, and it is done at its done line's own time"
   assert_equals 1 "$(ledger_rows 'select(.event == "task.status" and .state == "done" and .at == '$((T0 + 3 * HOUR))')' | wc -l | tr -d ' ')" \
     "the build's own done line is recorded once and ends no round"
-  # A round with nothing to fix is done at once.
-  reset
+  # A review with nothing to fix is done at once.
+  build_done
   ledger_on
-  planned_brief
-  run_task $((T0 + 120)) >/dev/null
-  planned_session_one
-  run_task $((T0 + HOUR + 300)) >/dev/null
-  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
-  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
-  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
-  idle_at $((T0 + 2 * HOUR))
   printf '%s\n' '- a typo in a log line' > "$findings"
   review "$findings" >/dev/null 2>&1
-  FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
-  run_task $((T0 + 3 * HOUR)) >/dev/null
-  printf 'done [at=%s]: PR https://example.test/pr/3 (round 1 fixed)\n' $((T0 + 4 * HOUR)) >> "$STATE/w1.status"
-  idle_at $((T0 + 4 * HOUR))
-  run_task $((T0 + 4 * HOUR + 60)) >/dev/null
-  review "$findings" >/dev/null 2>&1
-  assert_equals '[["review.findings",2,0,1],["review.done",2,null,null]]' \
-    "$(ledger_rows 'select(.round == 2) | [.event, .round, .to_fix, .filed]' | jq -sc .)" \
-    'a round two that only files bugs is recorded with its findings and done at once'
-  # A round two with a partly done fix records its move up a model.
-  round_one_done
-  ledger_on
-  printf '%s\n' '- partial: R1.1 resume still retries forever' > "$findings"
-  review "$findings" >/dev/null 2>&1
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  run_task $((T0 + 5 * HOUR)) >/dev/null
-  assert_equals '["R2","claude-opus-5-5","claude-fable-5-2"]' "$(ledger_rows 'select(.event == "build.step_up") | [.item, .from, .to]')" \
-    "round two's move up a model is recorded against the round"
-  assert_equals '[2,1,0,1]' "$(ledger_rows 'select(.event == "review.findings") | [.round, .to_fix, .filed, .partial]')" \
-    'with the partly done fix counted'
+  assert_equals '[["review.findings",1,0,1],["review.done",1,null,null]]' \
+    "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .round, .to_fix, .filed]' | jq -sc .)" \
+    'a review that only files follow-ups is recorded with its findings and done at once'
   ledger_off
   unset FM_SESSION_RUNNER_GH
-  pass 'ledger on: quick checks, review findings, a round done, and a round moved up a model are recorded'
+  pass 'ledger on: quick checks, review findings, and a review done are recorded'
 }
 
 test_ledger_follows_a_one_conversation_spec_build() {
@@ -2009,8 +1875,8 @@ test_ledger_follows_a_one_conversation_spec_build() {
     "$(ledger_rows '[.event, .at, .spec, .passing, .total]')" \
     "its items passing are recorded as its committed checklist changes, timed by the checklist's commit, once each"
   [ ! -e "$STATE/w1.session-runner" ] || fail 'following its checklist started a session-by-session run'
-  # Its review rounds are recorded by the same command; firstmate sends the checklist.
-  printf '%s\n' '- the retry never stops' > "$findings"
+  # Its review is recorded by the same command; firstmate sends the checklist.
+  printf '%s\n' '- critical: the retry never stops' '- a log line is noisy' > "$findings"
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 1 "$rc" 'a round cannot start before the build is done'
   assert_contains "$out" 'has not finished its build' 'and says why'
@@ -2019,23 +1885,15 @@ test_ledger_follows_a_one_conversation_spec_build() {
   assert_equals 0 "$rc" "round 1 is recorded: $out"
   assert_contains "$out" 'round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session, so send them to its worker' \
     'firstmate is told to send the findings'
-  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. the retry never stops' 'the checklist is written'
+  assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. critical: the retry never stops' 'the checklist is written'
   [ ! -e "$STATE/w1.session-runner" ] || fail 'recording a round started a session-by-session run'
-  printf 'done [at=%s]: PR https://example.test/pr/5 (round 1 fixed)\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'done [at=%s]: PR https://example.test/pr/5 (review fixed)\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
   ledger_capture
-  printf '%s\n' '- critical: a piece is lost' '- a log line is noisy' > "$findings"
+  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title Follow-ups: the review of w1' \
+    "its other finding is filed on the tracker of the spec the task record names"
   out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 0 "$rc" "round 2 is recorded: $out"
-  assert_contains "$(cat "$FM_TEST_GH_CALLS")" 'issue create -R acme/widgets --title a log line is noisy' \
-    "round two's other finding is filed on the tracker of the spec the task record names"
-  assert_equals "$(cat <<EOF
-["review.findings",1,1,0]
-["review.done",1,null,null]
-["review.findings",2,1,1]
-EOF
-)" "$(ledger_rows 'select(.event | startswith("review.")) | [.event, .round, .to_fix, .filed]')" 'its rounds are in the ledger'
-  out=$(review "$findings" 2>&1); rc=$?
-  assert_equals 1 "$rc" 'a third round is refused'
+  assert_equals 1 "$rc" 'a second review is refused'
+  assert_equals '["review.findings",1,1,1]' "$(ledger_rows 'select(.event == "review.findings") | [.event, .round, .to_fix, .filed]')" 'its review is in the ledger'
   # A build that is not a spec build keeps the refusal.
   printf '# Task\nNo spec build here.\n' > "$DATA/w1/launch-brief.md"
   rm -f "$DATA/w1"/review-*.md
@@ -2044,7 +1902,7 @@ EOF
   assert_contains "$out" 'is not a session-by-session build' 'and says why'
   ledger_off
   unset FM_SESSION_RUNNER_GH
-  pass 'ledger on: a one-conversation spec build has its items passing and its review rounds recorded'
+  pass 'ledger on: a one-conversation spec build has its items passing and its review recorded'
 }
 
 # commit_at <epoch> <message>: an empty commit on the task's branch, timed at <epoch>.
@@ -2985,32 +2843,6 @@ test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock() {
   pass 'one session-runner pass judges the fleet gate and the picked account on one clock'
 }
 
-test_light_critical_fix_is_checked_after_round_one() {
-  local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nVERDICT: pass'
-  export FM_TEST_WORKTREE=$WORKTREE
-  round_one_done
-  # Take the finished build back to before its round one, at the light level.
-  rm -f "$DATA/w1/review-1.md"
-  fm_session_runner_set "$STATE" w1 round=0 phase=build
-  printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
-  jq -n '{v: 1, order: {}, moves: [{id: "l", kind: "level", spec: "acme/widgets#42", project: "acme/widgets", state: "received", seq: 1, value: "light"}]}' > "$STATE/moves.json"
-  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
-  out=$(review "$findings" 2>&1) || fail "light's round is taken: $out"
-  assert_contains "$out" 'its 1 critical fix(es) get a fix check when the session reports done' 'its critical fix gets the fresh check'
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR)))" 'a fresh session fixes it'
-  progress 'R1.1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. critical: double count'
-  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
-  idle_at $((T0 + 6 * HOUR))
-  assert_equals fix-check "$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 6 * HOUR + 60)))" 'the run waits for the check'
-  wait_fix_state pass
-  assert_equals finished "$(run_task $((T0 + 6 * HOUR + 120)))" 'and finishes once it passes'
-  rm -f "$STATE/moves.json"
-  unset FM_TEST_WORKTREE
-  pass "at the light level round one's critical fixes get the fresh check before the run finishes"
-}
-
 test_limits_wait_at_a_review_handoff() {
   local findings=$TMP_ROOT/findings.md out
   reset
@@ -3024,7 +2856,7 @@ test_limits_wait_at_a_review_handoff() {
   printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
   printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
   idle_at $((T0 + 2 * HOUR))
-  printf '%s\n' '- the sweep log line names the wrong bucket' > "$findings"
+  printf '%s\n' '- critical: the sweep names the wrong bucket' > "$findings"
   out=$(FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" 2>&1) || fail "round 1 should be taken: $out"
   assert_equals 1 "$(rec review_pending)" 'the round is handed over'
@@ -3043,44 +2875,6 @@ test_limits_wait_at_a_review_handoff() {
   ledger_off
   unset FM_SESSION_RUNNER_GH
   pass 'a limits wait at a review handoff keeps the round pending until the gate reads ok'
-}
-
-test_limits_wait_at_a_fix_check_handoff() {
-  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece still counts twice\nVERDICT: fail'
-  limits_gh
-  export FM_TEST_WORKTREE=$WORKTREE
-  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
-  round_one_done
-  ledger_on
-  printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
-  printf '%s\n' '- critical: resume can double-count a piece' > "$findings"
-  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
-    "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1 || fail 'round 2 should be taken'
-  FM_TEST_NEXT_START=$((T0 + 5 * HOUR))
-  run_task $((T0 + 5 * HOUR)) >/dev/null
-  progress 'fixes' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '## Review round 1' '- [x] R1.1. retry' \
-    '## Review round 2' '- [x] R2.1. critical: double count'
-  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 6 * HOUR)) >> "$STATE/w1.status"
-  idle_at $((T0 + 6 * HOUR))
-  assert_equals fix-check "$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$fail run_task $((T0 + 6 * HOUR + 60)))" \
-    'the done line starts the fix check'
-  wait_fix_state fail
-  assert_equals 1 "$(rec fix_check)" 'the failed fix check hands a fix session over'
-  [ -s "$STATE/fleet-ledger.jsonl" ] || fail 'the fleet ledger holds the run so far, which the blocked pass must leave alone'
-  uncommitted
-  limits_gate low $((T0 + 7 * HOUR))
-  blocked_pass $((T0 + 7 * HOUR)) 'fix-check handoff'
-  assert_equals 1 "$(rec review_pending)" 'the fix session is still pending'
-  limits_gate ok $((T0 + 7 * HOUR + 900))
-  FM_TEST_NEXT_START=$((T0 + 7 * HOUR + 900))
-  : > "$CALLS"
-  ok_pass $((T0 + 7 * HOUR + 900)) 'an ok gate starts the fix session'
-  assert_equals 1 "$(relaunches)" 'exactly once'
-  assert_contains "$(last_call)" "The fix check of review round 2's critical fixes found some not fixed, as $DATA/w1/fix-check-1.md lists." \
-    'with the fix-check findings intact'
-  ledger_off
-  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
-  pass 'a limits wait at a fix-check handoff keeps the fix session pending until the gate reads ok'
 }
 
 # Every pass here is a fresh runner process (fresh_pass), as the watcher starts
@@ -4528,7 +4322,7 @@ test_start_model_quick_check_cases() {
   printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
   printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
   idle_at $((T0 + 2 * HOUR))
-  printf '%s\n' '- the sweep log line names the wrong bucket' > "$TMP_ROOT/findings.md"
+  printf '%s\n' '- critical: the sweep names the wrong bucket' > "$TMP_ROOT/findings.md"
   FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     "$ROOT/bin/fm-session-runner.sh" review w1 "$TMP_ROOT/findings.md" >/dev/null 2>&1 || fail 'round 1 was refused'
   FM_TEST_NEXT_START=$((T0 + 3 * HOUR))
@@ -4556,7 +4350,7 @@ test_brief_asks_risk_on_every_plan_entry() {
 
 # Run only the fix-check cases with FM_SR_FIX_CHECK_ONLY=1.
 if [ "${FM_SR_FIX_CHECK_ONLY:-0}" = 1 ]; then
-  test_round_two_fix_check
+  test_fix_check_of_what_cannot_be_undone
   test_fix_check_ruling
   test_fix_check_ruling_stays_with_its_round
   test_fix_check_reads_the_builds_own_diff
@@ -4619,11 +4413,10 @@ test_spec_read_retries
 test_spec_stop_cases
 test_changed_words_recheck
 test_changed_words_at_early_boundaries
-test_review_rounds
-test_round_two_needs_the_spec_link
-test_round_two_partial_fix_moves_up_a_model
-test_round_two_fix_check
-NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
+test_one_review
+test_follow_ups_without_a_spec_link
+test_fix_check_of_what_cannot_be_undone
+NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_fix_check_of_what_cannot_be_undone
 test_fix_check_ruling
 test_fix_check_ruling_stays_with_its_round
 test_fix_check_follow_up
@@ -4635,13 +4428,11 @@ test_limits_wait_at_an_item_boundary
 test_a_picked_account_under_the_floor_holds_the_next_session
 test_a_dated_rule_lets_the_next_session_start_until_it_ends
 test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock
-test_light_critical_fix_is_checked_after_round_one
 test_limits_wait_at_a_review_handoff
-test_limits_wait_at_a_fix_check_handoff
 test_a_limits_wait_is_not_counted_as_working_time
 test_limits_wait_leaves_running_and_codex_tasks_alone
 test_ledger_records_phases_progress_step_up_and_stop
-test_ledger_records_quick_checks_and_review_rounds
+test_ledger_records_quick_checks_and_the_review
 test_ledger_follows_a_one_conversation_spec_build
 test_shape_stop_wait_clears_once_the_same_job_recovers
 test_late_old_worker_writes_never_clear_a_newer_wait

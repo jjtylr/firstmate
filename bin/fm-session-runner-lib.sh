@@ -113,21 +113,15 @@
 # (bin/fm-standing-lib.sh) at the next pass, and every launch renders every open
 # entry, so a gap reaches each later session until the committed PROGRESS.md
 # ticks it under a `Quick-check gaps` heading, `- [x] G<n>. <what was done>`,
-# or a review round takes it as a finding.
+# or the review files it as a follow-up.
 #
-# REVIEW ROUNDS (fm_session_runner_review). Firstmate hands each review round's
-# findings to the run; a fresh session fixes them as a checklist. Round two
-# fixes only critical findings and round one's fixes it finds only partly done
-# (`partial:`), and files the rest as `bug` issues; there is no round three.
-# The spec's review level (bin/fm-moves.sh level) sets how many rounds there
-# are: one at light, two at standard and heavy. It is read as each round is
-# handed over, so a level raised after round one opens round two.
-# When round two holds a partly done fix and the build is planned, its fix
-# sessions run one model up from the spec's builder (_fm_sr_next_up), or on the
-# builder when the spec names nothing above it, and say so in their record.
-# The last round's critical fixes get a fix check before the run finishes, and
-# round one's need one before the merge when no round two follows
-# (bin/fm-fix-check-lib.sh owns it).
+# THE REVIEW (fm_session_runner_review). Firstmate hands the findings of a pull
+# request's one review to the run (ripplez's docs/merging.md owns the rule). A
+# fresh session fixes the critical ones as a checklist; the rest go into one
+# follow-up issue for the pull request, on the spec's tracker or, without a
+# spec link, in the pull request's own repository. A second review is refused.
+# The critical fixes of a review handed over with --cannot-undo get one fix
+# check before the run finishes (bin/fm-fix-check-lib.sh owns it).
 #
 # WHEN A BUILD STOPS (config/session-runner, all optional; defaults in
 # parentheses). A build is stopped by one count: its empty sessions in total
@@ -187,7 +181,7 @@
 #
 # RECORDS. state/<id>.session-runner holds the run's current state (key=value).
 # data/<id>/sessions.jsonl gets one JSON object per closed session: number,
-# phase, item, model, why it ran on that model for a planned build session or a round two
+# phase, item, model, why it ran on that model for a planned build session
 # (model_why, else null), started, ended, tokens {input, output, cache_read,
 # cache_write} or null, passed and reopened item keys, the count of empty sessions after it (`empty`, null for a
 # planning session; `go_on: true` on the first session after a go-on), the items passing and
@@ -197,7 +191,7 @@
 # session turned from passing back to failing. data/<id>/quick-checks/ holds one
 # JSON result per check (`recorded` once its gaps are in the standing record)
 # beside the prompt it was given, data/<id>/review-<n>.md each round's checklist and
-# filed bugs, and data/<id>/session-runner-report.md is rewritten from those
+# follow-ups filed, and data/<id>/session-runner-report.md is rewritten from those
 # records whenever the run stops or finishes. A failed relaunch leaves
 # bin/fm-control.sh's output in data/<id>/session-runner-relaunch.log.
 #
@@ -215,6 +209,7 @@ FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
 FM_SR_SHAPE_STOP_REASON="its brief says this build runs session by session, but the spec's Build shape says one session"
 FM_SR_FLOOR_PROJECTS_BUILTIN=darkpoolz
+FM_SR_MERGE_RULE=https://github.com/jjtylr/ripplez/blob/main/docs/merging.md
 
 # fm_session_runner_config <config-dir>: set the caps; fail when the home
 # turned the runner off.
@@ -1274,10 +1269,9 @@ fm_session_runner_report() {
   [ -n "$checks" ] || checks='[]'
   rounds=$(for f in "$data/$id"/review-[0-9]*.md; do
     [ -f "$f" ] || continue
-    printf '%s\t%s\t%s\t%s\n' "$(basename "$f" .md | sed 's/^review-//')" \
-      "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)" \
-      "$(grep -c '^- \[ \] R[0-9.]*\. partial: ' "$f" 2>/dev/null || true)"
-  done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber), partial: (.[3] | tonumber)})')
+    printf '%s\t%s\t%s\n' "$(basename "$f" .md | sed 's/^review-//')" \
+      "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)"
+  done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber)})')
   [ -n "$rounds" ] || rounds='[]'
   jq -rs --arg id "$id" --arg outcome "$(fm_session_runner_get "$state" "$id" outcome)" \
     --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
@@ -1311,7 +1305,7 @@ fm_session_runner_report() {
         "- Quick checks: \($checks | length), \([$checks[] | select(.status == "gaps")] | length) with gaps (\(list([$checks[] | select(.status == "gaps") | .item] | unique))), \([$checks[] | select(.status != "gaps" and .status != "clear")] | length) not run or unreadable"
        else empty end),
       (if ($rounds | length) > 0 then
-        "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix\(if .partial > 0 then " (\(.partial) partly done fixes from round one)" else "" end), \(.filed) filed as bugs"] | join("; ")))"
+        "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix, \(.filed) filed as follow-ups"] | join("; ")))"
        else empty end),
       (if ([.[] | select(.model_why != null)] | length) > 0 then
         "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(.model // "-"): \(.model_why)"] | join("; "))"
@@ -2429,7 +2423,7 @@ Under a \`## Done when\` heading, list the spec's Done-when items as a checklist
 Each time an item passes, commit the work and update the notes: the items passing, each decision with its reason, what you tried that failed, and the last good commit.
 Two items tangled together are done together, and the notes say so.
 Your final report gives your sessions, models, hours, and tokens (input, output, cache read); in a session-by-session build firstmate's record of each session supplies them per item.
-After your PR opens, a review may find problems, and there are two review rounds at most, one when the spec's review level is light: fix every finding of round one; in round two fix only the critical ones (correctness, security, data loss) and the ones marked \`partial:\`, which are round one's fixes only partly done, because firstmate files the rest as \`bug\` issues, so do not file those yourself.
+After your PR opens it may get one review, by the rule in $FM_SR_MERGE_RULE: fix only the findings firstmate sends back to you, because it files the rest in one follow-up issue itself.
 
 ## Session by session
 This part applies when the spec's \`Build shape:\` line starts with "session by session", or when this brief says this build runs session by session.
@@ -2441,7 +2435,7 @@ Every later session builds the one item its note names and nothing else: make it
 When an item will not pass, record what you tried and end your turn; after two sessions in a row with no item passing, firstmate gives the stuck item one session on the next model up, and stops the build if it still fails.
 When these instructions list open quick-check gaps, fix those first, tick each one in \`$path\` as that list says, and then build your own item.
 When no item is left failing, do not stop: go straight on to the Definition of done in the same session.
-Each review round's findings come in a fresh session whose note lists them: add them to \`$path\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
+The review's findings come in a fresh session whose note lists them: add them to \`$path\` under a \`## Review round <r>\` heading as the note numbers them, \`- [ ] R<r>.<k>. <short name>\`, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh \`done\` status line.
 Status lines work as usual, and firstmate starts no new session while a decision, blocker, or wait of yours is open.
 End a finished session by ending your turn, with no \`paused\` line: a pause is only for something the next session cannot start without, and carries its \`[on=…]\` tag.
 
@@ -2450,7 +2444,7 @@ This part applies when the spec's \`Build shape:\` line starts with "climb", and
 In your first session, end your turn at once, without reading the code, planning, building, or writing \`$path\`.
 While the climb runs, do not change \`$branch\`, look for or run its scorer, or append status lines.
 When a later session's note says the climb reached its target, open the pull request as the Definition of done says, with \`Closes #<n>\` and the Report fields the note gives, without changing the branch first.
-After the pull request opens, each review round's findings come in a fresh session as the Session by session part says, in \`$path\` that holds only the review rounds.
+After the pull request opens, its review's findings come in a fresh session as the Session by session part says, in \`$path\` that holds only those findings.
 
 EOF
 }
@@ -2933,7 +2927,7 @@ fm_session_runner_task() {
   if [ "$outcome" = closing ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" pr >/dev/null
-    # Round two's critical fixes are checked first, by a detached fix check;
+    # Critical fixes that need a fix check get it first, detached;
     # once it passes, a later pass finishes the run (bin/fm-fix-check-lib.sh).
     # A climb rescores its fixes instead, and its check is run by hand.
     if [ "$phase" = review ] && [ "$mode" != climb-review ] && fm_fix_check_due "$state" "$id" && fm_fix_check_auto "$state" "$id"; then
@@ -3090,26 +3084,10 @@ fm_session_runner_task() {
   # A review round firstmate handed over starts its fresh session now.
   if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
     model=
-    why=
     [ "$planned" != 1 ] || model=$(_fm_sr_kv "$spec" build)
-    # Round one's fixes found only partly done move round two one model up.
-    if [ "$planned" = 1 ] && [ "$round" = 2 ] && [ "$(fm_session_runner_get "$state" "$id" review_partial)" -gt 0 ] 2>/dev/null; then
-      if up=$(_fm_sr_next_up "$spec" "$(_fm_sr_model "$model")"); then
-        _fm_sr_ledger "$state" step_up "$id" "R$round" "$(_fm_sr_model "$model")" "$up" "$now"
-        model=$(_fm_sr_with_effort "$up" "$(_fm_sr_effort "$model")")
-        why="one model up, for round one's partly done fixes"
-      else
-        why="the same model, for round one's partly done fixes, because the spec's models name none above $(_fm_sr_model "$model")"
-      fi
-    fi
-    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
-    k=R
-    if [ "$(fm_session_runner_get "$state" "$id" fix_check)" = 1 ]; then
-      k=F
-      note="The fix check of review round $round's critical fixes found some not fixed, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add those lines to $path under a \`## Review round $round fix check\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line. A second failed fix check stops the build.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
-    fi
-    fm_session_runner_set "$state" "$id" review_pending=0 "review_model=${why:+$model}" "review_why=$why"
-    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "$k$round" "$model" "" "$why" "$newspec"
+    note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line."
+    fm_session_runner_set "$state" "$id" review_pending=0
+    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "" "$newspec"
     return 0
   fi
 
@@ -3231,9 +3209,7 @@ fm_session_runner_task() {
     note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
   else
     if [ "$phase" = review ]; then
-      k=R
-      [ "$(fm_session_runner_get "$state" "$id" fix_check)" != 1 ] || k=F
-      next=$(_fm_sr_first "$lines" "$k$round.")
+      next=$(_fm_sr_first "$lines" "R$round.")
       [ -n "$next" ] || next=$(_fm_sr_first "$lines")
     else
       next=$(_fm_sr_first "$lines")
@@ -3255,9 +3231,7 @@ fm_session_runner_task() {
       esac
       [ -z "$model" ] || model=$(_fm_sr_with_effort "$model" "$effort")
     elif [ "$planned" = 1 ]; then
-      model=$(fm_session_runner_get "$state" "$id" review_model)
-      [ -n "$model" ] || model=$(_fm_sr_kv "$spec" build)
-      why=$(fm_session_runner_get "$state" "$id" review_why)
+      model=$(_fm_sr_kv "$spec" build)
     fi
     if [ "$climb" = 1 ]; then
       if [ "$streak" -ge "$FM_SR_MAX_IDLE" ]; then
@@ -3312,11 +3286,7 @@ fm_session_runner_task() {
       note="$note First fix the open quick-check gaps these instructions list ($(printf '%s\n' "$gaps" | cut -f3 | paste -sd, - | sed 's/,/, /g'), in items ${gap_items//,/, }, which had passed), and tick each in $path under a \`## Quick-check gaps\` heading."
     fi
     if [ "$phase" = review ]; then
-      if [ "$k" = F ]; then
-        note="$note Go on fixing what review round $round's fix check found from $next, as $data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md lists it.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
-      else
-        note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them.${why:+ This round runs on $(_fm_sr_model "$model") ($why).}"
-      fi
+      note="$note Go on fixing review round $round's findings from $next, as $data/$id/review-$round.md lists them."
     elif [ "$planned" = 1 ]; then
       note="$note Build item $next${name:+ ($name)} and nothing else${model:+, on $(_fm_sr_model "$model")}${why:+ ($why)}: when it passes its check, update $path, commit, and end your turn."
     else
@@ -3337,21 +3307,21 @@ fm_session_runner_task() {
   printf '%s\n' "$out"
 }
 
-# --- review rounds -------------------------------------------------------------
+# --- the review ----------------------------------------------------------------
 
-# fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now>
-# hands one review round's findings to a run. Prints what it did; returns 1
-# with the reason when the round cannot be taken, having changed nothing but
+# fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [cannot-undo]
+# hands the review's findings to a run. Prints what it did; returns 1
+# with the reason when the review cannot be taken, having changed nothing but
 # finishing a run whose done line the passes had not yet read.
 # A spec build that is not run session by session (its brief carries the spec
-# build section and it has no run record) gets the same round: the checklist
-# file, round two's bug issues, and the round's fleet ledger record. Nothing
+# build section and it has no run record) gets the same: the checklist
+# file, the follow-up issue, and the fleet ledger record. Nothing
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
-  local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
-  local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 cannot_undo=${10:-}
+  local brief round findings gaps gap_rows entry wt crit k=0 fix='' later='' text repo where filed ledger out url body pr mark
+  local since='' run=1 f fixcheck='' path levelspec
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     printf 'error: %s has an invalid progress notes binding in its original brief\n' "$id" >&2
     return 1
@@ -3395,40 +3365,28 @@ fm_session_runner_review() {
       [ ! -f "$f" ] || round=$((round + 1))
     done
   fi
-  # The spec's review level sets the last round (bin/fm-moves.sh owns it).
+  if [ "$round" -gt 1 ]; then
+    echo "error: $id has had its one review ($FM_SR_MERGE_RULE); put what remains in its follow-up issue" >&2
+    return 1
+  fi
+  # Reading the spec's level notes that its review has started, after which it
+  # cannot be lowered (bin/fm-moves.sh owns it).
   levelspec=$(fm_meta_get "$meta" spec)
   [ -n "$levelspec" ] || levelspec=$spec
   [ -n "$levelspec" ] || [ -z "$brief" ] || levelspec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
   levelspec=$(printf '%s\n' "$levelspec" | sed 's|^https://github\.com/\([^/]*/[^/]*\)/issues/\([0-9][0-9]*\).*$|\1#\2|')
   if [[ $levelspec =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\#[0-9]+$ ]]; then
-    level=$(FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --review) || {
+    FM_STATE_OVERRIDE=$state FM_CONFIG_OVERRIDE=$config FM_DATA_OVERRIDE=$data "$FM_SR_BIN/fm-moves.sh" level "$levelspec" --review >/dev/null || {
       echo "error: the review level of $levelspec could not be read (reason above), so a review round cannot start" >&2
       return 1
     }
-  else
-    levelspec=
   fi
-  [ "$level" != light ] || last=1
-  if [ "$round" -gt "$last" ]; then
-    if [ "$last" = 1 ]; then
-      echo "error: $levelspec is at the light review level, which has one review round; file what remains as bug issues, or have its level raised for a second round" >&2
-    else
-      echo "error: $id has had its two review rounds; file what remains as bug issues instead of a third round" >&2
-    fi
-    return 1
-  fi
-  if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
-    echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
-    return 1
-  fi
-  # Findings: one "- " line each, "critical:" marking a critical one and, in
-  # round two, "partial:" one of round one's fixes found only partly done;
-  # indented lines continue the finding above.
-  findings=$(awk -v round="$round" '
+  # Findings: one "- " line each, "critical:" marking a critical one; indented
+  # lines continue the finding above.
+  findings=$(awk '
     function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
     /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
       if (tolower(t) ~ /^(\[critical\]|critical:)/) { c = 1; sub(/^(\[[Cc]ritical\]|[Cc]ritical:)[[:space:]]*/, "", t) }
-      else if (round > 1 && tolower(t) ~ /^(\[partial\]|partial:)/) { c = 2; sub(/^(\[[Pp]artial\]|[Pp]artial:)[[:space:]]*/, "", t) }
       next }
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
@@ -3444,129 +3402,94 @@ fm_session_runner_review() {
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   # A clean round says so in words, so an empty or cut-short file is not one.
   [ -n "$findings" ] || tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*' || { echo "error: $file lists no findings (one '- ' line each, or the words 'No findings.' for a clean round)" >&2; return 1; }
-  # A fix of round one's critical findings found only partly done is critical
-  # again, so its last correction gets the fresh check too. Which finding a
-  # partial line is about is the reviewer's prose, so any of them counts. It is
-  # written as a critical line, which is what either version's check looks for.
-  # Only in a home that can run the check: no third round could clear it.
-  if [ "$round" = 2 ] && [ -n "$(fm_fix_check_findings "$data" "$id" 1)" ]; then
-    unchecked=$(fm_fix_check_reviewer "$config" "$meta") && unmet=1
-  fi
   while IFS=$'\t' read -r crit text; do
     [ -n "$crit" ] || continue
-    label=
-    if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
+    if [ "$crit" = 1 ]; then
       k=$((k + 1))
-      if [ "$crit" = 1 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
-        critical=$((critical + 1))
-        label='critical: '
-      fi
-      if [ "$crit" = 2 ]; then
-        partial=$((partial + 1))
-        label="${label}partial: "
-      fi
-      fix="$fix- [ ] R$round.$k. $label$text"$'\n'
+      fix="$fix- [ ] R$round.$k. critical: $text"$'\n'
     else
-      bugs="$bugs$text"$'\n'
+      later="$later- $text"$'\n'
     fi
   done <<< "$findings"
-  if [ -n "$bugs" ]; then
+  ledger="$data/$id/review-$round-filed.tsv"
+  # The rest go into one issue; a retry finds it in the ledger.
+  if [ -n "$later" ] && [ ! -s "$ledger" ]; then
     [ -n "$spec" ] || [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
     # Else the spec the task record names (bin/fm-spawn.sh --spec).
     [ -n "$spec" ] || spec=$(fm_meta_get "$meta" spec | sed -n 's|^\([^/#]*/[^/#]*\)#\([0-9][0-9]*\)$|https://github.com/\1/issues/\2|p')
     [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
-    case "$spec" in
-      https://github.com/*/*/issues/[0-9]*) ;;
-      *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL>, carry a 'Spec: <issue URL>' line in the brief, or spawn the task with --spec); nothing changed" >&2; return 1 ;;
-    esac
-    repo=$(printf '%s\n' "$spec" | sed 's#https://github.com/\([^/]*/[^/]*\)/issues/.*#\1#')
     pr=$(fm_meta_get "$meta" pr)
-    num=${spec##*/}
-    ledger="$data/$id/review-$round-filed.tsv"
-    mkdir -p "$data/$id"
-    touch "$ledger"
-    while IFS= read -r text; do
-      [ -n "$text" ] || continue
-      filed=$(T=$text awk -F '\t' '$1 == ENVIRON["T"] { print $2; exit }' "$ledger")
-      [ -z "$filed" ] || continue
-      title=$(printf '%s' "$text" | cut -c1-90)
-      body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is neither critical nor one of round one's fixes left partly done.
+    where=$(printf '%s\n' "$pr" | sed -n 's|^https://github\.com/\([^/]*/[^/]*\)/pull/\([0-9][0-9]*\).*$|\1 pull request \2|p')
+    repo=$(printf '%s\n' "${spec:-https://github.com/${where%% *}/issues/0}" | sed -n 's#^https://github\.com/\([^/][^/]*/[^/][^/]*\)/issues/[0-9].*$#\1#p')
+    [ -n "$where" ] || where=$id
+    if [ -z "$repo" ]; then
+      echo "error: the findings that do not stop the merge go into one follow-up issue, and neither a spec link nor a GitHub pull request says where (pass --spec <issue URL>); nothing changed" >&2
+      return 1
+    fi
+    body="The review of ${pr:-$id} found these. None of them stops its merge ($FM_SR_MERGE_RULE).
 
-$text
-${area:+
-Area: $area}
-Spec: $spec${pr:+
+$later${area:+
+Area: $area}${spec:+
+Spec: $spec}${pr:+
 PR: $pr}"
-      out=$("${FM_SESSION_RUNNER_GH:-gh-axi}" issue create -R "$repo" --title "$title" --body "$body" --label bug 2>&1) || {
-        echo "error: filing a bug issue on $repo failed: $out; the issues filed so far are in $ledger, and a retry skips them" >&2
-        return 1
-      }
-      url=$(printf '%s\n' "$out" | grep -o 'https://github\.com/[^ ]*/issues/[0-9]*' | head -n 1)
-      printf '%s\t%s\n' "$text" "${url:-filed}" >> "$ledger"
-    done <<< "$bugs"
+    out=$("${FM_SESSION_RUNNER_GH:-gh-axi}" issue create -R "$repo" --title "Follow-ups: the review of ${where#*/}" --body "$body" --label bug 2>&1) || {
+      echo "error: filing the follow-up issue on $repo failed: $out" >&2
+      return 1
+    }
+    url=$(printf '%s\n' "$out" | grep -o 'https://github\.com/[^ ]*/issues/[0-9]*' | head -n 1)
+    mkdir -p "$data/$id"
+    printf '%s' "$later" | U=${url:-filed} awk '{ sub(/^- /, ""); print $0 "\t" ENVIRON["U"] }' > "$ledger"
   fi
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
     if [ -n "$fix" ]; then
       # shellcheck disable=SC2016 # the backticks are literal Markdown
       printf 'Fix these%s, as %s lines under `## Review round %s`:\n\n%s' "$( [ "$run" = 0 ] || printf ' in a fresh session')" "$path" "$round" "$fix"
-      [ "$partial" = 0 ] || [ "$run" = 0 ] || printf "\n%s of these are round one's fixes only partly done (partial:), so the fix session runs one model up when the spec names one.\n" "$partial"
     else
-      printf 'Nothing to fix before merge in this round.\n'
+      printf 'Nothing to fix before merge.\n'
     fi
-    if [ -n "$bugs" ]; then
-      printf '\nFiled as bug issues instead of fixed (round 2 fixes only critical findings and partly done round-one fixes):\n\n'
-      awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$data/$id/review-$round-filed.tsv"
+    if [ -n "$later" ]; then
+      printf '\nFiled in one follow-up issue instead of fixed:\n\n'
+      awk -F '\t' '{ print "- Filed: " $2 " " $1 }' "$ledger"
     fi
   } > "$data/$id/review-$round.md"
-  # Critical fixes are checked before the pull request merges
-  # (bin/fm-fix-check-lib.sh). Round two has itself looked again at round one's
-  # fixes, so it replaces their check. Where a round two may still come, round
-  # one's check is asked for only in a home that can run it; elsewhere nothing
-  # but a second round could clear the merge.
-  [ "$round" != 2 ] || fm_fix_check_drop_one "$state" "$id"
-  if [ "$critical" -gt 0 ] && [ "$round" != "$last" ] && ! out=$(fm_fix_check_reviewer "$config" "$meta"); then
-    fixcheck="; this home has no reviewer for a fix check ($out), so nothing but a second round looks at its $critical critical fix(es) before the pull request merges"
-  elif [ "$critical" -gt 0 ]; then
+  # The critical fixes of what a revert cannot undo are checked once before the
+  # pull request merges (bin/fm-fix-check-lib.sh).
+  if [ "$k" -gt 0 ] && [ -n "$cannot_undo" ]; then
     fm_fix_check_require "$state" "$id" \
-      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$([ "$round" = "$last" ] || printf 1)"
-    if [ "$round" != "$last" ]; then
-      fixcheck="; its $critical critical fix(es) need a second round, or a fix check (bin/fm-session-runner.sh fix-check $id), before the pull request merges"
-    elif [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
-      fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"
+      "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round"
+    fixcheck="; its $k critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
+    if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
+      fixcheck="; its $k critical fix(es) need a fix check before the pull request merges: once the climb has rescored and delivered them, run bin/fm-session-runner.sh fix-check $id"
     elif [ "$run" = 1 ]; then
-      fixcheck="; its $critical critical fix(es) get a fix check when the session reports done, before the run finishes"
-    else
-      fixcheck="; its $critical critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
+      fixcheck="; its $k critical fix(es) get a fix check when the session reports done, before the run finishes"
     fi
   fi
-  [ "$partial" = 0 ] || [ -z "$unchecked" ] \
-    || fixcheck="$fixcheck; this home has no reviewer for a fix check ($unchecked), so none is asked for on its $partial partly done fix(es) before the pull request merges"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
-  _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
+  filed=$(printf '%s' "$later" | grep -c .)
+  _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$filed" 0 "$now"
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"
       _fm_sr_write_report "$data" "$state" "$id"
     fi
-    printf 'round %s: nothing to fix; %s finding(s) filed as bug issues\n' "$round" "$(printf '%s' "$bugs" | grep -c .)"
+    printf 'round %s: nothing to fix; %s finding(s) filed as follow-ups\n' "$round" "$filed"
     return 0
   fi
   if [ "$run" = 0 ]; then
-    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, so send them to its worker (bin/fm-send.sh); %s filed as bug issues; see %s%s\n' \
-      "$round" "$k" "$id" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
+    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, so send them to its worker (bin/fm-send.sh); %s filed as follow-ups; see %s%s\n' \
+      "$round" "$k" "$id" "$filed" "$data/$id/review-$round.md" "$fixcheck"
     return 0
   fi
   mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
   fm_session_runner_set "$state" "$id" "round=$round" "round_started=$now" \
-    "round_mark=${mark:-0}" phase=review review_pending=1 "review_partial=$partial" \
-    outcome=running reason= idle_streak=0 fix_check=0
+    "round_mark=${mark:-0}" phase=review review_pending=1 \
+    outcome=running reason= idle_streak=0
   _fm_sr_ledger_resumed "$state" "$id"
-  printf 'round %s: %s finding(s) to fix in a fresh session%s; %s filed as bug issues; see %s%s\n' "$round" "$k" \
-    "$( [ "$partial" = 0 ] || printf ", %s of them round one's fixes only partly done" "$partial")" \
-    "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
+  printf 'round %s: %s finding(s) to fix in a fresh session; %s filed as follow-ups; see %s%s\n' "$round" "$k" \
+    "$filed" "$data/$id/review-$round.md" "$fixcheck"
 }
 
 # _fm_sr_stop_held <state> <meta> <id> <now>: a Bridge hold applied to a task

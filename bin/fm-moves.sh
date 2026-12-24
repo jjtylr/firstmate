@@ -45,7 +45,8 @@
 #       included (the latest move that was not refused), or nothing.
 #   fm-moves.sh level <owner/repo#N> [--review]
 #       The spec's review level: light, standard or heavy, and standard when no
-#       level move stands. --review is a review round's own read: in the same
+#       level move stands. Every level has one review; heavy adds a rehearsal
+#       and the captain's yes. --review is the review's own read: in the same
 #       step it marks an open level move made and notes that the spec's review
 #       has started, so no lowering lands in between. A record that cannot be
 #       read exits 1.
