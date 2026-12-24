@@ -892,7 +892,8 @@ test_two_homes_after_one_place_start_one_in_order() {
   local case_dir root mate mate_project rc=0 out pane h
   case_dir=$(make_case line task-a)
   root=$case_dir/home mate=$case_dir/mate
-  make_home "$mate" task-b
+  make_home "$mate" task-b task-c
+  printf 'Spec: acme/widgets#4\n' >> "$root/data/task-a/brief.md"
   printf 'Spec: acme/widgets#5\n' >> "$mate/data/task-b/brief.md"
   mate_project=$mate/projects/project
   git clone -q "$(git -C "$case_dir/project" remote get-url origin)" "$mate_project"
@@ -922,7 +923,23 @@ test_two_homes_after_one_place_start_one_in_order() {
   assert_absent "$root/state/task-a.meta" 'two homes both started a build on one reading of room'
   assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build passed over lost its place'
   assert_equals made "$(jq -r '.moves[] | select(.id == "mv-s") | .state' "$mate/state/moves.json")" 'the Sooner is not made once its build started'
-  pass 'two homes after one place start one build on one reading of room, by one order'
+  # Now task-a carries a Sooner but its own home stays full, while the second
+  # home has room: task-a keeps its place and the opening goes to task-c.
+  FM_HOME=$root FM_STATE_OVERRIDE=$root/state FM_CONFIG_OVERRIDE=$root/config "$ROOT/bin/fm-moves.sh" record mv-s4 sooner acme/widgets#4 >/dev/null
+  room "$case_dir" 1
+  cp "$root/state/.cpu-idle" "$mate/state/.cpu-idle"
+  git -C "$mate_project" worktree add --quiet -b wt-c "$case_dir/wt-c"
+  rc=0
+  out=$(run_spawn "$case_dir" "$mate" "$case_dir/wt-c" task-c "$mate_project" --mode no-mistakes --yolo off) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a full Mac did not refuse task-c: $out"
+  assert_not_contains "$out" 'task-a waits for room on this Mac and comes first' 'a fresh build was put behind one whose home is full'
+  printf 'idle=90 secs=60 at=%s\n' "$(date +%s)" > "$mate/state/.cpu-idle"
+  FM_HOME=$mate "$ROOT/bin/fm-capacity.sh" --publish >/dev/null 2>&1
+  SPAWN_BIN="$ROOT/bin/fm-start-queue.sh" run_spawn "$case_dir" "$mate" "$case_dir/wt-c" tick >/dev/null
+  assert_present "$mate/state/task-c.meta" "the opening was not passed on from a build whose own home is full: $(cat "$mate/state/.wake-queue" 2>/dev/null)"
+  assert_absent "$root/state/task-a.meta" 'a build started in a home that is full'
+  assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build refused in its own home lost its place'
+  pass 'two homes after one place start one build on one reading of room, by one order, and a full home passes its turn on'
 }
 
 # --- Claude limits gate -----------------------------------------------------

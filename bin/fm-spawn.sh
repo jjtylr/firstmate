@@ -316,9 +316,11 @@
 #   (bin/fm-start-queue.sh owns the queue; FM_START_QUEUE_RUN marks its runs).
 #   Before taking that lock, a fresh ship or scout that is not the queue's own
 #   run asks the shared line of every local home (`fm-start-queue.sh ahead`);
-#   when a waiting build that can start ranks ahead of it, it is queued behind
-#   that build exactly as a refusal for room. After a fresh launch,
-#   `fm-moves.sh started <spec>` marks the spec's Sooners made.
+#   when a waiting build that can start now ranks ahead of it, it is queued
+#   behind that build exactly as a refusal for room; otherwise what the Lead
+#   Advisor's list gave this start is kept for its report. After a fresh launch,
+#   `fm-moves.sh started <spec>` marks the spec's Sooners made and sends that
+#   report once (FM_ADVISOR_PICK, which a start for room passes in).
 #   Review turns: with config/review-turns on in the local root home, a fresh
 #   review the lane gate turns away is recorded as waiting, and a later fresh
 #   ship or scout the gate admits yields the opening to the oldest eligible
@@ -917,6 +919,10 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 SPAWN_ARGV=("$@") SPAWN_CWD=$PWD SPAWN_QUEUED_AT=
 SPAWN_QUEUE_RUN=${FM_START_QUEUE_RUN:-}
 unset FM_START_QUEUE_RUN
+# What the Lead Advisor's list gave this start, for its one report
+# (bin/fm-moves.sh started); a start for room passes it, a fresh one sets it below.
+SPAWN_ADVISOR_PICK=${FM_ADVISOR_PICK:-}
+unset FM_ADVISOR_PICK
 
 BUILDER_PROBE=
 if [ "${1:-}" = --builder-probe ]; then
@@ -4964,9 +4970,19 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   # A fresh start checks the shared line of builds waiting for room on this Mac
   # first (bin/fm-start-queue.sh ahead), before the lock, because it may read
   # the Bridge for up to 5 s: one that can start and ranks ahead keeps its turn.
-  if [ -z "$SPAWN_QUEUE_RUN" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } &&
+  # When nothing ranks ahead, it prints what the list gave this start, which
+  # the one report after the start carries (bin/fm-moves.sh started).
+  SPAWN_LINE_AHEAD=
+  if [ -z "$SPAWN_QUEUE_RUN" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+    SPAWN_LINE_RC=0
     SPAWN_LINE_AHEAD=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
-      "$SCRIPT_DIR/fm-start-queue.sh" ahead "$ID" "$SPAWN_LINE_SPEC" "${SPAWN_QUEUED_AT:-$(date +%s)}" </dev/null 2>/dev/null); then
+      "$SCRIPT_DIR/fm-start-queue.sh" ahead "$ID" "$SPAWN_LINE_SPEC" "${SPAWN_QUEUED_AT:-$(date +%s)}" </dev/null 2>/dev/null) || SPAWN_LINE_RC=$?
+    if [ "$SPAWN_LINE_RC" != 0 ]; then
+      case "$SPAWN_LINE_AHEAD" in pick=*) SPAWN_ADVISOR_PICK=${SPAWN_LINE_AHEAD#pick=} ;; esac
+      SPAWN_LINE_AHEAD=
+    fi
+  fi
+  if [ -n "$SPAWN_LINE_AHEAD" ]; then
     [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'room\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
     if FM_START_QUEUE_SPEC=$SPAWN_LINE_SPEC FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
       "$SCRIPT_DIR/fm-start-queue.sh" add "$ID" "$SPAWN_QUEUED_AT" "$SPAWN_CWD" "${SPAWN_ARGV[@]}"; then
@@ -9940,7 +9956,8 @@ fi
 # The build has really started: its open Sooners are made now, and what its
 # pick used is reported once (bin/fm-moves.sh started). A failure changes nothing.
 if [ -n "${SPAWN_LINE_SPEC:-}" ]; then
-  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-moves.sh" started "$SPAWN_LINE_SPEC" >/dev/null 2>&1 \
+  FM_ADVISOR_PICK=$SPAWN_ADVISOR_PICK FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-moves.sh" started "$SPAWN_LINE_SPEC" >/dev/null 2>&1 \
     || echo "warning: could not note that $SPAWN_LINE_SPEC has started" >&2
 fi
 echo "spawned $ID harness=$HARNESS kind=$KIND$SPAWN_DELIVERY window=$META_WINDOW worktree=$WT$SPAWN_ACCOUNT"

@@ -581,7 +581,8 @@ cmd_rank() {
 # launches only). Its open Sooners are made now, and not before, so a launch
 # refused for room keeps them. What the pick for it used is reported to the
 # Bridge once, in the background: FM_ADVISOR_PICK ({used_revision, reason}) when
-# a start for room passes it, else what the last pick recorded.
+# the start passes it (a start for room, or a fresh start's check of the line),
+# else what the last pick recorded.
 cmd_started() {
   if [ "$#" -ne 1 ] || ! valid_spec "$1"; then usage >&2; exit 2; fi
   local doc out used=''

@@ -493,9 +493,15 @@ EOF
   advisor_list "$dir" on "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   assert_equals "acme/gadgets#9 acme/tools#4 acme/widgets#3 acme/widgets#1 acme/widgets#7 acme/other#8 acme/other#2" "$(rank)" \
     "a Sooner first, then the list between projects with Josh's own order inside one, then the longest wait"
+  moves "$a" pick acme/widgets -- acme/widgets#3 >/dev/null || fail "pick failed"
+  assert_equals 7 "$(jq '.advisor["acme/widgets#3"].used_revision' "$a/state/moves.json")" "a pick keeps the list revision it used"
   advisor_list "$dir" off ""
   got="acme/gadgets#9 acme/widgets#3 acme/widgets#1 acme/other#8 acme/other#2 acme/widgets#7 acme/tools#4"
   assert_equals "$got" "$(rank)" "with the switch off the order is as before: Sooner, Josh's own order, longest wait"
+  # A fresh start reads the list again and carries what it found, not the older pick.
+  assert_equals 'pick={"used_revision":null,"reason":"off"}' \
+    "$(FM_HOME=$a FM_STATE_OVERRIDE=$a/state FM_CONFIG_OVERRIDE=$a/config FM_DATA_OVERRIDE=$a/data "$ROOT/bin/fm-start-queue.sh" ahead task-x acme/widgets#3 "$(date +%s)")" \
+    "a fresh start does not carry the list decision it actually used"
   advisor_list "$dir" on "$(date -u -r $(( $(date +%s) - 90000 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d @$(( $(date +%s) - 90000 )) +%Y-%m-%dT%H:%M:%SZ)"
   assert_equals "$got" "$(rank)" "a list older than 24 hours is not used"
   rm -f "$dir/order.json"

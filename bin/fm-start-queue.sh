@@ -9,6 +9,7 @@
 #        fm-start-queue.sh take <task>       both run by bin/fm-spawn.sh
 #        fm-start-queue.sh ahead <task> <spec or ''> <since>   run by bin/fm-spawn.sh
 #        fm-start-queue.sh start <task>      run by a pass, maybe another home's
+#        fm-start-queue.sh can-start <task>  asked by `ahead`, maybe in another home
 #
 # WHAT WAITS. When the lane capacity gate refuses a fresh ship or scout,
 # bin/fm-spawn.sh saves that command here and says so. No other refusal is
@@ -42,7 +43,9 @@
 # The start runs the saved command through bin/fm-spawn.sh, so every check of
 # an ordinary spawn applies again:
 #   started           the entry goes, and the mate is told
-#   refused for room  it waits again in the same place; nobody is told
+#   refused for room  it waits again in the same place, nobody is told, and the
+#                     opening passes to the next build in line (its own home
+#                     may be full while another home has room)
 #   anything else     the mate is told once, with the reason, and the entry goes
 # An entry whose pass died is reported once and never tried again, because its
 # worker may be running. FM_ADVISOR_PICK passes what the list gave to the
@@ -50,8 +53,12 @@
 # started).
 #
 # A FRESH START checks the line too (`ahead`): it exits 0 and names the build
-# when one that can start ranks ahead of the new one, and bin/fm-spawn.sh then
-# queues the new one as refused for room.
+# when one that can start now ranks ahead of the new one, and bin/fm-spawn.sh
+# then queues the new one as refused for room. A build can start now when its
+# own home asked (`can-start`) finds it waiting, not held, and its lane gate
+# (bin/fm-capacity.sh --spawn-gate) admitting. When none ranks ahead, `ahead`
+# exits 1 and prints `pick=<json>`, what the list gave this start, which
+# bin/fm-spawn.sh passes on as FM_ADVISOR_PICK.
 #
 # A DISPATCH BY HAND of a waiting task takes the entry out (`take`) and goes on
 # in its place; while a pass is starting the task it is refused (exit 75).
@@ -256,13 +263,15 @@ cmd_tick() {
     c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
     [ -n "$c" ] || continue
     # 0: it was tried, whatever came of it. Anything else (3: held, off or no
-    # longer waiting; a home whose code has no `start`) passes to the next.
+    # longer waiting; 4: refused for room in its own home, and waiting again;
+    # a home whose code has no `start`) passes the opening to the next.
     run_in "$c" start FM_ADVISOR_PICK="$used" && break
   done <<<"$ranked"
 }
 
 # start <task>: start this home's waiting <task> now. Exits 3, leaving it
-# waiting, when it no longer waits, the queue is off, or it is held.
+# waiting, when it no longer waits, the queue is off, or it is held; 4 when
+# its spawn was refused for room and it waits again in its place.
 cmd_start() {
   local f id claim why err rc=0 words
   local -a saved=()
@@ -286,6 +295,8 @@ cmd_start() {
     settle "$claim" "started, now that there is room; confirm its worker is on its instructions"
   elif [ "$rc" = 75 ] && grep -qx room "$why"; then
     mv "$claim" "$f"
+    rm -f "$why" "$err"
+    return 4
   elif [ "$rc" -ge 124 ]; then
     cut_off "$claim"
   else
@@ -296,29 +307,40 @@ cmd_start() {
 }
 
 # ahead <task> <spec or ''> <since>: exit 0 naming the first build on the line
-# that can start and ranks ahead of a fresh start of <task>; 1 when none does.
+# that can start now and ranks ahead of a fresh start of <task>; else exit 1,
+# printing `pick=<json>` ({used_revision, reason}) when the start names a spec.
 cmd_ahead() {
   local cands self advisor key c
   queue_on || return 1
   cands=$(candidates "$1")
-  [ -n "$cands" ] || return 1
   self=$(jq -cn --arg s "$2" --arg n "$3" --arg st "$STATE" '{key: "", spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json")}')
-  advisor=$(advisor "$cands"$'\n'"$self")
-  while IFS= read -r key; do
-    [ -n "$key" ] || return 1
-    c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
-    [ -n "$c" ] || continue
-    run_in "$c" held || { printf '%s\n' "${key##*|}"; return 0; }
-  done < <(rank "$cands"$'\n'"$self" "$advisor")
+  advisor=$(advisor "${cands:+$cands$'\n'}$self")
+  if [ -n "$cands" ]; then
+    while IFS= read -r key; do
+      [ -n "$key" ] || break
+      c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
+      [ -n "$c" ] || continue
+      ! run_in "$c" can-start || { printf '%s\n' "${key##*|}"; return 0; }
+    done < <(rank "$cands"$'\n'"$self" "$advisor")
+  fi
+  [ -z "$2" ] || jq -c '"pick=" + ({used_revision: (if .use == "list" then .revision else null end),
+    reason: (if .use == "list" then null else .reason end)} | tojson)' -r <<<"$advisor"
   return 1
 }
 
-cmd_held() { queue_on && find_entry "$1" waiting >/dev/null || return 0; held "$1"; }
+# can-start <task>: exit 0 when this home's <task> waits, is not held, and its
+# lane gate admits a spawn now; 1 otherwise. It changes nothing but the once-only
+# note of a hold that cannot be read.
+cmd_can_start() {
+  queue_on && find_entry "$1" waiting >/dev/null && ! held "$1" || return 1
+  "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null >/dev/null 2>&1
+}
 
 case "${1:-}:$#" in
   list:1) cmd_list ;;
   tick:1) cmd_tick ;;
-  cancel:2 | take:2 | start:2 | held:2) "cmd_$1" "$2" ;;
+  cancel:2 | take:2 | start:2) "cmd_$1" "$2" ;;
+  can-start:2) cmd_can_start "$2" ;;
   ahead:4) cmd_ahead "$2" "$3" "$4" ;;
   add:*) shift; cmd_add "$@" ;;
   *) usage ;;
