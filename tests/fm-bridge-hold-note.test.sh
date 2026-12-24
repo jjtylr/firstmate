@@ -1343,6 +1343,7 @@ retried_hold_case() {  # <home> <spec> <first> <second> <base-id> <kill|killbefo
     "$home/state/bridge-hold-applied/partial" || fail "the stopped plain Hold noted $b as decided"
   if [ "$stop" = kill ]; then
     run_captain "$home" open "$b" || fail "the takeover's hold did not land on $b"
+    run_refresh "$home" || fail "refresh failed"
     assert_contains "$(hold_entry "$home" "$b" .hold_reason)" "the captain held" "the person's hold landed on $b"
     run_captain "$home" owner "$b" >/dev/null 2>&1 && fail "the check could still lift the person's hold on $b"
   else
