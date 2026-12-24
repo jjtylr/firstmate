@@ -1,44 +1,43 @@
 # shellcheck shell=bash
-# fm-fix-check-lib.sh - the fix check of the last review round's critical findings.
+# fm-fix-check-lib.sh - the fix check of a review's critical findings.
 # Sourced by bin/fm-session-runner-lib.sh, never executed;
 # `bin/fm-session-runner.sh fix-check <task-id>` is the command, and the
 # merge gate in bin/fm-pr-merge.sh reads the record.
 #
-# WHY. Review rounds stop at two, and at one when the spec's review level is
-# light (bin/fm-session-runner-lib.sh "REVIEW ROUNDS"), so nothing looked again
-# at the fixes of that last round's critical findings before the pull request
-# merged. What follows says round two; at light it is round one. At the other
-# levels round one's critical findings need the check too, unless a round two is
-# handed over, which looks at their fixes itself and drops round one's record. A fresh reviewer now reads only
-# those findings and the diff of their fixes at the pull request's head.
+# WHY. A pull request gets one review (ripplez's docs/merging.md). When it
+# changes something a revert cannot undo, a fresh reviewer reads its critical
+# findings once more, with the diff of their fixes at the pull request's head.
 #
-# WHEN. fm_session_runner_review writes the record when round two has at
-# least one `critical:` finding, for a session-by-session run and for a spec
-# build run as one conversation alike. For a run, the pass that sees round
-# two's fresh `done` line starts the check detached instead of finishing the
-# run, and the first pass after the check passes finishes it. A climb
-# finishes by rescoring its fixes, as before, and firstmate runs its check
-# once the rescored version is delivered, as for a one-conversation build. For a one-conversation build firstmate
-# runs the command once the worker has pushed its fixes and reported done; the
-# merge gate refuses until it passes, so it cannot be forgotten.
+# WHEN. fm_session_runner_review writes the record when a review handed over
+# with --cannot-undo has at least one `critical:` finding, for a
+# session-by-session run and for a spec build run as one conversation alike.
+# For a run, the pass that sees the review's fresh `done` line starts the check
+# detached instead of finishing the run, and the first pass after the check
+# passes finishes it. A climb finishes by rescoring its fixes, and firstmate
+# runs its check once the rescored version is delivered. For a one-conversation
+# build firstmate runs the command once the worker has pushed its fixes and
+# reported done; the merge gate refuses until it passes.
 #
-# RECORD. state/<id>.fix-check for round two, key=value. Round one's is
-# state/<id>.fix-check-one and is read only while the first file asks for no
-# check: the version before reads that file and can only check round two, so a
-# round-one check written there would block a merge it could never clear. When
-# round one's check fails, the first file gets its fails= line alone, because
-# the runner of either version names the worker's fix-check-<n>.md from it.
-#   required=1     a fix check must pass before the pull request merges
+# RECORD. One file per review, key=value: state/<id>.fix-check-one for a task's
+# first review and state/<id>.fix-check-<round> for a later one, which is of
+# another of its pull requests. Every command here reads the one that names the
+# task's current pull request, and the merge gate the one that names the pull
+# request it lands. One written before pr= was kept (state/<id>.fix-check among
+# them) is read only when none does.
+#   pr=<url>       the pull request the review was of
+#   critical=<n>   how many critical findings the review had
+#   required=1     a fix check must pass before the pull request merges; empty when
+#                  the review asked for none
 #   round=<n>      the review round it checks; 2 in a record without it
-#   by_hand=1      round one's, where a round two may still come: no pass
-#                  starts the first check, so firstmate runs it or hands over
-#                  round two
+#   by_hand=1      no pass starts the first check, so firstmate runs it; only in
+#                  records from when a round two could follow
 #   base=<sha>     the branch tip when that round was handed over; the diff
 #                  the reviewer reads runs from here to the checked head
 #                  (THE CHECK)
-#   state=due | queued | running | pass | fail | error | stopped
-#   fails=<n>      checks that found a fix not done (two stop the build)
-#   fail_head=<sha> latest head found not fixed; a retry needs a new head
+#   state=due | queued | running | pass | error | stopped
+#                  (fail in records from when a failed check went back once)
+#   fails=<n>      checks that found a fix not done; each stops the build
+#   fail_head=<sha> latest head found not fixed
 #   started=<epoch> when the check was queued or claimed
 #   pid, attempt   live owner and unique claim of a running check
 #   head=<sha>     the head the latest check read
@@ -47,7 +46,7 @@
 #
 # THE CHECK (fm_fix_check_run). It reads the pull request's head from the
 # forge, gives a fresh headless, read-only reviewer (the review profile of
-# the builder's family, as a quick check uses) only round two's critical
+# the builder's family, as a quick check uses) only the review's critical
 # findings, from data/<id>/review-<round>.md, and the build's own diff from
 # <base> to <head>, within the quick check's time limit.
 #   The diff. When nothing on the build's own line (the first parents from
@@ -67,21 +66,42 @@
 #   other, M holding one of the build's own commits, git failing), and when
 #   the diff is over FM_FC_DIFF_MAX (400000) bytes, rather than judging a cut
 #   diff. The prompt's heading over the diff says which of the two it is.
-# The answer is one `R<round>.<k>: FIXED` or
-# `R<round>.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass`
-# or `VERDICT: fail`. Anything else is an error: it does not count as a failed
-# fix, it tells firstmate once, and the check is run again by hand.
-#   pass   records pass_head; a run's next pass finishes it.
-#   fail   the first writes data/<id>/fix-check-1.md, the findings still open
-#          as `- [ ] F<round>.<k>. ...` lines for a `## Review round <round> fix check`
-#          heading in the build's notes; a run starts one more fix session on it,
-#          and for a one-conversation build firstmate sends the file to the
-#          worker. The second stops the build (state=stopped; a run stops as
+# THE ANSWER. One line per finding and a last line `VERDICT: pass` or
+# `VERDICT: fail`. The prompt gives the reviewer the merge bar: a finding is
+# NOT FIXED only when what is left of it would, in ordinary use:
+#   1. lose or wrongly rewrite stored data
+#   2. leak a secret
+#   3. act or spend as the user without asking
+#   4. do the wrong thing with admin rights on a Mac
+#   5. take a live app down, or hang it
+#   6. show a check as passed when it failed or never ran
+#   7. not do its main job
+# Each finding line is one of:
+#   R<round>.<k>: FIXED
+#   R<round>.<k>: FOLLOW-UP - <reason>
+#   R<round>.<k>: NOT FIXED - case <1-7> - steps: <ordinary steps that reach it>
+# A NOT FIXED fails when it names a case 1 to 7 and gives words after it, in any
+# capitals and whatever stands between them (`Case 1: resume a run`). One that
+# names no such case counts as a FOLLOW-UP, its words kept. The verdict comes
+# from the finding lines: any NOT FIXED with a case fails, else the check
+# passes; a last line of fail is no error when only such a demoted NOT FIXED
+# made it disagree. A missing, repeated, unknown or empty finding line, a case
+# with no words after it, a missing or misplaced verdict line,
+# or one that disagrees otherwise is an error: it does not count as a failed
+# fix, it tells firstmate once, and the check is run again by hand. Every
+# FOLLOW-UP, with its finding id and reason, is listed in
+# data/<id>/fix-check/<n>.follow-up.md beside the answer, and the check's
+# output names that file on a pass and on a fail, for the follow-up issue.
+#   pass   records pass_head; a run's next pass finishes it. A later head keeps
+#          the pass when only the base branch came in or only tests changed
+#          since (fm_fix_check_still_counts); bin/fm-pr-merge.sh asks.
+#   fail   stops the build (state=stopped; a run stops as
 #          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
 #          and tells the architect of the spec's repository on the Bridge
 #          (`<board command> tell --to architect-<repo> <note> --id
-#          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
+#          fixcheck-<id>[-<round>]`, the board command of bin/fm-board-lib.sh); a home
 #          without one, or a send that fails, gets a wake carrying the note.
+#          There is no second check unless a ruling, below, grants one.
 # Each check writes its prompt and answer under data/<id>/fix-check/.
 #
 # A RULING. The spec's architect may rule that some findings are deferred to
@@ -103,8 +123,7 @@
 # for, so a later round's check ignores it; the review files are not changed.
 # A new ruling, not the same one again, grants one more check: a stopped check
 # becomes due again, so a run's next pass starts it and a pass lets the run
-# finish, and a head the check failed at may be checked again; the fails count
-# goes on, so one more failure stops it again. The ruling never passes the
+# finish; one more failure stops it again. The ruling never passes the
 # check: a fresh reviewer must still pass the rest at the head, and the merge
 # gate lands only that head. Each check under a ruling writes
 # data/<id>/fix-check/<n>.excused.md beside its answer, and its pass, failure
@@ -112,13 +131,21 @@
 # is reported as fixed. The version before ignores the ruling and checks
 # everything.
 
-_fm_fc_rec() {
-  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
-    printf '%s/%s.fix-check-one' "$1" "$2"
-  else
-    printf '%s/%s.fix-check' "$1" "$2"
+# fm_fix_check_record <state> <id> <pr>: the record for that pull request
+# ("RECORD" above); a path with no file when there is none.
+fm_fix_check_record() {
+  local f
+  if [ -n "$3" ]; then
+    for f in "$1/$2.fix-check-"*; do
+      if grep -qxF "pr=$3" "$f" 2>/dev/null; then printf '%s' "$f"; return 0; fi
+    done
   fi
+  for f in "$1/$2.fix-check" "$1/$2.fix-check-"*; do
+    if grep -qx 'required=1' "$f" 2>/dev/null && ! grep -q '^pr=.' "$f"; then printf '%s' "$f"; return 0; fi
+  done
+  printf '%s/%s.fix-check' "$1" "$2"
 }
+_fm_fc_rec() { fm_fix_check_record "$1" "$2" "$(sed -n 's/^pr=//p' "$1/$2.meta" 2>/dev/null | tail -n 1)"; }
 
 fm_fix_check_get() {  # <state> <id> <key>
   sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
@@ -145,7 +172,7 @@ fm_fix_check_round() {
   printf '%s\n' "${round:-2}"
 }
 fm_fix_check_round_word() {
-  if [ "$(fm_fix_check_round "$1" "$2")" = 1 ]; then printf 'one\n'; else printf 'two\n'; fi
+  case "$(fm_fix_check_round "$1" "$2")" in 1) printf 'one\n' ;; 2) printf 'two\n' ;; *) fm_fix_check_round "$1" "$2" ;; esac
 }
 
 # fm_fix_check_auto <state> <id>: a pass may start the check that is due.
@@ -153,31 +180,12 @@ fm_fix_check_auto() {
   [ "$(fm_fix_check_get "$1" "$2" by_hand)" != 1 ] || [ "$(fm_fix_check_get "$1" "$2" state)" != due ]
 }
 
-# fm_fix_check_drop_one <state> <id>: round two is handed over, so round one's
-# check is no longer asked for; one still running finds its record gone.
-fm_fix_check_drop_one() { rm -f "$1/$2.fix-check-one"; }
-
-# fm_fix_check_reviewer <config> <meta>: this home can run the check on this
-# build; prints why not when it cannot. A program that is installed but fails
-# when run is still a reviewer. Needs fm-quota-axi-lib.sh sourced.
-fm_fix_check_reviewer() {
-  local profile ph pm pe program wt
-  profile=$(_fm_sr_review_profile "$1" "$(fm_meta_get "$2" harness)" "$(fm_meta_get "$2" model)") \
-    || { printf '%s\n' "$profile"; return 1; }
-  IFS=$'\t' read -r ph pm pe <<< "$profile"
-  _fm_sr_check_command "$1" "$ph" "$pm" "$pe" /dev/null || { printf '%s\n' "$FM_SR_CHECK_WHY"; return 1; }
-  # The check runs the program named as the harness, found on PATH by env from
-  # the build's copy, so a relative PATH entry is looked up from there too. A
-  # copy that cannot be entered is no missing program: the check stays asked for.
-  wt=$(fm_meta_get "$2" worktree)
-  ( cd "$wt" >/dev/null 2>&1 || exit 0; program=$(type -P "$ph") && [ -x "$program" ] ) || { printf 'its program %s is not installed, or not on PATH\n' "$ph"; return 1; }
-}
-
-# fm_fix_check_require <state> <id> <base> <round> [by-hand]: that round has
-# critical findings.
+# fm_fix_check_require <state> <id> <base> <round> <pr> <1 when a check is
+# asked for> <critical findings>: write that review's record.
 fm_fix_check_require() {
-  [ "$4" != 1 ] || : > "$1/$2.fix-check-one"
-  fm_fix_check_set "$1" "$2" required=1 "round=$4" "by_hand=${5:-}" "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+  local rec=$1/$2.fix-check-$4
+  [ "$4" != 1 ] || rec=$1/$2.fix-check-one
+  _fm_sr_kv_write "$rec" "pr=$5" "critical=$7" "required=$6" "round=$4" by_hand= "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -283,9 +291,6 @@ fm_fix_check_rule() {
     else
       grant="$grant: run bin/fm-session-runner.sh fix-check $id"
     fi
-  elif [ -n "$(fm_fix_check_get "$state" "$id" fail_head)" ]; then
-    fm_fix_check_set "$state" "$id" fail_head=
-    grant="; the head the check failed at may be checked once more"
   fi
   printf '%s: the ruling at %s is recorded for review round %s'"'"'s fix check (%s)%s\n' \
     "$id" "$(printf '%s\n' "$parsed" | sed -n 's/^ruling=//p')" "$round" \
@@ -366,7 +371,7 @@ _fm_fc_claim() {  # <state> <id> <attempt> <now>
     return 1
   fi
   if [ "$current" = stopped ]; then
-    echo "error: $2 stopped after its second failed fix check; it needs a decision, not another check" >&2
+    echo "error: $2 stopped after a failed fix check; it needs a decision, not another check" >&2
     return 1
   fi
   if [ "$current" = running ] && _fm_fc_live "$1" "$2"; then
@@ -483,6 +488,66 @@ _fm_fc_own_diff() {
   return 1
 }
 
+# _fm_fc_test_path <path>: a file that only tests read. A name git had to quote
+# is none.
+_fm_fc_test_path() {
+  case "$1" in
+    \"*) return 1 ;;
+    tests/* | test/* | */tests/* | */test/* | */__tests__/* | __tests__/*) return 0 ;;
+  esac
+  case "${1##*/}" in *.test.* | *.spec.* | *_test.* | test_*.py | conftest.py) return 0 ;; esac
+  return 1
+}
+
+# fm_fix_check_still_counts <wt> <checked> <head> <base-branch>: the check that
+# passed at <checked> still counts at <head>, because <head> is <checked> with
+# the base branch merged in as git merges it by itself, but for test files. A
+# rebase that comes to the same files counts too. FM_FC_COUNTS_WHY says what was
+# found either way; a commit, branch or merge that cannot be read is a no.
+# shellcheck disable=SC2034 # bin/fm-pr-merge.sh reads FM_FC_COUNTS_WHY
+fm_fix_check_still_counts() {
+  local wt=$1 checked=$2 head=$3 branch=$4 c t main objects q out tree rc files f tests=0
+  FM_FC_COUNTS_WHY="what changed since $checked could not be read"
+  for c in "$checked" "$head"; do
+    git -C "$wt" cat-file -e "$c^{commit}" 2>/dev/null \
+      || fm_run_timed 60 git -C "$wt" fetch -q origin "$c" >/dev/null 2>&1 || return 1
+  done
+  if [ -z "$branch" ]; then
+    branch=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || branch=origin/main
+    branch=${branch#origin/}
+  fi
+  # The newest commit of the base branch that <head> holds. The branch is the
+  # forge's: the task's own copy of it can hold commits nobody reviewed.
+  t=$(fm_run_timed 60 git -C "$wt" ls-remote origin "refs/heads/$branch" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [ -n "$t" ] || return 1
+  git -C "$wt" cat-file -e "$t^{commit}" 2>/dev/null \
+    || fm_run_timed 60 git -C "$wt" fetch -q origin "$t" >/dev/null 2>&1 || return 1
+  main=$(git -C "$wt" merge-base "$head" "$t" 2>/dev/null) || return 1
+  objects=$(git -C "$wt" rev-parse --path-format=absolute --git-path objects 2>/dev/null) || return 1
+  q=$(mktemp -d "${TMPDIR:-/tmp}/fm-fix-check.XXXXXX") || return 1
+  # The merge goes to a private store, as in _fm_fc_own_diff. After its tree come
+  # the names of the files it could not merge, then what <head> has otherwise.
+  out=$(
+    export GIT_OBJECT_DIRECTORY=$q GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
+    rc=0
+    tree=$(git -C "$wt" merge-tree --write-tree --name-only --no-messages "$checked" "$main" 2>/dev/null) || rc=$?
+    [ "$rc" -le 1 ] || exit 1
+    printf '%s\n' "$tree" | sed 1d
+    git -C "$wt" -c core.quotePath=true diff-tree -r --no-renames --ignore-submodules=none --name-only "${tree%%$'\n'*}" "$head" 2>/dev/null
+  ) && rc=0 || rc=$?
+  rm -rf "$q"
+  [ "$rc" = 0 ] || return 1
+  files=$(printf '%s\n' "$out" | sed '/^$/d' | sort -u)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    _fm_fc_test_path "$f" || { FM_FC_COUNTS_WHY="more than $branch and tests changed since then: $f"; return 1; }
+    tests=$((tests + 1))
+  done <<< "$files"
+  FM_FC_COUNTS_WHY="only $branch came in"
+  if git -C "$wt" merge-base --is-ancestor "$main" "$checked" 2>/dev/null; then FM_FC_COUNTS_WHY="only $tests test file(s) changed"
+  elif [ "$tests" -gt 0 ]; then FM_FC_COUNTS_WHY="only $branch came in and $tests test file(s) changed"; fi
+}
+
 _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
   if [ "$(fm_fix_check_get "$1" "$2" state)" != running ] || [ "$(fm_fix_check_get "$1" "$2" attempt)" != "$3" ]; then
     echo "error: $2 fix check was superseded; its result was ignored" >&2
@@ -497,8 +562,8 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size
-  path=$(fm_session_runner_notes_path "$data" "$id") || {
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open follow ruling link entries excused notes diff size
+  fm_session_runner_notes_path "$data" "$id" >/dev/null || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
     return 1
   }
@@ -516,10 +581,11 @@ fm_fix_check_run() {
     printf 'fix check: already passed at %s\n' "$head"
     return 0
   fi
+  # A record from when a failed check went back once, with nothing pushed since.
   if [ "$(fm_fix_check_get "$state" "$id" fail_head)" = "$head" ]; then
-    "${finish[@]}" fm_fix_check_set "$state" "$id" state=fail started= pid= attempt= || return 1
-    printf 'error: the fix check already failed at %s; push the next fixes before checking again\n' "$head" >&2
-    return 1
+    open=$(sed -n 's/^- \[ \] F/F/p' "$data/$id/fix-check-$(fm_fix_check_get "$state" "$id" fails).md" 2>/dev/null)
+    "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url"
+    return
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")
   [ -n "$findings" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" "data/$id/review-$round.md lists no critical finding"; return 1; }
@@ -583,9 +649,22 @@ fm_fix_check_run() {
     printf '%s\n' "$findings" | awk -F '\t' '{ ids = ids (NR > 1 ? ", " : "") $1 }
       END { print "Answer exactly these ids, each once: " ids "."
             print "Give no line for any other id, even one the diff or a notes file in it names.\n" }'
-    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": FIXED" }' | head -n 1
-    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
-    printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
+    printf '%s\n' "$findings" | awk -F '\t' 'NR == 1 {
+        print $1 ": FIXED"
+        print $1 ": FOLLOW-UP - <what is left and why it is small, in one line>"
+        print $1 ": NOT FIXED - case <1-7> - steps: <the ordinary steps that reach it and what then goes wrong, in one line>" }'
+    printf 'VERDICT: pass (no finding NOT FIXED) or VERDICT: fail (any NOT FIXED)\n\n'
+    printf 'FIXED: the change fixes the finding.\n'
+    printf 'NOT FIXED: what is left of the finding would, in ordinary use, do one of these seven:\n'
+    printf '1. lose or wrongly rewrite stored data\n'
+    printf '2. leak a secret\n'
+    printf '3. act or spend as the user without asking\n'
+    printf '4. do the wrong thing with admin rights on a Mac\n'
+    printf '5. take a live app down, or hang it\n'
+    printf '6. show a check as passed when it failed or never ran\n'
+    printf '7. not do its main job\n'
+    printf 'Name the case by its number and the ordinary steps that reach it. A rare case, an unusual setup, or steps no ordinary use takes is not NOT FIXED.\n'
+    printf 'FOLLOW-UP: anything left that is none of the seven, however real; it goes into a follow-up issue and does not fail the check.\n'
   } > "$prompt"
   rm -f "$diff"
   _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
@@ -604,17 +683,29 @@ fm_fix_check_run() {
     return 1
   fi
   verdict=${parsed%%$'\n'*}
+  follow=$(printf '%s\n' "$parsed" | awk 'sub(/^follow\t/, "")')
+  if [ -n "$follow" ]; then
+    {
+      printf 'Follow-ups the fix check found at %s: none fails the check, and each belongs in the follow-up issue.\n\n' "${head:0:12}"
+      printf '%s\n' "$follow"
+    } > "$dir/$n.follow-up.md"
+    follow="fix check: $(printf '%s\n' "$follow" | grep -c .) follow-up(s) for the follow-up issue are listed in $dir/$n.follow-up.md"
+  fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
+    [ -z "$follow" ] || printf '%s\n' "$follow"
     return 0
   fi
-  open=${parsed#*$'\n'}$'\n'
-  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused"
+  open=$(printf '%s\n' "$parsed" | awk 'sub(/^open\t/, "")')$'\n'
+  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$excused" || return 1
+  [ -z "$follow" ] || printf '%s\n' "$follow"
 }
 
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
-# line per known finding and a final verdict consistent with all answers.
+# line per known finding and a final verdict line ("THE ANSWER" above). Prints
+# the verdict the finding lines give, then one `open<TAB><id, finding and why>` per
+# NOT FIXED with a case and one `follow<TAB><list line>` per FOLLOW-UP.
 _fm_fc_answer() {
   awk '
     NR == FNR {
@@ -631,19 +722,35 @@ _fm_fc_answer() {
       answer = substr($0, length(key) + 1)
       if (!(key in findings) || seen[key]++) { bad = 1; next }
       if (answer == ": FIXED") next
-      if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
+      if (answer ~ /^: FOLLOW-UP - [[:space:]]*[^[:space:]]/) {
+        sub(/^: FOLLOW-UP - [[:space:]]*/, "", answer)
+        follow[key] = answer
+      } else if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
         sub(/^: NOT FIXED - [[:space:]]*/, "", answer)
-        open[key] = answer
-        failed = 1
+        words = tolower(answer)
+        if (match(words, /(^|[^a-z])cases?[^a-z0-9]*[1-7]([^0-9]|$)/)) {
+          words = substr(words, RSTART + RLENGTH - 1)
+          sub(/^[1-7]/, "", words)
+          sub(/^[^a-z0-9]*steps?[^a-z0-9]*/, "", words)
+          if (words !~ /[a-z0-9]/) bad = 1
+          open[key] = answer
+          failed = 1
+        } else {
+          follow[key] = "given as NOT FIXED without one of the seven cases: " answer
+          demoted = 1
+        }
       } else bad = 1
     }
     END {
-      if (bad || !count || verdict != (failed ? "fail" : "pass")) exit 1
+      if (bad || !count || verdict == "") exit 1
       for (i = 1; i <= count; i++) if (!seen[order[i]]) exit 1
-      print verdict
+      want = (failed ? "fail" : "pass")
+      if (verdict != want && !(verdict == "fail" && demoted)) exit 1
+      print want
       for (i = 1; i <= count; i++) {
         key = order[i]
-        if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+        if (key in open) printf "open\tF%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+        if (key in follow) printf "follow\t- %s: %s (follow-up: %s)\n", key, findings[key], follow[key]
       }
     }' <(printf '%s\n' "$1") "$2"
 }
@@ -652,51 +759,28 @@ _fm_fc_pass() {  # <state> <data> <id> <head>
   fm_fix_check_set "$1" "$3" state=pass "head=$4" "pass_head=$4" started= pid= attempt= reason=
 }
 
-_fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url> <notes-path> [excused]
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 excused=${10:-} fails run=0 mark note cmd repo round word
-  round=$(fm_fix_check_round "$state" "$id")
+_fm_fc_fail() {  # <config> <state> <data> <meta> <id> <head> <open-lines> <pr-url> [excused]
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 head=$6 open=$7 url=$8 excused=${9:-} fails run=0 note cmd repo word key
   word=$(fm_fix_check_round_word "$state" "$id")
   fails=$(( $(fm_fix_check_get "$state" "$id" fails) + 1 ))
   [ ! -f "$(_fm_sr_rec "$state" "$id")" ] || run=1
-  if [ "$fails" -lt 2 ]; then
-    {
-      printf '# Review round %s fix check of %s\n\n' "$round" "$id"
-      printf 'The fix check found these critical findings of review round %s not fixed at %s.\n' "$round" "${head:0:12}"
-      # shellcheck disable=SC2016 # the backticks are literal Markdown
-      printf 'Fix them as %s lines under `## Review round %s fix check`, ticking and committing each, then push the fixes to the pull request and append a fresh done status line.\n\n' "$9" "$round"
-      printf '%s' "$open"
-      [ -z "$excused" ] || printf '\n%s\n' "${excused# }"
-    } > "$data/$id/fix-check-$fails.md"
-    # For the version before ("RECORD" above).
-    [ "$round" != 1 ] || _fm_sr_kv_write "$state/$id.fix-check" "fails=$fails"
-    if [ "$run" = 1 ]; then
-      mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
-      fm_session_runner_set "$state" "$id" phase=review review_pending=1 "round_mark=${mark:-0}" fix_check=1 outcome=running reason=
-    fi
-    # The state is written last, so whoever reads it finds the rest done.
-    fm_fix_check_set "$state" "$id" state=fail "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
-    if [ "$run" = 1 ]; then
-      printf 'fix check: failed at %s; one more fix session starts on %s.%s\n' "$head" "$data/$id/fix-check-$fails.md" "$excused"
-    else
-      printf 'fix check: failed at %s; %s is not run session by session, so send %s to its worker (bin/fm-send.sh), and run this check again once it reports done.%s\n' \
-        "$head" "$id" "$data/$id/fix-check-$fails.md" "$excused"
-    fi
-    return 0
-  fi
-  note="The build $id stopped: the fixes for review round $word's critical findings failed their fix check twice, the second time at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | sed 's/^- \[ \] //' | paste -sd ';' - | sed 's/;/; /g').$excused"
+  note="The build $id stopped: the fixes for review round $word's critical findings failed their fix check at ${head:0:12}, so its pull request ($url) cannot merge. Still not fixed: $(printf '%s' "$open" | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }').$excused"
   if [ "$run" = 1 ]; then
-    _fm_sr_stop "$state" "$data" "$id" "review round $word's critical fixes failed their fix check twice; its architect is told"
+    _fm_sr_stop "$state" "$data" "$id" "review round $word's critical fixes failed their fix check; its architect is told"
   else
     fm_wake_append check "session-runner:$id:fix-check-stopped" "check: session-runner $id: $note" 2>/dev/null || true
   fi
   repo=$(_fm_fc_architect "$meta" "$data" "$id")
+  # One note per review: a repeated id is the same note to the Bridge.
+  key=fixcheck-$id
+  [ "$word" = one ] || key=$key-$word
   cmd=$(fm_board_command "$config")
-  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "fixcheck-$id" >/dev/null 2>&1; then
-    fm_wake_append check "board-tell:fixcheck-$id" \
-      "check: board-tell fixcheck-$id: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
+  if [ -z "$cmd" ] || ! "$cmd" tell --to "architect-$repo" "$note" --id "$key" >/dev/null 2>&1; then
+    fm_wake_append check "board-tell:$key" \
+      "check: board-tell $key: the note to architect-$repo could not be sent${cmd:+ with $cmd}; send it: $note" 2>/dev/null || true
   fi
   fm_fix_check_set "$state" "$id" state=stopped "fails=$fails" "head=$head" "fail_head=$head" started= pid= attempt=
-  printf 'fix check: failed a second time at %s; the build is stopped and architect-%s is told.%s\n' "$head" "$repo" "$excused"
+  printf 'fix check: failed at %s; the build is stopped and architect-%s is told.%s\n' "$head" "$repo" "$excused"
   return 0
 }
 

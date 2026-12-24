@@ -179,7 +179,7 @@ fm_facts_spec_norm() {  # <reference>
 
 # The line is read the way the declared-fact lines above are, with Markdown
 # emphasis and backticks around it ignored, as bin/fm-session-runner-lib.sh
-# reads the same line for a review round's bug issues.
+# reads the same line for a review's follow-up issue.
 fm_facts_brief_spec() {  # <brief-file>
   local line value word
   [ -f "$1" ] || return 1

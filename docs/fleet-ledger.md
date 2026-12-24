@@ -59,7 +59,7 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 | `build.progress`   | `passing`, `total`                                          | The number of Done-when items passing in a spec build's committed checklist changes. |
 | `check.started`    | `session`, `item`                                           | A quick check of one passed item starts. |
 | `check.done`       | `session`, `item`, `status`                                 | That quick check ends. |
-| `build.step_up`    | `item`, `from`, `to`                                        | A stuck item, a review round, or a whole job moves up a model. |
+| `build.step_up`    | `item`, `from`, `to`                                        | A stuck item or a whole job moves up a model. |
 | `build.stopped`    | `reason`                                                    | A session-by-session build stops and starts no further session. |
 | `review.started`   | `of`, `pr`, `round`                                         | A worker is launched to review a task or pull request. |
 | `review.findings`  | `round`, `to_fix`, `filed`, `partial`                       | A review round's findings are handed to the build. |
@@ -89,14 +89,14 @@ A one-conversation spec build's checklist is read about once a minute, so its `t
 
 `check.started` and `check.done` members: `session` is the number of the session that passed the item, `item` is the item's key, and `status` is `clear`, `gaps`, `skipped`, or `failed`.
 
-`build.step_up` members: `item` is the stuck item's key, `R2` for a second review round moved up because round one's fixes were only partly done, or `null` when the whole job moved one worker tier up; `from` and `to` are model ids, and `from` is `null` when the earlier model is not recorded.
+`build.step_up` members: `item` is the stuck item's key, or `null` when the whole job moved one worker tier up; `from` and `to` are model ids, and `from` is `null` when the earlier model is not recorded.
 
 `build.stopped` members: `reason` is the runner's own sentence, capped at 2000 characters.
 A stop also opens the wait `fm:run`, with the same `at` as the `build.stopped` record, so a reader finds the stop's reason by that time.
 
 `review.started` members: the record's `task` is the reviewing worker, `of` is the reviewed task's id when this home holds that task, else `null`, `pr` is the reviewed pull request's URL, or `null`, and `round` is the number of the round this review opens: one more than the rounds already handed to the reviewed task, or `null` when `of` is.
 `review.findings` and `review.done` are about the reviewed build's task.
-`to_fix` is the number of findings the build must fix, `filed` the number filed as `bug` issues instead, and `partial` how many of `to_fix` are round one's fixes found only partly done.
+`to_fix` is the number of findings the build must fix, `filed` the number filed in the pull request's follow-up issue instead, and `partial` is always 0, kept for readers of older records.
 They are written when firstmate hands the round over with `bin/fm-session-runner.sh review`, which takes any spec build; findings sent to a worker only as a message are not recorded.
 
 ## Waits

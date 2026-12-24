@@ -2885,13 +2885,13 @@ test_climb_merge_pins_the_scored_head() {
   pass "fm-pr-merge lands a climb only at the commit its scorer accepted, once its run has finished"
 }
 
-# The fix check of review round two's critical fixes (bin/fm-fix-check-lib.sh),
+# The fix check of a review's critical fixes (bin/fm-fix-check-lib.sh),
 # driven through the real review and fix-check commands of
 # bin/fm-session-runner.sh with a stand-in reviewer (pi) and Bridge command,
 # then the real merge gate.
 # fix_case <name> <run|conversation|scoped|legacy> [answer...]: a task whose build is done,
-# whose review round one is behind it, and whose round two has one critical
-# finding and one partly done fix; each answer is what the reviewer says to
+# whose review, handed over as one for what cannot be undone, has one critical
+# finding and one follow-up; each answer is what the reviewer says to
 # one fix check, in order.
 fix_case() {
   local name=$1 kind=$2 case_dir n=0 a
@@ -2940,14 +2940,13 @@ fi
 SH
   chmod +x "$case_dir/fakebin/board" "$case_dir/fakebin/pi"
   printf 'done [at=1]: PR https://github.com/example/repo/pull/301\n' > "$case_dir/state/task-x1.status"
-  printf '# Review round 1 of task-x1\n' > "$case_dir/home/data/task-x1/review-1.md"
   if [ "$kind" = run ]; then
-    printf 'session=4\nopen=0\noutcome=finished\nphase=review\nround=1\nround_mark=0\nplanned=0\n' \
+    printf 'session=4\nopen=0\noutcome=finished\nphase=build\nround=0\nround_mark=0\nplanned=0\n' \
       > "$case_dir/state/task-x1.session-runner"
   fi
-  printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is still missing' > "$case_dir/findings.md"
-  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" > "$case_dir/review.out" 2>&1 \
-    || fail "$name: round two was not taken: $(cat "$case_dir/review.out")"
+  printf '%s\n' '- critical: resume can double-count a piece' '- the retry test is still missing' > "$case_dir/findings.md"
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" --cannot-undo > "$case_dir/review.out" 2>&1 \
+    || fail "$name: the review was not taken: $(cat "$case_dir/review.out")"
   printf '%s\n' "$case_dir"
 }
 
@@ -2955,7 +2954,7 @@ fix_runner() {  # <case_dir> <args...>
   local case_dir=$1
   shift
   FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
-    FM_DATA_OVERRIDE="$case_dir/home/data" FM_TEST_CASE="$case_dir" FM_TEST_GH_LOG="$case_dir/gh.log" \
+    FM_DATA_OVERRIDE="$case_dir/home/data" FM_SESSION_RUNNER_GH=true FM_TEST_CASE="$case_dir" FM_TEST_GH_LOG="$case_dir/gh.log" \
     FM_TEST_GH_HEAD="$case_dir/github-head" FM_TEST_GH_VIEW_JSON="$case_dir/github-view.json" \
     PATH="$case_dir/fakebin:$PATH" "$ROOT/bin/fm-session-runner.sh" "$@"
 }
@@ -3022,7 +3021,7 @@ test_progress_notes_merge_rehearsal() (
       fi
       mkdir -p "$dir/wt/$(dirname "$note")"
       assert_contains "$(< "$dir/home/data/task-x1/brief.md")" "Keep your notes in \`$note\`" 'scaffold names the notes for this build'
-      assert_contains "$(< "$dir/home/data/task-x1/review-2.md")" "as $note lines under" 'review handoff names the same notes'
+      assert_contains "$(< "$dir/home/data/task-x1/review-1.md")" "as $note lines under" 'review handoff names the same notes'
       # A fresh fixture reviewer bases its verdict only on the diff it receives.
       cat > "$dir/fakebin/pi" <<'SH'
 #!/usr/bin/env bash
@@ -3030,20 +3029,13 @@ n=$(( $(cat "$FM_TEST_CASE/answers.n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" > "$FM_TEST_CASE/answers.n"
 for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac; done
 if grep -Fqx -- "+verified-${FM_TEST_CASE##*-}" "$FM_TEST_CASE/prompt.$n"; then
-  printf 'R2.1: FIXED\nVERDICT: pass\n'
+  printf 'R1.1: FIXED\nVERDICT: pass\n'
 else
-  printf 'R2.1: NOT FIXED - fixture assertion does not pass\nVERDICT: fail\n'
+  printf 'R1.1: NOT FIXED - case 7 - steps: run the fixture; its assertion does not pass\nVERDICT: fail\n'
 fi
 SH
-      printf '## Plan\n### 1. %s\nTest: verify-%s\n## Done when\n- [x] 1. %s\n## Review round 2\n- [x] R2.1. fixture %s\n' \
+      printf '## Plan\n### 1. %s\nTest: verify-%s\n## Done when\n- [x] 1. %s\n## Review round 1\n- [x] R1.1. fixture %s\n' \
         "$lane" "$lane" "$lane" "$lane" > "$dir/wt/$note"
-      printf 'pending-%s\n' "$lane" > "$dir/wt/outcome-$lane.txt"
-      git -C "$dir/wt" add -- "$note" "outcome-$lane.txt"
-      git -C "$dir/wt" commit -qm 'initial review fix'
-      progress_fixture_head "$dir"
-      fix_runner "$dir" fix-check task-x1
-      assert_contains "$(< "$dir/home/data/task-x1/fix-check-1.md")" "Fix them as $note lines" 'failed fix check names the same notes'
-      printf '\n## Review round 2 fix check\n- [x] F2.1. verified %s\n' "$lane" >> "$dir/wt/$note"
       printf 'verified-%s\n' "$lane" > "$dir/wt/outcome-$lane.txt"
       git -C "$dir/wt" add -- "$note" "outcome-$lane.txt"
       git -C "$dir/wt" commit -qm 'fix review finding'
@@ -3069,7 +3061,7 @@ SH
       dir="$TMP_ROOT/notes-scoped-$lane"
       note=$(progress_fixture_notes "$dir")
       assert_equals "$(git -C "$dir/wt" rev-parse "HEAD:$note")" "$(git -C "$landed" rev-parse "HEAD:$note")" 'both committed records survive intact'
-      assert_equals 2 "$(< "$dir/answers.n")" 'no repeat review was needed for scoped notes'
+      assert_equals 1 "$(< "$dir/answers.n")" 'no repeat review was needed for scoped notes'
     done
     assert_equals "$(git -C "$seed" rev-parse HEAD:PROGRESS.md)" \
       "$(git -C "$landed" rev-parse HEAD:PROGRESS.md)" 'the shared root notes stay unchanged'
@@ -3099,14 +3091,14 @@ SH
   expect_code 0 "$rc" 'fresh proof unlocks the new head'
   finished=$(progress_fixture_ms)
   assert_grep "match-head-commit $new" "$dir/gh.log" 'fresh merge is pinned to the new head'
-  assert_equals 3 "$(< "$dir/answers.n")" 'legacy notes required a third review'
+  assert_equals 2 "$(< "$dir/answers.n")" 'legacy notes required a second check'
   printf 'legacy repeat: required check and fresh fix review %sms; gate wait/overhead excluding checks %sms\n' \
     "$((checked - checking))" "$((checking - started + finished - checked))"
   pass 'scoped builds merge in either order without repeating proof for either head'
 )
 
-FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
-FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
+FIX_PASS=$'R1.1: FIXED\nVERDICT: pass'
+FIX_FAIL=$'R1.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece is still counted twice\nVERDICT: fail'
 
 test_fix_check_claims_one_attempt() {
   local case_dir pid i rc variant answer
@@ -3131,19 +3123,19 @@ test_fix_check_claims_one_attempt() {
     if [ "$variant" = superseded ]; then
       # Model a replacement decision before the detached reviewer returns.
       printf 'required=1\nstate=stopped\nfails=2\n' > "$case_dir/state/replace"
-      mv "$case_dir/state/replace" "$case_dir/state/task-x1.fix-check"
+      mv "$case_dir/state/replace" "$case_dir/state/task-x1.fix-check-one"
     fi
     rm -f "$case_dir/answers/1.hold"
     rc=0; wait "$pid" || rc=$?
     if [ "$variant" = superseded ]; then
       expect_code 1 "$rc" 'a late pass was refused'
       assert_grep 'superseded; its result was ignored' "$case_dir/first.out" 'the late result was rejected at completion'
-      grep -qxF state=stopped "$case_dir/state/task-x1.fix-check" || fail 'the late result changed stopped state'
+      grep -qxF state=stopped "$case_dir/state/task-x1.fix-check-one" || fail 'the late result changed stopped state'
     else
-      expect_code 0 "$rc" 'the first finding was returned once'
-      if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/repeat.out" 2>&1; then fail 'the same failed head was checked twice'; fi
-      assert_grep 'push the next fixes' "$case_dir/repeat.out" 'another failure requires a new head'
-      grep -qxF fails=1 "$case_dir/state/task-x1.fix-check" || fail 'one head spent more than one attempt'
+      expect_code 0 "$rc" 'the failed check stopped the build'
+      if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/repeat.out" 2>&1; then fail 'a failed fix was checked twice'; fi
+      assert_grep 'stopped after a failed fix check' "$case_dir/repeat.out" 'a failed check is not repeated'
+      grep -qxF fails=1 "$case_dir/state/task-x1.fix-check-one" || fail 'one head spent more than one attempt'
     fi
     fix_merge "$case_dir" 301
     expect_code 1 "$rc" 'merge stays closed after refusal'
@@ -3155,19 +3147,19 @@ test_invalid_fix_check_answers_keep_merge_closed() {
   local kind case_dir rc i
   for kind in run conversation; do
     case_dir=$(fix_case "fix-invalid-$kind" "$kind" "$FIX_PASS" \
-      $'R2.1: NOT FIXED - still broken\nR2.1: FIXED\nVERDICT: pass' \
-      $'R2.1: FIXED maybe\nVERDICT: pass' \
-      $'R2.1: FIXED\nVERDICT: fail\nVERDICT: pass' \
-      $'R2.1: FIXED\nR2.99: FIXED\nVERDICT: pass' \
-      $'R2.1: NOT FIXED - \nVERDICT: fail' "$FIX_PASS")
+      $'R1.1: NOT FIXED - still broken\nR1.1: FIXED\nVERDICT: pass' \
+      $'R1.1: FIXED maybe\nVERDICT: pass' \
+      $'R1.1: FIXED\nVERDICT: fail\nVERDICT: pass' \
+      $'R1.1: FIXED\nR1.99: FIXED\nVERDICT: pass' \
+      $'R1.1: NOT FIXED - \nVERDICT: fail' "$FIX_PASS")
     printf '124\n' > "$case_dir/answers/1.exit"
     fix_push "$case_dir" 'count each piece once'
     for i in 1 2 3 4 5 6; do
       if fix_runner "$case_dir" fix-check task-x1 > "$case_dir/check.out" 2>&1; then
         fail "$kind: malformed or incomplete answer $i succeeded"
       fi
-      grep -qxF 'state=error' "$case_dir/state/task-x1.fix-check" || fail "$kind: invalid answer $i is an error"
-      grep -qxF 'fails=0' "$case_dir/state/task-x1.fix-check" || fail "$kind: invalid answer $i does not count as a failed fix"
+      grep -qxF 'state=error' "$case_dir/state/task-x1.fix-check-one" || fail "$kind: invalid answer $i is an error"
+      grep -qxF 'fails=0' "$case_dir/state/task-x1.fix-check-one" || fail "$kind: invalid answer $i does not count as a failed fix"
       fix_merge "$case_dir" 301
       expect_code 1 "$rc" "$kind: invalid answer $i cannot unlock merge"
     done
@@ -3179,12 +3171,76 @@ test_invalid_fix_check_answers_keep_merge_closed() {
   pass 'malformed, contradictory, and nonzero-exit reviews never unlock the merge gate'
 }
 
+# Without this, taking main in after a passed check sends finished work to a
+# reviewer again, or a hand-made change rides in on the old check.
+test_a_passed_fix_check_outlives_main_and_tests_only() {
+  local case_dir wt origin checked head rc out
+  case_dir=$(fix_case fix-outlives conversation "$FIX_PASS")
+  wt=$case_dir/wt origin=$case_dir/origin.git
+  printf 'one\ntwo\nthree\n' > "$wt/shared.txt"
+  git -C "$wt" add shared.txt && git -C "$wt" commit -q -m shared
+  git clone -q --bare "$wt" "$origin"
+  sed -i.bak 's/^one$/one from the build/' "$wt/shared.txt" && rm -f "$wt/shared.txt.bak"
+  git -C "$wt" add shared.txt
+  fix_push "$case_dir" 'count each piece once'
+  checked=$(git -C "$wt" rev-parse HEAD)
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the fix check did not pass: $out"
+  # Main moves on, in a file of its own and on the line the build also changed.
+  git clone -q "$origin" "$case_dir/other"
+  printf 'main\n' > "$case_dir/other/main.txt"
+  git -C "$case_dir/other" add main.txt && git -C "$case_dir/other" commit -q -m 'main moves' && git -C "$case_dir/other" push -q origin HEAD:main
+  git -C "$wt" remote remove origin 2>/dev/null
+  git -C "$wt" remote add origin "$origin"
+  # refused <what> <why>: merging the copy's head as it stands is refused.
+  refused() {
+    git -C "$wt" push -q -f origin HEAD:refs/heads/pr
+    add_gh_mocks "$case_dir" "$(git -C "$wt" rev-parse HEAD)"
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "$1"
+    assert_grep "not the expected head $checked" "$case_dir/merge.err" "$1: the refusal does not name the checked head"
+    assert_grep "$2" "$case_dir/merge.err" "$1: the refusal does not say why"
+    git -C "$wt" reset -q --hard "$checked"
+  }
+  git -C "$wt" fetch -q origin main
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null
+  printf 'more\n' >> "$wt/resume.txt"
+  git -C "$wt" commit -q --amend -a --no-edit
+  refused 'a change made inside the merge of main' 'tests changed since then: resume.txt'
+  git -C "$wt" checkout -q -b main-copy
+  printf 'unreviewed\n' > "$wt/own.txt"
+  git -C "$wt" add own.txt && git -C "$wt" commit -q -m 'not on the real main'
+  refused "a commit only the copy's own branch holds" 'tests changed since then: own.txt'
+  # Only main and a test since: it merges at the new head.
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null
+  mkdir -p "$wt/tests"
+  printf 'x\n' > "$wt/tests/a.test.sh"
+  git -C "$wt" add tests && git -C "$wt" commit -q -m 'a test'
+  head=$(git -C "$wt" rev-parse HEAD)
+  git -C "$wt" push -q -f origin HEAD:refs/heads/pr
+  add_gh_mocks "$case_dir" "$head"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "main and a test since the check asked for another: $(cat "$case_dir/merge.err")"
+  assert_grep "match-head-commit $head" "$case_dir/gh.log" 'the merge is not pinned to the new head'
+  assert_grep "its fix check passed at $checked and still counts, because since then only main came in and 1 test file(s) changed" "$case_dir/merge.err" 'it does not say which head was checked and why it counts'
+  assert_equals 1 "$(cat "$case_dir/answers.n")" 'another reviewer was started'
+  # Main then changes the line the build changed, and the conflict is settled by hand.
+  sed -i.bak 's/^one$/one from main/' "$case_dir/other/shared.txt" && rm -f "$case_dir/other/shared.txt.bak"
+  git -C "$case_dir/other" commit -q -a -m 'main changes the line' && git -C "$case_dir/other" push -q origin HEAD:main
+  git -C "$wt" reset -q --hard "$checked"
+  git -C "$wt" fetch -q origin main
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null 2>&1 && fail 'the merge of main did not conflict'
+  printf 'one from both\ntwo\nthree\n' > "$wt/shared.txt"
+  git -C "$wt" commit -q -a -m 'settled by hand'
+  refused 'a conflict settled by hand' 'tests changed since then: shared.txt'
+  pass 'a passed fix check still counts when only main came in or tests changed, and for nothing else'
+}
+
 test_fix_check_gates_the_merge() {
   local kind case_dir rc out fixed
   for kind in run conversation; do
     # Pass, then merge, at that head only.
     case_dir=$(fix_case "fix-pass-$kind" "$kind" "$FIX_PASS")
-    assert_contains "$(cat "$case_dir/review.out")" 'critical fix(es)' "$kind: round two says its critical fixes get a fix check"
+    assert_contains "$(cat "$case_dir/review.out")" 'critical fix(es)' "$kind: the review says its critical fixes get a fix check"
     fix_push "$case_dir" 'count each piece once'
     fixed=$(git -C "$case_dir/wt" rev-parse HEAD)
     fix_merge "$case_dir" 301
@@ -3194,7 +3250,7 @@ test_fix_check_gates_the_merge() {
     assert_no_grep 'pr merge' "$case_dir/gh.log" "$kind: gh pr merge ran before the fix check"
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: the fix check did not pass: $out"
     assert_contains "$out" "fix check: passed at $fixed" "$kind: the pass names its head"
-    assert_contains "$(cat "$case_dir/prompt.1")" 'R2.1: resume can double-count a piece' "$kind: the reviewer is given the critical finding"
+    assert_contains "$(cat "$case_dir/prompt.1")" 'R1.1: resume can double-count a piece' "$kind: the reviewer is given the critical finding"
     assert_not_contains "$(cat "$case_dir/prompt.1")" 'retry test is still missing' "$kind: and only the critical one"
     assert_contains "$(cat "$case_dir/prompt.1")" '+count each piece once' "$kind: with the diff of its fixes"
     assert_contains "$(cat "$case_dir/reviewer-args.1")" '--no-session --no-extensions --no-skills' "$kind: by a fresh, headless reviewer"
@@ -3217,55 +3273,27 @@ test_fix_check_gates_the_merge() {
       "$kind: the refusal did not say to check again"
     assert_no_grep 'pr merge' "$case_dir/gh.log" "$kind: gh pr merge ran after a push"
 
-    # Fail, fix again, pass, then merge.
-    case_dir=$(fix_case "fix-retry-$kind" "$kind" "$FIX_FAIL" "$FIX_PASS")
+    # Fail: the build stops, the architect is told, the merge is refused.
+    case_dir=$(fix_case "fix-stop-$kind" "$kind" "$FIX_FAIL")
     fix_push "$case_dir" 'count each piece once'
-    printf 'done [at=2]: PR https://github.com/example/repo/pull/301\n' >> "$case_dir/state/task-x1.status"
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: a failed fix is not an error: $out"
-    assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check-1.md")" \
-      '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice)' \
-      "$kind: the failed fix goes back as a checklist line with why"
-    if [ "$kind" = run ]; then
-      assert_contains "$out" 'one more fix session starts' "$kind: the run starts one more fix session"
-      grep -qx 'review_pending=1' "$case_dir/state/task-x1.session-runner" || fail "$kind: no fix session is due"
-      grep -qx 'fix_check=1' "$case_dir/state/task-x1.session-runner" || fail "$kind: the fix session is not marked as the fix check's"
-    else
-      assert_contains "$out" 'send' "$kind: firstmate is told to send the file to the worker"
-    fi
-    fix_merge "$case_dir" 301
-    expect_code 1 "$rc" "$kind: a failed fix check refuses the merge"
-    fix_push "$case_dir" 'count a resumed piece once too'
-    fixed=$(git -C "$case_dir/wt" rev-parse HEAD)
-    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: the second fix check did not pass: $out"
-    assert_not_contains "$(cat "$case_dir/prompt.2")" 'retry test is still missing' "$kind: the retry is given only the critical finding"
-    fix_merge "$case_dir" 301
-    expect_code 0 "$rc" "$kind: the merge goes ahead after the retry passes: $(cat "$case_dir/merge.err")"
-    assert_grep "match-head-commit $fixed" "$case_dir/gh.log" "$kind: at the retried head"
-    [ ! -s "$case_dir/board.log" ] || fail "$kind: the architect was told of a build that passed"
-
-    # Fail twice: the build stops, the architect is told, the merge is refused.
-    case_dir=$(fix_case "fix-stop-$kind" "$kind" "$FIX_FAIL" "$FIX_FAIL")
-    fix_push "$case_dir" 'count each piece once'
-    fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$kind: the first failed check is not an error"
-    fix_push "$case_dir" 'count a resumed piece once too'
-    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: the second failed check is not an error: $out"
-    assert_contains "$out" 'the build is stopped and architect-widgets is told' "$kind: the second failure stops the build"
+    assert_contains "$out" 'the build is stopped and architect-widgets is told' "$kind: a failure stops the build"
     assert_contains "$(cat "$case_dir/board.log")" 'tell --to architect-widgets The build task-x1 stopped' "$kind: the spec's architect is told"
-    assert_contains "$(cat "$case_dir/board.log")" 'Still not fixed: F2.1. resume can double-count a piece' "$kind: what is still not fixed"
+    assert_contains "$(cat "$case_dir/board.log")" 'Still not fixed: F1.1. resume can double-count a piece' "$kind: what is still not fixed"
     assert_contains "$(cat "$case_dir/board.log")" '--id fixcheck-task-x1' "$kind: with one sender id, so a retry is one note"
     assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$kind: once"
-    assert_grep 'fix check twice' "$case_dir/state/.wake-queue" "$kind: firstmate is woken"
+    assert_grep 'failed their fix check' "$case_dir/state/.wake-queue" "$kind: firstmate is woken"
     if [ "$kind" = run ]; then
       grep -qx 'outcome=stopped' "$case_dir/state/task-x1.session-runner" || fail "$kind: the run did not stop"
     fi
-    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "$kind: a stopped build took a third check"
-    assert_contains "$out" 'stopped after its second failed fix check' "$kind: and says so"
+    out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "$kind: a stopped build took a second check"
+    assert_contains "$out" 'stopped after a failed fix check' "$kind: and says so"
     fix_merge "$case_dir" 301
     expect_code 1 "$rc" "$kind: a stopped build's merge is refused"
-    assert_grep 'failed their fix check twice' "$case_dir/merge.err" "$kind: the refusal did not say why"
+    assert_grep 'failed their fix check; refusing' "$case_dir/merge.err" "$kind: the refusal did not say why"
     assert_no_grep 'pr merge' "$case_dir/gh.log" "$kind: gh pr merge ran for a stopped build"
   done
-  pass "fm-pr-merge lands round two's critical fixes only at the head their fix check passed on, for a run and a one-conversation build"
+  pass "fm-pr-merge lands the critical fixes of what cannot be undone only at the head their fix check passed on, for a run and a one-conversation build"
 }
 
 test_expected_head_push_after_verify_is_refused_by_the_forge() {
@@ -6045,6 +6073,7 @@ test_allow_no_pipeline_is_attended_only_and_gitlab_only
 test_expected_head_matching_reaches_each_forge
 test_expected_head_mismatch_refuses_before_merge
 test_climb_merge_pins_the_scored_head
+test_a_passed_fix_check_outlives_main_and_tests_only
 test_fix_check_gates_the_merge
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt

@@ -101,6 +101,8 @@
 # docs/configuration.md "Mate status job" owns the operator contract.
 set -u
 
+# See tests/lib.sh: an unset LANG can crash bash on macOS.
+case "${OSTYPE:-}:${LANG:-}" in darwin*:) export LANG=C ;; esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$SCRIPT_DIR/fm-mate-status.sh"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"

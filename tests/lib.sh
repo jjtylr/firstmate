@@ -27,6 +27,12 @@ if [ -n "${FM_TEST_LIB_SOURCED:-}" ]; then
 fi
 FM_TEST_LIB_SOURCED=1
 
+# An unset LANG lets Homebrew's bash crash in a forked $( ) shell on macOS while
+# it puts the locale back after `LC_ALL=C command`: it then asks macOS for the
+# preferred languages, which is not safe after a fork. C means what unset means,
+# so no sort order or byte count changes.
+case "${OSTYPE:-}:${LANG:-}" in darwin*:) export LANG=C ;; esac
+
 # Pin the fixture umask. Firstmate's state-root and process-event contracts
 # refuse group- or world-writable state directories, and a permissive ambient
 # umask (e.g. 0002) makes every `mkdir state` fixture fail that contract before

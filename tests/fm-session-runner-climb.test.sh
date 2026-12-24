@@ -1407,7 +1407,7 @@ test_climb_delivers_the_scored_version() {
 
 test_climb_review_round() {
   local review=$TMP_ROOT/review-1.md later=$((NOW + 600))
-  rv() { fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$review" '' '' "$NOW"; }
+  rv() { fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$review" '' '' "$NOW" cannot-undo; }
   pass_at() { FM_CLIMB_INLINE=1 fm_session_runner_task "$CONFIG" "$STATE" "$DATA" "$STATE/w2.meta" w2 "$1"; }
   local wt=$TMP_ROOT/wt-w2 fixed
   printf -- '- critical: the widget breaks on an empty list\n' > "$review"
@@ -1417,31 +1417,24 @@ test_climb_review_round() {
   assert_equals climb-deliver "$(crec w2 phase)" 'and stays to be finished by its own check'
   git -C "$TMP_ROOT/wt-w2" push -q origin fm/w2
   assert_equals finished "$(finish_pass)" 'the climb finishes'
-  rv >/dev/null || fail 'a finished climb takes a review round'
+  rv >/dev/null || fail 'a finished climb takes its review'
   : > "$CALLS"
   idle_since w2 "$((NOW + 100))"
   assert_equals relaunched "$(pass_at "$later")" 'the next pass starts its fix session, not a climb step'
   assert_contains "$(cat "$CALLS")" 'Review round 1 of your PR found the problems listed in' 'with the review note'
   assert_equals "$(printf 'review\nrunning')" "$(crec w2 phase; crec w2 outcome)" 'while the round runs'
-  printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$later" >> "$STATE/w2.status"
-  assert_equals finished "$(pass_at "$((later + 600))")" 'a fresh done line with no new commit finishes the round'
-  assert_equals finished "$(pass_at "$((later + 900))")" 'and the run stays finished'
-  # Round two's fix session commits a fix that keeps the scores.
-  printf -- '- critical: the list is still slow\n' > "$review"
-  rv >/dev/null || fail 'a second review round starts'
-  idle_since w2 "$((later + 1000))"
-  assert_equals relaunched "$(pass_at "$((later + 1600))")" 'its fix session starts'
+  # Its fix session commits a fix that keeps the scores.
   printf 'fixed\n' > "$wt/fix.txt"
   git -C "$wt" add fix.txt
   git -C "$wt" commit -q -m fix
   fixed=$(tip w2)
   git -C "$wt" push -q origin fm/w2
   printf 'done [at=%s]: PR https://github.com/acme/widgets/pull/9\n' "$((later + 1700))" >> "$STATE/w2.status"
-  rv >/dev/null 2>&1 && fail 'a climb whose fixes are not yet scored takes no further review round'
+  rv >/dev/null 2>&1 && fail 'a climb whose fixes are not yet scored takes no further review'
   assert_equals finished "$(pass_at "$((later + 1800))")" "a fix commit is scored before the round finishes"
   assert_equals "$fixed" "$(crec w2 deliver_rev)" 'and becomes the version a merge may land'
-  assert_equals 1 "$(sed -n 's/^required=//p' "$STATE/w2.fix-check")" "and round two's critical fix still needs its fix check before a merge"
-  assert_equals '["review-2-visible",10,[]] ["review-2-held-back",20,[]]' \
+  assert_equals 1 "$(sed -n 's/^required=//p' "$STATE/w2.fix-check-one")" "and its critical fix still needs its fix check before a merge"
+  assert_equals '["review-1-visible",10,[]] ["review-1-held-back",20,[]]' \
     "$(jq -c 'select(.kind == "scoring" and (.label | startswith("review"))) | [.label, .score, .failed]' "$CLIMB_DIR/results" | paste -sd ' ' -)" \
     'on the visible and the held-back cases'
   pass "a delivered climb's review round runs a fix session, and its fixes are scored before they may land"

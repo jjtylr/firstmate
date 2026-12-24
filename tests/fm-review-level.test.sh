@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Behavior tests for a spec's review level (docs/configuration.md "Review
 # levels"): one spec taken through each level, from the Bridge's level note to
-# the merge. Light has one review round and a check of its critical fixes,
-# standard and heavy two rounds, and the merge that closes a heavy spec is
+# the merge. Every level has one review, and the merge that closes a heavy spec is
 # refused until its rehearsal and the captain's yes are both recorded. Real
 # tasks-axi, inbox, review, fix-check, hold and merge commands in throwaway
 # homes; the forge, the reviewer and the Bridge's board reader are stand-ins.
@@ -45,8 +44,8 @@ level_note() {  # <home> <message-id> <level>
 state_of() { jq -r --arg id "mv-$2" '.moves[] | select(.id == $id) | .state' "$1/state/moves.json"; }
 reason_of() { jq -r --arg id "mv-$2" '.moves[] | select(.id == $id) | .reason' "$1/state/moves.json"; }
 
-# A built spec whose pull request is open: a one-conversation build, so each
-# round's checklist is written with no session to start.
+# A built spec whose pull request is open: a one-conversation build, so its
+# review's checklist is written with no session to start.
 level_home() {  # <name>
   local home head
   home=$(make_home "$1")
@@ -135,77 +134,67 @@ SH
   printf '%s\n' "$1/board-tool" > "$1/config/board-read"
 }
 
-test_light_has_one_round_and_a_check_of_its_critical_fix() {
+test_every_level_has_one_review() {
+  local home out level
+  for level in none light standard heavy; do
+    home=$(level_home "one-$level")
+    [ "$level" = none ] || level_note "$home" 1 "$level"
+    # One of them is run session by session, whose record says when its fixes are done.
+    [ "$level" != light ] || printf 'session=2\nopen=0\noutcome=finished\nphase=build\nround=0\nround_mark=0\nplanned=0\n' > "$home/state/w1.session-runner"
+    out=$(review "$home" 'critical: a piece is counted twice') || fail "$level: the review was refused: $out"
+    case "$level" in
+      light) merge "$home" | grep -q "has not finished fixing its review's critical findings" || fail "$level: it merged while its run was still fixing" ;;
+      none | standard) merge "$home" | grep -q 'nothing has been pushed since it was handed over' || fail "$level: it merged with its critical finding untouched" ;;
+    esac
+    [ "$level" = none ] || assert_equals made "$(state_of "$home" 1)" "$level: the review that read the level marks it made"
+    fix "$home"
+    [ "$level" != light ] || { sed -i.bak 's/^outcome=.*/outcome=finished/' "$home/state/w1.session-runner"; }
+    out=$(review "$home" 'critical: one more') && fail "$level: a second review was taken"
+    assert_contains "$out" 'has had its one review' "$level: the refusal says why"
+    assert_absent "$home/data/w1/review-2.md" "$level: and nothing of a second is written"
+    [ "$level" != heavy ] || proofs "$home"
+    out=$(merge "$home") || fail "$level: a fix a revert can undo was held for a check: $out"
+    assert_equals 1 "$(merged "$home")" "$level: it merges"
+  done
+  pass "every level has one review, and its fixes need no check when a revert can undo the change"
+}
+
+test_the_fixes_of_what_cannot_be_undone_are_checked_before_the_merge() {
   local home out
-  home=$(level_home light)
-  level_note "$home" 1 light
-  assert_equals received "$(state_of "$home" 1)" "the level is received before anything uses it"
-  out=$(review "$home" 'critical: a piece is counted twice' 'the log names the wrong bucket') || fail "round one was refused: $out"
-  assert_contains "$out" 'round 1: 2 finding(s) to fix' "light fixes every finding of its one round"
-  assert_equals made "$(state_of "$home" 1)" "the round that used the level marks it made"
-  out=$(merge "$home") && fail "a light merge went through with its critical fix unchecked"
-  assert_contains "$out" 'review round one had critical findings whose fixes have not passed their fix check' "the merge waits for the fresh check"
+  home=$(level_home cannot-undo)
+  printf -- '- critical: a piece is counted twice\n' > "$home/findings.md"
+  out=$(in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" --cannot-undo 2>&1) || fail "the review was refused: $out"
+  assert_contains "$out" 'its 1 critical fix(es) need a fix check before the pull request merges' "the handover says so"
   fix "$home"
+  out=$(merge "$home") && fail "it merged with its critical fix unchecked"
+  assert_contains "$out" 'had critical findings whose fixes have not passed their fix check' "the merge waits for the check"
   printf 'R1.1: FIXED\nVERDICT: pass\n' > "$home/answer"
   out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "the fix check did not pass: $out"
   assert_contains "$(cat "$home/prompt")" 'R1.1: a piece is counted twice' "a fresh reviewer reads the critical finding"
-  assert_not_contains "$(cat "$home/prompt")" 'wrong bucket' "and only that one"
-  out=$(review "$home" 'one more') && fail "light ran a second full round"
-  assert_contains "$out" 'light review level, which has one review round' "the refusal says why"
-  assert_absent "$home/data/w1/review-2.md" "and nothing of a second round is written"
-  out=$(merge "$home") || fail "the light merge was refused: $out"
-  assert_equals 1 "$(merged "$home")" "the light spec merges"
-  pass "light: one round, all fixed, a fresh check of the critical fix, then the merge"
-}
-
-test_a_light_fix_that_fails_its_check_goes_back_once() {
-  local home out
-  home=$(level_home light-fail)
-  level_note "$home" 1 light
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  out=$(merge "$home") || fail "the checked fix was refused: $out"
+  # The task's next pull request has a review and a gate of its own.
+  sed -i.bak "s|^pr=.*|pr=${PR%/*}/302|" "$home/state/w1.meta"
   fix "$home"
-  printf 'R1.1: NOT FIXED - still twice\nVERDICT: fail\n' > "$home/answer"
-  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "a failed fix is not an error: $out"
-  assert_contains "$(cat "$home/data/w1/fix-check-1.md")" '- [ ] F1.1. a piece is counted twice (not fixed: still twice)' "the open finding goes back"
-  assert_contains "$(cat "$home/data/w1/fix-check-1.md")" '## Review round 1 fix check' "under the round it came from"
+  printf 'done [at=2]: PR %s\n' "${PR%/*}/302" >> "$home/state/w1.status"
+  in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" --cannot-undo >/dev/null 2>&1 || fail "the next pull request's review was refused"
   fix "$home"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the second check did not run"
-  out=$(merge "$home") && fail "a twice-failed fix merged"
-  assert_contains "$out" "review round one's critical fixes failed their fix check twice" "the stopped build does not merge"
-  level_note "$home" 2 standard
-  out=$(review "$home" 'x') && fail "a stopped build took another round"
-  pass "light: a critical fix that fails its check goes back once, then stops the build"
-}
-
-test_standard_is_the_default_and_has_two_rounds() {
-  local home out
-  home=$(level_home standard)
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  fix "$home"
-  out=$(merge "$home") && fail "standard merged after one round with its critical fix unchecked"
-  assert_contains "$out" 'review round one had critical findings' "round one's critical fix needs a check or a second round"
-  out=$(review "$home" 'critical: a resumed piece is lost') || fail "round two was refused: $out"
-  assert_contains "$out" 'round 2: 1 finding(s) to fix' "standard has a second round"
-  fix "$home"
+  out=$(merge "$home" "${PR%/*}/302") && fail "the next pull request merged on the last one's check"
+  assert_contains "$out" 'review round two had critical findings whose fixes have not passed their fix check' "it waits for its own"
   printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the fix check did not pass"
-  out=$(review "$home" 'x') && fail "a third round was taken"
-  assert_contains "$out" 'has had its two review rounds' "a third is refused"
-  out=$(merge "$home") || fail "a spec with no level did not merge as before: $out"
-  pass "a spec with no level note builds at standard: two rounds and a fresh check"
+  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "its fix check did not pass: $out"
+  out=$(merge "$home" "${PR%/*}/302") || fail "it was pinned to the last one's head: $out"
+  pass "the critical fixes of what a revert cannot undo are checked once before the merge"
 }
 
 test_a_level_changes_up_until_the_merge_and_down_until_the_first_review() {
-  local home out
+  local home
   home=$(level_home changes)
   level_note "$home" 1 heavy
   level_note "$home" 2 light
   assert_equals received "$(state_of "$home" 2)" "before the first review a level can be lowered"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "the review was refused"
   level_note "$home" 3 standard
   assert_equals received "$(state_of "$home" 3)" "after it, a level can be raised"
-  fix "$home"
-  out=$(review "$home" 'partial: R1.1 the test is missing') || fail "the raised level did not open round two: $out"
   level_note "$home" 4 light
   assert_equals refused "$(state_of "$home" 4)" "and not lowered"
   assert_contains "$(reason_of "$home" 4)" 'the first review of acme/widgets#77 has started' "with the reason"
@@ -233,11 +222,8 @@ test_heavy_merges_only_with_both_records() {
   home=$(level_home heavy)
   level_note "$home" 1 heavy
   spec_text "$home" $'## Lane\nRehearsed first on X with a stand-in.'
-  review "$home" 'a' >/dev/null || fail "heavy refused round one"
-  review "$home" 'critical: b' >/dev/null || fail "heavy refused round two"
+  review "$home" 'critical: b' >/dev/null || fail "heavy refused its review"
   fix "$home"
-  printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the fix check did not pass"
 
   out=$(merge "$home") && fail "a heavy closing merge went through with neither record"
   assert_contains "$out" 'the rehearsal on X the spec names has no recorded result' "the missing rehearsal is named"
@@ -437,185 +423,14 @@ test_heavy_applies_until_the_issue_is_closed_and_again_once_reopened() {
   pass "a heavy spec needs its proofs for as long as its issue is not closed"
 }
 
-test_round_one_asks_for_a_check_only_where_a_reviewer_resolves() {
-  local home out
-  home=$(level_home no-reviewer)
-  rm -f "$home/config/crew-dispatch.json"
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  assert_contains "$out" 'no reviewer for a fix check' "the handover says what is not checked"
-  fix "$home"
-  out=$(merge "$home") || fail "a home with no reviewer was left with a merge nothing can clear: $out"
-  # The builder's family comes from its harness when no rule lists its model.
-  home=$(level_home reviewer)
-  sed -i.bak 's/^model=.*/model=claude-unlisted/' "$home/state/w1.meta"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  merge "$home" >/dev/null && fail "a home with a reviewer skipped the check"
-  pass "round one's critical fix is asked to pass a check only in a home that can run one"
-}
-
-test_a_failed_round_one_check_can_be_picked_up_by_the_version_before() {
-  local home
-  home=$(level_home rollback-failed)
-  printf 'session=2\nopen=0\noutcome=finished\nphase=build\nround=0\nround_mark=0\nplanned=0\n' > "$home/state/w1.session-runner"
-  level_note "$home" 1 light
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  printf 'R1.1: NOT FIXED - still twice\nVERDICT: fail\n' > "$home/answer"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the check did not run"
-  grep -qx 'fix_check=1' "$home/state/w1.session-runner" || fail "no fix session is pending"
-  # The version before names the worker's file from this file's fails= line, and
-  # its merge refuses on this file's required=1 line.
-  assert_equals 1 "$(sed -n 's/^fails=//p' "$home/state/w1.fix-check" 2>/dev/null)" "the version before finds data/w1/fix-check-1.md"
-  assert_present "$home/data/w1/fix-check-1.md" "which is there"
-  ! grep -qx 'required=1' "$home/state/w1.fix-check" || fail "the version before would ask for a check it cannot run"
-  merge "$home" >/dev/null && fail "this version stopped asking for the check"
-  fix "$home"
-  printf 'R1.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the second check did not pass"
-  merge "$home" >/dev/null || fail "the passed check did not clear the merge"
-  pass "a failed round-one check leaves the version before the file its worker needs, and no block"
-}
-
-test_a_critical_fix_only_partly_done_is_checked_again() {
-  local home out
-  home=$(level_home partial)
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
-  fix "$home"
-  out=$(merge "$home") && fail "the last correction of a critical finding was not checked"
-  assert_contains "$out" 'review round two had critical findings' "the merge waits for the check"
-  printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "the check did not run on it: $out"
-  assert_contains "$(cat "$home/prompt")" 'a resumed piece still counts twice' "the reviewer reads it"
-  merge "$home" >/dev/null || fail "the passed check did not clear the merge"
-  home=$(level_home partial-minor)
-  review "$home" 'the log names the wrong bucket' >/dev/null || fail "round one was refused"
-  review "$home" 'partial: R1.1 one line is left' >/dev/null || fail "round two was refused"
-  out=$(merge "$home") || fail "a partly done minor fix was held for a check: $out"
-  pass "a critical finding that comes back partly done gets a fresh check after its last correction"
-}
-
-test_a_reviewer_whose_program_is_missing_is_no_reviewer() {
-  local home out
-  ! command -v pi-signed >/dev/null 2>&1 || { echo "skip: pi-signed is installed here, so it cannot stand for a missing program"; return 0; }
-  home=$(level_home no-program)
-  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  assert_contains "$out" 'no reviewer for a fix check (its program pi-signed is not installed' "the handover names the missing program"
-  fix "$home"
-  out=$(merge "$home") || fail "a home without the reviewer's program was left with a merge nothing can clear: $out"
-  # A build's copy that cannot be entered does not show the program is missing.
-  home=$(level_home no-copy)
-  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
-  mv "$home/wt" "$home/wt-away"
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  mv "$home/wt-away" "$home/wt"
-  assert_not_contains "$out" 'no reviewer for a fix check' "the check stays asked for"
-  merge "$home" >/dev/null && fail "a copy that could not be entered dropped the check"
-  # One that is installed and fails when run still holds the merge.
-  home=$(level_home failing-program)
-  printf '#!/usr/bin/env bash\nexit 1\n' > "$home/fakebin/pi"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 && fail "a failing reviewer passed the check"
-  merge "$home" >/dev/null && fail "a reviewer that fails when run let the merge through"
-  pass "a review rule whose program is missing asks for no check; one that fails when run still does"
-}
-
-test_the_program_is_looked_up_where_the_check_runs() {
-  local home out
-  ! command -v pi-signed >/dev/null 2>&1 || { echo "skip: pi-signed is installed here, so it cannot stand for a missing program"; return 0; }
-  local PATH="tools:$PATH"
-  # Only in the build's copy, where the check runs: both rounds ask for it.
-  home=$(level_home program-in-copy)
-  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
-  mkdir "$home/wt/tools"
-  cp "$home/fakebin/pi" "$home/wt/tools/pi-signed"
-  sed -i.bak "s|\$(dirname \"\$0\")/..|$home|g" "$home/wt/tools/pi-signed"
-  cd "$home" || fail "cd"
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  assert_not_contains "$out" 'no reviewer for a fix check' "round one finds the program in the build's copy"
-  fix "$home"
-  merge "$home" >/dev/null && fail "round one's check was skipped"
-  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
-  assert_not_contains "$out" 'no reviewer for a fix check' "and so does round two"
-  fix "$home"
-  merge "$home" >/dev/null && fail "round two's check was skipped"
-  printf 'R2.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "the check could not run the program: $out"
-  merge "$home" >/dev/null || fail "the passed check did not clear the merge"
-  # Only where the handover is run: the check could not find it.
-  home=$(level_home program-elsewhere)
-  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
-  mkdir "$home/tools"
-  cp "$home/fakebin/pi" "$home/tools/pi-signed"
-  cd "$home" || fail "cd"
-  out=$(review "$home" 'critical: a piece is counted twice') || fail "round one was refused: $out"
-  assert_contains "$out" 'its program pi-signed is not installed' "round one counts it as missing"
-  fix "$home"
-  merge "$home" >/dev/null || fail "round one asked for a check that cannot run"
-  home=$(level_home program-elsewhere-two)
-  sed -i.bak 's/"harness":"pi"/"harness":"pi-signed"/' "$home/config/crew-dispatch.json"
-  mkdir "$home/tools"
-  cp "$home/fakebin/pi" "$home/tools/pi-signed"
-  cd "$home" || fail "cd"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
-  assert_contains "$out" 'its program pi-signed is not installed' "and so does round two"
-  fix "$home"
-  merge "$home" >/dev/null || fail "round two asked for a check that cannot run"
-  pass "the reviewer's program is looked up from the build's copy, where the check runs"
-}
-
-test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves() {
-  local home out
-  home=$(level_home partial-no-reviewer)
-  rm -f "$home/config/crew-dispatch.json"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  out=$(review "$home" 'partial: R1.1 a resumed piece still counts twice') || fail "round two was refused: $out"
-  assert_contains "$out" 'no reviewer for a fix check (no config/crew-dispatch.json)' "the handover says what is not checked"
-  assert_contains "$(cat "$home/data/w1/review-2.md")" '- [ ] R2.1. partial: R1.1 a resumed piece' "the finding is still one to fix"
-  fix "$home"
-  out=$(merge "$home") || fail "a partly done fix left a merge nothing can clear: $out"
-  # A finding the reviewer itself marks critical holds the merge there too.
-  home=$(level_home critical-no-reviewer)
-  rm -f "$home/config/crew-dispatch.json"
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  review "$home" 'critical: a piece is lost' >/dev/null || fail "round two was refused"
-  fix "$home"
-  merge "$home" >/dev/null && fail "round two's own critical finding stopped holding the merge"
-  pass "a critical fix only partly done waits for a check only in a home that can run one"
-}
-
 test_a_round_one_check_is_not_seen_by_the_version_before() {
   local home
   home=$(level_home rollback)
-  level_note "$home" 1 light
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
+  printf -- '- critical: a piece is counted twice\n' > "$home/findings.md"
+  in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" --cannot-undo >/dev/null 2>&1 || fail "the review was refused"
   assert_absent "$home/state/w1.fix-check" "the version before reads this file as round two's, so a round-one check is not in it"
   merge "$home" >/dev/null && fail "this version still asks for it"
   pass "a due round-one check is kept where the version before does not look"
-}
-
-test_a_clean_round_two_settles_round_one() {
-  local home out
-  home=$(level_home clean)
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  printf 'No findings.\n' > "$home/findings.md"
-  out=$(in_home "$home" fm-session-runner.sh review w1 "$home/findings.md" 2>&1) || fail "a clean round two was refused: $out"
-  assert_contains "$out" 'round 2: nothing to fix' "a clean round is recorded"
-  out=$(merge "$home") || fail "a clean round two did not settle round one: $out"
-  home=$(level_home check-one)
-  review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
-  fix "$home"
-  printf 'R1.1: FIXED\nVERDICT: pass\n' > "$home/answer"
-  in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "round one's check did not pass"
-  out=$(merge "$home") || fail "a passed check did not settle round one: $out"
-  pass "standard: round two, or a passed check, settles round one's critical fix"
 }
 
 test_levels_need_a_usable_gpt_review_rule() {
@@ -680,9 +495,8 @@ test_level_changes_are_settled_whole() {
 }
 
 # Each case has a home of its own, so they run side by side.
-CASES="test_light_has_one_round_and_a_check_of_its_critical_fix
-test_a_light_fix_that_fails_its_check_goes_back_once
-test_standard_is_the_default_and_has_two_rounds
+CASES="test_every_level_has_one_review
+test_the_fixes_of_what_cannot_be_undone_are_checked_before_the_merge
 test_a_level_changes_up_until_the_merge_and_down_until_the_first_review
 test_a_review_seen_only_in_the_task_records_counts_as_started
 test_heavy_merges_only_with_both_records
@@ -694,14 +508,7 @@ test_the_text_the_merge_supplies_is_read
 test_a_rehearsal_counts_only_for_its_own_spec_with_its_evidence
 test_a_heavy_level_that_no_longer_applies_costs_nothing
 test_heavy_applies_until_the_issue_is_closed_and_again_once_reopened
-test_round_one_asks_for_a_check_only_where_a_reviewer_resolves
-test_a_failed_round_one_check_can_be_picked_up_by_the_version_before
-test_a_critical_fix_only_partly_done_is_checked_again
-test_a_reviewer_whose_program_is_missing_is_no_reviewer
-test_the_program_is_looked_up_where_the_check_runs
-test_a_partly_done_fix_is_held_only_where_a_reviewer_resolves
 test_a_round_one_check_is_not_seen_by_the_version_before
-test_a_clean_round_two_settles_round_one
 test_levels_need_a_usable_gpt_review_rule
 test_a_low_account_is_told_once_per_account_and_reset
 test_level_changes_are_settled_whole"

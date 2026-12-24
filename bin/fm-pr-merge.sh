@@ -67,7 +67,10 @@
 # A climb task (bin/fm-climb-lib.sh "ENDINGS") always expects the commit its
 # scorer last accepted, and is refused until its run has finished. A task whose
 # review had critical findings to check (bin/fm-fix-check-lib.sh) expects the
-# head its fix check passed on, and is refused until that check passes.
+# head its fix check passed on, and is refused until that check passes; a later
+# head is taken in its place, and pinned, when only the base branch came in or
+# only tests changed since. Without a check, critical findings still being fixed,
+# or with nothing pushed since they were handed over, refuse the merge.
 # The pull request that closes a spec at the heavy review level is refused until
 # the spec's rehearsal and the captain's yes are recorded; bin/fm-review-level.sh
 # owns which pull request that is, both proofs, and the refusal. It is asked
@@ -292,6 +295,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-afk-contract.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-fix-check-lib.sh
+. "$SCRIPT_DIR/fm-fix-check-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -339,7 +344,6 @@ ALLOW_NO_PIPELINE=false
 ALLOW_RED=()
 ALLOW_MISSING=()
 EXPECTED_HEAD=
-EXPECTED_HEAD_WHY=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --attended-override)
@@ -741,30 +745,33 @@ if [ -f "$CLIMB_RECORD" ] && grep -qx 'climb=1' "$CLIMB_RECORD"; then
   EXPECTED_HEAD=$climb_rev
 fi
 
-# The last review round's critical fixes (bin/fm-fix-check-lib.sh) land only at the
-# head their fix check passed on: that commit becomes the expected head, so a
-# push after the pass makes the forge's head match refuse.
-FIX_CHECK_RECORD="$STATE/$ID.fix-check"
-[ ! -f "$STATE/$ID.fix-check-one" ] || grep -qx 'required=1' "$FIX_CHECK_RECORD" 2>/dev/null || FIX_CHECK_RECORD="$STATE/$ID.fix-check-one"
+# Critical fixes that need a fix check (bin/fm-fix-check-lib.sh) land only at the
+# head their fix check passed on, or at a later one it still counts for: that is
+# decided on the live head, which note_expected_head compares and the forge's
+# head match then pins. FIX_BASE is the head a review without a fix check was
+# handed over at, when it had critical findings.
+FIX_CHECKED_HEAD='' FIX_BASE=''
+FIX_CHECK_RECORD=$(fm_fix_check_record "$STATE" "$ID" "$URL")
 if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   fix_state=$(sed -n 's/^state=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
-  fix_round=two
-  ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
+  fix_round=$(sed -n 's/^round=//p' "$FIX_CHECK_RECORD" | head -n 1)
+  case "$fix_round" in 1) fix_round=one ;; '' | 2) fix_round=two ;; esac
   if [ "$fix_state" = stopped ]; then
-    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice; refusing" >&2
+    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check; refusing" >&2
     exit 1
   fi
   if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then
-    echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID$([ "$fix_round" = two ] || printf ', or hand over a second review round where the level has one'); refusing" >&2
+    echo "error: task $ID's review round $fix_round had critical findings whose fixes have not passed their fix check (${fix_state:-due}); run bin/fm-session-runner.sh fix-check $ID; refusing" >&2
     exit 1
   fi
-  if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$fix_head" ]; then
-    echo "error: task $ID's fix check passed at $fix_head, not the expected head $EXPECTED_HEAD; refusing" >&2
+  FIX_CHECKED_HEAD=$fix_head
+elif [ "$(sed -n 's/^critical=//p' "$FIX_CHECK_RECORD" 2>/dev/null | head -n 1)" -gt 0 ] 2>/dev/null; then
+  if grep -qx 'phase=review' "$CLIMB_RECORD" 2>/dev/null && grep -qx "$(grep -m 1 '^round=' "$FIX_CHECK_RECORD")" "$CLIMB_RECORD" && ! grep -qx 'outcome=finished' "$CLIMB_RECORD"; then
+    echo "error: task $ID has not finished fixing its review's critical findings; refusing" >&2
     exit 1
   fi
-  EXPECTED_HEAD=$fix_head
-  EXPECTED_HEAD_WHY="the fix check of review round $fix_round passed only at $fix_head; run bin/fm-session-runner.sh fix-check $ID again for the new head"
+  FIX_BASE=$(sed -n 's/^base=//p' "$FIX_CHECK_RECORD" | head -n 1)
 fi
 
 # Reading the merge request state needs both tools. Report them together and
@@ -827,10 +834,23 @@ fi
 FM_PR_MERGE_HEAD=
 FM_PR_GITLAB_ASYNC_CONFIGURED=false
 FM_PR_EXPECTED_HEAD_REFUSAL=
+FIX_NOTED=
 
 note_expected_head() {
+  if [ -n "$FIX_BASE" ] && [ "$1" = "$FIX_BASE" ]; then
+    FM_PR_EXPECTED_HEAD_REFUSAL="  - its review had critical findings, and nothing has been pushed since it was handed over at $1"
+    return 0
+  fi
+  if [ -n "$FIX_CHECKED_HEAD" ] && [ "$1" != "$FIX_CHECKED_HEAD" ]; then
+    if ! fm_pr_head_valid "$1" || ! fm_fix_check_still_counts "$(sed -n 's/^worktree=//p' "$META" | tail -n 1)" "$FIX_CHECKED_HEAD" "$1" "$(sed -n 's/^base_branch=//p' "$META" | tail -n 1)"; then
+      FM_PR_EXPECTED_HEAD_REFUSAL="  - the live head is \"$1\", not the expected head $FIX_CHECKED_HEAD (the fix check passed only at $FIX_CHECKED_HEAD, and ${FM_FC_COUNTS_WHY:-the live head could not be read}; run bin/fm-session-runner.sh fix-check $ID again for the new head)"
+      return 0
+    fi
+    [ "$FIX_NOTED" = "$1" ] || echo "note: merging $1; its fix check passed at $FIX_CHECKED_HEAD and still counts, because since then $FM_FC_COUNTS_WHY" >&2
+    FIX_NOTED=$1
+  fi
   if [ -n "$EXPECTED_HEAD" ] && [ "$1" != "$EXPECTED_HEAD" ]; then
-    FM_PR_EXPECTED_HEAD_REFUSAL="  - the live head is \"$1\", not the expected head $EXPECTED_HEAD${EXPECTED_HEAD_WHY:+ ($EXPECTED_HEAD_WHY)}"
+    FM_PR_EXPECTED_HEAD_REFUSAL="  - the live head is \"$1\", not the expected head $EXPECTED_HEAD"
   else
     FM_PR_EXPECTED_HEAD_REFUSAL=
   fi
