@@ -15,13 +15,13 @@ Nothing is pushed to those branches.
 - [x] 1. Link each review and fix check
 - [x] 2. One list, one check of the corrections, proven escalation
 - [x] 3. Fixed, Accepted or Blocked at the merge check
-- [ ] 4. One round record per handover
+- [x] 4. One round record per handover
 - [ ] 5. Every link is checked, not one
 - [ ] 6. Approval terms are never copied
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
 The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
-Last good commit: b8897d3c (gaps G7-G12); item 3 at 78241e00; item 2 at 6e28d08d; item 1 at 3c178d22. Item 4 is built at 2f6c7aaa, not yet passing its check (see "Item 4 as built so far").
+Last good commit: e227bb5e (item 4 passing, gaps G13-G19 at 90bdd486); item 3 at 78241e00; item 2 at 6e28d08d; item 1 at 3c178d22.
 
 ## Quick-check gaps
 
@@ -358,12 +358,15 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
 - Session 6 (gaps G7-G12 and item 4, claude-opus-5-5): closed item 2's six gaps (b8897d3c; two were real code gaps: each review's own findings in the one list, and a late review that could never be handed over now widens its round) and built item 4 (see "Item 4 as built so far").
   Lint is to leave `tests/fm-progress-sweep.test.sh` out on every Mac, take its file list from `data/tools/lint-list.py`, run with `FM_LINT_JOBS=1`, and every Stojack job goes through `data/tools/stojack-turn.sh` (firstmate's steers, session 6).
 
+- Session 7 (gaps G13-G19 and item 4, claude-opus-5-5): closed item 3's seven gaps (90bdd486; two were real code gaps: the final check trusted a fix-check link's own word on independence, and a ruling whose saved answer no longer backed one of its findings still counted for the rest) and made item 4 pass its check (no code change was needed for item 4; the fixes of 2f6c7aaa held).
+  Recorded the architect's ruling on the two unknown rows (question 43255), the night's test-run order and the merge bar.
+
 - Session 5 (gaps G1-G6 and item 3, claude-opus-5-5): closed item 1's six quick-check gaps (two were real code gaps: a cut handover's findings left unsettled, and recovery taking the wrong head) and built item 3.
   `tests/fm-review-proof.test.sh` passes whole (9 cases) at the session's head (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s5-final.log`); `test_merge_shows_fixed_accepted_or_blocked` and item 1's three tests fail at main 4a798185 (`s5-main.log`: item 3's first failure there is "a hand reset to state=pass merged").
   Also passing with the change: `tests/fm-pr-merge.test.sh` fix-check cases and the behind-update head pin, `tests/fm-review-level.test.sh` whole, `tests/fm-bridge-chat.test.sh` whole, and `tests/fm-session-runner.test.sh` review, fix-check, limits-wait and ledger cases in file order (`s5-regress3.log`, `s5-regress4.log`, `s5-sr.log`).
   Shellcheck is clean on every changed file but for main's own SC2034 in `bin/fm-pr-merge.sh`.
 
-## Item 4 as built so far (session 6, not yet ticked)
+## Item 4 as built (session 6, passing in session 7)
 
 What it does (`bin/fm-session-runner-lib.sh` "ONE ROUND RECORD PER HANDOVER", `bin/fm-review-proof-lib.sh` same heading):
 - Every check and refusal comes before the first write; a build with no pull request address (record `pr=`, else the latest done line's address) is refused there.
@@ -391,6 +394,9 @@ Open work, before the pull request opens (in the session owning these tests, or 
 - [ ] PR body: the failure table with both rows' records and each row's cause line ("cause in the test harness, builder finding, not yet reviewed", with links to its test and to question 43255), the whole ruling under the table, and the F1.2 Accepted record word for word.
 - If either test cannot be made to fail against main's own harness: stop with needs-decision on that point; no workaround.
 Proof still required: five complete runs of `test_round_two_fix_check` at the new head, each with the rest of the suite running at the same time and each logging its wait, and one complete run of the interruption test with every cut reported.
+
+Session 7 result: item 4 passes its check, each test once on Stojack with main 4a798185 checked out for its merge command (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s7-i4.log`, `s7-sr.log`): its ten tests, among them `test_handover_cut_after_every_write` (clean: 7 cuts, gap: 16 cuts, run: 10 cuts, each sweep complete; at every cut both main's and this version's merge command refused and the resumed handover published the uncut round), the two item-1 cases the last fixes touched, `tests/fm-pr-merge.test.sh`'s three fix-check cases, `tests/fm-review-level.test.sh` test_a_round_one_check_is_not_seen_by_the_version_before, and `tests/fm-session-runner.test.sh` test_review_rounds and test_light_critical_fix_is_checked_after_round_one.
+No whole test file was run (Josh's order of 24 Dec); the run that would have run some was stopped.
 
 Known limit: a cut between a bug issue's creation and its receipt line files that issue twice on the rerun (the plan's forge search by marker is not built).
 Rows unknown-1 and unknown-2 were faults in the tests' own waiting and cutting, not in `bin/`; their tests show the old wait reading "running" and the sweep's every cut reported, but they cannot fail at main on a `bin/` fault, which the Definition of done must put to the architect.
