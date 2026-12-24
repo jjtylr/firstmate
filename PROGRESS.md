@@ -11,9 +11,9 @@ Each binds "the rule at every step".
 | Step | Path on main | Writes on main | Under option A |
 | --- | --- | --- | --- |
 | automatic Hold | none (new) | - | `fm-captain-hold.sh check-hold`: one locked read, one `tasks-axi hold` write |
-| plain Hold | handler `hold`: `captain_open` read outside the lock, then `fm-captain-hold.sh hold` | stamp body, `hold-on.json`, `tasks-axi hold` | `fm-captain-hold.sh hold --beside-check`: the free/held decision moves inside the lock; free keeps main's writes; a check-only hold gets the captain's mark in one `tasks-axi hold` write; any other hold is left as it is |
+| plain Hold | handler `hold`: `captain_open` read outside the lock, then `fm-captain-hold.sh hold` | stamp body, `hold-on.json`, `tasks-axi hold` | `fm-captain-hold.sh hold --beside-check`: the free/held decision moves inside the lock; free keeps main's writes; a check-only hold gets the captain's mark in one `tasks-axi hold` write; a captain hold is left; a hold of another kind is replaced by the captain's, naming it (ruling, Bridge note 43575) |
 | plain Resume | handler `resume`: `captain_open` read, then `answer --release` | resolution body, `tasks-axi unhold` | unchanged (main); `answer` already re-reads under the lock and writes nothing when the item is no longer a captain hold |
-| Park | `move_park`: `tagged`, `captain_open` reads outside the lock, then `hold` | as plain Hold | `hold --if-free`: the decision moves inside the lock; any hold found is left as it is and the park is made without a hold, as main does for a captain hold |
+| Park | `move_park`: `tagged`, `captain_open` reads outside the lock, then `hold` | as plain Hold | `hold --if-free`: the decision moves inside the lock; a captain hold found is left and the park is made without a hold, as main does; a hold of another kind is replaced by the park's, naming it |
 | Unpark | `move_unpark`: `answer --release --if-tagged` | as plain Resume | unchanged, except a release check's record never carries a Park tag (`hold_reason_has` ignores it) |
 | the lead's Resume | none (new) | - | `fm-captain-hold.sh check-release`: one locked read, one `tasks-axi unhold` write, only when the item's sole hold is the named occurrence |
 | a retry | the inbox redelivers the saved note | same paths | same paths: each is idempotent from the record it reads under the lock |
@@ -46,7 +46,7 @@ Test: `test_auto_hold_holds_a_free_spec_and_shows_across_a_restart`, `test_auto_
 
 ### 2. The captain's own presses stay as today, and the captain's Hold is the captain's own mark
 
-- Plain Hold goes through `fm-captain-hold.sh hold --beside-check`: inside the task lock, a free item is held exactly as main holds it; an item whose only holds are a release check's gets the captain's mark added to the same record, beside the check's, in one `tasks-axi hold`; any other hold (captain, decision, Park, external, vendor) is left as it is.
+- Plain Hold goes through `fm-captain-hold.sh hold --beside-check`: inside the task lock, a free item is held exactly as main holds it; an item whose only holds are a release check's gets the captain's mark added to the same record, beside the check's, in one `tasks-axi hold`; a captain hold (decision, Park, the captain's own) is left as it is; a hold of another kind (external, vendor, load, parked, future) is replaced by the captain's in one write, its reason naming the kind and reason it replaced (review of PR 145, ruling in Bridge note 43575).
   Reason: main read `captain_open` outside the lock and then held unconditionally, which could replace a hold placed in between; and main replaced a non-captain hold, which the rule forbids.
 - Plain Resume, Park and Unpark keep main's paths; Park's hold uses `hold --if-free` so it too decides inside the lock.
 - No `resume ... if-auto` path; a Resume with any word after the spec other than a valid `if-only <id>`, or with more than one line, is refused.

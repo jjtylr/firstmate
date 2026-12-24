@@ -328,7 +328,7 @@ test_a_vendor_hold_survives_holds_retries_and_resumes() {
   bridge_note "$home" 70 "resume $SPEC1" >/dev/null || fail "the captain's Resume failed"
   assert_equals "$before" "$(hold_fields "$home" p2)" "the captain's Resume changed the vendor hold"
   is_held "$home" p1 && fail "the captain's Resume left p1 held"
-  pass "a vendor's hold is never changed or lifted by the check, its retry, or the captain's presses"
+  pass "a vendor's hold is never changed or lifted by the check or its retry, nor by presses on another item"
 }
 
 # Proof: a delayed duplicate of the check's Hold after the lead's Resume changes
@@ -587,18 +587,40 @@ test_plain_presses_behave_as_on_main() {
   pass "plain Hold, Resume, Park and Unpark behave as on main"
 }
 
-# No step changes a hold it did not place: the captain's plain Hold on a spec whose
-# item a vendor holds leaves the vendor's hold exactly as it was.
-test_captain_hold_leaves_a_hold_it_did_not_place() {
-  local home before
+# The captain's own Hold, or Park, on an item a vendor holds replaces the
+# vendor's hold with a captain hold in one write, naming what it replaced, so
+# the spec stays held after the vendor's wait ends (its date no longer applies).
+test_captain_hold_replaces_a_vendor_hold_and_stays_held() {
+  local home entry
   home=$(make_home captain-vendor)
   add_spec_item "$home" v1 "$SPEC1"
-  tasks_in "$home" hold v1 --reason "waiting on the vendor" --kind external >/dev/null || fail "vendor hold failed"
-  before=$(hold_fields "$home" v1)
+  tasks_in "$home" hold v1 --reason "waiting on the vendor" --kind external --until 2099-01-01 >/dev/null || fail "vendor hold failed"
   bridge_note "$home" 1 "hold $SPEC1" >/dev/null || fail "the captain's Hold failed"
-  assert_equals "$before" "$(hold_fields "$home" v1)" "the captain's Hold changed the vendor's hold"
   assert_equals 0 "$(pending_notes "$home")" "the Hold is acknowledged"
-  pass "the captain's Hold leaves a hold it did not place exactly as it was"
+  entry=$(hold_entry "$home" v1)
+  assert_contains "$entry" '"kind":"captain"' "the captain's Hold replaced the vendor's"
+  assert_contains "$entry" '"until":null' "the spec stays held when the vendor's date passes"
+  assert_contains "$entry" "Bridge Hold" "the reason is the captain's"
+  assert_contains "$entry" "external" "the reason names the kind it replaced"
+  assert_contains "$entry" "waiting on the vendor" "the reason keeps the vendor's reason"
+  assert_contains "$entry" "2099-01-01" "the reason keeps the vendor's date"
+  is_held "$home" v1 || fail "the spec is free after the captain's Hold"
+  pass "the captain's Hold replaces a vendor's hold, keeps what it said, and the spec stays held"
+}
+
+test_park_replaces_a_vendor_hold_and_stays_held() {
+  local home entry
+  home=$(make_home park-vendor)
+  add_spec_item "$home" v1 "$SPEC1"
+  tasks_in "$home" hold v1 --reason "waiting on the vendor" --kind external --until 2099-01-01 >/dev/null || fail "vendor hold failed"
+  bridge_note "$home" 1 "park $SPEC1 move mv-park-v" >/dev/null || fail "Park failed"
+  entry=$(hold_entry "$home" v1)
+  assert_contains "$entry" '"kind":"captain"' "Park replaced the vendor's hold"
+  assert_contains "$entry" '"until":null' "the spec stays held when the vendor's date passes"
+  assert_contains "$entry" "mv-park-v" "the hold is the park's"
+  assert_contains "$entry" "waiting on the vendor" "the reason keeps the vendor's reason"
+  is_held "$home" v1 || fail "the spec is free after Park"
+  pass "Park replaces a vendor's hold, keeps what it said, and the spec stays held"
 }
 
 test_hold_note_holds_the_item_and_creating_one_when_missing
@@ -616,4 +638,5 @@ test_a_release_during_a_step_is_never_overwritten
 test_a_same_reason_hold_through_the_hold_command_is_never_lifted_by_the_leads_resume
 test_malformed_or_multiline_auto_notes_are_refused
 test_plain_presses_behave_as_on_main
-test_captain_hold_leaves_a_hold_it_did_not_place
+test_captain_hold_replaces_a_vendor_hold_and_stays_held
+test_park_replaces_a_vendor_hold_and_stays_held

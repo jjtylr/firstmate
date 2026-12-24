@@ -101,8 +101,8 @@
 # writes it once: the work-list row's hold (kind, reason, until), which
 # tasks-axi replaces whole through a temporary file renamed over the backlog. A
 # step that cannot take the lock, read the row, or make its write leaves the
-# item as it was. None changes the kind, owner or reason of a hold it did not
-# place. A release check's hold keeps its whole record, occurrence included, in
+# item as it was. No automatic step changes the kind, owner or reason of a
+# hold it did not place. A release check's hold keeps its whole record, occurrence included, in
 # that one field (bin/fm-hold-reason-lib.sh owns the format), with kind captain.
 # `check-hold` holds a free item for the release check's <occurrence> and exits
 # 0 printing `held <task-id>`; an item already holding that occurrence is a
@@ -116,12 +116,16 @@
 # captain's. <holder> is `check:<occurrence>`, `captain` (the captain's own
 # Bridge Hold), `check:<occurrence>+captain`, `park`, `decision` (any other
 # captain hold), the work list's kind for any other hold, or `closed`.
-# `hold --if-free` decides under the lock as well: an item carrying any hold
-# is left as it is (exit 3, `kept <task-id> <holder>`). `--beside-check` does
-# the same except for an item held only by a release check, to which this hold
-# is added as the captain's own mark beside the check's, in the record's one
-# write (exit 0); a free item is held as `hold` always holds it. Neither takes
-# --until or --card. A hold placed through `hold` never carries a check's
+# `hold --if-free` (the captain's Park) decides under the lock as well: an item
+# already held for the captain, a release check's hold included, is left as it
+# is (exit 3, `kept <task-id> <holder>`); a hold of any other kind (external,
+# load, parked, future) is replaced by this captain hold in its one write, as
+# `hold` always replaced it, and the new reason names the kind, date and reason
+# it replaced. `--beside-check` (the captain's own Bridge Hold) does the same
+# except for an item held only by a release check, to which this hold is added
+# as the captain's own mark beside the check's, in the record's one write (exit
+# 0); a free item is held as `hold` always holds it. Neither takes --until or
+# --card. Nothing automatic replaces a hold: check-hold never does. A hold placed through `hold` never carries a check's
 # occurrence, whatever its reason, because `hold` writes the reason only through
 # fm_hold_reason_encode.
 #
@@ -1840,7 +1844,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
-  local if_free=0 beside=0 record
+  local if_free=0 beside=0 record replaced_kind replaced_reason replaced_until
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1901,8 +1905,17 @@ command_hold() {
         hold_beside_check "$id" "$record" "$reason" "$hold_set"
         return 0
       fi
-      printf 'kept %s %s\n' "$id" "$(holder_of "$show")"
-      exit 3
+      if [ "$(show_field_value "$show" hold_kind)" = captain ]; then
+        printf 'kept %s %s\n' "$id" "$(holder_of "$show")"
+        exit 3
+      fi
+      # A hold that is not the captain's is replaced by the captain's own, as
+      # a plain hold always did, and the new reason keeps what it replaced.
+      replaced_kind=$(show_field_value "$show" hold_kind)
+      replaced_reason=$(show_field_value "$(printf '%s\n' "$show" | fm_hold_reason_decode_stream)" hold_reason)
+      replaced_until=$(show_field_value "$show" hold_until)
+      reason="$reason (replacing a ${replaced_kind:-untyped} hold${replaced_until:+ until $replaced_until}: $replaced_reason)"
+      stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
     fi
     existing_hold_kind=$(show_field_value "$show" hold_kind)
     existing_held=$(show_field_value "$show" held)

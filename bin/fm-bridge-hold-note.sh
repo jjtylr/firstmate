@@ -58,7 +58,8 @@
 # there changes nothing, and the lead's Resume records `lifted` before it lifts,
 # so a delayed copy never re-holds. A plain Hold uses `hold --beside-check`: a
 # free item is held as before, an item held only by a release check gets the
-# captain's own mark beside the check's, and any other hold is left as it is;
+# captain's own mark beside the check's, a hold already the captain's is left as
+# it is, and a hold of another kind is replaced by the captain's, naming it;
 # Park uses `hold --if-free`. Hold and resume notes are handled one at a time
 # per home (state/.bridge-holds.lock).
 #
@@ -288,8 +289,9 @@ move_park() {  # <move-id> <spec>
         return 0
       fi
     fi
-    # Held already, by anyone, is decided under the task's lock: the park is
-    # made without a second hold, and its unpark lifts nothing.
+    # Decided under the task's lock: an item already held for the captain gets
+    # no second hold and its unpark lifts nothing; a hold of another kind is
+    # replaced by the park's, naming what it replaced.
     rc=0
     "$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked --if-free >/dev/null \
       || rc=$?
@@ -473,7 +475,8 @@ case "$verb:$mode" in
       id=$(new_item_for_spec) || exit 1
     fi
     # Decided under the task's lock: a free item is held, an item held only by a
-    # release check gets the captain's own mark beside it, any other is left.
+    # release check gets the captain's own mark beside it, a captain hold is
+    # left, and a hold of another kind is replaced by the captain's, naming it.
     rc=0
     "$CAPTAIN" hold "$id" --reason "$reason" --on parked --beside-check >/dev/null || rc=$?
     case "$rc" in
