@@ -1637,13 +1637,14 @@ test_fix_check_follow_up() {
   local findings=$TMP_ROOT/findings.md out rc list
   local real='R2.1: NOT FIXED - case 1 - steps: resume a run, and a resumed piece is counted twice'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$1 FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
   # setup: a round two with two critical findings, and a pushed fix.
   setup() {
     round_one_done
     printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
     printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write keeps its reservation' > "$findings"
-    FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1
+    review "$findings" >/dev/null 2>&1
     printf 'the fix\n' > "$WORKTREE/fix.txt"
     git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m 'the fix'
   }
