@@ -279,5 +279,8 @@ No existing record's format changes.
   Every case fails on main, but three failed there only at their setup (the claim command does not exist on main), and they passed at `dd57eba8`: the route-removed seam and the unrouted and not-current hard limits.
   The ruling says a setup failure on main proves nothing, so those three moved to the replay file and now start the reviewer through the real `bin/fm-spawn.sh`: on main the reviewer starts, which is the row's own failure.
   `test_item1_refused_outside_route_or_need` passed on main because nothing exists there; it now has a routed control task that must get a request, so it fails on main for its own reason.
-  Size: the branch is 3,231 lines without these notes (production 1,500, docs 34, tests and fixtures 1,697), 31 lines past the plan's 3,200 mark, all in tests and reached after the last item was built; no building followed it.
+  Size: the branch is 3,249 lines without these notes (production 1,500, docs 34, tests and fixtures 1,687), 49 lines past the plan's 3,200 mark. All of the excess is in tests, and it was reached after the last item was built; no building followed it.
+  Final checks at the head on the test host: all 24 and all 14 cases pass. Lint then found notes in three test files (subshell assignments, single-quoted code, `ls | grep`). They were fixed and the cases they touch were run again and pass.
+  Lint covers the 9 files the lint-list script selected (base `4a798185`, 9 of 731), one file at a time, and all pass; the workflow lint passes with actionlint 1.7.12.
+  `tests/fm-progress-sweep.test.sh` is affected by the branch but not checked: ShellCheck on it has a known memory fault on the test host, so that check was stopped, twice, by its own process id. Findings in `bin/fm-pr-merge.sh` and `tests/fm-control-relaunch.test.sh` are in files identical to main and are listed in the pull request, not fixed.
 - Last good commit: item 3 (this commit).
