@@ -5,14 +5,14 @@ Branch: `fm/ripplez-1249-write-once`, cut fresh from origin/main at 4a798185.
 Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1249`.
 Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1249-write-once/`, never into the worktree.
 Build shape: session by session.
-Sessions 1 and 2 planned.
-Sessions 2-4 each build one pair of tangled items, in the order 1+5, 4+2, 6+3 (see "Session order").
+Sessions 1 and 2 planned; session 3 built item 1.
+Each later session builds the one item firstmate's note names (see "Session order").
 Source material only, none of it counted as checked: https://github.com/jjtylr/firstmate/pull/125, https://github.com/jjtylr/firstmate/pull/129 and https://github.com/jjtylr/firstmate/pull/135 (fetched locally as `origin/pr125`, `origin/pr129`, `origin/pr135`).
 Nothing is pushed to those branches.
 
 ## Done when
 
-- [ ] 1. Link each review and fix check
+- [x] 1. Link each review and fix check
 - [ ] 2. One list, one check of the corrections, proven escalation
 - [ ] 3. Fixed, Accepted or Blocked at the merge check
 - [ ] 4. One round record per handover
@@ -20,7 +20,8 @@ Nothing is pushed to those branches.
 - [ ] 6. Approval terms are never copied
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
-Tangled pairs are built and ticked together: 1 with 5, 2 with 4, 3 with 6.
+The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
+Last good commit: 3c178d22 (item 1).
 
 ## What exists today (main at 4a798185, traced in session 1)
 
@@ -296,9 +297,8 @@ Risk: data (a term changed or trimmed would misstate the architect's decision).
 
 ### Session order
 
-- Session 2: items 1 and 5, with the proof library (publish, read, hold) they need first.
-- Session 3: items 4 and 2 (the handover and the correction check).
-- Session 4: items 6 and 3 (the ruling and the verdict), then the Definition of done.
+- Session 3 built item 1, with the proof library (publish, read, hold) every later item uses.
+- The remaining items follow in the order firstmate's notes name; the natural order is 5 (it reuses item 1's links and findings records), 4, 2, 6, 3, then the Definition of done.
 Each session runs only the tests it changes, on Stojack through `bin/fm-offload.sh`, one at a time, when its one-minute load is under 24, with `BASH_VERSION` printed first, and nothing still running between 07:15 and 08:30 UTC on 24 December.
 
 ### Before the pull request
@@ -316,3 +316,32 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
 - Session 2 (plan): the runner reads an item's test only from a `Test:` line with text on that line, and items 1 to 6 had none, so each item now opens its tests with one naming them.
   The 29 failure-table rows are covered as 9 under item 4, 9 under item 5 and 11 under item 6.
   No code changed.
+- Session 3 (item 1, claude-opus-5-5): built item 1; its three tests pass at 3c178d22 and each fails at main 4a798185 on its first link assertion (logs `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s3-main-vs-head.log` and `s3-final.log`).
+  `tests/fm-fleet-ledger.test.sh` passes whole with the change (`s3-ledger.log`); shellcheck is clean on every changed file.
+
+## Item 1 as built (session 3)
+
+What it does:
+- `bin/fm-review-proof-lib.sh` (new) owns the write-once proofs (`fm_proof_publish`, `fm_proof_read`), the holds (`fm_review_hold`, `fm_review_hold_lift`), the link (`fm_review_link_resolve`, `_publish`, `_find`, `_line`, `_hold_all`), recovery (`fm_review_recover`), the relaunch (`fm_review_relaunch_link`, `fm_review_relaunch_refuse`), a failed launch (`fm_review_launch_failed`), the architect told once (`fm_review_tell_once`, `told-<id>` proof), the ledger once (`fm_review_started_once`), the findings record (`fm_review_findings_publish`, head copied from its own link), and the merge check of the links (`fm_review_links_verdict`, `fm_review_merge_gate`).
+- `bin/fm-spawn.sh` (the smallest change, named for the PR): sources the library; a fresh `Review of:` worker resolves its link after the profile is known and gets one `Review link:` line in its launch brief; `review_attempt=` joins the reviewer's task record (a new key the version before ignores); the link is published and the builds it names held before the launch, and either failing launches nothing; a failed launch publishes `launchfail-<attempt>` and lifts its holds (in `spawn_abort_cleanup`); a relaunch continues only its own linked attempt, publishing `profile-<attempt>-<gen>` for a new harness or model, and otherwise holds the build (`relaunch:<reviewer>`), wakes firstmate, tells the architect and does not start; the old inline `review_started` ledger call is replaced by one per attempt.
+- `bin/fm-fleet-ledger.sh`: `review_started` and `review_findings` take `--attempt --kind --head --link --harness --model`; with `--attempt` the record is skipped when the ledger already holds it (checked under the ledger's lock), and a second `review.done` for the same round is not written.
+- `bin/fm-session-runner-lib.sh` (the handover): takes any ship task with a recorded pull request; recovers unlinked reviews naming the build before reading the findings; after the checklist, publishes one `findings-<attempt>` per open proven link of the round, writes its `review.findings` once and lifts its hold; a round with no linked review keeps main's one ledger record.
+- `bin/fm-fix-check-lib.sh`: reads and writes `required`, `state` and `reason` through `held_*` while a hold stands (under `state/.<id>.fix-check.lock`); each check publishes `link-<id>-fc<n>` before its reviewer runs and `findings-<id>-fc<n>` with its verdict; a link a cut left without findings is closed as an error by the next check; a reviewer not independent of the builder is an error.
+- `bin/fm-pr-merge.sh`: before the fix-check gate, when the task has any link, findings or hold, or any unlinked record exists in the home, runs `fm_review_merge_gate`; Blocked prints one line per attempt and refuses, holds `verdict`, and tells the architect once per attempt; clear lifts every `link:` and `verdict` hold.
+
+Decisions and reasons:
+- A recovered link is published as `link-<attempt>` (with `recovered: true`) in the builder's folder rather than as a separate `relink-<attempt>`: one name per attempt per folder keeps "exactly one link per attempt" a file-existence fact, and the merge check reads one kind.
+- The attempt id is `<reviewer>.r<epoch>.<pid>`, chosen before the launch, so a retried spawn of the same task id is a new attempt and its failed predecessor's proofs stay as they were.
+- The forge is read once at dispatch (`gh pr view <url> --json headRefName,headRefOid,url`, or by branch when the builder has no `pr=`); a forge that cannot be read gives `missing`, never a guess.
+- Candidates for an unproven link are the branch matches, else the task named as written, else the tasks whose `pr=` is the URL; each is held and told.
+- The merge check lifts every `link:` hold once the verdict is clear (every link of this pull request handed over or never launched, every unlinked attempt recovered elsewhere), so a review of an earlier pull request of the same build never keeps holding its successor.
+- `review.started` keeps its old meaning of `of`, `pr` and `round` when a link is unproven, so `tests/fm-fleet-ledger.test.sh`'s review cases pass unchanged.
+- Tests load `tests/fm-pr-merge.test.sh`'s fixtures through a three-line `FM_PR_MERGE_FIXTURES_ONLY` guard instead of moving about 600 lines of forge fixtures into `tests/fixtures.sh`: the move would churn a file other builds use for no change in behaviour.
+- "Fails at main" is shown by cloning firstmate on Stojack, checking out 4a798185 and running the same test file there (`FM_REVIEW_PROOF_ONLY=<test>` runs one case).
+
+Tried and failed:
+- `sed` with `\|` alternation to read a GitHub remote: BSD sed has no such operator, so every review came out `missing`; now `sed -E`.
+- Recording "at launch" on tmux `new-window`: the window is made early, and the worker starts at the `send-keys -l` of its launch script, which the fake tmux now records.
+- The merge fixture's home needed a `state` folder (the Treehouse project lock) and a manual backlog (a review needs no work item there).
+
+Still to do for later items (not item 1's check): the version-before reading of these records is proved in `test_records_readable_by_version_before` (Definition of done); item 5's row tests reuse these links and findings records.
