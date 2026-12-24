@@ -51,6 +51,8 @@
 # `install`.
 set -u
 
+# See tests/lib.sh: an unset LANG can crash bash on macOS.
+case "${OSTYPE:-}:${LANG:-}" in darwin*:) export LANG=C ;; esac
 SCRIPT_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-$FM_ROOT}"

@@ -36,6 +36,8 @@
 # loaded copy; `uninstall` leaves the capture folder in place.
 set -u
 
+# See tests/lib.sh: an unset LANG can crash bash on macOS.
+case "${OSTYPE:-}:${LANG:-}" in darwin*:) export LANG=C ;; esac
 SCRIPT_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 # shellcheck source=bin/fm-account-usage-lib.sh
 . "$SCRIPT_DIR/fm-account-usage-lib.sh"
