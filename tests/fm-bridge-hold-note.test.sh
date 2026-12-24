@@ -4,8 +4,8 @@
 # Bridge saying `hold <spec>` holds the spec's work-list item (creating a queued
 # one when none exists), `resume <spec>` lifts it, and a resume for an unknown
 # spec changes nothing and says so. A release check's automatic Hold holds a
-# free spec and never takes over, and only the ripplez lead's if-only Resume or
-# a plain Resume lifts it (ripplez #1248). Real tasks-axi and real inbox; only
+# free spec and never takes over, and only the project lead's if-only Resume or
+# a plain Resume lifts it (the release-check spec). Real tasks-axi and real inbox; only
 # the external commands are stand-ins (tests/captain-hold-helpers.sh).
 set -u
 
@@ -139,9 +139,9 @@ test_other_notes_still_wake() {
 }
 
 # ---- a release check's hold: the check may hold, nothing automatic lifts ----
-# ripplez #1248 under option A. A release check sends
+# Option A of the release-check spec. A release check sends
 #   hold <owner>/<repo>#N auto <occurrence> <reason>
-# and the ripplez lead's Resume is
+# and the project lead's Resume is
 #   resume <owner>/<repo>#N if-only <occurrence>
 # Each case proves what it says through the note handler, the hold command and
 # state/holds.json, in an isolated home with made-up tasks.
@@ -244,8 +244,8 @@ shim_captain() {  # <home> <command args...>: the hold command with the shim arm
 }
 
 # Proof: the check holds a free spec; the lead's if-only Resume lifts it.
-# With one fact changed (Josh pressed Hold after the check), the same Resume
-# leaves it held and names Josh. The hold shows in holds.json across a restart.
+# With one fact changed (the captain pressed Hold after the check), the same Resume
+# leaves it held and names the captain. The hold shows in holds.json across a restart.
 test_auto_hold_holds_a_free_spec_and_shows_across_a_restart() {
   local home entry
   home=$(make_home auto-free)
@@ -268,26 +268,26 @@ test_auto_hold_holds_a_free_spec_and_shows_across_a_restart() {
   is_held "$home" a1 && fail "the lead's Resume left the check's own hold in place"
   [ -z "$(hold_entry "$home" a1)" ] || fail "holds.json still lists the lifted hold"
 
-  home=$(make_home auto-then-josh)
+  home=$(make_home auto-then-captain)
   add_spec_item "$home" a1 "$SPEC1"
   bridge_note "$home" 10 "hold $SPEC1 auto chk-1 build is red" >/dev/null || fail "automatic Hold note failed"
-  bridge_note "$home" 12 "hold $SPEC1 not until I look" >/dev/null || fail "Josh's Hold note failed"
+  bridge_note "$home" 12 "hold $SPEC1 not until I look" >/dev/null || fail "the captain's Hold note failed"
   entry=$(hold_entry "$home" a1)
-  assert_equals '["check","captain"]' "$(printf '%s' "$entry" | jq -c .held_by)" "Josh's mark sits beside the check's: $entry"
+  assert_equals '["check","captain"]' "$(printf '%s' "$entry" | jq -c .held_by)" "the captain's mark sits beside the check's: $entry"
   bridge_note "$home" 13 "resume $SPEC1 if-only chk-1" >/dev/null || fail "the lead's Resume note failed"
   assert_equals 0 "$(pending_notes "$home")" "the lead's no-op Resume is acknowledged"
-  is_held "$home" a1 || fail "the lead's Resume lifted an item Josh also held"
-  assert_contains "$(applied_row "$home" 13)" "captain" "the no-op names Josh as still holding it"
-  pass "the check holds a free spec and the lead's Resume lifts it, but not once Josh has held it too"
+  is_held "$home" a1 || fail "the lead's Resume lifted an item the captain also held"
+  assert_contains "$(applied_row "$home" 13)" "captain" "the no-op names the captain as still holding it"
+  pass "the check holds a free spec and the lead's Resume lifts it, but not once the captain has held it too"
 }
 
-# Proof: the check finds the spec already held by Josh, a decision, Park or an
+# Proof: the check finds the spec already held by the captain, a decision, Park or an
 # external vendor hold: each stays exactly as it was, kind and owner unchanged.
 test_auto_hold_leaves_every_other_hold_exactly_as_it_was() {
   local home n spec before
   home=$(make_home auto-others)
   for n in 1 2 3 4; do add_spec_item "$home" "s$n" "acme/widgets#$n"; done
-  bridge_note "$home" 1 "hold acme/widgets#1" >/dev/null || fail "Josh's Hold failed"
+  bridge_note "$home" 1 "hold acme/widgets#1" >/dev/null || fail "the captain's Hold failed"
   run_captain "$home" hold s2 --reason "the captain must pick a direction" >/dev/null || fail "decision hold failed"
   bridge_note "$home" 2 "park acme/widgets#3 move mv-park-3" >/dev/null || fail "Park failed"
   tasks_in "$home" hold s4 --reason "waiting on the vendor" --kind external >/dev/null || fail "vendor hold failed"
@@ -299,12 +299,12 @@ test_auto_hold_leaves_every_other_hold_exactly_as_it_was() {
     assert_equals 0 "$(pending_notes "$home")" "the automatic Hold on a held s$n is acknowledged"
   done
   assert_contains "$(applied_row "$home" 14)" "external" "the acknowledgement names who holds it"
-  pass "an automatic Hold leaves Josh's, a decision's, a Park's and a vendor's hold exactly as they were"
+  pass "an automatic Hold leaves the captain's, a decision's, a Park's and a vendor's hold exactly as they were"
 }
 
 # Proof: finding R3.1's sequence under option A. A spec with two items; the
 # check holds both, the lead lifts both, a vendor hold lands on the second, the
-# check's Hold is delivered again and a new occurrence arrives, Josh holds and
+# check's Hold is delivered again and a new occurrence arrives, the captain holds and
 # resumes. The vendor's hold is never changed and never lifted.
 test_a_vendor_hold_survives_holds_retries_and_resumes() {
   local home before
@@ -323,12 +323,12 @@ test_a_vendor_hold_survives_holds_retries_and_resumes() {
   is_held "$home" p1 && fail "the redelivered Hold re-held p1"
   bridge_note "$home" 65 "hold $SPEC1 auto chk-65 check failed again" >/dev/null || fail "a new occurrence failed"
   assert_equals "$before" "$(hold_fields "$home" p2)" "a new occurrence changed the vendor hold"
-  bridge_note "$home" 66 "hold $SPEC1" >/dev/null || fail "Josh's Hold failed"
-  assert_equals "$before" "$(hold_fields "$home" p2)" "Josh's Hold changed the vendor hold"
-  bridge_note "$home" 70 "resume $SPEC1" >/dev/null || fail "Josh's Resume failed"
-  assert_equals "$before" "$(hold_fields "$home" p2)" "Josh's Resume changed the vendor hold"
-  is_held "$home" p1 && fail "Josh's Resume left p1 held"
-  pass "a vendor's hold is never changed or lifted by the check, its retry, or Josh's presses"
+  bridge_note "$home" 66 "hold $SPEC1" >/dev/null || fail "the captain's Hold failed"
+  assert_equals "$before" "$(hold_fields "$home" p2)" "the captain's Hold changed the vendor hold"
+  bridge_note "$home" 70 "resume $SPEC1" >/dev/null || fail "the captain's Resume failed"
+  assert_equals "$before" "$(hold_fields "$home" p2)" "the captain's Resume changed the vendor hold"
+  is_held "$home" p1 && fail "the captain's Resume left p1 held"
+  pass "a vendor's hold is never changed or lifted by the check, its retry, or the captain's presses"
 }
 
 # Proof: a delayed duplicate of the check's Hold after the lead's Resume changes
@@ -377,15 +377,15 @@ test_a_kill_at_each_write_leaves_the_old_record_or_the_new() {
     entry=$(hold_entry "$home" a1)
     assert_contains "$entry" '"held_by":["check"]' "the retry finishes the automatic Hold ($phase)"
 
-    # Josh's mark beside the check's.
+    # the captain's mark beside the check's.
     printf 'hold %s 1\n' "$phase" > "$home/shim/stop"
     shim_captain "$home" hold a1 --reason "Bridge Hold: the captain held $SPEC1 from the Bridge" --on parked --beside-check >/dev/null 2>&1 || true
-    [ -f "$home/shim/stopped" ] || fail "Josh's Hold beside the check made no write to stop ($phase)"
+    [ -f "$home/shim/stopped" ] || fail "the captain's Hold beside the check made no write to stop ($phase)"
     rm -f "$home/shim/stopped"
     entry=$(hold_entry "$home" a1)
     case "$phase:$entry" in
       before:*'"held_by":["check"]'*|after:*'"held_by":["check","captain"]'*) ;;
-      *) fail "a kill $phase Josh's write left: ${entry:-free}" ;;
+      *) fail "a kill $phase the captain's write left: ${entry:-free}" ;;
     esac
 
     # The lead's Resume's one write, on a fresh check-only hold.
@@ -432,9 +432,9 @@ test_a_release_during_a_step_is_never_overwritten() {
     run_captain "$home" check-hold a1 chk-1 --reason "build is red" >/dev/null || fail "setup hold failed"
     printf '%s a1\n' "$moment" > "$home/shim/release"
     shim_captain "$home" hold a1 --reason "Bridge Hold: the captain held $SPEC1 from the Bridge" --on parked --beside-check >/dev/null \
-      || fail "Josh's Hold failed while a release waited ($moment)"
+      || fail "the captain's Hold failed while a release waited ($moment)"
     [ ! -f "$home/shim/release" ] || fail "no release was started at the $moment moment"
-    [ ! -f "$home/shim/release.overlapped" ] || fail "a release ran inside Josh's Hold step ($moment)"
+    [ ! -f "$home/shim/release.overlapped" ] || fail "a release ran inside the captain's Hold step ($moment)"
     wait_for_file "$home/shim/release.rc"
     assert_equals 0 "$(cat "$home/shim/release.rc")" "the release ran after the step ($moment): $(cat "$home/shim/release.out")"
     is_held "$home" a1 && fail "the step's write outlived the later release ($moment)"
@@ -453,10 +453,10 @@ test_a_release_during_a_step_is_never_overwritten() {
   home=$(make_home release-auto)
   install_shim "$home"
   add_spec_item "$home" a1 "$SPEC1"
-  bridge_note "$home" 1 "hold $SPEC1" >/dev/null || fail "Josh's Hold failed"
+  bridge_note "$home" 1 "hold $SPEC1" >/dev/null || fail "the captain's Hold failed"
   printf 'show a1\n' > "$home/shim/release"
   shim_captain "$home" check-hold a1 chk-1 --reason "build is red" >/dev/null 2>&1
-  [ "$?" -eq 3 ] || fail "the automatic Hold did not leave Josh's hold as it found it"
+  [ "$?" -eq 3 ] || fail "the automatic Hold did not leave the captain's hold as it found it"
   [ ! -f "$home/shim/release.overlapped" ] || fail "a release ran inside the automatic Hold's step"
   wait_for_file "$home/shim/release.rc"
   is_held "$home" a1 && fail "the automatic Hold wrote on a read the release made stale"
@@ -511,7 +511,7 @@ test_malformed_or_multiline_auto_notes_are_refused() {
   home=$(make_home malformed)
   add_spec_item "$home" a1 "$SPEC1"
   add_spec_item "$home" b1 acme/widgets#2
-  bridge_note "$home" 1 "hold acme/widgets#2" >/dev/null || fail "Josh's Hold failed"
+  bridge_note "$home" 1 "hold acme/widgets#2" >/dev/null || fail "the captain's Hold failed"
   before=$(hold_fields "$home" b1)
   pending=0
   local -a holds=(
@@ -539,7 +539,7 @@ test_malformed_or_multiline_auto_notes_are_refused() {
   for note in "${resumes[@]}"; do
     n=$((n + 1)); pending=$((pending + 1))
     bridge_note "$home" "$n" "$note" >/dev/null 2>&1 || true
-    assert_equals "$before" "$(hold_fields "$home" b1)" "a malformed Resume changed Josh's hold: $(printf '%q' "$note")"
+    assert_equals "$before" "$(hold_fields "$home" b1)" "a malformed Resume changed the captain's hold: $(printf '%q' "$note")"
     assert_equals "$pending" "$(pending_notes "$home")" "the malformed Resume is left for firstmate: $(printf '%q' "$note")"
   done
   # An automatic Hold needs the message id its duplicate check rests on.
@@ -554,7 +554,7 @@ test_malformed_or_multiline_auto_notes_are_refused() {
   pass "a malformed, multi-line, unsigned or id-less automatic note is refused, never applied as plain"
 }
 
-# Josh's plain Hold, Resume, Park and Unpark behave as on main; a plain Resume
+# the captain's plain Hold, Resume, Park and Unpark behave as on main; a plain Resume
 # lifts the item whatever holds it, the check's hold included.
 test_plain_presses_behave_as_on_main() {
   local home entry
@@ -570,9 +570,9 @@ test_plain_presses_behave_as_on_main() {
   bridge_note "$home" 4 "resume $SPEC1" >/dev/null || fail "plain Resume of the check's hold failed"
   is_held "$home" a1 && fail "a plain Resume left the check's hold in place"
   bridge_note "$home" 5 "hold $SPEC1 auto chk-5 build is red" >/dev/null || fail "automatic Hold failed"
-  bridge_note "$home" 6 "hold $SPEC1" >/dev/null || fail "Josh's Hold failed"
+  bridge_note "$home" 6 "hold $SPEC1" >/dev/null || fail "the captain's Hold failed"
   bridge_note "$home" 7 "resume $SPEC1" >/dev/null || fail "plain Resume of both holds failed"
-  is_held "$home" a1 && fail "a plain Resume left the check's and Josh's hold in place"
+  is_held "$home" a1 && fail "a plain Resume left the check's and the captain's hold in place"
   bridge_note "$home" 8 "park $SPEC1 move mv-8" >/dev/null || fail "Park failed"
   assert_contains "$(hold_entry "$home" a1)" "mv-8" "Park holds with its tag"
   bridge_note "$home" 9 "unpark $SPEC1 move mv-9" >/dev/null || fail "Unpark failed"
@@ -587,18 +587,18 @@ test_plain_presses_behave_as_on_main() {
   pass "plain Hold, Resume, Park and Unpark behave as on main"
 }
 
-# No step changes a hold it did not place: Josh's plain Hold on a spec whose
+# No step changes a hold it did not place: the captain's plain Hold on a spec whose
 # item a vendor holds leaves the vendor's hold exactly as it was.
-test_josh_hold_leaves_a_hold_it_did_not_place() {
+test_captain_hold_leaves_a_hold_it_did_not_place() {
   local home before
-  home=$(make_home josh-vendor)
+  home=$(make_home captain-vendor)
   add_spec_item "$home" v1 "$SPEC1"
   tasks_in "$home" hold v1 --reason "waiting on the vendor" --kind external >/dev/null || fail "vendor hold failed"
   before=$(hold_fields "$home" v1)
-  bridge_note "$home" 1 "hold $SPEC1" >/dev/null || fail "Josh's Hold failed"
-  assert_equals "$before" "$(hold_fields "$home" v1)" "Josh's Hold changed the vendor's hold"
+  bridge_note "$home" 1 "hold $SPEC1" >/dev/null || fail "the captain's Hold failed"
+  assert_equals "$before" "$(hold_fields "$home" v1)" "the captain's Hold changed the vendor's hold"
   assert_equals 0 "$(pending_notes "$home")" "the Hold is acknowledged"
-  pass "Josh's Hold leaves a hold it did not place exactly as it was"
+  pass "the captain's Hold leaves a hold it did not place exactly as it was"
 }
 
 test_hold_note_holds_the_item_and_creating_one_when_missing
@@ -616,4 +616,4 @@ test_a_release_during_a_step_is_never_overwritten
 test_a_same_reason_hold_through_the_hold_command_is_never_lifted_by_the_leads_resume
 test_malformed_or_multiline_auto_notes_are_refused
 test_plain_presses_behave_as_on_main
-test_josh_hold_leaves_a_hold_it_did_not_place
+test_captain_hold_leaves_a_hold_it_did_not_place

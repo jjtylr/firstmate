@@ -219,7 +219,7 @@ Both change `state/holds.json` through `bin/fm-captain-hold.sh`.
 A held item is not dispatched (`bin/fm-spawn.sh`) and its pull request is not merged (`bin/fm-pr-merge.sh`).
 `bin/fm-session-runner.sh` starts no new session for a held item.
 A release check may hold a spec, and nothing automatic ever lifts a hold.
-Its note is `hold <owner>/<repo>#<N> auto <occurrence> <reason>`, and the ripplez lead's Resume for it is `resume <owner>/<repo>#<N> if-only <occurrence>`; each is taken only from a note signed `bridge` with a numeric message id whose whole message is that one line, and a malformed or multi-line one, or a Resume with any other words after the spec, is refused and left for firstmate, never read as a plain Hold or Resume.
+Its note is `hold <owner>/<repo>#<N> auto <occurrence> <reason>`, and the project lead's Resume for it is `resume <owner>/<repo>#<N> if-only <occurrence>`; each is taken only from a note signed `bridge` with a numeric message id whose whole message is that one line, and a malformed or multi-line one, or a Resume with any other words after the spec, is refused and left for firstmate, never read as a plain Hold or Resume.
 The automatic Hold holds each free item for the spec with the occurrence recorded in the same hold record, and leaves an item held by anyone (the captain, a decision, a Park, an external or vendor hold) exactly as it is.
 The lead's Resume lifts an item only when its sole hold is that occurrence; any other hold, the captain's own Hold beside it included, keeps it held, and the note is acknowledged as a no-op that names who still holds it.
 It records no captain answer and the away posture does not hold it back, because it can only lift a hold no person placed.
