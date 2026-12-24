@@ -254,7 +254,8 @@ No existing record's format changes.
   - `show` gives no verdict when the live head is not the request's head.
   - The reviewing mate's commands never write main's gap records (`RR_GAP_QUIET`); they print refusals, which reach the reviewing mate through its own spawn.
   Tried and failed: the first runs showed the reviewing side's reads given no time (its read deadline was unset outside the scan), a new request's requesting mate missing its "requested" view (a new request skipped the phase step), and a test helper not stripping fm-send's own marker; all fixed.
-  Not yet run: `tests/fm-review-turns.test.sh` against the new spawn hook (the test host was under memory pressure at the end of the session); the next session runs it first.
-  Size: production code is 1,477 lines (`bin/fm-review-request.sh` 1,209, the library 268), 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`; tests and fixtures 1,007.
+  `tests/fm-review-turns.test.sh`, whose reviewers start through the real `bin/fm-spawn.sh` with `Review of:`, passes all 21 cases with the new hook (420 seconds).
+  It needs git history for the spawn's self-repository check, which the test host's copy does not carry, so that job first commits its copy into a throwaway local repository.
+  Size: production code is 1,478 lines (`bin/fm-review-request.sh` 1,210, the library 268), 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`; tests and fixtures 1,007.
   This is close to the plan's 1,500-line stop: item 3 adds `report`, so its session must keep `report` small or trim first, and stop with `needs-decision [on=architect]` if production code would pass 1,500.
 - Last good commit: item 2 (this commit).
