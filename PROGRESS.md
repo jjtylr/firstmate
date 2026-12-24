@@ -76,4 +76,5 @@ Test: `test_leads_resume_lifts_only_the_checks_own_hold`, `test_a_same_reason_ho
 - Decision: the lead's Resume writes no captain answer and is not held back by the away posture: it can only lift a hold no person placed.
 - Decision: automatic notes are recorded in `ids` with main's first two fields, and the plain order fence skips them, so they never suppress a plain note.
 - Decision: a plain multi-line Hold is read as on main unless a later line opens with `auto`; any multi-line Resume is refused.
+- 24 Dec, 06:53Z: an order for every builder stopped baseline, old-version comparison and whole-file runs. Only the new cases at the branch run, once. Not run, and listed in the pull request: the failing-first baseline on main (only the first case ran cleanly there and failed as expected), the old-version readback run, and the three hold test files whole.
 - Remaining limit: a write made straight through `tasks-axi`, outside every firstmate step, does not take the task's lock.
