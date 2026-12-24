@@ -1652,7 +1652,7 @@ test_fix_check_ruling_stays_with_its_round() {
 # One task can open several pull requests, and each has its own review.
 test_each_pull_request_has_its_own_review() {
   local out rc findings=$TMP_ROOT/findings.md first=https://github.com/acme/widgets/pull/1 second=https://github.com/acme/widgets/pull/2
-  export FM_TEST_WORKTREE=$WORKTREE
+  export FM_TEST_WORKTREE=$WORKTREE FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   # opens <hour> <pull request>: the build reports it done and firstmate records it.
   opens() {
