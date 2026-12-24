@@ -539,6 +539,10 @@ test_an_unusable_reading_after_the_bounded_refresh_stays_queued() {
   assert_equals queued "$(field "$H" w1 state)" "the work stays queued"
   assert_equals unknown "$(field "$H" w1 reason_kind)" "as unknown"
   assert_contains "$(field "$H" w1 reason)" "unknown: room sample missing" "with that reason"
+  # Quick-check gap G3: after the refresh timed out, nothing was launched.
+  assert_equals 0 "$(starts)" "a refresh that timed out launches nothing"
+  assert_absent "$H/state/w1.meta" "and leaves no task record"
+  assert_equals queued "$(row_state "$H" w1)" "and the backlog item stays queued"
   # That tick started the next refresh; let it end at its bound too.
   i=0
   while [ "$i" -lt 50 ] && [ "$(grep -c run "$CASE_DIR/top.runs")" -lt 2 ]; do sleep 0.1; i=$((i + 1)); done
@@ -569,6 +573,8 @@ SH
   assert_equals unknown "$(field "$H" w1 reason_kind)" "as unknown"
   assert_contains "$(field "$H" w1 reason)" "unknown: memory free missing" "with the reading it lacks"
   assert_equals 2 "$(field "$H" w1 tries)" "tried once on that sample, with no busy loop"
+  assert_absent "$H/state/w1.meta" "a refresh that finished without memory leaves no task record"
+  assert_equals queued "$(row_state "$H" w1)" "and the backlog item stays queued"
   pass "after a bounded refresh an unusable reading keeps the work queued with that reason"
 }
 
@@ -596,6 +602,12 @@ test_home_and_project_limits_are_apart_from_room() {
   out=$(spawn_task "$mate" m2)
   assert_contains "$out" "rc=75" "the project's capacity holds the mate's next start"
   assert_equals project "$(field "$mate" m2 reason_kind)" "as the project's capacity, not room"
+  # Quick-check gap G4: at that moment the Mac has room and the mate's home
+  # has lanes free, so the project's limit alone held the start.
+  assert_equals '["room",true,true]' \
+    "$(in_case "$mate" "$ROOT/bin/fm-capacity.sh" --json 2>/dev/null | jq -c '[.room.decision, .verdict.admit, (.verdict.free_lanes > 0)]')" \
+    "the Mac has room and the mate's home admits while the project holds the start"
+  assert_absent "$mate/state/m2.meta" "and the project's limit started nothing"
   rm -f "$H/config/project-capacity" "$H/state/live.meta"
   sample "$H" 10
   out=$(spawn_task "$H" w2)
@@ -655,6 +667,44 @@ test_a_held_admission_or_pool_lock_waits_again() {
   FM_START_QUEUE_BACKOFF=0 tick "$H" w1
   assert_equals 1 "$(starts)" "it starts once the admission lock is free"
   pass "a project lock held by another spawn, or the admission lock held past the wait, is waited out, never reported as a failure"
+}
+
+# The replay flake (build `lb` failed instead of queued after the watchers
+# stopped): bin/fm-spawn.sh takes the home's task-set lock and writes its role
+# a moment later, so a queued start meeting another spawn in that gap is
+# refused as "locked by another operation", and a forced teardown's hold is
+# refused with its own words. Either is a held lock, so the entry waits again
+# as a lock wait, is never reported as a failure, and starts once it is free.
+test_a_queued_start_meeting_a_busy_task_set_lock_stays_queued() {
+  local role holder i
+  for role in none forced-teardown task-spawn; do
+    make_case "task-set-$role" w1
+    sample "$H" 10
+    spawn_task "$H" w1 >/dev/null
+    assert_equals queued "$(field "$H" w1 state)" "w1 is queued ($role)"
+    rm -f "$CASE_DIR/lock.ready"
+    # shellcheck disable=SC2016 # the library runs inside the quoted script
+    in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_try_acquire "$2/.task-set.lock" || exit 1
+      [ "$4" = none ] || fm_lock_set_role "$2/.task-set.lock" "$4" || exit 1
+      : > "$3"; exec sleep 600' _ "$ROOT" "$H/state" "$CASE_DIR/lock.ready" "$role" >/dev/null 2>&1 &
+    holder=$!
+    i=0
+    while [ "$i" -lt 50 ] && [ ! -e "$CASE_DIR/lock.ready" ]; do sleep 0.1; i=$((i + 1)); done
+    [ -e "$CASE_DIR/lock.ready" ] || fail "could not hold the task-set lock ($role)"
+    sleep 1; sample "$H" 40
+    tick "$H" w1
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_remove_path "$2/.task-set.lock"' _ "$ROOT" "$H/state" >/dev/null 2>&1
+    assert_equals queued "$(field "$H" w1 state)" "a held task-set lock ($role) leaves the entry queued: $(field "$H" w1 error)"
+    assert_equals lock "$(field "$H" w1 reason_kind)" "as a lock wait ($role)"
+    assert_contains "$(field "$H" w1 reason)" "task set is locked by" "naming the lock it met ($role)"
+    assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start w1 failed" "and reports no failure ($role)"
+    assert_equals 0 "$(starts)" "nothing started while it was held ($role)"
+    FM_START_QUEUE_BACKOFF=0 tick "$H" w1
+    assert_equals 1 "$(starts)" "it starts once the lock is free ($role)"
+    assert_present "$H/state/start-queue/done/w1.entry" "from the queue ($role)"
+  done
+  pass "a queued start meeting the home's task-set lock, with or without its role written, waits again and starts once it is free"
 }
 
 # A queued review holding the live review turn is tried at once, even on the
@@ -1324,6 +1374,7 @@ fm_test_run \
   test_an_unusable_reading_after_the_bounded_refresh_stays_queued \
   test_home_and_project_limits_are_apart_from_room \
   test_a_held_admission_or_pool_lock_waits_again \
+  test_a_queued_start_meeting_a_busy_task_set_lock_stays_queued \
   test_the_review_turn_holder_is_tried_at_once \
   test_a_started_task_is_not_queued_again \
   test_a_start_cut_off_at_each_boundary_is_never_doubled \

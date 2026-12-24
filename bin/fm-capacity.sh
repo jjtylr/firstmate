@@ -94,7 +94,9 @@
 #   one sample window ending at the sample time, where the monitor gives cores
 #   in use averaged over 1 and 5 minutes and a 60-minute peak; memory here is
 #   the kernel's free-memory percentage, where the monitor gives free GB,
-#   pressure and swapping; and the monitor has no load average. This sampler
+#   pressure and swapping; and the monitor has no load average. Every field
+#   of the monitor's published record is named there, so a field that came to
+#   match would show. This sampler
 #   is the only one taking these three measures; the room object's monitor
 #   member states each difference. The start reads no monitor and no network
 #   service, so a monitor's own "no" does not hold a start; a pressure-file
@@ -157,8 +159,10 @@
 #     now + 1 window + 5 s while unknown, never in the past),
 #     source "root-sample", monitor {read false, reused [] (no monitor reading
 #     is reused: none is the same measure), differences [{reading
-#     processor|memory|load, start {source, unit, window}, monitor {unit,
-#     window} or null when the monitor has no such reading}]}}; the report
+#     processor|memory|load, start {source, unit, window}, monitor {fields
+#     (the monitor record's own field names), unit, window} or null when the
+#     monitor has no such reading}], other_fields [{field, why}] (the record's
+#     remaining fields, which are not readings of room)}}; the report
 #     adds a matching Room line.
 # verdict.admit is true only with a valid cap, lanes under it, and no
 # constraint, or in auto mode as below; its reasons are the constraints in
@@ -1798,15 +1802,20 @@ doc=$(jq -n \
           {reading: "processor",
            start: {source: (if $os == "Darwin" then "top -l 2" else "/proc/stat" end), unit: "percent of processor time idle",
              window: "one \($room_secs | if . == "" then "?" else . end) s window ending at sample_at"},
-           monitor: {unit: "cores in use", window: "1 and 5 minute averages and a 60 minute peak"}},
+           monitor: {fields: ["cores", "in_use_1m_cores", "in_use_5m_cores", "peak_60m_cores"],
+             unit: "cores in use, of the cores", window: "1 and 5 minute averages and a 60 minute peak, on the record'"'"'s minute"}},
           {reading: "memory",
            start: {source: (if $os == "Darwin" then "kern.memorystatus_level" else "MemAvailable / MemTotal" end), unit: "percent free",
              window: "one reading at sample_at"},
-           monitor: {unit: "free GB, pressure and swapping", window: "the minute record"}},
+           monitor: {fields: ["memory_gb", "free_gb_5m", "pressure_5m", "swapping_5m"],
+             unit: "free GB of the memory GB, a pressure level and a swapping flag", window: "5 minutes, on the record'"'"'s minute"}},
           {reading: "load",
            start: {source: (if $os == "Darwin" then "vm.loadavg" else "/proc/loadavg" end), unit: "1-minute load average",
              window: "one reading at sample_at"},
-           monitor: null}]}}} end)
+           monitor: null}],
+        other_fields: [
+          {field: "reserve_in_use", why: "cores and GB the captain'"'"'s reserve uses, a placement figure, not a reading of room"},
+          {field: "top", why: "the busiest projects, a breakdown, not a reading of room"}]}}} end)
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0
