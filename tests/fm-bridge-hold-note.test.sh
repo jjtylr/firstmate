@@ -365,6 +365,7 @@ test_a_kill_at_each_write_leaves_the_old_record_or_the_new() {
     printf 'hold %s 1\n' "$phase" > "$home/shim/stop"
     shim_captain "$home" check-hold a1 chk-1 --reason "build is red" >/dev/null 2>&1 || true
     [ -f "$home/shim/stopped" ] || fail "the automatic Hold made no write to stop ($phase)"
+    rm -f "$home/shim/stopped"
     entry=$(hold_entry "$home" a1)
     case "$phase:$entry" in
       before:) ;;
