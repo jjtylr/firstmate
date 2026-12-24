@@ -76,6 +76,16 @@ with a short reason, and what was read is not shown, because a page of an unknow
 as not known. A home with no config/bridge-chat, a file the sink does not take, or no `lead=`
 has no start page: the command prints nothing and exits 3.
 
+FLOORS. `floors` reads each Claude account's floor, GET <url>/api/usage/floors (contract `v1`,
+docs/configuration.md "Claude limits gate"), for bin/fm-claude-limits.sh tick, which bounds the
+whole call to 5 seconds; each read waits at most 3. It prints one JSON line,
+{"revision": "v1", "floors": {<key>: <floor>}}, keyed by each row's `key` (the account entry of
+config/claude-accounts), only when the Bridge answered 200 with JSON whose `data` (or the answer
+itself) carries revision `v1` and a non-empty list of accounts, each with its own string `key` and
+a numeric floor from 0 to 100; anything else, a revision it does not know included, is a failure
+with a short reason on stderr, and what was read is not shown. A home with no config/bridge-chat
+or a file the sink does not take prints nothing and exits 3.
+
 STATE. state/bridge-chat/: queue/ (one JSON record per file, posted in name order), failed/,
 sender.lock, last-error, sent (the message ids this sender posted, newest 500), sent-keys (the
 keys of the keyed notices it delivered, every one, never trimmed), notice.lock, turn.json, and writing (the mirror state the chat was last told). Every record is written beside its target
@@ -90,11 +100,13 @@ Usage:
   fm-bridge-chat.py send [--once]
   fm-bridge-chat.py status
   fm-bridge-chat.py start-page
+  fm-bridge-chat.py floors
 record, writing, answered and inbox-reply exit 0 and print nothing (inbox-reply prints one line
 on stderr when the reply cannot reach the Bridge); notice exits 0 and prints its delivery word
 (KEYED NOTICES), or exits 2 for a key outside [A-Za-z0-9._:-]{1,128}; send exits 0, or 1 when --once stopped on a
 post that may clear; status prints the sink's configuration, queue and last error; start-page
-exits 0 with the page on stdout, 1 with the reason on stderr, or 3 when no Bridge chat is named.
+exits 0 with the page on stdout, 1 with the reason on stderr, or 3 when no Bridge chat is named;
+floors exits the same way, with its JSON line on stdout.
 
 Environment: FM_HOME, FM_STATE_OVERRIDE, FM_CONFIG_OVERRIDE as for every firstmate script;
 FM_BRIDGE_CHAT_NO_SPAWN=1 queues without starting a sender (tests drive `send --once`);
@@ -126,6 +138,8 @@ TIMEOUT = 10
 # The session start bounds the whole call to 5 seconds; this per-read limit only stops a
 # call made by hand from waiting for ever.
 START_PAGE_TIMEOUT = 10
+FLOORS_TIMEOUT = 3
+FLOORS_MAX_BYTES = 256 * 1024
 SKEW = 1.0
 BACKOFF_FIRST = int(os.environ.get("FM_BRIDGE_CHAT_BACKOFF_SECONDS") or 15)
 BACKOFF_MAX = 300
@@ -528,6 +542,55 @@ def cmd_start_page() -> int:
     return 0
 
 
+def parse_floors(raw: bytes) -> dict[str, float] | str:
+    """The floors by account key from a `v1` answer, or the reason it is not one (FLOORS)."""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "the answer was not JSON"
+    data = payload.get("data", payload) if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or data.get("revision") != "v1":
+        return "the answer carried no revision this home knows"
+    rows = data.get("accounts")
+    if not isinstance(rows, list) or not rows:
+        return "the answer listed no accounts"
+    floors: dict[str, float] = {}
+    for row in rows:
+        key = row.get("key") if isinstance(row, dict) else None
+        floor = row.get("floor") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key or key in floors:
+            return "an account has no key of its own"
+        if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 0 <= floor <= 100:
+            return "an account's floor is not a percentage from 0 to 100"
+        floors[key] = floor
+    return floors
+
+
+def cmd_floors() -> int:
+    """Print each Claude account's floor from the Bridge (FLOORS in the docstring)."""
+    settings, problem = read_config()
+    if problem or not settings.get("url"):
+        return 3
+    req = urllib.request.Request(
+        f"{settings['url']}/api/usage/floors", method="GET", headers={"Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=FLOORS_TIMEOUT) as response:  # noqa: S310
+            raw = response.read(FLOORS_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        print(f"the Bridge answered {exc.code}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"the Bridge could not be reached: {getattr(exc, 'reason', exc)}", file=sys.stderr)
+        return 1
+    floors = parse_floors(raw) if len(raw) <= FLOORS_MAX_BYTES else "the answer was too long"
+    if isinstance(floors, str):
+        print(floors, file=sys.stderr)
+        return 1
+    print(json.dumps({"revision": "v1", "floors": floors}, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
 def messages(base: str, slug: str) -> list[dict] | None:
     """A board's messages, or None when it cannot be read (a missing chat has none yet)."""
     try:
@@ -761,6 +824,8 @@ def main(argv: list[str]) -> int:
         cmd_status()
     elif command == "start-page" and not args:
         return cmd_start_page()
+    elif command == "floors" and not args:
+        return cmd_floors()
     elif command in ("-h", "--help"):
         print(__doc__)
     else:

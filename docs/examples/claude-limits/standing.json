@@ -46,7 +46,8 @@
     "next_change": null,
     "next": null,
     "key": "standing:15",
-    "error": null
+    "error": null,
+    "floors": {}
   },
   "rule_key": "standing:15",
   "code": "0123456789ab",

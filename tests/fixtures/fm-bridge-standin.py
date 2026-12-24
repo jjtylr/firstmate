@@ -11,7 +11,10 @@ holds {"boards": {slug: {"kind", "speaker", "messages": [...]}}, "leads": [id, .
   drop     the next note is stored, then the connection is closed with no answer;
   refuse   every note is answered 403;
   hang     every request waits 30 seconds first.
-Every request is appended to <state.json>.log as "METHOD PATH".
+Every request is appended to <state.json>.log as "METHOD PATH", except the floors read.
+GET /api/usage/floors answers {"data": <state's "floors">} when the state holds "floors", else
+404; it is neither logged nor changed by <state.json>.mode, and <state.json>.floors-mode set to
+`hang` makes it wait 30 seconds first.
 Like the real Bridge, a note's reply_to must name a message on that board (422 otherwise), a
 board that does not exist is 404, and opening a lead's chat creates lead-<id> for a known lead.
 """
@@ -72,6 +75,16 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/api/usage/floors":
+            with_mode = STATE.with_name(STATE.name + ".floors-mode")
+            if with_mode.exists() and with_mode.read_text().strip() == "hang":
+                time.sleep(30)
+            floors = read().get("floors")
+            if floors is None:
+                self.answer(404, {"detail": "not found"})
+            else:
+                self.answer(200, {"data": floors, "meta": {"fetched_at": "2030-01-01T00:00:00Z"}})
+            return
         if not self.begin():
             return
         parts = self.path.strip("/").split("/")

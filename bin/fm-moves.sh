@@ -697,10 +697,11 @@ account_reading() {  # <entry>
   fm_claude_limits_account_low "$STATE" "$CONFIG" "$1" "$LIMITS_NOW"
 }
 
-# Why that reading is too low, under the line of the rule in force at LIMITS_NOW.
-account_low() {  # <account id> <reading>
+# Why that reading is too low, under that account's line in the rule in force
+# at LIMITS_NOW.
+account_low() {  # <account id> <reading> <entry>
   printf 'account %s has %s%% of its week left, under the %s%% a start needs, until about %s' \
-    "$1" "${2%% *}" "$(fm_claude_limits_line "$CONFIG" "$LIMITS_NOW")" "$(fm_claude_limits_central "${2#* }")"
+    "$1" "${2%% *}" "$(fm_claude_limits_line "$CONFIG" "$LIMITS_NOW" "$STATE" "$3")" "$(fm_claude_limits_central "${2#* }")"
 }
 
 cmd_floor() {
@@ -712,7 +713,7 @@ cmd_floor() {
   id=$(setting_of "$doc" "$1" account)
   [ -n "$id" ] && entry=$(resolve_account "$id" legacy) || return 1
   reading=$(account_reading "$entry") || return 1
-  low=$(account_low "$id" "$reading")
+  low=$(account_low "$id" "$reading" "$entry")
   tell_low "$id" "$reading" "$1" "$low"
   printf '%s\n' "$low"
 }
@@ -750,7 +751,7 @@ cmd_launch() {  # <spec> <harness> <model> <account> [--despite-limits]
     [ "$harness" = claude ] || die "the account move for $spec set Claude account $set_account, and this launch is on $harness; launch it on claude"
     entry=$(resolve_account "$set_account" legacy) || die "the account move for $spec set an account that no longer applies: $entry; launch refused"
     if [ -z "${5:-}" ] && reading=$(account_reading "$entry"); then
-      low=$(account_low "$set_account" "$reading")
+      low=$(account_low "$set_account" "$reading" "$entry")
       tell_low "$set_account" "$reading" "$spec" "$low"
       printf 'fm-moves: %s waits: %s. Ask the captain on a card: wait for the reset, or pick another account. No other account is used without that pick\n' "$spec" "$low" >&2
       exit 75
