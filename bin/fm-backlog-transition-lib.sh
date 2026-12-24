@@ -607,8 +607,9 @@ fm_backlog_retain() {  # <data-dir> <id> [flag...]
     # writes bytes, because printing the decoded characters to a stream with no
     # :raw layer emits a codepoint at or below U+00FF as one latin-1 byte and
     # silently corrupts the body this rewrites.
+    # shellcheck disable=SC2016 # the variables are perl's
     body=$(printf '%s\n' "$out" | sed -n 's/^  body: //p' | head -1 \
-      | LC_ALL=C perl -MJSON::PP -e '
+      | env LC_ALL=C perl -MJSON::PP -e '
         local $/;
         my $shown = <STDIN>;
         $shown =~ s/\s+\z//;
@@ -651,32 +652,42 @@ fm_backlog_retain() {  # <data-dir> <id> [flag...]
   fm_backlog_mutate "$authorized_data" reopen "$id"
 }
 
+# A directory's physical path, by the shell itself, so no program can fail to
+# start or finish.
+fm_backlog_canonical_directory() {
+  (CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+# Any other path's; on failure its output says why. The locale is set by env,
+# not by an `LC_ALL=C perl` prefix: Homebrew's bash 5.3.20 on macOS can crash in
+# the forked $( ) shell while it puts the locale back, after perl has finished.
 fm_backlog_canonical_existing() {
-  LC_ALL=C perl -MCwd=realpath -e '
+  # shellcheck disable=SC2016 # the variables are perl's
+  env LC_ALL=C perl -MCwd=realpath -e '
     my $resolved = realpath($ARGV[0]);
-    exit 1 unless defined $resolved;
+    die "$!\n" unless defined $resolved;
     print $resolved;
-  ' "$1" 2>/dev/null
+  ' "$1" 2>&1
 }
 
 fm_backlog_record_parent_authorized() {  # <path> <label> <root> [parent-only]
   local path=$1 label=$2 root=$3 parent_only=${4:-} parent base parent_resolved expected_path
-  local path_resolved root_resolved root_prefix home_resolved final_matches=1
+  local path_resolved root_resolved root_prefix home_resolved final_matches=1 plain=0
   parent=${path%/*}
   [ "$parent" != "$path" ] || parent=.
   base=${path##*/}
-  root_resolved=$(fm_backlog_canonical_existing "$root") || {
-    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory cannot be resolved at $root"
+  [ -d "$root" ] || {
+    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory is not a directory at $root"
     return 1
   }
-  [ -d "$root_resolved" ] || {
-    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory is not a directory at $root"
+  root_resolved=$(fm_backlog_canonical_directory "$root") || {
+    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory cannot be resolved at $root"
     return 1
   }
   if [ -n "${FM_HOME:-}" ]; then
     case "$root" in
       "$FM_HOME"|"$FM_HOME"/*)
-        home_resolved=$(fm_backlog_canonical_existing "$FM_HOME") || {
+        home_resolved=$(fm_backlog_canonical_directory "$FM_HOME") || {
           FM_BACKLOG_TRANSITION_ERROR="$label home directory cannot be resolved at $FM_HOME"
           return 1
         }
@@ -690,14 +701,20 @@ fm_backlog_record_parent_authorized() {  # <path> <label> <root> [parent-only]
         ;;
     esac
   fi
-  parent_resolved=$(fm_backlog_canonical_existing "$parent") || {
-    FM_BACKLOG_TRANSITION_ERROR="$label parent directory cannot be resolved at $path"
+  if [ -d "$parent" ]; then
+    parent_resolved=$(fm_backlog_canonical_directory "$parent")
+  else
+    parent_resolved=$(fm_backlog_canonical_existing "$parent")
+  fi || {
+    FM_BACKLOG_TRANSITION_ERROR="$label parent directory cannot be resolved at $path (exit $?${parent_resolved:+: $parent_resolved})"
     return 1
   }
   expected_path=${parent_resolved%/}/$base
-  if [ -z "$parent_only" ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
+  # Only a link, or a name that is no plain last part, can resolve elsewhere.
+  case "$base" in '' | . | ..) plain=0 ;; *) [ -L "$path" ] || plain=1 ;; esac
+  if [ -z "$parent_only" ] && [ "$plain" = 0 ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
     path_resolved=$(fm_backlog_canonical_existing "$path") || {
-      FM_BACKLOG_TRANSITION_ERROR="$label cannot be resolved at $path"
+      FM_BACKLOG_TRANSITION_ERROR="$label cannot be resolved at $path (perl exit $?${path_resolved:+: $path_resolved})"
       return 1
     }
     [ "$path_resolved" = "$expected_path" ] || final_matches=0
@@ -760,7 +777,8 @@ fm_backlog_meta_spawn_gen() {
   local meta=$1 state=$2 count value
   FM_BACKLOG_META_SPAWN_GEN=
   fm_backlog_record_present "$meta" "task record" "$state" || return 1
-  count=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
+  # shellcheck disable=SC2016 # the fields are awk's
+  count=$(env LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
     FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
     return 1
   }
@@ -768,7 +786,8 @@ fm_backlog_meta_spawn_gen() {
     FM_BACKLOG_TRANSITION_ERROR="task record $meta has $count spawn generation fields; exactly one is required"
     return 1
   fi
-  value=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { sub(/^[^=]*=/, ""); print }' "$meta" 2>/dev/null) || {
+  # shellcheck disable=SC2016 # the fields are awk's
+  value=$(env LC_ALL=C awk -F= '$1 == "spawn_gen" { sub(/^[^=]*=/, ""); print }' "$meta" 2>/dev/null) || {
     FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
     return 1
   }
@@ -791,7 +810,8 @@ fm_backlog_meta_spawn_gen_optional() {  # <meta> <state>
   local meta=$1 state=$2 count
   FM_BACKLOG_META_SPAWN_GEN=
   fm_backlog_record_present "$meta" "task record" "$state" || return 1
-  count=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
+  # shellcheck disable=SC2016 # the fields are awk's
+  count=$(env LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
     FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
     return 1
   }

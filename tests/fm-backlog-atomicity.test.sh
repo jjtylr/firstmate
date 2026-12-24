@@ -3031,6 +3031,35 @@ EOF
 }
 
 
+# Without this, a lookup program that dies after printing the right directory
+# (seen as exit 139 on macOS) reads as a bad directory and stops a real merge.
+test_a_record_is_authorized_without_a_lookup_program_and_every_refusal_stays() {
+  local dir=$TMP_ROOT/lookup out
+  mkdir -p "$dir/home/state" "$dir/away" "$dir/bin"
+  printf 'x\n' > "$dir/home/state/t.meta"
+  printf 'x\n' > "$dir/away/t.meta"
+  ln -s "$dir/away/t.meta" "$dir/home/state/link.meta"
+  ln -s "$dir/away" "$dir/home/out"
+  printf '#!/bin/sh\necho no room >&2\nexit 139\n' > "$dir/bin/perl"
+  chmod +x "$dir/bin/perl"
+  # authorize <path> <root>: the refusal, or "ok".
+  authorize() (
+    export FM_HOME=$dir/home
+    # shellcheck source=bin/fm-backlog-transition-lib.sh
+    . "$ROOT/bin/fm-backlog-transition-lib.sh"
+    if fm_backlog_record_parent_authorized "$1" "task record" "$2"; then printf 'ok\n'; else printf '%s\n' "$FM_BACKLOG_TRANSITION_ERROR"; fi
+  )
+  out=$(PATH="$dir/bin:$PATH" authorize "$dir/home/state/t.meta" "$dir/home/state")
+  [ "$out" = ok ] || fail "a record in its own directory was refused: $out"
+  out=$(PATH="$dir/bin:$PATH" authorize "$dir/home/state/link.meta" "$dir/home/state")
+  assert_contains "$out" "(perl exit 139: no room)" "a lookup that failed does not say how"
+  assert_contains "$(authorize "$dir/home/state/link.meta" "$dir/home/state")" "resolves outside its authorized directory" "a link out of the directory was accepted"
+  assert_contains "$(authorize "$dir/home/none/t.meta" "$dir/home/none")" "is not a directory" "a missing directory was accepted"
+  assert_contains "$(authorize "$dir/home/state/t.meta/x" "$dir/home/state/t.meta")" "is not a directory" "a file was accepted as the directory"
+  assert_contains "$(authorize "$dir/home/out/t.meta" "$dir/home/out")" "resolves outside this home" "a directory outside the home was accepted"
+  pass "a record's directory is resolved without a program that can fail, and every refusal stays"
+}
+
 test_spawn_refuses_a_data_directory_symlinked_outside_the_home() {
   local case_dir home id out rc=0
   id=atomic-external-data-b15
@@ -3306,6 +3335,7 @@ test_teardown_refuses_a_symlinked_state_directory_at_entry
 test_home_without_a_backlog_dispatches_and_completes
 test_spawn_refuses_a_special_file_tasks_config
 test_spawn_refuses_an_unsafe_tasks_config_before_exempting_a_missing_backlog
+test_a_record_is_authorized_without_a_lookup_program_and_every_refusal_stays
 test_spawn_refuses_a_data_directory_symlinked_outside_the_home
 test_configured_adapter_refuses_a_data_directory_outside_the_home
 test_dispatch_and_completion_are_structural
