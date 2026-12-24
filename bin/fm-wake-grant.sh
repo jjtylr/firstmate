@@ -621,7 +621,7 @@ EOF
     lock
     record=$(reservation_of "$id") \
       || { echo "report refused: report $id has no reservation" >&2; exit 4; }
-    IFS=$'\t' read -r _ r_task r_actor r_launch r_rows r_saved _ <<EOF
+    IFS=$'\t' read -r _ r_task r_actor r_launch _ r_saved _ <<EOF
 $record
 EOF
     [ "$r_actor" = "$ACTOR" ] && [ "$r_launch" = "$LAUNCH" ] \
