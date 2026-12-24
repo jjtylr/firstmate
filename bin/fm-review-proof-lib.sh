@@ -1222,7 +1222,7 @@ fm_review_ruling_save() {
 # JSON array ({id, part, sha256, terms, question, answer, to}); fails with
 # FM_PROOF_WHY.
 _fm_rp_ruling_verify() {
-  local state=$1 data=$2 b=$3 round=$4 path=$5 r name q judged
+  local state=$1 data=$2 b=$3 round=$4 path=$5 r name q judged miss
   fm_proof_read "$path" || return 1
   r=$FM_PROOF_BODY
   [ "$(_fm_rp_get "$r" .kind)" = ruling ] && [ "$(_fm_rp_get "$r" .builder)" = "$b" ] \
@@ -1241,6 +1241,14 @@ _fm_rp_ruling_verify() {
   [ "$FM_PROOF_RAW_SUM" = "$(_fm_rp_get "$r" .answer_sha256)" ] \
     || { FM_PROOF_WHY="answer-$q no longer matches its sha256 in ${path##*/} ($FM_PROOF_RAW_SUM, not $(_fm_rp_get "$r" .answer_sha256))"; return 1; }
   judged=$(_fm_rp_answer_judge "$state" "$b" "$FM_RP_ESC" "$FM_RP_ASKED" "$FM_PROOF_RAW") || { FM_PROOF_WHY="answer-$q: $judged"; return 1; }
+  # Every finding the ruling accepts must still be accepted by the saved
+  # answer with the same scope and text; one that is not makes the whole
+  # ruling not count, naming why.
+  miss=$(jq -r --argjson r "$r" '. as $j | [$r.accepted[] as $x
+      | select([$j.accepted[] | select(.id == $x.id and .part == $x.part and .sha256 == $x.sha256)] | length == 0)
+      | "\($x.id) (\($j.refused[$x.id] // "the answer accepts it with another scope or text"))"] | join("; ")' <<< "$judged" 2>/dev/null) \
+    || miss='its accepted findings could not be compared with the answer'
+  [ -z "$miss" ] || { FM_PROOF_WHY="${path##*/} accepts what answer-$q does not: $miss"; return 1; }
   jq -c --argjson r "$r" --arg q "$q" --arg to "$(_fm_rp_get "$FM_RP_ESC" .to)" '
     [.accepted[] as $a | $r.accepted[] | select(.id == $a.id and .part == $a.part and .sha256 == $a.sha256)
      | . + {terms: $a.terms, question: ($q | tonumber), answer: ("answer-" + $q), to: $to}]' <<< "$judged"
@@ -1280,7 +1288,7 @@ _fm_rp_ruling_verify() {
 fm_review_findings_verdict() {
   local state=$1 data=$2 b=$3 url=$4 head=$5 round='' n f last=0 review crit raw rsum='' fstate
   local -a ids=() texts=()
-  local fixed_json='[]' acc_json='[]' notes='' passes_elsewhere='' p l pn id t sum line status why blocked=0 fx ax
+  local fixed_json='[]' acc_json='[]' notes='' passes_elsewhere='' p l pn id t sum line status why blocked=0 fx ax fails
   # The round in force: the fix-check record's when it says required=1, else
   # the latest round a fix check was already linked for, so resetting the
   # record by hand after a check started does not take the check away. A home
@@ -1344,6 +1352,13 @@ fm_review_findings_verdict() {
       notes="$notes; check $pn's link is not a proven, independent fix check of this pull request at $head"
       continue
     fi
+    # Independence is judged again here from the builder's own records, never
+    # taken from the link's status alone.
+    if ! why=$(_fm_rp_independent "$data" "$state" "$b" "$(_fm_rp_get "$l" .reviewer.task)" \
+      "$(_fm_rp_get "$l" .reviewer.harness)" "$(_fm_rp_get "$l" .reviewer.model)"); then
+      notes="$notes; check $pn's reviewer is not independent of $b: $why"
+      continue
+    fi
     if [ "$(_fm_rp_get "$fx" .ruling_sha256)" != "$rsum" ]; then
       notes="$notes; check $pn passed under other rulings than the ones now in force"
       continue
@@ -1362,6 +1377,7 @@ fm_review_findings_verdict() {
     fi
   done
   fstate=$(_fm_rp_fc_val "$state" "$b" state)
+  fails=$(_fm_rp_fc_val "$state" "$b" fails)
   for n in "${!ids[@]}"; do
     id=${ids[$n]}
     t=${texts[$n]}
@@ -1395,6 +1411,9 @@ fm_review_findings_verdict() {
     else
       why="no passing fix check covers it at head $head (the check is ${fstate:-due})"
     fi
+    # A failed check stays visible after a ruling grants another one.
+    [ "$status" = Blocked ] && [ "${fails:-0}" -gt 0 ] 2>/dev/null && [ "$fstate" != stopped ] \
+      && why="$why; $fails fix check(s) of review round $round failed before"
     [ "$status" != Blocked ] || { blocked=1; why="$why${notes}"; }
     printf '%s\t%s\t%s\n' "$id" "$status" "$why"
   done

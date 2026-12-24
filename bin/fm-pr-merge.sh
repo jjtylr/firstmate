@@ -766,6 +766,11 @@ if [ "$merge_review_proof" = 1 ]; then
     # The fix-check record's own explanation follows, when it has one; the
     # refusal stands either way.
     merge_review_blocked=1
+  elif printf '%s\n' "$merge_links" | grep -qv '^\(LINKS\|FINDINGS\|ROUNDS\): clear$'; then
+    # A clear verdict is shown too, so the merge says which findings an
+    # independent check passed (Fixed) and which the architect accepted.
+    echo "task $ID's reviews and fixes are proven:" >&2
+    printf '%s\n' "$merge_links" | sed 's/^/  /' >&2
   fi
 fi
 
