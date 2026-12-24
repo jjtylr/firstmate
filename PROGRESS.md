@@ -5,7 +5,7 @@ Branch: `fm/ripplez-1249-write-once`, cut fresh from origin/main at 4a798185.
 Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1249`.
 Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1249-write-once/`, never into the worktree.
 Build shape: session by session.
-Session 1 planned.
+Sessions 1 and 2 planned.
 Sessions 2-4 each build one pair of tangled items, in the order 1+5, 4+2, 6+3 (see "Session order").
 Source material only, none of it counted as checked: https://github.com/jjtylr/firstmate/pull/125, https://github.com/jjtylr/firstmate/pull/129 and https://github.com/jjtylr/firstmate/pull/135 (fetched locally as `origin/pr125`, `origin/pr129`, `origin/pr135`).
 Nothing is pushed to those branches.
@@ -165,7 +165,7 @@ Decisions:
 - Link at dispatch, never refuse the dispatch for an unproven link: the spec asks that missing evidence block the merge and reach the architect while unrelated work keeps moving.
 - No new review requirement: a task with no review link and no fix-check record merges as today.
 
-Test (all in `tests/fm-review-proof.test.sh`):
+Test: `test_review_is_linked_before_it_starts`, `test_one_started_and_findings_per_attempt` and `test_unproven_links_block_only_their_build`, all in `tests/fm-review-proof.test.sh`, each described here:
 - `test_review_is_linked_before_it_starts`: with and without a `Spec:` line, the link is published before the fake launcher runs and names the builder, spec, PR, full head, round and reviewer; a builder without `pr=` still links by branch.
 - `test_one_started_and_findings_per_attempt`: through a failed launch and retried spawn, a relaunch and a restart, the ledger holds exactly one `review.started` and, after the handover, one `review.findings` per attempt, for a review and for a fix check.
 - `test_unproven_links_block_only_their_build`: missing, ambiguous and not-independent links are Blocked visibly by the real merge command, the architect is told once (a second refusal tells nothing more), a unique proven match recovers and an ambiguous one does not, and an unrelated build in the same home merges.
@@ -184,7 +184,7 @@ Approach:
   The stop and the merge refusal name the escalation and whether it was delivered.
 - Preserved: stricter stops (a stopped check refuses another round, `go-on` does not touch it), independent reviewers, review levels (light keeps one round) and gates.
 
-Test:
+Test: `test_one_list_per_round`, `test_partial_critical_is_checked`, `test_corrections_checked_once_per_head`, `test_two_failures_escalate_once` and `test_stops_levels_and_gates_kept`, each described here:
 - `test_one_list_per_round`: three reviews of one round; naming only the latest or leaving one out is refused; the builder gets one list holding every finding, once, through a rerun.
 - `test_partial_critical_is_checked`: every label order is written `critical: partial:` and is checked, with and without round one's critical findings.
 - `test_corrections_checked_once_per_head`: a restart adopts its own answer and spends one attempt; new scope widens the check; a review linked later widens it; the same head is never judged twice.
@@ -211,7 +211,7 @@ Decisions:
   A mailbox name alone, or text in a PR, comment, commit, worktree or state file, proves nothing.
 - Residual risk, carried as the Accepted record: every agent runs as one login, so a deliberate rewrite of both an answer and its recorded sums is not stopped (PR 125's F1.2 acceptance, authority comment 7978204257, follow-up #1276).
 
-Test:
+Test: `test_merge_shows_fixed_accepted_or_blocked`, described here:
 - `test_merge_shows_fixed_accepted_or_blocked`, through the real `bin/fm-pr-merge.sh`: a changed head after a pass is Blocked; mixed rulings (one whole, one in part with the rest fixed, one unnamed and fixed) merge only with every line Fixed or Accepted; a repeated failure stays Blocked through a later pass; a planted ruling (a file not made by `fix-ruling`, a ruling answering another question, a ruling text in the PR body or a state file) stays Blocked; a manual reset of the record to `state=pass`, a stale ruling and an exception never stand in for a pass; `proof` shows the same lines.
 
 Risk: data (the merge check adds a hold to Firstmate's record; a wrong hold can block a good merge, never pass a bad one).
@@ -225,7 +225,7 @@ The spec's check: cut after every write, including right after the gaps are reso
 How the cuts are made: a DEBUG trap in every bash process of the handover (as PR 135's harness did) counts a write whenever any file in the case's state or home changed since the last count (temp names and lock folders aside), and at the stop number kills the handover's own process group, started with `perl -e 'setpgrp'`, never the test's.
 The sweep runs the handover once uncut to count its writes (N), then cuts after write 1, 2, ..., N in turn; it prints `cuts: <k> of <N>` after each and `sweep complete: <N> cuts` at the end, and the test fails unless that last line is there (row "log stops partway").
 
-Tests (one per failure-table row, then the spec's check):
+Test: `test_handover_cut_after_every_write` proves the spec's check; with it, the nine row tests listed here, one per failure-table row of this part:
 - Row 1-F1.4 (PR 125, 40759471): `test_hold_before_launch_and_no_pass_before_judging`: a spawn whose hold cannot be written launches nothing, the hold is in place when the fake launcher runs, and the merge check never shows `state=pass` to main's merge before the full verdict clears.
 - Row 2-F1.4 (PR 125, 1076be25): `test_last_write_needs_the_checked_round`: with every link handed over but `round-<n>` missing or with a bad sum, the hold stays and both merge commands refuse.
 - Row 3-F1.4 (PR 125, b3ab34b9): `test_no_pr_address_no_handover`: a build with no recorded PR address is refused before any write, and any hold stands.
@@ -247,7 +247,7 @@ Only links naming this PR count, so a queued or externally merged earlier PR's r
 
 The spec's check: two and three clean reviews handed over together, with the first, middle and last record's head in turn missing, wrong and from an earlier commit, made both by the ordinary commands and by hand; also the single-review and fix-check cases that pass today.
 
-Tests (one per row, then the spec's check):
+Test: `test_every_link_has_one_findings_record` proves the spec's check; with it, the nine row tests listed here, one per failure-table row of this part:
 - Row 1-F1.5 (PR 125, 40759471): `test_merge_only_history_is_judged_by_its_tree`: a merge of another branch, or a base merge that edits, after a clean round is Blocked; a pure base merge counts; a relaunch on a new profile that cannot record it does not start.
 - Row 1-F1.6: `test_unwritable_link_launches_nothing`: a review whose link cannot be published launches nothing, and a reviewer with no link of its own never counts as linked.
 - Row 2-F1.5 (PR 125, 1076be25): `test_clean_round_without_a_head_is_blocked`.
@@ -278,7 +278,7 @@ Decisions:
 
 The spec's check: the 268 cases (67 characters in each of four terms) and CRLF in all four terms, plus leading and trailing spaces, each shown at exactly the answer's byte count.
 
-Tests (one per row, then the spec's check):
+Test: `test_approval_terms_every_control_character` proves the spec's check; with it, the eleven row tests listed here, one per failure-table row of this part:
 - Row 1-F1.1 (PR 125, 40759471): `test_only_accept_lines_approve`: a mention, a rejection, a part where the ruling needs the whole, and an accept taken back each accept nothing.
 - Row 1-F1.2: `test_restarted_check_binds_its_profile`: a check cut after its answer is taken up only on the same link and profile; on another profile it is a new attempt.
 - Row 1-F1.3: `test_pass_without_scope_is_blocked`: a pass whose proof lacks the findings or ruling sum, or whose findings or ruling changed since, is Blocked.
@@ -312,4 +312,7 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
 ## Sessions
 
 - Session 1 (plan): read the spec, the ruling, the six failed checks and main's code; wrote this plan.
+  No code changed.
+- Session 2 (plan): the runner reads an item's test only from a `Test:` line with text on that line, and items 1 to 6 had none, so each item now opens its tests with one naming them.
+  The 29 failure-table rows are covered as 9 under item 4, 9 under item 5 and 11 under item 6.
   No code changed.
