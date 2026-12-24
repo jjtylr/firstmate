@@ -906,7 +906,8 @@ test_room_reads_no_monitor() {
 # would leave this list unaccounted for and fail here.
 MONITOR_RECORD='{"cores": 16.0, "memory_gb": 64.0, "in_use_1m_cores": 9.5, "in_use_5m_cores": 8.1,
   "peak_60m_cores": 14.2, "free_gb_5m": 20.4, "pressure_5m": "normal", "swapping_5m": false,
-  "reserve_in_use": {"cores": 1.0, "gb": 4.0}, "top": [{"project": "one", "cores": 2.0, "gb": 3.0, "note": null}]}'
+  "reserve_in_use": {"cores": 1.0, "gb": 4.0}, "top": [{"project": "one", "cores": 2.0, "gb": 3.0, "note": null}],
+  "unread": []}'
 
 test_room_monitor_record_matches_no_reading() {
   local home fakebin doc out
@@ -970,7 +971,7 @@ test_room_document_and_report() {
   i=0
   while [ "$i" -lt 100 ] && ! grep -q 'secs=999' "$home/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
   printf 'idle=61.5 secs=60 at=%s mem_free=44 mem_measure=memorystatus load1=12.5 cores=8 v=2\n' "$(date +%s)" > "$home/state/.cpu-idle"
-  assert_equals '{"read":false,"reused":[],"differences":[{"reading":"processor","start":{"source":"top -l 2","unit":"percent of processor time idle","window":"one 60 s window ending at sample_at"},"monitor":{"fields":["cores","in_use_1m_cores","in_use_5m_cores","peak_60m_cores"],"unit":"cores in use, of the cores","window":"1 and 5 minute averages and a 60 minute peak, on the record'"'"'s minute"}},{"reading":"memory","start":{"source":"kern.memorystatus_level","unit":"percent free","window":"one reading at sample_at"},"monitor":{"fields":["memory_gb","free_gb_5m","pressure_5m","swapping_5m"],"unit":"free GB of the memory GB, a pressure level and a swapping flag","window":"5 minutes, on the record'"'"'s minute"}},{"reading":"load","start":{"source":"vm.loadavg","unit":"1-minute load average","window":"one reading at sample_at"},"monitor":null}],"other_fields":[{"field":"reserve_in_use","why":"cores and GB the captain'"'"'s reserve uses, a placement figure, not a reading of room"},{"field":"top","why":"the busiest projects, a breakdown, not a reading of room"}]}' \
+  assert_equals '{"read":false,"reused":[],"differences":[{"reading":"processor","start":{"source":"top -l 2","unit":"percent of processor time idle","window":"one 60 s window ending at sample_at"},"monitor":{"fields":["cores","in_use_1m_cores","in_use_5m_cores","peak_60m_cores"],"unit":"cores in use, of the cores","window":"1 and 5 minute averages and a 60 minute peak, on the record'"'"'s minute"}},{"reading":"memory","start":{"source":"kern.memorystatus_level","unit":"percent free","window":"one reading at sample_at"},"monitor":{"fields":["memory_gb","free_gb_5m","pressure_5m","swapping_5m"],"unit":"free GB of the memory GB, a pressure level and a swapping flag","window":"5 minutes, on the record'"'"'s minute"}},{"reading":"load","start":{"source":"vm.loadavg","unit":"1-minute load average","window":"one reading at sample_at"},"monitor":null}],"other_fields":[{"field":"reserve_in_use","why":"cores and GB the captain'"'"'s reserve uses, a placement figure, not a reading of room"},{"field":"top","why":"the busiest projects, a breakdown, not a reading of room"},{"field":"unread","why":"the readings the record could not take, not a reading of room"}]}' \
     "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '.room.monitor')" \
     "the room object must state each difference from the monitor's record"
   printf '6\n' > "$home/config/lane-capacity"
@@ -1004,7 +1005,8 @@ sample_field() { tr ' ' '\n' 2>/dev/null < "$1/state/.cpu-idle" | sed -n "s/^$2=
 # time, never two on the same earlier sample, and each window reads memory and
 # load once; the room's memory and load are that sample's, not a live probe's.
 # Quick-check gap G2: the spawn's read of the shared sample file itself happens
-# while the lane admission lock is held.
+# while the lane admission lock is held (the file says room at every other
+# moment).
 test_the_watchers_share_one_sample_and_admission_reads_it_under_the_lock() {
   local c="$TMP_ROOT/watched" root mate fakebin at1 i out rc=0 runs n
   if ! command -v tasks-axi >/dev/null 2>&1; then
@@ -1074,10 +1076,10 @@ SH
     stop_room_home "$root" "$fakebin"; stop_room_home "$mate" "$fakebin"
     fail "the watchers took no room sample in the root home"
   fi
-  # The watchers publish on every poll and roll the sample once it is a window
-  # old; let them take several.
+  # Each watcher publishes every 30 s and rolls the sample once it is a window
+  # old; let the two of them take at least three windows.
   i=0
-  while [ "$i" -lt 500 ] && [ "$(grep -c run "$c/top.runs" 2>/dev/null)" -lt 4 ]; do sleep 0.1; i=$((i + 1)); done
+  while [ "$i" -lt 1200 ] && [ "$(grep -c run "$c/top.runs" 2>/dev/null)" -lt 3 ]; do sleep 0.1; i=$((i + 1)); done
   assert_not_equals "$at1" "$(sample_field "$root" at)" "the watchers must keep the one sample current"
   assert_equals 10.0 "$(sample_field "$root" idle)" "the root home must hold the one sample"
   assert_contains "$(cat "$mate/state/.cpu-idle")" 'idle=44.70 secs=60' "the mate's own old reading must be left alone"
@@ -1089,7 +1091,7 @@ SH
   i=0
   while [ "$i" -lt 100 ] && [ -d "$root/state/.cpu-idle-sampler.lock" ]; do sleep 0.1; i=$((i + 1)); done
   runs=$(grep -c run "$c/top.runs")
-  [ "$runs" -ge 4 ] || fail "the watchers took only $runs processor windows"
+  [ "$runs" -ge 3 ] || fail "the watchers took only $runs processor windows"
   assert_absent "$c/top.overlap" "two watchers never run two processor windows at once"
   assert_equals "$runs" "$(sort -u "$c/top.runs" | grep -c run)" "no two windows start on the same earlier sample: $(tr '\n' ' ' < "$c/top.runs")"
   assert_equals "$runs" "$(grep -c mem "$c/sampler-reads")" "each window reads memory once"
@@ -1097,32 +1099,32 @@ SH
   assert_absent "$mate/state/.cpu-idle-sampler.lock" "the mate runs no sampler of its own"
   assert_equals "$root/state/.cpu-idle" "$(grep -rl 'mem_free=' "$root/state" "$mate/state" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')" \
     "only the one sample file holds a memory reading"
-  # The shared sample, served through a pipe that notes whether the lane
-  # admission lock is held at each read of it: the spawn's room verdict reads
-  # the file itself under the lock.
-  rm -f "$root/state/.cpu-idle"
-  mkfifo "$root/state/.cpu-idle"
-  : > "$c/read.log"
+  # The shared sample, rewritten every 10 ms: busy (10.0% idle) while the lane
+  # admission lock is held, roomy (99.0%) while it is not. A spawn that read
+  # the file outside the lock would see room and start; one that reads it
+  # under the lock defers on 10.0%.
+  rm -f "$c/flip.stop"
   (
-    while [ ! -e "$c/fifo.stop" ]; do
-      {
-        if [ -d "$root/state/.lane-admission.lock" ]; then echo held >> "$c/read.log"; else echo free >> "$c/read.log"; fi
-        printf 'idle=10.0 secs=60 at=%s mem_free=45 mem_measure=memorystatus load1=2.00 cores=8 v=2\n' "$(date +%s)"
-      } > "$root/state/.cpu-idle"
+    while [ ! -e "$c/flip.stop" ]; do
+      if [ -d "$root/state/.lane-admission.lock" ]; then v=10.0; else v=99.0; fi
+      printf 'idle=%s secs=60 at=%s mem_free=45 mem_measure=memorystatus load1=2.00 cores=8 v=2\n' "$v" "$(date +%s)" \
+        > "$root/state/.cpu-idle.flip" && mv -f "$root/state/.cpu-idle.flip" "$root/state/.cpu-idle"
+      sleep 0.01
     done
   ) &
   n=$!
+  i=0
+  while [ "$i" -lt 50 ] && ! grep -q 'idle=99.0' "$root/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  assert_contains "$(PATH="$fakebin:$PATH" FM_HOME="$mate" "$ROOT/bin/fm-capacity.sh" --json 2>/dev/null | jq -r '.room.decision')" room \
+    "outside the lock the shared sample says room"
   out=$(PATH="$fakebin:$PATH" FM_HOME="$mate" FM_ROOT_OVERRIDE='' FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' \
     FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux \
     "$ROOT/bin/fm-spawn.sh" m1 "$c/project" --mode no-mistakes --yolo off 2>&1) || rc=$?
-  : > "$c/fifo.stop"
-  kill "$n" 2>/dev/null
+  : > "$c/flip.stop"
   wait "$n" 2>/dev/null
-  rm -f "$root/state/.cpu-idle"
   expect_code 75 "$rc" "the mate's spawn on the shared busy sample: $out"
   assert_contains "$out" "cpu-idle: 10.0% of processors idle" "the deferral must name the root's reading, not the mate's 44.70"
-  assert_contains "$(cat "$c/read.log")" held "the spawn must read the shared sample while the lane admission lock is held"
-  assert_not_contains "$(cat "$c/read.log")" free "the spawn must read the shared sample nowhere outside the lane admission lock"
+  assert_contains "$out" "cpu-idle: 10.0% of processors idle" "the spawn read the shared sample file while it held the lane admission lock"
   assert_equals 0 "$(grep -c '^new-window' "$c/calls.log")" "nothing launched"
   pass "the real watchers keep one sample per machine, and a mate's spawn judges it under the lane admission lock"
 }

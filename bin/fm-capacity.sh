@@ -1815,7 +1815,8 @@ doc=$(jq -n \
            monitor: null}],
         other_fields: [
           {field: "reserve_in_use", why: "cores and GB the captain'"'"'s reserve uses, a placement figure, not a reading of room"},
-          {field: "top", why: "the busiest projects, a breakdown, not a reading of room"}]}}} end)
+          {field: "top", why: "the busiest projects, a breakdown, not a reading of room"},
+          {field: "unread", why: "the readings the record could not take, not a reading of room"}]}}} end)
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0

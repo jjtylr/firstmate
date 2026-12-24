@@ -104,9 +104,12 @@
 #       worker; exit 75 queues it again with the new reason (a spec reason is
 #       reported once per distinct reason, and the read is made again only
 #       at that entry's next due pass, by a fresh spawn); a refusal only
-#       because another spawn holds this home's task set or the project's
-#       worktree-pool lock, or because the item was held or blocked while it
-#       waited, queues it again; any other exit
+#       because another spawn or a forced teardown holds this home's task set
+#       (its role written or not yet) or another spawn holds the project's
+#       worktree-pool lock (the spawn names that kind `lock` in
+#       FM_START_QUEUE_REASON_FILE, so the words never decide), queues it
+#       again as a lock wait; one because the item was held or blocked while
+#       it waited queues it again; any other exit
 #       marks it failed with the spawn's last error line and queues one
 #       `check: queued-start <task> failed: <fact>` wake. While room waits are
 #       queued and the root sample is older than its window plus 10 seconds,
@@ -655,15 +658,18 @@ run_start() {  # <entry-file> <sample-at>
         rm -f "$why_file" "$err_file"
         return 0
       fi
-      case "$err" in
-        *"task set is locked by another spawn"*|*"slot allocation or return is in progress"*|*"holds the shared project lock"*)
-          # Another spawn or cleanup in this home or on this project holds a
-          # lock the spawn will not race: not this task's failure.
-          with "$f" state queued claim_pid '' last_try_at "$now" reason "$err" || true
-          rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
-          rm -f "$why_file" "$err_file"
-          return 0 ;;
-      esac
+      if [ "$(cut -f1 "$why_file" 2>/dev/null)" = lock ]; then
+        # Another spawn, teardown or cleanup in this home or on this project
+        # holds a lock the spawn will not race (the spawn names the kind, so a
+        # lock it met in any words waits): not this task's failure.
+        reason=$(cut -f2- "$why_file" 2>/dev/null)
+        acc=$(account "$f" "$now")
+        with "$f" "${acc% *}" "${acc#* }" since_at "$now" state queued claim_pid '' last_try_at "$now" \
+          reason_kind lock reason "${reason:-$err}" tries "$(( $(get "$f" tries) + 1 ))" || true
+        rmdir "$Q/$task.claim" 2>/dev/null || rm -rf "$Q/$task.claim"
+        rm -f "$why_file" "$err_file"
+        return 0
+      fi
       # A hold or block that landed while the start waited for its locks is
       # not a failure: the entry waits again, skipped until it clears.
       case "$(row_of "$task")" in

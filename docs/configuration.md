@@ -1940,7 +1940,7 @@ The start is the same `bin/fm-spawn.sh`, which checks room, the task's authoriza
 For a spec build it resolves that choice from the spec's `Models:` line read fresh at that start: the planning model and effort for the first session of a session-by-session build, otherwise the builder's, on the recorded harness when this home's dispatch rules run that model there, and says so.
 A Bridge model move, a recorded `--dispatch-override` reason, and `Models: firstmate` (the home's dispatch rules decide) stand; a model the dispatch rules do not run on that harness, or a `Models:` line that is missing or cannot be read, fails the entry, naming that fact, instead of starting on another model or effort.
 A hold placed while the start waited for its locks sends the entry back to wait, skipped, rather than failing it.
-A queued start waits at most 30 seconds for the machine's lane admission lock, and a held lock, like the project's worktree-pool lock held by another spawn, sends the entry back to wait rather than failing it.
+A queued start waits at most 30 seconds for the machine's lane admission lock, and a held lock, like the project's worktree-pool lock held by another spawn or this home's task set held by another spawn or a forced teardown, sends the entry back to wait as a lock wait rather than failing it, whatever words the refusal used.
 It reads a spec build's spec once, under that lock, bounded at 20 seconds rather than the 180 seconds a start by hand waits; a read from an earlier pass never counts.
 A read that blocks past its bound, fails, or comes back empty, and a read that says no because the issue lost its `build` label, start nothing: the lock is released at once, the entry waits with the exact reason, firstmate hears each distinct reason once, and the entry alone waits five minutes before its next read while other entries keep their turn.
 
@@ -1953,6 +1953,7 @@ A start sends firstmate one `check: queued-start <task> started` notification to
 `bin/fm-start-queue.sh list` shows each entry's reason, its tries, the seconds it waited on a full Mac, on an unknown reading, and on everything else, when it was first refused for a full Mac, and the sample its start judged under the lock; a started entry is kept in `state/start-queue/done/` for seven days.
 The queue replaces local retry scripts that dispatched a refused task again: remove such a script once the home runs this version.
 One left running starts nothing twice, but its spawns hold the project's worktree-pool lock, and a waiting review whose start meets that lock inside its review turn loses the turn.
+The version before has no queue: after going back to it, its watcher starts nothing from the queue and leaves every entry as it was, so waiting work must be dispatched again by hand; once this version is back, an entry whose task was started by hand in the meantime is kept as started and the rest start once.
 `bin/fm-start-queue.sh --help` owns the record and the commands.
 
 ## Review turns (config/review-turns)
@@ -1987,6 +1988,7 @@ While it is on:
   A waiting review gets one turn once its home has been sent the notification (two at most when sending it was tried and failed), and each build yields to one turn ever, so repeated attempts cannot renew a turn or hold new work back for long.
   When the granting spawn is killed before sending the notification, the next poll of any home's watcher sends it while the turn lasts, and a turn that ends with it never tried gives its grant back.
 - A turn ends when the review starts, when its spawn gives up without starting (any refusal or failure), when the review's brief or reviewed work changes, when the switch goes off or the hard end passes, and otherwise when it expires; a hold or a stopped watcher after the grant lets it run out rather than ending it early.
+  A review the [start queue](#start-queue) is starting keeps its turn when its spawn was refused only because another operation held a lock, because the queue tries the turn's holder again on its next pass.
   Each build that yielded keeps a small retry record and is sent a `check: review-turn-retry <task>` notification asking for it to be dispatched again: at once when the review starts or gives up, and otherwise from a one-shot timer the yielding spawn leaves for the turn's end, so within 30 seconds.
   When that timer is lost (a machine restart or a killed spawn), or the home's notification queue stays locked for more than five seconds, the yielding home's watcher sends the retry at its first poll after the turn's end.
   The record is removed only after its notification is queued, so a retry is never lost; a sender that dies in between can cause a second copy, and a second dispatch of a task that already started is refused.

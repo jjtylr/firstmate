@@ -642,10 +642,11 @@ test_a_held_admission_or_pool_lock_waits_again() {
   kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
   assert_equals queued "$(field "$H" w1 state)" "a held project lock leaves the entry queued"
   assert_contains "$(field "$H" w1 reason)" "refusing to race it" "naming the lock it met"
+  assert_equals lock "$(field "$H" w1 reason_kind)" "as a lock wait"
   assert_not_contains "$(cat "$H/state/.wake-queue" 2>/dev/null)" "queued-start w1 failed" "and reports no failure"
   sleep 1
   sample "$H" 40
-  tick "$H" w1
+  FM_START_QUEUE_BACKOFF=0 tick "$H" w1
   assert_equals 1 "$(starts)" "it starts once the lock is free"
   # The lane admission lock held past the queued start's wait.
   make_case admission-lock w1
@@ -725,6 +726,68 @@ test_the_review_turn_holder_is_tried_at_once() {
   tick "$H" w1
   assert_equals 1 "$(starts)" "the turn's holder is tried at once and starts"
   pass "a queued review that holds the live review turn starts inside it"
+}
+
+# The replay's second intermittent failure: a review granted the turn had its
+# queued start refused because a queued start in another home held the
+# project's lock for a moment, and the refusal gave the turn up, so a build took
+# the review's opening. A queued start refused only for a held lock keeps the
+# turn and is tried again on the next pass; a hand start refused the same way
+# still gives it up, as before.
+test_a_queued_review_meeting_a_held_lock_keeps_its_turn() {
+  local lock ready holder at turn
+  make_case turn-lock w1
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  sleep 1; sample "$H" 40
+  at=$(sed -n 's/.* at=\([0-9]*\) .*/\1/p' "$H/state/.cpu-idle")
+  mkdir -p "$H/state/review-turns"
+  turn() {
+    printf 'turn_id=t1\nhome=%s\ntask=w1\nwait=x\ngranted_at=%s\nends_at=%s\n' \
+      "$(cd "$H" && pwd -P)" "$at" "$(( $(date +%s) + 60 ))" > "$H/state/review-turns/turn"
+  }
+  # shellcheck disable=SC2016 # the library runs inside the quoted script
+  lock=$(in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_treehouse_project_lock_path "$2"' _ "$ROOT" "$CASE_DIR/project") \
+    || fail "no project lock path"
+  ready="$CASE_DIR/lock.ready"
+  hold() {
+    rm -f "$ready"
+    # shellcheck disable=SC2016 # the library runs inside the quoted script
+    in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; exec sleep 600' \
+      _ "$ROOT" "$lock" "$ready" >/dev/null 2>&1 &
+    holder=$!
+    wait_for_file "$ready"
+  }
+  unhold() {
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    # shellcheck disable=SC2016 # the library runs inside the quoted script
+    in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_remove_path "$2"' _ "$ROOT" "$lock" >/dev/null 2>&1
+  }
+  # A hand start refused for the held lock gives the turn up, as before.
+  in_case "$H" "$ROOT/bin/fm-start-queue.sh" drop w1 >/dev/null 2>&1
+  hold
+  turn
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off >/dev/null 2>&1
+  unhold
+  assert_absent "$H/state/review-turns/turn" "a hand start refused for a held lock ends the turn"
+  # Queued again; the queued start refused for the same lock keeps it.
+  sample "$H" 10
+  spawn_task "$H" w1 >/dev/null
+  assert_equals queued "$(field "$H" w1 state)" "w1 is queued again"
+  sleep 1; sample "$H" 40
+  hold
+  turn
+  tick "$H" w1
+  assert_equals queued "$(field "$H" w1 state)" "the queued start refused for a held lock waits again"
+  assert_equals lock "$(field "$H" w1 reason_kind)" "as a lock wait"
+  assert_present "$H/state/review-turns/turn" "and keeps the review's turn"
+  assert_equals 0 "$(starts)" "nothing started while the lock was held"
+  unhold
+  # The next pass tries the turn's holder at once, on the same sample.
+  tick "$H" w1
+  assert_equals 1 "$(starts)" "the turn's holder starts on the next pass, inside its turn"
+  pass "a queued review refused only for a held lock keeps its turn and starts on the next pass"
 }
 
 # A task already started outside the queue is never queued again, and an
@@ -1376,6 +1439,7 @@ fm_test_run \
   test_a_held_admission_or_pool_lock_waits_again \
   test_a_queued_start_meeting_a_busy_task_set_lock_stays_queued \
   test_the_review_turn_holder_is_tried_at_once \
+  test_a_queued_review_meeting_a_held_lock_keeps_its_turn \
   test_a_started_task_is_not_queued_again \
   test_a_start_cut_off_at_each_boundary_is_never_doubled \
   test_a_stranded_claim_is_settled_and_a_new_tick_lock_is_kept \

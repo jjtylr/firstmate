@@ -100,7 +100,10 @@
 #   refused    the review's spawn exits without a record (any gate, any
 #              failure): its EXIT path retakes the lane lock for up to 10 s,
 #              removes the turn only if it still names this task, and sends
-#              the retry at once.
+#              the retry at once. A start the start queue makes that was
+#              refused only because another operation held a lock keeps the
+#              turn instead: the queue tries the holder again on its next pass
+#              (bin/fm-start-queue.sh), and expiry still bounds it.
 #   anything else - cancelled, held, replaced, owner dead, the machine
 #              restarted, expired, switched off or past the hard end - is
 #              bounded by expiry: the yielding spawn leaves a one-shot timer

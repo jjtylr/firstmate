@@ -2397,9 +2397,14 @@ trap spawn_abort_cleanup EXIT
 # lock above is released, retakes the lane lock for at most 10 s so it can only
 # remove a turn that still names this task (a turn it cannot reach ends by
 # expiry), and costs one file test when no turn exists.
+# A start the start queue makes that was refused only because another
+# operation held a lock (spawn_lock_refused, or the lane admission lock past
+# its wait) keeps the turn: the queue tries the turn's holder again on its next
+# pass, and the turn still ends by expiry.
 spawn_review_turn_abort() {
   local root home lock
   [ "${RELAUNCH:-0}" -eq 0 ] && { [ "${KIND:-}" = ship ] || [ "${KIND:-}" = scout ]; } || return 0
+  [ -z "${FM_START_QUEUE_CLAIM:-}" ] || [ "${SPAWN_LOCK_REFUSED:-0}" != 1 ] || return 0
   [ -n "${ID:-}" ] && [ -n "${STATE:-}" ] && [ ! -e "$STATE/$ID.meta" ] || return 0
   root=${SPAWN_LANE_ROOT:-}
   [ -n "$root" ] || root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) || return 0
@@ -2666,6 +2671,21 @@ if [ "$RELAUNCH" -eq 1 ]; then
     exit 1
   fi
 fi
+# A refusal because another operation holds a lock this spawn will not race:
+# the home's task set, or the project's shared lock. A start the start queue
+# makes (FM_START_QUEUE_CLAIM) also names the kind `lock` in
+# FM_START_QUEUE_REASON_FILE, so the queue waits again on the kind, whatever
+# the words (bin/fm-start-queue.sh), and a queued review that holds the review
+# turn keeps it (spawn_review_turn_abort); a hand start only reads the words.
+SPAWN_LOCK_REFUSED=0
+spawn_lock_refused() {  # <message>
+  SPAWN_LOCK_REFUSED=1
+  echo "$1" >&2
+  if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ -n "${FM_START_QUEUE_REASON_FILE:-}" ]; then
+    printf 'lock\t%s\n' "${1#error: }" > "$FM_START_QUEUE_REASON_FILE" 2>/dev/null || true
+  fi
+  exit 1
+}
 ORCA_LAUNCH_ENV_ENABLED=0
 ORCA_LAUNCH_ENV_ARGS=
 if [ "$RELAUNCH" -eq 0 ]; then
@@ -2730,16 +2750,15 @@ if [ "$RELAUNCH" -eq 0 ]; then
   if ! fm_lock_try_acquire "$SPAWN_TASK_SET_LOCK"; then
     case "$(fm_lock_role "$SPAWN_TASK_SET_LOCK" 2>/dev/null || true)" in
       task-spawn)
-        echo "error: this home's task set is locked by another spawn; refusing to create task $ID rather than racing it" >&2
+        spawn_lock_refused "error: this home's task set is locked by another spawn; refusing to create task $ID rather than racing it"
         ;;
       forced-teardown)
-        echo "error: this home's task set is locked by a forced teardown; refusing to create task $ID rather than racing it" >&2
+        spawn_lock_refused "error: this home's task set is locked by a forced teardown; refusing to create task $ID rather than racing it"
         ;;
       *)
-        echo "error: this home's task set is locked by another operation; refusing to create task $ID rather than racing it" >&2
+        spawn_lock_refused "error: this home's task set is locked by another operation; refusing to create task $ID rather than racing it"
         ;;
     esac
-    exit 1
   fi
   if ! fm_lock_set_role "$SPAWN_TASK_SET_LOCK" task-spawn; then
     fm_lock_release "$SPAWN_TASK_SET_LOCK" || true
@@ -4978,11 +4997,10 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] &&
   }
   if ! fm_lock_try_acquire "$SPAWN_TREEHOUSE_PROJECT_LOCK"; then
     if [ "$BACKEND" = orca ]; then
-      echo "error: another spawn or cleanup holds the shared project lock for $PROJ_ABS; refusing to race its capacity admission" >&2
+      spawn_lock_refused "error: another spawn or cleanup holds the shared project lock for $PROJ_ABS; refusing to race its capacity admission"
     else
-      echo "error: another Treehouse slot allocation or return is in progress for $PROJ_ABS; refusing to race it" >&2
+      spawn_lock_refused "error: another Treehouse slot allocation or return is in progress for $PROJ_ABS; refusing to race it"
     fi
-    exit 1
   fi
   SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=1
 fi
@@ -5037,6 +5055,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   case "$SPAWN_LANE_WAIT" in '' | *[!0-9]*) SPAWN_LANE_WAIT=120 ;; esac
   if ! fm_lock_acquire_wait_max "$SPAWN_LANE_ADMISSION_LOCK" "$SPAWN_LANE_WAIT"; then
     echo "deferred: another spawn on this machine held the lane admission lock for $SPAWN_LANE_WAIT s; task $ID was not launched and its backlog item stays queued - dispatch it again" >&2
+    SPAWN_LOCK_REFUSED=1
     spawn_queue_wait lock "another spawn on this machine held the lane admission lock for $SPAWN_LANE_WAIT s"
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
   fi
