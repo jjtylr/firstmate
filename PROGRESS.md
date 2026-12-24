@@ -1,219 +1,220 @@
-# Claude limits rule - build notes
+# Progress: track a review request through to its verdict (restart from main)
 
-Spec: jjtylr/ripplez#1268, "Firstmate: share the rule for low build accounts".
-Branch: `fm/ripplez-1268-allowance-rule`.
-Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1268`.
-Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1268-allowance-rule/`, never into the worktree.
-Build shape: session by session. Session 1 planned; sessions 2-4 each build one item, in order 1, 2, 3.
+Spec: jjtylr/ripplez#1329, built only from its signed body (sha256 without a final newline `7edeb265fface5b2126f3952314d2b07bea028f6850e6a3a5074316249fdc5ec`, checked in session 1).
+Branch: `fm/ripplez-1329-fresh-reads`, cut fresh from main at `4a798185`.
+Delivery: direct-PR to jjtylr/firstmate; the PR says `Closes jjtylr/ripplez#1329`.
+Build shape: session by session.
+Session 1 planned; sessions 2 to 4 each build one item, in order 1, 2, 3.
+Proof and scratch output go to the task's private data folder, never into the worktree.
+
+The earlier build, https://github.com/jjtylr/firstmate/pull/139, stays open and untouched as the record.
+Nothing from its code is carried over.
+This plan keeps its outside shape (the command name, the route line, the request key and the `Review request:` brief line) on purpose, so that each test below can run unchanged against a copy of that PR's head `dd57eba8` and show the failure there as well as on main.
+That outside shape is an interface, not code: every line of the scripts is written fresh from this plan.
+
+## Terms used below
+
+- **Main**: the main firstmate home that supervises both mates.
+  The request is kept there and travels through it.
+- **Requesting mate**: the secondmate home whose ship task built the pull request that needs the review.
+- **Reviewing mate**: the secondmate home that starts the reviewer and whose reviewer posts the review mark.
+- **Review mark**: an existing commit status, named in private configuration, that the route's forge login posts on the exact head commit.
+  It is the only proof of review.
+- **Guard**: an existing required check on the pull request that waits for the review mark and is re-run after it lands.
+  It says a review is needed; it is shown separately and never counts as proof.
+- **Route**: one line of main's private `config/review-route`: `route requester=<mate> reviewer=<mate> repo=<host>/<owner>/<name> review=<mark context> guard=<check name> login=<forge login>`.
+  At most one route per repository; a file that names two for one repository is refused whole.
+- **Request key**: the first 16 hex characters of `sha256(repository NUL pull-request-number NUL full-head-sha NUL review-kind)`, where the review kind is the route's mark context.
+  One durable request per key.
+- **Occurrence**: one opening of a request.
+  A request that ended and is found ready again on the same head is a new occurrence with its own delivery, claim and notices.
+- **Claim**: the reviewing mate's record that one job will review one occurrence.
+- **Launch receipt**: the record the reviewing mate's spawn writes, under the admission lock, for every reviewer start it admits; it carries the head read at that moment and is kept after cleanup.
+- **Gap**: a read that did not return a fresh, successful answer.
+  Each gap is written down once and reported once until the same read next succeeds.
 
 ## What exists today (traced in session 1)
 
-- The Claude limits gate is `bin/fm-claude-limits.sh tick` (the only writer of `state/claude-limits.json`, run by the watcher about once a minute) plus the pure reader `bin/fm-claude-limits-lib.sh`.
-  The line is the environment variable `FM_CLAUDE_LIMITS_LINE` (default 15), read separately by every process that sources the lib.
-- Readers of the gate: `bin/fm-spawn.sh` (fresh Claude ship or scout, exit 75), `bin/fm-control.sh relaunch` (refuses before stopping the worker), `bin/fm-session-runner-lib.sh` `_fm_sr_limits_low` (limits-wait at a session boundary), and `bin/fm-holds-refresh.sh` (display-only `limits` hold entries).
-  All of them call `fm_claude_limits_gate`, which trusts the `state` the tick wrote; the file does not record which line it was decided under.
-- The picked account (a Bridge `account` move on a spec) goes through `bin/fm-moves.sh` `account_low` -> `fm_claude_limits_account_low`, which compares that account's stored reading against the reader's own `FM_CLAUDE_LIMITS_LINE`, and checks only the file's `checked_at` (2 hours), not the reading's age (30 minutes in the decision).
-  `fm-moves.sh launch` (called by every spawn and relaunch of a spec's worker) exits 75 and `fm-moves.sh floor` (called by the session runner) prints account-wait; both wake main once per account and reset with `check: account-low`, which leads to a card.
-- So two thresholds exist today: the tick's process environment decides the fleet gate, and whichever process runs `fm-moves.sh` decides the picked-account floor.
-  A process that does not inherit the hand-set line uses 15, which is how a picked account at 8% held a build while the fleet gate (decided with the hand-set line) did not.
-  The freshness windows differ too (30 minutes for the gate decision, 2 hours for the picked account).
-- PR https://github.com/jjtylr/firstmate/pull/125 changes `bin/fm-session-runner-lib.sh` but none of its limits code (`_fm_sr_limits_low`, `_fm_sr_account_low`, the limits-wait block), so the overlap is the header only.
-  Merge the default branch in before the PR opens.
-- Tests: `tests/fm-claude-limits.test.sh` (decide, tick, gate), `tests/fm-watch-claude-limits.test.sh`, plus limits cases in `tests/fm-project-capacity.test.sh` (spawn), `tests/fm-control-relaunch.test.sh` (relaunch), `tests/fm-session-runner.test.sh` (limits-wait, account-wait), `tests/fm-worker-account.test.sh` (moves floor and launch), `tests/fm-holds-refresh.test.sh`.
-  `tests/fm-claude-limits.test.sh` sets `FM_CLAUDE_LIMITS_LINE=10` in two places; those move to the config file.
+- `bin/fm-pr-check.sh` records `pr=` and the forge's `pr_head=` in a ship's `state/<id>.meta` when the ship reports its PR ready, and its scan does this from the status log on every check sweep, so a lost wake is already reconciled for the ready record itself.
+- `bin/fm-watch.sh` runs each check through `run_check_capture` with `CHECK_TIMEOUT` (default 30 seconds); whatever the check prints becomes one `check:` wake for main.
+- `bin/fm-send.sh <mate-id> --fire-and-forget <delivery-id> <text>` writes a durable record into a task's inbox (a secondmate is a task in main's home); a resend with the same delivery id lands on the record already there (`bin/fm-task-inbox-lib.sh`).
+  An acknowledged record moves into the inbox's `handled/`, which is a durable fact main can read without asking anyone.
+- `bin/fm-spawn.sh` reads a brief's `Review of: <task id or PR URL>` line (`REVIEW_OF`, `REVIEW_OF_TASK`) for every fresh ship or scout, and records `review_started` in the fleet ledger.
+  It has no review admission today: two reviewers for one head can both start.
+- `bin/fm-review-turn-lib.sh` records a review turned away for machine pressure in `<root>/state/review-turns/waits/<home-key>--<task>` with `review_of=`; that record is the existing capacity-wait fact.
+- `bin/fm-timeout-lib.sh` `fm_run_timed <seconds> <command...>` returns 124 on a timeout and the command's own status otherwise; every read below goes through it.
+- `bin/fm-secondmate-registry-lib.sh` parses `data/secondmates.md` records (`home:` field) and `bin/fm-secondmate-parent-lib.sh` parses a mate home's parent binding, so main finds both mates' homes and the reviewing mate finds main's home without new configuration.
+- `bin/fm-classify-lib.sh` gives the typed verb of a task's newest crew status line (`last_crew_status_line`, `status_line_verb`), so readiness can use typed verbs without reading the prose of any line.
+
+## Size budget
+
+PR 139 grew to about 4,500 lines, mostly in its two review-request scripts.
+This build's budget is about 1,200 lines of production code (library and command), at most 25 lines in `bin/fm-spawn.sh`, at most 25 in `bin/fm-watch.sh`, about 60 lines of documentation, and about 1,300 lines of tests and helpers: about 2,600 in all.
+The plan below stays inside it by using one read helper, one gap recorder and one readiness function for every seam, and by keeping delivery on the existing inbox.
+If any build session sees production code passing 1,500 lines or the branch passing 3,200, it stops with `needs-decision [on=architect]` before building further.
+
+## The rule at every seam
+
+One helper, `rr_read <limit> <out-var> <command...>`, runs every read in the request path under `fm_run_timed`.
+It returns one of five answers: `ok`, `failed` (the command raised or exited nonzero, or the file is not a readable regular file), `missing` (the thing does not exist), `blocked` (the time limit cut it), or, after the caller compares it with the head it is tied to, `stale`.
+A local file read is a timed `cat` of a path checked to be a regular file and not a link; only exit 0 of the whole read counts, so a failed or cut read never counts as end of file.
+A start, a delivery or a clearance happens only on `ok` answers read in this pass and tied to the head read in this pass.
+Every other answer starts nothing, sends nothing and clears nothing, and goes to one gap recorder, `rr_gap <subject> <seam> <answer>`, which writes `state/review-requests/gaps/<hash>` before anything returns and prints one line for the watcher's `check: review-request:` wake only when that gap file is new.
+A later `ok` for the same subject and seam removes the gap file, so a new failure is reported again.
+
+Every read in the request path, with its time limit and what each answer does.
+Limits are seconds and each has an environment override for tests (`FM_REVIEW_REQUEST_<NAME>_LIMIT`).
+
+| # | Read | Limit | Blocked, failed or missing | Stale |
+| --- | --- | --- | --- | --- |
+| 1 | Route file `config/review-route` (main), by the scan and by every claim and reviewer start | 2 | Every claim and reviewer start that names a request is refused; a manual start still works (row 10). The scan's final pass ends each open request as `route-changed` for good, writes it, and tells both mates. Missing counts here too. | The request's saved route line differs from the current one for its repository: end it as `route-changed`, tell both mates, and reopen it as a new occurrence on the current route when it is still ready. |
+| 2 | Mate registry `data/secondmates.md` (main) and the reviewing mate's parent binding | 2 | That route's mates are unknown: no delivery, claim or start on it; open requests stay open; gap once. | A mate's home no longer matches the request's saved home: treated as a route change (read 1, stale). |
+| 3 | Task listing of the requesting mate's `state/*.meta` | own limit, at most 3 and never past the end of the first half of the pass | Discovery does nothing this pass and keeps its reserved half for the next; gap once. | - |
+| 4 | Discovery cursor `state/review-requests/.cursor` (main) | 2 | Read: start at the first task. Write: the failure is a gap reported once, and the next pass resumes from the last cursor written. | Names a task that is gone: resume at the next task that exists, in stable order. |
+| 5 | A task's `state/<id>.meta` (`kind`, `pr`, `pr_head`, `branch`) and newest typed status verb, in the requesting mate's home | 2 | No request is made or sent for that task this pass; an open request stays open; gap once. Missing meta (the task was cleaned up) ends the request as `withdrawn: task gone`. | `pr_head` differs from the request's head: the request ends as `superseded` and the new head is a new key. |
+| 6 | The task's backlog hold in the requesting mate's home | 5 | No delivery, claim or start; open request stays open; gap once. | - |
+| 7 | Forge pull request (`state`, `draft`, `head.sha`, `head.ref`, `base.ref`) | 8 | No delivery, claim, start or verdict; open request stays open; gap once. | Head differs from the request's head: no start; the scan ends the request as `superseded`. |
+| 8 | Forge required checks on the base branch (is the guard required) | 8 | The need is unknown: the request stays open, nothing is cleared or skipped, and the gap is written before any early return, including when a current success mark is present. | Same as unknown. |
+| 9 | Forge statuses and check runs on the head (guard state, review mark from the route's login, other checks) | 8 | Same as read 8: need unknown, gap written first; no verdict is shown or sent from this pass. | A mark or guard result for another commit is never read as this head's. |
+| 10 | Request record `state/review-requests/<key>` (main), read whole once | 2 | No send, claim or start for that key; gap once; a damaged record is never rewritten from a guess. | - |
+| 11 | Claim `state/review-claims/<key>/claim` (reviewing mate) | 2 | No new claim or start for that key, and the scan shows the phase as unknown; gap once. | A claim for another occurrence is not this occurrence's claim. |
+| 12 | Launch receipts `state/review-launches/*` and the reviewer's task meta and endpoint liveness (reviewing mate) | 2 for files, 5 for liveness | The reviewer's state is unknown: the claim holds, no other reviewer starts, and the reviewing mate is told once; never released on a timeout alone. | A receipt for another head is not a start of this request. |
+| 13 | Delivery acknowledgement: the delivery's record under main's `state/<mate>.inbox/handled/` | 2 | Treated as not yet picked up; the stall clock (item 2) decides any reminder. | A record from another occurrence is not this occurrence's pickup. |
+| 14 | Capacity wait `state/review-turns/waits/*` in the local root home | 2 | Not shown as a capacity wait; gap once. | A wait for another pull request or head is not this request's. |
+| 15 | Pull request head re-read by the reviewer start, under the admission lock just before launch | 8 | The start is refused. | Moved: the start is refused. |
+| 16 | `show`: the request record once and the live head once | 2 and 8 | No verdict is shown; the missing proof is named. | The mark is not on the live head: no verdict. |
+
+Sends are not reads but are bounded the same way: each `fm-send.sh` call has 8 seconds, and a send that fails or is cut is retried with the same delivery id and text on later passes, at most three times, then reported once.
 
 ## Plan
 
-### 1. One dated rule for every reader
+Shape, shared by all three items.
+One library, `bin/fm-review-request-lib.sh`, owns the route file, the records, the key, `rr_read`, `rr_gap`, the readiness function and the admission check.
+One command, `bin/fm-review-request.sh`, owns `scan`, `claim`, `show`, `report` and `repair`.
+Their headers own the mechanics; `docs/configuration.md` "Review requests (config/review-route)" owns the switch and the route format in operator terms, and `docs/scripts.md` lists the command.
+No new service, daemon, permission, mark, review round, Bridge UI or mailbox limit (spec "Left out").
+
+Records, all `key=value` lines with a `schema=fm-review-request.v1` line, written whole through a temporary file and a rename:
+
+- Main: `state/review-requests/<key>` - the request: key, occurrence, route line as saved, both mates and their homes, repository, pull request, head, task, phase, owner of the next action, next action, timestamps for each phase, delivery attempts, the mark and guard as last read, the result link, and the end reason.
+- Main: `state/review-requests/<key>.log` - one line per phase change, appended.
+- Main: `state/review-requests/gaps/<hash>` and `.cursor`.
+- Reviewing mate: `state/review-claims/<key>/claim` - key, occurrence, job id, head, claimed at.
+  A replaced or released claim is moved aside, never deleted.
+- Reviewing mate: `state/review-launches/<job>.<epoch>.<pid>` - key, occurrence, job, head read under the lock, spawning pid and its start time, then the endpoint once launched.
+
+Decisions that hold across items:
+
+- **Main holds the request.**
+  Reason: the spec says "through main"; main already reads both local mate homes and a restart of either mate cannot lose it.
+- **One readiness function, `rr_ready`, is the only judge**, run by the scan on every check sweep (normal path, a lost wake and a restart all reach it) and again inside `claim`, the reviewer start and before every send.
+  Ready means: a ship task in the requesting mate's home with `pr=` and `pr_head=` recorded; its newest typed status verb is not `needs-decision`, `blocked`, `failed` or `paused` (a `working` or `done` line keeps it ready, and no line's prose is read); not held on its backlog; the pull request is open, not a draft, on the task's branch, with the forge head equal to `pr_head`; the guard is a required check on the base branch and has not passed on that head; every other check on the head is green; and no success mark from the route's login is on that head.
+  Reason: these are all durable facts, so readiness never depends on a message arriving (row 1).
+- **Every claim and every reviewer start passes one admission check, `rr_admit`, under one lock** (`state/review-claims/.admit.lock` in the reviewing mate's home).
+  It rereads the route file, the request record and the claim, runs `rr_ready`, and for a start rereads the head (read 15) and writes the launch receipt before releasing the lock.
+  Reason: one decision point means no second reviewer can slip between two checks.
+- **Proof of review is only the review mark** from the route's login on the exact head, newest first in the forge's own order.
+  A message, a builder's text, a status line, a request record or a claim never proves or clears anything.
+- **Automatic delivery is off unless `config/review-route` has the line `deliver on`.**
+  Off still finds, records and ends requests and sends nothing, so turning it off keeps every request.
+- **Delivery uses the existing inbox**: `bin/fm-send.sh <mate> --fire-and-forget rr-<key>-<occurrence>-<phase> <text>` with the text fixed when first written into the record, so a resend lands on the same inbox record.
+  Reason: the spec allows no new mailbox, and the inbox already deduplicates by delivery id.
+- **The watcher runs the scan whenever the route file exists or any open request exists**, so removing the file still gets the final pass that ends open requests.
+  Reason: PR 139's watcher skipped the scan with the file gone, so requests were never ended and told (fix check, R0).
+- **A claim is never released on time alone.**
+  An unknown reviewer state escalates once to the reviewing mate; `repair <key> --release` frees a claim only when the reviewer is proven not running.
+  Reason: spec row 4.
+
+### 1. Find or create one durable request when a frozen commit needs the review
 
 Approach:
-- New home config file `config/claude-limits-exception`: plain `key=value` lines and `#` comments, read as data with awk/sed, never sourced or run.
-  Keys, all required, no others: `from` and `until` (UTC, `YYYY-MM-DDTHH:MMZ` or `...:SSZ`), `line` (a percentage 0-100, at most one decimal), `holds` (`yes` or `no`).
-  The rollout writes `from=<rollout time>`, `until=2026-12-29T19:30:00Z`, `line=1`, `holds=no`, taken from main's approved note at rollout (not from this repository).
-- New lib function `fm_claude_limits_rule <config-dir> [<now>]` prints the effective rule as one JSON object:
-  `{version: 1, kind: standing|temporary, from, until, holds, line, standing_line: 15, max_age_seconds: 1800, key, error}`.
-  Temporary applies only while `from <= now < until` (strict: at exactly `until` the standing rule is back).
-  Outside the window, with no file, or with a file that fails validation, the rule is standing: `holds: true`, `line: 15`, and `error` names a validation failure (null otherwise).
-  `key` is a canonical string of kind, line, holds, from, until, so readers can tell whether a gate file was decided under the rule in force now.
-- Validation refuses the whole file (standing rule plus `error`) for: a missing, repeated or unknown key, a malformed time or number, `until <= from`, a window longer than 31 days, a file over 4 KB, or a key whose value names a path or contains anything other than the documented characters.
-  A file whose `until` has already passed is not an error: it is simply not in force, so an exception installed late is never reinstated.
-- The standing line becomes a fixed 15 in code. `FM_CLAUDE_LIMITS_LINE` is no longer read anywhere, because a per-process environment value is what made two thresholds; the only way to change the rule is the dated config file.
-  (Rollout order in the PR: install the config file first, which the old code ignores; then fast-forward the code; then remove the hand-set line. No home is without the exception before it ends.)
-- `fm_claude_limits_decide` takes the rule JSON as a fourth argument. With `holds: false` the state is never low: measured readings give ok (best as before), unmeasured ones give unknown as before. With `holds: true` the strict `< line` boundary applies as today.
-- `fm_claude_limits_gate`: when the gate file's recorded rule key (item 2 adds `rule` to the file) is missing or differs from the rule in force now, the reader re-decides from the file's stored `accounts` with the current rule and the same clock (stored accounts serve as both readings and previous accounts, so a reading from before a passed reset counts as unmeasured). Otherwise it trusts the file as today. So a launch one second after `until` applies the standing rule even before the next tick, and an installed exception lifts a low file at once.
-  Item 1 records a minimal `rule_key` on the file so this works on its own; item 2 replaces it with the published `rule` object (and keeps reading `rule_key`).
-- `fm_claude_limits_account_low` uses the current rule: never low while `holds` is false; otherwise the reading must be clean, numeric, under the current line, read within `max_age_seconds` (1800) of now, with its reset still ahead, in a file not older than the stale limit. Same freshness as the decision, so a stale or missing picked-account reading never holds.
-- The tick: decides with `fm_claude_limits_rule "$CONFIG" "$NOW"`; caps `next_check_at` at the next rule boundary (`from` or `until`) still to come; when the file's rule key differs from the rule in force, it re-decides from the stored readings without measuring (no extra quota polling) and handles episodes and notices as usual; uses the rule's line in notice and wake text.
-  An episode closed because a temporary rule says low cannot hold gets one close notice whose text says builds may start again under a temporary rule until `<Central time>`; it is still the one close notice of that episode.
-  A rule file that fails validation gets one `check: claude-limits` wake per distinct file content (key from its checksum) so firstmate can fix it; nothing reaches the captain.
-- `fm-moves.sh` `account_low` text uses the rule's line. The session runner, `fm-spawn.sh` and `fm-control.sh` need no code change because they read through the lib; their headers and the runner header get one sentence each pointing at the dated rule (runner header edit waits until after merging main, see item 3).
-- Unchanged on purpose: a provider refusal or rate-limited quota read stays an unmeasured reading (unknown, never low, never retried sooner than the normal rhythm); no account is ever switched; `--despite-limits` keeps its meaning; the operator's own transfer procedure (`fm-control.sh relaunch --account`) is untouched.
+- `scan` in main, from the watcher's check sweep (one call in `bin/fm-watch.sh`, beside the `fm-pr-check.sh scan` call, run through `run_check_capture`).
+- Pass budget B = `FM_REVIEW_REQUEST_SCAN_BUDGET` (default 15, never more than `CHECK_TIMEOUT` minus 5).
+  The first half is shared by the route read, the final pass for a broken route, the open requests and the task listing (read 3, with its own limit inside that half); the second half is reserved for discovery of tasks with no open request, resuming from the cursor (read 4).
+  Time one side leaves goes to the other.
+- For each ready task: create or reopen the request under the key's lock, write the record, then (with `deliver on`) send it to the reviewing mate.
+  The record is always written before the send.
+- A task no longer ready ends its open request as `withdrawn` with the typed reason (closed, draft, held, a stop verb, task gone), or `superseded` for a new head, and stops redelivery; both mates are told once.
+- A route-file read that is not `ok` runs the final pass: each open request ends as `route-changed`, written and sent to both mates; nothing else runs.
 
-Decisions and reasons:
-- Config file, not environment: the spec says "use configuration for the dated exception", and the environment is per process, which is the defect.
-- All four keys required: the record must state its window and whether low can hold, so nothing defaults silently.
-- 31-day cap on the window: the rule is meant to be temporary; a mistyped year must not create a standing exception.
-- Reader re-decides on a rule mismatch rather than trusting the file or failing open: gives the same answer at the same clock in launch, relaunch, the runner and moves, without waiting for a tick.
-- An invalid file falls back to the standing rule (not to "no hold"): the safe reading of a broken exception is "no exception"; firstmate is woken once to fix it.
+Test (`tests/fm-review-request.test.sh`), one named case per row this item owns:
+- Failure case "Lost wake or request buried in a working update": `test_row1_lost_wake_buried_update` - no wake exists and a `working:` line follows the ready report; one pass creates and sends one request.
+- Failure case "Lost receipt, concurrent sends or restart after enqueue": `test_row2_lost_receipt_concurrent_restart` - a send that fails after enqueue, two concurrent scans, and a kill between write and send each end with one inbox record and at most three attempts.
+- Failure case "Owner withdraws, replaces the commit, closes, holds or returns to draft", dispatch part: `test_row6_withdraw_before_dispatch` - each of the five changes before delivery ends the request with its reason, sends nothing more, and a replaced head opens a new key.
+- Failure case "Missing, stale, conflicting or forged evidence", readiness part: `test_row8_evidence_readiness` - a missing `pr_head`, a head the forge does not report, a mark from another login and a builder's "reviewed" text make no request and no clearance, and `show` names the missing proof.
+- Seam "Route file", scan part: `test_seam_route_final_pass` - missing, unreadable, directory, FIFO that blocks, a read that raises, and two routes for one repository each end every open request as `route-changed` once, written and told to both mates; a changed route line ends and reopens on the new route.
+- Seam "Guard and required checks": `test_seam_guard_unknown_recorded_first` - required checks unreadable, guard rollup blocking, and guard unreadable while a current success mark is present each keep the request open and write the gap once before the scan returns.
+- Seam "Task list and cursor": `test_seam_listing_and_cursor` - a listing that blocks past its limit still leaves discovery its half next pass; open requests that each block cannot starve a newly ready task; a failed cursor write is reported once and the next pass resumes from the last cursor written.
+- Hard limit "any change that can lose a request": `test_limit_no_request_lost` - delivery off, a failed send, a restart and a route change each leave the request record on disk.
 
-Test: `tests/fm-claude-limits.test.sh` new cases - rule parsing (valid, missing key, unknown key, bad time, window over 31 days, until <= from, path-like value), temporary window strictness at `until - 1` / `until` / `until + 1`, an expired file installed late stays standing, `holds=no` never decides low (fresh 0.5%), account_low never low under `holds=no` and not low for a reading older than 30 minutes, a gate file decided under the temporary rule reads low at `until` with fresh 8% readings and no tick in between, a restart (fresh process, same clock) gives the same answer, and the existing `FM_CLAUDE_LIMITS_LINE=10` cases rewritten to the config file. Plus the existing limits cases in `tests/fm-worker-account.test.sh` and `tests/fm-session-runner.test.sh` (account-wait, limits-wait) run once.
-Risk: none (the decision changes; the gate file keeps every field it has, and item 2 proves old readers).
+Risk: concurrency
 
-### 2. Publish the rule for the Bridge
+### 2. Claim, start, verdict and the shared view
 
 Approach:
-- The tick writes the effective rule into `state/claude-limits.json`, adding fields only (every existing field keeps its name, type and meaning, so the older reader works unchanged):
-  - `version: 1` (the contract version; a file without it is an old record),
-  - `rule: {home, scope: "account-wide weekly", kind, from, until, holds, line, standing_line, max_age_seconds, key, error}`, where `home` is the name the notices already use (`config/bridge-chat` `lead=`, else the home folder's name),
-  - `code`: the commit the home's code root runs (short hash, or null when it cannot be read), so what a home actually runs is recorded apart from what has merged,
-  - per account: `id` (the existing safe id from `fm-moves.sh` account ids: plain name, `op://` item name, or folder name; null when the entry has none) and `evidence`: `fresh`, `stale`, `missing`, `rate-limited`, `contradictory`, `error`, `ineligible` or `unchecked`, plus `observed_at` (the reading time as UTC) beside the existing `read_at` and `resetsAt`,
-  - `best_account`: the safe id of the account behind `best` (the fleet's best eligible measured account), kept separate from any picked account.
-- Evidence classes, so nothing unmeasured reads as zero: `rate-limited` for a provider rate limit; `stale` for a reading older than `max_age_seconds` or from before its account's last passed reset, or quota-axi's own "reading is ... old"; `missing` for no row, no account-wide scope or percentage, no usage snapshot, or quota-axi not installed; `contradictory` for a percentage outside 0-100 or two different account-wide readings for one account in one report; `ineligible` / `unchecked` for a failed or unfinished sign-in check; `error` for anything else; `remaining` stays null for every class but `fresh` (and `contradictory` is treated as unmeasured by the decision).
-- The shared safe-id function moves from `fm-moves.sh` into a lib both scripts source (or the lib gets a copy that `fm-moves.sh` calls), so the Bridge sees the same ids its account moves use; `op://` references never appear in the new fields.
-- `bin/fm-claude-limits.sh status` prints the rule in force (kind, window, holds, line, any error) and the code commit.
-- `docs/configuration.md` "Claude limits gate" gets: the dated rule file (keys, validation, expiry, late installation), and one "Bridge contract" subsection listing every field above, the meaning of each evidence class, how a reader applies the rule over time (temporary while `from <= t < until`, then `standing_line` with `holds: true`), that a record without `version` is an old record whose threshold is unknown (show state and reset, judge nothing), and that a `version` other than 1 is unsupported and must be shown as unreadable, never guessed.
-  The section on account moves (line 274) drops `FM_CLAUDE_LIMITS_LINE` for the rule. Script headers match.
-- Example records for the Ripplez builder, with neutral account names, in the PR description: an old record (today's shape), a new record under the temporary rule, a new record after expiry, and an unsupported `version: 2` record.
+- `claim <key> <job>` in the reviewing mate's home takes the admission lock, runs `rr_admit`, and writes the claim once; a second claim for the same occurrence is refused.
+- `bin/fm-spawn.sh` gets two calls: `rr_spawn_admit` just before the worker's endpoint is created, and `rr_spawn_launched` once the endpoint (`META_WINDOW`) is known, which adds it to the receipt.
+  A fresh ship or scout whose brief has `Review request: <key>` must hold that key's claim, and `rr_admit` rereads the head under the lock and writes the receipt before launch; any answer that is not `ok` refuses the start.
+  A brief with only `Review of: <PR>` is a manual start: when an open request exists for that pull request's live head and is unclaimed, it is adopted (claimed for this job) under the same lock; when more than one request or no readable head matches, the start is refused and the reviewing mate is told what to resolve with `claim`; when nothing matches, it is an ordinary manual start and still works.
+  A manual start is refused only while a claim in the home for that pull request's live head has a reviewer that is running or whose state is unknown; a claim whose reviewer has ended does not block it.
+  A relaunch is never gated: it is the same reviewer.
+- The scan works out each open request's phase from recorded facts alone, in this order: `marked` (success mark on the head), `changes-needed` (failure or error mark on the head), `reviewer-started` (receipt with an endpoint that is alive), `waiting-capacity` (a capacity wait for this pull request and head), `picked-up` (a claim, or the delivery acknowledged), `requested` (delivered).
+- Each phase change is sent once to both mates with the same text: head, owner of the next action, the phase's timestamps, and the next action.
+  `show` prints the same view.
+- A verdict goes to the requesting mate pointing at the mark's result link, and is retried with its fixed delivery id while the head is current; the guard's state after the mark is shown and sent separately, and the requesting mate still merges.
+- Stalls: no pickup 30 minutes after delivery, or no progress 2 hours after pickup or start, gets one reminder through the inbox's own re-ring and then one escalation to the mate that owes the next action; a capacity wait is reported once as a capacity wait instead; other requests continue.
+- Before claim, start and verdict, `rr_ready` runs again; a stale or ended request starts and clears nothing, and a verdict for an older head never clears a newly ready head.
+- `repair <key> [--release]` shows a claim and its launch; `--release` frees it only when the reviewer is proven not running.
 
-Decisions and reasons:
-- Add to the existing file rather than a second file: the spec asks to publish the rule "with the existing home limits reading", and one atomic write keeps the rule and the readings it judged consistent.
-- Safe ids, not entries: entries can be `op://` references, which must not leave the home in a record meant for the Bridge.
+Test (`tests/fm-review-request.test.sh`), one named case per row this item owns:
+- Failure case "A manual review already reached the reviewing mate through another inbox": `test_row3_manual_review_adopted` - a matching manual start is adopted as the request's one reviewer; two candidate heads refuse the start and tell the reviewing mate before any start.
+- Failure case "Restart between claim, launch and receipt": `test_row4_restart_claim_launch_receipt` - a kill after the claim, after the receipt and after the launch each end with the actual reviewer reconciled and no second start, including an endpoint that opened before its task meta was written; nothing is released on a timeout.
+- Failure case "No pickup or stale progress": `test_row5_stall_escalates_once` - one reminder and one escalation per stall to the responsible mate, a capacity wait reported separately, and an unrelated request still delivered in the same pass.
+- Failure case "Owner withdraws, replaces the commit, closes, holds or returns to draft", later parts: `test_row6_recheck_claim_start_result` - each change between delivery and claim, claim and start, and start and verdict refuses the next step and stops redelivery; an old verdict does not clear the new head.
+- Failure case "Requesting mate offline at verdict or guard rerun fails": `test_row7_verdict_offline_guard_fails` - the verdict is recovered and delivered when the inbox is back, without another review, and a failing guard rerun stays visible.
+- Failure case "Missing, stale, conflicting or forged evidence", proof part: `test_row8_forged_evidence_never_clears` - a mark from another login, on another commit, a hand-edited request record and a message saying "approved" clear nothing.
+- Seam "Route file", start part: `test_seam_route_refuses_keyed_start` - with the file missing, unreadable, a directory, a FIFO that blocks, a read that raises, or naming two routes for one repository, a claim and a start that name a request are refused, while an ordinary manual start still works.
+- Seam "Pull request head": `test_seam_head_reread_at_launch` - the head moved, missing, raising and blocking at the re-read under the lock each refuse the start, and an admitted start's receipt carries the head read there.
+- Seam "Show": `test_seam_show_live_head` - after the head moves with no new scan, `show` gives no verdict; a mark on the live head is shown; a record being rewritten during `show` is read once, whole.
+- Seam "the PR 139 test at lines 769-781": `test_route_removed_keyed_start_refused` - a request claimed in a disposable home, the route file removed, and a start naming that request is refused (that PR's test required it to succeed).
+- Hard limits: `test_limit_one_reviewer_per_change` (two starts, keyed and manual, for one head admit one), `test_limit_only_mark_clears`, `test_limit_unrouted_repo_refused` (a request-naming start for a repository or route the file does not name is refused), `test_limit_not_current_head_refused`.
+- Shared view: `test_shared_view_same_for_both` - both mates' inbox records for each phase carry the same head, owner, timestamps and next action as `show`.
 
-Test: `tests/fm-claude-limits.test.sh` new cases - a tick writes `version`, `rule`, `code`, `best_account` and per-account `id`/`evidence`/`observed_at`; each evidence class from a fixture report (rate-limited, stale age, missing scope, out-of-range percentage, signed-out, unfinished check) with `remaining` null; no `op://` text in the new fields; the old reader (`git show <base>:bin/fm-claude-limits-lib.sh`, sourced from a temp copy) reads a new file and gives the same gate answer as before for ok, low and unknown files, and a new reader reads an old file (no `rule`) by re-deciding.
-Risk: data (changes a record other versions and the Bridge read; proven backwards compatible by the old-reader case).
+Risk: concurrency
 
-### 3. Replay both sides of expiry
+### 3. Replay the failure table, figures, off switch and rollback
 
 Approach:
-- New test file `tests/fm-claude-limits-rule.test.sh` (registered in `bin/fm-test-run.sh` beside the other limits tests) that builds two disposable homes (a main home and a second mate home, each with `config/claude-accounts` of two neutral accounts, a stand-in quota-axi and claude as in `tests/fm-claude-limits.test.sh`, and the same `config/claude-limits-exception`), and replays one clock at `until - 60`, `until` and `until + 60` for fresh readings of 0.5%, 8%, 14.9% and exactly 15%, and a three-hour-old reading.
-- For each case it records, in each home: the tick's decision and notices, the fresh-launch answer (`fm-spawn.sh` limits gate, using the `tests/fm-project-capacity.test.sh` pattern), the relaunch answer (`fm-control.sh relaunch` gate, using the `tests/fm-control-relaunch.test.sh` pattern), the session runner's boundary answer (`limits-wait` / `account-wait` / go), and the picked-account answer (`fm-moves.sh floor` and `launch`), and asserts they agree.
-- Expected: before expiry nothing holds, no notice, no `account-low` or `claude-limits low` wake, including at 0.5%; after expiry 0.5%, 8% and 14.9% hold, exactly 15% does not, and the three-hour-old reading holds nothing (unknown); a picked account at 8% beside a roomier fleet holds only that spec after expiry, never before.
-- Recovery: after expiry with a low episode open, a reset with fresh readings at or over 15% gives exactly one close notice; repeated ticks, a restart (fresh processes) and a stale reading in between add none.
-- Rollback: the older reader (base commit's `bin/fm-claude-limits-lib.sh`) reads each new gate file and gives the same fleet answer as the new reader with the standing rule; note in the PR that a rollback before expiry needs the hand-set line back, since the older reader has no dated rule.
-- Merge the default branch in (PR https://github.com/jjtylr/firstmate/pull/125 if landed), then make the one-sentence session runner header edit, rerun the runner's limits cases once.
-- The PR description carries the replay table on both sides of expiry, the example records from item 2, the rollout steps in order (write the config file in each home with `config/claude-accounts`, from main's approved note; fast-forward; remove the hand-set line; check `fm-claude-limits.sh status` shows the temporary rule and the code commit), and a table for firstmate to fill at rollout of what each home actually runs, separate from the merge.
+- `tests/fm-review-request-replay.test.sh` replays each failure-case row through the real `bin/fm-send.sh` delivery into a mate's inbox, the real `claim` and the real `bin/fm-spawn.sh` start (with the test terminal stub and a fake `gh` from `fm_fakebin`), and prints for each row the elapsed seconds, the recorded reviewer starts and the final phase.
+- `report` (main) prints, over the newest ten eligible requests, the time from ready to reviewer start, the requests never claimed, and the reviewer starts recorded per head (read from launch receipts, which cleanup keeps); it only reads, fails when a mate's records cannot be read, and is on no merge path.
+- The off switch: the test turns `deliver on` off and back on and shows every request kept and each still-ready, undelivered request sent once after.
+- Rollback: the test extracts the pinned previous version (the commit this branch last merged from main) with `git archive` into a temporary folder (no git worktree), runs that version's watcher wake drain, inbox reader and `bin/fm-crew-state.sh` against a home holding every record this build writes, and checks each still reads and nothing is lost.
+- The live part (the first real handoff after installation, and the figures over ten eligible builds) is firstmate's after the merge; the PR says so.
 
-Decisions and reasons:
-- A separate replay test file: the replay crosses spawn, relaunch, the runner and moves, which no single existing test file covers; the per-script cases stay in their own files.
+Test (`tests/fm-review-request-replay.test.sh`): `test_replay_row_1` to `test_replay_row_8`, `test_report_figures`, `test_disable_keeps_requests`, `test_rollback_reads_records`.
 
-Test: `tests/fm-claude-limits-rule.test.sh` (the replay above), plus `tests/fm-session-runner.test.sh` limits cases after the merge of main.
-Risk: none (tests and docs; the header edit changes no code).
+Risk: data
+
+### How each test shows it fails before this build
+
+Each test file takes `FM_REVIEW_REQUEST_CODE_ROOT` (default: this checkout) as the code under test.
+Before the pull request, each test file runs three times on the test host: at the final head (must pass), on a `git archive` copy of main `4a798185` (fails: no scan, no admission), and on a `git archive` copy of `dd57eba8` (the seam rows and hard limits must fail there; any row that passes at both is reported and its test fixed).
+The PR body carries the three results per test.
+
+### Records readable by the version before
+
+Every record this build adds is new (`state/review-requests/`, `state/review-claims/`, `state/review-launches/`), so the version before ignores it; the only shared surfaces it writes are ordinary inbox records and `check: review-request:` wakes, which `test_rollback_reads_records` reads with the previous version.
+No existing record's format changes.
 
 ## Done when
 
-- [x] 1. One dated rule for every reader
-- [x] 2. Publish the rule for the Bridge
-- [x] 3. Replay both sides of expiry
+- [ ] 1. Find or create one durable request
+- [ ] 2. Claim, start, verdict and shared view
+- [ ] 3. Replay, figures, off switch and rollback
 
-## Item 1 as built (session 2)
+## Notes
 
-What changed:
-- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_rule` (reads `config/claude-limits-exception` as data with jq, validates it, prints the rule object), `fm_claude_limits_line`, `fm_claude_limits_decide` takes the rule as an optional fourth argument (default the standing rule), `fm_claude_limits_gate` re-decides when the file's rule key is not the rule in force, `fm_claude_limits_account_low` follows the rule (never low while holds is false; needs a reading at most 30 minutes old). `FM_CLAUDE_LIMITS_LINE` and `FM_CLAUDE_LIMITS_FRESH_SECONDS` are gone; the standing line is the constant `FM_CLAUDE_LIMITS_STANDING_LINE`.
-- `bin/fm-claude-limits.sh` tick: decides under the rule, records `rule_key`, re-decides stored readings (no measuring, no sign-in check, keeps `checked_at` and `next_check_at`) when the rule moved before the next check, uses the rule's line in texts, a temporary-rule close notice text, one wake per distinct faulty rule file (`rule_error_told`).
-- `bin/fm-moves.sh` names the rule's line. `docs/configuration.md` gets the "Dated rule" subsection and the account-move floor sentence points at it.
-- Test fixtures in `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh` and `tests/fm-review-level.test.sh` gained `read_at` on their planted picked-account readings, as every real gate file has, because the picked account now needs a fresh reading.
-
-Decisions that differ from the plan, with reasons:
-- A gate file with no rule key counts as `standing:15` rather than always being re-decided: many tests (and the files homes hold at rollout) carry no key; in a standing home that is the rule they were decided under, and in a home with the dated rule the key still differs, so it is re-decided. Every file the new tick writes carries a key.
-- `next_check_at` is not capped at a rule boundary: that would add a quota read at each boundary (the spec forbids extra polling). Instead a tick that sees the rule moved re-decides the stored readings at once, and every reader re-decides on its own, so launch and the tick agree from the first second.
-- The rule object carries `next_change` (the next boundary still ahead), for item 2's Bridge contract.
-- `bin/fm-spawn.sh` and `bin/fm-control.sh` headers are unchanged: they already point at the limits lib as the owner, which now owns the rule (one-owner rule).
-
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 3.5 minutes, with seven new cases: rule validation, window strictness and late install, holds=no decide, picked account across until including 0.5/8/14.9/15 and three-hour-old and 31-minute-old readings, gate and tick crossing until with no new reading and a fresh process agreeing, installing an exception closing a low episode once, faulty file wake once per content); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-worker-account.test.sh`, `tests/fm-review-level.test.sh`, and `test_bridge_moves_hold_for_a_relaunch` in `tests/fm-control-relaunch.test.sh`; `bin/fm-lint.sh` on the changed files (the two SC2031 infos it prints for `tests/fm-control-relaunch.test.sh` are on lines this build did not touch).
-
-Open for later items: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified; settle before the PR (item 3).
-
-## Item 2 as built (session 3)
-
-What changed:
-- `bin/fm-claude-limits.sh` tick writes, beside every existing field: `version: 1`, `rule` (the rule object plus `home` and `scope: "account-wide"`), `code` (12-character commit of the code root, null when git cannot say), `best_account`, and on each account `id`, `observed_at` and `evidence`. `rule_key` stays, equal to `rule.key`.
-- `bin/fm-claude-limits-lib.sh`: `fm_claude_limits_account_rows` (the safe-id rule, moved from `bin/fm-moves.sh`, which now calls it) and `fm_claude_limits_evidence` (id, observed_at, evidence class). `fm_claude_limits_readings` now marks a reading that contradicts itself (two different percentages for the chosen account-wide scope, or one outside 0 to 100) with an error starting `contradictory:`, so it is unmeasured instead of judged.
-- `status` prints the rule in force, the code the last tick ran, and each account's evidence (after any error, so older status text keeps its prefix).
-- `docs/configuration.md` "Bridge contract" subsection: every published field, the evidence classes, how to apply the rule over time, old (no `version`) and unsupported (`version` other than 1) records.
-
-Decisions that differ from the plan, with reasons:
-- `remaining` keeps its existing meaning (null whenever the read had an error, else the measured number) rather than being nulled for every class but fresh: changing an existing field's meaning would break the older reader, and `evidence` already says whether to trust it. The contract says only `fresh` is a measurement.
-- `rule.scope` is `account-wide`, not "account-wide weekly": the percentage is quota-axi's account-wide effective remaining, which the code does not tie to one window.
-- `best_account` is the id of a fresh eligible account whose remaining equals `best`, null when `best` is null or that account has no id.
-
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (all pass, about 2 minutes) with three new cases (the tick publishes the rule, ids, evidence, best account and code, before and after `until`; every evidence class from fixture report rows, none reading as zero, no `op://` text, shared ids unpublished; the reader from the base commit ddcb2bdd gives the same gate, best and account answers for new low, ok, unknown records and the same gate answer for a temporary-rule record, and the new reader reads records stripped of the published fields alike) and the status case extended; `tests/fm-bridge-move-note.test.sh` (account ids, all pass); `bin/fm-lint.sh` on the changed files.
-
-Known for item 3: the base reader judges a picked account under its own `FM_CLAUDE_LIMITS_LINE` while a temporary rule is in force, so a rollback before expiry needs the hand-set line back (already in the item 3 plan).
-
-## Quick-check gaps
-
-- [x] G1. `test_the_rollout_rule_ends_on_29_december_at_19_30_utc` (`tests/fm-claude-limits.test.sh`) installs the rollout file with the approved values (`from=2026-12-22T00:00Z`, `until=2026-12-29T19:30Z`, `line=1`, `holds=no`) and proves it is in force at 19:29:59 UTC on 29 December 2026, the standing rule from 19:30:00 (and one second and one day later), across a fresh process, and never after a late install. Reading main's approved note is a rollout step, not code: the public repository must never parse that private note, so the code reads only `config/claude-limits-exception`; `docs/configuration.md` "Dated rule" now says the operator writes the file from the instruction approved at the time and nothing else is read for it, and the PR's rollout steps name the note as the source.
-- [x] G2. `test_a_dated_rule_lets_the_next_session_start_until_it_ends` (`tests/fm-session-runner.test.sh`) runs the real tick at 0.5% and a real runner pass: one minute before `until` the next session starts (one relaunch); at `until`, with no new tick, the same reading gives limits-wait. The replay (`test_replay_both_sides_of_the_rule_end_in_two_homes`) runs real fresh spawns (`bin/fm-spawn.sh`) at 0.5%, 8%, 14.9% and 15% on both sides: before `until` each goes on past the limits gate, from `until` each under 15% is deferred.
-- [x] G3. Both tests above check the wake queue at every point before `until`: no `account-low` wake (the one that asks for a card) and no `claude-limits` wake (the wait alert), no recorded notice, and no build marked as waiting; after `until` exactly one of each.
-- [x] G4. `test_a_provider_refusal_under_the_rule_stays_a_refusal_with_no_retry`: with the dated rule in force, a provider rate limit on both accounts is published as `rate-limited` with no percentage, the gate reads unknown (not room, not low), the next read keeps the normal 15-minute rhythm, two early ticks read nothing more, no wait notice is sent, and firstmate is told once; after `until` the same refusal beside a fresh 0.5% reading still decides nothing low.
-
-## Item 3 as built (session 4)
-
-What changed (tests and one doc sentence; no code):
-- `tests/fm-claude-limits.test.sh`: four new cases. The rollout rule's exact end (G1). A provider refusal under the rule (G4). Recovery after the end: fresh 8% and 0.5% are ok before `until` and low at it (one open notice), a missing then a refused reading in between give unknown and no notice, fresh 15% and 40% after the reset close the episode with one notice, and later ticks and a fresh process add none. The replay: two homes (`main`, `mate`) with the rollout file, the same clock at 19:29 UTC, 19:30 UTC and 19:31 UTC on 29 December 2026, fresh readings of 0.5%, 8%, 14.9% and exactly 15% on both accounts, and a reading three hours old; at each point the real tick, a real fresh Claude spawn, a real relaunch (both from the gate spy root, each reading the gate once), and the picked account's `fm-moves.sh floor` and `launch` must agree, the two homes must give the same answers, and the reader from before dated rules (ddcb2bdd) must give the same fleet answer on each record the tick wrote.
-- `tests/fm-session-runner.test.sh`: the runner case (G2, G3).
-- `docs/configuration.md` "Dated rule": one sentence on where the file comes from (G1).
-
-Decisions that differ from the plan, with reasons:
-- The replay lives in `tests/fm-claude-limits.test.sh`, not a new file: that file already has the real spawn and relaunch fixture (`start_home`, `run_start`) and the tick stand-ins, so a new file would copy them.
-- A spawn the gate lets go on is stopped by a full project capacity (`config/project-capacity` admits one worker, held by the recorded task) right after the gate: a whole launch through the stand-in terminal waits 60 seconds on its worktree check, which made the replay take about 15 minutes. The capacity deferral proves the spawn passed the limits gate and launches nothing.
-- A relaunch the gate lets go on then stops at the stand-in pane's composer check, after the gate; the case reads the gate verdict from the spy and the absence of the limits refusal.
-- No session runner header edit: the runner header already points at `bin/fm-claude-limits.sh` and the lib as the owners of the gate and rule, the same reason the spawn and control headers were left alone in item 1, and it keeps this branch off the header lines PR https://github.com/jjtylr/firstmate/pull/125 changes.
-- Main had not moved past this branch's base (ddcb2bdd) and PR 125 was still open, so there was nothing to merge in.
-
-Replay results (both homes identical; "went on" means past the limits gate):
-
-| Reading | 19:29 UTC | 19:30 UTC | 19:31 UTC |
-| --- | --- | --- | --- |
-| 0.5% fresh | went on, picked account goes, no notice | held: spawn deferred, relaunch refused, picked account waits, one alert and one account notice | held, no further notice |
-| 8% fresh | went on | held | held |
-| 14.9% fresh | went on | held | held |
-| 15% fresh | went on | went on | went on |
-| 0.5% three hours old | went on (unknown) | went on (unknown) | went on (unknown) |
-
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (49 cases, all pass, 4 min 42 s); the two picked-account and dated-rule cases of `tests/fm-session-runner.test.sh` (pass, 12 s); `bin/fm-lint.sh` on both test files (clean). `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` unclassified, as it does for the `PROGRESS.md` main already tracks from earlier builds.
-
-## Review round 1
-
-- [x] R1.1. critical: `bin/fm-claude-limits-lib.sh:319–325` trusts a same-rule cached `low` for up to two hours by `checked_at` without aging the underlying readings. If the tick stops after recording a fresh 8% at 19:30 and the reset is still ahead, a 20:01 launch/relaunch/session still waits; both the picked-account helper and Bridge contract reject the same reading after 30 minutes. The replay's three-hour case dies at the two-hour outer check and misses this window.
-- [x] R1.2. critical: `bin/fm-claude-limits-lib.sh:349–352` lets a clean numeric reading hold a picked account even when its sign-in check was unfinished (`eligible: null`). The tick can save a fresh 8% and `evidence: unchecked` together when that check times out; the fleet and Bridge treat that reading as unknown, but `fm-moves.sh floor` and `launch` can defer and ask for a card. Apply the same evidence rule, leaving actual sign-in refusals to the sign-in check.
-- [x] R1.3. critical: `bin/fm-claude-limits-lib.sh:257` stamps every observation with the tick's time, not the provider snapshot's observation time. The quota reporter knows a token-backed snapshot's `refreshedAt` (`bin/fm-account-quota-lib.sh:164,240`) but does not carry it on a measured row, and uses a separate wall clock for the initial age check (`:214`). A 29-minute-old snapshot accepted by the tick can hold well after its 30-minute lifetime and can look newer than a reset. Publish and compare the original observation with one clock.
-- [x] R1.4. critical: `bin/fm-claude-limits-lib.sh:168–180` treats any on-disk text beginning with `!` as a trusted internal I/O diagnostic, copies the rest verbatim into `rule.error`, and sends it on a wake (`bin/fm-claude-limits.sh:455`). A malformed exception starting with `!` and containing a private path or reference puts it directly in an allowlisted Bridge field. Use a separate error value and emit only fixed diagnostics, never file contents.
-- [x] R1.5. `bin/fm-claude-limits.sh:392–411,474` preserves the old episode and hands over its pending open notice if an exception takes effect after the readings aged out: redecision is `unknown`, not `ok`, even though policy lifted the wait. The pending notice can announce a wait during `holds=no`, and if the episode survives until expiry the next `low` does not produce a new open notice. Resolve or supersede the policy-lifted wait independently of measurement recovery; cover pending notices and a restart.
-- [x] R1.6. `bin/fm-session-runner-lib.sh:2584,2596` passes the session's captured `now` to the fleet gate but not to the picked-account check; `bin/fm-moves.sh:580,593–595` then evaluates the rule independently for the decision, explanation and notification. A pass straddling expiry can allow by the fleet's earlier clock while a fresh picked reading holds by the later clock, or refuse under one snapshot without its matching notice. The runner test injects `FM_CLAUDE_LIMITS_NOW` into both paths, hiding the real split.
-- [x] R1.7. `docs/configuration.md:3164–3171` cannot give the Bridge parity at the start of a valid future exception: the standing record contains `next_change` but no upcoming line or `holds`, and may remain on disk past `from` until the next tick, while local readers switch immediately. Also `rule.key` does not change for every documented field (e.g. an added future `next_change` or a new error both leave `standing:15`). Define what to do at both boundaries with a pre-boundary record, and specify the key as a decision key rather than a record revision.
-- [x] R1.8. `tests/fm-claude-limits.test.sh:1419–1426,1657–1662` only proves file readability, not rollback parity: it skips the old picked reader while the exception applies, strips fields from new records instead of comparing a real old-writer baseline, and compares the fleet only after each fresh boundary write. The stated rollback (restore the old 1% line) still blocks a fresh picked account at 0.5%; after expiry the old fleet reader accepts a still-cached temporary `ok` record until it is recomputed. Document and prove a rollback that covers both transitions instead of equating readable records with equivalent decisions.
-- [x] R1.9. Quick check, item 2: The publication test checks the rule fields and observation time, but not the published reset or eligibility fields, or that path- and credential-backed accounts expose only their existing safe IDs in the Bridge fields.
-- [x] R1.10. Quick check, item 2: Backwards compatibility is shown only for the fixtures tested. The old reader is not compared on an old-format baseline, and the picked-account comparison is skipped under the temporary rule.
-- [x] R1.11. Quick check, item 2: The evidence fixtures prove helper classification, but not that the tick publishes each non-fresh class correctly or that the Bridge treats each as unknown rather than zero.
-- [x] R1.12. Quick check, item 2: The `op://` check uses a fixture without such a reference in its readings. It does not prove that the Bridge fields exclude arbitrary paths, credential references, or executable policy.
-- [x] R1.13. Quick check, item 2: The test does not verify that the single documented Bridge contract matches the published record and its semantics.
-- [x] R1.14. Quick check, item 2: The test does not prove that old, new, and unsupported-version example records were supplied to the Ripplez builder.
-
-### Review round 1 as fixed (session 5)
-
-- R1.1: the gate decides a recorded low again at every read (stored readings, same clock), so a low holds only while its readings are within 30 minutes, the same second as the picked account. Test `test_a_low_gate_ages_with_its_readings_when_the_tick_stops`. Planted low gate files in other tests now carry a fresh account, as every real file does.
-- R1.2: `fm_claude_limits_account_low` uses the published evidence rule (one shared jq definition, `FM_CLAUDE_LIMITS_EVIDENCE_JQ`): only `fresh` evidence can hold, so an unfinished or failed sign-in check never makes a low wait. Test `test_a_picked_account_with_an_unfinished_sign_in_check_never_holds` (plants the timed-out check, because only an op:// check can time out). Picked-account fixtures gained `eligible: true`.
-- R1.3: the quota report prints `observedAt` (a token entry's capture time, else the snapshot's refreshedAt) before `resetsAt`, and measures every age on `FM_ACCOUNT_QUOTA_NOW`, which the tick sets to its clock; readings use it as `read_at`, never later than the clock. Test `test_a_reading_is_timed_by_its_provider_snapshot`; `tests/fm-claude-account-quota.test.sh`, `tests/fm-codex-account-quota.test.sh`, `tests/fm-dispatch-resolve.test.sh` pass unchanged.
-- R1.4: file I/O faults are a separate fixed value, and an unknown key is named only as "a key is not from, until, line or holds". Test extended: a file starting with `!` holding a path and a reference reaches neither the record nor the wake.
-- R1.5: a rule with `holds=no` closes an open episode whatever the readings say; an open notice never handed over becomes `superseded` and no close notice is made. Tests `test_a_wait_the_rule_lifts_closes_with_aged_readings_and_its_pending_notice` (pending notice, restart, new episode after the end) and `..._after_its_notice_went_out_is_closed_once`.
-- R1.6: `fm-moves.sh` reads its clock once (`LIMITS_NOW`) and judges, names the line and decides the wake from one reading; the session runner passes its pass clock. Test `test_one_pass_judges_the_fleet_and_the_picked_account_on_its_own_clock` runs with no injected clock while the wall clock is past `until`.
-- R1.7: the rule carries `next` (the rule at `next_change`); the contract gives three steps to pick the rule at any time from one record, and defines the key as a decision key. Test `test_the_bridge_switches_rules_at_each_boundary_from_the_record_alone` with a reference reader written from the contract (`bridge_rule`, `bridge_picked`).
-- R1.8 and R1.10 (done together): "Rolling back" in `docs/configuration.md`: line 0, not 1, while `holds=no` is in force; at `until` remove it and set `next_check_at` to 0. Test `test_a_rollback_gives_the_same_decisions_on_both_sides_of_the_rule_end` runs the older tick and reader (ddcb2bdd, from `git archive`) on their own records (the old baseline) and on this version's, for 0.5, 8, 14.9 and 15, and shows why the step is needed. The older-reader test no longer skips the picked account under the dated rule.
-- R1.9, R1.11, R1.12 (done together): `test_a_tick_publishes_every_evidence_class_and_only_safe_ids` runs a real tick over eight accounts (fresh, rate-limited, missing, contradictory, error, stale by snapshot age, signed out, op:// entry), checks resets, sign-in results, observation time, best account, the Bridge reading each non-fresh one as unknown, and that the contract fields hold no path or reference and the rule only its documented names.
-- R1.13: `test_the_documented_bridge_contract_is_the_published_record` parses the contract's field and evidence lists from `docs/configuration.md` and compares them with a written record and the evidence code; the replay now also checks the Bridge's reading at every point.
-- R1.14: `docs/examples/claude-limits/{old,temporary,standing,unsupported}.json`, written by real ticks (old by the older code) with neutral accounts, linked from the contract and classified in `docs/documentation-audiences.json`; `test_the_example_records_for_the_bridge_match_what_each_version_writes`.
-
-Check run (each once): `tests/fm-claude-limits.test.sh` whole (59 cases, all pass, 5 min 26 s); the limits cases of `tests/fm-session-runner.test.sh`, `tests/fm-project-capacity.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-holds-refresh.test.sh`, `tests/fm-bridge-signals.test.sh`, `tests/fm-review-level.test.sh`, `tests/fm-worker-account.test.sh`; `bin/fm-lint.sh` on the changed shell files (clean).
-
-## Sessions
-
-- Session 1 (claude-opus-5-5, medium): traced the gate, its readers and PR 125; wrote this plan. No code changed.
-- Session 2 (claude-opus-5-5, medium): built item 1; it passes its check.
-- Session 3 (claude-opus-5-5, medium): built item 2; it passes its check.
-- Session 4 (claude-opus-5-5, medium): fixed quick-check gaps G1-G4 on item 1, built item 3; it passes its check.
-- Session 5 (claude-opus-5-5, medium): fixed review round 1, R1.1-R1.14.
-
-## Last good commit
-
-c909e6bd (review round 1 fixed)
+- Session 1 (plan only): spec body hash checked; plan written; nothing built.
+- Overlap with builds running beside this one: `bin/fm-spawn.sh` gets two calls and one sourced library (named in the PR); no change to `bin/fm-pr-merge.sh`, the session runner, the fix check, the alert drain, the outcome store, `bin/fm-bridge-hold-note.sh` or `bin/fm-capacity.sh`; the admission lock is this build's own, not the lane-admission lock.
+- Tests and lint run only on the test host through `bin/fm-offload.sh`, one at a time, when its one-minute load is under 24, with each job printing `BASH_VERSION` first.
+- Last good commit: this plan.
