@@ -1,67 +1,83 @@
-# One remover for every queued alert (ripplez #1269, cut)
+# ripplez #1248 under option A: a release check may hold, nothing automatic lifts
 
-Build notes for `fm/ripplez-1269-one-remover`, cut fresh from `origin/main` at `4a798185`.
+Spec: https://github.com/jjtylr/ripplez/issues/1248 (body sha256 c4fd5df9... checked at start).
+Branch `fm/ripplez-1248-check-holds-only`, cut fresh from origin/main at 4a798185.
 
-## Every path that removes a queued row on main today
+## Paths that write an item's hold in this change
 
-Found by reading every writer of `state/.wake-queue` (`grep` for the queue path and every replace, move, remove or truncate in `bin/`, `bin/backends/`, `.pi/` and the Node and Python helpers).
+Found by reading `bin/fm-bridge-hold-note.sh`, `bin/fm-captain-hold.sh` and `bin/fm-holds-refresh.sh` on main.
+Each binds "the rule at every step".
 
-| Remover on main | Where | What it removes today |
-|---|---|---|
-| Main's acknowledgement | `bin/fm-wake-drain.sh --ack-through` (main actor) | Re-claims every row not granted to the branch at or below the cutoff, then removes them, presented or not. |
-| Branch acknowledgement, shell report path | same script with `FM_SUPERVISION_ACTOR=branch`, run by the supervision host's engine turn (`bin/fm-supervision-host.sh`) | Every granted row at or below the cutoff, whether or not a report was saved. |
-| Branch acknowledgement, Pi report path | same script, run by the Pi branch's bash tool (`.pi/extensions/fm-branch-supervision.ts`) | Same as the shell path. |
-| Direct acknowledgement attempt | `bin/fm-wake-drain.sh --ack-through` run without a drain before it | For main, every unreserved row at or below the cutoff, never shown. |
-| Malformed-row repair | `retire_unconsumable_rows_locked` in `bin/fm-wake-drain.sh` | Every row with fewer than five fields or no numeric sequence. |
-| Task cleanup | `fm_wake_queue_prune_task` in `bin/fm-wake-lib.sh`, called by `bin/fm-teardown.sh` for the task and for a retired secondmate's child tasks | Stale rows for the task's recorded endpoint, its signal rows and its check rows, never shown and with no report. |
-| Mail enqueue rollback | `mail_rollback_wake_locked` in `bin/fm-mail.sh` | The check row it just appended. |
+| Step | Path on main | Writes on main | Under option A |
+| --- | --- | --- | --- |
+| automatic Hold | none (new) | - | `fm-captain-hold.sh check-hold`: one locked read, one `tasks-axi hold` write |
+| plain Hold | handler `hold`: `captain_open` read outside the lock, then `fm-captain-hold.sh hold` | stamp body, `hold-on.json`, `tasks-axi hold` | `fm-captain-hold.sh hold --beside-check`: the free/held decision moves inside the lock; free keeps main's writes; a check-only hold gets the captain's mark in one `tasks-axi hold` write; a captain hold is left; a hold of another kind is replaced by the captain's, naming it (ruling, Bridge note 43575) |
+| plain Resume | handler `resume`: `captain_open` read, then `answer --release` | resolution body, `tasks-axi unhold` | unchanged (main); `answer` already re-reads under the lock and writes nothing when the item is no longer a captain hold |
+| Park | `move_park`: `tagged`, `captain_open` reads outside the lock, then `hold` | as plain Hold | `hold --if-free`: the decision moves inside the lock; a captain hold found is left and the park is made without a hold, as main does; a hold of another kind is replaced by the park's, naming it |
+| Unpark | `move_unpark`: `answer --release --if-tagged` | as plain Resume | unchanged, except a release check's record never carries a Park tag (`hold_reason_has` ignores it) |
+| the lead's Resume | none (new) | - | `fm-captain-hold.sh check-release`: one locked read, one `tasks-axi unhold` write, only when the item's sole hold is the named occurrence |
+| a retry | the inbox redelivers the saved note | same paths | same paths: each is idempotent from the record it reads under the lock |
+| new item for a spec | handler `hold` with no item: `tasks-axi add` | adds a free queued item | unchanged; the item is free until the hold step writes it |
 
-Checked and not removers: grant `activate`, `publish`, `release` and `deactivate` in `bin/fm-wake-grant.sh` change only the grant files; the Pi extension and the supervision host never write the queue (they release grants and acknowledge through the drain); `fm_wake_restore_queue` only prepends and has no caller; the drain's `: > queue` runs only on an already empty queue; every other reader (`fm-watch.sh`, `fm-guard.sh`, `fm-procevent.sh`, `fm-push-transition-lib.sh`, the pending-reply, merge-outcome and review-turn libraries) appends or reads.
+The item's hold record is its work-list row's hold (kind, reason, until), which tasks-axi writes whole through a temporary file renamed over the backlog (`atomicWrite` in tasks-axi's `backends/lock.js`).
+The body stamp and `hold-on.json` that main's plain Hold writes are display sidecars, written before the hold and harmless alone (main's own comment in `command_hold`); they are not the hold or its owner.
 
 ## Plan
 
-### 1. One remover for every queued alert
+### 1. An automatic Hold holds and never takes over
 
-Approach: one function, `fm_wake_remove_rows_locked` in `bin/fm-wake-lib.sh`, called with the queue lock held and a list of exact row ids (a sequence number, or `raw:<whole row>` for a row that has no sequence).
-`fm_wake_remove_rows` wraps it with a bounded lock wait for callers that do not already hold the lock.
-Every remover above calls it and nothing else rewrites the queue to drop a row.
+- The check's occurrence lives inside the hold record itself: the stored reason is `fm-hold-v2:<base64 of JSON>`, `{"v":2,"text":...,"holds":[{"by":"check","occurrence":...,"reason":...,"set":...}]}`, written by one `tasks-axi hold --kind captain`.
+  Reason: one write of one record, so a kill leaves the old record or the new one, and the owner can never be apart from the hold (R1.3).
+  `fm_hold_reason_encode` (every `hold` command) only ever writes `fm-hold-v1:`, so no hold placed through the hold command can carry an occurrence, whatever its reason or stamp (R3.4).
+  Kind `captain` so the version before reads it as a captain hold and its plain Resume still lifts it.
+- `fm-captain-hold.sh check-hold <task-id> <occurrence> --reason <text>`: under the task lock, read the row; a closed item, or one carrying any hold record (any kind, dated or not), is left exactly as it is and the holder is printed (exit 3); one already holding this occurrence is a duplicate (exit 0); a free item is held (exit 0).
+- The handler takes `hold <owner>/<repo>#N auto <id> <reason>` only from a note signed `bridge` with a numeric message id, and only when the whole body is that one line: `<id>` is `[A-Za-z0-9._:-]{1,64}`, `<reason>` is 1-200 printable characters.
+  A hold whose first word after the spec is `auto` but does not fit, or that has any line break, is refused (left for firstmate), never read as plain (R2.2).
+  Reason: authority comes from the signed message and validated fields only.
+- Occurrences are recorded in `state/bridge-hold-applied/occurrences` (`<occurrence> <spec> held|lifted`).
+  An automatic Hold whose occurrence is already there changes nothing.
+  The lead's Resume writes `lifted` before it lifts, so a delayed copy that arrives later, or a retry, never re-holds (and a Resume that overtook its Hold still wins).
+- Hold and resume notes are handled one at a time per home (`state/.bridge-holds.lock`), so a Hold and a Resume never interleave on the occurrence record.
+- Each applied note is still recorded in `state/bridge-hold-applied/ids` with main's first two fields (`<message id> <spec>`) for the older reader; the third field is `auto-hold` or `if-only`, then the occurrence and the outcome.
+  The plain-note order fence ignores rows of those two verbs, so an automatic note never suppresses a plain one (R1.1 removed).
+- `state/holds.json` shows the check's hold with `check: <occurrence>` and `held_by`, rebuilt from the work list, so it survives a restart.
 
-Evidence the remover accepts, checked inside the one lock for each row:
+Test: `test_auto_hold_holds_a_free_spec_and_shows_across_a_restart`, `test_auto_hold_leaves_every_other_hold_exactly_as_it_was`, `test_delayed_duplicate_auto_hold_after_the_leads_resume_changes_nothing`, `test_malformed_or_multiline_auto_notes_are_refused` (tests/fm-bridge-hold-note.test.sh).
 
-- **Main was shown it.** Main's drain writes `state/.main-presented-evidence` after it prints `WAKE_ACK_REQUIRED`: a version line, the session stamp, then one line per presented row holding the row's task at that moment and the whole row.
-  The record counts only while its session stamp matches the current session, the row in the queue is byte for byte the recorded row, and the row's task now is the recorded task.
-- **Its own report is saved.** A branch report goes through `fm-wake-grant.sh report`, which writes an append-only reservation to `state/.wake-reservations` before the outcome is saved: the reservation id, the grant generation, the reported task, and each reserved row's task and whole content.
-  The outcome is saved unchanged, read back, and a `saved <id> <outcome seq> <checksum of the stored row>` line follows.
-  The record counts only when the reservation is complete and saved, the outcome store holds a row at that sequence with the reserved task and that checksum, the grant generation and granted rows still match, the row is byte for byte the reserved row, and its task now is the reserved task.
+### 2. The captain's own presses stay as today, and the captain's Hold is the captain's own mark
 
-Decisions and reasons:
+- Plain Hold goes through `fm-captain-hold.sh hold --beside-check`: inside the task lock, a free item is held exactly as main holds it; an item whose only holds are a release check's gets the captain's mark added to the same record, beside the check's, in one `tasks-axi hold`; a captain hold (decision, Park, the captain's own) is left as it is; a hold of another kind (external, vendor, load, parked, future) is replaced by the captain's in one write, its reason naming the kind and reason it replaced (review of PR 145, ruling in Bridge note 43575).
+  Reason: main read `captain_open` outside the lock and then held unconditionally, which could replace a hold placed in between; and main replaced a non-captain hold, which the rule forbids.
+- Plain Resume, Park and Unpark keep main's paths; Park's hold uses `hold --if-free` so it too decides inside the lock.
+- No `resume ... if-auto` path; a Resume with any word after the spec other than a valid `if-only <id>`, or with more than one line, is refused.
 
-- The task of a row is resolved the way the dispatch owner resolves it (`.pi/extensions/lib/fm-branch-dispatch.ts`): a signal row by its status-log key, a stale row through the one task whose metadata records that window or terminal, a check row by its task check script or parked-gate key; anything else has no task.
-  Two task records claiming one endpoint, or metadata that cannot be read, is an unreadable task check, so nothing is removed.
-- A report reserves the granted rows whose task is the reported task; in a grant where no row names a task (a heartbeat or away check review) it reserves every granted row.
-  So a report saved for one task never clears another task's alert.
-- The reservation is written, the lock released, the outcome saved, then the saved line written under the lock again, so the queue lock is never held while waiting on the outcome store's lock.
-- Rows folded into one presented line by the drain's duplicate collapse count as presented, as they do today: the drain shows the newest of identical rows.
-- A row an acknowledgement names but the remover keeps leaves the claim or grant anyway, so it goes back to main's next drain rather than waiting on the branch.
-- Malformed-row repair keeps working through the remover: main's drain prints each unusable row, records it as presented, then removes exactly those rows.
-- Mail enqueue rollback now goes through the remover, which refuses a row nobody was shown, so the row stays queued and is delivered; the mail journal already treats that as the safe outcome.
-- Task cleanup removes only rows the remover accepts; an alert for a torn-down task that main has not yet seen stays queued until main sees it.
-- Every refusal names the row and the reason on stderr, and a new row that arrives meanwhile is never named, so never touched.
-- New records are new files and the outcome store is unchanged, so the version before reads everything this version writes.
-  A first build put a `[report=<id>]` tag in the stored wake text; it was dropped because it changed what main sees and what the store holds.
+Test: `test_auto_hold_holds_a_free_spec_and_shows_across_a_restart` (second half), `test_plain_presses_behave_as_on_main`, `test_captain_hold_leaves_a_hold_it_did_not_place` (tests/fm-bridge-hold-note.test.sh), the existing Park and Unpark cases (tests/fm-bridge-move-note.test.sh).
 
-Test: `tests/fm-wake-one-remover.test.sh` - (a) `test_main_ack_never_removes_a_row_its_drain_never_presented`, (b) `test_cleanup_keeps_a_row_whose_task_changed`, one test per seam variant, and `test_report_for_one_alert_never_clears_the_other`.
+### 3. The lead's Resume lifts only the check's own hold
+
+- `resume <owner>/<repo>#N if-only <id>` from a signed note, whole body one line.
+- `fm-captain-hold.sh check-release <task-id> <occurrence>`: under the task lock, lift (`tasks-axi unhold`, one write) only when the row's hold record is a release check's whose sole hold is that occurrence; anything else is left held, and the holder is printed (exit 3).
+- The handler acknowledges a Resume that lifted nothing as a no-op and records who still holds each item.
+
+Test: `test_leads_resume_lifts_only_the_checks_own_hold`, `test_a_same_reason_hold_through_the_hold_command_is_never_lifted_by_the_leads_resume`, `test_a_kill_at_each_write_leaves_the_old_record_or_the_new`, `test_a_release_during_a_step_is_never_overwritten` (tests/fm-bridge-hold-note.test.sh).
 
 ## Done when
 
-- [x] 1. One remover for every queued alert
+- [x] 1. An automatic Hold holds and never takes over
+- [x] 2. The captain's own presses stay as today
+- [x] 3. The lead's Resume lifts only the check's own hold
 
-## Log
+## Notes
 
-- Tests committed first (`49ce4f58`) and run on main's code: all 22 fail (the reservation and store tests because main has no report reservation).
-- Fix in `930a41b7`, `51eac469` and the lint commit after it; `tests/fm-wake-one-remover.test.sh` passes 22 of 22 at the final code, and lint is clean on every changed script.
-- Tried and dropped: tagging the stored outcome's wake text with the report id (it changed what main sees and broke existing checks); replaced by the stored row's checksum in the reservation's saved line.
-- Existing tests that depended on the old removal were updated (listed in the pull request).
-- Rollback proved both ways in a disposable home with main's scripts.
-- Three failures in untouched code (remote liveness timing, watcher owner staging, teardown build-output trim) were not compared with main: that run was stopped on instruction. They are on the pull request's follow-up list with the files not run.
-- Last good commit: the tip of this branch.
+- Items 1-3 pass together (they share the hold record and the handler): all ten new cases pass at 53d25203 on the test host, bash 5.3.20, and ShellCheck 0.11.0 is clean on the five changed scripts. Last good commit: 53d25203.
+
+- Tests run only on a separate test host (bash 5.3), never on the building machine.
+- Commits: plan b66c5728; proof tests 88b3cbff (fail first on main); implementation 6897e031; kill-proof tidy af6c5662.
+- Tried and dropped: the first baseline run copied the working tree after `bin/` edits had begun, so it mixed old and new code; it is discarded. A second attempt from a separate untracked copy of main's tree was stopped by the order below after its first case.
+- Decision: the release check's hold uses kind `captain`, so the version before reads it as a captain hold its plain Resume lifts.
+- Decision: the lead's Resume writes no captain answer and is not held back by the away posture: it can only lift a hold no person placed.
+- Decision: automatic notes are recorded in `ids` with main's first two fields, and the plain order fence skips them, so they never suppress a plain note.
+- Decision: a plain multi-line Hold is read as on main unless a later line opens with `auto`; any multi-line Resume is refused.
+- 24 Dec, 06:53Z: an order for every builder stopped baseline, old-version comparison and whole-file runs. Only the new cases at the branch run, once. Not run, and listed in the pull request: the failing-first baseline on main (only the first case ran cleanly there and failed as expected), the old-version readback run, and the three hold test files whole.
+- Review of https://github.com/jjtylr/firstmate/pull/145 at 1f8baa74 found one blocking fault: the captain's Hold or Park on an item with a hold of another kind saved nothing. Fixed per the architect's ruling (Bridge note 43575): it replaces that hold with a captain hold in one write, naming what it replaced (60fc7794). main merged in (e9f1c431, notes kept). The touched cases and lint pass after it.
+- Remaining limit: a write made straight through `tasks-axi`, outside every firstmate step, does not take the task's lock.
