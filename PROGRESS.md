@@ -13,7 +13,7 @@ Items 1 to 4 were built, reviewed and fix-checked on https://github.com/jjtylr/f
 - [x] 2. Conditional automatic Resume
 - [x] 3. Decided per item
 - [x] 4. One atomic owner write
-- [ ] 5. A retried plain Hold holds again
+- [x] 5. A retried plain Hold holds again
 
 ## The failed check at 6b7e7eda (the reason for this build)
 
@@ -97,6 +97,21 @@ Test: new `test_a_retried_plain_hold_holds_again_an_item_it_tried` in `tests/fm-
 - How to run single cases: PR 130's runner `/Users/josh/code/jeeves/data/ripplez-1248-per-item-hold/r1/run-cases.sh` strips the file's own case list and calls only the named cases. The offload job only sees files in the worktree, so pass the runner's body inline in the one command: `bin/fm-offload.sh --kind tests -- /opt/homebrew/bin/bash -c 'echo "$BASH_VERSION"; <runner body>' _ tests/fm-bridge-hold-note.test.sh <case>...`. Never edit the test file's case list for this, never commit a runner. One job at a time, only when the one-minute load is under 24.
 Risk: data (a wrong re-hold or a skipped Hold changes who holds work)
 
+### Item 5 as built (session 2)
+
+- Script (b79fb541): in the plain Hold loop, `step_tried <item>` now sets `tried=1` before the held check; a tried item found held keeps the old handling, and a tried item found free skips the not-first-item test and goes on to `try=` and `hold_item --keep-other-holds`, so it is held again with the person's reason. `held_or_fail` is still read in the main shell, so a read error fails the note. Header and `docs/configuration.md` "Bridge hold notes" say the rule and why.
+- Tests: three cases in `tests/fm-bridge-hold-note.test.sh`, one home each, sharing the helper `retried_hold_case` (sequence) and `retried_hold_held` (end state):
+  `test_a_retried_plain_hold_holds_again_an_item_released_after_its_takeover` (case A),
+  `test_a_retried_plain_hold_leaves_an_item_a_later_plain_resume_freed` (case B),
+  `test_a_retried_plain_hold_holds_again_an_item_whose_takeover_never_landed` (case C, then C2 in a second home: the release is the check's own automatic Resume).
+- Results (Stojack, bash 5.3.20), outputs in the task folder `item5/`:
+  - Script at 6b7e7eda, tests at e6c11404: A fails `the retried Hold left p2 free`; B passes (stays as a guard); C fails `the retried Hold left s2 free` (C2 is after C in the same test, so not reached there).
+  - At b79fb541: A, B, C (and C2) pass.
+  - Neighbours at b79fb541 pass: `test_a_retried_plain_note_keeps_each_item_it_decided`, `test_a_plain_hold_asks_each_taken_over_worker_to_stop`, `test_a_delayed_plain_hold_is_hidden_only_on_items_a_later_plain_note_decided`, `test_a_takeover_stopped_before_its_hold_lands_keeps_the_owner`, `test_only_a_deciding_plain_note_hides_a_delayed_plain_hold`, `test_duplicate_hold_after_resume_changes_nothing`.
+  - `shellcheck --external-sources` on the script and test file: clean. `bin/fm-doc-audience-check.sh`: clean apart from `PROGRESS.md` being unclassified (the build notes, not a maintained surface).
+- Tried and changed: the first test read `state/holds.json` right after the stopped takeover without a refresh (the stopped note never refreshes it), so it saw the check's old reason; the test now refreshes first. One combined test hid B's result behind A's failure, so each case became its own test.
+- Records: none added or changed; the retry only adds the item to its own `decided=` list.
+
 ## Before the pull request
 
 - Merge main only if the pull request would conflict with it, and then before the full runs.
@@ -115,7 +130,8 @@ Risk: data (a wrong re-hold or a skipped Hold changes who holds work)
 ## Sessions
 
 - Session 1 (plan, claude-opus-5-5): checked the spec copy against its signed hash; read the ruling, the failed check and the plain Hold loop; rewrote these notes for this build and planned item 5.
+- Session 2 (build item 5, claude-opus-5-5): built and proved item 5 (see "Item 5 as built").
 
 ## Last good commit
 
-6b7e7eda (PR 130's head; items 1 to 4).
+b79fb541 (item 5; items 1 to 4 from 6b7e7eda). Next: the Definition of done (full runs of the three hold test files at the final head, then the pull request).
