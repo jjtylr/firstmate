@@ -26,6 +26,9 @@ rr_test_key() {  # <pr-number> <head> [repo] [kind]
   printf '%s\0%s\0%s\0%s' "${3:-$RR_REPO}" "$1" "$2" "${4:-$RR_KIND}" | shasum -a 256 | cut -c1-16
 }
 
+# rr_in_repo <repo> <command...>: run a fixture helper for another repository.
+rr_in_repo() { local RR_REPO=$1; shift; "$@"; }
+
 # The fake forge's name for RR_REPO's owner and name: acme_widgets.
 rr_slug() { local r=${RR_REPO#*/}; printf '%s\n' "${r//\//_}"; }
 # The fake forge's file for pull request <n> of RR_REPO.

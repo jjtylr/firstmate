@@ -364,7 +364,8 @@ test_item1_one_record_per_tuple() {
   { printf 'deliver on\n'; rr_route_line
     printf 'route requester=req reviewer=rev repo=github.com/acme/gadgets review=%s guard=%s login=%s\n' "$RR_KIND" "$RR_GUARD" "$RR_LOGIN"
   } > "$MAIN/config/review-route"
-  ( RR_REPO=github.com/acme/gadgets; rr_protect; rr_task g1 7 "$H1" )
+  rr_in_repo github.com/acme/gadgets rr_protect
+  rr_in_repo github.com/acme/gadgets rr_task g1 7 "$H1"
   kg=$(rr_test_key 7 "$H1" github.com/acme/gadgets)
   rr_scan
   rr_scan
@@ -403,6 +404,7 @@ test_item1_one_readiness_on_every_path() {
   # A restart between the write and the send: the next poll sends it.
   rr_world poll-restart
   rr_task t1 7 "$H1"
+  # shellcheck disable=SC2016 # expanded by the script it writes
   printf '#!/usr/bin/env bash\nkill -KILL "$(cat "$FM_RR_TEST_PIDFILE")"\nexit 1\n' > "$W/send-kill.sh"
   chmod +x "$W/send-kill.sh"
   # shellcheck disable=SC2016 # expanded by the inner shell
@@ -443,11 +445,13 @@ test_item1_refused_outside_route_or_need() {
   rr_pr 31 "$H1" fm/o1
   k_mate=$(rr_test_key 31 "$H1")
   # A requesting-mate task in a repository the file does not name.
-  ( RR_REPO=github.com/acme/gizmos; rr_protect; rr_task z1 32 "$H1" )
+  rr_in_repo github.com/acme/gizmos rr_protect
+  rr_in_repo github.com/acme/gizmos rr_task z1 32 "$H1"
   k_repo=$(rr_test_key 32 "$H1" github.com/acme/gizmos)
   # A requesting-mate task in a routed repository whose base branch does not
   # require the guard.
-  ( RR_REPO=github.com/acme/gadgets; rr_protect build; rr_task n1 33 "$H2" "working [at=1700000100]: this needs the required review, please review" )
+  rr_in_repo github.com/acme/gadgets rr_protect build
+  rr_in_repo github.com/acme/gadgets rr_task n1 33 "$H2" "working [at=1700000100]: this needs the required review, please review"
   k_need=$(rr_test_key 33 "$H2" github.com/acme/gadgets)
   # The control: a ready task inside the route that needs the review.
   rr_task c1 34 "$H2"
