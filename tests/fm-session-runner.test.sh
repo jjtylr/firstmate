@@ -2931,8 +2931,9 @@ test_light_critical_fix_is_checked_after_round_one() {
   local findings=$TMP_ROOT/findings.md out pass=$'R1.1: FIXED\nVERDICT: pass'
   export FM_TEST_WORKTREE=$WORKTREE
   round_one_done
-  # Take the finished build back to before its round one, at the light level.
-  rm -f "$DATA/w1/review-1.md"
+  # Take the finished build back to before its round one, at the light level
+  # (its checklist and round record both go).
+  rm -f "$DATA/w1/review-1.md" "$DATA/w1/round-1"
   fm_session_runner_set "$STATE" w1 round=0 phase=build
   printf 'spec=acme/widgets#42\n' >> "$STATE/w1.meta"
   jq -n '{v: 1, order: {}, moves: [{id: "l", kind: "level", spec: "acme/widgets#42", project: "acme/widgets", state: "received", seq: 1, value: "light"}]}' > "$STATE/moves.json"

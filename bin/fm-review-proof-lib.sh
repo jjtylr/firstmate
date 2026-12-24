@@ -261,12 +261,14 @@ _fm_rp_hold_drop() {  # <file> <token>
   for t in $tokens; do [ "$t" = "$2" ] || left="$left${left:+ }$t"; done
   if [ -n "$left" ]; then
     _fm_rp_kv_write "$file" "hold=$left"
+  elif ! grep -v -e '^hold=' -e '^held_[a-z]*=' -e '^required=' -e '^state=' -e '^reason=' "$file" | grep -qv '=$' \
+    && [ -z "$(_fm_rp_kv "$file" held_required)$(_fm_rp_kv "$file" held_state)$(_fm_rp_kv "$file" held_reason)" ]; then
+    # A record the hold created, with nothing of its own, goes again, in one
+    # write: the version before reads that file as round two's check.
+    rm -f "$file"
   else
     _fm_rp_kv_write "$file" "required=$(_fm_rp_kv "$file" held_required)" "state=$(_fm_rp_kv "$file" held_state)" \
-      "reason=$(_fm_rp_kv "$file" held_reason)" '!hold' '!held_required' '!held_state' '!held_reason' || return 1
-    # A record the hold created, with nothing of its own, goes again: the
-    # version before reads that file as round two's check.
-    grep -qv '=$' "$file" 2>/dev/null || rm -f "$file"
+      "reason=$(_fm_rp_kv "$file" held_reason)" '!hold' '!held_required' '!held_state' '!held_reason'
   fi
 }
 
