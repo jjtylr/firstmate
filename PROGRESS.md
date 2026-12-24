@@ -153,7 +153,7 @@ Merge main into the branch; at the final head run once each the test files this 
 ## Done when
 
 - [x] 1. One room sample per Mac
-- [ ] 2. Start each queued build once when room opens
+- [x] 2. Start each queued build once when room opens
 - [ ] 3. Replay the local path, the flake, mixed versions
 
 ## Sessions
@@ -168,4 +168,22 @@ Merge main into the branch; at the final head run once each the test files this 
   What went wrong on the way: the first integration and review-turn runs refused because the offload copy has no Git history, which the spawn's publishing check needs; the job now makes its copy a Git repository first. One integration run failed its burst case on the test Mac's own memory-pressure warning (unfaked host reading, code unchanged from main); rerun when quiet, it passed.
   Note for the PR: `bin/fm-doc-audience-check.sh` reports `PROGRESS.md` as unclassified; decide before the PR whether the notes file leaves the branch or is classified.
 
-Last good commit: the item 1 commit (see `git log`).
+- Session 3 (build item 2, claude-opus-5-5): confirmed the spec body still matches its signed checksum.
+  Copied `bin/fm-start-queue.sh` and `tests/fm-start-queue.test.sh` from d84b869b, and the "Start queue" section of docs/configuration.md with its "Lane capacity" and "Project capacity" cross-references, minus every reservation sentence (the `choice` reason and "a tracking home's release choices" are gone).
+  Re-created by hand, with no reservation hunk: the `bin/fm-spawn.sh` hooks (`SPAWN_ARGV`, the claim guard before the task-set lock, `spawn_queue_wait` beside the project, lane-lock, review-turn and lane-gate deferrals with the lane gate's words split into full, unknown and lanes, `room-at`, the `ahead` recheck, the worker-choice check after the fresh spec copy, `stage` before provisioning, `started` after a hand-run success) and the one `start_queue_tick_detached` hook in `bin/fm-watch.sh`.
+  New beyond PR 133, each for a table row it did not probe:
+  - Damaged entry: `entry_damage` in the queue names why an entry cannot be used (empty, `null`, truncated, no `v=1`, task not its file name, unknown state, argv not a non-empty list of strings, a timing field not a number). Such an entry is never started, claimed, settled, ordered or counted by `ahead` or another home's yield, never written over by a later refusal, and reported once per distinct content (`state/start-queue/.told/`).
+  - Repeated receipt: `note` finds or creates the entry under the home's queue lock `state/start-queue/.lock`; an entry that cannot be read refuses (only a truly absent file is "no entry"); an entry settled as "start uncertain" refuses, and a hand dispatch of that task refuses with exit 1 until firstmate drops the entry.
+  - Spec read: a queued start reads the spec once, bounded at 20 s (`FM_START_QUEUE_SPEC_READ_SECS`, one try, no retry window), under the lane admission lock; a read that blocks, fails, comes back empty or lacks the `build` label exits 75 with reason kind `spec`, which releases the lock at once; the entry waits 300 s (that entry only) and each distinct reason is told once. Under a claim the spawn writes no needs-decision status line for these stops, so the owning mate hears once, from the queue.
+  - Held admission lock: a queued start waits at most 30 s for the lane admission lock (`FM_LANE_ADMISSION_WAIT_SECS`, set by the run; a hand start keeps 120 s) and a timeout queues it as `lock`.
+  - Models line missing: fails with "the spec's Models line is missing or cannot be read", no fallback. `Models: firstmate` leaves the recorded dispatch choice standing.
+  Decisions and reasons:
+  - The find-or-create lock is the home's own queue lock, not the lane admission lock: one of the deferrals the queue records is "the lane admission lock stayed held", so a note that needed that lock could not record exactly that case. Where the spawn holds the admission lock (the lane-gate deferral) the note runs under both.
+  - "The body hash no longer the signed one": firstmate's launch path has no signed-body check (the builder checks the hash its brief names as its own first step, and a first launch clears the copy baseline, so spec-shape and spec-items never stop one). Adding a hash check at launch would be new release power, which the spec leaves out, so it is not probed here; the PR says so. The label-removed probe is the read that says no.
+  - A Bridge model move is read with `fm-moves.sh setting <spec> model` (read only), because main's `fm-moves.sh launch` echoes the model it was given, so its output cannot tell a move from the dispatch.
+  - The queue's lock-word list stays as PR 133 had it (item 3 reproduces the flake on this code before it changes).
+  Tests first: at item 1's code, 27 of the 28 cases failed for their named reason (nothing is queued); `test_racing_starters_start_it_once` passed, because a plain hand spawn starts once with no queue (log: task folder `proof-item2/before-item1-code.log`).
+  On the new code, on the test Mac: the whole file ran 25 cases green in 470 s and stopped at one wrong assertion in the new damaged-entry case (a truncated entry keeps its `v=1` line, so its reason is the missing state); the test was corrected, not the code, and the three new cases then passed (101 s; the hung read gave the waiting hand start in another home the lock after 27 s). Side files, once each on the test Mac: `tests/fm-project-capacity.test.sh` passed (27 cases, 174 s), `tests/fm-capacity.test.sh` passed (28, 76 s), `tests/fm-review-turns.test.sh` passed (21, 563 s). Shellcheck is clean on `bin/fm-start-queue.sh`, its test, `bin/fm-spawn.sh` and `bin/fm-watch.sh` after one `A && B || C` in the queue's ordering was rewritten as an `if` (same behaviour).
+  What went wrong on the way: the test Mac refused jobs for memory pressure for several minutes at a time; each job was retried until it was accepted.
+
+Last good commit: the item 2 commit (see `git log`).

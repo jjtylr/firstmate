@@ -1917,8 +1917,42 @@ Auto mode needs `jq`, and it never reaches the network.
 While the file exists, the watcher runs `bin/fm-capacity.sh --publish` detached at most every 30 seconds, writing this home's lane facts to `state/lane-capacity.json`: its lanes, its cap and limits, its machine's pressure and boots, its watcher's freshness, and its own admission verdict.
 Publishing is best-effort and never changes what the watcher does.
 `bin/fm-capacity.sh --admit` checks the same verdict: it exits 0 when the verdict admits or the file is absent, and reports the reasons on stderr with exit 75 when it does not.
-Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
+Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued for the [start queue](#start-queue), and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
+
+## Start queue
+
+A fresh ship or scout that `bin/fm-spawn.sh` defers for capacity is no longer left for someone to remember: the spawn keeps one entry for it in `state/start-queue/`, and the home's watcher starts it once when there is something new to judge, with no model turn.
+Capacity here means the Mac's room (`min-cpu-idle`, `min-mem-free`, `max-load1` from [Lane capacity](#lane-capacity-configlane-capacity)), an unknown room reading, the home's lanes and the other independent lane checks, a project's [capacity](#project-capacity-configproject-capacity), the machine's lane admission lock, and a [review turn](#review-turns-configreview-turns).
+Only work that already passed its brief and dispatch record checks, and whose backlog item exists and is dispatchable (not held or blocked), is queued, under the arguments firstmate gave the spawn, so the queue adds no work and no authority.
+The deferral says whether the entry was recorded; a queue that cannot be written is reported, with the advice to dispatch the task again.
+
+The watcher tries at most one entry per pass, and only when its wait may have cleared: a room or unknown wait on a root room sample newer than the one it was last tried on, so a full Mac costs one try per sample and never loops; a lanes, project, lock, or turn wait after 30 seconds; a spec wait after five minutes.
+The machine's room sampler rings the watcher of every home holding an entry, so a fresh sample with room starts the next entry within seconds.
+Open Sooner moves go first, then the oldest refusal, and a room wait yields to an older one queued in another local home whose watcher is alive, unless that one is held or blocked or was already tried on the same sample.
+A queued review that holds the live [review turn](#review-turns-configreview-turns) is tried first and yields to none, so it starts inside its turn.
+A held or blocked backlog item is skipped and its entry says so; it starts once that clears.
+A room sample dated in the future is never taken as the time an entry was last tried, so a corrected sample is judged as soon as it exists.
+Each start runs apart from the watcher's pass, so a slow or stuck start never holds the home's other entries.
+
+The start is the same `bin/fm-spawn.sh`, which checks room, the task's authorization, holds, priority (whether another entry should now go first), and review turns again under its own locks, and records the worker choice as any launch does.
+For a spec build it resolves that choice from the spec's `Models:` line read fresh at that start: the planning model and effort for the first session of a session-by-session build, otherwise the builder's, on the recorded harness when this home's dispatch rules run that model there, and says so.
+A Bridge model move, a recorded `--dispatch-override` reason, and `Models: firstmate` (the home's dispatch rules decide) stand; a model the dispatch rules do not run on that harness, or a `Models:` line that is missing or cannot be read, fails the entry, naming that fact, instead of starting on another model or effort.
+A hold placed while the start waited for its locks sends the entry back to wait, skipped, rather than failing it.
+A queued start waits at most 30 seconds for the machine's lane admission lock, and a held lock, like the project's worktree-pool lock held by another spawn, sends the entry back to wait rather than failing it.
+It reads a spec build's spec once, under that lock, bounded at 20 seconds rather than the 180 seconds a start by hand waits; a read from an earlier pass never counts.
+A read that blocks past its bound, fails, or comes back empty, and a read that says no because the issue lost its `build` label, start nothing: the lock is released at once, the entry waits with the exact reason, firstmate hears each distinct reason once, and the entry alone waits five minutes before its next read while other entries keep their turn.
+
+Exactly one start comes of an entry: the queue claims it before the spawn runs (the claim names the queue's run and the spawn as soon as each exists), a hand-run spawn of the same task meanwhile defers, as it does while a cut-off claim waits to be settled, a hand-run spawn that starts the task clears its entry, and a task that already has its record is never queued again.
+The same release reaching the home twice, as a repeated dispatch or a note replayed after a restart, finds the one entry for the task and changes only its reason: the entry is found or created under the home's queue lock, it never carries an account or model choice (the start resolves that from the current moves), and a receipt after the task started, after it was held, or after its start was settled as uncertain creates no entry and starts nothing.
+The spawn notes in the claim, before it creates any endpoint, local copy, or record, that it has begun creating them.
+After a crash or restart, an entry left mid-start (or a claim left by a pass that died before it recorded the start) is settled before any retry: a task record made after the claim whose backlog item is In flight means it started; no newer record, nothing begun, and a still-queued backlog item means nothing was made, so it waits again; anything else, a record the spawn published but never committed or a start cut off after it began creating its endpoint, fails as "start uncertain" with what was found and is never retried blind.
+An entry that cannot be used (empty, `null`, truncated, or with a field that cannot be read) is never started, never written over by a later refusal, and never counted ahead of another entry; firstmate hears of it once, as `check: queued-start <task> unreadable: <why>`, and drops it after checking.
+A start sends firstmate one `check: queued-start <task> started` notification to confirm the worker; a failure sends one `check: queued-start <task> failed: <fact>` notification and stays in the queue until firstmate drops it or starts the task by hand.
+`bin/fm-start-queue.sh list` shows each entry's reason, its tries, the seconds it waited on a full Mac, on an unknown reading, and on everything else, when it was first refused for a full Mac, and the sample its start judged under the lock; a started entry is kept in `state/start-queue/done/` for seven days.
+The queue replaces local retry scripts that dispatched a refused task again: remove such a script once the home runs this version.
+One left running starts nothing twice, but its spawns hold the project's worktree-pool lock, and a waiting review whose start meets that lock inside its review turn loses the turn.
+`bin/fm-start-queue.sh --help` owns the record and the commands.
 
 ## Review turns (config/review-turns)
 
@@ -3513,7 +3547,7 @@ A name that is `#`, or that begins with `#` and a space, cannot be declared, bec
 A place is held by every ship or scout on that project in the root home or any local secondmate home registered under it, including one working in a separate clone of the same origin, until its ready PR is recorded or it is cleaned up; a local-only ship or a scout holds its place until cleanup.
 The declaration is matched by the spawning clone's directory name, so clones of the same origin share the cap only when they use that same directory name.
 A clone of that origin under a different directory name finds no declaration and is not capped, though its workers are still counted as holders for a same-origin clone that is capped.
-When every place is held, `bin/fm-spawn.sh` launches nothing, creates no record, leaves the backlog item queued, prints one `deferred:` line naming the holders, and exits 75, so Firstmate dispatches the item again once a place frees.
+When every place is held, `bin/fm-spawn.sh` launches nothing, creates no record, leaves the backlog item queued, prints one `deferred:` line naming the holders, and exits 75; the [start queue](#start-queue) starts it once a place frees.
 A malformed or unreadable file refuses every fresh ship or scout spawn until it is fixed, rather than guessing the intended limit, and so does a local home's state directory or task record that cannot be read while counting a capped project's holders.
 Firstmate cannot see which part of a worker's life uses the resource, so the number bounds whole workers from launch to handoff, and the tightest resource every worker needs should decide it.
 [`bin/fm-project-capacity-lib.sh`](../bin/fm-project-capacity-lib.sh) owns the file format, what holds a place, and why concurrent spawns cannot both take the last one.
