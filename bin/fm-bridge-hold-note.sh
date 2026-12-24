@@ -85,8 +85,10 @@
 # then its steps are kept in state/bridge-hold-applied/partial (see PARTIAL
 # below): the retry counts every item it already decided and never releases
 # a hold placed on it since (a plain Resume's release mark, see mark_release,
-# tells its own stopped release from a hold placed in the same second), and a
-# delayed older note reads those steps as it reads applied records. A hold on a spec whose task has a running worker
+# tells its own stopped release from a hold placed in the same second), a
+# plain Hold's retry holds again, with the person's reason, each item it tried
+# and now finds free unless a later applied plain note decided that item, and
+# a delayed older note reads those steps as it reads applied records. A hold on a spec whose task has a running worker
 # (each item a plain Hold holds or takes over, and each an automatic Hold
 # holds) also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
 # turns into `bin/fm-control.sh <id> exit` once the worker's turn has ended; a
@@ -604,16 +606,22 @@ case "$verb" in
         if is_hidden "$id"; then continue; fi
         open=1
         # This note stopped after trying the item: a hold on it that is no
-        # automatic check's is this note's own (or one that replaced it).
-        if step_tried "$id" >/dev/null && held_or_fail "$id"; then
-          rc=0; auto_owned "$id" || rc=$?
-          case "$rc" in
-            0) ;;
-            1) step_add "decided=$id"; decided=${decided:+$decided,}$id; mark_hold_stop "$id"; continue ;;
-            *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
-          esac
+        # automatic check's is this note's own (or one that replaced it), and
+        # a free item is held again, since this Hold is the newest word on it
+        # whether or not its takeover landed before the release.
+        tried=0
+        if step_tried "$id" >/dev/null; then
+          tried=1
+          if held_or_fail "$id"; then
+            rc=0; auto_owned "$id" || rc=$?
+            case "$rc" in
+              0) ;;
+              1) step_add "decided=$id"; decided=${decided:+$decided,}$id; mark_hold_stop "$id"; continue ;;
+              *) echo "fm-bridge-hold-note: could not read the hold on $id" >&2; exit 1 ;;
+            esac
+          fi
         fi
-        if [ "$id" != "$first_id" ]; then
+        if [ "$tried" -eq 0 ] && [ "$id" != "$first_id" ]; then
           rc=0; auto_owned "$id" || rc=$?
           case "$rc" in
             0) ;;
