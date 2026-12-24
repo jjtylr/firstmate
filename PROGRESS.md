@@ -5,7 +5,7 @@ Branch: `fm/ripplez-1249-write-once`, cut fresh from origin/main at 4a798185.
 Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1249`.
 Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1249-write-once/`, never into the worktree.
 Build shape: session by session.
-Sessions 1 and 2 planned; session 3 built item 1.
+Sessions 1 and 2 planned; session 3 built item 1; session 4 built item 2.
 Each later session builds the one item firstmate's note names (see "Session order").
 Source material only, none of it counted as checked: https://github.com/jjtylr/firstmate/pull/125, https://github.com/jjtylr/firstmate/pull/129 and https://github.com/jjtylr/firstmate/pull/135 (fetched locally as `origin/pr125`, `origin/pr129`, `origin/pr135`).
 Nothing is pushed to those branches.
@@ -13,7 +13,7 @@ Nothing is pushed to those branches.
 ## Done when
 
 - [x] 1. Link each review and fix check
-- [ ] 2. One list, one check of the corrections, proven escalation
+- [x] 2. One list, one check of the corrections, proven escalation
 - [ ] 3. Fixed, Accepted or Blocked at the merge check
 - [ ] 4. One round record per handover
 - [ ] 5. Every link is checked, not one
@@ -21,7 +21,7 @@ Nothing is pushed to those branches.
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
 The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
-Last good commit: 3c178d22 (item 1).
+Last good commit: 6e28d08d (item 2); item 1 at 3c178d22.
 
 ## What exists today (main at 4a798185, traced in session 1)
 
@@ -318,6 +318,37 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
   No code changed.
 - Session 3 (item 1, claude-opus-5-5): built item 1; its three tests pass at 3c178d22 and each fails at main 4a798185 on its first link assertion (logs `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s3-main-vs-head.log` and `s3-final.log`).
   `tests/fm-fleet-ledger.test.sh` passes whole with the change (`s3-ledger.log`); shellcheck is clean on every changed file.
+
+- Session 4 (item 2, claude-opus-5-5): built item 2; its five tests pass at 6e28d08d and each fails at main 4a798185 (logs `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s4-run1.log`, `s4-run2.log`, `s4-regress.log`, `s4-sr.log`).
+  Item 1's three tests, `tests/fm-pr-merge.test.sh`'s three fix-check cases, `tests/fm-review-level.test.sh` whole, and `tests/fm-session-runner.test.sh`'s review and fix-check cases pass with the change.
+  Shellcheck is clean on every changed bin file but for two SC2034 warnings in `bin/fm-pr-merge.sh` (`MERGE_TRUST_SETTING`), which main has too.
+
+## Item 2 as built (session 4)
+
+What it does:
+- One consolidated list (`bin/fm-session-runner.sh review ... --review <attempt>`, repeatable): when any review is named, every review of the round linked and not yet handed over must be (`fm_review_round_named` in `bin/fm-review-proof-lib.sh`), so their findings, in one file, become one checklist; naming only some, a review already handed over, a review of a round already handed over, or one that is not a proven review that ran is refused before any finding is handed over.
+  Without `--review`, every open review of the round is handed over together, as item 1 did.
+- The builder of a build not run session by session gets the round's checklist once, as one message in its own instruction inbox (`fm_task_inbox_write_idempotent`, so the same list again lands on the record already there); a failed write wakes firstmate to send it.
+- A partial critical stays critical: the handover reads leading labels in any order and case (`partial: critical:`, `[partial] [critical]`, `Partial: CRITICAL:`), and writes both as `critical: partial:`, which both versions' `fm_fix_check_findings` see; in round one a `partial:` label stays text.
+- One check of the corrections per head (`bin/fm-fix-check-lib.sh` "NEW SCOPE", "WIDENING FOR A REVIEW", "ONE CHECK PER HEAD"):
+  - a review of the pull request that ran and is not handed over (`fm_review_links_unhanded`) makes the check an error asking for its handover;
+  - when the findings name files the corrections change, the other changed files are new scope, listed in the prompt, and the answer must carry `SCOPE: clear` or `SCOPE: problem - <why>` (a problem fails, as `F<round>.0`);
+  - each answer's exit is written beside it (`<n>.rc`); a check of the same round, head and reviewer that a cut stopped after its answer is taken up, never asked again, with or without its findings record, unless a ruling granted another check after it (`ruled_after=`).
+- Two failed checks (`"TWO FAILURES"`): the second publishes `escalation-<round>-<fails>` (full head, every outstanding finding with its text's sha256, the question's id and text) before the stop, stops with no automatic retry, and asks `architect-<repo>` with `<board> ask --from <climb-board-as> --id fixcheck-<task>-r<round>-<fails>`; only a send the Bridge took publishes `asked-<round>-<fails>` (the Bridge's reply and the first number in it as the question); a failed or impossible send wakes firstmate with the whole text, and each later `fix-check` of the stopped build sends it again with the same id until `asked-*` exists, then never again.
+  The `fix-check` refusal and `bin/fm-pr-merge.sh`'s refusal (also under a hold, via `held_state=stopped`) name the escalation and whether it was delivered.
+- Preserved: a stopped check refuses another round, a later review and go-on; a reviewer on the builder's own profile is an error; light keeps one round (`tests/fm-review-level.test.sh`).
+
+Decisions and reasons:
+- The escalation uses `ask`, not the old `tell`, because only `ask` returns a question the Bridge holds, which is what proves delivery; a home with no roster id cannot prove it, so firstmate is woken with the text.
+- The escalation is published before the stop, so a cut after it leaves a stopped build whose escalation the next `fix-check` sends; a cut before it leaves the claim, which the next check takes up from the recorded answer.
+- New scope is asked only when the findings name a changed file: otherwise every changed file is the correction itself and there is nothing to tell apart (and the existing checks' answers stay valid).
+- The widened check refuses instead of judging the later review's findings itself, because only the handover turns a review into findings the builder fixes.
+- `test_one_list_per_round`'s "through a rerun" is shown as a refused handover sending nothing and a second naming of a handed-over review sending nothing more; a rerun after a cut mid-handover belongs to item 4 (the round record), since main counts the round from its checklist files.
+- `test_stops_levels_and_gates_kept` checks preserved behaviour, so parts of it hold at main too; at main it fails on the missing link library.
+- `tests/fm-session-runner.test.sh` test_ledger_follows_a_one_conversation_spec_build's refusal words are updated to item 1's wording, which item 1 changed without updating that assertion.
+
+Records and the version before:
+- `escalation-*`, `asked-*` and `fix-check/<n>.rc` are files main never opens; `ruled_after=` is a new key main's `sed -n s/^key=//p` readers ignore and its `_fm_sr_kv_write` keeps; the inbox message is an ordinary steering record; `review-<n>.md` keeps main's format (`critical: partial:` is a critical line to main).
 
 ## Item 1 as built (session 3)
 
