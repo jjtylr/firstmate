@@ -220,7 +220,14 @@ No existing record's format changes.
 
 - [x] 1. Find or create one durable request
 - [x] 2. Claim, start, verdict and shared view
-- [ ] 3. Replay, figures, off switch and rollback
+- [x] 3. Replay, figures, off switch and rollback
+
+## Quick-check gaps
+
+- [x] G1. `test_item1_frozen_commit_requested`: the requesting mate's build goes from no pull request, to an open pull request with no frozen head, to a frozen head whose own checks still run, and each stage makes no request and cannot be claimed; once its checks finish and it reports the frozen commit ready, one request for the phone-review kind goes through main into the reviewing mate's inbox, naming both mates, the task, the head and its proof.
+- [x] G2. `test_item1_one_record_per_tuple`: counts the durable request records for each repository, pull request, full commit and review kind after concurrent and repeated passes (one each), and shows that the same pull request number and commit in another repository, and a changed review kind, each give a distinct key with one record of its own.
+- [x] G3. `test_item1_one_readiness_on_every_path`: the real `bin/fm-watch.sh` check sweep sends a request no wake or notice named; after a pass killed between writing and sending, the first real poll sends it; and a hold is refused with the same readiness reason by a claim, a reviewer start and the watcher's poll.
+- [x] G4. `test_item1_refused_outside_route_or_need`: a ready-looking task of another registered mate, a requesting-mate task in a repository with no route, and one whose base branch does not require the guard each make no request, and a message naming each as needing review makes it neither claimable nor startable.
 
 ## Notes
 
@@ -258,4 +265,14 @@ No existing record's format changes.
   It needs git history for the spawn's self-repository check, which the test host's copy does not carry, so that job first commits its copy into a throwaway local repository.
   Size: production code is 1,478 lines (`bin/fm-review-request.sh` 1,210, the library 268), 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`; tests and fixtures 1,007.
   This is close to the plan's 1,500-line stop: item 3 adds `report`, so its session must keep `report` small or trim first, and stop with `needs-decision [on=architect]` if production code would pass 1,500.
-- Last good commit: item 2 (this commit).
+- Session 5 (quick-check gaps G1 to G4, then item 3 built, passes):
+  the four gap cases are in `tests/fm-review-request.test.sh` (fixtures gained a second repository, a build-check state, required-check control and one real watcher poll); `tests/fm-review-request-replay.test.sh` replays each failure-case row through the real `bin/fm-send.sh`, the real `claim` and the real `bin/fm-spawn.sh` in the reviewing mate's home (fake terminal, fake forge) and prints each row's elapsed seconds, reviewer starts and final phase; `report` was added to `bin/fm-review-request.sh`; docs name it.
+  All eleven item 3 cases pass on the test host under bash 5.3, as do the four gap cases, and the whole item 1 and 2 file passes again after the receipt fix below.
+  Decisions:
+  - `report` reads the newest ten delivered requests by found time and counts a reviewer start as a launch receipt that recorded its endpoint, one per job, so a duplicate start is a second job launched on one request; the time is from found to the first such start.
+    Reason: receipts are kept after cleanup and carry the admission time, so the figure needs no new record.
+  - The rollback case runs the version before (an extracted copy, `FM_REVIEW_REQUEST_PREV_ROOT`, fetched by the test job from the merge base) against a home holding every record this build writes: its wake drain shows the review-request wake, its inbox reader reads every request and notice, its crew-state reader reads both mates and the reviewer, and no record changes.
+  - Concurrent reviewer starts in one home can be turned away by the spawn's own task-set lock; the replay retries the claimant once and still sees one start and none for the other job.
+  Tried and failed: the first replay of row 4 read an admitted start with no endpoint as ended. The receipt reader split its line on tabs, and `read` merges empty tab-separated fields, so an empty start time shifted every later field; the reader now separates fields with a unit separator, and a dead spawn with no recorded start time reads as unknown rather than starting.
+  Size: production code is 1,500 lines (the command 1,238, the library 262), so `report` fit by sharing one digest helper in the library and tightening the command's header; 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`.
+- Last good commit: item 3 (this commit).
