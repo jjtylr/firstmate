@@ -279,7 +279,10 @@ setup() {
   mkdir -p "$C"
   make_fakes
   fm_git_init_commit "$C/project" >/dev/null
+  # The project's origin is a forge repository, reached through a local copy.
   fm_git_add_origin "$C/project" "$C/acme/tool.git" >/dev/null
+  git -C "$C/project" remote set-url origin https://github.com/acme/tool.git
+  git -C "$C/project" config "url.file://$C/acme/tool.git.insteadOf" https://github.com/acme/tool.git
   make_home "$R"
   make_home "$T"
   printf 'on\n' > "$R/config/review-turns"
@@ -430,6 +433,9 @@ test_the_version_before_reads_the_records_and_versions_mix() {
     git -C "$ROOT" archive "$base" bin | tar -x -C "$old" || fail "could not unpack the version before"
   fi
   [ ! -e "$old/bin/fm-start-queue.sh" ] || fail "the version before already has a start queue: wrong base"
+  # A home's code is a checkout: the spawn's publishing check reads its history.
+  git -C "$old" init -q && git -C "$old" add -A && git -C "$old" -c user.email=t@example.invalid -c user.name=t commit -qm old \
+    || fail "could not make the version before a checkout"
   # Two more builds, queued by this version on a full Mac.
   add_task "$R" q1 ''
   add_task "$R" q2 ''

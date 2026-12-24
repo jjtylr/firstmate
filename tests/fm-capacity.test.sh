@@ -802,7 +802,7 @@ test_room_unknown_readings() {
   unknown "idle=50 secs=60 at=$now mem_free=50 load1=-3 v=2" 'unknown: load invalid'
   # Review round 1, finding 11: any future time, a missing or garbled window,
   # and memory without its measure are invalid, however good the numbers look.
-  unknown "idle=50 secs=60 at=$((now + 3)) mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: room sample invalid'
+  unknown "idle=50 secs=60 at=$(( $(date +%s) + 10 )) mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: room sample invalid'
   unknown "idle=50 at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
   unknown "idle=50 secs=x at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
   unknown "idle=50 secs=0 at=$now mem_free=50 mem_measure=memorystatus load1=1 v=2" 'unknown: sample window invalid'
