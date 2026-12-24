@@ -1620,7 +1620,7 @@ test_an_explicit_account_from_the_first_dispatch_is_never_replayed() {
   tick "$H" w1
   assert_present "$H/state/w1.meta" "it starts: $(field "$H" w1 error)"
   assert_equals "$b" "$(sed -n 's/^account=//p' "$H/state/w1.meta")" "on the account chosen at the start, recorded, not the first dispatch's"
-  assert_equals default "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "and the effort resolved at the start, not replayed"
+  assert_equals low "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "and the effort the dispatch named, kept apart from the account"
   pass "an explicit account from the first dispatch is never replayed: the start resolves and records the current choice"
 }
 
@@ -1822,12 +1822,12 @@ test_the_start_resolves_and_records_the_worker_choice_without_fallback() {
   printf '{"task":"w1","status":"ambiguous"}\n' > "$H/data/w1/dispatch-resolution.json"
   sample "$H" 10
   pane_for w1
-  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-x >/dev/null 2>&1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex >/dev/null 2>&1
   assert_equals queued "$(field "$H" w1 state)" "the task is queued"
   sleep 1; sample "$H" 40
   tick "$H" w1
   assert_equals failed "$(field "$H" w1 state)" "with nothing naming its model it fails rather than falling back"
-  assert_contains "$(field "$H" w1 error)" "is not a clear selection (ambiguous)" "naming the fact"
+  assert_contains "$(field "$H" w1 error)" "is not a clear selection (ambiguous), and the refused dispatch named no model" "naming the fact"
   assert_equals 0 "$(starts)" "and starts nothing"
   # An account list that needs a named account: fails, never replaying the first one.
   make_case choice-account w1
@@ -1964,6 +1964,54 @@ test_a_real_launch_failure_reaches_the_owning_mate_with_its_fact() {
   pass "a real launch failure reaches the owning mate once, with its specific fact"
 }
 
+# Ruling 43640: the entry keeps the refused dispatch's model and effort apart
+# from its arguments, and a start takes, in order, the spec's Models line, a
+# clear dispatch record, then that kept choice; the launch note says which.
+test_the_start_takes_models_line_then_clear_record_then_the_kept_choice() {
+  local out
+  # An "off" record with a hand-picked model: starts once, on that model.
+  make_case kept-off w1
+  printf '{"rules":[],"default":{"harness":"codex","model":"gpt-x"}}\n' > "$H/config/crew-dispatch.json"
+  printf '{"task":"w1","status":"off"}\n' > "$H/data/w1/dispatch-resolution.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-hand --effort low >/dev/null 2>&1
+  assert_equals queued "$(field "$H" w1 state)" "the dispatch is queued"
+  assert_equals gpt-hand "$(field "$H" w1 kept_model)" "its model is kept apart"
+  assert_equals low "$(field "$H" w1 kept_effort)" "with its effort"
+  assert_not_contains "$(field "$H" w1 argv)" "gpt-hand" "and not in the replayed arguments"
+  sleep 1; sample "$H" 40
+  out=$(in_case "$H" env FM_START_QUEUE_SPAWN_SECS=900 "$QUEUE" tick --wait 2>&1)
+  assert_equals gpt-hand "$(sed -n 's/^model=//p' "$H/state/w1.meta")" "an off record starts on the hand-picked model, recorded"
+  assert_equals low "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "at its effort"
+  assert_equals 1 "$(starts)" "once"
+  # A clear record wins over the kept choice.
+  make_case kept-clear w1
+  printf '{"rules":[],"default":{"harness":"codex","model":"gpt-x","effort":"high"}}\n' > "$H/config/crew-dispatch.json"
+  printf '{"task":"w1","status":"clear","profile":{"harness":"codex","model":"gpt-x","effort":"high"}}\n' > "$H/data/w1/dispatch-resolution.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-x --effort high >/dev/null 2>&1
+  sed -i.bak -e 's/^kept_model=.*/kept_model=gpt-other/' -e 's/^kept_effort=.*/kept_effort=low/' "$H/state/start-queue/w1.entry" && rm -f "$H/state/start-queue/w1.entry.bak"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals gpt-x "$(sed -n 's/^model=//p' "$H/state/w1.meta")" "a clear record wins over the kept model"
+  assert_equals high "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "and the kept effort"
+  # A Models line wins over both.
+  plan_case kept-models
+  printf '{"task":"w1","status":"clear","profile":{"harness":"codex","model":"gpt-x","effort":"low"}}\n' > "$H/data/w1/dispatch-resolution.json"
+  printf '{"rules":[],"default":{"harness":"codex","model":"claude-opus-5-5"},"tiers":{"x":{"use":{"harness":"codex","model":"gpt-x"}}}}\n' > "$H/config/crew-dispatch.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-x --effort low >/dev/null 2>&1
+  assert_equals queued "$(field "$H" w1 state)" "the spec build is queued"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals claude-opus-5-5 "$(sed -n 's/^model=//p' "$H/state/w1.meta")" "the Models line wins over the record and the kept choice"
+  assert_equals high "$(sed -n 's/^effort=//p' "$H/state/w1.meta")" "with its effort"
+  pass "a start takes the Models line, then a clear record, then the kept model and effort, and never an account"
+}
+
 fm_test_run \
   test_a_full_mac_leaves_one_entry_and_tries_once_per_sample \
   test_fresh_room_starts_it_once_within_30_seconds \
@@ -2004,4 +2052,5 @@ fm_test_run \
   test_waiting_runs_no_model_and_wakes_nobody \
   test_competing_launch_attempts_and_a_crash_after_spawn_start_it_once \
   test_an_interrupted_start_is_reconciled_before_any_retry \
-  test_a_real_launch_failure_reaches_the_owning_mate_with_its_fact
+  test_a_real_launch_failure_reaches_the_owning_mate_with_its_fact \
+  test_the_start_takes_models_line_then_clear_record_then_the_kept_choice

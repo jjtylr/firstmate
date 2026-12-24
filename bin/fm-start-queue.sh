@@ -16,6 +16,9 @@
 #   v=1 task= home=<physical home> spec=<owner/repo#N or empty>
 #   argv=<the spawn's own arguments, a JSON array, without any --account,
 #   --model or --effort: the start resolves the worker choice afresh>
+#   kept_model= kept_effort= (the refused dispatch's --model and --effort,
+#   which a start uses only when neither the spec's Models line nor a clear
+#   dispatch record names the choice; an account is never kept)
 #   spec_build=<owner/repo#N when the task is a spec build, else empty>
 #   body_sha=<sha256 of the spec's body read by the refused spawn that queued
 #   it, empty when spec_build is>
@@ -77,7 +80,8 @@
 #       brief and dispatch record passed and its backlog item (where the
 #       backlog decides dispatch) proved dispatchable, run once the spawn has
 #       released every lock it held. Creates the entry, with the arguments
-#       minus any --account, --model and --effort. For a spec build
+#       minus any --account, --model and --effort; the model and effort are
+#       kept as kept_model and kept_effort, the account nowhere. For a spec build
 #       (FM_START_QUEUE_SPEC_BUILD names its issue) it first reads the issue
 #       once, bounded at FM_START_QUEUE_SPEC_READ_SECS (20), and keeps the
 #       sha256 of that body as body_sha (CRLF made LF, then UTF-8, as the
@@ -509,6 +513,19 @@ choice_free_argv() {  # <arguments...>
   printf '%s\n' "${out[@]}" | jq -R . | jq -sc .
 }
 
+# The value of --<name> (or --<name>=) among the spawn's arguments, or nothing.
+arg_value() {  # <name> <arguments...>
+  local name=$1 a want=0
+  shift
+  for a in "$@"; do
+    if [ "$want" = 1 ]; then printf '%s' "${a//$'\n'/ }"; return 0; fi
+    case "$a" in
+      "--$name") want=1 ;;
+      "--$name="*) printf '%s' "${a#--"$name"=}"; return 0 ;;
+    esac
+  done
+}
+
 # What a receipt finds for <entry-file>: prints `existing <task> <state>` and
 # succeeds when a live entry (queued, starting, or claimed) takes it in; fails
 # when there is no entry or only one that ended failed and was reported, which
@@ -570,8 +587,8 @@ cmd_note() {
   trap note_unlock EXIT
   if receipt_finds "$f" "$task"; then note_unlock; return 0; fi
   now=$(date +%s)
-  printf 'v=1\ntask=%s\nhome=%s\nspec=%s\nspec_build=%s\nbody_sha=%s\nargv=%s\nstate=queued\nreason_kind=%s\nreason=%s\nfirst_refused_at=%s\nlast_try_at=%s\nlast_sample_at=%s\nsince_at=%s\ntries=1\nblocked_full_s=0\nblocked_unknown_s=0\nblocked_other_s=0\nfirst_full_at=%s\n' \
-    "$task" "$(phys "$FM_HOME")" "$spec" "$build" "$sha" "$argv" "$kind" "${reason//$'\n'/ }" "$now" "$now" "$(sample_at)" "$now" \
+  printf 'v=1\ntask=%s\nhome=%s\nspec=%s\nspec_build=%s\nbody_sha=%s\nargv=%s\nkept_model=%s\nkept_effort=%s\nstate=queued\nreason_kind=%s\nreason=%s\nfirst_refused_at=%s\nlast_try_at=%s\nlast_sample_at=%s\nsince_at=%s\ntries=1\nblocked_full_s=0\nblocked_unknown_s=0\nblocked_other_s=0\nfirst_full_at=%s\n' \
+    "$task" "$(phys "$FM_HOME")" "$spec" "$build" "$sha" "$argv" "$(arg_value model "$@")" "$(arg_value effort "$@")" "$kind" "${reason//$'\n'/ }" "$now" "$now" "$(sample_at)" "$now" \
     "$([ "$kind" = full ] && printf '%s' "$now")" | put "$f" \
     || die "could not write $f"
   told_clear "$task"
@@ -966,6 +983,7 @@ run_start() {  # <entry-file> <sample-at>
   err_file=$(mktemp "${TMPDIR:-/tmp}/fm-start-queue-err.XXXXXX") || { rm -f "$why_file"; return 1; }
   FM_START_QUEUE_CLAIM="$task:$now" FM_START_QUEUE_REASON_FILE=$why_file FM_HOME=$FM_HOME \
     FM_START_QUEUE_SPEC_COPY=$copy FM_START_QUEUE_SPEC_SHA=$sha \
+    FM_START_QUEUE_KEPT_MODEL=$(get "$f" kept_model) FM_START_QUEUE_KEPT_EFFORT=$(get "$f" kept_effort) \
     FM_LANE_ADMISSION_WAIT_SECS=${FM_START_QUEUE_LANE_WAIT_SECS:-30} \
     FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
     fm_run_timed "$SPAWN_SECS" "$SCRIPT_DIR/fm-spawn.sh" "${argv[@]}" </dev/null >/dev/null 2>"$err_file" &
@@ -1002,8 +1020,8 @@ run_start() {  # <entry-file> <sample-at>
       if [ -f "$STATE/$task.meta" ] && [ "$(mtime "$STATE/$task.meta")" -ge "$(get "$f" claim_at)" ]; then
         meta=$(meta_state "$task")
         if [ "$meta" = ok ]; then
-          # Another launch of the task (by hand) got there first: one start.
-          finish_started "$task" "$now"
+          # A start that failed but left its task record is not a start.
+          fail_uncertain "$f" "start uncertain: the start failed ($err) but left a task record" "$(get "$f" claim_at)"
         else
           fail_uncertain "$f" "start uncertain: its task record cannot be read (${meta#damaged }), so it is not proof of a start" "$(get "$f" claim_at)"
         fi

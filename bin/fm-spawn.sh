@@ -348,12 +348,13 @@
 #   begun. Its worker choice is resolved under the task-set lock: a spec
 #   build's Models line (the planning model and effort for a session-by-session
 #   build's first session, else the builder's) when this home's dispatch rules
-#   run that model on the recorded harness, else for `Models: firstmate` or a
-#   task that is not a spec build the dispatch record's clear selection (the
-#   harness default with no dispatch rules); a Bridge model or account move
-#   then applies and the account is chosen as for any launch. A missing or
-#   unreadable Models line, a model the rules do not run there, or a dispatch
-#   record that is not clear fails, naming the fact. Any other spawn of a task
+#   run that model on the recorded harness, else the dispatch record's clear
+#   selection, else the model and effort the refused dispatch named (kept in
+#   the entry; never an account), the launch note saying which; a Bridge model
+#   or account move then applies and the account is chosen as for any launch.
+#   A missing or unreadable Models line, a model the rules do not run there,
+#   or, in a home with dispatch rules, none of the three fails, naming the
+#   fact. Any other spawn of a task
 #   the queue is starting, or whose cut-off start awaits settling, defers with
 #   exit 75; one whose entry is queued answers with its state and defers,
 #   changing nothing; one whose entry cannot be read, or whose queued start was
@@ -3747,13 +3748,15 @@ DISPATCH_RECORD="$DATA/$ID/dispatch-resolution.json"
 # A start the start queue makes resolves its worker choice here, under the
 # task-set lock and from local facts only. The queued arguments carry no
 # model, effort or account, so nothing the first dispatch named is replayed.
-# The choice is the checked spec copy's Models line (the planning model and
-# effort for the first session of a session-by-session build, else the
-# builder's), on the recorded harness when this home's dispatch rules run that
-# model there; for `Models: firstmate`, and for a task that is not a spec
-# build, it is the clear selection firstmate's dispatch recorded, the source a
-# start by hand takes its flags from, or the harness default in a home with no
-# dispatch rules. A Bridge model or account move then applies below as on any
+# The choice is, in order: the checked spec copy's Models line (the planning
+# model and effort for the first session of a session-by-session build, else
+# the builder's), on the recorded harness when this home's dispatch rules run
+# that model there; the clear selection firstmate's dispatch recorded; then the
+# model and effort the refused dispatch named, which the entry keeps
+# (kept_model, kept_effort; never an account). In a home with no dispatch rules
+# a dispatch that named no model runs on the harness default, as it would by
+# hand; with dispatch rules, none of the three fails. The launch note says
+# which one it used. A Bridge model or account move then applies below as on any
 # launch, and the account is chosen as for any launch. Anything that cannot be
 # resolved fails, naming the missing fact, and nothing falls back.
 QUEUE_CHOICE=
@@ -3794,6 +3797,8 @@ if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER
     if [ -n "$QUEUE_WANT_EFFORT" ]; then EFFORT=$QUEUE_WANT_EFFORT; EFFORT_SET=1; fi
     QUEUE_CHOICE="the spec's Models line ($MODEL${EFFORT:+, effort $EFFORT})"
   elif [ -f "$CONFIG/crew-dispatch.json" ]; then
+    queue_kept_model=${FM_START_QUEUE_KEPT_MODEL:-}
+    queue_kept_effort=${FM_START_QUEUE_KEPT_EFFORT:-}
     if [ ! -e "$DISPATCH_RECORD" ]; then
       echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
       exit 1
@@ -3801,17 +3806,30 @@ if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER
     queue_fields=$(jq -r --arg id "$ID" 'select(.task == $id) | .status, (.profile.model // ""), (.profile.effort // "")' \
       "$DISPATCH_RECORD" 2>/dev/null) || queue_fields=
     { read -r queue_status; read -r queue_model; read -r queue_effort; } <<<"$queue_fields" || true
-    if [ "${queue_status:-}" != clear ]; then
-      echo "error: task $ID was not launched: its dispatch record ($DISPATCH_RECORD) is not a clear selection (${queue_status:-missing}) and its spec names no Models line choice, so nothing names its model; dispatch it again with the choice made" >&2
+    if [ "${queue_status:-}" = clear ]; then
+      MODEL=$queue_model
+      EFFORT=$queue_effort
+      QUEUE_CHOICE="the dispatch record's clear selection (${MODEL:-the harness default}${EFFORT:+, effort $EFFORT})"
+    elif [ -n "$queue_kept_model" ]; then
+      MODEL=$queue_kept_model
+      EFFORT=$queue_kept_effort
+      QUEUE_CHOICE="the model and effort the refused dispatch named ($MODEL${EFFORT:+, effort $EFFORT}), its dispatch record being ${queue_status:-unreadable}"
+    else
+      echo "error: task $ID was not launched: its spec names no Models line choice, its dispatch record ($DISPATCH_RECORD) is not a clear selection (${queue_status:-missing}), and the refused dispatch named no model, so nothing names its model; dispatch it again with the choice made" >&2
       exit 1
     fi
-    MODEL=$queue_model
-    EFFORT=$queue_effort
     [ -z "$MODEL" ] || MODEL_SET=1
     [ -z "$EFFORT" ] || EFFORT_SET=1
-    QUEUE_CHOICE="the dispatch record's clear selection (${MODEL:-the harness default}${EFFORT:+, effort $EFFORT})"
+  elif [ -n "${FM_START_QUEUE_KEPT_MODEL:-}" ]; then
+    MODEL=$FM_START_QUEUE_KEPT_MODEL
+    EFFORT=${FM_START_QUEUE_KEPT_EFFORT:-}
+    MODEL_SET=1
+    [ -z "$EFFORT" ] || EFFORT_SET=1
+    QUEUE_CHOICE="the model and effort the refused dispatch named ($MODEL${EFFORT:+, effort $EFFORT})"
   else
-    QUEUE_CHOICE="the harness default, as any launch in a home with no dispatch rules"
+    EFFORT=${FM_START_QUEUE_KEPT_EFFORT:-}
+    [ -z "$EFFORT" ] || EFFORT_SET=1
+    QUEUE_CHOICE="the harness default, as the refused dispatch named no model in a home with no dispatch rules${EFFORT:+, effort $EFFORT as it named}"
   fi
   echo "note: the start queue launches task $ID on $QUEUE_CHOICE" >&2
 fi
