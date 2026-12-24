@@ -5,7 +5,7 @@ Branch: `fm/ripplez-1249-write-once`, cut fresh from origin/main at 4a798185.
 Delivery: direct-PR to jjtylr/firstmate, one PR whose body says `Closes jjtylr/ripplez#1249`.
 Proof and scratch output go to `/Users/josh/code/jeeves/data/ripplez-1249-write-once/`, never into the worktree.
 Build shape: session by session.
-Sessions 1 and 2 planned; session 3 built item 1; session 4 built item 2.
+Sessions 1 and 2 planned; session 3 built item 1; session 4 built item 2; session 5 closed item 1's quick-check gaps and built item 3.
 Each later session builds the one item firstmate's note names (see "Session order").
 Source material only, none of it counted as checked: https://github.com/jjtylr/firstmate/pull/125, https://github.com/jjtylr/firstmate/pull/129 and https://github.com/jjtylr/firstmate/pull/135 (fetched locally as `origin/pr125`, `origin/pr129`, `origin/pr135`).
 Nothing is pushed to those branches.
@@ -14,14 +14,23 @@ Nothing is pushed to those branches.
 
 - [x] 1. Link each review and fix check
 - [x] 2. One list, one check of the corrections, proven escalation
-- [ ] 3. Fixed, Accepted or Blocked at the merge check
+- [x] 3. Fixed, Accepted or Blocked at the merge check
 - [ ] 4. One round record per handover
 - [ ] 5. Every link is checked, not one
 - [ ] 6. Approval terms are never copied
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
 The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
-Last good commit: 6e28d08d (item 2); item 1 at 3c178d22.
+Last good commit: the session 5 commit "Show each finding Fixed, Accepted or Blocked at the merge check" (item 3 and gaps G1-G6); item 2 at 6e28d08d; item 1 at 3c178d22.
+
+## Quick-check gaps
+
+- [x] G1. The fake launcher now copies each link's contents at the moment the reviewer starts (`at-launch.<n>.link-<attempt>`), and `test_review_is_linked_before_it_starts` asserts the builder, spec, PR, full head, round and reviewer from that copy and that the link never changed after; the fake fix-check reviewer copies its check's link when it runs (`at-review.<n>.link-<id>-fc<n>`), and `test_one_started_and_findings_per_attempt` asserts each check's link names the build, spec, PR, full head, round 2 and an independent reviewer (`task-x1-fix-check` on pi, status proven).
+- [x] G2. `test_review_is_linked_before_it_starts` now turns the ledger on and hands the review over in both the with-Spec and without-Spec runs, asserting exactly one `review.started` and one `review.findings` for the attempt, at the linked head.
+- [x] G3. A handover cut right after its findings record (new seam `FM_SR_SEAM_AFTER_FINDINGS_PROOF`) left the attempt with no `review.findings` and its hold in place; the handover now settles every handed-over review at its start and after its own findings (`_fm_sr_review_settle` in `bin/fm-session-runner-lib.sh`: the ledger record once per attempt, the hold lifted), and the test shows one record after the cut and the next handover, which settles twice. Two reviews started for one round get one pair each. The fix-check case is now cut right after its reviewer answered and restarted, with one `review.started` and one `review.findings` per check.
+- [x] G4. Recovery kept the forge's head at handover time, not the head the review was given; `fm_review_recover` now keeps the unlinked record's head (and never recovers one with no head). The test moves the forge's head before recovery and asserts the recovered link, findings and both ledger records name the reviewed head; in the ambiguous case the other candidate's own handover leaves the review unlinked too and its merge is refused naming the attempt.
+- [x] G5. The architect is now asserted told once for ambiguity (each candidate, through two refused merges) and once for findings never handed over (two refused merges, note names the missing findings).
+- [x] G6. An unrelated build in the same home merges while an ambiguous review blocks the two candidates.
 
 ## What exists today (main at 4a798185, traced in session 1)
 
@@ -322,6 +331,40 @@ Each session runs only the tests it changes, on Stojack through `bin/fm-offload.
 - Session 4 (item 2, claude-opus-5-5): built item 2; its five tests pass at 6e28d08d and each fails at main 4a798185 (logs `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s4-run1.log`, `s4-run2.log`, `s4-regress.log`, `s4-sr.log`).
   Item 1's three tests, `tests/fm-pr-merge.test.sh`'s three fix-check cases, `tests/fm-review-level.test.sh` whole, and `tests/fm-session-runner.test.sh`'s review and fix-check cases pass with the change.
   Shellcheck is clean on every changed bin file but for two SC2034 warnings in `bin/fm-pr-merge.sh` (`MERGE_TRUST_SETTING`), which main has too.
+
+- Session 5 (gaps G1-G6 and item 3, claude-opus-5-5): closed item 1's six quick-check gaps (two were real code gaps: a cut handover's findings left unsettled, and recovery taking the wrong head) and built item 3.
+  `tests/fm-review-proof.test.sh` passes whole (9 cases) at the session's head (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s5-final.log`); `test_merge_shows_fixed_accepted_or_blocked` and item 1's three tests fail at main 4a798185 (`s5-main.log`: item 3's first failure there is "a hand reset to state=pass merged").
+  Also passing with the change: `tests/fm-pr-merge.test.sh` fix-check cases and the behind-update head pin, `tests/fm-review-level.test.sh` whole, `tests/fm-bridge-chat.test.sh` whole, and `tests/fm-session-runner.test.sh` review, fix-check, limits-wait and ledger cases in file order (`s5-regress3.log`, `s5-regress4.log`, `s5-sr.log`).
+  Shellcheck is clean on every changed file but for main's own SC2034 in `bin/fm-pr-merge.sh`.
+
+## Item 3 as built (session 5)
+
+What it does:
+- The merge check (`bin/fm-pr-merge.sh`, through `fm_review_merge_gate`) now also prints THE FINDINGS VERDICT (`fm_review_findings_verdict` in `bin/fm-review-proof-lib.sh`): one line per critical finding of the round in force, `<id>\tFixed|Accepted|Blocked\t<why and the proof>`, then `FINDINGS: clear|blocked`; one Blocked refuses, holds the build with `verdict` for the version before, and the fix-check record's own explanation (due, stopped with its escalation, passed at another head) still follows.
+  The gate runs for any build with a review round, review proof, fix-check record or hold.
+- Fixed: a fix check's `findings-<id>-fc<n>` proof, read once, with verdict pass, at the forge's current head, for the round, whose own link is a proven independent fix check of this build and PR at that head, whose `results` judged this finding's text (its sha256 now) FIXED, and whose `ruling_sha256` is the sum of the `fix-ruling` in force now.
+  The fix check records those: `results` ({id, text sha256, FIXED / not fixed / excused, part taken out}) and `ruling_sha256` (`_fm_fc_proof_findings`), and reads the ruling file once (`_fm_fc_ruling` prints its sum first).
+- Accepted: a `ruling-<n>` proof that `bin/fm-session-runner.sh fix-ruling <task-id>` (no file) made from the architect's own answer, still verifying at the merge (`_fm_rp_ruling_verify`): the escalation and its delivery read clean and match the ruling's sums, the question number is the delivered one, the head is the escalation's, the saved `answer-<n>` (the Bridge's bytes, read once) matches its sum, and the answer, judged again (`_fm_rp_answer_judge`), still accepts that finding with the same scope; the finding's text sum is still the one escalated.
+  The four terms are shown from the saved answer each time, never copied into the ruling; one accepted in part is Accepted only once a passing check judged the rest FIXED with that part taken out.
+- `fix-ruling <task-id>` reads question `<n>` of the latest delivered escalation from the Bridge with the new read-only `bin/fm-bridge-chat.py question <n>` (raw response bytes on stdout, refused unless it is that question), saves it write-once as `answer-<n>` (`fm_proof_publish_raw`, `ln`), and publishes `ruling-<n>`; it also writes `data/<id>/fix-ruling` in main's format (five-field `entry=` lines, the reason as written) and grants one more check as any new ruling does (`_fm_fc_rule_store`, split out of `fm_fix_check_rule`).
+- Blocked: everything else, with its reason (no check, a failed check, a pass at another head naming that head, a pass under other rulings or of other text, the record saying pass with no proof, a part excused by a ruling that is not the architect's verified answer, a stop after two failures), and each ruling that does not count is named on the Blocked lines.
+- `bin/fm-session-runner.sh proof <task-id>` prints the links verdict and the findings verdict without changing anything (exit 0 clear, 1 blocked).
+
+Decisions and reasons:
+- The fix check's own findings record is the check proof (`results`, `ruling_sha256` added), not a separate `check-<n>` file as the plan said: it is already written once per attempt, linked and read once at the merge, so a second file would only be a copy.
+- The round in force is the fix-check record's when it says `required=1`, else the latest round a fix check was already linked for: a home with no reviewer deliberately asks for no check (`tests/fm-review-level.test.sh`), so the checklist alone cannot require one, but a record reset by hand after a check started does not take the check away.
+- Only the architect's answer read from the Bridge makes Accepted; the ruling file of #112 still only narrows the check. The architect must be `architect-<repo>` of the spec in firstmate's own task record, the question must have been asked by this home's roster id, name the escalation id, its full head and every outstanding finding, and the reply must be that architect's and answer that question.
+- An answer accepting every finding whole is refused (as #112's file was): it would leave no check to run, and the version before's record could then never clear.
+- Item 6 shares this code: the Bridge read, the byte-for-byte answer, the terms read without trimming and the control-character refusal are built here because Accepted needs them; item 6's own check (the 268 cases, CRLF in every term, byte counts shown) and its eleven row tests stay with item 6.
+- The fix check now sends a second failure's escalation before it writes `state=stopped`, so a reader that waits for the stop finds the delivery, or the wake saying it is not delivered, already done ("the state is written last"); `test_fix_check_ruling` read the wake queue in that gap every time once the check did a little more work.
+- `tests/fixtures/fm-bridge-standin.py` serves `GET /api/mail/questions/<n>` from `question-<n>.json` byte for byte, and no longer looks up the host's full name when it binds (that lookup hung on the test host).
+
+Records and the version before:
+- `answer-*` and `ruling-*` are files main never opens; `results` and `ruling_sha256` are new members of a findings proof main never reads; `data/<id>/fix-ruling` keeps main's format, so main's check reads the excused findings and their reasons from it; no kv record gained a key.
+
+Tried and failed:
+- Requiring a check whenever the last checklist has critical findings: it blocked homes with no reviewer, where main merges by design.
+- Reading a ruling's failure reason from `FM_PROOF_WHY` after `$( )`: the subshell drops it; the reason now comes back as the subshell's output.
 
 ## Item 2 as built (session 4)
 
