@@ -59,6 +59,7 @@ esac
 exit 0
 SH
   printf '#!/usr/bin/env bash\nexit 0\n' > "$sb/treehouse"
+  # shellcheck disable=SC2016 # expanded by the script it writes
   printf '#!/usr/bin/env bash\n[ "${1:-}" = _NPROCESSORS_ONLN ] && { echo 64; exit 0; }\nexit 1\n' > "$sb/getconf"
   chmod +x "$sb"/*
   fm_fake_exit0 "$sb" gh-axi no-mistakes
@@ -96,6 +97,15 @@ rr_refused() {  # <job> <key> [review-of] <label>: the start must not launch
   [ "$rc" != 0 ] || fail "$4: the start of $1 should have been refused"
   [ ! -f "$REV/state/$1.meta" ] || fail "$4: a refused start published a task record"
   printf '%s\n' "$out"
+}
+
+# Request records in main, whatever their state.
+rr_request_count() {
+  local f n=0
+  for f in "$MAIN/state/review-requests"/*; do
+    case "${f##*/}" in *.*|*[!0-9a-f]*) ;; *) [ -f "$f" ] && n=$((n + 1)) ;; esac
+  done
+  printf '%s\n' "$n"
 }
 
 # Reviewer starts of <key>: receipts that recorded an endpoint, one per job.
@@ -417,7 +427,7 @@ test_disable_keeps_requests() {
   k3=$(rr_test_key 9 "$(rr_sha head-three)")
   rr_scan
   rr_scan
-  before=$(ls "$MAIN/state/review-requests" | grep -c '^[0-9a-f]*$')
+  before=$(rr_request_count)
   assert_equals 3 "$before" "switch: off still finds and keeps every request"
   assert_equals 0 "$(rr_inbox_count rev "Review request: $k2")" "switch: off sends nothing"
   rr_pr 9 "$(rr_sha head-three)" fm/t3 CLOSED
@@ -429,7 +439,7 @@ test_disable_keeps_requests() {
   { printf 'deliver on\n'; rr_route_line; } > "$MAIN/config/review-route"
   rr_scan
   rr_scan
-  assert_equals 3 "$(ls "$MAIN/state/review-requests" | grep -c '^[0-9a-f]*$')" "switch: every request is still on record"
+  assert_equals 3 "$(rr_request_count)" "switch: every request is still on record"
   assert_equals 1 "$(rr_inbox_count rev "Review request: $k2")" "switch: on sends the kept, still-ready request once"
   assert_equals 1 "$(rr_inbox_count rev "Review request: $k1")" "switch: on does not resend a delivered request"
   assert_equals 0 "$(rr_inbox_count rev "Review request: $k3")" "switch: an ended request is not sent"
