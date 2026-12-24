@@ -73,6 +73,20 @@
 #       than run unbounded: there is no bash fallback, because a monitor-mode
 #       watchdog cannot replace the caller.
 #
+#       With FM_EXEC_TIMED_FOOTPRINT_KIB set to a positive KiB count, the perl
+#       watchdog also limits memory on macOS: about every quarter second it
+#       adds up the physical footprint (proc_pid_rusage's phys_footprint, the
+#       figure Activity Monitor shows, which counts compressed memory that
+#       resident size hides) of every process in the command's group, and
+#       once that sum is over the limit it says so on stderr, ends the group
+#       with the same TERM-then-KILL escalation, and exits 123. When it
+#       cannot read that footprint - another host, or a process in the group
+#       it may not inspect - it says so, ends the group the same way, and
+#       exits 122 rather than let the command run unmeasured. Both statuses
+#       come only from the watchdog when the variable is set; the variable
+#       is not passed on to the command. The timeout/gtimeout fallback cannot
+#       measure memory, so a set limit with no perl refuses with 127.
+#
 #   fm_timed_out <status>
 #       0 iff <status> is how fm_run_timed or fm_exec_timed reports the bound.
 #
@@ -372,7 +386,7 @@ fm_timed_out() {  # <status>
 # which keeps the bound off perl's platform-dependent syscall-restart signal
 # semantics and off the drift of counting sleep intervals.
 fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
-  local seconds=${1:-} grace=${2:-} value owner timeout_path
+  local seconds=${1:-} grace=${2:-} value owner timeout_path footprint_kib
   for value in "$seconds" "$grace"; do
     case "$value" in
       '' | 0* | *[!0-9]*)
@@ -388,9 +402,18 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
   fi
   owner=${FM_EXEC_TIMED_OWNER_PID:-$$}
   unset FM_EXEC_TIMED_OWNER_PID
+  footprint_kib=${FM_EXEC_TIMED_FOOTPRINT_KIB:-0}
+  unset FM_EXEC_TIMED_FOOTPRINT_KIB
+  case "$footprint_kib" in
+    *[!0-9]* | '')
+      echo "fm_exec_timed: FM_EXEC_TIMED_FOOTPRINT_KIB must be a positive KiB count, got $footprint_kib" >&2
+      exit 125
+      ;;
+  esac
   if command -v perl >/dev/null 2>&1; then
     exec perl -MPOSIX=WNOHANG,setpgid -MTime::HiRes=time -e '
-      my ($bound, $grace, $owner, $shell_parent) = (shift, shift, shift, shift);
+      my ($bound, $grace, $owner, $shell_parent, $footprint_kib) = (shift, shift, shift, shift, shift);
+      $footprint_kib += 0;
       # exec preserves the shell PID, including in Bash 3.2 subshells where
       # BASHPID is unavailable. Keep the pre-exec parent for startup races.
       $owner = $shell_parent if $owner == $$;
@@ -414,16 +437,66 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
       $pid = $child;
       kill $pending, -$pid if $pending;
       my $deadline = time + $bound;
+      my ($memory_end, $footprint_next, $footprint_error) = (0, 0, "");
+      # The physical footprint in KiB summed over the command group, or undef
+      # when it cannot be read. Darwin only: proc_info (syscall 336) lists the
+      # group (call 1, PROC_PGRP_ONLY 2) and reads the rusage_info_v0 of each
+      # member (call 9), whose phys_footprint follows a 16-byte uuid and seven
+      # 64-bit counters. A member that exits between the two calls (ESRCH) no
+      # longer uses memory.
+      sub group_footprint_kib {
+        $footprint_error = "only macOS is supported", return undef unless $^O eq "darwin";
+        my $list = "\0" x 65536;
+        my $bytes = syscall(336, 1, 2, $pid + 0, 0, $list, length($list));
+        if ($bytes < 0) { $footprint_error = "group listing: $!"; return undef }
+        my $total = 0;
+        for my $member (grep { $_ > 0 } unpack("l*", substr($list, 0, $bytes))) {
+          my $usage = "\0" x 256;
+          if (syscall(336, 9, $member + 0, 0, 0, $usage, 0) == 0) {
+            $total += (unpack("x16 Q8", $usage))[7];
+          } elsif (!$!{ESRCH}) {
+            $footprint_error = "process $member: $!";
+            return undef;
+          }
+        }
+        return int($total / 1024);
+      }
       sub finish {
         my $status = shift;
         kill "KILL", -$pid if $kill_at;
         exit 124 if $timed_out;
+        exit $memory_end if $memory_end;
         exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
       }
       while (1) {
         my $done = waitpid $pid, WNOHANG;
         finish($?) if $done == $pid;
         exit 127 if $done == -1;
+        if ($footprint_kib && !$kill_at && time >= $footprint_next) {
+          $footprint_next = time + 0.25;
+          # A member caught mid-exit can refuse one read, so only a refusal
+          # that lasts three reads in a row counts as unreadable.
+          my $used = group_footprint_kib();
+          for (1 .. 2) {
+            last if defined $used;
+            select undef, undef, undef, 0.05;
+            $used = group_footprint_kib();
+          }
+          if (!defined $used) {
+            # A member that is gone already is not a reading failure.
+            $done = waitpid $pid, WNOHANG;
+            finish($?) if $done == $pid;
+            print STDERR "fm_exec_timed: cannot read the memory footprint of $ARGV[0] ($footprint_error); ending it rather than letting it run unmeasured\n";
+            $memory_end = 122;
+          } elsif ($used > $footprint_kib) {
+            print STDERR "fm_exec_timed: $ARGV[0] reached a memory footprint of $used KiB, over its limit of $footprint_kib KiB; ending it\n";
+            $memory_end = 123;
+          }
+          if ($memory_end) {
+            $kill_at = time + $grace;
+            kill "TERM", -$pid;
+          }
+        }
         if ($kill_at) {
           if (time >= $kill_at) {
             kill "KILL", -$pid;
@@ -440,7 +513,10 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
         }
         select undef, undef, undef, 0.05;
       }
-    ' -- "$seconds" "$grace" "$owner" "$PPID" "$@"
+    ' -- "$seconds" "$grace" "$owner" "$PPID" "$footprint_kib" "$@"
+  elif [ "$footprint_kib" -gt 0 ]; then
+    printf 'fm_exec_timed: cannot limit the memory of %s: the footprint watchdog needs perl\n' "${1##*/}" >&2
+    exit 127
   elif fm_external_timeout_path_to timeout_path; then
     exec "$timeout_path" -k "$grace" "$seconds" "$@"
   fi
