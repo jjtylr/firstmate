@@ -23,6 +23,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Running a climb that raises one score round by round, and the judges of a judged one | [Climbs](#climbs-configsession-runner) and its [judge list](#the-judge-list-configclimb-judgesjson) |
 | Disk reclaimed from a finished task's pool slot | [Pool slot reclaim](#pool-slot-reclaim-configreclaim-pool-slots) |
 | A repository's own check run right before each pull request merge | [Merge trust check](#merge-trust-check-configmerge-trust) |
+| Getting a required review from one mate to another without relaying messages | [Review requests](#review-requests-configreview-route) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -1675,6 +1676,27 @@ Shells and history tools that honor ignorespace, such as zsh `HIST_IGNORE_SPACE`
 With the file absent, spawn sends the lines unchanged.
 Spawn reads the flag at each launch, so creating or removing it needs no restart.
 The flag is a home-local preference and is not inherited by secondmate homes.
+
+## Review requests (config/review-route)
+
+The optional local, gitignored `config/review-route` in a main home names, for each repository, the persistent secondmate whose builds need a required review and the secondmate that runs it.
+While the file exists, or while any request it made is still on record, the watcher's check sweep runs `bin/fm-review-request.sh scan`, which finds each pull request that is frozen for the review from durable records and the forge, and keeps one request for it under `state/review-requests/`.
+The command's header and `bin/fm-review-request-lib.sh` own the line format, the readiness facts, the request key, the records and what each failed read does.
+
+Each route is one line naming both mates by their `data/secondmates.md` ids, the repository, the review mark that proves the review, the required check that waits for it, and the forge login that posts the mark:
+
+```text
+route requester=<mate> reviewer=<mate> repo=<host>/<owner>/<name> review=<mark context> guard=<check name> login=<forge login>
+```
+
+A repository has at most one route, and a file that names two for one repository, or holds any line it does not recognise, is refused whole: every open request then ends as "route changed", both mates are told, and nothing new is found until the file is fixed.
+Removing the file does the same, so an open request never outlives its route.
+Only local mates are routed; a mate on another host keeps its existing workflow.
+
+Automatic delivery is off unless the file has the line `deliver on`.
+Turn it on by adding that line, and off by removing it or writing `deliver off`.
+Off still finds, records and ends every request and sends nothing, so turning delivery back on sends each request still waiting, once.
+Each request goes into the reviewing mate's steering inbox in this home, and a resend after a lost receipt lands on the same inbox record.
 
 ## PR health monitor (config/pr-health-monitor)
 

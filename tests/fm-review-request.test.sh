@@ -258,8 +258,8 @@ test_seam_listing_and_cursor() {
   # cursor written, and a cursor naming a task that is gone resumes at the next.
   rr_world cursor
   for t in t1 t2 t3; do rr_task "$t" "${t#t}" "$(rr_sha "$t")"; rr_pr "${t#t}" "$(rr_sha "$t")" "fm/$t" OPEN true; done
-  printf 'req/t15\n' > "$MAIN/state/review-requests/.cursor" 2>/dev/null || {
-    mkdir -p "$MAIN/state/review-requests"; printf 'req/t15\n' > "$MAIN/state/review-requests/.cursor"; }
+  mkdir -p "$MAIN/state/review-requests"
+  printf 'req/t15\n' > "$MAIN/state/review-requests/.cursor"
   rr_reset_forge_calls
   rr_scan FM_REVIEW_REQUEST_TEST_CURSOR_FAIL=1
   first=$(grep '^pr_' "$W/forge/calls" | head -n 1)

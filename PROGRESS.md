@@ -218,7 +218,7 @@ No existing record's format changes.
 
 ## Done when
 
-- [ ] 1. Find or create one durable request
+- [x] 1. Find or create one durable request
 - [ ] 2. Claim, start, verdict and shared view
 - [ ] 3. Replay, figures, off switch and rollback
 
@@ -228,4 +228,15 @@ No existing record's format changes.
 - Overlap with builds running beside this one: `bin/fm-spawn.sh` gets two calls and one sourced library (named in the PR); no change to `bin/fm-pr-merge.sh`, the session runner, the fix check, the alert drain, the outcome store, `bin/fm-bridge-hold-note.sh` or `bin/fm-capacity.sh`; the admission lock is this build's own, not the lane-admission lock.
 - Tests and lint run only on the test host through `bin/fm-offload.sh`, one at a time, when its one-minute load is under 24, with each job printing `BASH_VERSION` first.
 - Session 2 (plan only): the runner did not find the three `Test:` lines because each began `Test (`; rewrote them as `Test:` lines with the same cases, and checked that the runner's own plan reader now finds a test and a risk for items 1, 2 and 3. Nothing built.
-- Last good commit: this plan.
+- Session 3 (item 1 built, passes): `bin/fm-review-request-lib.sh` (route file, key, records, `rr_read`, `rr_gap`), `bin/fm-review-request.sh` (`scan`, a first `show`), one call in `bin/fm-watch.sh`'s check sweep, the docs section "Review requests (config/review-route)" and the `docs/scripts.md` rows; `tests/fm-review-request.test.sh` with `tests/review-request-fixtures.sh`.
+  All eight item 1 cases pass on the test host under bash 5.3.
+  Decisions:
+  - The forge reads reuse firstmate's own merge-path readers: `gh pr view --json ...statusCheckRollup` for the pull request and its checks, `github_read_required_contexts` (branch protection and rulesets) for whether the guard is required, and `github_checks_not_green` for "every other check is green" (`bin/fm-pr-lib.sh` stays their one owner); only the commit statuses read is new, because the rollup does not carry the poster's login that proves the mark.
+  - Every reader runs as a subcommand of the command under `fm_run_timed`, because the timeout mechanism cannot run a shell function.
+  - Each new gap is queued as a `check: review-request:` wake by the scan itself before the gap is written, as `fm-pr-check.sh scan` does, so a gap is never lost when another wake ends the watcher's cycle first.
+  - End notices go only to mates of a request that was delivered; a request found while delivery was off ends quietly but stays on record.
+  - The open requests stop early enough to leave the listing its own limit inside the first half, so blocked open requests cannot take the time discovery needs.
+  Tried and failed: the first run of the withdrawal case showed a stop line ignored, because the status-verb reader was only loaded through another library on some paths; the command now loads `bin/fm-classify-lib.sh` itself.
+  Not yet run against `main` or `dd57eba8`: that three-way run is done once before the pull request, as the plan says.
+  Size so far: 931 lines of production code, 510 of tests and fixtures, 9 in `bin/fm-watch.sh`.
+- Last good commit: item 1 (this commit).
