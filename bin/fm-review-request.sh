@@ -14,7 +14,8 @@
 #
 # scan runs in the main home from bin/fm-watch.sh's check sweep while
 # config/review-route or a request record exists, one at a time, and prints
-# one line per new gap for one `check: review-request:` wake. A pass has FM_REVIEW_REQUEST_SCAN_BUDGET seconds (15, at most
+# one line per new gap for one `check: review-request:` wake. A pass has
+# FM_REVIEW_REQUEST_SCAN_BUDGET seconds (25, at most
 # FM_CHECK_TIMEOUT minus 5): its first half reads the route file, the mate
 # registry, every open request and each requesting mate's task listing (with
 # its own limit inside that half); the second half, plus whatever the first
@@ -58,7 +59,7 @@
 # (bin/fm-review-request-lib.sh). A failed record listing stops the pass.
 #
 # Time: each open request, each request with an owed notice and each
-# discovered task has its own limit (FM_REVIEW_REQUEST_REQUEST_LIMIT, 5) inside
+# discovered task has its own limit (FM_REVIEW_REQUEST_REQUEST_LIMIT, 8) inside
 # the pass, sends included; requests are visited oldest visit first
 # (state/review-requests/.visits), and one that runs out of time waits for the
 # next pass and is reported once.
@@ -341,7 +342,8 @@ flush_notices() {
   for f in "$d"/*.owed; do
     [ -f "$f" ] || continue
     case "$TRIED" in *" $f "*) continue ;; esac
-    [ $((DEADLINE - $(rr_now))) -ge 1 ] || return 1
+    # A send needs room to finish; one cut short waits, uncounted, for the next pass.
+    [ $((DEADLINE - $(rr_now))) -ge 2 ] || return 1
     TRIED="$TRIED$f "
     rr_read NOTICE "$(capped NOTICE 2)" text file "$f"
     [ "$RR_ANSWER" = ok ] || { rr_gap "$1" notice-read "$RR_ANSWER"; return 1; }
@@ -789,7 +791,7 @@ rr_ready() {
 }
 
 # --- the scan ----------------------------------------------------------------
-REQ_LIMIT=$(rr_limit REQUEST 5)
+REQ_LIMIT=$(rr_limit REQUEST 8)
 VISITS='' VISITED=''
 
 # Keys to visit, oldest visit first: every open request and every request
@@ -917,9 +919,9 @@ recheck_open() {  # <key>
 cmd_scan() {
   local start budget cap half lock text key keys i list task cursor tasks t u pos total started phase_end
   start=$(rr_now)
-  budget=$(rr_limit SCAN_BUDGET 15)
+  budget=$(rr_limit SCAN_BUDGET 25)
   [ -n "${FM_REVIEW_REQUEST_SCAN_BUDGET:-}" ] && budget=$FM_REVIEW_REQUEST_SCAN_BUDGET
-  case "$budget" in ''|*[!0-9]*|0) budget=15 ;; esac
+  case "$budget" in ''|*[!0-9]*|0) budget=25 ;; esac
   cap=$(( ${FM_CHECK_TIMEOUT:-30} - 5 ))
   [ "$cap" -ge 2 ] || cap=2
   [ "$budget" -le "$cap" ] || budget=$cap
@@ -1234,7 +1236,7 @@ receipt_add() {  # <receipt> <line>...: rewrite the receipt with lines added
 # the receipt refused (one that cannot be marked stays unknown, so it holds).
 final_head() {  # <pull request> <head>
   local text live
-  rr_read FORGE "$(rr_limit FINAL_HEAD 8)" text pr "$1"
+  rr_read FINAL_HEAD "$(rr_limit FINAL_HEAD 8)" text pr "$1"
   live=
   [ "$RR_ANSWER" != ok ] || live=$(printf '%s' "$text" | jq -r '.headRefOid // ""' 2>/dev/null) || live=
   FINAL_AT=$(rr_utc)
