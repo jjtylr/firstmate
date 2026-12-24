@@ -781,7 +781,7 @@ test_status_is_cached_only_and_shows_the_gate_and_each_account() {
   assert_contains "$out" "account $A: 9% left, resets $LATER, read 10 min ago, can launch" "status shows a measured account's reading and its age"
   assert_contains "$out" "account $B: not measured, read 10 min ago, can launch, error:" "status shows an unmeasured account and its error"
   assert_contains "$out" "account $H/acct/c: 50% left, resets $LATER, read 10 min ago, cannot launch; evidence ineligible" "status shows a signed-out account and its evidence"
-  assert_contains "$out" "rule: standing, line 15%, a low reading holds a start" "status shows the rule in force"
+  assert_contains "$out" "rule: standing, each account's floor, 15% as the fallback, a low reading holds a start" "status shows the rule in force"
   assert_contains "$out" "code: $(git -C "$ROOT" rev-parse --short=12 HEAD)" "status shows the code the last tick ran"
   # A low gate, with an account declared since the last tick.
   new_home status-low
@@ -2151,16 +2151,42 @@ floors_bridge() {
   FB="$dir/state.json"
 }
 
-# floors <revision> <floor of A> <floor of B>: the contract's data for the two accounts.
+# floors <revision> <floor of A> <floor of B>: the contract's data for the two
+# accounts, as the Bridge serves it: firstmate's account id, and the key in the
+# Bridge's own form of the entry, which need not be the home's.
 floors() {
-  jq -cn --arg r "$1" --argjson a "$2" --argjson b "$3" --arg ka "$A" --arg kb "$B" '{revision: $r, accounts: [
-    {id: "a", name: "Main", key: $ka, floor: $a, changed_at: null},
-    {id: "b", name: "Second", key: $kb, floor: $b, changed_at: "2030-01-01T00:00:00.000000Z"}]}'
+  jq -cn --arg r "$1" --argjson a "$2" --argjson b "$3" '{revision: $r, accounts: [
+    {id: "a", name: "Main", key: "/on-the-bridge/a", floor: $a, changed_at: null},
+    {id: "b", name: "Second", key: "/on-the-bridge/b", floor: $b, changed_at: "2030-01-01T00:00:00.000000Z"}]}'
 }
 
 set_floors() { jq --argjson f "$1" '.floors = $f' "$FB" > "$FB.new" && mv -f "$FB.new" "$FB"; }
 floors_tick() { FM_BRIDGE_CHAT_NO_SPAWN=1 tick "$@"; }
 held() { fm_claude_limits_account_low "$H/state" "$H/config" "$1" "$2" >/dev/null; }
+
+# floors_of <config-dir> <floors-file-json>: fm_claude_limits_floors of a home.
+floors_of() {
+  local d
+  d=$(mktemp -d "$TMP_ROOT/floors-of.XXXXXX")
+  printf '%s\n' "$2" > "$d/claude-limits-floors.json"
+  fm_claude_limits_floors "$d" "$1"
+}
+
+test_a_floor_finds_its_account_by_id_and_never_by_an_ambiguous_one() {
+  local c="$TMP_ROOT/floors-match"
+  mkdir -p "$c"
+  printf 'ordinary\ndefault op://Private/claude-account-2/credential\n' > "$c/claude-accounts"
+  # The Bridge's own answer: its key names another vault for the same account.
+  assert_equals '{"ordinary":15,"op://Private/claude-account-2/credential":3}' \
+    "$(floors_of "$c" '{"version":1,"ids":{"ordinary":15,"claude-account-2":3},"floors":{"ordinary":15,"op://firstmate/claude-account-2/credential":3}}' | jq -c .)" \
+    "each entry takes its account id's floor, whatever vault the Bridge's key names"
+  printf 'op://Private/claude-account-2/credential\nop://Other/claude-account-2/credential\n' > "$c/claude-accounts"
+  assert_equals '{"op://Other/claude-account-2/credential":20}' \
+    "$(floors_of "$c" '{"version":1,"ids":{"claude-account-2":3},"floors":{"op://Other/claude-account-2/credential":20}}' | jq -c .)" \
+    "an id two entries share matches neither; only an exact key still does"
+  assert_equals '{}' "$(floors_of "$c" '{"version":1,"ids":{"claude-account-2":"3"},"floors":{}}' | jq -c .)" "a file that is not whole gives no floors"
+  pass "a floor finds its account by firstmate's id, never by an id two entries share, else by its exact key"
+}
 
 test_a_picked_account_follows_its_floor_from_the_bridge_and_keeps_the_last_good_read() {
   local out
@@ -2201,7 +2227,7 @@ test_a_revision_it_does_not_know_keeps_the_last_good_floors_or_15() {
   floors_tick "$NOW" || fail "the tick should run"
   held "$B" "$NOW" || fail "with no good read ever Second at 10% is under the fallback 15"
   out=$(status "$NOW")
-  assert_contains "$out" "floors: none read from the Bridge yet (the answer carried no revision this home knows), so 15% for every account" "status says nothing was read"
+  assert_contains "$out" "floors: none read from the Bridge yet (the answer carried no revision this home knows), so 15% is the fallback floor" "status says nothing was read"
   assert_contains "$out" "floor 15% (fallback)" "each account's floor is the fallback"
   set_floors "$(floors v1 15 3)"
   floors_tick "$((NOW + 60))" || fail "the tick should run"
@@ -2226,7 +2252,7 @@ test_a_home_with_no_bridge_uses_15_for_every_account() {
   floors_tick "$((NOW + 900))" || fail "the tick should run"
   held "$B" "$((NOW + 900))" && fail "exactly 15% is not under the fallback 15"
   out=$(status "$((NOW + 900))")
-  assert_contains "$out" "floors: none read from the Bridge yet (none tried), so 15% for every account" "status says no floors were read"
+  assert_contains "$out" "floors: none read from the Bridge yet (none tried), so 15% is the fallback floor" "status says no floors were read"
   assert_contains "$out" "floor 15% (fallback)" "each account's floor is the fallback"
   pass "with no good read ever every account's floor is 15"
 }
@@ -2250,6 +2276,9 @@ test_exactly_the_floor_is_not_low() {
   set_floors "$(floors v1 15 10.1)"
   floors_tick "$((NOW + 60))" || fail "the tick should run"
   held "$B" "$((NOW + 60))" || fail "Second under its floor 10.1 should hold"
+  set_floors "$(floors v1 15 3)"
+  floors_tick "$((NOW + 30))" || fail "an overlapping older tick should run"
+  held "$B" "$((NOW + 60))" || fail "an older tick never replaces a newer read of the floors"
   kill "$FB_PID" 2>/dev/null; wait "$FB_PID" 2>/dev/null
   pass "exactly an account's own floor is not low, a tenth under it is"
 }
@@ -2363,5 +2392,6 @@ test_a_home_with_no_bridge_uses_15_for_every_account
 test_exactly_the_floor_is_not_low
 test_the_dated_rule_wins_over_the_floors
 test_a_bridge_that_hangs_delays_a_tick_by_at_most_5_seconds
+test_a_floor_finds_its_account_by_id_and_never_by_an_ambiguous_one
 
 echo "# all fm-claude-limits tests passed"

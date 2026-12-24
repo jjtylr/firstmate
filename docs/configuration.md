@@ -3122,7 +3122,8 @@ Unknown never stops a build: starts go on as before, firstmate gets one notifica
 #### Account floors
 
 Each account's floor is the standing line, and it comes from the Bridge per account: the captain sets it on the Bridge's Usage page, from 0 (no floor: the account runs until empty) to 100.
-The tick reads the floors once a minute from the Bridge's contract `GET <url>/api/usage/floors`, revision `v1`, at the `url=` of [`config/bridge-chat`](#bridge-chat-configbridge-chat), matching each row's `key` to the account's entry in `config/claude-accounts` (`ordinary` or the `op://` reference).
+The tick reads the floors once a minute from the Bridge's contract `GET <url>/api/usage/floors`, revision `v1`, at the `url=` of [`config/bridge-chat`](#bridge-chat-configbridge-chat).
+Each row finds its account by its `id`, firstmate's account id for an entry of `config/claude-accounts` (`ordinary`, or the item name of an `op://` reference), so a reference the Bridge writes in another vault still matches; an id two entries share matches neither, and only then does a row's exact `key` match an entry.
 A read waits at most 3 seconds and the whole call at most 5, so a slow or absent Bridge never stops a tick or a start.
 The tick keeps the last good read, with when it was read, in `state/claude-limits-floors.json`.
 When the Bridge cannot be read, or answers a revision this home does not know, the last good floors stay in use; with no good read ever, and for an account the Bridge does not list, the floor is 15, the fallback.
@@ -3242,7 +3243,9 @@ The rule in force at a time `t` comes from the record alone, so the Bridge switc
 
 1. Start with the record's `rule`.
 2. When `rule.next_change` is set and `t` is at or after it, use `rule.next` instead.
-3. When the rule chosen is `temporary` and `t` is at or after its `until`, use the standing rule: `line` is `rule.standing_line` and a low reading can hold; the Bridge's own floors then stand for each account's line.
+3. When the rule chosen is `temporary` and `t` is at or after its `until`, use the standing rule: `line` is `rule.standing_line` and a low reading can hold.
+
+`rule.next` carries no floors, so after a dated rule ends the record alone does not give each account's floor: the Bridge uses its own floors for them, the ones the home reads.
 
 A record written before a dated rule's `from` therefore already carries that rule in `rule.next`, and a record written under it carries the standing rule in `rule.next`.
 The home writes no record ahead of a boundary on purpose: no quota is read for it.
@@ -3253,7 +3256,7 @@ Example records, written by real ticks for two neutral accounts and kept beside 
 - [temporary](examples/claude-limits/temporary.json): written at 19:00 UTC on 29 December 2026 under a dated rule (`line=1`, `holds=no`) that ends at 19:30 UTC.
 - [standing](examples/claude-limits/standing.json): written at 19:31 UTC the same day, after that rule ended, with both accounts under 15%.
 - [unsupported](examples/claude-limits/unsupported.json): a `version: 2` record, which the Bridge shows as unreadable.
-A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under that rule's `line` with its `resetsAt` still ahead.
+A picked account is low when the rule in force at that time holds, its reading is fresh, and its `remaining` is under its own line with its `resetsAt` still ahead: its floor in `rule.floors` under the standing rule, else that rule's `line`.
 `fm_claude_limits_evidence` in `bin/fm-claude-limits-lib.sh` owns the exact classification.
 
 ### Several Codex accounts (config/codex-accounts)

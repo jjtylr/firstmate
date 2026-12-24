@@ -31,15 +31,18 @@
 #   else and before next_check_at too, reads the Bridge's floors with
 #   `bin/fm-bridge-chat.py floors` (its FLOORS), bounded to 5 seconds, and
 #   rewrites state/claude-limits-floors.json:
-#     {version: 1, revision, floors, read_at, tried_at, error}
-#   floors ({<account entry>: <percentage>}), revision and read_at are the last
+#     {version: 1, revision, ids, floors, read_at, tried_at, error}
+#   ids ({<account id>: <percentage>}, matched first), floors (by the Bridge's
+#   key, {<account entry>: <percentage>}), revision and read_at are the last
 #   good read and are kept as they were when a read fails, the Bridge names no
 #   address, or it answers a revision this home does not know; tried_at is the
 #   latest attempt and error why it failed (null when it did not). With no good
 #   read ever, floors is null and every account's line is 15; a home that names
 #   no Bridge and never read one writes no floors file. A floor that
 #   changed changes the rule's key, so the next tick judges the stored
-#   readings again under it (Rule boundaries, below).
+#   readings again under it (Rule boundaries, below). A tick whose clock is
+#   behind the file's tried_at (an overlapping, older tick) leaves it as it is.
+#   fm_claude_limits_floors owns how a floor finds its account.
 #
 #   Rule boundaries: when the gate file was decided under a rule other than the
 #   one in force (its rule_key differs, as just after an exception is installed
@@ -189,8 +192,9 @@ status_report() {
   printf 'gate: %s\n' "$verdict"
   rule=$(fm_claude_limits_rule "$CONFIG" "$now" "$STATE")
   jq -r '
-    "rule: " + (if .kind == "temporary" then "temporary until \(.until)" else "standing" end)
-      + ", line \(.line)%, " + (if .holds then "a low reading holds a start" else "a low reading holds nothing" end)
+    "rule: " + (if .kind == "temporary" then "temporary until \(.until), line \(.line)%"
+      else "standing, each account'"'"'s floor, \(.line)% as the fallback" end)
+      + ", " + (if .holds then "a low reading holds a start" else "a low reading holds nothing" end)
       + (if .next_change and .kind == "standing" then ", a dated rule starts \(.next_change)" else "" end)
       + (if .error then "; config/claude-limits-exception is not used: \(.error)" else "" end)' <<< "$rule"
   floors=$(jq -c 'objects' "$STATE/claude-limits-floors.json" 2>/dev/null) || floors=
@@ -198,7 +202,7 @@ status_report() {
     def ago($t): if ($t | type) != "number" then "never" else "\(($now - $t) / 60 | floor) min ago" end;
     "floors: " + if ($f.floors | type) != "object" then
         "none read from the Bridge yet" + (if $f.error then " (\($f.error))" elif $f == null then " (none tried)" else "" end)
-        + ", so 15% for every account"
+        + ", so 15% is the fallback floor"
       elif $f.error then "the last good read, \(ago($f.read_at)); the latest read failed: \($f.error)"
       else "from the Bridge, read \(ago($f.read_at))" end'
   # line_jq: an account's line in force and where it came from, over $rule and $src.
@@ -294,10 +298,11 @@ read_floors() {
   if jq -cn --argjson prev "${prev:-null}" --argjson now "$NOW" --argjson rc "$rc" --arg out "$out" \
       --arg err "$(head -n 1 "$err" | cut -c1-200)" '
       ($out | try fromjson catch null) as $read |
-      if $rc == 0 and ($read.floors | type) == "object" then
-        {version: 1, revision: $read.revision, floors: $read.floors, read_at: $now, tried_at: $now, error: null}
+      if (($prev.tried_at | numbers) // 0) > $now then $prev
+      elif $rc == 0 and ($read.floors | type) == "object" and ($read.ids | type) == "object" then
+        {version: 1, revision: $read.revision, ids: $read.ids, floors: $read.floors, read_at: $now, tried_at: $now, error: null}
       else
-        {version: 1, revision: ($prev.revision // null), floors: ($prev.floors // null),
+        {version: 1, revision: ($prev.revision // null), ids: ($prev.ids // null), floors: ($prev.floors // null),
          read_at: ($prev.read_at // null), tried_at: $now,
          error: (if $err != "" then $err else "the floors could not be read" end)}
       end' > "$tmp" 2>/dev/null; then

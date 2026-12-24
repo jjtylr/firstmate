@@ -15,10 +15,14 @@
 # environment variable moves a line, so every process that reads the gate
 # applies the same rule at the same clock.
 #
-# fm_claude_limits_floors <state-dir>
-# Prints the floors object of <state-dir>/claude-limits-floors.json, the last
-# good read of the Bridge's floors that bin/fm-claude-limits.sh tick keeps, as
-# {<account entry>: <percentage>}, or {} when the file is missing or not whole.
+# fm_claude_limits_floors <state-dir> <config-dir>
+# Prints the last good read of the Bridge's floors that bin/fm-claude-limits.sh
+# tick keeps in <state-dir>/claude-limits-floors.json, as {<account entry>:
+# <percentage>} for the entries of <config-dir>/claude-accounts, or {} when the
+# file is missing or not whole. An entry takes the floor of its account id
+# (fm_claude_limits_account_rows) from the file's ids, so another form of the
+# same reference still matches; an id two entries share matches neither, and
+# an entry with no id match takes the floor of its exact key, else none.
 #
 # fm_claude_limits_rule <config-dir> [<now-epoch>] [<state-dir>]
 # Prints the rule in force at <now-epoch> (default FM_CLAUDE_LIMITS_NOW, else
@@ -207,9 +211,16 @@ FM_CLAUDE_LIMITS_EVIDENCE_JQ='
       else "fresh" end;'
 
 fm_claude_limits_floors() {
-  local out
-  out=$(jq -c 'if (.floors | type) == "object" and all(.floors[]; type == "number" and . >= 0 and . <= 100)
-    then .floors else {} end' "$1/claude-limits-floors.json" 2>/dev/null) || out=
+  local out rows
+  rows=$(fm_claude_limits_account_rows "$2" | jq -Rsc '[split("\n")[] | select(length > 0) | split("\t") | {id: .[0], entry: .[1]}]') || rows='[]'
+  out=$(jq -c --argjson rows "$rows" '
+    def good: type == "object" and all(.[]; type == "number" and . >= 0 and . <= 100);
+    if (.floors | good) and ((.ids // {}) | good) then
+      (.ids // {}) as $ids | .floors as $keys |
+      [$rows[] | .id as $id | .entry as $e
+        | (if ([$rows[] | select(.id == $id)] | length) == 1 then $ids[$id] else null end) // $keys[$e]
+        | select(. != null) | {($e): .}] | add // {}
+    else {} end' "$1/claude-limits-floors.json" 2>/dev/null) || out=
   [ -n "$out" ] || out='{}'
   printf '%s\n' "$out"
 }
@@ -218,7 +229,7 @@ fm_claude_limits_rule() {
   local config=$1 now=${2:-${FM_CLAUDE_LIMITS_NOW:-}} file text=null size fault='' floors='{}' sum=''
   [ -n "$now" ] || now=$(date +%s)
   if [ -n "${3:-}" ]; then
-    floors=$(fm_claude_limits_floors "$3")
+    floors=$(fm_claude_limits_floors "$3" "$config")
     sum=$(printf '%s' "$floors" | jq -cS . | cksum | awk '{print $1}')
   fi
   file="$config/claude-limits-exception"

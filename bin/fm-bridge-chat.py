@@ -79,10 +79,12 @@ has no start page: the command prints nothing and exits 3.
 FLOORS. `floors` reads each Claude account's floor, GET <url>/api/usage/floors (contract `v1`,
 docs/configuration.md "Claude limits gate"), for bin/fm-claude-limits.sh tick, which bounds the
 whole call to 5 seconds; each read waits at most 3. It prints one JSON line,
-{"revision": "v1", "floors": {<key>: <floor>}}, keyed by each row's `key` (the account entry of
-config/claude-accounts), only when the Bridge answered 200 with JSON whose `data` (or the answer
-itself) carries revision `v1` and a non-empty list of accounts, each with its own string `key` and
-a numeric floor from 0 to 100; anything else, a revision it does not know included, is a failure
+{"revision": "v1", "ids": {<id>: <floor>}, "floors": {<key>: <floor>}}: `ids` by each row's `id`
+(firstmate's account id, which the tick matches first) and `floors` by its `key` (the Bridge's
+own form of the account entry). It does so only when the Bridge answered 200 with JSON whose `data`
+(or the answer itself) carries revision `v1` and a non-empty list of accounts, each with its own
+non-empty string `id` and `key`, no id or key twice, and a numeric floor from 0 to 100; anything
+else, another status or a revision it does not know included, is a failure
 with a short reason on stderr, and what was read is not shown. A home with no config/bridge-chat
 or a file the sink does not take prints nothing and exits 3.
 
@@ -542,8 +544,8 @@ def cmd_start_page() -> int:
     return 0
 
 
-def parse_floors(raw: bytes) -> dict[str, float] | str:
-    """The floors by account key from a `v1` answer, or the reason it is not one (FLOORS)."""
+def parse_floors(raw: bytes) -> dict[str, dict[str, float]] | str:
+    """The floors by account id and by key from a `v1` answer, or why it is not one (FLOORS)."""
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -554,16 +556,20 @@ def parse_floors(raw: bytes) -> dict[str, float] | str:
     rows = data.get("accounts")
     if not isinstance(rows, list) or not rows:
         return "the answer listed no accounts"
+    ids: dict[str, float] = {}
     floors: dict[str, float] = {}
     for row in rows:
-        key = row.get("key") if isinstance(row, dict) else None
-        floor = row.get("floor") if isinstance(row, dict) else None
+        row = row if isinstance(row, dict) else {}
+        key, ident, floor = row.get("key"), row.get("id"), row.get("floor")
+        if not isinstance(ident, str) or not ident or ident in ids:
+            return "an account has no id of its own"
         if not isinstance(key, str) or not key or key in floors:
             return "an account has no key of its own"
         if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 0 <= floor <= 100:
             return "an account's floor is not a percentage from 0 to 100"
+        ids[ident] = floor
         floors[key] = floor
-    return floors
+    return {"ids": ids, "floors": floors}
 
 
 def cmd_floors() -> int:
@@ -576,6 +582,7 @@ def cmd_floors() -> int:
     )
     try:
         with urllib.request.urlopen(req, timeout=FLOORS_TIMEOUT) as response:  # noqa: S310
+            status = response.status
             raw = response.read(FLOORS_MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
         print(f"the Bridge answered {exc.code}", file=sys.stderr)
@@ -583,11 +590,14 @@ def cmd_floors() -> int:
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"the Bridge could not be reached: {getattr(exc, 'reason', exc)}", file=sys.stderr)
         return 1
+    if status != 200:
+        print(f"the Bridge answered {status}", file=sys.stderr)
+        return 1
     floors = parse_floors(raw) if len(raw) <= FLOORS_MAX_BYTES else "the answer was too long"
     if isinstance(floors, str):
         print(floors, file=sys.stderr)
         return 1
-    print(json.dumps({"revision": "v1", "floors": floors}, separators=(",", ":"), sort_keys=True))
+    print(json.dumps({"revision": "v1", **floors}, separators=(",", ":"), sort_keys=True))
     return 0
 
 
