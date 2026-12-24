@@ -28,6 +28,12 @@
 # what data/<id>/hold-on.json (bin/fm-captain-hold.sh) records for this hold's
 # stamp, else `parked` for a Bridge Hold and `josh` for the rest.
 #
+# A release check's hold (its record format is owned by bin/fm-hold-reason-lib.sh)
+# also carries `check`, the check's occurrence id, and `held_by`, the holders in
+# the record in order (`check`, then `captain` when the captain's own Hold was
+# added beside it); its reason is the record's reasons joined, its held_at the
+# record's first set time when the body has no stamp, and its `on` is `parked`.
+#
 # While the Claude limits gate reads low (fm_claude_limits_gate in
 # bin/fm-claude-limits-lib.sh; this script reads state/claude-limits.json and
 # never writes it), each waiting Claude item also gets one display-only entry
@@ -117,7 +123,7 @@ holds_fail() {
 # Rows after a `@@limits` line are the queued and in-flight items
 # the limits entries are chosen from.
 holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <reason> <until> <held-at> <data-dir> <signals>
-  perl -MJSON::PP -e '
+  perl -MJSON::PP -MMIME::Base64=encode_base64,decode_base64 -e '
     use strict;
     use warnings;
     binmode STDIN, ":encoding(UTF-8)";
@@ -146,6 +152,20 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       return @out;
     }
     sub value { my ($v) = @_; return (!defined $v || $v eq "" || $v eq "-") ? undef : $v; }
+    # The hold record of a release check (bin/fm-hold-reason-lib.sh), or undef.
+    sub check_record {
+      my ($stored) = @_;
+      return undef unless defined $stored && $stored =~ /\Afm-hold-v2:([A-Za-z0-9+\/]+={0,2})\z/;
+      my $payload = $1;
+      my $bytes = decode_base64($payload);
+      return undef unless encode_base64($bytes, "") eq $payload;
+      my $rec = eval { JSON::PP->new->utf8->decode($bytes) };
+      return undef unless ref($rec) eq "HASH" && ($rec->{v} // "") eq "2" && ref($rec->{holds}) eq "ARRAY" && @{$rec->{holds}};
+      my $first = $rec->{holds}[0];
+      return undef unless ref($first) eq "HASH" && ($first->{by} // "") eq "check" && defined $first->{occurrence};
+      return undef if grep { ref($_) ne "HASH" || !defined $_->{reason} || ref($_->{reason}) } @{$rec->{holds}};
+      return $rec;
+    }
     sub meta_field {
       my ($id, $key) = @_;
       open(my $meta, "<", "$state/$id.meta") or return undef;
@@ -218,10 +238,17 @@ holds_document() {  # <previous-file> <state-dir> <now> <today> <crew-harness> <
       my $body = $row{body} // "";
       my $held_at = $body =~ /^Captain hold set:[ \t]*(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?)[ \t]*$/m ? $1 : undef;
       my %extra;
+      my $record = $kind eq "captain" ? check_record($reason) : undef;
+      if ($record) {
+        $reason = join("; ", map { $_->{reason} } @{$record->{holds}});
+        $extra{check} = $record->{holds}[0]{occurrence};
+        $extra{held_by} = [map { $_->{by} } @{$record->{holds}}];
+        $held_at //= $record->{holds}[0]{set};
+      }
       my $spec;
       if ($signals) {
         my $rec = hold_on_record($id, $held_at // "");
-        $extra{on} = ($kind ne "captain" || defined $until) ? "parked"
+        $extra{on} = ($kind ne "captain" || defined $until || $record) ? "parked"
           : $rec->{on} // ($reason =~ /^Bridge Hold:/ ? "parked" : "josh");
         # The Bridge card a hold on Josh asks him through, as this lifecycle recorded it.
         $extra{card} = $rec->{card} if $extra{on} eq "josh" && defined $rec->{card} && $rec->{card} ne "";
@@ -279,7 +306,7 @@ holds_refresh_once() {
   limits_rows
   signals=
   [ ! -e "$CONFIG/bridge-signals" ] || signals=1
-  doc=$({ printf '%s\n' "$rows" | fm_hold_reason_decode_stream; printf '@@limits\n%s\n' "$LIMITS_ROWS"; } \
+  doc=$({ printf '%s\n' "$rows" | fm_hold_reason_decode_stream toon keep-records; printf '@@limits\n%s\n' "$LIMITS_ROWS"; } \
     | holds_document "$HOLDS_FILE" "$STATE" "$now" "$today" "${LIMITS_ARGS[@]}" "$DATA" "$signals") \
     || holds_fail "could not build the holds document"
   printf '%s\n' "$doc" | jq -e '(.written_at | type) == "string" and (.holds | type) == "array"' \

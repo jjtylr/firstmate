@@ -230,8 +230,9 @@ test_a_signal_to_the_bounding_process_reaches_the_command() {
   dir="$TMP_ROOT/forward"
   mkdir -p "$dir"
   # Backgrounded directly, the subshell's pid is the watchdog it becomes.
-  # The positional parameters belong to the bounded shell.
-  # shellcheck disable=SC2016
+  # The positional parameters belong to the bounded shell, and the PATH change
+  # is meant to stay inside this bounded subshell.
+  # shellcheck disable=SC2016,SC2030
   (
     . "$ROOT/bin/fm-timeout-lib.sh"
     PATH=$PERL_ONLY
@@ -241,6 +242,7 @@ test_a_signal_to_the_bounding_process_reaches_the_command() {
       while :; do sleep 0.1; done
     ' _ "$dir/pid" "$dir/term"
   ) 2>/dev/null &
+  # shellcheck disable=SC2031 # $! is the backgrounded subshell, read in this shell.
   watchdog=$!
   wait_for_file "$dir/pid"
   kill -TERM "$watchdog" || fail "could not signal the bounding process"
@@ -259,6 +261,7 @@ test_a_named_owner_that_is_gone_ends_the_command() {
   dir="$TMP_ROOT/owner"
   mkdir -p "$dir"
   sleep 0 &
+  # shellcheck disable=SC2031 # $! is this shell's own background job.
   gone=$!
   wait "$gone" 2>/dev/null || true
   started=$SECONDS
@@ -1009,6 +1012,42 @@ test_run_timed_perl_timeout_ignores_wall_clock_changes() {
   pass "fm_run_timed perl bounds its deadline and cleanup despite wall-clock changes"
 }
 
+# The footprint limit: a command whose group grows past a small limit ends with
+# 123 and a message naming the limit, its whole group gone, while a command
+# that stays under it keeps its own status. Off macOS there is no footprint to
+# read, so a set limit ends the command with 122 instead of running unmeasured.
+test_footprint_limit_ends_a_growing_group() {
+  local out rc child_file child i survived
+  child_file="$TMP_ROOT/footprint-child.pid"
+  rc=0
+  out=$(FM_EXEC_TIMED_FOOTPRINT_KIB=262144 exec_timed "$PERL_ONLY" 30 1 bash -c 'exit 7' 2>&1) || rc=$?
+  if [ "$(uname -s)" != Darwin ]; then
+    [ "$rc" -eq 122 ] || fail "a footprint limit off macOS exited $rc, expected 122"$'\n'"$out"
+    assert_contains "$out" "cannot read the memory footprint" "the unreadable footprint was not named"
+    pass "off macOS a footprint limit ends the command rather than run it unmeasured"
+    return
+  fi
+  [ "$rc" -eq 7 ] || fail "a command under its footprint limit exited $rc, expected its own 7"$'\n'"$out"
+  rc=0
+  out=$(FM_EXEC_TIMED_FOOTPRINT_KIB=65536 exec_timed "$PERL_ONLY" 60 1 bash -c '
+    sleep 300 >/dev/null 2>&1 &
+    printf "%s\n" "$!" > "$1"
+    exec perl -e "my @k; for (1..64) { push @k, q(x) x 8388608; select undef, undef, undef, 0.02 } sleep 30"
+  ' _ "$child_file" 2>&1) || rc=$?
+  child=$(cat "$child_file" 2>/dev/null)
+  i=0
+  while [ -n "$child" ] && kill -0 "$child" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+  survived=0
+  if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
+    survived=1
+    kill -KILL "$child" 2>/dev/null || true
+  fi
+  [ "$rc" -eq 123 ] || fail "a group past its footprint limit exited $rc, expected 123"$'\n'"$out"
+  assert_contains "$out" "over its limit of 65536 KiB" "the footprint ending did not name its limit"
+  [ "$survived" -eq 0 ] || fail "a group member outlived the footprint limit"
+  pass "the footprint limit ends a growing group with 123 and keeps a small command's own status"
+}
+
 test_run_timed_perl_interrupt_wins_during_timeout_cleanup
 test_run_timed_perl_timeout_ignores_wall_clock_changes
 test_run_timed_perl_interrupt_cleanup
@@ -1034,3 +1073,4 @@ test_refuses_rather_than_running_unbounded
 test_rejects_malformed_bounds_before_running_anything
 test_gnu_timeout_kills_a_term_ignoring_command_after_the_grace
 test_timed_out_names_exactly_the_bound_statuses
+test_footprint_limit_ends_a_growing_group

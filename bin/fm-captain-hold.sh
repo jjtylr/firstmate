@@ -25,7 +25,10 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]]
+#     [--on josh|parked|firstmate] [--card <board>/<card-key> [--steps]] \
+#     [--if-free | --beside-check]
+#   fm-captain-hold.sh check-hold <task-id> <occurrence> --reason <text>
+#   fm-captain-hold.sh check-release <task-id> <occurrence>
 #   fm-captain-hold.sh classify
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--if-tagged <text>]
 #   fm-captain-hold.sh tagged <task-id> <text>
@@ -91,7 +94,42 @@
 # reader shows the card itself answered `yes`: the answer text recorded here is
 # written by an agent, so it is never enough alone. Otherwise it exits 1 with
 # what is missing. It writes nothing and takes no lock.
-# In a home without the flag `--on` is recorded nowhere and `--card` is refused. `classify` is the one-time
+# In a home without the flag `--on` is recorded nowhere and `--card` is refused.
+#
+# A RELEASE CHECK MAY HOLD; NOTHING AUTOMATIC LIFTS (ripplez #1248).
+# Every step below reads and writes the item's hold under the task's lock, and
+# writes it once: the work-list row's hold (kind, reason, until), which
+# tasks-axi replaces whole through a temporary file renamed over the backlog. A
+# step that cannot take the lock, read the row, or make its write leaves the
+# item as it was. No automatic step changes the kind, owner or reason of a
+# hold it did not place. A release check's hold keeps its whole record, occurrence included, in
+# that one field (bin/fm-hold-reason-lib.sh owns the format), with kind captain.
+# `check-hold` holds a free item for the release check's <occurrence> and exits
+# 0 printing `held <task-id>`; an item already holding that occurrence is a
+# duplicate (exit 0, `duplicate <task-id>`); a closed item, or one carrying any
+# other hold of any kind, dated or not, is left exactly as it is (exit 3,
+# `kept <task-id> <holder>`). `check-release` lifts the item only when its sole
+# hold is the release check's <occurrence> (exit 0, `lifted <task-id>`); any
+# other hold, a newer occurrence or the captain's mark beside it included,
+# leaves it held (exit 3, `kept <task-id> <holder>`), and a free item exits 3
+# with `free <task-id>`. It records no captain answer: the item was never the
+# captain's. <holder> is `check:<occurrence>`, `captain` (the captain's own
+# Bridge Hold), `check:<occurrence>+captain`, `park`, `decision` (any other
+# captain hold), the work list's kind for any other hold, or `closed`.
+# `hold --if-free` (the captain's Park) decides under the lock as well: an item
+# already held for the captain, a release check's hold included, is left as it
+# is (exit 3, `kept <task-id> <holder>`); a hold of any other kind (external,
+# load, parked, future) is replaced by this captain hold in its one write, as
+# `hold` always replaced it, and the new reason names the kind, date and reason
+# it replaced. `--beside-check` (the captain's own Bridge Hold) does the same
+# except for an item held only by a release check, to which this hold is added
+# as the captain's own mark beside the check's, in the record's one write (exit
+# 0); a free item is held as `hold` always holds it. Neither takes --until or
+# --card. Nothing automatic replaces a hold: check-hold never does. A hold placed through `hold` never carries a check's
+# occurrence, whatever its reason, because `hold` writes the reason only through
+# fm_hold_reason_encode.
+#
+# `classify` is the one-time
 # step for holds already open when that flag is set: it records each open
 # captain hold the way bin/fm-holds-refresh.sh reads an unrecorded one (dated or
 # from a Bridge Hold is `parked`, the rest `josh`), rewrites its ledger wait and
@@ -1619,6 +1657,146 @@ command_merge_yes() {
   fail "${why:-no card merge-${spec##*#} has been put to the captain for $spec}"
 }
 
+# --- a release check's hold (ripplez #1248; contract in the header) ----------
+
+CHECK_OCCURRENCE_RE='^[A-Za-z0-9._:-]{1,64}$'
+
+validate_occurrence() {  # <occurrence>
+  [[ $1 =~ $CHECK_OCCURRENCE_RE ]] \
+    || fail "occurrence must be 1 to 64 characters of A-Z a-z 0-9 . _ : -: $1"
+}
+
+# The release check's hold record on the shown row as compact JSON, or nothing.
+check_record_of() {  # <show-output>
+  local stored
+  [ "$(show_field_value "$1" hold_kind)" = captain ] || return 0
+  stored=$(show_field_value "$1" hold_reason)
+  fm_hold_record_decode "$stored" 2>/dev/null || true
+}
+
+# Whether the shown row carries a hold of any kind, live or dated.
+row_has_hold() {  # <show-output>
+  [ "$(show_field_value "$1" held)" = yes ] || [ -n "$(show_field_value "$1" hold_kind)" ] \
+    || [ -n "$(show_field_value "$1" hold_reason)" ] || [ -n "$(show_field_value "$1" hold_until)" ]
+}
+
+# Who holds the shown row, as one word (the header lists the words).
+holder_of() {  # <show-output>
+  local kind record reason
+  if [ "$(show_field "$1" state)" = "done" ]; then printf 'closed'; return 0; fi
+  if ! row_has_hold "$1"; then printf 'free'; return 0; fi
+  record=$(check_record_of "$1")
+  if [ -n "$record" ]; then
+    printf '%s' "$record" | jq -j '[.holds[] | if .by == "check" then "check:" + .occurrence else "captain" end] | join("+")'
+    return 0
+  fi
+  kind=$(show_field_value "$1" hold_kind)
+  case "$kind" in
+    captain)
+      reason=$(show_field_value "$(printf '%s\n' "$1" | fm_hold_reason_decode_stream)" hold_reason)
+      case "$reason" in
+        *"[move "*) printf 'park' ;;
+        "Bridge Hold:"*) printf 'captain' ;;
+        *) printf 'decision' ;;
+      esac
+      ;;
+    '') printf 'hold' ;;
+    *) printf '%s' "$kind" ;;
+  esac
+}
+
+check_hold_now() {
+  local now=${FM_CAPTAIN_HOLD_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+  case "$now" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) printf '%s' "$now" ;;
+    *) fail "FM_CAPTAIN_HOLD_NOW must be a UTC YYYY-MM-DDTHH:MM:SSZ timestamp" ;;
+  esac
+}
+
+command_check_hold() {  # <task-id> <occurrence> --reason <text>
+  local id=${1:-} occurrence=${2:-} reason='' show='' record now stored
+  [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --reason) shift; reason=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  validate_slug task-id "$id"
+  validate_occurrence "$occurrence"
+  validate_one_line reason "$reason"
+  now=$(check_hold_now)
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  task_show_or_fail "$id" "task $id is absent from this home's configured backlog (data directory $DATA)"
+  if [ "$(show_field "$show" state)" = "done" ] || row_has_hold "$show"; then
+    record=$(check_record_of "$show")
+    if [ "$(show_field "$show" state)" != "done" ] && [ -n "$record" ] \
+      && [ "$(printf '%s' "$record" | jq -r '.holds[0].occurrence')" = "$occurrence" ]; then
+      printf 'duplicate %s\n' "$id"
+      return 0
+    fi
+    printf 'kept %s %s\n' "$id" "$(holder_of "$show")"
+    exit 3
+  fi
+  stored=$(fm_hold_record_encode "$(jq -cn --arg o "$occurrence" --arg r "$reason" --arg s "$now" \
+    '{v: 2, holds: [{by: "check", occurrence: $o, reason: $r, set: $s}]}')") \
+    || fail "could not build the release check's hold record for $id"
+  tasks_axi hold "$id" --reason "$stored" --kind captain >/dev/null \
+    || fail "could not hold task $id for the release check"
+  task_show_or_fail "$id" "task $id disappeared while holding it"
+  record=$(check_record_of "$show")
+  [ -n "$record" ] && [ "$(printf '%s' "$record" | jq -r '.holds[0].occurrence')" = "$occurrence" ] \
+    || fail "task $id did not keep the release check's hold record"
+  printf 'held %s\n' "$id"
+}
+
+command_check_release() {  # <task-id> <occurrence>
+  local id=${1:-} occurrence=${2:-} show='' record
+  [ "$#" -eq 2 ] || { usage >&2; exit 2; }
+  validate_slug task-id "$id"
+  validate_occurrence "$occurrence"
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  task_show_or_fail "$id" "task $id is absent from this home's configured backlog (data directory $DATA)"
+  if [ "$(show_field "$show" state)" != "done" ] && ! row_has_hold "$show"; then
+    printf 'free %s\n' "$id"
+    exit 3
+  fi
+  record=$(check_record_of "$show")
+  if [ "$(show_field "$show" state)" = "done" ] || [ -z "$record" ] \
+    || [ -n "$(show_field_value "$show" hold_until)" ] \
+    || ! printf '%s' "$record" | jq -e --arg o "$occurrence" \
+      '(.holds | length) == 1 and .holds[0].occurrence == $o' >/dev/null; then
+    printf 'kept %s %s\n' "$id" "$(holder_of "$show")"
+    exit 3
+  fi
+  tasks_axi unhold "$id" >/dev/null || fail "could not lift the release check's hold on task $id"
+  task_show_or_fail "$id" "task $id disappeared while lifting its hold"
+  ! row_has_hold "$show" || fail "task $id is still held after lifting the release check's hold"
+  printf 'lifted %s\n' "$id"
+}
+
+# Add the captain's own hold beside a release check's, in the record's one write.
+hold_beside_check() {  # <task-id> <record-json> <reason> <set-stamp>
+  local id=$1 record=$2 reason=$3 now=$4 updated stored show='' occurrence
+  updated=$(printf '%s' "$record" | jq -c --arg r "$reason" --arg s "$now" \
+    '.holds += [{by: "captain", reason: $r, set: $s}]') || fail "could not build the hold record for $id"
+  stored=$(fm_hold_record_encode "$updated") || fail "could not build the hold record for $id"
+  tasks_axi hold "$id" --reason "$stored" --kind captain >/dev/null \
+    || fail "could not add the captain's hold to task $id"
+  task_show_or_fail "$id" "task $id disappeared while holding it"
+  printf '%s' "$(check_record_of "$show")" | jq -e --arg o "$(printf '%s' "$record" | jq -r '.holds[0].occurrence')" \
+    '(.holds | length) == 2 and .holds[0].occurrence == $o and .holds[1].by == "captain"' >/dev/null 2>&1 \
+    || fail "task $id did not keep the captain's hold beside the release check's"
+  [ ! -e "$CONFIG/bridge-signals" ] || HOLD_ON=parked
+  occurrence=$(( $(resolution_record_count "$(show_field "$show" body)") + 1 ))
+  publish_parent_hold "$id" "$occurrence" needs-decision "$reason" ""
+  printf '%s\n' "$id"
+}
+
 # A hold never parks a spec's work once the spec has shipped: the spec's issue is
 # closed, or a pull request that closes it (Closes/Fixes/Resolves, not Part of
 # or Refs) has merged. The spec is the task's own `Spec <issue URL>` line, else
@@ -1666,6 +1844,7 @@ refuse_shipped_spec() {  # <task-id>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on='' card='' steps=0 show state existing_title body='' hold_kind hold_set occurrence
   local f existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0 call_open=0
+  local if_free=0 beside=0 record replaced_kind replaced_reason replaced_until
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1679,11 +1858,16 @@ command_hold() {
         case "$on" in josh|parked|firstmate) ;; *) fail "--on must be josh, parked, or firstmate: $on" ;; esac ;;
       --card) shift; card=${1:-} ;;
       --steps) steps=1 ;;
+      --if-free) if_free=1 ;;
+      --beside-check) if_free=1; beside=1 ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  if [ "$if_free" = 1 ] && { [ -n "$until" ] || [ -n "$card" ]; }; then
+    fail "--if-free and --beside-check take no --until or --card"
+  fi
   if [ -n "$card" ] && [ -e "$CONFIG/bridge-signals" ]; then
     mkdir -p "$STATE" && acquire_card_claim_lock
   fi
@@ -1713,6 +1897,26 @@ command_hold() {
     state=$(show_field "$show" state)
     [ "$state" != "done" ] \
       || fail "task $id is already closed; a new captain call needs its own task"
+    # Decided here, under the task's lock, on the row just read.
+    if [ "$if_free" = 1 ] && row_has_hold "$show"; then
+      record=$(check_record_of "$show")
+      if [ "$beside" = 1 ] && [ -n "$record" ] \
+        && printf '%s' "$record" | jq -e '(.holds | length) == 1' >/dev/null; then
+        hold_beside_check "$id" "$record" "$reason" "$hold_set"
+        return 0
+      fi
+      if [ "$(show_field_value "$show" hold_kind)" = captain ]; then
+        printf 'kept %s %s\n' "$id" "$(holder_of "$show")"
+        exit 3
+      fi
+      # A hold that is not the captain's is replaced by the captain's own, as
+      # a plain hold always did, and the new reason keeps what it replaced.
+      replaced_kind=$(show_field_value "$show" hold_kind)
+      replaced_reason=$(show_field_value "$(printf '%s\n' "$show" | fm_hold_reason_decode_stream)" hold_reason)
+      replaced_until=$(show_field_value "$show" hold_until)
+      reason="$reason (replacing a ${replaced_kind:-untyped} hold${replaced_until:+ until $replaced_until}: $replaced_reason)"
+      stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
+    fi
     existing_hold_kind=$(show_field_value "$show" hold_kind)
     existing_held=$(show_field_value "$show" held)
     # A date-expired hold keeps its captain annotation and is still open.
@@ -1916,6 +2120,8 @@ remove_interrupted_answer_stamp() {  # <task-id>
 hold_reason_has() {  # <show-output> <text>
   local r
   [ "$(show_field_value "$1" hold_kind)" = captain ] && [ "$(show_field "$1" state)" != "done" ] || return 1
+  # A release check's record is never a Park's, whatever its reason says.
+  [ -z "$(check_record_of "$1")" ] || return 1
   r=$(show_field_value "$(printf '%s\n' "$1" | fm_hold_reason_decode_stream)" hold_reason)
   case "$r" in *"$2"*) return 0 ;; esac
   return 1
@@ -3030,6 +3236,8 @@ command_open() {  # <task-id> [--identity] [--distinguish-absent]
 
 case "${1:-}" in
   hold) shift; command_hold "$@" ;;
+  check-hold) shift; command_check_hold "$@" ;;
+  check-release) shift; command_check_release "$@" ;;
   classify) shift; command_classify "$@" ;;
   answer) shift; command_answer "$@" ;;
   card-answer) shift; command_card_answer "$@" ;;
