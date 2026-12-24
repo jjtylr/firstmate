@@ -441,6 +441,14 @@ Item 12, as built (session 14, claude-opus-5-5; firstmate's note numbered it ses
 - Search for `r_rows` as a whole word: in code only `bin/fm-wake-grant.sh:624`, never read (no `$r_rows` anywhere); the other mentions are prose in this file. Output kept in `logs/r_rows-search.txt`.
 - Stopped there, as limit 1 rules: findings in this build's own code beyond the one edit, and main's files turning the gate red, go back to the architect. The one-word edit was not made.
 
+### Delivery step, the two edits and the final checks (answers 42153 and 42435, restart decision 42426 as amended)
+
+- 69e8037e: `bin/fm-wake-grant.sh` line 624, `r_rows` became `_` (SC2034). 0f6ceb87: the four SC2015 test lines (`tests/fm-supervision-host.test.sh` 1063 and 1118, `tests/fm-wake-report-seams.test.sh` 446 and 1232) became `if ! { step1 && step2; }; then fail ...; fi`, steps and messages byte for byte; a first local form (a4da83ae) was amended before any push. None of the four had a third step, a pipe, captured output or a following status read.
+- Lint at 0f6ceb87, file by file over the whole canonical set except `tests/fm-progress-sweep.test.sh`, each file capped at 5 minutes, plus the workflow lint (`logs/head-lint-p1.log` to `p4.log`): no finding in any changed file; the unchanged files show exactly the allowed list. All five allowed files are identical to main and each sources a changed file, so each was linted at main (`logs/main-lint-5.log`): identical findings by line and code. `tests/fm-daemon.test.sh` passed the 5-minute cap at the head; its bf773422 result stands (nothing it reads changed since). `tests/fm-progress-sweep.test.sh`: not checked (34 GB at bf773422; no enforceable memory cap on macOS for the optional capped run).
+- Tests in full at 0f6ceb87 (`logs/head-tests.log`): wake-report-seams, wake-report-replay, wake-report-before-ack, wake-report-id (with the previous tree), supervision-host, supervision-host-drain, pi-branch-extension: all pass, no skips.
+- `tests/fm-polytoken-harness.test.sh` in full on a Mac with a quick reverse lookup: passes at 0f6ceb87 and at main 4a798185, 30 cases each (`logs/smoak-poly-head.log`, `logs/smoak-poly-main.log`).
+- Comparison rerun at 0f6ceb87 (`logs/head-compare.log`): no supervision example clears an alert without its own outcome on the new path; finding 8 now keeps its alert.
+
 ## Quick-check gaps
 
 Found by the quick check of item 2 (session 3's check) and fixed in session 6, commit cad03fb4; each passes on the test host (logs `logs/item4-run1.log`, `logs/item4-run2.log`).
@@ -523,8 +531,9 @@ In critical sequence 2 and finding 4 the new path saves nothing: the delayed rep
 - Session 12 (claude-opus-5-5; firstmate's note numbered it session 11): built item 10 (tests only; no prune was ever carried): item 10 passes.
 - Session 13 (claude-opus-5-5; firstmate's note numbered it session 12): built item 11 (tests only; the rollback cases rebuilt in `tests/fm-wake-report-id.test.sh`): item 11 passes (commit ae6394a8).
 - Session 14 (claude-opus-5-5; firstmate's note numbered it session 13): built item 12 (tests only; the two critical sequences carried into `tests/fm-wake-report-id.test.sh`): item 12 passes (commit e803b488).
+- Delivery step (claude-opus-5-5, same conversation as session 14): merged main, swept the table, ran tests and lint, made the two edits the architect allowed (69e8037e, 0f6ceb87), and opened the pull request.
 - Session 3 (planning, claude-opus-5-5): finished the plan only. Items 4-9 and 12 already had their tests, but written as `Test (...):` or as a bare `Test:` over bullets, which the session runner does not read as a Test line; each now opens with one `Test:` line naming its file and cases, the details kept below it. Nothing built; items 2-12 stay unchecked.
 
 ## Last good commit
 
-e803b488 (item 12 passes); notes after it.
+0f6ceb87 (delivery edits; every check above passes there); notes after it.
