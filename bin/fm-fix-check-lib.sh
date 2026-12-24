@@ -67,10 +67,30 @@
 #   other, M holding one of the build's own commits, git failing), and when
 #   the diff is over FM_FC_DIFF_MAX (400000) bytes, rather than judging a cut
 #   diff. The prompt's heading over the diff says which of the two it is.
-# The answer is one `R<round>.<k>: FIXED` or
-# `R<round>.<k>: NOT FIXED - <why>` line per finding and a last line `VERDICT: pass`
-# or `VERDICT: fail`. Anything else is an error: it does not count as a failed
-# fix, it tells firstmate once, and the check is run again by hand.
+# THE ANSWER. One line per finding and a last line `VERDICT: pass` or
+# `VERDICT: fail`. The prompt gives the reviewer the merge bar: a finding is
+# NOT FIXED only when what is left of it would, in ordinary use:
+#   1. lose or wrongly rewrite stored data
+#   2. leak a secret
+#   3. act or spend as the user without asking
+#   4. do the wrong thing with admin rights on a Mac
+#   5. take a live app down, or hang it
+#   6. show a check as passed when it failed or never ran
+#   7. not do its main job
+# Each finding line is one of:
+#   R<round>.<k>: FIXED
+#   R<round>.<k>: FOLLOW-UP - <reason>
+#   R<round>.<k>: NOT FIXED - case <1-7> - steps: <ordinary steps that reach it>
+# A NOT FIXED line with words but without that case and steps counts as a
+# FOLLOW-UP, its words kept. The verdict comes from the finding lines: any
+# proper NOT FIXED fails, else the check passes; a last line of fail is no
+# error when only such a demoted NOT FIXED made it disagree. A missing,
+# repeated, unknown or empty finding line, a missing or misplaced verdict line,
+# or one that disagrees otherwise is an error: it does not count as a failed
+# fix, it tells firstmate once, and the check is run again by hand. Every
+# FOLLOW-UP, with its finding id and reason, is listed in
+# data/<id>/fix-check/<n>.follow-up.md beside the answer, and the check's
+# output names that file on a pass and on a fail, for the follow-up issue.
 #   pass   records pass_head; a run's next pass finishes it.
 #   fail   the first writes data/<id>/fix-check-1.md, the findings still open
 #          as `- [ ] F<round>.<k>. ...` lines for a `## Review round <round> fix check`
@@ -497,7 +517,7 @@ _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
 # not run or the build is already stopped.
 fm_fix_check_run() {
   local config=$1 state=$2 data=$3 meta=$4 id=$5 now=$6
-  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open path ruling link entries excused notes diff size
+  local url head base findings wt profile ph pm pe dir n prompt answer rc verdict parsed open follow path ruling link entries excused notes diff size
   path=$(fm_session_runner_notes_path "$data" "$id") || {
     echo "error: $id has an invalid progress notes binding in its original brief" >&2
     return 1
@@ -583,9 +603,22 @@ fm_fix_check_run() {
     printf '%s\n' "$findings" | awk -F '\t' '{ ids = ids (NR > 1 ? ", " : "") $1 }
       END { print "Answer exactly these ids, each once: " ids "."
             print "Give no line for any other id, even one the diff or a notes file in it names.\n" }'
-    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": FIXED" }' | head -n 1
-    printf '%s\n' "$findings" | awk -F '\t' '{ print $1 ": NOT FIXED - <why, in one line>" }' | head -n 1
-    printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
+    printf '%s\n' "$findings" | awk -F '\t' 'NR == 1 {
+        print $1 ": FIXED"
+        print $1 ": FOLLOW-UP - <what is left and why it is small, in one line>"
+        print $1 ": NOT FIXED - case <1-7> - steps: <the ordinary steps that reach it and what then goes wrong, in one line>" }'
+    printf 'VERDICT: pass (no finding NOT FIXED) or VERDICT: fail (any NOT FIXED)\n\n'
+    printf 'FIXED: the change fixes the finding.\n'
+    printf 'NOT FIXED: what is left of the finding would, in ordinary use, do one of these seven:\n'
+    printf '1. lose or wrongly rewrite stored data\n'
+    printf '2. leak a secret\n'
+    printf '3. act or spend as the user without asking\n'
+    printf '4. do the wrong thing with admin rights on a Mac\n'
+    printf '5. take a live app down, or hang it\n'
+    printf '6. show a check as passed when it failed or never ran\n'
+    printf '7. not do its main job\n'
+    printf 'Name the case by its number and the ordinary steps that reach it. A rare case, an unusual setup, or steps no ordinary use takes is not NOT FIXED.\n'
+    printf 'FOLLOW-UP: anything left that is none of the seven, however real; it goes into a follow-up issue and does not fail the check.\n'
   } > "$prompt"
   rm -f "$diff"
   _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
@@ -604,17 +637,29 @@ fm_fix_check_run() {
     return 1
   fi
   verdict=${parsed%%$'\n'*}
+  follow=$(printf '%s\n' "$parsed" | awk 'sub(/^follow\t/, "")')
+  if [ -n "$follow" ]; then
+    {
+      printf 'Follow-ups the fix check found at %s: none fails the check, and each belongs in the follow-up issue.\n\n' "${head:0:12}"
+      printf '%s\n' "$follow"
+    } > "$dir/$n.follow-up.md"
+    follow="fix check: $(printf '%s\n' "$follow" | grep -c .) follow-up(s) for the follow-up issue are listed in $dir/$n.follow-up.md"
+  fi
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
+    [ -z "$follow" ] || printf '%s\n' "$follow"
     return 0
   fi
-  open=${parsed#*$'\n'}$'\n'
-  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused"
+  open=$(printf '%s\n' "$parsed" | awk 'sub(/^open\t/, "")')$'\n'
+  "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused" || return 1
+  [ -z "$follow" ] || printf '%s\n' "$follow"
 }
 
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete
-# line per known finding and a final verdict consistent with all answers.
+# line per known finding and a final verdict line ("THE ANSWER" above). Prints
+# the verdict the finding lines give, then one `open<TAB><checklist line>` per
+# proper NOT FIXED and one `follow<TAB><list line>` per FOLLOW-UP.
 _fm_fc_answer() {
   awk '
     NR == FNR {
@@ -631,19 +676,30 @@ _fm_fc_answer() {
       answer = substr($0, length(key) + 1)
       if (!(key in findings) || seen[key]++) { bad = 1; next }
       if (answer == ": FIXED") next
-      if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
+      if (answer ~ /^: FOLLOW-UP - [[:space:]]*[^[:space:]]/) {
+        sub(/^: FOLLOW-UP - [[:space:]]*/, "", answer)
+        follow[key] = answer
+      } else if (answer ~ /^: NOT FIXED - [[:space:]]*[^[:space:]]/) {
         sub(/^: NOT FIXED - [[:space:]]*/, "", answer)
-        open[key] = answer
-        failed = 1
+        if (answer ~ /^case [1-7] - steps: [[:space:]]*[^[:space:]]/) {
+          open[key] = answer
+          failed = 1
+        } else {
+          follow[key] = "given as NOT FIXED without one of the seven cases and its steps: " answer
+          demoted = 1
+        }
       } else bad = 1
     }
     END {
-      if (bad || !count || verdict != (failed ? "fail" : "pass")) exit 1
+      if (bad || !count || verdict == "") exit 1
       for (i = 1; i <= count; i++) if (!seen[order[i]]) exit 1
-      print verdict
+      want = (failed ? "fail" : "pass")
+      if (verdict != want && !(verdict == "fail" && demoted)) exit 1
+      print want
       for (i = 1; i <= count; i++) {
         key = order[i]
-        if (key in open) printf "- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+        if (key in open) printf "open\t- [ ] F%s. %s (not fixed: %s)\n", substr(key, 2), findings[key], open[key]
+        if (key in follow) printf "follow\t- %s: %s (follow-up: %s)\n", key, findings[key], follow[key]
       }
     }' <(printf '%s\n' "$1") "$2"
 }

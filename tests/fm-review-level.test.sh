@@ -164,9 +164,9 @@ test_a_light_fix_that_fails_its_check_goes_back_once() {
   level_note "$home" 1 light
   review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
   fix "$home"
-  printf 'R1.1: NOT FIXED - still twice\nVERDICT: fail\n' > "$home/answer"
+  printf 'R1.1: NOT FIXED - case 1 - steps: count a piece; still twice\nVERDICT: fail\n' > "$home/answer"
   out=$(in_home "$home" fm-session-runner.sh fix-check w1 2>&1) || fail "a failed fix is not an error: $out"
-  assert_contains "$(cat "$home/data/w1/fix-check-1.md")" '- [ ] F1.1. a piece is counted twice (not fixed: still twice)' "the open finding goes back"
+  assert_contains "$(cat "$home/data/w1/fix-check-1.md")" '- [ ] F1.1. a piece is counted twice (not fixed: case 1 - steps: count a piece; still twice)' "the open finding goes back"
   assert_contains "$(cat "$home/data/w1/fix-check-1.md")" '## Review round 1 fix check' "under the round it came from"
   fix "$home"
   in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the second check did not run"
@@ -460,7 +460,7 @@ test_a_failed_round_one_check_can_be_picked_up_by_the_version_before() {
   level_note "$home" 1 light
   review "$home" 'critical: a piece is counted twice' >/dev/null || fail "round one was refused"
   fix "$home"
-  printf 'R1.1: NOT FIXED - still twice\nVERDICT: fail\n' > "$home/answer"
+  printf 'R1.1: NOT FIXED - case 1 - steps: count a piece; still twice\nVERDICT: fail\n' > "$home/answer"
   in_home "$home" fm-session-runner.sh fix-check w1 >/dev/null 2>&1 || fail "the check did not run"
   grep -qx 'fix_check=1' "$home/state/w1.session-runner" || fail "no fix session is pending"
   # The version before names the worker's file from this file's fails= line, and

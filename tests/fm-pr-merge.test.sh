@@ -3032,7 +3032,7 @@ for a in "$@"; do case "$a" in @*) cp "${a#@}" "$FM_TEST_CASE/prompt.$n" ;; esac
 if grep -Fqx -- "+verified-${FM_TEST_CASE##*-}" "$FM_TEST_CASE/prompt.$n"; then
   printf 'R2.1: FIXED\nVERDICT: pass\n'
 else
-  printf 'R2.1: NOT FIXED - fixture assertion does not pass\nVERDICT: fail\n'
+  printf 'R2.1: NOT FIXED - case 7 - steps: run the fixture; its assertion does not pass\nVERDICT: fail\n'
 fi
 SH
       printf '## Plan\n### 1. %s\nTest: verify-%s\n## Done when\n- [x] 1. %s\n## Review round 2\n- [x] R2.1. fixture %s\n' \
@@ -3106,7 +3106,7 @@ SH
 )
 
 FIX_PASS=$'R2.1: FIXED\nVERDICT: pass'
-FIX_FAIL=$'R2.1: NOT FIXED - a resumed piece is still counted twice\nVERDICT: fail'
+FIX_FAIL=$'R2.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece is still counted twice\nVERDICT: fail'
 
 test_fix_check_claims_one_attempt() {
   local case_dir pid i rc variant answer
@@ -3223,7 +3223,7 @@ test_fix_check_gates_the_merge() {
     printf 'done [at=2]: PR https://github.com/example/repo/pull/301\n' >> "$case_dir/state/task-x1.status"
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: a failed fix is not an error: $out"
     assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check-1.md")" \
-      '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece is still counted twice)' \
+      '- [ ] F2.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run; a resumed piece is still counted twice)' \
       "$kind: the failed fix goes back as a checklist line with why"
     if [ "$kind" = run ]; then
       assert_contains "$out" 'one more fix session starts' "$kind: the run starts one more fix session"
