@@ -977,16 +977,22 @@ export default function (pi: ExtensionAPI) {
     return generationOwnsLock(expectedGeneration);
   }
 
-  async function runOutcomeScript(args: string[]): Promise<{ ok: boolean; stdout: string; detail: string }> {
-    const result = await runCommandAsync("bash", [outcomeScript, ...args], {
+  async function runOutcomeScript(
+    args: string[],
+    script: string = outcomeScript,
+  ): Promise<{ ok: boolean; stdout: string; detail: string }> {
+    const result = await runCommandAsync("bash", [script, ...args], {
       cwd: fmRoot,
-      env: scriptEnv,
+      env: script === outcomeScript
+        ? scriptEnv
+        : { ...scriptEnv, FM_WAKE_QUEUE: `${state}/.wake-queue`, FM_WAKE_QUEUE_LOCK: `${state}/.wake-queue.lock` },
     });
     if (result.status === 0) return { ok: true, stdout: (result.stdout || "").trim(), detail: "" };
+    const name = script === outcomeScript ? "fm-branch-outcome.sh" : "fm-wake-grant.sh";
     return {
       ok: false,
       stdout: "",
-      detail: `fm-branch-outcome.sh exited ${result.status ?? "none"}: ${(result.stderr || "").trim()}`,
+      detail: `${name} exited ${result.status ?? "none"}: ${(result.stderr || "").trim()}`,
     };
   }
 
@@ -1306,7 +1312,10 @@ export default function (pi: ExtensionAPI) {
         if (scopeRefusal) {
           return { content: [{ type: "text", text: scopeRefusal }], details: undefined, isError: true };
         }
-        const appendArgs = ["append", "--task", task, "--verdict", verdict, "--summary", summary, "--silent", String(silent)];
+        // Saved through the grant's report reservation (bin/fm-wake-grant.sh
+        // report), so the branch acknowledgement removes exactly the alerts
+        // this report answers (docs/watcher-continuity.md "One remover").
+        const appendArgs = ["report", "--task", task, "--", "--verdict", verdict, "--summary", summary, "--silent", String(silent)];
         if (wake) appendArgs.push("--wake", wake);
         // Ownership, the durable append, and the delivery it authorizes are
         // ONE unit of the delivery queue: store-before-visible-delivery and
@@ -1320,7 +1329,7 @@ export default function (pi: ExtensionAPI) {
               isError: true,
             };
           }
-          const appended = await runOutcomeScript(appendArgs);
+          const appended = await runOutcomeScript(appendArgs, wakeGrantScript);
           if (!appended.ok) {
             return {
               content: [{ type: "text", text: `outcome store append failed (nothing merged): ${appended.detail}` }],

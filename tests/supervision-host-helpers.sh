@@ -53,7 +53,8 @@ FAKE_CLAUDE="$FAKEBIN/claude"
 #   return-fail-silent the same, but the routine outcome is silent
 #   return-many handle, then seed more than 1,000 same-turn receipts after an
 #               early visible outcome
-#   return-lookup-fail handle, then corrupt the store before the return lookup
+#   return-lookup-fail handle, then corrupt the store after the acknowledgement
+#               and before the return lookup
 #   return-first the captain returns first, then handle, then block until the
 #               host is stopped (an owner killing its host at the turn's end)
 #   noack       the same as handle, but skip the acknowledgement
@@ -136,11 +137,12 @@ case "$mode" in
         printf "%s\t%d\troutine\t%s\n", turn, seq, task
       }' >> "$STATE/.supervision-host-receipts"
     fi
+    # shellcheck disable=SC2086 # the printed acknowledgement arguments
+    [ -z "$ack" ] || [ "$mode" = noack ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack >> "$FM_HOME/engine-ack.log" 2>&1
+    # After the acknowledgement, which reads the store to confirm the report.
     if [ "$mode" = return-lookup-fail ]; then
       printf 'not-json\n' >> "$STATE/branch-outcomes.jsonl"
     fi
-    # shellcheck disable=SC2086 # the printed acknowledgement arguments
-    [ -z "$ack" ] || [ "$mode" = noack ] || "$FM_REPO/bin/fm-wake-drain.sh" $ack >> "$FM_HOME/engine-ack.log" 2>&1
     case "$mode" in captain-close-before-return)
       watcher=$(cat "$STATE/.watch.lock/pid" 2>/dev/null || true)
       [ -z "$watcher" ] || kill -TERM "$watcher" 2>/dev/null || true
