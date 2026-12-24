@@ -25,7 +25,7 @@ H1=$(rr_sha head-one)
 H2=$(rr_sha head-two)
 URL7=https://github.com/acme/widgets/pull/7
 SLEEPERS="$RR_TMP/.sleepers"
-trap 'while read -r p; do kill "$p" 2>/dev/null || true; done < "$SLEEPERS" 2>/dev/null; fm_test_cleanup' EXIT
+trap '[ ! -f "$SLEEPERS" ] || while read -r p; do kill "$p" 2>/dev/null || true; done < "$SLEEPERS"; fm_test_cleanup' EXIT
 
 # rr_replay_world <name> [deliver]: rr_world, with the reviewing mate's home
 # able to start reviewers through the real bin/fm-spawn.sh.
@@ -315,8 +315,11 @@ test_report_figures() {
   local n key out f
   rr_world report
   for n in 1 2 3 4 5 6 7 8 9 10 11; do rr_task "t$n" "$((40 + n))" "$(rr_sha "r$n")"; done
-  rr_scan
-  rr_scan
+  # Discovery resumes from its cursor, so a few passes find all eleven.
+  for n in 1 2 3 4 5 6; do
+    [ "$(rr_inbox_count rev "Review request: ")" -ge 11 ] || rr_scan FM_REVIEW_REQUEST_SCAN_BUDGET=25
+  done
+  assert_equals 11 "$(rr_inbox_count rev "Review request: ")" "report: all eleven requests were delivered"
   for n in 1 2 3 4 5 6 7 8 9 10 11; do
     key=$(rr_test_key "$((40 + n))" "$(rr_sha "r$n")")
     # Found at a fixed minute each, newest last.
