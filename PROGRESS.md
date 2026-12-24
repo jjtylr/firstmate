@@ -207,3 +207,23 @@ Merge main into the branch; at the final head run once each the test files this 
   Definition of done (same session): main had not moved (4a798185), so nothing to merge. At the final code, on the test Mac: `tests/fm-start-queue.test.sh` whole passed (673 s), `tests/fm-review-turns.test.sh` whole passed (489 s; the review-turn ending changed), `tests/fm-capacity.test.sh` whole passed at 333cc5cd (103 s) after its new read-outside-the-lock check was given 30 s instead of 5 s to see the rewritten sample (it missed under load 46). Lint on the ten paths the lint-list script printed (base 4a798185, 10 of 729 selected; `tests/fm-progress-sweep.test.sh` affected by this branch and not checked), one file at a time: three findings, all in the new tests (an `A && B || C`, a missing quoting note, a local shadowing a helper), fixed; then the two edited test files linted clean, the two affected queue cases and the whole replay passed again at 0dceb677. `bin/fm-lint-workflows.sh` passed (3 workflow files). `bin/fm-doc-audience-check.sh` reports only `PROGRESS.md` as unclassified, the build-notes file main also carries; listed in the PR, not changed.
 
 Last good commit: 0dceb677 (final code); this notes commit follows it.
+
+## Review round 1
+
+Findings from `review-1` (fix check 1 on https://github.com/jjtylr/firstmate/pull/142 at 2b1cd4cb), with the architect's ruling of 24 Dec 2026 as the rule for findings 1-4.
+
+- [ ] R1.1. Finding 1, the signed body
+- [ ] R1.2. Finding 2, damaged records
+- [ ] R1.3. Finding 3, repeated receipts and the worker choice
+- [ ] R1.4. Finding 4, the network reads and the locks
+- [ ] R1.5. Finding 5, a corrected claim
+- [ ] R1.6. Finding 6, process matching
+- [ ] R1.7. Proof and pull request text
+- [ ] R1.8. Quick check, item 2: an actual restart, and only approved prepared work queued
+- [ ] R1.9. Quick check, item 2: a healthy watcher tries the next entry within 30 s of fresh room
+- [ ] R1.10. Quick check, item 2: the launch rechecks room, authorization, holds, priority and turns under the lock
+- [ ] R1.11. Quick check, item 2: the worker choice resolved and recorded, efforts followed, no silent fallback
+- [ ] R1.12. Quick check, item 2: no model polling
+- [ ] R1.13. Quick check, item 2: competing launches, a concurrent hand try, a crash after spawn
+- [ ] R1.14. Quick check, item 2: an interrupted start reconciled before retry
+- [ ] R1.15. Quick check, item 2: real launch failures visible to the owning mate with the missing fact
