@@ -27,7 +27,7 @@
 #    standing_line: 15, max_age_seconds: 1800, next_change, next, key, error}
 # floors is fm_claude_limits_floors of <state-dir> under the standing rule and
 # {} under a temporary one (or with no <state-dir>); an account's line is its
-# floor there, else line (fm_claude_limits_account_line).
+# floor there, else line.
 # config/claude-limits-exception is data, read with jq and never sourced or
 # run: at most 4096 bytes of `key=value` lines, blank lines and `#` comments,
 # with exactly these four keys, each once:
@@ -73,8 +73,8 @@
 # fm_claude_limits_decide <readings-json> <previous-accounts-json> <now-epoch> [<rule-json>]
 # Prints one JSON object {state, why, reset, best}. <rule-json> is
 # fm_claude_limits_rule's object (default: the standing rule); the line below
-# is each account's line, and while its holds is false nothing is low: the state is ok
-# when any reading is measured, otherwise unknown as below. Each reading may carry
+# is each account's line, and while its holds is false nothing is low: the
+# state is ok when any reading is measured, otherwise unknown as below. Each reading may carry
 # eligible: true when its sign-in check (fm_worker_account_check) passed, false
 # when it failed, and null or absent when the check did not finish. A reading
 # with eligible false is left out: an account that cannot launch cannot be the
@@ -112,8 +112,8 @@
 # last known resets) under the rule in force, at the same clock, in two cases:
 # when the file's rule key (rule.key, else rule_key; a file with neither,
 # written before dated rules, counts as `standing:15`) is not the key of the
-# rule in force now (a floor changed on the Bridge included), so a start one second after a rule boundary already gets
-# the new rule's answer; and whenever the file records low, so a low reading
+# rule in force now (a floor changed on the Bridge included), so a start one
+# second after a rule boundary already gets the new rule's answer; and whenever the file records low, so a low reading
 # holds only while it is still within max_age_seconds of now, exactly as long
 # as the decision and fm_claude_limits_account_low count it, however long ago
 # the tick last ran. <now-epoch> defaults to FM_CLAUDE_LIMITS_NOW, else the
@@ -210,7 +210,8 @@ fm_claude_limits_floors() {
   local out
   out=$(jq -c 'if (.floors | type) == "object" and all(.floors[]; type == "number" and . >= 0 and . <= 100)
     then .floors else {} end' "$1/claude-limits-floors.json" 2>/dev/null) || out=
-  printf '%s\n' "${out:-{\}}"
+  [ -n "$out" ] || out='{}'
+  printf '%s\n' "$out"
 }
 
 fm_claude_limits_rule() {
