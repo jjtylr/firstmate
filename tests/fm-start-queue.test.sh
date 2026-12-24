@@ -1535,7 +1535,7 @@ test_a_repeated_receipt_makes_one_entry_and_at_most_one_start() {
   bridge_note "$H" 101 "sooner acme/widgets#9 move mv-r1"
   bridge_note "$H" 101 "sooner acme/widgets#9 move mv-r1"
   bridge_note "$H" 102 "sooner acme/widgets#9 move mv-r1"
-  [ -n "$(in_case "$H" "$ROOT/bin/fm-moves.sh" list 2>/dev/null | grep mv-r1)" ] || fail "the Bridge note was not taken in"
+  in_case "$H" "$ROOT/bin/fm-moves.sh" list 2>/dev/null | grep -q mv-r1 || fail "the Bridge note was not taken in"
   assert_equals "$before" "$(cat "$H/state/start-queue/w1.entry")" "a Bridge move note, repeated, changes nothing in the entry"
   # Six receipts at once.
   for i in 1 2 3 4 5 6; do
@@ -2012,6 +2012,26 @@ test_the_start_takes_models_line_then_clear_record_then_the_kept_choice() {
   pass "a start takes the Models line, then a clear record, then the kept model and effort, and never an account"
 }
 
+# Ruling 43825: a clear dispatch record gives its harness as well as its model
+# and effort; a queued start on another harness refuses, as a hand start does.
+test_a_clear_record_on_another_harness_refuses_the_start() {
+  make_case record-harness w1
+  printf '{"rules":[],"default":{"harness":"codex","model":"gpt-x","effort":"high"}}\n' > "$H/config/crew-dispatch.json"
+  printf '{"task":"w1","status":"clear","profile":{"harness":"codex","model":"gpt-x","effort":"high"}}\n' > "$H/data/w1/dispatch-resolution.json"
+  sample "$H" 10
+  pane_for w1
+  in_case "$H" "$ROOT/bin/fm-spawn.sh" w1 "$CASE_DIR/project" --mode no-mistakes --yolo off --harness codex --model gpt-x --effort high >/dev/null 2>&1
+  assert_equals queued "$(field "$H" w1 state)" "the dispatch is queued"
+  printf '{"task":"w1","status":"clear","profile":{"harness":"claude","model":"gpt-x","effort":"high"}}\n' > "$H/data/w1/dispatch-resolution.json"
+  sleep 1; sample "$H" 40
+  tick "$H" w1
+  assert_equals failed "$(field "$H" w1 state)" "a clear record on another harness refuses the start"
+  assert_contains "$(field "$H" w1 error)" "selects harness claude, and this start would use codex" "and says so"
+  assert_absent "$H/state/w1.meta" "nothing starts"
+  assert_equals 0 "$(starts)" "nothing is launched"
+  pass "a clear dispatch record gives its harness, and a queued start on another refuses"
+}
+
 fm_test_run \
   test_a_full_mac_leaves_one_entry_and_tries_once_per_sample \
   test_fresh_room_starts_it_once_within_30_seconds \
@@ -2053,4 +2073,5 @@ fm_test_run \
   test_competing_launch_attempts_and_a_crash_after_spawn_start_it_once \
   test_an_interrupted_start_is_reconciled_before_any_retry \
   test_a_real_launch_failure_reaches_the_owning_mate_with_its_fact \
-  test_the_start_takes_models_line_then_clear_record_then_the_kept_choice
+  test_the_start_takes_models_line_then_clear_record_then_the_kept_choice \
+  test_a_clear_record_on_another_harness_refuses_the_start

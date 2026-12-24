@@ -349,7 +349,7 @@
 #   build's Models line (the planning model and effort for a session-by-session
 #   build's first session, else the builder's) when this home's dispatch rules
 #   run that model on the recorded harness, else the dispatch record's clear
-#   selection, else the model and effort the refused dispatch named (kept in
+#   selection (its harness must be this start's, or it refuses), else the model and effort the refused dispatch named (kept in
 #   the entry; never an account), the launch note saying which; a Bridge model
 #   or account move then applies and the account is chosen as for any launch.
 #   A missing or unreadable Models line, a model the rules do not run there,
@@ -3803,10 +3803,16 @@ if [ -n "${FM_START_QUEUE_CLAIM:-}" ] && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER
       echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
       exit 1
     fi
-    queue_fields=$(jq -r --arg id "$ID" 'select(.task == $id) | .status, (.profile.model // ""), (.profile.effort // "")' \
+    queue_fields=$(jq -r --arg id "$ID" 'select(.task == $id) | .status, (.profile.model // ""), (.profile.effort // ""), (.profile.harness // "")' \
       "$DISPATCH_RECORD" 2>/dev/null) || queue_fields=
-    { read -r queue_status; read -r queue_model; read -r queue_effort; } <<<"$queue_fields" || true
+    { read -r queue_status; read -r queue_model; read -r queue_effort; read -r queue_harness; } <<<"$queue_fields" || true
     if [ "${queue_status:-}" = clear ]; then
+      # The clear record gives its harness too: a start on another refuses, as
+      # a hand start's mismatch is refused.
+      if [ -n "${queue_harness:-}" ] && [ "$queue_harness" != "$HARNESS" ]; then
+        echo "error: task $ID was not launched: its clear dispatch record ($DISPATCH_RECORD) selects harness $queue_harness, and this start would use $HARNESS; dispatch it again with the recorded selection, or record why not with --dispatch-override" >&2
+        exit 1
+      fi
       MODEL=$queue_model
       EFFORT=$queue_effort
       QUEUE_CHOICE="the dispatch record's clear selection (${MODEL:-the harness default}${EFFORT:+, effort $EFFORT})"
@@ -5411,12 +5417,12 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
         echo "error: task $ID was not launched: it is a spec build of $SPEC_REF, and the start queue handed over no checked copy of that spec (its entry was queued as another kind of task); drop the entry and dispatch it again" >&2
         exit 1
       fi
-      mkdir -p "$DATA/$ID/spec" &&
+      if ! { mkdir -p "$DATA/$ID/spec" &&
         cp -f "$FM_START_QUEUE_SPEC_COPY" "$DATA/$ID/spec/pending.json" &&
-        jq -r .body "$DATA/$ID/spec/pending.json" > "$DATA/$ID/spec/pending.md" || {
+        jq -r .body "$DATA/$ID/spec/pending.json" > "$DATA/$ID/spec/pending.md"; }; then
         echo "error: task $ID was not launched: the start queue's checked copy of $SPEC_REF could not be kept" >&2
         exit 1
-      }
+      fi
       if ! SPEC_WHY=$(fm_spec_snapshot_verdict "$DATA" "$ID" "$DATA/$ID/spec/pending.md"); then
         echo "error: task $ID was not launched: ${SPEC_WHY#*$'\t'} (${SPEC_WHY%%$'\t'*})" >&2
         exit 1

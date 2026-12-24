@@ -960,8 +960,9 @@ spec_check() {  # <entry-file>
       spec_wait "$f" "$now" "$signed"
       return 1 ;;
   esac
-  mv -f "$tmp" "$Q/$task.spec.json" && mv -f "$tmp.sha" "$Q/$task.spec.json.sha" || {
-    rm -f "$tmp" "$tmp.sha"; spec_wait "$f" "$now" "spec read failed (exit 1: its copy could not be kept)"; return 1; }
+  if ! { mv -f "$tmp" "$Q/$task.spec.json" && mv -f "$tmp.sha" "$Q/$task.spec.json.sha"; }; then
+    rm -f "$tmp" "$tmp.sha"; spec_wait "$f" "$now" "spec read failed (exit 1: its copy could not be kept)"; return 1
+  fi
   with "$f" spec_ok_sha "$sha" || return 1
   return 0
 }
