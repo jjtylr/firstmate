@@ -111,6 +111,7 @@ Risk: data (a wrong re-hold or a skipped Hold changes who holds work)
   - `shellcheck --external-sources` on the script and test file: clean. `bin/fm-doc-audience-check.sh`: clean apart from `PROGRESS.md` being unclassified (the build notes, not a maintained surface).
 - Tried and changed: the first test read `state/holds.json` right after the stopped takeover without a refresh (the stopped note never refreshes it), so it saw the check's old reason; the test now refreshes first. One combined test hid B's result behind A's failure, so each case became its own test.
 - Records: none added or changed; the retry only adds the item to its own `decided=` list.
+- Full runs at 60a424ca (Stojack, bash 5.3.20, outputs in the task folder `full/`): `tests/fm-bridge-hold-note.test.sh` 39 of 39, `tests/fm-bridge-move-note.test.sh` 23 of 23, `tests/fm-captain-hold-lifecycle.test.sh` 44 of 44 (seven skip themselves: no beads backend there). main merges cleanly, so it was not merged in.
 
 ## Before the pull request
 
@@ -134,4 +135,4 @@ Risk: data (a wrong re-hold or a skipped Hold changes who holds work)
 
 ## Last good commit
 
-b79fb541 (item 5; items 1 to 4 from 6b7e7eda). Next: the Definition of done (full runs of the three hold test files at the final head, then the pull request).
+b79fb541 (item 5; items 1 to 4 from 6b7e7eda). Full runs passed at 60a424ca; the pull request is opened from this branch.
