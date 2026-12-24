@@ -3171,6 +3171,70 @@ test_invalid_fix_check_answers_keep_merge_closed() {
   pass 'malformed, contradictory, and nonzero-exit reviews never unlock the merge gate'
 }
 
+# Without this, taking main in after a passed check sends finished work to a
+# reviewer again, or a hand-made change rides in on the old check.
+test_a_passed_fix_check_outlives_main_and_tests_only() {
+  local case_dir wt origin checked head rc out
+  case_dir=$(fix_case fix-outlives conversation "$FIX_PASS")
+  wt=$case_dir/wt origin=$case_dir/origin.git
+  printf 'one\ntwo\nthree\n' > "$wt/shared.txt"
+  git -C "$wt" add shared.txt && git -C "$wt" commit -q -m shared
+  git clone -q --bare "$wt" "$origin"
+  sed -i.bak 's/^one$/one from the build/' "$wt/shared.txt" && rm -f "$wt/shared.txt.bak"
+  git -C "$wt" add shared.txt
+  fix_push "$case_dir" 'count each piece once'
+  checked=$(git -C "$wt" rev-parse HEAD)
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the fix check did not pass: $out"
+  # Main moves on, in a file of its own and on the line the build also changed.
+  git clone -q "$origin" "$case_dir/other"
+  printf 'main\n' > "$case_dir/other/main.txt"
+  git -C "$case_dir/other" add main.txt && git -C "$case_dir/other" commit -q -m 'main moves' && git -C "$case_dir/other" push -q origin HEAD:main
+  git -C "$wt" remote remove origin 2>/dev/null
+  git -C "$wt" remote add origin "$origin"
+  # refused <what> <why>: merging the copy's head as it stands is refused.
+  refused() {
+    git -C "$wt" push -q -f origin HEAD:refs/heads/pr
+    add_gh_mocks "$case_dir" "$(git -C "$wt" rev-parse HEAD)"
+    fix_merge "$case_dir" 301
+    expect_code 1 "$rc" "$1"
+    assert_grep "not the expected head $checked" "$case_dir/merge.err" "$1: the refusal does not name the checked head"
+    assert_grep "$2" "$case_dir/merge.err" "$1: the refusal does not say why"
+    git -C "$wt" reset -q --hard "$checked"
+  }
+  git -C "$wt" fetch -q origin main
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null
+  printf 'more\n' >> "$wt/resume.txt"
+  git -C "$wt" commit -q --amend -a --no-edit
+  refused 'a change made inside the merge of main' 'tests changed since then: resume.txt'
+  git -C "$wt" checkout -q -b main-copy
+  printf 'unreviewed\n' > "$wt/own.txt"
+  git -C "$wt" add own.txt && git -C "$wt" commit -q -m 'not on the real main'
+  refused "a commit only the copy's own branch holds" 'tests changed since then: own.txt'
+  # Only main and a test since: it merges at the new head.
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null
+  mkdir -p "$wt/tests"
+  printf 'x\n' > "$wt/tests/a.test.sh"
+  git -C "$wt" add tests && git -C "$wt" commit -q -m 'a test'
+  head=$(git -C "$wt" rev-parse HEAD)
+  git -C "$wt" push -q -f origin HEAD:refs/heads/pr
+  add_gh_mocks "$case_dir" "$head"
+  fix_merge "$case_dir" 301
+  expect_code 0 "$rc" "main and a test since the check asked for another: $(cat "$case_dir/merge.err")"
+  assert_grep "match-head-commit $head" "$case_dir/gh.log" 'the merge is not pinned to the new head'
+  assert_grep "its fix check passed at $checked and still counts, because since then only main came in and 1 test file(s) changed" "$case_dir/merge.err" 'it does not say which head was checked and why it counts'
+  assert_equals 1 "$(cat "$case_dir/answers.n")" 'another reviewer was started'
+  # Main then changes the line the build changed, and the conflict is settled by hand.
+  sed -i.bak 's/^one$/one from main/' "$case_dir/other/shared.txt" && rm -f "$case_dir/other/shared.txt.bak"
+  git -C "$case_dir/other" commit -q -a -m 'main changes the line' && git -C "$case_dir/other" push -q origin HEAD:main
+  git -C "$wt" reset -q --hard "$checked"
+  git -C "$wt" fetch -q origin main
+  git -C "$wt" merge -q --no-edit FETCH_HEAD >/dev/null 2>&1 && fail 'the merge of main did not conflict'
+  printf 'one from both\ntwo\nthree\n' > "$wt/shared.txt"
+  git -C "$wt" commit -q -a -m 'settled by hand'
+  refused 'a conflict settled by hand' 'tests changed since then: shared.txt'
+  pass 'a passed fix check still counts when only main came in or tests changed, and for nothing else'
+}
+
 test_fix_check_gates_the_merge() {
   local kind case_dir rc out fixed
   for kind in run conversation; do
@@ -6009,6 +6073,7 @@ test_allow_no_pipeline_is_attended_only_and_gitlab_only
 test_expected_head_matching_reaches_each_forge
 test_expected_head_mismatch_refuses_before_merge
 test_climb_merge_pins_the_scored_head
+test_a_passed_fix_check_outlives_main_and_tests_only
 test_fix_check_gates_the_merge
 test_invalid_fix_check_answers_keep_merge_closed
 test_fix_check_claims_one_attempt
