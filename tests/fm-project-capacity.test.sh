@@ -939,15 +939,17 @@ test_a_waiting_review_goes_before_a_waiting_build() {
   queue "$case_dir" "$case_dir/wt-task-s" tick >/dev/null
   assert_present "$home/state/task-s.meta" 'the waiting review did not go first'
   assert_absent "$home/state/task-a.meta" 'the build went before the review'
-  # A reading that admits no build still lets a waiting review start.
+  # A reading that admits no build still lets a waiting review start, also
+  # one saved by the version before review= (judged from --scout and its brief).
   spawn_review "$case_dir" task-t >/dev/null
+  sed -i.bak '/^review=/d' "$home/state/start-queue/.line.task-t"
   rm -f "$home/state/task-s.meta"
   room "$case_dir" 1 publish
   queue "$case_dir" "$case_dir/wt-task-t" tick >/dev/null
   assert_present "$home/state/task-t.meta" 'busy processors kept a waiting review from starting'
   assert_absent "$home/state/task-a.meta" 'busy processors let the build start'
   assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build lost its place'
-  pass 'a waiting review goes before a waiting build, even while the processors are busy'
+  pass 'a waiting review goes before a waiting build, even while the processors are busy and when saved without review='
 }
 
 # Two homes on one Mac wait for one place: one reading of room starts one build,

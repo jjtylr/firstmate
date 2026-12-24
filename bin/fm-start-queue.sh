@@ -22,7 +22,8 @@
 # state/start-queue/.line.<task> holds `key=value` lines: spec (FM_START_QUEUE_SPEC
 # at `add`, maybe empty), home, config, data, script (this file) and review
 # (FM_START_QUEUE_REVIEW at `add`: 1 for a review, a scout whose brief names
-# what it reviews; absent or empty for a build), so a pass in another home can
+# what it reviews; empty for a build; an entry saved before this key is judged
+# from its saved --scout and its brief, is_review), so a pass in another home can
 # rank it and start it with this home's own code. A
 # version without it never sees it (its names have no `@`), and its entries,
 # having none, take no part in the shared line.
@@ -160,6 +161,17 @@ cmd_list() {
 # line_value <file> <key>
 line_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
 
+# is_review <entry> <side file> <data dir> <task>: print 1 for a review. The
+# side file's review= line decides; an entry saved before it had one is a
+# review when its saved arguments say --scout and its brief has `Review of:`.
+is_review() {
+  if grep -q '^review=' "$2" 2>/dev/null; then line_value "$2" review; return; fi
+  tr '\0' '\n' < "$1" 2>/dev/null | grep -qx -- --scout || return 0
+  # shellcheck source=bin/fm-dispatch-facts-lib.sh
+  . "$SCRIPT_DIR/fm-dispatch-facts-lib.sh"
+  ! fm_facts_read < "$3/$4/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')." || printf '1\n'
+}
+
 # The local root home's state, where the line's lock and marker live; this
 # home's own when it cannot be resolved.
 line_state() {
@@ -178,7 +190,7 @@ candidates() {
     for f in "$st"/start-queue/*@*.waiting; do
       [ -e "$f" ] || continue
       n=${f##*/} id=$(task_of "$f") side=$st/start-queue/.line.$id
-      spec=$(line_value "$side" spec) review=$(line_value "$side" review)
+      spec=$(line_value "$side" spec)
       if [ "$st" = "$STATE" ]; then
         [ "$id" != "${1:-}" ] || continue
         script=$SCRIPT_DIR/fm-start-queue.sh home=$FM_HOME config=$CONFIG data=$DATA
@@ -187,6 +199,7 @@ candidates() {
         config=$(line_value "$side" config) data=$(line_value "$side" data)
         [ "${script##*/}" = fm-start-queue.sh ] && [ -x "$script" ] && [ -n "$home" ] || continue
       fi
+      review=$(is_review "$f" "$side" "$data" "$id")
       jq -cn --arg k "$st|$id" --arg s "$spec" --arg n "${n%%@*}" --arg st "$st" --arg sc "$script" \
         --arg h "$home" --arg c "$config" --arg d "$data" --arg r "$review" \
         '{key: $k, spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json"), review: ($r == "1"),
@@ -345,8 +358,9 @@ cmd_ahead() {
 # lane gate admits a spawn now; 1 otherwise. It changes nothing but the once-only
 # note of a hold that cannot be read.
 cmd_can_start() {
-  queue_on && find_entry "$1" waiting >/dev/null && ! held "$1" || return 1
-  FM_CAPACITY_REVIEW=$(line_value "$Q/.line.$1" review) "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null >/dev/null 2>&1
+  local f
+  queue_on && f=$(find_entry "$1" waiting) && ! held "$1" || return 1
+  FM_CAPACITY_REVIEW=$(is_review "$f" "$Q/.line.$1" "$DATA" "$1") "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null >/dev/null 2>&1
 }
 
 case "${1:-}:$#" in
