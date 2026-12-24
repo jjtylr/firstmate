@@ -293,17 +293,10 @@ A Sooner is a priority, not a capacity rule: whether it runs beside a big build 
 
 ### Review levels
 
-A spec's review level says how much reviewing its pull requests get before they merge.
-GPT reviews every pull request a Claude model builds, at every level, through the `review:claude` rule of [`config/crew-dispatch.json`](#crew-dispatch-profiles-configcrew-dispatchjson).
-
-| Level | What it asks for |
-| --- | --- |
-| `light` | One review round with every finding fixed, and a fresh check of any critical fix |
-| `standard` | Up to two [review rounds](#review-rounds), and a fresh check of any critical fix: round two looks at round one's, and a fix check at round two's, or at round one's when there is no round two |
-| `heavy` | Standard, then the spec's rehearsal on X where it names one and the captain's yes on a card, both before the last merge |
-
-The Bridge sets it with a `level` [move](#bridge-move-notes), and a spec with none is at `standard`.
-The level is read as each round is handed over and again at the merge.
+What gets a review, and what stops a merge, is [one rule for every project](https://github.com/jjtylr/ripplez/blob/main/docs/merging.md), and a level changes neither.
+`light` and `standard` add nothing to it; a spec with no level is at `standard`.
+`heavy` adds the spec's rehearsal on X where it names one and the captain's yes on a card, both before the last merge.
+The Bridge sets a level with a `level` [move](#bridge-move-notes), and it is read when the review is handed over and again at the merge.
 Raising it is taken until the spec's issue is closed; lowering it is refused once the first review has started, which is when its first reviewer is launched or its first findings are handed over.
 
 `bin/fm-pr-merge.sh` refuses the pull request that closes a heavy spec until both proofs are recorded, and names each one that is missing:
@@ -827,9 +820,9 @@ The builder keeps committed notes on its own branch, and firstmate closes each s
 ### Spec builds and the opt-in
 
 Scaffold the brief of every whole-spec build with `bin/fm-brief.sh <task-id> <repo> --mode <mode> --spec-build`, and name the spec in it without pasting the spec's text.
-Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and round two's bug issues read it, and refuses a spec build that names none unless it is launched with `--spec none`.
+Launch it with `bin/fm-spawn.sh ... --spec <owner>/<repo>#<n>` (or the issue's URL), or carry a `Spec: <issue URL>` line in the brief: the spawn records the spec in the task's record, where the [fleet activity ledger](fleet-ledger.md) and the review's follow-up issue read it, and refuses a spec build that names none unless it is launched with `--spec none`.
 Each session then starts from its own fresh copy of that issue ([One spec copy per session](#one-spec-copy-per-session)); a build launched with `--spec none` works from the text its brief carries.
-The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and two review rounds at most.
+The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and the one review.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
 When the Build shape says `one session`, the launch also cuts the session rules and the forced line below, so the builder gets one set of instructions; the task's own brief is never rewritten.
 Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
@@ -940,10 +933,8 @@ The count comes from a worker launched with that hook; other harnesses record no
 ### Quick checks
 
 Each item a build session passes gets one quick check, started detached so the builder's next session is never held (`bin/fm-session-runner.sh check`).
-It runs the cross-family review profile `config/crew-dispatch.json` names for the builder's provider family (the rule whose `facts` hold `review:<family>`, its first profile) headless, read-only, and in the build's worktree, on three things only: the item's Done-when line from the spec, the plan's `Test:` line, and the session's diff.
-Pi and Claude profiles have a headless form; any other, a rule that waits for the captain per job, or a missing rule skips the check with its reason.
-Each gap it finds becomes an entry (`G1`, `G2`, ...) in the task's [standing record](#standing-instructions-and-open-gaps), which every launch puts into the worker's instructions.
-A gap is handed to every later session, to be fixed first, until the committed notes tick it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when a review round is handed over join that round as findings.
+The cross-family review profile `config/crew-dispatch.json` names for the builder's provider family reads, headless and without changing anything, the item's Done-when line, the plan's `Test:` line, and the session's diff; without a Pi or Claude profile it can start by itself, the check is skipped with its reason.
+Each gap it finds joins the task's [standing record](#standing-instructions-and-open-gaps) until the committed notes tick it under a `## Quick-check gaps` heading as `- [x] G<n>. <what was done>`; gaps still open when the review is handed over go into its follow-up issue.
 `quick-check=0` turns the checks off.
 
 ### Standing instructions and open gaps
@@ -954,27 +945,10 @@ What must outlive one session goes into the task's standing record instead, and 
 Quick-check gaps are entries of the same record, added and closed by the runner.
 `bin/fm-standing-lib.sh` owns the record, `data/<task-id>/standing.jsonl`.
 
-### Review rounds
+### Review
 
-After the PR opens, hand each review round's findings to the run with `bin/fm-session-runner.sh review <task-id> <findings-file>`: one `- ` line per finding, `- critical: ...` (or `[critical]`) for a correctness, security, or data-loss finding, and in round two `- partial: ...` (or `[partial]`) for one of round one's fixes that the review finds only partly done, such as `- partial: R1.3 the retry covers uploads but not resumes`.
-Round one's findings all become a checklist, written to `data/<task-id>/review-1.md`, that a fresh session fixes under a `## Review round 1` heading; a session that stops with findings still open is followed by another, as in the build, and a fresh `done` line ends the round.
-Round two fixes only its critical and partial findings and files the rest as `bug` issues on the spec's tracker with `gh-axi`, carrying the spec's `Area:` line and its link (`--spec <issue URL>` and `--area <area>`, else the brief's `Spec:` and `Area:` lines, else the spec the task's record names); without a spec link it refuses and changes nothing.
-When round two holds a partial finding and the build is planned, its fix sessions run on the next model up from the spec's builder, with the builder's effort, chosen as a stuck item's step-up is, so Fable only when the Models line names it; when the line names nothing above the builder, they run on the builder.
-Either way the session's record and the report give the model and why.
-A third round is refused, and at the `light` [review level](#review-levels) so is a second.
-A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
-A review that finds nothing is handed over as a file saying `No findings.`, which records the round.
-When round two, or round one at the `light` level, has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the build's own diff since that round, without what merging the base branch brought in (`bin/fm-fix-check-lib.sh` "THE CHECK"), and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
-A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
-The reviewer answers each finding FIXED, FOLLOW-UP with a reason, or NOT FIXED naming which of the merge bar's seven serious faults is left and the ordinary steps that reach it; only a NOT FIXED with both fails the check, one without them counts as a FOLLOW-UP, and every FOLLOW-UP is listed in a file beside the answer, which the check's output names, for the follow-up issue (`bin/fm-fix-check-lib.sh` "THE ANSWER").
-A failed fix goes back once, as `F<round>.<k>` lines under a `## Review round <round> fix check` heading; a second failure stops the build and tells the spec's architect on the Bridge.
-When the spec's architect rules that some of those findings are deferred to another issue or settled, wholly or in part, record the ruling with `bin/fm-session-runner.sh fix-ruling <task-id> <ruling-file>`: later checks of that round leave out what it excuses whole, tell the reviewer which part of a finding is out of scope, still judge every finding it does not name, and say what was excused and by which link.
-A new ruling grants one more check of a stopped check or of a head the check failed at, and never passes the check by itself.
-At the other levels, round one's critical fixes need the same check only when no round two follows: `bin/fm-pr-merge.sh` refuses until round two is handed over or `bin/fm-session-runner.sh fix-check <task-id>` passes.
-When round one had a critical finding, every `partial:` finding of round two counts as critical, so its last correction is checked too.
-Neither of those two checks is asked for in a home with no reviewer to run it, and the handover says so with the reason: no review rule for the build, a rule that does not resolve, or a rule whose program is not installed.
-A reviewer that is installed but fails when run still holds the merge, and so does a finding that round two itself marks critical.
-`bin/fm-fix-check-lib.sh` owns the check, its record, its answers, and the ruling's file and refusals.
+A pull request gets the review [the rule](https://github.com/jjtylr/ripplez/blob/main/docs/merging.md) gives it, and no second one.
+Hand its findings to the build with `bin/fm-session-runner.sh review <task-id> <findings-file>`, adding `--cannot-undo` when the pull request changes what a revert cannot undo; that command's header owns the file's lines, and `bin/fm-fix-check-lib.sh` owns the one read of the critical fixes the flag asks for and an architect's ruling on it.
 
 ### Pi sessions
 
@@ -1028,7 +1002,7 @@ With no model above, no step-up is promised.
 Every other stop (a failed relaunch, every item passing without a pull request or a fresh done line, no checklist) waits on firstmate as before.
 When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first error line, and its whole output is in `data/<task-id>/session-runner-relaunch.log`.
 
-Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and why (`model_why`) for a planned build session or a round two with partly done fixes, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, how it ended, and `empty`, the count of empty sessions after it (null for a planning session), with `go_on: true` on the first session after a go-on.
+Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model it ran on and why (`model_why`) for a planned build session, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, how it ended, and `empty`, the count of empty sessions after it (null for a planning session), with `go_on: true` on the first session after a go-on.
 An item is reopened when a commit to the build's notes in the session turns it from passing back to failing.
 `bin/fm-session-runner.sh report <task-id>` prints the run's sessions, models, hours, tokens, items, quick checks, and review rounds, then one row per item and one per session; it is also written to `data/<task-id>/session-runner-report.md` when the run stops or finishes.
 `bin/fm-session-runner-lib.sh` owns the rules and records, with coverage in [`tests/fm-session-runner.test.sh`](../tests/fm-session-runner.test.sh).
@@ -1124,7 +1098,7 @@ At the held-back scoring the best version must beat the held-back start by more 
 The branch must sit, clean, at the best version both before and after that scoring, or the climb stops.
 Then the task's window is relaunched with a note to open the pull request with `Closes #<n>` and the Report fields below, pushing the branch as it is so the pull request's head is exactly the commit the held-back cases scored; a `Screen: yes` climb also notifies firstmate, since it waits for the captain's look.
 Its `done` line or recorded PR finishes the run only when the branch, here and as pushed to its remote, is still at that commit; otherwise the climb stops with one notification saying not to merge the pull request until it carries that version.
-Once finished, a climb takes review rounds like any session-by-session build (`fm-session-runner.sh review`), each fixed in a fresh session of the task's window; a climb not yet finished takes none.
+Once finished, a climb takes its review like any session-by-session build (`fm-session-runner.sh review`), fixed in a fresh session of the task's window; a climb not yet finished takes none.
 A climb that has started is run from its run record, so changing or removing its brief cannot stop it or turn it into an item-by-item build.
 Anything else stops the climb with one `check: session-runner <task-id>` notification naming why and where the best version stays, and nothing is opened.
 A climb that cannot start (a spec error, a `Models: firstmate's rules` line, since no rule names a scorer, a model no headless worker runs, no sandbox on the machine, a private folder another task owns, or, in a judged climb, no judge of another family, a Judges part that gives something away, or an Examples picture missing from the starting commit) is stopped the same way.
