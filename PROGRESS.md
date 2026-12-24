@@ -176,8 +176,8 @@ Test: `tests/fm-review-request.test.sh`, one named case per row this item owns:
 - Seam "Route file", start part: `test_seam_route_refuses_keyed_start` - with the file missing, unreadable, a directory, a FIFO that blocks, a read that raises, or naming two routes for one repository, a claim and a start that name a request are refused, while an ordinary manual start still works.
 - Seam "Pull request head": `test_seam_head_reread_at_launch` - the head moved, missing, raising and blocking at the re-read under the lock each refuse the start, and an admitted start's receipt carries the head read there.
 - Seam "Show": `test_seam_show_live_head` - after the head moves with no new scan, `show` gives no verdict; a mark on the live head is shown; a record being rewritten during `show` is read once, whole.
-- Seam "the PR 139 test at lines 769-781": `test_route_removed_keyed_start_refused` - a request claimed in a disposable home, the route file removed, and a start naming that request is refused (that PR's test required it to succeed).
-- Hard limits: `test_limit_one_reviewer_per_change` (two starts, keyed and manual, for one head admit one), `test_limit_only_mark_clears`, `test_limit_unrouted_repo_refused` (a request-naming start for a repository or route the file does not name is refused), `test_limit_not_current_head_refused`.
+- Seam "the PR 139 test at lines 769-781": `test_route_removed_keyed_start_refused` (in `tests/fm-review-request-replay.test.sh`, through the real spawn) - a request claimed in a disposable home, the route file removed, and a start naming that request is refused (that PR's test required it to succeed).
+- Hard limits: `test_limit_one_reviewer_per_change` (two starts, keyed and manual, for one head admit one), `test_limit_only_mark_clears`, `test_limit_unrouted_repo_refused` (a request-naming start for a repository or route the file does not name is refused), `test_limit_not_current_head_refused` (these two, like the seam above, start through the real spawn in the replay file).
 - Shared view: `test_shared_view_same_for_both` - both mates' inbox records for each phase carry the same head, owner, timestamps and next action as `show`.
 
 Risk: concurrency
@@ -275,4 +275,9 @@ No existing record's format changes.
   - Concurrent reviewer starts in one home can be turned away by the spawn's own task-set lock; the replay retries the claimant once and still sees one start and none for the other job.
   Tried and failed: the first replay of row 4 read an admitted start with no endpoint as ended. The receipt reader split its line on tabs, and `read` merges empty tab-separated fields, so an empty start time shifted every later field; the reader now separates fields with a unit separator, and a dead spawn with no recorded start time reads as unknown rather than starting.
   Size: production code is 1,500 lines (the command 1,238, the library 262), so `report` fit by sharing one digest helper in the library and tightening the command's header; 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`.
+- Definition of done, same session: every case was run alone against copies of main `4a798185` and of `dd57eba8` (results in the pull request).
+  Every case fails on main, but three failed there only at their setup (the claim command does not exist on main), and they passed at `dd57eba8`: the route-removed seam and the unrouted and not-current hard limits.
+  The ruling says a setup failure on main proves nothing, so those three moved to the replay file and now start the reviewer through the real `bin/fm-spawn.sh`: on main the reviewer starts, which is the row's own failure.
+  `test_item1_refused_outside_route_or_need` passed on main because nothing exists there; it now has a routed control task that must get a request, so it fails on main for its own reason.
+  Size: the branch is 3,231 lines without these notes (production 1,500, docs 34, tests and fixtures 1,697), 31 lines past the plan's 3,200 mark, all in tests and reached after the last item was built; no building followed it.
 - Last good commit: item 3 (this commit).
