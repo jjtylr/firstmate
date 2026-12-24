@@ -620,12 +620,14 @@ CFG
 }
 
 # make_top <fakebin> <idle>: a stand-in top printing that idle share; it counts
-# its runs in <fakebin>/top.runs and sleeps <fakebin>/top.sleep seconds first.
+# its runs in <fakebin>/top.runs and sleeps <fakebin>/top.sleep seconds first,
+# saving its own pid and its sleep's in <fakebin>/top.pids (stop_tops).
 make_top() {
   cat > "$1/top" <<SH
 #!/usr/bin/env bash
 echo run >> "$1/top.runs"
-[ ! -f "$1/top.sleep" ] || sleep "\$(cat "$1/top.sleep")"
+echo "\$\$" >> "$1/top.pids"
+if [ -f "$1/top.sleep" ]; then sleep "\$(cat "$1/top.sleep")" & echo "\$!" >> "$1/top.pids"; wait "\$!"; fi
 v=\$(cat "$1/idle")
 # top -l 2 prints the share since boot first, then the window's.
 printf 'CPU usage: 1.0%% user, 1.0%% sys, 98.0%% idle\n'
@@ -633,6 +635,13 @@ printf 'CPU usage: 10.0%% user, 5.0%% sys, %s%% idle\n' "\$v"
 SH
   chmod +x "$1/top"
   printf '%s\n' "$2" > "$1/idle"
+}
+
+# Stop the stand-in tops a case started, by the pids they saved.
+stop_tops() {  # <fakebin>
+  local p
+  while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done < "$1/top.pids" 2>/dev/null
+  rm -f "$1/top.pids"
 }
 
 # write_sample <home> <head fields> <tail fields>: a sample taken now.
@@ -741,7 +750,7 @@ test_room_sample_needs_a_finished_window() {
   room_config "$home"
   fakebin=$(make_probes "$TMP_ROOT/p-room-window" 1.00 50 8 20971520)
   window() {  # <body of the stand-in top after its first reading>
-    printf '#!/usr/bin/env bash\nprintf "CPU usage: 1.0%%%% user, 1.0%%%% sys, 98.0%%%% idle\\n"\n%s\n' "$1" > "$fakebin/top"
+    printf '#!/usr/bin/env bash\necho "$$" >> "%s/top.pids"\nprintf "CPU usage: 1.0%%%% user, 1.0%%%% sys, 98.0%%%% idle\\n"\n%s\n' "$fakebin" "$1" > "$fakebin/top"
     chmod +x "$fakebin/top"
     rm -f "$home/state/.cpu-idle"
     PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 FM_CPU_IDLE_SAMPLE_GRACE=1 "$CAPACITY" --sample-cpu
@@ -757,7 +766,7 @@ test_room_sample_needs_a_finished_window() {
   assert_absent "$home/state/.cpu-idle" "a run that fails leaves no sample"
   window 'printf "CPU usage: 10.0%% user, 5.0%% sys, 60.0%% idle\\n"'
   assert_contains "$(cat "$home/state/.cpu-idle" 2>/dev/null)" 'idle=60.0 secs=1 ' "a finished window keeps its second reading, not the first"
-  pkill -f "$fakebin/top" 2>/dev/null
+  stop_tops "$fakebin"
   pass "a processor window that is cut off, fails or lacks its second reading gives no sample"
 }
 
@@ -817,7 +826,7 @@ test_room_unknown_readings() {
   rm -f "$home/state/.cpu-idle"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '[.room.decision, .room.reasons]')
   assert_equals '["unknown",["unknown: room sample missing"]]' "$out" "a missing sample must be unknown"
-  pkill -f "$fakebin/top" 2>/dev/null
+  stop_tops "$fakebin"
   pass "missing, stale, future, malformed, and out-of-range readings defer as unknown, never as full, with one sampler"
 }
 

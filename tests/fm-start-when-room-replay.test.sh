@@ -304,7 +304,7 @@ setup() {
 # --- the replay -------------------------------------------------------------
 
 test_the_whole_path_starts_each_local_build_once() {
-  local out task n tries samples at_room first_full first_start
+  local out task n tries samples at_room first_full first_start room_s
   setup
   proof "# replay of $(date -u +%Y-%m-%dT%H:%M:%SZ) at $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   supervise "$R" root
@@ -392,21 +392,23 @@ test_the_whole_path_starts_each_local_build_once() {
   n=$(grep -c '^hb ' "$C/retry.log")
   [ "${tries:-0}" -le $((n + 4)) ] || fail "the held build was tried $tries times beside $n retry-script spawns: a busy loop"
   proof "# in all: $(wc -l < "$C/top.runs" | tr -d ' ') samples; tries lb $(done_entry "$R" lb tries), l2 $(done_entry "$R" l2 tries), held hb $tries, of which the retry script ran $n spawns of each task"
-  # Timings, each from its own record.
-  for task in lb l2; do
-    proof "# $task: blocked on a full Mac $(done_entry "$R" "$task" blocked_full_s) s, on an unknown reading $(done_entry "$R" "$task" blocked_unknown_s) s, on anything else $(done_entry "$R" "$task" blocked_other_s) s"
-  done
   # Each build was started by the queue (its entry kept as started), within
-  # 30 s of the fresh sample its own start judged under the lock, and its
-  # time truly blocked runs from its first full verdict to that sample.
+  # 30 s of the fresh sample its own start judged under the lock. Its time
+  # truly blocked for room counts only its waits on a full Mac, from each full
+  # verdict until the reason changed and for the last until that sample; its
+  # waits on an unknown reading and on locks, turns, the spec or anything else
+  # are shown apart, and fresh room to start is measured on its own.
   for task in lb l2; do
     assert_equals started "$(done_entry "$R" "$task" state)" "$task was started by the queue"
     at_room=$(done_entry "$R" "$task" room_seen_at)
     first_full=$(done_entry "$R" "$task" first_full_at)
+    room_s=$(done_entry "$R" "$task" blocked_full_s)
     n=$(sed -n "s/^fm-$task //p" "$C/starts.log")
-    [ -n "$at_room" ] && [ -n "$n" ] || fail "$task has no sample or start time to measure: $(dump)"
+    [ -n "$at_room" ] && [ -n "$n" ] && [ -n "$room_s" ] || fail "$task has no sample, start time or room wait to measure: $(dump)"
     [ -n "$first_full" ] || fail "$task has no first full verdict recorded"
-    proof "# $task: truly blocked for room $((at_room - first_full)) s (first full verdict to the fresh sample its start judged); fresh room to start $((n - at_room)) s"
+    [ "$room_s" -le $((at_room - first_full)) ] \
+      || fail "$task's room wait $room_s s is longer than its first full verdict to the sample its start judged ($((at_room - first_full)) s)"
+    proof "# $task: truly blocked for room $room_s s (full-Mac waits only, the last ending at the fresh sample its start judged; first full verdict to that sample spans $((at_room - first_full)) s); shown apart: unknown reading $(done_entry "$R" "$task" blocked_unknown_s) s, lock, turn, spec and other waits $(done_entry "$R" "$task" blocked_other_s) s; fresh room to start $((n - at_room)) s"
     [ $((n - at_room)) -le 30 ] || fail "$task started $((n - at_room)) s after the fresh sample, more than 30 s"
   done
   assert_not_contains "$(cat "$C/wakes-root.log" "$C/wakes-mate.log" 2>/dev/null)" "queued-start lb failed" "no false failure"
@@ -515,6 +517,14 @@ test_the_version_before_reads_the_records_and_versions_mix() {
   assert_equals 1 "$(starts_of q1)" "q1 started once in all"
   assert_equals 1 "$(starts_of q2)" "q2 started once in all"
   assert_equals 0 "$(starts_of hb)" "the held build still never starts"
+  # A task record a queued spec build's start writes carries one more line,
+  # spec_body_sha256=; the version before reads the record's other fields as
+  # before.
+  printf 'spec_body_sha256=%s\n' "$(printf 'body' | shasum -a 256 | awk '{print $1}')" >> "$R/state/q2.meta"
+  # shellcheck disable=SC2016 # the library runs inside the quoted script
+  out=$(bash -c '. "$1/bin/fm-backend.sh" >/dev/null 2>&1; printf "%s %s %s" "$(fm_meta_get "$2" harness)" "$(fm_meta_get "$2" kind)" "$(fm_meta_get "$2" endpoint_task_id)"' \
+    _ "$old" "$R/state/q2.meta")
+  assert_equals "codex ship q2" "$out" "the version before reads a task record with the new line"
   pass "the version before reads the new sample line, publishes beside the room member, leaves the queue alone, and this version takes over once"
 }
 
