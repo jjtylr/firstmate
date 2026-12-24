@@ -97,7 +97,9 @@ test_sooner_goes_first_and_in_the_order_made() {
   assert_equals "acme/widgets#8
 acme/widgets#1
 acme/widgets#2" "$out" "a Sooner spec is first among eligible specs"
-  assert_equals made "$(field "$home" mv-s8 .state)" "the Sooner made first is marked made"
+  assert_equals received "$(field "$home" mv-s8 .state)" "a Sooner stays a Sooner until its build has started"
+  moves "$home" started acme/widgets#8 || fail "started failed"
+  assert_equals made "$(field "$home" mv-s8 .state)" "the Sooner is made once its build has started"
   assert_equals received "$(field "$home" mv-s5 .state)" "a Sooner the gates defer stays deferred"
   assert_equals "blocked by acme/widgets#4" "$(field "$home" mv-s5 .reason)" "with the reason"
   out=$(moves "$home" pick acme/widgets -- acme/widgets#1 acme/widgets#5) || fail "second pick failed"
@@ -432,6 +434,89 @@ test_a_record_from_before_choices_still_loads_and_loses_its_reference() {
 }
 
 
+# A stand-in for the Bridge's Lead Advisor order: it answers GET with
+# <dir>/order.json and logs each POST body to <dir>/posts, on a free port
+# written to <dir>/port.
+fake_bridge() {  # <dir>
+  mkdir -p "$1"
+  python3 -I - "$1" >/dev/null 2>&1 <<'PY' &
+import http.server, os, sys
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = open(os.path.join(d, "order.json"), "rb").read()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(os.path.join(d, "posts"), "ab") as f: f.write(body + b"\n")
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(os.path.join(d, "port.tmp"), "w").write(str(s.server_address[1])); os.rename(os.path.join(d, "port.tmp"), os.path.join(d, "port"))
+s.serve_forever()
+PY
+  FAKE_BRIDGE_PID=$!
+  local i
+  for ((i = 0; i < 100; i++)); do [ ! -s "$1/port" ] || return 0; sleep 0.05; done
+  fail "the stand-in Bridge did not start"
+}
+
+advisor_list() {  # <dir> <switch> <set_at> : the list the stand-in gives
+  jq -cn --arg sw "$2" --arg at "$3" '{data: {revision: "v1", switch: $sw,
+    list: (if $sw == "on" then {revision: 7, set_at: $at, specs: ["acme/tools#4", "acme/widgets#1", "acme/widgets#7"]} else null end)}, meta: {}}' > "$1/order.json"
+}
+
+test_the_order_is_sooner_own_order_list_then_longest_wait() {
+  local a b dir cands got i h s n
+  a=$(make_home rank-a)
+  b=$(make_home rank-b)
+  dir=$TMP_ROOT/bridge
+  fake_bridge "$dir"
+  printf 'url=http://127.0.0.1:%s\n' "$(cat "$dir/port")" > "$a/config/bridge-chat"
+  bridge_note "$a" 1 "order acme/widgets #3,#1 rev 1 move mv-o" >/dev/null || fail "order note failed"
+  bridge_note "$b" 2 "sooner acme/gadgets#9 move mv-s" >/dev/null || fail "sooner note failed"
+  # Builds waiting for room in two homes, each with how long it has waited.
+  cands=$(while read -r h s n; do
+    jq -cn --arg h "$h" --arg s "acme/$s" --argjson n "$n" '{key: $s, spec: $s, since: $n, moves: ($h + "/state/moves.json")}'
+  done <<EOF
+$a widgets#1 50
+$a widgets#3 60
+$a widgets#7 10
+$b tools#4 70
+$b gadgets#9 80
+$b other#2 5
+$a other#8 1
+EOF
+)
+  rank() { printf '%s\n' "$cands" | moves "$a" rank "$(FM_HOME=$a FM_CONFIG_OVERRIDE=$a/config "$ROOT/bin/fm-advisor-order.sh" read)" | paste -sd' ' -; }
+  advisor_list "$dir" on "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  assert_equals "acme/gadgets#9 acme/tools#4 acme/widgets#3 acme/widgets#1 acme/widgets#7 acme/other#8 acme/other#2" "$(rank)" \
+    "a Sooner first, then the list between projects with Josh's own order inside one, then the longest wait"
+  moves "$a" pick acme/widgets -- acme/widgets#3 >/dev/null || fail "pick failed"
+  assert_equals 7 "$(jq '.advisor["acme/widgets#3"].used_revision' "$a/state/moves.json")" "a pick keeps the list revision it used"
+  advisor_list "$dir" off ""
+  got="acme/gadgets#9 acme/widgets#3 acme/widgets#1 acme/other#8 acme/other#2 acme/widgets#7 acme/tools#4"
+  assert_equals "$got" "$(rank)" "with the switch off the order is as before: Sooner, Josh's own order, longest wait"
+  # A fresh start reads the list again and carries what it found, not the older pick.
+  assert_equals 'pick={"used_revision":null,"reason":"off"}' \
+    "$(FM_HOME=$a FM_STATE_OVERRIDE=$a/state FM_CONFIG_OVERRIDE=$a/config FM_DATA_OVERRIDE=$a/data "$ROOT/bin/fm-start-queue.sh" ahead task-x acme/widgets#3 "$(date +%s)")" \
+    "a fresh start does not carry the list decision it actually used"
+  advisor_list "$dir" on "$(date -u -r $(( $(date +%s) - 90000 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d @$(( $(date +%s) - 90000 )) +%Y-%m-%dT%H:%M:%SZ)"
+  assert_equals "$got" "$(rank)" "a list older than 24 hours is not used"
+  rm -f "$dir/order.json"
+  assert_equals "$got" "$(rank)" "a Bridge that cannot answer leaves the order as before"
+  # The start reports once what its pick used.
+  moves "$b" started acme/gadgets#9 || fail "started failed"
+  assert_equals made "$(field "$b" mv-s .state)" "the Sooner is made when its build starts"
+  printf 'url=http://127.0.0.1:%s\n' "$(cat "$dir/port")" > "$b/config/bridge-chat"
+  FM_ADVISOR_PICK='{"used_revision":null,"reason":"off"}' moves "$b" started acme/tools#4 || fail "started failed"
+  for ((i = 0; i < 100; i++)); do [ ! -s "$dir/posts" ] || break; sleep 0.05; done
+  assert_equals '{"home":"rank-b","spec":"acme/tools#4","used_revision":null,"reason":"off"}' "$(cat "$dir/posts" 2>/dev/null)" "the start is reported once, with why no list was used"
+  kill "$FAKE_BRIDGE_PID" 2>/dev/null; wait "$FAKE_BRIDGE_PID" 2>/dev/null
+  pass "the order is Sooner, Josh's own order, the Lead Advisor's list, then the longest wait"
+}
+
 test_order_is_recorded_kept_and_old_revisions_ignored
 test_dispatch_picks_in_order_and_records_the_revision
 test_sooner_goes_first_and_in_the_order_made
@@ -453,3 +538,4 @@ test_two_entries_with_one_id_are_offered_under_neither
 test_a_level_note_is_kept_and_needs_no_work_item
 test_a_home_without_its_lists_has_no_choices_and_other_moves_work
 test_a_record_from_before_choices_still_loads_and_loses_its_reference
+test_the_order_is_sooner_own_order_list_then_longest_wait

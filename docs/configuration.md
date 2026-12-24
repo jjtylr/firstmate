@@ -255,6 +255,7 @@ The Bridge's In flight board sends this home the rest of Josh's moves as mailbox
 `state/moves.json` is `{"v":1,"written_at":<UTC>,"moves":[...],"order":{"<owner>/<repo>":{"rev":N,"specs":[N,...],"move":"<id>","used_rev":N|null}}}`, and every holds refresh rewrites it with a fresh `written_at`, creating the empty record in a home that has none, so its presence tells the Bridge the home takes moves; a move is acknowledged only once it is saved.
 A file that exists but is empty has lost its moves: nothing writes over it, and it reads as unreadable, while a missing file is a home with no moves yet.
 Each move has `id`, `kind`, `repo`, `spec` (or null), `state` (`received`, `made` or `refused`), `at` (when it last changed), `received_at`, `applied_at`, `reason`, and its kind's fields (`value`, `rev`, `specs`, `hold_item`); a move id already recorded changes nothing when the note comes again.
+It may also carry `advisor`, `{"<owner>/<repo>#N":{"used_revision":N|null,"reason":...,"at":<UTC>}}`: what the last pick of each spec used of the Lead Advisor's list, kept until the spec's build starts or for two days.
 `state/moves.json` also carries `choices`, what a model, account or level move may name, built on every write (a holds refresh included) from the same lists and checks a move is judged by, so nothing is offered that would be refused:
 
 ```json
@@ -281,8 +282,9 @@ A home whose `config/crew-dispatch.json` or `config/claude-accounts` is missing,
 The Bridge reads `state/moves.json` to show whether each move was made, except park and unpark, which it settles from `state/holds.json`, where a hold a park placed carries `move`.
 
 Main's dispatch acts on the moves at its next dispatch.
-For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the rest.
-That records the order's revision used and marks a Sooner made when it comes out first, and a Sooner the gates defer stays received with its reason.
+For each project it asks `bin/fm-moves.sh pick <owner>/<repo> [--skip <spec>=<reason>] -- <eligible spec>...` with the specs the existing gates (start-when, blockers, the account floor, capacity and lanes) let through; the Sooner specs come out first in the order they were made, then the standing order, then the specs on the [Lead Advisor's list](#lead-advisors-order) in its order, then the rest.
+That records the order's revision used, and a Sooner the gates defer stays received with its reason.
+A Sooner stays received until its build has really started: `bin/fm-spawn.sh` runs `bin/fm-moves.sh started <spec>` after a fresh launch, which marks it made, so a launch refused for room keeps it.
 Every launch of a spec's worker applies its settings itself: `bin/fm-spawn.sh`, fresh or relaunched, and `bin/fm-control.sh relaunch` run `bin/fm-moves.sh launch`, which replaces the launch's model and account with the ones set, refuses a launch that cannot carry them (a model the dispatch rules do not run on its harness, an account off `claude`), and marks the setting moves `made`, a level among them.
 When the rule in force lets a low reading hold and the set account is under its line ([Claude limits gate](#claude-limits-gate-stateclaude-limitsjson): 15% of its week unless a dated rule says otherwise, by a reading in `state/claude-limits.json` no more than 30 minutes old), the build waits, whatever the other accounts have left: a fresh spawn is deferred with exit 75, a relaunch refuses before the running agent is stopped, and a session-by-session run starts no next session.
 Each sends firstmate one `check: account-low` notification per account and reset, also while every account is low.
@@ -290,6 +292,17 @@ Firstmate then asks the captain on a card whether to wait for the reset or pick 
 An account whose reading is missing, stale or failed is not known to be low, so the launch goes ahead.
 Main marks any other move `refused` with a reason with `fm-moves.sh refused <id> <reason>`.
 A Sooner is a priority, not a capacity rule: whether it runs beside a big build is the existing capacity and lane rules.
+
+### Lead Advisor's order
+
+Josh can let the Lead Advisor, on the Bridge, set the order of released specs across projects with one switch on the Bridge.
+`bin/fm-advisor-order.sh read` asks the Bridge, at the `url=` of this home's [`config/bridge-chat`](#bridge-chat-configbridge-chat) or else the local root home's, for the switch and the list once, waiting at most 5 seconds.
+The switch off, no list since it was last turned on, a list set more than 24 hours ago, no address, no answer in time, or an answer that is not the agreed shape all mean today's order, and never stop or delay a build.
+The one order every pick and every start for room follows is: Josh's Sooners first, earliest first, across homes; then the list decides which project each place goes to, while the project's standing order decides which of its specs takes it; then the rest, longest wait first.
+`bin/fm-moves.sh` owns that order (`pick` for one project, `rank` for the [shared line](#lane-capacity-configlane-capacity)), and reads the list again just before each start, so turning the switch off ends the list at once.
+Once a build has really started, `bin/fm-moves.sh started` posts to the Bridge, once and in the background, which list revision its pick used, or why none was used (`off`, `none`, `unread` or `old`); the Bridge shows it on In flight and it decides nothing.
+The Lead Advisor never starts, stops, parks or releases anything.
+`bin/fm-advisor-order.sh`'s header owns the read and the report.
 
 ### Review levels
 
@@ -1900,6 +1913,8 @@ Publishing is best-effort and never changes what the watcher does.
 `bin/fm-capacity.sh --admit` checks the same verdict: it exits 0 when the verdict admits or the file is absent, and reports the reasons on stderr with exit 75 when it does not.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
 A build that check refuses is saved in this home's start queue, and the watcher runs the same command, with every check of an ordinary spawn, once the published facts show room.
+The builds waiting in every home on this Mac (the local root home and the local second mates below it) form one shared line: one pass at a time decides for all of them, starts at most one build per published reading of room, and takes it in the [order](#lead-advisors-order) Josh's moves and the Lead Advisor's list give, passing over a build whose work item is held; a build its own home still refuses for room keeps its place and the opening passes to the next; a fresh ship or scout waits behind one that ranks ahead of it only when that one can start now.
+A home on a version before the shared line keeps its own queue as before and takes no part.
 `bin/fm-start-queue.sh list` shows what waits, `cancel <task>` takes one out, and a line reading `off` in the local, gitignored `config/start-queue` turns the queue off for this home; that script's header owns the rules.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 

@@ -789,7 +789,8 @@ test_a_build_refused_for_room_starts_itself_once() {
   room "$case_dir" 90 publish
   SPAWN_BIN="$ROOT/bin/fm-watch.sh" FM_POLL=1 run_spawn "$case_dir" "$home" "$pane" > "$case_dir/watch.out" 2>&1 &
   pid=$!
-  for ((i = 0; i < 300; i++)); do [ -z "$(queue_wakes "$case_dir")" ] || break; sleep 0.1; done
+  # The start runs in its own process: wait until it has told the mate and dropped the entry.
+  for ((i = 0; i < 300; i++)); do [ -z "$(queue_wakes "$case_dir")" ] || [ -n "$(waiting "$case_dir")" ] || break; sleep 0.1; done
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   assert_present "$home/state/task-c.meta" "the watcher did not start it: $(queue_wakes "$case_dir")"
@@ -883,6 +884,63 @@ test_a_person_can_take_a_waiting_build_over() {
   assert_contains "$out" 'dispatch it again once' 'switched off, the refusal still promises a start'
   assert_equals '' "$(waiting "$case_dir")" 'switched off, a build was queued'
   pass 'cancelling, dispatching by hand and switching off each leave no waiting build behind'
+}
+
+# Two homes on one Mac wait for one place: one reading of room starts one build,
+# chosen by one order (a Sooner first), whichever home's pass comes first.
+test_two_homes_after_one_place_start_one_in_order() {
+  local case_dir root mate mate_project rc=0 out pane h
+  case_dir=$(make_case line task-a)
+  root=$case_dir/home mate=$case_dir/mate
+  make_home "$mate" task-b task-c
+  printf 'Spec: acme/widgets#4\n' >> "$root/data/task-a/brief.md"
+  printf 'Spec: acme/widgets#5\n' >> "$mate/data/task-b/brief.md"
+  mate_project=$mate/projects/project
+  git clone -q "$(git -C "$case_dir/project" remote get-url origin)" "$mate_project"
+  printf '%s\n' schema=fm-secondmate-parent.v1 route=local "parent_home=$root" > "$mate/.fm-secondmate-parent"
+  printf -- '- mate - a local mate (home: %s; scope: project work; projects: project; added 2026-09-01)\n' "$mate" > "$root/data/secondmates.md"
+  room_home "$case_dir"
+  cp "$root/config/lane-capacity" "$mate/config/lane-capacity"
+  room "$case_dir" 1
+  cp "$root/state/.cpu-idle" "$mate/state/.cpu-idle"
+  # task-a has waited longest; task-b, in the other home, carries Josh's Sooner.
+  spawn_ship "$case_dir" task-a "$(new_worktree "$case_dir" task-a)" >/dev/null
+  mv "$root/state/start-queue/$(waiting "$case_dir")" "$root/state/start-queue/100@task-a.waiting"
+  FM_HOME=$mate FM_STATE_OVERRIDE=$mate/state FM_CONFIG_OVERRIDE=$mate/config "$ROOT/bin/fm-moves.sh" record mv-s sooner acme/widgets#5 >/dev/null
+  git -C "$mate_project" worktree add --quiet -b wt-b "$case_dir/wt-b"
+  pane=$case_dir/wt-b
+  out=$(run_spawn "$case_dir" "$mate" "$pane" task-b "$mate_project" --mode no-mistakes --yolo off) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a full Mac did not refuse the second home's build: $out"
+  # One reading of room, published in both homes, and both passes at once.
+  room "$case_dir" 90 publish
+  cp "$root/state/.cpu-idle" "$mate/state/.cpu-idle"
+  FM_HOME=$mate "$ROOT/bin/fm-capacity.sh" --publish >/dev/null 2>&1
+  for h in "$root" "$mate"; do
+    SPAWN_BIN="$ROOT/bin/fm-start-queue.sh" run_spawn "$case_dir" "$h" "$pane" tick >/dev/null &
+  done
+  wait
+  assert_present "$mate/state/task-b.meta" "the build with Josh's Sooner did not take the place: $(cat "$mate/state/.wake-queue" "$root/state/.wake-queue" 2>/dev/null)"
+  assert_absent "$root/state/task-a.meta" 'two homes both started a build on one reading of room'
+  assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build passed over lost its place'
+  assert_equals made "$(jq -r '.moves[] | select(.id == "mv-s") | .state' "$mate/state/moves.json")" 'the Sooner is not made once its build started'
+  # Now task-a carries a Sooner but its own home stays full, while the second
+  # home has room: task-a keeps its place and the opening goes to task-c.
+  FM_HOME=$root FM_STATE_OVERRIDE=$root/state FM_CONFIG_OVERRIDE=$root/config "$ROOT/bin/fm-moves.sh" record mv-s4 sooner acme/widgets#4 >/dev/null
+  room "$case_dir" 1
+  cp "$root/state/.cpu-idle" "$mate/state/.cpu-idle"
+  git -C "$mate_project" worktree add --quiet -b wt-c "$case_dir/wt-c"
+  rc=0
+  out=$(run_spawn "$case_dir" "$mate" "$case_dir/wt-c" task-c "$mate_project" --mode no-mistakes --yolo off) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a full Mac did not refuse task-c: $out"
+  assert_not_contains "$out" 'task-a waits for room on this Mac and comes first' 'a fresh build was put behind one whose home is full'
+  printf 'idle=90 secs=60 at=%s\n' "$(date +%s)" > "$mate/state/.cpu-idle"
+  rm -f "$mate/state/lane-capacity.json"
+  FM_HOME=$mate "$ROOT/bin/fm-capacity.sh" --publish >/dev/null 2>&1
+  SPAWN_BIN="$ROOT/bin/fm-start-queue.sh" run_spawn "$case_dir" "$mate" "$case_dir/wt-c" tick >/dev/null
+  assert_present "$mate/state/task-c.meta" "the opening was not passed on from a build whose own home is full: $(cat "$mate/state/.wake-queue" 2>/dev/null)"
+  assert_absent "$root/state/task-a.meta" 'a build started in a home that is full'
+  assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build refused in its own home lost its place'
+  pass 'two homes after one place start one build on one reading of room, by one order, and a full home passes its turn on'
 }
 
 # --- Claude limits gate -----------------------------------------------------
@@ -1192,6 +1250,7 @@ test_a_build_refused_for_room_starts_itself_once
 test_a_waiting_build_keeps_its_place_and_passes_start_one
 test_a_waiting_build_that_cannot_start_is_told_once
 test_a_person_can_take_a_waiting_build_over
+test_two_homes_after_one_place_start_one_in_order
 test_a_low_limits_gate_defers_a_fresh_claude_spawn_leaving_nothing_behind
 test_an_ok_unknown_stale_or_missing_limits_gate_spawns_as_today
 test_a_low_limits_gate_does_not_hold_codex_or_an_undeclared_home
