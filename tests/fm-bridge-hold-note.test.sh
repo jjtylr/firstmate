@@ -1366,48 +1366,60 @@ retried_hold_case() {  # <home> <spec> <first> <second> <base-id> <kill|killbefo
   bridge_note "$home" $((n + 50)) "hold $spec" >/dev/null || fail "the plain Hold's retry failed"
   bridge_note "$home" $((n + 10)) "hold $spec" >/dev/null || fail "the older plain Hold failed"
   bridge_note "$home" $((n + 70)) "resume $spec if-auto chk" >/dev/null || fail "the check's Resume failed"
-  [ -z "$(applied_line "$home" $((n + 10)))" ] || fail "the older plain Hold was applied"
   run_refresh "$home" || fail "refresh failed"
 }
 
-test_a_retried_plain_hold_holds_again_an_item_it_tried() {
+retried_hold_held() {  # <home> <spec> <second> <base-id> <first>: the retry held the second item again
+  local home=$1 spec=$2 b=$3 n=$4 a=$5
+  run_captain "$home" open "$b" || fail "the retried Hold left $b free"
+  assert_contains "$(hold_entry "$home" "$b" .hold_reason)" "the captain held" "the person holds $b"
+  run_captain "$home" owner "$b" >/dev/null 2>&1 && fail "the check owns $b"
+  assert_equals null "$(hold_entry "$home" "$b" .auto)" "the holds file shows no automatic owner on $b"
+  assert_equals "$((n + 50)) $spec hold decided=$a,$b" "$(applied_line "$home" $((n + 50)))" "the retry's record names $b"
+  [ -z "$(applied_line "$home" $((n + 10)))" ] || fail "the older plain Hold was applied"
+}
+
+two_items() {  # <home> <spec> <first> <second>
+  add_item "$1" "$3" "$2"
+  add_item "$1" "$4" "$2"
+  write_once_stand_in "$1"
+}
+
+test_a_retried_plain_hold_holds_again_an_item_released_after_its_takeover() {
   local home
-  home=$(make_home plain-hold-retry-free)
-  add_item "$home" p1 acme/widgets#11
-  add_item "$home" p2 acme/widgets#11
-  add_item "$home" q1 acme/widgets#12
-  add_item "$home" q2 acme/widgets#12
-  add_item "$home" s1 acme/widgets#13
-  add_item "$home" s2 acme/widgets#13
-  add_item "$home" t1 acme/widgets#14
-  add_item "$home" t2 acme/widgets#14
-  write_once_stand_in "$home"
-  # Case A: the takeover landed on p2, a release outside the plain notes freed it.
+  home=$(make_home plain-hold-retry-a)
+  two_items "$home" acme/widgets#11 p1 p2
   retried_hold_case "$home" acme/widgets#11 p1 p2 0 kill answer
-  run_captain "$home" open p2 || fail "case A: the retried Hold left p2 free"
-  assert_contains "$(hold_entry "$home" p2 .hold_reason)" "the captain held" "case A: the person holds p2"
-  run_captain "$home" owner p2 >/dev/null 2>&1 && fail "case A: the check owns p2"
-  assert_equals null "$(hold_entry "$home" p2 .auto)" "case A: the holds file shows no automatic owner on p2"
-  assert_equals "50 acme/widgets#11 hold decided=p1,p2" "$(applied_line "$home" 50)" "case A: the retry's record names p2"
-  # Case B: the release is the person's plain Resume, a later word on q2.
+  retried_hold_held "$home" acme/widgets#11 p2 0 p1
+  pass "case A: a retried plain Hold holds again an item released after its takeover landed"
+}
+
+test_a_retried_plain_hold_leaves_an_item_a_later_plain_resume_freed() {
+  local home
+  home=$(make_home plain-hold-retry-b)
+  two_items "$home" acme/widgets#12 q1 q2
   retried_hold_case "$home" acme/widgets#12 q1 q2 100 kill resume
-  run_captain "$home" open q2 && fail "case B: the retried Hold re-held q2 after the person's later Resume"
+  run_captain "$home" open q2 && fail "the retried Hold re-held q2 after the person's later Resume"
   case "$(applied_line "$home" 150)" in
-    *q2*) fail "case B: the retry's record names q2" ;;
+    "150 acme/widgets#12 hold decided=q1") ;;
+    *) fail "the retry's record is not 'decided=q1': $(applied_line "$home" 150)" ;;
   esac
-  # Case C: as A, the stop before the takeover lands.
+  [ -z "$(applied_line "$home" 110)" ] || fail "the older plain Hold was applied"
+  pass "case B: a retried plain Hold leaves free an item the person's later plain Resume freed"
+}
+
+test_a_retried_plain_hold_holds_again_an_item_whose_takeover_never_landed() {
+  local home
+  home=$(make_home plain-hold-retry-c)
+  two_items "$home" acme/widgets#13 s1 s2
   retried_hold_case "$home" acme/widgets#13 s1 s2 200 killbefore answer
-  run_captain "$home" open s2 || fail "case C: the retried Hold left s2 free"
-  assert_contains "$(hold_entry "$home" s2 .hold_reason)" "the captain held" "case C: the person holds s2"
-  run_captain "$home" owner s2 >/dev/null 2>&1 && fail "case C: the check owns s2"
-  assert_equals "250 acme/widgets#13 hold decided=s1,s2" "$(applied_line "$home" 250)" "case C: the retry's record names s2"
-  # Case C2: as C, released by the check's own automatic Resume.
+  retried_hold_held "$home" acme/widgets#13 s2 200 s1
+  # Case C2: the same stop, released by the check's own automatic Resume.
+  home=$(make_home plain-hold-retry-c2)
+  two_items "$home" acme/widgets#14 t1 t2
   retried_hold_case "$home" acme/widgets#14 t1 t2 300 killbefore check
-  run_captain "$home" open t2 || fail "case C2: the retried Hold left t2 free"
-  assert_contains "$(hold_entry "$home" t2 .hold_reason)" "the captain held" "case C2: the person holds t2"
-  run_captain "$home" owner t2 >/dev/null 2>&1 && fail "case C2: the check owns t2"
-  assert_equals "350 acme/widgets#14 hold decided=t1,t2" "$(applied_line "$home" 350)" "case C2: the retry's record names t2"
-  pass "a retried plain Hold holds again each item it tried and finds free, unless a later plain note decided it"
+  retried_hold_held "$home" acme/widgets#14 t2 300 t1
+  pass "case C: a retried plain Hold holds again an item whose takeover never landed"
 }
 
 test_hold_note_holds_the_item_and_creating_one_when_missing
@@ -1446,4 +1458,6 @@ test_a_retried_plain_note_keeps_each_item_it_decided
 test_a_stopped_resume_never_lifts_a_hold_placed_in_the_same_second
 test_a_takeover_stopped_before_its_hold_lands_keeps_the_owner
 test_a_plain_hold_asks_each_taken_over_worker_to_stop
-test_a_retried_plain_hold_holds_again_an_item_it_tried
+test_a_retried_plain_hold_holds_again_an_item_released_after_its_takeover
+test_a_retried_plain_hold_leaves_an_item_a_later_plain_resume_freed
+test_a_retried_plain_hold_holds_again_an_item_whose_takeover_never_landed
