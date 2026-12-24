@@ -63,11 +63,13 @@ Test: `test_leads_resume_lifts_only_the_checks_own_hold`, `test_a_same_reason_ho
 
 ## Done when
 
-- [ ] 1. An automatic Hold holds and never takes over
-- [ ] 2. Josh's own presses stay as today
-- [ ] 3. The lead's Resume lifts only the check's own hold
+- [x] 1. An automatic Hold holds and never takes over
+- [x] 2. Josh's own presses stay as today
+- [x] 3. The lead's Resume lifts only the check's own hold
 
 ## Notes
+
+- Items 1-3 pass together (they share the hold record and the handler): all ten new cases pass at 53d25203 on Stojack, bash 5.3.20, and ShellCheck 0.11.0 is clean on the five changed scripts. Last good commit: 53d25203.
 
 - Tests run only on Stojack (bash 5.3), never on this Mac.
 - Commits: plan b66c5728; proof tests 88b3cbff (fail first on main); implementation 6897e031; kill-proof tidy af6c5662.
