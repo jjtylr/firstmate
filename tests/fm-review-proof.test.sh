@@ -957,10 +957,10 @@ test_merge_shows_fixed_accepted_or_blocked() {
   real_answer=$(cat "$case_dir/kept/answer-4217")
   for variant in no-risk no-follow-up http-follow-up; do
     case "$variant" in
-      no-risk) sed 's/Risk: a resumed piece may be counted twice until then\\n//' <<< "$real_answer" ;;
-      no-follow-up) sed 's#Follow-up: https://github.com/acme/widgets/issues/91\\n##' <<< "$real_answer" ;;
-      http-follow-up) sed 's#Follow-up: https://github.com/acme/widgets/issues/91#Follow-up: http://github.com/acme/widgets/issues/91#' <<< "$real_answer" ;;
-    esac | tr -d '\n' > "$d/answer-4217"
+      no-risk) printf '%s' "${real_answer/'Risk: a resumed piece may be counted twice until then\n'/}" ;;
+      no-follow-up) printf '%s' "${real_answer/'Follow-up: https://github.com/acme/widgets/issues/91\n'/}" ;;
+      http-follow-up) printf '%s' "${real_answer/'Follow-up: https://github.com/acme/widgets/issues/91'/'Follow-up: http://github.com/acme/widgets/issues/91'}" ;;
+    esac > "$d/answer-4217"
     cmp -s "$d/answer-4217" "$case_dir/kept/answer-4217" && fail "the $variant answer did not change"
     plant_proof "$case_dir" ruling-4217 "$(jq -c --arg an "$(t_sha256 < "$d/answer-4217")" '.answer_sha256 = $an' <<< "$real_body")"
     fix_merge "$case_dir" 301
@@ -1125,8 +1125,9 @@ test_unverified_exception_is_not_proof() {
 main_merge() {  # <case_dir>; sets mrc
   [ -n "${FM_PROOF_MAIN_ROOT:-}" ] && [ -x "$FM_PROOF_MAIN_ROOT/bin/fm-pr-merge.sh" ] \
     || fail "FM_PROOF_MAIN_ROOT names no checkout of firstmate main for its merge command"
-  ( ROOT=$FM_PROOF_MAIN_ROOT PR_MERGE=$FM_PROOF_MAIN_ROOT/bin/fm-pr-merge.sh
-    run_pr_merge "$1" task-x1 "$PR" ) > "$1/main-merge.out" 2> "$1/main-merge.err" && mrc=0 || mrc=$?
+  # The assignments hold for this one call of the function only.
+  ROOT=$FM_PROOF_MAIN_ROOT PR_MERGE=$FM_PROOF_MAIN_ROOT/bin/fm-pr-merge.sh \
+    run_pr_merge "$1" task-x1 "$PR" > "$1/main-merge.out" 2> "$1/main-merge.err" && mrc=0 || mrc=$?
 }
 ours_merge() {  # <case_dir>; sets orc
   run_pr_merge "$1" task-x1 "$PR" > "$1/merge.out" 2> "$1/merge.err" && orc=0 || orc=$?
@@ -1199,7 +1200,7 @@ cut_run() {
     # shellcheck source=tests/fixtures/fm-cut-trap.sh
     . "$ROOT/tests/fixtures/fm-cut-trap.sh"; trap - DEBUG; _fm_cut_sig > "$dir/sig" )
   printf '0\n' > "$dir/count"
-  ROOT=$ROOT FM_CUT_DIR=$dir FM_CUT_WATCH="$case_dir/state $case_dir/home" FM_CUT_AT=$at BASH_ENV="$ROOT/tests/fixtures/fm-cut-trap.sh" \
+  env ROOT="$ROOT" FM_CUT_DIR="$dir" FM_CUT_WATCH="$case_dir/state $case_dir/home" FM_CUT_AT="$at" BASH_ENV="$ROOT/tests/fixtures/fm-cut-trap.sh" \
     perl -e 'setpgrp(0, 0); $ENV{FM_CUT_PGID} = $$; exec @ARGV or die "exec: $!"' \
     bash -c "$(declare -f cut_handover); cut_handover \"\$1\"" cut "$case_dir" > "$dir/out" 2>&1 && cut_rc=0 || cut_rc=$?
   cut_count=$(cat "$dir/count")
@@ -1425,6 +1426,7 @@ test_fix_check_wait_outlasts_a_slow_check() {
   fix_push "$case_dir" 'count each piece once'
   touch "$case_dir/answers/1.hold"
   fix_runner "$case_dir" fix-check task-x1 > "$case_dir/check.out" 2>&1 &
+  # shellcheck disable=SC2031 # $! is this function's own background job
   pid=$!
   for ((i = 0; i < 200; i++)); do [ -e "$case_dir/answers/1.ready" ] && break; sleep 0.05; done
   # The old wait: 100 looks 0.1 seconds apart, then whatever the record says.

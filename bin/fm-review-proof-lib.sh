@@ -1264,13 +1264,15 @@ _fm_rp_ruling_verify() {
 # or `FINDINGS: blocked`:
 #   Fixed     a fix check's findings-<id>-fc<n> proof, read once, with verdict
 #             pass, at the pull request's current head, for this round, whose
-#             own link is a proven, independent fix check of this build and
-#             pull request at that head, and which judged this finding's text
+#             own link is a proven fix check of this build and pull request at
+#             that head by a reviewer independent of the build (judged again
+#             here from the build's own records), and which judged this finding's text
 #             as it is now (its sha256) FIXED, under the rulings now in force
 #             (the sum of data/<id>/fix-ruling it recorded is today's).
 #   Accepted  a ruling-<n> proof firstmate made from the architect's own answer
 #             (A RULING FROM THE BRIDGE) that still verifies
-#             (_fm_rp_ruling_verify), accepting this finding's text as it is
+#             (_fm_rp_ruling_verify: its saved answer still accepts every
+#             finding it names, with the same scope), accepting this finding's text as it is
 #             now, with the four terms shown from the saved answer. One
 #             accepted in part is Accepted only when a pass as above judged the
 #             rest FIXED with that same part taken out; otherwise Blocked.
