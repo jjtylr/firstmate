@@ -199,3 +199,10 @@ R5, show (all in `test_show_takes_one_mark_record`, with the earlier `test_forge
 - A newer mark from another login with the same context: not the mark; `show` keeps the route's own.
 - The mark read blocked to its timeout, raised (a payload that is not a list), and no mark on the head: no verdict shown; a mark on another head and a hand-edited verdict show none either (earlier tests).
 - The mark's state, head, id and link are kept together from the one status record, read with a separator that keeps an empty field in its place.
+
+### Final runs for ruling 41925
+
+- `tests/fm-review-request.test.sh`: 25 of 25 pass with bash 5.3 at 1cf44f35; the only later change is the lint fix, after which the three tests that use that line passed again.
+- `tests/fm-review-request-replay.test.sh`: 11 of 11 pass at 1cf44f35, every failure-table row with at most one recorded start, and the rollback case against the pinned previous version.
+- `bin/fm-lint.sh` on the two changed scripts and the two changed test files: clean.
+- Main was not merged in, as the ruling's instructions say.
