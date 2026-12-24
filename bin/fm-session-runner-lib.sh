@@ -3482,7 +3482,7 @@ PR: $pr}"
   # pull request merges (bin/fm-fix-check-lib.sh).
   [ "$k" -gt 0 ] || cannot_undo=
   fm_fix_check_require "$state" "$id" \
-    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$pr" "${cannot_undo:+1}"
+    "$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)" "$round" "$pr" "${cannot_undo:+1}" "$k"
   if [ -n "$cannot_undo" ]; then
     fixcheck="; its $k critical fix(es) need a fix check before the pull request merges: once the worker reports done, run bin/fm-session-runner.sh fix-check $id"
     if [ "$run" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then

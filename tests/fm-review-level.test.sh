@@ -139,9 +139,16 @@ test_every_level_has_one_review() {
   for level in none light standard heavy; do
     home=$(level_home "one-$level")
     [ "$level" = none ] || level_note "$home" 1 "$level"
+    # One of them is run session by session, whose record says when its fixes are done.
+    [ "$level" != light ] || printf 'session=2\nopen=0\noutcome=finished\nphase=build\nround=0\nround_mark=0\nplanned=0\n' > "$home/state/w1.session-runner"
     out=$(review "$home" 'critical: a piece is counted twice') || fail "$level: the review was refused: $out"
+    case "$level" in
+      light) merge "$home" | grep -q "has not finished fixing its review's critical findings" || fail "$level: it merged while its run was still fixing" ;;
+      none | standard) merge "$home" | grep -q 'nothing has been pushed since it was handed over' || fail "$level: it merged with its critical finding untouched" ;;
+    esac
     [ "$level" = none ] || assert_equals made "$(state_of "$home" 1)" "$level: the review that read the level marks it made"
     fix "$home"
+    [ "$level" != light ] || { sed -i.bak 's/^outcome=.*/outcome=finished/' "$home/state/w1.session-runner"; }
     out=$(review "$home" 'critical: one more') && fail "$level: a second review was taken"
     assert_contains "$out" 'has had its one review' "$level: the refusal says why"
     assert_absent "$home/data/w1/review-2.md" "$level: and nothing of a second is written"

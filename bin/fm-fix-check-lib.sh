@@ -25,6 +25,7 @@
 # request it lands. One written before pr= was kept (state/<id>.fix-check among
 # them) is read only when none does.
 #   pr=<url>       the pull request the review was of
+#   critical=<n>   how many critical findings the review had
 #   required=1     a fix check must pass before the pull request merges; empty when
 #                  the review asked for none
 #   round=<n>      the review round it checks; 2 in a record without it
@@ -91,7 +92,9 @@
 # FOLLOW-UP, with its finding id and reason, is listed in
 # data/<id>/fix-check/<n>.follow-up.md beside the answer, and the check's
 # output names that file on a pass and on a fail, for the follow-up issue.
-#   pass   records pass_head; a run's next pass finishes it.
+#   pass   records pass_head; a run's next pass finishes it. A later head keeps
+#          the pass when only the base branch came in or only tests changed
+#          since (fm_fix_check_still_counts); bin/fm-pr-merge.sh asks.
 #   fail   stops the build (state=stopped; a run stops as
 #          bin/fm-session-runner-lib.sh _fm_sr_stop does), appends one wake,
 #          and tells the architect of the spec's repository on the Bridge
@@ -178,11 +181,11 @@ fm_fix_check_auto() {
 }
 
 # fm_fix_check_require <state> <id> <base> <round> <pr> <1 when a check is
-# asked for>: write that review's record.
+# asked for> <critical findings>: write that review's record.
 fm_fix_check_require() {
   local rec=$1/$2.fix-check-$4
   [ "$4" != 1 ] || rec=$1/$2.fix-check-one
-  _fm_sr_kv_write "$rec" "pr=$5" "required=$6" "round=$4" by_hand= "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
+  _fm_sr_kv_write "$rec" "pr=$5" "critical=$7" "required=$6" "round=$4" by_hand= "base=$3" state=due fails=0 fail_head= started= pid= attempt= head= pass_head= reason=
 }
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
@@ -483,6 +486,66 @@ _fm_fc_own_diff() {
   rm -rf "$q"
   FM_FC_DIFF_WHY="git could not merge $branch at $main into $base (exit $rc)"
   return 1
+}
+
+# _fm_fc_test_path <path>: a file that only tests read. A name git had to quote
+# is none.
+_fm_fc_test_path() {
+  case "$1" in
+    \"*) return 1 ;;
+    tests/* | test/* | */tests/* | */test/* | */__tests__/* | __tests__/*) return 0 ;;
+  esac
+  case "${1##*/}" in *.test.* | *.spec.* | *_test.* | test_*.py | conftest.py) return 0 ;; esac
+  return 1
+}
+
+# fm_fix_check_still_counts <wt> <checked> <head> <base-branch>: the check that
+# passed at <checked> still counts at <head>, because <head> is <checked> with
+# the base branch merged in as git merges it by itself, but for test files. A
+# rebase that comes to the same files counts too. FM_FC_COUNTS_WHY says what was
+# found either way; a commit, branch or merge that cannot be read is a no.
+# shellcheck disable=SC2034 # bin/fm-pr-merge.sh reads FM_FC_COUNTS_WHY
+fm_fix_check_still_counts() {
+  local wt=$1 checked=$2 head=$3 branch=$4 c t main objects q out tree rc files f tests=0
+  FM_FC_COUNTS_WHY="what changed since $checked could not be read"
+  for c in "$checked" "$head"; do
+    git -C "$wt" cat-file -e "$c^{commit}" 2>/dev/null \
+      || fm_run_timed 60 git -C "$wt" fetch -q origin "$c" >/dev/null 2>&1 || return 1
+  done
+  if [ -z "$branch" ]; then
+    branch=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || branch=origin/main
+    branch=${branch#origin/}
+  fi
+  # The newest commit of the base branch that <head> holds. The branch is the
+  # forge's: the task's own copy of it can hold commits nobody reviewed.
+  t=$(fm_run_timed 60 git -C "$wt" ls-remote origin "refs/heads/$branch" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [ -n "$t" ] || return 1
+  git -C "$wt" cat-file -e "$t^{commit}" 2>/dev/null \
+    || fm_run_timed 60 git -C "$wt" fetch -q origin "$t" >/dev/null 2>&1 || return 1
+  main=$(git -C "$wt" merge-base "$head" "$t" 2>/dev/null) || return 1
+  objects=$(git -C "$wt" rev-parse --path-format=absolute --git-path objects 2>/dev/null) || return 1
+  q=$(mktemp -d "${TMPDIR:-/tmp}/fm-fix-check.XXXXXX") || return 1
+  # The merge goes to a private store, as in _fm_fc_own_diff. After its tree come
+  # the names of the files it could not merge, then what <head> has otherwise.
+  out=$(
+    export GIT_OBJECT_DIRECTORY=$q GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
+    rc=0
+    tree=$(git -C "$wt" merge-tree --write-tree --name-only --no-messages "$checked" "$main" 2>/dev/null) || rc=$?
+    [ "$rc" -le 1 ] || exit 1
+    printf '%s\n' "$tree" | sed 1d
+    git -C "$wt" -c core.quotePath=true diff-tree -r --no-renames --ignore-submodules=none --name-only "${tree%%$'\n'*}" "$head" 2>/dev/null
+  ) && rc=0 || rc=$?
+  rm -rf "$q"
+  [ "$rc" = 0 ] || return 1
+  files=$(printf '%s\n' "$out" | sed '/^$/d' | sort -u)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    _fm_fc_test_path "$f" || { FM_FC_COUNTS_WHY="more than $branch and tests changed since then: $f"; return 1; }
+    tests=$((tests + 1))
+  done <<< "$files"
+  FM_FC_COUNTS_WHY="only $branch came in"
+  if git -C "$wt" merge-base --is-ancestor "$main" "$checked" 2>/dev/null; then FM_FC_COUNTS_WHY="only $tests test file(s) changed"
+  elif [ "$tests" -gt 0 ]; then FM_FC_COUNTS_WHY="only $branch came in and $tests test file(s) changed"; fi
 }
 
 _fm_fc_finish() {  # <state> <id> <attempt> <command> [args...]
