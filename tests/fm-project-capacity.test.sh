@@ -789,7 +789,8 @@ test_a_build_refused_for_room_starts_itself_once() {
   room "$case_dir" 90 publish
   SPAWN_BIN="$ROOT/bin/fm-watch.sh" FM_POLL=1 run_spawn "$case_dir" "$home" "$pane" > "$case_dir/watch.out" 2>&1 &
   pid=$!
-  for ((i = 0; i < 300; i++)); do [ -z "$(queue_wakes "$case_dir")" ] || break; sleep 0.1; done
+  # The start runs in its own process: wait until it has told the mate and dropped the entry.
+  for ((i = 0; i < 300; i++)); do [ -z "$(queue_wakes "$case_dir")" ] || [ -n "$(waiting "$case_dir")" ] || break; sleep 0.1; done
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   assert_present "$home/state/task-c.meta" "the watcher did not start it: $(queue_wakes "$case_dir")"

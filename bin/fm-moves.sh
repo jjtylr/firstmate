@@ -535,8 +535,8 @@ cmd_pick() {
        else {used_revision: null, reason: $adv.reason} end) as $used
     | . as $doc
     | ($elig | reduce .[] as $s ([]; if index($s) then . else . + [$s] end)) as $uniq
-    | ($uniq | to_entries | map({key: .value, spec: .value, project: $p, since: .key,
-         sooner: ($doc | sooner_of(.value)), jpos: ($doc | jpos_of($p; .value))}) | rank($list)) as $ranked
+    | ($uniq | to_entries | map(.value as $s | {key: $s, spec: $s, project: $p, since: .key,
+         sooner: ($doc | sooner_of($s)), jpos: ($doc | jpos_of($p; $s))}) | rank($list)) as $ranked
     | {ranked: $ranked, doc: (
         .moves |= map(. as $m | if $m.kind == "sooner" and $m.state == "received" and $m.project == $p
                          then ([$skips[] | select(startswith($m.spec + "="))] | .[0]) as $hit
