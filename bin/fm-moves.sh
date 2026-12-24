@@ -29,11 +29,22 @@
 #       Main's dispatch step. <eligible spec> are the specs the existing gates
 #       (start-when, blockers, account floor, capacity and lanes) let through,
 #       as owner/repo#N, in the order main would otherwise take them. Prints
-#       them one per line in priority order: specs with an open Sooner first, in
-#       the order the Sooners were made, then the project's standing order, then
+#       them one per line in priority order (RANK_JQ below owns it): specs with
+#       an open Sooner first, in the order the Sooners were made, then the
+#       project's standing order, then the specs on the Lead Advisor's list
+#       (bin/fm-advisor-order.sh read, once, before the lock) in its order, then
 #       the rest. Recording marks the standing order's move made with the
-#       revision used, marks the Sooner `made` when its spec comes out first,
-#       and notes the reason beside a Sooner whose spec was skipped.
+#       revision used, notes the reason beside a Sooner whose spec was skipped,
+#       and keeps in `advisor` what each ranked spec's pick used of the list.
+#       A Sooner stays received until `started`.
+#   fm-moves.sh rank <advisor-json>
+#       The shared line's order (bin/fm-start-queue.sh): one JSON object per
+#       line on stdin, {key, spec, since, moves}, each read against its own
+#       home's moves record; prints the keys first to last. Only reads.
+#   fm-moves.sh started <owner/repo#N>
+#       The spec's build has really started (bin/fm-spawn.sh, fresh launches):
+#       marks its open Sooners made, and reports to the Bridge once, in the
+#       background, what its pick used (FM_ADVISOR_PICK when set, else `advisor`).
 #   fm-moves.sh touch
 #       Rewrite the file with a fresh written_at and `choices`, creating the
 #       empty record when the home has none (the holds refresh calls it, so
@@ -86,7 +97,9 @@
 # and "accounts":[{"id","name","models":[...]}] beside it when the home's lists
 # give something to choose (docs/configuration.md "Bridge move notes"); every
 # write refreshes it. "reviews":{"<owner/repo#N>":<UTC>} holds when each spec's
-# first review started. A file
+# first review started, and "advisor":{"<owner/repo#N>":{"used_revision":N|null,
+# "reason":...,"at":<UTC>}} what its last pick used of the Lead Advisor's list,
+# until it starts or for two days. A file
 # that exists but is empty is a lost record, not an empty one: it is left alone. Written atomically under a lock, so a handler and main's dispatch
 # never lose each other's write.
 #
@@ -462,8 +475,37 @@ cmd_refused() {
   mark "$1" refused "$2" ''
 }
 
+# The one order every pick and every start for room follows. Input: an array
+# of candidates {key, spec, project, since, sooner, jpos}: sooner is the
+# earliest open Sooner on the spec as [received_at, seq], or null; jpos is the
+# spec's place in its project's standing order, or null. $list is the Lead
+# Advisor's list in force, or []. Josh's Sooners come first, earliest first.
+# Then every spec in a standing order or on the list: the list decides which
+# project each place goes to, and inside a project the standing order decides
+# which spec takes it, then the list. The rest go last, longest wait first.
+# Output: the keys, first to last.
+# shellcheck disable=SC2016 # jq program
+RANK_JQ='
+  def rank($list):
+    ($list | to_entries | map({key: .value, value: .key}) | from_entries) as $lpos
+    | map(. + {lpos: $lpos[.spec // ""]}) as $c
+    | ($c | map(select(.sooner != null)) | sort_by(.sooner, .since, .key)) as $g1
+    | ($c | map(select(.sooner == null and (.jpos != null or .lpos != null)))) as $g2
+    | ($c | map(select(.sooner == null and .jpos == null and .lpos == null)) | sort_by(.since, .key)) as $g3
+    | ($g2 | group_by(.project)
+       | map({key: .[0].project, value: sort_by(.jpos // 1e9, .lpos // 1e9, .since, .key)}) | from_entries) as $pools
+    | (reduce ($g2 | sort_by(.lpos // 1e9, .since, .key) | .[].project) as $p
+        ({out: [], n: {}}; .out += [$pools[$p][.n[$p] // 0]] | .n[$p] = ((.n[$p] // 0) + 1))).out as $mid
+    | ($g1 + $mid + $g3) | map(.key);
+  def sooner_of($s): [.moves[] | select(.kind == "sooner" and .state == "received" and .spec == $s)]
+    | sort_by(.received_at, .seq) | first | if . == null then null else [.received_at, .seq] end;
+  def jpos_of($p; $s): (.order[$p].specs // []) | index($s | sub("^.*#"; "") | tonumber);'
+
+# The Lead Advisor's list in force (bin/fm-advisor-order.sh read), read once.
+advisor_read() { "$SCRIPT_DIR/fm-advisor-order.sh" read 2>/dev/null || printf '{"use":"none","reason":"unread"}\n'; }
+
 cmd_pick() {
-  local project=${1:-} record=1 doc out first
+  local project=${1:-} record=1 doc out first advisor
   local -a skips=() eligible=()
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
@@ -479,27 +521,29 @@ cmd_pick() {
   valid_project "$project" || die "pick names a project owner/repo, got: $project"
   local s
   for s in "${eligible[@]+"${eligible[@]}"}"; do valid_spec "$s" || die "not a spec: $s"; done
+  # The Bridge is read before the lock, so a slow answer holds up no write.
+  advisor=$(advisor_read)
   lock
   doc=$(load) || exit 1
-  # Sooners ahead, the standing order next, then the rest as given.
   local elig_json skip_json
   elig_json=$(printf '%s\n' "${eligible[@]+"${eligible[@]}"}" | jq -R . | jq -sc 'map(select(. != ""))')
   skip_json=$(printf '%s\n' "${skips[@]+"${skips[@]}"}" | jq -R . | jq -sc 'map(select(. != ""))')
-  out=$(printf '%s' "$doc" | jq -c --arg p "$project" --argjson elig "$elig_json" --argjson skips "$skip_json" --arg at "$(now)" '
-    ([.moves[] | select(.kind == "sooner" and .state == "received" and .project == $p and (.spec as $s | $elig | index($s)))]
-       | sort_by(.seq) | map(.spec)) as $sooner
-    | ((.order[$p].specs // []) | map($p + "#" + tostring)) as $order
-    | ($sooner + ($order | map(select(. as $s | $elig | index($s)))) + $elig) as $all
-    | ($all | reduce .[] as $s ([]; if index($s) then . else . + [$s] end)) as $ranked
+  out=$(printf '%s' "$doc" | jq -c --arg p "$project" --argjson elig "$elig_json" --argjson skips "$skip_json" \
+      --argjson adv "$advisor" --arg at "$(now)" "$RANK_JQ"'
+    (if $adv.use == "list" then $adv.specs else [] end) as $list
+    | (if $adv.use == "list" then {used_revision: $adv.revision, reason: null}
+       else {used_revision: null, reason: $adv.reason} end) as $used
+    | . as $doc
+    | ($elig | reduce .[] as $s ([]; if index($s) then . else . + [$s] end)) as $uniq
+    | ($uniq | to_entries | map({key: .value, spec: .value, project: $p, since: .key,
+         sooner: ($doc | sooner_of(.value)), jpos: ($doc | jpos_of($p; .value))}) | rank($list)) as $ranked
     | {ranked: $ranked, doc: (
-        (if ($ranked | length) > 0 and ($sooner | index($ranked[0])) then
-           .moves |= map(if .kind == "sooner" and .state == "received" and .project == $p and .spec == $ranked[0]
-                         then .state = "made" | .applied_at = $at | .reason = null else . end)
-         else . end)
-        | .moves |= map(. as $m | if $m.kind == "sooner" and $m.state == "received" and $m.project == $p
-                           then ([$skips[] | select(startswith($m.spec + "="))] | .[0]) as $hit
-                                | if $hit then .reason = ($hit | sub("^[^=]*="; "")) else . end
-                           else . end)
+        .moves |= map(. as $m | if $m.kind == "sooner" and $m.state == "received" and $m.project == $p
+                         then ([$skips[] | select(startswith($m.spec + "="))] | .[0]) as $hit
+                              | if $hit then .reason = ($hit | sub("^[^=]*="; "")) else . end
+                         else . end)
+        | .advisor = ((.advisor // {}) | with_entries(select(.value.at > ($at | fromdateiso8601 - 172800 | todate))))
+        | reduce $ranked[] as $s (.; .advisor[$s] = ($used + {at: $at}))
         | (if .order[$p] != null and ($ranked | length) > 0 then
              .order[$p].used_rev = .order[$p].rev
              | (.order[$p].move) as $mid
@@ -511,6 +555,53 @@ cmd_pick() {
     store "$out"
   fi
   [ -z "$first" ] || printf '%s\n' "$first"
+}
+
+# rank <advisor-json>: the builds waiting for room across this Mac's homes
+# (bin/fm-start-queue.sh), one JSON object per line on stdin: {key, spec, since,
+# moves}, spec "" when the build names none and moves the path of its own
+# home's state/moves.json. Prints the keys first to last. It only reads.
+cmd_rank() {
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  local line spec moves list='[]' c cands='[]'
+  if printf '%s' "$1" | jq -e '.use == "list"' >/dev/null 2>&1; then list=$(printf '%s' "$1" | jq -c .specs); fi
+  while IFS= read -r line; do
+    spec=$(printf '%s' "$line" | jq -r '.spec // ""') || continue
+    moves=$(printf '%s' "$line" | jq -r '.moves // ""')
+    c=$(printf '%s' "$line" | jq -c '. + {project: (.spec | sub("#.*"; "")), sooner: null, jpos: null}')
+    if valid_spec "$spec" && [ -s "$moves" ]; then
+      c=$(jq -c --argjson c "$c" "$RANK_JQ"' $c + {sooner: sooner_of($c.spec), jpos: jpos_of($c.project; $c.spec)}' "$moves" 2>/dev/null) || c=$(printf '%s' "$line" | jq -c '. + {project: (.spec | sub("#.*"; "")), sooner: null, jpos: null}')
+    fi
+    cands=$(jq -cn --argjson a "$cands" --argjson c "$c" '$a + [$c]')
+  done
+  jq -rn --argjson c "$cands" --argjson list "$list" "$RANK_JQ"' $c | rank($list) | .[]'
+}
+
+# started <spec>: the spec's build has really started (bin/fm-spawn.sh, fresh
+# launches only). Its open Sooners are made now, and not before, so a launch
+# refused for room keeps them. What the pick for it used is reported to the
+# Bridge once, in the background: FM_ADVISOR_PICK ({used_revision, reason}) when
+# a start for room passes it, else what the last pick recorded.
+cmd_started() {
+  if [ "$#" -ne 1 ] || ! valid_spec "$1"; then usage >&2; exit 2; fi
+  local doc out used=''
+  [ -f "$FILE" ] || [ -n "${FM_ADVISOR_PICK:-}" ] || return 0
+  if [ -f "$FILE" ]; then
+    lock
+    doc=$(load) || exit 1
+    used=$(printf '%s' "$doc" | jq -c --arg s "$1" '.advisor[$s] // empty')
+    out=$(printf '%s' "$doc" | jq -c --arg s "$1" --arg at "$(now)" '
+      .moves |= map(if .kind == "sooner" and .state == "received" and .spec == $s
+                    then .state = "made" | .applied_at = $at | .reason = null else . end)
+      | if .advisor then del(.advisor[$s]) else . end') || die "could not mark $1 started"
+    [ "$out" = "$(printf '%s' "$doc" | jq -c .)" ] || store "$out"
+    unlock
+  fi
+  used=${FM_ADVISOR_PICK:-$used}
+  [ -n "$used" ] || return 0
+  ( "$SCRIPT_DIR/fm-advisor-order.sh" report "$1" \
+      "$(printf '%s' "$used" | jq -r '.used_revision // ""' 2>/dev/null)" \
+      "$(printf '%s' "$used" | jq -r '.reason // ""' 2>/dev/null)" </dev/null >/dev/null 2>&1 & )
 }
 
 cmd_touch() {  # refresh written_at, creating the empty record when there is none
@@ -704,6 +795,8 @@ case "${1:-}" in
   made) shift; cmd_made "$@" ;;
   refused) shift; cmd_refused "$@" ;;
   pick) shift; cmd_pick "$@" ;;
+  rank) shift; cmd_rank "$@" ;;
+  started) shift; cmd_started "$@" ;;
   touch) shift; cmd_touch ;;
   retire-park) shift; cmd_retire_park "$@" ;;
   setting) shift; cmd_setting "$@" ;;

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # fm-start-queue.sh - start a build that was refused for room, once, when this
-# Mac has room.
+# Mac has room, taking the builds of every home on this Mac in one order.
 #
 # Usage: fm-start-queue.sh list              what waits, oldest first
 #        fm-start-queue.sh cancel <task>     take a waiting build out
 #        fm-start-queue.sh tick              the watcher's pass
 #        fm-start-queue.sh add <task> <since or ''> <directory> <spawn args...>
 #        fm-start-queue.sh take <task>       both run by bin/fm-spawn.sh
+#        fm-start-queue.sh ahead <task> <spec or ''> <since>   run by bin/fm-spawn.sh
+#        fm-start-queue.sh start <task>      run by a pass, maybe another home's
 #
 # WHAT WAITS. When the lane capacity gate refuses a fresh ship or scout,
 # bin/fm-spawn.sh saves that command here and says so. No other refusal is
@@ -15,16 +17,41 @@
 # RECORD. state/start-queue/<since>@<task>.waiting holds the directory and the
 # arguments, each ended by a NUL; <since> is when it was first refused, so the
 # names sort oldest first and a rename keeps the place. A pass claims an entry
-# by renaming it to <since>@<task>.starting.<its own pid>.
+# by renaming it to <since>@<task>.starting.<its own pid>. Beside it,
+# state/start-queue/.line.<task> holds `key=value` lines: spec (FM_START_QUEUE_SPEC
+# at `add`, maybe empty), home, config, data and script (this file), so a pass
+# in another home can rank it and start it with this home's own code. A
+# version without it never sees it (its names have no `@`), and its entries,
+# having none, take no part in the shared line.
 #
-# A PASS starts at most one build, and tries at most once per published reading
-# of room (state/lane-capacity.json). It runs the saved command through
-# bin/fm-spawn.sh, so every check of an ordinary spawn applies again:
+# THE SHARED LINE is the waiting entries of every home on this Mac: this home,
+# the local root home and the local second mates below it
+# (fm_local_firstmate_state_dirs), each other home's entries counted only with
+# their .line file. They are ranked by one order (bin/fm-moves.sh rank): Josh's
+# Sooners, earliest first, across homes; then the Lead Advisor's list
+# (bin/fm-advisor-order.sh read) decides between projects while each project's
+# standing order decides inside it; then the rest, longest wait first.
+#
+# A PASS holds the line lock (state/.start-line.lock in the local root home;
+# when another pass holds it, it does nothing), starts at most one build, and
+# tries at most once per published reading of room (state/lane-capacity.json,
+# against state/.start-line.tried in the root home). Just before it starts it
+# reads the moves, the switch and the list again; the build's own home reads
+# its holds (`start`). A held build, or one whose hold cannot be read, is
+# passed over and goes on waiting; a hold that cannot be read is reported once.
+# The start runs the saved command through bin/fm-spawn.sh, so every check of
+# an ordinary spawn applies again:
 #   started           the entry goes, and the mate is told
 #   refused for room  it waits again in the same place; nobody is told
 #   anything else     the mate is told once, with the reason, and the entry goes
 # An entry whose pass died is reported once and never tried again, because its
-# worker may be running.
+# worker may be running. FM_ADVISOR_PICK passes what the list gave to the
+# start, which reports it once the build has really started (bin/fm-moves.sh
+# started).
+#
+# A FRESH START checks the line too (`ahead`): it exits 0 and names the build
+# when one that can start ranks ahead of the new one, and bin/fm-spawn.sh then
+# queues the new one as refused for room.
 #
 # A DISPATCH BY HAND of a waiting task takes the entry out (`take`) and goes on
 # in its place; while a pass is starting the task it is refused (exit 75).
@@ -35,10 +62,13 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-$FM_ROOT}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 Q=$STATE/start-queue
 umask 077
+# shellcheck source=bin/fm-wake-lib.sh
+. "$SCRIPT_DIR/fm-wake-lib.sh"
 
-usage() { sed -n '5,10s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '5,12s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 queue_on() { ! grep -qx '[[:space:]]*off[[:space:]]*' "$CONFIG/start-queue" 2>/dev/null; }
 task_of() { local n=${1##*/}; n=${n#*@}; n=${n%.waiting}; printf '%s' "${n%.starting.*}"; }
 
@@ -58,9 +88,7 @@ pass_lives() {
 # settle <entry> <words>: tell the mate and drop the entry; one that could not
 # be told stays claimed by this dead pass, and the next pass reports it.
 settle() {
-  # shellcheck source=bin/fm-wake-lib.sh
-  . "$SCRIPT_DIR/fm-wake-lib.sh"
-  fm_wake_append check "start-queue:${1##*/}" "check: start-queue $(task_of "$1"): $2" && rm -f "$1"
+  fm_wake_append check "start-queue:${1##*/}" "check: start-queue $(task_of "$1"): $2" && rm -f "$1" "$Q/.line.$(task_of "$1")" "$Q/.hold-unread.$(task_of "$1")"
 }
 
 cut_off() {
@@ -76,13 +104,15 @@ cmd_add() {
   queue_on || return 1
   mkdir -p "$Q" || return 1
   f=$Q/${since:-$(date +%s)}@$id.waiting
-  printf '%s\0' "$@" > "$Q/.$id.$$" && mv -f "$Q/.$id.$$" "$f"
+  printf 'spec=%s\nhome=%s\nconfig=%s\ndata=%s\nscript=%s\n' "${FM_START_QUEUE_SPEC:-}" "$FM_HOME" "$CONFIG" "$DATA" \
+    "$SCRIPT_DIR/fm-start-queue.sh" > "$Q/.line.$id" &&
+    printf '%s\0' "$@" > "$Q/.$id.$$" && mv -f "$Q/.$id.$$" "$f"
 }
 
 cmd_take() {
   local f since
   if f=$(find_entry "$1" waiting) && mv "$f" "$Q/.taken.$$" 2>/dev/null; then
-    rm -f "$Q/.taken.$$"
+    rm -f "$Q/.taken.$$" "$Q/.line.$1" "$Q/.hold-unread.$1"
     since=${f##*/}
     printf '%s\n' "${since%%@*}"
     return 0
@@ -95,6 +125,7 @@ cmd_take() {
 cmd_cancel() {
   local f
   if f=$(find_entry "$1" waiting) && rm "$f"; then
+    rm -f "$Q/.line.$1" "$Q/.hold-unread.$1"
     printf '%s no longer waits for room\n' "$1"
   elif f=$(find_entry "$1" 'starting.*'); then
     printf 'error: %s is being started now, so it cannot be taken out\n' "$1" >&2
@@ -113,25 +144,133 @@ cmd_list() {
   done
 }
 
+# line_value <file> <key>
+line_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+
+# The local root home's state, where the line's lock and marker live; this
+# home's own when it cannot be resolved.
+line_state() {
+  local root
+  root=$(fm_firstmate_root_home "$FM_HOME" 2>/dev/null) && [ -d "$root/state" ] && printf '%s' "$root/state" || printf '%s' "$STATE"
+}
+
+# candidates [<task to leave out>]: the line, one JSON object per line: key,
+# spec, since, moves, and how to start it (script, home, state, config, data).
+candidates() {
+  local st f n id side spec script home config data
+  # shellcheck source=bin/fm-secondmate-registry-lib.sh
+  . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+  fm_local_firstmate_state_dirs "$STATE" 2>/dev/null || FM_LOCAL_FIRSTMATE_STATES=("$STATE")
+  for st in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
+    for f in "$st"/start-queue/*@*.waiting; do
+      [ -e "$f" ] || continue
+      n=${f##*/} id=$(task_of "$f") side=$st/start-queue/.line.$id
+      spec=$(line_value "$side" spec)
+      if [ "$st" = "$STATE" ]; then
+        [ "$id" != "${1:-}" ] || continue
+        script=$SCRIPT_DIR/fm-start-queue.sh home=$FM_HOME config=$CONFIG data=$DATA
+      else
+        script=$(line_value "$side" script) home=$(line_value "$side" home)
+        config=$(line_value "$side" config) data=$(line_value "$side" data)
+        [ "${script##*/}" = fm-start-queue.sh ] && [ -x "$script" ] && [ -n "$home" ] || continue
+      fi
+      jq -cn --arg k "$st|$id" --arg s "$spec" --arg n "${n%%@*}" --arg st "$st" --arg sc "$script" \
+        --arg h "$home" --arg c "$config" --arg d "$data" \
+        '{key: $k, spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json"),
+          script: $sc, home: $h, state: $st, config: $c, data: $d}'
+    done
+  done
+}
+
+# rank <candidates> <advisor>: the keys first to last.
+rank() {
+  printf '%s\n' "$1" | FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-moves.sh" rank "$2" 2>/dev/null
+}
+
+advisor() {  # <candidates>: the list in force, read only when a build names a spec
+  if printf '%s\n' "$1" | jq -e 'select(.spec != "")' >/dev/null 2>&1; then
+    "$SCRIPT_DIR/fm-advisor-order.sh" read
+  else
+    printf '{"use":"none","reason":"unread"}\n'
+  fi
+}
+
+# run_in <candidate-json> <subcommand> [env...]: that home's own fm-start-queue.sh.
+run_in() {
+  local c=$1 sub=$2
+  shift 2
+  env "$@" FM_HOME="$(jq -r .home <<<"$c")" FM_STATE_OVERRIDE="$(jq -r .state <<<"$c")" \
+    FM_CONFIG_OVERRIDE="$(jq -r .config <<<"$c")" FM_DATA_OVERRIDE="$(jq -r .data <<<"$c")" \
+    "$(jq -r .script <<<"$c")" "$sub" "$(jq -r '.key | sub("^.*[|]"; "")' <<<"$c")" </dev/null >/dev/null 2>&1
+}
+
+# held <task>: exit 0 when its work item is held or its hold cannot be read
+# (reported once), 1 when it may start. Read from the backlog, just now.
+held() {
+  local hk why
+  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  fm_backlog_transition_applies "$CONFIG" "$DATA" ship 2>/dev/null || return 1
+  if fm_backlog_row_probe "$DATA" "$1" 2>/dev/null; then
+    rm -f "$Q/.hold-unread.$1"
+    hk=$FM_BACKLOG_ROW_HOLD_KIND
+    [ -n "$hk" ] || [ "$(printf '%s' "$FM_BACKLOG_ROW_STATE" | cut -d' ' -f2)" = yes ]
+    return
+  fi
+  [ "${FM_BACKLOG_ROW_RESULT:-}" != not_found ] || return 1
+  why=${FM_BACKLOG_ROW_ERROR:-its work item could not be read}
+  if [ ! -e "$Q/.hold-unread.$1" ]; then
+    fm_wake_append check "start-queue:hold:$1" "check: start-queue $1: waits and is not started, because whether its work item is held cannot be read: $why" \
+      && : > "$Q/.hold-unread.$1"
+  fi
+  return 0
+}
+
 cmd_tick() {
-  local f id claim why err rc=0 room=$STATE/lane-capacity.json words
-  local -a saved=()
+  local f lockdir rs room=$STATE/lane-capacity.json cands advisor ranked key c used
   for f in "$Q"/*@*.starting.*; do
     [ -e "$f" ] || continue
     ! pass_lives "$f" || return 0
     cut_off "$f"
   done
   queue_on || return 0
+  rs=$(line_state)
+  lockdir=$rs/.start-line.lock
+  fm_lock_try_acquire "$lockdir" || return 0
+  trap 'fm_lock_release "$lockdir" || true' EXIT
   if [ -e "$CONFIG/lane-capacity" ]; then
-    [ "$room" -nt "$Q/.tried" ] && jq -e '.verdict.admit == true' "$room" >/dev/null 2>&1 || return 0
+    [ "$room" -nt "$rs/.start-line.tried" ] && jq -e '.verdict.admit == true' "$room" >/dev/null 2>&1 || return 0
   fi
-  f=
-  for f in "$Q"/*@*.waiting; do break; done
-  [ -e "$f" ] || return 0
-  touch "$Q/.tried"
-  id=$(task_of "$f")
+  cands=$(candidates)
+  [ -n "$cands" ] || return 0
+  touch "$rs/.start-line.tried"
+  advisor=$(advisor "$cands")
+  used=$(jq -c 'if .use == "list" then {used_revision: .revision, reason: null} else {used_revision: null, reason: .reason} end' <<<"$advisor")
+  ranked=$(rank "$cands" "$advisor") || ranked=
+  [ -n "$ranked" ] || ranked=$(jq -r .key <<<"$cands")
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
+    [ -n "$c" ] || continue
+    # 0: it was tried, whatever came of it. Anything else (3: held, off or no
+    # longer waiting; a home whose code has no `start`) passes to the next.
+    run_in "$c" start FM_ADVISOR_PICK="$used" && break
+  done <<<"$ranked"
+}
+
+# start <task>: start this home's waiting <task> now. Exits 3, leaving it
+# waiting, when it no longer waits, the queue is off, or it is held.
+cmd_start() {
+  local f id claim why err rc=0 words
+  local -a saved=()
+  queue_on && f=$(find_entry "$1" waiting) || return 3
+  ! held "$1" || return 3
+  id=$1
   claim=${f%.waiting}.starting.$$
-  mv "$f" "$claim" 2>/dev/null || return 0
+  mv "$f" "$claim" 2>/dev/null || return 3
   while IFS= read -r -d '' words; do saved+=("$words"); done < "$claim"
   why=$Q/.why.$$ err=$Q/.err.$$
   : > "$why"
@@ -153,12 +292,34 @@ cmd_tick() {
     settle "$claim" "was not started and no longer waits: ${words:-bin/fm-spawn.sh exited $rc}; dispatch it again once that is settled"
   fi
   rm -f "$why" "$err"
+  [ -n "$id" ]
 }
+
+# ahead <task> <spec or ''> <since>: exit 0 naming the first build on the line
+# that can start and ranks ahead of a fresh start of <task>; 1 when none does.
+cmd_ahead() {
+  local cands self advisor key c
+  queue_on || return 1
+  cands=$(candidates "$1")
+  [ -n "$cands" ] || return 1
+  self=$(jq -cn --arg s "$2" --arg n "$3" --arg st "$STATE" '{key: "", spec: $s, since: ($n | tonumber? // 0), moves: ($st + "/moves.json")}')
+  advisor=$(advisor "$cands"$'\n'"$self")
+  while IFS= read -r key; do
+    [ -n "$key" ] || return 1
+    c=$(jq -c --arg k "$key" 'select(.key == $k)' <<<"$cands")
+    [ -n "$c" ] || continue
+    run_in "$c" held || { printf '%s\n' "${key##*|}"; return 0; }
+  done < <(rank "$cands"$'\n'"$self" "$advisor")
+  return 1
+}
+
+cmd_held() { queue_on && find_entry "$1" waiting >/dev/null || return 0; held "$1"; }
 
 case "${1:-}:$#" in
   list:1) cmd_list ;;
   tick:1) cmd_tick ;;
-  cancel:2 | take:2) "cmd_$1" "$2" ;;
+  cancel:2 | take:2 | start:2 | held:2) "cmd_$1" "$2" ;;
+  ahead:4) cmd_ahead "$2" "$3" "$4" ;;
   add:*) shift; cmd_add "$@" ;;
   *) usage ;;
 esac
