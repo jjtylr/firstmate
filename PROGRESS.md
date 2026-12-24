@@ -21,7 +21,7 @@ Nothing is pushed to those branches.
 
 Items 1 to 3 are the spec's Done-when items; items 4 to 6 are the design's three parts, numbered on from them.
 The plan pairs 1 with 5, 2 with 4 and 3 with 6 because they share code; firstmate's notes name one item per session, so each item is ticked when its own check passes, and its pair's row tests stay with the pair's own item.
-Last good commit: 78241e00 (item 3 and gaps G1-G6); item 2 at 6e28d08d; item 1 at 3c178d22.
+Last good commit: b8897d3c (gaps G7-G12); item 3 at 78241e00; item 2 at 6e28d08d; item 1 at 3c178d22. Item 4 is built at 2f6c7aaa, not yet passing its check (see "Item 4 as built so far").
 
 ## Quick-check gaps
 
@@ -360,7 +360,11 @@ Tests (all in `tests/fm-review-proof.test.sh`): `test_handover_cut_after_every_w
 The cut sweep (`tests/fixtures/fm-cut-trap.sh`, loaded through `BASH_ENV` into every bash process of the handover) counts a write whenever any file under the case's state or home changes (temp files and lock folders aside) and at the stop number kills the handover's own process group (started by `perl setpgrp`), never the test's; at each cut main's `bin/fm-pr-merge.sh` (a checkout named by `FM_PROOF_MAIN_ROOT`) and this version's both refuse, and the resumed handover publishes the uncut run's round record byte for byte (but its message).
 
 Passing so far on Stojack (`/Users/josh/code/jeeves/data/ripplez-1249-write-once/s6-i4a.log`, `s6-i4b.log`, `s6-i4c.log`): `test_no_pr_address_no_handover`, `test_hold_is_the_first_write`, `test_failed_write_keeps_the_hold`, `test_last_write_needs_the_checked_round`, `test_hold_before_launch_and_no_pass_before_judging`, `test_fix_check_wait_outlasts_a_slow_check`, `test_cut_sweep_reports_every_cut`.
-Not yet run to the end: the three-build sweep and the two row sweeps, and the regressions after the last fixes (the batch `s6-i4d.sh` found three: item 1's cut-handover case gave other findings on its rerun, now the same findings; the spec-link case's last done line carried no address, now the latest done line with one is read; the review-level rollback case found a fix-check file the hold had created, now removed when empty). Stojack refused the rerun twice for memory pressure.
+Also passing with the change (`s6-i4e.log`, at 7f708dbe): `tests/fm-pr-merge.test.sh`'s fix-check cases and `tests/fm-review-level.test.sh` whole; `tests/fm-review-proof.test.sh` passed up to `test_rerun_keeps_every_open_finding`.
+What the last runs found, each fixed after (2f6c7aaa), none yet run again:
+- `s6-i4d.log`: item 1's cut-handover case gave other findings on its rerun (now the same findings, as a resumed round must); the spec-link case's last done line carried no address (now the latest done line with one is read); the review-level rollback case found a fix-check file the hold had created (now removed when the last hold lifts).
+- `s6-i4e.log`: the gap sweep found the hold's lift took two writes when the record ended empty (rewrite, then remove), so the cut between them was after the lift; the lift is now one write (the remove alone). `test_light_critical_fix_is_checked_after_round_one` rewinds a build by hand and left its round record, so the next handover resumed it; the test now removes it with the checklist.
+Next session: run `/Users/josh/code/jeeves/data/ripplez-1249-write-once/s6-i4d.sh` once through `data/tools/stojack-turn.sh` (about 35 minutes: the whole `tests/fm-review-proof.test.sh` with its five sweeps, the runner's review cases, the merge fix-check cases, `tests/fm-review-level.test.sh`); item 4 passes when every line is ok. Stojack refused three starts for memory pressure, and the next could not finish before the 07:15 UTC quiet time.
 
 Known limit: a cut between a bug issue's creation and its receipt line files that issue twice on the rerun (the plan's forge search by marker is not built).
 Rows unknown-1 and unknown-2 were faults in the tests' own waiting and cutting, not in `bin/`; their tests show the old wait reading "running" and the sweep's every cut reported, but they cannot fail at main on a `bin/` fault, which the Definition of done must put to the architect.
