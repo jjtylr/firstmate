@@ -1354,7 +1354,7 @@ wait_fix_state() {  # <state>
 
 test_round_two_fix_check() {
   local out rc findings=$TMP_ROOT/findings.md
-  local pass=$'R2.1: FIXED\nVERDICT: pass' fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  local pass=$'R2.1: FIXED\nVERDICT: pass' fail=$'R2.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece still counts twice\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
   # fixed <hour> <checklist-lines...>: the fix session commits, pushes, reports done, and stops.
@@ -1382,7 +1382,7 @@ test_round_two_fix_check() {
   wait_fix_state fail
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.1: resume can double-count a piece' 'the reviewer reads the critical finding'
   assert_not_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'retry test is missing' 'and not the others'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: a resumed piece still counts twice)' 'the failed fix goes back'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run; a resumed piece still counts twice)' 'the failed fix goes back'
   assert_contains "$(cat "$DATA/w1/fix-check-1.md")" "Fix them as ${NOTES_FILE:-PROGRESS.md} lines" 'the review repair targets the assigned file'
   FM_TEST_NEXT_START=$((T0 + 7 * HOUR))
   assert_equals relaunched "$(run_task $((T0 + 7 * HOUR)))" 'one more fix session starts'
@@ -1429,8 +1429,8 @@ test_round_two_fix_check() {
 test_fix_check_ruling() {
   local out rc findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md kept
   local link='https://example.test/pr/3#issuecomment-1' issue='https://example.test/issues/44'
-  local fail_all=$'R2.1: NOT FIXED - still counts twice\nR2.2: NOT FIXED - no timeout\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
-  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - still leaks\nVERDICT: fail'
+  local fail_all=$'R2.1: NOT FIXED - case 1 - steps: resume a run; still counts twice\nR2.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nR2.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
+  local fail_one=$'R2.2: FIXED\nR2.3: NOT FIXED - case 2 - steps: log in; still leaks\nVERDICT: fail'
   local pass_rest=$'R2.2: FIXED\nR2.3: FIXED\nVERDICT: pass'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
@@ -1630,10 +1630,83 @@ test_fix_check_reads_the_builds_own_diff() {
   pass "the fix check reads the build's own diff, without what merging main brought in, and refuses one it cannot read whole"
 }
 
+# The fix check holds the merge bar: FOLLOW-UP never fails it, NOT FIXED fails
+# it only with one of the seven cases and its steps, and every FOLLOW-UP is
+# listed beside the answer (bin/fm-fix-check-lib.sh "THE ANSWER").
+test_fix_check_follow_up() {
+  local findings=$TMP_ROOT/findings.md out rc list
+  local real='R2.1: NOT FIXED - case 1 - steps: resume a run, and a resumed piece is counted twice'
+  export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
+  check() { PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$1 FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" fix-check w1; }
+  # setup: a round two with two critical findings, and a pushed fix.
+  setup() {
+    round_one_done
+    printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
+    printf '%s\n' '- critical: resume can double-count a piece' '- critical: a timed-out write keeps its reservation' > "$findings"
+    FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$findings" >/dev/null 2>&1
+    printf 'the fix\n' > "$WORKTREE/fix.txt"
+    git -C "$WORKTREE" add -A && git -C "$WORKTREE" commit -q -m 'the fix'
+  }
+  # follow_list: the follow-up list of the latest check.
+  follow_list() { cat "$(find "$DATA/w1/fix-check" -name '*.follow-up.md' | sort -V | tail -n 1)" 2>/dev/null; }
+
+  # A FOLLOW-UP passes, and is listed for the follow-up issue.
+  setup
+  out=$(check $'R2.1: FIXED\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
+  assert_equals 0 "$rc" "a FOLLOW-UP passes: $out"
+  assert_equals pass "$(fix_state)" 'the check passes'
+  assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" '6. show a check green that did not run or that failed;' 'the reviewer is given the seven cases'
+  list=$(follow_list)
+  assert_contains "$list" '- R2.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed with its id and reason'
+  assert_not_contains "$list" 'R2.1' 'a FIXED finding is not'
+  assert_contains "$out" "follow-up(s) for the follow-up issue are listed in $DATA/w1/fix-check/1.follow-up.md" 'the pass names the list'
+
+  # A NOT FIXED with its case and steps fails, as before.
+  setup
+  out=$(check "$real"$'\nR2.2: FIXED\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 0 "$rc" "a failed fix is not an error: $out"
+  assert_equals fail "$(fix_state)" 'a proper NOT FIXED fails the check'
+  assert_equals 1 "$(fm_fix_check_get "$STATE" w1 fails)" 'and counts as a failed fix'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece (not fixed: case 1 - steps: resume a run, and a resumed piece is counted twice)' 'the open finding goes back'
+  assert_not_contains "$out" 'follow-up' 'with no follow-up, none is named'
+
+  # A NOT FIXED without a case, and one without steps, are FOLLOW-UPs.
+  setup
+  out=$(check $'R2.1: NOT FIXED - a resumed piece may count twice on a rare restart\nR2.2: NOT FIXED - case 5 - a write may hang\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 0 "$rc" "they pass: $out"
+  assert_equals pass "$(fix_state)" 'neither fails the check, though the last line said fail'
+  assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'and neither counts as a failed fix'
+  list=$(follow_list)
+  assert_contains "$list" '- R2.1: resume can double-count a piece (follow-up: given as NOT FIXED without one of the seven cases and its steps: a resumed piece may count twice on a rare restart)' 'one without a case is listed, its words kept'
+  assert_contains "$list" '(follow-up: given as NOT FIXED without one of the seven cases and its steps: case 5 - a write may hang)' 'and one without steps'
+
+  # One real NOT FIXED beside a FOLLOW-UP fails; the FOLLOW-UP is still listed.
+  setup
+  out=$(check "$real"$'\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 0 "$rc" "a failed fix is not an error: $out"
+  assert_equals fail "$(fix_state)" 'the real NOT FIXED fails the check'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" '- [ ] F2.1. resume can double-count a piece' 'it goes back'
+  assert_not_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2' 'the FOLLOW-UP does not'
+  assert_contains "$(follow_list)" '- R2.2: a timed-out write keeps its reservation (follow-up: only when the disk is full)' 'the FOLLOW-UP is listed'
+  assert_contains "$out" "follow-up(s) for the follow-up issue are listed in $DATA/w1/fix-check/1.follow-up.md" 'the failure names the list'
+
+  # A missing finding line, or a last line that disagrees for no demoted NOT FIXED, is an error.
+  setup
+  out=$(check $'R2.2: FOLLOW-UP - only when the disk is full\nVERDICT: pass' 2>&1); rc=$?
+  assert_equals 1 "$rc" "a missing line is no pass: $out"
+  assert_equals error "$(fix_state)" 'it is an error'
+  assert_equals 0 "$(fm_fix_check_get "$STATE" w1 fails)" 'and no failed fix'
+  out=$(check $'R2.1: FIXED\nR2.2: FOLLOW-UP - only when the disk is full\nVERDICT: fail' 2>&1); rc=$?
+  assert_equals 1 "$rc" "a last line that disagrees is no pass: $out"
+  assert_equals error "$(fix_state)" 'it is an error too'
+  unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
+  pass 'the fix check fails only on a NOT FIXED with its case and steps, and lists every FOLLOW-UP'
+}
+
 # A ruling holds only for the round and base it was given for.
 test_fix_check_ruling_stays_with_its_round() {
   local findings=$TMP_ROOT/findings.md ruling=$TMP_ROOT/ruling.md out
-  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - no timeout\nVERDICT: fail'
+  local both=$'R2.1: FIXED\nR2.2: NOT FIXED - case 5 - steps: a write times out; no timeout\nVERDICT: fail'
   export FM_SESSION_RUNNER_GH=$TMP_ROOT/gh-axi FM_TEST_GH_CALLS=$TMP_ROOT/gh-calls FM_TEST_WORKTREE=$WORKTREE
   round_one_done
   printf '%s\n' "$REVIEW_RULES" > "$CONFIG/crew-dispatch.json"
@@ -1652,7 +1725,7 @@ test_fix_check_ruling_stays_with_its_round() {
   assert_equals fix-check "$out" 'the check starts'
   wait_fix_state fail
   assert_contains "$(cat "$FM_TEST_PI_CALLS.prompt")" 'R2.2: a timed-out write' 'the finding the old ruling named is judged'
-  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2. a timed-out write (not fixed: no timeout)' 'and reported open'
+  assert_contains "$(cat "$DATA/w1/fix-check-1.md")" 'F2.2. a timed-out write (not fixed: case 5 - steps: a write times out; no timeout)' 'and reported open'
   assert_not_contains "$(cat "$DATA/w1/fix-check-1.md")" 'Excused' 'nothing is reported excused'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass 'a ruling does not carry over to another round or base'
@@ -2972,7 +3045,7 @@ test_limits_wait_at_a_review_handoff() {
 }
 
 test_limits_wait_at_a_fix_check_handoff() {
-  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - a resumed piece still counts twice\nVERDICT: fail'
+  local findings=$TMP_ROOT/findings.md fail=$'R2.1: NOT FIXED - case 1 - steps: resume a run; a resumed piece still counts twice\nVERDICT: fail'
   limits_gh
   export FM_TEST_WORKTREE=$WORKTREE
   review() { FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG "$ROOT/bin/fm-session-runner.sh" review w1 "$@"; }
@@ -4486,6 +4559,8 @@ if [ "${FM_SR_FIX_CHECK_ONLY:-0}" = 1 ]; then
   test_fix_check_ruling
   test_fix_check_ruling_stays_with_its_round
   test_fix_check_reads_the_builds_own_diff
+  test_fix_check_follow_up
+  test_limits_wait_at_a_fix_check_handoff
   exit $?
 fi
 
@@ -4550,6 +4625,7 @@ test_round_two_fix_check
 NOTES_FILE=.firstmate-progress/cccccccccccccccccccccccccccccccc.md test_round_two_fix_check
 test_fix_check_ruling
 test_fix_check_ruling_stays_with_its_round
+test_fix_check_follow_up
 test_fix_check_reads_the_builds_own_diff
 test_spec_build_opt_in
 test_one_session_spec_gives_one_set_of_instructions
