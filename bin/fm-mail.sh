@@ -309,20 +309,18 @@ mail_rollback_wake_locked() {
       return 1
     fi
   fi
-  # Queue row: remove it (required) so nothing ackable survives without a
-  # durable record.
-  tmp=$(mktemp "$FM_WAKE_QUEUE.rollback.XXXXXX") || return 1
-  if ! awk -F '\t' -v key="$clean_key" '
-    NF >= 5 && $3 == "check" && $4 == key { next }
-    { print }
-  ' "$FM_WAKE_QUEUE" > "$tmp"; then
-    rm -f -- "$tmp"
-    return 1
-  fi
-  chmod 0600 "$tmp" 2>/dev/null || true
-  if ! mv -f -- "$tmp" "$FM_WAKE_QUEUE"; then
-    rm -f -- "$tmp"
-    return 1
+  # Queue row: ask the one remover for it (bin/fm-wake-lib.sh
+  # fm_wake_remove_rows_locked). A row just appended was never shown to main
+  # and has no saved report, so the remover keeps it and says why: the
+  # rollback then fails, the row stays queued and is delivered - never
+  # suppressed - and the next heal may surface the uid once more.
+  local -a seqs=()
+  tmp=$(awk -F '\t' -v key="$clean_key" 'NF >= 5 && $2 ~ /^[0-9]+$/ && $3 == "check" && $4 == key { print $2 }' "$FM_WAKE_QUEUE" 2>/dev/null) \
+    || return 1
+  # shellcheck disable=SC2206 # Sequence numbers only.
+  seqs=($tmp)
+  if [ "${#seqs[@]}" -gt 0 ]; then
+    fm_wake_remove_rows_locked mail-rollback "${seqs[@]}" || return 1
   fi
   # Cursor record: best-effort; a surviving cursor line only means already
   # surfaced, which the heal tolerates.

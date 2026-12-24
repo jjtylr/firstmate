@@ -53,6 +53,14 @@ append_wake() {
   ' _ "$lib" "$kind" "$key" "$payload"
 }
 
+# branch_report <state> <task>: save one branch report through the grant's
+# reservation, as both report surfaces do, so a branch acknowledgement may
+# remove the rows it answers (docs/watcher-continuity.md "One remover").
+branch_report() {
+  FM_STATE_OVERRIDE="$1" "$ROOT/bin/fm-wake-grant.sh" report --task "$2" -- \
+    --verdict routine --summary "handled $2" > /dev/null
+}
+
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-watch-key-lib.sh"
 
