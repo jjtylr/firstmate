@@ -1698,6 +1698,12 @@ Turn it on by adding that line, and off by removing it or writing `deliver off`.
 Off still finds, records and ends every request and sends nothing, so turning delivery back on sends each request still waiting, once.
 Each request goes into the reviewing mate's steering inbox in this home, and a resend after a lost receipt lands on the same inbox record.
 
+The reviewing mate claims a request with `bin/fm-review-request.sh claim <key> <job>` in its own home and puts `Review request: <key>` in that job's brief.
+`bin/fm-spawn.sh` then admits the start only for the job that holds the claim, after reading the pull request's head again, and writes a launch receipt that cleanup keeps.
+A reviewer brief with only `Review of: <pull request>` is adopted as the request's reviewer when one open request matches the live head, and is refused while the match is unclear or another reviewer holds that head; otherwise it is an ordinary manual start.
+Both mates get the same view of each request in their inboxes as it moves through requested, picked up, waiting for capacity, reviewer started, changes needed and marked, and `show <key>` prints that view.
+A claim is never released on time alone: `repair <key> --release` frees it only once its reviewer has ended, or with `--endpoint-gone` after an operator has checked that a reviewer whose start left no record is gone.
+
 ## PR health monitor (config/pr-health-monitor)
 
 The optional local, gitignored `config/pr-health-monitor` presence flag opts this home into a mechanical monitor of the pull requests it owns.

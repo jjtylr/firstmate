@@ -26,6 +26,11 @@
 #   state/review-requests/<key>.log    one appended line per phase change
 #   state/review-requests/gaps/<hash>  one unreported-until-new read gap
 #   state/review-requests/.cursor      the discovery cursor (<mate>/<task>)
+# and, in the reviewing mate's home:
+#   state/review-claims/<key>/claim    the one job that reviews an occurrence
+#                                      (a released claim is moved aside)
+#   state/review-launches/<job>.<epoch>.<pid>  one launch receipt per admitted
+#                                      reviewer start, kept after cleanup
 #
 # Bounded reads: rr_read <seam> <limit> <out-var> <reader> [args...] runs one
 # reader of bin/fm-review-request.sh under fm_run_timed and sets RR_ANSWER to
@@ -44,6 +49,7 @@ RR_LIB_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 RR_SCHEMA=fm-review-request.v1
 RR_ANSWER=
+RR_LAST_GAP=
 RR_ROUTE_ERROR=
 RR_DELIVER=off
 RR_ROUTE_COUNT=0
@@ -120,6 +126,8 @@ rr_gap() {  # <subject> <seam> <answer> [detail]
   f=$(rr_gap_file "$1" "$2") || return 1
   [ ! -e "$f" ] || return 0
   line=$(printf 'review-request: %s: %s read %s%s' "$1" "$2" "$3" "${4:+: $4}")
+  # The reviewing mate's commands write nothing into main: they keep the line.
+  [ -z "${RR_GAP_QUIET:-}" ] || { RR_LAST_GAP=$line; return 0; }
   if declare -F fm_wake_append >/dev/null; then
     fm_wake_append check review-request "check: $line" || return 1
   fi
@@ -133,6 +141,7 @@ rr_gap() {  # <subject> <seam> <answer> [detail]
 
 rr_gap_clear() {  # <subject> <seam>
   local f
+  [ -z "${RR_GAP_QUIET:-}" ] || return 0
   f=$(rr_gap_file "$1" "$2") || return 0
   [ ! -e "$f" ] || rm -f "$f"
 }
@@ -220,7 +229,7 @@ rr_route_for_repo() {  # <repo>
 }
 
 # Write a request record whole from the RQ_* variables.
-RR_RECORD_FIELDS="key occurrence phase open owner next repo pr pr_url head kind route requester reviewer requester_home reviewer_home task created_at phase_at sent_at attempts delivery_id end_reason ended_at end_told_requester end_told_reviewer end_attempts"
+RR_RECORD_FIELDS="key occurrence phase open owner next repo pr pr_url head kind route requester reviewer requester_home reviewer_home task created_at phase_at sent_at attempts delivery_id end_reason ended_at end_told_requester end_told_reviewer end_attempts phase_epoch job guard_state result_url notices"
 
 rr_record_load() {  # <text>: sets RQ_<field> for every field
   local f

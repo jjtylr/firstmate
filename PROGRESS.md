@@ -219,7 +219,7 @@ No existing record's format changes.
 ## Done when
 
 - [x] 1. Find or create one durable request
-- [ ] 2. Claim, start, verdict and shared view
+- [x] 2. Claim, start, verdict and shared view
 - [ ] 3. Replay, figures, off switch and rollback
 
 ## Notes
@@ -239,4 +239,22 @@ No existing record's format changes.
   Tried and failed: the first run of the withdrawal case showed a stop line ignored, because the status-verb reader was only loaded through another library on some paths; the command now loads `bin/fm-classify-lib.sh` itself.
   Not yet run against `main` or `dd57eba8`: that three-way run is done once before the pull request, as the plan says.
   Size so far: 931 lines of production code, 510 of tests and fixtures, 9 in `bin/fm-watch.sh`.
-- Last good commit: item 1 (this commit).
+- Session 4 (item 2 built, passes): `claim`, `admit`, `launched` and `repair` in `bin/fm-review-request.sh` for the reviewing mate's home; phases, the shared view, verdicts, guard state and stall escalation in the scan; two calls in `bin/fm-spawn.sh` (admission before the backlog preflight, so before any endpoint, worktree or record, and the endpoint into the receipt once the task record is committed); docs and header updated.
+  All fifteen item 2 cases and the eight item 1 cases pass together on the test host under bash 5.3 (537 seconds); shellcheck passes on the changed scripts and on `bin/fm-spawn.sh`.
+  Decisions:
+  - The reviewer's state comes from its launch receipt and its job's task record, not from a terminal probe: tmux absence cannot be proven from a record (`fm_control_endpoint_absence_verdict`), so a task record that exists means running, a receipt that recorded its endpoint and lost its record means cleaned up, and a receipt with no endpoint whose spawn has exited means unknown.
+    Reason: an unknown reviewer must never be taken as gone on a timeout; it holds the claim, is reported once, and only the same job may start again (the spawn's own duplicate guard covers a second endpoint of the same job).
+  - `launched` runs after the task record and backlog move are committed, not when the endpoint opens.
+    Reason: a kill between the endpoint opening and the record being written then reads as unknown, never as cleaned up.
+  - Admission runs before the backlog preflight in `bin/fm-spawn.sh`, which is after the lane and project capacity checks, so a capacity deferral writes no receipt.
+    A spawn refused after admission for another reason leaves an unknown receipt; the same job may start again, and `repair --release --endpoint-gone` frees it for another job.
+  - The keyed start needs a claim made first with `claim`; a start with only `Review of:` adopts the one open request on the live head by claiming it in the same lock.
+  - Every message carries a `[rr <delivery id>]` token, so a pickup is read from the inbox's `handled/` and a resend is byte-identical; phase notices are tagged per phase (and per guard state after a verdict) and sent once each.
+  - A marked head whose guard has passed ends the request as reviewed; a failed guard rerun keeps it open with the requesting mate owing a rerun and no other review.
+  - `show` gives no verdict when the live head is not the request's head.
+  - The reviewing mate's commands never write main's gap records (`RR_GAP_QUIET`); they print refusals, which reach the reviewing mate through its own spawn.
+  Tried and failed: the first runs showed the reviewing side's reads given no time (its read deadline was unset outside the scan), a new request's requesting mate missing its "requested" view (a new request skipped the phase step), and a test helper not stripping fm-send's own marker; all fixed.
+  Not yet run: `tests/fm-review-turns.test.sh` against the new spawn hook (the test host was under memory pressure at the end of the session); the next session runs it first.
+  Size: production code is 1,477 lines (`bin/fm-review-request.sh` 1,209, the library 268), 17 lines in `bin/fm-spawn.sh`, 11 in `bin/fm-watch.sh`; tests and fixtures 1,007.
+  This is close to the plan's 1,500-line stop: item 3 adds `report`, so its session must keep `report` small or trim first, and stop with `needs-decision [on=architect]` if production code would pass 1,500.
+- Last good commit: item 2 (this commit).

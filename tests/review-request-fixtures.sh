@@ -44,6 +44,8 @@ rr_world() {
     "$REQ" "$REV" > "$MAIN/data/secondmates.md"
   fm_write_secondmate_meta "$MAIN/state/req.meta" "$REQ" "sess:fm-req" widgets claude
   fm_write_secondmate_meta "$MAIN/state/rev.meta" "$REV" "sess:fm-rev" widgets claude
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$MAIN" > "$REV/.fm-secondmate-parent"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$MAIN" > "$REQ/.fm-secondmate-parent"
   { printf 'deliver %s\n' "${2:-on}"; rr_route_line; } > "$MAIN/config/review-route"
   printf '[]\n' > "$W/forge/repos_acme_widgets_rules_branches_main.json"
   printf '{"protected":true,"protection":{"required_status_checks":{"contexts":["%s"],"checks":[]}}}\n' \
@@ -184,6 +186,43 @@ rr_is_open() {  # <key>
 }
 
 rr_reset_forge_calls() { : > "$W/forge/calls"; }
+
+# The reviewing mate's side: rr_rev <command> [args...] in the reviewing home.
+rr_rev() {
+  rr_env FM_HOME="$REV" bash "$RR_CODE/bin/fm-review-request.sh" "$@"
+}
+
+# rr_admit <job> <pid> [--key <key> | --review-of <url>]: what bin/fm-spawn.sh
+# runs before any endpoint; prints the receipt path, fails on a refusal.
+rr_admit() {
+  local job=$1 pid=$2
+  shift 2
+  rr_rev admit "$job" --pid "$pid" "$@"
+}
+
+# A task record for <job> in the reviewing home, as a published spawn leaves.
+rr_job_running() { fm_write_meta "$REV/state/$1.meta" "kind=scout" "window=fake:$1"; }
+rr_job_cleaned() { rm -f "$REV/state/$1.meta"; }
+
+# A pid that has exited.
+rr_dead_pid() { local p; sleep 0 & p=$!; wait "$p" 2>/dev/null; printf '%s\n' "$p"; }
+
+# Receipts in the reviewing home for <key>.
+rr_receipts() {  # <key>
+  grep -lx "key=$1" "$REV/state/review-launches"/* 2>/dev/null | wc -l | tr -d ' '
+}
+
+# The body of the newest inbox record for <mate> naming <text>, without its
+# delivery token.
+rr_inbox_body() {  # <mate> <text>
+  local f last=''
+  for f in "$MAIN/state/$1.inbox"/*.msg "$MAIN/state/$1.inbox/handled"/*.msg; do
+    [ -f "$f" ] || continue
+    grep -qF -- "$2" "$f" && last=$f
+  done
+  [ -n "$last" ] || return 1
+  sed -n '/^--$/,$p' "$last" | sed '1d' | sed 's/^.*\[rr [0-9a-f]*\] //'
+}
 
 RR_TMP=$(fm_test_tmproot fm-review-request)
 RR_TMP=$(cd "$RR_TMP" && pwd -P)

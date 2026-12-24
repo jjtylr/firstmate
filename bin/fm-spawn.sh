@@ -5724,6 +5724,19 @@ herdr_projection_existing_meta_allows_flat() { # <meta>
   esac
 }
 
+# Review-request admission (bin/fm-review-request.sh owns the rules): a fresh
+# reviewer whose brief names "Review request: <key>" or a pull request in
+# "Review of:" is admitted, and its launch receipt written, before any endpoint.
+SPAWN_RR_RECEIPT=
+if [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+  SPAWN_RR_KEY=$(sed -n 's/^Review request: \([0-9a-f]\{16\}\)[[:space:]]*$/\1/p' "${SOURCE_BRIEF:-$BRIEF}" | head -n 1)
+  if [ -n "$SPAWN_RR_KEY" ] || [ -n "${REVIEW_OF:-}" ]; then
+    SPAWN_RR_RECEIPT=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+      "$SCRIPT_DIR/fm-review-request.sh" admit "$ID" --pid "$$" ${SPAWN_RR_KEY:+--key "$SPAWN_RR_KEY"} \
+      ${REVIEW_OF:+--review-of "$REVIEW_OF"}) || { echo "error: task $ID was not launched: the review-request admission refused it (above)" >&2; exit 1; }
+  fi
+fi
+
 # Backlog preflight (bin/fm-backlog-transition-lib.sh). This spawn is about to
 # become the sole owner of the row's In-flight transition, so prove the row is
 # transitionable BEFORE any endpoint, worktree, or record exists: a refusal here
@@ -9744,6 +9757,10 @@ if [ "$SPAWN_BACKLOG_COMMIT_STATUS" -ne 0 ]; then
   exit "$SPAWN_BACKLOG_COMMIT_STATUS"
 fi
 # The spawn is committed: a Bridge runner and its lease now belong to the task.
+# The review launch receipt names the endpoint only once the task record is
+# published, so a receipt with an endpoint and no record means cleaned up.
+[ -z "$SPAWN_RR_RECEIPT" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-review-request.sh" \
+  launched "$SPAWN_RR_RECEIPT" "$BACKEND:$META_WINDOW" || echo "warning: the review launch receipt $SPAWN_RR_RECEIPT did not record its endpoint" >&2
 BRIDGE_RUNNER_STARTED=0
 BRIDGE_LEASED=0
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
