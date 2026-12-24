@@ -1114,9 +1114,10 @@ SH
   ) &
   n=$!
   i=0
-  while [ "$i" -lt 50 ] && ! grep -q 'idle=99.0' "$root/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-  assert_contains "$(PATH="$fakebin:$PATH" FM_HOME="$mate" "$ROOT/bin/fm-capacity.sh" --json 2>/dev/null | jq -r '.room.decision')" room \
-    "outside the lock the shared sample says room"
+  while [ "$i" -lt 300 ] && ! grep -q 'idle=99.0' "$root/state/.cpu-idle" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'idle=99.0' "$root/state/.cpu-idle" 2>/dev/null || { : > "$c/flip.stop"; fail "the rewriting loop wrote no sample in 30 s"; }
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$mate" "$ROOT/bin/fm-capacity.sh" --json 2>/dev/null | jq -c '[.room.decision, .room.cpu_idle_pct]')
+  assert_equals '["room",99]' "$out" "outside the lock the shared sample says room"
   out=$(PATH="$fakebin:$PATH" FM_HOME="$mate" FM_ROOT_OVERRIDE='' FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' \
     FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux \
     "$ROOT/bin/fm-spawn.sh" m1 "$c/project" --mode no-mistakes --yolo off 2>&1) || rc=$?
