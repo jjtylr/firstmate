@@ -58,21 +58,15 @@ rr_now() { date +%s; }
 
 rr_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-rr_sha256_text() {  # <text> -> full hex digest of the exact bytes
-  if command -v shasum >/dev/null 2>&1; then
-    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
-  else
-    printf '%s' "$1" | sha256sum | awk '{print $1}'
-  fi
+rr_sha256() {  # stdin -> full hex digest
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | awk '{print $1}'
 }
+
+rr_sha256_text() { printf '%s' "$1" | rr_sha256; }  # <text>: the exact bytes
 
 rr_key() {  # <repo> <pr-number> <full-head-sha> <review-kind>
   local digest
-  if command -v shasum >/dev/null 2>&1; then
-    digest=$(printf '%s\0%s\0%s\0%s' "$1" "$2" "$3" "$4" | shasum -a 256 | awk '{print $1}')
-  else
-    digest=$(printf '%s\0%s\0%s\0%s' "$1" "$2" "$3" "$4" | sha256sum | awk '{print $1}')
-  fi
+  digest=$(printf '%s\0%s\0%s\0%s' "$1" "$2" "$3" "$4" | rr_sha256)
   [ -n "$digest" ] || return 1
   printf '%s\n' "${digest:0:16}"
 }

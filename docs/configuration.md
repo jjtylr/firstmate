@@ -1704,6 +1704,10 @@ A reviewer brief with only `Review of: <pull request>` is adopted as the request
 Both mates get the same view of each request in their inboxes as it moves through requested, picked up, waiting for capacity, reviewer started, changes needed and marked, and `show <key>` prints that view.
 A claim is never released on time alone: `repair <key> --release` frees it only once its reviewer has ended, or with `--endpoint-gone` after an operator has checked that a reviewer whose start left no record is gone.
 
+`bin/fm-review-request.sh report [count]` in the main home prints the newest ten (or `count`) delivered requests, each with the time from being found to its first reviewer start, whether it was claimed and how many reviewers started on it, then the totals of unclaimed requests and duplicate starts and the longest wait.
+It only reads, fails when either mate's records cannot be read, and is on no merge path.
+Every record the review requests add is new to the home, so the version before ignores them and still reads every inbox message and wake they leave.
+
 ## PR health monitor (config/pr-health-monitor)
 
 The optional local, gitignored `config/pr-health-monitor` presence flag opts this home into a mechanical monitor of the pull requests it owns.

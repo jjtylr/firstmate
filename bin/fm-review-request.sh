@@ -4,7 +4,7 @@
 # verdict, through the main home, without anyone relaying messages.
 #
 # Usage:
-#   FM_HOME=<main home> fm-review-request.sh scan | show <key>
+#   FM_HOME=<main home> fm-review-request.sh scan | show <key> | report [count]
 #   FM_HOME=<reviewing mate home> fm-review-request.sh claim <key> <job> | repair <key> [--release [--endpoint-gone]]
 #   (bin/fm-spawn.sh runs: admit <job> --pid <pid> [--key <key>] [--review-of <ref>], launched <receipt> <endpoint>)
 #
@@ -12,17 +12,14 @@
 # bin/fm-review-request-lib.sh; docs/configuration.md "Review requests
 # (config/review-route)" owns turning delivery on and off.
 #
-# scan runs in the main home from bin/fm-watch.sh's check sweep, whenever
-# config/review-route exists or a request record exists, and prints one line
-# per new gap or exhausted delivery (the watcher turns them into one
-# `check: review-request:` wake). One scan runs at a time; a scan that finds
-# another running exits quietly. A pass has FM_REVIEW_REQUEST_SCAN_BUDGET
-# seconds (default 15, never more than FM_CHECK_TIMEOUT minus 5). Its first
-# half covers the route file, the mate registry, every open request and the
-# listing of each requesting mate's tasks (the listing has its own limit and
-# never runs past the first half); the second half is reserved for discovering
-# tasks with no open request, resuming after the last cursor written, and it
-# also gets whatever the first half left.
+# scan runs in the main home from bin/fm-watch.sh's check sweep while
+# config/review-route or a request record exists, one at a time, and prints
+# one line per new gap or exhausted delivery for one `check: review-request:`
+# wake. A pass has FM_REVIEW_REQUEST_SCAN_BUDGET seconds (15, at most
+# FM_CHECK_TIMEOUT minus 5): its first half reads the route file, the mate
+# registry, every open request and each requesting mate's task listing (with
+# its own limit inside that half); the second half, plus whatever the first
+# left, discovers tasks with no open request after the last cursor written.
 #
 # A task is ready when every one of these durable facts reads ok in this pass:
 # it is a ship task of the route's requesting mate with pr= and pr_head=
@@ -54,24 +51,25 @@
 # A read that is not ok on an open request ends nothing and sends nothing; the
 # gap is written and reported once (bin/fm-review-request-lib.sh).
 #
-# Each pass also works out an open request's phase from recorded facts alone:
+# Each pass works out an open request's phase from recorded facts alone:
 # marked or changes-needed (the mark on the head), reviewer-started (a launch
 # receipt whose job's task record exists), waiting-capacity (a capacity wait
 # in main's state/review-turns/waits for the claimed job and pull request),
 # picked-up (a claim, or the delivery's record in the inbox's handled/),
-# requested (delivery attempted) or found. Each phase, and each guard state
-# after a verdict, is sent once to both mates as the same view (head, owner of
-# the next action, timestamps, next action, and the result link after a
-# verdict); the guard is shown separately and never counts as proof. A marked
-# head whose guard has passed ends the request as reviewed. No pickup after
+# requested or found. Each phase, and each guard state after a verdict, goes
+# once to both mates as the same view (head, owner and next action,
+# timestamps, the result link); the guard never counts as proof. A marked head
+# whose guard passed ends the request as reviewed. No pickup after
 # FM_REVIEW_REQUEST_PICKUP_STALL_LIMIT seconds (1800), or no progress after
-# FM_REVIEW_REQUEST_PROGRESS_STALL_LIMIT (7200) once picked up or started, is
-# escalated once per stall to the mate that owes the next action; a capacity
-# wait is its own phase, never a stall.
+# FM_REVIEW_REQUEST_PROGRESS_STALL_LIMIT (7200), is escalated once per stall
+# to the mate that owes the next action; a capacity wait is never a stall.
 #
-# show <key> reads the record once and the live head once and prints the
-# request and its view; it names a verdict only when the review mark from the
-# route's login is on the live head and that head is the request's.
+# show <key> reads the record once and the live head once and names a verdict
+# only when the route login's review mark is on the live head, the request's.
+# report [count] lists the newest <count> (10) delivered requests with the
+# time from found to the first reviewer start, whether each was claimed and
+# its reviewer starts (launched receipts, one per job), then the totals; it
+# only reads, and fails when either mate's record cannot be read.
 #
 # The reviewing mate's side runs in its own home, finds main through its
 # parent binding and writes only there. claim and every reviewer start that
@@ -154,13 +152,14 @@ if [ "${1:-}" = _read ]; then
       ;;
     receipts)
       # Launch receipts for one key and occurrence: job, pid, pid start,
-      # endpoint, head, one tab-separated line each.
+      # endpoint, head, admitted at, one line each, separated by \037 so an
+      # empty field keeps its place.
       [ -d "$1" ] && [ ! -L "$1" ] || exit 3
       for f in "$1"/*; do
         [ -f "$f" ] && [ ! -L "$f" ] || continue
         if ! grep -qx "key=$2" "$f" || ! grep -qx "occurrence=$3" "$f"; then continue; fi
         awk -F= '{ v[$1] = substr($0, length($1) + 2) }
-          END { printf "%s\t%s\t%s\t%s\t%s\n", v["job"], v["pid"], v["pid_start"], v["endpoint"], v["head"] }' "$f" || exit 1
+          END { printf "%s\037%s\037%s\037%s\037%s\037%s\n", v["job"], v["pid"], v["pid_start"], v["endpoint"], v["head"], v["admitted_at"] }' "$f" || exit 1
       done
       exit 0
       ;;
@@ -404,17 +403,17 @@ tell_once() {
 # was not ok, with RR_ANSWER.
 RSTATES=
 reviewer_states() {
-  local text job pid pstart ep head m
+  local text job pid pstart ep head at m
   RSTATES=
   rr_read LAUNCHES "$(capped LAUNCHES 2)" text receipts "$1/review-launches" "$2" "$3"
   case "$RR_ANSWER" in ok) ;; missing) return 0 ;; *) return 1 ;; esac
-  while IFS=$'\t' read -r job pid pstart ep head; do
+  while IFS=$'\037' read -r job pid pstart ep head at; do
     [ -n "$job" ] || continue
     rr_read META "$(capped META 2)" m file "$1/$job.meta"
     case "$RR_ANSWER" in
       ok) RSTATES="$RSTATES$job running"$'\n' ;;
       missing)
-        if [ -n "$pid" ] && [ "$(fm_pid_start_time "$pid" 2>/dev/null)" = "$pstart" ]; then
+        if [ -n "$pid" ] && [ -n "$pstart" ] && [ "$(fm_pid_start_time "$pid" 2>/dev/null)" = "$pstart" ]; then
           RSTATES="$RSTATES$job starting"$'\n'
         elif [ -n "$ep" ]; then
           RSTATES="$RSTATES$job ended"$'\n'
@@ -1198,8 +1197,37 @@ cmd_show() {  # <key>
   esac
 }
 
+cmd_report() {  # [count]
+  local want=${1:-10} f k text c r line rows=''
+  case "$want" in *[!0-9]*|0) usage >&2; return 2 ;; esac
+  TMPD=$(mktemp -d "${TMPDIR:-/tmp}/fm-rr.XXXXXX") || return 1
+  DEADLINE=$(( $(rr_now) + $(rr_limit REPORT 60) ))
+  for k in $(for f in "$RR_DIR"/*; do
+      case "${f##*/}" in *.*|*[!0-9a-f]*) continue ;; esac
+      grep -q '^sent_at=.' "$f" 2>/dev/null && printf '%s %s\n' "$(sed -n 's/^created_at=//p' "$f")" "${f##*/}"
+    done | sort -r | head -n "$want" | cut -d' ' -f2); do
+    rr_read RECORD "$(capped RECORD 2)" text file "$RR_DIR/$k"
+    [ "$RR_ANSWER" = ok ] || { echo "report: the request $k read $RR_ANSWER" >&2; return 1; }
+    rr_record_load "$text"
+    rr_read CLAIM "$(capped CLAIM 2)" c file "$RQ_reviewer_home/state/review-claims/$k/claim"
+    case "$RR_ANSWER" in ok|missing) ;; *) echo "report: the claim of $k read $RR_ANSWER" >&2; return 1 ;; esac
+    rr_read LAUNCHES "$(capped LAUNCHES 2)" r receipts "$RQ_reviewer_home/state/review-launches" "$k" "$RQ_occurrence"
+    case "$RR_ANSWER" in ok|missing) ;; *) echo "report: the receipts of $k read $RR_ANSWER" >&2; return 1 ;; esac
+    line=$(printf '%s\n' "$r" | awk -F '\037' -v found="$RQ_created_at" -v claimed="$( [ "$(rr_field "$c" occurrence)" = "$RQ_occurrence" ] && echo yes || echo no)" '
+      $4 != "" && !seen[$1]++ { n++; if (first == "" || $6 < first) first = $6 }
+      END { printf "%s\t%s\t%d\t%s\n", found, claimed, n, first }')
+    rows="$rows$k $RQ_occurrence $RQ_pr_url $RQ_head $RQ_phase"$'\t'"$line"$'\n'
+  done
+  printf '%s' "$rows" | jq -Rrs 'split("\n") | map(select(. != "") | split("\t")) |
+    map({id: .[0], claimed: .[2], starts: (.[3] | tonumber),
+         secs: (if .[4] == "" then null else ((.[4] | fromdate) - (.[1] | fromdate)) end)}) as $r |
+    ($r[] | "\(.id): claimed \(.claimed), reviewer starts \(.starts), ready to start \(if .secs == null then "not started" else "\(.secs)s" end)"),
+    "requests: \($r | length), unclaimed: \([$r[] | select(.claimed == "no")] | length), duplicate starts: \([$r[] | .starts - 1 | select(. > 0)] | add // 0), longest ready to start: \([$r[] | .secs // empty] | max | if . == null then "none" else "\(.)s" end)"'
+}
+
 case "${1:-}" in
   scan) cmd_scan ;;
+  report) shift; cmd_report "$@" ;;
   show) shift; cmd_show "$@" ;;
   claim) shift; cmd_claim "$@" ;;
   admit) shift; cmd_admit "$@" ;;

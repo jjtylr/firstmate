@@ -14,6 +14,7 @@ set -u
 
 H1=$(rr_sha head-one)
 H2=$(rr_sha head-two)
+RR_URL7=https://github.com/acme/widgets/pull/7
 
 # Failure case: lost wake or request buried in a working update.
 test_row1_lost_wake_buried_update() {
@@ -306,16 +307,160 @@ test_limit_no_request_lost() {
   pass "no request is lost: delivery off, failed sends and a route change all keep the record"
 }
 
+# Item 1: once the requesting mate's build finishes its own checks and freezes
+# a commit for the required review, one request goes through main to the
+# reviewing mate; an unfinished build is refused at each stage.
+test_item1_frozen_commit_requested() {
+  local RR_KIND=example/phone-review key body
+  rr_world frozen
+  key=$(rr_test_key 7 "$H1")
+  # Still building: no pull request recorded yet.
+  fm_write_meta "$REQ/state/t1.meta" "kind=ship" "branch=fm/t1"
+  printf 'working [at=1700000000]: building the phone screens\n' > "$REQ/state/t1.status"
+  rr_scan
+  # A pull request is open, but no commit is frozen for the review.
+  fm_write_meta "$REQ/state/t1.meta" "kind=ship" "branch=fm/t1" "pr=$RR_URL7"
+  rr_pr 7 "$H1" fm/t1 OPEN false IN_PROGRESS/
+  rr_statuses "$H1"
+  rr_scan
+  # The commit is frozen while the build's own checks still run.
+  fm_write_meta "$REQ/state/t1.meta" "kind=ship" "branch=fm/t1" "pr=$RR_URL7" "pr_head=$H1"
+  rr_scan
+  [ ! -e "$(rr_record "$key")" ] || fail "item 1: an unfinished build must make no request"
+  assert_equals 0 "$(rr_inbox_count rev "$key")" "item 1: an unfinished build sends nothing"
+  rr_rev claim "$key" j1 >/dev/null 2>&1 && fail "item 1: an unfinished build's key must not be claimable"
+  # Its own checks finish and it reports the frozen commit ready.
+  rr_pr 7 "$H1" fm/t1
+  printf 'done [at=1700000300]: PR %s\n' "$RR_URL7" >> "$REQ/state/t1.status"
+  rr_scan
+  rr_is_open "$key" || fail "item 1: the frozen commit should have one open request"
+  assert_equals "req rev t1 $H1 $RR_KIND" \
+    "$(rr_field_of "$key" requester) $(rr_field_of "$key" reviewer) $(rr_field_of "$key" task) $(rr_field_of "$key" head) $(rr_field_of "$key" kind)" \
+    "item 1: the request names both mates, the task, the frozen head and the review kind"
+  assert_equals 1 "$(rr_inbox_count rev "$key")" "item 1: the request reaches the reviewing mate's inbox in main"
+  body=$(rr_inbox_body rev "Review request: $key") || fail "item 1: the request tells the reviewer how to claim it"
+  assert_contains "$body" "Only the $RR_KIND mark from $RR_LOGIN on that head clears it" "item 1: the request names its proof"
+  pass "item 1: a build that finished its checks and froze a commit gets one request; unfinished stages get none"
+}
+
+# Item 1: one durable record per repository, pull request, full commit and
+# review kind; changing the repository or the review kind is another key.
+test_item1_one_record_per_tuple() {
+  local key kg kk pid
+  rr_world tuple
+  rr_task t1 7 "$H1"
+  key=$(rr_test_key 7 "$H1")
+  rr_scan & pid=$!
+  rr_scan
+  wait "$pid"
+  rr_scan
+  rr_scan
+  assert_equals 1 "$(rr_records_for "$RR_REPO" 7 "$H1" "$RR_KIND")" "item 1: one record for the tuple after four passes"
+  # The same pull request number and commit in another repository.
+  { printf 'deliver on\n'; rr_route_line
+    printf 'route requester=req reviewer=rev repo=github.com/acme/gadgets review=%s guard=%s login=%s\n' "$RR_KIND" "$RR_GUARD" "$RR_LOGIN"
+  } > "$MAIN/config/review-route"
+  ( RR_REPO=github.com/acme/gadgets; rr_protect; rr_task g1 7 "$H1" )
+  kg=$(rr_test_key 7 "$H1" github.com/acme/gadgets)
+  rr_scan
+  rr_scan
+  [ "$kg" != "$key" ] || fail "item 1: another repository must give another key"
+  rr_is_open "$kg" || fail "item 1: the other repository's request should be open"
+  rr_is_open "$key" || fail "item 1: the first request stays open beside it"
+  assert_equals 1 "$(rr_records_for github.com/acme/gadgets 7 "$H1" "$RR_KIND")" "item 1: one record for the other repository"
+  assert_equals 1 "$(rr_records_for "$RR_REPO" 7 "$H1" "$RR_KIND")" "item 1: still one record for the first"
+  # The route's review kind changes for the first repository.
+  { printf 'deliver on\n'; rr_route_line | sed "s#review=$RR_KIND#review=example/other-review#"
+    printf 'route requester=req reviewer=rev repo=github.com/acme/gadgets review=%s guard=%s login=%s\n' "$RR_KIND" "$RR_GUARD" "$RR_LOGIN"
+  } > "$MAIN/config/review-route"
+  kk=$(rr_test_key 7 "$H1" "$RR_REPO" example/other-review)
+  rr_scan
+  rr_scan
+  [ "$kk" != "$key" ] || fail "item 1: another review kind must give another key"
+  rr_is_open "$kk" || fail "item 1: the new review kind's request should be open"
+  rr_is_open "$key" && fail "item 1: the old review kind's request ends with its route"
+  assert_equals 1 "$(rr_records_for "$RR_REPO" 7 "$H1" example/other-review)" "item 1: one record for the new kind"
+  assert_equals 1 "$(rr_records_for "$RR_REPO" 7 "$H1" "$RR_KIND")" "item 1: the old kind's record is kept, not doubled"
+  pass "item 1: one durable record per tuple, and a new repository or review kind is a new key"
+}
+
+# Item 1: the normal path, the existing watcher poll and a restart reach the
+# same readiness check; the next real poll sends a request no notice named.
+test_item1_one_readiness_on_every_path() {
+  local key err
+  key=$(rr_test_key 7 "$H1")
+  # No wake and no notice: the next watcher poll sends the request.
+  rr_world poll
+  rr_task t1 7 "$H1"
+  [ ! -e "$MAIN/state/.wake-queue" ] || fail "item 1: the fixture must start with no wake at all"
+  rr_watch_poll
+  rr_is_open "$key" || fail "item 1: the watcher's poll should record the request: $(tail -n 3 "$W/watch.err")"
+  assert_equals 1 "$(rr_inbox_count rev "$key")" "item 1: the watcher's poll sends the request once"
+  # A restart between the write and the send: the next poll sends it.
+  rr_world poll-restart
+  rr_task t1 7 "$H1"
+  printf '#!/usr/bin/env bash\nkill -KILL "$(cat "$FM_RR_TEST_PIDFILE")"\nexit 1\n' > "$W/send-kill.sh"
+  chmod +x "$W/send-kill.sh"
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  rr_env FM_REVIEW_REQUEST_SEND="$W/send-kill.sh" FM_RR_TEST_PIDFILE="$W/scan.pid" \
+    bash -c 'echo $$ > "$1"; exec bash "$2" scan' _ "$W/scan.pid" "$RR_CODE/bin/fm-review-request.sh" >/dev/null 2>&1 || true
+  assert_equals 0 "$(rr_inbox_count rev "$key")" "item 1: the killed pass sent nothing"
+  rr_watch_poll
+  assert_equals 1 "$(rr_inbox_count rev "$key")" "item 1: the first poll after the restart sends the request"
+  # One readiness check: a hold is refused with the same reason by a claim, a
+  # reviewer start and the watcher's poll.
+  rr_world poll-hold off
+  rr_task t1 7 "$H1"
+  rr_scan
+  : > "$W/holds/t1"
+  err=$(rr_rev claim "$key" j1 2>&1) && fail "item 1: a claim of a held task must be refused"
+  assert_contains "$err" "withdrawn: held" "item 1: the claim uses the readiness check"
+  err=$(rr_admit j1 "$(rr_dead_pid)" --key "$key" 2>&1) && fail "item 1: a start for a held task must be refused"
+  assert_contains "$err" "withdrawn: held" "item 1: the start uses the readiness check"
+  rr_watch_poll
+  assert_equals "withdrawn: held" "$(rr_field_of "$key" end_reason)" "item 1: the poll uses the readiness check"
+  pass "item 1: the watcher's poll sends an unnoticed request, a restart is caught by the next poll, and every path shares one readiness check"
+}
+
+# Item 1: an otherwise ready task is refused when it belongs to another mate,
+# its repository has no route, or the review is not required - whatever a
+# message says.
+test_item1_refused_outside_route_or_need() {
+  local k_mate k_repo k_need err
+  rr_world outside
+  # Another mate's task.
+  mkdir -p "$W/other/state"
+  printf -- '- other - builds tools (home: %s; scope: tools; projects: widgets; added 2026-01-01)\n' "$W/other" >> "$MAIN/data/secondmates.md"
+  fm_write_meta "$W/other/state/o1.meta" "kind=ship" "branch=fm/o1" "pr=https://github.com/acme/widgets/pull/31" "pr_head=$H1"
+  printf 'done [at=1700000000]: PR https://github.com/acme/widgets/pull/31 needs the required review\n' > "$W/other/state/o1.status"
+  rr_pr 31 "$H1" fm/o1
+  k_mate=$(rr_test_key 31 "$H1")
+  # A requesting-mate task in a repository the file does not name.
+  ( RR_REPO=github.com/acme/gizmos; rr_protect; rr_task z1 32 "$H1" )
+  k_repo=$(rr_test_key 32 "$H1" github.com/acme/gizmos)
+  # A requesting-mate task whose base branch does not require the guard.
+  rr_task n1 33 "$H2" "working [at=1700000100]: this needs the required review, please review"
+  k_need=$(rr_test_key 33 "$H2")
+  rr_protect build
+  # A message claiming each needs the review.
+  for k in "$k_mate" "$k_repo" "$k_need"; do
+    rr_env bash "$RR_CODE/bin/fm-send.sh" rev --fire-and-forget "$(rr_sha "msg$k" | cut -c1-16)" "Review request: $k needs the required review" >/dev/null 2>&1
+  done
+  rr_scan
+  rr_scan
+  for k in "$k_mate" "$k_repo" "$k_need"; do
+    [ ! -e "$(rr_record "$k")" ] || fail "item 1: $k is outside the route or its need and must make no request"
+    err=$(rr_rev claim "$k" j1 2>&1) && fail "item 1: a message alone must not make $k claimable"
+    err=$(rr_admit j1 "$(rr_dead_pid)" --key "$k" 2>&1) && fail "item 1: a message alone must not start a reviewer for $k"
+  done
+  assert_equals 0 "$(rr_receipts "$k_need")" "item 1: no reviewer start is recorded"
+  pass "item 1: another mate's task, an unrouted repository and a review that is not required make no request"
+}
+
 # --- item 2: claim, start, verdict and the shared view ------------------------
 
 H3=$(rr_sha head-three)
 URL7=https://github.com/acme/widgets/pull/7
-
-rr_guard() {  # <pr-number> <head> <branch> <guard state>: the pull request with that guard state
-  rr_pr "$1" "$2" "$3"
-  sed -i.bak "s/\"state\":\"PENDING\"/\"state\":\"$4\"/" "$W/forge/pr_$1.json"
-  rm -f "$W/forge/pr_$1.json.bak"
-}
 
 rr_started() {  # <key> <job>: claimed, admitted and launched, its task record published
   rr_rev claim "$1" "$2" >/dev/null || fail "setup: the claim of $1 by $2 was refused"
@@ -761,6 +906,10 @@ else
     test_seam_guard_unknown_recorded_first \
     test_seam_listing_and_cursor \
     test_limit_no_request_lost \
+    test_item1_frozen_commit_requested \
+    test_item1_one_record_per_tuple \
+    test_item1_one_readiness_on_every_path \
+    test_item1_refused_outside_route_or_need \
     test_row3_manual_review_adopted \
     test_row4_restart_claim_launch_receipt \
     test_row5_stall_escalates_once \

@@ -22,9 +22,14 @@ RR_KIND=example/review
 RR_GUARD=review-guard
 RR_LOGIN=review-bot
 
-rr_test_key() {  # <pr-number> <head>
-  printf '%s\0%s\0%s\0%s' "$RR_REPO" "$1" "$2" "$RR_KIND" | shasum -a 256 | cut -c1-16
+rr_test_key() {  # <pr-number> <head> [repo] [kind]
+  printf '%s\0%s\0%s\0%s' "${3:-$RR_REPO}" "$1" "$2" "${4:-$RR_KIND}" | shasum -a 256 | cut -c1-16
 }
+
+# The fake forge's name for RR_REPO's owner and name: acme_widgets.
+rr_slug() { local r=${RR_REPO#*/}; printf '%s\n' "${r//\//_}"; }
+# The fake forge's file for pull request <n> of RR_REPO.
+rr_pr_file() { if [ "$RR_REPO" = github.com/acme/widgets ]; then printf '%s/forge/pr_%s.json\n' "$W" "$1"; else printf '%s/forge/pr_%s_%s.json\n' "$W" "$(rr_slug)" "$1"; fi; }
 
 rr_sha() {  # <seed> -> a 40-hex commit id
   printf '%s' "$1" | shasum -a 1 | cut -c1-40
@@ -47,10 +52,19 @@ rr_world() {
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$MAIN" > "$REV/.fm-secondmate-parent"
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$MAIN" > "$REQ/.fm-secondmate-parent"
   { printf 'deliver %s\n' "${2:-on}"; rr_route_line; } > "$MAIN/config/review-route"
-  printf '[]\n' > "$W/forge/repos_acme_widgets_rules_branches_main.json"
-  printf '{"protected":true,"protection":{"required_status_checks":{"contexts":["%s"],"checks":[]}}}\n' \
-    "$RR_GUARD" > "$W/forge/repos_acme_widgets_branches_main.json"
+  rr_protect
   rr_fakebin
+}
+
+# rr_protect [required check...]: RR_REPO's base branch requires these checks
+# (default: the guard).
+rr_protect() {
+  local ctx='' c
+  [ $# -gt 0 ] || set -- "$RR_GUARD"
+  for c in "$@"; do ctx="$ctx${ctx:+,}\"$c\""; done
+  printf '[]\n' > "$W/forge/repos_$(rr_slug)_rules_branches_main.json"
+  printf '{"protected":true,"protection":{"required_status_checks":{"contexts":[%s],"checks":[]}}}\n' \
+    "$ctx" > "$W/forge/repos_$(rr_slug)_branches_main.json"
 }
 
 rr_fakebin() {
@@ -61,7 +75,9 @@ rr_fakebin() {
 F=$FM_FAKE_FORGE
 jqx=
 case "${1:-} ${2:-}" in
-  "pr view") key="pr_${3##*/}" ;;
+  "pr view")
+    key="pr_${3##*/}" r=${3%/pull/*} r=${r#https://*/}
+    [ "$r" = acme/widgets ] || key="pr_${r//\//_}_${3##*/}" ;;
   api*)
     shift
     [ "${1:-}" != --paginate ] || shift
@@ -113,22 +129,30 @@ SH
 rr_task() {
   local task=$1 n=$2 head=$3
   fm_write_meta "$REQ/state/$task.meta" "kind=ship" "branch=fm/$task" \
-    "pr=https://github.com/acme/widgets/pull/$n" "pr_head=$head"
-  printf 'done [at=1700000000]: PR https://github.com/acme/widgets/pull/%s\n' "$n" > "$REQ/state/$task.status"
+    "pr=https://${RR_REPO}/pull/$n" "pr_head=$head"
+  printf 'done [at=1700000000]: PR https://%s/pull/%s\n' "$RR_REPO" "$n" > "$REQ/state/$task.status"
   [ -z "${4:-}" ] || printf '%s\n' "$4" >> "$REQ/state/$task.status"
   rr_pr "$n" "$head" "fm/$task"
   rr_statuses "$head"
 }
 
-# rr_pr <number> <head> <branch> [state] [draft]
+# rr_pr <number> <head> <branch> [state] [draft] [build status/conclusion]
 rr_pr() {
-  cat > "$W/forge/pr_$1.json" <<JSON
+  local build=${6:-COMPLETED/SUCCESS}
+  cat > "$(rr_pr_file "$1")" <<JSON
 {"state":"${4:-OPEN}","isDraft":${5:-false},"headRefOid":"$2","headRefName":"$3","baseRefName":"main",
  "statusCheckRollup":[
   {"__typename":"StatusContext","context":"$RR_GUARD","state":"PENDING"},
-  {"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z"}
+  {"__typename":"CheckRun","name":"build","status":"${build%/*}","conclusion":"${build#*/}","startedAt":"2026-01-01T00:00:00Z"}
  ]}
 JSON
+}
+
+# The pull request with that guard state.
+rr_guard() {  # <pr-number> <head> <branch> <guard state>: the pull request with that guard state
+  rr_pr "$1" "$2" "$3"
+  sed -i.bak "s/\"state\":\"PENDING\"/\"state\":\"$4\"/" "$W/forge/pr_$1.json"
+  rm -f "$W/forge/pr_$1.json.bak"
 }
 
 # rr_statuses <head> [state login]...: commit statuses on <head>, newest first.
@@ -141,7 +165,7 @@ rr_statuses() {
     shift 2
   done
   out="$out$sep{\"context\":\"$RR_GUARD\",\"state\":\"pending\",\"creator\":{\"login\":\"ci-bot\"},\"target_url\":\"\"}"
-  printf '[%s]\n' "$out" > "$W/forge/repos_acme_widgets_commits_${head}_statuses.json"
+  printf '[%s]\n' "$out" > "$W/forge/repos_$(rr_slug)_commits_${head}_statuses.json"
 }
 
 rr_env() {
@@ -226,3 +250,31 @@ rr_inbox_body() {  # <mate> <text>
 
 RR_TMP=$(fm_test_tmproot fm-review-request)
 RR_TMP=$(cd "$RR_TMP" && pwd -P)
+
+# rr_watch_poll: one real watcher check sweep in main (bin/fm-watch.sh), ended
+# a second after it writes .last-check; fails when no sweep finished in 60s.
+rr_watch_poll() {
+  rm -f "$MAIN/state/.last-check"
+  rr_env FM_CHECK_INTERVAL=0 FM_POLL=0.05 FM_HEARTBEAT=999999 FM_SIGNAL_GRACE=0 \
+    perl -MPOSIX=WNOHANG -MTime::HiRes=time,sleep -e '
+      my ($stop, $left) = (shift, shift); my $pid = fork; die unless defined $pid;
+      if (!$pid) { exec @ARGV } my $end = time + $left; my $seen = 0;
+      while (waitpid($pid, WNOHANG) == 0) {
+        if (!$seen && -e $stop) { $seen = 1; $end = time + 1 }
+        if (time > $end) { kill "TERM", $pid; waitpid $pid, 0; exit 124 }
+        sleep 0.05 }
+      exit($? >> 8)' "$MAIN/state/.last-check" 60 bash "$RR_CODE/bin/fm-watch.sh" \
+    >> "$W/watch.out" 2>> "$W/watch.err" || true
+  [ -e "$MAIN/state/.last-check" ] || fail "the watcher finished no check sweep: $(tail -n 5 "$W/watch.err" 2>/dev/null)"
+}
+
+# Request records (not logs) in main whose fields name this tuple.
+rr_records_for() {  # <repo> <pr-number> <head> <kind>
+  local n=0 f
+  for f in "$MAIN/state/review-requests"/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in *.*) continue ;; esac
+    grep -qx "repo=$1" "$f" && grep -qx "pr=$2" "$f" && grep -qx "head=$3" "$f" && grep -qx "kind=$4" "$f" && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
+}
