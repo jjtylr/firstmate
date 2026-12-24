@@ -434,8 +434,9 @@ test_the_version_before_reads_the_records_and_versions_mix() {
   fi
   [ ! -e "$old/bin/fm-start-queue.sh" ] || fail "the version before already has a start queue: wrong base"
   # A home's code is a checkout: the spawn's publishing check reads its history.
-  git -C "$old" init -q && git -C "$old" add -A && git -C "$old" -c user.email=t@example.invalid -c user.name=t commit -qm old \
-    || fail "could not make the version before a checkout"
+  if ! { git -C "$old" init -q && git -C "$old" add -A && git -C "$old" -c user.email=t@example.invalid -c user.name=t commit -qm old; }; then
+    fail "could not make the version before a checkout"
+  fi
   # Two more builds, queued by this version on a full Mac.
   add_task "$R" q1 ''
   add_task "$R" q2 ''

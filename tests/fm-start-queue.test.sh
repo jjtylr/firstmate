@@ -695,6 +695,7 @@ test_a_queued_start_meeting_a_busy_task_set_lock_stays_queued() {
     sleep 1; sample "$H" 40
     tick "$H" w1
     kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    # shellcheck disable=SC2016 # the library runs inside the quoted script
     in_case "$H" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_remove_path "$2/.task-set.lock"' _ "$ROOT" "$H/state" >/dev/null 2>&1
     assert_equals queued "$(field "$H" w1 state)" "a held task-set lock ($role) leaves the entry queued: $(field "$H" w1 error)"
     assert_equals lock "$(field "$H" w1 reason_kind)" "as a lock wait ($role)"
@@ -735,7 +736,7 @@ test_the_review_turn_holder_is_tried_at_once() {
 # turn and is tried again on the next pass; a hand start refused the same way
 # still gives it up, as before.
 test_a_queued_review_meeting_a_held_lock_keeps_its_turn() {
-  local lock ready holder at turn
+  local lock ready holder at
   make_case turn-lock w1
   sample "$H" 10
   spawn_task "$H" w1 >/dev/null
