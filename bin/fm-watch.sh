@@ -5274,6 +5274,16 @@ while :; do
       [ -z "$FM_CHECK_RESULT" ] || pr_register_reason="check: pr-register: $FM_CHECK_RESULT"
       [ -z "$FM_CHECK_CUT" ] || fm_wake_append check pr-register "check: pr-register: $FM_CHECK_CUT" || exit 1
     fi
+    # Find, deliver and end review requests (bin/fm-review-request.sh owns
+    # the scan); it also runs with the route file gone, to end what is open.
+    review_request_reason=
+    if [ -e "$CONFIG/review-route" ] || [ -L "$CONFIG/review-route" ] || [ -d "$STATE/review-requests" ]; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_CHECK_TIMEOUT="$CHECK_TIMEOUT" \
+        run_check_capture "$SCRIPT_DIR/fm-review-request.sh" scan || exit 1
+      # The scan queued each line itself before recording it as reported.
+      [ -z "$FM_CHECK_RESULT" ] || review_request_reason="check: review-request: $FM_CHECK_RESULT"
+      [ -z "$FM_CHECK_CUT" ] || fm_wake_append check review-request "check: review-request: $FM_CHECK_CUT" || exit 1
+    fi
     for c in "$STATE"/*.check.sh; do
       watcher_checkpoint
       [ -e "$c" ] || continue
@@ -5488,6 +5498,7 @@ EOF
     fi
     touch "$STATE/.last-check"
     [ -z "$pr_register_reason" ] || wake "$pr_register_reason"
+    [ -z "$review_request_reason" ] || wake "$review_request_reason"
     if [ -n "$contribution_check_output" ]; then
       wake "$contribution_check_output"
     fi
