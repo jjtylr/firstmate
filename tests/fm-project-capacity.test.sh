@@ -934,6 +934,7 @@ test_two_homes_after_one_place_start_one_in_order() {
   expect_code "$DEFER_EXIT" "$rc" "a full Mac did not refuse task-c: $out"
   assert_not_contains "$out" 'task-a waits for room on this Mac and comes first' 'a fresh build was put behind one whose home is full'
   printf 'idle=90 secs=60 at=%s\n' "$(date +%s)" > "$mate/state/.cpu-idle"
+  rm -f "$mate/state/lane-capacity.json"
   FM_HOME=$mate "$ROOT/bin/fm-capacity.sh" --publish >/dev/null 2>&1
   SPAWN_BIN="$ROOT/bin/fm-start-queue.sh" run_spawn "$case_dir" "$mate" "$case_dir/wt-c" tick >/dev/null
   assert_present "$mate/state/task-c.meta" "the opening was not passed on from a build whose own home is full: $(cat "$mate/state/.wake-queue" 2>/dev/null)"

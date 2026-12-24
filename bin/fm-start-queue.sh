@@ -237,7 +237,7 @@ held() {
 }
 
 cmd_tick() {
-  local f lockdir rs room=$STATE/lane-capacity.json cands advisor ranked key c used
+  local f rs room=$STATE/lane-capacity.json cands advisor ranked key c used
   for f in "$Q"/*@*.starting.*; do
     [ -e "$f" ] || continue
     ! pass_lives "$f" || return 0
@@ -245,9 +245,10 @@ cmd_tick() {
   done
   queue_on || return 0
   rs=$(line_state)
-  lockdir=$rs/.start-line.lock
-  fm_lock_try_acquire "$lockdir" || return 0
-  trap 'fm_lock_release "$lockdir" || true' EXIT
+  # Global, because the EXIT trap that releases it runs after this function.
+  LINE_LOCK=$rs/.start-line.lock
+  fm_lock_try_acquire "$LINE_LOCK" || return 0
+  trap 'fm_lock_release "$LINE_LOCK" || true' EXIT
   if [ -e "$CONFIG/lane-capacity" ]; then
     [ "$room" -nt "$rs/.start-line.tried" ] && jq -e '.verdict.admit == true' "$room" >/dev/null 2>&1 || return 0
   fi
