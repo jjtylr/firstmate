@@ -316,9 +316,247 @@ test_unproven_links_block_only_their_build() {
   pass "missing, ambiguous, not-independent and unhanded reviews block only their build visibly, tell the architect once, and only a unique proven match recovers"
 }
 
+# --- item 2: one list, one check of the corrections, proven escalation ---------
+
+handover_named() {  # <case_dir> <findings text> [--review <attempt>]...
+  local case_dir=$1
+  printf '%s\n' "$2" > "$case_dir/findings-named.md"
+  shift 2
+  fix_runner "$case_dir" review task-x1 "$case_dir/findings-named.md" "$@"
+}
+inbox_count() { find "$1/state/task-x1.inbox" -maxdepth 1 -name '*.msg' 2>/dev/null | grep -c .; }
+
+# publish_review_link <case_dir> <attempt> <round> <head>: a proven review of
+# task-x1's pull request, published by the library's own publish, as a spawn
+# publishes one.
+publish_review_link() {
+  ( . "$ROOT/bin/fm-wake-lib.sh" && . "$ROOT/bin/fm-review-proof-lib.sh" \
+    && fm_review_link_publish "$1/home/data" "$2" "$(jq -cn --arg pr "$PR" --arg h "$4" --arg r "$3" '{type: "review", builder: "task-x1",
+      spec: "acme/widgets#77", pr: $pr, branch: "main", head: $h, round: ($r | tonumber),
+      reviewer: {task: "rev-late", harness: "pi", model: "openai-codex/gpt-6.2-sol"}, status: "proven", why: null}')" >/dev/null ) \
+    || fail "the review link $2 was not published"
+}
+hand_over_link() {  # <case_dir> <attempt>: its findings record, as the handover writes it
+  ( . "$ROOT/bin/fm-wake-lib.sh" && . "$ROOT/bin/fm-review-proof-lib.sh" \
+    && fm_review_findings_publish "$1/home/data" "$1/home/data/task-x1/link-$2" '{"to_fix":0,"filed":0,"partial":0}' >/dev/null ) \
+    || fail "the findings of $2 were not published"
+}
+escalation_board() {  # <case_dir>: a Bridge that takes an ask once per id and fails one when asked
+  printf 'climb-board-as=mate-test\n' >> "$1/home/config/session-runner"
+  cat > "$1/fakebin/board" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_TEST_CASE/board.log"
+if [ "$1" = ask ]; then
+  if [ -e "$FM_TEST_CASE/fail-ask" ]; then rm -f "$FM_TEST_CASE/fail-ask"; exit 1; fi
+  printf 'asked: question 4217\n'
+fi
+SH
+  chmod +x "$1/fakebin/board"
+}
+
+test_one_list_per_round() {
+  local case_dir out a1 a2 a3 t rc
+  local list=$'- the retry log names no attempt\n- critical: a resumed upload is counted twice\n- the summary misses the third piece'
+  case_dir=$(proof_case one-list)
+  for t in rev-1 rev-2 rev-3; do
+    : > "$case_dir/.spawn-window"
+    out=$(spawn_review "$case_dir" "$t" task-x1 '' --model claude-sonnet-5-6 2>&1) || fail "$t did not launch: $out"
+  done
+  a1=$(attempt_of "$case_dir" rev-1) a2=$(attempt_of "$case_dir" rev-2) a3=$(attempt_of "$case_dir" rev-3)
+  # Naming only the latest review, or leaving one out, is refused, and nothing reaches the builder.
+  out=$(handover_named "$case_dir" "$list" --review "$a3" 2>&1) && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "a handover naming only the latest review was not refused ($rc): $out"
+  assert_contains "$out" "review round 1 of task-x1 also has $a1, $a2, not named here" "the refusal names the reviews left out"
+  out=$(handover_named "$case_dir" "$list" --review "$a1" --review "$a3" 2>&1) && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "a handover leaving one review out was not refused ($rc): $out"
+  assert_contains "$out" "also has $a2, not named here" "the refusal names the one left out"
+  assert_absent "$case_dir/home/data/task-x1/review-1.md" "a refused handover wrote a list"
+  assert_equals 0 "$(inbox_count "$case_dir")" "a refused handover sent the builder something"
+  assert_absent "$case_dir/home/data/task-x1/findings-$a3" "a refused handover recorded findings"
+  # Every review named: one list holding every finding, sent to the builder once.
+  out=$(handover_named "$case_dir" "$list" --review "$a1" --review "$a2" --review "$a3" 2>&1) || fail "the full handover was refused: $out"
+  assert_contains "$out" "so its one list was sent to its worker's instruction inbox" "the builder is sent the list"
+  assert_equals 1 "$(inbox_count "$case_dir")" "the builder gets one message"
+  for t in '- [ ] R1.1. the retry log names no attempt' '- [ ] R1.2. critical: a resumed upload is counted twice' '- [ ] R1.3. the summary misses the third piece'; do
+    grep -qxF -- "$t" "$case_dir/state/task-x1.inbox/"*.msg || fail "the builder's one list lacks: $t"
+  done
+  for t in "$a1" "$a2" "$a3"; do
+    [ -f "$case_dir/home/data/task-x1/findings-$t" ] || fail "review $t got no findings record"
+  done
+  # Naming a review already handed over again is refused, and sends nothing more.
+  out=$(handover_named "$case_dir" '- one more' --review "$a1" 2>&1) && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "a review handed over twice was not refused ($rc): $out"
+  assert_contains "$out" "review $a1 was already handed over, in review round 1" "the refusal names its round"
+  assert_equals 1 "$(inbox_count "$case_dir")" "the builder still has one message"
+  pass "three reviews of one round become one list, sent to the builder once; naming only some is refused"
+}
+
+test_partial_critical_is_checked() {
+  local case_dir label r1 i=0 round1 out
+  local -a labels=('partial: critical:' 'critical: partial:' '[partial] [critical]' 'Partial: CRITICAL:' '[Critical] [Partial]')
+  for label in "${labels[@]}"; do
+    i=$((i + 1))
+    for r1 in with without; do
+      round1='# Review round 1 of task-x1'
+      [ "$r1" = without ] || round1=$'# Review round 1 of task-x1\n\nFix these:\n\n- [ ] R1.1. critical: a piece is lost'
+      case_dir=$(FIX_CASE_ROUND1=$round1 FIX_CASE_FINDINGS="- $label R1.1 the retry still drops a piece" \
+        fix_case "partial-$i-$r1" conversation "$FIX_PASS")
+      grep -qxF -- '- [ ] R2.1. critical: partial: R1.1 the retry still drops a piece' "$case_dir/home/data/task-x1/review-2.md" \
+        || fail "'$label' ($r1 round one's critical finding) is not written critical: $(cat "$case_dir/home/data/task-x1/review-2.md")"
+      grep -qx 'required=1' "$case_dir/state/task-x1.fix-check" 2>/dev/null \
+        || fail "'$label' ($r1 round one's critical finding) asks for no fix check"
+      fix_push "$case_dir" 'keep every piece'
+      out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "'$label' ($r1): the fix check did not run: $out"
+      assert_contains "$(cat "$case_dir/prompt.1")" 'R2.1: partial: R1.1 the retry still drops a piece' "'$label' ($r1): the reviewer is given the partly done critical fix"
+    done
+  done
+  pass "a partly done critical finding stays critical in every label order and case, and is checked"
+}
+
+test_corrections_checked_once_per_head() {
+  local case_dir out rc
+  # A cut right after the reviewer answered: the restart takes that answer up
+  # and spends no second attempt; the same head is never judged again.
+  case_dir=$(fix_case head-answer conversation "$FIX_FAIL" "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  # shellcheck disable=SC2016 # $$ is the fix check's own shell, at the seam
+  out=$(FM_TEST_SEAM=1 FM_FC_SEAM_AFTER_ANSWER='kill -9 $$' fix_runner "$case_dir" fix-check task-x1 2>&1) && rc=0 || rc=$?
+  [ "$rc" != 0 ] || fail "the cut check did not stop at its seam: $out"
+  assert_absent "$case_dir/home/data/task-x1/findings-task-x1-fc1" "the cut left a findings record"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the restarted check failed: $out"
+  assert_contains "$out" 'took up check 1, already answered at' "the restart takes up its own answer"
+  assert_equals 1 "$(cat "$case_dir/answers.n")" "the reviewer was asked once"
+  grep -qxF fails=1 "$case_dir/state/task-x1.fix-check" || fail "the taken-up failure was not counted once"
+  assert_equals fail "$(head -n 1 "$case_dir/home/data/task-x1/findings-task-x1-fc1" | jq -r .verdict)" "its findings record is its own verdict"
+  assert_absent "$case_dir/home/data/task-x1/link-task-x1-fc2" "a second attempt was linked"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "the same head was checked again: $out"
+  assert_contains "$out" 'already failed at' "the same head is refused"
+  assert_equals 1 "$(cat "$case_dir/answers.n")" "and no reviewer was asked"
+  # A cut right after its findings record: the restart acts on it, once.
+  case_dir=$(fix_case head-findings conversation "$FIX_FAIL" "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  # shellcheck disable=SC2016
+  out=$(FM_TEST_SEAM=1 FM_FC_SEAM_AFTER_FINDINGS='kill -9 $$' fix_runner "$case_dir" fix-check task-x1 2>&1) && rc=0 || rc=$?
+  [ "$rc" != 0 ] || fail "the second cut did not stop at its seam: $out"
+  grep -qxF fails=0 "$case_dir/state/task-x1.fix-check" || fail "the cut counted its failure before the findings record"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check restarted after its findings failed: $out"
+  assert_contains "$out" 'took up check 1' "the restart takes up the recorded verdict"
+  grep -qxF fails=1 "$case_dir/state/task-x1.fix-check" || fail "the recorded failure was not counted once"
+  assert_equals 1 "$(cat "$case_dir/answers.n")" "the reviewer was asked once"
+
+  # New scope widens the check: files the corrections change beyond the files
+  # the findings name are judged in the same check.
+  case_dir=$(FIX_CASE_FINDINGS='- critical: resume.txt can double-count a piece' fix_case scope conversation "$FIX_PASS" \
+    $'R2.1: FIXED\nSCOPE: problem - other.txt drops every retry\nVERDICT: fail' $'R2.1: FIXED\nSCOPE: clear\nVERDICT: pass')
+  printf 'retry\n' > "$case_dir/wt/other.txt"
+  git -C "$case_dir/wt" add other.txt
+  fix_push "$case_dir" 'count each piece once'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "an answer that skipped the new scope passed: $out"
+  assert_contains "$(cat "$case_dir/prompt.1")" 'The findings name resume.txt. These files changed beyond them, so they are new scope' "the reviewer is told the new scope"
+  assert_contains "$(cat "$case_dir/prompt.1")" 'judge them in this same check: other.txt.' "naming its files"
+  grep -qxF state=error "$case_dir/state/task-x1.fix-check" || fail "an answer without its SCOPE line is not an error"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the scope problem was not a failed check: $out"
+  assert_contains "$(cat "$case_dir/home/data/task-x1/fix-check-1.md")" '- [ ] F2.0. new scope beyond the findings: other.txt (problem: other.txt drops every retry)' \
+    "the scope problem goes back to the builder"
+  printf 'no retry dropped\n' >> "$case_dir/wt/other.txt"
+  git -C "$case_dir/wt" add other.txt
+  fix_push "$case_dir" 'and the retry kept'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "a clear scope did not pass: $out"
+  assert_contains "$out" 'fix check: passed at' "a clear scope passes"
+
+  # A review of the pull request that ran and is not handed over widens it:
+  # the check waits for its handover.
+  case_dir=$(fix_case widen conversation "$FIX_PASS")
+  fix_push "$case_dir" 'count each piece once'
+  publish_review_link "$case_dir" rev-late.r1.1 2 "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "the check ran past a review not handed over: $out"
+  assert_contains "$out" 'review rev-late.r1.1 of this pull request ran and is not handed over' "the check says which review it waits for"
+  assert_absent "$case_dir/answers.n" "a reviewer was asked before the review was handed over"
+  hand_over_link "$case_dir" rev-late.r1.1
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the check did not run once the review was handed over: $out"
+  assert_contains "$out" 'fix check: passed at' "and passes"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the passed head was refused: $out"
+  assert_contains "$out" 'already passed at' "the passed head is not judged again"
+  assert_equals 1 "$(cat "$case_dir/answers.n")" "one reviewer for one head"
+  pass "the corrections are checked once per head: a restart takes up its own answer, new scope and a later review widen the check"
+}
+
+test_two_failures_escalate_once() {
+  local case_dir out rc head2 esc sum
+  case_dir=$(fix_case escalate conversation "$FIX_FAIL" "$FIX_FAIL")
+  escalation_board "$case_dir"
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the first failed check is not an error"
+  fix_push "$case_dir" 'count a resumed piece once too'
+  head2=$(git -C "$case_dir/wt" rev-parse HEAD)
+  touch "$case_dir/fail-ask"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "the second failed check is not an error: $out"
+  assert_contains "$out" 'the build is stopped and no further check runs' "the second failure stops the build"
+  assert_contains "$out" 'escalation-2-2 is not proven delivered' "and says its escalation is not delivered yet"
+  esc=$(head -n 1 "$case_dir/home/data/task-x1/escalation-2-2") || fail "no escalation was published"
+  sum=$(printf '%s' 'resume can double-count a piece' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+  assert_equals "escalation|$head2|2|2|fixcheck-task-x1-r2-2|architect-widgets|R2.1|resume can double-count a piece|$sum" \
+    "$(jq -r '[.kind, .head, (.round | tostring), (.fails | tostring), .qid, .to, .findings[0].id, .findings[0].text, .findings[0].sha256] | join("|")' <<< "$esc")" \
+    "the escalation names the full head and every outstanding finding with its text's sum"
+  assert_contains "$(jq -r .text <<< "$esc")" 'Still not fixed: F2.1. resume can double-count a piece' "its text carries the outstanding list"
+  assert_contains "$(jq -r .text <<< "$esc")" "at head $head2" "and the full head"
+  assert_absent "$case_dir/home/data/task-x1/asked-2-2" "a failed send was recorded as delivered"
+  assert_grep 'is not proven delivered' "$case_dir/state/.wake-queue" "firstmate is woken with the undelivered escalation"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a stopped build merged"
+  assert_grep 'escalation-2-2 is not proven delivered' "$case_dir/merge.err" "the merge refusal names the undelivered escalation"
+  # A restart sends it again, with the same id, and proves delivery once.
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a stopped build took a third check: $out"
+  assert_contains "$out" 'stopped after its second failed fix check' "the stop holds"
+  assert_contains "$out" 'escalation-2-2 was delivered to architect-widgets (question 4217, id fixcheck-task-x1-r2-2)' "the restart delivers the escalation"
+  assert_equals '4217|escalation-2-2' "$(head -n 1 "$case_dir/home/data/task-x1/asked-2-2" | jq -r '[(.question | tostring), .escalation] | join("|")')" \
+    "its delivery is recorded with the Bridge's question"
+  assert_equals 2 "$(grep -c -- 'ask --from mate-test --to architect-widgets --id fixcheck-task-x1-r2-2 ' "$case_dir/board.log")" "both sends carry one id"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a stopped build merged after its escalation"
+  assert_grep 'escalation-2-2 was delivered to architect-widgets' "$case_dir/merge.err" "the merge refusal says it was delivered"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a stopped build took a check: $out"
+  assert_equals 2 "$(grep -c . "$case_dir/board.log")" "a delivered escalation is never sent again"
+  assert_equals 2 "$(cat "$case_dir/answers.n")" "no third reviewer was asked"
+  pass "two failed checks stop the build and publish one escalation, delivered once through a failed send and a restart"
+}
+
+test_stops_levels_and_gates_kept() {
+  local case_dir out before
+  # A stop outlasts a later review and go-on.
+  case_dir=$(fix_case keep-stop run "$FIX_FAIL" "$FIX_FAIL")
+  escalation_board "$case_dir"
+  fix_push "$case_dir" 'count each piece once'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the first failed check is not an error"
+  fix_push "$case_dir" 'count a resumed piece once too'
+  fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "the second failed check is not an error"
+  publish_review_link "$case_dir" rev-late.r1.1 2 "$(git -C "$case_dir/wt" rev-parse HEAD)"
+  before=$(cat "$case_dir/state/task-x1.fix-check")
+  out=$(handover_named "$case_dir" '- critical: one more' --review rev-late.r1.1 2>&1) && fail "a stopped build took a widening review: $out"
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a later review reopened a stopped check: $out"
+  assert_contains "$out" 'stopped after its second failed fix check' "the stop is what refuses"
+  fix_runner "$case_dir" go-on task-x1 --stop 4 >/dev/null 2>&1 || true
+  assert_equals "$before" "$(cat "$case_dir/state/task-x1.fix-check")" "a widening review and go-on left the stopped check as it was"
+  assert_equals 2 "$(cat "$case_dir/answers.n")" "no third reviewer was asked"
+  # A reviewer not independent of the builder is refused, not a check.
+  case_dir=$(fix_case keep-independent conversation "$FIX_PASS")
+  printf '%s\n' '{"rules":[{"when":"review","use":{"harness":"claude","model":"claude-opus-5-5","effort":"high","provider":"anthropic"},"facts":["review:anthropic"]}]}' \
+    > "$case_dir/home/config/crew-dispatch.json"
+  fm_fake_exit0 "$case_dir/fakebin" claude
+  fix_push "$case_dir" 'count each piece once'
+  out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) && fail "a reviewer on the builder's own profile passed the check: $out"
+  assert_contains "$out" 'not independent' "the refusal says why"
+  fix_merge "$case_dir" 301
+  expect_code 1 "$rc" "a check by the builder's own profile opened the merge"
+  # Review levels are kept: light has one round and checks its critical fix
+  # (tests/fm-review-level.test.sh, test_light_has_one_round_and_a_check_of_its_critical_fix).
+  pass "a stop outlasts a widening review and go-on, and a reviewer on the builder's profile is refused"
+}
+
 # FM_REVIEW_PROOF_ONLY=<test name> runs that one case.
 for proof_test in test_review_is_linked_before_it_starts test_one_started_and_findings_per_attempt \
-  test_unproven_links_block_only_their_build; do
+  test_unproven_links_block_only_their_build test_one_list_per_round test_partial_critical_is_checked \
+  test_corrections_checked_once_per_head test_two_failures_escalate_once test_stops_levels_and_gates_kept; do
   [ -z "${FM_REVIEW_PROOF_ONLY:-}" ] || [ "$proof_test" = "$FM_REVIEW_PROOF_ONLY" ] || continue
   "$proof_test"
 done

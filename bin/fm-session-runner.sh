@@ -3,7 +3,7 @@
 #
 # Usage: fm-session-runner.sh tick
 #        fm-session-runner.sh report <task-id>
-#        fm-session-runner.sh review <task-id> <findings-file> [--spec <issue-url>] [--area <area>]
+#        fm-session-runner.sh review <task-id> <findings-file> [--review <attempt>]... [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh fix-ruling <task-id> <ruling-file>
@@ -42,8 +42,13 @@
 # one model up from the spec's builder, when the spec names one. A third round
 # is refused, and so is a second at the light review level (bin/fm-moves.sh level). It prints what it did and exits 1 with the reason when the round
 # cannot be taken. A spec build that is not run session by session takes the
-# same command: its round is recorded and its checklist written, and firstmate
-# sends that checklist to the worker.
+# same command: its round is recorded and its checklist written, and the
+# checklist goes once, as one message, into its worker's instruction inbox.
+# A leading `partial: critical:` (any order or case) is critical and written
+# `critical: partial:`. Each --review <attempt> names one review linked to the
+# round (bin/fm-review-proof-lib.sh); when any is named, every review of the
+# round not yet handed over must be, so their findings, in one file, become one
+# list, and a review of a round already handed over is refused.
 #
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json. A pass
@@ -117,13 +122,13 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--review <attempt>]... [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> <ruling-file> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
 case "${1:-}:$#" in
   tick:1) ;;
-  report:2 | go-on:4 | go-on:6 | review:[3-7] | check:[6-8] | fix-check:2 | fix-ruling:3 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
+  report:2 | go-on:4 | go-on:6 | review:[3-9] | review:[1-9][0-9] | check:[6-8] | fix-check:2 | fix-ruling:3 | spec-accept:2 | climb:2 | looked:2 | ask:3) ;;
   *) usage ;;
 esac
 [ "$1" = tick ] || case "$2" in '' | */* | .*) usage ;; esac
@@ -158,10 +163,11 @@ case "$1" in
     exit 0
     ;;
   review)
-    id=$2 file=$3 spec='' area=''
+    id=$2 file=$3 spec='' area='' reviews=''
     shift 3
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --review) [ "$#" -ge 2 ] || usage; reviews="$reviews$2"$'\n'; shift 2 ;;
         --spec) [ "$#" -ge 2 ] || usage; spec=$2; shift 2 ;;
         --area) [ "$#" -ge 2 ] || usage; area=$2; shift 2 ;;
         *) usage ;;
@@ -174,7 +180,7 @@ case "$1" in
     LOCK="$STATE/.session-runner.lock"
     fm_lock_acquire_wait_bounded "$LOCK" 120 || { echo "error: a session-runner pass held its lock for two minutes; try again" >&2; exit 1; }
     trap 'fm_lock_release "$LOCK" >/dev/null 2>&1 || true' EXIT
-    fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/$id.meta" "$id" "$file" "$spec" "$area" "$(date +%s)"
+    fm_session_runner_review "$CONFIG" "$STATE" "$DATA" "$STATE/$id.meta" "$id" "$file" "$spec" "$area" "$(date +%s)" "$reviews"
     exit $?
     ;;
   go-on)

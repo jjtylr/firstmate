@@ -641,6 +641,56 @@ fm_review_links_open() {
   done
 }
 
+# fm_review_round_named <data> <builder> <round> <attempts>: the reviews named
+# for a handover (one attempt per line) are every review of the round that is
+# open, and nothing else. Prints why not and fails.
+fm_review_round_named() {
+  local data=$1 b=$2 round=$3 named=$4 a f r left=''
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    f=$data/$b/link-$a
+    fm_proof_read "$f" || { printf 'review %s is not linked to %s (%s)\n' "$a" "$b" "$FM_PROOF_WHY"; return 1; }
+    r=$(_fm_rp_get "$FM_PROOF_BODY" .round)
+    if [ -e "$data/$b/findings-$a" ]; then
+      printf 'review %s was already handed over, in review round %s\n' "$a" "$r"
+      return 1
+    fi
+    [ "$(_fm_rp_get "$FM_PROOF_BODY" .type)" = review ] || { printf '%s is a fix check, not a review\n' "$a"; return 1; }
+    if [ "$r" != "$round" ]; then
+      printf 'review %s is of review round %s, which is already handed over; this handover is round %s\n' "$a" "$r" "$round"
+      return 1
+    fi
+    if [ "$(_fm_rp_get "$FM_PROOF_BODY" .status)" != proven ] || [ -e "$data/$b/launchfail-$a" ]; then
+      printf 'review %s is not a proven review that ran (%s)\n' "$a" "$(_fm_rp_get "$FM_PROOF_BODY" .status)"
+      return 1
+    fi
+  done <<< "$named"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    a=${f##*/link-}
+    printf '%s\n' "$named" | grep -qxF -- "$a" || left="$left${left:+, }$a"
+  done < <(fm_review_links_open "$data" "$b" "$round")
+  [ -z "$left" ] || { printf 'review round %s of %s also has %s, not named here; name every review of the round with --review, their findings in one file, so the builder gets one list\n' "$round" "$b" "$left"; return 1; }
+}
+
+# fm_review_links_unhanded <data> <builder> <pr-url>: the proven reviews of the
+# build's pull request, of any round, that ran and are not handed over yet,
+# one attempt per line. A fix check waits for them (widening for a required
+# review).
+fm_review_links_unhanded() {
+  local data=$1 b=$2 url=$3 f a
+  for f in "$data/$b"/link-*; do
+    [ -f "$f" ] || continue
+    a=${f##*/link-}
+    [ ! -e "$data/$b/findings-$a" ] && [ ! -e "$data/$b/launchfail-$a" ] || continue
+    fm_proof_read "$f" || { printf '%s\n' "$a"; continue; }
+    [ "$(_fm_rp_get "$FM_PROOF_BODY" .type)" = review ] || continue
+    [ "$(_fm_rp_get "$FM_PROOF_BODY" .status)" = proven ] || continue
+    [ "$(_fm_rp_get "$FM_PROOF_BODY" .pr)" = "$url" ] || continue
+    printf '%s\n' "$a"
+  done
+}
+
 # fm_review_recover <state> <data> <builder>: re-prove every unlinked attempt
 # that names the build or its pull request; only a unique proven match is
 # recovered, as link-<attempt> in that builder's folder (recovered: true).

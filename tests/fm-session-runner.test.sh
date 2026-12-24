@@ -1943,8 +1943,9 @@ test_ledger_follows_a_one_conversation_spec_build() {
   printf 'done [at=%s]: PR https://example.test/pr/5\n' $((T0 + HOUR)) >> "$STATE/w1.status"
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 0 "$rc" "round 1 is recorded: $out"
-  assert_contains "$out" 'round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session, so send them to its worker' \
-    'firstmate is told to send the findings'
+  assert_contains "$out" "round 1: 1 finding(s) to fix, recorded for w1, which is not run session by session, so its one list was sent to its worker's instruction inbox" \
+    'the findings go to the worker once'
+  assert_contains "$(cat "$STATE"/w1.inbox/*.msg)" '- [ ] R1.1. the retry never stops' 'as its checklist'
   assert_contains "$(cat "$DATA/w1/review-1.md")" '- [ ] R1.1. the retry never stops' 'the checklist is written'
   [ ! -e "$STATE/w1.session-runner" ] || fail 'recording a round started a session-by-session run'
   printf 'done [at=%s]: PR https://example.test/pr/5 (round 1 fixed)\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
@@ -1967,7 +1968,7 @@ EOF
   rm -f "$DATA/w1"/review-*.md
   out=$(review "$findings" 2>&1); rc=$?
   assert_equals 1 "$rc" 'an ordinary task takes no review round'
-  assert_contains "$out" 'is not a session-by-session build' 'and says why'
+  assert_contains "$out" 'is neither a session-by-session build nor a ship task with a recorded pull request' 'and says why'
   ledger_off
   unset FM_SESSION_RUNNER_GH
   pass 'ledger on: a one-conversation spec build has its items passing and its review rounds recorded'

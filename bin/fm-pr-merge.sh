@@ -773,8 +773,21 @@ if [ -f "$FIX_CHECK_RECORD" ] && grep -qx 'required=1' "$FIX_CHECK_RECORD"; then
   fix_head=$(sed -n 's/^pass_head=//p' "$FIX_CHECK_RECORD" | head -n 1)
   fix_round=two
   ! grep -qx 'round=1' "$FIX_CHECK_RECORD" || fix_round=one
-  if [ "$fix_state" = stopped ]; then
-    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice; refusing" >&2
+  # A stop under a hold keeps its own state as held_state.
+  if [ "$fix_state" = stopped ] || { [ -n "$(fm_review_holds "$STATE" "$ID")" ] && grep -qx 'held_state=stopped' "$FIX_CHECK_RECORD"; }; then
+    # The refusal names the escalation and whether it was delivered; only
+    # bin/fm-session-runner.sh fix-check sends it.
+    fix_escalation='no escalation of it is recorded'
+    for fix_esc_file in "$MERGE_DATA/$ID"/escalation-*; do
+      [ -f "$fix_esc_file" ] || continue
+      fix_esc=${fix_esc_file##*/escalation-}
+      if fm_proof_read "$MERGE_DATA/$ID/asked-$fix_esc" && [ "$(jq -r .escalation <<< "$FM_PROOF_BODY")" = "escalation-$fix_esc" ]; then
+        fix_escalation="its escalation escalation-$fix_esc was delivered to $(jq -r .to <<< "$FM_PROOF_BODY") (id $(jq -r .qid <<< "$FM_PROOF_BODY"))"
+      else
+        fix_escalation="its escalation escalation-$fix_esc is not proven delivered; run bin/fm-session-runner.sh fix-check $ID to send it again"
+      fi
+    done
+    echo "error: task $ID stopped after review round $fix_round's critical fixes failed their fix check twice; $fix_escalation; refusing" >&2
     exit 1
   fi
   if [ "$fix_state" != pass ] || ! fm_pr_head_valid "$fix_head"; then

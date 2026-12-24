@@ -2940,12 +2940,18 @@ fi
 SH
   chmod +x "$case_dir/fakebin/board" "$case_dir/fakebin/pi"
   printf 'done [at=1]: PR https://github.com/example/repo/pull/301\n' > "$case_dir/state/task-x1.status"
-  printf '# Review round 1 of task-x1\n' > "$case_dir/home/data/task-x1/review-1.md"
+  # FIX_CASE_ROUND1 and FIX_CASE_FINDINGS replace round one's file and round
+  # two's findings (tests/fm-review-proof.test.sh).
+  printf '%s\n' "${FIX_CASE_ROUND1:-# Review round 1 of task-x1}" > "$case_dir/home/data/task-x1/review-1.md"
   if [ "$kind" = run ]; then
     printf 'session=4\nopen=0\noutcome=finished\nphase=review\nround=1\nround_mark=0\nplanned=0\n' \
       > "$case_dir/state/task-x1.session-runner"
   fi
-  printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is still missing' > "$case_dir/findings.md"
+  if [ -n "${FIX_CASE_FINDINGS:-}" ]; then
+    printf '%s\n' "$FIX_CASE_FINDINGS" > "$case_dir/findings.md"
+  else
+    printf '%s\n' '- critical: resume can double-count a piece' '- partial: R1.1 the retry test is still missing' > "$case_dir/findings.md"
+  fi
   fix_runner "$case_dir" review task-x1 "$case_dir/findings.md" > "$case_dir/review.out" 2>&1 \
     || fail "$name: round two was not taken: $(cat "$case_dir/review.out")"
   printf '%s\n' "$case_dir"
@@ -3243,16 +3249,17 @@ test_fix_check_gates_the_merge() {
     assert_grep "match-head-commit $fixed" "$case_dir/gh.log" "$kind: at the retried head"
     [ ! -s "$case_dir/board.log" ] || fail "$kind: the architect was told of a build that passed"
 
-    # Fail twice: the build stops, the architect is told, the merge is refused.
+    # Fail twice: the build stops, the architect is asked, the merge is refused.
     case_dir=$(fix_case "fix-stop-$kind" "$kind" "$FIX_FAIL" "$FIX_FAIL")
+    printf 'climb-board-as=mate-test\n' >> "$case_dir/home/config/session-runner"
     fix_push "$case_dir" 'count each piece once'
     fix_runner "$case_dir" fix-check task-x1 >/dev/null 2>&1 || fail "$kind: the first failed check is not an error"
     fix_push "$case_dir" 'count a resumed piece once too'
     out=$(fix_runner "$case_dir" fix-check task-x1 2>&1) || fail "$kind: the second failed check is not an error: $out"
-    assert_contains "$out" 'the build is stopped and architect-widgets is told' "$kind: the second failure stops the build"
-    assert_contains "$(cat "$case_dir/board.log")" 'tell --to architect-widgets The build task-x1 stopped' "$kind: the spec's architect is told"
+    assert_contains "$out" 'the build is stopped and no further check runs' "$kind: the second failure stops the build"
+    assert_contains "$out" 'escalation-2-2 was delivered to architect-widgets' "$kind: and its escalation was delivered"
+    assert_contains "$(cat "$case_dir/board.log")" 'ask --from mate-test --to architect-widgets --id fixcheck-task-x1-r2-2 The build task-x1 stopped' "$kind: the spec's architect is asked"
     assert_contains "$(cat "$case_dir/board.log")" 'Still not fixed: F2.1. resume can double-count a piece' "$kind: what is still not fixed"
-    assert_contains "$(cat "$case_dir/board.log")" '--id fixcheck-task-x1' "$kind: with one sender id, so a retry is one note"
     assert_equals 1 "$(grep -c . "$case_dir/board.log")" "$kind: once"
     assert_grep 'fix check twice' "$case_dir/state/.wake-queue" "$kind: firstmate is woken"
     if [ "$kind" = run ]; then

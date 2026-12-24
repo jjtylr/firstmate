@@ -3341,8 +3341,11 @@ fm_session_runner_task() {
 
 # --- review rounds -------------------------------------------------------------
 
-# fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now>
-# hands one review round's findings to a run. Prints what it did; returns 1
+# fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [reviews]
+# hands one review round's findings to a run. [reviews] is the review attempts
+# named with --review, one per line: when given, they must be every review of
+# this round linked and not yet handed over, so the builder gets one
+# consolidated list; a review of a round already handed over is refused. Prints what it did; returns 1
 # with the reason when the round cannot be taken, having changed nothing but
 # finishing a run whose done line the passes had not yet read.
 # A spec build that is not run session by session (its brief carries the spec
@@ -3352,7 +3355,7 @@ fm_session_runner_task() {
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
 fm_session_runner_review() {
-  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviews=${10:-}
   local brief round findings gaps gap_rows entry wt crit k=0 partial=0 critical=0 fix='' bugs='' text repo num filed ledger out url title body pr mark
   local since='' run=1 f fixcheck='' path level=standard levelspec last=2 unmet=0 unchecked='' label
   path=$(fm_session_runner_notes_path "$data" "$id") || {
@@ -3431,14 +3434,31 @@ fm_session_runner_review() {
   # An unlinked review that now proves to be of this build, and of no other,
   # is recovered into it before its findings are handed over.
   fm_review_recover "$state" "$data" "$id" >/dev/null || true
+  # One consolidated list: the reviews named must be every open review of the
+  # round (bin/fm-review-proof-lib.sh fm_review_round_named).
+  if [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$reviews"); then
+    printf 'error: %s; no findings were handed over\n' "$out" >&2
+    return 1
+  fi
   # Findings: one "- " line each, "critical:" marking a critical one and, in
   # round two, "partial:" one of round one's fixes found only partly done;
   # indented lines continue the finding above.
+  # The leading labels are read in any order and case (`partial: critical:`,
+  # `[partial] [critical]`), so a partly done critical fix stays critical; c is
+  # 1 critical, 2 partial, 3 both. In round one `partial:` is kept as text.
   findings=$(awk -v round="$round" '
     function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
     /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
-      if (tolower(t) ~ /^(\[critical\]|critical:)/) { c = 1; sub(/^(\[[Cc]ritical\]|[Cc]ritical:)[[:space:]]*/, "", t) }
-      else if (round > 1 && tolower(t) ~ /^(\[partial\]|partial:)/) { c = 2; sub(/^(\[[Pp]artial\]|[Pp]artial:)[[:space:]]*/, "", t) }
+      cr = 0; pa = 0
+      while (1) {
+        l = tolower(t)
+        if (l ~ /^\[critical\]/ || l ~ /^critical:/) cr = 1
+        else if (l ~ /^\[partial\]/ || l ~ /^partial:/) pa = 1
+        else break
+        sub(/^(\[[A-Za-z]*\]|[A-Za-z]*:)[[:space:]]*/, "", t)
+      }
+      if (pa && round == 1) { t = "partial: " t; pa = 0 }
+      c = cr + 2 * pa
       next }
     /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
     { flush() }
@@ -3467,11 +3487,11 @@ fm_session_runner_review() {
     label=
     if [ "$round" = 1 ] || [ "$crit" != 0 ]; then
       k=$((k + 1))
-      if [ "$crit" = 1 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
+      if [ "$crit" = 1 ] || [ "$crit" = 3 ] || { [ "$crit" = 2 ] && [ "$unmet" = 1 ]; }; then
         critical=$((critical + 1))
         label='critical: '
       fi
-      if [ "$crit" = 2 ]; then
+      if [ "$crit" = 2 ] || [ "$crit" = 3 ]; then
         partial=$((partial + 1))
         label="${label}partial: "
       fi
@@ -3592,8 +3612,18 @@ PR: $pr}"
     return 0
   fi
   if [ "$run" = 0 ]; then
-    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, so send them to its worker (bin/fm-send.sh); %s filed as bug issues; see %s%s\n' \
-      "$round" "$k" "$id" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
+    # The builder gets the round's one list once, in its own instruction
+    # inbox; the same list again is the record already there.
+    local sent
+    if sent=$(fm_task_inbox_write_idempotent "$state" "$id" "$(cat "$data/$id/review-$round.md")" 2>/dev/null) && [ -n "$sent" ]; then
+      sent="so its one list was sent to its worker's instruction inbox ($sent)"
+    else
+      fm_wake_append check "session-runner:$id:review-$round-list" \
+        "check: session-runner $id: review round $round's list could not be put in its worker's instruction inbox; send $data/$id/review-$round.md to it with bin/fm-send.sh" 2>/dev/null || true
+      sent="and its list could not be put in its worker's instruction inbox, so send it (bin/fm-send.sh)"
+    fi
+    printf 'round %s: %s finding(s) to fix, recorded for %s, which is not run session by session, %s; %s filed as bug issues; see %s%s\n' \
+      "$round" "$k" "$id" "$sent" "$(printf '%s' "$bugs" | grep -c .)" "$data/$id/review-$round.md" "$fixcheck"
     return 0
   fi
   mark=$(wc -l < "$state/$id.status" 2>/dev/null | tr -d ' ')
@@ -3649,6 +3679,10 @@ FM_SR_BIN=${FM_SR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$FM_SR_BIN/fm-fix-check-lib.sh"
 # shellcheck source=bin/fm-review-proof-lib.sh
 . "$FM_SR_BIN/fm-review-proof-lib.sh"
+if ! declare -F fm_task_inbox_write_idempotent >/dev/null; then
+  # shellcheck source=bin/fm-task-inbox-lib.sh
+  . "$FM_SR_BIN/fm-task-inbox-lib.sh"
+fi
 # shellcheck source=bin/fm-claude-limits-lib.sh
 . "$FM_SR_BIN/fm-claude-limits-lib.sh"
 if ! declare -F fm_run_timed >/dev/null; then
