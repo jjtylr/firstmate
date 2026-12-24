@@ -595,6 +595,13 @@ CFG
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "a busy reading"
   assert_contains "$out" 'cpu-idle: 12.5% of processors idle over 60s, under min-cpu-idle 25' "the deferral must give the reading"
+  # A review's start leaves the processor checks out, and nothing else.
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CAPACITY_REVIEW=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 0 "$rc" "a review's start under a busy reading: $out"
+  rm -f "$home/state/.cpu-idle"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CAPACITY_REVIEW=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 0 "$rc" "a review's start with no reading yet: $out"
+  printf 'idle=12.5 secs=60 at=%s\n' "$(date +%s)" > "$home/state/.cpu-idle"
   printf 'idle=90 secs=60 at=%s\n' "$(( $(date +%s) - 600 ))" > "$home/state/.cpu-idle"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CPU_IDLE_SAMPLE_SECS=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "an old reading"
@@ -605,6 +612,8 @@ CFG
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1); rc=$?
   expect_code 75 "$rc" "too little free memory"
   assert_contains "$out" 'memory: 15% free, under min-mem-free 20' "the memory floor must be named"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_CAPACITY_REVIEW=1 "$CAPACITY" --spawn-gate 2>&1); rc=$?
+  expect_code 75 "$rc" "a review's start with too little free memory"
   assert_equals '{"min_avail_gb":null,"min_disk_gb":null,"max_load1":48,"min_cpu_idle":25,"cpu_idle":85,"min_mem_free":20}' \
     "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null | jq -c '.limits')" \
     "the document must carry the new limits and the reading"

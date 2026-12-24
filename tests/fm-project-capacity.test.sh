@@ -886,6 +886,70 @@ test_a_person_can_take_a_waiting_build_over() {
   pass 'cancelling, dispatching by hand and switching off each leave no waiting build behind'
 }
 
+# A review is a scout whose brief names what it reviews: busy processors hold
+# back a build and not a review, and a waiting review goes before a waiting build.
+review_brief() { write_brief "$1/home" "$2"; printf 'Review of: https://github.com/acme/widgets/pull/9\n' >> "$1/home/data/$2/brief.md"; }
+spawn_review() {  # <case-dir> <id>
+  run_spawn "$1" "$1/home" "$(new_worktree "$1" "$2")" "$2" "$1/project" --scout
+}
+
+test_a_review_starts_while_the_processors_are_busy_and_a_build_does_not() {
+  local case_dir home out rc=0
+  case_dir=$(make_case review-busy task-a task-r)
+  home=$case_dir/home
+  review_brief "$case_dir" task-r
+  room_home "$case_dir"
+  room "$case_dir" 1
+  out=$(spawn_ship "$case_dir" task-a) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "busy processors did not hold the build back: $out"
+  assert_contains "$out" 'cpu-idle: 1% of processors idle' 'the build was not held back by the processors'
+  out=$(spawn_review "$case_dir" task-r) || fail "busy processors held the review back: $out"
+  assert_present "$home/state/task-r.meta" 'the review did not start'
+  rm -f "$home/state/.cpu-idle"
+  rc=0
+  out=$(spawn_ship "$case_dir" task-a "$case_dir/wt-task-a") || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "with no reading yet the build was not held back: $out"
+  printf '1\nadmit-spawns\nmin-cpu-idle 25\n' > "$home/config/lane-capacity"
+  review_brief "$case_dir" task-s
+  rc=0
+  out=$(spawn_review "$case_dir" task-s) || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a full lane count did not hold the review back: $out"
+  assert_contains "$out" 'starts by itself' 'the review held back for lanes does not wait for room'
+  pass 'busy processors hold a build back and not a review; the lane count still holds a review'
+}
+
+test_a_waiting_review_goes_before_a_waiting_build() {
+  local case_dir home
+  case_dir=$(make_case review-first task-a task-r task-s task-t)
+  home=$case_dir/home
+  review_brief "$case_dir" task-r
+  review_brief "$case_dir" task-s
+  review_brief "$case_dir" task-t
+  printf '1\nadmit-spawns\nmin-cpu-idle 25\n' > "$home/config/lane-capacity"
+  room "$case_dir" 90
+  spawn_review "$case_dir" task-r >/dev/null
+  assert_present "$home/state/task-r.meta" 'the first review did not take the one lane'
+  spawn_ship "$case_dir" task-a >/dev/null
+  mv "$home/state/start-queue/"*@task-a.waiting "$home/state/start-queue/100@task-a.waiting"
+  spawn_review "$case_dir" task-s >/dev/null
+  assert_equals $'100@task-a.waiting\n'"$(waiting "$case_dir" | grep task-s)" "$(waiting "$case_dir")" 'the build and the review do not both wait'
+  # The lane opens: the review goes first, though the build has waited longer.
+  rm -f "$home/state/task-r.meta"
+  room "$case_dir" 90 publish
+  queue "$case_dir" "$case_dir/wt-task-s" tick >/dev/null
+  assert_present "$home/state/task-s.meta" 'the waiting review did not go first'
+  assert_absent "$home/state/task-a.meta" 'the build went before the review'
+  # A reading that admits no build still lets a waiting review start.
+  spawn_review "$case_dir" task-t >/dev/null
+  rm -f "$home/state/task-s.meta"
+  room "$case_dir" 1 publish
+  queue "$case_dir" "$case_dir/wt-task-t" tick >/dev/null
+  assert_present "$home/state/task-t.meta" 'busy processors kept a waiting review from starting'
+  assert_absent "$home/state/task-a.meta" 'busy processors let the build start'
+  assert_equals 100@task-a.waiting "$(waiting "$case_dir")" 'the build lost its place'
+  pass 'a waiting review goes before a waiting build, even while the processors are busy'
+}
+
 # Two homes on one Mac wait for one place: one reading of room starts one build,
 # chosen by one order (a Sooner first), whichever home's pass comes first.
 test_two_homes_after_one_place_start_one_in_order() {
@@ -1251,6 +1315,8 @@ test_a_waiting_build_keeps_its_place_and_passes_start_one
 test_a_waiting_build_that_cannot_start_is_told_once
 test_a_person_can_take_a_waiting_build_over
 test_two_homes_after_one_place_start_one_in_order
+test_a_review_starts_while_the_processors_are_busy_and_a_build_does_not
+test_a_waiting_review_goes_before_a_waiting_build
 test_a_low_limits_gate_defers_a_fresh_claude_spawn_leaving_nothing_behind
 test_an_ok_unknown_stale_or_missing_limits_gate_spawns_as_today
 test_a_low_limits_gate_does_not_hold_codex_or_an_undeclared_home

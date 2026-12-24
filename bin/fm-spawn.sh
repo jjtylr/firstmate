@@ -311,6 +311,9 @@
 #   it) and keeps holding it through metadata publication; a verdict that does
 #   not admit prints `deferred:` and exits 75 with the task exactly as queued,
 #   and an unreadable declaration refuses with exit 1.
+#   A review (a scout whose brief names what it reviews) runs that gate with
+#   FM_CAPACITY_REVIEW=1, which leaves the processor checks out, and waits in
+#   the start queue ahead of builds (bin/fm-capacity.sh "A review's start").
 #   A fresh ship or scout the lane gate turns away is saved in this home's start
 #   queue, and the watcher runs the same command once there is room
 #   (bin/fm-start-queue.sh owns the queue; FM_START_QUEUE_RUN marks its runs).
@@ -4943,7 +4946,13 @@ if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
 fi
 # The spec a fresh builder works toward, as the shared start line and the
 # Bridge's moves name it (a review keeps none, as for the moves above).
-SPAWN_LINE_SPEC=
+# A review (a scout whose brief names what it reviews, as REVIEW_OF below)
+# starts without the processor checks and goes ahead of builds waiting for
+# room (FM_CAPACITY_REVIEW in bin/fm-capacity.sh, review= in bin/fm-start-queue.sh).
+SPAWN_LINE_SPEC='' SPAWN_IS_REVIEW=''
+if [ "$KIND" = scout ] && fm_facts_read < "$DATA/$ID/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')."; then
+  SPAWN_IS_REVIEW=1
+fi
 if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -z "$BUILDER_PROBE" ] &&
   ! fm_facts_read < "$DATA/$ID/brief.md" 2>/dev/null | grep -q "^review-of$(printf '\t')"; then
   if [ "$SPEC_SET" -eq 1 ]; then
@@ -4975,7 +4984,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   SPAWN_LINE_AHEAD=
   if [ -z "$SPAWN_QUEUE_RUN" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
     SPAWN_LINE_RC=0
-    SPAWN_LINE_AHEAD=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    SPAWN_LINE_AHEAD=$(FM_START_QUEUE_REVIEW=$SPAWN_IS_REVIEW FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
       "$SCRIPT_DIR/fm-start-queue.sh" ahead "$ID" "$SPAWN_LINE_SPEC" "${SPAWN_QUEUED_AT:-$(date +%s)}" </dev/null 2>/dev/null) || SPAWN_LINE_RC=$?
     if [ "$SPAWN_LINE_RC" != 0 ]; then
       case "$SPAWN_LINE_AHEAD" in pick=*) SPAWN_ADVISOR_PICK=${SPAWN_LINE_AHEAD#pick=} ;; esac
@@ -4984,7 +4993,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   fi
   if [ -n "$SPAWN_LINE_AHEAD" ]; then
     [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'room\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
-    if FM_START_QUEUE_SPEC=$SPAWN_LINE_SPEC FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    if FM_START_QUEUE_SPEC=$SPAWN_LINE_SPEC FM_START_QUEUE_REVIEW=$SPAWN_IS_REVIEW FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
       "$SCRIPT_DIR/fm-start-queue.sh" add "$ID" "$SPAWN_QUEUED_AT" "$SPAWN_CWD" "${SPAWN_ARGV[@]}"; then
       echo "deferred: task $ID was not launched and its backlog item stays queued - $SPAWN_LINE_AHEAD waits for room on this Mac and comes first, so task $ID now waits behind it and starts by itself; do not dispatch it again (bin/fm-start-queue.sh cancel $ID takes it out)" >&2
       spawn_ledger_capacity_wait
@@ -5018,11 +5027,11 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
   if [ "$SPAWN_RT_ON" = 1 ]; then
     # Keep the refusal's reasons: only measured machine pressure gives a
     # review priority (fm_review_turn_pressure). Stdout passes through.
-    { SPAWN_LANE_ERR=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    { SPAWN_LANE_ERR=$(FM_CAPACITY_REVIEW=$SPAWN_IS_REVIEW FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
       "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null 2>&1 1>&3 3>&-) || SPAWN_LANE_RC=$?; } 3>&1
     [ -z "$SPAWN_LANE_ERR" ] || printf '%s\n' "$SPAWN_LANE_ERR" >&2
   else
-    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    FM_CAPACITY_REVIEW=$SPAWN_IS_REVIEW FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
       "$SCRIPT_DIR/fm-capacity.sh" --spawn-gate </dev/null || SPAWN_LANE_RC=$?
   fi
   case "$SPAWN_LANE_RC" in
@@ -5053,7 +5062,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -e "$CONFIG/lane-capa
       fi
       [ -z "${FM_SPAWN_DEFER_REASON_FILE:-}" ] || printf 'room\n' > "$FM_SPAWN_DEFER_REASON_FILE" 2>/dev/null || true
       if [ -z "$SPAWN_QUEUE_RUN" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } &&
-        FM_START_QUEUE_SPEC=$SPAWN_LINE_SPEC FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+        FM_START_QUEUE_SPEC=$SPAWN_LINE_SPEC FM_START_QUEUE_REVIEW=$SPAWN_IS_REVIEW FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
           "$SCRIPT_DIR/fm-start-queue.sh" add "$ID" "$SPAWN_QUEUED_AT" "$SPAWN_CWD" "${SPAWN_ARGV[@]}"; then
         echo "deferred: task $ID was not launched and its backlog item stays queued - it now waits for room and starts by itself, so do not dispatch it again (bin/fm-start-queue.sh cancel $ID takes it out)" >&2
       else
