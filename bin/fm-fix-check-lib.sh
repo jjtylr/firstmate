@@ -96,7 +96,9 @@
 # WIDENING FOR A REVIEW. A review of this pull request that ran and is not yet
 # handed over (bin/fm-review-proof-lib.sh fm_review_links_unhanded) makes the
 # check an error, asking for its handover, so the corrections are judged with
-# every required review's findings.
+# every required review's findings; one linked after the last round widens
+# that round (bin/fm-session-runner-lib.sh "WIDENING"), and its critical
+# findings are judged with the round's own.
 # ONE CHECK PER HEAD. A head is judged once: a pass or failure recorded for it
 # is not asked again, and a check of the same round, head and reviewer that a
 # cut stopped after the reviewer answered (exit 0 in <n>.rc, its answer still
@@ -231,9 +233,9 @@ fm_fix_check_require() {
 
 # fm_fix_check_findings <data> <id> <round>: that round's critical findings, one
 # "R<round>.<k>\t<text>" line each.
-fm_fix_check_findings() {
-  sed -n "s/^- \[ \] \(R$3\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p" "$1/$2/review-$3.md" 2>/dev/null
-}
+# A widening's findings follow the checklist's (bin/fm-session-runner-lib.sh
+# "WIDENING").
+fm_fix_check_findings() { fm_review_round_critical "$1" "$2" "$3"; }
 
 # _fm_fc_ruling_parse <ruling-file> <findings-tsv>: print the ruling as
 # `ruling=<link>` and sorted `entry=<id>\t<deferred|settled>\t<ref>\t<part>\t<reason>`
@@ -630,7 +632,7 @@ fm_fix_check_run() {
   # check waits for its handover.
   unhanded=$(fm_review_links_unhanded "$data" "$id" "$url" | paste -sd ' ' -)
   if [ -n "$unhanded" ]; then
-    "${finish[@]}" _fm_fc_error "$state" "$id" "review $unhanded of this pull request ran and is not handed over; hand it over (bin/fm-session-runner.sh review $id <findings-file>) so the check covers its findings"
+    "${finish[@]}" _fm_fc_error "$state" "$id" "review $unhanded of this pull request ran and is not handed over; hand it over (bin/fm-session-runner.sh review $id <findings-file> --review <attempt>) so the check covers its findings"
     return 1
   fi
   findings=$(fm_fix_check_findings "$data" "$id" "$round")

@@ -3,7 +3,7 @@
 #
 # Usage: fm-session-runner.sh tick
 #        fm-session-runner.sh report <task-id>
-#        fm-session-runner.sh review <task-id> <findings-file> [--review <attempt>]... [--spec <issue-url>] [--area <area>]
+#        fm-session-runner.sh review <task-id> <findings-file> [--review <attempt>[=<file>]]... [--spec <issue-url>] [--area <area>]
 #        fm-session-runner.sh check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]]
 #        fm-session-runner.sh fix-check <task-id>
 #        fm-session-runner.sh fix-ruling <task-id> [<ruling-file>]
@@ -48,8 +48,16 @@
 # A leading `partial: critical:` (any order or case) is critical and written
 # `critical: partial:`. Each --review <attempt> names one review linked to the
 # round (bin/fm-review-proof-lib.sh); when any is named, every review of the
-# round not yet handed over must be, so their findings, in one file, become one
-# list, and a review of a round already handed over is refused.
+# round not yet handed over must be, so their findings become one list, and a
+# review of a round already handed over is refused. `--review <attempt>=<file>`
+# brings that review's own findings file: the one list is <findings-file>'s
+# findings (it may then be empty) followed by each named review's, a finding
+# whose text two reviews share listed once, and each review's findings record
+# keeps the sums of its own findings (`listed`). A review of the pull request
+# that ran after its last round was handed over widens that round instead
+# (bin/fm-session-runner-lib.sh "WIDENING"): it must be named, its findings
+# join the round in data/<task-id>/widen-<round>-<n>.md, and the fix check
+# judges them.
 #
 # check is the detached quick check a pass starts for each item a session
 # passes; it writes data/<task-id>/quick-checks/s<session>-<item>.json. A pass
@@ -133,7 +141,7 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 
 usage() {
-  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--review <attempt>]... [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> [<ruling-file>] | proof <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
+  echo "usage: fm-session-runner.sh tick | report <task-id> | review <task-id> <findings-file> [--review <attempt>[=<file>]]... [--spec <issue-url>] [--area <area>] | check <task-id> <session> <item> <base-rev> <tip-rev> [<spec-file> [<recheck-copy>]] | fix-check <task-id> | fix-ruling <task-id> [<ruling-file>] | proof <task-id> | spec-accept <task-id> | climb <task-id> | looked <task-id> | go-on <task-id> --stop <session> [--sessions <n>] | ask <task-id> <stop-session>" >&2
   exit 2
 }
 
@@ -185,6 +193,9 @@ case "$1" in
       esac
     done
     [ -f "$file" ] || { echo "error: no findings file at $file" >&2; exit 1; }
+    while IFS= read -r rf; do
+      case "$rf" in *=*) [ -f "${rf#*=}" ] || { echo "error: no findings file at ${rf#*=} for review ${rf%%=*}" >&2; exit 1; } ;; esac
+    done <<< "$reviews"
     # shellcheck source=bin/fm-quota-axi-lib.sh
     . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     [ -f "$STATE/$id.meta" ] || { echo "error: no task $id in this home" >&2; exit 1; }

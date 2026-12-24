@@ -1420,6 +1420,18 @@ test_round_two_fix_check() {
   assert_equals stopped "$(rec outcome)" 'the second failure stops the run'
   assert_contains "$(wakes)" "review round two's critical fixes failed their fix check twice" 'and tells firstmate'
   assert_equals stopped "$(run_task $((T0 + 8 * HOUR + 120)))" 'no pass finishes it'
+  # The automatic runner stops retrying: a later done line and further passes,
+  # with a reviewer that would pass, start no third check.
+  local asked
+  asked=$(grep -c '^cwd=' "$FM_TEST_PI_CALLS")
+  fixed 9 '## Review round 2' '- [x] R2.1. critical: double count' '## Review round 2 fix check' '- [x] F2.1. double count'
+  for out in 60 120 600 3600; do
+    out=$(PATH="$FIX_GH_BIN:$STANDIN_BIN:$PATH" FM_TEST_GAPS=$pass run_task $((T0 + 9 * HOUR + out)))
+    assert_equals stopped "$out" 'a pass after the stop starts nothing'
+  done
+  sleep 1
+  assert_equals "$asked" "$(grep -c '^cwd=' "$FM_TEST_PI_CALLS")" 'no reviewer was asked after the second failure'
+  assert_equals stopped "$(fix_state)" 'the check stays stopped'
   unset FM_SESSION_RUNNER_GH FM_TEST_WORKTREE
   pass "round two's critical fixes get a fix check before the run finishes: one more fix session on a failure, a stop on the second"
 }

@@ -3341,6 +3341,129 @@ fm_session_runner_task() {
 
 # --- review rounds -------------------------------------------------------------
 
+# _fm_sr_findings_parse <round> <file>: a findings file's findings, one
+# "<c>\t<text>" line each (c: 1 critical, 2 partial, 3 both, 0 neither).
+# One "- " line per finding; indented lines continue the finding above. The
+# leading labels are read in any order and case (`partial: critical:`,
+# `[partial] [critical]`), so a partly done critical fix stays critical. In
+# round one `partial:` is kept as text.
+_fm_sr_findings_parse() {
+  awk -v round="$1" '
+    function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
+    /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
+      cr = 0; pa = 0
+      while (1) {
+        l = tolower(t)
+        if (l ~ /^\[critical\]/ || l ~ /^critical:/) cr = 1
+        else if (l ~ /^\[partial\]/ || l ~ /^partial:/) pa = 1
+        else break
+        sub(/^(\[[A-Za-z]*\]|[A-Za-z]*:)[[:space:]]*/, "", t)
+      }
+      if (pa && round == 1) { t = "partial: " t; pa = 0 }
+      c = cr + 2 * pa
+      next }
+    /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
+    { flush() }
+    END { flush() }' "$2"
+}
+
+# _fm_sr_listed_counts <counts-json> <attempt>: the counts of a review's
+# findings record, with `listed`, the sums of the findings that review's own
+# file brought (FM_SR_LISTED_ROWS), when it brought one.
+_fm_sr_listed_counts() {
+  local rows
+  printf '%s\n' "${FM_SR_LISTED_ROWS:-}" | awk -F '\t' -v a="$2" '$1 == a { f = 1 } END { exit !f }' || { printf '%s\n' "$1"; return 0; }
+  rows=$(printf '%s\n' "${FM_SR_LISTED_ROWS:-}" | awk -F '\t' -v a="$2" '$1 == a && $2 != "" { print $2 }')
+  jq -c --arg l "$rows" '. + {listed: ($l | split("\n") | map(select(. != "")))}' <<< "$1"
+}
+
+# _fm_sr_file_bugs <data> <meta> <id> <round> <bugs> <spec> <area> <brief>:
+# file each finding of <bugs> (one per line) not yet filed as a `bug` issue on
+# the spec's tracker, recording each in data/<id>/review-<round>-filed.tsv so a
+# retry skips it. Fails naming why.
+_fm_sr_file_bugs() {
+  local data=$1 meta=$2 id=$3 round=$4 bugs=$5 spec=$6 area=$7 brief=$8
+  local repo pr num ledger text filed title body out url
+  [ -n "$spec" ] || [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
+  # Else the spec the task record names (bin/fm-spawn.sh --spec).
+  [ -n "$spec" ] || spec=$(fm_meta_get "$meta" spec | sed -n 's|^\([^/#]*/[^/#]*\)#\([0-9][0-9]*\)$|https://github.com/\1/issues/\2|p')
+  [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
+  case "$spec" in
+    https://github.com/*/*/issues/[0-9]*) ;;
+    *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL>, carry a 'Spec: <issue URL>' line in the brief, or spawn the task with --spec); nothing changed" >&2; return 1 ;;
+  esac
+  repo=$(printf '%s\n' "$spec" | sed 's#https://github.com/\([^/]*/[^/]*\)/issues/.*#\1#')
+  pr=$(fm_meta_get "$meta" pr)
+  num=${spec##*/}
+  ledger="$data/$id/review-$round-filed.tsv"
+  mkdir -p "$data/$id"
+  touch "$ledger"
+  while IFS= read -r text; do
+    [ -n "$text" ] || continue
+    filed=$(T=$text awk -F '\t' '$1 == ENVIRON["T"] { print $2; exit }' "$ledger")
+    [ -z "$filed" ] || continue
+    title=$(printf '%s' "$text" | cut -c1-90)
+    body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is neither critical nor one of round one's fixes left partly done.
+
+$text
+${area:+
+Area: $area}
+Spec: $spec${pr:+
+PR: $pr}"
+    out=$("${FM_SESSION_RUNNER_GH:-gh-axi}" issue create -R "$repo" --title "$title" --body "$body" --label bug 2>&1) || {
+      echo "error: filing a bug issue on $repo failed: $out; the issues filed so far are in $ledger, and a retry skips them" >&2
+      return 1
+    }
+    url=$(printf '%s\n' "$out" | grep -o 'https://github\.com/[^ ]*/issues/[0-9]*' | head -n 1)
+    printf '%s\t%s\n' "$text" "${url:-filed}" >> "$ledger"
+  done <<< "$bugs"
+}
+
+# _fm_sr_review_clean <file> [reviews]: a handover with no findings is a clean
+# round only when it says so in words, so an empty or cut-short file is not
+# one: <file> says `No findings.` (or is empty when reviews bring their own
+# files) and so does each named review's own file. Prints why not and fails.
+_fm_sr_review_clean() {
+  local file=$1 reviews=${2:-} r own=0 f
+  _fm_sr_says_none() { tr '[:upper:]\n' '[:lower:] ' < "$1" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*'; }
+  while IFS= read -r r; do
+    case "$r" in *=*) own=1; f=${r#*=}
+      _fm_sr_says_none "$f" || { echo "error: $f, review ${r%%=*}'s findings, lists no findings (one '- ' line each, or the words 'No findings.' for a clean review)" >&2; return 1; } ;;
+    esac
+  done <<< "$reviews"
+  [ "$own" = 1 ] && [ ! -s "$file" ] && return 0
+  _fm_sr_says_none "$file" || { echo "error: $file lists no findings (one '- ' line each, or the words 'No findings.' for a clean round)" >&2; return 1; }
+}
+
+# _fm_sr_findings_merge <round> <file> [reviews]: the one list of a handover:
+# <file>'s findings, then each named review's own file (lines
+# "<attempt>=<file>" in [reviews]), a text two of them share listed once with
+# both labels. Prints the "<c>\t<text>" lines; with FM_SR_LISTED set to a file,
+# writes "<attempt>\t<sha256 of the text>" there for each review's own findings.
+_fm_sr_findings_merge() {
+  local round=$1 file=$2 reviews=${3:-} r all
+  all=$(_fm_sr_findings_parse "$round" "$file")
+  while IFS= read -r r; do
+    case "$r" in *=*) ;; *) continue ;; esac
+    local own t c
+    own=$(_fm_sr_findings_parse "$round" "${r#*=}")
+    all="$all"$'\n'"$own"
+    if [ -n "${FM_SR_LISTED:-}" ]; then
+      printf '%s\t\n' "${r%%=*}" >> "$FM_SR_LISTED"
+      while IFS=$'\t' read -r c t; do
+        [ -n "$c" ] || continue
+        printf '%s\t%s\n' "${r%%=*}" "$(printf '%s' "$t" | _fm_rp_sha256)" >> "$FM_SR_LISTED"
+      done <<< "$own"
+    fi
+  done <<< "$reviews"
+  printf '%s\n' "$all" | awk -F '\t' 'NF >= 2 { t = $0; sub(/^[^\t]*\t/, "", t)
+      if (!(t in c)) { order[++n] = t; c[t] = 0 }
+      c[t] = or_(c[t], $1) }
+    function or_(a, b,   r, bit) { r = 0; for (bit = 1; bit <= 2; bit *= 2) if (int(a / bit) % 2 || int(b / bit) % 2) r += bit; return r }
+    END { for (i = 1; i <= n; i++) print c[order[i]] "\t" order[i] }'
+}
+
+
 # _fm_sr_review_settle <state> <data> <id> <now>: every review of the build
 # whose findings proof is recorded gets its ledger review.findings (written
 # once per attempt; bin/fm-fleet-ledger.sh skips one it holds) and loses its
@@ -3365,6 +3488,107 @@ _fm_sr_review_settle() {
     }
   done
   return 0
+}
+
+# WIDENING (_fm_sr_review_widen). A review of the pull request linked after its
+# last review round was handed over (its link's round is one past the last)
+# cannot open another round, and must not stay unhanded, since that keeps the
+# fix check and the merge waiting for ever. Named with --review, every such
+# review is handed over together into that last round: its findings continue
+# the round's numbering (R<round>.<k>) in data/<id>/widen-<round>-<n>.md,
+# written once and never edited; in round two only its critical and partial
+# findings are fixed and the rest filed as `bug` issues, as the round's own
+# were. A critical one asks the fix check again: a passed check becomes due,
+# and a round that asked for none asks for one from the branch tip now. Each
+# review gets its findings record and ledger record, its hold lifted, and the
+# builder gets the widening once in its instruction inbox. The fix check and
+# the merge check read the round's critical findings with its widenings
+# (bin/fm-review-proof-lib.sh fm_review_round_critical); the version before
+# reads only review-<round>.md.
+_fm_sr_review_widen() {
+  local config=$1 state=$2 data=$3 meta=$4 id=$5 file=$6 spec=$7 area=$8 now=$9 reviews=${10} last=${11} next=${12} brief=${13} path=${14}
+  local out findings k=0 n=1 crit text label fix='' bugs='' critical=0 f wfile tmp lp attempt counts handed='' wt tip sent listed
+  if ! out=$(fm_review_round_named "$data" "$id" "$next" "$(printf '%s' "$reviews" | sed 's/=.*//')"); then
+    printf 'error: %s; no findings were handed over\n' "$out" >&2
+    return 1
+  fi
+  listed=$(mktemp "${TMPDIR:-/tmp}/fm-sr-listed.XXXXXX") || { echo "error: no temporary file for the findings" >&2; return 1; }
+  findings=$(FM_SR_LISTED=$listed _fm_sr_findings_merge "$last" "$file" "$reviews")
+  FM_SR_LISTED_ROWS=$(cat "$listed" 2>/dev/null)
+  rm -f "$listed"
+  [ -n "$findings" ] || _fm_sr_review_clean "$file" "$reviews" || return 1
+  k=$(cat "$data/$id/review-$last.md" "$data/$id/widen-$last"-*.md 2>/dev/null | grep -c "^- \[ \] R$last\.[0-9][0-9]*\. ")
+  for f in "$data/$id/widen-$last"-*.md; do [ ! -f "$f" ] || n=$((n + 1)); done
+  while IFS=$'\t' read -r crit text; do
+    [ -n "$crit" ] || continue
+    if [ "$last" = 1 ] || [ "$crit" != 0 ]; then
+      k=$((k + 1))
+      label=
+      if [ "$crit" = 1 ] || [ "$crit" = 3 ]; then critical=$((critical + 1)); label='critical: '; fi
+      [ "$crit" != 2 ] && [ "$crit" != 3 ] || label="${label}partial: "
+      fix="$fix- [ ] R$last.$k. $label$text"$'\n'
+    else
+      bugs="$bugs$text"$'\n'
+    fi
+  done <<< "$findings"
+  if [ -n "$bugs" ]; then
+    _fm_sr_file_bugs "$data" "$meta" "$id" "$last" "$bugs" "$spec" "$area" "$brief" || return 1
+  fi
+  wfile=$data/$id/widen-$last-$n.md
+  tmp=$data/$id/.widen-$last-$n.md.tmp.$$
+  {
+    printf '# Review round %s of %s, widened by review %s\n\n' "$last" "$id" "$(printf '%s' "$reviews" | sed 's/=.*//' | paste -sd ',' - | sed 's/,/, /g')"
+    if [ -n "$fix" ]; then
+      # shellcheck disable=SC2016 # the backticks are literal Markdown
+      printf 'Fix these too, as %s lines under `## Review round %s`:\n\n%s' "$path" "$last" "$fix"
+    else
+      printf 'Nothing more to fix before merge.\n'
+    fi
+    if [ -n "$bugs" ]; then
+      printf '\nFiled as bug issues instead of fixed:\n\n'
+      printf '%s' "$bugs" | while IFS= read -r text; do
+        T=$text awk -F '\t' '$1 == ENVIRON["T"] { print "- Filed: " $2 " " $1; exit }' "$data/$id/review-$last-filed.tsv"
+      done
+    fi
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; echo "error: $wfile could not be written; nothing was handed over" >&2; return 1; }
+  if ! fm_proof_publish_raw "$data/$id" "widen-$last-$n.md" "$tmp"; then
+    rm -f "$tmp"
+    echo "error: $FM_PROOF_WHY; nothing was handed over" >&2
+    return 1
+  fi
+  rm -f "$tmp"
+  if [ "$critical" -gt 0 ]; then
+    if [ "$(fm_fix_check_get "$state" "$id" required)" = 1 ]; then
+      fm_fix_check_set "$state" "$id" state=due pass_head= started= pid= attempt= reason= \
+        || { echo "error: $wfile is written, but the fix check could not be asked again; run this handover again" >&2; return 1; }
+    else
+      wt=$(fm_meta_get "$meta" worktree)
+      tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$(fm_meta_get "$meta" branch)^{commit}" 2>/dev/null)
+      fm_fix_check_require "$state" "$id" "$tip" "$last" \
+        || { echo "error: $wfile is written, but the fix check could not be asked for; run this handover again" >&2; return 1; }
+    fi
+  fi
+  counts=$(jq -cn --arg k "$(printf '%s' "$fix" | grep -c .)" --arg f "$(printf '%s' "$bugs" | grep -c .)" --arg w "widen-$last-$n.md" \
+    '{to_fix: ($k | tonumber), filed: ($f | tonumber), partial: 0, widened: $w}')
+  while IFS= read -r lp; do
+    [ -n "$lp" ] || continue
+    attempt=$(fm_review_findings_publish "$data" "$lp" "$(_fm_sr_listed_counts "$counts" "${lp##*/link-}")") || {
+      echo "error: the findings of review ${lp##*/link-} could not be recorded: $FM_PROOF_WHY; run this handover again" >&2
+      return 1
+    }
+    handed="$handed$attempt"$'\n'
+  done < <(fm_review_links_open "$data" "$id" "$next")
+  _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
+  if sent=$(fm_task_inbox_write_idempotent "$state" "$id" "$(cat "$wfile")" 2>/dev/null) && [ -n "$sent" ]; then
+    sent="sent to its worker's instruction inbox ($sent)"
+  else
+    fm_wake_append check "session-runner:$id:widen-$last-$n" \
+      "check: session-runner $id: review round $last's widening could not be put in its worker's instruction inbox; send $wfile to it with bin/fm-send.sh" 2>/dev/null || true
+    sent="not put in its worker's instruction inbox, so send it (bin/fm-send.sh)"
+  fi
+  printf 'round %s widened: %s more finding(s) to fix, %s critical, %s; %s filed as bug issues; see %s%s\n' "$last" \
+    "$(printf '%s' "$fix" | grep -c .)" "$critical" "$sent" "$(printf '%s' "$bugs" | grep -c .)" "$wfile" \
+    "$([ "$critical" = 0 ] || printf '; the fix check is due again and judges them with the round'"'"'s own (bin/fm-session-runner.sh fix-check %s)' "$id")"
 }
 
 # fm_session_runner_review <config> <state> <data> <meta> <id> <findings-file> <spec-url> <area> <now> [reviews]
@@ -3445,6 +3669,16 @@ fm_session_runner_review() {
     levelspec=
   fi
   [ "$level" != light ] || last=1
+  # WIDENING: a review of the pull request that ran after its last round was
+  # handed over joins that round instead of opening another.
+  if [ "$round" -gt "$last" ] && [ -n "$reviews" ]; then
+    if [ "$(fm_fix_check_get "$state" "$id" state)" = stopped ]; then
+      echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
+      return 1
+    fi
+    _fm_sr_review_widen "$config" "$state" "$data" "$meta" "$id" "$file" "$spec" "$area" "$now" "$reviews" "$last" "$round" "$brief" "$path"
+    return $?
+  fi
   if [ "$round" -gt "$last" ]; then
     if [ "$last" = 1 ]; then
       echo "error: $levelspec is at the light review level, which has one review round; file what remains as bug issues, or have its level raised for a second round" >&2
@@ -3465,33 +3699,17 @@ fm_session_runner_review() {
   _fm_sr_review_settle "$state" "$data" "$id" "$now" || return 1
   # One consolidated list: the reviews named must be every open review of the
   # round (bin/fm-review-proof-lib.sh fm_review_round_named).
-  if [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$reviews"); then
+  if [ -n "$reviews" ] && ! out=$(fm_review_round_named "$data" "$id" "$round" "$(printf '%s' "$reviews" | sed 's/=.*//')"); then
     printf 'error: %s; no findings were handed over\n' "$out" >&2
     return 1
   fi
-  # Findings: one "- " line each, "critical:" marking a critical one and, in
-  # round two, "partial:" one of round one's fixes found only partly done;
-  # indented lines continue the finding above.
-  # The leading labels are read in any order and case (`partial: critical:`,
-  # `[partial] [critical]`), so a partly done critical fix stays critical; c is
-  # 1 critical, 2 partial, 3 both. In round one `partial:` is kept as text.
-  findings=$(awk -v round="$round" '
-    function flush() { if (t != "") print c "\t" t; t = ""; c = 0 }
-    /^[-*][[:space:]]+/ { flush(); t = $0; sub(/^[-*][[:space:]]+/, "", t)
-      cr = 0; pa = 0
-      while (1) {
-        l = tolower(t)
-        if (l ~ /^\[critical\]/ || l ~ /^critical:/) cr = 1
-        else if (l ~ /^\[partial\]/ || l ~ /^partial:/) pa = 1
-        else break
-        sub(/^(\[[A-Za-z]*\]|[A-Za-z]*:)[[:space:]]*/, "", t)
-      }
-      if (pa && round == 1) { t = "partial: " t; pa = 0 }
-      c = cr + 2 * pa
-      next }
-    /^[[:space:]]+[^[:space:]]/ && t != "" { x = $0; sub(/^[[:space:]]+/, "", x); t = t " " x; next }
-    { flush() }
-    END { flush() }' "$file")
+  # Findings: one "- " line each (_fm_sr_findings_parse), the named reviews'
+  # own files after the handover's file.
+  local listed
+  listed=$(mktemp "${TMPDIR:-/tmp}/fm-sr-listed.XXXXXX") || { echo "error: no temporary file for the findings" >&2; return 1; }
+  findings=$(FM_SR_LISTED=$listed _fm_sr_findings_merge "$round" "$file" "$reviews")
+  FM_SR_LISTED_ROWS=$(cat "$listed" 2>/dev/null)
+  rm -f "$listed"
   # Every gap still open joins the round as a finding.
   _fm_sr_gaps_record "$data" "$id" "$now"
   wt=$(fm_meta_get "$meta" worktree)
@@ -3502,7 +3720,7 @@ fm_session_runner_review() {
   [ -z "$gap_rows" ] || gaps=$(printf '%s\n' "$gap_rows" | awk -F '\t' '{ print "0\tQuick check, item " $1 ": " $2 }')
   findings=$(printf '%s\n%s\n' "$findings" "$gaps" | grep .)
   # A clean round says so in words, so an empty or cut-short file is not one.
-  [ -n "$findings" ] || tr '[:upper:]\n' '[:lower:] ' < "$file" | grep -Eqx '[[:space:]]*no findings\.?[[:space:]]*' || { echo "error: $file lists no findings (one '- ' line each, or the words 'No findings.' for a clean round)" >&2; return 1; }
+  [ -n "$findings" ] || _fm_sr_review_clean "$file" "$reviews" || return 1
   # A fix of round one's critical findings found only partly done is critical
   # again, so its last correction gets the fresh check too. Which finding a
   # partial line is about is the reviewer's prose, so any of them counts. It is
@@ -3530,39 +3748,7 @@ fm_session_runner_review() {
     fi
   done <<< "$findings"
   if [ -n "$bugs" ]; then
-    [ -n "$spec" ] || [ -z "$brief" ] || spec=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^spec:' | grep -o 'https://github\.com/[^/ ]*/[^/ ]*/issues/[0-9]*' | head -n 1)
-    # Else the spec the task record names (bin/fm-spawn.sh --spec).
-    [ -n "$spec" ] || spec=$(fm_meta_get "$meta" spec | sed -n 's|^\([^/#]*/[^/#]*\)#\([0-9][0-9]*\)$|https://github.com/\1/issues/\2|p')
-    [ -n "$area" ] || [ -z "$brief" ] || area=$(_fm_sr_plain < "$brief" | grep -i -m 1 '^area:' | sed 's/^[Aa]rea:[[:space:]]*//')
-    case "$spec" in
-      https://github.com/*/*/issues/[0-9]*) ;;
-      *) echo "error: round 2 must file its non-critical findings as bug issues on the spec's tracker, and no spec link was found (pass --spec <issue URL>, carry a 'Spec: <issue URL>' line in the brief, or spawn the task with --spec); nothing changed" >&2; return 1 ;;
-    esac
-    repo=$(printf '%s\n' "$spec" | sed 's#https://github.com/\([^/]*/[^/]*\)/issues/.*#\1#')
-    pr=$(fm_meta_get "$meta" pr)
-    num=${spec##*/}
-    ledger="$data/$id/review-$round-filed.tsv"
-    mkdir -p "$data/$id"
-    touch "$ledger"
-    while IFS= read -r text; do
-      [ -n "$text" ] || continue
-      filed=$(T=$text awk -F '\t' '$1 == ENVIRON["T"] { print $2; exit }' "$ledger")
-      [ -z "$filed" ] || continue
-      title=$(printf '%s' "$text" | cut -c1-90)
-      body="Found by review round 2 of #$num ($spec) and left unfixed before merge: review rounds stop at two, and this finding is neither critical nor one of round one's fixes left partly done.
-
-$text
-${area:+
-Area: $area}
-Spec: $spec${pr:+
-PR: $pr}"
-      out=$("${FM_SESSION_RUNNER_GH:-gh-axi}" issue create -R "$repo" --title "$title" --body "$body" --label bug 2>&1) || {
-        echo "error: filing a bug issue on $repo failed: $out; the issues filed so far are in $ledger, and a retry skips them" >&2
-        return 1
-      }
-      url=$(printf '%s\n' "$out" | grep -o 'https://github\.com/[^ ]*/issues/[0-9]*' | head -n 1)
-      printf '%s\t%s\n' "$text" "${url:-filed}" >> "$ledger"
-    done <<< "$bugs"
+    _fm_sr_file_bugs "$data" "$meta" "$id" "$round" "$bugs" "$spec" "$area" "$brief" || return 1
   fi
   {
     printf '# Review round %s of %s\n\n' "$round" "$id"
@@ -3613,7 +3799,7 @@ PR: $pr}"
     '{to_fix: ($k | tonumber), filed: ($f | tonumber), partial: ($p | tonumber)}')
   while IFS= read -r lp; do
     [ -n "$lp" ] || continue
-    attempt=$(fm_review_findings_publish "$data" "$lp" "$counts") || {
+    attempt=$(fm_review_findings_publish "$data" "$lp" "$(_fm_sr_listed_counts "$counts" "${lp##*/link-}")") || {
       echo "error: the findings of review ${lp##*/link-} could not be recorded: $FM_PROOF_WHY; run this handover again" >&2
       return 1
     }

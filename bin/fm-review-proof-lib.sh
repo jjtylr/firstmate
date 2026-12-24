@@ -46,7 +46,9 @@
 #   data/<builder>/findings-<attempt>  kind=findings. The attempt's findings
 #       handed to the builder: {attempt, type, builder, pr, head (copied from
 #       that attempt's own link, never a shared value), round, to_fix, filed,
-#       partial} for a review, {..., verdict: pass|fail|error, results,
+#       partial, listed (the sha256 of each finding the review's own findings
+#       file brought, when it brought one), widened (the widening file, for a
+#       review that widened its round)} for a review, {..., verdict: pass|fail|error, results,
 #       ruling_sha256} for a fix check (bin/fm-fix-check-lib.sh
 #       _fm_fc_proof_findings owns `results`).
 #   data/<builder>/escalation-<round>-<k>, asked-<round>-<k>  a stopped
@@ -882,6 +884,18 @@ fm_proof_read_raw() {
   FM_PROOF_RAW_SUM=$(printf '%s' "$raw" | _fm_rp_sha256)
 }
 
+# fm_review_round_critical <data> <builder> <round>: the round's critical
+# findings, one "R<round>.<k>\t<text>" line each, from its checklist
+# data/<builder>/review-<round>.md and then each widening of it,
+# widen-<round>-<n>.md in order (bin/fm-session-runner-lib.sh "WIDENING").
+fm_review_round_critical() {
+  local f n=1
+  {
+    cat "$1/$2/review-$3.md" 2>/dev/null
+    while f=$1/$2/widen-$3-$n.md; [ -f "$f" ]; do cat "$f"; n=$((n + 1)); done
+  } | sed -n "s/^- \[ \] \(R$3\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1\t\2/p"
+}
+
 # fm_review_finding_sum <text>: the sha256 of a finding's text, as the round's
 # checklist holds it after `R<round>.<k>. critical: `.
 fm_review_finding_sum() { printf '%s' "$1" | _fm_rp_sha256; }
@@ -1082,14 +1096,14 @@ fm_review_ruling_save() {
   # Each accepted finding's text is still the text the architect was shown,
   # and a check is left to run: every finding accepted whole needs a
   # decision on the pull request, not a ruling.
-  review=$(cat "$data/$b/review-$round.md" 2>/dev/null) || review=''
-  if [ "$(jq '[.[] | select(.part == null)] | length' <<< "$acc")" -ge "$(printf '%s\n' "$review" | grep -c "^- \[ \] R$round\.[0-9][0-9]*\. critical: ")" ]; then
+  review=$(fm_review_round_critical "$data" "$b" "$round")
+  if [ "$(jq '[.[] | select(.part == null)] | length' <<< "$acc")" -ge "$(printf '%s\n' "$review" | grep -c .)" ]; then
     printf 'the architect'"'"'s answer to question #%s accepts every finding whole, so no check would remain; that needs a decision, not a ruling\n' "$q"
     return 1
   fi
   while IFS=$'\t' read -r id sum; do
     [ -n "$id" ] || continue
-    cur=$(printf '%s\n' "$review" | sed -n "s/^- \[ \] $id\. critical: //p" | head -n 1)
+    cur=$(printf '%s\n' "$review" | awk -F '\t' -v id="$id" '$1 == id { sub(/^[^\t]*\t/, ""); print; exit }')
     [ "$(fm_review_finding_sum "$cur")" = "$sum" ] || { printf '%s'"'"'s text changed since escalation-%s showed it to the architect\n' "$id" "$name"; return 1; }
   done < <(jq -r '.[] | "\(.id)\t\(.sha256)"' <<< "$acc")
   body=$(jq -cn --arg b "$b" --arg r "$round" --arg q "$q" --arg e "escalation-$name" --arg es "$FM_RP_ESC_SUM" \
@@ -1187,8 +1201,7 @@ fm_review_findings_verdict() {
     [ "$last" = 0 ] || round=$last
   fi
   if [ -n "$round" ]; then
-    review=$(cat "$data/$b/review-$round.md" 2>/dev/null) || review=''
-    crit=$(printf '%s\n' "$review" | sed -n "s/^- \[ \] \(R$round\.[0-9][0-9]*\)\. critical: \(.*\)\$/\1	\2/p")
+    crit=$(fm_review_round_critical "$data" "$b" "$round")
     [ -n "$crit" ] || { printf 'R%s\tBlocked\ta fix check is required for review round %s, but data/%s/review-%s.md lists no critical finding\nFINDINGS: blocked\n' "$round" "$round" "$b" "$round"; return 1; }
   fi
   if [ -z "$round" ]; then printf 'FINDINGS: clear\n'; return 0; fi
