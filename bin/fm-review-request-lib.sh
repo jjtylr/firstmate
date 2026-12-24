@@ -761,7 +761,8 @@ fm_rr_receipt_write() {  # <home> <job> <url> <head> <key>
 fm_rr_claims_for_url() {  # <home> <url>
   local d c
   for d in "$1/state/review-claims"/*; do
-    fm_rr_key_valid "${d##*/}" && { [ -d "$d" ] || [ -L "$d" ]; } || continue
+    fm_rr_key_valid "${d##*/}" || continue
+    [ -d "$d" ] || [ -L "$d" ] || continue
     c="$d/claim"
     if [ ! -f "$c" ] || [ -L "$c" ]; then
       printf '%s  \n' "${d##*/}"
