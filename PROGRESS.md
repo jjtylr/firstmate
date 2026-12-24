@@ -88,6 +88,21 @@ New beyond PR 133, each for a table row PR 133 did not probe:
 - A damaged entry (empty, `null`, truncated, missing or wrong `v`, `task` not its file name, unknown `state`, `argv` not a non-empty JSON array of strings, a timing field not a number) is never started, claimed, ordered ahead of another, or counted by `ahead`/`yields_to_older`; the tick queues one `check: queued-start <task> unreadable: <why>` wake per damaged content (keyed on the task and the file's checksum), so it is reported once. A later capacity refusal of the same task rewrites the entry whole (keeping `first_refused_at` only when it reads as a number).
 - A GitHub label or body read that blocks, fails or is missing launches nothing and is recorded for the next pass: under a claim, the spawn's spec-copy stops `spec-read` and `spec-label` write their reason kind (`spec`) to `FM_START_QUEUE_REASON_FILE`, and the tick keeps the entry queued with the spawn's reason, due again after the 300 s back-off. `spec-shape` and `spec-items` (the spec changed under the build) stay real failures. The queue's run bounds the read with a shorter `FM_SPEC_SNAPSHOT_WINDOW_SECS` (one or two tries) so a background start does not hold the machine-wide lane admission lock for the hand-run 180 s window.
 
+Added by the architect's confirmation of this plan (applies to item 2; item 1 unchanged):
+- Repeated receipt, same home: the same release reaching the same home twice (a repeated Bridge move note, a repeated dispatch of the same task, a note replayed after a restart).
+  - One entry per task under its stable id, looked up and written under the lane admission lock, so two receipts at the same moment cannot both pass find-or-create; a second receipt finds the entry and changes nothing.
+  - The entry never carries account or level choices; the launch resolves the worker choice from the current moves, so a later receipt with a newer choice only finds the entry.
+  - A receipt after the task started, finished, was spawned and lost (uncertain; reconciled first, as the crash-after-spawn row says), or was stopped by a Hold creates no entry and starts nothing.
+  - An existing entry or task record that cannot be read (damaged, null, truncated): the receipt starts nothing, never writes a fresh entry over it, and it is reported once to the owning mate. Only a truly absent file counts as missing; a failed read never counts as no entry. (This replaces the earlier "a later refusal rewrites a damaged entry whole".)
+  - Test: `test_a_repeated_receipt_makes_one_entry_and_at_most_one_start`: the same note twice in a row, two at once, one replayed after a restart, one after the start, one over a damaged entry; each shows one entry and at most one start.
+- GitHub label or body read:
+  - Read under the existing lock in this attempt only; a read from an earlier pass never counts.
+  - Its own bound: 20 seconds (`FM_SPEC_SNAPSHOT_WINDOW_SECS` for a queued start), well under the hand-run 180 s wait; stated in the docs and header.
+  - Blocks, times out, raises, fails or returns nothing: release the lock at once, start nothing, keep the entry queued with the exact reason.
+  - Each distinct reason reported once, not every pass; the 300 s retry applies to that entry only, and other eligible entries keep their turn and the 30 s start on fresh room.
+  - Read succeeds with a no (label gone, or the body hash no longer the signed one): a real refusal, not transient: not started, keeps that reason, reported once to the owning mate, eligible again only on a fresh read that matches.
+  - Probes, failing first: a read hung past 20 s, an error exit, an empty reply, the label removed, the body changed; each shows the lock released, nothing launched, the entry queued with its reason, and a hand start waiting on the lock still getting it. These extend `test_a_failed_or_missing_spec_read_launches_nothing_and_waits`.
+
 Decisions and reasons:
 - The watcher runs `bin/fm-spawn.sh` itself, through the claim: no model polling, no remembering, and the spawn stays the one launcher, so every existing check still applies.
 - Per-home queue with a machine index in the root home: only the owning home may start its own task (authority), while the index gives one machine-wide order.
