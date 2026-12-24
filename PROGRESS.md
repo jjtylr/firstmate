@@ -70,3 +70,10 @@ Test: `test_leads_resume_lifts_only_the_checks_own_hold`, `test_a_same_reason_ho
 ## Notes
 
 - Tests run only on Stojack (bash 5.3), never on this Mac.
+- Commits: plan b66c5728; proof tests 88b3cbff (fail first on main); implementation 6897e031; kill-proof tidy af6c5662.
+- Tried and dropped: the first baseline run copied the working tree after `bin/` edits had begun, so it mixed old and new code; it is discarded. The baseline now runs from a separate untracked copy of main's tree (`zz-baseline-main`, removed before the pull request), in the same Stojack job as the branch run.
+- Decision: the release check's hold uses kind `captain`, so the version before reads it as a captain hold its plain Resume lifts.
+- Decision: the lead's Resume writes no captain answer and is not held back by the away posture: it can only lift a hold no person placed.
+- Decision: automatic notes are recorded in `ids` with main's first two fields, and the plain order fence skips them, so they never suppress a plain note.
+- Decision: a plain multi-line Hold is read as on main unless a later line opens with `auto`; any multi-line Resume is refused.
+- Remaining limit: a write made straight through `tasks-axi`, outside every firstmate step, does not take the task's lock.
