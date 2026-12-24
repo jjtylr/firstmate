@@ -11,12 +11,19 @@
 # retirement; docs/watcher-continuity.md owns the recovery contract.
 # Every scratch file this script mints (.main-eligible-rows.tmp.*,
 # .main-presented-rows.tmp.*, .main-presented-session.tmp.*,
-# .wake-rows.consume.*, .wake-queue.retire.*, .wake-queue.ack.*,
-# .wake-queue.actor-view.*) is created and removed under the queue lock, so one
+# .main-presented-evidence.tmp.*, .wake-rows.consume.*, .wake-queue.retire.*,
+# .wake-queue.remove.*, .wake-queue.actor-view.*) is created and removed under
+# the queue lock, so one
 # found while taking that lock was left by a drain that died mid-write; each
 # locked drain rotates such leftovers away before doing anything else.
+# Every row this script removes goes through bin/fm-wake-lib.sh's one remover
+# (fm_wake_remove_rows_locked, docs/watcher-continuity.md "One remover"): an
+# acknowledgement names exact rows and removes only those main's drain
+# presented or whose own branch report is saved, and says which rows it kept.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
-# presentation-path locks (default 10); queue mutation locks remain blocking.
+# presentation-path locks (default 10); an acknowledgement waits at most
+# FM_WAKE_REMOVE_LOCK_TIMEOUT seconds (default 30) for the queue lock and then
+# removes nothing.
 # With config/bridge-signals, every drain first writes the home's heartbeat
 # with the next one due within an hour (docs/configuration.md "Bridge signals").
 # With config/wake-packet, append at most 1900 bytes of current local worker
@@ -96,8 +103,8 @@ rows_file_valid() { fm_wake_grant_rows_valid "$1"; }
 rotate_scratch_locked() {
   local scratch
   for scratch in "$STATE"/.main-eligible-rows.tmp.* "$STATE"/.main-presented-rows.tmp.* \
-    "$STATE"/.main-presented-session.tmp.* \
-    "$STATE"/.wake-rows.consume.* \
+    "$STATE"/.main-presented-session.tmp.* "$STATE"/.main-presented-evidence.tmp.* \
+    "$STATE"/.wake-rows.consume.* "$STATE"/.wake-queue.remove.* \
     "$STATE"/.wake-queue.retire.* "$STATE"/.wake-queue.ack.* "$STATE"/.wake-queue.actor-view.*; do
     [ -e "$scratch" ] || [ -L "$scratch" ] || continue
     rm -f -- "$scratch"
@@ -121,32 +128,43 @@ reclaim_stale_branch_grant_locked() {
 # wedges the queue for good. Main owns that repair - a branch grant can only
 # name sequences that were structurally valid when it was published - and it
 # runs under the queue lock, so no concurrent append is observed half-written.
-# A repair that cannot be written (state/ full, unwritable, unreadable) is
-# reported and never fatal: the usable rows are still presentable and
-# acknowledgeable, and failing the whole drain would strand them too.
+# The repair goes through the one remover like every other: this drain prints
+# each unusable row to main first (at most 20 per drain), records exactly those
+# as presented, then removes exactly those by their whole text. A repair that
+# cannot be written (state/ full, unwritable, unreadable) is reported and never
+# fatal: the usable rows are still presentable and acknowledgeable, and failing
+# the whole drain would strand them too.
 retire_unconsumable_rows_locked() {
-  local retired unusable queued kept
+  local unusable total shown rc=0
+  local -a ids=()
   [ -f "$FM_WAKE_QUEUE" ] || return 0
   if DRAIN_TMP=$(mktemp "$STATE/.wake-queue.retire.XXXXXX") \
     && chmod 0600 "$DRAIN_TMP" \
-    && unusable=$(awk -F '\t' -v keep="$DRAIN_TMP" '
-      NF >= 5 && $2 ~ /^[0-9]+$/ { print > keep; next }
-      { shown++; if (shown <= 20) printf "wake drain:   %s\n", $0 }
-      END { if (shown > 20) printf "wake drain:   ... %d further unusable row(s) not shown\n", shown - 20 }
-    ' "$FM_WAKE_QUEUE"); then
-    queued=$(awk 'END { print NR }' "$FM_WAKE_QUEUE")
-    kept=$(awk 'END { print NR }' "$DRAIN_TMP")
-    retired=$(( queued - kept ))
-    if [ "$retired" -eq 0 ]; then
+    && awk -F '\t' '!(NF >= 5 && $2 ~ /^[0-9]+$/) && !seen[$0]++' "$FM_WAKE_QUEUE" > "$DRAIN_TMP"; then
+    total=$(awk 'END { print NR }' "$DRAIN_TMP")
+    if [ "$total" -eq 0 ]; then
       rm -f -- "$DRAIN_TMP"
       DRAIN_TMP=
       return 0
     fi
-    if _fm_atomic_replace "$DRAIN_TMP" "$FM_WAKE_QUEUE"; then
+    awk 'NR <= 20' "$DRAIN_TMP" > "$DRAIN_TMP.shown" && mv -f -- "$DRAIN_TMP.shown" "$DRAIN_TMP" || {
+      rm -f -- "$DRAIN_TMP" "$DRAIN_TMP.shown"
       DRAIN_TMP=
-      printf 'wake drain: retired %s unusable queue row(s) that carried no sequence to present or acknowledge:\n%s\n' \
-        "$retired" "$unusable" >&2
-      return 0
+      total=0
+    }
+    shown=$(awk 'END { print NR }' "${DRAIN_TMP:-/dev/null}")
+    if [ -n "$DRAIN_TMP" ] && printf 'wake drain: retiring %s unusable queue row(s) that carry no sequence to present or acknowledge:\n%s\n' \
+        "$shown" "$(awk '{ printf "wake drain:   %s\n", $0 }' "$DRAIN_TMP")" >&2 \
+      && fm_wake_presented_add_unusable_locked "$DRAIN_TMP"; then
+      while IFS= read -r unusable; do ids+=("raw:$unusable"); done < "$DRAIN_TMP"
+      fm_wake_remove_rows_locked main-repair "${ids[@]}" || rc=$?
+      rm -f -- "$DRAIN_TMP"
+      DRAIN_TMP=
+      [ "$total" -le 20 ] || printf 'wake drain:   %s further distinct unusable row(s) are retired by the next drains\n' "$((total - 20))" >&2
+      [ "$rc" -ne 0 ] || return 0
+    else
+      rm -f -- "$DRAIN_TMP"
+      DRAIN_TMP=
     fi
   fi
   printf 'wake drain: unusable queue row(s) could not be retired (check that %s is readable and %s is writable); continuing with the rows that remain usable\n' \
@@ -200,7 +218,10 @@ claim_main_rows_locked() {
 # printed, record the claimed rows as presented to the current session. Until
 # then a claim proves nothing, so the guard keeps its drain warning for rows
 # main never saw. The session stamp is written first, so a record never pairs
-# these rows with an earlier session's stamp.
+# these rows with an earlier session's stamp. The presentation record the one
+# remover reads (fm_wake_presented_write_locked) is written last, with each
+# row's content and task now; without it main's acknowledgement removes
+# nothing and the rows are presented again.
 record_main_presented_rows_locked() {
   DRAIN_TMP=$(mktemp "$STATE/.main-presented-session.tmp.XXXXXX") || return 1
   fm_wake_main_session_stamp > "$DRAIN_TMP" || return 1
@@ -210,6 +231,10 @@ record_main_presented_rows_locked() {
   cat -- "$MAIN_ROWS_FILE" > "$DRAIN_TMP" || return 1
   write_rows_file_locked "$MAIN_PRESENTED_FILE" "$DRAIN_TMP" || return 1
   DRAIN_TMP=
+  fm_wake_presented_write_locked "$MAIN_ROWS_FILE" || {
+    echo "wake drain: the presentation record could not be written; acknowledging these rows removes nothing, and the next drain presents them again" >&2
+    return 1
+  }
 }
 
 consume_actor_rows_locked() { # <rows-file> <cutoff>
@@ -903,8 +928,19 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# An acknowledgement waits a bounded time for the queue lock at each of its
+# phases; a wait that runs out removes nothing and says to run it again.
+ACK_LOCK_TIMEOUT=${FM_WAKE_REMOVE_LOCK_TIMEOUT:-30}
+case "$ACK_LOCK_TIMEOUT" in ''|*[!0-9]*|0) ACK_LOCK_TIMEOUT=30 ;; esac
+ack_lock_or_exit() {
+  fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "$ACK_LOCK_TIMEOUT" && return 0
+  printf 'wake drain: kept every row: the queue lock stayed held past %ss, so nothing was acknowledged; run the same acknowledgement again\n' \
+    "$ACK_LOCK_TIMEOUT" >&2
+  exit 1
+}
+
 if [ -n "$ACK_THROUGH" ]; then
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+  ack_lock_or_exit
 elif fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "$PRESENTATION_LOCK_TIMEOUT"; then
   :
 else
@@ -929,17 +965,9 @@ if [ -n "$ACK_THROUGH" ]; then
   else
     PRESENTED_MAX=$(presented_max_row "$MAIN_ROWS_FILE") || exit 1
   fi
-  if [ "$ACTOR" = main ]; then
-    # Preserve main's original whole-cutoff acknowledgement contract: a direct
-    # or replayed main ack still owns every unreserved row through its cutoff,
-    # so claim those again under the queue lock and none is stranded merely
-    # because it was not present during the earlier drain. A row above the
-    # cutoff arrived after presentation and was never shown to main, so it
-    # stays unowned for whichever actor presents it next; claiming it here
-    # would hand every later away-session wake back to main. A live branch
-    # grant remains excluded by claim_main_rows_locked.
-    claim_main_rows_locked "$ACK_THROUGH" || exit 1
-  fi
+  # Main's acknowledgement names only the rows its last drain claimed and
+  # presented; a row never presented is never named, and the one remover
+  # removes a named row only on its presentation record.
   if [ "$ACTOR" = branch ]; then
     # An away-posture grant can name check-kind rows - the attended
     # partition's check/decision exclusions lift under the away record
@@ -966,43 +994,49 @@ if [ -n "$ACK_THROUGH" ]; then
     echo "wake drain: inactive outcome receipt could not be recorded safely" >&2
     exit 1
   fi
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+  ack_lock_or_exit
   DRAIN_LOCK_HELD=true
-  DRAIN_TMP=$(mktemp "$STATE/.wake-queue.ack.XXXXXX") || exit 1
-  chmod 0600 "$DRAIN_TMP" || exit 1
   if [ "$ACTOR" = branch ]; then
     require_branch_eligible_rows || exit 1
-    # Delete a row only when its sequence is <= cutoff AND it is named in the
-    # extension's eligible snapshot; every other row - including one whose
-    # sequence is below cutoff but not in the snapshot - is kept untouched.
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" '
-      BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in keep) { print }
-    ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
-    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ELIGIBLE_ROWS_FILE" || {
-      echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
-      exit 1
-    }
+    ACK_ROWS_FILE=$ELIGIBLE_ROWS_FILE
   else
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$MAIN_ROWS_FILE" '
-      BEGIN { while ((getline line < seqs) > 0) owned[line]=1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in owned) { print }
-    ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
-    fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$MAIN_ROWS_FILE" || {
-      echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
-      exit 1
-    }
+    ACK_ROWS_FILE=$MAIN_ROWS_FILE
   fi
+  # The exact rows this actor may name: its own claimed (main) or granted
+  # (branch) rows at or below the cutoff. Every other row - including one
+  # below the cutoff that was never claimed or granted - is never named.
+  ACK_IDS=()
+  if [ -e "$ACK_ROWS_FILE" ] || [ -L "$ACK_ROWS_FILE" ]; then
+    while IFS= read -r ack_id; do
+      ACK_IDS+=("$ack_id")
+    done < <(awk -v cutoff="$ACK_THROUGH" '$1 ~ /^[0-9]+$/ && $1 + 0 <= cutoff + 0 { print $1 }' "$ACK_ROWS_FILE")
+  fi
+  fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ACK_ROWS_FILE" || {
+    echo "wake drain: secondmate stall receipt could not be recorded safely" >&2
+    exit 1
+  }
   HANDOFF_ACK=
+  HANDOFF_QUEUED=0
   if [ "$ACTOR" = main ] && [ -f "$STATE/.supervision-handoff-pending" ]; then
     HANDOFF_TOKEN=$(cat "$STATE/.supervision-handoff-pending") || exit 1
-    if awk -F '\t' -v key="supervision-handoff:$HANDOFF_TOKEN" '$3 == "check" && $4 == key { found=1 } END { exit !found }' "$FM_WAKE_QUEUE" \
-      && ! awk -F '\t' -v key="supervision-handoff:$HANDOFF_TOKEN" '$3 == "check" && $4 == key { found=1 } END { exit !found }' "$DRAIN_TMP"; then
-      HANDOFF_ACK=$HANDOFF_TOKEN
+    if awk -F '\t' -v key="supervision-handoff:$HANDOFF_TOKEN" '$3 == "check" && $4 == key { found=1 } END { exit !found }' "$FM_WAKE_QUEUE"; then
+      HANDOFF_QUEUED=1
     fi
   fi
-  ACK_REMOVED=$(( $(awk 'END { print NR }' "$FM_WAKE_QUEUE") - $(awk 'END { print NR }' "$DRAIN_TMP") ))
-  if [ ! -s "$DRAIN_TMP" ]; then
+  REMOVE_RC=0
+  if [ "${#ACK_IDS[@]}" -gt 0 ]; then
+    fm_wake_remove_rows_locked "$ACTOR-ack" "${ACK_IDS[@]}" || REMOVE_RC=$?
+  fi
+  if [ "$REMOVE_RC" -eq 1 ]; then
+    echo "wake drain: acknowledged wakes could not be consumed safely; nothing was removed" >&2
+    exit 1
+  fi
+  ACK_REMOVED=${FM_WAKE_REMOVED:-0}
+  if [ "$HANDOFF_QUEUED" -eq 1 ] \
+    && ! awk -F '\t' -v key="supervision-handoff:$HANDOFF_TOKEN" '$3 == "check" && $4 == key { found=1 } END { exit !found }' "$FM_WAKE_QUEUE"; then
+    HANDOFF_ACK=$HANDOFF_TOKEN
+  fi
+  if [ ! -s "$FM_WAKE_QUEUE" ]; then
     fm_recovery_marker_ack "$RECOVERY_MARKER" "$ACK_GENERATION"
     RECOVERY_ACK_STATUS=$?
     case "$RECOVERY_ACK_STATUS" in
@@ -1020,11 +1054,6 @@ if [ -n "$ACK_THROUGH" ]; then
       RECOVERY_ACK_MOVED=true
     fi
   fi
-  if ! _fm_atomic_replace "$DRAIN_TMP" "$FM_WAKE_QUEUE"; then
-    echo "wake drain: acknowledged wakes could not be consumed safely" >&2
-    exit 1
-  fi
-  DRAIN_TMP=
   if [ -n "$HANDOFF_ACK" ] && [ "$(cat "$STATE/.supervision-handoff-pending" 2>/dev/null)" = "$HANDOFF_ACK" ]; then
     rm -f "$STATE/.supervision-handoff-pending" || exit 1
   fi

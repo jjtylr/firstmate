@@ -192,6 +192,7 @@ While a signal or stale prompt is open, `fm_branch_report` accepts only the task
 A report for any other task id, `fleet` included, is refused before the store is touched.
 That way, a task remembered from an earlier wake cannot become a delivered outcome.
 A heartbeat review is not scoped by task.
+An accepted report is saved through `bin/fm-wake-grant.sh report`, whose reservation is what lets the branch's acknowledgement remove the alerts that report answers ([watcher-continuity.md](watcher-continuity.md#one-remover)).
 
 The branch's guarded commands never tell it to drain queued rows mid-handling.
 For that actor, `bin/fm-guard.sh` keeps the queued-wakes warning silent.

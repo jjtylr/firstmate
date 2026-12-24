@@ -309,7 +309,8 @@ An ordinary presentation drain bounds both its initial queue-lock acquire and it
 | Initial queue lock | One PID-naming advisory, and the whole drain is skipped before any claim or mutation. |
 | Status-presentation lock | One such advisory after raw wake presentation, and status annotations, sections, and cursors are left retriable on the next drain. |
 
-Acknowledgement invocations and every other mutation-critical queue-lock acquire retain blocking semantics, so acknowledgement atomicity is unchanged.
+An acknowledgement and task cleanup wait a bounded time for the queue lock (the one remover's wait, below); when it runs out they remove nothing and say so, and acknowledgement atomicity is unchanged.
+Every other mutation-critical queue-lock acquire retains blocking semantics.
 
 ### Guard counts for branch-held rows
 
@@ -331,8 +332,8 @@ A main drain with nothing of its own left, and a live grant still holding the qu
 ### Structurally unusable rows
 
 A row that lost the five appended fields or its numeric sequence can never be claimed, presented, or named by an `--ack-through` cutoff.
-A main drain retires such a row under the queue lock.
-It reports how many it removed, together with those rows verbatim, bounded to the first 20 and a count of the rest, because the queue was their only durable record.
+A main drain retires such a row under the queue lock, through the one remover.
+It prints those rows verbatim, bounded to the first 20 per drain with a count of the rest, records exactly the printed rows as presented to main, and then removes exactly those, because the queue was their only durable record.
 A branch drain never retires them, because a grant can only name sequences that were structurally valid when it was published.
 
 A retirement that cannot be read or written is reported and never fails the drain.
@@ -341,13 +342,13 @@ Failing the whole drain would strand the usable rows too.
 
 ### Acknowledgement cutoffs
 
-| Acknowledgement | What it deletes |
+| Acknowledgement | Rows it names to the one remover |
 | --- | --- |
-| Main `--ack-through <SEQ>` | Only claimed main rows at or below the cutoff. |
-| Branch | Only claimed branch rows at or below its cutoff. |
+| Main `--ack-through <SEQ>` | Only rows its last drain claimed, at or below the cutoff; the remover removes those main was shown. |
+| Branch | Only granted rows at or below its cutoff; the remover removes those its own saved report answers. |
 
-A main acknowledgement first claims every unreserved row at or below its cutoff, so none is stranded.
-It leaves a row above the cutoff that arrived after presentation unowned, so an away-session grant can still take it rather than handing every later wake back to main.
+A main acknowledgement never claims a row its drain did not, so a row that arrived after presentation, or a direct acknowledgement with no drain before it, is never named and never removed.
+Either acknowledgement then drops the named rows from its claim or grant, so a row the remover kept goes back to main's next drain.
 
 Every settled branch prompt releases any residual grant.
 So an omitted or failed acknowledgement leaves the durable row available to a later main drain.
@@ -358,6 +359,26 @@ Such an acknowledgement is reported as having acknowledged nothing, together wit
 The presented set is read before any re-claim, so a row that arrived after presentation is never named for unseen acknowledgement.
 
 If a branch offer loses the claim race to main, it rejects its settlement so the watcher retains the actionable close until Pi accepts its main follow-up.
+
+### One remover
+
+Every path that removes a queued row names exact rows to one function, `fm_wake_remove_rows_locked` in `bin/fm-wake-lib.sh`, whose header owns the record formats.
+Those paths are main's and the branch's acknowledgement (on both the supervision host and the Pi branch), a direct acknowledgement attempt, task cleanup (`fm_wake_queue_prune_task`, called by `bin/fm-teardown.sh`), malformed-row repair, and mail enqueue rollback (`bin/fm-mail.sh`).
+Grant release, activation and deactivation change only the grant files.
+
+Inside the queue lock the remover removes a named row only when one of two things holds, and in both the row's task must still match now:
+
+- Main's drain presented it: `state/.main-presented-evidence`, written after `WAKE_ACK_REQUIRED` prints, records the row's whole content and its task then, for the current session.
+- Its own report is saved: `bin/fm-wake-grant.sh report` reserves the granted rows the report answers in the append-only `state/.wake-reservations` (id, grant generation, each row's content and task) before the outcome store saves the report, then records it saved with the stored row's checksum; the grant generation and granted rows, and the stored outcome's sequence, task and checksum, must still match.
+
+A report on one task reserves only that task's granted rows, or every granted row when no granted row names a task, so a report saved for one alert never clears another.
+A row's task is resolved the way the branch dispatch owner resolves it, and two task records claiming one endpoint leave it unresolvable.
+
+Each step - the presentation record read, the reservation read, the outcome store read, the queue and store locks, the task check, and the rewrite of the queue - removes nothing when it blocks past its wait, fails, finds its record missing, unreadable or malformed, or finds the row, task or grant changed since it was recorded.
+The row stays queued and the remover names it on stderr with the reason.
+A row that arrives meanwhile is never named, so never touched.
+Mail rollback and task cleanup therefore leave an alert main has not seen queued for main, and a crash between a saved report and its acknowledgement can lead to an alert reported twice, never to one removed unseen.
+The new records are new files and the outcome store is unchanged, so the version before reads everything this version writes.
 
 ### Branch eligibility and check rows
 
@@ -383,7 +404,7 @@ Attended, a grant names no check row and each scan finds nothing.
 - A concurrent main turn cannot present or acknowledge an active branch grant.
 - A no-op stale acknowledgement names the current presented wake's exact command.
 - Live-holder presentation contention stays bounded and retriable.
-- Acknowledgement locking remains blocking.
+- An acknowledgement waits a bounded time for the queue lock and removes nothing when it runs out.
 
 The same suite pins the counted-equals-presentable invariant against `bin/fm-guard.sh` and `bin/fm-wake-drain.sh` together:
 
@@ -394,6 +415,8 @@ The same suite pins the counted-equals-presentable invariant against `bin/fm-gua
 Branch acknowledgement retiring the check-row receipts of exactly its granted sequences is pinned by `tests/fm-wake-queue.test.sh` for the secondmate stall receipt and by `tests/fm-inactive-reconcile.test.sh` for the inactive-outcome receipt.
 
 `tests/fm-pi-branch-extension.test.sh` pins extension-side classification, claim publication and release, and the pre-drain recheck.
+
+`tests/fm-wake-one-remover.test.sh` pins the one remover: main's acknowledgement never removes a row its drain never presented, cleanup keeps a row whose task changed, each seam above keeps its row, and a report saved for one alert does not clear the other.
 
 ## Arm-layer cycle contract
 

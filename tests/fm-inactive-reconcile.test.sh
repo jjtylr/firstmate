@@ -268,6 +268,11 @@ test_branch_ack_retires_inactive_outcome_receipt() {
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
   [ -n "$seq" ] && [ -n "$generation" ] \
     || { cat "$err"; fail "branch presentation did not require durable acknowledgement"; }
+  # The branch saves its report first: its acknowledgement removes only rows
+  # its own saved report answers (docs/watcher-continuity.md "One remover").
+  FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" FM_CONFIG_OVERRIDE="$MAIN/config" \
+    "$GRANT" report --task fleet -- --verdict routine --summary "presented the terminal outcome" >/dev/null \
+    || fail "branch report failed"
   FM_SUPERVISION_ACTOR=branch FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" \
     FM_CONFIG_OVERRIDE="$MAIN/config" "$DRAIN" --ack-through "$seq" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"

@@ -1645,6 +1645,7 @@ test_branch_actor_scoped_ack_never_swallows_a_main_owned_row() {
     || fail "main-only append failed"
   append_wake "$state" signal "task-a.status" "signal: task-a" || fail "signal append failed"
   append_wake "$state" stale "fm-window" "stale: fm-window" || fail "stale append failed"
+  printf 'window=fm-window\nproject=demo\n' > "$state/task-a.meta"
 
   # The extension's own job (fm-branch-dispatch.ts) is granting exactly the
   # two task-local rows; this test drives the bash consume contract those
@@ -1665,6 +1666,7 @@ test_branch_actor_scoped_ack_never_swallows_a_main_owned_row() {
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
   [ "$sequence" -eq 3 ] || fail "branch ack cutoff must be the max ELIGIBLE seq (3), got $sequence"
 
+  branch_report "$state" task-a || fail "branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch-scoped ack failed"
 
@@ -1722,6 +1724,8 @@ test_branch_actor_keeps_its_grant_when_ps_cannot_inspect_the_host() {
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$dir/branch.err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   [ "$sequence" = 2 ] && [ -n "$generation" ] || fail "branch drain omitted its exact acknowledgement"
+  PATH="$dir/fakebin:$PATH" FM_PROC_ROOT_OVERRIDE="$dir/no-proc" branch_report "$state" task-a \
+    || fail "branch report failed when ps was unavailable"
   PATH="$dir/fakebin:$PATH" FM_PROC_ROOT_OVERRIDE="$dir/no-proc" FM_STATE_OVERRIDE="$state" \
     FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed when ps was unavailable"
@@ -1764,6 +1768,7 @@ test_main_drain_excludes_rows_already_granted_to_branch() {
   grep -Fq "$(printf '\tsignal\ttask-a.status\t')" "$out" || fail "branch lost its granted row"
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
+  branch_report "$state" task-a || fail "branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "branch acknowledgement left its handled row queued"
@@ -1799,6 +1804,7 @@ test_branch_ack_commits_secondmate_stall_receipts() {
   sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$dir/branch.err")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "branch drain omitted its acknowledgement boundary"
+  branch_report "$state" fleet || fail "branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" \
     --ack-through "$sequence" --recovery-generation "$generation" \
     || fail "branch acknowledgement failed"
@@ -2192,6 +2198,7 @@ test_actor_filter_precedes_same_key_deduplication() {
   branch_generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/branch.err")
   FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$main_sequence" --recovery-generation "$main_generation" \
     || fail "main same-key acknowledgement failed"
+  branch_report "$state" task-a || fail "branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$branch_sequence" --recovery-generation "$branch_generation" \
     || fail "branch same-key acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "same-key actor rows remained stranded"
@@ -2259,6 +2266,7 @@ test_branch_repeat_ack_after_consumed_grant_names_the_consumed_grant() {
     || fail "branch drain failed: $(cat "$dir/drain.err")"
   seq=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/drain.err")
   gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/drain.err")
+  branch_report "$state" task-a || fail "branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$seq" --recovery-generation "$gen" \
     || fail "first branch acknowledgement failed"
   if FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$seq" --recovery-generation "$gen" \
@@ -2654,6 +2662,7 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
     || fail "first branch drain failed: $(cat "$dir/first.err")"
   first_seq=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/first.err")
   first_gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/first.err")
+  branch_report "$state" task-a || fail "first branch report failed"
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$first_seq" --recovery-generation "$first_gen" \
     || fail "first branch acknowledgement failed"
   FM_STATE_OVERRIDE="$state" "$GRANT" release branch-stale || fail "first grant release failed"
@@ -2666,6 +2675,7 @@ test_branch_stale_ack_that_consumes_nothing_names_its_granted_wake() {
   second_seq=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation .*/\1/p' "$dir/second.err")
   second_gen=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/second.err")
   [ "$second_seq" -eq 2 ] || fail "second branch drain did not present the granted stale row: $(cat "$dir/second.out")"
+  branch_report "$state" fleet || fail "second branch report failed"
 
   # The refused-ack loop's first step: the PREVIOUS wake's command.
   FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" --ack-through "$first_seq" --recovery-generation "$first_gen" \
@@ -3494,6 +3504,8 @@ test_wake_queue_prune_task_parked_gate() {
   dir=$(make_case prune-parked-gate); state="$dir/state"
   append_wake "$state" check 'parked-gate-task-a-01RUN-ci-abc' 'check: ask-user gate parked: task=task-a run=01RUN step=ci'
   append_wake "$state" check 'parked-gate-task-b-01RUN-ci-abc' 'check: ask-user gate parked: task=task-b run=01RUN step=ci'
+  # Cleanup removes only rows main was shown (docs/watcher-continuity.md "One remover").
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > /dev/null 2>&1 || fail "presenting drain failed"
   FM_STATE_OVERRIDE="$state" bash -c '. "$0/bin/fm-wake-lib.sh"; fm_wake_queue_prune_task "$1" task-a' "$ROOT" "$state" \
     || fail "parked-gate prune failed"
   keys=$(awk -F '\t' '$3 == "check" { print $4 }' "$state/.wake-queue")
@@ -3509,6 +3521,8 @@ test_wake_queue_prune_task_parked_gate_prefix() {
   dir=$(make_case prune-parked-gate-prefix); state="$dir/state"
   append_wake "$state" check 'parked-gate-foo-01RUN-ci-abc' 'check: ask-user gate parked: task=foo run=01RUN step=ci'
   append_wake "$state" check 'parked-gate-foo-bar-01RUN-ci-abc' 'check: ask-user gate parked: task=foo-bar run=01RUN step=ci'
+  # Cleanup removes only rows main was shown (docs/watcher-continuity.md "One remover").
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > /dev/null 2>&1 || fail "presenting drain failed"
   FM_STATE_OVERRIDE="$state" bash -c '. "$0/bin/fm-wake-lib.sh"; fm_wake_queue_prune_task "$1" foo' "$ROOT" "$state" \
     || fail "prefix-related parked-gate prune failed"
   keys=$(awk -F '\t' '$3 == "check" { print $4 }' "$state/.wake-queue")
@@ -3530,19 +3544,24 @@ test_wake_queue_prune_task() {
   append_wake "$state" stale "test:window-b" "stale: test:window-b"
   append_wake "$state" signal "task-b.status" "signal: $state/task-b.status"
   append_wake "$state" check "$state/task-b.check.sh" "check: $state/task-b.check.sh: merged: https://example.test/pr/2"
+  # Cleanup removes only rows main was shown (docs/watcher-continuity.md "One remover").
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > /dev/null 2>&1 || fail "presenting drain failed"
+  # A task-a row main has not been shown stays queued for main.
+  append_wake "$state" signal "task-a.status" "signal: $state/task-a.status late"
 
   FM_STATE_OVERRIDE="$state" bash -c '. "$0/bin/fm-wake-lib.sh"; fm_wake_queue_prune_task "$1" "$2" "$3"' "$ROOT" "$state" "task-a" "test:window-a" \
     || fail "fm_wake_queue_prune_task returned non-zero"
 
   grep -F 'test:window-a' "$queue" >/dev/null && fail "prune left stale wake for task-a"
-  grep -F 'task-a.status' "$queue" >/dev/null && fail "prune left status wake for task-a"
+  awk -F '\t' -v p="signal: $state/task-a.status" '$5 == p { f = 1 } END { exit !f }' "$queue" && fail "prune left status wake for task-a"
+  grep -F "signal: $state/task-a.status late" "$queue" >/dev/null || fail "prune removed a task-a row main was never shown"
   grep -F 'task-a.turn-ended' "$queue" >/dev/null && fail "prune left turn-ended wake for task-a"
   grep -F 'task-a.check.sh' "$queue" >/dev/null && fail "prune left check wake for task-a"
   grep -F 'test:window-b' "$queue" >/dev/null || fail "prune removed stale wake for task-b"
   grep -F 'task-b.status' "$queue" >/dev/null || fail "prune removed status wake for task-b"
   grep -F 'task-b.check.sh' "$queue" >/dev/null || fail "prune removed check wake for task-b"
 
-  pass "fm_wake_queue_prune_task: prunes wakes for target task without touching other tasks"
+  pass "fm_wake_queue_prune_task: prunes the wakes main was shown for the target task, keeping other tasks' and unshown rows"
 }
 
 # Scratch a drain minted under the queue lock and never removed was left by a

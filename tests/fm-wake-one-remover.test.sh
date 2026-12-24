@@ -432,7 +432,9 @@ test_store_missing_or_unreadable_removes_nothing() {
   ack_as "$STATE" branch "$SEQ" "$GEN" "$DIR/ack.err"
   queued "$STATE" 1 || fail "a branch acknowledgement removed a row whose saved report is missing from the store"
   refused "$DIR/ack.err" "missing store"
-  mv "$DIR/store.saved" "$STATE/branch-outcomes.jsonl"
+  # A kept row leaves the branch's grant for main, so the unreadable case
+  # needs a fresh turn of its own.
+  reservation_case store-unreadable
   printf 'x\n' > "$DIR/probe" && chmod 000 "$DIR/probe"
   if ! cat "$DIR/probe" >/dev/null 2>&1; then
     chmod 000 "$STATE/branch-outcomes.jsonl"

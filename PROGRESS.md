@@ -31,8 +31,8 @@ Evidence the remover accepts, checked inside the one lock for each row:
 - **Main was shown it.** Main's drain writes `state/.main-presented-evidence` after it prints `WAKE_ACK_REQUIRED`: a version line, the session stamp, then one line per presented row holding the row's task at that moment and the whole row.
   The record counts only while its session stamp matches the current session, the row in the queue is byte for byte the recorded row, and the row's task now is the recorded task.
 - **Its own report is saved.** A branch report goes through `fm-wake-grant.sh report`, which writes an append-only reservation to `state/.wake-reservations` before the outcome is saved: the reservation id, the grant generation, the reported task, and each reserved row's task and whole content.
-  The outcome is saved with the tag `[report=<id>]` in its wake text, and a `saved <id> <outcome seq>` line follows.
-  The record counts only when the reservation is complete and saved, the outcome store holds a row at that sequence with the reserved task and that tag, the grant generation and granted rows still match, the row is byte for byte the reserved row, and its task now is the reserved task.
+  The outcome is saved unchanged, read back, and a `saved <id> <outcome seq> <checksum of the stored row>` line follows.
+  The record counts only when the reservation is complete and saved, the outcome store holds a row at that sequence with the reserved task and that checksum, the grant generation and granted rows still match, the row is byte for byte the reserved row, and its task now is the reserved task.
 
 Decisions and reasons:
 
@@ -42,11 +42,13 @@ Decisions and reasons:
   So a report saved for one task never clears another task's alert.
 - The reservation is written, the lock released, the outcome saved, then the saved line written under the lock again, so the queue lock is never held while waiting on the outcome store's lock.
 - Rows folded into one presented line by the drain's duplicate collapse count as presented, as they do today: the drain shows the newest of identical rows.
+- A row an acknowledgement names but the remover keeps leaves the claim or grant anyway, so it goes back to main's next drain rather than waiting on the branch.
 - Malformed-row repair keeps working through the remover: main's drain prints each unusable row, records it as presented, then removes exactly those rows.
 - Mail enqueue rollback now goes through the remover, which refuses a row nobody was shown, so the row stays queued and is delivered; the mail journal already treats that as the safe outcome.
 - Task cleanup removes only rows the remover accepts; an alert for a torn-down task that main has not yet seen stays queued until main sees it.
 - Every refusal names the row and the reason on stderr, and a new row that arrives meanwhile is never named, so never touched.
-- New records are new files plus a tag inside existing wake text, so the version before reads everything this version writes.
+- New records are new files and the outcome store is unchanged, so the version before reads everything this version writes.
+  A first build put a `[report=<id>]` tag in the stored wake text; it was dropped because it changed what main sees and what the store holds.
 
 Test: `tests/fm-wake-one-remover.test.sh` - (a) `test_main_ack_never_removes_a_row_its_drain_never_presented`, (b) `test_cleanup_keeps_a_row_whose_task_changed`, one test per seam variant, and `test_report_for_one_alert_never_clears_the_other`.
 
