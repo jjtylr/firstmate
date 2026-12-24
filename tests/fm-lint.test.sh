@@ -439,6 +439,11 @@ fm_lint_bounds_supported() {
 # own error and exiting with GHC's heap-exhaustion status 251, as ShellCheck
 # does when its runtime is refused memory; an allocation that succeeds falls
 # through like any other root.
+# A *grower* root records its pid and a tracked child the same way, then grows
+# by 8 MiB steps to FM_TEST_GROW_MIB (default 400), holds that for a second
+# so a sampling watchdog sees the peak, and exits cleanly; an
+# *unreadable* root runs the set-user-ID /usr/bin/top beside itself for
+# FM_TEST_BLOCK_SECS samples, a process whose footprint it may not read.
 # Anything else records its path on FM_TEST_STUB_LOG and exits cleanly.
 fm_lint_stub_reactive_shellcheck() {
   local fakebin=$1
@@ -449,9 +454,10 @@ if [ "${1:-}" = "--version" ]; then
   exit 0
 fi
 target=${!#}
-case "$target" in
+# Match the file name only: a temporary folder's name must not pick the case.
+case "${target##*/}" in
   *blocker*)
-    sleep "${FM_TEST_BLOCK_SECS:-300}" &
+    sleep "${FM_TEST_BLOCK_SECS:-300}" >/dev/null 2>&1 &
     printf '%s\n' "$!" > "${FM_TEST_CHILD_PID:-/dev/null}"
     printf '%s\n' "$$" > "${FM_TEST_STUB_PID:-/dev/null}"
     exec sleep "${FM_TEST_BLOCK_SECS:-300}"
@@ -467,6 +473,20 @@ case "$target" in
       esac
       exit "$alloc_rc"
     fi
+    ;;
+  *grower*)
+    sleep 300 >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "${FM_TEST_CHILD_PID:-/dev/null}"
+    printf '%s\n' "$$" > "${FM_TEST_STUB_PID:-/dev/null}"
+    exec perl -e 'my @k; for (1..$ARGV[0]) { push @k, "x" x 8388608; select undef, undef, undef, 0.02 } sleep 1; exit 0' \
+      "$(( ${FM_TEST_GROW_MIB:-400} / 8 ))"
+    ;;
+  *unreadable*)
+    # A set-user-ID program in the group: its footprint is not ours to read.
+    /usr/bin/top -l "${FM_TEST_BLOCK_SECS:-5}" -s 1 >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "${FM_TEST_CHILD_PID:-/dev/null}"
+    printf '%s\n' "$$" > "${FM_TEST_STUB_PID:-/dev/null}"
+    wait
     ;;
   *oom-exit1*)
     printf 'shellcheck: malloc: resource exhausted (out of memory)\n' >&2
@@ -1859,7 +1879,7 @@ test_root_deadline_names_the_root_and_reaps_the_tree() {
   printf '#!/usr/bin/env bash\nexit 0\n' > "$blocker"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$ok"
 
-  sleep 300 &
+  sleep 300 >/dev/null 2>&1 &
   sentinel_pid=$!
   rc=0
   out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
@@ -1929,7 +1949,7 @@ test_root_memory_limit_reports_a_named_death() {
 
   # The hoarder stub allocates 512 MiB; under a 256 MiB address-space limit
   # the allocator is refused and the run must name the root, not survive.
-  sleep 300 &
+  sleep 300 >/dev/null 2>&1 &
   sentinel_pid=$!
   rc=0
   out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
@@ -2005,7 +2025,8 @@ SH
     awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ && $9 == 0 && $10 == "memory-fallback" { found=1 } END { exit !found }' \
       "$tmp/pass.$mode.roots.tsv" || fail "the clean fallback was not recorded distinctly"
     rss_kib=$(awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ { print $11 }' "$tmp/pass.$mode.roots.tsv")
-    if [ "$mode" -eq 1 ]; then
+    # macOS bounds every root by default, flag or not.
+    if [ "$mode" -eq 1 ] || [ "$(uname -s)" = Darwin ]; then
       assert_grep $'meta\tbounds_enforced\t1' "$tmp/pass.$mode.roots.tsv" \
         "the bounded fallback did not enforce bounds"
       case "$rss_kib" in ''|*[!0-9]*) fail "the fallback attempts lost per-root RSS reporting: $rss_kib" ;; esac
@@ -2229,7 +2250,22 @@ test_require_bounds_refuses_when_enforcement_is_missing() {
   [ ! -s "$stub_log" ] \
     || fail "a watchdog-refused run still invoked ShellCheck"
 
-  if ( ulimit -v 65536 ) 2>/dev/null; then
+  if [ "$(uname -s)" = Darwin ]; then
+    # macOS needs no flag to refuse: a copy without its watchdog library
+    # refuses an ordinary run too, rather than lint uncapped.
+    : > "$stub_log"
+    rc=0
+    out=$(PATH="$fakebin:$PATH" "$lone_dir/fm-lint.sh" "$fixture" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] || fail "a watchdog-less macOS run without the flag exited $rc, expected 2"
+    assert_contains "$out" "refusing to lint uncapped" "the macOS refusal did not explain itself"
+    [ ! -s "$stub_log" ] || fail "a watchdog-refused macOS run still invoked ShellCheck"
+    # The footprint limit needs no ulimit -v, so a required-bounds run proceeds.
+    rc=0
+    out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=1 \
+      "$LINT" "$fixture" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] || fail "a footprint-bounded macOS run was refused"$'\n'"$out"
+    [ -s "$stub_log" ] || fail "a footprint-bounded macOS run never invoked ShellCheck"
+  elif ( ulimit -v 65536 ) 2>/dev/null; then
     # The host accepts the memory limit, so a required-bounds run proceeds and
     # still lints the root.
     rc=0
@@ -2238,8 +2274,8 @@ test_require_bounds_refuses_when_enforcement_is_missing() {
     [ "$rc" -eq 0 ] || fail "an enforceable bounded run was refused"$'\n'"$out"
     [ -s "$stub_log" ] || fail "an enforceable bounded run never invoked ShellCheck"
   else
-    # The host rejects the address-space limit outright (macOS), so the run
-    # must refuse by name rather than lint uncapped.
+    # The host rejects the address-space limit outright, so the run must
+    # refuse by name rather than lint uncapped.
     rc=0
     out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=1 \
       "$LINT" "$fixture" 2>&1) || rc=$?
@@ -2360,14 +2396,24 @@ test_roots_sidecar_records_per_root_lifecycle() {
   [ -f "$roots_log" ] || fail "the run wrote no per-root sidecar beside telemetry"
   grep -q $'^format\tfm-lint-roots-v1$' "$roots_log" \
     || fail "the sidecar is missing its format header"
-  grep -q $'^meta\tbounds_enforced\t0$' "$roots_log" \
-    || fail "the sidecar did not record the unenforced bounds state"
-  grep -q $'^meta\ttiming_mechanism\tnone$' "$roots_log" \
-    || fail "the sidecar did not record the timing mechanism"
-  grep -q $'^meta\troot_deadline_seconds\tunbounded$' "$roots_log" \
-    || fail "the sidecar did not record the unbounded deadline state"
-  grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$roots_log" \
-    || fail "the sidecar did not record the unbounded memory state"
+  if [ "$(uname -s)" = Darwin ]; then
+    # macOS bounds every root by default with a footprint limit.
+    grep -q $'^meta\tbounds_enforced\t1$' "$roots_log" \
+      || fail "the sidecar did not record the default macOS bounds"
+    grep -q $'^meta\ttiming_mechanism\tperl$' "$roots_log" \
+      || fail "the sidecar did not record the timing mechanism"
+    grep -q $'^meta\troot_memory_limit_kind\tfootprint$' "$roots_log" \
+      || fail "the sidecar did not record the footprint memory limit"
+  else
+    grep -q $'^meta\tbounds_enforced\t0$' "$roots_log" \
+      || fail "the sidecar did not record the unenforced bounds state"
+    grep -q $'^meta\ttiming_mechanism\tnone$' "$roots_log" \
+      || fail "the sidecar did not record the timing mechanism"
+    grep -q $'^meta\troot_deadline_seconds\tunbounded$' "$roots_log" \
+      || fail "the sidecar did not record the unbounded deadline state"
+    grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$roots_log" \
+      || fail "the sidecar did not record the unbounded memory state"
+  fi
   grep -q $'^meta\troots_completed\t3$' "$roots_log" \
     || fail "the sidecar did not count three completed roots"
   [ "$(grep -c '^begin' "$roots_log")" -eq 3 ] \
@@ -2445,6 +2491,136 @@ SH
   pass "seeded dispatcher, adapter, production-owner, and test-local diagnostics preserve parity"
 }
 
+# fm_lint_macos_limit_case <name> <stub-root> <expected-reason> <expected-text> <env...>:
+# lint a clean root beside one <stub-root> root on macOS with no flag, then
+# prove the limit ended that root by name as not checked, failed the run,
+# took its whole process group, spared a sentinel, and left the clean root's
+# own result. Small limits keep it quick and light.
+fm_lint_macos_limit_case() {
+  local name=$1 kind=$2 want_reason=$3 want_text=$4
+  shift 4
+  local tmp fakebin stub_log roots_log out rc root ok sentinel_pid pid i reason problem=
+  tmp=$(fm_test_tmproot "fm-lint-macos-$name")
+  fakebin=$(fm_fakebin "$tmp")
+  fm_lint_stub_reactive_shellcheck "$fakebin"
+  stub_log="$tmp/stub.log"
+  roots_log="$tmp/lint.roots.tsv"
+  root="$tmp/$kind.sh"
+  ok="$tmp/ok.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$root"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$ok"
+  sleep 300 >/dev/null 2>&1 &
+  sentinel_pid=$!
+  rc=0
+  out=$(env PATH="$fakebin:$PATH" FM_LINT_JOBS=2 "$@" \
+    FM_TEST_STUB_LOG="$stub_log" FM_TEST_CHILD_PID="$tmp/child.pid" FM_TEST_STUB_PID="$tmp/stub.pid" \
+    "$LINT" --telemetry "$tmp/lint.tsv" "$ok" "$root" 2>&1) || rc=$?
+  reason=$(awk -F '\t' -v root="/$kind.sh" '$1 == "end" && substr($3, length($3) - length(root) + 1) == root { r = $10 } END { print r }' "$roots_log" 2>/dev/null)
+  if [ "$rc" -eq 0 ]; then
+    problem="a root ended by its limit counted as passed"
+  elif [[ "$out" != *"$kind.sh not checked: $want_text"* ]]; then
+    problem="the output did not name the root, its limit, and 'not checked'"
+  elif [[ "$out" != *"not checked, never counted as passed:"* ]]; then
+    problem="the closing list of unchecked files is missing"
+  elif [ "$reason" != "$want_reason" ]; then
+    problem="the root was recorded as '$reason', expected $want_reason"
+  elif ! awk -F '\t' '$1 == "end" && $3 ~ /ok\.sh$/ && $10 == "ok" { found=1 } END { exit !found }' "$roots_log"; then
+    problem="the ordinary root beside it lost its result"
+  elif ! grep -q 'ok\.sh$' "$stub_log" 2>/dev/null; then
+    problem="the ordinary root was never linted"
+  fi
+  # Every process the case started is checked and then stopped, pass or fail,
+  # so a failure cannot leave one behind.
+  for pid in "$(cat "$tmp/stub.pid" 2>/dev/null)" "$(cat "$tmp/child.pid" 2>/dev/null)"; do
+    if [ -z "$pid" ]; then
+      [ -n "$problem" ] || problem="the stand-in ShellCheck never recorded its process ids"
+      continue
+    fi
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+      [ -n "$problem" ] || problem="a process of the ended root outlived its limit"
+    fi
+  done
+  if ! kill -0 "$sentinel_pid" 2>/dev/null; then
+    [ -n "$problem" ] || problem="the limit took an unrelated sentinel process"
+  fi
+  kill -KILL "$sentinel_pid" 2>/dev/null || true
+  wait "$sentinel_pid" 2>/dev/null || true
+  [ -z "$problem" ] || fail "$name: $problem"$'\n'"$out"
+}
+
+test_macos_memory_footprint_limit_ends_a_growing_root() {
+  if [ "$(uname -s)" != Darwin ]; then
+    pass "SKIP (not macOS): default footprint limit check"
+    return
+  fi
+  # The stand-in grows to 400 MiB of highly compressible memory, which
+  # resident size under-reports; its footprint passes the 96 MiB limit.
+  fm_lint_macos_limit_case footprint grower memory-limit \
+    "ended at its memory limit of 98304 KiB of footprint (FM_LINT_ROOT_MEMORY_KIB); ended at a reading of " \
+    FM_LINT_ROOT_MEMORY_KIB=98304 FM_LINT_ROOT_SECONDS=60 FM_TEST_GROW_MIB=400
+  pass "on macOS with no flag, a root past its footprint limit is ended by name and not checked"
+}
+
+# The run's budget is counted across roots: side by side each root gets an
+# equal share, and a root that passes its share is not failed but runs again
+# alone with the whole budget, where it finishes and keeps its own result.
+test_macos_memory_budget_runs_a_large_root_alone() {
+  if [ "$(uname -s)" != Darwin ]; then
+    pass "SKIP (not macOS): shared memory budget check"
+    return
+  fi
+  local tmp fakebin roots_log out rc grower ok
+  tmp=$(fm_test_tmproot fm-lint-macos-budget)
+  fakebin=$(fm_fakebin "$tmp")
+  fm_lint_stub_reactive_shellcheck "$fakebin"
+  roots_log="$tmp/lint.roots.tsv"
+  grower="$tmp/grower.sh"
+  ok="$tmp/ok.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$grower"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$ok"
+  # 160 MiB passes a 128 MiB share of a 256 MiB budget, and fits the budget.
+  rc=0
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=2 FM_LINT_ROOT_MEMORY_KIB=262144 \
+    FM_LINT_ROOT_SECONDS=60 FM_TEST_GROW_MIB=160 FM_TEST_STUB_LOG="$tmp/stub.log" \
+    FM_TEST_CHILD_PID="$tmp/child.pid" \
+    "$LINT" --telemetry "$tmp/lint.tsv" "$ok" "$grower" 2>&1) || rc=$?
+  # The stand-in's tracked child outlives a clean exit by design; stop it now.
+  [ ! -s "$tmp/child.pid" ] || kill -KILL "$(cat "$tmp/child.pid")" 2>/dev/null || true
+  [ "$rc" -eq 0 ] || fail "a root that fits the budget alone failed the run"$'\n'"$out"
+  assert_contains "$out" "grower.sh passed its 131072 KiB share of the memory budget beside another file; ran it again alone" \
+    "the output did not say the root ran again alone"
+  assert_not_contains "$out" "not checked" "a root that finished alone was reported as not checked"
+  awk -F '\t' '$1 == "end" && $3 ~ /grower\.sh$/ && $10 == "shared-limit" { found=1 } END { exit !found }' "$roots_log" \
+    || fail "the shared attempt was not recorded"
+  awk -F '\t' '$1 == "end" && $3 ~ /grower\.sh$/ && $4 == 2 && $10 == "ok" { found=1 } END { exit !found }' "$roots_log" \
+    || fail "the alone attempt did not finish ok"$'\n'"$(cat "$roots_log")"
+  pass "on macOS a root past its share of the run budget runs again alone and keeps its result"
+}
+
+test_macos_deadline_ends_a_slow_root() {
+  if [ "$(uname -s)" != Darwin ]; then
+    pass "SKIP (not macOS): default deadline check"
+    return
+  fi
+  fm_lint_macos_limit_case deadline blocker timeout "ended at its 2s deadline" \
+    FM_LINT_ROOT_SECONDS=2 FM_LINT_ROOT_GRACE=1 FM_TEST_BLOCK_SECS=20
+  pass "on macOS with no flag, a root past its deadline is ended by name and not checked"
+}
+
+test_macos_unreadable_footprint_is_not_linted_unbounded() {
+  if [ "$(uname -s)" != Darwin ] || [ ! -u /usr/bin/top ]; then
+    pass "SKIP (no set-user-ID /usr/bin/top on macOS): unreadable footprint check"
+    return
+  fi
+  fm_lint_macos_limit_case unreadable unreadable memory-unreadable \
+    "its memory footprint could not be read" \
+    FM_LINT_ROOT_SECONDS=60 FM_TEST_BLOCK_SECS=8
+  pass "on macOS a root whose footprint cannot be read is ended and not checked, never linted unbounded"
+}
+
 test_now_ms_accepts_any_decimal_separator
 test_help_reports_the_complete_interface
 test_list_files_reports_the_shell_inventory
@@ -2481,6 +2657,10 @@ test_pinned_shellcheck_memory_limit
 test_sidecar_result_exit_reflects_final_status
 test_roots_sidecar_records_per_root_lifecycle
 test_seeded_module_boundary_parity
+test_macos_memory_footprint_limit_ends_a_growing_root
+test_macos_memory_budget_runs_a_large_root_alone
+test_macos_deadline_ends_a_slow_root
+test_macos_unreadable_footprint_is_not_linted_unbounded
 test_changed_mode_lints_only_the_changed_file
 test_ci_forces_full_lint_even_with_empty_diff
 test_main_branch_forces_full_lint
