@@ -425,7 +425,7 @@ outcome_word() {  # <step output> <id>
 }
 
 reason="Bridge Hold: the captain held $spec from the Bridge${extra:+ - $extra}"
-ids=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; exit 1; }
+spec_items=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; exit 1; }
 
 case "$verb:$mode" in
   hold:auto)
@@ -433,8 +433,8 @@ case "$verb:$mode" in
       record_applied "auto-hold $occ duplicate" || exit 1
       exit 0
     fi
-    if [ -z "$ids" ]; then
-      ids=$(new_item_for_spec) || exit 1
+    if [ -z "$spec_items" ]; then
+      spec_items=$(new_item_for_spec) || exit 1
     fi
     outcome=
     while IFS= read -r id; do
@@ -447,7 +447,7 @@ case "$verb:$mode" in
         *) echo "fm-bridge-hold-note: could not hold $id for the release check" >&2; exit 1 ;;
       esac
       outcome="$outcome,$(outcome_word "$out" "$id")"
-    done <<< "$ids"
+    done <<< "$spec_items"
     record_occurrence held || exit 1
     record_applied "auto-hold $occ ${outcome#,}" || exit 1
     ;;
@@ -465,12 +465,12 @@ case "$verb:$mode" in
         *) echo "fm-bridge-hold-note: could not lift the release check's hold on $id" >&2; exit 1 ;;
       esac
       outcome="$outcome,$(outcome_word "$out" "$id")"
-    done <<< "$ids"
+    done <<< "$spec_items"
     [ -n "$outcome" ] || outcome=,none
     record_applied "if-only $occ ${outcome#,}" || exit 1
     ;;
   hold:plain)
-    id=$(printf '%s\n' "$ids" | sed -n 1p)
+    id=$(printf '%s\n' "$spec_items" | sed -n 1p)
     if [ -z "$id" ]; then
       id=$(new_item_for_spec) || exit 1
     fi
@@ -498,7 +498,7 @@ case "$verb:$mode" in
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
       drop_stop_marker "$id"
       released=1
-    done <<< "$ids"
+    done <<< "$spec_items"
     if [ "$released" -eq 0 ]; then
       fm_wake_append check "bridge-hold:$spec:$(date +%s)" \
         "check: bridge-hold - the Bridge asked to resume $spec, but no held work-list item names that spec; nothing changed" \
