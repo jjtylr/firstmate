@@ -6035,9 +6035,14 @@ spawn_bridge_launch() {
 # Review-request admission (bin/fm-review-request.sh owns the rules), the last
 # step before the endpoint: a fresh reviewer whose brief names "Review
 # request:" or a pull request in "Review of:" is admitted and its launch
-# receipt written, and the head read last goes into the launch brief.
+# receipt written, and the head read last goes into the launch brief. The route
+# file, in this home or in the main home a mate is bound to, is looked for
+# first: with none, those lines are plain text and nothing here runs.
 SPAWN_RR=
-if [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+SPAWN_RR_MAIN=$(sed -n 's/^parent_home=//p' "$FM_HOME/.fm-secondmate-parent" 2>/dev/null | head -n 1)
+SPAWN_RR_ROUTE=$CONFIG/review-route
+[ -e "$SPAWN_RR_ROUTE" ] || [ -L "$SPAWN_RR_ROUTE" ] || SPAWN_RR_ROUTE=${SPAWN_RR_MAIN:+$SPAWN_RR_MAIN/config/review-route}
+if { [ -e "$SPAWN_RR_ROUTE" ] || [ -L "$SPAWN_RR_ROUTE" ]; } && [ "$RELAUNCH" -eq 0 ] && [ -z "$BUILDER_PROBE" ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
   SPAWN_RR_KEY=$(sed -n 's/^Review request:[[:space:]]*//p' "${SOURCE_BRIEF:-$BRIEF}" | tr -s ' \t\r\n' ' ' | sed 's/ $//')
   if [ -n "$SPAWN_RR_KEY" ] || [ -n "${REVIEW_OF:-}" ]; then
     SPAWN_RR=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \

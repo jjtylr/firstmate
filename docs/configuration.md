@@ -1691,6 +1691,7 @@ Each notice is saved as owed before it is sent and marked told only when the sen
 The reviewing mate claims a request with `bin/fm-review-request.sh claim <key> <job>` in its own home and puts both `Review request: <key>` and `Review of: <pull request>` in that job's brief.
 `bin/fm-spawn.sh`, as its last step before the endpoint, admits the start only for the job that holds the claim, writes a launch receipt that cleanup keeps, reads the pull request's head once more, and refuses the start unless it is still the request's commit; that head goes into the launch brief as `Review head:`.
 A reviewer brief with only `Review of: <pull request>` in a routed repository leaves a launch receipt with the head it read, is adopted as the request's reviewer when the open request on the live head can be claimed, and is refused while another reviewer holds that head or the match is unclear; with no route for the repository it is an ordinary start that writes nothing.
+With no route file in the main home, both lines are plain text and every start is ordinary.
 Both mates get the same view of each request in their inboxes as it moves through requested, picked up, waiting for capacity, reviewer started, changes needed and marked, and `show <key>` prints it, with a verdict and its link only from the review mark read on the live head at that moment.
 A reviewer whose start left no record holds every start for that request until the reviewing mate checks its terminal and runs `repair <key> --release --endpoint-gone`; nothing is released on time alone.
 

@@ -332,19 +332,18 @@ rr_start_refused() {
   assert_equals 0 "$(rr_starts "$2")" "$3: no reviewer started"
 }
 
-# Seam "the earlier build's test that required the opposite": with the route
-# file removed, a start naming a claimed request is refused (that test
-# asserted it succeeds).
-test_route_removed_keyed_start_refused() {
+# With no route file in the main home, a "Review request:" line is plain text:
+# without this, a brief that only uses those words never starts its reviewer.
+test_no_route_file_starts_the_reviewer() {
   local key
-  rr_replay_world route-removed
+  rr_replay_world no-route
+  rm -f "$MAIN/config/review-route"
+  rr_spawned words "please look at the settings page" "" "no route: a line in ordinary words"
   rr_task t1 7 "$H1"
   key=$(rr_test_key 7 "$H1")
-  rr_scan
-  rr_rev claim "$key" j1 >/dev/null 2>&1 || true  # a version without claims still reaches the start
-  rm -f "$MAIN/config/review-route"
-  rr_start_refused j1 "$key" "route removed" "the route file read missing"
-  pass "route removed: a start naming a claimed request is refused"
+  rr_spawned keyed "$key" "$URL7" "no route: a line that looks like a request"
+  [ ! -e "$REV/state/review-launches" ] && [ ! -e "$REV/state/review-claims" ] || fail "no route: a start left a receipt or a claim"
+  pass "no route file: a brief with a Review request line starts its reviewer and records nothing"
 }
 
 # Hard limit: no start for a repository the route file does not name.
@@ -628,7 +627,7 @@ else
   fm_test_run \
     test_replay_row_1 test_replay_row_2 test_replay_row_3 test_replay_row_4 \
     test_replay_row_5 test_replay_row_6 test_replay_row_7 test_replay_row_8 \
-    test_route_removed_keyed_start_refused test_limit_unrouted_repo_refused test_limit_not_current_head_refused \
+    test_no_route_file_starts_the_reviewer test_limit_unrouted_repo_refused test_limit_not_current_head_refused \
     test_report_figures test_disable_keeps_requests test_rollback_reads_records \
     test_replay_seam_head test_replay_seam_guard test_replay_unclaimed_keyed_refused test_replay_shared_view
 fi
