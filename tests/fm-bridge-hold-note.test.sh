@@ -217,7 +217,8 @@ if [ -n "$ctl" ] && [ -f "$ctl/release" ]; then
   read -r rverb rid < "$ctl/release"
   if [ "$verb" = "$rverb" ]; then
     rm -f "$ctl/release"
-    ( "$ctl/release.sh" "$rid" > "$ctl/release.out" 2>&1; echo "$?" > "$ctl/release.rc" ) &
+    # Detached from this call's output, which the step may be reading to its end.
+    ( "$ctl/release.sh" "$rid" > "$ctl/release.out" 2>&1; echo "$?" > "$ctl/release.rc" ) </dev/null >/dev/null 2>&1 &
     sleep 2
     [ ! -f "$ctl/release.rc" ] || : > "$ctl/release.overlapped"
   fi

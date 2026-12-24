@@ -40,11 +40,35 @@
 # A move id already recorded changes nothing, except a park or unpark still
 # `received`, which was interrupted and is finished by the redelivered note.
 #
+# A release check (ripplez #1248) may hold a spec; nothing automatic lifts it:
+#   hold <owner>/<repo>#<N> auto <occurrence> <reason>
+#   resume <owner>/<repo>#<N> if-only <occurrence>
+# Both are taken only from a note signed `bridge` with a numeric message id, and
+# only when the whole message is that one line: <occurrence> is 1-64 of
+# A-Z a-z 0-9 . _ : -, <reason> 1-200 characters with no control character. A
+# Hold whose first word after the spec is `auto`, or that has `auto` opening a
+# later line, and a Resume with any line after the first or any word after the
+# spec but a valid `if-only <occurrence>`, are refused (exit 1), never read as
+# plain. The automatic Hold holds each free item for the spec, creating one as a
+# plain Hold does, through bin/fm-captain-hold.sh check-hold, and leaves an item
+# held by anyone exactly as it is; the lead's `if-only` Resume lifts each item
+# whose sole hold is that occurrence through check-release, and leaves any other
+# hold in place. Occurrences are recorded in state/bridge-hold-applied/occurrences
+# (`<occurrence> <spec> held|lifted`): an automatic Hold whose occurrence is
+# there changes nothing, and the lead's Resume records `lifted` before it lifts,
+# so a delayed copy never re-holds. A plain Hold uses `hold --beside-check`: a
+# free item is held as before, an item held only by a release check gets the
+# captain's own mark beside the check's, and any other hold is left as it is;
+# Park uses `hold --if-free`. Hold and resume notes are handled one at a time
+# per home (state/.bridge-holds.lock).
+#
 # Each Bridge message id is applied once: applied ids are recorded in
-# state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines), and a note
-# whose id is already there, or older than a later note already applied for the
-# same spec, is acknowledged and changes nothing, so a redelivered Hold after a
-# later Resume cannot re-hold. A hold on a spec whose task has a running worker
+# state/bridge-hold-applied/ids (`<message id> <spec> <verb>` lines; the two
+# automatic forms add the occurrence and the outcome, with `auto-hold` or
+# `if-only` as the verb), and a note whose id is already there, or a plain note
+# older than a later plain note already applied for the same spec, is
+# acknowledged and changes nothing, so a redelivered Hold after a later Resume
+# cannot re-hold. A hold on a spec whose task has a running worker
 # also leaves state/<id>.hold-stop, which the session-runner pass (bin/fm-session-runner-lib.sh)
 # turns into `bin/fm-control.sh <id> exit` once the worker's turn has ended; a
 # resume drops it. Every applied note rewrites state/holds.json (bin/fm-holds-refresh.sh).
@@ -75,17 +99,57 @@ message=$(printf '%s' "$text" | jq -r 'select(type == "object" and .kind == "not
   || exit "$NOT_MINE"
 mid=$(printf '%s' "$text" | jq -r '.id // empty | tostring' 2>/dev/null) || mid=
 [ -n "$message" ] || exit "$NOT_MINE"
+# A command substitution drops trailing line breaks, so ask the message itself.
+broken=$(printf '%s' "$text" | jq -r '.body | test("[\r\n]")' 2>/dev/null) || broken=true
 first=$(printf '%s\n' "$message" | sed -n 1p)
+later=$(printf '%s\n' "$message" | sed -n '2,$p')
 MOVE_RE='^[[:space:]]*(order|sooner|park|unpark|model|account|level)[[:space:]]+'
+SPEC_RE='([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)'
 move_verb=
-verb='' spec='' extra=''
+verb='' spec='' extra='' mode=plain occ='' check_reason=''
+refuse() {  # <why>: the note is not applied and is left for firstmate
+  printf 'fm-bridge-hold-note: refused, %s: %s\n' "$1" "$first" >&2
+  exit 1
+}
 if [[ $first =~ $MOVE_RE ]]; then
   move_verb=${BASH_REMATCH[1]}
-elif ! [[ $first =~ ^[[:space:]]*(hold|resume)[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\#([0-9]+)([[:space:]].*)?$ ]]; then
+elif ! [[ $first =~ ^[[:space:]]*(hold|resume)[[:space:]]+${SPEC_RE}([[:space:]].*)?$ ]]; then
   exit "$NOT_MINE"
 else
   verb=${BASH_REMATCH[1]} spec="${BASH_REMATCH[2]}#${BASH_REMATCH[3]}" extra=${BASH_REMATCH[4]:-}
-  extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200)
+  extra=$(printf '%s' "$extra" | tr -d '\n\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "$verb" in
+    hold)
+      if [[ $extra =~ ^auto([[:space:]]|$) ]]; then
+        mode=auto
+      elif printf '%s\n' "$later" | grep -Eq '^[[:space:]]*auto([[:space:]]|$)'; then
+        refuse "an automatic Hold must be one line"
+      fi
+      ;;
+    resume)
+      [ -z "$later" ] || refuse "a Resume must be one line"
+      if [ -n "$extra" ]; then
+        [[ $extra =~ ^if-only([[:space:]]|$) ]] || refuse "a Resume takes nothing after the spec but if-only <occurrence>"
+        mode=if-only
+      fi
+      ;;
+  esac
+  if [ "$mode" != plain ]; then
+    [ "$broken" = false ] || refuse "an automatic note must be one line"
+    [[ $mid =~ ^[0-9]+$ ]] || refuse "an automatic note needs its numeric message id"
+    if [ "$mode" = auto ]; then
+      [[ $first =~ ^hold\ ${SPEC_RE}\ auto\ ([A-Za-z0-9._:-]{1,64})\ ([^[:space:]].*)$ ]] \
+        || refuse "an automatic Hold is: hold <owner>/<repo>#<N> auto <occurrence> <reason>"
+      occ=${BASH_REMATCH[3]} check_reason=${BASH_REMATCH[4]}
+      [ "${#check_reason}" -le 200 ] && ! [[ $check_reason =~ [[:cntrl:]] ]] \
+        || refuse "an automatic Hold's reason is 1-200 characters with no control character"
+    else
+      [[ $first =~ ^resume\ ${SPEC_RE}\ if-only\ ([A-Za-z0-9._:-]{1,64})$ ]] \
+        || refuse "the lead's Resume is: resume <owner>/<repo>#<N> if-only <occurrence>"
+      occ=${BASH_REMATCH[3]}
+    fi
+  fi
+  extra=$(printf '%s' "$extra" | cut -c1-200)
 fi
 
 # shellcheck source=bin/fm-wake-lib.sh
@@ -208,7 +272,7 @@ move_note() {  # <verb> <first line>
 # Each step can be repeated: a hold this park already placed is found by its
 # tag, so a park interrupted after holding is only marked made.
 move_park() {  # <move-id> <spec>
-  local id=$1 spec=$2 items item kind
+  local id=$1 spec=$2 items item kind rc
   items=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; return 1; }
   item=$(printf '%s\n' "$items" | sed -n 1p)
   if [ -z "$item" ]; then
@@ -223,12 +287,16 @@ move_park() {  # <move-id> <spec>
         return 0
       fi
     fi
-    if captain_open "$item"; then
-      "$MOVES" made "$id" >/dev/null || return 1
-      return 0
-    fi
-    "$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked >/dev/null \
-      || { echo "fm-bridge-hold-note: could not hold $item" >&2; return 1; }
+    # Held already, by anyone, is decided under the task's lock: the park is
+    # made without a second hold, and its unpark lifts nothing.
+    rc=0
+    "$CAPTAIN" hold "$item" --reason "Bridge Park: the captain parked $spec from the Bridge [move $id]" --on parked --if-free >/dev/null \
+      || rc=$?
+    case "$rc" in
+      0) ;;
+      3) "$MOVES" made "$id" >/dev/null || return 1; return 0 ;;
+      *) echo "fm-bridge-hold-note: could not hold $item" >&2; return 1 ;;
+    esac
   fi
   "$MOVES" made "$id" --hold-item "$item" >/dev/null || return 1
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
@@ -280,54 +348,147 @@ if [ -n "$move_verb" ]; then
   exit $?
 fi
 
+# Hold and resume notes one at a time per home, so a Hold and the lead's Resume
+# never interleave on the occurrence record.
+mkdir -p "$STATE" || exit 1
+fm_lock_acquire_wait "$STATE/.bridge-holds.lock" || { echo "fm-bridge-hold-note: cannot lock the hold notes" >&2; exit 1; }
+CLEANUP_FILE=
+# shellcheck disable=SC2329 # Invoked by the EXIT trap below.
+hold_note_cleanup() {
+  [ -z "$CLEANUP_FILE" ] || rm -f -- "$CLEANUP_FILE"
+  fm_lock_release "$STATE/.bridge-holds.lock" || true
+}
+trap hold_note_cleanup EXIT
+
 # Apply each Bridge message id once, in the order the notes were stored.
 APPLIED_DIR="$STATE/bridge-hold-applied"
 APPLIED="$APPLIED_DIR/ids"
+OCCURRENCES="$APPLIED_DIR/occurrences"
 case "$mid" in
   ''|*[!0-9]*) mid= ;;
 esac
+plain=
+[ "$mode" != plain ] || plain=1
 if [ -n "$mid" ] && [ -f "$APPLIED" ]; then
-  # Already applied, or a later note for this spec was applied first.
-  awk -v mid="$mid" -v spec="$spec" '$1 == mid || ($2 == spec && $1 + 0 > mid + 0) { found = 1 } END { exit !found }' "$APPLIED" \
-    && exit 0
+  # Already applied, or, for a plain note, a later plain note for this spec was
+  # applied first. A release check's notes never fence a plain one.
+  awk -v mid="$mid" -v spec="$spec" -v plain="$plain" '
+    $1 == mid { found = 1 }
+    plain == 1 && $2 == spec && $3 != "auto-hold" && $3 != "if-only" && $1 + 0 > mid + 0 { found = 1 }
+    END { exit !found }' "$APPLIED" && exit 0
 fi
-record_applied() {
-  [ -n "$mid" ] || return 0
-  mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$mid" "$spec" "$verb" >> "$APPLIED"
+record_applied() {  # [<verb and outcome>]
+  if [ -n "$mid" ]; then
+    mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$mid" "$spec" "${1:-$verb}" >> "$APPLIED" \
+      || { echo "fm-bridge-hold-note: could not record message $mid as applied" >&2; return 1; }
+  fi
   "$SCRIPT_DIR/fm-holds-refresh.sh" --best-effort || true
+}
+occurrence_recorded() {  # <held|lifted|any>
+  [ -f "$OCCURRENCES" ] || return 1
+  awk -v o="$occ" -v s="$spec" -v w="$1" '$1 == o && $2 == s && (w == "any" || $3 == w) { f = 1 } END { exit !f }' "$OCCURRENCES"
+}
+record_occurrence() {  # <held|lifted>
+  ! occurrence_recorded "$1" || return 0
+  mkdir -p "$APPLIED_DIR" && printf '%s %s %s\n' "$occ" "$spec" "$1" >> "$OCCURRENCES" \
+    || { echo "fm-bridge-hold-note: could not record occurrence $occ" >&2; return 1; }
+}
+stop_marker() {  # <id>: a running build worker stops at its turn end (the session-runner pass)
+  [ ! -f "$STATE/$1.meta" ] || [ "$(sed -n 's/^kind=//p' "$STATE/$1.meta" | head -n 1)" != ship ] \
+    || : > "$STATE/$1.hold-stop"
+}
+drop_stop_marker() {  # <id>
+  rm -f -- "${STATE:?}/${1:?}.hold-stop"
+}
+new_item_for_spec() {  # prints the id of a new queued item for the spec
+  local new repo
+  new=$(printf 'hold-%s' "$(printf '%s' "$spec" | tr '/#' '--' | tr -c 'A-Za-z0-9._\n-' '-')" | cut -c1-80)
+  repo=${spec#*/}; repo=${repo%%#*}
+  "$SCRIPT_DIR/fm-tasks-axi.sh" add "$new" "Build $spec" --kind ship --repo "$repo" --body "Spec $spec" >/dev/null \
+    || { echo "fm-bridge-hold-note: could not add an item for $spec" >&2; return 1; }
+  printf '%s\n' "$new"
+}
+# One outcome word per item for the applied record: what the step printed
+# (`held`, `duplicate`, `kept`, `free`, `lifted`), the item, and any holder.
+outcome_word() {  # <step output> <id>
+  local word holder
+  word=${1%% *}
+  holder=$(printf '%s' "$1" | awk '{ print $3 }')
+  printf '%s:%s%s' "$word" "$2" "${holder:+:$holder}"
 }
 
 reason="Bridge Hold: the captain held $spec from the Bridge${extra:+ - $extra}"
 ids=$(items_for_spec "$spec") || { echo "fm-bridge-hold-note: could not read the work list" >&2; exit 1; }
 
-case "$verb" in
-  hold)
+case "$verb:$mode" in
+  hold:auto)
+    if occurrence_recorded any; then
+      record_applied "auto-hold $occ duplicate" || exit 1
+      exit 0
+    fi
+    if [ -z "$ids" ]; then
+      ids=$(new_item_for_spec) || exit 1
+    fi
+    outcome=
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      rc=0
+      out=$("$CAPTAIN" check-hold "$id" "$occ" --reason "Release check $occ held $spec: $check_reason") || rc=$?
+      case "$rc" in
+        0) stop_marker "$id" ;;
+        3) ;;
+        *) echo "fm-bridge-hold-note: could not hold $id for the release check" >&2; exit 1 ;;
+      esac
+      outcome="$outcome,$(outcome_word "$out" "$id")"
+    done <<< "$ids"
+    record_occurrence held || exit 1
+    record_applied "auto-hold $occ ${outcome#,}" || exit 1
+    ;;
+  resume:if-only)
+    # Recorded first, so no copy of this occurrence's Hold ever holds again.
+    record_occurrence lifted || exit 1
+    outcome=
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      rc=0
+      out=$("$CAPTAIN" check-release "$id" "$occ") || rc=$?
+      case "$rc" in
+        0) drop_stop_marker "$id" ;;
+        3) ;;
+        *) echo "fm-bridge-hold-note: could not lift the release check's hold on $id" >&2; exit 1 ;;
+      esac
+      outcome="$outcome,$(outcome_word "$out" "$id")"
+    done <<< "$ids"
+    [ -n "$outcome" ] || outcome=,none
+    record_applied "if-only $occ ${outcome#,}" || exit 1
+    ;;
+  hold:plain)
     id=$(printf '%s\n' "$ids" | sed -n 1p)
     if [ -z "$id" ]; then
-      id=$(printf 'hold-%s' "$(printf '%s' "$spec" | tr '/#' '--' | tr -c 'A-Za-z0-9._\n-' '-')" | cut -c1-80)
-      repo=${spec#*/}; repo=${repo%%#*}
-      "$SCRIPT_DIR/fm-tasks-axi.sh" add "$id" "Build $spec" --kind ship --repo "$repo" --body "Spec $spec" >/dev/null \
-        || { echo "fm-bridge-hold-note: could not add an item for $spec" >&2; exit 1; }
+      id=$(new_item_for_spec) || exit 1
     fi
-    if ! captain_open "$id"; then
-      "$SCRIPT_DIR/fm-captain-hold.sh" hold "$id" --reason "$reason" --on parked >/dev/null \
-        || { echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1; }
-    fi
-    # A running build worker stops at its turn end (the session-runner pass).
-    [ ! -f "$STATE/$id.meta" ] || [ "$(sed -n 's/^kind=//p' "$STATE/$id.meta" | head -n 1)" != ship ] \
-      || : > "$STATE/$id.hold-stop"
+    # Decided under the task's lock: a free item is held, an item held only by a
+    # release check gets the captain's own mark beside it, any other is left.
+    rc=0
+    "$CAPTAIN" hold "$id" --reason "$reason" --on parked --beside-check >/dev/null || rc=$?
+    case "$rc" in
+      0|3) ;;
+      *) echo "fm-bridge-hold-note: could not hold $id" >&2; exit 1 ;;
+    esac
+    stop_marker "$id"
+    record_applied || exit 1
     ;;
-  resume)
+  resume:plain)
     released=0
     decision=$(mktemp "${TMPDIR:-/tmp}/fm-bridge-hold-note.XXXXXX") || exit 1
-    trap 'rm -f "$decision"' EXIT
+    CLEANUP_FILE=$decision
     printf 'resume %s (from the Bridge)\n' "$spec" > "$decision"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
       captain_open "$id" || continue
       "$SCRIPT_DIR/fm-captain-hold.sh" answer "$id" --decision-file "$decision" --release >/dev/null \
         || { echo "fm-bridge-hold-note: could not release $id" >&2; exit 1; }
-      rm -f "$STATE/$id.hold-stop"
+      drop_stop_marker "$id"
       released=1
     done <<< "$ids"
     if [ "$released" -eq 0 ]; then
@@ -335,7 +496,7 @@ case "$verb" in
         "check: bridge-hold - the Bridge asked to resume $spec, but no held work-list item names that spec; nothing changed" \
         2>/dev/null || true
     fi
+    record_applied || exit 1
     ;;
 esac
-record_applied
 exit 0
