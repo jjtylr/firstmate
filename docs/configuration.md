@@ -949,7 +949,7 @@ Round two fixes only its critical and partial findings and files the rest as `bu
 When round two holds a partial finding and the build is planned, its fix sessions run on the next model up from the spec's builder, with the builder's effort, chosen as a stuck item's step-up is, so Fable only when the Models line names it; when the line names nothing above the builder, they run on the builder.
 Either way the session's record and the report give the model and why.
 A third round is refused, and at the `light` [review level](#review-levels) so is a second.
-A spec build that is not run session by session takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
+A spec build that is not run session by session, and any ship task with a recorded pull request, takes the same command once its build is done: the round's checklist is written, round two's other findings are filed, and the round is recorded in the fleet activity ledger, but no session is started, so firstmate sends the checklist to the worker.
 A review that finds nothing is handed over as a file saying `No findings.`, which records the round.
 When round two, or round one at the `light` level, has a critical finding, its fixes get a fix check before the pull request merges: a fresh reviewer reads only those findings and the build's own diff since that round, without what merging the base branch brought in (`bin/fm-fix-check-lib.sh` "THE CHECK"), and `bin/fm-pr-merge.sh` refuses the merge until a check passes, and lands only that head.
 A run starts the check itself when that round's fix session reports done; for a spec build run as one conversation, run `bin/fm-session-runner.sh fix-check <task-id>` once the worker reports done, and for a climb once it has rescored and delivered the fixes.
@@ -961,6 +961,18 @@ When round one had a critical finding, every `partial:` finding of round two cou
 Neither of those two checks is asked for in a home with no reviewer to run it, and the handover says so with the reason: no review rule for the build, a rule that does not resolve, or a rule whose program is not installed.
 A reviewer that is installed but fails when run still holds the merge, and so does a finding that round two itself marks critical.
 `bin/fm-fix-check-lib.sh` owns the check, its record, its answers, and the ruling's file and refusals.
+
+#### Review links
+
+Every review and fix check is linked, before its reviewer starts, to the build it judges: the build task, spec, pull request, the pull request's full head read from the forge, the review round, and the reviewer.
+A worker whose instructions carry `Review of: <task id or pull request URL>` is linked by `bin/fm-spawn.sh`, and its launch instructions name what it was linked to; a fix check links itself.
+The build is the one ship task in this home whose branch is the pull request's head branch in the same repository, and the reviewer counts as independent only on a harness, or a model, the build was never dispatched on; what a builder writes is never read as evidence.
+Each link and each handover is a proof file written once under `data/<task-id>/` (an unproven link under `data/review-proof/`) and never edited, and the fleet ledger gets one `review.started` and one `review.findings` per review or check.
+A review that cannot be linked to exactly one build still runs, but the build it may be of cannot merge: `bin/fm-pr-merge.sh` refuses while any review of that pull request is unlinked, not independent, or not yet handed over with `bin/fm-session-runner.sh review`, names each one, and tells the spec's architect once.
+The handover recovers an unlinked review only when it now proves to be of that build and no other.
+While a link is unproven the build is also held in `state/<task-id>.fix-check` (`required=1`, `state=error`), so the version before refuses the merge too.
+A build with no linked review merges as before.
+`bin/fm-review-proof-lib.sh` owns the proof files, the link, the holds, and the merge check of the links.
 
 ### Pi sessions
 

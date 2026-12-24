@@ -1137,6 +1137,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-board-lib.sh
 . "$SCRIPT_DIR/fm-board-lib.sh"
+# shellcheck source=bin/fm-review-proof-lib.sh
+. "$SCRIPT_DIR/fm-review-proof-lib.sh"
 # shellcheck source=bin/fm-builder-skills-lib.sh
 . "$SCRIPT_DIR/fm-builder-skills-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
@@ -2018,6 +2020,12 @@ spawn_abort_cleanup() {
   if [ -n "$BUILDER_PROBE" ]; then
     rm -rf -- "$BUILDER_PROBE"
     return "$status"
+  fi
+  # A review linked before a launch that then failed reviewed nothing
+  # (bin/fm-review-proof-lib.sh "launchfail").
+  if [ "$status" != 0 ] && [ "${SPAWN_REVIEW_LINKED:-0}" = 1 ] && [ "${SPAWN_REVIEW_LAUNCHED:-0}" != 1 ]; then
+    fm_review_launch_failed "$STATE" "$DATA" "$REVIEW_ATTEMPT" "$status" \
+      || echo "warning: could not record that review $ID's launch failed; its build stays held until firstmate looks" >&2
   fi
   if [ -n "$SPAWN_BRIEF_CHECKPOINT" ]; then
     if [ "$status" = 0 ] || fm_spec_launch_restore "$DATA/$ID" "$SPAWN_BRIEF_CHECKPOINT"; then
@@ -5171,9 +5179,23 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   if [ -n "$SPEC_COPY" ] && [ "$MODE" = no-mistakes ] && fm_brief_task_heading_present "$SOURCE_RENDERED" "## Captain's intent"; then
     CAPTAIN_INTENT=$(fm_brief_task_heading_body "$SOURCE_RENDERED" "## Captain's intent")
   fi
+  # A fresh review is linked to the build it judges before it starts
+  # (bin/fm-review-proof-lib.sh "PROVEN"), and its launch brief names that
+  # build, pull request, full head and round, or why it could not be linked.
+  # An unproven link still launches: it blocks only its build's merge.
+  REVIEW_LINK=
+  REVIEW_LINK_LINE=
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ]; then
+    command -v jq >/dev/null 2>&1 || { echo "error: review $ID needs jq to be linked to the build it judges (bin/fm-review-proof-lib.sh); refusing to launch it unlinked" >&2; exit 1; }
+    REVIEW_ATTEMPT="$ID.r$(date +%s).${BASHPID:-$$}"
+    REVIEW_LINK=$(fm_review_link_resolve "$STATE" "$DATA" review "$REVIEW_OF" "$ID" "$HARNESS" "${MODEL:-}") && [ -n "$REVIEW_LINK" ] \
+      || { echo "error: review $ID could not be linked to the build it judges ($REVIEW_OF); refusing to launch it unlinked" >&2; exit 1; }
+    REVIEW_LINK_LINE=$(fm_review_link_line "$REVIEW_LINK") || REVIEW_LINK_LINE=
+  fi
   {
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
       printf '\n' &&
+      if [ -n "$REVIEW_LINK_LINE" ]; then printf '%s\n\n' "$REVIEW_LINK_LINE"; fi &&
       cat "$SOURCE_RENDERED" &&
       fm_standing_render "$DATA" "$ID" "$NOTES_PATH" &&
       if [ "$RELAUNCH" -eq 1 ] && [ -f "$DATA/$ID/progress-note.md" ]; then
@@ -8674,6 +8696,10 @@ preserve_relaunch_meta() {
   if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF_TASK:-}" ]; then
     echo "review_of_task=$REVIEW_OF_TASK"
   fi
+  # The review's attempt, which names its link proofs (bin/fm-review-proof-lib.sh).
+  if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_ATTEMPT:-}" ]; then
+    echo "review_attempt=$REVIEW_ATTEMPT"
+  fi
   [ -z "$CLOSES" ] || echo "closes=$CLOSES"
   # Read by bin/fm-dod-lib.sh's ready-report gate; absent on every other forge.
   [ "$EXTERNAL_REVIEW" = 0 ] || echo "forge=external"
@@ -9437,6 +9463,51 @@ if [ -n "$BUILDER_PROBE" ]; then
     '{brief: $brief, expected: $expected, skills: $skills, tools: $tools}'
   exit 0
 fi
+# The review's link is published, and the builds it names are held for the
+# version before, before its worker is given anything; a link or hold that
+# cannot be written launches nothing (bin/fm-review-proof-lib.sh).
+SPAWN_REVIEW_LINKED=0
+SPAWN_REVIEW_STARTED_LINK=
+if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_LINK:-}" ]; then
+  fm_review_link_publish "$DATA" "$REVIEW_ATTEMPT" "$REVIEW_LINK" >/dev/null || {
+    echo "error: could not publish review $ID's link: ${FM_PROOF_WHY:-unknown}; refusing to launch it unlinked" >&2
+    exit 1
+  }
+  SPAWN_REVIEW_LINKED=1
+  fm_review_link_hold_all "$STATE" "$REVIEW_LINK" "$REVIEW_ATTEMPT" || {
+    echo "error: could not hold the build review $ID judges in its fix-check record; refusing to launch it" >&2
+    exit 1
+  }
+  SPAWN_REVIEW_STARTED_LINK=$REVIEW_LINK
+fi
+# A relaunched review continues only its own linked attempt: a new harness or
+# model is published on it first, and a relaunch with no readable link holds
+# the build it names, reaches the architect, and does not start.
+if [ "$RELAUNCH" -eq 1 ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" review_of 2>/dev/null)" ]; then
+  REVIEW_ATTEMPT=$(fm_meta_get "$STATE/$ID.meta" review_attempt 2>/dev/null) || REVIEW_ATTEMPT=
+  if ! command -v jq >/dev/null 2>&1; then
+    spawn_review_why='jq is missing, so its link cannot be read'
+  elif [ -z "$REVIEW_ATTEMPT" ]; then
+    spawn_review_why='it has no linked attempt to continue'
+  else
+    spawn_review_why=
+    SPAWN_REVIEW_STARTED_LINK=$(fm_review_relaunch_link "$STATE" "$DATA" "$REVIEW_ATTEMPT" "$HARNESS" "${MODEL:-}" "$SPAWN_GEN") \
+      || spawn_review_why=$FM_PROOF_WHY
+  fi
+  if [ -n "$spawn_review_why" ]; then
+    fm_review_relaunch_refuse "$CONFIG" "$STATE" "$DATA" "$ID" "$spawn_review_why"
+    echo "error: review $ID cannot be relaunched linked: $spawn_review_why; it was not started, its build is held and its architect is told" >&2
+    exit 1
+  fi
+  # A relaunch that once could not continue held the build; this one can.
+  for spawn_review_held in "$STATE"/*.fix-check; do
+    [ -f "$spawn_review_held" ] || continue
+    spawn_review_held=${spawn_review_held##*/}
+    case " $(fm_review_holds "$STATE" "${spawn_review_held%.fix-check}") " in
+      *" relaunch:$ID "*) fm_review_hold_lift "$STATE" "${spawn_review_held%.fix-check}" "relaunch:$ID" || true ;;
+    esac
+  done
+fi
 if [ "$BACKEND" = bridge ]; then
   spawn_bridge_launch
 elif [ "$BACKEND" = t3code ]; then
@@ -9746,6 +9817,7 @@ fi
 # The spawn is committed: a Bridge runner and its lease now belong to the task.
 BRIDGE_RUNNER_STARTED=0
 BRIDGE_LEASED=0
+SPAWN_REVIEW_LAUNCHED=1
 if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
   case "$SPAWN_DEFERRED_SIGNAL" in
   HUP) SPAWN_DEFERRED_SIGNAL_STATUS=129 ;;
@@ -9842,23 +9914,17 @@ if [ -e "$CONFIG/fleet-ledger" ]; then
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" relaunched "$ID" "$HARNESS" "$MODEL" "$spawn_ledger_via" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
   else
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" ${spawn_ledger_opts[@]+"${spawn_ledger_opts[@]}"} || true
-    # A fresh worker whose instructions carry "Review of:" starts a review
-    # round: one more than the rounds already handed to the reviewed task
-    # (data/<task>/review-<n>.md), when this home holds that task.
-    if [ -n "${REVIEW_OF:-}" ]; then
-      spawn_review_pr=-
-      spawn_review_round=-
-      case "$REVIEW_OF" in *://*) spawn_review_pr=$REVIEW_OF ;; esac
-      if [ -n "$REVIEW_OF_TASK" ]; then
-        [ "$spawn_review_pr" != - ] || spawn_review_pr=$(fm_meta_get "$STATE/$REVIEW_OF_TASK.meta" pr 2>/dev/null) || spawn_review_pr=-
-        spawn_review_round=1
-        for spawn_review_file in "$DATA/$REVIEW_OF_TASK"/review-[0-9]*.md; do
-          [ ! -f "$spawn_review_file" ] || spawn_review_round=$((spawn_review_round + 1))
-        done
-      fi
-      FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" review_started "$ID" \
-        "${REVIEW_OF_TASK:--}" "${spawn_review_pr:--}" "$spawn_review_round" || true
-    fi
+  fi
+fi
+# A review's review.started record, from its link, once per attempt: at its
+# launch, or at a relaunch when a restart cut it off. An unproven link reaches
+# the architect once; the review still goes ahead (bin/fm-review-proof-lib.sh).
+if [ -n "${SPAWN_REVIEW_STARTED_LINK:-}" ]; then
+  fm_review_started_once "$CONFIG" "$STATE" "$DATA" "$REVIEW_ATTEMPT" "$SPAWN_REVIEW_STARTED_LINK" \
+    || echo "warning: could not record that review $ID has started" >&2
+  if [ "$RELAUNCH" -eq 0 ] && [ "$(jq -r .status <<< "$SPAWN_REVIEW_STARTED_LINK")" != proven ]; then
+    fm_review_tell_unproven "$CONFIG" "$STATE" "$DATA" "$REVIEW_ATTEMPT" "$SPAWN_REVIEW_STARTED_LINK"
+    echo "warning: review $ID is not linked to one build ($(jq -r '"\(.status): \(.why // "")"' <<< "$SPAWN_REVIEW_STARTED_LINK")); its build cannot merge until the link is proven" >&2
   fi
 fi
 # Per-dispatch record (docs/configuration.md "Dispatch record"): every ship or

@@ -83,6 +83,11 @@
 #          fixcheck-<id>`, the board command of bin/fm-board-lib.sh); a home
 #          without one, or a send that fails, gets a wake carrying the note.
 # Each check writes its prompt and answer under data/<id>/fix-check/.
+# Before its reviewer runs, check <n> publishes its link data/<id>/link-<id>-fc<n>
+# (the build, pull request, head, round and reviewer), and its outcome, pass,
+# fail or error, as data/<id>/findings-<id>-fc<n>; a link a cut left without
+# findings is closed as an error by the next check (bin/fm-review-proof-lib.sh).
+# A reviewer that is not independent of the builder is an error, not a check.
 #
 # A RULING. The spec's architect may rule that some findings are deferred to
 # another issue or settled; `bin/fm-session-runner.sh fix-ruling <task-id>
@@ -112,8 +117,18 @@
 # is reported as fixed. The version before ignores the ruling and checks
 # everything.
 
+# A hold (bin/fm-review-proof-lib.sh "HOLDS") sets required=1 and state=error
+# in state/<id>.fix-check for the version before and keeps the record's own
+# required, state and reason as held_*; while hold= stands, those three keys
+# are read and written through held_*, so the check itself is unchanged.
+_fm_fc_held() {  # <file>: the record carries a hold
+  [ -n "$(sed -n 's/^hold=//p' "$1" 2>/dev/null | head -n 1)" ]
+}
+
 _fm_fc_rec() {
-  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx 'required=1' "$1/$2.fix-check" 2>/dev/null; then
+  local key=required
+  _fm_fc_held "$1/$2.fix-check" && key=held_required
+  if [ -f "$1/$2.fix-check-one" ] && ! grep -qx "$key=1" "$1/$2.fix-check" 2>/dev/null; then
     printf '%s/%s.fix-check-one' "$1" "$2"
   else
     printf '%s/%s.fix-check' "$1" "$2"
@@ -121,14 +136,27 @@ _fm_fc_rec() {
 }
 
 fm_fix_check_get() {  # <state> <id> <key>
-  sed -n "s/^$3=//p" "$(_fm_fc_rec "$1" "$2")" 2>/dev/null | head -n 1
+  local file key=$3
+  file=$(_fm_fc_rec "$1" "$2")
+  case "$key" in required | state | reason) ! _fm_fc_held "$file" || key=held_$key ;; esac
+  sed -n "s/^$key=//p" "$file" 2>/dev/null | head -n 1
 }
 
 fm_fix_check_set() {  # <state> <id> <key=value>...
-  local file
+  local file kv lock="$1/.$2.fix-check.lock" rc
+  local -a kvs=()
   file=$(_fm_fc_rec "$1" "$2")
   shift 2
-  _fm_sr_kv_write "$file" "$@"
+  fm_lock_acquire_wait_bounded "$lock" 60 2>/dev/null || return 1
+  for kv in "$@"; do
+    case "$kv" in
+      required=* | state=* | reason=*) if _fm_fc_held "$file"; then kv=held_$kv; fi ;;
+    esac
+    kvs+=("$kv")
+  done
+  _fm_sr_kv_write "$file" "${kvs[@]}" && rc=0 || rc=$?
+  fm_lock_release "$lock" >/dev/null 2>&1 || true
+  return "$rc"
 }
 
 # fm_fix_check_due <state> <id>: succeed when a fix check is required and has
@@ -506,6 +534,13 @@ fm_fix_check_run() {
   local -a finish=(_fm_fc_locked "$state" _fm_fc_finish "$state" "$id" "$attempt")
   _fm_fc_locked "$state" _fm_fc_claim "$state" "$id" "$attempt" "$now" || return 1
   round=$(fm_fix_check_round "$state" "$id")
+  # This claim is the only live check, so a linked check a cut left without
+  # findings ended without a verdict: it is recorded as an error, once.
+  local fc_old
+  for fc_old in "$data/$id/link-$id-fc"*; do
+    [ -f "$fc_old" ] && [ ! -e "$data/$id/findings-${fc_old##*/link-}" ] || continue
+    _fm_fc_proof_findings "$config" "$state" "$data" "$id" "${fc_old##*/link-}" error "$(fm_fix_check_findings "$data" "$id" "$round" | grep -c .)"
+  done
   url=$(fm_meta_get "$meta" pr)
   [ -n "$url" ] || { "${finish[@]}" _fm_fc_error "$state" "$id" 'the task records no pull request'; return 1; }
   head=$(fm_run_timed 60 gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null) || head=
@@ -588,8 +623,27 @@ fm_fix_check_run() {
     printf 'VERDICT: pass (every finding FIXED) or VERDICT: fail (any NOT FIXED)\n'
   } > "$prompt"
   rm -f "$diff"
+  # The check is linked to this build, pull request, head, round and
+  # reviewer before the reviewer runs (bin/fm-review-proof-lib.sh), and every
+  # outcome from here on is its findings record.
+  local fc_attempt="$id-fc$n" fc_link fc_why
+  local -a fc_done=(_fm_fc_proof_findings "$config" "$state" "$data" "$id" "$fc_attempt")
+  if ! fc_why=$(_fm_rp_independent "$data" "$state" "$id" "$id-fix-check" "$ph" "$pm"); then
+    "${finish[@]}" _fm_fc_error "$state" "$id" "its reviewer is not independent of the builder: $fc_why"
+    return 1
+  fi
+  if ! fc_link=$(jq -cn --arg b "$id" --arg spec "$(fm_meta_get "$meta" spec)" --arg pr "$url" --arg branch "$(fm_meta_get "$meta" branch)" \
+    --arg head "$head" --arg round "$round" --arg rt "$id-fix-check" --arg rh "$ph" --arg rm "$pm" '
+    def n: if . == "" then null else . end;
+    {type: "fix-check", of: $b, builder: $b, spec: ($spec | n), pr: $pr, branch: ($branch | n), head: $head,
+     round: ($round | tonumber), reviewer: {task: $rt, harness: $rh, model: ($rm | n)}, status: "proven", why: null, candidates: []}') \
+    || ! fm_review_link_publish "$data" "$fc_attempt" "$fc_link" >/dev/null; then
+    "${finish[@]}" _fm_fc_error "$state" "$id" "the fix check could not be linked to its build: ${FM_PROOF_WHY:-jq failed}"
+    return 1
+  fi
+  fm_review_started_once "$config" "$state" "$data" "$fc_attempt" "$fc_link" >/dev/null 2>&1 || true
   _fm_sr_check_command "$config" "$ph" "$pm" "$pe" "$prompt" \
-    || { "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
+    || { "${fc_done[@]}" error "$(printf '%s\n' "$findings" | grep -c .)"; "${finish[@]}" _fm_fc_error "$state" "$id" "$FM_SR_CHECK_WHY"; return 1; }
   answer=$( cd "$wt" && fm_run_timed "$FM_SR_CHECK_SECS" "${FM_SR_CHECK_ARGV[@]}" < "$FM_SR_CHECK_STDIN" 2>/dev/null ) && rc=0 || rc=$?
   printf '%s\n' "$answer" > "$dir/$n.answer.md"
   if [ -n "$link" ]; then
@@ -600,10 +654,12 @@ fm_fix_check_run() {
     excused=" Excused, not fixed, by the ruling at $link: $excused."
   fi
   if [ "$rc" != 0 ] || ! parsed=$(_fm_fc_answer "$findings" "$dir/$n.answer.md"); then
+    "${fc_done[@]}" error "$(printf '%s\n' "$findings" | grep -c .)"
     "${finish[@]}" _fm_fc_error "$state" "$id" "the reviewer's answer was not one line per finding and a VERDICT line (exit $rc; see data/$id/fix-check/$n.answer.md)"
     return 1
   fi
   verdict=${parsed%%$'\n'*}
+  "${fc_done[@]}" "$verdict" "$(printf '%s' "${parsed#"$verdict"}" | grep -c '^- \[ \]')"
   if [ "$verdict" = pass ]; then
     "${finish[@]}" _fm_fc_pass "$state" "$data" "$id" "$head" || return 1
     printf 'fix check: passed at %s; it holds only for that head.%s\n' "$head" "$excused"
@@ -611,6 +667,22 @@ fm_fix_check_run() {
   fi
   open=${parsed#*$'\n'}$'\n'
   "${finish[@]}" _fm_fc_fail "$config" "$state" "$data" "$meta" "$id" "$head" "$open" "$url" "$path" "$excused"
+}
+
+# _fm_fc_proof_findings <config> <state> <data> <id> <attempt> <pass|fail|error>
+# <open>: the check's findings record (bin/fm-review-proof-lib.sh), its head
+# from its own link, and its ledger record once. A record that cannot be
+# written leaves the attempt Blocked at the merge, and says so.
+_fm_fc_proof_findings() {
+  local config=$1 state=$2 data=$3 id=$4 attempt=$5 verdict=$6 open=$7 out head round
+  out=$(fm_review_findings_publish "$data" "$data/$id/link-$attempt" \
+    "$(jq -cn --arg v "$verdict" --arg o "$open" '{verdict: $v, to_fix: ($o | tonumber), filed: 0, partial: 0}')") \
+    || { echo "warning: the fix check's findings record could not be written ($FM_PROOF_WHY); its merge stays Blocked" >&2; return 0; }
+  head=${out#*$'\t'}
+  round=$(fm_fix_check_round "$state" "$id")
+  FM_SR_CONFIG=$config _fm_sr_ledger "$state" review_findings "$id" "$round" "$open" 0 0 \
+    --attempt "$attempt" --kind fix-check --head "$head" --link proven
+  return 0
 }
 
 # _fm_fc_answer <findings-tsv> <answer-file>: accept exactly one complete

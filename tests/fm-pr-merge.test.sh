@@ -4010,6 +4010,11 @@ test_github_updated_head_other_refusals_stop_waiting() {
   pass "fm-pr-merge immediately refuses draft, closed, conflicting, or unreadable updated heads despite pending or missing checks"
 }
 
+# tests/fm-review-proof.test.sh loads the fixtures above and runs its own cases.
+if [ "${FM_PR_MERGE_FIXTURES_ONLY:-0}" = 1 ]; then
+  return 0
+fi
+
 if [ "${FM_PR_MERGE_PROGRESS_ONLY:-0}" = 1 ]; then
   test_progress_notes_merge_rehearsal
   exit $?

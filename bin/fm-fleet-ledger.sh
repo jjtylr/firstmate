@@ -123,7 +123,7 @@ LOCK="$STATE/.fleet-ledger.lock"
 TEXT_MAX_CHARS=2000
 
 usage() {
-  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
+  echo "usage: fm-fleet-ledger.sh dispatched <task> <kind> <project> <harness> <model> [--spec-model <model>] [--model-why <why>] | relaunched <task> <harness> <model> <via> [--spec-model <model>] [--model-why <why>] | pr_ready <task> <url> | merged <task> pr <url> [detected] | merged <task> local | cleaned_up <task> | capture | appended <config> <state>/<task>.status | phase <task> <plan|build> [<at>] | progress <task> <passing> <total> [<at>] | check_started <task> <session> <item> [<at>] | check_done <task> <session> <item> <status> [<at>] | step_up <task> <item|-> <from-model> <to-model> [<at>] | stopped <task> <reason> [<at>] | review_started <task> <reviewed-task|-> <pr-url|-> <round|-> [<review options>] | review_findings <task> <round> <to-fix> <filed> <partial> [<at>] [<review options>] (review options: --attempt <id> --kind <review|fix-check> --head <sha> --link <status> --harness <h> --model <m>) | waiting <task> <fm:name|bridge:ask:<id>> <on|clear> [--spec <spec>] [--origin <task>] [--until <YYYY-MM-DD>] [--at <at>]" >&2
   exit 2
 }
 
@@ -168,6 +168,34 @@ launch_opts() {
     esac
     shift 2
   done
+}
+
+# review_opts <option arguments...>: the optional members of one review
+# attempt on review_started and review_findings (bin/fm-review-proof-lib.sh):
+# --attempt, --kind (review or fix-check), --head, --link, --harness, --model.
+# With --attempt the record is written once per attempt.
+REVIEW_ATTEMPT='' REVIEW_MEMBERS='{}'
+review_opts() {
+  local key
+  while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || return 1
+    case "$1" in
+      --attempt) task_ok "$2" || return 1; REVIEW_ATTEMPT=$2 ;;
+      --kind) case "$2" in review|fix-check) ;; *) return 1 ;; esac ;;
+      --head|--link|--harness|--model) ;;
+      *) return 1 ;;
+    esac
+    key=${1#--}
+    REVIEW_MEMBERS=$(jq -c --arg k "$key" --arg v "$2" '. + {($k): (if $v == "" then null else $v end)}' <<< "$REVIEW_MEMBERS") || return 1
+    shift 2
+  done
+}
+
+# review_seen <event> <attempt>: the ledger already holds that event for it.
+review_seen() {
+  [ -n "$2" ] && [ -f "$LEDGER" ] || return 1
+  grep -F "\"attempt\":\"$2\"" "$LEDGER" 2>/dev/null \
+    | jq -e --arg e "$1" --arg a "$2" 'select(.event == $e and .attempt == $a)' >/dev/null 2>&1
 }
 
 cmd=${1:-}
@@ -220,11 +248,19 @@ case "$cmd" in
     ;;
   stopped) { [ "$#" -ge 3 ] && task_ok "$2" && at_arg "$#" 4 "${4:-}"; } || usage ;;
   review_started)
+    review_opts "${@:6}" || usage
+    set -- "${@:1:5}"
     { [ "$#" -eq 5 ] && task_ok "$2" && [ -n "$3" ] && [ -n "$4" ]; } || usage
     [ "$3" = - ] || task_ok "$3" || usage
     [ "$5" = - ] || num_ok "$5" || usage
     ;;
   review_findings)
+    REVIEW_POS=$#
+    for ((REVIEW_I = 2; REVIEW_I <= $#; REVIEW_I++)); do
+      case "${!REVIEW_I}" in --*) REVIEW_POS=$((REVIEW_I - 1)); break ;; esac
+    done
+    review_opts "${@:REVIEW_POS+1}" || usage
+    set -- "${@:1:REVIEW_POS}"
     { [ "$#" -ge 6 ] && task_ok "$2" && num_ok "$3" && num_ok "$4" && num_ok "$5" && num_ok "$6" \
       && at_arg "$#" 7 "${7:-}"; } || usage
     ;;
@@ -718,16 +754,21 @@ case "$cmd" in
     append build.stopped "$2" "$AT" "{reason: \$reason[0:$TEXT_MAX_CHARS]}" --arg reason "$3" || rc=1
     ;;
   review_started)
+    review_seen review.started "$REVIEW_ATTEMPT" && exit 0
     append review.started "$2" now \
-      '{of: ($of | if . == "-" then null else . end), pr: ($pr | if . == "-" then null else . end), round: ($round | num)}' \
-      --arg of "$3" --arg pr "$4" --arg round "$5" || rc=1
+      '{of: ($of | if . == "-" then null else . end), pr: ($pr | if . == "-" then null else . end), round: ($round | num)} + $review' \
+      --arg of "$3" --arg pr "$4" --arg round "$5" --argjson review "$REVIEW_MEMBERS" || rc=1
     ;;
   review_findings)
+    review_seen review.findings "$REVIEW_ATTEMPT" && exit 0
     capture_task "$2" || rc=1
     append review.findings "$2" "$AT" \
-      '{round: ($round | tonumber), to_fix: ($fix | tonumber), filed: ($filed | tonumber), partial: ($partial | tonumber)}' \
-      --arg round "$3" --arg fix "$4" --arg filed "$5" --arg partial "$6" || rc=1
-    if [ "$4" -gt 0 ]; then
+      '{round: ($round | tonumber), to_fix: ($fix | tonumber), filed: ($filed | tonumber), partial: ($partial | tonumber)} + $review' \
+      --arg round "$3" --arg fix "$4" --arg filed "$5" --arg partial "$6" --argjson review "$REVIEW_MEMBERS" || rc=1
+    if [ -n "$REVIEW_ATTEMPT" ] && [ "$4" = 0 ] && [ -f "$LEDGER" ] && grep -F '"review.done"' "$LEDGER" \
+      | jq -e --arg t "$2" --arg r "$3" 'select(.event == "review.done" and .task == $t and .round == ($r | tonumber))' >/dev/null 2>&1; then
+      :
+    elif [ "$4" -gt 0 ]; then
       printf '%s\n' "$3" > "$(review_path "$2")" || rc=1
     else
       rm -f -- "$(review_path "$2")"

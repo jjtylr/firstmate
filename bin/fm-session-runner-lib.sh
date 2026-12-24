@@ -127,7 +127,9 @@
 # builder when the spec names nothing above it, and say so in their record.
 # The last round's critical fixes get a fix check before the run finishes, and
 # round one's need one before the merge when no round two follows
-# (bin/fm-fix-check-lib.sh owns it).
+# (bin/fm-fix-check-lib.sh owns it). A ship task with a recorded pull request
+# and no run takes the same handover; each review linked to the round gets its
+# own findings proof (bin/fm-review-proof-lib.sh owns the links).
 #
 # WHEN A BUILD STOPS (config/session-runner, all optional; defaults in
 # parentheses). A build is stopped by one count: its empty sessions in total
@@ -3344,7 +3346,8 @@ fm_session_runner_task() {
 # with the reason when the round cannot be taken, having changed nothing but
 # finishing a run whose done line the passes had not yet read.
 # A spec build that is not run session by session (its brief carries the spec
-# build section and it has no run record) gets the same round: the checklist
+# build section and it has no run record), and any ship task with a recorded
+# pull request, gets the same round: the checklist
 # file, round two's bug issues, and the round's fleet ledger record. Nothing
 # starts a session for it, so firstmate sends the checklist to its worker, and
 # its round number is one more than its data/<id>/review-<n>.md files.
@@ -3358,10 +3361,14 @@ fm_session_runner_review() {
   }
   FM_SR_CONFIG=$config
   brief=$(fm_session_runner_brief "$data" "$id") || brief=
+  # A build without a session plan gets the same round once it has a
+  # recorded pull request, so its reviews are linked and handed over too
+  # (bin/fm-review-proof-lib.sh).
   if [ ! -f "$(_fm_sr_rec "$state" "$id")" ]; then
     run=0
-    if [ -z "$brief" ] || ! grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; then
-      echo "error: $id is not a session-by-session build" >&2
+    if { [ -z "$brief" ] || ! grep -qxF "$FM_SESSION_RUNNER_SPEC_LINE" "$brief" 2>/dev/null; } \
+      && { [ "$(fm_meta_get "$meta" kind)" != ship ] || [ -z "$(fm_meta_get "$meta" pr)" ]; }; then
+      echo "error: $id is neither a session-by-session build nor a ship task with a recorded pull request" >&2
       return 1
     fi
   fi
@@ -3421,6 +3428,9 @@ fm_session_runner_review() {
     echo "error: $id stopped after its second failed fix check; it needs a decision, not another review round" >&2
     return 1
   fi
+  # An unlinked review that now proves to be of this build, and of no other,
+  # is recovered into it before its findings are handed over.
+  fm_review_recover "$state" "$data" "$id" >/dev/null || true
   # Findings: one "- " line each, "critical:" marking a critical one and, in
   # round two, "partial:" one of round one's fixes found only partly done;
   # indented lines continue the finding above.
@@ -3545,7 +3555,34 @@ PR: $pr}"
   while IFS=$'\t' read -r _ _ entry; do
     [ -z "$entry" ] || fm_standing_resolve "$data" "$id" "$entry" "became a finding of review round $round" "$now" || true
   done <<< "$gap_rows"
-  _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
+  # One findings proof per linked review of this round, each head copied from
+  # that review's own link (bin/fm-review-proof-lib.sh), then its ledger record
+  # once and its hold lifted. A round with no linked review keeps one record.
+  local proofs lp attempt counts handed=''
+  proofs=$(fm_review_links_open "$data" "$id" "$round")
+  counts=$(jq -cn --arg k "$k" --arg f "$(printf '%s' "$bugs" | grep -c .)" --arg p "$partial" \
+    '{to_fix: ($k | tonumber), filed: ($f | tonumber), partial: ($p | tonumber)}')
+  while IFS= read -r lp; do
+    [ -n "$lp" ] || continue
+    attempt=$(fm_review_findings_publish "$data" "$lp" "$counts") || {
+      echo "error: the findings of review ${lp##*/link-} could not be recorded: $FM_PROOF_WHY; run this handover again" >&2
+      return 1
+    }
+    handed="$handed$attempt"$'\n'
+  done <<< "$proofs"
+  if [ -z "$handed" ]; then
+    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now"
+  fi
+  local rhead
+  while IFS=$'\t' read -r attempt rhead; do
+    [ -n "$attempt" ] || continue
+    _fm_sr_ledger "$state" review_findings "$id" "$round" "$k" "$(printf '%s' "$bugs" | grep -c .)" "$partial" "$now" \
+      --attempt "$attempt" --kind review --head "$rhead" --link proven
+    fm_review_hold_lift "$state" "$id" "link:$attempt" || {
+      echo "error: review $attempt's findings are recorded, but its hold on $id could not be lifted; run this handover again" >&2
+      return 1
+    }
+  done <<< "$handed"
   if [ -z "$fix" ]; then
     if [ "$run" = 1 ]; then
       fm_session_runner_set "$state" "$id" "round=$round"
@@ -3610,6 +3647,8 @@ FM_SR_BIN=${FM_SR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$FM_SR_BIN/fm-spec-snapshot-lib.sh"
 # shellcheck source=bin/fm-fix-check-lib.sh
 . "$FM_SR_BIN/fm-fix-check-lib.sh"
+# shellcheck source=bin/fm-review-proof-lib.sh
+. "$FM_SR_BIN/fm-review-proof-lib.sh"
 # shellcheck source=bin/fm-claude-limits-lib.sh
 . "$FM_SR_BIN/fm-claude-limits-lib.sh"
 if ! declare -F fm_run_timed >/dev/null; then

@@ -292,6 +292,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-afk-contract.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-review-proof-lib.sh
+. "$SCRIPT_DIR/fm-review-proof-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -739,6 +741,26 @@ if [ -f "$CLIMB_RECORD" ] && grep -qx 'climb=1' "$CLIMB_RECORD"; then
     exit 1
   fi
   EXPECTED_HEAD=$climb_rev
+fi
+
+# Every review and fix check of this pull request is linked to this build and
+# handed over (bin/fm-review-proof-lib.sh "THE MERGE CHECK"): anything missing
+# or ambiguous is Blocked here, held for the version before, and reaches the
+# architect once. A build with no review proof and no hold merges as before.
+MERGE_DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+MERGE_CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+merge_review_proof=0
+for merge_proof_file in "$MERGE_DATA/$ID"/link-* "$MERGE_DATA/$ID"/findings-* "$MERGE_DATA"/review-proof/unlinked-*; do
+  [ ! -e "$merge_proof_file" ] || { merge_review_proof=1; break; }
+done
+[ -z "$(fm_review_holds "$STATE" "$ID")" ] || merge_review_proof=1
+if [ "$merge_review_proof" = 1 ]; then
+  command -v jq >/dev/null 2>&1 || { echo "error: task $ID has review proof to check and jq is missing; refusing" >&2; exit 1; }
+  if ! merge_links=$(fm_review_merge_gate "$MERGE_CONFIG" "$STATE" "$MERGE_DATA" "$ID" "$URL"); then
+    echo "error: task $ID's reviews are not all linked to this build and handed over; refusing:" >&2
+    printf '%s\n' "$merge_links" | sed 's/^/  /' >&2
+    exit 1
+  fi
 fi
 
 # The last review round's critical fixes (bin/fm-fix-check-lib.sh) land only at the

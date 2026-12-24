@@ -61,8 +61,8 @@ The file is never rewritten, so a reader meets both versions in one file and tre
 | `check.done`       | `session`, `item`, `status`                                 | That quick check ends. |
 | `build.step_up`    | `item`, `from`, `to`                                        | A stuck item, a review round, or a whole job moves up a model. |
 | `build.stopped`    | `reason`                                                    | A session-by-session build stops and starts no further session. |
-| `review.started`   | `of`, `pr`, `round`                                         | A worker is launched to review a task or pull request. |
-| `review.findings`  | `round`, `to_fix`, `filed`, `partial`                       | A review round's findings are handed to the build. |
+| `review.started`   | `of`, `pr`, `round`, and for a linked review `attempt`, `kind`, `head`, `link`, `harness`, `model` | A worker is launched to review a task or pull request, or a fix check starts. |
+| `review.findings`  | `round`, `to_fix`, `filed`, `partial`, and for a linked review `attempt`, `kind`, `head`, `link` | A review round's findings are handed to the build, or a fix check ends. |
 | `review.done`      | `round`                                                     | The build reports that round's fixes done, or the round had nothing to fix. |
 
 `task.dispatched` members: `kind` is `ship`, `scout`, or `secondmate`; `project` is the project directory name, or `null` for a remote second mate; `harness` names the agent tool; `model` is the requested model, or `null` for the tool's default.
@@ -95,9 +95,11 @@ A one-conversation spec build's checklist is read about once a minute, so its `t
 A stop also opens the wait `fm:run`, with the same `at` as the `build.stopped` record, so a reader finds the stop's reason by that time.
 
 `review.started` members: the record's `task` is the reviewing worker, `of` is the reviewed task's id when this home holds that task, else `null`, `pr` is the reviewed pull request's URL, or `null`, and `round` is the number of the round this review opens: one more than the rounds already handed to the reviewed task, or `null` when `of` is.
+A linked review (`bin/fm-review-proof-lib.sh`) adds `attempt`, the id of one launch of that review or one fix check, `kind` (`review` or `fix-check`), `head`, the full head it was linked to, `link` (`proven`, `not-independent`, `missing` or `ambiguous`), and on `review.started` the reviewer's `harness` and `model`; each attempt has one `review.started` and one `review.findings`, so a retried launch, a relaunch or a rerun adds no second record.
+A fix check's `review.started` has the build as `of`, and its `review.findings` counts in `to_fix` the findings it found not fixed, or all it judged when it could not judge them.
 `review.findings` and `review.done` are about the reviewed build's task.
 `to_fix` is the number of findings the build must fix, `filed` the number filed as `bug` issues instead, and `partial` how many of `to_fix` are round one's fixes found only partly done.
-They are written when firstmate hands the round over with `bin/fm-session-runner.sh review`, which takes any spec build; findings sent to a worker only as a message are not recorded.
+They are written when firstmate hands the round over with `bin/fm-session-runner.sh review`, which takes any spec build and any ship task with a recorded pull request; findings sent to a worker only as a message are not recorded.
 
 ## Waits
 
