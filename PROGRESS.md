@@ -290,22 +290,36 @@ No existing record's format changes.
 Each finding is fixed under the architect's ruling on the first failed fix check, which states one rule for every seam and wins where the check report differs.
 Findings 1 to 10 touch the same few functions (admission, the receipts, the notices and the scan loop), so they were fixed together and are ticked together; the notes below say what each one changed.
 
-- [ ] R1.1. The head at launch
-- [ ] R1.2. A second reviewer
-- [ ] R1.3. One repository identity
-- [ ] R1.4. Owed notices
-- [ ] R1.5. Guard, checks and show
-- [ ] R1.6. Failed writes
-- [ ] R1.7. Failed reads taken as absence
-- [ ] R1.8. Scan time and pickup
-- [ ] R1.9. No route
-- [ ] R1.10. The figures
-- [ ] R1.11. Public text
-- [ ] R1.12. Proof for every finding
-- [ ] R1.13. Shared view through each mate's own inbox, all six phases
-- [ ] R1.14. Unclaimed keyed start through the real spawn
-- [ ] R1.15. Verdict and changes needed reach the requesting mate with the link
-- [ ] R1.16. Another status context from the route's login
-- [ ] R1.17. A passed guard rerun shown separately
-- [ ] R1.18. The requesting mate still merges
+Decisions:
+- The last head read is admit's last step, and admit is now the spawn's last step before `W="fm-$ID"`, where every backend creates its endpoint. Reason: the ruling puts nothing between that read and the endpoint. The head goes into the receipt (`head_read=`, `head_read_at=`) and into the launch brief as a `Review head:` line; a refused read marks the receipt `refused=`, and one that cannot be marked stays unknown, so it holds.
+- Receipts are read per key from every opening, plus manual receipts with no key matched by pull request. Running, starting or unknown, for any job, refuses a start. `repair --release --endpoint-gone` settles unknown receipts (`settled=`) under the lock. Reason: the ruling's Restart rule.
+- A keyed start needs both brief lines, `Review request:` and `Review of:`; the request text asks for both. Reason: finding 3's brief identity check needs the brief's pull request.
+- Notices are files, `<key>.notices/<n>-<epoch>.<id>.owed`, renamed `.told` on a receipt. Reason: a record rewrite on reroute could not delete them, and a crash between send and rename resends the same id. Each owed notice is tried once a pass; past three attempts it is reported once and kept.
+- Owed notices flush while delivery is on, or when the route file cannot be used (the final pass); with delivery off they are kept.
+- The guard state is the newest run in the rollup returned with the head; several runs that cannot be ordered are unknown. Reason: the rollup is read in one answer with `headRefOid`, so it is that head's; reruns are the old-run risk.
+- The scan budget default is 25 seconds (the cap under the 30-second check timeout) and each request has 8. Reason: with sends inside each request's limit, the old 15-second pass left about 4 seconds for every open request, and notices never went (9 touched cases failed on the first run for this).
+- A manual start is gated only in the route's reviewing home. A home with no route file takes no lock and writes nothing.
+- Tried and failed: the first run of the touched cases stopped at row 2, whose count of delivery reports also caught the requesting mate's failed notice; the count now names the reviewing mate. The second run failed 9 of 46: the head probes, because the last read used the forge read's name and the fixture never saw it, and 7 cases from the time budget above.
+- Not run, by the order of 24 December and the steering after it: runs against main, `dd57eba8` and `d31b7422`, whole test files, the rollback case and lint. One ShellCheck of the two scripts ran on the main Mac by mistake.
 
+- [x] R1.1. The head at launch
+- [x] R1.2. A second reviewer
+- [x] R1.3. One repository identity
+- [x] R1.4. Owed notices
+- [x] R1.5. Guard, checks and show
+- [x] R1.6. Failed writes
+- [x] R1.7. Failed reads taken as absence
+- [x] R1.8. Scan time and pickup
+- [x] R1.9. No route
+- [x] R1.10. The figures
+- [x] R1.11. Public text
+- [x] R1.12. Proof for every finding (each probe and touched row run once at the new head; the runs on the earlier code were stopped by the order of 24 December, see the notes)
+- [x] R1.13. Shared view through each mate's own inbox, all six phases
+- [x] R1.14. Unclaimed keyed start through the real spawn
+- [x] R1.15. Verdict and changes needed reach the requesting mate with the link
+- [x] R1.16. Another status context from the route's login
+- [x] R1.17. A passed guard rerun shown separately
+- [x] R1.18. The requesting mate still merges
+
+- Tests: the 46 touched cases ran once each on the test host under bash 5.3. 37 passed at `d8ca6419`; the 9 that failed there pass at the commit that gave each request room for its sends, which changed only the time limits and the last read's name.
+- Last good commit: this one.
