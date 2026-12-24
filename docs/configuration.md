@@ -1899,6 +1899,8 @@ While the file exists, the watcher runs `bin/fm-capacity.sh --publish` detached 
 Publishing is best-effort and never changes what the watcher does.
 `bin/fm-capacity.sh --admit` checks the same verdict: it exits 0 when the verdict admits or the file is absent, and reports the reasons on stderr with exit 75 when it does not.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
+A build that check refuses is saved in this home's start queue, and the watcher runs the same command, with every check of an ordinary spawn, once the published facts show room.
+`bin/fm-start-queue.sh list` shows what waits, `cancel <task>` takes one out, and a line reading `off` in the local, gitignored `config/start-queue` turns the queue off for this home; that script's header owns the rules.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 
 ## Review turns (config/review-turns)

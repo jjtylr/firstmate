@@ -4854,6 +4854,21 @@ lane_capacity_publish_detached() {
   LANE_CAPACITY_PID=$!
 }
 
+# Builds refused for room (bin/fm-start-queue.sh): one detached pass at a time,
+# because a start runs a whole bin/fm-spawn.sh.
+START_QUEUE_PID=
+start_queue_detached() {
+  if [ -n "$START_QUEUE_PID" ]; then
+    if kill -0 "$START_QUEUE_PID" 2>/dev/null; then
+      return 0
+    fi
+    wait "$START_QUEUE_PID" 2>/dev/null || true
+  fi
+  FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    "$SCRIPT_DIR/fm-start-queue.sh" tick </dev/null >/dev/null 2>&1 &
+  START_QUEUE_PID=$!
+}
+
 # Idle worker compaction pass (bin/fm-idle-worker-compact.sh): detached for the
 # same beacon-freshness reason, with its tick marker stamped first so a
 # restarted watcher keeps the cadence.
@@ -5116,6 +5131,10 @@ while :; do
   # Opt-in lane capacity facts: off costs one file test.
   if [ -e "$CONFIG/lane-capacity" ] && [ "$(age_of "$STATE/lane-capacity.json")" -ge 30 ]; then
     lane_capacity_publish_detached
+  fi
+  # With nothing waiting for room this costs one glob.
+  if compgen -G "$STATE/start-queue/*@*" >/dev/null; then
+    start_queue_detached
   fi
   # Idle worker compaction (bin/fm-warm-compact-lib.sh owns the guards): one
   # detached pass per IDLE_COMPACT_TICK that never wakes firstmate.

@@ -747,6 +747,144 @@ test_lane_capacity_gate_refuses_an_unreadable_opt_in() {
   pass "a malformed lane capacity refuses spawns only when it asks for the gate, and one that cannot be read always refuses"
 }
 
+# --- Start queue ------------------------------------------------------------
+# A build the lane gate refuses starts by itself, once, when there is room
+# (bin/fm-start-queue.sh). Without these, a start nobody typed could happen
+# twice, happen for a build a person took out, or fail with nobody told.
+
+# room_home <case-dir>: a home whose only limit is a processor reading the test sets.
+room_home() { printf '9\nadmit-spawns\nmin-cpu-idle 25\n' > "$1/home/config/lane-capacity"; }
+
+# room <case-dir> <idle percent> [publish]: this Mac's reading, and with
+# publish the facts a watcher publishes from it.
+room() {
+  printf 'idle=%s secs=60 at=%s\n' "$2" "$(date +%s)" > "$1/home/state/.cpu-idle"
+  [ -z "${3:-}" ] || { rm -f "$1/home/state/lane-capacity.json"; FM_HOME="$1/home" "$ROOT/bin/fm-capacity.sh" --publish >/dev/null 2>&1; }
+}
+
+# queue <case-dir> <pane-path> <command> [task]: the queue's own command, in the watcher's environment.
+queue() {
+  local case_dir=$1 pane=$2
+  shift 2
+  SPAWN_BIN="$ROOT/bin/fm-start-queue.sh" run_spawn "$case_dir" "$case_dir/home" "$pane" "$@"
+}
+waiting() { local f; for f in "$1/home/state/start-queue"/*@*; do [ ! -e "$f" ] || printf '%s\n' "${f##*/}"; done; }
+queue_wakes() { grep -o 'check: start-queue .*' "$1/home/state/.wake-queue" 2>/dev/null || true; }
+
+test_a_build_refused_for_room_starts_itself_once() {
+  local case_dir home out rc=0 pane pid i
+  case_dir=$(make_case queue-once task-c)
+  home=$case_dir/home
+  room_home "$case_dir"
+  room "$case_dir" 1
+  pane=$(new_worktree "$case_dir" task-c)
+  out=$(spawn_ship "$case_dir" task-c "$pane") || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a full Mac did not refuse the build: $out"
+  assert_contains "$out" 'starts by itself, so do not dispatch it again' 'the refusal does not say it is queued'
+  assert_contains "$(waiting "$case_dir")" '@task-c.waiting' 'the refused build does not wait'
+  room "$case_dir" 1 publish
+  queue "$case_dir" "$pane" tick >/dev/null
+  assert_absent "$home/state/task-c.meta" 'it started on a full Mac'
+  # The real watcher sees room and starts it.
+  room "$case_dir" 90 publish
+  SPAWN_BIN="$ROOT/bin/fm-watch.sh" FM_POLL=1 run_spawn "$case_dir" "$home" "$pane" > "$case_dir/watch.out" 2>&1 &
+  pid=$!
+  for ((i = 0; i < 300; i++)); do [ -z "$(queue_wakes "$case_dir")" ] || break; sleep 0.1; done
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  assert_present "$home/state/task-c.meta" "the watcher did not start it: $(queue_wakes "$case_dir")"
+  assert_contains "$(queue_wakes "$case_dir")" 'start-queue task-c: started, now that there is room' 'the mate is not told it started'
+  assert_equals '' "$(waiting "$case_dir")" 'the started build still waits'
+  i=$(call_count "$case_dir")
+  room "$case_dir" 90 publish
+  queue "$case_dir" "$pane" tick >/dev/null
+  assert_equals "$i" "$(call_count "$case_dir")" 'a later pass started it again'
+  pass 'a build refused for room is started once by the watcher when there is room, and the mate is told'
+}
+
+test_a_waiting_build_keeps_its_place_and_passes_start_one() {
+  local case_dir home first
+  case_dir=$(make_case queue-order task-a task-b)
+  home=$case_dir/home
+  room_home "$case_dir"
+  room "$case_dir" 1
+  spawn_ship "$case_dir" task-b "$(new_worktree "$case_dir" task-b)" >/dev/null
+  first=$(waiting "$case_dir")
+  mv "$home/state/start-queue/$first" "$home/state/start-queue/100@task-b.waiting"
+  spawn_ship "$case_dir" task-a "$(new_worktree "$case_dir" task-a)" >/dev/null
+  # The facts say there is room, but the spawn's own reading does not.
+  room "$case_dir" 90 publish
+  room "$case_dir" 1
+  queue "$case_dir" "$case_dir/wt-task-b" tick >/dev/null
+  assert_equals 100@task-b.waiting "$(waiting "$case_dir" | head -n 1)" 'refused again, it lost its place'
+  assert_equals '' "$(queue_wakes "$case_dir")" 'the mate is told of a wait it knows of'
+  # A dispatch by hand that is refused keeps the place too, and says it waited.
+  assert_contains "$(spawn_ship "$case_dir" task-b "$case_dir/wt-task-b")" 'was already waiting for room' 'a dispatch by hand is not told the build was queued'
+  assert_equals 100@task-b.waiting "$(waiting "$case_dir" | head -n 1)" 'a dispatch by hand lost the place'
+  room "$case_dir" 90 publish
+  queue "$case_dir" "$case_dir/wt-task-b" tick >/dev/null
+  assert_present "$home/state/task-b.meta" 'the oldest was not started'
+  assert_absent "$home/state/task-a.meta" 'one pass started two builds'
+  pass 'a waiting build keeps its place through refusals, and one pass starts only the oldest'
+}
+
+test_a_waiting_build_that_cannot_start_is_told_once() {
+  local case_dir home pane dead
+  case_dir=$(make_case queue-fails task-c task-d)
+  home=$case_dir/home
+  room_home "$case_dir"
+  room "$case_dir" 1
+  pane=$(new_worktree "$case_dir" task-c)
+  spawn_ship "$case_dir" task-c "$pane" >/dev/null
+  rm -f "$home/data/task-c/brief.md"
+  room "$case_dir" 90 publish
+  queue "$case_dir" "$pane" tick >/dev/null
+  assert_contains "$(queue_wakes "$case_dir")" 'start-queue task-c: was not started and no longer waits: error:' 'the failure is not told with its reason'
+  assert_equals '' "$(waiting "$case_dir")" 'a failed start still waits'
+  # A pass that died part-way: reported once, never tried again.
+  sleep 0 & dead=$!; wait "$dead"
+  printf '%s\0' "$case_dir" task-d "$case_dir/project" --mode no-mistakes --yolo off > "$home/state/start-queue/100@task-d.starting.$dead"
+  room "$case_dir" 90 publish
+  queue "$case_dir" "$pane" tick >/dev/null
+  queue "$case_dir" "$pane" tick >/dev/null
+  assert_equals 1 "$(queue_wakes "$case_dir" | grep -c 'task-d: its start was cut off part-way')" 'a cut-off start is not told exactly once'
+  assert_absent "$home/state/task-d.meta" 'a cut-off start was tried again'
+  assert_equals '' "$(waiting "$case_dir")" 'a cut-off start still waits'
+  pass 'a waiting build that fails, or whose start was cut off, is told once and dropped'
+}
+
+test_a_person_can_take_a_waiting_build_over() {
+  local case_dir home out rc=0 pane pid
+  case_dir=$(make_case queue-hand task-c task-d)
+  home=$case_dir/home
+  room_home "$case_dir"
+  room "$case_dir" 1
+  pane=$(new_worktree "$case_dir" task-c)
+  spawn_ship "$case_dir" task-c "$pane" >/dev/null
+  spawn_ship "$case_dir" task-d "$pane" >/dev/null
+  queue "$case_dir" "$pane" cancel task-d >/dev/null
+  assert_not_contains "$(waiting "$case_dir")" task-d 'a cancelled build still waits'
+  # While a pass is starting it, a dispatch by hand starts nothing.
+  bash -c 'exec -a fm-start-queue sleep 60' & pid=$!
+  mv "$home/state/start-queue/$(waiting "$case_dir")" "$home/state/start-queue/100@task-c.starting.$pid"
+  room "$case_dir" 90 publish
+  out=$(spawn_ship "$case_dir" task-c "$pane") || rc=$?
+  expect_code 75 "$rc" "a second start ran beside the queue's: $out"
+  assert_contains "$out" 'is starting task task-c right now' 'the refusal does not say why'
+  kill "$pid"; wait "$pid" 2>/dev/null
+  mv "$home/state/start-queue/100@task-c.starting.$pid" "$home/state/start-queue/100@task-c.waiting"
+  out=$(spawn_ship "$case_dir" task-c "$pane") || fail "a dispatch by hand was refused with room: $out"
+  assert_present "$home/state/task-c.meta" 'the dispatch by hand did not start it'
+  assert_equals '' "$(waiting "$case_dir")" 'a build started by hand still waits'
+  # One line turns it off.
+  printf 'off\n' > "$home/config/start-queue"
+  room "$case_dir" 1
+  out=$(spawn_ship "$case_dir" task-d "$pane")
+  assert_contains "$out" 'dispatch it again once' 'switched off, the refusal still promises a start'
+  assert_equals '' "$(waiting "$case_dir")" 'switched off, a build was queued'
+  pass 'cancelling, dispatching by hand and switching off each leave no waiting build behind'
+}
+
 # --- Claude limits gate -----------------------------------------------------
 # A fresh Claude ship or scout from a home that declares config/claude-accounts
 # waits while the limits gate reads low (bin/fm-claude-limits-lib.sh), deferred
@@ -1050,6 +1188,10 @@ test_orca_spawn_is_admitted_under_the_shared_project_lock
 test_lane_capacity_gate_is_opt_in
 test_lane_capacity_gate_defers_without_leaving_anything_behind
 test_lane_capacity_gate_refuses_an_unreadable_opt_in
+test_a_build_refused_for_room_starts_itself_once
+test_a_waiting_build_keeps_its_place_and_passes_start_one
+test_a_waiting_build_that_cannot_start_is_told_once
+test_a_person_can_take_a_waiting_build_over
 test_a_low_limits_gate_defers_a_fresh_claude_spawn_leaving_nothing_behind
 test_an_ok_unknown_stale_or_missing_limits_gate_spawns_as_today
 test_a_low_limits_gate_does_not_hold_codex_or_an_undeclared_home
