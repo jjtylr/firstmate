@@ -1249,6 +1249,68 @@ EOF
   pass 'one review: its critical findings go to a fresh session, the rest into one follow-up issue'
 }
 
+# hand_relaunch <epoch>: someone relaunches the worker by hand at <epoch>.
+hand_relaunch() {
+  sed "s/^spawn_gen=.*/spawn_gen=s$1.7.7/" "$STATE/w1.meta" > "$STATE/w1.meta.tmp" && mv "$STATE/w1.meta.tmp" "$STATE/w1.meta"
+}
+
+# finished_build: a build whose run has finished on its done PR at 2h.
+finished_build() {
+  reset
+  limits_gh
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  planned_session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  printf 'done [at=%s]: PR https://example.test/pr/3\n' $((T0 + 2 * HOUR)) >> "$STATE/w1.status"
+  printf 'pr=https://example.test/pr/3\n' >> "$STATE/w1.meta"
+  idle_at $((T0 + 2 * HOUR))
+  assert_equals finished "$(run_task $((T0 + 2 * HOUR + 60)))" 'the build finishes'
+}
+
+# hand_review: firstmate hands review round 1 over, now.
+hand_review() {
+  printf '%s\n' '- critical: the sweep names the wrong bucket' > "$TMP_ROOT/findings.md"
+  FM_HOME=$HOME_DIR FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
+    "$ROOT/bin/fm-session-runner.sh" review w1 "$TMP_ROOT/findings.md" >/dev/null 2>&1 || fail 'round 1 was refused'
+  : > "$CALLS"
+}
+
+test_a_review_after_a_hand_relaunch_starts_its_fix_session() {
+  local now
+  finished_build
+  # Relaunched by hand at 3h; that session ends its turn at 3h30, before the review.
+  hand_relaunch $((T0 + 3 * HOUR))
+  idle_at $((T0 + 3 * HOUR + 1800))
+  hand_review
+  now=$(( $(date +%s) + 600 ))
+  FM_TEST_NEXT_START=$now
+  assert_equals relaunched "$(run_task "$now")" 'the handed-over review starts its fix session'
+  assert_equals 1 "$(relaunches)" 'exactly once'
+  assert_contains "$(last_call)" "Review round 1 of your PR found the problems listed in $DATA/w1/review-1.md" 'with the review note'
+  assert_equals review-handed-over "$(session_json 3 | jq -r .ended_by)" 'the hand session is recorded as a session of its own'
+  assert_equals 4 "$(rec session)" 'and the fix session follows it'
+  assert_equals 0 "$(rec review_pending)" 'the handoff is taken'
+  pass 'a review handed over after a hand relaunch starts its fix session'
+}
+
+test_a_hand_relaunch_for_the_fixes_is_the_fix_session() {
+  local now
+  finished_build
+  hand_review
+  # Relaunched by hand a minute later to do the fixes; it is still working.
+  now=$(date +%s)
+  hand_relaunch $((now + 60))
+  idle_at $((now + 30))
+  FM_TEST_NEXT_START=$((now + 900))
+  run_task $((now + 900)) >/dev/null
+  assert_equals 0 "$(relaunches)" 'no second fix session starts'
+  assert_equals 0 "$(rec review_pending)" 'the hand relaunch took the handoff'
+  assert_equals $((now + 60)) "$(rec started)" 'and is the open session'
+  pass 'a hand relaunch made after the review handover counts as its fix session'
+}
+
 # build_done: a planned build whose PR is done and not yet reviewed.
 build_done() {
   reset
@@ -4481,6 +4543,8 @@ test_spec_stop_cases
 test_changed_words_recheck
 test_changed_words_at_early_boundaries
 test_one_review
+test_a_review_after_a_hand_relaunch_starts_its_fix_session
+test_a_hand_relaunch_for_the_fixes_is_the_fix_session
 test_each_pull_request_has_its_own_review
 test_follow_ups_without_a_spec_link
 test_fix_check_of_what_cannot_be_undone

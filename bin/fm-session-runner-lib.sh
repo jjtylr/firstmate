@@ -56,7 +56,10 @@
 # PR), stops it with one `check: session-runner` wake, or relaunches a fresh
 # session through bin/fm-control.sh relaunch with a note.
 # A relaunch made by someone else (a new spawn_gen) closes the open session
-# and opens the next one without a relaunch of the runner's own.
+# and opens the next one without a relaunch of the runner's own. Made after a
+# review round was handed over, it is that round's fix session; a round handed
+# over after it, or while any session from before the handover is open, still
+# starts its own fix session once that session has stopped.
 #
 # FINISHED SESSIONS (_fm_sr_pause_closable). A worker that ends a finished
 # session with a pause asking for the next one does not hold its own build. A
@@ -2975,14 +2978,18 @@ fm_session_runner_task() {
     return 0
   fi
   _fm_sr_ledger_resumed "$state" "$id"
-  # A relaunch someone else made starts the next session.
+  # A relaunch someone else made starts the next session. It is a review's fix
+  # session only when made after the review was handed over; a review handed
+  # over after it stays pending.
   rgen=$(fm_session_runner_get "$state" "$id" gen)
   if [ -n "$gen" ] && [ "$gen" != "$rgen" ]; then
     started=$(_fm_sr_gen_epoch "$gen")
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "${started:-$now}" relaunched-by-firstmate >/dev/null
+    k=$(fm_session_runner_get "$state" "$id" review_pending)
+    [ "$k" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" round_started)" -ge "${started:-$now}" ] 2>/dev/null || k=0
     _fm_sr_start_session "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
-      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 review_pending=0
+      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 "review_pending=$k"
     # A step-up a stop kept for the session after go-on is dropped when
     # firstmate started that session first.
     if [ -n "$(fm_session_runner_get "$state" "$id" due_step)" ]; then
@@ -3083,8 +3090,13 @@ fm_session_runner_task() {
   # and completion. Check previously passing items before either can return.
   [ -z "$newspec" ] || _fm_sr_recheck_changed "$config" "$state" "$data" "$id" "$newspec" "$items"
 
-  # A review round firstmate handed over starts its fresh session now.
-  if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ]; then
+  # A review round firstmate handed over starts its fresh session now. A
+  # session still open from before the handover is closed first: it cannot be
+  # the fix session.
+  k=$(fm_session_runner_get "$state" "$id" open)
+  if [ "$(fm_session_runner_get "$state" "$id" review_pending)" = 1 ] && { [ "$k" != 1 ] \
+    || [ "$(fm_session_runner_get "$state" "$id" round_started)" -ge "$(fm_session_runner_get "$state" "$id" started)" ] 2>/dev/null; }; then
+    [ "$k" != 1 ] || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" review-handed-over >/dev/null
     model=
     [ "$planned" != 1 ] || model=$(_fm_sr_kv "$spec" build)
     note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line."
