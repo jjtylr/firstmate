@@ -36,6 +36,8 @@ import time
 TAIL_BYTES = 4_000_000
 CONTEXT_THRESHOLD_PERCENT = 20
 CLAUDE_CONTEXT_WINDOWS = {
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "claude-fable-5-1": 1_000_000,

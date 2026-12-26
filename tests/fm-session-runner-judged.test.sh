@@ -299,7 +299,7 @@ THREE='{"families": [
 
 test_judge_families() {
   rm -f "$CONFIG/climb-judges.json"
-  assert_equals "$(printf 'gpt\tpi\topenai-codex/gpt-6.2-sol\txhigh\tgpt-* */gpt-*\nclaude\tclaude\tclaude-opus-5-5\thigh\tclaude-* */claude-*')" \
+  assert_equals "$(printf 'gpt\tpi\topenai-codex/gpt-6.2-sol\txhigh\tgpt-* */gpt-*\nclaude\tclaude\tclaude-opus-5-6\thigh\tclaude-* */claude-*')" \
     "$(fm_climb_judge_families "$CONFIG")" 'the built-in list is GPT, then Claude, each at its review model and effort'
   families "$THREE"
   assert_equals 'gpt claude gemini' "$(fm_climb_judge_families "$CONFIG" | cut -f 1 | paste -sd ' ' -)" 'a home list replaces it, in its own order'
@@ -318,7 +318,7 @@ test_pick_judges() {
   rm -f "$CONFIG/climb-judges.json"
   assert_equals "$(printf 'gpt|pi|openai-codex/gpt-6.2-sol|xhigh\ngpt|pi|openai-codex/gpt-6.2-sol|xhigh')" \
     "$(fm_climb_pick_judges "$CONFIG" claude-opus-5-5)" 'one other family (today): two sessions of GPT judge a Claude build'
-  assert_equals "$(printf 'claude|claude|claude-opus-5-5|high\nclaude|claude|claude-opus-5-5|high')" \
+  assert_equals "$(printf 'claude|claude|claude-opus-5-6|high\nclaude|claude|claude-opus-5-6|high')" \
     "$(fm_climb_pick_judges "$CONFIG" openai-codex/gpt-6.2-sol)" 'and two sessions of Claude judge a GPT build'
   families "$THREE"
   assert_equals "$(printf 'gpt|pi|openai-codex/gpt-6.2-sol|xhigh\ngemini|pi|gemini-3-pro|high')" \

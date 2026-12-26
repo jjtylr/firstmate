@@ -1172,7 +1172,7 @@ The judges' model families, in order; without the file, firstmate's built-in lis
 ```json
 {"families": [
   {"family": "gpt", "models": ["gpt-*", "*/gpt-*"], "harness": "pi", "model": "openai-codex/gpt-6.2-sol", "effort": "xhigh"},
-  {"family": "claude", "models": ["claude-*", "*/claude-*"], "harness": "claude", "model": "claude-opus-5-5", "effort": "high"}
+  {"family": "claude", "models": ["claude-*", "*/claude-*"], "harness": "claude", "model": "claude-opus-5-6", "effort": "high"}
 ]}
 ```
 
