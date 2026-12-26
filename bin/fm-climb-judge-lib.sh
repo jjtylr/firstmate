@@ -101,7 +101,7 @@
 # The built-in judge list: GPT through Pi, then Claude.
 _FM_CLIMB_JUDGES_DEFAULT='{"families": [
   {"family": "gpt", "models": ["gpt-*", "*/gpt-*"], "harness": "pi", "model": "openai-codex/gpt-6.2-sol", "effort": "xhigh"},
-  {"family": "claude", "models": ["claude-*", "*/claude-*"], "harness": "claude", "model": "claude-opus-5-5", "effort": "high"}
+  {"family": "claude", "models": ["claude-*", "*/claude-*"], "harness": "claude", "model": "claude-opus-5-6", "effort": "high"}
 ]}'
 
 # _fm_climb_judged_deliverables <climb> <floors>: the "What to deliver" part

@@ -63,6 +63,13 @@ row = read(path)
 assert row['tokens'] == 200001 and row['context_window'] == 1000000, row
 assert row['percentage'] == 20.0001 and row['over_threshold'] is True, row
 assert 60 <= row['age_seconds'] < 70, row
+# Each model new Claude workers start on has a window, so its flag can fire.
+for model in ('claude-opus-5-6', 'claude-sonnet-5-6'):
+    model_cwd = '/workspace/' + model
+    log(claude_root, 'claude', model_cwd, model, dict(input_tokens=250000))
+    row = read(meta(model, harness='claude', kind='ship', worktree=model_cwd))
+    assert row['context_window'] == 1000000 and row['percentage'] == 25, row
+    assert row['over_threshold'] is True, row
 # Latest file, not largest transcript, and exactly 20% does not flag.
 older = log(claude_root, 'claude', cwd, 'claude-sonnet-5-5', dict(input_tokens=900000), filename='old.jsonl')
 os.utime(older, (now - 1000, now - 1000))
