@@ -7,8 +7,8 @@
 # Usage:
 #   fm-wake-grant.sh activate PID GENERATION
 #   fm-wake-grant.sh publish GENERATION SEQUENCE...
-#   fm-wake-grant.sh release GENERATION
-#   fm-wake-grant.sh deactivate PID GENERATION
+#   fm-wake-grant.sh release GENERATION [--cleanup]
+#   fm-wake-grant.sh deactivate PID GENERATION [--cleanup]
 #   fm-wake-grant.sh report --task TASK -- APPEND-ARGUMENTS...
 #
 # report saves one branch report. Under the queue lock (bounded wait,
@@ -96,6 +96,14 @@ reserve_locked() {
   chmod 0600 "$RESERVATIONS" 2>/dev/null || true
 }
 
+acquire_release_lock() { # [--cleanup]
+  if [ "${1:-}" = --cleanup ]; then
+    fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" 2
+  else
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+  fi
+}
+
 case "${1:-}" in
   activate)
     pid=${2:-}
@@ -152,8 +160,8 @@ case "${1:-}" in
     ;;
   release)
     generation=${2:-}
-    [ "$#" -eq 2 ] || exit 2
-    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    { [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = --cleanup ]; }; } || exit 2
+    acquire_release_lock "${3:-}" || exit 1
     LOCK_HELD=true
     owner_matches '' "$generation" || exit 1
     rm -f -- "$BRANCH_ROWS" || exit 1
@@ -161,8 +169,8 @@ case "${1:-}" in
   deactivate)
     pid=${2:-}
     generation=${3:-}
-    [ "$#" -eq 3 ] || exit 2
-    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+    { [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --cleanup ]; }; } || exit 2
+    acquire_release_lock "${4:-}" || exit 1
     LOCK_HELD=true
     owner_matches "$pid" "$generation" || exit 1
     rm -f -- "$BRANCH_ROWS" "$BRANCH_OWNER" || exit 1
@@ -225,7 +233,7 @@ case "${1:-}" in
     exit 0
     ;;
   *)
-    echo "usage: fm-wake-grant.sh activate PID GENERATION | publish GENERATION SEQUENCE... | release GENERATION | deactivate PID GENERATION | report --task TASK -- APPEND-ARGUMENTS..." >&2
+    echo "usage: fm-wake-grant.sh activate PID GENERATION | publish GENERATION SEQUENCE... | release GENERATION [--cleanup] | deactivate PID GENERATION [--cleanup] | report --task TASK -- APPEND-ARGUMENTS..." >&2
     exit 2
     ;;
 esac
