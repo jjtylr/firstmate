@@ -204,6 +204,17 @@ fm_spec_snapshot_current() {
   printf '%s\n' "$dir/$n.md"
 }
 
+# fm_spec_snapshot_first <data> <id>: print the lowest-numbered copy's .md path,
+# the one the build's first session was given, or fail when the task has none.
+fm_spec_snapshot_first() {
+  local copy
+  for copy in "$1/$2/spec/"[0-9]*.md; do
+    [ -f "$copy" ] || return 1
+    printf '%s\n' "$copy"
+    return 0
+  done
+}
+
 # fm_spec_launch_checkpoint <task-data>: preserve both published inputs in a
 # private directory on the same filesystem, including whether each existed.
 fm_spec_launch_checkpoint() {

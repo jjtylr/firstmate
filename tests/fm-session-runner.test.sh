@@ -52,6 +52,7 @@ cat > "$CONTROL" <<'EOF'
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
 printf '%s\n' "${FM_SPAWN_SPEC_SNAPSHOT:-}" >> "$FM_TEST_CALLS.spec"
 printf '%s\t%s\n' "${FM_SPAWN_SESSION_ROLE:-}" "${FM_SPAWN_MODEL_WHY:-}" >> "$FM_TEST_CALLS.why"
+printf '%s\n' "${FM_SPAWN_SESSION_ITEM:-}" >> "$FM_TEST_CALLS.item"
 if [ -n "${FM_TEST_LATE_CHECK:-}" ]; then
   cp "$FM_TEST_LATE_CHECK" "$FM_HOME/data/w1/quick-checks/late.json"
 fi
@@ -343,6 +344,7 @@ test_two_empty_sessions_step_up_once_and_the_third_stops() {
 test_a_step_up_relaunch_hands_its_reason_to_the_launch_and_a_failed_one_nothing() {
   d1_build
   assert_equals "$(printf "build\tthe spec's builder")" "$(tail -n 1 "$CALLS.why")" 'a building session hands its role and its reason'
+  assert_equals 1 "$(tail -n 1 "$CALLS.item")" 'a building session hands its item'
   d1_end 2 '' >/dev/null
   d1_end 3 '' >/dev/null
   assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'session 4 runs one model up'
@@ -933,6 +935,98 @@ test_incomplete_plan_is_planned_again() {
   assert_equals no-progress "$(run_task $((T0 + 2 * HOUR + 300)))" 'two sessions without a complete plan stop the build'
   assert_contains "$(wakes)" 'ended without a complete plan; items 2,3 have no plan entry' 'firstmate is told'
   pass 'an incomplete plan is planned again, then stops'
+}
+
+# The base branch carries an earlier build's finished notes, and the planner is
+# interrupted after it created its branch and before its first notes commit.
+test_inherited_notes_keep_the_build_planning() {
+  local notes before
+  reset
+  planned_brief
+  : > "$CONFIG/fleet-ledger"
+  git -C "$WORKTREE" checkout -q main
+  PLAN="$(plan_entry 1 'tests/other_one.py')$(plan_entry 2 'tests/other_two.py')"
+  progress 'an earlier build' '- [x] 1. earlier one' '- [x] 2. earlier two'
+  git -C "$WORKTREE" checkout -q -B fm/w1
+  notes=$(cat "$WORKTREE/PROGRESS.md")
+  before=$(git -C "$WORKTREE" rev-parse HEAD)
+  run_task $((T0 + 120)) >/dev/null
+  next_session 1 ''
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'inherited ticked notes do not stop the build as finished'
+  assert_equals plan "$(rec phase)" 'it is still planning'
+  assert_equals plan "$(tail -n 1 "$CALLS.why" | cut -f1)" 'and the next session is a planning one'
+  assert_contains "$(last_call)" "another build's, carried over from the base branch" 'told whose notes they are'
+  assert_contains "$(last_call)" 'Plan only' 'to plan only'
+  assert_equals '{"passed":[],"passing":[],"ended_by":"plan-not-started"}' \
+    "$(session_json 1 | jq -c '{passed, passing, ended_by}')" "no item of the earlier build is recorded as this one's"
+  assert_equals '' "$(ledger_rows 'select(.event == "build.progress")')" 'in the fleet ledger either'
+  ledger_off
+  assert_equals "$notes" "$(cat "$WORKTREE/PROGRESS.md")" "the earlier build's notes are unchanged"
+  assert_equals "$before" "$(git -C "$WORKTREE" rev-parse fm/w1)" 'and so is the branch'
+  # Merging newer base notes in does not make them this build's.
+  git -C "$WORKTREE" checkout -q main
+  progress 'another earlier build' '- [x] 1. newer one' '- [ ] 2. newer two'
+  git -C "$WORKTREE" checkout -q fm/w1
+  git -C "$WORKTREE" commit -q --allow-empty -m 'own work without notes'
+  git -C "$WORKTREE" merge -q --no-edit main || fail 'the base branch should merge'
+  (
+    next_session 2 ''
+    assert_equals no-progress "$(run_task $((T0 + 2 * HOUR + 300)))" 'a second session without own notes stops the build'
+    assert_contains "$(rec reason)" "PROGRESS.md is still another build's" 'saying why'
+  ) || exit 1
+  reset
+  planned_brief
+  git -C "$WORKTREE" checkout -q main
+  progress 'an earlier build' '- [x] 1. earlier one'
+  git -C "$WORKTREE" checkout -q -B fm/w1
+  run_task $((T0 + 120)) >/dev/null
+  next_session 1 ''
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  PLAN="$(plan_entry 1 'tests/test_pieces.py')$(plan_entry 2 'tests/test_resume.py')"
+  next_session 2 'own plan' '- [ ] 1. pieces' '- [ ] 2. resume'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" "the build's own committed plan is read"
+  assert_equals build "$(rec phase)" 'and moves it to building'
+  assert_contains "$(last_call)" 'Build item 1 (1. pieces) and nothing else' 'its first item'
+  pass "inherited notes of another build never end or advance a build's planning"
+}
+
+# A plan as the planning rule asks for it, naming examples instead of copying them.
+test_a_concise_plan_is_accepted_and_a_missing_test_is_caught() {
+  local plan
+  plan='
+### 1. pieces
+
+Approach: store by offset; covers Done when 1 and Examples 1.
+Decision: one table, because a second would need its own sweep.
+Test: tests/test_pieces.py::test_three_pieces
+Risk: data
+
+### 2. resume
+
+Approach: start from the last whole piece; Failure row 1 stops instead.
+Test: tests/test_resume.py
+Risk: none
+
+### 3. sweep
+
+Approach: by age; Examples 1 is the boundary.
+Test: tests/test_sweep.py
+Risk: none'
+  reset
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  PLAN=$(printf '%s\n' "$plan" | grep -vF tests/test_resume.py)
+  progress 'plan without a test' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 1 ''
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a plan missing a Test line is relaunched'
+  assert_contains "$(last_call)" 'items 2 have no plan entry with a Test line. Finish the plan only' 'to finish the entry without one'
+  assert_equals plan "$(rec phase)" 'still planning'
+  PLAN=$plan
+  next_session 2 'the whole plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'the concise plan moves the build on'
+  assert_equals build "$(rec phase)" 'to building'
+  assert_contains "$(last_call)" 'Build item 1 (1. pieces) and nothing else' 'its first item'
+  pass 'a concise plan is accepted, and one without a Test line is planned again'
 }
 
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first() {
@@ -4593,6 +4687,8 @@ test_spec_lines_are_read
 test_planning_session_then_build_sessions
 test_scoped_progress_readers
 test_incomplete_plan_is_planned_again
+test_inherited_notes_keep_the_build_planning
+test_a_concise_plan_is_accepted_and_a_missing_test_is_caught
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first
 test_planned_sessions_and_hours_set_no_limit
 test_stuck_item_moves_up_one_model_then_stops

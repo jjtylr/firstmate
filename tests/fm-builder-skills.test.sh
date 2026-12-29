@@ -528,6 +528,8 @@ SH
       out=$(FM_SPEC_SNAPSHOT_GH="$gh" FM_SPEC_SNAPSHOT_WINDOW_SECS=0 FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
         fm_test_run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR" --mode direct-PR --yolo off --spec 'acme/ui-kit#7')
       expect_code 0 "$?" "$harness unlisted spec build ($request) failed: $out"
+      assert_grep "git checkout -b fm/$id --" "$HOME_DIR/data/$id/launch-brief.md" 'a first session creates its branch'
+      assert_grep 'must each print nothing' "$HOME_DIR/data/$id/launch-brief.md" 'a first session checks its checkout before creating the branch'
       run_launch "$harness"
       if [ "$harness" = claude ]; then
         out=$(argument_after --settings | jq -r '.skillOverrides.impeccable // "absent"')

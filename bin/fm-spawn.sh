@@ -38,8 +38,10 @@
 #   worker role contract; the task's own brief, without the progress notes an
 #   earlier relaunch appended to it, without the climb part of a spec build
 #   that is not a climb and the session part of one whose spec says one
-#   session (fm_session_runner_brief_cut), and with the session's
-#   copy of the spec at the end of `## Captain's intent`; the task's open
+#   session (fm_session_runner_brief_cut), with the Setup and session rules of
+#   a session-by-session build made true for this session
+#   (fm_session_runner_start_render, fm_session_runner_job_cut), and with the
+#   session's copy of the spec at the end of `## Captain's intent`; the task's open
 #   standing instructions and quick-check gaps (bin/fm-standing-lib.sh); and,
 #   on a relaunch, the one progress note bin/fm-control.sh recorded. The task's
 #   own brief.md is never rewritten.
@@ -5238,8 +5240,41 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   NOTE_KEEP=none
   [ "$RELAUNCH" -eq 0 ] || [ -f "$DATA/$ID/progress-note.md" ] || NOTE_KEEP=last
   BRIEF_SHAPE=$(_fm_sr_kv "$(fm_session_runner_spec "${SPEC_COPY:-$SOURCE_BRIEF}")" shape)
+  # A session-by-session build's instructions are made true for this session:
+  # where its checkout stands and which job it has.
+  SESSION_START=
+  SPEC_FIRST=
+  SESSION_ROLE=${FM_SPAWN_SESSION_ROLE:-}
+  SESSION_ITEM=${FM_SPAWN_SESSION_ITEM:-}
+  SESSION_HANDED=1
+  SESSION_MODE=
+  [ "$KIND" != ship ] || SESSION_MODE=$(fm_session_runner_mode "$SOURCE_BRIEF" "$(fm_session_runner_spec "${SPEC_COPY:-$SOURCE_BRIEF}")")
+  case "$SESSION_MODE" in
+  planned | legacy)
+    if [ -z "$SESSION_ROLE" ]; then
+      SESSION_HANDED=0
+      [ "$RELAUNCH" -eq 0 ] || SESSION_ROLE=$(fm_session_runner_get "$STATE" "$ID" phase)
+      [ -n "$SESSION_ROLE" ] || { [ "$SESSION_MODE" = legacy ] && SESSION_ROLE=build; } || SESSION_ROLE=plan
+      [ "$SESSION_ROLE" != build ] || [ "$RELAUNCH" -eq 0 ] ||
+        SESSION_ITEM=$(fm_session_runner_open_item "$RELAUNCH_WT" "$BRANCH" "$NOTES_PATH" "$(fm_session_runner_get "$STATE" "$ID" item)")
+    fi
+    # A first launch gets a new checkout, which the worker checks itself.
+    SESSION_START=create
+    [ "$RELAUNCH" -eq 0 ] || SESSION_START=$(fm_session_runner_start_state "$RELAUNCH_WT" "$BRANCH" \
+      "$(fm_session_runner_setup_outstanding "$STATE" "$ID" "$SESSION_ROLE" "$SESSION_HANDED")")
+    # The plan was written from the first copy, so a later one that differs is named.
+    if [ -n "$SPEC_COPY" ] && SPEC_FIRST=$(fm_spec_snapshot_first "$DATA" "$ID") && cmp -s "$SPEC_FIRST" "$SPEC_COPY"; then
+      SPEC_FIRST=
+    fi
+    ;;
+  esac
   {
     fm_brief_progress_notes_cut "$NOTE_KEEP" <"$SOURCE_BRIEF" | fm_session_runner_brief_cut "$BRIEF_SHAPE" |
+      if [ -n "$SESSION_START" ]; then
+        fm_session_runner_job_cut "$SESSION_ROLE" "$SPEC_FIRST" "$SPEC_COPY" |
+          fm_session_runner_start_render "$SESSION_START" "$BRANCH" "$SESSION_ROLE" "$SESSION_ITEM" \
+            "$DATA/$ID/review-$(fm_session_runner_get "$STATE" "$ID" round).md"
+      else cat; fi |
       if [ -n "$SPEC_COPY" ]; then fm_spec_snapshot_insert "$SPEC_COPY"; else cat; fi
   } >"$SOURCE_RENDERED" && [ -s "$SOURCE_RENDERED" ] || {
     rm -f -- "$SOURCE_RENDERED"

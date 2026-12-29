@@ -847,6 +847,7 @@ Each session then starts from its own fresh copy of that issue ([One spec copy p
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and the one review.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
 When the Build shape says `one session`, the launch also cuts the session rules and the forced line below, so the builder gets one set of instructions; the task's own brief is never rewritten.
+Each launch of a session-by-session build also fits those instructions to that session ([Where a session starts](#where-a-session-starts)).
 Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
 | Line | Meaning |
@@ -909,6 +910,23 @@ When the Done-when words of an item that has passed differ in a new copy, the it
 A gap that check finds is handed on like any other gap, which is how the item is reopened; a clear answer changes nothing; and a check that cannot run sends one `check: session-runner <task-id>: item <n>'s Done-when words changed ...` notification.
 `bin/fm-spec-snapshot-lib.sh` owns the read and its records under `data/<task-id>/spec/`.
 
+### Where a session starts
+
+Each launch looks at the build's checkout, changes nothing in it, and gives the session one of three Setup steps:
+
+| Setup step | When |
+| --- | --- |
+| Create the branch | A first launch, or a relaunch before any session finished its setup whose checkout is a clean detached HEAD, with no commits of its own and no branch of the build's name here or in its copy of `origin` |
+| Continue on the branch | The build's branch is checked out; uncommitted changes are kept and read first |
+| Change nothing and stop | Anything else, such as another branch, a merge under way, or a detached HEAD beside an existing branch |
+
+A stopped session appends `blocked [key=session-start]` with what the launch found, which holds the run until firstmate answers.
+The `# Spec build` section keeps only that session's job: planning, one item, or the review's findings.
+The plan is short notes for a session that reads the current spec beside them, so it names the spec's examples by section and item instead of copying them.
+An item or review session is told that the spec wins where the plan differs: it revises the plan entry and its `Test:` line before changing code, or stops with `needs-decision` when the spec does not settle it.
+When this session's copy of the spec differs from the build's first one, the section says so and names both files; that line stays for the rest of the build, because the launch does not judge whether the plan was revised.
+The task's own brief is not rewritten, so an older brief gets this at its next relaunch.
+
 ### What each pass does
 
 The watcher starts one detached pass (`bin/fm-session-runner.sh tick`) about once a minute, in every home, so a secondmate's builds run from that secondmate's own watcher.
@@ -916,6 +934,7 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
 
 - A `done` status line or a recorded PR finishes the run, and review and merge go on as for any build.
 - Session 1 only plans; the build starts once every checklist item has a `### <n>.` entry under `## Plan` with a `Test:` line, and until then the next session is told which entries are missing.
+  Notes the branch only carries over from its base branch are another build's, whatever they tick: until this build commits its own, the next session plans, and two such sessions in a row stop the build like any plan never completed.
 - Otherwise each session builds the one item its note names, on the spec's builder, starting through `bin/fm-control.sh <task-id> relaunch --model <model> --effort <effort> --fresh-conversation` with a short note.
   When no `config/crew-dispatch.json` profile names that model on the harness the task is on, and one names it on another, the relaunch adds `--harness <name>` for the first such profile, so a builder model another harness runs is not started on the planning session's harness; a model no profile names stays on the task's harness.
 - The plan gives every item a `Risk:` line (`data`, `concurrency`, or `none`).
