@@ -67,7 +67,9 @@
 # (fm_session_runner_start_state, fm_session_runner_start_render), and its spec
 # build section holds only that session's job (fm_session_runner_job_cut). The
 # runner hands over the job and item in FM_SPAWN_SESSION_ROLE and
-# FM_SPAWN_SESSION_ITEM.
+# FM_SPAWN_SESSION_ITEM. An item or review session is told that the current spec
+# wins over the plan, and every session is told when the spec has changed since
+# the build's first copy of it (fm_spec_snapshot_first).
 #
 # FINISHED SESSIONS (_fm_sr_pause_closable). A worker that ends a finished
 # session with a pause asking for the next one does not hold its own build. A
@@ -220,6 +222,10 @@
 
 FM_SESSION_RUNNER_LINE='This build runs session by session.'
 FM_SESSION_RUNNER_SPEC_LINE='This is a spec build: keep its notes and sessions as this section says.'
+# The planning rule, written by the scaffold and given to a planning session in
+# place of FM_SR_PLAN_LINE_OLD, which briefs from before it still hold.
+FM_SR_PLAN_LINE='Your first session only plans, for a fresh session that reads the current spec and these notes together: do not copy the spec, and name an example by its section and item ("Done when 1", "Failure row 1"), because two sections can each have an item 1. Write the approach, the technical decisions with their reasons, the proof, the risks, the rulings, and the changed assumptions once each. Commit the plan with every item unchecked, and end your turn without building anything.'
+FM_SR_PLAN_LINE_OLD='Your first session only plans: write the plan fully enough that a fresh session can build each item from it alone, commit it with every item unchecked, and end your turn without building anything.'
 FM_SR_SHAPE_STOP_REASON="its brief says this build runs session by session, but the spec's Build shape says one session"
 FM_SR_FLOOR_PROJECTS_BUILTIN=darkpoolz
 FM_SR_MERGE_RULE=https://github.com/jjtylr/ripplez/blob/main/docs/merging.md
@@ -2441,7 +2447,7 @@ After your PR opens it may get one review, by the rule in $FM_SR_MERGE_RULE: fix
 ## Session by session
 This part applies when the spec's \`Build shape:\` line starts with "session by session", or when this brief says this build runs session by session.
 Each session is a fresh conversation: firstmate ends it when you end your turn and starts the next one on this branch with these same instructions and a short note naming what that session does.
-Your first session only plans: write the plan fully enough that a fresh session can build each item from it alone, commit it with every item unchecked, and end your turn without building anything.
+$FM_SR_PLAN_LINE
 Give every plan entry a \`Risk:\` line: \`data\` when the item could quietly corrupt data, \`concurrency\` when it runs several things at once, otherwise \`none\`.
 When the spec's \`Models:\` line has a range, give each plan entry two more lines: \`Size:\` (routine, standard, or hard) and \`Model:\` suggesting one model from the range with one line of reason (Sonnet for routine work such as docs, glossary entries, config, or plain wiring; Opus for standard; Fable for hard, only when the line names it).
 Every later session builds the one item its note names and nothing else: make it pass its check, update the notes, commit, and end your turn.
@@ -2617,12 +2623,19 @@ fm_session_runner_start_render() {
     }'
 }
 
-# fm_session_runner_job_cut <plan|build|review>: a brief on stdin, its
-# `# Spec build` section without the generated lines that are another session's
-# job. They are matched by their opening words, so an older brief's wording is
-# cut too and any other line, a hand edit included, is kept.
+# fm_session_runner_job_cut <plan|build|review> [first-copy current-copy]: a
+# brief on stdin, its `# Spec build` section without the generated lines that
+# are another session's job. They are matched by their opening words, so an
+# older brief's wording is cut too and any other line, a hand edit included, is
+# kept. The section opens with how the plan and the spec stand to each other: a
+# session that is not planning is told the spec wins, and, given the build's
+# first copy of the spec and this session's, any session is told they differ.
 fm_session_runner_job_cut() {
-  awk -v role="$1" '
+  local rule=
+  # shellcheck disable=SC2016 # The backticks are literal brief text.
+  [ "$1" = plan ] || rule='Read the current spec above together with the plan entry you work from. Where they differ the spec wins: before you change any code, revise the entry and its `Test:` line to the spec as it stands, and record the changed assumption in the notes. If the spec does not settle the difference, append `needs-decision [on=architect] [at=<epoch>]: {the difference and the options}` to the status file, and stop without building.'
+  [ -z "${2:-}" ] || rule="${rule:+$rule$'\n'}The spec has changed since this build's first session: compare \`$2\` (then) with \`$3\` (now). The plan may still hold the old words, and so may a test, unless the notes already record this change."
+  FM_SR_RULE=$rule FM_SR_NEW=$FM_SR_PLAN_LINE awk -v role="$1" -v old="$FM_SR_PLAN_LINE_OLD" -v opening="$FM_SESSION_RUNNER_SPEC_LINE" '
     /^# / { inside = ($0 == "# Spec build") }
     { job = "" }
     inside && (/^First read the spec and the code and write your plan/ || /^Your first session only plans/ ||
@@ -2630,7 +2643,9 @@ fm_session_runner_job_cut() {
     inside && (/^Every later session builds the one item/ || /^When an item will not pass, record/ ||
       /^When no item is left failing, do not stop/) { job = "build" }
     inside && /^The review.s findings come in a fresh session/ { job = "review" }
-    job == "" || job == role { print }'
+    inside && $0 == old { $0 = ENVIRON["FM_SR_NEW"] }
+    job == "" || job == role { print }
+    inside && $0 == opening && ENVIRON["FM_SR_RULE"] != "" { print ENVIRON["FM_SR_RULE"] }'
 }
 
 # --- one pass ----------------------------------------------------------------

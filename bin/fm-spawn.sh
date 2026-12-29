@@ -5243,6 +5243,7 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   # A session-by-session build's instructions are made true for this session:
   # where its checkout stands and which job it has.
   SESSION_START=
+  SPEC_FIRST=
   SESSION_ROLE=${FM_SPAWN_SESSION_ROLE:-}
   SESSION_ITEM=${FM_SPAWN_SESSION_ITEM:-}
   SESSION_HANDED=1
@@ -5261,12 +5262,16 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
     SESSION_START=create
     [ "$RELAUNCH" -eq 0 ] || SESSION_START=$(fm_session_runner_start_state "$RELAUNCH_WT" "$BRANCH" \
       "$(fm_session_runner_setup_outstanding "$STATE" "$ID" "$SESSION_ROLE" "$SESSION_HANDED")")
+    # The plan was written from the first copy, so a later one that differs is named.
+    if [ -n "$SPEC_COPY" ] && SPEC_FIRST=$(fm_spec_snapshot_first "$DATA" "$ID") && cmp -s "$SPEC_FIRST" "$SPEC_COPY"; then
+      SPEC_FIRST=
+    fi
     ;;
   esac
   {
     fm_brief_progress_notes_cut "$NOTE_KEEP" <"$SOURCE_BRIEF" | fm_session_runner_brief_cut "$BRIEF_SHAPE" |
       if [ -n "$SESSION_START" ]; then
-        fm_session_runner_job_cut "$SESSION_ROLE" |
+        fm_session_runner_job_cut "$SESSION_ROLE" "$SPEC_FIRST" "$SPEC_COPY" |
           fm_session_runner_start_render "$SESSION_START" "$BRANCH" "$SESSION_ROLE" "$SESSION_ITEM" \
             "$DATA/$ID/review-$(fm_session_runner_get "$STATE" "$ID" round).md"
       else cat; fi |

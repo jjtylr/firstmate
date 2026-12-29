@@ -937,6 +937,45 @@ test_incomplete_plan_is_planned_again() {
   pass 'an incomplete plan is planned again, then stops'
 }
 
+# A plan as the planning rule asks for it, naming examples instead of copying them.
+test_a_concise_plan_is_accepted_and_a_missing_test_is_caught() {
+  local plan
+  plan='
+### 1. pieces
+
+Approach: store by offset; covers Done when 1 and Examples 1.
+Decision: one table, because a second would need its own sweep.
+Test: tests/test_pieces.py::test_three_pieces
+Risk: data
+
+### 2. resume
+
+Approach: start from the last whole piece; Failure row 1 stops instead.
+Test: tests/test_resume.py
+Risk: none
+
+### 3. sweep
+
+Approach: by age; Examples 1 is the boundary.
+Test: tests/test_sweep.py
+Risk: none'
+  reset
+  planned_brief
+  run_task $((T0 + 120)) >/dev/null
+  PLAN=$(printf '%s\n' "$plan" | grep -vF tests/test_resume.py)
+  progress 'plan without a test' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  next_session 1 ''
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'a plan missing a Test line is relaunched'
+  assert_contains "$(last_call)" 'items 2 have no plan entry with a Test line. Finish the plan only' 'to finish the entry without one'
+  assert_equals plan "$(rec phase)" 'still planning'
+  PLAN=$plan
+  next_session 2 'the whole plan' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'the concise plan moves the build on'
+  assert_equals build "$(rec phase)" 'to building'
+  assert_contains "$(last_call)" 'Build item 1 (1. pieces) and nothing else' 'its first item'
+  pass 'a concise plan is accepted, and one without a Test line is planned again'
+}
+
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first() {
   reset
   planned_brief '' 'Planned: 9 items, about 12 sessions, about 18 hours (run A 6 items, about 7 sessions; run B 2 items, about 3 hours)'
@@ -4529,6 +4568,7 @@ test_spec_lines_are_read
 test_planning_session_then_build_sessions
 test_scoped_progress_readers
 test_incomplete_plan_is_planned_again
+test_a_concise_plan_is_accepted_and_a_missing_test_is_caught
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first
 test_planned_sessions_and_hours_set_no_limit
 test_stuck_item_moves_up_one_model_then_stops

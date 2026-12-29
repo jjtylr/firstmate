@@ -922,6 +922,9 @@ Each launch looks at the build's checkout, changes nothing in it, and gives the 
 
 A stopped session appends `blocked [key=session-start]` with what the launch found, which holds the run until firstmate answers.
 The `# Spec build` section keeps only that session's job: planning, one item, or the review's findings.
+The plan is short notes for a session that reads the current spec beside them, so it names the spec's examples by section and item instead of copying them.
+An item or review session is told that the spec wins where the plan differs: it revises the plan entry and its `Test:` line before changing code, or stops with `needs-decision` when the spec does not settle it.
+When this session's copy of the spec differs from the build's first one, the section says so and names both files; that line stays for the rest of the build, because the launch does not judge whether the plan was revised.
 The task's own brief is not rewritten, so an older brief gets this at its next relaunch.
 
 ### What each pass does

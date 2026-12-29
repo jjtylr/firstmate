@@ -65,7 +65,7 @@ These notes replace an earlier build's notes that main still carried in this fil
 ## Done when
 
 - [x] 1. Start each session from the state of its branch
-- [ ] 2. Plan briefly, and let the current spec win
+- [x] 2. Plan briefly, and let the current spec win
 
 ## Session log
 
@@ -85,3 +85,23 @@ These notes replace an earlier build's notes that main still carried in this fil
   Left in `tests/fm-control-relaunch.test.sh` are two SC2031 notes (`control_pid=$!`, `holder=$!`) that 99ff0aa3 has too.
   `bin/fm-spawn.sh` hit the linter's memory ceiling, so its cross-file codes (SC1091, SC2034, SC2153, SC2329) were not checked.
 - Last good commit: the one that ticks item 1.
+
+### Item 2
+
+- The code: `FM_SR_PLAN_LINE` is the one planning rule, written by the scaffold; `fm_session_runner_job_cut` gives it to a planning session in place of the old generated line, and puts the "spec wins" rule and the changed-spec line right under the section's opening line.
+  Reason for that place: a planned build is recognised by that exact line, so every such brief has it.
+- `fm_spec_snapshot_first` in `bin/fm-spec-snapshot-lib.sh` prints the first copy; `bin/fm-spawn.sh` compares it with this session's.
+- The changed-spec line reaches planning and review sessions too, not only item sessions.
+- The first copy can come from an earlier, refused launch; the only effect is a line saying the spec changed when the plan already has the new words.
+- Proof outside the suite: one headless builder on the rendered brief, in a throwaway repository whose plan said the review's spec link was unknown.
+  It revised the plan entry and its test first, then made a review with a verified build link and a verified spec link count once (2 before, 1 after), and recorded the changed assumption.
+- Item 1's quick check found its tests too thin, so they now also cover: the three checks before creation, the three stops while setup is outstanding, the brief's own create command run and then interrupted, a named item that still fails, a note naming another item, kept edits and no plan-only words in item and review sessions, and an edited spec in an older brief.
+- Passed: `fm-control-relaunch`, `fm-session-runner`, `fm-session-runner-climb`, `fm-session-runner-judged`, `fm-brief` and `fm-builder-skills`, in parts.
+  `test_prepublication_failure_keeps_concurrent_durable_metadata` failed once with other tests beside it and passed alone, as under item 1.
+  The Rex relaunch tests passed this time.
+- Lint: the same files and the same leftovers as item 1.
+- Last good commit: the one that ticks item 2.
+
+## Quick-check gaps
+
+No gap was listed in the session's instructions; the five findings of item 1's quick check are answered by the tests named under item 2.
