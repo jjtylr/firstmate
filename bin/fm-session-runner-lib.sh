@@ -61,6 +61,14 @@
 # over after it, or while any session from before the handover is open, still
 # starts its own fix session once that session has stopped.
 #
+# WHERE A SESSION STARTS. Every launch of a planned or line-only build makes the
+# brief true for that session (bin/fm-spawn.sh): its Setup says to create the
+# branch, continue on it, or stop, from the checkout as it stands
+# (fm_session_runner_start_state, fm_session_runner_start_render), and its spec
+# build section holds only that session's job (fm_session_runner_job_cut). The
+# runner hands over the job and item in FM_SPAWN_SESSION_ROLE and
+# FM_SPAWN_SESSION_ITEM.
+#
 # FINISHED SESSIONS (_fm_sr_pause_closable). A worker that ends a finished
 # session with a pause asking for the next one does not hold its own build. A
 # pass closes the worker's open `paused` line itself and goes on in the same
@@ -2476,6 +2484,155 @@ fm_session_runner_brief_cut() {
     !skip { print }'
 }
 
+# --- where a session starts ----------------------------------------------------
+
+# fm_session_runner_start_state <worktree> <branch> <outstanding: 1|0>: where a
+# relaunched session of a session-by-session build starts, read from its
+# checkout without changing it:
+#   create      HEAD is detached and clean (untracked files count), every commit
+#               on it is on some branch, neither this checkout nor its copy of
+#               origin has <branch>, and setup is still <outstanding>
+#   continue    HEAD is <branch>, with no unmerged path
+#   stop<TAB><what was found>   anything else, a git read that fails included
+# A merge, rebase, cherry-pick, revert, or bisect under way is always a stop.
+fm_session_runner_start_state() {
+  local wt=$1 br=$2 outstanding=$3 p at head out
+  for p in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply sequencer; do
+    at=$(git -C "$wt" rev-parse --path-format=absolute --git-path "$p" 2>/dev/null) ||
+      { printf 'stop\tits git state cannot be read\n'; return 0; }
+    [ ! -e "$at" ] || { printf 'stop\ta merge, rebase, or similar is under way (%s)\n' "$p"; return 0; }
+  done
+  if ! out=$(git -C "$wt" ls-files -u 2>/dev/null); then
+    printf 'stop\tits git state cannot be read\n'
+  elif [ -n "$out" ]; then
+    printf 'stop\tit has unmerged paths\n'
+  elif head=$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null); then
+    if [ "$head" = "refs/heads/$br" ]; then
+      printf 'continue\n'
+    else
+      printf 'stop\tit is on the branch %s, not %s\n' "${head#refs/heads/}" "$br"
+    fi
+  elif ! out=$(git -C "$wt" for-each-ref --format='%(refname)' "refs/heads/$br" "refs/remotes/origin/$br" 2>/dev/null); then
+    printf 'stop\tits git state cannot be read\n'
+  elif [ -n "$out" ]; then
+    printf 'stop\tits HEAD is detached although the branch %s exists\n' "$br"
+  elif ! out=$(git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null); then
+    printf 'stop\tits git state cannot be read\n'
+  elif [ -n "$out" ]; then
+    printf 'stop\tits HEAD is detached with uncommitted or untracked files\n'
+  elif ! out=$(git -C "$wt" rev-list -n 1 HEAD --not --branches --remotes 2>/dev/null); then
+    printf 'stop\tits git state cannot be read\n'
+  elif [ -n "$out" ]; then
+    printf 'stop\tits HEAD is detached on commits that are on no branch\n'
+  elif [ "$outstanding" != 1 ]; then
+    printf 'stop\tthe branch %s is missing although this build is past its setup\n' "$br"
+  else
+    printf 'create\n'
+  fi
+}
+
+# fm_session_runner_setup_outstanding <state> <id> <role> <handed-over: 1|0>:
+# print 1 while no session of this build can have finished its setup: a planning
+# session, or a build without planning whose first session is still the last one
+# and whose relaunch the runner did not make (<handed-over>).
+fm_session_runner_setup_outstanding() {
+  if [ "$3" = plan ] || { [ "$4" = 0 ] && { [ ! -f "$(_fm_sr_rec "$1" "$2")" ] ||
+    { [ "$(fm_session_runner_get "$1" "$2" planned)" != 1 ] && [ "$(fm_session_runner_get "$1" "$2" session)" = 1 ]; }; }; }; then
+    printf '1\n'
+  else
+    printf '0\n'
+  fi
+}
+
+# fm_session_runner_open_item <worktree> <branch> <notes-path> <recorded>: the
+# item a build session relaunched by hand takes: <recorded> while the committed
+# notes still show it failing, else the first failing one, else nothing.
+fm_session_runner_open_item() {
+  local items
+  items=$(fm_session_runner_items_at "$1" "refs/heads/$2" "$3") || return 0
+  if [ -n "$4" ] && _fm_sr_keys "$items" 0 | grep -qxF -- "$4"; then
+    printf '%s\n' "$4"
+  else
+    _fm_sr_first "$items"
+  fi
+}
+
+# fm_session_runner_start_render <start> <branch> <role> <item> <review-file>: a
+# brief on stdin, its Setup made true for where this session starts (<start> as
+# fm_session_runner_start_state prints it). The "at a detached HEAD on a clean"
+# sentence and the "Create your branch" step are replaced and every other line
+# is kept. A brief with no such step gets the block at the top of its Setup, or,
+# with no Setup, as one of its own before `# Spec build`.
+fm_session_runner_start_render() {
+  local start=${1%%$'\t'*} why=${1#*$'\t'} br=$2 job lead step stop q
+  q=$(printf '%q' "$br")
+  # shellcheck disable=SC2016 # The backticks are literal brief text.
+  stop='append `blocked [key=session-start] [at=<epoch>]: {what you found}` to the status file, and stop'
+  case "$3" in
+    plan) job="This session plans. The notes may be missing, unfinished, or another build's: check them against the spec, finish what is missing, and never take the plan as complete unchecked." ;;
+    review) job="This session fixes the review findings listed in \`$5\`: keep those already ticked in the notes and go on from the first that is not." ;;
+    *) job="This session builds ${4:+item $4, or }the item its progress note names${4:+ when that is another one}. It may be partly done." ;;
+  esac
+  case "$start" in
+    create)
+      lead="at a detached HEAD, with this build's branch not created yet."
+      step="1. Check that this is still so: \`git symbolic-ref -q HEAD\`, \`git status --porcelain\`, and \`git for-each-ref refs/heads/$q refs/remotes/origin/$q\` must each print nothing.
+   Then create your branch: \`git checkout -b $q --\`
+   If one prints something, do not create, switch, reset, stash, or clean anything: $stop."
+      ;;
+    continue)
+      lead="on this build's branch \`$br\`, which an earlier session created."
+      step="1. Continue on \`$br\`: it exists and is checked out, so never create it again, and do not switch, reset, stash, or clean.
+   Uncommitted changes are the last session's work: read \`git status\` and \`git diff\` first, and keep them.
+   If \`git symbolic-ref --short HEAD\` does not print \`$br\`, change nothing: $stop.
+   $job"
+      ;;
+    *)
+      lead="which is not in a state this session can start from: $why."
+      step="1. Change nothing: do not create, switch, reset, stash, clean, edit, or commit. This comes before the progress note and every other step.
+   Say what the launch found: append \`blocked [key=session-start] [at=<epoch>]: $why\` to the status file, and stop until a message in your steering inbox settles it."
+      ;;
+  esac
+  step="$step
+   This step replaces any other instruction here about creating the task's branch."
+  FM_SR_LEAD=$lead FM_SR_STEP=$step awk '
+    { line[NR] = $0 }
+    /^# / { setup = ($0 == "# Setup"); if (setup && !top) top = NR; if ($0 == "# Spec build" && !spec) spec = NR }
+    setup && !at && /^[0-9]+\. .*reate your branch: / { at = NR }
+    setup && /^You are in a disposable git worktree of .*, at a detached HEAD on a clean / { base[NR] = 1 }
+    END {
+      lead = ENVIRON["FM_SR_LEAD"]; step = ENVIRON["FM_SR_STEP"]
+      own = "# Setup\nYou are in a disposable git worktree, " lead "\n\n" step "\n"
+      for (i = 1; i <= NR; i++) {
+        if (i == at) { print step; continue }
+        if (!at && !top && i == spec) print own
+        if (i in base) {
+          print substr(line[i], 1, index(line[i], ", at a detached HEAD on a clean ") + 1) lead
+          continue
+        }
+        print line[i]
+        if (!at && i == top) print step "\n"
+      }
+      if (!at && !top && !spec) print "\n" own
+    }'
+}
+
+# fm_session_runner_job_cut <plan|build|review>: a brief on stdin, its
+# `# Spec build` section without the generated lines that are another session's
+# job. They are matched by their opening words, so an older brief's wording is
+# cut too and any other line, a hand edit included, is kept.
+fm_session_runner_job_cut() {
+  awk -v role="$1" '
+    /^# / { inside = ($0 == "# Spec build") }
+    { job = "" }
+    inside && (/^First read the spec and the code and write your plan/ || /^Your first session only plans/ ||
+      /^Give every plan entry a `Risk:` line/ || /^When the spec.s `Models:` line has a range, give each plan entry/) { job = "plan" }
+    inside && (/^Every later session builds the one item/ || /^When an item will not pass, record/ ||
+      /^When no item is left failing, do not stop/) { job = "build" }
+    inside && /^The review.s findings come in a fresh session/ { job = "review" }
+    job == "" || job == role { print }'
+}
+
 # --- one pass ----------------------------------------------------------------
 
 _fm_sr_first() {  # <items> [prefix-filter] -> first failing key in file order
@@ -2529,7 +2686,7 @@ _fm_sr_relaunch() {
   mkdir -p "$data/$id"
   # The launch records the session's role and why it runs on its model in the
   # fleet ledger (bin/fm-spawn.sh), before this run's record below holds them.
-  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile FM_SPAWN_SESSION_ROLE=$phase FM_SPAWN_MODEL_WHY=$mwhy \
+  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile FM_SPAWN_SESSION_ROLE=$phase FM_SPAWN_SESSION_ITEM=$item FM_SPAWN_MODEL_WHY=$mwhy \
     "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
     why=$(grep -m 1 -E '^(error|REFUSED):' "$log") || why=$(grep . "$log" | tail -n 1)
     why=$(printf '%s' "$why" | tr '\t\r' '  ' | cut -c1-300)

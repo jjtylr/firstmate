@@ -52,6 +52,7 @@ cat > "$CONTROL" <<'EOF'
 printf '%s\n' "$*" >> "$FM_TEST_CALLS"
 printf '%s\n' "${FM_SPAWN_SPEC_SNAPSHOT:-}" >> "$FM_TEST_CALLS.spec"
 printf '%s\t%s\n' "${FM_SPAWN_SESSION_ROLE:-}" "${FM_SPAWN_MODEL_WHY:-}" >> "$FM_TEST_CALLS.why"
+printf '%s\n' "${FM_SPAWN_SESSION_ITEM:-}" >> "$FM_TEST_CALLS.item"
 if [ -n "${FM_TEST_LATE_CHECK:-}" ]; then
   cp "$FM_TEST_LATE_CHECK" "$FM_HOME/data/w1/quick-checks/late.json"
 fi
@@ -343,6 +344,7 @@ test_two_empty_sessions_step_up_once_and_the_third_stops() {
 test_a_step_up_relaunch_hands_its_reason_to_the_launch_and_a_failed_one_nothing() {
   d1_build
   assert_equals "$(printf "build\tthe spec's builder")" "$(tail -n 1 "$CALLS.why")" 'a building session hands its role and its reason'
+  assert_equals 1 "$(tail -n 1 "$CALLS.item")" 'a building session hands its item'
   d1_end 2 '' >/dev/null
   d1_end 3 '' >/dev/null
   assert_contains "$(last_call)" '--model claude-opus-5-5 --effort medium' 'session 4 runs one model up'

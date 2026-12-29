@@ -1058,6 +1058,136 @@ test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec() {
   pass "fm-control relaunch: each session of a spec build gets one fresh copy of its spec, without the climb part"
 }
 
+# add_scaffolded_build <case-dir> <id>: a session-by-session build of
+# acme/uploads#7 whose brief is the whole one bin/fm-brief.sh writes.
+add_scaffolded_build() {
+  local dir=$1 id=$2 brief="$1/home/data/$2/brief.md"
+  add_ship_task "$dir" "$id" claude
+  printf 'spec=acme/uploads#7\n' >> "$dir/home/state/$id.meta"
+  rm -f "$brief"
+  FM_HOME="$dir/home" "$ROOT/bin/fm-brief.sh" "$id" proj --mode no-mistakes --spec-build >/dev/null || fail "could not scaffold $id"
+  sed -e 's/^{TASK}$/Build the uploads spec./' -e 's/^{FIRSTMATE_SPEC}$/Hold: do not touch the billing page./' "$brief" > "$brief.new"
+  mv "$brief.new" "$brief"
+  spec_issue "$dir/issue" 'session by session — long: two items' 'Uploads go in pieces.'
+}
+
+checkout_facts() { git -C "$1" rev-parse HEAD; git -C "$1" symbolic-ref -q HEAD; git -C "$1" for-each-ref; git -C "$1" status --porcelain; cat "$1/edit.txt" 2>/dev/null; }  # <worktree>
+
+# start_session <case-dir> <id> <note>: relaunch, and fail when it changed the checkout.
+start_session() {
+  local before out rc
+  before=$(checkout_facts "$1/wt")
+  printf 'claude' > "$1/fake/command"
+  out=$(run_control "$1" "$2" relaunch --note "$3"); rc=$?
+  expect_code 0 "$rc" "the relaunch should succeed ($3)"$'\n'"$out"
+  assert_equals "$before" "$(checkout_facts "$1/wt")" "the relaunch changed the checkout ($3)"
+}
+
+run_record() { ( . "$ROOT/bin/fm-session-runner-lib.sh"; fm_session_runner_set "$1/home/state" "$2" "${@:3}" ); }  # <case-dir> <id> <key=value>...
+
+test_session_build_starts_from_its_branch_state() {
+  local dir wt launch br=fm/rl80 create='git checkout -b fm/rl80 --' what
+  dir=$(new_case start-state rl80)
+  wt="$dir/wt"
+  launch="$dir/home/data/rl80/launch-brief.md"
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_TEST_SPEC_DIR="$dir/issue" FM_SPEC_SNAPSHOT_WINDOW_SECS=0
+  add_scaffolded_build "$dir" rl80
+
+  # Interrupted just before the branch was created.
+  git -C "$wt" checkout -q --detach
+  run_record "$dir" rl80 session=1 planned=1 phase=plan item= round=0
+  start_session "$dir" rl80 'before the branch'
+  assert_grep "$create" "$launch" "a clean first checkout was not told to create the branch"
+  assert_grep 'must each print nothing' "$launch" "the worker was not told to check before creating the branch"
+  assert_grep 'no-mistakes doctor' "$launch" "the second Setup step was lost"
+  assert_grep 'Verify isolation before anything else' "$launch" "the isolation check was lost"
+
+  # Interrupted just after, with nothing committed and an edit in the checkout.
+  git -C "$wt" checkout -q -b "$br"
+  printf 'half a plan\n' > "$wt/edit.txt"
+  start_session "$dir" rl80 'after the branch'
+  assert_no_grep 'git checkout -b' "$launch" "a session on the branch was told to create it"
+  assert_no_grep 'on a clean' "$launch" "a session on the branch was told its checkout is clean"
+  assert_grep "Continue on \`$br\`: it exists" "$launch" "the session was not told to continue on its branch"
+  assert_grep 'keep them' "$launch" "the session was not told to keep the uncommitted work"
+  assert_grep 'never take the plan as complete unchecked' "$launch" "an interrupted plan could pass as complete"
+  assert_grep 'Your first session only plans' "$launch" "a planning session lost its planning rules"
+  assert_no_grep 'Every later session builds the one item' "$launch" "a planning session got the build rules"
+  assert_grep 'Verify isolation before anything else' "$launch" "the isolation check was lost on the branch"
+
+  # An item session, relaunched by hand: its recorded item has passed since.
+  printf '## Done when\n\n- [x] 1. Pieces\n- [ ] 2. Resume\n' > "$wt/PROGRESS.md"
+  git -C "$wt" add PROGRESS.md
+  git -C "$wt" commit -q -m notes
+  run_record "$dir" rl80 session=3 phase=build item=1
+  start_session "$dir" rl80 'an item'
+  assert_grep 'This session builds item 2, or the item its progress note names' "$launch" "the item was not the one still failing"
+  assert_grep 'Every later session builds the one item' "$launch" "an item session lost its rules"
+  for what in 'Your first session only plans' 'First read the spec and the code and write your plan' 'Give every plan entry' \
+    "The review's findings come in" 'git checkout -b'; do
+    assert_no_grep "$what" "$launch" "an item session was told: $what"
+  done
+
+  # The review's fixes, half done.
+  run_record "$dir" rl80 phase=review item=R1 round=1
+  start_session "$dir" rl80 'the review'
+  assert_grep "review findings listed in \`$dir/home/data/rl80/review-1.md\`" "$launch" "the review session was not given its findings"
+  assert_grep "The review's findings come in" "$launch" "the review session lost its rules"
+  assert_no_grep 'Your first session only plans' "$launch" "a review session was told to plan"
+  assert_no_grep 'Every later session builds the one item' "$launch" "a review session was told to build an item"
+  run_record "$dir" rl80 phase=build item=2 round=0
+
+  # Every other state stops and stays as it is.
+  for what in unmerged other detached dirty own gone; do
+    case "$what" in
+      unmerged) git -C "$wt" rev-parse HEAD > "$(git -C "$wt" rev-parse --path-format=absolute --git-path MERGE_HEAD)" ;;
+      other) rm "$(git -C "$wt" rev-parse --path-format=absolute --git-path MERGE_HEAD)"; git -C "$wt" checkout -q -b elsewhere ;;
+      detached) git -C "$wt" checkout -q --detach "$br" ;;
+      dirty) git -C "$wt" branch -q -m "$br" kept ;;
+      own) rm "$wt/edit.txt"; git -C "$wt" commit -q --allow-empty -m 'on no branch' ;;
+      gone) git -C "$wt" checkout -q --detach kept ;;
+    esac
+    start_session "$dir" rl80 "stop $what"
+    assert_grep '1. Change nothing: do not create, switch, reset' "$launch" "the checkout did not stop the session ($what)"
+    assert_grep 'blocked [key=session-start]' "$launch" "the stop is not reported ($what)"
+    assert_no_grep 'git checkout -b' "$launch" "a stopped session was told to create the branch ($what)"
+  done
+  assert_grep 'is missing although this build is past its setup' "$launch" "a lost branch was not named"
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
+  pass "fm-control relaunch: a session creates its branch, continues on it, or stops, from the checkout as it stands"
+}
+
+# A brief from before these steps, its Setup holding other words, is rendered
+# whole: the block goes on top and nothing else is lost.
+test_an_older_session_build_keeps_its_instructions() {
+  local dir launch top old
+  dir=$(new_case start-older rl81)
+  launch="$dir/home/data/rl81/launch-brief.md"
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_TEST_SPEC_DIR="$dir/issue" FM_SPEC_SNAPSHOT_WINDOW_SECS=0
+  add_scaffolded_build "$dir" rl81
+  sed 's/^1\. First action: create your branch: .*/1. Make the branch for this task./' "$dir/home/data/rl81/brief.md" > "$dir/older"
+  printf '\n## Progress note (2026-01-01T00:00:00Z)\n\nan older note\n' >> "$dir/older"
+  cp "$dir/older" "$dir/home/data/rl81/brief.md"
+  ( . "$ROOT/bin/fm-standing-lib.sh"
+    fm_standing_add "$dir/home/data" rl81 gap 1 "the test never kills the upload" s2-1.json >/dev/null ) || fail "could not add a gap"
+  git -C "$dir/wt" checkout -q -b fm/rl81
+  run_record "$dir" rl81 session=2 planned=1 phase=build item=1 round=0
+  start_session "$dir" rl81 'the latest note'
+  cmp -s "$dir/older" "$dir/home/data/rl81/brief.md" || fail "the task's own brief was rewritten"
+  top=$(grep -n '^1\. Continue on .*: it exists' "$launch" | cut -d: -f1)
+  old=$(grep -n 'Make the branch for this task' "$launch" | cut -d: -f1)
+  [ -n "$top" ] && [ -n "$old" ] && [ "$top" -lt "$old" ] || fail "the block is not above the older Setup words"
+  assert_grep "replaces any other instruction here about creating the task's branch" "$launch" "the older words still stand"
+  assert_grep "$dir/home/state/rl81.inbox" "$launch" "the steering inbox was lost"
+  assert_grep 'Hold: do not touch the billing page.' "$launch" "the hold was lost"
+  assert_grep '- G1 (item 1): the test never kills the upload' "$launch" "the open gap was lost"
+  has_line '1. Uploads go in pieces.' "$launch" || fail "the current spec was lost"
+  assert_grep 'the latest note' "$launch" "the latest note was lost"
+  assert_no_grep 'an older note' "$launch" "an older note came back"
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
+  pass "fm-control relaunch: an older session build keeps its inbox, hold, gap, spec, and latest note"
+}
+
 test_relaunch_keeps_the_climb_part_of_a_climb() {
   local dir out rc launch
   dir=$(new_case spec-climb rl63)
@@ -4328,6 +4458,8 @@ test_relaunch_appends_the_progress_note_to_the_instructions
 test_relaunch_carries_only_the_latest_progress_note
 test_relaunch_renders_the_standing_record_until_resolved
 test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec
+test_session_build_starts_from_its_branch_state
+test_an_older_session_build_keeps_its_instructions
 test_relaunch_keeps_the_climb_part_of_a_climb
 test_relaunch_refuses_a_spec_that_cannot_start_a_session_before_stop
 test_relaunch_brief_carries_the_four_base_rules

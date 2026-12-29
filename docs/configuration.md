@@ -847,6 +847,7 @@ Each session then starts from its own fresh copy of that issue ([One spec copy p
 The flag adds a `# Spec build` section with the notes rules every spec build follows, one-session builds included: the plan and a `## Done when` checklist (`- [x] <n>. <name>` when the item passes its check, `- [ ] <n>. <name>` when it does not), the notes kept as items pass, and the one review.
 It also carries the session rules, which apply when the spec's `Build shape:` line starts with "session by session", and a `## Climb build` part, which the launch keeps only when the Build shape is a climb.
 When the Build shape says `one session`, the launch also cuts the session rules and the forced line below, so the builder gets one set of instructions; the task's own brief is never rewritten.
+Each launch of a session-by-session build also fits those instructions to that session ([Where a session starts](#where-a-session-starts)).
 Firstmate reads these spec lines from the session's copy of the spec, or from the brief when the build takes none:
 
 | Line | Meaning |
@@ -908,6 +909,20 @@ A launch or a relaunch made by hand refuses with the same words and changes noth
 When the Done-when words of an item that has passed differ in a new copy, the item's quick check runs once more on the new words over the change it passed with, written to `data/<task-id>/quick-checks/s<session>-<item>-recheck-<copy>.json`.
 A gap that check finds is handed on like any other gap, which is how the item is reopened; a clear answer changes nothing; and a check that cannot run sends one `check: session-runner <task-id>: item <n>'s Done-when words changed ...` notification.
 `bin/fm-spec-snapshot-lib.sh` owns the read and its records under `data/<task-id>/spec/`.
+
+### Where a session starts
+
+Each launch looks at the build's checkout, changes nothing in it, and gives the session one of three Setup steps:
+
+| Setup step | When |
+| --- | --- |
+| Create the branch | A first launch, or a relaunch before any session finished its setup whose checkout is a clean detached HEAD, with no commits of its own and no branch of the build's name here or in its copy of `origin` |
+| Continue on the branch | The build's branch is checked out; uncommitted changes are kept and read first |
+| Change nothing and stop | Anything else, such as another branch, a merge under way, or a detached HEAD beside an existing branch |
+
+A stopped session appends `blocked [key=session-start]` with what the launch found, which holds the run until firstmate answers.
+The `# Spec build` section keeps only that session's job: planning, one item, or the review's findings.
+The task's own brief is not rewritten, so an older brief gets this at its next relaunch.
 
 ### What each pass does
 

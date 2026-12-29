@@ -19,14 +19,15 @@ These notes replace an earlier build's notes that main still carried in this fil
   Reason: only the launch can see the worktree, an older task's brief gets the fix on its next relaunch, and the version before can still render every brief.
 - Applies only when `fm_session_runner_mode` says `planned` or `legacy`; one-session builds, climbs, ordinary ships and scouts render byte for byte as before.
 - Start state, read from the recorded worktree and branch without changing either:
-  - `create`: a first launch; or a relaunch whose HEAD is detached and clean (untracked files count as dirty), with no commit outside every branch, no local or origin branch of the task's name, no merge or rebase under way, and a run record that is absent or still in its plan phase.
+  - `create`: a first launch; or a relaunch whose HEAD is detached and clean (untracked files count as dirty), with no commit outside every branch, no local or origin branch of the task's name, no merge or rebase under way, and setup still outstanding: a planning session, or a build without planning whose first session is still the last.
+    A git read that fails is a stop, never a clean checkout.
     The step tells the worker to check the same facts itself before `git checkout -b`, and to stop as blocked when one fails.
   - `continue`: HEAD is the task's branch, with no merge, rebase or unmerged path.
     The step says the branch exists, never create or switch, uncommitted changes are the last session's work to read and keep, and the checkout may not be clean.
   - `stop`: anything else, naming what was found.
     The step says to change nothing (no create, switch, reset, stash or clean), append `blocked`, and wait for an inbox message that settles it.
     Reason for launching a worker that stops, not refusing the launch: the open blocker already holds the run and tells firstmate, and a refusal would remove the relaunch used to repair such a checkout.
-- The render replaces the "at a detached HEAD on a clean ..." sentence and the "reate your branch:" step, keeps a `Base branch:` line and the no-mistakes step 2, and when it finds no such step in an older brief it adds the block at the top of Setup, saying it replaces any other create instruction.
+- The render replaces the "at a detached HEAD on a clean ..." sentence and the "reate your branch:" step, keeps a `Base branch:` line and the no-mistakes step 2, and when it finds no such step in an older brief it adds the block at the top of Setup (or a Setup of its own before the spec build section), saying it replaces any other create instruction.
 - Session job: `FM_SPAWN_SESSION_ROLE` when the runner relaunches, else the run record's phase, else plan.
   The runner also hands over the item in a new `FM_SPAWN_SESSION_ITEM`; a relaunch by hand takes the record's item while it still fails in the committed notes, else the first failing one.
   The progress note decides when it names another item.
@@ -34,7 +35,7 @@ These notes replace an earlier build's notes that main still carried in this fil
   Known generated lines are matched by their opening words, old and new wording; any other line, such as a hand edit, is kept.
   The marker, forced line, notes binding and headings stay, because the runner reads its mode from `launch-brief.md`.
 - A plan session on an existing branch is told the notes may be missing, unfinished or another build's, and never to take the plan as complete without checking it.
-- Test: `tests/fm-control-relaunch.test.sh`, new `test_session_build_starts_from_its_branch_state`, reading the whole rendered brief with its note: interrupted just before and just after branch creation, then an item and a review session with dirty files; a wrong branch, a detached HEAD with the branch present, own commits on a detached HEAD, and a merge under way, each stopping with HEAD, refs and `git status` unchanged; and an older brief that keeps its inbox, gap, hold line, current spec and latest note.
+- Test: `tests/fm-control-relaunch.test.sh`, `test_session_build_starts_from_its_branch_state` and `test_an_older_session_build_keeps_its_instructions`, reading the whole rendered brief with its note: interrupted just before and just after branch creation, then an item and a review session with dirty files; a wrong branch, a detached HEAD with the branch present, own commits on a detached HEAD, and a merge under way, each stopping with HEAD, refs and `git status` unchanged; and an older brief that keeps its inbox, gap, hold line, current spec and latest note.
   `tests/fm-session-runner.test.sh` gets the item hand-over; a first launch is checked in `tests/fm-builder-skills.test.sh`, which already spawns a spec build.
 - Risk: none
 
@@ -63,5 +64,24 @@ These notes replace an earlier build's notes that main still carried in this fil
 
 ## Done when
 
-- [ ] 1. Start each session from the state of its branch
+- [x] 1. Start each session from the state of its branch
 - [ ] 2. Plan briefly, and let the current spec win
+
+## Session log
+
+### Item 1
+
+- The code: `fm_session_runner_start_state`, `fm_session_runner_setup_outstanding`, `fm_session_runner_open_item`, `fm_session_runner_start_render` and `fm_session_runner_job_cut` in `bin/fm-session-runner-lib.sh`, called where `bin/fm-spawn.sh` renders the launch brief.
+- A review session is given `review-<round>.md` by the record's round, not by its item, because later review sessions are handed an item such as `R1.2`.
+- The quick-check gaps line stays in review sessions too, so an open gap is never hidden.
+- For item 2: `fm_session_runner_job_cut` matches lines by their opening words, so a reworded planning line must keep its opening or be added there.
+- Tried and dropped: passing the new Setup text to awk with `-v`, which macOS awk refuses when it holds a newline; it goes through the environment.
+- `bin/fm-doc-audience-check.sh` reports the root `PROGRESS.md` as unclassified; main at 99ff0aa3 carries that file too.
+- Passed: the new tests, and `fm-session-runner`, `fm-session-runner-climb`, `fm-brief` and `fm-builder-skills` whole.
+  `fm-control-relaunch`: every test but six passes.
+  Those six are the `test_rex_...` relaunch tests, which stop because no Rex server can be reached here; they fail the same way on 99ff0aa3.
+  `test_prepublication_failure_keeps_concurrent_durable_metadata` failed once with other tests running beside it and passed alone; it also failed once on 99ff0aa3, so it depends on timing.
+- Lint: the ten files the home's list prints.
+  Left in `tests/fm-control-relaunch.test.sh` are two SC2031 notes (`control_pid=$!`, `holder=$!`) that 99ff0aa3 has too.
+  `bin/fm-spawn.sh` hit the linter's memory ceiling, so its cross-file codes (SC1091, SC2034, SC2153, SC2329) were not checked.
+- Last good commit: the one that ticks item 1.
