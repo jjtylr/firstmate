@@ -60,7 +60,8 @@ These notes replace an earlier build's notes that main still carried in this fil
 - The pull request shows before and after text and bytes for a plan, item and review session, notes included, rendered by 99ff0aa3 and by this branch from the same fixture.
 - Run once each, one file at a time: `fm-control-relaunch`, `fm-session-runner`, `fm-brief`, `fm-builder-skills`, `fm-session-runner-climb`; lint only the files the home's lint list prints, and `bin/fm-doc-audience-check.sh` for the docs.
 - Size: about 200 lines of code, 300 of tests, 30 of docs.
-- To name in the pull request, not fix: a climb's delivery session has the same create-and-continue conflict; and a root `PROGRESS.md` inherited from main with every item ticked makes the runner stop a build interrupted before its first notes commit as "every item passes".
+- To name in the pull request, not fix: a climb's delivery session has the same create-and-continue conflict.
+  An inherited, fully ticked root `PROGRESS.md` was listed here too; review round 1 made it part of this change.
 
 ## Done when
 
@@ -108,4 +109,15 @@ No gap was listed in the session's instructions; the five findings of item 1's q
 
 ## Review round 1
 
-- [ ] R1.1. Tell this build's plan from inherited notes
+- [x] R1.1. Tell this build's plan from inherited notes
+
+- The code: `_fm_sr_notes_inherited` in `bin/fm-session-runner-lib.sh`; while planning, notes that no commit of this build's own has changed are another build's.
+  The pass, the session's close, the pause check and the architect's question then read none of their items, and the next session plans.
+- Decision: ask git which commits touched the notes, not a new record or a mark in the file, so the version before has nothing new to read and the earlier notes stay untouched.
+- Decision: two such sessions in a row stop the build, by the existing limit on planning sessions.
+- A base branch that cannot be read keeps the old reading.
+- Test: `test_inherited_notes_keep_the_build_planning` in `tests/fm-session-runner.test.sh`.
+- Passed after the fix, whole, one at a time, on Stojack: `fm-session-runner`, `fm-session-runner-climb`, `fm-session-runner-judged` and `fm-control-relaunch`.
+  The last first stopped at its first test, because the copy sent there has no git history; it passed once the scratch copy had a commit.
+- Lint: the 11 files the home's list prints, with the same leftovers as item 1.
+- Last good commit: the one that ticks R1.1.
