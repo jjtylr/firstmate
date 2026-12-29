@@ -105,3 +105,7 @@ These notes replace an earlier build's notes that main still carried in this fil
 ## Quick-check gaps
 
 No gap was listed in the session's instructions; the five findings of item 1's quick check are answered by the tests named under item 2.
+
+## Review round 1
+
+- [ ] R1.1. Tell this build's plan from inherited notes

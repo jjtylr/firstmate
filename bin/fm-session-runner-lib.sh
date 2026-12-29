@@ -72,6 +72,12 @@
 # wins over the plan, and every session is told when the spec has changed since
 # the build's first copy of it (fm_spec_snapshot_first).
 #
+# INHERITED NOTES (_fm_sr_notes_inherited). The root PROGRESS.md may come from
+# the base branch with another build's items ticked. Until a commit of this
+# build's own changes it, a planning session's close, the pass, and the
+# architect's question read none of its items or plan, and the next session
+# plans, up to max-idle-sessions.
+#
 # FINISHED SESSIONS (_fm_sr_pause_closable). A worker that ends a finished
 # session with a pause asking for the next one does not hold its own build. A
 # pass closes the worker's open `paused` line itself and goes on in the same
@@ -944,6 +950,32 @@ fm_session_runner_items_at() {
   _fm_sr_progress_at "$1" "$2" "${3:-PROGRESS.md}" | fm_session_runner_items
 }
 
+# _fm_sr_notes_inherited <state> <id> <worktree> <tip> <notes-path>: succeed
+# while the run is planning and the committed notes at <tip> are another
+# build's: no commit of this build's own, one its base branch does not hold,
+# has changed them. Reads only; a base or history that cannot be read counts the
+# notes as this build's.
+_fm_sr_notes_inherited() {
+  local state=$1 id=$2 wt=$3 tip=$4 path=$5 branch name ref own
+  local -a refs=()
+  [ -n "$tip" ] && [ "$(fm_session_runner_get "$state" "$id" phase)" = plan ] || return 1
+  _fm_sr_progress_at "$wt" "$tip" "$path" >/dev/null || return 1
+  branch=$(fm_meta_get "$state/$id.meta" base_branch)
+  if [ -z "$branch" ]; then
+    branch=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || branch=
+    branch=${branch#origin/}
+  fi
+  for name in ${branch:-main master}; do
+    for ref in "refs/remotes/origin/$name" "refs/heads/$name"; do
+      ! git -C "$wt" rev-parse --verify --quiet "$ref^{commit}" >/dev/null 2>&1 || refs+=("$ref")
+    done
+    [ "${#refs[@]}" = 0 ] || break
+  done
+  [ "${#refs[@]}" -gt 0 ] || return 1
+  own=$(git -C "$wt" rev-list -n 1 "$tip" --not "${refs[@]}" -- "$path" 2>/dev/null) || return 1
+  [ -z "$own" ]
+}
+
 # fm_session_runner_plan: PROGRESS.md on stdin -> "<key>\t<field>\t<value>"
 # for each test, size, model, and risk line of its `## Plan` entries.
 fm_session_runner_plan() {
@@ -1205,7 +1237,7 @@ _fm_sr_ledger_recovered() {
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
   local state=$1 data=$2 meta=$3 id=$4 ended=$5 how=$6
-  local n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false path
+  local inherited=0 n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false path
   path=$(fm_session_runner_notes_path "$data" "$id") || return 1
   n=$(fm_session_runner_get "$state" "$id" session)
   started=$(fm_session_runner_get "$state" "$id" started)
@@ -1215,6 +1247,8 @@ fm_session_runner_close() {
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   hist=
   [ -z "$tip" ] || hist=$(fm_session_runner_history "$wt" "${base:--}" "$tip" "$path") || hist=
+  # Another build's items are never recorded as this session's.
+  ! _fm_sr_notes_inherited "$state" "$id" "$wt" "$tip" "$path" || { inherited=1; hist=; }
   usage=$("${FM_SESSION_RUNNER_CONTEXT_SIZE:-$FM_SR_BIN/fm-context-size.sh}" --usage "$meta" "$started" "$ended" "$data/$id/pi-conversations" 2>/dev/null \
     | jq -c 'select(.status == "read") | {input, output, cache_read, cache_write}' 2>/dev/null)
   [ -n "$usage" ] || usage=null
@@ -1259,7 +1293,7 @@ fm_session_runner_close() {
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
   if [ -n "$passed" ]; then streak=0; else streak=$((streak + 1)); fi
   fm_session_runner_set "$state" "$id" open=0 "tokens=$total" "idle_streak=$streak" "tip=$tip" gaps=
-  _fm_sr_ledger_progress "$state" "$id" "$wt" "$tip" "$path"
+  [ "$inherited" = 1 ] || _fm_sr_ledger_progress "$state" "$id" "$wt" "$tip" "$path"
   printf '%s\n' "$hist"
 }
 
@@ -1418,6 +1452,7 @@ _fm_sr_stop_question() {
   tip=$(git -C "$wt" rev-parse --verify -q "refs/heads/$branch^{commit}" 2>/dev/null) || tip=
   progress=
   [ -z "$tip" ] || progress=$(_fm_sr_progress_at "$wt" "$tip" "$path") || progress=
+  ! _fm_sr_notes_inherited "$state" "$id" "$wt" "$tip" "$path" || progress=
   items=$(printf '%s\n' "$progress" | _fm_sr_item_lines | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   total=$(printf '%s\n' "$items" | grep -c .)
   pass=$(_fm_sr_keys "$items" 1 | grep -c .)
@@ -1785,6 +1820,7 @@ _fm_sr_plan_missing() {
 _fm_sr_job_done() {
   local state=$1 id=$2 wt=$3 tip=$4 progress items item
   [ -n "$tip" ] || return 1
+  ! _fm_sr_notes_inherited "$state" "$id" "$wt" "$tip" "${5:-PROGRESS.md}" || return 1
   progress=$(_fm_sr_progress_at "$wt" "$tip" "${5:-PROGRESS.md}") || return 1
   items=$(printf '%s\n' "$progress" | _fm_sr_item_lines | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   [ -n "$items" ] || return 1
@@ -3017,7 +3053,7 @@ fm_session_runner_task() {
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode climb empties ecount carried third
   local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw path
-  local binding_notice=$state/$id.progress-binding-notified
+  local inherited=0 binding_notice=$state/$id.progress-binding-notified
   FM_SR_CONFIG=$config
   fm_meta_get_to mode "$meta" kind
   [ "$mode" = ship ] || { printf 'skip\n'; return 0; }
@@ -3288,6 +3324,9 @@ fm_session_runner_task() {
 
   lines=
   [ -z "$tip" ] || lines=$(_fm_sr_progress_at "$wt" "$tip" "$path" | _fm_sr_item_lines) || lines=
+  # Notes the branch only carries from its base are another build's: none of
+  # their items or plan entries is read as this build's, and planning goes on.
+  ! _fm_sr_notes_inherited "$state" "$id" "$wt" "$tip" "$path" || { inherited=1; lines=; }
   items=$(printf '%s\n' "$lines" | awk -F '\t' 'NF >= 2 { print $1 "\t" $2 }')
   # The snapshot can change at any session boundary, including review handoff
   # and completion. Check previously passing items before either can return.
@@ -3312,7 +3351,7 @@ fm_session_runner_task() {
 
   # A run set going again by go-on has no open session to close.
   resumed=$(fm_session_runner_get "$state" "$id" go_on)
-  if [ -z "$lines" ]; then
+  if [ -z "$lines" ] && [ "$inherited" = 0 ]; then
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" no-progress-file >/dev/null
     _fm_sr_stop "$state" "$data" "$id" "session $n stopped with no Done-when checklist in a committed $path on $branch" "$now"
@@ -3320,7 +3359,7 @@ fm_session_runner_task() {
     return 0
   fi
   failing=$(_fm_sr_keys "$items" 0 | _fm_sr_csv)
-  if [ -z "$failing" ]; then
+  if [ -z "$failing" ] && [ "$inherited" = 0 ]; then
     hist=
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
       || hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" all-passing)
@@ -3339,11 +3378,13 @@ fm_session_runner_task() {
   fi
   hist=
   [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] \
-    || hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" items-failing)
+    || hist=$(fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" "$([ "$inherited" = 1 ] && echo plan-not-started || echo items-failing)")
   passed=$(printf '%s\n' "$hist" | sed -n 's/^passed=//p')
   plan_lines=
   [ "$planned" != 1 ] || plan_lines=$(_fm_sr_progress_at "$wt" "$tip" "$path" | fm_session_runner_plan)
-  if [ "$phase" = plan ]; then
+  if [ "$inherited" = 1 ]; then
+    failing='not listed yet'
+  elif [ "$phase" = plan ]; then
     missing=$(_fm_sr_plan_missing "$items" "$plan_lines")
     if [ -z "$missing" ]; then
       phase=build
@@ -3421,13 +3462,17 @@ fm_session_runner_task() {
   note="Session-by-session build: session $n ended with items ${failing//,/, } still failing$(printf '%s\n' "$passed" | sed -n 's/^\(..*\)$/ (it passed \1)/p' | sed 's/,/, /g')."
   if [ "$phase" = plan ]; then
     if [ "$streak" -ge "$FM_SR_MAX_IDLE" ]; then
-      _fm_sr_stop_architect "$config" "$state" "$data" "$meta" "$id" "$now" "$FM_SR_MAX_IDLE sessions in a row ended without a complete plan; items $missing have no plan entry with a Test line"
+      _fm_sr_stop_architect "$config" "$state" "$data" "$meta" "$id" "$now" "$FM_SR_MAX_IDLE sessions in a row ended without a complete plan; $([ "$inherited" = 1 ] && echo "$path is still another build's, carried over from the base branch" || echo "items $missing have no plan entry with a Test line")"
       printf 'no-progress\n'; return 0
     fi
     next=plan
     model=$(_fm_sr_kv "$spec" plan)
     _fm_sr_use_current "$start"
-    note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
+    if [ "$inherited" = 1 ]; then
+      note="Session-by-session build: session $n ended before its first notes commit. This is session $((n + 1)), a fresh session on the same branch with the same instructions. The committed $path is another build's, carried over from the base branch: its ticked items and its plan are not this build's. Plan only: write this build's own plan as these instructions say, commit it, and end your turn."
+    else
+      note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
+    fi
   else
     if [ "$phase" = review ]; then
       next=$(_fm_sr_first "$lines" "R$round.")

@@ -937,6 +937,59 @@ test_incomplete_plan_is_planned_again() {
   pass 'an incomplete plan is planned again, then stops'
 }
 
+# The base branch carries an earlier build's finished notes, and the planner is
+# interrupted after it created its branch and before its first notes commit.
+test_inherited_notes_keep_the_build_planning() {
+  local notes before
+  reset
+  planned_brief
+  : > "$CONFIG/fleet-ledger"
+  git -C "$WORKTREE" checkout -q main
+  PLAN="$(plan_entry 1 'tests/other_one.py')$(plan_entry 2 'tests/other_two.py')"
+  progress 'an earlier build' '- [x] 1. earlier one' '- [x] 2. earlier two'
+  git -C "$WORKTREE" checkout -q -B fm/w1
+  notes=$(cat "$WORKTREE/PROGRESS.md")
+  before=$(git -C "$WORKTREE" rev-parse HEAD)
+  run_task $((T0 + 120)) >/dev/null
+  next_session 1 ''
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'inherited ticked notes do not stop the build as finished'
+  assert_equals plan "$(rec phase)" 'it is still planning'
+  assert_equals plan "$(tail -n 1 "$CALLS.why" | cut -f1)" 'and the next session is a planning one'
+  assert_contains "$(last_call)" "another build's, carried over from the base branch" 'told whose notes they are'
+  assert_contains "$(last_call)" 'Plan only' 'to plan only'
+  assert_equals '{"passed":[],"passing":[],"ended_by":"plan-not-started"}' \
+    "$(session_json 1 | jq -c '{passed, passing, ended_by}')" "no item of the earlier build is recorded as this one's"
+  assert_equals '' "$(ledger_rows 'select(.event == "build.progress")')" 'in the fleet ledger either'
+  ledger_off
+  assert_equals "$notes" "$(cat "$WORKTREE/PROGRESS.md")" "the earlier build's notes are unchanged"
+  assert_equals "$before" "$(git -C "$WORKTREE" rev-parse fm/w1)" 'and so is the branch'
+  # Merging newer base notes in does not make them this build's.
+  git -C "$WORKTREE" checkout -q main
+  progress 'another earlier build' '- [x] 1. newer one' '- [ ] 2. newer two'
+  git -C "$WORKTREE" checkout -q fm/w1
+  git -C "$WORKTREE" commit -q --allow-empty -m 'own work without notes'
+  git -C "$WORKTREE" merge -q --no-edit main || fail 'the base branch should merge'
+  (
+    next_session 2 ''
+    assert_equals no-progress "$(run_task $((T0 + 2 * HOUR + 300)))" 'a second session without own notes stops the build'
+    assert_contains "$(rec reason)" "PROGRESS.md is still another build's" 'saying why'
+  ) || exit 1
+  reset
+  planned_brief
+  git -C "$WORKTREE" checkout -q main
+  progress 'an earlier build' '- [x] 1. earlier one'
+  git -C "$WORKTREE" checkout -q -B fm/w1
+  run_task $((T0 + 120)) >/dev/null
+  next_session 1 ''
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  PLAN="$(plan_entry 1 'tests/test_pieces.py')$(plan_entry 2 'tests/test_resume.py')"
+  next_session 2 'own plan' '- [ ] 1. pieces' '- [ ] 2. resume'
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" "the build's own committed plan is read"
+  assert_equals build "$(rec phase)" 'and moves it to building'
+  assert_contains "$(last_call)" 'Build item 1 (1. pieces) and nothing else' 'its first item'
+  pass "inherited notes of another build never end or advance a build's planning"
+}
+
 # A plan as the planning rule asks for it, naming examples instead of copying them.
 test_a_concise_plan_is_accepted_and_a_missing_test_is_caught() {
   local plan
@@ -4634,6 +4687,7 @@ test_spec_lines_are_read
 test_planning_session_then_build_sessions
 test_scoped_progress_readers
 test_incomplete_plan_is_planned_again
+test_inherited_notes_keep_the_build_planning
 test_a_concise_plan_is_accepted_and_a_missing_test_is_caught
 test_planned_line_with_two_numbers_for_one_unit_takes_the_first
 test_planned_sessions_and_hours_set_no_limit
