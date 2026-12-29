@@ -422,7 +422,7 @@ The one exception is the UTC pid-identity upgrade-window residual that `fm_pid_i
 Fresh `failed` and `failed-suppressed` outcomes enter or advance the failure progression instead of acting as unconditional recovery proof.
 The auto-arm itself rechecks the healthy watcher predicate and retries a bounded number of times before reporting a genuine failure.
 
-The foreground arm legitimately follows a healthy watcher until its next wake.
+The foreground arm follows a healthy watcher until its next wake or the plain-arm cycle boundary, which ends the park with one ordinary rewake before the hook timeout and is not a failure (`bin/fm-claude-stop-autoarm.sh` header, "Cycle boundary").
 The hook catches HUP, TERM, and INT from host timeout or teardown.
 If the producing session no longer matches the lock's process identity and recorded session id, the hook records `session-ended` and exits 0 silently without creating a failure notice.
 The existing trusted-session ownership proof preserves that match across a verified same-session lock re-anchor.
@@ -430,7 +430,7 @@ While that session remains current, interruptions use the ordinary failure progr
 An interruption notice carries the producing session's lock-holder identity and recorded session id, which are rechecked under the auto-arm owner lock before committing the failure.
 Before taking its first generation, a replacement that no longer matches that session clears the interrupted episode's notice, attended alarm, and block budget, so its first genuine failure can notify even if a process number and executable path are reused.
 Empty legacy markers and ordinary failure notices retain their existing behavior.
-Claude drops that exit 2 when it terminated the hook at the configured timeout itself, so a park that outlives the timeout ends without a rewake (`bin/fm-claude-stop-autoarm.sh` header).
+Claude drops that exit 2 when it terminated the hook at the configured timeout itself, which is why the cycle boundary comes first.
 
 The first fresh exhausted-failure epoch preserves its handoff without consuming a blocked-stop count.
 Later fresh failed epochs advance the same monotonic progression instead of resetting it.
