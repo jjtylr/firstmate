@@ -51,10 +51,21 @@
 #     docs/turnend-guard.md. Claude does not deliver the exit 2 of a hook it
 #     terminated at the configured timeout
 #     as a rewake (measured on Claude Code 2.1.278 and 2.1.281,
-#     docs/verification/supervision.md), so a park that outlives that timeout
-#     records the failure durably without waking an idle primary. Nothing
-#     shortens a quiet park, because no-change heartbeats are absorbed without
-#     closing the arm.
+#     docs/verification/supervision.md), so a park that outlived that timeout
+#     would leave an idle primary unwatched until its next turn end.
+#   - Cycle boundary: the hook therefore ends a plain-arm park itself, once
+#     FM_CLAUDE_AUTOARM_PARK_SECONDS (default 27000; anything but a positive
+#     integer below the registered 28800-second timeout is the default) have
+#     passed since it started. A timer child stops the watcher this arm owns,
+#     so the arm still relays a real wake that lands at that moment and that
+#     wake is translated as itself. An arm attached to a watcher another
+#     process owns is stopped alone and that watcher keeps running. With no
+#     wake, one rewake says the cycle reached its time limit, and the turn end
+#     that follows arms the next cycle, so no handling successor starts. The
+#     boundary is no failure: it writes no failure marker, and a park that had
+#     confirmed a live watcher closes any earlier failure episode. It commits
+#     as "rewake", or as "clean" when an attached watcher that is still running
+#     left no downtime to bind a rewake to.
 #   - Handling successor: Pi, omp, and OpenCode start the next arm before they
 #     deliver an actionable wake, so the fleet stays covered while the model
 #     handles it. After an actionable close, including an attached peer cycle
@@ -204,6 +215,12 @@ case "$AUTOARM_ATTEMPTS" in
   1|2|3) : ;;
   *) AUTOARM_ATTEMPTS=2 ;;
 esac
+# Header "Cycle boundary". The registered hook timeout is 28800 seconds.
+PARK_STARTED=$SECONDS
+PARK_SECONDS=${FM_CLAUDE_AUTOARM_PARK_SECONDS:-27000}
+case "$PARK_SECONDS" in ''|*[!0-9]*|??????*) PARK_SECONDS=27000 ;; esac
+PARK_SECONDS=$((10#$PARK_SECONDS))
+{ [ "$PARK_SECONDS" -gt 0 ] && [ "$PARK_SECONDS" -lt 28800 ]; } || PARK_SECONDS=27000
 
 # shellcheck source=bin/fm-primary-scope-lib.sh
 . "$SCRIPT_DIR/fm-primary-scope-lib.sh"
@@ -529,9 +546,8 @@ autoarm_exit_suppressed() {  # <cause> [interrupted-session-identity]
 }
 
 # Claude terminates the complete async-hook process tree when the configured
-# hook timeout expires. The arm is intentionally allowed to follow a healthy
-# watcher until its next wake, so that wait cannot be shortened without adding
-# artificial turns. Translate a host interruption through the ordinary durable
+# hook timeout expires, which the cycle boundary keeps a plain-arm park from
+# reaching (header). Translate a host interruption through the ordinary durable
 # failure protocol instead: the winning generation records a terminal outcome,
 # creates the episode marker, and exits 2 so Claude delivers a recovery turn -
 # except after Claude's own timeout kill, whose exit 2 is dropped (header).
@@ -542,6 +558,7 @@ autoarm_exit_suppressed() {  # <cause> [interrupted-session-identity]
 handle_autoarm_signal() {
   local signal=$1
   trap - HUP TERM INT
+  stop_park_timer
   if [ -n "${ARM_PID:-}" ]; then
     kill -TERM "$ARM_PID" 2>/dev/null || true
     wait "$ARM_PID" 2>/dev/null || true
@@ -591,6 +608,50 @@ trap 'handle_autoarm_signal INT' INT
 # retried or translated into an operator-visible failure.
 ARM_PID=
 CLOSED_ARM_PID=
+PARK_TIMER_PID=
+
+park_expired() {
+  [ $((SECONDS - PARK_STARTED)) -ge "$PARK_SECONDS" ]
+}
+
+# End <arm-pid>'s cycle at the park boundary (header "Cycle boundary"). Runs as
+# this hook's child beside the arm and stands down once either is gone. It
+# sleeps in short steps against the wall clock, so a suspended host does not
+# add its sleep to the boundary. With no live lock holder the cycle is starting
+# or already closing with its own result, so it gets a bounded time to do that
+# before the arm is stopped.
+park_timer() {  # <arm-pid>
+  local arm=$1 left holder tries=0
+  while fm_pid_alive "$$" && fm_pid_alive "$arm"; do
+    left=$((PARK_STARTED + PARK_SECONDS - SECONDS))
+    if [ "$left" -gt 0 ]; then
+      [ "$left" -le 30 ] || left=30
+      sleep "$left"
+      continue
+    fi
+    holder=$(cat "$STATE/.watch.lock/pid" 2>/dev/null || true)
+    if fm_pid_alive "$holder" \
+      && fm_watcher_lock_matches_pid "$STATE" "$SCRIPT_DIR/fm-watch.sh" "$holder" "$FM_HOME"; then
+      [ "$(ps -o ppid= -p "$holder" 2>/dev/null | tr -d ' ')" = "$arm" ] || holder=$arm
+      kill -TERM "$holder" 2>/dev/null || true
+      return 0
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -gt 60 ]; then
+      kill -TERM "$arm" 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+}
+
+stop_park_timer() {
+  [ -n "${PARK_TIMER_PID:-}" ] || return 0
+  kill -TERM "$PARK_TIMER_PID" 2>/dev/null || true
+  wait "$PARK_TIMER_PID" 2>/dev/null || true
+  PARK_TIMER_PID=
+}
+
 run_arm() {  # <output file, or empty for none>
   if [ -n "$1" ]; then
     FM_GUARD_GRACE="$GRACE" "$SCRIPT_DIR/fm-watch-arm.sh" >"$1" 2>&1 &
@@ -598,7 +659,10 @@ run_arm() {  # <output file, or empty for none>
     FM_GUARD_GRACE="$GRACE" "$SCRIPT_DIR/fm-watch-arm.sh" >/dev/null 2>&1 &
   fi
   ARM_PID=$!
+  (trap - HUP TERM INT; park_timer "$ARM_PID") </dev/null >/dev/null 2>&1 &
+  PARK_TIMER_PID=$!
   wait "$ARM_PID" || true
+  stop_park_timer
   CLOSED_ARM_PID=$ARM_PID
   ARM_PID=
 }
@@ -647,6 +711,7 @@ start_handling_successor() {  # <closed-arm-pid>
 
 OUT=
 ACTIONABLE=0
+BOUNDARY=0
 HEALTHY=0
 HOST_MODE=0
 HOST_RC=0
@@ -690,6 +755,10 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
     grep -Eq "$ACTIONABLE_RE" "$OUT" 2>/dev/null && ACTIONABLE=1
   fi
   [ "$ACTIONABLE" -eq 1 ] && break
+  if [ "$HOST_MODE" -eq 0 ] && park_expired; then
+    BOUNDARY=1
+    break
+  fi
   if [ "$HOST_MODE" -eq 1 ]; then
     # The host stood down because this session or generation no longer owns
     # supervision: whoever does owns continuity now.
@@ -746,12 +815,29 @@ if [ "$HEALTHY" -eq 1 ]; then
   autoarm_exit_suppressed 'firstmate watcher auto-arm could not clear the resolved failure episode - a verified healthy watcher is running, but the episode reset was refused'
 fi
 
+# A confirmed watcher ran up to the boundary, so an earlier failure is over.
+if [ "$BOUNDARY" -eq 1 ] && [ -n "$OUT" ] \
+  && grep -Eq '^watcher: (started|attached) pid=[0-9]+' "$OUT" 2>/dev/null; then
+  fm_autoarm_reset_owned "$STATE" "$MY_GEN" || true
+fi
+
 # After either alarm writer has consumed the episode's attended fail-open,
 # do not create another exit-2 continuation that could defeat it.
 if [ -e "$FAILURE_ALARM" ]; then
   printf 'firstmate watcher auto-arm suppressed - the attended failure alarm is already committed for this episode, so this suppressed continuation emits no further rewake.\n' >&2
   autoarm_record failed-suppressed
   [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
+  exit 0
+fi
+
+if [ "$BOUNDARY" -eq 1 ]; then
+  [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
+  {
+    printf 'firstmate watcher cycle reached its time limit - nothing failed; this turn starts the next cycle.\n'
+    printf 'Run bin/fm-wake-drain.sh, handle whatever it presents, run its exact WAKE_ACK_REQUIRED --ack-through command, and end the turn. The next cycle arms automatically at that turn end - do NOT run bin/fm-watch-arm.sh.\n'
+  } >&2
+  autoarm_commit rewake && exit 2
+  fm_session_lock_owned_by_self "$STATE" && autoarm_commit clean && exit 2
   exit 0
 fi
 

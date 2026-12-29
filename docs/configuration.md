@@ -942,6 +942,9 @@ When a session has stopped, meaning its turn ended at least `settle-seconds` ago
   The item starts on the spec's builder instead when the Build shape's tags (its words before the first colon) include `vital`, when the plan marks its `Risk:` `data` or `concurrency`, or when the project is on the Opus floor and the plan does not mark it `Risk: none`; a missing `Risk:` line counts as `none` outside the floor projects.
   With `Models: firstmate's rules`, a builder that is not Claude's or ranks no higher, a dispatch file that is missing, unreadable, without such a rule, or naming another harness's model there, and a run whose record has no `start_model` (begun before this rule), each session runs on the builder as before.
   Each session's record, the report, and the relaunch note say why the session had its model.
+- Whatever chose it, a session's model that is a Claude model of the same family (Haiku, Sonnet, Opus or Fable) as the run's `start_model` runs on the `start_model` id, with the effort already chosen.
+  So a spec that still names an older version runs its later planning, building, step-up and review-fix sessions on the version the dispatch file named when the run began, and the session's recorded reason says so.
+  A model of another family, a provider-qualified id such as `anthropic/<model>`, and a run without a start model keep the id the spec or plan names.
 - With a range, the plan also gives each item `Size:` and `Model:` lines, and its session starts on the plan's pick when the range holds it, otherwise on the builder.
   In darkpoolz, and any project `floor-projects` adds, an item the plan does not mark `Risk: none` runs on Opus or above whatever the plan picks, and the run stops if the range names no such model.
 - The second empty session (a building or review session that passed no new item, counted in total, not in a row) gives the item it was on one session on the next model up: the spec's builder, with its effort, for an item on the start model, else the next the Models line names (within the range when there is one, else the planning model).
@@ -5510,6 +5513,7 @@ FM_PF_RETRY_BACKOFF_SECS=900   # seconds before the next attempt after a retryab
 FM_LOCK_STALE_AFTER=2   # grace seconds for missing or nonnumeric lock-owner PIDs (minimum 2s); dead numeric PIDs, and live ones whose start time (or, for the watch lock, process identity) no longer matches the holder's recorded value, have no age grace
 FM_GUARD_GRACE=300      # beacon freshness threshold for guard verdicts, arm health checks, and the primary turn-end guard; see docs/turnend-guard.md for model-aware exceptions
 FM_CLAUDE_AUTOARM_ATTEMPTS=2   # bounded hook-owned arm attempts per Claude auto-arm cycle; accepted values are 1, 2, or 3
+FM_CLAUDE_AUTOARM_PARK_SECONDS=27000   # the Claude Stop hook ends a plain-arm park with one time-limit wake after this long; a positive integer below the hook's 28800 s timeout, any other value is the default
 FM_CLAUDE_STOPFAILURE_REWAKE_COOLDOWN=300   # minimum seconds between StopFailure-driven exit-2 continuations; nonnegative integers accepted, invalid or empty values use 300; pacing mechanics: bin/fm-claude-stop-autoarm.sh header
 FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=800   # milliseconds the --claude turn-end guard waits for watcher health, an open Stop auto-arm generation claim, or a fresh epoch before deciding recovery ownership or failure progression
 FM_CLAUDE_AUTOARM_EPOCH_FRESH=15   # seconds a recorded auto-arm outcome remains eligible for the current event epoch's recovery or failure decision

@@ -4344,6 +4344,72 @@ test_start_model_item_steps_up_to_the_builder() {
   pass 'an item on the start model steps up to the builder once, and the next item starts on the start model'
 }
 
+# The dispatch file names a newer Opus than the spec, which was written before
+# the update.
+test_sessions_run_on_the_dispatch_files_id_of_the_specs_model() {
+  local why="the dispatch file's current id for the model chosen, claude-opus-5-5"
+  local rules='{"rules":[{"when":"whole specs","facts":["whole-spec"],"use":[{"harness":"claude","model":"claude-opus-5-6","effort":"high"}]}]}'
+  SHAPE=$ORDINARY_SHAPE
+  MODEL0=claude-opus-5-5
+  start_build "$rules" 'Models: plan claude-opus-5-5 xhigh; build claude-opus-5-5 medium'
+  ledger_on
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort medium' "a build session runs on the dispatch file's id with the spec's effort"
+  assert_contains "$(last_call)" "on claude-opus-5-6 (the spec's builder; $why)" 'its note names that id and why'
+  # A stuck item has no model above it: the older id is not a step up.
+  next_session 2 ''
+  assert_equals relaunched "$(run_task $((T0 + 2 * HOUR + 300)))" 'one empty session tries again'
+  assert_equals "the spec's builder; $why" "$(session_json 2 | jq -r .model_why)" "and the session's record says why"
+  next_session 3 ''
+  assert_equals relaunched "$(run_task $((T0 + 3 * HOUR + 300)))" 'and so does the second'
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort medium' 'on the same id'
+  assert_equals '' "$(rec stepped)" 'with no step-up spent'
+  assert_equals '' "$(ledger_rows 'select(.event == "build.step_up")')" 'or recorded'
+  # A review round's first session, then a later one of the same round.
+  next_session 4 ''
+  fm_session_runner_set "$STATE" w1 phase=review round=1 open=0 review_pending=1 empty_sessions=
+  assert_equals relaunched "$(run_task $((T0 + 4 * HOUR + 300)))" 'the review round starts its session'
+  assert_contains "$(last_call)" 'Review round 1 of your PR' 'to fix the findings'
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort medium' "on the dispatch file's id"
+  assert_equals "$why" "$(rec model_why)" 'and says why'
+  next_session 5 'round 1' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep' '- [ ] R1.1. critical: a half piece'
+  assert_equals relaunched "$(run_task $((T0 + 5 * HOUR + 300)))" 'the round goes on'
+  assert_contains "$(last_call)" "Go on fixing review round 1's findings" 'in a later session'
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort medium' 'on the same id'
+  ledger_off
+
+  # A second plan session.
+  reset
+  printf '%s\n' "$rules" > "$CONFIG/crew-dispatch.json"
+  planned_brief 'Models: plan claude-opus-5-5 xhigh; build claude-sonnet-5-5 medium'
+  run_task $((T0 + 120)) >/dev/null
+  progress 'no plan yet' '- [ ] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  idle_at $((T0 + HOUR))
+  FM_TEST_NEXT_START=$((T0 + HOUR + 300))
+  assert_equals relaunched "$(run_task $((T0 + HOUR + 300)))" 'an incomplete plan gets a second plan session'
+  assert_contains "$(last_call)" 'Finish the plan only' 'to finish it'
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort xhigh' "on the dispatch file's id with the plan's effort"
+  assert_equals "$why" "$(rec model_why)" 'and says why'
+
+  # A step-up to the planning model, and a builder of another family.
+  start_build "$rules" 'Models: plan claude-opus-5-5 xhigh; build claude-sonnet-5-5 medium'
+  ledger_on
+  assert_contains "$(last_call)" '--model claude-sonnet-5-5 --effort medium' 'another family keeps the id the spec names'
+  next_session 2 ''
+  run_task $((T0 + 2 * HOUR + 300)) >/dev/null
+  next_session 3 ''
+  run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  assert_contains "$(last_call)" '--model claude-opus-5-6 --effort medium' "a stuck item steps up to the dispatch file's id"
+  assert_equals '["claude-sonnet-5-5","claude-opus-5-6"]' "$(ledger_rows 'select(.event == "build.step_up") | [.from, .to]')" 'and the ledger names it'
+  ledger_off
+
+  # With a range, the plan's own pick of an older id.
+  start_build "$rules" 'Models: plan claude-opus-5-5 high; build claude-sonnet-5-5 medium; range claude-sonnet-5-5–claude-opus-5-5' 'claude-opus-5-5'
+  assert_contains "$(last_call)" "on claude-opus-5-6 (the plan's pick; $why)" "the plan's pick runs on the dispatch file's id"
+  SHAPE=
+  MODEL0=
+  pass "every session runs on the dispatch file's id of the model chosen for it"
+}
+
 test_start_model_unchanged_cases() {
   local opus='Models: plan claude-fable-5-2 xhigh; build claude-opus-5-5 medium'
   SHAPE=$ORDINARY_SHAPE
@@ -4626,6 +4692,7 @@ test_pause_closes_only_while_it_is_still_the_open_pause
 test_held_time_ends_where_the_hold_did
 test_build_sessions_start_on_the_dispatch_files_model
 test_start_model_item_steps_up_to_the_builder
+test_sessions_run_on_the_dispatch_files_id_of_the_specs_model
 test_start_model_unchanged_cases
 test_start_model_quick_check_cases
 test_brief_asks_risk_on_every_plan_entry

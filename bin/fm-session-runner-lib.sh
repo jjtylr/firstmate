@@ -30,7 +30,8 @@
 # A build with the spec build section is PLANNED: session 1 only plans, later
 # sessions build one item each on the spec's builder (or, with a range, the
 # plan's pick, or, without one, the home's start model when it applies:
-# _fm_sr_item_model), a stuck item moves one model up before the build stops, and
+# _fm_sr_item_model), always on the start model's id for a model of its family
+# (_fm_sr_use_current), a stuck item moves one model up before the build stops, and
 # the session limit is <s> and the hour limit twice <h>. A brief with only
 # FM_SESSION_RUNNER_LINE runs as before this existed. Each session starts on
 # the harness that runs its model (_fm_sr_relaunch).
@@ -2068,6 +2069,36 @@ _fm_sr_start_applies() {
   [ "$(_fm_sr_claude_rank "$build")" -gt "$(_fm_sr_claude_rank "$(_fm_sr_model "$start")")" ]
 }
 
+# _fm_sr_current_model <model[:effort]> <start-model> prints the model a session
+# chosen to run on <model> starts on: the start model's id, with <model>'s
+# effort, when both are Claude models of one family (_fm_sr_claude_rank), so a
+# spec written before a model update runs on the id the dispatch file names;
+# else <model> as it is, also when it is another harness's name for a Claude
+# model ("anthropic/claude-...") or the run has no start model.
+_fm_sr_current_model() {
+  local r
+  r=$(_fm_sr_claude_rank "$2")
+  case "$1" in
+    claude*)
+      if [ "$r" != 0 ] && [ "$r" = "$(_fm_sr_claude_rank "$1")" ]; then
+        _fm_sr_with_effort "$2" "$(_fm_sr_effort "$1")"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s\n' "$1"
+}
+
+# _fm_sr_use_current <start-model>: move the calling pass's `model` to its
+# current id (_fm_sr_current_model), adding to its `why` when that changed it.
+# Every session a pass starts goes through this before its note is written.
+_fm_sr_use_current() {
+  local was=$model
+  model=$(_fm_sr_current_model "$model" "$1")
+  [ "$model" = "$was" ] \
+    || why="${why:+$why; }the dispatch file's current id for the model chosen, $(_fm_sr_model "$was")"
+}
+
 # _fm_sr_item_model <spec> <plan-lines> <meta> <key> [start-model] prints
 # "<model>\t<why>[\t<effort>]" for the item's build sessions; the effort is
 # printed only when it is not the spec builder's. When the start model governs
@@ -3270,10 +3301,12 @@ fm_session_runner_task() {
     || [ "$(fm_session_runner_get "$state" "$id" round_started)" -ge "$(fm_session_runner_get "$state" "$id" started)" ] 2>/dev/null; }; then
     [ "$k" != 1 ] || fm_session_runner_close "$state" "$data" "$meta" "$id" "$now" review-handed-over >/dev/null
     model=
+    why=
     [ "$planned" != 1 ] || model=$(_fm_sr_kv "$spec" build)
+    _fm_sr_use_current "$(fm_session_runner_get "$state" "$id" start_model)"
     note="Review round $round of your PR found the problems listed in $data/$id/review-$round.md. This is session $((n + 1)), a fresh session on the same branch with the same instructions: add the listed findings to $path under a \`## Review round $round\` heading exactly as that file numbers them, fix them in order, ticking and committing each, and when all pass push the fixes to the PR and append a fresh done status line."
     fm_session_runner_set "$state" "$id" review_pending=0
-    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "" "$newspec"
+    _fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" review "R$round" "$model" "" "$why" "$newspec"
     return 0
   fi
 
@@ -3380,6 +3413,7 @@ fm_session_runner_task() {
   # What the next session does, and on which model.
   model=
   why=
+  start=$(fm_session_runner_get "$state" "$id" start_model)
   gaps=
   gap_items=
   carried=$(fm_session_runner_get "$state" "$id" due_step)
@@ -3392,6 +3426,7 @@ fm_session_runner_task() {
     fi
     next=plan
     model=$(_fm_sr_kv "$spec" plan)
+    _fm_sr_use_current "$start"
     note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions. The plan in $path is not complete: items ${missing//,/, } have no plan entry with a Test line. Finish the plan only, commit it, and end your turn."
   else
     if [ "$phase" = review ]; then
@@ -3402,7 +3437,6 @@ fm_session_runner_task() {
     fi
     effort=$(_fm_sr_effort "$(_fm_sr_kv "$spec" build)")
     if [ "$planned" = 1 ] && [ "$phase" = build ]; then
-      start=$(fm_session_runner_get "$state" "$id" start_model)
       why=$(_fm_sr_item_model "$spec" "$plan_lines" "$meta" "$next" "$start") || {
         _fm_sr_stop_architect "$config" "$state" "$data" "$meta" "$id" "$now" "$why" '' floor-unmet
         printf 'floor-unmet\n'; return 0
@@ -3449,7 +3483,7 @@ fm_session_runner_task() {
         model=$(_fm_sr_with_effort "$up" "$effort")
         why="one model up, for item $stuck alone; if it passes nothing, the build stops"
         fm_session_runner_set "$state" "$id" "stepped=$stuck" due_step= step_note=
-        _fm_sr_ledger "$state" step_up "$id" "$stuck" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")" "$up" "$now"
+        _fm_sr_ledger "$state" step_up "$id" "$stuck" "$(_fm_sr_model "$(fm_meta_get "$meta" model)")" "$(_fm_sr_current_model "$up" "$start")" "$now"
         if [ -n "$carried" ]; then
           note="$note Item $stuck was due its step-up when the run stopped."
         else
@@ -3462,6 +3496,7 @@ fm_session_runner_task() {
         esac
       fi
     fi
+    _fm_sr_use_current "$start"
     name=$(_fm_sr_name "$lines" "$next")
     note="$note This is session $((n + 1)), a fresh session on the same branch with the same instructions."
     # Every gap not yet recorded as fixed goes to this next session, fixed
@@ -3486,9 +3521,9 @@ fm_session_runner_task() {
   if [ -n "$pw" ] && [ "$phase" != review ]; then
     note="$note Session $n ended with this pause, which the runner closed: \"$pw\". If those words name something not done yet, end your turn with a paused line that says what it is on, with its [on=…] tag."
   fi
-  mwhy=
-  # A planned build records why each build session had its model.
-  if [ "$phase" = review ] || { [ "$phase" = build ] && [ "$planned" = 1 ]; }; then mwhy=$why; fi
+  # A planned build records why each build session had its model, and any
+  # session why it left the id the spec names.
+  mwhy=$why
   out=$(_fm_sr_relaunch "$state" "$data" "$meta" "$id" "$now" "$tip" "$note" "$phase" "$next" "$model" "$gap_items" "$mwhy" "$newspec")
   printf '%s\n' "$out"
 }
