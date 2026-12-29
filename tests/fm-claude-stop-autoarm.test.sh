@@ -223,6 +223,35 @@ printf 'signal: task.status done: fixture peer cycle ended\n'
 exit 0
 SH
       ;;
+    attached-parked)
+      cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
+printf 'watcher: attached pid=%s (beacon 2s)\n' "$(cat "$FM_HOME/state/.watch.lock/pid")"
+while :; do sleep 0.1; done
+SH
+      ;;
+    wake-on-stop)
+      # Owns a watcher that delivers a real wake at the moment it is stopped.
+      cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
+bash -c '
+  trap "printf \"signal: task.status done: fixture boundary wake\n\"; exit 0" TERM
+  : > "$FM_HOME/state/watcher-ready"
+  while :; do sleep 0.1; done
+' &
+child=$!
+while [ ! -e "$FM_HOME/state/watcher-ready" ]; do sleep 0.02; done
+. "$FM_HOME/bin/fm-wake-lib.sh"
+mkdir -p "$FM_HOME/state/.watch.lock"
+printf '%s\n' "$child" > "$FM_HOME/state/.watch.lock/pid"
+printf '%s\n' "$FM_HOME" > "$FM_HOME/state/.watch.lock/fm-home"
+printf '%s\n' "$(cd "$(dirname "$0")" && pwd)/fm-watch.sh" > "$FM_HOME/state/.watch.lock/watcher-path"
+fm_pid_identity "$child" > "$FM_HOME/state/.watch.lock/pid-identity"
+touch "$FM_HOME/state/.last-watcher-beat"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$child"
+wait "$child"
+printf 'pending:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
+exit 0
+SH
+      ;;
     gated-actionable)
       # Cycle whose watcher closes only when the test releases it, so a second
       # session can fire its Stop while the cycle is still under way.
@@ -464,6 +493,97 @@ test_actionable_close_rewakes_with_reason() {
   [ ! -e "$dir/state/.claude-autoarm.lock" ] || fail "owner lock must be released after the cycle"
   [ -e "$dir/state/arm-ran" ] || fail "hook never foregrounded the arm wrapper"
   pass "auto-arm: actionable close translates to exactly one exit-2 rewake with reason"
+}
+
+# Wait up to <seconds> for a background hook, then stop it so a park with no
+# time limit fails the case instead of hanging it. Returns the hook's status.
+await_autoarm_bg() {  # <pid> <seconds>
+  local pid=$1 i=0
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt $(($2 * 10)) ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null
+    return 124
+  fi
+  wait "$pid"
+}
+
+# The real arm and watcher, in a temporary idle home.
+test_idle_plain_arm_ends_at_its_time_limit() {
+  local dir out status watcher='' i=0 name
+  dir=$(make_primary_dir "$TMP_ROOT/park-boundary")
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/state/idle.check.sh"
+  chmod 700 "$dir/state/idle.check.sh"
+  FM_STATE_OVERRIDE="$dir/state" "$ROOT/bin/fm-check-register.sh" idle >/dev/null \
+    || fail "fixture: could not register the idle home's check"
+  rm -rf "${dir:?}/bin"
+  ln -s "$ROOT/bin" "$dir/bin"
+  export FM_CLAUDE_AUTOARM_PARK_SECONDS=8 FM_ROOT_OVERRIDE="$dir"
+  run_autoarm_bg "$dir" "$dir/out"
+  unset FM_CLAUDE_AUTOARM_PARK_SECONDS FM_ROOT_OVERRIDE
+  while [ -z "$watcher" ] && [ "$i" -lt 100 ]; do
+    watcher=$(cat "$dir/state/.watch.lock/pid" 2>/dev/null || true)
+    sleep 0.1
+    i=$((i + 1))
+  done
+  await_autoarm_bg "$RUN_AUTOARM_BG_PID" 40; status=$?
+  out=$(cat "$dir/out")
+  [ -n "$watcher" ] || fail "fixture: the real watcher never started: $out"
+  expect_code 2 "$status" "an idle plain-arm park must end at its time limit with a rewake: $out"
+  assert_contains "$out" "watcher cycle reached its time limit" "the rewake must name the time limit"
+  assert_contains "$out" "bin/fm-wake-drain.sh" "the boundary rewake must direct the drain-first protocol"
+  assert_not_contains "$out" "FAILED" "the boundary must not read as a failure"
+  ! kill -0 "$watcher" 2>/dev/null || fail "the hook left its own watcher running at the boundary"
+  for name in notified alarmed; do
+    assert_absent "$dir/state/.claude-autoarm-failure-$name" "the boundary counted towards the failure episode"
+  done
+  [ "$(epoch_outcome "$dir")" = rewake ] || fail "the boundary must record outcome=rewake, got: $(epoch_outcome "$dir")"
+  pass "auto-arm: an idle plain arm ends its own cycle at the time limit and rewakes once"
+}
+
+test_real_wake_at_the_time_limit_is_delivered() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/park-boundary-wake")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" wake-on-stop
+  FM_CLAUDE_AUTOARM_PARK_SECONDS=3 run_autoarm_bg "$dir" "$dir/out"
+  await_autoarm_bg "$RUN_AUTOARM_BG_PID" 30; status=$?
+  out=$(cat "$dir/out")
+  expect_code 2 "$status" "a wake at the time limit must rewake: $out"
+  assert_contains "$out" "signal: task.status done: fixture boundary wake" "the boundary lost the real wake"
+  assert_not_contains "$out" "reached its time limit" "the boundary line replaced the real wake"
+  assert_present "$dir/state/successor-ran" "a real wake at the boundary must keep its handling successor"
+  pass "auto-arm: a real wake that lands at the time limit is delivered as itself"
+}
+
+# The attached cycle's watcher is healthy, so an earlier failure episode is over
+# and must not silence the boundary either.
+test_time_limit_leaves_an_attached_watcher_running() {
+  local dir out status pid alive=1
+  dir=$(make_primary_dir "$TMP_ROOT/park-boundary-attached")
+  : > "$dir/state/task.meta"
+  : > "$dir/state/.claude-autoarm-failure-notified"
+  : > "$dir/state/.claude-autoarm-failure-alarmed"
+  write_arm_fixture "$dir" attached-parked
+  sleep 60 &
+  pid=$!
+  record_watcher_lock "$dir" "$pid" "$(watcher_identity "$dir" "$pid")"
+  touch "$dir/state/.last-watcher-beat"
+  FM_CLAUDE_AUTOARM_PARK_SECONDS=3 run_autoarm_bg "$dir" "$dir/out"
+  await_autoarm_bg "$RUN_AUTOARM_BG_PID" 30; status=$?
+  kill -0 "$pid" 2>/dev/null || alive=0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  out=$(cat "$dir/out")
+  expect_code 2 "$status" "an attached park must end at its time limit with a rewake: $out"
+  assert_contains "$out" "watcher cycle reached its time limit" "the rewake must name the time limit"
+  [ "$alive" -eq 1 ] || fail "the boundary killed a watcher another process owns"
+  ! kill -0 "$(cat "$dir/state/arm-ran")" 2>/dev/null || fail "the boundary left its attached arm running"
+  assert_absent "$dir/state/.claude-autoarm-failure-alarmed" "the healthy park kept the finished failure episode"
+  pass "auto-arm: the time limit ends an attached park without touching the watcher it follows"
 }
 
 # pi-code (Pi's Claude-hook compatibility extension) delivers a Claude-shaped
@@ -2445,6 +2565,9 @@ test_stale_lock_recovery_preserves_afk_and_need_gates
 test_resolves_outermost_claude_pid_in_nested_bgspare_chain
 test_inert_when_fleet_idle
 test_actionable_close_rewakes_with_reason
+test_idle_plain_arm_ends_at_its_time_limit
+test_real_wake_at_the_time_limit_is_delivered
+test_time_limit_leaves_an_attached_watcher_running
 test_actionable_close_with_live_successor_rewakes_once
 test_stopfailure_close_rewakes_paced_per_cooldown
 test_stopfailure_failure_continuations_are_paced
