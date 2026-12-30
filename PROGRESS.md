@@ -93,7 +93,7 @@ These notes replace an earlier build's notes that main still carried in this fil
 
 ## Done when
 
-- [ ] 1. Bind each session to its own launch
+- [x] 1. Bind each session to its own launch
 - [ ] 2. Show the wait at each handoff
 
 ## The three known weak spots in the review handover
@@ -137,5 +137,19 @@ They stay as they are; this is how the new records behave in each.
 ## Log
 
 - Session 1: plan only. Last good commit: 310622cc.
-- Session 2: item 1 is written and committed, but not yet proven: firstmate put test runs on hold while timed runs used the Mac.
-  Left before it can be ticked, one file at a time: `FM_SR_LAUNCH_ONLY=1 tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-fleet-ledger.test.sh`, the whole of `tests/fm-session-runner.test.sh`, then lint.
+- Session 2: item 1 passes.
+  Run whole, one file at a time, each split into parallel parts: `tests/fm-session-runner.test.sh` (115 calls), `tests/fm-control-relaunch.test.sh` (135) and `tests/fm-fleet-ledger.test.sh` (21).
+  `FM_SR_LAUNCH_ONLY=1` runs only the launch cases of the first.
+  A first launch through the real spawn is proved in `tests/fm-fleet-ledger.test.sh`, `test_a_session_build_keeps_its_first_launch`.
+  A split of `tests/fm-session-runner.test.sh` must keep `test_one_review` before `test_follow_ups_without_a_spec_link`, which uses a variable the first one sets.
+- Lint: clean but for two SC2031 notes in `tests/fm-control-relaunch.test.sh`, which main has too (at its lines 3113 and 3415); say so in the pull request, do not fix them here.
+  ShellCheck reaches its memory ceiling on `bin/fm-spawn.sh`, `tests/fm-session-runner.test.sh` and `tests/fm-fleet-ledger.test.sh`, and passes them on its retry without cross-file checks.
+- `bin/fm-doc-audience-check.sh` names only `PROGRESS.md` as unclassified; main carries that file too.
+- A climb's report was compared on one made-up climb with the code before and after: the same bytes.
+
+## Left for session 3, besides item 2
+
+- `tests/fm-session-runner-climb.test.sh` has not been run: both items change the close and the report a climb shares, so run it once, after item 2.
+  Firstmate allows it once, at about 16 minutes on the main of 30 December.
+  https://github.com/jjtylr/firstmate/pull/163 changes that file; take main in first if it has merged.
+- Open the pull request.
