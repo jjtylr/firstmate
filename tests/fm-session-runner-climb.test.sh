@@ -807,8 +807,9 @@ keep_setup() {
     && cp -Rp "$TMP_ROOT/wt-$id" "$new/kept/wt" && cp -Rp "$TMP_ROOT/remote-$id.git" "$new/kept/remote" \
     && cp -Rp "$DATA/$id" "$new/kept/data" && cp -Rp "$DATA/climbs" "$new/kept/climbs" \
     && cp -Rp "$WORKER_LOG" "$new/kept/worker" && cp -Rp "$STATE/$id".* "$new/kept/state/" \
-    && printf '%s\n' "$2" > "$new/key" && mv "$new" "$SETUP" && setup_sum "$SETUP/kept" > "$SETUP/sum" \
-    || fail "the setup of $id cannot be kept"
+    && printf '%s\n' "$2" > "$new/key" || fail "the setup of $id cannot be kept"
+  mv "$new" "$SETUP" || fail "the setup of $id cannot be kept"
+  setup_sum "$SETUP/kept" > "$SETUP/sum" || fail "the setup of $id cannot be kept"
 }
 # restore_setup <id>: put a copy of the kept setup in place of <id>'s, and
 # check it stands ready for round 1.
