@@ -201,10 +201,27 @@
 # the session after go-on takes if the item still fails (else the run's report
 # says it was dropped).
 #
+# LAUNCHES. A session's row names the model its own launch started, whatever
+# the task record says when the row is written. data/<id>/launches.jsonl gets a
+# `launched` line from bin/fm-spawn.sh for each launch of a planned or line-only
+# build: gen (the whole spawn_gen, the launch's identity, so two launches in one
+# second stay apart), at (its epoch), harness, model, effort, model_why, via
+# (fresh, spawn, or control), tx (the relaunch's id), and pass (the runner's own
+# token, FM_SPAWN_SESSION_PASS, which tells its launches from those by hand);
+# and an `up` line {tx, gen} from bin/fm-control.sh once the new agent is seen
+# alive. A launch through fm-control.sh without one is not confirmed: it claims
+# no model, reason, or time. The run record keeps the open session's facts
+# (launch_*), which count only while launch_gen equals gen. A close takes them
+# from there, and a missing fact is null, never the next launch's. A launch
+# replaced or finished before a pass saw it has no row, and the report names it.
+# A line that cannot be written is a warning and stops nothing.
+#
 # RECORDS. state/<id>.session-runner holds the run's current state (key=value).
 # data/<id>/sessions.jsonl gets one JSON object per closed session: number,
-# phase, item, model, why it ran on that model for a planned build session
-# (model_why, else null), started, ended, tokens {input, output, cache_read,
+# phase, item, the model its launch started and why it was picked (model,
+# model_why, each null when unknown), launch {gen, at, by, confirmed} (by is
+# first, runner, or hand; absent in a climb's rows and in rows from before
+# launches were kept), started, ended, tokens {input, output, cache_read,
 # cache_write} or null, passed and reopened item keys, the count of empty sessions after it (`empty`, null for a
 # planning session; `go_on: true` on the first session after a go-on), the items passing and
 # failing at its end, the items whose quick-check gaps it was given to fix
@@ -1083,6 +1100,93 @@ _fm_sr_json_keys() {  # <csv> -> JSON array of strings
   printf '%s\n' "$1" | tr , '\n' | grep . | jq -R . | jq -sc .
 }
 
+# --- launches -------------------------------------------------------------------
+
+# fm_session_launch_log <data> <id> <gen> <harness> <model> <effort> <why> <via>
+# <tx> <pass>: keep one launch of a session build ("LAUNCHES" above). <via> is
+# fresh, spawn, or control. A model or effort of `default` was left to the
+# harness, so it is recorded as unknown.
+fm_session_launch_log() {
+  local line
+  line=$(jq -nc --arg gen "$3" --arg harness "$4" --arg model "$5" --arg effort "$6" --arg why "$7" --arg via "$8" \
+    --arg tx "$9" --arg pass "${10}" --arg at "$(_fm_sr_gen_epoch "$3")" '
+    def known: if . == "" or . == "default" then null else . end;
+    {v: 1, event: "launched", gen: $gen, at: ($at | tonumber? // null), harness: ($harness | known),
+     model: ($model | known), effort: ($effort | known), model_why: ($why | known), via: $via,
+     tx: ($tx | known), pass: ($pass | known)}') || return 1
+  mkdir -p "$1/$2" && printf '%s\n' "$line" >> "$1/$2/launches.jsonl"
+}
+
+# fm_session_launch_up <data> <id> <tx> <gen>: the relaunch <tx> saw its new
+# agent alive. A task that keeps no launches gets nothing.
+fm_session_launch_up() {
+  local line
+  [ -f "$1/$2/launches.jsonl" ] || return 0
+  line=$(jq -nc --arg tx "$3" --arg gen "$4" \
+    '{v: 1, event: "up", tx: $tx, gen: (if $gen == "" then null else $gen end)}') || return 1
+  printf '%s\n' "$line" >> "$1/$2/launches.jsonl"
+}
+
+# _fm_sr_launch_gen <data> <id> <pass>: the generation the runner's own
+# relaunch <pass> started, empty when it was not kept.
+_fm_sr_launch_gen() {
+  jq -Rr --arg pass "$3" 'fromjson? | select(.event == "launched" and .pass == $pass) | .gen' \
+    "$1/$2/launches.jsonl" 2>/dev/null | tail -n 1
+}
+
+# _fm_sr_launch_facts <data> <meta> <id> <gen> <by> [proved] [why]: the launch
+# facts of generation <gen> as run-record lines (launch_gen, launch_confirmed,
+# launch_at, launch_by, launch_model, launch_why). They come from the launch
+# kept for that generation, else from the task record while it still names that
+# generation, else they are unknown. <proved> is 1 when the runner's own
+# relaunch reported this launch up, and <why> is its reason; <by> is used only
+# when no launch was kept. A launch never seen up claims no model, reason, or
+# time.
+_fm_sr_launch_facts() {
+  local data=$1 meta=$2 id=$3 gen=$4 by=$5 proved=${6:-0} why=${7:-} log=$1/$3/launches.jsonl held=0 tx='' model=''
+  [ -f "$log" ] || log=/dev/null
+  if [ -n "$gen" ] && [ "$(fm_meta_get "$meta" spawn_gen)" = "$gen" ]; then
+    held=1
+    tx=$(fm_meta_get "$meta" control_relaunch_tx)
+    model=$(fm_meta_get "$meta" model)
+    # Read the generation again: a relaunch between the reads names another model.
+    [ "$(fm_meta_get "$meta" spawn_gen)" = "$gen" ] || held=0
+  fi
+  jq -Rnr --arg gen "$gen" --arg by "$by" --arg proved "$proved" --arg why "$why" --arg held "$held" \
+    --arg tx "$tx" --arg model "$model" --arg at "$(_fm_sr_gen_epoch "$gen")" '
+    def known: if . == "" or . == "default" then null else . end;
+    [inputs | fromjson? | objects] as $all
+    | ([$all[] | select($gen != "" and .event == "launched" and .gen == $gen)] | last) as $l
+    | ([$all[] | select(.event == "up" and $gen != "" and (.gen == $gen or ($l.tx != null and .tx == $l.tx)))] | length > 0) as $up
+    | (if $l != null then
+         {by: (if $l.pass != null then "runner" elif $l.via == "fresh" then "first" else "hand" end),
+          ok: ($l.via != "control" or $up or ($proved == "1" and $l.pass != null)),
+          at: $l.at, model: $l.model, why: $l.model_why}
+       elif $held == "1" then
+         {by: $by, ok: ($tx == "" or $up or $proved == "1"), at: ($at | tonumber? // null),
+          model: ($model | known), why: (if $proved == "1" then ($why | known) else null end)}
+       else {by: $by, ok: false} end)
+    | if .ok then . else . + {at: null, model: null, why: null} end
+    | "launch_gen=\($gen)", "launch_confirmed=\(if .ok then 1 else 0 end)", "launch_at=\(.at // "")", "launch_by=\(.by)",
+      "launch_model=\(.model // "")", "launch_why=\(.why // "" | gsub("[\\r\\n\\t]+"; " "))"' "$log" 2>/dev/null
+}
+
+# _fm_sr_launch_bound <state> <data> <meta> <id>: the open session's launch
+# facts: those kept when it opened, read again only when its launch was not yet
+# confirmed then, or when an older version opened the session.
+_fm_sr_launch_bound() {
+  local gen by=''
+  gen=$(fm_session_runner_get "$1" "$4" gen)
+  if [ -n "$gen" ] && [ "$(fm_session_runner_get "$1" "$4" launch_gen)" = "$gen" ]; then
+    if [ "$(fm_session_runner_get "$1" "$4" launch_confirmed)" = 1 ]; then
+      grep '^launch_[a-z]*=' "$(_fm_sr_rec "$1" "$4")"
+      return 0
+    fi
+    by=$(fm_session_runner_get "$1" "$4" launch_by)
+  fi
+  _fm_sr_launch_facts "$2" "$3" "$4" "$gen" "$by"
+}
+
 # --- fleet ledger ---------------------------------------------------------------
 
 # _fm_sr_ledger <state> <fm-fleet-ledger.sh arguments...>: one record in the
@@ -1237,7 +1341,7 @@ _fm_sr_ledger_recovered() {
 # open session and update the run totals; prints the session's history lines.
 fm_session_runner_close() {
   local state=$1 data=$2 meta=$3 id=$4 ended=$5 how=$6
-  local inherited=0 n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false path
+  local inherited=0 n started base wt branch tip hist usage fresh=0 total streak passed gaps phase empties empty=null goon=false path climb facts='' model why launch=null
   path=$(fm_session_runner_notes_path "$data" "$id") || return 1
   n=$(fm_session_runner_get "$state" "$id" session)
   started=$(fm_session_runner_get "$state" "$id" started)
@@ -1260,7 +1364,8 @@ fm_session_runner_close() {
   # all-passing (every item passes, no PR) is empty; the run keeps the numbers of its empty
   # sessions since its release or last go-on. Planning has its own streak,
   # and a climb's review round keeps the old rule.
-  if [ "$phase" != plan ] && [ "$(fm_session_runner_get "$state" "$id" climb)" != 1 ]; then
+  climb=$(fm_session_runner_get "$state" "$id" climb)
+  if [ "$phase" != plan ] && [ "$climb" != 1 ]; then
     empties=$(fm_session_runner_get "$state" "$id" empty_sessions)
     if [ -z "$passed" ] && [ "$how" != all-passing ]; then
       empties=${empties:+$empties,}$n
@@ -1270,13 +1375,27 @@ fm_session_runner_close() {
     [ -z "$empties" ] || empty=$(printf '%s\n' "$empties" | tr ',' '\n' | grep -c .)
   fi
   [ "$(fm_session_runner_get "$state" "$id" resumed_session)" != "$n" ] || goon=true
+  # The row names the model of this session's own launch, never the one the task
+  # record holds now: that may already be the next worker's. A climb's review
+  # round keeps no launches.
+  if [ "$climb" = 1 ]; then
+    model=$(fm_meta_get "$meta" model)
+    why=$(fm_session_runner_get "$state" "$id" model_why)
+  else
+    facts=$(_fm_sr_launch_bound "$state" "$data" "$meta" "$id")
+    model=$(_fm_sr_kv "$facts" launch_model)
+    why=$(_fm_sr_kv "$facts" launch_why)
+    launch=$(jq -nc --arg gen "$(fm_session_runner_get "$state" "$id" gen)" --arg at "$(_fm_sr_kv "$facts" launch_at)" \
+      --arg by "$(_fm_sr_kv "$facts" launch_by)" --arg ok "$(_fm_sr_kv "$facts" launch_confirmed)" \
+      'def known: if . == "" then null else . end;
+      {gen: ($gen | known), at: ($at | tonumber? // null), by: ($by | known), confirmed: ($ok == "1")}')
+  fi
   mkdir -p "$data/$id"
   jq -nc --argjson session "$n" --argjson started "$started" --argjson ended "$ended" \
     --argjson tokens "$usage" --arg tip "$tip" --arg how "$how" \
     --arg phase "$(fm_session_runner_get "$state" "$id" phase)" \
     --arg item "$(fm_session_runner_get "$state" "$id" item)" \
-    --arg model "$(fm_meta_get "$meta" model)" \
-    --arg why "$(fm_session_runner_get "$state" "$id" model_why)" \
+    --arg model "$model" --arg why "$why" --argjson launch "${launch:-null}" \
     --argjson passed "$(_fm_sr_json_keys "$passed")" \
     --argjson reopened "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^reopened=//p')")" \
     --argjson passing "$(_fm_sr_json_keys "$(printf '%s\n' "$hist" | sed -n 's/^passing=//p')")" \
@@ -1287,7 +1406,8 @@ fm_session_runner_close() {
       model_why: (if $why == "" then null else $why end),
       started: $started, ended: $ended, tokens: $tokens, passed: $passed,
       reopened: $reopened, passing: $passing, failing: $failing, gap_fixes: $gaps, tip: $tip, ended_by: $how, empty: $empty}
-      + (if $goon then {go_on: true} else {} end)' \
+      + (if $goon then {go_on: true} else {} end)
+      + (if $launch == null then {} else {launch: $launch} end)' \
     >> "$data/$id/sessions.jsonl"
   total=$(( $(fm_session_runner_get "$state" "$id" tokens) + fresh ))
   streak=$(fm_session_runner_get "$state" "$id" idle_streak)
@@ -1302,7 +1422,7 @@ fm_session_runner_close() {
 # workers, and a judged climb's judge runs, as sessions and carries its
 # Report fields (fm_climb_fields) and board.
 fm_session_runner_report() {
-  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds climb=0 workers='[]' fields='' board='' dir
+  local data=$1 state=$2 id=$3 log=$1/$3/sessions.jsonl checks rounds climb=0 workers='[]' fields='' board='' dir launches='[]' opengen=''
   if [ "$(fm_session_runner_get "$state" "$id" climb)" = 1 ]; then
     climb=1
     dir=$(fm_session_runner_get "$state" "$id" climb_dir)
@@ -1327,15 +1447,39 @@ fm_session_runner_report() {
       "$(grep -c '^- \[ \] R' "$f" 2>/dev/null || true)" "$(grep -c '^- Filed: ' "$f" 2>/dev/null || true)"
   done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber)})')
   [ -n "$rounds" ] || rounds='[]'
+  if [ "$climb" = 0 ] && [ -f "$data/$id/launches.jsonl" ]; then
+    launches=$(jq -Rnc '[inputs | fromjson? | objects] as $all
+      | [$all[] | select(.event == "launched") | . as $l
+        | .ok = (.via != "control" or any($all[]; .event == "up" and (.gen == $l.gen or ($l.tx != null and .tx == $l.tx))))]' \
+      "$data/$id/launches.jsonl" 2>/dev/null) || launches='[]'
+    [ -n "$launches" ] || launches='[]'
+    [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] || opengen=$(fm_session_runner_get "$state" "$id" gen)
+  fi
   jq -rs --arg id "$id" --arg outcome "$(fm_session_runner_get "$state" "$id" outcome)" \
     --arg reason "$(fm_session_runner_get "$state" "$id" reason)" \
     --arg empties "$(fm_session_runner_get "$state" "$id" empty_sessions)" \
     --arg stepnote "$(fm_session_runner_get "$state" "$id" step_note)" \
     --argjson checks "$checks" --argjson rounds "$rounds" --argjson climb "$climb" --argjson workers "$workers" \
-    --arg fields "$fields" --arg board "$board" '
+    --arg fields "$fields" --arg board "$board" --argjson launches "$launches" --arg opengen "$opengen" '
+    # Rows from before launches were kept hold the model and reason the task and
+    # run records had at the close. After a relaunch by hand those are known to
+    # be the next worker'"'"'s model and the earlier session'"'"'s reason.
+    [.[] | select(.launch == null and .ended_by == "relaunched-by-firstmate") | .session] as $replaced
+    | [.[] | select($climb == 0 and .launch == null) | .session] as $older
+    | map(if $climb == 1 or .launch != null then . else
+        (if .ended_by == "relaunched-by-firstmate" then .model = null else . end)
+        | (if (.session - 1) as $p | any($replaced[]; . == $p) then .model_why = null else . end) end)
+    # A launch no row holds. A row without a launch covers those made in its window.
+    | ([.[] | .launch.gen // empty] + [$opengen]) as $held
+    | [.[] | select(.launch == null) | [.started, .ended]] as $spans
+    | [$launches[] | select(.gen as $g | any($held[]; . == $g) | not)
+        | select(.at as $at | $at == null or (any($spans[]; .[0] <= $at and $at < .[1]) | not))] as $loose
+    |
     (. + $workers | sort_by(.started)) |
     def tok(f): [.[] | .tokens | select(. != null) | f] | add // 0;
     def keys(f): [.[] | f[]] | unique;
+    def ran: .model // (if $climb == 1 then "-" else "unknown" end);
+    def by: {first: "the first launch", runner: "by the runner", hand: "by hand"}[if .pass != null then "runner" elif .via == "fresh" then "first" else "hand" end];
     def list(a): if (a | length) == 0 then "none" else (a | join(", ")) end;
     def hm(s): "\(s / 3600 | floor)h \(s % 3600 / 60 | floor)m";
     def slot: if .phase == "plan" then "plan" elif (.item // "") != "" then .item elif (.passed | length) > 0 then .passed[0] else "-" end;
@@ -1350,7 +1494,14 @@ fm_session_runner_report() {
         ($stepnote | select(. != "") | "- Step-up: \(.)") end),
       (if $climb == 1 then ($fields | select(. != "")), ($board | select(. != "")) else empty end),
       "- Tokens\(if $climb == 1 then " in all, counting the task window" else "" end): input \(tok(.input)), output \(tok(.output)), cache read \(tok(.cache_read)), cache write \(tok(.cache_write))\(if $unread > 0 then "; \($unread) session(s) unreadable, not counted" else "" end)",
-      "- Models: \(list([.[] | .model // empty] | unique))",
+      "- Models: \([.[] | .model // empty] | unique | if length == 0 and $climb == 0 then "unknown" else list(.) end)",
+      (if ($older | length) > 0 then
+        "- Recorded before launches were kept, so the model is the one the task record held at the close: session\(if ($older | length) > 1 then "s" else "" end) \($older | map(tostring) | join(", "))"
+       else empty end),
+      (if ($loose | length) > 0 then
+        ([$loose[] | select(.ok)]) as $ran | ([$loose[] | select(.ok | not)] | length) as $failed
+        | "- Launches with no session row: \([$ran[] | "\(ran), \(by)\(if .at != null then " at \(.at | todate)" else "" end)\(if .model_why != null then " (\(.model_why))" else "" end)"] + (if $failed > 0 then ["\($failed) never confirmed as started"] else [] end) | join("; "))"
+       else empty end),
       (if $climb == 1 then empty else
         "- Items passing at the end: \($pass) of \($all)",
         "- Items passed: \(keys(.passed) | length) (\(list(keys(.passed))))",
@@ -1362,7 +1513,7 @@ fm_session_runner_report() {
         "- Review rounds: \($rounds | length) (\([$rounds[] | "round \(.round): \(.fix) to fix, \(.filed) filed as follow-ups"] | join("; ")))"
        else empty end),
       (if ([.[] | select(.model_why != null)] | length) > 0 then
-        "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(.model // "-"): \(.model_why)"] | join("; "))"
+        "- Model reasons: \([.[] | select(.model_why != null) | "session \(.session) on \(ran): \(.model_why)"] | join("; "))"
        else empty end),
       (if $climb == 1 then empty else
         "",
@@ -1371,13 +1522,13 @@ fm_session_runner_report() {
         "| Item | Sessions | Models | Minutes | Input | Output | Cache read | Cache write |",
         "|---|---|---|---|---|---|---|---|",
         (group_by(slot) | sort_by(.[0].session) | .[]
-          | "| \(.[0] | slot) | \(length) | \(list([.[] | .model // empty] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |") end),
+          | "| \(.[0] | slot) | \(length) | \(list([.[] | if $climb == 1 then .model // empty else ran end] | unique)) | \([.[] | (.ended - .started)] | add / 60 | floor) | \(tok(.input)) | \(tok(.output)) | \(tok(.cache_read)) | \(tok(.cache_write)) |") end),
       "",
       "## Per session",
       "",
       "| Session | Phase | Item | Model | Minutes | Input | Output | Cache read | Cache write | Passed | Reopened | Gaps fixed first | Ended by |",
       "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-      (.[] | "| \(.session // "-") | \(.phase // "build") | \(.item // "-") | \(.model // "-") | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
+      (.[] | "| \(.session // "-") | \(.phase // "build") | \(.item // "-") | \(ran) | \((.ended - .started) / 60 | floor) | \(.tokens.input // "-") | \(.tokens.output // "-") | \(.tokens.cache_read // "-") | \(.tokens.cache_write // "-") | \(list(.passed)) | \(list(.reopened)) | \(list(.gap_fixes // [])) | \(.ended_by) |")
   ' < <(cat "$log" 2>/dev/null || true)
 }
 
@@ -2748,7 +2899,8 @@ _fm_sr_model_harnesses() {
 # for the model, because bin/fm-control.sh relaunch never re-resolves a ship's
 # harness itself and would start the model on a harness that cannot run it.
 _fm_sr_relaunch() {
-  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} specfile=${13:-} n m e h log why
+  local state=$1 data=$2 meta=$3 id=$4 now=$5 tip=$6 note=$7 phase=$8 item=$9 model=${10:-} gaps=${11:-} mwhy=${12:-} specfile=${13:-} n m e h log why pass gen fact
+  local -a facts=()
   # The pass read the limits gate itself; a gate that turned low since then
   # must not make the relaunch fail and stop the whole build.
   local -a args=("$id" relaunch --note "$note" --fresh-conversation --despite-limits)
@@ -2766,9 +2918,12 @@ _fm_sr_relaunch() {
   # A file, never a pipe: a process the relaunch leaves behind cannot hold it.
   log="$data/$id/session-runner-relaunch.log"
   mkdir -p "$data/$id"
+  # The launch is kept with this token, so the session opens on the launch made
+  # here even when someone replaces its worker before the next line runs.
+  pass="$$.$now.$RANDOM"
   # The launch records the session's role and why it runs on its model in the
   # fleet ledger (bin/fm-spawn.sh), before this run's record below holds them.
-  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile FM_SPAWN_SESSION_ROLE=$phase FM_SPAWN_SESSION_ITEM=$item FM_SPAWN_MODEL_WHY=$mwhy \
+  if ! FM_HOME=$FM_HOME FM_SPAWN_SPEC_SNAPSHOT=$specfile FM_SPAWN_SESSION_ROLE=$phase FM_SPAWN_SESSION_ITEM=$item FM_SPAWN_MODEL_WHY=$mwhy FM_SPAWN_SESSION_PASS=$pass \
     "${FM_SESSION_RUNNER_CONTROL:-$FM_SR_BIN/fm-control.sh}" "${args[@]}" >"$log" 2>&1; then
     why=$(grep -m 1 -E '^(error|REFUSED):' "$log") || why=$(grep . "$log" | tail -n 1)
     why=$(printf '%s' "$why" | tr '\t\r' '  ' | cut -c1-300)
@@ -2777,8 +2932,11 @@ _fm_sr_relaunch() {
     return 0
   fi
   rm -f "$log"
+  gen=$(_fm_sr_launch_gen "$data" "$id" "$pass")
+  [ -n "$gen" ] || gen=$(fm_meta_get "$meta" spawn_gen)
+  while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" runner 1 "$mwhy")
   _fm_sr_start_session "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
-    "gen=$(fm_meta_get "$meta" spawn_gen)" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy" pause_words=
+    "gen=$gen" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy" pause_words= ${facts[@]+"${facts[@]}"}
   [ -z "$specfile" ] || fm_spec_snapshot_set_current "$data" "$id" "$specfile"
   printf 'relaunched\n'
 }
@@ -3053,7 +3211,8 @@ fm_session_runner_task() {
   local phase planned plan_lines next model why up stepped streak passed left
   local gaps gap_items round limit hours missing name stuck effort mwhy mode climb empties ecount carried third
   local ref snap=0 specfile newspec='' k pause but pdone start='' resumed due hfrom tlimit out held pw path
-  local inherited=0 binding_notice=$state/$id.progress-binding-notified
+  local inherited=0 binding_notice=$state/$id.progress-binding-notified fact
+  local -a facts=()
   FM_SR_CONFIG=$config
   fm_meta_get_to mode "$meta" kind
   [ "$mode" = ship ] || { printf 'skip\n'; return 0; }
@@ -3137,9 +3296,11 @@ fm_session_runner_task() {
     started=$(_fm_sr_gen_epoch "$gen")
     phase=build
     [ "$planned" = 0 ] || phase=plan
+    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" \
+      "$([ -n "$(fm_meta_get "$meta" control_relaunch_tx)" ] && echo hand || echo first)")
     fm_session_runner_set "$state" "$id" session=1 "started=${started:-$now}" base=- "gen=$gen" \
       "first=${started:-$now}" idle_streak=0 empty_sessions= tokens=0 open=1 outcome=running "planned=$planned" "phase=$phase" \
-      item= round=0 || return 1
+      item= round=0 ${facts[@]+"${facts[@]}"} || return 1
     _fm_sr_ledger "$state" phase "$id" "$phase" "${started:-$now}"
     # The spec's Planned sessions and hours set no limit; they are still read.
     if [ "$planned" = 1 ]; then
@@ -3227,8 +3388,10 @@ fm_session_runner_task() {
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "${started:-$now}" relaunched-by-firstmate >/dev/null
     k=$(fm_session_runner_get "$state" "$id" review_pending)
     [ "$k" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" round_started)" -ge "${started:-$now}" ] 2>/dev/null || k=0
+    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" hand)
     _fm_sr_start_session "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
-      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 "review_pending=$k"
+      "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 "review_pending=$k" \
+      ${facts[@]+"${facts[@]}"}
     # A step-up a stop kept for the session after go-on is dropped when
     # firstmate started that session first.
     if [ -n "$(fm_session_runner_get "$state" "$id" due_step)" ]; then

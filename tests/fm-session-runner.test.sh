@@ -72,10 +72,25 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-sed -e "s/^spawn_gen=.*/spawn_gen=s${FM_TEST_NEXT_START}.2.$RANDOM/" -e "${harness:+s#^harness=.*#harness=$harness#}" \
+model=${FM_TEST_LAUNCH_MODEL:-$model}
+gen=s${FM_TEST_NEXT_START}.2.$RANDOM
+sed -e "s/^spawn_gen=.*/spawn_gen=$gen/" -e "${harness:+s#^harness=.*#harness=$harness#}" \
   -e "${model:+s#^model=.*#model=$model#}" -e "${effort:+s#^effort=.*#effort=$effort#}" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
+# With FM_TEST_LAUNCHES the launch is kept as bin/fm-spawn.sh and
+# bin/fm-control.sh keep it; FM_TEST_REPLACED_ON is a model someone relaunches
+# the worker on by hand before this relaunch returns.
+[ -n "${FM_TEST_LAUNCHES:-}" ] || exit 0
+. "$FM_TEST_ROOT/bin/fm-session-runner-lib.sh"
+fm_session_launch_log "$FM_HOME/data" w1 "$gen" claude "$model" "$effort" "${FM_SPAWN_MODEL_WHY:-}" control "tx-$gen" "${FM_SPAWN_SESSION_PASS:-}"
+fm_session_launch_up "$FM_HOME/data" w1 "tx-$gen" "$gen"
+if [ -n "${FM_TEST_REPLACED_ON:-}" ]; then
+  fm_session_launch_log "$FM_HOME/data" w1 "$gen.9" claude "$FM_TEST_REPLACED_ON" "" "" control "tx-$gen.9" ""
+  fm_session_launch_up "$FM_HOME/data" w1 "tx-$gen.9" "$gen.9"
+  sed -e "s/^spawn_gen=.*/spawn_gen=$gen.9/" -e "s/^model=.*/model=$FM_TEST_REPLACED_ON/" "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
+fi
 EOF
 chmod +x "$CONTROL"
+export FM_TEST_ROOT=$ROOT
 export FM_SESSION_RUNNER_CONTROL=$CONTROL FM_TEST_CALLS=$CALLS
 
 HOUR=3600
@@ -4637,6 +4652,165 @@ test_brief_asks_risk_on_every_plan_entry() {
   pass 'the brief asks for a Risk line on every plan entry, range or not'
 }
 
+# --- each session bound to its own launch ---------------------------------------
+
+# launch_kept <gen> <model> <via> [why] [up]: keep one launch as the real spawn
+# and control do, without touching the task record.
+launch_kept() {
+  local tx=
+  [ "$3" != control ] || tx="tx-$1"
+  fm_session_launch_log "$DATA" w1 "$1" claude "$2" medium "${4:-}" "$3" "$tx" "" || fail "launch $1 was not kept"
+  [ "$3" != control ] || [ "${5:-up}" != up ] || fm_session_launch_up "$DATA" w1 "$tx" "$1"
+}
+
+# hand_launch <gen> <model> [up|no-up]: firstmate relaunches the worker by hand.
+hand_launch() {
+  { grep -v -e '^spawn_gen=' -e '^model=' -e '^control_relaunch_tx=' "$STATE/w1.meta"
+    printf 'spawn_gen=%s\nmodel=%s\ncontrol_relaunch_tx=tx-%s\n' "$1" "$2" "$1"; } > "$STATE/w1.meta.tmp" \
+    && mv "$STATE/w1.meta.tmp" "$STATE/w1.meta"
+  launch_kept "$1" "$2" control '' "${3:-up}"
+}
+
+rows() { jq -sc "[.[] | $1]" "$DATA/w1/sessions.jsonl"; }  # <jq filter>
+report() { FM_HOME=$HOME_DIR "$ROOT/bin/fm-session-runner.sh" report w1; }
+
+# launch_build <model>: a planned build whose first session is open.
+launch_build() {
+  MODEL0=$1 reset
+  planned_brief 'Models: plan claude-opus-5-6 medium; build claude-opus-5-6 medium'
+  launch_kept "s$T0.1.1" "$1" fresh 'dispatch rule builds'
+  run_task $((T0 + 120)) >/dev/null
+}
+
+# five_sessions <model>...: a build started, then relaunched by the runner, by
+# hand, by the runner, and by hand, each session on its model; a hand fix on
+# another model then posts done before any pass sees it.
+five_sessions() {
+  launch_build "$1"
+  planned_session_one
+  FM_TEST_LAUNCH_MODEL=$2 run_task $((T0 + HOUR + 300)) >/dev/null
+  hand_launch "s$((T0 + 2 * HOUR)).7.1" "$3"
+  run_task $((T0 + 2 * HOUR + 60)) >/dev/null
+  next_session 3 'item 1' '- [x] 1. pieces' '- [ ] 2. resume' '- [ ] 3. sweep'
+  FM_TEST_LAUNCH_MODEL=$4 run_task $((T0 + 3 * HOUR + 300)) >/dev/null
+  hand_launch "s$((T0 + 4 * HOUR)).7.2" "$5"
+  run_task $((T0 + 4 * HOUR + 60)) >/dev/null
+  progress 'all' '- [x] 1. pieces' '- [x] 2. resume' '- [x] 3. sweep'
+  hand_launch "s$((T0 + 5 * HOUR)).7.3" claude-sonnet-5-5
+  printf 'done [at=%s]: PR https://example.test/pr/9\n' $((T0 + 5 * HOUR + 30)) >> "$STATE/w1.status"
+  assert_equals finished "$(run_task $((T0 + 5 * HOUR + 60)))" 'the build finishes'
+}
+
+test_each_session_keeps_its_own_launch() {
+  local o6=claude-opus-5-6 o5=claude-opus-5-5 out e
+  export FM_TEST_LAUNCHES=1
+  five_sessions $o6 $o5 $o6 $o6 $o6
+  assert_equals "[\"$o6\",\"$o5\",\"$o6\",\"$o6\",\"$o6\"]" "$(rows .model)" 'the first build names the model each session started on'
+  assert_equals '["first","runner","hand","runner","hand"]' "$(rows .launch.by)" 'and who started it'
+  assert_equals "[$T0,$((T0 + HOUR + 300)),$((T0 + 2 * HOUR)),$((T0 + 3 * HOUR + 300)),$((T0 + 4 * HOUR))]" "$(rows .launch.at)" 'and when'
+  assert_equals '[true,true,true,true,true]' "$(rows .launch.confirmed)" 'each launch confirmed'
+  assert_equals 'dispatch rule builds' "$(session_json 1 | jq -r .model_why)" 'the first keeps its reason'
+  assert_equals '[null,null]' "$(rows .model_why | jq -c '[.[2], .[4]]')" 'a session started by hand never carries the reason of the one before'
+  out=$(report)
+  assert_contains "$out" "Launches with no session row: claude-sonnet-5-5, by hand at $(jq -rn --argjson t $((T0 + 5 * HOUR)) '$t | todate')" \
+    'the fix that posted done before a pass saw it is named'
+  assert_contains "$out" "| 2 | build | 1 | $o5 |" 'the report shows the session on its own model'
+  assert_not_contains "$out" 'Recorded before launches' 'and calls no row old'
+
+  five_sessions $o6 $o5 $o6 $o5 $o6
+  assert_equals "[\"$o6\",\"$o5\",\"$o6\",\"$o5\",\"$o6\"]" "$(rows .model)" 'the second build names the model each session started on'
+
+  # Three launches in one second, the first gone before any pass saw it.
+  launch_build $o6
+  e=$((T0 + 1800))
+  hand_launch "s$e.7.1" claude-haiku-5-5
+  hand_launch "s$e.7.2" $o5
+  run_task $((e + 10)) >/dev/null
+  assert_equals "s$e.7.2" "$(rec launch_gen)" 'the session opens on the launch that is running'
+  hand_launch "s$e.7.3" claude-sonnet-5-5
+  run_task $((e + 20)) >/dev/null
+  assert_equals "[\"$o6\",\"$o5\"]" "$(rows .model)" 'two launches in one second keep their own models'
+  out=$(report)
+  assert_contains "$out" 'Launches with no session row: claude-haiku-5-5, by hand' 'the one no session was opened for is named'
+  assert_not_contains "$out" 'claude-sonnet-5-5' 'and the open session is not'
+
+  # Someone replaces the runner's own launch before its relaunch returns.
+  launch_build $o6
+  planned_session_one
+  FM_TEST_LAUNCH_MODEL=$o5 FM_TEST_REPLACED_ON=claude-haiku-5-5 run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_equals $o5 "$(rec launch_model)" 'the session opens on the launch the runner made'
+  run_task $((T0 + HOUR + 360)) >/dev/null
+  assert_equals "[\"$o6\",\"$o5\"]" "$(rows .model)" 'and its row keeps that model'
+  assert_equals claude-haiku-5-5 "$(rec launch_model)" 'the replacement is the next session'
+  assert_equals hand "$(rec launch_by)" 'started by hand'
+  unset FM_TEST_LAUNCHES
+  pass 'each session keeps the model, reason and time of its own launch'
+}
+
+test_no_model_is_claimed_without_its_launch() {
+  local o6=claude-opus-5-6 o5=claude-opus-5-5 e=$((T0 + 1800)) out before
+  # A launch that named no model.
+  launch_build default
+  hand_launch "s$e.7.1" $o5
+  run_task $((e + 10)) >/dev/null
+  assert_equals null "$(session_json 1 | jq -c .model)" 'a launch that named no model shows none, not the next one'
+  assert_contains "$(report)" '| 1 | plan | - | unknown |' 'and the report says unknown'
+
+  # A launch never seen up claims nothing; one seen up after its session opened does.
+  launch_build $o6
+  hand_launch "s$e.7.1" $o5 no-up
+  run_task $((e + 10)) >/dev/null
+  hand_launch "s$((e + 60)).7.2" $o6 no-up
+  run_task $((e + 70)) >/dev/null
+  assert_equals '{"model":null,"model_why":null,"at":null,"confirmed":false}' \
+    "$(session_json 2 | jq -c '{model, model_why, at: .launch.at, confirmed: .launch.confirmed}')" 'a launch never confirmed claims no model, reason or time'
+  fm_session_launch_up "$DATA" w1 "tx-s$((e + 60)).7.2" "s$((e + 60)).7.2"
+  hand_launch "s$((e + 120)).7.3" $o5
+  run_task $((e + 130)) >/dev/null
+  assert_equals "[\"$o6\",null,\"$o6\"]" "$(rows .model)" 'one confirmed after its session opened is known at the close'
+
+  # A relaunch of the runner's own that fails opens no session.
+  launch_build $o6
+  planned_session_one
+  FM_TEST_RELAUNCH_FAIL=1 run_task $((T0 + HOUR + 300)) >/dev/null
+  launch_kept "s$((T0 + HOUR + 310)).7.1" $o5 control '' no-up
+  assert_equals "[\"$o6\"]" "$(rows .model)" 'a failed relaunch adds no row'
+  out=$(report)
+  assert_contains "$out" 'Launches with no session row: 1 never confirmed as started' 'and is never shown as a session on a model'
+  assert_not_contains "$out" $o5 'nor is its model'
+
+  # A run record left by an older version: gen moved on, the facts did not.
+  launch_build $o6
+  fm_session_runner_set "$STATE" w1 "gen=s$e.7.1" 'model_why=an earlier reason'
+  hand_launch "s$((e + 60)).7.2" $o5
+  run_task $((e + 70)) >/dev/null
+  assert_equals '[null,null]' "$(session_json 1 | jq -c '[.model, .model_why]')" 'facts of another launch are never used'
+
+  # Rows from before launches were kept are read as they are.
+  launch_build $o6
+  jq -nc --arg a $o6 '{session: 1, phase: "plan", item: null, model: $a, started: 100, ended: 200, tokens: null, passed: [], reopened: [],
+      passing: [], failing: ["1"], gap_fixes: [], tip: "", ended_by: "items-failing"},
+    {session: 2, item: "1", model: $a, model_why: "its own reason", started: 200, ended: 300, tokens: null, passed: [], reopened: [],
+      passing: [], failing: ["1"], gap_fixes: [], tip: "", ended_by: "relaunched-by-firstmate"},
+    {session: 3, item: "1", model: $a, model_why: "the reason of session 2", started: 300, ended: 400, tokens: null, passed: ["1"], reopened: [],
+      passing: ["1"], failing: [], gap_fixes: [], tip: "", ended_by: "pr"}' > "$DATA/w1/sessions.jsonl"
+  before=$(cksum < "$DATA/w1/sessions.jsonl")
+  out=$(report)
+  assert_contains "$out" "| 1 | plan | - | $o6 |" 'an older row shows its recorded model'
+  assert_contains "$out" '| 2 | build | 1 | unknown |' 'one replaced by hand is known to hold the next model, so it shows none'
+  assert_contains "$out" 'held at the close: sessions 1, 2, 3' 'the older rows are listed as such'
+  assert_not_contains "$out" 'the reason of session 2' 'and a reason carried over is not repeated'
+  assert_equals "$before" "$(cksum < "$DATA/w1/sessions.jsonl")" 'the rows are never rewritten'
+  pass 'no model, reason or time is claimed without its launch'
+}
+
+# Run only the launch cases with FM_SR_LAUNCH_ONLY=1.
+if [ "${FM_SR_LAUNCH_ONLY:-0}" = 1 ]; then
+  test_each_session_keeps_its_own_launch
+  test_no_model_is_claimed_without_its_launch
+  exit $?
+fi
+
 # Run only the fix-check cases with FM_SR_FIX_CHECK_ONLY=1.
 if [ "${FM_SR_FIX_CHECK_ONLY:-0}" = 1 ]; then
   test_fix_check_of_what_cannot_be_undone
@@ -4750,6 +4924,8 @@ test_sessions_run_on_the_dispatch_files_id_of_the_specs_model
 test_start_model_unchanged_cases
 test_start_model_quick_check_cases
 test_brief_asks_risk_on_every_plan_entry
+test_each_session_keeps_its_own_launch
+test_no_model_is_claimed_without_its_launch
 test_stop_only_a_plan_can_fix_asks_the_architect
 test_firstmates_stops_stay_with_firstmate
 test_question_that_cannot_be_sent_goes_to_firstmate

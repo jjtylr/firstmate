@@ -127,8 +127,15 @@ They stay as they are; this is how the new records behave in each.
 ## Rulings and changed assumptions
 
 - No ruling is needed and nothing departs from the spec.
+- Item 1, `via` in the launch log is `fresh`, `spawn` or `control` (the plan had only the last two), so a first launch is told from one by hand.
+- Item 1, a relaunch through control with no kept launch and no `up` line shows an unknown model, even while the task record still names it, because nothing proves that agent came up.
+  A build already running when this version is installed therefore has at most one row with an unknown model.
+- Item 1, the run record also keeps `launch_confirmed`; a close reads the log again when it is 0, because the `up` line can land after a pass opened the session.
+- Item 1, an unconfirmed launch with no row is counted in the report, never named as a model that ran.
 - The spec's 100 and 130 are closer than the default 120-second settle time, so the replay lowers that setting for the test only.
 
 ## Log
 
-- Session 1: plan only. Last good commit: this one.
+- Session 1: plan only. Last good commit: 310622cc.
+- Session 2: item 1 is written and committed, but not yet proven: firstmate put test runs on hold while timed runs used the Mac.
+  Left before it can be ticked, one file at a time: `FM_SR_LAUNCH_ONLY=1 tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-fleet-ledger.test.sh`, the whole of `tests/fm-session-runner.test.sh`, then lint.
