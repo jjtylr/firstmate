@@ -872,6 +872,61 @@ SH
   pass "failed close invalidates observation before persistence and denies late replay"
 }
 
+test_a_replaced_worker_leaves_its_last_record() {
+  local state gen next
+  state=$(new_state_dir last-record)
+  gen=$("$EV" arm "$state" t1)
+  "$EV" retire "$state" t1 --gen "$gen"
+  [ ! -e "$state/t1.busy-last" ] || fail "a launch that never ran left a last record"
+  gen=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event stop
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event session-end
+  "$EV" retire "$state" t1 --gen "$gen"
+  case "$(fm_busy_record_fields "$state/t1.busy-last")" in "$gen 3 idle claude-hook session-end "*) ;; *) fail "retire did not keep the last record" ;; esac
+  next=$("$EV" arm "$state" t1)
+  case "$(fm_busy_record_fields "$state/t1.busy-last")" in "$gen 3 "*) ;; *) fail "arming over no record dropped the kept one" ;; esac
+  ! "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit 2>/dev/null || fail "a retired worker wrote an event"
+  case "$(fm_busy_record_fields "$state/t1.busy-last")" in "$gen 3 "*) ;; *) fail "a late event changed the kept record" ;; esac
+  "$EV" apply "$state" t1 busy --gen "$next" --source claude-hook --event user-prompt-submit
+  "$EV" arm "$state" t1 >/dev/null
+  case "$(fm_busy_record_fields "$state/t1.busy-last")" in "$next 2 busy "*) ;; *) fail "arming over a live record did not keep it" ;; esac
+  pass "a replaced worker's last record is kept, and nothing can change it after"
+}
+
+test_a_refused_event_is_kept_with_the_last_record() {
+  local state gen toucher status
+  state=$(new_state_dir missed-event)
+  gen=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event stop
+  ! fm_busy_event_missed "$state" t1 "$gen" || fail "an event was called missed before one was"
+  # A lock that live writers keep young refuses the event.
+  mkdir "$state/t1.busy-state.lock"
+  : > "$state/hold"
+  (
+    i=0
+    while [ -e "$state/hold" ] && [ "$i" -lt 100 ]; do
+      touch "$state/t1.busy-state.lock" 2>/dev/null || true
+      sleep 0.1
+      i=$((i + 1))
+    done
+  ) &
+  toucher=$!
+  FM_BUSY_LOCK_STALE_SECS=2 "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit 2>/dev/null && status=0 || status=$?
+  rm -f "$state/hold"
+  wait "$toucher" 2>/dev/null || true
+  [ "$status" = 1 ] || fail "the locked event returned $status"
+  rmdir "$state/t1.busy-state.lock"
+  fm_busy_event_missed "$state" t1 "$gen" || fail "the refused event left no trace"
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event session-end
+  "$EV" retire "$state" t1 --gen "$gen"
+  fm_busy_event_missed "$state" t1 "$gen" || fail "the kept record does not say an event was missed"
+  [ ! -e "$state/t1.busy-missed" ] || fail "retire left the missed-event file"
+  ! fm_busy_event_missed "$state" t1 other || fail "another worker's missed event was counted"
+  pass "an event that could not be recorded is kept with the worker's last record"
+}
+
+test_a_replaced_worker_leaves_its_last_record
+test_a_refused_event_is_kept_with_the_last_record
 test_model_stream_close_failure_invalidates_observation
 test_model_stream_lifecycle_is_fenced
 test_progress_is_generation_bound_and_not_semantic_state

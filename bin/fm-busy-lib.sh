@@ -27,6 +27,15 @@
 # bin/fm-spawn.sh; tests/fm-busy-adapter-wiring.test.sh covers unawaited bursts
 # and the OpenCode 2 server/setup entry points.
 #
+# Last record: state/<id>.busy-last - the final record of the worker before
+# this one, kept under the writer's lock when its gen is retired or replaced,
+# which is the one moment after which nothing of that worker can be written.
+# A record that never moved past the seed is not kept. Its optional second line,
+# `missed`, says an event of that gen could not be recorded.
+# state/<id>.busy-missed holds such events until then, one `<gen> <epoch>` a
+# line. Neither file is current-state truth, and neither classifies anything;
+# bin/fm-session-runner-lib.sh reads them for the wait at a handoff.
+#
 # Semantic sources written by adapters (fm_busy_sources_for_harness owns the
 # per-harness trust table; a record whose source is not trusted for the
 # task's recorded harness classifies unknown, so one adapter's writer can
@@ -233,6 +242,25 @@ fm_busy_record_path_to() {  # <output-variable> <state-dir> <id>
 
 fm_busy_gen_path() {  # <state-dir> <id>
   printf '%s/%s.busy-gen' "$1" "$2"
+}
+
+# fm_busy_record_fields <record-file>: print "<gen> <seq> <state> <source>
+# <event> <ts>" from the first line of a busy-state or busy-last file, whatever
+# gen is armed now; fail when that line is not a whole record.
+fm_busy_record_fields() {
+  local line
+  IFS= read -r line 2>/dev/null < "$1" || return 1
+  [[ "$line" =~ ^v1\ gen=([A-Za-z0-9._-]+)\ seq=([0-9]+)\ state=(busy|idle|unknown)\ source=([A-Za-z0-9._-]+)\ event=([A-Za-z0-9._-]+)\ ts=([0-9]+)$ ]] || return 1
+  printf '%s %s %s %s %s %s\n' "${BASH_REMATCH[@]:1}"
+}
+
+# fm_busy_event_missed <state-dir> <id> <gen>: succeed when an event of that
+# gen is known not to have been recorded.
+fm_busy_event_missed() {
+  local kept
+  ! grep -q "^$3 " "$1/$2.busy-missed" 2>/dev/null || return 0
+  kept=$(fm_busy_record_fields "$1/$2.busy-last") || return 1
+  [ "${kept%% *}" = "$3" ] && [ "$(sed -n 2p "$1/$2.busy-last" 2>/dev/null)" = missed ]
 }
 
 # What a Claude turn left running. The busy writer records it from the Stop
