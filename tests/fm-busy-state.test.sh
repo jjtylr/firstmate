@@ -893,6 +893,26 @@ test_a_replaced_worker_leaves_its_last_record() {
   pass "a replaced worker's last record is kept, and nothing can change it after"
 }
 
+test_only_a_workers_own_turn_shows_it_started() {
+  local state gen next
+  state=$(new_state_dir started)
+  gen=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 idle --gen "$gen" --source fm-interrupt --event interrupt
+  "$EV" apply "$state" t1 unknown --gen "$gen" --source claude-hook --event interrupt
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event session-end
+  ! fm_busy_started "$state" t1 "$gen" || fail "a seed, firstmate's own events, or an exit counted as a start"
+  next=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 busy --gen "$next" --source claude-hook --event user-prompt-submit
+  "$EV" apply "$state" t1 idle --gen "$next" --source claude-hook --event stop
+  fm_busy_started "$state" t1 "$next" || fail "a worker's turn did not show it started"
+  ! fm_busy_started "$state" t1 "$gen" || fail "another worker's turn counted"
+  [ "$(wc -l < "$state/t1.busy-started" | tr -d ' ')" = 1 ] || fail "a start was noted twice"
+  "$EV" retire "$state" t1 --gen "$next"
+  fm_busy_started "$state" t1 "$next" || fail "a replaced worker's start was forgotten"
+  ! fm_busy_started "$state" t1 '' || fail "no generation counted as started"
+  pass "only a worker's own turn shows that it started"
+}
+
 test_a_refused_event_is_kept_with_the_last_record() {
   local state gen toucher status
   state=$(new_state_dir missed-event)
@@ -926,6 +946,7 @@ test_a_refused_event_is_kept_with_the_last_record() {
 }
 
 test_a_replaced_worker_leaves_its_last_record
+test_only_a_workers_own_turn_shows_it_started
 test_a_refused_event_is_kept_with_the_last_record
 test_model_stream_close_failure_invalidates_observation
 test_model_stream_lifecycle_is_fenced

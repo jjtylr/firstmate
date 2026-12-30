@@ -24,7 +24,7 @@ These notes replace an earlier build's notes that main still carried in this fil
   - `bin/fm-spawn.sh` appends `{v, event: "launched", gen, at, harness, model, effort, model_why, via, tx, pass}` where it writes the ledger's launch record, after its commit point.
     `gen` is the whole `spawn_gen`, `at` its epoch, `tx` the control relaunch's id, and a model or effort of `default` or empty is null.
   - `bin/fm-control.sh` appends `{v, event: "up", tx, gen}` once `wait_agent_state` has proved the new agent alive.
-  - A launch counts as confirmed when `via` is `spawn`, or when its `up` line exists.
+  - A launch counts as confirmed only when its `up` line exists (changed in review round 1).
   - A failed append prints a warning and never fails the launch.
   - Reason for a log and not only the run record: two launches can fall between two passes, and the runner sees only the last.
 - Identity is the whole `spawn_gen` string, never its second, so two launches in one second stay apart.
@@ -96,6 +96,16 @@ These notes replace an earlier build's notes that main still carried in this fil
 - [x] 1. Bind each session to its own launch
 - [x] 2. Show the wait at each handoff
 
+## Review round 1
+
+- [x] R1.1. A failed first launch is reported as a confirmed session
+  - A `launched` line now says only that the launch was delivered, and carries the worker's `busy_gen`.
+  - A launch of any kind is confirmed only by an `up` line: from `bin/fm-control.sh` as before, or added by a pass, a close or a report once that launch's own worker reported a turn or made a commit.
+  - The busy writer notes the first turn of each worker in `state/<id>.busy-started`; the seed, firstmate's own events and an exit alone are not one.
+  - A launch with no kept line (T3's unproven delivery) needs the same evidence, read through the task record while that still names it.
+  - Reason for using a turn and not the terminal or a process check: it belongs to one exact worker, survives its replacement, and needs no polling.
+  - Limits: a harness that reports no turns (Codex) is confirmed only by a commit or by `bin/fm-control.sh`; a build already running when this is installed shows an unknown first model unless its worker takes another turn or has a commit.
+
 ## The three known weak spots in the review handover
 
 They stay as they are; this is how the new records behave in each.
@@ -128,7 +138,7 @@ They stay as they are; this is how the new records behave in each.
 
 - No ruling is needed and nothing departs from the spec.
 - Item 1, `via` in the launch log is `fresh`, `spawn` or `control` (the plan had only the last two), so a first launch is told from one by hand.
-- Item 1, a relaunch through control with no kept launch and no `up` line shows an unknown model, even while the task record still names it, because nothing proves that agent came up.
+- Item 1, a launch with no kept line and no sign that its worker started shows an unknown model, even while the task record still names it, because nothing proves that agent came up.
   A build already running when this version is installed therefore has at most one row with an unknown model.
 - Item 1, the run record also keeps `launch_confirmed`; a close reads the log again when it is 0, because the `up` line can land after a pass opened the session.
 - Item 1, an unconfirmed launch with no row is counted in the report, never named as a model that ran.
@@ -155,3 +165,5 @@ They stay as they are; this is how the new records behave in each.
   `tests/fm-session-runner-climb.test.sh` passes whole (49 cases).
   Lint: only the two SC2031 notes named above are left.
   A split must leave `$(dirname "$0")` alone: the stand-in scripts inside the tests use it.
+- Session 4: review round 1, R1.1 fixed.
+  Run in parallel parts: `tests/fm-session-runner.test.sh`, `tests/fm-busy-state.test.sh` and `tests/fm-busy-adapter-wiring.test.sh` whole; the launch cases of `tests/fm-control-relaunch.test.sh` and `tests/fm-fleet-ledger.test.sh`, and the busy cleanup case of `tests/fm-teardown.test.sh`.

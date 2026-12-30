@@ -565,6 +565,8 @@ test_a_session_build_keeps_its_first_launch() {
   gen=$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$TASK.meta")
   assert_equals "$(jq -nc --arg gen "$gen" '[$gen, "claude-sonnet-5-5", "dispatch rule rule_2", "fresh", null, null]')" \
     "$(jq -c '[.gen, .model, .model_why, .via, .tx, .pass]' "$log")" "the first launch is kept with its model and what picked it"
+  assert_equals "$(sed -n 's/^busy_gen=//p' "$HOME_DIR/state/$TASK.meta")" "$(jq -r .busy_gen "$log")" "with the busy generation that can show it started"
+  assert_equals 0 "$(jq -s '[.[] | select(.event == "up")] | length' "$log")" "a delivered launch was called started before its worker did anything"
   assert_equals '[true,false]' "$(model_keys task.dispatched)" "and the ledger still names no reason for the spec's own model"
   model_case one-session 'Models: build Sonnet 5.5 medium'
   model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium

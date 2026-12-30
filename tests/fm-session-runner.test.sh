@@ -149,6 +149,8 @@ reset() {  # [harness]
   printf 'window=sess:w1\nbackend=herdr\nharness=%s\nkind=ship\nworktree=%s\naccount=%s\nbranch=fm/w1\nbusy_gen=g1\nspawn_gen=s%s.1.1\nmodel=%s\neffort=xhigh\nproject=%s\n' \
     "${1:-claude}" "$WORKTREE" "$ACCOUNT" "$T0" "${MODEL0:-claude-opus-5-5}" "${PROJECT:-$TMP_ROOT/projects/widgets}" > "$STATE/w1.meta"
   printf 'g1\n' > "$STATE/w1.busy-gen"
+  # The first worker took a turn, as the busy writer notes it.
+  printf 'g1 %s\n' "$T0" > "$STATE/w1.busy-started"
   printf '# Task\n\n# Session by session\n%s\n' "$FM_SESSION_RUNNER_LINE" > "$DATA/w1/launch-brief.md"
   printf 'working [at=%s]: building\n' "$((T0 + 60))" > "$STATE/w1.status"
 }
@@ -4656,12 +4658,12 @@ test_brief_asks_risk_on_every_plan_entry() {
 
 # --- each session bound to its own launch ---------------------------------------
 
-# launch_kept <gen> <model> <via> [why] [up]: keep one launch as the real spawn
+# launch_kept <gen> <model> <via> [why] [up] [busy-gen]: keep one launch as the real spawn
 # and control do, without touching the task record.
 launch_kept() {
-  local tx=
-  [ "$3" != control ] || tx="tx-$1"
-  fm_session_launch_log "$DATA" w1 "$1" claude "$2" medium "${4:-}" "$3" "$tx" "" || fail "launch $1 was not kept"
+  local tx='' busy=${6:-g1}
+  [ "$3" != control ] || { tx="tx-$1"; busy="b-$1"; }
+  fm_session_launch_log "$DATA" w1 "$1" claude "$2" medium "${4:-}" "$3" "$tx" "" "$busy" || fail "launch $1 was not kept"
   [ "$3" != control ] || [ "${5:-up}" != up ] || fm_session_launch_up "$DATA" w1 "$tx" "$1"
 }
 
@@ -4804,6 +4806,61 @@ test_no_model_is_claimed_without_its_launch() {
   assert_not_contains "$out" 'the reason of session 2' 'and a reason carried over is not repeated'
   assert_equals "$before" "$(cksum < "$DATA/w1/sessions.jsonl")" 'the rows are never rewritten'
   pass 'no model, reason or time is claimed without its launch'
+}
+
+test_a_delivered_launch_is_not_a_started_one() {
+  local o6=claude-opus-5-6 o5=claude-opus-5-5 e=$((T0 + 1800)) out how
+  # The terminal took the first launch, but its worker never took a turn; a
+  # pass opens the session, then firstmate relaunches on another model. The
+  # same without a kept launch, as when a dispatch keeps its task record and
+  # stops before it could keep the launch.
+  for how in kept unkept; do
+    MODEL0=$o6 reset
+    rm -f "$STATE/w1.busy-started"
+    planned_brief 'Models: plan claude-opus-5-6 medium; build claude-opus-5-6 medium'
+    [ "$how" = unkept ] || launch_kept "s$T0.1.1" $o6 fresh 'dispatch rule builds'
+    run_task $((T0 + 120)) >/dev/null
+    assert_equals '0,,,' "$(rec launch_confirmed),$(rec launch_model),$(rec launch_why),$(rec launch_at)" "$how: the open session claims nothing"
+    hand_launch "s$e.7.1" $o5
+    run_task $((e + 10)) >/dev/null
+    assert_equals '{"model":null,"model_why":null,"launch":{"gen":"s'"$T0"'.1.1","at":null,"by":"first","confirmed":false}}' \
+      "$(session_json 1 | jq -c '{model, model_why, launch}')" "$how: nor does its row"
+    out=$(report)
+    assert_contains "$out" '| 1 | plan | - | unknown |' "$how: the report says unknown"
+    assert_not_contains "$out" $o6 "$how: and never names the requested model"
+  done
+
+  # Its first turn, or a commit, comes after the session opened.
+  for how in turn commit; do
+    MODEL0=$o6 reset
+    rm -f "$STATE/w1.busy-started"
+    planned_brief 'Models: plan claude-opus-5-6 medium; build claude-opus-5-6 medium'
+    launch_kept "s$T0.1.1" $o6 fresh 'dispatch rule builds'
+    run_task $((T0 + 5)) >/dev/null
+    if [ "$how" = turn ]; then
+      "$ROOT/bin/fm-busy-event.sh" apply "$STATE" w1 busy --gen g1 --source claude-hook --event user-prompt-submit
+    else
+      mkdir -p "$STATE/w1.git-hooks"
+      printf 's%s.1.1 %s abc\n' "$T0" $((T0 + 60)) > "$STATE/w1.git-hooks/fm-worker-commits"
+    fi
+    hand_launch "s$e.7.1" $o5
+    run_task $((e + 10)) >/dev/null
+    assert_equals "[\"$o6\",\"dispatch rule builds\",$T0,true]" \
+      "$(session_json 1 | jq -c '[.model, .model_why, .launch.at, .launch.confirmed]')" "a $how shows the launch started"
+  done
+
+  # A direct relaunch that no session was opened for.
+  launch_build $o6
+  launch_kept "s$e.8.1" $o5 spawn '' '' g8
+  launch_kept "s$e.8.2" claude-sonnet-5-5 spawn '' '' g9
+  printf 'g9 %s\n' "$e" >> "$STATE/w1.busy-started"
+  hand_launch "s$((e + 60)).7.1" $o6
+  run_task $((e + 70)) >/dev/null
+  out=$(report)
+  assert_contains "$out" 'Launches with no session row: claude-sonnet-5-5, by hand' 'one whose worker took a turn is named'
+  assert_contains "$out" '1 never confirmed as started' 'one whose worker did nothing is only counted'
+  assert_not_contains "$out" $o5 'and its model is not named'
+  pass 'a launch that was only delivered claims no model, reason or time'
 }
 
 # --- the wait at a handoff -------------------------------------------------------
@@ -5101,6 +5158,7 @@ test_start_model_quick_check_cases
 test_brief_asks_risk_on_every_plan_entry
 test_each_session_keeps_its_own_launch
 test_no_model_is_claimed_without_its_launch
+test_a_delivered_launch_is_not_a_started_one
 test_a_handoff_shows_its_wait
 test_a_handoff_not_seen_throughout_shows_no_full_wait
 test_stop_only_a_plan_can_fix_asks_the_architect

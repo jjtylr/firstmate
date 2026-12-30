@@ -1048,7 +1048,10 @@ When the relaunch itself failed, the reason carries `bin/fm-control.sh`'s first 
 
 Each closed session is one JSON line in `data/<task-id>/sessions.jsonl`: its phase (plan, build, or review), the item it was given, the model its own launch started and why that model was picked (`model`, `model_why`), its `launch` (`gen`, `at`, `by`, `confirmed`), the `handoff` before it, when it started and ended, its tokens (input, output, cache read, cache write, read by `bin/fm-context-size.sh --usage`), the items it passed and reopened, the items passing and failing at its end, the quick-check gaps it was given, how it ended, and `empty`, the count of empty sessions after it (null for a planning session), with `go_on: true` on the first session after a go-on.
 `by` is `first`, `runner`, or `hand`, and a missing fact is null rather than taken from the next launch.
-Each launch of such a build is also one line in `data/<task-id>/launches.jsonl`, kept by `bin/fm-spawn.sh` and confirmed by `bin/fm-control.sh` once the new agent is seen running; a relaunch never confirmed claims no model, reason, or time.
+Each launch of such a build is also one line in `data/<task-id>/launches.jsonl`, kept by `bin/fm-spawn.sh` when it delivers the launch.
+It is confirmed only once its worker is seen to start: `bin/fm-control.sh` sees the new agent running, or the worker itself reports a turn or makes a commit.
+A launch never confirmed, a first one included, claims no model, reason, or time.
+A harness that reports no turns, such as Codex, is confirmed by a commit alone unless `bin/fm-control.sh` started it.
 The report names a launch that never had a session of its own, such as a fix started by hand that finished before the next pass.
 Rows from before launches were kept are never rewritten: the report lists those sessions, and shows an unknown model for one that ended `relaunched-by-firstmate`, which holds the next worker's model.
 `handoff` is how long the automatic replacement of the session before took: `total_seconds` from that worker's last turn end (`idle_at`) to the next launch (`launched_at`), and `after_check_seconds`, the part after the pass that acted on it (`checked_at`).

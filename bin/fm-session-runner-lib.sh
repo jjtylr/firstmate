@@ -206,12 +206,15 @@
 # `launched` line from bin/fm-spawn.sh for each launch of a planned or line-only
 # build: gen (the whole spawn_gen, the launch's identity, so two launches in one
 # second stay apart), at (its epoch), harness, model, effort, model_why, via
-# (fresh, spawn, or control), tx (the relaunch's id), and pass (the runner's own
-# token, FM_SPAWN_SESSION_PASS, which tells its launches from those by hand);
-# and an `up` line {tx, gen} from bin/fm-control.sh once the new agent is seen
-# alive. A launch through fm-control.sh without one is not confirmed: it claims
-# no model, reason, or time. The run record keeps the open session's facts
-# (launch_*), which count only while launch_gen equals gen. A close takes them
+# (fresh, spawn, or control), tx (the relaunch's id), pass (the runner's own
+# token, FM_SPAWN_SESSION_PASS, which tells its launches from those by hand),
+# and busy_gen (the worker's busy generation). That line says the launch was
+# delivered, not that a worker started. An `up` line {tx, gen} says it did:
+# bin/fm-control.sh writes one once its new agent is seen alive, and a pass, a
+# close, or a report writes one for a launch whose own worker reported a turn
+# (bin/fm-busy-lib.sh "Started") or made a commit. A launch without one, however
+# it was made, is not confirmed: it claims no model, reason, or time. The run
+# record keeps the open session's facts (launch_*), which count only while launch_gen equals gen. A close takes them
 # from there, and a missing fact is null, never the next launch's. A launch
 # replaced or finished before a pass saw it has no row, and the report names it.
 # A line that cannot be written is a warning and stops nothing.
@@ -1117,28 +1120,49 @@ _fm_sr_json_keys() {  # <csv> -> JSON array of strings
 # --- launches -------------------------------------------------------------------
 
 # fm_session_launch_log <data> <id> <gen> <harness> <model> <effort> <why> <via>
-# <tx> <pass>: keep one launch of a session build ("LAUNCHES" above). <via> is
-# fresh, spawn, or control. A model or effort of `default` was left to the
+# <tx> <pass> [busy-gen]: keep one launch of a session build ("LAUNCHES" above).
+# <via> is fresh, spawn, or control. A model or effort of `default` was left to the
 # harness, so it is recorded as unknown.
 fm_session_launch_log() {
   local line
   line=$(jq -nc --arg gen "$3" --arg harness "$4" --arg model "$5" --arg effort "$6" --arg why "$7" --arg via "$8" \
-    --arg tx "$9" --arg pass "${10}" --arg at "$(_fm_sr_gen_epoch "$3")" '
+    --arg tx "$9" --arg pass "${10}" --arg busy "${11:-}" --arg at "$(_fm_sr_gen_epoch "$3")" '
     def known: if . == "" or . == "default" then null else . end;
     {v: 1, event: "launched", gen: $gen, at: ($at | tonumber? // null), harness: ($harness | known),
      model: ($model | known), effort: ($effort | known), model_why: ($why | known), via: $via,
-     tx: ($tx | known), pass: ($pass | known)}') || return 1
+     tx: ($tx | known), pass: ($pass | known), busy_gen: ($busy | known)}') || return 1
   mkdir -p "$1/$2" && printf '%s\n' "$line" >> "$1/$2/launches.jsonl"
 }
 
-# fm_session_launch_up <data> <id> <tx> <gen>: the relaunch <tx> saw its new
-# agent alive. A task that keeps no launches gets nothing.
+# fm_session_launch_up <data> <id> <tx> <gen>: launch <gen> was seen to start,
+# by the relaunch <tx> or, with none, by its worker's own activity. A task that
+# keeps no launches gets nothing.
 fm_session_launch_up() {
   local line
   [ -f "$1/$2/launches.jsonl" ] || return 0
   line=$(jq -nc --arg tx "$3" --arg gen "$4" \
-    '{v: 1, event: "up", tx: $tx, gen: (if $gen == "" then null else $gen end)}') || return 1
+    '{v: 1, event: "up", tx: (if $tx == "" then null else $tx end), gen: (if $gen == "" then null else $gen end)}') || return 1
   printf '%s\n' "$line" >> "$1/$2/launches.jsonl"
+}
+
+# _fm_sr_launch_seen <state> <id> <gen> <busy-gen>: succeed when the worker of
+# launch <gen> reported a turn or made a commit.
+_fm_sr_launch_seen() {
+  fm_busy_started "$1" "$2" "$4" \
+    || awk -v gen="$3" '$1 == gen { f = 1 } END { exit !f }' "$1/$2.git-hooks/fm-worker-commits" 2>/dev/null
+}
+
+# _fm_sr_launches_settle <state> <data> <id>: add the `up` line of each kept
+# launch whose worker has shown by now that it started.
+_fm_sr_launches_settle() {
+  local gen busy
+  [ -f "$2/$3/launches.jsonl" ] || return 0
+  while IFS=$'\t' read -r gen busy; do
+    ! _fm_sr_launch_seen "$1" "$3" "$gen" "$busy" || fm_session_launch_up "$2" "$3" '' "$gen" || true
+  done < <(jq -Rnr '[inputs | fromjson? | objects] as $all
+    | $all[] | select(.event == "launched" and (.gen // "") != "") | . as $l
+    | select(any($all[]; .event == "up" and (.gen == $l.gen or ($l.tx != null and .tx == $l.tx))) | not)
+    | [.gen, .busy_gen // ""] | @tsv' "$2/$3/launches.jsonl" 2>/dev/null)
 }
 
 # _fm_sr_launch_gen <data> <id> <pass>: the generation the runner's own
@@ -1148,8 +1172,8 @@ _fm_sr_launch_gen() {
     "$1/$2/launches.jsonl" 2>/dev/null | tail -n 1
 }
 
-# _fm_sr_launch_facts <data> <meta> <id> <gen> <by> [proved] [why]: the launch
-# facts of generation <gen> as run-record lines (launch_gen, launch_confirmed,
+# _fm_sr_launch_facts <state> <data> <meta> <id> <gen> <by> [proved] [why]: the
+# launch facts of generation <gen> as run-record lines (launch_gen, launch_confirmed,
 # launch_at, launch_by, launch_model, launch_why). They come from the launch
 # kept for that generation, else from the task record while it still names that
 # generation, else they are unknown. <proved> is 1 when the runner's own
@@ -1157,27 +1181,29 @@ _fm_sr_launch_gen() {
 # when no launch was kept. A launch never seen up claims no model, reason, or
 # time.
 _fm_sr_launch_facts() {
-  local data=$1 meta=$2 id=$3 gen=$4 by=$5 proved=${6:-0} why=${7:-} log=$1/$3/launches.jsonl held=0 tx='' model=''
+  local state=$1 data=$2 meta=$3 id=$4 gen=$5 by=$6 proved=${7:-0} why=${8:-} log=$2/$4/launches.jsonl held=0 seen=0 model='' busy=''
+  _fm_sr_launches_settle "$state" "$data" "$id"
   [ -f "$log" ] || log=/dev/null
   if [ -n "$gen" ] && [ "$(fm_meta_get "$meta" spawn_gen)" = "$gen" ]; then
     held=1
-    tx=$(fm_meta_get "$meta" control_relaunch_tx)
     model=$(fm_meta_get "$meta" model)
+    busy=$(fm_meta_get "$meta" busy_gen)
+    ! _fm_sr_launch_seen "$state" "$id" "$gen" "$busy" || seen=1
     # Read the generation again: a relaunch between the reads names another model.
     [ "$(fm_meta_get "$meta" spawn_gen)" = "$gen" ] || held=0
   fi
   jq -Rnr --arg gen "$gen" --arg by "$by" --arg proved "$proved" --arg why "$why" --arg held "$held" \
-    --arg tx "$tx" --arg model "$model" --arg at "$(_fm_sr_gen_epoch "$gen")" '
+    --arg seen "$seen" --arg model "$model" --arg at "$(_fm_sr_gen_epoch "$gen")" '
     def known: if . == "" or . == "default" then null else . end;
     [inputs | fromjson? | objects] as $all
     | ([$all[] | select($gen != "" and .event == "launched" and .gen == $gen)] | last) as $l
     | ([$all[] | select(.event == "up" and $gen != "" and (.gen == $gen or ($l.tx != null and .tx == $l.tx)))] | length > 0) as $up
     | (if $l != null then
          {by: (if $l.pass != null then "runner" elif $l.via == "fresh" then "first" else "hand" end),
-          ok: ($l.via != "control" or $up or ($proved == "1" and $l.pass != null)),
+          ok: ($up or ($proved == "1" and $l.pass != null)),
           at: $l.at, model: $l.model, why: $l.model_why}
        elif $held == "1" then
-         {by: $by, ok: ($tx == "" or $up or $proved == "1"), at: ($at | tonumber? // null),
+         {by: $by, ok: ($seen == "1" or $up or $proved == "1"), at: ($at | tonumber? // null),
           model: ($model | known), why: (if $proved == "1" then ($why | known) else null end)}
        else {by: $by, ok: false} end)
     | if .ok then . else . + {at: null, model: null, why: null} end
@@ -1198,7 +1224,7 @@ _fm_sr_launch_bound() {
     fi
     by=$(fm_session_runner_get "$1" "$4" launch_by)
   fi
-  _fm_sr_launch_facts "$2" "$3" "$4" "$gen" "$by"
+  _fm_sr_launch_facts "$1" "$2" "$3" "$4" "$gen" "$by"
 }
 
 # --- the wait at a handoff ------------------------------------------------------
@@ -1546,9 +1572,10 @@ fm_session_runner_report() {
   done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {round: .[0], fix: (.[1] | tonumber), filed: (.[2] | tonumber)})')
   [ -n "$rounds" ] || rounds='[]'
   if [ "$climb" = 0 ] && [ -f "$data/$id/launches.jsonl" ]; then
+    _fm_sr_launches_settle "$state" "$data" "$id"
     launches=$(jq -Rnc '[inputs | fromjson? | objects] as $all
       | [$all[] | select(.event == "launched") | . as $l
-        | .ok = (.via != "control" or any($all[]; .event == "up" and (.gen == $l.gen or ($l.tx != null and .tx == $l.tx))))]' \
+        | .ok = any($all[]; .event == "up" and (.gen == $l.gen or ($l.tx != null and .tx == $l.tx)))]' \
       "$data/$id/launches.jsonl" 2>/dev/null) || launches='[]'
     [ -n "$launches" ] || launches='[]'
     [ "$(fm_session_runner_get "$state" "$id" open)" != 1 ] || opengen=$(fm_session_runner_get "$state" "$id" gen)
@@ -3052,7 +3079,7 @@ _fm_sr_relaunch() {
   [ -z "$gen" ] || launched=$(_fm_sr_gen_epoch "$gen")
   [ -z "$idle" ] || handoff=$(_fm_sr_handoff "$state" "$id" "$from" "$idle" "$now" "$launched") || handoff=
   [ -n "$gen" ] || gen=$(fm_meta_get "$meta" spawn_gen)
-  while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" runner 1 "$mwhy")
+  while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$state" "$data" "$meta" "$id" "$gen" runner 1 "$mwhy")
   _fm_sr_start_session "$state" "$id" "session=$((n + 1))" "started=$now" "base=$tip" \
     "gen=$gen" open=1 "phase=$phase" "item=$item" "gaps=$gaps" "model_why=$mwhy" pause_words= "handoff_gen=$gen" "handoff=$handoff" ${facts[@]+"${facts[@]}"}
   [ -z "$specfile" ] || fm_spec_snapshot_set_current "$data" "$id" "$specfile"
@@ -3414,7 +3441,7 @@ fm_session_runner_task() {
     started=$(_fm_sr_gen_epoch "$gen")
     phase=build
     [ "$planned" = 0 ] || phase=plan
-    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" \
+    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$state" "$data" "$meta" "$id" "$gen" \
       "$([ -n "$(fm_meta_get "$meta" control_relaunch_tx)" ] && echo hand || echo first)")
     fm_session_runner_set "$state" "$id" session=1 "started=${started:-$now}" base=- "gen=$gen" \
       "first=${started:-$now}" idle_streak=0 empty_sessions= tokens=0 open=1 outcome=running "planned=$planned" "phase=$phase" \
@@ -3506,7 +3533,7 @@ fm_session_runner_task() {
       || fm_session_runner_close "$state" "$data" "$meta" "$id" "${started:-$now}" relaunched-by-firstmate >/dev/null
     k=$(fm_session_runner_get "$state" "$id" review_pending)
     [ "$k" = 1 ] && [ "$(fm_session_runner_get "$state" "$id" round_started)" -ge "${started:-$now}" ] 2>/dev/null || k=0
-    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$data" "$meta" "$id" "$gen" hand)
+    while IFS= read -r fact; do facts+=("$fact"); done < <(_fm_sr_launch_facts "$state" "$data" "$meta" "$id" "$gen" hand)
     _fm_sr_start_session "$state" "$id" "session=$(( $(fm_session_runner_get "$state" "$id" session) + 1 ))" \
       "started=${started:-$now}" "base=$(fm_session_runner_get "$state" "$id" tip)" "gen=$gen" open=1 "review_pending=$k" \
       "handoff_gen=$gen" "handoff=$(jq -nc --arg from "$rgen" '{from_gen: (if $from == "" then null else $from end), idle_at: null, checked_at: null,

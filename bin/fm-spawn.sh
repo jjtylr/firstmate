@@ -9953,7 +9953,9 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
 fi
 
 # A build run session by session keeps each launch (bin/fm-session-runner-lib.sh
-# "LAUNCHES"), so a session's row names the model that really started it.
+# "LAUNCHES"), so a session's row names the model that really started it. The
+# line says the launch was delivered, never that its worker started: the busy
+# generation in it is what later shows that.
 case "${SESSION_MODE:-}" in
 planned | legacy)
   spawn_model_why
@@ -9963,7 +9965,7 @@ planned | legacy)
     [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ] || spawn_launch_via=control
   fi
   fm_session_launch_log "$DATA" "$ID" "$SPAWN_GEN" "$HARNESS" "${MODEL:-}" "${EFFORT:-}" "$SPAWN_MODEL_WHY" \
-    "$spawn_launch_via" "${FM_CONTROL_RELAUNCH_TX:-}" "${FM_SPAWN_SESSION_PASS:-}" \
+    "$spawn_launch_via" "${FM_CONTROL_RELAUNCH_TX:-}" "${FM_SPAWN_SESSION_PASS:-}" "${BUSY_GEN:-}" \
     || echo "warning: could not keep the launch of $ID, so its session may show an unknown model" >&2
   ;;
 esac

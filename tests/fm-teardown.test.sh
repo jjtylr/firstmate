@@ -3859,6 +3859,7 @@ test_teardown_missing_busy_sidecar_completes() {
   rm -f "$case_dir/state/task-x1.busy-gen"
   : > "$case_dir/state/task-x1.busy-last"
   : > "$case_dir/state/task-x1.busy-missed"
+  : > "$case_dir/state/task-x1.busy-started"
 
   set +e
   run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr"
@@ -3870,6 +3871,7 @@ test_teardown_missing_busy_sidecar_completes() {
     "missing-busy-sidecar: teardown left the orphan busy record"
   assert_absent "$case_dir/state/task-x1.busy-last" "missing-busy-sidecar: teardown left the kept last record"
   assert_absent "$case_dir/state/task-x1.busy-missed" "missing-busy-sidecar: teardown left the missed events"
+  assert_absent "$case_dir/state/task-x1.busy-started" "missing-busy-sidecar: teardown left the started workers"
   assert_absent "$case_dir/state/task-x1.meta" \
     "missing-busy-sidecar: teardown remained incomplete"
   pass "teardown completes when an exact busy-state sidecar is already absent"

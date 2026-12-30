@@ -35,6 +35,8 @@
 #       armed right now.
 #       An event of the armed gen that cannot be written (lock timeout, failed
 #       write) is noted in state/<id>.busy-missed, best effort.
+#       The first event that shows this gen's agent took a turn is noted in
+#       state/<id>.busy-started (bin/fm-busy-lib.sh "Started"), best effort.
 #
 #   progress <state-dir> <id> --gen G
 #       Refresh state/<id>.progress for observed native-harness activity under
@@ -263,6 +265,13 @@ note_missed() {
   printf '%s %s\n' "$GEN" "$(date +%s)" 2>/dev/null >> "$STATE/$ID.busy-missed" || true
 }
 
+# Note the first event of this incarnation that shows its agent took a turn; the
+# caller holds the lock. An exit alone shows none, nor does a firstmate event.
+note_started() {
+  case "$SOURCE:$NEW_STATE:$EVENT" in fm-* | *:unknown:* | *:session-end) return 0 ;; esac
+  fm_busy_started "$STATE" "$ID" "$GEN" || printf '%s %s\n' "$GEN" "$(date +%s)" 2>/dev/null >> "$STATE/$ID.busy-started" || true
+}
+
 old_umask=$(umask)
 umask 077
 
@@ -412,6 +421,7 @@ if [ -n "$IF_SEQ" ] && [ "$OLD_SEQ" != "$IF_SEQ" ]; then
   umask "$old_umask"
   exit 3
 fi
+note_started
 write_record "$GEN" $((OLD_SEQ + 1)) || {
   note_missed
   lock_release

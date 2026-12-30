@@ -36,6 +36,12 @@
 # line. Neither file is current-state truth, and neither classifies anything;
 # bin/fm-session-runner-lib.sh reads them for the wait at a handoff.
 #
+# Started: state/<id>.busy-started - one `<gen> <epoch>` line for each worker
+# whose own harness reported a turn, at its first such event. The seed, any
+# other record firstmate wrote, and an exit alone are not one. It outlives the
+# gen, classifies nothing, and tells bin/fm-session-runner-lib.sh which launches
+# really started.
+#
 # Semantic sources written by adapters (fm_busy_sources_for_harness owns the
 # per-harness trust table; a record whose source is not trusted for the
 # task's recorded harness classifies unknown, so one adapter's writer can
@@ -261,6 +267,12 @@ fm_busy_event_missed() {
   ! grep -q "^$3 " "$1/$2.busy-missed" 2>/dev/null || return 0
   kept=$(fm_busy_record_fields "$1/$2.busy-last") || return 1
   [ "${kept%% *}" = "$3" ] && [ "$(sed -n 2p "$1/$2.busy-last" 2>/dev/null)" = missed ]
+}
+
+# fm_busy_started <state-dir> <id> <gen>: succeed when that gen's own harness
+# reported a turn.
+fm_busy_started() {
+  [ -n "$3" ] && grep -q "^$3 " "$1/$2.busy-started" 2>/dev/null
 }
 
 # What a Claude turn left running. The busy writer records it from the Stop
