@@ -4829,6 +4829,7 @@ marker_at() { python3 -I -c 'import os, sys; open(sys.argv[1], "a").close(); os.
 
 # exit_script <line>...: what happens between the check and the launch.
 exit_script() {
+  # shellcheck disable=SC2016 # the lines are written to a script, which expands them
   {
     printf 'ev() { local at=$1 cmd=$2; shift 2; printf "%%s\\n" "$at" > "$FM_TEST_CLOCK"; PATH="%s:$PATH" "$FM_TEST_ROOT/bin/fm-busy-event.sh" "$cmd" "$FM_HOME/state" w1 "$@"; }\n' "$TMP_ROOT/clockbin"
     printf 'leaves() { ev "$1" apply idle --current-gen --source claude-hook --event session-end; ev "$1" retire --current-gen; }\n'
