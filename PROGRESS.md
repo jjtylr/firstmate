@@ -152,4 +152,5 @@ They stay as they are; this is how the new records behave in each.
 - A climb's report was compared on one made-up climb with the code before and after: the same bytes.
 - Session 3: item 2 passes.
   Run in parallel parts, one file at a time: `tests/fm-busy-state.test.sh`, `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-control.test.sh` and `tests/fm-busy-adapter-wiring.test.sh` whole; the cleanup cases of `tests/fm-teardown.test.sh` and the failed-dispatch cases of `tests/fm-backlog-atomicity.test.sh`.
+  `tests/fm-session-runner-climb.test.sh` passes whole (49 cases).
   A split must leave `$(dirname "$0")` alone: the stand-in scripts inside the tests use it.
