@@ -1,123 +1,169 @@
-# ripplez #1626: resume on the right branch with shorter plans
+# ripplez #1634: report the model and the wait at each handoff
 
-Spec: https://github.com/jjtylr/ripplez/issues/1626 (each session reads the copy in its own instructions, together with these notes).
-Branch `fm/ripplez-1626-resume-branch`, cut from main at 99ff0aa3.
+Spec: https://github.com/jjtylr/ripplez/issues/1634 (each session reads the copy in its own instructions, together with these notes).
+Branch `fm/ripplez-1634-handoff-report`, cut from main at 04a03282.
 These notes replace an earlier build's notes that main still carried in this file.
 
 ## What happens today
 
-- `bin/fm-brief.sh` writes `brief.md` once, with Setup saying "detached HEAD on a clean default branch" and "create your branch".
-- `bin/fm-spawn.sh` (about 5166-5290) renders `launch-brief.md` from it at every launch and relaunch, then adds open gaps and the one progress note.
-- So every later session is told to create the branch, and its note says to continue on it.
-- The `# Spec build` section (`fm_session_runner_brief_section`) gives planning, item and review rules to every session, whatever its job.
+- `fm_session_runner_close` writes a session's row with the `model` in `state/<id>.meta` at that moment.
+  After a relaunch by hand, or after any replacement made before the next pass, that is already the next worker's model.
+- `model_why` comes from the run record, which a relaunch by hand never updates, so the earlier session's reason carries over.
+- The run record's `started` is the pass's time, not the launch's.
+  The launch time is the epoch in `spawn_gen`, which is also the ledger's `at`.
+- The worker's last idle event is gone by the time the next session is running: `do_exit` in `bin/fm-control.sh` retires the busy record, and the launch arms a new one.
+- One of the two builds in Done when 1 could be read here: only its session replaced by hand had the wrong model.
+  The other build's records are not in this home, so the replay takes its sequence and its two times from the spec.
 
 ## Plan
 
-### 1. Start each session from the state of its branch
+### 1. Bind each session to its own launch
 
-- Approach: decide at render time in `bin/fm-spawn.sh`, through new functions in `bin/fm-session-runner-lib.sh`; `brief.md` and the scaffold's Setup text stay as they are.
-  Reason: only the launch can see the worktree, an older task's brief gets the fix on its next relaunch, and the version before can still render every brief.
-- Applies only when `fm_session_runner_mode` says `planned` or `legacy`; one-session builds, climbs, ordinary ships and scouts render byte for byte as before.
-- Start state, read from the recorded worktree and branch without changing either:
-  - `create`: a first launch; or a relaunch whose HEAD is detached and clean (untracked files count as dirty), with no commit outside every branch, no local or origin branch of the task's name, no merge or rebase under way, and setup still outstanding: a planning session, or a build without planning whose first session is still the last.
-    A git read that fails is a stop, never a clean checkout.
-    The step tells the worker to check the same facts itself before `git checkout -b`, and to stop as blocked when one fails.
-  - `continue`: HEAD is the task's branch, with no merge, rebase or unmerged path.
-    The step says the branch exists, never create or switch, uncommitted changes are the last session's work to read and keep, and the checkout may not be clean.
-  - `stop`: anything else, naming what was found.
-    The step says to change nothing (no create, switch, reset, stash or clean), append `blocked`, and wait for an inbox message that settles it.
-    Reason for launching a worker that stops, not refusing the launch: the open blocker already holds the run and tells firstmate, and a refusal would remove the relaunch used to repair such a checkout.
-- The render replaces the "at a detached HEAD on a clean ..." sentence and the "reate your branch:" step, keeps a `Base branch:` line and the no-mistakes step 2, and when it finds no such step in an older brief it adds the block at the top of Setup (or a Setup of its own before the spec build section), saying it replaces any other create instruction.
-- Session job: `FM_SPAWN_SESSION_ROLE` when the runner relaunches, else the run record's phase, else plan.
-  The runner also hands over the item in a new `FM_SPAWN_SESSION_ITEM`; a relaunch by hand takes the record's item while it still fails in the committed notes, else the first failing one.
-  The progress note decides when it names another item.
-- The `# Spec build` section is cut to that job: planning lines only in a plan session, the one-item lines only in a build session, the findings line (naming `review-<round>.md`) only in a review session.
-  Known generated lines are matched by their opening words, old and new wording; any other line, such as a hand edit, is kept.
-  The marker, forced line, notes binding and headings stay, because the runner reads its mode from `launch-brief.md`.
-- A plan session on an existing branch is told the notes may be missing, unfinished or another build's, and never to take the plan as complete without checking it.
-- Test: `tests/fm-control-relaunch.test.sh`, `test_session_build_starts_from_its_branch_state` and `test_an_older_session_build_keeps_its_instructions`, reading the whole rendered brief with its note: interrupted just before and just after branch creation, then an item and a review session with dirty files; a wrong branch, a detached HEAD with the branch present, own commits on a detached HEAD, and a merge under way, each stopping with HEAD, refs and `git status` unchanged; and an older brief that keeps its inbox, gap, hold line, current spec and latest note.
-  `tests/fm-session-runner.test.sh` gets the item hand-over; a first launch is checked in `tests/fm-builder-skills.test.sh`, which already spawns a spec build.
-- Risk: none
+- Approach: keep one line per launch, take the facts from it when the session opens, and write the row from those facts only.
+- Launch log: `data/<id>/launches.jsonl`, append-only, written only for builds run session by session (`SESSION_MODE` planned or legacy).
+  - `bin/fm-spawn.sh` appends `{v, event: "launched", gen, at, harness, model, effort, model_why, via, tx, pass}` where it writes the ledger's launch record, after its commit point.
+    `gen` is the whole `spawn_gen`, `at` its epoch, `tx` the control relaunch's id, and a model or effort of `default` or empty is null.
+  - `bin/fm-control.sh` appends `{v, event: "up", tx, gen}` once `wait_agent_state` has proved the new agent alive.
+  - A launch counts as confirmed only when its `up` line exists (changed in review round 1).
+  - A failed append prints a warning and never fails the launch.
+  - Reason for a log and not only the run record: two launches can fall between two passes, and the runner sees only the last.
+- Identity is the whole `spawn_gen` string, never its second, so two launches in one second stay apart.
+- Automatic or by hand: `_fm_sr_relaunch` passes a fresh token in `FM_SPAWN_SESSION_PASS`, which the launch line keeps as `pass`.
+  The runner takes the line carrying its own token, and opens the session on that line's `gen`.
+  If the task record already names another launch, the next pass then sees a replacement as it does today.
+- Reason for the model: split the choice inside `spawn_ledger_model_opts` into its own function, used by the ledger as now and by the launch line whether or not the model differs from the spec's.
+  The ledger's output must stay byte for byte the same.
+- Run record: every place that opens a session (first pass, replacement by hand, `_fm_sr_relaunch`) also writes `launch_gen`, `launch_at`, `launch_model`, `launch_why` and `launch_by` (`first`, `runner` or `hand`).
+  They count only while `launch_gen` equals `gen`, because an older version would keep the keys and move `gen` on.
+- Where the facts come from, in order: the launch line for that `gen`; else the task record, only while its `spawn_gen` equals that `gen`; else unknown.
+  With no launch line, the runner's own reason is kept only for a session the runner launched.
+- Row: `model` and `model_why` come from those facts, and a new member `launch: {gen, at, by, confirmed}` is added.
+  A launch by control with no `up` line has `confirmed: false` and a null model, reason and `at`.
+  `started`, `ended`, tokens, counts and `ended_by` stay as they are.
+- A fix that posts done before the next pass: the closing branch still writes one row with today's window, now with the closed session's own model.
+  The replacement has no row, so the report names it from the launch log on one line, "Launches with no session row", with its model and reason.
+  The current open session's launch is never on that line.
+  Reason for not giving it a row: that would split an accounting window and could add to the token and empty-session counts that stop a build, which "Left out" excludes.
+- Report on older rows (no `launch` member): the file is never rewritten.
+  A row that ended `relaunched-by-firstmate` shows its model as unknown, because that is the case known to hold the next model.
+  Any other older row shows its recorded model, and one line lists those sessions as recorded before launches were kept.
+  A null model prints `unknown`, and the `Models:` line leaves it out.
+- A climb's report and rounds stay as they are.
+- Test: `tests/fm-session-runner.test.sh`, `test_each_session_keeps_its_own_launch` (both sequences from Done when 1 through first, automatic and hand launches; a hand fix that posts done before the next pass; two launches in one second) and `test_no_model_is_claimed_without_its_launch` (missing model, failed launch, a launch never confirmed, older rows, a run record left by an older version).
+  `tests/fm-control-relaunch.test.sh`, `test_a_session_build_logs_each_launch` (the real spawn and control write the lines, and a failed launch leaves none confirmed).
+  `tests/fm-fleet-ledger.test.sh` as it stands proves the ledger is unchanged.
+- Risk: data
 
-### 2. Plan briefly, and let the current spec win
+### 2. Show the wait at each handoff
 
-- Approach: reword the planning line in the scaffold and the plan-session render.
-  The plan is for a session that reads the current spec and the notes together: do not copy the spec, name an example by section and item ("Done when 1", "Failure row 1"), and write approach, technical decisions with reasons, proof, risks, rulings and changed assumptions once each.
-  The `### <n>.` entries, the `## Done when` checklist, `Test:`, `Risk:` and the conditional `Size:` and `Model:` lines keep their format; the parser is not changed.
-- The scaffold keeps the opening words "Your first session only plans" and the Notes line that one-session builds also read, so those builds see no change.
-- Item and review sessions are told: read the spec above and the plan entry together, the spec wins, revise the entry and its `Test:` before building when they differ, record the changed assumption, and stop with `needs-decision` when the spec does not settle it.
-- The launch makes a changed spec visible: when this session's copy differs from the task's lowest-numbered copy in `data/<id>/spec/`, the section says so and gives both paths to compare.
-  Reason for whole copies, not item hashes: a changed example can sit outside Done when, where the item hash does not look.
-  Reason for the first copy, not a new "planned from" record: no new record for the version before to read, and the only cost is a notice that stays after the entry was revised.
-- Test: `tests/fm-control-relaunch.test.sh`, new `test_a_changed_spec_never_loses_to_the_plan`, with a made-up usage spec whose item 1 and a second section's item 1 both exist: after planning, the review link goes from unknown to verified, and the next brief holds the new words, not the old, plus the notice and both paths; with no change there is no notice.
-  `tests/fm-session-runner.test.sh`, new `test_a_concise_plan_is_accepted_and_a_missing_test_is_caught`: a short plan with section-and-item references moves to building, and the same plan without one `Test:` line is planned again.
-- Proof outside the suite: one headless builder run on that rendered brief in a throwaway home and repository, which must update the proof to count the review linked to both build and spec once, or stop before building; the transcript goes in the task's data folder, not here.
-- Risk: none
-
-### Both items
-
-- Docs that must match: headers of `bin/fm-session-runner-lib.sh`, `bin/fm-spawn.sh` and `bin/fm-brief.sh`, and `docs/configuration.md` "Session-by-session builds".
-- The pull request shows before and after text and bytes for a plan, item and review session, notes included, rendered by 99ff0aa3 and by this branch from the same fixture.
-- Run once each, one file at a time: `fm-control-relaunch`, `fm-session-runner`, `fm-brief`, `fm-builder-skills`, `fm-session-runner-climb`; lint only the files the home's lint list prints, and `bin/fm-doc-audience-check.sh` for the docs.
-- Size: about 200 lines of code, 300 of tests, 30 of docs.
-- To name in the pull request, not fix: a climb's delivery session has the same create-and-continue conflict.
-  An inherited, fully ticked root `PROGRESS.md` was listed here too; review round 1 made it part of this change.
+- Approach: the wait belongs to the session that was waited for, so it goes on the next session's row and the earlier row is never touched.
+- Three times: idle (the earlier worker's final idle event), check (the pass's `now`), launch (`at` of the confirmed automatic launch).
+  The ledger's `ts` is never used.
+- Row member `handoff: {from_gen, idle_at, checked_at, launched_at, total_seconds, after_check_seconds, unknown}`, held in the run record until the row is written.
+  `unknown` is a short plain reason when `total_seconds` is null.
+  The first session has no `handoff`.
+- `after_check_seconds` needs only a confirmed automatic launch no earlier than its check.
+  It is shown by itself, labelled as the part after the check, when the total is unknown.
+- `total_seconds` is given only when all of these hold, and is otherwise null, never 0:
+  1. At the check the busy record is idle, from the harness's own source, with a normal turn end (the event list in `_fm_sr_finished_turn`, moved into one shared function).
+  2. Its busy generation matches the sidecar and the `busy_gen` of the task record whose `spawn_gen` is the session being closed.
+  3. After the exit, the sealed last record (below) has the same generation and is exactly one event later, and that event is `session-end`.
+  4. No event of that generation was refused.
+  5. Nothing else shows a later turn: `state/<id>.turn-ended` is no more than one second newer than the idle event, and `fm-worker-commits` has no later commit of that launch.
+  6. idle <= check <= launch.
+- Sealed last record: `bin/fm-busy-event.sh` `retire` and `arm` move the outgoing record to `state/<id>.busy-last`, under the writer's lock, before they remove or replace it.
+  `arm` with no record to replace leaves the file alone, because `retire` has just written it.
+  Reason: that is the only point where no later event of the old worker can land, and it needs no polling.
+- Refused events: `apply` appends to `state/<id>.busy-missed` when the lock times out or the write fails for the current generation.
+  Sealing copies that fact into `busy-last` as a second line and removes the file.
+  The busy record's own format does not change, because an older reader rejects an unknown field.
+- Why an event count and not the worker's identity: a resume and a second idle are two more events, so the sealed record is no longer one event later.
+  An observation that stopped after the idle leaves no `session-end`, or a refused event, or a newer `turn-ended`, and each gives unknown.
+  Claude's Stop hook touches `turn-ended` separately from the record, so that file still moves when the record's write is lost.
+- What an exit posts, checked on Claude Code 2.1.358 with a private config folder: `/exit` fires `SessionEnd` and no `UserPromptSubmit`.
+  Pi's extension posts nothing on exit, and Gemini posts its end twice, so their totals stay unknown.
+  That is a missing end, not a fault to fix here.
+- Report: one `Handoff wait` column at the end of the per-session table (`46s (16s after the check)`, `unknown (16s after the check)`, `unknown`, or `-` for a first session), and one summary line with how many automatic handoffs are fully timed, their seconds, and the reasons for the rest.
+  The line says the wait includes the idle time before a session is acted on and any hold.
+- Cleanup: add `busy-last` and `busy-missed` to both removal lists in `bin/fm-teardown.sh`.
+- Test: `tests/fm-session-runner.test.sh`, `test_a_handoff_wait_is_given_only_when_seen_throughout`, with `settle-seconds` lowered, a stand-in clock, and the real busy writer: 100, 130, 146 gives 46 and 16; the spec's two real times give 16 and an unknown total; observation stopped after 100 with a hidden resume and an idle at 120 gives 16 only; one case per condition of Failure row 1; the same replay with another next model leaves the earlier row byte for byte the same.
+  `tests/fm-busy-state.test.sh`, `test_a_replaced_worker_leaves_its_last_record` and `test_a_refused_event_is_kept_with_the_last_record`.
+  `tests/fm-control-relaunch.test.sh`, one case that a real relaunch leaves the old worker's sealed record in place.
+- Risk: concurrency
 
 ## Done when
 
-- [x] 1. Start each session from the state of its branch
-- [x] 2. Plan briefly, and let the current spec win
-
-## Session log
-
-### Item 1
-
-- The code: `fm_session_runner_start_state`, `fm_session_runner_setup_outstanding`, `fm_session_runner_open_item`, `fm_session_runner_start_render` and `fm_session_runner_job_cut` in `bin/fm-session-runner-lib.sh`, called where `bin/fm-spawn.sh` renders the launch brief.
-- A review session is given `review-<round>.md` by the record's round, not by its item, because later review sessions are handed an item such as `R1.2`.
-- The quick-check gaps line stays in review sessions too, so an open gap is never hidden.
-- For item 2: `fm_session_runner_job_cut` matches lines by their opening words, so a reworded planning line must keep its opening or be added there.
-- Tried and dropped: passing the new Setup text to awk with `-v`, which macOS awk refuses when it holds a newline; it goes through the environment.
-- `bin/fm-doc-audience-check.sh` reports the root `PROGRESS.md` as unclassified; main at 99ff0aa3 carries that file too.
-- Passed: the new tests, and `fm-session-runner`, `fm-session-runner-climb`, `fm-brief` and `fm-builder-skills` whole.
-  `fm-control-relaunch`: every test but six passes.
-  Those six are the `test_rex_...` relaunch tests, which stop because no Rex server can be reached here; they fail the same way on 99ff0aa3.
-  `test_prepublication_failure_keeps_concurrent_durable_metadata` failed once with other tests running beside it and passed alone; it also failed once on 99ff0aa3, so it depends on timing.
-- Lint: the ten files the home's list prints.
-  Left in `tests/fm-control-relaunch.test.sh` are two SC2031 notes (`control_pid=$!`, `holder=$!`) that 99ff0aa3 has too.
-  `bin/fm-spawn.sh` hit the linter's memory ceiling, so its cross-file codes (SC1091, SC2034, SC2153, SC2329) were not checked.
-- Last good commit: the one that ticks item 1.
-
-### Item 2
-
-- The code: `FM_SR_PLAN_LINE` is the one planning rule, written by the scaffold; `fm_session_runner_job_cut` gives it to a planning session in place of the old generated line, and puts the "spec wins" rule and the changed-spec line right under the section's opening line.
-  Reason for that place: a planned build is recognised by that exact line, so every such brief has it.
-- `fm_spec_snapshot_first` in `bin/fm-spec-snapshot-lib.sh` prints the first copy; `bin/fm-spawn.sh` compares it with this session's.
-- The changed-spec line reaches planning and review sessions too, not only item sessions.
-- The first copy can come from an earlier, refused launch; the only effect is a line saying the spec changed when the plan already has the new words.
-- Proof outside the suite: one headless builder on the rendered brief, in a throwaway repository whose plan said the review's spec link was unknown.
-  It revised the plan entry and its test first, then made a review with a verified build link and a verified spec link count once (2 before, 1 after), and recorded the changed assumption.
-- Item 1's quick check found its tests too thin, so they now also cover: the three checks before creation, the three stops while setup is outstanding, the brief's own create command run and then interrupted, a named item that still fails, a note naming another item, kept edits and no plan-only words in item and review sessions, and an edited spec in an older brief.
-- Passed: `fm-control-relaunch`, `fm-session-runner`, `fm-session-runner-climb`, `fm-session-runner-judged`, `fm-brief` and `fm-builder-skills`, in parts.
-  `test_prepublication_failure_keeps_concurrent_durable_metadata` failed once with other tests beside it and passed alone, as under item 1.
-  The Rex relaunch tests passed this time.
-- Lint: the same files and the same leftovers as item 1.
-- Last good commit: the one that ticks item 2.
-
-## Quick-check gaps
-
-No gap was listed in the session's instructions; the five findings of item 1's quick check are answered by the tests named under item 2.
+- [x] 1. Bind each session to its own launch
+- [x] 2. Show the wait at each handoff
 
 ## Review round 1
 
-- [x] R1.1. Tell this build's plan from inherited notes
+- [x] R1.1. A failed first launch is reported as a confirmed session
+  - A `launched` line now says only that the launch was delivered, and carries the worker's `busy_gen`.
+  - A launch of any kind is confirmed only by an `up` line: from `bin/fm-control.sh` as before, or added by a pass, a close or a report once that launch's own worker reported a turn or made a commit.
+  - The busy writer notes the first turn of each worker in `state/<id>.busy-started`; the seed, firstmate's own events and an exit alone are not one.
+  - A launch with no kept line (T3's unproven delivery) needs the same evidence, read through the task record while that still names it.
+  - Reason for using a turn and not the terminal or a process check: it belongs to one exact worker, survives its replacement, and needs no polling.
+  - Limits: a harness that reports no turns (Codex) is confirmed only by a commit or by `bin/fm-control.sh`; a build already running when this is installed shows an unknown first model unless its worker takes another turn or has a commit.
 
-- The code: `_fm_sr_notes_inherited` in `bin/fm-session-runner-lib.sh`; while planning, notes that no commit of this build's own has changed are another build's.
-  The pass, the session's close, the pause check and the architect's question then read none of their items, and the next session plans.
-- Decision: ask git which commits touched the notes, not a new record or a mark in the file, so the version before has nothing new to read and the earlier notes stay untouched.
-- Decision: two such sessions in a row stop the build, by the existing limit on planning sessions.
-- A base branch that cannot be read keeps the old reading.
-- Test: `test_inherited_notes_keep_the_build_planning` in `tests/fm-session-runner.test.sh`.
-- Passed after the fix, whole, one at a time, on Stojack: `fm-session-runner`, `fm-session-runner-climb`, `fm-session-runner-judged` and `fm-control-relaunch`.
-  The last first stopped at its first test, because the copy sent there has no git history; it passed once the scratch copy had a commit.
-- Lint: the 11 files the home's list prints, with the same leftovers as item 1.
-- Last good commit: the one that ticks R1.1.
+## The three known weak spots in the review handover
+
+They stay as they are; this is how the new records behave in each.
+
+1. A hand relaunch in the same second as the handover: the launch is matched by its whole identity, so its model is right whichever way the review logic decides.
+   The wait is unknown, because the launch was by hand.
+2. A missing `round_started` or `started`, or an unreadable `spawn_gen`: neither field is read by the new records.
+   With no `spawn_gen` there is no identity, so the model and the times are unknown.
+   With one whose epoch cannot be read, the model stands and the times are unknown.
+3. A message landing between the idle check and the exit: the sealed record is more than one event later, so the total is unknown and only the part after the check is shown.
+
+## Rules for both items
+
+- The version before must read everything: only new members, keys and files; no meaning changes.
+  It leaves `busy-last` behind at cleanup, which is one small file that nothing else reads.
+- Update the headers of the scripts changed, `docs/configuration.md` "Session-by-session builds" (the rows and the report), and the list of files in `bin/fm-busy-lib.sh`.
+- `tests/fm-session-runner-climb.test.sh` and `tests/fm-session-runner-judged.test.sh` are not edited, and should not need a run while a climb's output is unchanged.
+- Give `tests/fm-session-runner.test.sh` a switch for running only the new cases, then run the whole file once at the end of the item.
+- Expected size: about 300 lines of code and 400 of tests.
+- Session 2 builds item 1, session 3 builds item 2 and opens the pull request.
+
+## Risks
+
+- A hook that Claude never starts, for one whole turn between two good events, leaves no trace unless that turn commits.
+  No local record can rule it out without reading transcripts, which "Left out" excludes; say so in the pull request.
+- `tests/fm-control-relaunch.test.sh` or a cleanup test may expect no busy file after a retire; check for that before changing `retire`.
+- The reason split in `bin/fm-spawn.sh` sits next to the ledger's own words, so run the ledger test right after it.
+
+## Rulings and changed assumptions
+
+- No ruling is needed and nothing departs from the spec.
+- Item 1, `via` in the launch log is `fresh`, `spawn` or `control` (the plan had only the last two), so a first launch is told from one by hand.
+- Item 1, a launch with no kept line and no sign that its worker started shows an unknown model, even while the task record still names it, because nothing proves that agent came up.
+  A build already running when this version is installed therefore has at most one row with an unknown model.
+- Item 1, the run record also keeps `launch_confirmed`; a close reads the log again when it is 0, because the `up` line can land after a pass opened the session.
+- Item 1, an unconfirmed launch with no row is counted in the report, never named as a model that ran.
+- Item 2, a launch that never got past its seed record leaves no last record: nothing ran, and a dispatch that is rolled back then leaves no file behind.
+- Item 2, the total also needs the exit's own time to fall between the check and the launch.
+- Item 2, the runner's launch must have been kept with its own token; without that line the launch counts as not recorded, and neither time is shown.
+- Item 2, the wait's test is two cases: `test_a_handoff_shows_its_wait` and `test_a_handoff_not_seen_throughout_shows_no_full_wait`.
+- The spec's 100 and 130 are closer than the default 120-second settle time, so the replay lowers that setting for the test only.
+
+## Log
+
+- Session 1: plan only. Last good commit: 310622cc.
+- Session 2: item 1 passes.
+  Run whole, one file at a time, each split into parallel parts: `tests/fm-session-runner.test.sh` (115 calls), `tests/fm-control-relaunch.test.sh` (135) and `tests/fm-fleet-ledger.test.sh` (21).
+  `FM_SR_ONLY='test_a test_b'` runs only the named cases of the first (session 3 put it in place of `FM_SR_LAUNCH_ONLY=1`).
+  A first launch through the real spawn is proved in `tests/fm-fleet-ledger.test.sh`, `test_a_session_build_keeps_its_first_launch`.
+  A split of `tests/fm-session-runner.test.sh` must keep `test_one_review` before `test_follow_ups_without_a_spec_link`, which uses a variable the first one sets.
+- Lint: clean but for two SC2031 notes in `tests/fm-control-relaunch.test.sh`, which main has too (at its lines 3113 and 3415); say so in the pull request, do not fix them here.
+  ShellCheck reaches its memory ceiling on `bin/fm-spawn.sh`, `tests/fm-session-runner.test.sh` and `tests/fm-fleet-ledger.test.sh`, and passes them on its retry without cross-file checks.
+- `bin/fm-doc-audience-check.sh` names only `PROGRESS.md` as unclassified; main carries that file too.
+- A climb's report was compared on one made-up climb with the code before and after: the same bytes.
+- Session 3: item 2 passes.
+  Run in parallel parts, one file at a time: `tests/fm-busy-state.test.sh`, `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-control.test.sh` and `tests/fm-busy-adapter-wiring.test.sh` whole; the cleanup cases of `tests/fm-teardown.test.sh` and the failed-dispatch cases of `tests/fm-backlog-atomicity.test.sh`.
+  `tests/fm-session-runner-climb.test.sh` passes whole (49 cases).
+  Lint: only the two SC2031 notes named above are left.
+  A split must leave `$(dirname "$0")` alone: the stand-in scripts inside the tests use it.
+- Session 4: review round 1, R1.1 fixed.
+  Run in parallel parts: `tests/fm-session-runner.test.sh`, `tests/fm-busy-state.test.sh` and `tests/fm-busy-adapter-wiring.test.sh` whole; the launch cases of `tests/fm-control-relaunch.test.sh` and `tests/fm-fleet-ledger.test.sh`, and the busy cleanup case of `tests/fm-teardown.test.sh`.
