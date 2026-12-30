@@ -23,8 +23,22 @@ These notes replace an earlier build's notes that main still carried in this fil
 
 ## Done when
 
-- [ ] 1. Less repeated setup, proven, and a faster complete file
+- [x] 1. Less repeated setup, proven, and a faster complete file
 
 ## Tried and measured
 
-- Setup restored: about 0.8 seconds, from about 9.
+- Same Mac, runner, and environment, one run at a time; both runs ended normally with no failed or skipped case.
+
+| | Unchanged | Candidate |
+| --- | --- | --- |
+| Cases passed | 49 of 49 | 50 of 50 (the same 49 and the new one) |
+| Whole file | 935 s | 703 s |
+| Setups | 42, taking 369 s | 46, 37 of them restored, taking 105 s |
+| Scorings | 572 | 357 |
+| Load before and after | 14, 14 | 17, 17 |
+
+- Scorings are those run in the test's own shell; the one dry run that a case starts through the command is in neither count.
+- A first unchanged run was stopped by a 900-second limit with two cases left, so it was thrown away and run again.
+- Two broken variants were each caught by the new case: one that never compared inputs, and one that laid the kept project copy over the last case's.
+- Last good commit for the test file: 5ddcb699.
+- One session, claude-opus-5-6; its hours and tokens are in firstmate's own record, not measured here.
