@@ -11,7 +11,8 @@
 #       launch-brief - the launch prompt IS a submitted turn). Prints the
 #       minted gen on stdout so the caller can embed it into adapter wiring.
 #       Arming again replaces the previous incarnation: late events carrying
-#       the old gen are rejected as stale from then on.
+#       the old gen are rejected as stale from then on. Its last record is kept
+#       first, as retire keeps it.
 #
 #   apply <state-dir> <id> <busy|idle|unknown> (--gen G | --current-gen)
 #         --source S --event E [--turn-ended] [--if-seq N]
@@ -32,6 +33,10 @@
 #       Claude fm-send --key Escape path (fm-interrupt) and firstmate recovery
 #       paths (fm-recovery) may pass --current-gen to bind to the incarnation
 #       armed right now.
+#       An event of the armed gen that cannot be written (lock timeout, failed
+#       write) is noted in state/<id>.busy-missed, best effort.
+#       The first event that shows this gen's agent took a turn is noted in
+#       state/<id>.busy-started (bin/fm-busy-lib.sh "Started"), best effort.
 #
 #   progress <state-dir> <id> --gen G
 #       Refresh state/<id>.progress for observed native-harness activity under
@@ -44,6 +49,8 @@
 #       writer lock used by arm and apply. An exact gen prevents teardown for
 #       an old task from retiring a newly armed incarnation. A missing sidecar
 #       is already retired, so any orphan record is removed idempotently.
+#       The removed incarnation's last record is kept in state/<id>.busy-last
+#       (bin/fm-busy-lib.sh "Last record"); failing to keep it refuses nothing.
 #
 #   background <state-dir> <id> --gen G
 #       Read a Claude Stop hook payload on stdin and record in
@@ -234,12 +241,44 @@ clear_stream_incarnation() {
   rm -f "$STATE/$ID.model-stream" "$STATE/$ID.model-stream-order" "$STATE/$ID.model-progress"
 }
 
+# Keep the outgoing incarnation's last record; the caller holds the lock and is
+# about to remove or replace it. No record to keep leaves the kept one alone.
+keep_last_record() {
+  local fields gen seq missed=0 tmp="$STATE/$ID.busy-last.tmp.$$"
+  if fields=$(fm_busy_record_fields "$REC"); then
+    read -r gen seq _ <<< "$fields"
+    ! grep -q "^$gen " "$STATE/$ID.busy-missed" 2>/dev/null || missed=1
+    if [ "$seq" -gt 1 ]; then
+      if ! { { head -n 1 "$REC" && { [ "$missed" = 0 ] || echo missed; }; } > "$tmp" && mv -f "$tmp" "$STATE/$ID.busy-last"; } 2>/dev/null; then
+        # A kept record that may lack its `missed` line must not stand.
+        rm -f "$tmp" "$STATE/$ID.busy-last" 2>/dev/null
+      fi
+    fi
+  fi
+  rm -f "$STATE/$ID.busy-missed" 2>/dev/null
+  return 0
+}
+
+# Note an event of the armed incarnation that could not be recorded.
+note_missed() {
+  [ "$CMD" = apply ] && [ "$(fm_busy_current_gen "$STATE" "$ID")" = "$GEN" ] || return 0
+  printf '%s %s\n' "$GEN" "$(date +%s)" 2>/dev/null >> "$STATE/$ID.busy-missed" || true
+}
+
+# Note the first event of this incarnation that shows its agent took a turn; the
+# caller holds the lock. An exit alone shows none, nor does a firstmate event.
+note_started() {
+  case "$SOURCE:$NEW_STATE:$EVENT" in fm-* | *:unknown:* | *:session-end) return 0 ;; esac
+  fm_busy_started "$STATE" "$ID" "$GEN" || printf '%s %s\n' "$GEN" "$(date +%s)" 2>/dev/null >> "$STATE/$ID.busy-started" || true
+}
+
 old_umask=$(umask)
 umask 077
 
 if [ "$CMD" = arm ]; then
   GEN="g$(date +%s).$$.$RANDOM"
   lock_acquire || exit 1
+  keep_last_record
   {
     printf '%s\n' "$GEN" > "$GEN_FILE.tmp.$$" && mv -f "$GEN_FILE.tmp.$$" "$GEN_FILE" \
       && write_record "$GEN" 1 && rm -f "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation
@@ -262,7 +301,7 @@ if [ "$USE_CURRENT_GEN" != 1 ] || [ "$CMD" != retire ]; then
   fm_busy_token_valid "$GEN" || { umask "$old_umask"; echo "error: invalid --gen" >&2; exit 1; }
 fi
 
-lock_acquire || { umask "$old_umask"; exit 1; }
+lock_acquire || { note_missed; umask "$old_umask"; exit 1; }
 CURRENT=$(fm_busy_current_gen "$STATE" "$ID") || {
   if [ "$CMD" = retire ] && [ ! -e "$GEN_FILE" ] && [ ! -L "$GEN_FILE" ]; then
     if ! { rm -f "$REC" "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation; }; then
@@ -290,6 +329,7 @@ if [ "$GEN" != "$CURRENT" ]; then
   exit 1
 fi
 if [ "$CMD" = retire ]; then
+  keep_last_record
   if ! { rm -f "$GEN_FILE" "$REC" "$STATE/$ID.progress" "$STATE/$ID.background" && clear_stream_incarnation; }; then
     lock_release
     umask "$old_umask"
@@ -381,7 +421,9 @@ if [ -n "$IF_SEQ" ] && [ "$OLD_SEQ" != "$IF_SEQ" ]; then
   umask "$old_umask"
   exit 3
 fi
+note_started
 write_record "$GEN" $((OLD_SEQ + 1)) || {
+  note_missed
   lock_release
   umask "$old_umask"
   echo "error: record write failed for $ID" >&2

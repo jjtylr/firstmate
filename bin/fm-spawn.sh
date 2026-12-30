@@ -882,6 +882,8 @@
 # success line and state/<id>.meta omit them.
 # Every fresh spawn or relaunch records a new spawn_gen= incarnation token so durable
 # consumers can distinguish a replacement worker that reuses the same task id.
+# A launch of a session-by-session build is also kept in data/<id>/launches.jsonl
+# (bin/fm-session-runner-lib.sh "LAUNCHES").
 # When the home session's frozen trace-context decision is enabled (see
 # docs/configuration.md and bin/fm-trace-context-lib.sh), the meta also records
 # one W3C traceparent= carrier, the same value injected into the pane as
@@ -9902,7 +9904,7 @@ SPAWN_ACCOUNT=
 # profile (its record's source: a rule, or the default profiles). None leaves
 # the reason out. Prints the ledger options.
 spawn_ledger_model_opts() {
-  local src=${SPEC_COPY:-${SOURCE_BRIEF:-}} role=${FM_SPAWN_SESSION_ROLE:-} spec_model why='' res source tier
+  local src=${SPEC_COPY:-${SOURCE_BRIEF:-}} role=${FM_SPAWN_SESSION_ROLE:-} spec_model
   [ -n "$src" ] && [ -f "$src" ] || return 0
   if [ -z "$role" ] && [ "$RELAUNCH" -eq 1 ]; then
     role=$(fm_session_runner_get "$STATE" "$ID" phase 2>/dev/null) || role=
@@ -9914,6 +9916,14 @@ spawn_ledger_model_opts() {
   [ -n "$spec_model" ] || return 0
   printf '%s\n%s\n' --spec-model "$spec_model"
   [ -n "${MODEL:-}" ] && ! fm_model_same "$MODEL" "$spec_model" || return 0
+  spawn_model_why
+  [ -z "$SPAWN_MODEL_WHY" ] || printf '%s\n%s\n' --model-why "$SPAWN_MODEL_WHY"
+}
+
+# spawn_model_why: set SPAWN_MODEL_WHY to what decided this launch's model, by
+# the order above, whether or not that is the model the spec names.
+spawn_model_why() {
+  local why='' res source tier
   if [ -n "${MOVES_MODEL:-}" ]; then
     why="a Bridge Move set $MOVES_MODEL for ${MOVES_SPEC:-this spec}"
   elif [ -n "$DISPATCH_OVERRIDE" ]; then
@@ -9932,7 +9942,7 @@ spawn_ledger_model_opts() {
       *) why="dispatch rule $source${tier:+, tier $tier}" ;;
     esac
   fi
-  [ -z "$why" ] || printf '%s\n%s\n' --model-why "$why"
+  SPAWN_MODEL_WHY=$why
 }
 
 # The first review of a spec fixes how low its review level may go
@@ -9941,6 +9951,24 @@ if [ "$RELAUNCH" -eq 0 ] && [ -n "${REVIEW_OF:-}" ] && [ -n "${SPEC:-}" ]; then
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-moves.sh" review-started "$SPEC" \
     || echo "warning: could not note that the first review of $SPEC has started" >&2
 fi
+
+# A build run session by session keeps each launch (bin/fm-session-runner-lib.sh
+# "LAUNCHES"), so a session's row names the model that really started it. The
+# line says the launch was delivered, never that its worker started: the busy
+# generation in it is what later shows that.
+case "${SESSION_MODE:-}" in
+planned | legacy)
+  spawn_model_why
+  spawn_launch_via=fresh
+  if [ "$RELAUNCH" -eq 1 ]; then
+    spawn_launch_via=spawn
+    [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ] || spawn_launch_via=control
+  fi
+  fm_session_launch_log "$DATA" "$ID" "$SPAWN_GEN" "$HARNESS" "${MODEL:-}" "${EFFORT:-}" "$SPAWN_MODEL_WHY" \
+    "$spawn_launch_via" "${FM_CONTROL_RELAUNCH_TX:-}" "${FM_SPAWN_SESSION_PASS:-}" "${BUSY_GEN:-}" \
+    || echo "warning: could not keep the launch of $ID, so its session may show an unknown model" >&2
+  ;;
+esac
 
 # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
 if [ -e "$CONFIG/fleet-ledger" ]; then

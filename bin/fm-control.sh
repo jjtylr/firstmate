@@ -158,7 +158,8 @@
 #              the relaunch with nothing changed (bin/fm-builder-skills-lib.sh).
 #              Records a durable checkpoint and that note, exits the old agent,
 #              then delegates the launch to its single owner,
-#              bin/fm-spawn.sh --relaunch. A failure before publication keeps
+#              bin/fm-spawn.sh --relaunch, and once the new agent is seen
+#              alive adds that to a session build's kept launch. A failure before publication keeps
 #              the prior durable record in place and reports the concrete
 #              state; it never leaves a half-transitioned task claiming to be
 #              running.
@@ -1735,6 +1736,10 @@ do_relaunch() {
     die "the replacement agent for $ID did not come up within ${LAUNCH_WAIT}s (endpoint reads '$state')"
   }
   RELAUNCH_AGENT_CONFIRMED=1
+  # A session build's launch counts as started only from here
+  # (bin/fm-session-runner-lib.sh "LAUNCHES").
+  [ "$KIND" != ship ] || fm_session_launch_up "$DATA" "$ID" "$RELAUNCH_TX" "$(fm_meta_get "$META" spawn_gen)" \
+    || echo "warning: could not keep that $ID's new agent started, so its session may show an unknown model" >&2
 
   journal_write complete "${CHECKPOINT_LINES[@]}" "$note_line" "exit_result=$exit_result"
   RELAUNCH_ACTIVE=0

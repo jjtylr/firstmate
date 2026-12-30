@@ -410,6 +410,7 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint() {
   add_ship_task "$dir" rl1 claude
   gen_before=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" rl1)
   printf 'busy_gen=%s\n' "$gen_before" >> "$dir/home/state/rl1.meta"
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" rl1 idle --gen "$gen_before" --source claude-hook --event stop
   printf 'claude_session_id=0a1b2c3d-1111-4222-8333-444455556666\n' >> "$dir/home/state/rl1.meta"
   out=$(run_control "$dir" rl1 relaunch --note "stopped mid-refactor"); rc=$?
   expect_code 0 "$rc" "a same-harness relaunch should succeed"$'\n'"$out"
@@ -423,6 +424,8 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint() {
   gen_after=$(meta_field "$dir" rl1 busy_gen)
   [ -n "$gen_after" ] && [ "$gen_after" != "$gen_before" ] \
     || fail "a relaunch must arm a fresh busy generation, got '$gen_after'"
+  assert_grep "v1 gen=$gen_before seq=2 state=idle source=claude-hook event=stop" "$dir/home/state/rl1.busy-last" \
+    "a relaunch must keep the old worker's last busy record"
   [ -z "$(meta_field "$dir" rl1 claude_session_id)" ] \
     || fail "a relaunch must not carry a recorded claude session id forward"
   [ "$(journal_field "$dir" rl1 phase)" = complete ] \
@@ -1195,6 +1198,43 @@ test_session_build_starts_from_its_branch_state() {
 
 # A brief from before these steps, its Setup holding other words, is rendered
 # whole: the block goes on top and nothing else is lost.
+test_a_session_build_logs_each_launch() {
+  local dir log out rc gen
+  dir=$(new_case launches rl83)
+  log="$dir/home/data/rl83/launches.jsonl"
+  export FM_SPEC_SNAPSHOT_GH="$SPEC_GH" FM_TEST_SPEC_DIR="$dir/issue" FM_SPEC_SNAPSHOT_WINDOW_SECS=0
+  add_scaffolded_build "$dir" rl83
+  git -C "$dir/wt" checkout -q --detach
+  run_record "$dir" rl83 session=1 planned=1 phase=plan item= round=0
+  out=$(FM_SPAWN_SESSION_PASS=pass-1 FM_SPAWN_MODEL_WHY='the plan picked it' \
+    run_control "$dir" rl83 relaunch --model claude-opus-5-5 --effort medium --note 'by the runner'); rc=$?
+  expect_code 0 "$rc" "the relaunch should succeed"$'\n'"$out"
+  gen=$(meta_field "$dir" rl83 spawn_gen)
+  assert_equals '["claude","claude-opus-5-5","medium","the plan picked it","control","pass-1"]' \
+    "$(jq -c --arg gen "$gen" 'select(.event == "launched" and .gen == $gen) | [.harness, .model, .effort, .model_why, .via, .pass]' "$log")" \
+    "the launch is kept under its own generation"
+  assert_equals "$(printf '%s' "$gen" | sed 's/^s\([0-9]*\).*/\1/')" "$(jq 'select(.event == "launched") | .at' "$log")" "with its time"
+  assert_equals "$(meta_field "$dir" rl83 control_relaunch_tx)" "$(jq -r --arg gen "$gen" 'select(.event == "up" and .gen == $gen) | .tx' "$log")" \
+    "and is confirmed once its agent is up"
+  # A replacement that never comes up is kept, and never confirmed.
+  printf 'claude' > "$dir/fake/command"
+  printf 'zsh' > "$dir/fake/becomes"
+  out=$(run_control "$dir" rl83 relaunch --note 'never starts'); rc=$?
+  expect_code 1 "$rc" "an unconfirmed replacement must fail: $out"
+  assert_contains "$out" 'did not come up' 'the fixture should reach replacement confirmation'
+  assert_equals 2 "$(jq -s '[.[] | select(.event == "launched")] | length' "$log")" "the second launch is kept"
+  assert_equals null "$(jq -sc '[.[] | select(.event == "launched")][1].pass' "$log")" "as one the runner did not make"
+  assert_equals 1 "$(jq -s '[.[] | select(.event == "up")] | length' "$log")" "a failed launch was confirmed"
+  # A task that is not a session build keeps none.
+  dir=$(new_case no-launches rl84)
+  add_ship_task "$dir" rl84 claude
+  out=$(run_control "$dir" rl84 relaunch --note 'plain task'); rc=$?
+  expect_code 0 "$rc" "a plain relaunch should succeed"$'\n'"$out"
+  [ ! -e "$dir/home/data/rl84/launches.jsonl" ] || fail "a task that is not a session build kept its launch"
+  unset FM_SPEC_SNAPSHOT_GH FM_TEST_SPEC_DIR FM_SPEC_SNAPSHOT_WINDOW_SECS
+  pass "fm-control relaunch: a session build keeps each launch, and confirms only one that came up"
+}
+
 test_an_older_session_build_keeps_its_instructions() {
   local dir launch top old
   dir=$(new_case start-older rl81)
@@ -4565,6 +4605,7 @@ test_relaunch_appends_the_progress_note_to_the_instructions
 test_relaunch_carries_only_the_latest_progress_note
 test_relaunch_renders_the_standing_record_until_resolved
 test_relaunch_gives_a_spec_build_one_fresh_copy_of_its_spec
+test_a_session_build_logs_each_launch
 test_session_build_starts_from_its_branch_state
 test_an_older_session_build_keeps_its_instructions
 test_a_changed_spec_never_loses_to_the_plan

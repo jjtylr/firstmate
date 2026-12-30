@@ -556,6 +556,24 @@ test_relaunch_records_a_step_up_reason_and_a_failed_one_nothing() {
   pass "flag on: a relaunch after a step-up records its reason, a failed one writes nothing, and an explicit relaunch credits no old rule"
 }
 
+test_a_session_build_keeps_its_first_launch() {
+  local log gen
+  model_case first-launch 'Models: build Sonnet 5.5 medium'
+  printf 'This build runs session by session.\n' >> "$HOME_DIR/data/$TASK/brief.md"
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  log="$HOME_DIR/data/$TASK/launches.jsonl"
+  gen=$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$TASK.meta")
+  assert_equals "$(jq -nc --arg gen "$gen" '[$gen, "claude-sonnet-5-5", "dispatch rule rule_2", "fresh", null, null]')" \
+    "$(jq -c '[.gen, .model, .model_why, .via, .tx, .pass]' "$log")" "the first launch is kept with its model and what picked it"
+  assert_equals "$(sed -n 's/^busy_gen=//p' "$HOME_DIR/state/$TASK.meta")" "$(jq -r .busy_gen "$log")" "with the busy generation that can show it started"
+  assert_equals 0 "$(jq -s '[.[] | select(.event == "up")] | length' "$log")" "a delivered launch was called started before its worker did anything"
+  assert_equals '[true,false]' "$(model_keys task.dispatched)" "and the ledger still names no reason for the spec's own model"
+  model_case one-session 'Models: build Sonnet 5.5 medium'
+  model_spawn --spec none --harness claude --model claude-sonnet-5-5 --effort medium
+  [ ! -e "$HOME_DIR/data/$TASK/launches.jsonl" ] || fail "a task that is not a session build kept its launch"
+  pass "a session build's first launch is kept with its model and reason, and no other task's is"
+}
+
 # A brief for another task of the case's home, with extra lines in its spec.
 write_brief() {  # <task> <firstmate-spec-line>...
   local task=$1
@@ -679,3 +697,4 @@ test_spawn_reads_and_requires_a_spec
 test_flag_off_spawn_still_records_the_spec
 test_launch_records_the_spec_model_and_why
 test_relaunch_records_a_step_up_reason_and_a_failed_one_nothing
+test_a_session_build_keeps_its_first_launch
