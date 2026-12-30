@@ -803,13 +803,13 @@ keep_setup() {
   local id=$1 new=$SETUP.new
   [ ! -e "$STATE/.wake-queue" ] || fail 'a setup that wakes firstmate cannot be kept'
   fm_test_remove_tree "$new"
-  mkdir -p "$new/kept/state" \
-    && cp -Rp "$TMP_ROOT/wt-$id" "$new/kept/wt" && cp -Rp "$TMP_ROOT/remote-$id.git" "$new/kept/remote" \
+  mkdir -p "$new/kept/state"
+  if ! { cp -Rp "$TMP_ROOT/wt-$id" "$new/kept/wt" && cp -Rp "$TMP_ROOT/remote-$id.git" "$new/kept/remote" \
     && cp -Rp "$DATA/$id" "$new/kept/data" && cp -Rp "$DATA/climbs" "$new/kept/climbs" \
     && cp -Rp "$WORKER_LOG" "$new/kept/worker" && cp -Rp "$STATE/$id".* "$new/kept/state/" \
-    && printf '%s\n' "$2" > "$new/key" || fail "the setup of $id cannot be kept"
-  mv "$new" "$SETUP" || fail "the setup of $id cannot be kept"
-  setup_sum "$SETUP/kept" > "$SETUP/sum" || fail "the setup of $id cannot be kept"
+    && printf '%s\n' "$2" > "$new/key" && mv "$new" "$SETUP" && setup_sum "$SETUP/kept" > "$SETUP/sum"; }; then
+    fail "the setup of $id cannot be kept"
+  fi
 }
 # restore_setup <id>: put a copy of the kept setup in place of <id>'s, and
 # check it stands ready for round 1.
