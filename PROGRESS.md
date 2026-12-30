@@ -94,7 +94,7 @@ These notes replace an earlier build's notes that main still carried in this fil
 ## Done when
 
 - [x] 1. Bind each session to its own launch
-- [ ] 2. Show the wait at each handoff
+- [x] 2. Show the wait at each handoff
 
 ## The three known weak spots in the review handover
 
@@ -113,7 +113,7 @@ They stay as they are; this is how the new records behave in each.
   It leaves `busy-last` behind at cleanup, which is one small file that nothing else reads.
 - Update the headers of the scripts changed, `docs/configuration.md` "Session-by-session builds" (the rows and the report), and the list of files in `bin/fm-busy-lib.sh`.
 - `tests/fm-session-runner-climb.test.sh` and `tests/fm-session-runner-judged.test.sh` are not edited, and should not need a run while a climb's output is unchanged.
-- Give `tests/fm-session-runner.test.sh` an `FM_SR_LAUNCH_ONLY=1` switch for the new cases, like the two it has, then run the whole file once at the end of the item.
+- Give `tests/fm-session-runner.test.sh` a switch for running only the new cases, then run the whole file once at the end of the item.
 - Expected size: about 300 lines of code and 400 of tests.
 - Session 2 builds item 1, session 3 builds item 2 and opens the pull request.
 
@@ -132,6 +132,10 @@ They stay as they are; this is how the new records behave in each.
   A build already running when this version is installed therefore has at most one row with an unknown model.
 - Item 1, the run record also keeps `launch_confirmed`; a close reads the log again when it is 0, because the `up` line can land after a pass opened the session.
 - Item 1, an unconfirmed launch with no row is counted in the report, never named as a model that ran.
+- Item 2, a launch that never got past its seed record leaves no last record: nothing ran, and a dispatch that is rolled back then leaves no file behind.
+- Item 2, the total also needs the exit's own time to fall between the check and the launch.
+- Item 2, the runner's launch must have been kept with its own token; without that line the launch counts as not recorded, and neither time is shown.
+- Item 2, the wait's test is two cases: `test_a_handoff_shows_its_wait` and `test_a_handoff_not_seen_throughout_shows_no_full_wait`.
 - The spec's 100 and 130 are closer than the default 120-second settle time, so the replay lowers that setting for the test only.
 
 ## Log
@@ -139,17 +143,13 @@ They stay as they are; this is how the new records behave in each.
 - Session 1: plan only. Last good commit: 310622cc.
 - Session 2: item 1 passes.
   Run whole, one file at a time, each split into parallel parts: `tests/fm-session-runner.test.sh` (115 calls), `tests/fm-control-relaunch.test.sh` (135) and `tests/fm-fleet-ledger.test.sh` (21).
-  `FM_SR_LAUNCH_ONLY=1` runs only the launch cases of the first.
+  `FM_SR_ONLY='test_a test_b'` runs only the named cases of the first (session 3 put it in place of `FM_SR_LAUNCH_ONLY=1`).
   A first launch through the real spawn is proved in `tests/fm-fleet-ledger.test.sh`, `test_a_session_build_keeps_its_first_launch`.
   A split of `tests/fm-session-runner.test.sh` must keep `test_one_review` before `test_follow_ups_without_a_spec_link`, which uses a variable the first one sets.
 - Lint: clean but for two SC2031 notes in `tests/fm-control-relaunch.test.sh`, which main has too (at its lines 3113 and 3415); say so in the pull request, do not fix them here.
   ShellCheck reaches its memory ceiling on `bin/fm-spawn.sh`, `tests/fm-session-runner.test.sh` and `tests/fm-fleet-ledger.test.sh`, and passes them on its retry without cross-file checks.
 - `bin/fm-doc-audience-check.sh` names only `PROGRESS.md` as unclassified; main carries that file too.
 - A climb's report was compared on one made-up climb with the code before and after: the same bytes.
-
-## Left for session 3, besides item 2
-
-- `tests/fm-session-runner-climb.test.sh` has not been run: both items change the close and the report a climb shares, so run it once, after item 2.
-  Firstmate allows it once, at about 16 minutes on the main of 30 December.
-  https://github.com/jjtylr/firstmate/pull/163 changes that file; take main in first if it has merged.
-- Open the pull request.
+- Session 3: item 2 passes.
+  Run in parallel parts, one file at a time: `tests/fm-busy-state.test.sh`, `tests/fm-session-runner.test.sh`, `tests/fm-control-relaunch.test.sh`, `tests/fm-control.test.sh` and `tests/fm-busy-adapter-wiring.test.sh` whole; the cleanup cases of `tests/fm-teardown.test.sh` and the failed-dispatch cases of `tests/fm-backlog-atomicity.test.sh`.
+  A split must leave `$(dirname "$0")` alone: the stand-in scripts inside the tests use it.
