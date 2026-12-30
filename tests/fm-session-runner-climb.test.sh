@@ -347,6 +347,7 @@ mode=$(cat "$(dirname "$0")/mode")
 count=$FM_TEST_WORKER_LOG/scorings
 c=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
 echo "$c" > "$count"
+echo "$mode" >> "$FM_TEST_WORKER_LOG/modes"
 [ "$mode" != slow ] || [ "$c" != 1 ] || sleep 2
 [ "$mode" != slow2 ] || [ "$c" != 2 ] || sleep 2
 n=$(cat "$1/n.txt")
@@ -776,17 +777,75 @@ test_climb_dryrun_slow_scorer() {
 
 # --- rounds -------------------------------------------------------------------
 
-# round_task <id> [Limits-line]: a climb whose dry run has passed (start 30,
-# no noise, lower is better), ready for round 1.
+# The first setup round_task runs is kept here once its dry run has passed, and
+# later calls with the same inputs restore a copy of it, since each dry run
+# takes several seconds. It lives and dies with this run's TMP_ROOT.
+SETUP=$TMP_ROOT/round-setup
+
+# setup_key <id>: everything the setup of <id> reads, apart from commit times:
+# its meta (task, paths, clock), brief, project copy, worker, config, and
+# environment. FM_TEST_BOARD_LOG is left out: only a config with the board
+# keys, which is in the key, writes to it.
+setup_key() {
+  local wt=$TMP_ROOT/wt-$1 f
+  printf '%s\n' "$1"
+  cat "$STATE/$1.meta" "$DATA/$1/launch-brief.md" "$FM_CLIMB_WORKER" || return 1
+  git -C "$wt" rev-parse 'HEAD^{tree}' && git -C "$wt" symbolic-ref HEAD && git -C "$wt" remote -v || return 1
+  while IFS= read -r f; do printf '%s\n' "$f"; cat "$f" || return 1; done < <(find "$CONFIG" -type f | LC_ALL=C sort)
+  env | grep -E '^(FM_|GIT_|PATH=|HOME=|TMPDIR=)' | grep -v '^FM_TEST_BOARD_LOG=' | LC_ALL=C sort
+}
+# setup_sum <path>...: a fingerprint of every file's name and content, but for
+# git's index, which any git status rewrites.
+setup_sum() { find "$@" \( -type f -o -type l \) ! -path '*/.git/index' -print0 | LC_ALL=C sort -z | xargs -0 cksum | cksum; }
+
+# keep_setup <id> <key>: keep the setup that just passed, whole or not at all.
+keep_setup() {
+  local id=$1 new=$SETUP.new
+  [ ! -e "$STATE/.wake-queue" ] || fail 'a setup that wakes firstmate cannot be kept'
+  fm_test_remove_tree "$new"
+  mkdir -p "$new/kept/state" \
+    && cp -Rp "$TMP_ROOT/wt-$id" "$new/kept/wt" && cp -Rp "$TMP_ROOT/remote-$id.git" "$new/kept/remote" \
+    && cp -Rp "$DATA/$id" "$new/kept/data" && cp -Rp "$DATA/climbs" "$new/kept/climbs" \
+    && cp -Rp "$WORKER_LOG" "$new/kept/worker" && cp -Rp "$STATE/$id".* "$new/kept/state/" \
+    && printf '%s\n' "$2" > "$new/key" && mv "$new" "$SETUP" && setup_sum "$SETUP/kept" > "$SETUP/sum" \
+    || fail "the setup of $id cannot be kept"
+}
+# restore_setup <id>: put a copy of the kept setup in place of <id>'s, and
+# check it stands ready for round 1.
+restore_setup() {
+  local id=$1 wt=$TMP_ROOT/wt-$1 from to
+  [ "$(setup_sum "$SETUP/kept")" = "$(cat "$SETUP/sum")" ] || fail 'the kept setup changed since its dry run passed'
+  while read -r from to; do
+    fm_test_remove_tree "$to"
+    cp -Rp "$SETUP/kept/$from" "$to" || fail "the kept setup of $id cannot be restored"
+  done <<< "$(printf '%s\n' "wt $wt" "remote $TMP_ROOT/remote-$id.git" "data $DATA/$id" "climbs $DATA/climbs" "worker $WORKER_LOG")"
+  rm -f "$STATE/$id".*
+  cp -Rp "$SETUP/kept/state/." "$STATE/" || fail "the kept setup of $id cannot be restored"
+  fm_climb_config "$CONFIG"
+  [ "$(crec "$id" phase)" = climb-round ] && fm_climb_lock_ok "$STATE" "$id" "$CLIMB_DIR" \
+    && [ "$(tip "$id")" = "$(crec "$id" start_rev)" ] && [ -z "$(git -C "$wt" status --porcelain 2>&1)" ] \
+    || fail "the restored setup of $id is not ready for round 1"
+}
+
+# round_task <id> [Limits-line] [fresh]: a climb whose dry run has passed
+# (start 30, no noise, lower is better), ready for round 1. "fresh" never uses
+# the kept setup.
 round_task() {
+  local key
   dry_task "$1" good
   if [ -n "${2:-}" ]; then
     awk -v l="$2" '{ print } /^Planned: / { print l }' "$DATA/$1/launch-brief.md" > "$DATA/$1/brief.tmp"
     mv "$DATA/$1/brief.tmp" "$DATA/$1/launch-brief.md"
   fi
   unset FM_TEST_BUILD
-  step "$1" >/dev/null
-  [ "$(step "$1")" = dryrun-passed ] || fail "the dry run of $1 passes"
+  key=$(setup_key "$1") || fail "what the setup of $1 reads cannot be listed"
+  if [ "${3:-}" != fresh ] && [ -d "$SETUP" ] && [ "$key" = "$(cat "$SETUP/key")" ]; then
+    restore_setup "$1"
+  else
+    step "$1" >/dev/null
+    [ "$(step "$1")" = dryrun-passed ] || fail "the dry run of $1 passes"
+    [ "${3:-}" = fresh ] || [ -d "$SETUP" ] || keep_setup "$1" "$key"
+  fi
   START_REV=$(git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1")
 }
 # round <id> <build-shell-text>: one round with that builder, without the
@@ -794,6 +853,56 @@ round_task() {
 round() { fm_climb_config "$CONFIG"; FM_TEST_BUILD=$2 fm_climb_round "$CONFIG" "$STATE" "$DATA" "$STATE/$1.meta" "$1"; }
 tip() { git -C "$TMP_ROOT/wt-$1" rev-parse "fm/$1"; }
 rounds() { jq -c 'select(.kind == "round") | [.round, .outcome, .score]' "$CLIMB_DIR/results" | paste -sd ' ' -; }
+
+test_climb_round_setup_reuse() {
+  local wt=$TMP_ROOT/wt-w2 worker=$TMP_ROOT/worker-variant.sh clean mode want out
+  live_sum() { setup_sum "$wt" "$TMP_ROOT/remote-w2.git" "$DATA/w2" "$DATA/climbs" "$WORKER_LOG" "$STATE/w2".*; }
+  # modes_seen: how many scorings ran, and in which modes.
+  modes_seen() { printf '%s %s' "$(grep -c . "$WORKER_LOG/modes")" "$(sort -u "$WORKER_LOG/modes" | paste -sd ' ' -)"; }
+  round_task w2
+  clean=$(live_sum)
+
+  # One case leaves its mark everywhere a case can.
+  assert_equals round-kept "$(round w2 "printf '25\n' > n.txt")" 'a case keeps a round'
+  git -C "$wt" update-ref refs/climb/w2/stray HEAD
+  git -C "$wt" push -q origin fm/w2
+  printf 'stray\n' | tee "$wt/stray.txt" "$CLIMB_DIR/stray" "$STATE/w2.status" "$STATE/.wake-queue" >> "$WORKER_LOG/calls"
+  fm_session_runner_set "$STATE" w2 best=1 flat=2
+  [ "$clean" != "$(live_sum)" ] || fail 'the marks show, so the check below is not vacuous'
+  unset FM_TEST_SCORER_MODES
+  round_task w2
+  assert_equals "$clean" "$(live_sum)" 'the next case gets the very setup that passed, with none of its files, refs, scores, or logs'
+  assert_equals "$(printf 'refs/heads/fm/w2\nrefs/heads/main')" "$(git -C "$wt" for-each-ref --format='%(refname)')" 'no ref of the last case'
+  assert_absent "$STATE/.wake-queue" 'and no wake'
+  assert_equals good "$(bash -c 'printf %s "${FM_TEST_SCORER_MODES-unset}"')" "and the setup's scorer mode, whatever the caller had"
+
+  assert_equals round-undone "$(round w2 "printf '10\n' > n.txt; mkdir -p src/fixtures; touch src/fixtures/broken")" 'a round that fails its scoring after a restore still fails'
+  assert_contains "$(jq -r 'select(.kind == "round") | .why' "$CLIMB_DIR/results")" 'the all-pass floor failed' 'for its own reason'
+  assert_equals '8 good' "$(modes_seen)" "by a scoring of its own, after the setup's seven"
+  unset FM_TEST_SCORER_MODES
+  out=$(delivered_task)
+  assert_equals "$(crec w2 deliver_rev)" "$out" 'a setup restored in a command substitution delivers'
+  assert_equals '9 good' "$(modes_seen)" 'its round and held-back scorings run in the same mode'
+
+  # A changed setup is never answered from the kept one.
+  for mode in garbled lax; do
+    sed "s/^  mode=\${mode:-good}\$/  mode=$mode/" "$WORKER" > "$worker"
+    chmod +x "$worker"
+    cmp -s "$WORKER" "$worker" && fail "the $mode worker differs"
+    out=$(FM_CLIMB_WORKER=$worker round_task w2 2>&1) && fail "a setup with a $mode scorer fails"
+    assert_contains "$out" 'the dry run of w2 passes' "at its own dry run ($mode)"
+    want='scoring the starting version: its last line is not SCORE'
+    [ "$mode" = garbled ] || want='broken-all-run.patch did not make the all-run floor fail'
+    assert_contains "$(cat "$CLIMB_DIR/dryrun-1.why")" "$want" 'for its own reason'
+  done
+  mv "$SETUP/kept/worker/calls" "$TMP_ROOT/kept-calls"
+  out=$(round_task w2 2>&1) && fail 'a kept setup missing a file is not used'
+  assert_contains "$out" 'the kept setup changed since its dry run passed' 'and says so'
+  mv "$TMP_ROOT/kept-calls" "$SETUP/kept/worker/calls"
+  round_task w2
+  assert_equals "$clean" "$(live_sum)" 'and none of these changed the kept setup'
+  pass 'a round starts from its own clean copy of the setup that passed, and a changed setup runs again'
+}
 
 test_climb_scores_exact() {
   assert_equals 1.00000000049 "$(_fm_climb_mid 1.00000000049 1.00000000049)" "the middle of two readings is exact, never rounded"
@@ -867,7 +976,7 @@ test_climb_sandbox() {
     pass 'skip: the climb sandbox is sandbox-exec, on macOS; off it a climb cannot start'
     return 0
   fi
-  round_task w2
+  round_task w2 '' fresh
   mkdir -p "$fake" "$TMP_ROOT/fakehome" "$WORKER_LOG"
   printf '#!/bin/sh\necho gh\n' > "$fake/gh"
   # The keychain tool's stand-in answers every call and logs it.
@@ -1804,7 +1913,7 @@ fm_test_run test_climb_spec_lines test_climb_spec_refusals test_climb_mode test_
   test_climb_private_folder test_climb_private_note_gate test_climb_scorer_worker test_climb_lock \
   test_climb_dryrun_passes test_climb_scoring_fence test_climb_copies_as_checked_out test_climb_dryrun_worse_not_worse test_climb_dryrun_floor_never_fails \
   test_climb_dryrun_unreadable test_climb_dryrun_start_floors test_climb_dryrun_linked_scorer test_climb_dryrun_slow_scorer \
-  test_climb_scores_exact test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
+  test_climb_round_setup_reuse test_climb_scores_exact test_climb_round_kept test_climb_sandbox test_climb_round_reading_must_be_clean test_climb_round_undone_no_gain test_climb_round_floor_fails \
   test_climb_round_outside_may_change test_climb_round_locked_path test_climb_round_paths_as_written test_climb_round_leak_voids \
   test_climb_round_builder_fails_voids test_climb_round_keeps_wandering_work test_climb_round_prompt test_climb_round_prompt_without_builder_part \
   test_climb_stops_flat test_climb_stops_void test_climb_caps test_climb_caps_are_hard test_climb_target_then_heldback_improves_delivers \
