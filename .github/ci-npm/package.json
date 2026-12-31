@@ -4,5 +4,8 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "tasks-axi": "0.2.6"
+  },
+  "overrides": {
+    "minimatch": "11.0.25"
   }
 }
