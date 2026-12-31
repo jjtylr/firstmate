@@ -24,6 +24,7 @@ For a session-by-session build ([`docs/configuration.md`](../../../docs/configur
 Review and merging follow [the one rule](https://github.com/jjtylr/ripplez/blob/main/docs/merging.md); its findings go to a spec build through `bin/fm-session-runner.sh review <id> <findings-file>`, with `--cannot-undo` when the pull request changes what a revert cannot undo, never as a steer.
 What a spec at the heavy level needs before its last merge (a recorded rehearsal, and the captain's yes on a card keyed `merge-<N>` with an option `yes`), is in [Review levels](../../../docs/configuration.md#review-levels); put that card to the captain once the review is clean, before asking for the merge.
 A captain instruction to merge is explicit authority; `yolo` is the only standing routine merge authority.
+For an unlanded local-only task revised after its first accepted `done:`, get explicit approval naming the full revised commit and record it with the [`fm-merge-local.sh --approve-revision` operation](../../../bin/fm-merge-local.sh) before invoking the guarded landing step.
 For any custom `state/<id>.check.sh` you write yourself, keep it an ordinary single-link mode-`0700` file, print one line only when firstmate should wake, print nothing otherwise, finish before `FM_CHECK_TIMEOUT`, then bind its current bytes with `bin/fm-check-register.sh <id>` before the watcher may execute it.
 Retire a custom check only through `bin/fm-check-unregister.sh <id>` (or `bin/fm-teardown.sh` for a spawned task); never hand-compose an `rm` with `$STATE`/`$ID`.
 
