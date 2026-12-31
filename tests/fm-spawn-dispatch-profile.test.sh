@@ -2458,6 +2458,26 @@ test_lean_tools_connector_opt_in_refuses() {
   pass "an opt-in of claude.ai connectors refuses, because every worker starts without them"
 }
 
+# The T3 Code and Bridge backends start the agent themselves, so no lean list
+# reaches it: the launch must say so and report nothing hidden.
+test_lean_tools_skip_backends_that_own_the_launch() {
+  local rec out backend
+  rec=$(make_spawn_case lean-owned-launch claude lean-owned-y13)
+  read_case_record "$rec"
+  claude_lean_policy "$HOME_DIR"
+  for backend in t3code bridge; do
+    out=$(bash -c '. "$1/bin/fm-exclude-tools-lib.sh"
+      fm_worker_tools_resolve claude 0 "$2" "$3" "" || exit 1
+      printf "lean=%s hidden=%s\n" "$FM_TOOLS_LEAN" "$FM_TOOLS_HIDDEN"
+      fm_worker_tools_brief_section' _ "$ROOT" "$backend" "$HOME_DIR/config" 2>&1)
+    expect_code 0 "$?" "the lean list must not block a $backend launch"$'\n'"$out"
+    assert_contains "$out" "is not applied on backend=$backend" "the skipped lean list must be visible on $backend"
+    assert_contains "$out" "lean=skipped hidden=" "$backend must hide nothing"
+    assert_not_contains "$out" "# Worker tools" "$backend must not tell the worker tools are missing"
+  done
+  pass "the lean list is skipped with a notice on the backends that start the agent themselves"
+}
+
 # commit_project_claude_settings <json> - lands <json> as the fixture project's
 # shared .claude/settings.json on its base branch, which is how project settings
 # reach a worker. The commit uses a fixed fixture identity so the test does not
@@ -3714,6 +3734,7 @@ test_lean_tools_codex_launch_skips_the_list_with_a_notice
 test_lean_tools_opt_in_refusals_happen_before_anything_exists
 test_lean_tools_pi_launch_hides_names_without_registry_warnings
 test_lean_tools_connector_opt_in_refuses
+test_lean_tools_skip_backends_that_own_the_launch
 test_lean_tools_claude_tool_search_pin_respects_an_explicit_value
 test_batch_forwards_shared_profile_flags
 test_claude_forwards_firstmate_config_dir_when_set
