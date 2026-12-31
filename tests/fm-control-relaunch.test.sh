@@ -237,11 +237,48 @@ new_case() {
   printf '%s\n' "$dir"
 }
 
+# Run a fixture's Git setup without the caller's Git variables, configuration,
+# templates or hooks.
+isolated_git_setup() (  # <command> [args...]
+  unset -v "${!GIT_@}" XDG_CONFIG_HOME
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  mkdir -p "$TMP_ROOT/git-setup-home" && HOME="$TMP_ROOT/git-setup-home" "$@"
+)
+
+# The starting content every ship task shares: a project with one commit and
+# its bare origin. Neither names a path, so a copy cannot point back here.
+build_ship_seed() {  # <dir>
+  fm_git_init_commit "$1/proj" &&
+    git clone --quiet --bare "$1/proj" "$1/proj.origin.git" &&
+    git -C "$1/proj.origin.git" remote remove origin &&
+    [ "$(git -C "$1/proj" rev-parse --verify main)" = "$(git -C "$1/proj.origin.git" rev-parse --verify main)" ]
+}
+
+# add_ship_repo <case-dir> <branch>: the case's own project, origin and linked
+# worktree, as fm_git_worktree lays them out. The seed is built once per run of
+# this file and renamed into place only when whole; no case works in it.
+add_ship_repo() {
+  local dir=$1 branch=$2 seed="$TMP_ROOT/ship-seed"
+  if [ ! -d "$seed" ]; then
+    rm -rf "$seed.partial"
+    if ! isolated_git_setup build_ship_seed "$seed.partial" || ! mv "$seed.partial" "$seed"; then
+      fail "could not prepare the starting repository for ship tasks"
+    fi
+  fi
+  # cp would merge into a repository that is already there.
+  if [ -e "$dir/proj" ] || [ -e "$dir/proj.origin.git" ]; then fail "$dir already holds a project"; fi
+  if ! cp -R "$seed/proj" "$seed/proj.origin.git" "$dir/" ||
+    ! isolated_git_setup git -C "$dir/proj" remote add origin "file://$dir/proj.origin.git" ||
+    ! isolated_git_setup git -C "$dir/proj" worktree add --quiet -b "$branch" "$dir/wt"; then
+    fail "could not prepare the repositories of $dir"
+  fi
+}
+
 # add_ship_task <case-dir> <id> [harness] [session]
 add_ship_task() {
   local dir=$1 id=$2 harness=${3:-claude} ses=${4:-fmses}
   local home="$dir/home" proj="$dir/proj" wt="$dir/wt"
-  fm_git_worktree "$proj" "$wt" "task-$id"
+  add_ship_repo "$dir" "task-$id"
   mkdir -p "$home/data/$id"
   cat > "$home/data/$id/brief.md" <<EOF
 # Task
@@ -434,6 +471,78 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint() {
   assert_grep "cd -- '$dir/wt'" "$dir/fake/keys" "the replacement launch must enter the recorded worktree"
   assert_grep "Firstmate operational input waiting: read" "$dir/fake/literal" "the replacement should have been launched"
   pass "fm-control relaunch: a same-harness relaunch replaces the agent in the same endpoint and worktree"
+}
+
+file_identity() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"; }  # <file>
+
+# Every ship task starts from copies of one prepared repository, so two tasks of
+# the same name must share nothing, whatever the first one left behind.
+test_ship_setups_share_no_state_between_cases() {
+  local first second out rc base object repo before hooks marker path seed="$TMP_ROOT/ship-seed"
+  hooks="$TMP_ROOT/caller-hooks"
+  marker="$TMP_ROOT/caller-hook-ran"
+  mkdir -p "$hooks"
+  printf '#!/bin/sh\n: > "%s"\n' "$marker" > "$hooks/post-checkout"
+  chmod +x "$hooks/post-checkout"
+  printf '[core]\n\thooksPath = %s\n' "$hooks" > "$TMP_ROOT/caller-gitconfig"
+
+  first=$(new_case shared-first rl90)
+  second=$(new_case shared-second rl90)
+  GIT_CONFIG_GLOBAL="$TMP_ROOT/caller-gitconfig" add_ship_task "$first" rl90 claude
+  [ ! -e "$marker" ] || fail "the setup ran the caller's post-checkout hook"
+  GIT_CONFIG_GLOBAL="$TMP_ROOT/caller-gitconfig" \
+    git -C "$first/proj" worktree add --quiet --detach "$first/hook-control" HEAD
+  [ -e "$marker" ] || fail "fixture broken: the caller's post-checkout hook never fires"
+
+  # What an interrupted case can leave: work, refs, no window, an open journal.
+  base=$(git -C "$first/proj" rev-parse main)
+  printf 'committed\n' > "$first/wt/left.txt"
+  git -C "$first/wt" add left.txt
+  git -C "$first/wt" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' commit -qm left
+  git -C "$first/wt" push -q origin HEAD:refs/heads/left
+  git -C "$first/proj" branch left-ref
+  printf 'unfinished\n' >> "$first/wt/README.md"
+  printf 'unfinished\n' >> "$first/proj/README.md"
+  : > "$first/fake/windows"
+  printf 'phase=launching\n' > "$first/home/state/rl90.control-relaunch"
+  before=$(checkout_facts "$first/wt"; git -C "$first/proj.origin.git" for-each-ref)
+
+  add_ship_task "$second" rl90 claude
+  for repo in proj wt; do
+    [ -z "$(git -C "$second/$repo" status --porcelain)" ] || fail "the second task's $repo did not start clean"
+    [ "$(git -C "$second/$repo" rev-parse HEAD)" = "$base" ] || fail "the second task's $repo did not start at the base commit"
+  done
+  assert_equals "$(printf 'refs/heads/main\nrefs/heads/task-rl90')" \
+    "$(git -C "$second/proj" for-each-ref --format='%(refname)')" "the second task started with another case's refs"
+  assert_equals refs/heads/main "$(git -C "$second/proj.origin.git" for-each-ref --format='%(refname)')" \
+    "the second task's origin started with another case's refs"
+  assert_equals "$(cd "$second/proj/.git" && pwd -P)" \
+    "$(git -C "$second/wt" rev-parse --path-format=absolute --git-common-dir)" "the worktree belongs to another repository"
+  assert_equals "file://$second/proj.origin.git" "$(git -C "$second/wt" remote get-url origin)" \
+    "the worktree points at another origin"
+  ! grep -rqF -e "$seed" -e "$first" "$second/proj/.git" "$second/proj.origin.git" \
+    || fail "the second task's Git records name the prepared repository or another case"
+  object="objects/${base:0:2}/${base:2}"
+  for path in "$seed/proj/.git" "$seed/proj.origin.git" "$first/proj/.git" "$first/proj.origin.git" "$second/proj/.git" "$second/proj.origin.git"; do
+    [ -f "$path/$object" ] || fail "no loose base object in $path"
+    [ ! -e "$path/objects/info/alternates" ] || fail "$path borrows another repository's objects"
+  done
+  for path in "$seed" "$first"; do
+    for repo in proj/.git proj.origin.git; do
+      [ "$(file_identity "$path/$repo/$object")" != "$(file_identity "$second/$repo/$object")" ] \
+        || fail "the second task shares its $repo base object with $path"
+    done
+  done
+
+  out=$(run_control "$second" rl90 relaunch --note "same name, own task"); rc=$?
+  expect_code 0 "$rc" "the second task should relaunch"$'\n'"$out"
+  [ "$(journal_field "$second" rl90 phase)" = complete ] || fail "the second task's journal should end complete"
+  [ "$(meta_field "$second" rl90 worktree)" = "$second/wt" ] || fail "the relaunch left the second task's worktree"
+  assert_equals "$before" "$(checkout_facts "$first/wt"; git -C "$first/proj.origin.git" for-each-ref)" \
+    "the second task changed the first one's repositories"
+  assert_equals phase=launching "$(cat "$first/home/state/rl90.control-relaunch")" "the second task changed the first one's journal"
+  [ ! -s "$first/fake/literal" ] && [ ! -s "$first/fake/keys" ] || fail "the relaunch reached the first task's agent"
+  pass "ship setups of one name share no repository, origin, object, window or journal, and run no caller hook"
 }
 
 # A lane relaunched after its PR was recorded keeps that PR as its record's
@@ -4585,6 +4694,7 @@ test_relaunch_off_opencode_removes_tracked_wiring
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
 test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
+test_ship_setups_share_no_state_between_cases
 test_relaunch_keeps_a_recorded_pr_valid_for_the_merge_poll
 test_relaunch_drops_the_park_record
 test_direct_spawn_relaunch_drops_the_park_record
