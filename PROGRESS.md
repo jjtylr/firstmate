@@ -1,44 +1,39 @@
-# ripplez #1635: cut repeated setup in scoring round tests
+# ripplez #1637: cut repeated setup in session runner tests
 
-Spec: https://github.com/jjtylr/ripplez/issues/1635
-Branch `fm/ripplez-1635-climb-setup`, cut from main at 04a03282.
+Spec: https://github.com/jjtylr/ripplez/issues/1637
+Branch `fm/ripplez-1637-runner-setup`, cut from main at 14f7550b.
 These notes replace an earlier build's notes that main still carried in this file.
 
 ## Plan
 
-### 1. Less repeated setup in `tests/fm-session-runner-climb.test.sh`
+### 1. Less repeated setup in `tests/fm-session-runner.test.sh`
 
-- Today `round_task` runs a scorer worker and seven dry-run scorings before each case that needs a climb ready for round 1.
-  Measured on a few cases: about 9 seconds each time, about 40 times in the file.
-- Approach: the first setup that passes its dry run is kept under the run's own temporary root, and later calls with the same inputs restore a copy of it.
-  The judged-round tests already do this; here the inputs and the copy are also checked.
+- Today every `reset` builds the same Git repository again: an empty base commit on main, with the task branch checked out at it.
+- Approach: build that repository once per run under the run's own temporary root, and have `reset` copy it into the emptied worktree.
 - Decisions:
-  - The inputs are compared whole (task record, brief, project copy, worker, config, environment), so a `Limits:` line, a config file, or another worker runs the original setup.
-    Reason: no list of exceptions to keep in step.
-  - A kept setup is renamed into place only when whole, and its fingerprint is checked before each restore; a changed one fails the test.
-    Reason: a silent fallback would hide a case that writes into it.
-  - A restored setup must be at the round phase, with its scorer lock holding and its project copy clean at the start.
-  - The sandbox case asks for a fresh setup; dry-run and end-to-end cases never used `round_task` and are unchanged.
-- Test: `test_climb_round_setup_reuse`.
+  - Only the repository is copied.
+    The worker record, status, busy records, brief, and call logs are still written fresh from the case's own inputs, because they differ by case and are cheap.
+  - One `git for-each-ref` checks each copy: exactly main and the checked-out `fm/w1`, both at the base commit, and that commit readable.
+    Reason: one process covers a missing ref, a missing object, a wrong checkout, and an extra ref.
+  - The copy is checked before the worker record is written, so a bad copy stops the case with nothing for the runner to act on.
+  - It is a plain copy with no links, so a case can never write into the original.
+- Test: `test_each_case_starts_from_its_own_base`.
 
 ## Done when
 
-- [x] 1. Less repeated setup, proven, and a faster complete file
+- [ ] 1. Less repeated setup, with every case kept
 
-## Tried and measured
+## Counted, not timed
 
-- Same Mac, runner, and environment, one run at a time; both runs ended normally with no failed or skipped case.
+- Counted by reading the file: 118 case runs before this change call `reset` about 265 times, through 110 direct calls, helpers, and loops.
+- A trace of the old setup in a scratch repository, leaving out the host's own hooks, shows four Git processes each time: init, commit, the maintenance check commit starts, and checkout.
 
-| | Unchanged | Candidate |
+| Git processes for the starting repository | Before | After |
 | --- | --- | --- |
-| Cases passed | 49 of 49 | 50 of 50 (the same 49 and the new one) |
-| Whole file | 935 s | 703 s |
-| Setups | 42, taking 369 s | 46, 37 of them restored, taking 105 s |
-| Scorings | 572 | 357 |
-| Load before and after | 14, 14 | 17, 17 |
+| Once per run | 0 | 5 |
+| Each reset | 4 | 1, plus one `cp` |
+| Whole file, about 265 resets | about 1,060 | about 270, plus about 265 `cp` |
 
-- Scorings are those run in the test's own shell; the one dry run that a case starts through the command is in neither count.
-- A first unchanged run was stopped by a 900-second limit with two cases left, so it was thrown away and run again.
-- Two broken variants were each caught by the new case: one that never compared inputs, and one that laid the kept project copy over the last case's.
-- Last good commit for the test file: 5ddcb699.
-- One session, claude-opus-5-6; its hours and tokens are in firstmate's own record, not measured here.
+- The new case adds its own two full resets and five refused ones.
+- Lint passed on the one changed script; the workflow lint passed.
+- Not run yet: the affected cases, which wait for a test slot.

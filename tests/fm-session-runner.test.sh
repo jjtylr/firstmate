@@ -132,6 +132,28 @@ idle_at() {  # <turn-end-epoch>: the turn-end record the task's harness writes
   printf 'v1 gen=g1 seq=4 state=idle source=%s event=stop ts=%s\n' "$source" "$1" > "$STATE/w1.busy-state"
 }
 
+# The repository every case starts from: an empty base commit on main, and the
+# task branch checked out at it. It is made once per run; reset copies it, so
+# each case owns its writable copy.
+BASE_REPO=$TMP_ROOT/base-repo
+fm_git_identity
+mkdir -p "$BASE_REPO"
+{ git -C "$BASE_REPO" init -q -b main \
+  && git -C "$BASE_REPO" commit -q --allow-empty -m base \
+  && git -C "$BASE_REPO" checkout -q -b fm/w1 \
+  && BASE_COMMIT=$(git -C "$BASE_REPO" rev-parse --verify HEAD); } || fail 'the base repository could not be made'
+
+base_refs() { git --git-dir="$1/.git" for-each-ref --format='%(HEAD) %(refname) %(objectname) %(objecttype)'; }  # <repo>
+
+# restore_base_repo: copy the base repository into the empty $WORKTREE. It must
+# hold main and the checked-out task branch, both at the base commit, and no
+# other ref; reading the object type also proves the commit itself was copied.
+restore_base_repo() {
+  cp -R "$BASE_REPO/." "$WORKTREE" || fail 'the base repository was not copied whole'
+  [ "$(base_refs "$WORKTREE")" = "* refs/heads/fm/w1 $BASE_COMMIT commit
+  refs/heads/main $BASE_COMMIT commit" ] || fail 'the copied repository does not start at the base commit'
+}
+
 reset() {  # [harness]
   rm -rf "$STATE"/w1.* "$STATE/.wake-queue" "$STATE/.wake-queue.seq" "$DATA/w1" "$WORKTREE" "$CONFIG/session-runner" "$TMP_ROOT/issue" \
     "$CONFIG/crew-dispatch.json" "$TRANSCRIPT_DIR"/*.jsonl "$TMP_ROOT/pi-agent" \
@@ -142,10 +164,8 @@ reset() {  # [harness]
   : > "$CALLS.spec"
   : > "$CALLS.why"
   mkdir -p "$WORKTREE" "$DATA/w1" "$STATE/w1.inbox/handled"
-  git -C "$WORKTREE" init -q -b main
   fm_git_identity
-  git -C "$WORKTREE" commit -q --allow-empty -m base
-  git -C "$WORKTREE" checkout -q -b fm/w1
+  restore_base_repo
   printf 'window=sess:w1\nbackend=herdr\nharness=%s\nkind=ship\nworktree=%s\naccount=%s\nbranch=fm/w1\nbusy_gen=g1\nspawn_gen=s%s.1.1\nmodel=%s\neffort=xhigh\nproject=%s\n' \
     "${1:-claude}" "$WORKTREE" "$ACCOUNT" "$T0" "${MODEL0:-claude-opus-5-5}" "${PROJECT:-$TMP_ROOT/projects/widgets}" > "$STATE/w1.meta"
   printf 'g1\n' > "$STATE/w1.busy-gen"
@@ -170,6 +190,48 @@ session_one() {
   idle_at $((T0 + HOUR))
   FM_TEST_NEXT_START=$((T0 + HOUR + 300))
   export FM_TEST_NEXT_START
+}
+
+test_each_case_starts_from_its_own_base() {
+  local broken=$TMP_ROOT/broken-repo out part
+  reset
+  session_one
+  run_task $((T0 + HOUR + 300)) >/dev/null
+  assert_equals 2 "$(rec session)" 'the first case leaves a run at session 2'
+  git -C "$WORKTREE" branch left-over
+  git -C "$WORKTREE" branch -f main HEAD
+  git -C "$WORKTREE" config fixture.left over
+  printf 'an unsaved edit\n' >> "$WORKTREE/PROGRESS.md"
+  printf 'untracked\n' > "$WORKTREE/scratch.txt"
+
+  MODEL0=claude-sonnet-5-5 reset pi
+  assert_equals "* refs/heads/fm/w1 $BASE_COMMIT commit
+  refs/heads/main $BASE_COMMIT commit" "$(base_refs "$WORKTREE")" 'the next case has only main and its task branch, at the base'
+  assert_equals .git "$(ls -A "$WORKTREE")" 'no progress notes or files'
+  assert_equals '' "$(git -C "$WORKTREE" status --porcelain)" 'nothing staged or edited'
+  assert_equals '' "$(git -C "$WORKTREE" config --get fixture.left)" "and none of the last case's settings"
+  assert_equals launch-brief.md "$(ls -A "$DATA/w1")" 'no session rows, checks or report'
+  assert_equals 'w1.busy-gen w1.busy-started w1.inbox w1.meta w1.status' "$(cd "$STATE" && printf '%s\n' w1.* | LC_ALL=C sort | paste -sd ' ' -)" \
+    'no run record, turn end or launch of the last worker'
+  assert_equals "$(printf 'g1 %s' "$T0")" "$(cat "$STATE/w1.busy-started")" 'only its own first turn'
+  assert_equals '' "$(find "$TRANSCRIPT_DIR" -name '*.jsonl')" 'no session usage'
+  assert_equals 0 "$(relaunches)" 'and no relaunch calls'
+  assert_equals 'pi claude-sonnet-5-5' "$(fm_meta_get "$STATE/w1.meta" harness) $(fm_meta_get "$STATE/w1.meta" model)" "it has this case's harness and model"
+
+  # A copy with a missing part stops the case before it has a worker record.
+  for part in refs/heads/fm/w1 refs/heads/main "objects/${BASE_COMMIT:0:2}/${BASE_COMMIT:2}" HEAD; do
+    rm -rf "$broken"
+    cp -R "$BASE_REPO" "$broken"
+    rm "$broken/.git/$part" || fail "the base repository has no $part"
+    if out=$( (BASE_REPO=$broken; reset) 2>&1 ); then fail "a copy without $part was used"; fi
+    assert_contains "$out" 'not ok - the copied repository does not start at the base commit' "a copy without $part is refused"
+    assert_absent "$STATE/w1.meta" "a copy without $part leaves nothing for the runner"
+  done
+  if out=$( (BASE_REPO=$TMP_ROOT/no-such-repo; reset) 2>&1 ); then fail 'a failed copy was used'; fi
+  assert_contains "$out" 'not ok - the base repository was not copied whole' 'a failed copy is refused'
+  assert_absent "$STATE/w1.meta" 'a failed copy leaves nothing for the runner'
+  rm -rf "$broken"
+  pass 'each case starts from its own copy of the base repository, and an incomplete copy stops it'
 }
 
 test_fresh_session_starts_while_items_fail() {
@@ -5060,6 +5122,7 @@ if [ "${FM_SR_PROGRESS_ONLY:-0}" = 1 ]; then
   exit $?
 fi
 
+test_each_case_starts_from_its_own_base
 test_fresh_session_starts_while_items_fail
 test_held_item_starts_no_new_session
 test_finish_when_all_pass
