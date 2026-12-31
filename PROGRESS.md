@@ -21,7 +21,7 @@ These notes replace an earlier build's notes that main still carried in this fil
 
 ## Done when
 
-- [ ] 1. Less repeated setup, with every case kept
+- [x] 1. Less repeated setup, with every case kept
 
 ## Counted, not timed
 
@@ -36,4 +36,8 @@ These notes replace an earlier build's notes that main still carried in this fil
 
 - The new case adds its own two full resets and five refused ones.
 - Lint passed on the one changed script; the workflow lint passed.
-- Not run yet: the affected cases, which wait for a test slot.
+- The eight affected cases ran once, by name, in one serial run: 8 passed, none failed or skipped, and the run ended normally in 113 seconds.
+  They are the new case, the fresh session, the scoped notes readers, inherited notes, the fix check's own diff, the limits wait that keeps unsaved edits, and both handoff cases.
+- The other cases were not run, as the spec leaves out the full suite.
+- Last good commit for the test file: 3f0fc094.
+- One session, claude-opus-5-6; its hours and tokens are in firstmate's own record, not measured here.
