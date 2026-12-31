@@ -1,44 +1,43 @@
-# ripplez #1635: cut repeated setup in scoring round tests
+# ripplez #1638: cut repeated setup in worker relaunch tests
 
-Spec: https://github.com/jjtylr/ripplez/issues/1635
-Branch `fm/ripplez-1635-climb-setup`, cut from main at 04a03282.
+Spec: https://github.com/jjtylr/ripplez/issues/1638
+Branch `fm/ripplez-1638-relaunch-setup`, cut from main at 14f7550b.
 These notes replace an earlier build's notes that main still carried in this file.
 
 ## Plan
 
-### 1. Less repeated setup in `tests/fm-session-runner-climb.test.sh`
+### 1. Less repeated setup in `tests/fm-control-relaunch.test.sh`
 
-- Today `round_task` runs a scorer worker and seven dry-run scorings before each case that needs a climb ready for round 1.
-  Measured on a few cases: about 9 seconds each time, about 40 times in the file.
-- Approach: the first setup that passes its dry run is kept under the run's own temporary root, and later calls with the same inputs restore a copy of it.
-  The judged-round tests already do this; here the inputs and the copy are also checked.
+- Today every `add_ship_task` call makes a project, its first commit, a bare origin and a linked worktree from nothing.
+  The commit and the origin's content are the same each time.
+- Approach: build the project and its origin once per run of the file, and copy both into each case with one `cp -R`.
+  Each case still adds its own origin address and makes its own worktree and branch with Git.
 - Decisions:
-  - The inputs are compared whole (task record, brief, project copy, worker, config, environment), so a `Limits:` line, a config file, or another worker runs the original setup.
-    Reason: no list of exceptions to keep in step.
-  - A kept setup is renamed into place only when whole, and its fingerprint is checked before each restore; a changed one fails the test.
-    Reason: a silent fallback would hide a case that writes into it.
-  - A restored setup must be at the round phase, with its scorer lock holding and its project copy clean at the start.
-  - The sandbox case asks for a fresh setup; dry-run and end-to-end cases never used `round_task` and are unchanged.
-- Test: `test_climb_round_setup_reuse`.
+  - Only `add_ship_task` changes.
+    Reason: the second mate, promoted scout, herdr and rex cases have their own distinct setups, and the spec keeps those fresh.
+  - The prepared pair is built under another name and renamed into place only when whole, with both sides at the same commit.
+    Reason: an interrupted build is never used.
+  - Any failed setup step now fails the test.
+    Reason: a case must not run on half a setup.
+  - The prepared origin has its own `origin` entry removed, so a copy names no other path.
+  - Setup runs without the caller's Git variables, configuration, templates and hooks.
+  - Copying a kept worktree too was rejected: its links hold absolute paths and the task's branch, so rewriting them by hand would make the proof weaker.
+- Test: `test_ship_setups_share_no_state_between_cases`, then every case that reaches `add_ship_task`.
 
 ## Done when
 
-- [x] 1. Less repeated setup, proven, and a faster complete file
+- [ ] 1. Less repeated setup, with no leak between cases
 
-## Tried and measured
+## Counted, not timed
 
-- Same Mac, runner, and environment, one run at a time; both runs ended normally with no failed or skipped case.
+One setup, counted by logging Git's own process starts, children included:
 
-| | Unchanged | Candidate |
-| --- | --- | --- |
-| Cases passed | 49 of 49 | 50 of 50 (the same 49 and the new one) |
-| Whole file | 935 s | 703 s |
-| Setups | 42, taking 369 s | 46, 37 of them restored, taking 105 s |
-| Scorings | 572 | 357 |
-| Load before and after | 14, 14 | 17, 17 |
+| | Before | After, each case | After, once per file |
+| --- | --- | --- | --- |
+| Git commands typed | 6 | 2 | 7 |
+| Git processes | 10 | 4 | 9 |
+| Copy commands | 0 | 1 | 0 |
+| Files at the end | 59 | 59 | 49 |
 
-- Scorings are those run in the test's own shell; the one dry run that a case starts through the command is in neither count.
-- A first unchanged run was stopped by a 900-second limit with two cases left, so it was thrown away and run again.
-- Two broken variants were each caught by the new case: one that never compared inputs, and one that laid the kept project copy over the last case's.
-- Last good commit for the test file: 5ddcb699.
-- One session, claude-opus-5-6; its hours and tokens are in firstmate's own record, not measured here.
+- The copy writes 49 files, about 56 KB. The old setup ended with the same 59 files, written by Git itself; 6 of them were hard links, and those are now separate files.
+- Removed from each case: `init`, `add`, `commit` and `clone --bare`.
