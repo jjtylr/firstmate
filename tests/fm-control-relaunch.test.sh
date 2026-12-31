@@ -241,8 +241,8 @@ new_case() {
 # templates or hooks.
 isolated_git_setup() (  # <command> [args...]
   unset -v "${!GIT_@}" XDG_CONFIG_HOME
-  export HOME="$TMP_ROOT/git-setup-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  mkdir -p "$HOME" && "$@"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  mkdir -p "$TMP_ROOT/git-setup-home" && HOME="$TMP_ROOT/git-setup-home" "$@"
 )
 
 # The starting content every ship task shares: a project with one commit and
@@ -261,15 +261,17 @@ add_ship_repo() {
   local dir=$1 branch=$2 seed="$TMP_ROOT/ship-seed"
   if [ ! -d "$seed" ]; then
     rm -rf "$seed.partial"
-    isolated_git_setup build_ship_seed "$seed.partial" && mv "$seed.partial" "$seed" ||
+    if ! isolated_git_setup build_ship_seed "$seed.partial" || ! mv "$seed.partial" "$seed"; then
       fail "could not prepare the starting repository for ship tasks"
+    fi
   fi
   # cp would merge into a repository that is already there.
-  [ ! -e "$dir/proj" ] && [ ! -e "$dir/proj.origin.git" ] || fail "$dir already holds a project"
-  cp -R "$seed/proj" "$seed/proj.origin.git" "$dir/" &&
-    isolated_git_setup git -C "$dir/proj" remote add origin "file://$dir/proj.origin.git" &&
-    isolated_git_setup git -C "$dir/proj" worktree add --quiet -b "$branch" "$dir/wt" ||
+  if [ -e "$dir/proj" ] || [ -e "$dir/proj.origin.git" ]; then fail "$dir already holds a project"; fi
+  if ! cp -R "$seed/proj" "$seed/proj.origin.git" "$dir/" ||
+    ! isolated_git_setup git -C "$dir/proj" remote add origin "file://$dir/proj.origin.git" ||
+    ! isolated_git_setup git -C "$dir/proj" worktree add --quiet -b "$branch" "$dir/wt"; then
     fail "could not prepare the repositories of $dir"
+  fi
 }
 
 # add_ship_task <case-dir> <id> [harness] [session]
@@ -486,11 +488,10 @@ test_ship_setups_share_no_state_between_cases() {
 
   first=$(new_case shared-first rl90)
   second=$(new_case shared-second rl90)
-  export GIT_CONFIG_GLOBAL="$TMP_ROOT/caller-gitconfig"
-  add_ship_task "$first" rl90 claude
+  GIT_CONFIG_GLOBAL="$TMP_ROOT/caller-gitconfig" add_ship_task "$first" rl90 claude
   [ ! -e "$marker" ] || fail "the setup ran the caller's post-checkout hook"
-  git -C "$first/proj" worktree add --quiet --detach "$first/hook-control" HEAD
-  unset GIT_CONFIG_GLOBAL
+  GIT_CONFIG_GLOBAL="$TMP_ROOT/caller-gitconfig" \
+    git -C "$first/proj" worktree add --quiet --detach "$first/hook-control" HEAD
   [ -e "$marker" ] || fail "fixture broken: the caller's post-checkout hook never fires"
 
   # What an interrupted case can leave: work, refs, no window, an open journal.
